@@ -799,6 +799,11 @@ int main() {
         at = u.mark();
         u.f.battery.ma = 0; u.run(3600000);
         assert(u.m.cell.rearms == 2 && u.find(ChgEn, 0, at) < 0);
+        // ... until the ADSP timeout passed since the last re-arm: then it is.
+        u.run(u.m.cell.rearmWall + Cell::timeoutMs - u.now - 60000);
+        assert(u.m.cell.rearms == 2);
+        u.run(5 * 60000);
+        assert(u.m.cell.rearms == 3 && u.lastEnable() == 1);
         // Charge current with a 30 s dip every 5 min still adds up: after a long load stall and 6 h of such charging,
         // the timer stop is re-armed. (Review probe; a reset on every dip left the strikes at 2.)
         Sim d; d.m.stallRearms = limits::stallRearmsFor(24976); d.dcp(); d.tick();
@@ -815,6 +820,80 @@ int main() {
         const CellSample charging = {4000, 1500, 250, 50, 10, true};
         c.recovery(charging, 1000); c.recovery(charging, 1000 + 3 * 3600000ull);
         assert(c.stallStrikes == 2 && c.recoveredMs == 60000);
+    }
+    { // The shipped build (24976, no variant). A stall episode (from its first re-arm until the cell takes current
+      // again) leaves one strike, and once the ADSP timeout (7.8 h) passed since the last re-arm, on the clock that
+      // runs in sleep, one more re-arm is due. A plugged-in tablet is not left stopped after any sequence of load
+      // lulls, and a continuous stop is re-armed twice, then once per 7.8 h. (Review probes.)
+        auto shipped = [] {
+            Sim s; s.m.profile = limits::forProject(24976, limits::VariantUnknown);
+            s.m.stallRearms = limits::stallRearmsFor(24976); s.dcp(); s.tick();
+            return s;
+        };
+        // A 4 min lull at -300 mA uses both re-arms but leaves one strike: after 5 to 31 min of charging, the
+        // firmware's stop is re-armed at once (twice once 30 min gave the strike back).
+        for (const unsigned mins : {5u, 10u, 29u, 31u}) {
+            Sim s = shipped(); s.f.battery.ma = -300; s.run(240000);
+            assert(s.m.cell.rearms == 2 && s.m.cell.stallStrikes == 2);
+            s.f.battery.ma = 1500; s.run(uint64_t(mins) * 60000);
+            assert(s.m.cell.stallStrikes == (mins >= 30 ? 0u : 1u));
+            const size_t at = s.mark(); s.f.battery.ma = 0; s.run(5 * 60000);
+            assert(s.find(ChgEn, 0, at) >= 0 && s.m.cell.rearms == (mins >= 30 ? 4u : 3u) && s.lastEnable() == 1);
+        }
+        // Ten lulls with 2 min of charging after each (20 min in all, no recovery): the second lull reaches the cap
+        // and the later ones are not re-armed; the stop that follows is re-armed once the timeout passed since the
+        // last re-arm, not before.
+        {
+            Sim s = shipped();
+            for (int i = 0; i < 10; i++) {
+                s.f.battery.ma = -300; s.run(240000);
+                s.f.battery.ma = 1500; s.run(2 * 60000);
+            }
+            assert(s.m.cell.rearms == 3 && s.m.cell.stallStrikes == 2);
+            s.f.battery.ma = 0;
+            s.run(s.m.cell.rearmWall + Cell::timeoutMs - s.now - 60000);
+            assert(s.m.cell.rearms == 3);
+            s.run(5 * 60000);
+            assert(s.m.cell.rearms == 4 && s.lastEnable() == 1);
+        }
+        // Asleep most of the time (a computer port takes no wake lock): the timeout runs in sleep. Two lulls, the
+        // stop, 10 awake minutes, 8 h asleep, then two awake minutes re-arm it; without the sleep they do not.
+        for (const bool slept : {true, false}) {
+            Sim s = shipped();
+            for (int i = 0; i < 2; i++) {
+                s.f.battery.ma = -300; s.run(240000);
+                s.f.battery.ma = 1500; s.run(10 * 60000);
+            }
+            assert(s.m.cell.stallStrikes == 2);
+            s.f.battery.ma = 0; s.run(10 * 60000);
+            assert(s.m.cell.rearms == 3);
+            if (slept) s.m.wake(8 * 3600000ull);
+            s.run(2 * 60000);
+            assert(s.m.cell.rearms == (slept ? 4u : 3u));
+        }
+        // A continuous stop for 40 h (the 48 h charge time not reached): two re-arms, then one per 7.8 h, each one
+        // as soon as the timeout passed.
+        {
+            Sim s = shipped(); s.f.battery.ma = 0;
+            std::vector<uint64_t> at;
+            const uint64_t end = s.now + 40 * 3600000ull;
+            while (s.now < end) {
+                const unsigned before = s.m.cell.rearms;
+                s.tick();
+                if (s.m.cell.rearms != before) at.push_back(s.now);
+            }
+            assert(at.size() == 7 && at[1] - at[0] < 4 * 60000);
+            for (size_t i = 2; i < at.size(); i++)
+                assert(at[i] - at[i - 1] >= Cell::timeoutMs && at[i] - at[i - 1] <= Cell::timeoutMs + 8000);
+        }
+        // Asleep, the same stop is re-armed no more often on the clock that runs in sleep.
+        {
+            Sim s = shipped(); s.f.battery.ma = 0;
+            s.run(5 * 60000);
+            assert(s.m.cell.rearms == 2);
+            for (int i = 0; i < 10; i++) { s.m.wake(3600000); s.run(60000); }
+            assert(s.m.cell.rearms == 3);
+        }
     }
     { // P1 warm state (OPD2415): once the shell proxy was above 44.0 C, the warm threshold is 42.0 C until removal
       // (stock VOOC_TEMP_RANGE_THD, assumed 2.0 C): a Declined warm exit at 4050 mV and 60 % does not reopen at
@@ -860,14 +939,17 @@ int main() {
         t.stuck = true; t.f.pump.warm = limits::WarmLowered; t.f.pump.seen = t.m.pumpWant.sequence - 1; t.tick(1000);
         assert(!t.m.supply.pump.warm);
     }
-    { // A full above 42.0 C shell (WARM_FULL_VOTER): any entry above 42.0 C is refused, whatever SOC and voltage.
-        Sim s; s.m.profile = &limits::kOpd2415; s.brick();
-        s.f.battery.capacity = 5000; s.f.battery.mv = 3900; s.f.battery.temp = 415; s.tail();
-        assert(s.m.supply.pump.warm == (limits::WarmLowered | limits::WarmFull));
-        const uint8_t warm = s.m.supply.pump.warm;
-        assert(limits::entry(s.m.profile, limits::Svooc, 5000, 411, 3900, warm) == limits::Warm);
-        assert(limits::entry(s.m.profile, limits::Svooc, 5000, 410, 3900, warm) == limits::None);
-        Sim c; c.m.profile = &limits::kOpd2415; c.brick(); c.f.battery.temp = 410; c.tail();
+    { // A full at or above 42.0 C shell (WARM_FULL_VOTER, stock FASTCHG_TEMP_RANGE_WARM is >=): any entry at or
+      // above 42.0 C is refused, whatever SOC and voltage.
+        for (const int temp : {415, 410}) {
+            Sim s; s.m.profile = &limits::kOpd2415; s.brick();
+            s.f.battery.capacity = 5000; s.f.battery.mv = 3900; s.f.battery.temp = temp; s.tail();
+            assert(s.m.supply.pump.warm == (limits::WarmLowered | limits::WarmFull));
+            const uint8_t warm = s.m.supply.pump.warm;
+            assert(limits::entry(s.m.profile, limits::Svooc, 5000, 410, 3900, warm) == limits::Warm);
+            assert(limits::entry(s.m.profile, limits::Svooc, 5000, 409, 3900, warm) == limits::None);
+        }
+        Sim c; c.m.profile = &limits::kOpd2415; c.brick(); c.f.battery.temp = 409; c.tail();
         assert(!c.m.supply.pump.warm);
     }
     { // OPD2413: no warm state at any temperature.
@@ -884,5 +966,5 @@ int main() {
          "QC detection, rise and failure, PPS entry, requests, buck, 3 A and 5 A sources, revert and hand-over, retry slot, "
          "refusals, exhausted, close timeout, SUPERVOOC first, removal, fast-path limits: qualified cell, withdrawal, time "
          "budget, OPD2415 entry gates, no withdrawal on a gate, OPD2415 without PPS, no profile, stall re-arm cap per project "
-         "and its recovery, warm state set, kept, cleared, reported and after a warm full");
+         "and its recovery, one strike per stall episode, the ADSP timeout window in sleep, warm state set, kept, cleared, reported and after a warm full");
 }

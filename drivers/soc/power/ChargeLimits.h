@@ -77,6 +77,12 @@ struct Profile {
     // threshold after a full in the warm range. The #define is not in the source examined: warmHyst is an assumed
     // 2.0 C.
     int warmHyst;
+    // P1: after a warm full stock clears WARM_FULL_VOTER only once the shell is below the un-lowered warm threshold
+    // minus BATT_TEMP_HYST (oplus_chg_vooc.c :917-923; :2139 resets the lowered one); with the VOOC_TEMP_RANGE_THD
+    // refusal above the lowered threshold (:994-1001) a warm full is refused while the shell is at or above
+    // warmTemp - max(warmHyst, battTempHyst). The #define is not in the source examined: an assumed 2.0 C. A larger
+    // stock value would mean the port releases earlier than stock.
+    int battTempHyst;
     GearTable svoocGears, ppsGears;
     GearTable ppsHot;                 // pps_strategy_batt_high_temp / _high_current, on the battery temperature itself
     bool pps;                         // PPS sessions allowed: the board's PPS limits are known
@@ -94,7 +100,7 @@ static constexpr uint64_t kPumpBudgetMs = 45ull * 60 * 1000;
 
 // OPD2413 (24926): the upstream behaviour (no entry gates or gears in the port), plus the shared time bound.
 static constexpr Profile kOpd2413 = {
-    24926, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, {nullptr, 0}, {nullptr, 0}, {nullptr, 0}, true, kPumpBudgetMs,
+    24926, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {nullptr, 0}, {nullptr, 0}, {nullptr, 0}, true, kPumpBudgetMs,
 };
 
 // OPD2415 (24976), all six overlays alike (dtbo_15 lines 3018-3029, 3337-3360, 3760-3784).
@@ -128,7 +134,8 @@ static constexpr Profile kOpd2415 = {
     // temperature (warm gate above 43.0 C battery, hot above 49.0 C; the falling-side gear boundaries become the
     // rising ones: SUPERVOOC 47 from 37.5 C, 35 from 38.5 C, 27 from 41.0 C; PPS from 37.5/39.5/41.0/42.0 C).
     10,
-    20,
+    20,                               // warmHyst, assumed
+    20,                               // battTempHyst, assumed
     {kOpd2415SvoocGears, uint8_t(sizeof kOpd2415SvoocGears / sizeof kOpd2415SvoocGears[0])},
     {kOpd2415PpsGears, uint8_t(sizeof kOpd2415PpsGears / sizeof kOpd2415PpsGears[0])},
     {kOpd2415PpsHot, uint8_t(sizeof kOpd2415PpsHot / sizeof kOpd2415PpsHot[0])},
@@ -141,7 +148,9 @@ static constexpr Profile kOpd2415 = {
 // The cell supervisor's stall re-arms per attachment without a recovery in between (ChargeModel::stallRearms);
 // 0 unlimited. Per project, not per variant: it bounds the buck, which charges in every configuration. On OPD2415
 // two cover the ADSP charge timeout (7.8 h); the stall cannot tell it from a conn-temp or die-temp stop, so it does
-// not retry without end. A sustained recovery (Cell::recoverMs) gives the count back.
+// not retry without end. A sustained recovery (Cell::recoverMs) gives the count back, a stall episode that ended with
+// charge current leaves one, and once the ADSP timeout passed since the last re-arm (sleep included) one more
+// re-arm is due (Cell::stalled): a continuous stop is re-armed twice, then once per 7.8 h.
 constexpr unsigned stallRearmsFor(unsigned project) { return project == 24976 ? 2 : 0; }
 
 // Which family of the OPD2415 overlays the tablet runs (boards/erhai/board.toml [power] stock_variant): 03/12/15 carry
@@ -176,11 +185,15 @@ constexpr uint8_t warmSeen(const Profile *p, int temp) {
 constexpr int warmBar(const Profile *p, uint8_t warm) {
     return p->warmTemp - (warm & (WarmLowered | WarmFull) ? p->warmHyst : 0);
 }
+// The release of a warm full (stock WARM_FULL_VOTER): refused while the shell proxy is at or above it.
+constexpr int warmFullBar(const Profile *p) {
+    return p->warmTemp - (p->warmHyst > p->battTempHyst ? p->warmHyst : p->battTempHyst);
+}
 // The warm gate on its own; also the session's mid-delivery trigger.
 inline bool warmRefused(const Profile *p, unsigned soc, int temp, int mv, uint8_t warm) {
     if (!p || !p->entryGates) return false;
     const int shell = shellTemp(p, temp);
-    if ((warm & WarmFull) && shell > warmBar(p, warm)) return true;
+    if ((warm & WarmFull) && shell >= warmFullBar(p)) return true;
     return shell > warmBar(p, warm) && (soc >= p->warmSoc || mv >= int(p->warmMv));
 }
 

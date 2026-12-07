@@ -721,7 +721,7 @@ static void worker(void *, wait_result_t) {
                 uint64_t slept = wokeAt - sleepStart;
                 if (session.deadline) session.deadline += slept;
                 asleep += slept;
-                session.model.wake();
+                session.model.wake(slept);
                 PianoChargeContract &c = session.contract;
                 if (c.sent_ms) c.sent_ms += slept;
                 if (c.command_ms) c.command_ms += slept;

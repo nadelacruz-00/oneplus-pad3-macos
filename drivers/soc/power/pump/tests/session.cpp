@@ -1298,15 +1298,15 @@ void warmGate() {
         if (temp == 411)
             assert(sim.out.status.end == PumpStatus::Declined && !strcmp(sim.s.lastExit, "entry-gate"));
     }
-    for (int temp : {411, 410}) {   // after a warm full: whatever SOC and voltage
+    for (int temp : {410, 409}) {   // after a warm full, at or above 42.0 C shell: whatever SOC and voltage
         Sim sim(&kOpd2415);
         sim.in.want.warm = WarmLowered | WarmFull;
         sim.in.gauge.temp = temp;
         sim.open();
         sim.handshake();
         sim.flow(250);
-        assert(sim.out.status.delivering == (temp == 410));
-        if (temp == 411)
+        assert(sim.out.status.delivering == (temp == 409));
+        if (temp == 410)
             assert(sim.out.status.end == PumpStatus::Declined && !strcmp(sim.s.lastExit, "entry-gate"));
     }
     {   // a new attachment forgets the session's own state (the model keeps the plug-in's)
@@ -1350,6 +1350,18 @@ void ppsLimits() {
         b.sim.in.gauge.temp = 431;
         b.open(5000);
         assert(b.sim.out.status.end == PumpStatus::Failed && !strcmp(b.sim.s.lastExit, "entry-gate"));
+    }
+    for (int temp : {411, 410}) {   // the model's lowered warm threshold (PumpWant::warm): 42.0 C shell
+        Bench b(true, &pps);
+        b.sim.in.want.warm = erhaipower::limits::WarmLowered;
+        b.sim.in.gauge.soc = 60;
+        b.sim.in.gauge.temp = temp;
+        b.open(5000);
+        if (temp == 411)
+            assert(b.sim.out.status.end == PumpStatus::Failed && !strcmp(b.sim.s.lastExit, "entry-gate") &&
+                   b.requests.empty());
+        else
+            assert(b.sim.out.status.end == PumpStatus::Running && b.sim.out.status.ppsTargetMa);
     }
     {
         Bench b(true, &pps);

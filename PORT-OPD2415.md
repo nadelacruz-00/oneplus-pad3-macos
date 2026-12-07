@@ -91,15 +91,18 @@ the gauge's `auth == 1 && hmac == 1` have been confirmed on the tablet, and afte
 
   The gates apply at every SUPERVOOC handshake, the pump's own re-handshakes included. The pump re-handshakes when
   the stand-in rises above the warm threshold, so a session ends there (pumps off, buck charging) if the warm gate
-  applies. As in stock, the warm threshold then drops to 42.0 C for the rest of the plug-in, and after a full above it
-  no fast entry above it at all. Stock's step (`VOOC_TEMP_RANGE_THD`) is not in the source examined; 2.0 C is assumed.
+  applies. As in stock, the warm threshold then drops to 42.0 C for the rest of the plug-in, and after a full at or
+  above it no fast entry at or above it at all. Stock's step (`VOOC_TEMP_RANGE_THD`) and the release after a warm
+  full (`BATT_TEMP_HYST`) are not in the source examined; 2.0 C is assumed for both.
 - OPD2415 also adds the shell-temperature current gears on the same stand-in. Stock gives the gears as current
   levels 22/19/14/10. Read through the source's 7-bit table as battery current and halved by the 2:1 pumps, they
   become bus codes 55/47/35/27 (5.5/4.7/3.5/2.7 A). This is a reading, not a decode of `vooc_curr_table_type` 3.
 - PPS is off on OPD2415 until its PPS power class (33 W or 55 W) is known.
 - On OPD2415 the buck's stall re-arms are capped at two per attachment, whether or not a variant is declared. Only
-  re-arms without a recovery count: 30 minutes of charge current in all since the last re-arm give the count back, so
-  a stall under load does not use up the re-arm a later charge-timer stop needs.
+  re-arms without a recovery count: 30 minutes of charge current in all since the last re-arm give the count back,
+  and a stall that ends with charge current (a load lull) leaves one. Once 7.8 hours (the firmware's charge timeout,
+  sleep included) have passed since the last re-arm, one more is allowed. A plugged-in tablet is therefore never
+  left stopped for good, and a stop that a re-arm does not end is re-armed twice, then once every 7.8 hours.
 
 Both projects share two limits:
 - A pump session needs a qualified cell (gauge auth and hmac both 1), and a session whose cell stops being known or

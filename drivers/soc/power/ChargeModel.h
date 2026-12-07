@@ -23,6 +23,7 @@ struct ChargeModel {
     uint32_t fixedMv = 9000, maxInputUA = 3000000, pumpSourceUA = 2000000, otgBoostMa = 0; // board values (otgBoostMa == 0: no OTG source)
     const limits::Profile *profile = nullptr;   // the project's fast-path limits; nullptr: no pump session
     unsigned stallRearms = 0;         // limits::stallRearmsFor(project): stall re-arms without a recovery; 0 unlimited
+    uint64_t sleptMs = 0;             // sleep since start, not in the decision clock (wake)
     Cell cell;
     Supply supply;
     Levers levers;
@@ -107,8 +108,9 @@ struct ChargeModel {
         // A restarted firmware starts with the boost off and source detection disabled.
         otgRequest = otgReady = otgVbus = otgMaTried = false;
     }
-    // After a system sleep the firmware may have changed anything.
-    void wake() { levers.forget(); }
+    // After a system sleep the firmware may have changed anything. The decision clock stood still for the slept
+    // ms; the firmware's timers did not.
+    void wake(uint64_t slept = 0) { levers.forget(); sleptMs += slept; }
 
     void ack(int result, uint64_t now) {
         if (!levers.inFlight) return;
@@ -340,9 +342,10 @@ private:
     // A normal pump end hands the cell to the buck tail (qcom_battmgr_tail_owned).
     void startTail(const Facts &f, uint64_t now) {
         PumpRoute &r = supply.pump;
-        // WARM_FULL_VOTER: a full above the lowered warm threshold refuses any entry above it until removal.
+        // WARM_FULL_VOTER: a full at or above the lowered warm threshold (stock FASTCHG_TEMP_RANGE_WARM, :1457-1466)
+        // refuses any entry at or above limits::warmFullBar until removal.
         if (f.battery.known && profile && profile->entryGates &&
-            limits::shellTemp(profile, f.battery.temp) > limits::warmBar(profile, limits::WarmLowered))
+            limits::shellTemp(profile, f.battery.temp) >= limits::warmBar(profile, limits::WarmLowered))
             r.warm |= limits::WarmLowered | limits::WarmFull;
         r.tail = r.tailServed = true;
         r.tailOff = false;
@@ -843,9 +846,10 @@ private:
         // The firmware's own charge timers can end a charge the AP wants:
         // the enable is off until the next sample, then on again.
         // The project may cap the re-arms that brought no sustained recovery (limits::stallRearmsFor): a stall
-        // cannot tell a timer stop from a thermal one. A load stall that recovered does not count.
-        const bool capped = stallRearms && cell.stallStrikes >= stallRearms;
-        if (!capped && cell.stalled(sample, !cell.disable && !cell.timeLimited && !held, now)) stallOff = true;
+        // cannot tell a timer stop from a thermal one. A load stall that recovered does not count, one stall
+        // episode leaves one strike, and the ADSP timeout after the last re-arm (sleep included) allows one more.
+        if (cell.stalled(sample, !cell.disable && !cell.timeLimited && !held, now, stallRearms, now + sleptMs))
+            stallOff = true;
         cell.recovery(sample, now);
     }
 

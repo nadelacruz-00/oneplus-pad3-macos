@@ -43,7 +43,8 @@ int main() {
     // (vooc_high_temp 500 and vooc_low_temp 0: refused above and below; vooc_high_soc 90 in 0.01 %; above
     // vooc_normal_high_temp 440 refused at SOC >= 55 % or vbat >= 4000 mV; below the highest vooc_bad_volt, 3600 mV).
     const Profile *p = &kOpd2415;
-    assert(p->shellOffset == 10 && p->warmHyst == 20);
+    assert(p->shellOffset == 10 && p->warmHyst == 20 && p->battTempHyst == 20 && p->warmTemp == 440 && p->badMv == 3600);
+    assert(kOpd2413.warmHyst == 0 && kOpd2413.battTempHyst == 0 && kOpd2413.pps && kOpd2413.pumpBudgetMs == kPumpBudgetMs);
     // (3900 mV: above 43.0 C battery, 4000 mV is already the warm gate)
     assert(entry(p, Svooc, 5000, 490, 3900) == None && entry(p, Svooc, 5000, 491, 3900) == ColdOrHot);
     assert(entry(p, Svooc, 5000, 490, 4000) == Warm);
@@ -58,14 +59,25 @@ int main() {
     assert(entry(p, Svooc, 5000, 250, 3600) == None && entry(p, Svooc, 5000, 250, 3599) == BadVoltage);
 
     // The warm state of a plug-in: once the shell proxy was above 44.0 C the warm threshold is 42.0 C (stock
-    // VOOC_TEMP_RANGE_THD, assumed 2.0 C); after a warm full any entry above it is refused, whatever SOC and voltage.
+    // VOOC_TEMP_RANGE_THD, assumed 2.0 C); after a warm full any entry at or above 44.0 C - max(that, BATT_TEMP_HYST,
+    // assumed 2.0 C) is refused, whatever SOC and voltage (stock releases WARM_FULL_VOTER below it, strictly).
     assert(warmSeen(p, 430) == 0 && warmSeen(p, 431) == WarmLowered && warmSeen(&kOpd2413, 600) == 0);
     assert(warmSeen(nullptr, 600) == 0);
     assert(warmBar(p, 0) == 440 && warmBar(p, WarmLowered) == 420 && warmBar(p, WarmFull) == 420);
     assert(entry(p, Svooc, 6000, 430, 4050, WarmLowered) == Warm && entry(p, Svooc, 6000, 411, 4050, WarmLowered) == Warm);
     assert(entry(p, Svooc, 6000, 410, 4050, WarmLowered) == None);
     assert(entry(p, Svooc, 5000, 431, 3900, WarmLowered) == None);    // the SOC and voltage conditions still apply
-    assert(entry(p, Svooc, 5000, 411, 3900, WarmFull) == Warm && entry(p, Svooc, 5000, 410, 3900, WarmFull) == None);
+    assert(warmFullBar(p) == 420);
+    assert(entry(p, Svooc, 5000, 410, 3900, WarmFull) == Warm && entry(p, Svooc, 5000, 409, 3900, WarmFull) == None);
+    {   // the larger of the two hystereses governs the release
+        Profile wide = kOpd2415, narrow = kOpd2415;
+        wide.battTempHyst = 30; narrow.battTempHyst = 10;
+        assert(warmFullBar(&wide) == 410 && warmFullBar(&narrow) == 420);
+        assert(entry(&wide, Svooc, 5000, 400, 3900, WarmFull) == Warm && entry(&wide, Svooc, 5000, 399, 3900, WarmFull) == None);
+        assert(entry(&narrow, Svooc, 5000, 410, 3900, WarmFull) == Warm && entry(&narrow, Svooc, 5000, 409, 3900, WarmFull) == None);
+        // WarmLowered alone keeps the strict lowered threshold and its SOC and voltage conditions.
+        assert(entry(&wide, Svooc, 6000, 410, 4050, WarmLowered) == None);
+    }
     for (uint8_t w : {uint8_t(0), uint8_t(WarmLowered), uint8_t(WarmLowered | WarmFull)})
         assert(entry(&kOpd2413, Svooc, 9500, 460, 4200, w) == None);
     // PPS: off on OPD2415 until its PPS power class is known; the gates are the same once it is.

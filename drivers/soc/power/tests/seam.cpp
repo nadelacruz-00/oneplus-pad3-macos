@@ -681,6 +681,44 @@ int main(int argc, char **argv) {
                        "delivered %d, end %d exit %s, tails %u", ok, w.st.end, exit, w.tailsTaken);
         }
     }
+    if (want("warmrise")) {   // OPD2415: the plug-in's warm state reaches a session opened after a VBUS loss. A warm
+        // exit at 43.5 C battery, then VBUS gone for 8 s (longer than the reset hold) with the plug detected: a new
+        // attachment for the pump, the model keeps WarmLowered and sends it in PumpWant::warm. The session reopens
+        // at 42.0 C shell (41.0 C battery) and, with its own warm state cleared on the detach, still re-handshakes
+        // ("warm-range") when the proxy rises to 42.5 C, and ends Declined at the entry gate (4050 mV).
+        World w(&ep::limits::kOpd2415);
+        w.tempDdc = 420; w.cellMv = 4050;
+        const bool ok = w.delivering();
+        w.run(3000);
+        w.tempDdc = 435;
+        const bool exited = w.until([&] {
+            return !w.pumpOn() && !w.m.supply.pump.open && !w.m.supply.pump.closing; }, 30000);
+        w.run(120000);
+        const unsigned attachment = w.m.pumpWant.attachment;
+        w.cutUntil = w.now + 8000; w.run(12000);
+        const bool newAttachment = w.m.pumpWant.attachment == attachment + 1;
+        const bool kept = w.m.supply.pump.warm == ep::limits::WarmLowered;
+        w.tempDdc = 410;
+        const bool reopened = w.until([&] { return w.m.pumpWant.session; }, 600000);
+        const bool on = w.until([&] { return w.pumpOn(); }, 60000);
+        w.run(10000);
+        const size_t mark = w.events.size();
+        const unsigned rehandshakes = w.s->rehandshakes;
+        w.tempDdc = 415;
+        const bool off = w.until([&] { return !w.pumpOn(); }, 60000);
+        w.run(5000);
+        if (verbose) w.dump(mark);
+        const char *exit = w.s->lastExit ? w.s->lastExit : "-";
+        const char *retry = w.s->lastRetry ? w.s->lastRetry : "-";
+        report("warmrise", ok && exited && newAttachment && kept && reopened && on && off &&
+               w.s->rehandshakes == rehandshakes + 1 && !strcmp(retry, "warm-range") &&
+               w.st.end == PumpStatus::Declined && !strcmp(exit, "entry-gate") && !w.overlapMs,
+               "warm state kept across an 8 s VBUS loss with the plug detected, reopened at 42.0 C shell, "
+               "warm-range re-handshake at 42.5 C shell, Declined entry-gate, no overlap",
+               "delivered %d, exited %d, new attachment %d, kept %d, reopened %d, on %d, off %d, rehandshakes +%u, "
+               "retry %s, end %d exit %s, overlap %llu ms", ok, exited, newAttachment, kept, reopened, on, off,
+               w.s->rehandshakes - rehandshakes, retry, w.st.end, exit, (unsigned long long)w.overlapMs);
+    }
     // A third-party PD charger with a PPS APDO: no SUPERVOOC answer, then PPS through the pumps. Without what
     // SUPERVOOC needs besides the primary pump (the secondary, the interrupt, the D+/D- switch), PPS at once.
     for (int variant = 0; variant < 3; variant++) {
