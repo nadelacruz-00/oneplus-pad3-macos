@@ -65,5 +65,12 @@ ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
 set -- /sys/class/udc/*
 echo "${1##*/}" >"$g/UDC"
 # Raw framing avoids prompts, echo, newline translation and terminal signals.
-stty -F /dev/ttyGS0 raw -echo
-exec /bin/installer-server </dev/ttyGS0 >/dev/ttyGS0 2>&1
+# LAB (lab/opd2415): a USB reset after configuration (Windows loading its driver, then usbipd bind/attach
+# taking the device over) hangs up ttyGS0, so the server reads EOF and exits; with exec, init then exits and
+# the kernel panics ("Attempted to kill init", seen on OPD2415 via WSL). Reopen the port instead. The session
+# timer above still returns the tablet to fastboot after SESSION_SECONDS without a command.
+while :; do
+    stty -F /dev/ttyGS0 raw -echo
+    /bin/installer-server </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    sleep 1
+done
