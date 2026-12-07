@@ -15,6 +15,10 @@ usbss = board['usb']['host']
 thermistors = {c['name'] for c in board['thermal']['connectors']}
 if len(pump['connectors']) != 2 or not set(pump['connectors']) <= thermistors:
     raise ValueError('[power.pump] connectors must name two [thermal] connectors')
+# The stock project id selects the session's fast-path limits (ChargeLimits.h); none: the session is never ready.
+project = board['installer']['project_id']
+if not project.isdigit():
+    raise ValueError('[installer] project_id must be a decimal project id')
 
 
 def pins(pair):
@@ -35,7 +39,8 @@ work.mkdir(exist_ok=True)
     f'constexpr unsigned kIrqGpio = {pump["irq_gpio"]};',
     f'constexpr unsigned kUsbssPins[2] = {pins(pump["usbss_pins"])};',
     f'constexpr uint8_t kUsbssAddress = {usbss["sbu_i2c_address"]:#x};',
-    f'constexpr Session::Config kSessionConfig = {{{pump["battery_overvoltage_uv"]}, {pump["input_overcurrent_ua"]}}};',
+    f'constexpr Session::Config kSessionConfig = {{{pump["battery_overvoltage_uv"]}, {pump["input_overcurrent_ua"]}, '
+    f'erhaipower::limits::forProject({int(project)}u)}};',
     '// The session\'s connector thermistors (0 battery, 1 USB) by their PianoThermal names.',
     f'constexpr const char *kConnectors[2] = {{{", ".join(json.dumps(n) for n in pump["connectors"])}}};',
     '}', '']))

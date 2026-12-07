@@ -26,6 +26,7 @@
 #pragma once
 #include <stdint.h>
 #include "ChargeEnvelope.h"
+#include "ChargeLimits.h"
 #include "ChargePump.h"
 #include "PumpRegisters.h"
 
@@ -83,6 +84,9 @@ public:
     struct Config {
         uint32_t batteryOvpUV = 0;  // southchip,battery-overvoltage-microvolt (3.5-5.075 V, 25 mV steps)
         uint32_t inputOcpUA = 0;    // southchip,input-overcurrent-microamp (1.2-5.7 A, 300 mA steps)
+        // The project's fast-path limits (ChargeLimits.h): entry gates on each handshake and PPS open, current
+        // gears while delivering. nullptr: not ready, no session of either kind.
+        const erhaipower::limits::Profile *limits = nullptr;
     };
     static constexpr uint32_t kIdle = UINT32_MAX;
 
@@ -99,8 +103,8 @@ public:
     unsigned requestCode() const { return serialRequest_; }
 
     // The range checks of sc8547a_probe on the device tree values (L3962-3973).
-    Session(const Hardware &hw, const Config &config) : hw_(hw) {
-        configOk_ = config.batteryOvpUV >= 3500000 && config.batteryOvpUV <= 5075000 &&
+    Session(const Hardware &hw, const Config &config) : hw_(hw), limits_(config.limits) {
+        configOk_ = limits_ && config.batteryOvpUV >= 3500000 && config.batteryOvpUV <= 5075000 &&
                     config.batteryOvpUV % 25000 == 0 && config.inputOcpUA >= 1200000 &&
                     config.inputOcpUA <= 5700000 && config.inputOcpUA % 300000 == 0;
         for (unsigned i = 0; i < 2 && configOk_; ++i) {
@@ -350,9 +354,12 @@ private:
         uint64_t overSince = 0;
         unsigned fullCool = 0, fullSw = 0, fullHw = 0, fullWarm = 0;
         bool cellFull = false;
+        erhaipower::limits::Gear gear, hot;            // the board's PPS current gears, from this session's open
+        unsigned gearMa = 0;                           // their bus ceiling
     };
 
     Hardware hw_;
+    const erhaipower::limits::Profile *limits_ = nullptr;
     Chip chip_[2];
     Btb btb_;
     uint64_t now_ = 0;
@@ -409,6 +416,8 @@ private:
     int curveTempBounds_[6] = {};
     unsigned thermalMa_ = 0, curveMa_ = 0;
     unsigned curveIdx_ = 0;
+    erhaipower::limits::Gear svoocGear_;  // the board's SUPERVOOC current gear, from the session's open
+    unsigned gearCode_ = kCodeCeiling;    // its bus code ceiling
     bool protection_ = false, responded_ = false, quiesced_ = false;
     unsigned adcOverCount_ = 0, legOverCount_ = 0;
     uint64_t nextLegCheck_ = 0;
@@ -516,6 +525,8 @@ private:
         if (!ready_) return kEAGAIN;
         state_ = Identify;
         for (int &b : curveTempBounds_) b = 0;
+        svoocGear_ = {};
+        gearCode_ = kCodeCeiling;
         quiesced_ = false;
         adcOverCount_ = 0;
         armed_ = false;
@@ -1192,6 +1203,8 @@ private:
         if (next < old) return old >= 120 && next < 120;
         return (old < 120 && next >= 120) || (old < 160 && next >= 160) || (old < 210 && next >= 210);
     }
+    // The session's code ceiling: the curve, its temperature vote, the adapter's rating and the board's current gear.
+    unsigned ceilingCode() const { return umin(umin(curveMa_, thermalMa_) / 100, umin(adapterCap_, gearCode_)); }
     // The SOC/temperature table is chosen once per handshake; rows descend after four 500 ms observations.
     bool autoUpdateCurve(int soc, int temp, int mv, int ibus, bool entering) {
         using namespace erhaipower::envelope;
@@ -1231,7 +1244,9 @@ private:
         curveMa_ = entering ? limit : umin(curveMa_, limit);
         thermalMa_ = thermal->steps != curve->steps ? thermal->steps[start(thermal, mv)].ma : curve->steps[0].ma;
         if (raw->steps != curve->steps) thermalMa_ = umin(thermalMa_, raw->steps[start(raw, mv)].ma);
-        limit = umin(umin(curveMa_, thermalMa_) / 100, adapterCap_);
+        gearCode_ = limits_->svoocGears.count ? svoocGear_.update(limits_->svoocGears, temp + limits_->gearOffset)
+                                              : kCodeCeiling;
+        limit = ceilingCode();
         // A source can keep the first ASK_CURRENT as the session ceiling.
         if (firstRequest_ && !entering) limit = umin(limit, firstRequest_);
         currCode_ = limit;
@@ -1380,6 +1395,11 @@ private:
         }
         if (gret) {
             autoDecline("gauge-unavailable");
+            return;
+        }
+        // The board's entry gates, at the first handshake and at each one after a re-arm (gauge SOC in whole %).
+        if (erhaipower::limits::entry(limits_, erhaipower::limits::Svooc, unsigned(soc) * 100, temp, cellMv)) {
+            autoDecline("entry-gate");
             return;
         }
         // The domestic PHY's curve input is the pump's REG1B, not the gauge.
@@ -1547,7 +1567,7 @@ private:
             autoReservo("temperature-range");
             return;
         }
-        if (firstRequest_ && umin(umin(curveMa_, thermalMa_) / 100, adapterCap_) > firstRequest_) {
+        if (firstRequest_ && ceilingCode() > firstRequest_) {
             autoReservo("temperature-ceiling");
             return;
         }
@@ -1679,6 +1699,11 @@ private:
             lastExit = "gauge-unavailable";
             return PumpStatus::Failed;
         }
+        if (erhaipower::limits::entry(limits_, erhaipower::limits::Pps, unsigned(imax(pps_.soc, 0)) * 100, pps_.temp,
+                                      pps_.vbat)) {
+            lastExit = "entry-gate";
+            return PumpStatus::Failed;
+        }
         const unsigned cell = ppsCellLimit(true);
         if (!cell) {
             lastExit = "battery-limit";
@@ -1697,7 +1722,7 @@ private:
         pps_.sourceMa = umin(w.ppsLimitMa, kPpsMaxMa);
         pps_.cellMa = cell;
         pps_.pumpLimitMa = kPpsLegMa;
-        pps_.targetMa = umin(umin(pps_.sourceMa, cell), pps_.pumpLimitMa);
+        pps_.targetMa = umin(umin(umin(pps_.sourceMa, cell), pps_.pumpLimitMa), pps_.gearMa);
         pps_.setMv = kPpsTargetMv;
         pps_.setMa = umin(kPpsStartMa, pps_.targetMa);
         state_ = PpsWait;
@@ -1795,7 +1820,7 @@ private:
             pps_.ibatOverSince = 0;
         }
         pps_.cellMa = cell;
-        pps_.targetMa = umin(umin(pps_.sourceMa, cell), pps_.pumpLimitMa);
+        pps_.targetMa = umin(umin(umin(pps_.sourceMa, cell), pps_.pumpLimitMa), pps_.gearMa);
         if (pps_.setMa > pps_.targetMa && request(int(pps_.setMv), pps_.targetMa)) {
             ppsExit("request-range", Done);
             return;
@@ -2073,6 +2098,11 @@ private:
         using namespace erhaipower::envelope;
         Pps &p = pps_;
         const int lastTemp = p.curveTemp;
+        // The board's gears on every gauge reading, from the open on (Pps{} starts them).
+        p.gearMa = kPpsMaxMa;
+        if (limits_->ppsGears.count)
+            p.gearMa = umin(p.gearMa, p.gear.update(limits_->ppsGears, p.temp + limits_->gearOffset));
+        if (limits_->ppsHot.count) p.gearMa = umin(p.gearMa, p.hot.update(limits_->ppsHot, p.temp));
         if (entering || !p.curve) {
             p.curveTemp = p.temp;
             p.curveSoc = p.soc;

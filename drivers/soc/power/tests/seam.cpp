@@ -197,7 +197,8 @@ struct World {
     }
     World() {
         m.fixedMv = 9000; m.maxInputUA = 3000000; m.pumpSourceUA = 2000000;
-        s = new Session(hw(), {4850000, 4500000});
+        m.profile = &ep::limits::kOpd2413;
+        s = new Session(hw(), {4850000, 4500000, &ep::limits::kOpd2413});
         assert(s->probe(true, true));
     }
     ~World() { delete s; }

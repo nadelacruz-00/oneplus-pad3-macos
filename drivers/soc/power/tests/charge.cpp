@@ -30,6 +30,7 @@ struct Sim {
     bool ppsOpen = false;
 
     Sim() {
+        m.profile = &limits::kOpd2413;
         f.battery.known = true; f.battery.mv = 4000; f.battery.ma = 1000; f.battery.temp = 250;
         f.battery.capacity = 5000; f.battery.cycles = 10; f.battery.qualified = true;
         f.battery.fccKnown = f.battery.fccMaxKnown = f.battery.enableKnown = true;
@@ -648,6 +649,97 @@ int main() {
         assert(s.find(Icl, Supply::releaseUA, at) >= 0 && !s.m.supply.suspended);
         assert(s.find(Pdo, 9000, at) > s.find(Icl, Supply::releaseUA, at));
     }
+    // The fast-path limits (ChargeLimits.h; ~/opd2415/evidence/charging-verify.md P1-P3).
+    { // P2: SUPERVOOC opens only on a qualified cell (auth == 1 && hmac == 1), on either project; the buck charges.
+        for (const limits::Profile *p : {&limits::kOpd2413, &limits::kOpd2415}) {
+            Sim s; s.m.profile = p; s.brick(); s.f.battery.qualified = false; s.f.battery.mv = 3800; s.run(60000, 1000);
+            assert(!s.m.pumpWant.session && s.lastEnable() == 1 && s.m.supply.reason == Supply::CellGate);
+            s.f.battery.qualified = true; s.run(8000, 1000); assert(s.m.pumpWant.session);
+        }
+    }
+    { // P2: an open session whose cell turns unqualified or unknown is withdrawn, also without the USB fields;
+      // it does not open again while that lasts.
+        for (int which = 0; which < 3; ++which) {
+            Sim s; s.brick(); s.tick(1000); assert(s.m.pumpWant.session);
+            s.f.pump.responded = s.f.pump.delivering = true; s.tick(1000);
+            if (which == 1) s.f.battery.known = false;
+            else s.f.battery.qualified = false;
+            if (which == 2) s.f.usb.known = false;
+            s.tick(1000); assert(!s.m.pumpWant.session);
+            s.f.usb.known = true; s.f.pump.delivering = false; s.run(60000, 1000);
+            assert(!s.m.pumpWant.session && !s.m.supply.pump.open && !s.m.supply.pump.closing);
+        }
+    }
+    { // P3: one attachment's pump time is bounded (all sessions together). A session that failed after 30 min
+      // leaves 15 min to the next; once spent, no session until removal, not even after the adapter's own reset.
+        Sim s; s.brick(); s.tick(1000); assert(s.m.pumpWant.session);
+        s.f.pump.responded = s.f.pump.delivering = true; s.run(30 * 60000);
+        assert(s.m.pumpWant.session);
+        s.f.pump.delivering = false; s.f.pump.end = PumpStatus::Failed; s.tick(1000); s.tick(1000);
+        assert(!s.m.pumpWant.session && s.m.supply.pump.usedMs >= 30 * 60000 && !s.m.supply.pump.expired);
+        s.run(40000, 1000); assert(s.m.pumpWant.session);              // its retry after 30 s
+        s.f.pump.delivering = true; s.run(14 * 60000); assert(s.m.pumpWant.session);
+        s.run(2 * 60000); assert(!s.m.pumpWant.session && s.m.supply.pump.expired);
+        assert(s.m.supply.pump.usedMs >= limits::kPumpBudgetMs && s.m.supply.pump.usedMs < limits::kPumpBudgetMs + 5000);
+        assert(s.lastEnable() == 1);                                    // the buck charges on
+        // The adapter's VBUS reset with the plug detected: the attachment ends for the pump, the budget does not.
+        const uint32_t attachment = s.m.pumpWant.attachment;
+        s.f.pump.delivering = false; s.f.usb.cidKnown = true; s.f.usb.cid = 1;
+        s.f.usb.online = false; s.f.usb.vbusUV = 200000; s.run(1200, 400);
+        s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.run(600000, 1000);
+        assert(s.m.pumpWant.attachment != attachment && s.m.supply.pump.expired && !s.m.pumpWant.session);
+        // Removal (no VBUS, no plug for over 3 s), then a new attachment: a new budget.
+        s.f.usb.cid = 0; s.f.usb.online = false; s.f.usb.vbusUV = 0; s.f.port.connected = false; s.run(12000, 1000);
+        assert(!s.m.online && !s.m.supply.pump.expired && s.m.supply.pump.usedMs == 0);
+        s.f.pump = {}; s.f.pump.ready = true; s.f.pump.seen = s.m.pumpWant.sequence;
+        s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.f.port.connected = true; s.run(4000, 1000);
+        assert(s.m.pumpWant.session);
+    }
+    { // P1 (OPD2415): the entry gates at their boundaries (temperature 0..50.0 C, SOC up to 90.00 %, above 44.0 C
+      // SOC below 55 % and the cell below 4000 mV, not below 3600 mV). OPD2413 opens in every case.
+        struct Case { int temp; unsigned soc; int mv; bool open; };
+        const Case cases[] = {
+            {500, 5000, 3900, true}, {501, 5000, 3900, false}, {0, 5000, 3900, true}, {-1, 5000, 3900, false},
+            {250, 9000, 4000, true}, {250, 9001, 4000, false},
+            {440, 8000, 4100, true}, {441, 5499, 3999, true}, {441, 5500, 3999, false}, {441, 5499, 4000, false},
+            {250, 5000, 3600, true}, {250, 5000, 3599, false},
+        };
+        for (const Case &c : cases)
+            for (const limits::Profile *p : {&limits::kOpd2415, &limits::kOpd2413}) {
+                Sim s; s.m.profile = p; s.brick();
+                s.f.battery.temp = c.temp; s.f.battery.capacity = c.soc; s.f.battery.mv = c.mv; s.run(8000, 1000);
+                assert(s.m.pumpWant.session == (c.open || p == &limits::kOpd2413));
+                if (!s.m.pumpWant.session) assert(s.m.supply.reason == Supply::CellGate && s.lastEnable() == 1);
+            }
+    }
+    { // P1: the entry gates are not exit conditions: past 90 % or into the warm band the session runs to its end.
+        Sim s; s.m.profile = &limits::kOpd2415; s.brick(); s.f.battery.capacity = 8900; s.tick(1000);
+        assert(s.m.pumpWant.session);
+        s.f.pump.responded = s.f.pump.delivering = true; s.tick(1000);
+        s.f.battery.capacity = 9500; s.f.battery.temp = 460; s.f.battery.mv = 4100; s.run(20000, 1000);
+        assert(s.m.pumpWant.session);
+    }
+    { // OPD2415 opens no PPS session until its PPS power class is known; OPD2413 keeps PPS.
+        Sim s; s.m.profile = &limits::kOpd2415; s.pps(3000); s.run(20000, 1000);
+        assert(!s.m.pumpWant.session && s.count(PpsEn) == 0);
+        Sim u; u.pps(3000); u.tick(1000); assert(u.m.pumpWant.session && u.m.pumpWant.kind == PumpWant::Pps);
+    }
+    { // No profile (an unknown project): neither SUPERVOOC nor PPS; the buck charges.
+        Sim s; s.m.profile = nullptr; s.brick(); s.run(20000, 1000);
+        assert(!s.m.pumpWant.session && s.lastEnable() == 1);
+        Sim p; p.m.profile = nullptr; p.pps(3000); p.run(20000, 1000);
+        assert(!p.m.pumpWant.session && p.count(PpsEn) == 0);
+    }
+    { // OPD2415: two stall re-arms per attachment, then the firmware's stop stands; OPD2413 re-arms on.
+        for (const limits::Profile *p : {&limits::kOpd2415, &limits::kOpd2413}) {
+            Sim s; s.m.profile = p; s.dcp(); s.tick(); s.f.battery.ma = 0;
+            s.run(68000); assert(s.m.cell.rearms == 1);
+            s.run(130000); assert(s.m.cell.rearms == 2);
+            const size_t at = s.mark(); s.run(3600000);
+            if (p == &limits::kOpd2415) assert(s.m.cell.rearms == 2 && s.find(ChgEn, 0, at) < 0);
+            else assert(s.m.cell.rearms > 4 && s.find(ChgEn, 0, at) >= 0);
+        }
+    }
     UsbcPanState pan = {1, 0, 0, 0}; uint8_t wire[32] = {};
     assert(usbc_pan_next(&pan, wire) == 24);
     pbat_put32(wire, USBC_PAN_OWNER); pbat_put32(wire + 4, 2); pbat_put32(wire + 8, 0x16);
@@ -655,5 +747,6 @@ int main() {
     puts("PASS: source paths, 9 V fallback and backoff, cell supervision, hold, refused and lost writes, readback, transport and removal, "
          "pump sessions, retries, protections, buck tail, source reset, guessed sources, close and open timeouts, stale reports, "
          "QC detection, rise and failure, PPS entry, requests, buck, 3 A and 5 A sources, revert and hand-over, retry slot, "
-         "refusals, exhausted, close timeout, SUPERVOOC first, removal");
+         "refusals, exhausted, close timeout, SUPERVOOC first, removal, fast-path limits: qualified cell, withdrawal, time "
+         "budget, OPD2415 entry gates, gates not exits, OPD2415 without PPS, no profile, stall re-arm cap");
 }

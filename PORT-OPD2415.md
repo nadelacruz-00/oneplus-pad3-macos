@@ -69,6 +69,30 @@ partition is found, the driver retries with `ENXIO`: `native_ufs_part_find` retu
 for a failed GPT read. Partitions that are present but hold no firmware give `EFTYPE` with no retry. On a device
 where only the inactive slot's modem partition exists, the driver retries and then gives up with `ENXIO`.
 
+## Charging limits
+
+`drivers/soc/power/ChargeLimits.h` holds the fast-path (SUPERVOOC and PPS through the pumps) limits for each project.
+`[installer] project_id` in `boards/erhai/board.toml` selects them. It is the value the installer checks against
+`oplusboot.prjname`. A project without a profile gets no pump session; the buck still charges.
+
+- OPD2413 (24926) keeps the upstream behaviour.
+- OPD2415 (24976) adds the stock entry gates of the OTA dtbo:
+  - no fast entry below 0 C or above 50.0 C;
+  - none above 90 % SOC;
+  - none above 44.0 C at 55 % SOC or more, or at 4000 mV or more;
+  - none below 3600 mV.
+- OPD2415 also adds the shell-temperature current gears, driven by the battery temperature plus 1.0 C, because the
+  port reads no shell sensor.
+- PPS is off on OPD2415 until its PPS power class (33 W or 55 W) is known.
+- Stall re-arms are capped at two per attachment.
+
+Both projects share two limits:
+- A pump session needs a qualified cell (gauge auth and hmac both 1), and a session whose cell stops being known or
+  qualified is withdrawn.
+- One attachment's pump time is bounded at 45 minutes, all sessions together.
+
+The evidence, the unresolved units and the tests are in the lab's `charging-verify.md`.
+
 Upstream's installer requires active **slot A**. Make sure slot A carries the same OPD2415 firmware as slot B
 before installing. Never flash an OxygenOS build at or above 16.0.3.500 (anti-rollback).
 

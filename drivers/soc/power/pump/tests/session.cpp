@@ -146,7 +146,8 @@ struct Sim {
             [](void *c) { return of(c)->rnd; }};
     }
 
-    Sim() : s(hardware(this), {4850000, 4500000}) {
+    explicit Sim(const erhaipower::limits::Profile *limits = &erhaipower::limits::kOpd2413)
+        : s(hardware(this), {4850000, 4500000, limits}) {
         in.want.online = true;
         in.gauge = {true, 50, 250, 3900, 500, 0};
         assert(s.probe(true, true));
@@ -606,8 +607,10 @@ void staleGauge() {
 // chip access.
 void config() {
     Sim sim;
-    const Session::Config bad[] = {{}, {3475000, 4500000}, {5100000, 4500000}, {4860000, 4500000},
-                                   {4850000, 900000}, {4850000, 6000000}, {4850000, 4400000}};
+    const erhaipower::limits::Profile *p = &erhaipower::limits::kOpd2413;
+    const Session::Config bad[] = {{}, {3475000, 4500000, p}, {5100000, 4500000, p}, {4860000, 4500000, p},
+                                   {4850000, 900000, p}, {4850000, 6000000, p}, {4850000, 4400000, p},
+                                   {4850000, 4500000, nullptr}};   // no project profile: no session either
     for (const Session::Config &c : bad) {
         Session s(Sim::hardware(&sim), c);
         sim.log.clear();
@@ -615,7 +618,7 @@ void config() {
         Input in;
         assert(!s.step(in).status.ready);
     }
-    for (const Session::Config &c : {Session::Config{3500000, 1200000}, Session::Config{5075000, 5700000}}) {
+    for (const Session::Config &c : {Session::Config{3500000, 1200000, p}, Session::Config{5075000, 5700000, p}}) {
         Session s(Sim::hardware(&sim), c);
         assert(s.probe(true, true));
     }
@@ -665,7 +668,8 @@ struct Bench {
     std::vector<std::pair<unsigned, unsigned>> requests;   // every request the firmware acknowledged
     bool holdAck = false, holdBuck = false;                // the model has not answered yet
 
-    explicit Bench(bool secondary = true) {
+    explicit Bench(bool secondary = true, const erhaipower::limits::Profile *limits = &erhaipower::limits::kOpd2413)
+        : sim(limits) {
         if (!secondary) {
             sim.pump[1].r[0x36] = 0;
             assert(!sim.s.probe(true, true));
@@ -1100,6 +1104,154 @@ void declinedAsk() {
 }
 }  // namespace
 
+// ---- The board's fast-path limits (ChargeLimits.h; ~/opd2415/evidence/charging-verify.md P1) ----
+using erhaipower::limits::kOpd2413;
+using erhaipower::limits::kOpd2415;
+
+// 26. SUPERVOOC entry gates on the gauge at the handshake: OPD2415 declines outside them ("entry-gate", nothing
+// switched on), at each boundary it delivers; OPD2413 delivers in every case. A handshake after a re-arm is an
+// entry too: past 90 % SOC the session ends there on OPD2415.
+void entryGates() {
+    struct Case { int soc, temp, mv; bool in; };
+    const Case cases[] = {
+        {50, 500, 3900, true}, {50, 501, 3900, false}, {50, 0, 3900, true}, {50, -1, 3900, false},
+        {90, 250, 3900, true}, {91, 250, 3900, false},
+        {54, 441, 3999, true}, {55, 441, 3999, false}, {54, 441, 4000, false},
+        {50, 250, 3600, true}, {50, 250, 3599, false},
+    };
+    for (const Case &c : cases)
+        for (const erhaipower::limits::Profile *p : {&kOpd2415, &kOpd2413}) {
+            Sim sim(p);
+            sim.in.gauge.soc = c.soc;
+            sim.in.gauge.temp = c.temp;
+            sim.in.gauge.mv = c.mv;
+            sim.open();
+            sim.handshake();
+            sim.flow(250);
+            const bool in = c.in || p == &kOpd2413;
+            // The curve itself refuses below 0 C on either project.
+            if (c.temp < 0) {
+                assert(!sim.out.status.delivering);
+                continue;
+            }
+            assert(sim.out.status.delivering == in);
+            if (!in)
+                assert(sim.out.status.end == PumpStatus::Declined && !strcmp(sim.s.lastExit, "entry-gate") &&
+                       !sim.pump[0].on() && !sim.routed);
+        }
+    for (const erhaipower::limits::Profile *p : {&kOpd2415, &kOpd2413}) {
+        Sim sim(p);
+        sim.deliver();   // at 50 %
+        sim.in.gauge.soc = 91;
+        sim.run(460);   // a frame gap: re-arm and handshake again
+        assert(sim.s.rehandshakes == 1);
+        sim.handshake();
+        sim.flow(250);
+        assert(sim.out.status.delivering == (p == &kOpd2413));
+        if (p == &kOpd2415) assert(sim.out.status.end == PumpStatus::Declined && !strcmp(sim.s.lastExit, "entry-gate"));
+    }
+}
+
+// 27. SUPERVOOC current gear (OPD2415): the battery temperature plus 1.0 C through general_strategy_data. Rising:
+// code 61, 44 above 38.5 C, 32 above 41.0 C; falling: 44 at 40.0 C, 61 at 37.5 C. Lower codes go to the adapter at
+// its next ASK_CURRENT without a re-handshake; a session that started hot re-handshakes once when the gear rises
+// above its first request, then not again. OPD2413 has no gear.
+void svoocGear() {
+    auto ask = [](Sim &sim) { sim.flow(300); return msbFirst(sim.frame(svooc(AskCurrent))); };
+    {
+        Sim sim(&kOpd2415);
+        sim.in.gauge.temp = 375;
+        sim.deliver();   // asks 61
+        sim.in.gauge.temp = 385;
+        assert(ask(sim) == 61);
+        sim.in.gauge.temp = 386;
+        assert(ask(sim) == 44);
+        sim.in.gauge.temp = 410;
+        assert(ask(sim) == 44);
+        sim.in.gauge.temp = 411;
+        assert(ask(sim) == 32);
+        sim.in.gauge.temp = 401;
+        assert(ask(sim) == 32);
+        sim.in.gauge.temp = 400;
+        assert(ask(sim) == 44);
+        sim.in.gauge.temp = 376;
+        assert(ask(sim) == 44);
+        sim.in.gauge.temp = 375;
+        assert(ask(sim) == 61);
+        assert(sim.s.rehandshakes == 0 && sim.out.status.delivering);
+    }
+    {
+        Sim sim(&kOpd2415);
+        sim.in.gauge.temp = 411;
+        sim.open();
+        sim.handshake();
+        sim.flow(250);
+        sim.curve();
+        sim.buckUA = 2000;
+        sim.stepNow();
+        assert(bit(sim.send(svooc(AskFastchg)), 0));
+        sim.pump[0].vbusMv = 2 * sim.pump[0].vbatMv + 150;
+        sim.pump[0].ibusMa = sim.pump[1].ibusMa = 2000;
+        sim.send(svooc(IsVbusOk));
+        assert(msbFirst(sim.send(svooc(AskCurrent))) == 32);
+        sim.flow(1000);
+        assert(sim.s.rehandshakes == 0);
+        sim.in.gauge.temp = 400;   // 41.0 C to the table: one row down, 44 above the first request
+        sim.flow(500);
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "temperature-ceiling"));
+        sim.handshake();
+        sim.flow(250);
+        assert(sim.out.status.delivering);
+        sim.flow(3000);
+        assert(sim.s.rehandshakes == 1);
+    }
+    {
+        Sim sim(&kOpd2413);
+        sim.in.gauge.temp = 375;
+        sim.deliver();
+        sim.in.gauge.temp = 420;
+        assert(ask(sim) == 61);
+    }
+}
+
+// 28. PPS: off on OPD2415 ("entry-gate" at the open, nothing engaged); with PPS allowed, the OPD2415 gates and the
+// gear (temperature_strategy_data read as battery mA, half on the bus) cap the target: 3650 mA at 25 C, 2000 mA
+// above 39.5 C battery. OPD2413 keeps the 4 A one-pump target.
+void ppsLimits() {
+    {
+        Bench b(true, &kOpd2415);
+        b.open(5000);
+        assert(b.sim.out.status.end == PumpStatus::Failed && !strcmp(b.sim.s.lastExit, "entry-gate"));
+        assert(!b.sim.pump[0].on() && b.requests.empty());
+    }
+    erhaipower::limits::Profile pps = kOpd2415;
+    pps.pps = true;
+    {
+        Bench b(true, &pps);
+        b.sim.in.gauge.soc = 55;
+        b.sim.in.gauge.temp = 441;
+        b.open(5000);
+        assert(b.sim.out.status.end == PumpStatus::Failed && !strcmp(b.sim.s.lastExit, "entry-gate"));
+    }
+    {
+        Bench b(true, &pps);
+        b.open(5000);
+        assert(b.sim.out.status.ppsTargetMa == 3650);
+        b.run(30000);
+        assert(b.sim.out.status.end == PumpStatus::Running && b.total() <= 3650 && b.total() >= 3500);
+        b.sim.in.gauge.temp = 396;   // 40.6 C to the table: two rows up
+        b.run(5000);
+        assert(b.sim.out.status.ppsTargetMa == 2000 && b.sim.in.want.ppsMa <= 2000 && b.total() <= 2000);
+        assert(b.sim.out.status.end == PumpStatus::Running);
+        printf("  PPS gear: 3650 mA at 25 C, %d mA at 39.6 C\n", b.total());
+    }
+    {
+        Bench b(true, &kOpd2413);
+        b.open(5000);
+        assert(b.sim.out.status.ppsTargetMa == 4000);
+    }
+}
+
 int main() {
     frames();
     handshake();
@@ -1127,5 +1279,8 @@ int main() {
     ppsFull();
     irqDefers();
     declinedAsk();
-    puts("pump session: 26 scenarios ok");
+    entryGates();
+    svoocGear();
+    ppsLimits();
+    puts("pump session: 29 scenarios ok");
 }
