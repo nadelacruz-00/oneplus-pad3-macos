@@ -188,7 +188,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ### 内置扬声器与 ADSP 固件
 
-`ErhaiAdsp` 启动时通过 `NativeUfs` 只读加载平板自己的原厂 `modem_a` 分区里的分段 ADSP 和 DTB 镜像（读不到再用 `modem_b`），所以构建不打包 ADSP 固件。功放配置编进了音频驱动，不需要另装文件。WCD9390 双麦通过标准系统音频接口提供 48 kHz 双声道输入，板级路由来自 `board.toml`，不需要额外提取固件。[音频输入清单](../pins/audio.lock.toml)，双麦来源见 [NOTICE](../NOTICE)
+`ErhaiAdsp` 启动时通过 `NativeUfs` 只读加载平板自己的原厂当前活动槽位 modem 分区（`modem_a` 或 `modem_b`，依据 GPT 活动位或 `erhai-adsp-slot=a|b`）里的分段 ADSP 和 DTB 镜像（只有该分区能读但没有 ADSP 镜像时才用另一个），所以构建不打包 ADSP 固件。功放配置编进了音频驱动，不需要另装文件。WCD9390 双麦通过标准系统音频接口提供 48 kHz 双声道输入，板级路由来自 `board.toml`，不需要额外提取固件。[音频输入清单](../pins/audio.lock.toml)，双麦来源见 [NOTICE](../NOTICE)
 
 ## 蓝牙与待机（WCN7860 / `s2idle`）
 
