@@ -64,6 +64,9 @@ TRIAL_BOOT_ARGS = f'piano-reset-after={TRIAL_RESET_SECONDS}'
 # Derived from TRIAL_RESET_SECONDS plus the 120 s RAM-session reconnect ceiling: measured pre-XNU boot
 # (ABL + UEFI + 3 s multi-OS menu + DarwinBoot) is ~20 s and warm reset into the RAM installer is <25 s.
 TRIAL_RECONNECT_SECONDS = TRIAL_RESET_SECONDS + 120
+# LAB ONLY (lab/opd2415): written to the backup directory just before restore-android loads a saved third-party
+# GPT, removed when that restore completes. Without it, a live third-party GPT means no restore is in progress.
+LAB_RESTORE_MARKER = 'lab-foreign-restore-in-progress'
 FOREIGN_TRIPLET = ('LAB: a third-party GPT does not prove that boot_a, init_boot_a and vendor_boot_a are stock Android; '
                    'nothing was written. Supply the original full triplet with --android-backup (for example boot.img, '
                    'init_boot.img and vendor_boot.img of the installed OTA, named boot_a.img, init_boot_a.img and '
@@ -228,15 +231,16 @@ class Installer:
         over the OPD2415's third-party Ubuntu GPT. layout.foreign() accepts that one shape only; the install plans
         from a stock-userdata view, deletes every real partition after #14 and keeps #15's unique GUID and flags.
         Only sessions whose live GPT fails upstream validation get here: after the GPT write, reconnects validate
-        normally. Every active-slot check stays in force. restore-android gets here only when a restore of the
-        saved third-party GPT stopped before the triplet was flashed; it re-runs from that table."""
+        normally. Every active-slot check stays in force. For restore-android, restore_android() decides: it re-runs
+        only a restore of this same saved table that stopped after its GPT load (LAB_RESTORE_MARKER present)."""
         real = self.table
         stock, removed = foreign(real)
         self.existing = 'foreign'
         self.lab_real_table = real
         self.table = stock
         if self.args.action == 'restore-android':
-            print('LAB: the live GPT is the restored third-party table; re-running restore-android over it', flush=True)
+            print('LAB: the live GPT is the recorded third-party table; restore-android re-runs only a stopped '
+                  'restore of this same saved table', flush=True)
             return
         print('LAB: --lab-replace-foreign-gpt: this GPT is not an installer layout. The installation DELETES these '
               'partitions and everything on them:', flush=True)
@@ -981,10 +985,30 @@ class Installer:
             need(getattr(self.args, 'lab_replace_foreign_gpt', False),
                  'This backup holds a third-party GPT (lab_foreign_gpt); add --lab-replace-foreign-gpt to restore it')
             foreign(original)
-            print('LAB: restoring the saved third-party GPT. Partitions after #15 come back as entries only: '
-                  'their old filesystems were overwritten; restore them from a host backup.', flush=True)
         else:
             validate(original)
+        marker = backup / LAB_RESTORE_MARKER
+        if self.existing == 'foreign':
+            # LAB ONLY: the live GPT is still (or again) the third-party table. Re-run only a stopped restore of
+            # exactly this saved table; anything else would erase #15 userdata of an intact third-party install.
+            need(record.get('lab_foreign_gpt'),
+                 'LAB: the live GPT is a third-party table but this backup was not taken over one; refusing, '
+                 'nothing was written')
+            need(original == self.lab_real_table,
+                 'LAB: the live third-party GPT differs from the table saved in this backup; refusing, nothing was written')
+            need(marker.is_file() and marker.read_text().strip() == record['gpt_sha256'],
+                 f'LAB: the live GPT is the saved third-party table and no restore-android of this backup is in '
+                 f'progress ({marker} is missing). Either an installation stopped before its GPT write (nothing '
+                 f'after #14 was deleted; to undo it, flash {backup}/current/boot_a.img to boot_a) or a restore '
+                 f'already finished. Refusing: restore-android would erase #15 userdata. Nothing was written')
+            data = original.parts[14]
+            print(f'LAB: re-running a stopped restore of the saved third-party GPT. fastboot erase userdata ERASES '
+                  f'#15 userdata (LBA {data.first}-{data.last}, {data.size} bytes, {data.size / GIB:.2f} GiB); the '
+                  'entries of #16-18 are left as they are.', flush=True)
+        if record.get('lab_foreign_gpt'):
+            print('LAB: restoring the saved third-party GPT. Partitions after #15 come back as entries only: the '
+                  'installation may have overwritten their old filesystems; restore them from a host backup.',
+                  flush=True)
         need(original.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
         for name in TRIPLET:
             path = backup / 'android' / (name + '.img')
@@ -1006,6 +1030,8 @@ class Installer:
         self.park_boot()
         self.channel.upload(backup / 'gpt.bin', '/run/restore-gpt.bin')
         need(self.channel.run('sha256sum /run/restore-gpt.bin').split()[0] == record['gpt_sha256'], 'GPT transfer mismatch')
+        if record.get('lab_foreign_gpt'):
+            marker.write_text(record['gpt_sha256'] + '\n')
         self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.channel.run('sgdisk --load-backup=/run/restore-gpt.bin ' + CFG['disk'])
         need('No problems found' in self.channel.run('sgdisk --verify ' + CFG['disk']), 'Restored GPT is invalid')
@@ -1016,6 +1042,7 @@ class Installer:
             self.fb.run('erase', name)
         for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
             self.fb.flash(name, backup / 'android' / (name + '.img'))
+        marker.unlink(missing_ok=True)
         self.fb.run('reboot')
         print('Original Android boot and saved GPT restored. Complete Android setup again.')
         print('This does not recover erased files or old Linux/macOS filesystems. Keep the bootloader unlocked.')

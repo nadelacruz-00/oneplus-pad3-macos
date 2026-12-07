@@ -34,6 +34,7 @@ from layout import (  # noqa: E402
     ALIGN,
     CFG,
     GIB,
+    LAB_FOREIGN_GPT,
     LAYOUT_SYSTEMS,
     LAYOUTS,
     SECTOR,
@@ -94,15 +95,11 @@ def stock_table():
 
 
 def ubuntu_table():
-    """LAB ONLY (lab/opd2415): the OPD2415's third-party Ubuntu GPT geometry (gate-c-2.log, gate-c-gpt15.log) with
-    synthetic identities: Linux-typed 128 GiB userdata, then esp (EFI, 300 MiB), linux (64 GiB), data (to the end)."""
+    """LAB ONLY (lab/opd2415): the OPD2415's recorded third-party Ubuntu GPT (layout.LAB_FOREIGN_GPT, from
+    gate-c-gpt15.log): Linux-typed 128 GiB userdata, then esp (EFI, 300 MiB), linux (64 GiB), data (to the end)."""
     parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], GUID) for p in CFG['protected']]
-    parts += [Partition(15, CFG['userdata_first_lba'], 36783064, 'userdata', TYPES['linux_rootfs'],
-                        '00000000-0000-0000-0000-000000000015'),
-              Partition(16, 36783072, 36859871, 'esp', TYPES['macos_esp'], '00000000-0000-0000-0000-000000000016'),
-              Partition(17, 36859872, 53637087, 'linux', TYPES['linux_rootfs'], '00000000-0000-0000-0000-000000000017'),
-              Partition(18, 53637088, 124196858, 'data', TYPES['linux_rootfs'], '00000000-0000-0000-0000-000000000018')]
-    return Table(CFG['disk_sectors'], CFG['last_usable_lba'], GUID, parts)
+    parts += [Partition(*fields) for fields in LAB_FOREIGN_GPT['parts']]
+    return Table(CFG['disk_sectors'], CFG['last_usable_lba'], LAB_FOREIGN_GPT['disk_guid'], parts)
 
 
 def sealed_boot(data, total_bytes=AUX_BYTES):
@@ -1604,6 +1601,12 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(stock.part('userdata'), replace(ubuntu.parts[14], kind=main.ANDROID, last=ubuntu.last))
         self.assertEqual([(p.number, p.name) for p in removed], [(15, 'userdata'), (16, 'esp'), (17, 'linux'), (18, 'data')])
         self.assertEqual([p.size for p in removed], [137438949376, 314572800, 68719476736, 289012822016])
+        self.assertEqual([(p.kind, p.guid) for p in removed], [
+            (TYPES['linux_rootfs'], '69D6B7F1-5625-41AF-93A5-FA5C5FC28DEE'),
+            (TYPES['macos_esp'], '691CDE25-8B26-4814-BD86-B6ECCAA9BEA1'),
+            (TYPES['linux_rootfs'], '33872802-5C96-44F0-99D7-69548C9157ED'),
+            (TYPES['linux_rootfs'], '987F3AE6-7BFA-455D-B5CC-3AB13ECB5943')])
+        self.assertEqual(ubuntu.guid, '0CD87600-B273-2A38-8DAE-761E65F64B53')
 
         def with_part(n, **changes):
             return replace(ubuntu, parts=[replace(p, **changes) if p.number == n else p for p in ubuntu.parts])
@@ -1624,6 +1627,22 @@ class Acceptance(unittest.TestCase):
             (with_part(17, name='linux_rootfs'), 'installer partition'),
             (with_part(16, name='macos_esp'), 'installer partition'),
             (replace(ubuntu, parts=ubuntu.parts[:14]), 'Missing userdata'),
+            # Pinned to the recorded table: any other third-party table is refused, however plausible.
+            (replace(ubuntu, parts=ubuntu.parts[:15]), 'not the recorded OPD2415 Ubuntu table'),
+            (replace(ubuntu, parts=ubuntu.parts[:14] + [replace(ubuntu.parts[14], kind=main.ANDROID)]),
+             'not the recorded OPD2415 Ubuntu table'),
+            (replace(ubuntu, parts=ubuntu.parts + [Partition(19, 124196850, 124196858, 'extra', TYPES['linux_rootfs'],
+                                                             GUID)]), 'Overlapping or out-of-order'),
+            (replace(ubuntu, parts=[*ubuntu.parts[:17], replace(ubuntu.parts[17], last=124196000),
+                                    Partition(19, 124196002, 124196858, 'extra', TYPES['linux_rootfs'], GUID)]),
+             'not the recorded OPD2415 Ubuntu table'),
+            (replace(ubuntu, guid=GUID), 'not the recorded OPD2415 Ubuntu table'),
+            (with_part(15, last=36783000), 'not the recorded OPD2415 Ubuntu table'),
+            (with_part(16, kind=TYPES['linux_rootfs']), 'not the recorded OPD2415 Ubuntu table'),
+            (with_part(17, guid=GUID), 'not the recorded OPD2415 Ubuntu table'),
+            (with_part(18, flags='8000000000000000'), 'not the recorded OPD2415 Ubuntu table'),
+            (with_part(18, name='home'), 'not the recorded OPD2415 Ubuntu table'),
+            (with_part(18, last=124196000), 'not the recorded OPD2415 Ubuntu table'),
         ]
         for table, message in refusals:
             with self.subTest(message=message):
@@ -1771,12 +1790,40 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(restore.channel.table, ubuntu)
                 self.assertEqual([c[-2] for c in restore.fb.commands if 'flash' in c],
                                  ['boot_a', 'init_boot_a', 'vendor_boot_a', 'boot_a'])
-        # A restore that stopped after the GPT load re-runs over the restored Ubuntu table, with the flag only.
+        marker = app.work / 'backup' / main.LAB_RESTORE_MARKER
+        self.assertFalse(marker.exists())
+        # A finished restore leaves no marker: running it again over the Ubuntu table is refused, nothing written.
+        restore = self.app(action='restore-android', apply=True, table=ubuntu)
+        restore.args.backup = app.work / 'backup'
+        restore.args.lab_replace_foreign_gpt = True
+        with self.assertRaisesRegex(ValueError, 'no restore-android of this backup is in progress'):
+            self.run_app(restore)
+        self.assertEqual(self.writes(restore), [])
+        self.assertEqual(restore.channel.commands, ['installer-device inspect'])
+        # A restore that stops after the GPT load (the session drops at sgdisk --verify) leaves the marker ...
+        restore = self.app(action='restore-android', apply=True, table=after)
+        restore.args.backup = app.work / 'backup'
+        restore.args.lab_replace_foreign_gpt = True
+        restore.channel.before = ubuntu
+        run = restore.channel.run
+
+        def drop_at_verify(command, **kwargs):
+            if command.startswith('sgdisk --verify'):
+                raise RuntimeError('serial session lost')
+            return run(command, **kwargs)
+        restore.channel.run = drop_at_verify
+        with self.assertRaisesRegex(RuntimeError, 'serial session lost'):
+            self.run_app(restore)
+        self.assertEqual(restore.channel.table, ubuntu)
+        self.assertEqual([c for c in restore.fb.commands if 'erase' in c], [])
+        self.assertTrue(marker.is_file())
+        # ... and only then re-runs over the restored Ubuntu table, with the flag only.
         restore = self.app(action='restore-android', apply=True, table=ubuntu)
         restore.args.backup = app.work / 'backup'
         with self.assertRaisesRegex(ValueError, 'userdata identity or start differs'):
             self.run_app(restore)
         self.assertEqual(self.writes(restore), [])
+        self.log = io.StringIO()
         restore = self.app(action='restore-android', apply=True, table=ubuntu)
         restore.args.backup = app.work / 'backup'
         restore.args.lab_replace_foreign_gpt = True
@@ -1785,7 +1832,77 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(restore.channel.table, ubuntu)
         self.assertEqual([c[-2] for c in restore.fb.commands if 'flash' in c],
                          ['boot_a', 'init_boot_a', 'vendor_boot_a', 'boot_a'])
-        self.assertNotIn('DELETES', self.log.getvalue().rpartition('re-running restore-android')[2])
+        log = self.log.getvalue()
+        self.assertIn('re-running a stopped restore of the saved third-party GPT. fastboot erase userdata ERASES #15 '
+                      'userdata (LBA 3228634-36783064, 137438949376 bytes, 128.00 GiB)', log)
+        self.assertNotIn('DELETES', log)
+        self.assertFalse(marker.exists())
+
+    def test_lab_replace_foreign_gpt_restore_refuses_unrelated_backups(self):
+        # LAB ONLY (lab/opd2415): with the flag, restore-android over a live third-party GPT runs only a stopped
+        # restore of that same saved table. Every other case is refused before any reboot or write.
+        ubuntu = ubuntu_table()
+        # 1. An installation stopped after its backup and park_boot but before the GPT write: the Ubuntu GPT and
+        #    #15 userdata are intact, so restore-android (which erases userdata) is refused.
+        app = self.app(action='install', layout='linux-macos', table=ubuntu, apply=True)
+        app.args.lab_replace_foreign_gpt = True
+        app.args.android_backup = self.android_backup_dir(app)
+        run = app.channel.run
+
+        def stop_at_setrw(command, **kwargs):
+            if command.startswith('blockdev --setrw'):
+                raise RuntimeError('install stopped before the GPT write')
+            return run(command, **kwargs)
+        app.channel.run = stop_at_setrw
+        with self.assertRaisesRegex(RuntimeError, 'before the GPT write'):
+            self.run_app(app)
+        self.assertEqual(app.channel.table, ubuntu)
+        self.assertTrue((app.work / 'backup/backup.json').is_file())
+        for apply in (False, True):
+            self.log = io.StringIO()
+            restore = self.app(action='restore-android', apply=apply, table=ubuntu)
+            restore.args.backup = app.work / 'backup'
+            restore.args.lab_replace_foreign_gpt = True
+            with self.assertRaisesRegex(ValueError, 'no restore-android of this backup is in progress.*'
+                                        'flash .*current/boot_a.img to boot_a.*would erase #15 userdata'):
+                self.run_app(restore)
+            self.assertEqual(self.writes(restore), [])
+            self.assertEqual(restore.channel.commands, ['installer-device inspect'])
+            self.assertEqual([c for c in restore.fb.commands if c[:1] not in (('getvar',), ('boot',))], [])
+            self.assertNotIn('re-running', self.log.getvalue())
+        # A forged marker does not help when it names a different GPT backup.
+        (app.work / 'backup' / main.LAB_RESTORE_MARKER).write_text('0' * 64 + '\n')
+        restore = self.app(action='restore-android', apply=True, table=ubuntu)
+        restore.args.backup = app.work / 'backup'
+        restore.args.lab_replace_foreign_gpt = True
+        with self.assertRaisesRegex(ValueError, 'no restore-android of this backup is in progress'):
+            self.run_app(restore)
+        self.assertEqual(self.writes(restore), [])
+        # 2. A backup not taken over a third-party GPT (upstream linux-macos install from stock, same disk GUID)
+        #    is never loaded over the live Ubuntu GPT.
+        stock = replace(stock_table(), guid=ubuntu.guid)
+        app = self.app(action='install', layout='linux-macos', table=stock, apply=True)
+        app.args.work = app.work = self.root / 'stock-install'
+        self.run_app(app)
+        record = json.loads((app.work / 'backup/backup.json').read_text())
+        self.assertNotIn('lab_foreign_gpt', record)
+        self.assertEqual(record['disk_guid'], ubuntu.guid)
+        (app.work / 'backup' / main.LAB_RESTORE_MARKER).write_text(record['gpt_sha256'] + '\n')
+        restore = self.app(action='restore-android', apply=True, table=ubuntu)
+        restore.args.backup = app.work / 'backup'
+        restore.args.lab_replace_foreign_gpt = True
+        with self.assertRaisesRegex(ValueError, 'this backup was not taken over one'):
+            self.run_app(restore)
+        self.assertEqual(self.writes(restore), [])
+        self.assertEqual(restore.channel.commands, ['installer-device inspect'])
+        # 3. A live third-party GPT other than the recorded one (#18 renamed) is refused in connect().
+        other = replace(ubuntu, parts=[replace(p, name='home') if p.number == 18 else p for p in ubuntu.parts])
+        restore = self.app(action='restore-android', apply=True, table=other)
+        restore.args.backup = app.work / 'backup'
+        restore.args.lab_replace_foreign_gpt = True
+        with self.assertRaisesRegex(ValueError, 'not the recorded OPD2415 Ubuntu table'):
+            self.run_app(restore)
+        self.assertEqual(self.writes(restore), [])
 
     def test_execute_switch(self):
         base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]

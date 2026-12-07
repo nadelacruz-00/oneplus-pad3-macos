@@ -156,13 +156,28 @@ def validate(table):
     return 'macos'
 
 
-def foreign(table):
-    """LAB ONLY (lab/opd2415): accept exactly one shape of third-party GPT (the OPD2415's Ubuntu table: a
-    shrunk, retyped userdata, then esp/linux/data) and return (stock view, partitions the install deletes).
+# LAB ONLY (lab/opd2415): the one third-party GPT --lab-replace-foreign-gpt may replace, as read from the OPD2415
+# (serial <SN>) by the read-only Gate C session: ~/opd2415/gate-c-gpt15.log (sgdisk -i 15..18 and the disk
+# identifier from sgdisk -p) and gate-c-2.log. Any other table, including this one repartitioned, is refused.
+LAB_FOREIGN_GPT = {
+    'disk_guid': '0CD87600-B273-2A38-8DAE-761E65F64B53',
+    'parts': (
+        (15, 3228634, 36783064, 'userdata', LINUX, '69D6B7F1-5625-41AF-93A5-FA5C5FC28DEE', '0000000000000000'),
+        (16, 36783072, 36859871, 'esp', EFI, '691CDE25-8B26-4814-BD86-B6ECCAA9BEA1', '0000000000000000'),
+        (17, 36859872, 53637087, 'linux', LINUX, '33872802-5C96-44F0-99D7-69548C9157ED', '0000000000000000'),
+        (18, 53637088, 124196858, 'data', LINUX, '987F3AE6-7BFA-455D-B5CC-3AB13ECB5943', '0000000000000000'),
+    ),
+}
 
-    #1-14 match the protected table exactly, #15 is userdata at userdata_first_lba, and every later partition
-    lies inside the disk without overlap. A table that already validates is refused (the flag is unnecessary),
-    and so is any later partition named like an installer partition (a half-written install, not a foreign GPT)."""
+
+def foreign(table):
+    """LAB ONLY (lab/opd2415): accept exactly one third-party GPT, the OPD2415's recorded Ubuntu table
+    (LAB_FOREIGN_GPT: a shrunk, Linux-typed userdata, then esp/linux/data), and return
+    (stock view, partitions the install deletes).
+
+    #1-14 match the protected table exactly, and the disk GUID and every field of #15-18 (LBAs, name, type GUID,
+    unique GUID, flags) match the recorded table exactly. A table that already validates is refused (the flag is
+    unnecessary). The earlier generic checks only give clearer messages for tables that are far off."""
     need(table.sectors == CFG['disk_sectors'] and table.last == CFG['last_usable_lba'],
          'Only the documented 512 GB disk geometry is supported')
     try:
@@ -186,6 +201,11 @@ def foreign(table):
     need(table.parts[-1].last <= table.last, 'Partition exceeds the disk')
     for p in table.parts[15:]:
         need(p.name not in TYPES, f'Partition {p.number} ({p.name}) is an installer partition, not a foreign GPT')
+    need(table.guid.upper() == LAB_FOREIGN_GPT['disk_guid'] and
+         tuple((p.number, p.first, p.last, p.name, p.kind.upper(), p.guid.upper(), p.flags.upper())
+               for p in table.parts[14:]) == LAB_FOREIGN_GPT['parts'],
+         'This third-party GPT is not the recorded OPD2415 Ubuntu table (layout.LAB_FOREIGN_GPT: disk GUID and '
+         '#15-18 LBAs, names, types, unique GUIDs and flags); refusing')
     stock = Table(table.sectors, table.last, table.guid,
                   table.parts[:14] + [replace(data, kind=ANDROID, last=table.last)])
     need(validate(stock) == 'stock', 'Unrecognized stock view')
