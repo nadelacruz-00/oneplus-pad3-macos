@@ -1771,6 +1771,21 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(restore.channel.table, ubuntu)
                 self.assertEqual([c[-2] for c in restore.fb.commands if 'flash' in c],
                                  ['boot_a', 'init_boot_a', 'vendor_boot_a', 'boot_a'])
+        # A restore that stopped after the GPT load re-runs over the restored Ubuntu table, with the flag only.
+        restore = self.app(action='restore-android', apply=True, table=ubuntu)
+        restore.args.backup = app.work / 'backup'
+        with self.assertRaisesRegex(ValueError, 'userdata identity or start differs'):
+            self.run_app(restore)
+        self.assertEqual(self.writes(restore), [])
+        restore = self.app(action='restore-android', apply=True, table=ubuntu)
+        restore.args.backup = app.work / 'backup'
+        restore.args.lab_replace_foreign_gpt = True
+        restore.channel.before = ubuntu
+        self.run_app(restore)
+        self.assertEqual(restore.channel.table, ubuntu)
+        self.assertEqual([c[-2] for c in restore.fb.commands if 'flash' in c],
+                         ['boot_a', 'init_boot_a', 'vendor_boot_a', 'boot_a'])
+        self.assertNotIn('DELETES', self.log.getvalue().rpartition('re-running restore-android')[2])
 
     def test_execute_switch(self):
         base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]

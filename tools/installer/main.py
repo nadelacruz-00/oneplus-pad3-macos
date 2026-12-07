@@ -217,7 +217,8 @@ class Installer:
             try:
                 self.existing = validate(self.table)
             except ValueError:
-                if not (getattr(self.args, 'lab_replace_foreign_gpt', False) and self.args.action == 'install'):
+                if not (getattr(self.args, 'lab_replace_foreign_gpt', False) and
+                        self.args.action in ('install', 'restore-android')):
                     raise
                 self.replace_foreign_view()
         show(self.lab_real_table or self.table)
@@ -227,12 +228,16 @@ class Installer:
         over the OPD2415's third-party Ubuntu GPT. layout.foreign() accepts that one shape only; the install plans
         from a stock-userdata view, deletes every real partition after #14 and keeps #15's unique GUID and flags.
         Only sessions whose live GPT fails upstream validation get here: after the GPT write, reconnects validate
-        normally. Every active-slot check stays in force."""
+        normally. Every active-slot check stays in force. restore-android gets here only when a restore of the
+        saved third-party GPT stopped before the triplet was flashed; it re-runs from that table."""
         real = self.table
         stock, removed = foreign(real)
         self.existing = 'foreign'
         self.lab_real_table = real
         self.table = stock
+        if self.args.action == 'restore-android':
+            print('LAB: the live GPT is the restored third-party table; re-running restore-android over it', flush=True)
+            return
         print('LAB: --lab-replace-foreign-gpt: this GPT is not an installer layout. The installation DELETES these '
               'partitions and everything on them:', flush=True)
         print('LAB:   #   First LBA     Last LBA            Bytes        GiB  Type GUID                             '
