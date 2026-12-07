@@ -156,6 +156,42 @@ def validate(table):
     return 'macos'
 
 
+def foreign(table):
+    """LAB ONLY (lab/opd2415): accept exactly one shape of third-party GPT (the OPD2415's Ubuntu table: a
+    shrunk, retyped userdata, then esp/linux/data) and return (stock view, partitions the install deletes).
+
+    #1-14 match the protected table exactly, #15 is userdata at userdata_first_lba, and every later partition
+    lies inside the disk without overlap. A table that already validates is refused (the flag is unnecessary),
+    and so is any later partition named like an installer partition (a half-written install, not a foreign GPT)."""
+    need(table.sectors == CFG['disk_sectors'] and table.last == CFG['last_usable_lba'],
+         'Only the documented 512 GB disk geometry is supported')
+    try:
+        validate(table)
+    except ValueError:
+        pass
+    else:
+        raise ValueError('This GPT is already a supported layout; omit --lab-replace-foreign-gpt')
+    need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
+    need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
+    need(len(table.parts) >= 15 and len(CFG['protected']) == 14, 'Missing userdata')
+    for part, fixed in zip(table.parts, CFG['protected']):
+        need((part.number, part.first, part.last, part.name, part.kind) ==
+             (fixed['number'], fixed['first'], fixed['last'], fixed['name'], fixed['type']),
+             f'Protected partition {part.number} differs from the supported layout')
+    data = table.parts[14]
+    need(data.number == 15 and data.name == 'userdata' and data.first == CFG['userdata_first_lba'],
+         'userdata identity or start differs')
+    for a, b in zip(table.parts[13:], table.parts[14:]):
+        need(a.first <= a.last < b.first and b.first <= b.last, 'Overlapping or out-of-order partitions')
+    need(table.parts[-1].last <= table.last, 'Partition exceeds the disk')
+    for p in table.parts[15:]:
+        need(p.name not in TYPES, f'Partition {p.number} ({p.name}) is an installer partition, not a foreign GPT')
+    stock = Table(table.sectors, table.last, table.guid,
+                  table.parts[:14] + [replace(data, kind=ANDROID, last=table.last)])
+    need(validate(stock) == 'stock', 'Unrecognized stock view')
+    return stock, table.parts[14:]
+
+
 def plan(table, layout, root_bytes, data_bytes):
     validate(table)
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
