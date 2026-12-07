@@ -507,14 +507,16 @@ memory = "paged"
 mapped_cap_mib = 7168
 render_reserve_mib = 1536
 
-# OPD2413 512 GB stock geometry; prepare-dualboot.py at the installer source pin.
+# OPD2415 (lab/opd2415) 512 GB stock geometry: OPD2415_EDL.zip:IMAGES/rawprogram0.xml,
+# super start 369388, 2859246 sectors (last 3228633); userdata starts at 3228634.
+# Upstream OPD2413 values: userdata_first_lba 3617586, super last 3617585, project_id 24926.
 # Existing userdata is deliberately not moved to a new alignment.
 [installer]
 disk = "/dev/sda"
 sector_bytes = 4096
 disk_sectors = 124196864
 last_usable_lba = 124196858
-userdata_first_lba = 3617586
+userdata_first_lba = 3228634
 alignment_bytes = 8388608
 android_gib = 16
 linux_root_gib = 60
@@ -524,7 +526,7 @@ macos_nvram_mib = 8
 # macos_root is at least this large, so a later, larger system volume can be flashed in place
 # without repartitioning and erasing Data.
 macos_root_gib = 48
-project_id = "24926"
+project_id = "24976"
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"
 
@@ -622,7 +624,7 @@ type = "19BD2752-DBDE-477E-AB4E-4E5F8246FFC1"
 [[installer.protected]]
 number = 14
 first = 369388
-last = 3617585
+last = 3228633
 name = "super"
 type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
 

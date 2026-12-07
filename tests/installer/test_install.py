@@ -77,12 +77,12 @@ def original_table():
     # Public fixture retains only model-wide geometry; identities are synthetic.
     parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], GUID)
              for p in CFG['protected']]
-    for n, first, last, name in [(15, 3617586, 56046385, 'userdata'),
-                                (16, 56047616, 71776255, 'linux_rootfs'),
-                                (17, 71776256, 97990655, 'linux_data'),
-                                (18, 97990656, 98252799, 'macos_esp'),
-                                (19, 98252800, 110835711, 'macos_root'),
-                                (20, 110835712, 124196858, 'macos_data')]:
+    for n, first, last, name in [(15, CFG['userdata_first_lba'], 55657433, 'userdata'),
+                                (16, 55658496, 71387135, 'linux_rootfs'),
+                                (17, 71387136, 97601535, 'linux_data'),
+                                (18, 97601536, 97863679, 'macos_esp'),
+                                (19, 97863680, 110446591, 'macos_root'),
+                                (20, 110446592, 124196858, 'macos_data')]:
         parts.append(Partition(n, first, last, name, TYPES[name], GUID))
     return Table(CFG['disk_sectors'], CFG['last_usable_lba'], GUID, parts)
 
@@ -233,7 +233,7 @@ class FakeSerial:
         pass
 
     def inspect(self):
-        return ('MODEL=OnePlus Pad 2 Pro\nCMDLINE=oplusboot.prjname=24926 oplusboot.serialno=FIXTURE '
+        return ('MODEL=OnePlus Pad 2 Pro\nCMDLINE=oplusboot.prjname=' + CFG['project_id'] + ' oplusboot.serialno=FIXTURE '
                 'rdinit=/init erhai.installer=1\nSECTOR=4096\nTABLE\n' + captured(self.table) +
                 '\nMOUNTS\nproc /proc proc rw 0 0\ntmpfs /run tmpfs rw 0 0\n')
 
@@ -672,12 +672,12 @@ class Acceptance(unittest.TestCase):
     def test_nvram_carved_from_macos_preserves_linux_sectors(self):
         parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], GUID)
                  for p in CFG['protected']]
-        for n, first, last, name in [(15, 3617586, 7811889, 'userdata'),
-                                    (16, 7813120, 23541759, 'linux_rootfs'),
-                                    (17, 23541760, 66004991, 'linux_data'),
-                                    (18, 66004992, 66267135, 'macos_esp'),
-                                    (19, 66267136, 78850047, 'macos_root'),
-                                    (20, 78850048, 124196858, 'macos_data')]:
+        for n, first, last, name in [(15, CFG['userdata_first_lba'], 7422937, 'userdata'),
+                                    (16, 7424000, 23152639, 'linux_rootfs'),
+                                    (17, 23152640, 65810431, 'linux_data'),
+                                    (18, 65810432, 66072575, 'macos_esp'),
+                                    (19, 66072576, 78655487, 'macos_root'),
+                                    (20, 78655488, 124196858, 'macos_data')]:
             parts.append(Partition(n, first, last, name, TYPES[name], GUID))
         current_table = Table(CFG['disk_sectors'], CFG['last_usable_lba'], GUID, parts)
         self.assertEqual(validate(current_table), 'linux-macos')
@@ -686,13 +686,13 @@ class Acceptance(unittest.TestCase):
             planned = plan(current_table, layout, 48 * GIB, 50 * GIB)
             self.assertEqual(validate(planned), 'linux-macos')
             self.assertEqual([(p.number, p.first, p.last, p.name) for p in planned.parts[14:]], [
-                (15, 3617586, 7811889, 'userdata'),
-                (16, 7813120, 23541759, 'linux_rootfs'),
-                (17, 23541760, 66004991, 'linux_data'),
-                (18, 66004992, 66267135, 'macos_esp'),
-                (19, 66267136, 66269183, 'macos_nvram'),
-                (20, 66269184, 78852095, 'macos_root'),
-                (21, 78852096, 124196858, 'macos_data'),
+                (15, CFG['userdata_first_lba'], 7422937, 'userdata'),
+                (16, 7424000, 23152639, 'linux_rootfs'),
+                (17, 23152640, 65810431, 'linux_data'),
+                (18, 65810432, 66072575, 'macos_esp'),
+                (19, 66072576, 66074623, 'macos_nvram'),
+                (20, 66074624, 78657535, 'macos_root'),
+                (21, 78657536, 124196858, 'macos_data'),
             ])
             nvram = planned.part('macos_nvram')
             self.assertEqual(nvram.kind, TYPES['macos_nvram'])
@@ -702,11 +702,11 @@ class Acceptance(unittest.TestCase):
             planned = plan(current_table, layout, 48 * GIB, 50 * GIB)
             self.assertEqual(validate(planned), 'macos')
             self.assertEqual([(p.number, p.first, p.last, p.name) for p in planned.parts[14:]], [
-                (15, 3617586, 7811889, 'userdata'),
-                (16, 7813120, 8075263, 'macos_esp'),
-                (17, 8075264, 8077311, 'macos_nvram'),
-                (18, 8077312, 20660223, 'macos_root'),
-                (19, 20660224, 124196858, 'macos_data'),
+                (15, CFG['userdata_first_lba'], 7422937, 'userdata'),
+                (16, 7424000, 7686143, 'macos_esp'),
+                (17, 7686144, 7688191, 'macos_nvram'),
+                (18, 7688192, 20271103, 'macos_root'),
+                (19, 20271104, 124196858, 'macos_data'),
             ])
             nvram = planned.part('macos_nvram')
             self.assertEqual(nvram.kind, TYPES['macos_nvram'])
@@ -715,10 +715,10 @@ class Acceptance(unittest.TestCase):
         # Pre-nvram macos-only layout remains accepted by validate().
         pre_macos_parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], GUID)
                            for p in CFG['protected']]
-        for n, first, last, name in [(15, 3617586, 7811889, 'userdata'),
-                                    (16, 7813120, 8075263, 'macos_esp'),
-                                    (17, 8075264, 20658175, 'macos_root'),
-                                    (18, 20658176, 124196858, 'macos_data')]:
+        for n, first, last, name in [(15, CFG['userdata_first_lba'], 7422937, 'userdata'),
+                                    (16, 7424000, 7686143, 'macos_esp'),
+                                    (17, 7686144, 20269055, 'macos_root'),
+                                    (18, 20269056, 124196858, 'macos_data')]:
             pre_macos_parts.append(Partition(n, first, last, name, TYPES[name], GUID))
         self.assertEqual(validate(Table(CFG['disk_sectors'], CFG['last_usable_lba'], GUID, pre_macos_parts)), 'macos')
 
@@ -749,8 +749,8 @@ class Acceptance(unittest.TestCase):
             parts=[
                 replace(post_macos.parts[14]),
                 replace(post_macos.parts[15]),
-                replace(post_macos.parts[17], number=17, first=8075264, last=20658175),
-                replace(post_macos.parts[16], number=18, first=20658176, last=20660223),
+                replace(post_macos.parts[17], number=17, first=7686144, last=20269055),
+                replace(post_macos.parts[16], number=18, first=20269056, last=20271103),
                 replace(post_macos.parts[18]),
             ],
         )
@@ -760,10 +760,10 @@ class Acceptance(unittest.TestCase):
 
     def test_maximum_data_capacity(self):
         expected_mib = [
-            ('macos', 404427),
-            ('android-macos', 404427),
-            ('linux-macos', 177122),
-            ('android-linux-macos', 177122),
+            ('macos', 405947),
+            ('android-macos', 405947),
+            ('linux-macos', 177882),
+            ('android-linux-macos', 177882),
         ]
         raw = self.root / 'root.img'
         with raw.open('wb') as stream:
