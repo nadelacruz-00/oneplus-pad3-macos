@@ -6,9 +6,10 @@ This repository is an **unofficial, independent port** of
 (native macOS on the OnePlus Pad 2 Pro, OPD2413) to the **OnePlus Pad 3 (OPD2415)**.
 It is kept separate from upstream: please report problems with this port here, not upstream.
 
-> **Status: experimental, not yet validated on hardware.** The changes below are verified on the
-> build host (host tests) only. Nothing in this port has booted macOS on an OPD2415 yet. Installing
-> erases the tablet. Do not use it on a device you are not prepared to recover over EDL.
+> **Status: experimental.** Gate A (read-only RAM installer inspect) passes on an OPD2415: the model
+> check passes, `oplusboot.prjname=24976` and the GPT geometry are confirmed on the device. macOS has
+> not booted on an OPD2415 yet (Gate B pending). Installing erases the tablet. Do not use it on a device
+> you are not prepared to recover over EDL.
 
 ## Why a port is possible
 
@@ -18,7 +19,7 @@ differences found so far are:
 
 | Item | OPD2413 (upstream) | OPD2415 (this port) | Source |
 |---|---|---|---|
-| `oplusboot.prjname` | 24926 | 24976 | OPPO package metadata; confirmed on device at Gate A |
+| `oplusboot.prjname` | 24926 | 24976 | Confirmed on device (Gate A) |
 | GPT `super` last LBA | 3617585 | 3228633 | `OPD2415_EDL.zip:IMAGES/rawprogram0.xml` |
 | `userdata` first LBA | 3617586 | 3228634 | same |
 | Wi-Fi `bdwlan.elf` | OPD2413 C.34 | OPD2415 16.0.1.302(EX01) `odm.img` | OTA comparison |
@@ -30,6 +31,9 @@ The other pinned stock firmware is identical or build drift. `gen80000_zap.mbn` 
 1. **Gate A:** read-only `tools/install inspect` (RAM boot only) confirms the model, `prjname=24976` and the memory map.
    The `lab:` commit adds `--lab-inspect-slot-b` / `--lab-inspect-current-gpt` for a tablet that still runs
    from slot B with its stock GPT. Both flags are refused for every action except `inspect`.
+   Driving the installer from Windows through WSL2/usbipd resets the USB link after the RAM installer
+   configures its serial gadget; the `lab:` init change reopens the port instead of letting init exit
+   (which panicked the kernel).
 2. **Gate B:** `fastboot boot` of the diagnostic `boot.img`: XNU must start on the OPD2415 bootloader. Nothing is written.
 3. **Gate C:** a dry-run install prints only `PLAN` lines.
 
