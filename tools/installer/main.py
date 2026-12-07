@@ -134,7 +134,17 @@ class Installer:
                 self.verified.add(role)
 
     def connect(self, timeout=120):
-        need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
+        slot = self.fb.variable('current-slot')
+        if getattr(self.args, 'lab_inspect_slot_b', False):
+            # LAB ONLY (lab/opd2415): this OPD2415 runs from slot B while slot A is not yet aligned. Booting the RAM
+            # installer from RAM does not change the slot; cli() allows this flag with the read-only inspect only.
+            need(self.args.action == 'inspect' and not self.apply, 'Lab slot-B bypass is for read-only inspect')
+            need(slot in ('a', 'b'), 'Unknown active slot')
+            if slot != 'a':
+                print(f'LAB: inspecting from active slot {slot.upper()} (inspect only, no writes)', flush=True)
+        else:
+            need(slot == 'a', 'Only active slot A is supported')
+        self.boot_slot = slot
         need(self.fb.variable('is-userspace') == 'no', 'Use bootloader fastboot, not fastbootd')
         need(self.fb.variable('unlocked').lower() in ('yes', 'true'), 'Unlock the tablet before installation')
         if not self.args.installer_image:
@@ -162,7 +172,14 @@ class Installer:
         need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
         self.raw = raw
         self.table = parse(raw)
-        self.existing = validate(self.table)
+        if getattr(self.args, 'lab_inspect_current_gpt', False):
+            # LAB ONLY (lab/opd2415): read the identity and memory map from a GPT that is not yet in the
+            # install layout. cli() allows this flag with the read-only inspect action only.
+            need(self.args.action == 'inspect' and not self.apply, 'Lab GPT bypass is for read-only inspect')
+            print('LAB: skipping GPT layout validation (inspect only, no writes)', flush=True)
+            self.existing = None
+        else:
+            self.existing = validate(self.table)
         show(self.table)
 
     def inspect(self):
@@ -937,6 +954,10 @@ def cli(argv=None):
     p.add_argument('--fastboot', default='fastboot', help='Fastboot executable')
     p.add_argument('--erase-android', action='store_true', help='Execute the printed transaction (install/restore destroy data)')
     p.add_argument('--execute', action='store_true', help='update: write the printed ESP changes')
+    p.add_argument('--lab-inspect-current-gpt', action='store_true',
+                   help='LAB ONLY: inspect without validating the GPT layout (read-only inspect only)')
+    p.add_argument('--lab-inspect-slot-b', action='store_true',
+                   help='LAB ONLY: allow read-only inspect while slot B is active (read-only inspect only)')
     args = p.parse_args(argv)
     if args.action in ('install', 'resume', 'update') and not args.bundle:
         p.error('--bundle is required')
@@ -944,6 +965,10 @@ def cli(argv=None):
         p.error('inspect needs --installer-image or --bundle')
     if args.action == 'inspect' and (args.erase_android or args.execute):
         p.error('inspect is always read-only; omit --erase-android and --execute')
+    if args.lab_inspect_current_gpt and args.action != 'inspect':
+        p.error('--lab-inspect-current-gpt applies to inspect only')
+    if args.lab_inspect_slot_b and args.action != 'inspect':
+        p.error('--lab-inspect-slot-b applies to inspect only')
     if args.execute and args.action != 'update':
         p.error('--execute applies to update; install, resume and restore-android need --erase-android')
     if args.action == 'restore-android' and (not args.backup or not (args.bundle or args.installer_image)):
@@ -967,7 +992,8 @@ def cli(argv=None):
         getattr(app, args.action.replace('-', '_'))()
         if not app.apply:
             app.channel.reboot_bootloader()
-            need(app.fb.variable('current-slot') == 'a', 'RAM session did not return to slot-A fastboot')
+            slot = app.boot_slot if args.lab_inspect_slot_b else 'a'
+            need(app.fb.variable('current-slot') == slot, f'RAM session did not return to slot-{slot.upper()} fastboot')
             print('Returned to fastboot without issuing storage write commands.')
     finally:
         if app.channel:

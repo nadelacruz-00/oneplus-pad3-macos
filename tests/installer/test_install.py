@@ -326,13 +326,14 @@ class FakeFastboot:
         self.base = ['fake-fastboot', '-s', SERIAL]
         self.commands = []
         self.trial_boots = 0
+        self.slot = 'a'
 
     def run(self, *args):
         self.commands.append(tuple(map(str, args)))
         print('HOST ' + shlex.join([*self.base, *map(str, args)]))
         if args[:1] == ('getvar',):
             name = args[1]
-            value = {'current-slot': 'a', 'unlocked': 'yes', 'is-userspace': 'no'}.get(name)
+            value = {'current-slot': self.slot, 'unlocked': 'yes', 'is-userspace': 'no'}.get(name)
             if name == 'partition-size:boot_a':
                 value = hex(len(self.channel.live['boot_a']))
             elif name.startswith('partition-size:'):
@@ -1472,6 +1473,38 @@ class Acceptance(unittest.TestCase):
             self.assertIn('UniXNU.efi', listing)
             self.assertIn('unixnu.toml', listing)
             self.assertEqual('Ext4Dxe.efi' in listing, 'linux' in LAYOUT_SYSTEMS[layout])
+
+    def test_lab_inspect_flags_are_read_only(self):
+        # LAB ONLY (lab/opd2415): slot B and an un-migrated GPT are accepted for inspect and nothing else.
+        linux_userdata = replace(original_table(), parts=[replace(p, kind=TYPES['linux_rootfs']) if p.name == 'userdata' else p
+                                                          for p in original_table().parts])
+        app = self.app(action='inspect', table=linux_userdata)
+        app.fb.slot = 'b'
+        with self.assertRaisesRegex(ValueError, 'Only active slot A is supported'):
+            self.run_app(app)
+        app = self.app(action='inspect', table=linux_userdata)
+        app.fb.slot = 'b'
+        app.args.lab_inspect_slot_b = True
+        with self.assertRaisesRegex(ValueError, 'userdata identity or start differs'):
+            self.run_app(app)
+        app = self.app(action='inspect', table=linux_userdata)
+        app.fb.slot = 'b'
+        app.args.lab_inspect_slot_b = app.args.lab_inspect_current_gpt = True
+        self.run_app(app)
+        self.assertEqual(app.boot_slot, 'b')
+        self.assertEqual(self.writes(app), [])
+        for action, apply in (('install', False), ('install', True), ('update', False), ('restore-android', False)):
+            app = self.app(action=action, apply=apply)
+            app.fb.slot = 'b'
+            app.args.lab_inspect_slot_b = True
+            with self.assertRaisesRegex(ValueError, 'Lab slot-B bypass is for read-only inspect'):
+                self.run_app(app)
+            self.assertEqual(self.writes(app), [])
+        base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]
+        for flag in ('--lab-inspect-slot-b', '--lab-inspect-current-gpt'):
+            for action in ('install', 'resume', 'update'):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    main.cli([action, *base, flag])
 
     def test_execute_switch(self):
         base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]
