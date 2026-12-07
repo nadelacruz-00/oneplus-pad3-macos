@@ -565,33 +565,36 @@ last = 16903
 name = "frp"
 type = "91B72D4D-71E0-4CBF-9B8E-236381CFF17A"
 
+# OPD2415: ABL swaps the A/B type GUIDs on each --set-active. Entries 6-9 below are the slot-A-active
+# values measured after `fastboot --set-active=a` on 2026-12-08 (sgdisk backup of LUN0); on this tablet
+# the active slot carries FE3AB853 here, the reverse of the OPD2413 values. The installer needs slot A.
 [[installer.protected]]
 number = 6
 first = 16904
 last = 16919
 name = "vbmeta_system_a"
-type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
 
 [[installer.protected]]
 number = 7
 first = 16920
 last = 16935
 name = "vbmeta_system_b"
-type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
 
 [[installer.protected]]
 number = 8
 first = 16936
 last = 16951
 name = "vbmeta_vendor_a"
-type = "5A33B410-CD1F-4987-A6F3-1E6282A671D1"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
 
 [[installer.protected]]
 number = 9
 first = 16952
 last = 16967
 name = "vbmeta_vendor_b"
-type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+type = "5A33B410-CD1F-4987-A6F3-1E6282A671D1"
 
 [[installer.protected]]
 number = 10
