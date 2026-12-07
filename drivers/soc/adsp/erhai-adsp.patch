@@ -2,6 +2,21 @@ diff --git a/package/PianoPower/PianoAdsp.cpp b/package/PianoPower/PianoAdsp.cpp
 index f7f833b..096698c 100644
 --- a/package/PianoPower/PianoAdsp.cpp
 +++ b/package/PianoPower/PianoAdsp.cpp
+@@ -5,12 +5,12 @@
+ // SM8750 wait-queue protocol, verified there for the GPU's PAS), and a console line at every stage.
+ //
+ // piano-power=1 runs only piano_adsp_survey: it reads what the boot stages left (the SMEM partition and items, the DSP's SMP2P state,
+-// the AOSS mailbox, the RSC id) and writes nothing. piano-power=2 runs piano_adsp_start: the DSP's images from modem_a, then the
++// the AOSS mailbox, the RSC id) and writes nothing. piano-power=2 runs piano_adsp_start: the DSP's images from modem_<slot>, then the
+ // bring-up order of sheng: our SMP2P item, the doorbells, the AOSS load_state "adsp", the lcx/lmx proxy votes, the DTB image (PAS 36)
+ // and the DSP image (PAS 1), "ready" on SMP2P, then GLINK and the IPC router.
+ //
+ // Devicetree facts (piano's live DT, out/inputs/piano-boot.dtb): remoteproc@6800000 (qcom,sm8750-adsp-pas), firmware
+-// qcom/sm8750/piano/adsp.mdt and adsp_dtb.mdt (from modem_a image/, split into .bNN), carveouts adspslpi 0xb8200000 + 0x5780000 and
++// qcom/sm8750/piano/adsp.mdt and adsp_dtb.mdt (from modem_<slot> image/, split into .bNN), carveouts adspslpi 0xb8200000 + 0x5780000 and
+ // q6-adsp-dtb 0x9ed80000 + 0x80000 (both outside XNU's RAM window at 0x8c0000000); proxy power domains lcx and lmx and the AOSS
+ // load_state "adsp"; SMEM 0x81d00000 + 0x200000 with TCSR mutex 3 (hwlock@1f40000, stride 0x1000); smp2p-adsp items 443 (in) and 429
+ // (out), remote pid 2, entries "master-kernel" (bit 0 stop) and "slave-kernel" (fatal 0, ready 1, handover 2, stop ack 3); IPCC
 @@ -37,6 +37,7 @@
  #include <IOKit/IOBufferMemoryDescriptor.h>
  #include <IOKit/IODeviceMemory.h>
@@ -633,7 +648,16 @@ index f7f833b..096698c 100644
  int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t size) {
      const bool modem = !strcmp(source, "modem:");
      snprintf(path, size, modem ? "%sadsp_dtb" : "%s/adsp_dtb.mbn", source);
-@@ -1089,21 +1095,6 @@
+@@ -1072,7 +1078,7 @@
+     for (unsigned i = 0;; ++i) {
+         const int rc = openPair(dtb, adsp, source, path, size);
+         if (!rc) return 0;
+-        if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;  // found but unusable
++        if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;  // found but unusable, or never readable (ENODEV: no NativeUfs root)
+         if (i == sizeof pauses / sizeof pauses[0]) return rc;
+         if (!i) say("firmware not readable yet (%s: %d); trying again for about two minutes", path, rc);
+         IOSleep(pauses[i] * 1000);
+@@ -1089,26 +1095,11 @@
  }
  
  bool start() {
@@ -655,6 +679,12 @@ index f7f833b..096698c 100644
      char dir[80] = "";
      const bool chosen = PE_parse_boot_argn("piano-power-fw", dir, sizeof dir) && dir[0];
      char path[112];
+     Image &dtb = gDtbImage, &adsp = gAdspImage;
+-    if (!begin(PianoAdspFirmware, chosen ? dir : "modem_a (else modem_b) image/ through NativeUfs, read only")) return false;
++    if (!begin(PianoAdspFirmware, chosen ? dir : "modem of the active slot, then the other: image/ through NativeUfs, read only")) return false;
+     int rc = openFirmware(dtb, adsp, path, sizeof path, chosen ? dir : nullptr);
+     if (rc) {note("fw: ", path); fail(PianoAdspFirmware, rc); return false;}
+     gAdspKib = (uint32_t)(adsp.size >> 10);
 @@ -1128,12 +1119,12 @@
      if (!begin(PianoAdspDoorbells, "IPCC 0x406000: receive LPASS SMP2P/GLINK and AOP, ring LPASS SMP2P")) {
          release(dtb); release(adsp); return false;
@@ -793,6 +823,217 @@ index f7f833b..096698c 100644
      Sm8750ScmInit(&gScm, &gScmOps);
      gScm.budget_us = 30u * 1000u * 1000u;  // a large image's authentication takes longer than the default second
      piano_qrtr_start();                    // the router link registers before the DSP can open it
+diff --git a/package/PianoPower/PianoAdspFirmware.c b/package/PianoPower/PianoAdspFirmware.c
+index 2317576..36a36d5 100644
+--- a/package/PianoPower/PianoAdspFirmware.c
++++ b/package/PianoPower/PianoAdspFirmware.c
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // The audio DSP's firmware files (they are never part of the build). UniXNU-sheng's AdspFirmware.c (UPSTREAM) with piano's layout:
+-// - "modem:NAME": the device's own split image in /image of its firmware partition (modem_a, else modem_b), a FAT volume read in place
+-//   through NativeUfs (read only; nothing is installed and the boot image does not grow). piano keeps the headers in NAME.mdt (no
+-//   NAME.b00) and segment i in NAME.bNN; a segment without file bytes has no piece (adsp.b27 does not exist);
++// - "modem:NAME": the device's own split image in /image of its firmware partition, a FAT volume read in place through NativeUfs
++//   (read only; nothing is installed and the boot image does not grow). piano keeps the headers in NAME.mdt (no NAME.b00) and segment
++//   i in NAME.bNN; a segment without file bytes has no piece (adsp.b27 does not exist). erhai: the partition of the active slot first
++//   (erhai-adsp-slot=a|b, else the Qualcomm GPT active bit of modem_a/modem_b), then the other; see mountPartition;
+ // - any other path: a joined .mbn on a mounted volume, read through VFS (piano-power-fw=DIR).
+ // Plain reads on the caller's thread: the DSP thread is the only caller.
+ #include <sys/param.h>
+@@ -13,6 +14,7 @@
+ #include <sys/fcntl.h>
+ #include <sys/kauth.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ #include "FatVolume.h"
+ #include "QcomMdt.h"
+ #include "PianoAdsp.h"
+@@ -20,6 +22,8 @@
+ // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
+ extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
+ extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
++// 1 root bring-up done, 0 still running, -1 it failed for good (NativeRamBlock waits on the same call).
++extern int native_ufs_store_ready(void);
+ 
+ // ---- the firmware partition ----
+ struct partition {
+@@ -57,22 +61,168 @@
+     return 0;
+ }
+ 
++// erhai: which modem partition holds the firmware of the slot that booted. XNU sees no androidboot.slot_suffix (the ABL command line
++// stops at stage0, which reads only the boot mode; the XNU command line is the build's boot-args plus the menu's), so the slot comes
++// from, in order: the boot-arg erhai-adsp-slot=a|b (a manual override; the build does not set it), else the GPT attributes of
++// modem_a and modem_b themselves. Qualcomm's ABL marks every partition of the active slot with bit 50 (active) and of the other with
++// bit 50 clear (and type 77036cd4-03d5-42bb-8ed1-37e5a88baa34); bit 55 is unbootable. OPD2415 booted from slot b, 2026-12-07:
++// modem_a 0x103b000000000000, modem_b 0x107f000000000000. Exactly one active partition goes first; neither or both: modem_a, modem_b.
++#define GPT_ATTR_ACTIVE     (1ull << 50)
++#define GPT_ATTR_UNBOOTABLE (1ull << 55)
++
++static const char *errName(int rc)
++{
++    switch (rc) {
++    case -1: return "not tried";
++    case 0: return "ok";
++    case ENXIO: return "ENXIO";
++    case ENOENT: return "ENOENT";
++    case EFTYPE: return "EFTYPE";
++    case EIO: return "EIO";
++    case ENODEV: return "ENODEV";
++    case ENOMEM: return "ENOMEM";
++    default: return "?";
++    }
++}
++
++// The attributes of the GPT entry `name` on `lun` (where native_ufs_part_find found it), read the way NativeUfs reads the table.
++static int partitionAttributes(uint32_t lun, const char *name, uint64_t *attributes)
++{
++    uint8_t *block = IOMallocData(4096);
++    if (!block) return 0;
++    int found = 0;
++    const size_t length = strlen(name);
++    if (native_ufs_part_read(lun, 1, 1, block) && !memcmp(block, "EFI PART", 8)) {
++        uint64_t entriesLba;
++        uint32_t count, size;
++        memcpy(&entriesLba, block + 72, 8);
++        memcpy(&count, block + 80, 4);
++        memcpy(&size, block + 84, 4);
++        if (size >= 128 && size <= 4096 && count <= 512) {
++            for (uint32_t i = 0; i < count && !found; ++i) {
++                const uint64_t at = (uint64_t)i * size;
++                if (i == 0 || at % 4096 < size) {
++                    if (!native_ufs_part_read(lun, entriesLba + at / 4096, 1, block)) break;
++                }
++                const uint8_t *entry = block + at % 4096;
++                size_t n = 0;
++                while (n < length && n < 36 && entry[56 + 2 * n] == (uint8_t)name[n] && entry[57 + 2 * n] == 0) ++n;
++                if (n == length && (n == 36 || (entry[56 + 2 * n] == 0 && entry[57 + 2 * n] == 0))) {
++                    memcpy(attributes, entry + 48, 8);
++                    found = 1;
++                }
++            }
++        }
++    }
++    IOFreeData(block, 4096);
++    return found;
++}
++
++// NAME.b00, else NAME.mdt, in image/: the headers openModem reads first.
++static int haveHeaders(FatVolume *v, const char *name)
++{
++    char path[48];
++    FatFile file;
++    snprintf(path, sizeof path, "image/%s.b00", name);
++    int rc = fat_open(v, path, &file);
++    if (rc == FatNotFound) {
++        snprintf(path, sizeof path, "image/%s.mdt", name);
++        rc = fat_open(v, path, &file);
++    }
++    return rc == FatNotFound ? ENOENT : rc ? EIO : 0;
++}
++
++// Returns 0 with gPart/gVolume set, or: ENODEV NativeUfs will never read (native-ufs-root unset or 0, its bring-up failed, or it
++// is up and no GPT has a modem partition: the caller does not retry); ENXIO no modem partition yet (the UFS host is still coming
++// up: retried); EIO a read failed (retried); EFTYPE the partitions are there but none is a FAT volume with image/adsp and
++// image/adsp_dtb (not retried). One log line per partition.
+ static int mountPartition(void)
+ {
+     static const char *const names[] = {"modem_a", "modem_b"};
+     if (gVolume) return 0;
++    unsigned root = 0;
++    if (!PE_parse_boot_argn("native-ufs-root", &root, sizeof root) || !root) {
++        IOLog("PianoPower: adsp: firmware: NativeUfs is not in root mode (native-ufs-root unset or 0): modem_a/modem_b cannot be read; "
++              "not retrying (ENODEV)\n");
++        return ENODEV;
++    }
++
++    uint32_t lun[2] = {0, 0};
++    uint64_t first[2] = {0, 0}, blocks[2] = {0, 0}, attr[2] = {0, 0};
++    int found[2], known[2] = {0, 0};
++    for (unsigned i = 0; i < 2; ++i) {
++        found[i] = native_ufs_part_find(names[i], &lun[i], &first[i], &blocks[i]);
++        if (found[i]) known[i] = partitionAttributes(lun[i], names[i], &attr[i]);
++    }
++    if (!found[0] && !found[1]) {
++        const int ready = native_ufs_store_ready();
++        if (ready < 0) {
++            IOLog("PianoPower: adsp: firmware: NativeUfs root bring-up failed (store_ready -1) and neither modem_a nor modem_b is "
++                  "readable; not retrying (ENODEV)\n");
++            return ENODEV;
++        }
++        if (ready > 0) {
++            IOLog("PianoPower: adsp: firmware: NativeUfs is up but no LUN's GPT has modem_a or modem_b; not retrying (ENODEV)\n");
++            return ENODEV;
++        }
++        return ENXIO;  // the UFS host is not up yet: openFirmware tries again
++    }
++
++    // The order: the override, else the GPT active bit, else a then b.
++    unsigned order[2] = {0, 1};
++    const char *why = "neither or both GPT active: default order";
++    char slot[4] = "";
++    if (PE_parse_boot_argn("erhai-adsp-slot", slot, sizeof slot) && (slot[0] == 'a' || slot[0] == 'b') && !slot[1]) {
++        order[0] = slot[0] == 'b'; order[1] = !order[0];
++        why = "erhai-adsp-slot";
++    } else {
++        int active[2];
++        for (unsigned i = 0; i < 2; ++i)
++            active[i] = found[i] && known[i] && (attr[i] & GPT_ATTR_ACTIVE) && !(attr[i] & GPT_ATTR_UNBOOTABLE);
++        if (active[0] != active[1]) {
++            order[0] = active[1] ? 1 : 0; order[1] = !order[0];
++            why = "GPT active bit 50";
++        }
++    }
++    for (unsigned i = 0; i < 2; ++i) {
++        if (found[i] && known[i])
++            IOLog("PianoPower: adsp: firmware: %s LUN %u at %llu, %llu blocks, GPT attributes %#llx (%s)\n", names[i], lun[i],
++                  (unsigned long long)first[i], (unsigned long long)blocks[i], (unsigned long long)attr[i],
++                  (attr[i] & GPT_ATTR_ACTIVE) ? "active" : "inactive");
++        else if (found[i])
++            IOLog("PianoPower: adsp: firmware: %s LUN %u at %llu, %llu blocks, GPT attributes unreadable\n", names[i], lun[i],
++                  (unsigned long long)first[i], (unsigned long long)blocks[i]);
++    }
++    IOLog("PianoPower: adsp: firmware: trying %s then %s (%s)\n", names[order[0]], names[order[1]], why);
++
+     struct partition *p = IOMallocType(struct partition);
+     FatVolume *v = IOMallocType(FatVolume);
+-    int rc = ENOENT;
+-    for (unsigned i = 0; i < 2 && rc; ++i) {
+-        uint64_t blocks = 0;
+-        // ENXIO while the UFS driver is not ready yet: the caller tries again later
+-        if (!native_ufs_part_find(names[i], &p->lun, &p->first, &blocks)) {rc = ENXIO; continue;}
++    int result[2] = {-1, -1};  // -1: not tried (the first one was used)
++    int chosen = -1;
++    for (unsigned k = 0; k < 2 && chosen < 0; ++k) {
++        const unsigned i = order[k];
++        if (!found[i]) {result[i] = ENXIO; continue;}  // in no LUN's GPT
++        p->lun = lun[i];
++        p->first = first[i];
+         p->cached = UINT64_MAX;
+-        rc = fat_mount(v, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
+-        if (!rc) IOLog("PianoPower: adsp: firmware partition %s (LUN %u, %llu blocks of 4 KiB)\n", names[i], p->lun, blocks);
++        int rc = fat_mount(v, blocks[i] * 4096, partitionRead, p);
++        rc = rc == FatReadError ? EIO : rc ? EFTYPE : 0;
++        // Both images from the same partition: accept it only when both headers are there.
++        if (!rc) rc = haveHeaders(v, "adsp_dtb");
++        if (!rc) rc = haveHeaders(v, "adsp");
++        result[i] = rc;
++        if (!rc) chosen = (int)i;
++    }
++    IOLog("PianoPower: adsp: firmware: %s %s, %s %s\n", names[0], errName(result[0]), names[1], errName(result[1]));
++    if (chosen < 0) {
++        IOFreeType(p, struct partition);
++        IOFreeType(v, FatVolume);
++        // A failed read may pass; a partition that is there but holds no firmware will not change.
++        if (result[0] == EIO || result[1] == EIO) return EIO;
++        return EFTYPE;
+     }
+-    if (rc) {IOFreeType(p, struct partition); IOFreeType(v, FatVolume); return rc;}
++    IOLog("PianoPower: adsp: firmware partition %s (LUN %u, %llu blocks of 4 KiB)\n", names[chosen], p->lun,
++          (unsigned long long)blocks[chosen]);
+     gPart = p;
+     gVolume = v;
+     return 0;
 --- a/package/PianoPower/PianoQrtr.c
 +++ b/package/PianoPower/PianoQrtr.c
 @@ -34,6 +34,8 @@

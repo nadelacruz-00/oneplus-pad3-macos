@@ -40,9 +40,26 @@ The other pinned stock firmware is identical or build drift. `gen80000_zap.mbn` 
    Passed: XNU ran the full 300 s and reset itself. The diagnostic image has no `native-ufs-root=1`, so the UFS
    host is never brought up and `ErhaiAdsp` reports `error 6` (ENXIO) for `modem:adsp_dtb`; that is expected
    there. The OPD2415 modem image has the `image/adsp_dtb.*` and `image/adsp.*` files the driver expects.
+   With the `lab:` ADSP change below, that boot logs `NativeUfs is not in root mode` and `ENODEV` at once
+   instead of retrying for about two minutes.
 3. **Gate C:** a dry-run install prints only `PLAN` lines. Passed with `--lab-preview-slot-b` and
    `--lab-preview-foreign-gpt` (lab only, read-only install plan): the lab tablet runs slot B and carries a
    third-party Ubuntu GPT after partition 14. Both flags are refused with `--erase-android`.
+
+## ADSP firmware slot
+
+`ErhaiAdsp` reads the ADSP images from the active slot's modem partition first (`erhai-adsp.patch`,
+`PianoAdspFirmware.c`). XNU never sees `androidboot.slot_suffix`: stage0 reads only the boot mode from the ABL
+command line, and the XNU command line is the build's boot-args plus the boot menu's. The driver therefore reads the
+GPT entries of `modem_a` and `modem_b`: Qualcomm's ABL sets attribute bit 50 (active) on every partition of the
+active slot. The lab tablet's GPT backup (LUN 4, 2026-12-07, current slot B) holds `modem_a` `0x103b000000000000` and
+`modem_b` `0x107f000000000000`. The boot-arg `erhai-adsp-slot=a|b` overrides the choice; the build does not set it.
+If neither partition or both are active, the order is `modem_a`, then `modem_b`. A partition is used only when both
+`image/adsp_dtb` and `image/adsp` headers are on it. The log gives a result code for each partition (`ok`,
+`ENXIO`, `EFTYPE`, `ENOENT`, `EIO`, `not tried`). The driver fails at once with `ENODEV` without `native-ufs-root`,
+after NativeUfs reports a failed bring-up, or when NativeUfs is up and no GPT has a modem partition. Partitions that
+are present but unusable give `EFTYPE` with no retry. While the UFS host is still coming up, the driver still retries
+for about two minutes.
 
 Upstream's installer requires active **slot A**. Make sure slot A carries the same OPD2415 firmware as slot B
 before installing. Never flash an OxygenOS build at or above 16.0.3.500 (anti-rollback).
