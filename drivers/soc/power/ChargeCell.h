@@ -237,7 +237,8 @@ struct Cell {
     // With a cap (limits::stallRearmsFor), a re-arm is due only while the
     // strikes are below it, or once timeoutMs passed since the last re-arm on
     // the clock that runs in sleep (wall): the ADSP timer runs while the AP
-    // sleeps, and the re-arm restarted it, so no timer stop can come sooner.
+    // sleeps, and if the re-arm restarted it (assumed, not verified), no
+    // timer stop can come sooner. Either way a stop waits at most timeoutMs.
     // A continuous stop that a re-arm does not end is re-armed cap times,
     // then once per timeoutMs. The stall is still timed while capped.
     static constexpr int stallMa = 50;

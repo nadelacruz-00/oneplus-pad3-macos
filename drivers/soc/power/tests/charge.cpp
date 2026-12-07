@@ -825,6 +825,7 @@ int main() {
       // again) leaves one strike, and once the ADSP timeout (7.8 h) passed since the last re-arm, on the clock that
       // runs in sleep, one more re-arm is due. A plugged-in tablet is not left stopped after any sequence of load
       // lulls, and a continuous stop is re-armed twice, then once per 7.8 h. (Review probes.)
+        assert(Cell::timeoutMs == 28080000);   // chg-done-timer-ms <0x1ac7780>
         auto shipped = [] {
             Sim s; s.m.profile = limits::forProject(24976, limits::VariantUnknown);
             s.m.stallRearms = limits::stallRearmsFor(24976); s.dcp(); s.tick();
