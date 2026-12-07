@@ -54,12 +54,18 @@ command line, and the XNU command line is the build's boot-args plus the boot me
 GPT entries of `modem_a` and `modem_b`: Qualcomm's ABL sets attribute bit 50 (active) on every partition of the
 active slot. The lab tablet's GPT backup (LUN 4, 2026-12-07, current slot B) holds `modem_a` `0x103b000000000000` and
 `modem_b` `0x107f000000000000`. The boot-arg `erhai-adsp-slot=a|b` overrides the choice; the build does not set it.
-If neither partition or both are active, the order is `modem_a`, then `modem_b`. A partition is used only when both
+The slot counts as known when the override is set, when exactly one partition is active, or when one is inactive and
+the other was not found. Then a lookup miss (`ENXIO`) or a failed read (`EIO`) on that slot's partition is retried
+(about two minutes); the other slot's partition is not mounted in its place. The other slot's partition is used only
+when the slot's own partition reads but holds no ADSP images (`EFTYPE`/`ENOENT`), and the log says so. If neither
+partition or both are active, the order is `modem_a`, then `modem_b`, with the old fallback. A found partition whose
+GPT entry does not read gives `EIO` (retried) instead of a guessed order. A partition is used only when both
 `image/adsp_dtb` and `image/adsp` headers are on it. The log gives a result code for each partition (`ok`,
 `ENXIO`, `EFTYPE`, `ENOENT`, `EIO`, `not tried`). The driver fails at once with `ENODEV` without `native-ufs-root`,
-after NativeUfs reports a failed bring-up, or when NativeUfs is up and no GPT has a modem partition. Partitions that
-are present but unusable give `EFTYPE` with no retry. While the UFS host is still coming up, the driver still retries
-for about two minutes.
+or when NativeUfs reports a failed bring-up and no modem partition was found. When NativeUfs is up but neither
+partition is found, the driver retries with `ENXIO`: `native_ufs_part_find` returns 0 both for a missing name and
+for a failed GPT read. Partitions that are present but hold no firmware give `EFTYPE` with no retry. On a device
+where only the inactive slot's modem partition exists, the driver retries and then gives up with `ENXIO`.
 
 Upstream's installer requires active **slot A**. Make sure slot A carries the same OPD2415 firmware as slot B
 before installing. Never flash an OxygenOS build at or above 16.0.3.500 (anti-rollback).

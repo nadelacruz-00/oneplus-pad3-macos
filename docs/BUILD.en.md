@@ -188,7 +188,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ### Internal speaker and ADSP firmware
 
-`ErhaiAdsp` loads the split ADSP and DTB images read-only from the tablet's own stock modem partition of the active slot (`modem_a` or `modem_b`, from the GPT active bit or `erhai-adsp-slot=a|b`) at boot through `NativeUfs` (falling back to the other one), so the build packages no ADSP firmware. The amplifier profile is compiled into the audio driver; nothing else is installed. The WCD9390 microphones expose 48 kHz stereo input through the standard system audio interface, with board routing from `board.toml` and no additional firmware extraction. [Audio input manifest](../pins/audio.lock.toml); the microphone sources are listed in [NOTICE](../NOTICE)
+`ErhaiAdsp` loads the split ADSP and DTB images read-only from the tablet's own stock modem partition of the active slot (`modem_a` or `modem_b`, from the GPT active bit or `erhai-adsp-slot=a|b`) at boot through `NativeUfs` (the other one only when that partition reads but holds no ADSP images), so the build packages no ADSP firmware. The amplifier profile is compiled into the audio driver; nothing else is installed. The WCD9390 microphones expose 48 kHz stereo input through the standard system audio interface, with board routing from `board.toml` and no additional firmware extraction. [Audio input manifest](../pins/audio.lock.toml); the microphone sources are listed in [NOTICE](../NOTICE)
 
 ## Bluetooth and suspend-to-idle (WCN7860 / `s2idle`)
 
