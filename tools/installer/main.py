@@ -135,13 +135,18 @@ class Installer:
 
     def connect(self, timeout=120):
         slot = self.fb.variable('current-slot')
-        if getattr(self.args, 'lab_inspect_slot_b', False):
+        lab_inspect = getattr(self.args, 'lab_inspect_slot_b', False)
+        lab_preview = getattr(self.args, 'lab_preview_slot_b', False)
+        if lab_inspect or lab_preview:
             # LAB ONLY (lab/opd2415): this OPD2415 runs from slot B while slot A is not yet aligned. Booting the RAM
-            # installer from RAM does not change the slot; cli() allows this flag with the read-only inspect only.
-            need(self.args.action == 'inspect' and not self.apply, 'Lab slot-B bypass is for read-only inspect')
+            # installer from RAM does not change the slot; cli() allows these flags with the read-only inspect
+            # (--lab-inspect-slot-b) or the read-only install plan without --erase-android (--lab-preview-slot-b).
+            need(not self.apply, 'Lab slot-B bypass is read-only')
+            need((lab_inspect and self.args.action == 'inspect') or (lab_preview and self.args.action == 'install'),
+                 'Lab slot-B bypass is for read-only inspect or the read-only install plan')
             need(slot in ('a', 'b'), 'Unknown active slot')
             if slot != 'a':
-                print(f'LAB: inspecting from active slot {slot.upper()} (inspect only, no writes)', flush=True)
+                print(f'LAB: {self.args.action} from active slot {slot.upper()} (read-only, no writes)', flush=True)
         else:
             need(slot == 'a', 'Only active slot A is supported')
         self.boot_slot = slot
@@ -958,6 +963,8 @@ def cli(argv=None):
                    help='LAB ONLY: inspect without validating the GPT layout (read-only inspect only)')
     p.add_argument('--lab-inspect-slot-b', action='store_true',
                    help='LAB ONLY: allow read-only inspect while slot B is active (read-only inspect only)')
+    p.add_argument('--lab-preview-slot-b', action='store_true',
+                   help='LAB ONLY: allow the read-only install plan (no --erase-android) while slot B is active')
     args = p.parse_args(argv)
     if args.action in ('install', 'resume', 'update') and not args.bundle:
         p.error('--bundle is required')
@@ -969,6 +976,8 @@ def cli(argv=None):
         p.error('--lab-inspect-current-gpt applies to inspect only')
     if args.lab_inspect_slot_b and args.action != 'inspect':
         p.error('--lab-inspect-slot-b applies to inspect only')
+    if args.lab_preview_slot_b and (args.action != 'install' or args.erase_android or args.execute):
+        p.error('--lab-preview-slot-b applies to the read-only install plan only (install without --erase-android)')
     if args.execute and args.action != 'update':
         p.error('--execute applies to update; install, resume and restore-android need --erase-android')
     if args.action == 'restore-android' and (not args.backup or not (args.bundle or args.installer_image)):
@@ -992,7 +1001,7 @@ def cli(argv=None):
         getattr(app, args.action.replace('-', '_'))()
         if not app.apply:
             app.channel.reboot_bootloader()
-            slot = app.boot_slot if args.lab_inspect_slot_b else 'a'
+            slot = app.boot_slot if (args.lab_inspect_slot_b or args.lab_preview_slot_b) else 'a'
             need(app.fb.variable('current-slot') == slot, f'RAM session did not return to slot-{slot.upper()} fastboot')
             print('Returned to fastboot without issuing storage write commands.')
     finally:

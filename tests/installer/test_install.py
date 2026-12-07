@@ -1497,7 +1497,7 @@ class Acceptance(unittest.TestCase):
             app = self.app(action=action, apply=apply)
             app.fb.slot = 'b'
             app.args.lab_inspect_slot_b = True
-            with self.assertRaisesRegex(ValueError, 'Lab slot-B bypass is for read-only inspect'):
+            with self.assertRaisesRegex(ValueError, 'Lab slot-B bypass is'):
                 self.run_app(app)
             self.assertEqual(self.writes(app), [])
         base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]
@@ -1505,6 +1505,35 @@ class Acceptance(unittest.TestCase):
             for action in ('install', 'resume', 'update'):
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                     main.cli([action, *base, flag])
+
+    def test_lab_preview_slot_b_is_plan_only(self):
+        # LAB ONLY (lab/opd2415): the install plan may run from slot B, but only without --erase-android.
+        app = self.app(action='install')
+        app.fb.slot = 'b'
+        with self.assertRaisesRegex(ValueError, 'Only active slot A is supported'):
+            self.run_app(app)
+        app = self.app(action='install')
+        app.fb.slot = 'b'
+        app.args.lab_preview_slot_b = True
+        self.run_app(app)
+        self.assertEqual(app.boot_slot, 'b')
+        self.assertEqual(self.writes(app), [])
+        self.assertIn('PLAN ', self.log.getvalue())
+        self.assertIn('Read-only plan.', self.log.getvalue())
+        for action, apply in (('install', True), ('inspect', False), ('update', False), ('resume', False),
+                              ('restore-android', False)):
+            app = self.app(action=action, apply=apply)
+            app.fb.slot = 'b'
+            app.args.lab_preview_slot_b = True
+            with self.assertRaisesRegex(ValueError, 'Lab slot-B bypass is'):
+                self.run_app(app)
+            self.assertEqual(self.writes(app), [])
+        base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]
+        for argv in (['install', *base, '--lab-preview-slot-b', '--erase-android'],
+                     ['inspect', *base, '--lab-preview-slot-b'], ['resume', *base, '--lab-preview-slot-b'],
+                     ['update', *base, '--lab-preview-slot-b'], ['update', *base, '--lab-preview-slot-b', '--execute']):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                main.cli(argv)
 
     def test_execute_switch(self):
         base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]
