@@ -39,10 +39,10 @@ struct Cell {
     // stalled()
     bool stallTiming = false, timeLimited = false;
     unsigned stallRetries = 0, rearms = 0;
-    // Re-arms since the cell last took current for recoverMs (the project's cap counts these), and that run.
+    // Re-arms since the cell last took current for recoverMs in all (the project's cap counts these), that time and
+    // the last sample it was counted at.
     unsigned stallStrikes = 0;
-    bool recovering = false;
-    uint64_t recoverSince = 0;
+    uint64_t recoveredMs = 0, recoveryAt = 0;
     uint64_t stallSince = 0, chargeSince = 0;
 
     static int ageMv(int cycles) {
@@ -254,17 +254,22 @@ struct Cell {
         stallRetries++;
         rearms++;
         stallStrikes++;
+        recoveredMs = 0;
         return true;
     }
 
-    // A re-arm counts against the cap until the cell took more than stallMa for recoverMs without a break: a stall
-    // under load that recovered, or a timer stop that the re-arm ended, gives its strike back. Only charge current
-    // clears it; a hold, a stop or a temperature region outside 2..7 does not.
-    static constexpr uint64_t recoverMs = 30 * 60000;
+    // A re-arm counts against the cap until the cell took more than stallMa for recoverMs in all since the last
+    // re-arm: a stall under load that recovered, or a timer stop that the re-arm ended, gives its strike back, also
+    // when the load dips the current between samples. Only sampled charge current counts (each sample at most
+    // recoverStepMs, so the time of a pump session or a gap between samples does not); a hold, a stop or a
+    // temperature region outside 2..7 adds nothing.
+    static constexpr uint64_t recoverMs = 30 * 60000, recoverStepMs = 60000;
     void recovery(const CellSample &s, uint64_t now) {
-        if (s.ma <= stallMa) { recovering = false; return; }
-        if (!recovering) { recovering = true; recoverSince = now; return; }
-        if (now >= recoverSince + recoverMs) stallStrikes = 0;
+        const uint64_t step = recoveryAt && now > recoveryAt ? now - recoveryAt : 0;
+        recoveryAt = now;
+        if (s.ma <= stallMa) return;
+        recoveredMs += step < recoverStepMs ? step : recoverStepMs;
+        if (recoveredMs >= recoverMs) { stallStrikes = 0; recoveredMs = 0; }
     }
 
     // The vendor AP charger's ceiling on one charge (oplus_chg_comm.c

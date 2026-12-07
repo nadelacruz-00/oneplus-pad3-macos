@@ -799,6 +799,22 @@ int main() {
         at = u.mark();
         u.f.battery.ma = 0; u.run(3600000);
         assert(u.m.cell.rearms == 2 && u.find(ChgEn, 0, at) < 0);
+        // Charge current with a 30 s dip every 5 min still adds up: after a long load stall and 6 h of such charging,
+        // the timer stop is re-armed. (Review probe; a reset on every dip left the strikes at 2.)
+        Sim d; d.m.stallRearms = limits::stallRearmsFor(24976); d.dcp(); d.tick();
+        d.f.battery.ma = 0; d.run(20 * 60000);
+        assert(d.m.cell.stallStrikes == 2);
+        for (int i = 0; i < 72; i++) { d.f.battery.ma = 1500; d.run(270000); d.f.battery.ma = 0; d.run(30000); }
+        d.f.battery.ma = 1500; d.run(60000);
+        assert(d.m.cell.stallStrikes == 0);
+        at = d.mark();
+        d.f.battery.ma = 0; d.run(3 * 3600000ull);
+        assert(d.find(ChgEn, 0, at) >= 0);
+        // A gap between two samples (a pump session, when the supervisor stands aside) counts at most one minute.
+        Cell c; c.stallStrikes = 2;
+        const CellSample charging = {4000, 1500, 250, 50, 10, true};
+        c.recovery(charging, 1000); c.recovery(charging, 1000 + 3 * 3600000ull);
+        assert(c.stallStrikes == 2 && c.recoveredMs == 60000);
     }
     { // P1 warm state (OPD2415): once the shell proxy was above 44.0 C, the warm threshold is 42.0 C until removal
       // (stock VOOC_TEMP_RANGE_THD, assumed 2.0 C): a Declined warm exit at 4050 mV and 60 % does not reopen at

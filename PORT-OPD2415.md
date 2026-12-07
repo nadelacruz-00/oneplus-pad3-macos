@@ -98,8 +98,8 @@ the gauge's `auth == 1 && hmac == 1` have been confirmed on the tablet, and afte
   become bus codes 55/47/35/27 (5.5/4.7/3.5/2.7 A). This is a reading, not a decode of `vooc_curr_table_type` 3.
 - PPS is off on OPD2415 until its PPS power class (33 W or 55 W) is known.
 - On OPD2415 the buck's stall re-arms are capped at two per attachment, whether or not a variant is declared. Only
-  re-arms without a recovery count: 30 minutes of charge current give the count back, so a stall under load does not
-  use up the re-arm a later charge-timer stop needs.
+  re-arms without a recovery count: 30 minutes of charge current in all since the last re-arm give the count back, so
+  a stall under load does not use up the re-arm a later charge-timer stop needs.
 
 Both projects share two limits:
 - A pump session needs a qualified cell (gauge auth and hmac both 1), and a session whose cell stops being known or

@@ -1295,6 +1295,8 @@ void warmGate() {
         sim.handshake();
         sim.flow(250);
         assert(sim.out.status.delivering == (temp == 410));
+        if (temp == 411)
+            assert(sim.out.status.end == PumpStatus::Declined && !strcmp(sim.s.lastExit, "entry-gate"));
     }
     for (int temp : {411, 410}) {   // after a warm full: whatever SOC and voltage
         Sim sim(&kOpd2415);
@@ -1304,6 +1306,8 @@ void warmGate() {
         sim.handshake();
         sim.flow(250);
         assert(sim.out.status.delivering == (temp == 410));
+        if (temp == 411)
+            assert(sim.out.status.end == PumpStatus::Declined && !strcmp(sim.s.lastExit, "entry-gate"));
     }
     {   // a new attachment forgets the session's own state (the model keeps the plug-in's)
         Sim sim(&kOpd2415);
