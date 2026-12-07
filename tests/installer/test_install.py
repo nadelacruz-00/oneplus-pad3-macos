@@ -1545,46 +1545,6 @@ class Acceptance(unittest.TestCase):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 main.cli(argv)
 
-    def test_lab_preview_foreign_gpt_is_plan_only(self):
-        # LAB ONLY (lab/opd2415): the OPD2415's third-party Ubuntu GPT (Linux-typed 128 GiB userdata + esp/linux/data).
-        parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], GUID) for p in CFG['protected']]
-        parts += [Partition(15, CFG['userdata_first_lba'], 36783064, 'userdata', TYPES['linux_rootfs'], GUID),
-                  Partition(16, 36783072, 36859871, 'esp', 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B', GUID),
-                  Partition(17, 36859872, 53637087, 'linux', TYPES['linux_rootfs'], GUID),
-                  Partition(18, 53637088, 124196858, 'data', TYPES['linux_rootfs'], GUID)]
-        ubuntu = replace(original_table(), parts=parts)
-        app = self.app(action='install', layout='linux-macos', table=ubuntu)
-        with self.assertRaisesRegex(ValueError, 'userdata identity or start differs'):
-            self.run_app(app)
-        app = self.app(action='install', layout='linux-macos', table=ubuntu)
-        app.fb.slot = 'b'
-        app.args.lab_preview_slot_b = app.args.lab_preview_foreign_gpt = True
-        self.run_app(app)
-        self.assertEqual(self.writes(app), [])
-        log = self.log.getvalue()
-        self.assertIn('Read-only plan.', log)
-        sgdisk = [l for l in log.splitlines() if l.startswith('PLAN sgdisk --set-alignment=1')]
-        self.assertEqual(len(sgdisk), 1)
-        for n in (15, 16, 17, 18):
-            self.assertIn(f'--delete={n} ', sgdisk[0])
-        self.assertIn('--typecode=15:' + main.ANDROID, sgdisk[0])
-        app = self.app(action='install', layout='linux-macos', table=ubuntu, apply=True)
-        app.fb.slot = 'b'
-        app.args.lab_preview_slot_b = app.args.lab_preview_foreign_gpt = True
-        with self.assertRaisesRegex(ValueError, 'Lab slot-B bypass is read-only'):
-            self.run_app(app)
-        app = self.app(action='install', layout='linux-macos', table=ubuntu, apply=True)
-        app.args.lab_preview_foreign_gpt = True
-        with self.assertRaisesRegex(ValueError, 'Lab foreign-GPT preview is read-only install only'):
-            self.run_app(app)
-        self.assertEqual(self.writes(app), [])
-        base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]
-        for argv in (['install', *base, '--lab-preview-foreign-gpt', '--erase-android'],
-                     ['inspect', *base, '--lab-preview-foreign-gpt'], ['resume', *base, '--lab-preview-foreign-gpt'],
-                     ['update', *base, '--lab-preview-foreign-gpt']):
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-                main.cli(argv)
-
     def android_backup_dir(self, app, name='ota-triplet'):
         backup = self.root / name
         backup.mkdir()
@@ -1702,7 +1662,6 @@ class Acceptance(unittest.TestCase):
         base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli')]
         for argv in (['inspect', *base, '--lab-replace-foreign-gpt'], ['resume', *base, '--lab-replace-foreign-gpt'],
                      ['update', *base, '--lab-replace-foreign-gpt'],
-                     ['install', *base, '--lab-replace-foreign-gpt', '--lab-preview-foreign-gpt'],
                      ['inspect', *base, '--lab-replace-foreign-gpt', '--lab-inspect-current-gpt']):
             with self.subTest(argv=argv), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 main.cli(argv)

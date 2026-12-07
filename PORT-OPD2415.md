@@ -42,9 +42,11 @@ The other pinned stock firmware is identical or build drift. `gen80000_zap.mbn` 
    there. The OPD2415 modem image has the `image/adsp_dtb.*` and `image/adsp.*` files the driver expects.
    With the `lab:` ADSP change below, that boot logs `NativeUfs is not in root mode` and `ENODEV` at once
    instead of retrying for about two minutes.
-3. **Gate C:** a dry-run install prints only `PLAN` lines. Passed with `--lab-preview-slot-b` and
-   `--lab-preview-foreign-gpt` (lab only, read-only install plan): the lab tablet runs slot B and carries a
-   third-party Ubuntu GPT after partition 14. Both flags are refused with `--erase-android`.
+3. **Gate C:** a dry-run install prints only `PLAN` lines. Passed on 2026-12-08 with `--lab-preview-slot-b` and a
+   since-retired preview flag: the lab tablet runs slot B and carries a third-party Ubuntu GPT after partition 14.
+   `--lab-replace-foreign-gpt` now covers that GPT: it accepts only the exact recorded table
+   (`layout.LAB_FOREIGN_GPT`), prints the read-only plan without `--erase-android`, and still requires active
+   slot A to install. `--lab-preview-slot-b` is refused with `--erase-android`.
 
 ## ADSP firmware slot
 

@@ -195,27 +195,6 @@ class Installer:
             need(self.args.action == 'inspect' and not self.apply, 'Lab GPT bypass is for read-only inspect')
             print('LAB: skipping GPT layout validation (inspect only, no writes)', flush=True)
             self.existing = None
-        elif getattr(self.args, 'lab_preview_foreign_gpt', False):
-            # LAB ONLY (lab/opd2415): this OPD2415 carries a third-party Ubuntu GPT (userdata retyped to Linux and
-            # shrunk, then esp/linux/data). For the read-only install plan only, plan as if #15 were full-size stock
-            # userdata, while the printed sgdisk command still deletes every real partition after #14.
-            # cli() allows this flag with install without --erase-android only.
-            need(self.args.action == 'install' and not self.apply, 'Lab foreign-GPT preview is read-only install only')
-            real = self.table
-            data = real.parts[14] if len(real.parts) >= 15 else None
-            need(data is not None and data.number == 15 and data.name == 'userdata' and
-                 data.first == CFG['userdata_first_lba'], 'userdata identity or start differs')
-            for a, b in zip(real.parts, real.parts[1:]):
-                need(a.first <= a.last < b.first, 'Overlapping or out-of-order partitions')
-            need(real.parts[-1].last <= real.last, 'Partition exceeds the disk')
-            stock = Table(real.sectors, real.last, real.guid,
-                          real.parts[:14] + [replace(data, kind=ANDROID, last=real.last)])
-            self.existing = validate(stock)
-            self.lab_real_table = real
-            self.table = stock
-            print('LAB: planning from a stock-userdata view of this GPT; real partitions after #14: ' +
-                  ', '.join(f'{p.number}:{p.name}' for p in real.parts[14:]) + ' (read-only plan, no writes)',
-                  flush=True)
         else:
             try:
                 self.existing = validate(self.table)
@@ -1071,12 +1050,10 @@ def cli(argv=None):
                    help='LAB ONLY: allow read-only inspect while slot B is active (read-only inspect only)')
     p.add_argument('--lab-preview-slot-b', action='store_true',
                    help='LAB ONLY: allow the read-only install plan (no --erase-android) while slot B is active')
-    p.add_argument('--lab-preview-foreign-gpt', action='store_true',
-                   help='LAB ONLY: read-only install plan over a third-party GPT after #14 (no --erase-android)')
     p.add_argument('--lab-replace-foreign-gpt', action='store_true',
-                   help='LAB ONLY: install over the OPD2415 third-party Ubuntu GPT (#15 userdata at the stock start, '
-                        'then non-overlapping partitions), deleting every partition after #14; restore-android: '
-                        'accept a backup of that GPT. Needs --android-backup with --erase-android')
+                   help='LAB ONLY: install over the recorded OPD2415 Ubuntu GPT (layout.LAB_FOREIGN_GPT, exact match), '
+                        'deleting every partition after #14; without --erase-android it prints the read-only plan; '
+                        'restore-android: accept a backup of that GPT. Needs --android-backup with --erase-android')
     args = p.parse_args(argv)
     if args.action in ('install', 'resume', 'update') and not args.bundle:
         p.error('--bundle is required')
@@ -1088,12 +1065,10 @@ def cli(argv=None):
         p.error('--lab-inspect-current-gpt applies to inspect only')
     if args.lab_inspect_slot_b and args.action != 'inspect':
         p.error('--lab-inspect-slot-b applies to inspect only')
-    if args.lab_preview_foreign_gpt and (args.action != 'install' or args.erase_android or args.execute):
-        p.error('--lab-preview-foreign-gpt applies to the read-only install plan only (install without --erase-android)')
     if args.lab_replace_foreign_gpt and args.action not in ('install', 'restore-android'):
         p.error('--lab-replace-foreign-gpt applies to install and restore-android only')
-    if args.lab_replace_foreign_gpt and (args.lab_preview_foreign_gpt or args.lab_inspect_current_gpt):
-        p.error('--lab-replace-foreign-gpt excludes --lab-preview-foreign-gpt and --lab-inspect-current-gpt')
+    if args.lab_replace_foreign_gpt and args.lab_inspect_current_gpt:
+        p.error('--lab-replace-foreign-gpt excludes --lab-inspect-current-gpt')
     if args.lab_preview_slot_b and (args.action != 'install' or args.erase_android or args.execute):
         p.error('--lab-preview-slot-b applies to the read-only install plan only (install without --erase-android)')
     if args.execute and args.action != 'update':
