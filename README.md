@@ -13,6 +13,10 @@
 
 </div>
 
+> **OnePlus Pad 3 (OPD2415) port.** This is an unofficial, independent port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) to the OnePlus Pad 3. It is experimental and not yet validated on hardware. Read [PORT-OPD2415.md](PORT-OPD2415.md) for status, differences and credits; the text below is upstream's README.
+>
+> **一加平板 3（OPD2415）移植版。** 本仓库是上游项目的非官方独立移植，尚未在真机验证。详见 [PORT-OPD2415.md](PORT-OPD2415.md)。以下为上游 README 原文。
+
 > **预览版**：部分功能仍在开发中。安装会清除平板上的全部数据，请提前备份，并阅读文末的[免责声明](#免责声明)。
 
 目前支持一加平板 2 Pro（OPD2413）512 GB 版本，内存 12 GB 或 16 GB。

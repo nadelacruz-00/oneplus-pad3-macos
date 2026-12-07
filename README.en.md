@@ -13,6 +13,8 @@ The OnePlus Pad 2 Pro runs macOS directly, with touch, a pressure-sensitive styl
 
 </div>
 
+> **OnePlus Pad 3 (OPD2415) port.** This is an unofficial, independent port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) to the OnePlus Pad 3. It is experimental and not yet validated on hardware. Read [PORT-OPD2415.md](PORT-OPD2415.md) for status, differences and credits; the text below is upstream's README.
+
 > **Preview release**: some features are still in development. Installing erases all data on the tablet; back it up first and read the [disclaimer](#disclaimer) at the end.
 
 Currently supports the 512 GB OnePlus Pad 2 Pro (OPD2413), with 12 GB or 16 GB of RAM.

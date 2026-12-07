@@ -2,6 +2,8 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 
 onepluspad-2pro-macos: native macOS on the OnePlus Pad 2 Pro
 Copyright (c) 2026 yzddmr6 and contributors
+OnePlus Pad 3 (OPD2415) port changes: Copyright (c) 2026 nadelacruz-00
+(see PORT-OPD2415.md)
 
 This project is not affiliated with Apple, Qualcomm or OnePlus.
 It contains and distributes no Apple files.
