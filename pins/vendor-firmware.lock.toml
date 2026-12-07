@@ -34,7 +34,7 @@ path = "WCN7860/bdwlan.elf"
 image = "odm.img"
 member = "/etc/wifi/peach/bdwlan.elf"
 size = 125264
-sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
+sha256 = "8d7fd146170a4307b1b1c1aaac8acbf2316e740567e6e276ae8a88a470a6f79d"
 license = "LicenseRef-OnePlus-C34-Stock"
 
 [[file]]

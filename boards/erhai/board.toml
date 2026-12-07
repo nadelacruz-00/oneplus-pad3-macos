@@ -184,7 +184,7 @@ sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
 [[wifi.firmware]]
 name = "bdwlan.elf"
 size = 125264
-sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
+sha256 = "8d7fd146170a4307b1b1c1aaac8acbf2316e740567e6e276ae8a88a470a6f79d"
 
 [[wifi.firmware]]
 name = "regdb.bin"
