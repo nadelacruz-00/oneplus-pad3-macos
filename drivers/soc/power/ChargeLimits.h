@@ -65,17 +65,23 @@ struct Profile {
     int warmTemp;                     // above it: refused at warmSoc or more, or at warmMv or more
     unsigned warmSoc;                 // 0.01 %
     int warmMv, badMv;                // refused below badMv
-    // P1: the shell-temperature gears, driven by the battery temperature plus gearOffset (the port reads no shell
-    // temperature: a lower-only proxy, not stock parity). SUPERVOOC values are bus current codes (100 mA), PPS
-    // values bus mA; an empty table sets no ceiling.
-    int gearOffset;
+    // P1: stock compares the entry gates and the gears with the shell temperature (COMM_ITEM_SHELL_TEMP: the only
+    // source of oplus_chg_vooc.c chip->temperature), which the port does not read. The proxy is the battery
+    // temperature plus shellOffset, for the hot and warm gates and the gears; the cold gate keeps the battery
+    // temperature itself (the proxy would admit a colder cell). No stock data bounds the shell-to-battery difference:
+    // the proxy is an assumption, not stock parity. SUPERVOOC gear values are bus current codes (100 mA), PPS values
+    // bus mA; an empty table sets no ceiling.
+    int shellOffset;
+    // P1: oplus_vooc_rang_rise_update lowers the warm threshold by VOOC_TEMP_RANGE_THD once a session rose above it,
+    // until plug-out (oplus_vooc_reset_temp_range), and WARM_FULL_VOTER refuses any entry above that lowered
+    // threshold after a full in the warm range. The #define is not in the source examined: warmHyst is an assumed
+    // 2.0 C.
+    int warmHyst;
     GearTable svoocGears, ppsGears;
     GearTable ppsHot;                 // pps_strategy_batt_high_temp / _high_current, on the battery temperature itself
     bool pps;                         // PPS sessions allowed: the board's PPS limits are known
     // P3: the pump's time on one attachment, all sessions together; 0 none.
     uint64_t pumpBudgetMs;
-    // The cell supervisor's stall re-arms per attachment; 0 unlimited.
-    unsigned stallRearms;
 };
 
 // P3. Stock bounds a fast charge with oplus_spec,fastchg_timeout_time_init = <0x49b38> (301880) and the PPS
@@ -88,17 +94,19 @@ static constexpr uint64_t kPumpBudgetMs = 45ull * 60 * 1000;
 
 // OPD2413 (24926): the upstream behaviour (no entry gates or gears in the port), plus the shared time bound.
 static constexpr Profile kOpd2413 = {
-    24926, false, 0, 0, 0, 0, 0, 0, 0, 0, {nullptr, 0}, {nullptr, 0}, {nullptr, 0}, true, kPumpBudgetMs, 0,
+    24926, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, {nullptr, 0}, {nullptr, 0}, {nullptr, 0}, true, kPumpBudgetMs,
 };
 
-// OPD2415 (24976), all six overlays alike (dtbo_15 lines 3029, 3337-3360, 3760-3784).
+// OPD2415 (24976), all six overlays alike (dtbo_15 lines 3018-3029, 3337-3360, 3760-3784).
 // /oplus,vooc oplus,general_strategy_data = <1 | 0 385 22 1 0 | 375 395 19 2 0 | 385 420 14 3 1 | 410 440 10 3 2>,
-// temp_type 1 = shell temperature, values vooc_curr_table_type 3 levels. The level-to-current table is not in the
-// source examined: a level is read as level x 61 / 19 codes, floored (level 19 is the 24926 maximum and pairs with
-// its code 61, the port's ceiling), which gives less than level x 73 / 22 (the 24976 pair). Levels 22 and 19 are
-// at the port's ceiling 61 anyway; 14 -> 44, 10 -> 32. Unverified.
+// temp_type 1 = shell temperature, values current levels. The node sets vooc_data_width = <7>, for which
+// oplus_chg_vooc.c converts level and mA with oplus_vooc_7bit_curr_table / svooc_2_0_curr_table (:288-299, :3395,
+// :3560-3563, :5052-5076): level 10 = 5500, 14 = 7000, 19 = 9500, 22 = 11000 mA. vooc_curr_table_type = <3> is read
+// nowhere in that source, so the table is a reading, not a decode. 11000 mA cannot be the bus side of an 80 W,
+// 11 V adapter (7.3 A), so it is read as battery mA; the 2:1 pumps halve it on the bus, floored to 100 mA codes:
+// 22 -> 55, 19 -> 47, 14 -> 35, 10 -> 27. That is the lowest credible reading, and below the port's ceiling 61.
 static constexpr GearRow kOpd2415SvoocGears[] = {
-    {0, 385, 61, 1, 0}, {375, 395, 61, 2, 0}, {385, 420, 44, 3, 1}, {410, 440, 32, 3, 2},
+    {0, 385, 55, 1, 0}, {375, 395, 47, 2, 0}, {385, 420, 35, 3, 1}, {410, 440, 27, 3, 2},
 };
 // /oplus,pps_charge oplus,temperature_strategy_data = <1 | 0 385 7300 1 0 | 375 405 5000 2 0 | 395 420 4000 3 1 |
 // 410 430 3500 4 2 | 420 440 2000 4 3>, shell temperature. Whether these are bus or battery mA is not decoded
@@ -116,9 +124,11 @@ static constexpr GearRow kOpd2415PpsHot[] = {{0, 430, 5000, 1, 0}, {420, 430, 30
 
 static constexpr Profile kOpd2415 = {
     24976, true, 0, 500, 9000, 440, 5500, 4000, 3600,
-    // The doc's interim proxy: stock's thresholds 1.0 C earlier on the battery temperature (the falling-side
-    // boundaries become the rising ones: SUPERVOOC 44 from 38.5 C, 32 from 41.0 C; PPS from 37.5/39.5/41.0/42.0 C).
+    // The doc's interim shell proxy, battery + 1.0 C: the gates and gear thresholds 1.0 C earlier on the battery
+    // temperature (warm gate above 43.0 C battery, hot above 49.0 C; the falling-side gear boundaries become the
+    // rising ones: SUPERVOOC 47 from 37.5 C, 35 from 38.5 C, 27 from 41.0 C; PPS from 37.5/39.5/41.0/42.0 C).
     10,
+    20,
     {kOpd2415SvoocGears, uint8_t(sizeof kOpd2415SvoocGears / sizeof kOpd2415SvoocGears[0])},
     {kOpd2415PpsGears, uint8_t(sizeof kOpd2415PpsGears / sizeof kOpd2415PpsGears[0])},
     {kOpd2415PpsHot, uint8_t(sizeof kOpd2415PpsHot / sizeof kOpd2415PpsHot[0])},
@@ -126,10 +136,13 @@ static constexpr Profile kOpd2415 = {
     // PPS limits (5 A bus, 13.6 A battery) are those of neither (charging-verify.md P5, P8).
     false,
     kPumpBudgetMs,
-    // Two re-arms cover two ADSP charge timeouts (7.8 h each); the stall cannot tell them from a conn-temp or
-    // die-temp stop, so it does not retry without end.
-    2,
 };
+
+// The cell supervisor's stall re-arms per attachment without a recovery in between (ChargeModel::stallRearms);
+// 0 unlimited. Per project, not per variant: it bounds the buck, which charges in every configuration. On OPD2415
+// two cover the ADSP charge timeout (7.8 h); the stall cannot tell it from a conn-temp or die-temp stop, so it does
+// not retry without end. A sustained recovery (Cell::recoverMs) gives the count back.
+constexpr unsigned stallRearmsFor(unsigned project) { return project == 24976 ? 2 : 0; }
 
 // Which family of the OPD2415 overlays the tablet runs (boards/erhai/board.toml [power] stock_variant): 03/12/15 carry
 // maxim_gauge, 07/08/14 (EU) an external bq27541 gauge, external_gauge_support on the pump node and other PPS power.
@@ -148,15 +161,37 @@ constexpr const Profile *forProject(unsigned project, unsigned variant) {
 enum Kind : uint8_t { Svooc, Pps };
 // Why an entry is refused; None admits.
 enum Refusal : uint8_t { None, NoProfile, NoPps, ColdOrHot, HighSoc, Warm, BadVoltage };
+// The warm state of one plug-in (PumpRoute::warm, PumpWant::warm, PumpStatus::warm): WarmLowered once the shell proxy
+// was above warmTemp (stock lowers efficient_vooc_normal_high_temp by VOOC_TEMP_RANGE_THD), WarmFull once a session
+// ended full above the lowered threshold (WARM_FULL_VOTER). Both last until the plug is removed.
+enum : uint8_t { WarmLowered = 1, WarmFull = 2 };
 
-// The entry gates a session must pass when it opens and when a handshake re-enters.
-inline Refusal entry(const Profile *p, Kind kind, unsigned soc, int temp, int mv) {
+// The shell temperature proxy of a battery temperature (0.1 C).
+constexpr int shellTemp(const Profile *p, int temp) { return p ? temp + p->shellOffset : temp; }
+// The warm flags a battery temperature sets.
+constexpr uint8_t warmSeen(const Profile *p, int temp) {
+    return p && p->entryGates && shellTemp(p, temp) > p->warmTemp ? uint8_t(WarmLowered) : uint8_t(0);
+}
+// The warm threshold in force (stock efficient_vooc_normal_high_temp).
+constexpr int warmBar(const Profile *p, uint8_t warm) {
+    return p->warmTemp - (warm & (WarmLowered | WarmFull) ? p->warmHyst : 0);
+}
+// The warm gate on its own; also the session's mid-delivery trigger.
+inline bool warmRefused(const Profile *p, unsigned soc, int temp, int mv, uint8_t warm) {
+    if (!p || !p->entryGates) return false;
+    const int shell = shellTemp(p, temp);
+    if ((warm & WarmFull) && shell > warmBar(p, warm)) return true;
+    return shell > warmBar(p, warm) && (soc >= p->warmSoc || mv >= int(p->warmMv));
+}
+
+// The entry gates a session must pass when it opens and when a handshake re-enters; temp is the battery temperature.
+inline Refusal entry(const Profile *p, Kind kind, unsigned soc, int temp, int mv, uint8_t warm = 0) {
     if (!p) return NoProfile;
     if (kind == Pps && !p->pps) return NoPps;
     if (!p->entryGates) return None;
-    if (temp < p->lowTemp || temp > p->highTemp) return ColdOrHot;
+    if (temp < p->lowTemp || shellTemp(p, temp) > p->highTemp) return ColdOrHot;
     if (soc > p->highSoc) return HighSoc;
-    if (temp > p->warmTemp && (soc >= p->warmSoc || mv >= p->warmMv)) return Warm;
+    if (warmRefused(p, soc, temp, mv, warm)) return Warm;
     if (mv < p->badMv) return BadVoltage;
     return None;
 }

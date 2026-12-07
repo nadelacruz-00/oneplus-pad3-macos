@@ -75,6 +75,8 @@ struct PumpRoute {
     // a longer loss of VBUS while the plug is still detected.
     uint64_t usedMs = 0;
     bool expired = false;
+    // The plug-in's warm state (limits::WarmLowered, WarmFull): kept and cleared exactly as the budget.
+    uint8_t warm = 0;
     bool backoff = false;
     unsigned failures = 0;
     uint64_t retryAt = 0;

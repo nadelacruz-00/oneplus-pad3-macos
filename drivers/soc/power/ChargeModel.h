@@ -22,6 +22,7 @@ namespace erhaipower {
 struct ChargeModel {
     uint32_t fixedMv = 9000, maxInputUA = 3000000, pumpSourceUA = 2000000, otgBoostMa = 0; // board values (otgBoostMa == 0: no OTG source)
     const limits::Profile *profile = nullptr;   // the project's fast-path limits; nullptr: no pump session
+    unsigned stallRearms = 0;         // limits::stallRearmsFor(project): stall re-arms without a recovery; 0 unlimited
     Cell cell;
     Supply supply;
     Levers levers;
@@ -161,7 +162,13 @@ struct ChargeModel {
         if (!online && f.usb.known && f.usb.cidKnown && !f.usb.cid) {
             supply.pump.usedMs = 0;
             supply.pump.expired = false;
+            supply.pump.warm = 0;
         }
+        // P1: the plug-in's warm state, from the model's battery samples and from the session's own (which may see
+        // the shell proxy above the warm gate between two decisions).
+        if (online && f.battery.known) supply.pump.warm |= limits::warmSeen(profile, f.battery.temp);
+        if (online && profile && profile->entryGates && f.pump.seen == pumpWant.sequence)
+            supply.pump.warm |= f.pump.warm & limits::WarmLowered;
         if (hold) { publish(now); return {}; }
         if (f.battery.known)
             held = validLimit(f.limit) && f.limit && f.limit < kLimitMax &&
@@ -271,6 +278,7 @@ private:
         pumpWant.ppsRefused = pps && r.pps.refused;
         pumpWant.buckSampled = false;
         pumpWant.buckUA = 0;
+        pumpWant.warm = r.warm;
     }
     // The model ends an attachment for the pump session: it detaches.
     void nextAttachment(uint64_t now) {
@@ -307,7 +315,7 @@ private:
             // A failure that the source's own reset caused is no failure of
             // the pump path; one the session had before is kept through it.
             // PPS has no backoff: the fixed contract takes over.
-            if (st.end == PumpStatus::Tail) startTail(now);
+            if (st.end == PumpStatus::Tail) startTail(f, now);
             else if (!svooc) r.pps.fellBack = true;
             else if (!st.sourceLost) r.fail(now);
         }
@@ -330,8 +338,12 @@ private:
         else if (now >= r.closingAt + PumpRoute::closeMs(r.kind)) { pumpCloseTimeouts++; closed(); }
     }
     // A normal pump end hands the cell to the buck tail (qcom_battmgr_tail_owned).
-    void startTail(uint64_t now) {
+    void startTail(const Facts &f, uint64_t now) {
         PumpRoute &r = supply.pump;
+        // WARM_FULL_VOTER: a full above the lowered warm threshold refuses any entry above it until removal.
+        if (f.battery.known && profile && profile->entryGates &&
+            limits::shellTemp(profile, f.battery.temp) > limits::warmBar(profile, limits::WarmLowered))
+            r.warm |= limits::WarmLowered | limits::WarmFull;
         r.tail = r.tailServed = true;
         r.tailOff = false;
         r.tailKind = r.kind;
@@ -375,7 +387,7 @@ private:
         PumpRoute &r = supply.pump;
         r = {};
         r.blocked = old.blocked;
-        r.usedMs = old.usedMs; r.expired = old.expired;
+        r.usedMs = old.usedMs; r.expired = old.expired; r.warm = old.warm;
         r.backoff = old.backoff; r.failures = old.failures; r.retryAt = old.retryAt;
         r.detected = old.detected; r.detectedAt = old.detectedAt;
         // ... and its retry, also from 9 V where only a reason brings the pump back.
@@ -391,10 +403,12 @@ private:
     }
     // A pump session may open (or a handshake re-enter): a known, qualified cell (OPLUS gauge auth == 1 and
     // hmac == 1; also for SUPERVOOC, whose unqualified cell is otherwise left to the buck's non-standard limits
-    // only after the session), the pump's time on this attachment not spent, and the project's entry gates.
+    // only after the session), the pump's time on this attachment not spent, and the project's entry gates with
+    // this plug-in's warm state.
     bool fastEntry(const Facts &f, limits::Kind kind) const {
         return f.battery.known && f.battery.qualified && !supply.pump.expired &&
-            limits::entry(profile, kind, f.battery.capacity, f.battery.temp, f.battery.mv) == limits::None;
+            limits::entry(profile, kind, f.battery.capacity, f.battery.temp, f.battery.mv, supply.pump.warm) ==
+            limits::None;
     }
     // While a session runs the cell supervisor stands aside (supervise() is not called): the session is withdrawn
     // once the cell is no longer known or qualified or the pump's time budget is spent. The pump session ends
@@ -782,7 +796,9 @@ private:
         const PumpRoute kept = supply.pump;
         supply.unplug();
         // The pump's time budget belongs to the plug: VBUS gone with the plug still detected keeps it (see decide).
-        if (f.usb.cidKnown && f.usb.cid) { supply.pump.usedMs = kept.usedMs; supply.pump.expired = kept.expired; }
+        if (f.usb.cidKnown && f.usb.cid) {
+            supply.pump.usedMs = kept.usedMs; supply.pump.expired = kept.expired; supply.pump.warm = kept.warm;
+        }
         if (cell.phase == Cell::Off) return false;
         releasing = true;
         releaseEnable = cell.phase != Cell::Full && !cell.overVoltage &&
@@ -826,9 +842,11 @@ private:
         cell.recharged = false;
         // The firmware's own charge timers can end a charge the AP wants:
         // the enable is off until the next sample, then on again.
-        // The board may cap the re-arms per attachment: a stall cannot tell a timer stop from a thermal one.
-        const bool capped = profile && profile->stallRearms && cell.rearms >= profile->stallRearms;
+        // The project may cap the re-arms that brought no sustained recovery (limits::stallRearmsFor): a stall
+        // cannot tell a timer stop from a thermal one. A load stall that recovered does not count.
+        const bool capped = stallRearms && cell.stallStrikes >= stallRearms;
         if (!capped && cell.stalled(sample, !cell.disable && !cell.timeLimited && !held, now)) stallOff = true;
+        cell.recovery(sample, now);
     }
 
     // qcom_battmgr_buck_apply.

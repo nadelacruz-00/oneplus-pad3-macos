@@ -39,6 +39,10 @@ struct Cell {
     // stalled()
     bool stallTiming = false, timeLimited = false;
     unsigned stallRetries = 0, rearms = 0;
+    // Re-arms since the cell last took current for recoverMs (the project's cap counts these), and that run.
+    unsigned stallStrikes = 0;
+    bool recovering = false;
+    uint64_t recoverSince = 0;
     uint64_t stallSince = 0, chargeSince = 0;
 
     static int ageMv(int cycles) {
@@ -249,7 +253,18 @@ struct Cell {
         stallTiming = false;
         stallRetries++;
         rearms++;
+        stallStrikes++;
         return true;
+    }
+
+    // A re-arm counts against the cap until the cell took more than stallMa for recoverMs without a break: a stall
+    // under load that recovered, or a timer stop that the re-arm ended, gives its strike back. Only charge current
+    // clears it; a hold, a stop or a temperature region outside 2..7 does not.
+    static constexpr uint64_t recoverMs = 30 * 60000;
+    void recovery(const CellSample &s, uint64_t now) {
+        if (s.ma <= stallMa) { recovering = false; return; }
+        if (!recovering) { recovering = true; recoverSince = now; return; }
+        if (now >= recoverSince + recoverMs) stallStrikes = 0;
     }
 
     // The vendor AP charger's ceiling on one charge (oplus_chg_comm.c

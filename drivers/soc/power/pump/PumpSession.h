@@ -215,6 +215,8 @@ public:
         exhausted_ = false;   // erhai_pps_detached
         rehandshakes = missedAsks = rxErrors = txErrors = 0;
         protection_ = false;
+        warm_ = 0;
+        warmAbove_ = false;
         chip_[0].faults = chip_[1].faults = 0;
         return ret;
     }
@@ -421,6 +423,11 @@ private:
     unsigned curveIdx_ = 0;
     erhaipower::limits::Gear svoocGear_;  // the board's SUPERVOOC current gear, from the session's open
     unsigned gearCode_ = kCodeCeiling;    // its bus code ceiling
+    // P1: limits::WarmLowered once this attachment saw the shell proxy above the warm gate (reported to the model,
+    // which keeps it for the plug-in and returns it in PumpWant::warm); whether the last delivery sample was above
+    // the warm threshold in force.
+    uint8_t warm_ = 0;
+    bool warmAbove_ = false;
     bool protection_ = false, responded_ = false, quiesced_ = false;
     unsigned adcOverCount_ = 0, legOverCount_ = 0;
     uint64_t nextLegCheck_ = 0;
@@ -500,6 +507,7 @@ private:
         Output out;
         out.status = status();
         out.status.seen = seen_;
+        out.status.warm = warm_;
         out.nextMs = next();
         out.recheck = recheck_;
         recheck_ = false;
@@ -1206,6 +1214,17 @@ private:
         if (next < old) return old >= 120 && next < 120;
         return (old < 120 && next >= 120) || (old < 160 && next >= 160) || (old < 210 && next >= 210);
     }
+    // Whether the shell proxy rose above the warm threshold in force since the last delivery sample; records the
+    // plug-in's warm state.
+    bool warmRose(uint8_t want, int temp) {
+        using namespace erhaipower::limits;
+        if (!limits_->entryGates) return false;
+        const bool above = shellTemp(limits_, temp) > warmBar(limits_, uint8_t(want | warm_));
+        warm_ |= warmSeen(limits_, temp);
+        const bool rose = above && !warmAbove_;
+        warmAbove_ = above;
+        return rose;
+    }
     // The session's code ceiling: the curve, its temperature vote, the adapter's rating and the board's current gear.
     unsigned ceilingCode() const { return umin(umin(curveMa_, thermalMa_) / 100, umin(adapterCap_, gearCode_)); }
     // The SOC/temperature table is chosen once per handshake; rows descend after four 500 ms observations.
@@ -1247,7 +1266,8 @@ private:
         curveMa_ = entering ? limit : umin(curveMa_, limit);
         thermalMa_ = thermal->steps != curve->steps ? thermal->steps[start(thermal, mv)].ma : curve->steps[0].ma;
         if (raw->steps != curve->steps) thermalMa_ = umin(thermalMa_, raw->steps[start(raw, mv)].ma);
-        gearCode_ = limits_->svoocGears.count ? svoocGear_.update(limits_->svoocGears, temp + limits_->gearOffset)
+        gearCode_ = limits_->svoocGears.count ? svoocGear_.update(limits_->svoocGears,
+                                                                      erhaipower::limits::shellTemp(limits_, temp))
                                               : kCodeCeiling;
         limit = ceilingCode();
         // A source can keep the first ASK_CURRENT as the session ceiling.
@@ -1400,8 +1420,11 @@ private:
             autoDecline("gauge-unavailable");
             return;
         }
-        // The board's entry gates, at the first handshake and at each one after a re-arm (gauge SOC in whole %).
-        if (erhaipower::limits::entry(limits_, erhaipower::limits::Svooc, unsigned(soc) * 100, temp, cellMv)) {
+        // The board's entry gates, at the first handshake and at each one after a re-arm (gauge SOC in whole %), with
+        // the plug-in's warm state.
+        warm_ |= erhaipower::limits::warmSeen(limits_, temp);
+        const uint8_t warm = uint8_t(in.want.warm | warm_);
+        if (erhaipower::limits::entry(limits_, erhaipower::limits::Svooc, unsigned(soc) * 100, temp, cellMv, warm)) {
             autoDecline("entry-gate");
             return;
         }
@@ -1417,6 +1440,7 @@ private:
         }
         enable_ = deliver_ = true;
         state_ = Deliver;
+        warmAbove_ = erhaipower::limits::shellTemp(limits_, temp) > erhaipower::limits::warmBar(limits_, warm);
         if (curveSent_) {
             allowDeadline_ = now_ + kIdentifyMs;
             recheck_ = true;   // erhai_charge_recheck
@@ -1570,6 +1594,12 @@ private:
             autoReservo("temperature-range");
             return;
         }
+        // P1: the shell proxy rising above the warm threshold in force ends the delivery, as stock's range switch
+        // does (oplus_vooc_rang_rise_update): the re-handshake meets the entry gates with the lowered threshold.
+        if (!gret && warmRose(in.want.warm, gtemp)) {
+            autoReservo("warm-range");
+            return;
+        }
         if (firstRequest_ && ceilingCode() > firstRequest_) {
             autoReservo("temperature-ceiling");
             return;
@@ -1702,8 +1732,9 @@ private:
             lastExit = "gauge-unavailable";
             return PumpStatus::Failed;
         }
+        warm_ |= erhaipower::limits::warmSeen(limits_, pps_.temp);
         if (erhaipower::limits::entry(limits_, erhaipower::limits::Pps, unsigned(imax(pps_.soc, 0)) * 100, pps_.temp,
-                                      pps_.vbat)) {
+                                      pps_.vbat, uint8_t(w.warm | warm_))) {
             lastExit = "entry-gate";
             return PumpStatus::Failed;
         }
@@ -2104,7 +2135,7 @@ private:
         // The board's gears on every gauge reading, from the open on (Pps{} starts them).
         p.gearMa = kPpsMaxMa;
         if (limits_->ppsGears.count)
-            p.gearMa = umin(p.gearMa, p.gear.update(limits_->ppsGears, p.temp + limits_->gearOffset));
+            p.gearMa = umin(p.gearMa, p.gear.update(limits_->ppsGears, erhaipower::limits::shellTemp(limits_, p.temp)));
         if (limits_->ppsHot.count) p.gearMa = umin(p.gearMa, p.hot.update(limits_->ppsHot, p.temp));
         if (entering || !p.curve) {
             p.curveTemp = p.temp;

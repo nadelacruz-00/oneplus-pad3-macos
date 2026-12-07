@@ -77,22 +77,29 @@ where only the inactive slot's modem partition exists, the driver retries and th
 
 OPD2415 also needs `[power] stock_variant`: `"maxim"` (stock overlays 03/12/15) or `"bq27541"` (07/08/14, EU). It ships
 as `"unknown"`, which keeps both pumps off (no SUPERVOOC, no PPS, buck only). Change it only after the variant and
-the gauge's `auth == 1 && hmac == 1` have been confirmed on the tablet.
+the gauge's `auth == 1 && hmac == 1` have been confirmed on the tablet, and after the level-to-current table
+(`vooc_curr_table_type` 3) has been decoded or the reading below accepted.
 
 - OPD2413 (24926) keeps the upstream behaviour.
-- OPD2415 (24976) with a declared variant adds the stock entry gates of the OTA dtbo:
-  - no fast entry below 0 C or above 50.0 C;
+- OPD2415 (24976) with a declared variant adds the stock entry gates of the OTA dtbo. Stock compares them with the
+  shell temperature. The port reads no shell sensor, so it uses the battery temperature plus 1.0 C as a stand-in.
+  That offset is an assumption, not a measured bound. The gates are:
+  - no fast entry with the battery below 0 C, or above 50.0 C on the stand-in (battery 49.0 C);
   - none above 90 % SOC;
-  - none above 44.0 C at 55 % SOC or more, or at 4000 mV or more;
+  - none above 44.0 C on the stand-in (battery 43.0 C) at 55 % SOC or more, or at 4000 mV or more;
   - none below 3600 mV.
 
-  The gates apply at every SUPERVOOC handshake, the pump's own re-handshakes included. One of these happens when the
-  battery crosses 44.0 C, so a session ends there (pumps off, buck charging) if the warm gate applies. It opens again
-  after cooling.
-- OPD2415 also adds the shell-temperature current gears, driven by the battery temperature plus 1.0 C, because the
-  port reads no shell sensor.
+  The gates apply at every SUPERVOOC handshake, the pump's own re-handshakes included. The pump re-handshakes when
+  the stand-in rises above the warm threshold, so a session ends there (pumps off, buck charging) if the warm gate
+  applies. As in stock, the warm threshold then drops to 42.0 C for the rest of the plug-in, and after a full above it
+  no fast entry above it at all. Stock's step (`VOOC_TEMP_RANGE_THD`) is not in the source examined; 2.0 C is assumed.
+- OPD2415 also adds the shell-temperature current gears on the same stand-in. Stock gives the gears as current
+  levels 22/19/14/10. Read through the source's 7-bit table as battery current and halved by the 2:1 pumps, they
+  become bus codes 55/47/35/27 (5.5/4.7/3.5/2.7 A). This is a reading, not a decode of `vooc_curr_table_type` 3.
 - PPS is off on OPD2415 until its PPS power class (33 W or 55 W) is known.
-- Stall re-arms are capped at two per attachment.
+- On OPD2415 the buck's stall re-arms are capped at two per attachment, whether or not a variant is declared. Only
+  re-arms without a recovery count: 30 minutes of charge current give the count back, so a stall under load does not
+  use up the re-arm a later charge-timer stop needs.
 
 Both projects share two limits:
 - A pump session needs a qualified cell (gauge auth and hmac both 1), and a session whose cell stops being known or

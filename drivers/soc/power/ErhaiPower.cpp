@@ -447,6 +447,8 @@ static void telemetry(uint64_t clock) {
     }
     put("BackoffMS", m.supply.backoffUntil > clock ? m.supply.backoffUntil - clock : 0);
     put("Rearms", m.cell.rearms);
+    put("StallStrikes", m.cell.stallStrikes);
+    put("PumpWarm", m.supply.pump.warm);
     put("PumpOpenTimeouts", m.pumpOpenTimeouts);
     put("PumpCloseTimeouts", m.pumpCloseTimeouts);
     put("PPSRevertRefusals", m.ppsRevertRefusals);
@@ -757,6 +759,8 @@ static bool start(IOService *service) {
     // The project's fast-path limits; an unknown project or OPD2415 variant gets no pump session (the buck still
     // charges).
     session.model.profile = limits::forProject(ERHAI_PROJECT_ID, ERHAI_STOCK_VARIANT);
+    // The buck's stall re-arm cap is per project, also without a declared variant.
+    session.model.stallRearms = limits::stallRearmsFor(ERHAI_PROJECT_ID);
     number("ChargeProject", ERHAI_PROJECT_ID);
     number("ChargeVariant", ERHAI_STOCK_VARIANT);
     flag("FastPathLimits", session.model.profile != nullptr);

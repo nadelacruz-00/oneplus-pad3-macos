@@ -722,13 +722,14 @@ int main() {
             assert(s.m.supply.pump.usedMs < limits::kPumpBudgetMs + 5000);
         }
     }
-    { // P1 (OPD2415): the entry gates at their boundaries (temperature 0..50.0 C, SOC up to 90.00 %, above 44.0 C
-      // SOC below 55 % and the cell below 4000 mV, not below 3600 mV). OPD2413 opens in every case.
+    { // P1 (OPD2415): the entry gates at their boundaries (shell proxy, battery + 1.0 C, up to 50.0 C; battery from
+      // 0 C; SOC up to 90.00 %; above 44.0 C shell SOC below 55 % and the cell below 4000 mV; not below 3600 mV).
+      // OPD2413 opens in every case.
         struct Case { int temp; unsigned soc; int mv; bool open; };
         const Case cases[] = {
-            {500, 5000, 3900, true}, {501, 5000, 3900, false}, {0, 5000, 3900, true}, {-1, 5000, 3900, false},
+            {490, 5000, 3900, true}, {491, 5000, 3900, false}, {0, 5000, 3900, true}, {-1, 5000, 3900, false},
             {250, 9000, 4000, true}, {250, 9001, 4000, false},
-            {440, 8000, 4100, true}, {441, 5499, 3999, true}, {441, 5500, 3999, false}, {441, 5499, 4000, false},
+            {430, 8000, 4100, true}, {431, 5499, 3999, true}, {431, 5500, 3999, false}, {431, 5499, 4000, false},
             {250, 5000, 3600, true}, {250, 5000, 3599, false},
         };
         for (const Case &c : cases)
@@ -759,15 +760,104 @@ int main() {
         Sim p; p.m.profile = nullptr; p.pps(3000); p.run(20000, 1000);
         assert(!p.m.pumpWant.session && p.count(PpsEn) == 0);
     }
-    { // OPD2415: two stall re-arms per attachment, then the firmware's stop stands; OPD2413 re-arms on.
-        for (const limits::Profile *p : {&limits::kOpd2415, &limits::kOpd2413}) {
-            Sim s; s.m.profile = p; s.dcp(); s.tick(); s.f.battery.ma = 0;
-            s.run(68000); assert(s.m.cell.rearms == 1);
-            s.run(130000); assert(s.m.cell.rearms == 2);
-            const size_t at = s.mark(); s.run(3600000);
-            if (p == &limits::kOpd2415) assert(s.m.cell.rearms == 2 && s.find(ChgEn, 0, at) < 0);
-            else assert(s.m.cell.rearms > 4 && s.find(ChgEn, 0, at) >= 0);
+    { // OPD2415: two stall re-arms per attachment without a recovery, then the firmware's stop stands, whether or not
+      // a variant is declared (the shipped build has no profile); OPD2413 re-arms on.
+        for (const unsigned project : {24976u, 24926u})
+            for (const unsigned variant : {unsigned(limits::VariantUnknown), unsigned(limits::VariantMaxim)}) {
+                Sim s; s.m.profile = limits::forProject(project, variant);
+                s.m.stallRearms = limits::stallRearmsFor(project);
+                s.dcp(); s.tick(); s.f.battery.ma = 0;
+                s.run(68000); assert(s.m.cell.rearms == 1);
+                s.run(130000); assert(s.m.cell.rearms == 2);
+                const size_t at = s.mark(); s.run(3600000);
+                if (project == 24976) assert(s.m.cell.rearms == 2 && s.m.cell.stallStrikes == 2 && s.find(ChgEn, 0, at) < 0);
+                else assert(s.m.cell.rearms > 4 && s.find(ChgEn, 0, at) >= 0);
+            }
+    }
+    { // The cap counts re-arms without a recovery: two load stalls of 20 min, each followed by 31 min of charging,
+      // then 6 h later the ADSP charge timer's stop is still re-armed. Recoveries shorter than 30 min give nothing
+      // back. (Review probe: the cap must not leave a plugged-in OPD2415 discharging.)
+        Sim s; s.m.profile = nullptr; s.m.stallRearms = limits::stallRearmsFor(24976); s.dcp(); s.tick();
+        for (int i = 0; i < 2; i++) {
+            s.f.battery.ma = 0; s.run(20 * 60000);
+            assert(s.m.cell.stallStrikes == 2);
+            s.f.battery.ma = 1500; s.run(31 * 60000);
+            assert(s.m.cell.stallStrikes == 0);
         }
+        assert(s.m.cell.rearms == 4);
+        s.run(6 * 3600000ull);
+        size_t at = s.mark();
+        s.f.battery.ma = 0; s.run(3 * 3600000ull);
+        assert(s.find(ChgEn, 0, at) >= 0 && s.m.cell.rearms == 6 && s.lastEnable() == 1);
+        // Recoveries of 20 min: the third stall is not re-armed.
+        Sim u; u.m.stallRearms = limits::stallRearmsFor(24976); u.dcp(); u.tick();
+        for (int i = 0; i < 2; i++) {
+            u.f.battery.ma = 0; u.run(70000 + uint64_t(i) * 60000);
+            u.f.battery.ma = 1500; u.run(20 * 60000);
+        }
+        assert(u.m.cell.rearms == 2 && u.m.cell.stallStrikes == 2);
+        at = u.mark();
+        u.f.battery.ma = 0; u.run(3600000);
+        assert(u.m.cell.rearms == 2 && u.find(ChgEn, 0, at) < 0);
+    }
+    { // P1 warm state (OPD2415): once the shell proxy was above 44.0 C, the warm threshold is 42.0 C until removal
+      // (stock VOOC_TEMP_RANGE_THD, assumed 2.0 C): a Declined warm exit at 4050 mV and 60 % does not reopen at
+      // 42.5 C shell, and does at 42.0 C. Kept through the adapter's reset and a VBUS loss with the plug detected,
+      // cleared when the plug goes. OPD2413 never sets it.
+        Sim s; s.m.profile = &limits::kOpd2415; s.brick();
+        s.f.battery.capacity = 6000; s.f.battery.mv = 4050; s.f.battery.temp = 420; s.tick(1000);
+        assert(s.m.pumpWant.session && !s.m.supply.pump.warm && !s.m.pumpWant.warm);
+        s.f.pump.responded = s.f.pump.delivering = true; s.run(10000, 1000);
+        s.f.battery.temp = 431; s.tick(1000);
+        assert(s.m.supply.pump.warm == limits::WarmLowered && s.m.pumpWant.warm == limits::WarmLowered);
+        assert(s.m.pumpWant.session);                         // the model does not withdraw on a gate
+        s.f.pump.delivering = false; s.f.pump.end = PumpStatus::Declined; s.tick(1000); s.tick(1000);
+        assert(!s.m.pumpWant.session);
+        s.f.battery.temp = 415; s.run(120000, 1000);
+        assert(!s.m.pumpWant.session && s.m.supply.reason == Supply::CellGate);
+        s.f.battery.temp = 410; s.run(60000, 1000);
+        assert(s.m.pumpWant.session);
+        s.f.pump.delivering = false; s.f.pump.end = PumpStatus::Failed; s.tick(1000); s.tick(1000);
+        // The adapter's reset and an 8 s loss with the plug detected keep it; the plug's removal clears it.
+        s.f.usb.cidKnown = true; s.f.usb.cid = 1;
+        s.f.usb.online = false; s.f.usb.vbusUV = 200000; s.run(1200, 400);
+        s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.run(30000, 1000);
+        assert(s.m.supply.pump.warm == limits::WarmLowered);
+        s.f.usb.online = false; s.f.usb.vbusUV = 0; s.run(8000, 1000);
+        assert(!s.m.online && s.m.supply.pump.warm == limits::WarmLowered);
+        s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.run(30000, 1000);
+        assert(s.m.online && s.m.supply.pump.warm == limits::WarmLowered);
+        s.f.usb.online = false; s.f.usb.vbusUV = 0; s.run(8000, 1000);
+        s.f.usb.cid = 0; s.f.port.connected = false; s.run(4000, 1000);
+        assert(!s.m.supply.pump.warm);
+    }
+    { // The session's own report sets it too (a sample between two decisions); a stale report does not.
+        Sim s; s.m.profile = &limits::kOpd2415; s.brick();
+        s.f.battery.capacity = 6000; s.f.battery.mv = 4050; s.f.battery.temp = 425; s.tick(1000);
+        assert(s.m.pumpWant.session && !s.m.supply.pump.warm);
+        s.f.pump.warm = limits::WarmLowered; s.tick(1000);
+        assert(s.m.supply.pump.warm == limits::WarmLowered);
+        s.f.pump.delivering = false; s.f.pump.end = PumpStatus::Declined; s.tick(1000); s.tick(1000);
+        s.run(120000, 1000);
+        assert(!s.m.pumpWant.session);                        // 43.5 C shell > 42.0 C at 4050 mV
+        Sim t; t.m.profile = &limits::kOpd2415; t.brick(); t.tick(1000);
+        t.stuck = true; t.f.pump.warm = limits::WarmLowered; t.f.pump.seen = t.m.pumpWant.sequence - 1; t.tick(1000);
+        assert(!t.m.supply.pump.warm);
+    }
+    { // A full above 42.0 C shell (WARM_FULL_VOTER): any entry above 42.0 C is refused, whatever SOC and voltage.
+        Sim s; s.m.profile = &limits::kOpd2415; s.brick();
+        s.f.battery.capacity = 5000; s.f.battery.mv = 3900; s.f.battery.temp = 415; s.tail();
+        assert(s.m.supply.pump.warm == (limits::WarmLowered | limits::WarmFull));
+        const uint8_t warm = s.m.supply.pump.warm;
+        assert(limits::entry(s.m.profile, limits::Svooc, 5000, 411, 3900, warm) == limits::Warm);
+        assert(limits::entry(s.m.profile, limits::Svooc, 5000, 410, 3900, warm) == limits::None);
+        Sim c; c.m.profile = &limits::kOpd2415; c.brick(); c.f.battery.temp = 410; c.tail();
+        assert(!c.m.supply.pump.warm);
+    }
+    { // OPD2413: no warm state at any temperature.
+        Sim s; s.brick(); s.f.battery.temp = 460; s.f.battery.mv = 4100; s.tick(1000);
+        s.f.pump.warm = limits::WarmLowered; s.run(10000, 1000);
+        assert(!s.m.supply.pump.warm && !s.m.pumpWant.warm && s.m.pumpWant.session);
     }
     UsbcPanState pan = {1, 0, 0, 0}; uint8_t wire[32] = {};
     assert(usbc_pan_next(&pan, wire) == 24);
@@ -777,5 +867,6 @@ int main() {
          "pump sessions, retries, protections, buck tail, source reset, guessed sources, close and open timeouts, stale reports, "
          "QC detection, rise and failure, PPS entry, requests, buck, 3 A and 5 A sources, revert and hand-over, retry slot, "
          "refusals, exhausted, close timeout, SUPERVOOC first, removal, fast-path limits: qualified cell, withdrawal, time "
-         "budget, OPD2415 entry gates, no withdrawal on a gate, OPD2415 without PPS, no profile, stall re-arm cap");
+         "budget, OPD2415 entry gates, no withdrawal on a gate, OPD2415 without PPS, no profile, stall re-arm cap per project "
+         "and its recovery, warm state set, kept, cleared, reported and after a warm full");
 }

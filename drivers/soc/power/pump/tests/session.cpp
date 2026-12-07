@@ -201,8 +201,9 @@ struct Sim {
         send(svooc(AskBatModel));
         for (int i = 0; i < 6; i++) send(svooc(0));
     }
-    // From plug-in to the primary switching under a confirmed request; the secondary shares from the next tick.
-    void deliver() {
+    // From plug-in to the primary switching under a confirmed request (code: the first ASK_CURRENT's answer, the
+    // ceiling 61 without a board gear); the secondary shares from the next tick.
+    void deliver(unsigned code = 61) {
         open();
         handshake();
         flow(250);
@@ -215,7 +216,9 @@ struct Sim {
         pump[0].ibusMa = pump[1].ibusMa = 2000;
         send(svooc(IsVbusOk));
         assert(pump[0].on());
-        assert(msbFirst(send(svooc(AskCurrent))) == 61);
+        const unsigned asked = msbFirst(send(svooc(AskCurrent)));
+        if (asked != code) fprintf(stderr, "deliver: asked %u, expected %u (temp %d)\n", asked, code, in.gauge.temp);
+        assert(asked == code);
         flow(600);
         assert(pump[1].on());
     }
@@ -1127,15 +1130,15 @@ void declinedAsk() {
 using erhaipower::limits::kOpd2413;
 using erhaipower::limits::kOpd2415;
 
-// 26. SUPERVOOC entry gates on the gauge at the handshake: OPD2415 declines outside them ("entry-gate", nothing
-// switched on), at each boundary it delivers; OPD2413 delivers in every case. A handshake after a re-arm is an
-// entry too: past 90 % SOC the session ends there on OPD2415.
+// 26. SUPERVOOC entry gates on the gauge at the handshake (hot and warm on the shell proxy, battery + 1.0 C):
+// OPD2415 declines outside them ("entry-gate", nothing switched on), at each boundary it delivers; OPD2413 delivers in
+// every case. A handshake after a re-arm is an entry too: past 90 % SOC the session ends there on OPD2415.
 void entryGates() {
     struct Case { int soc, temp, mv; bool in; };
     const Case cases[] = {
-        {50, 500, 3900, true}, {50, 501, 3900, false}, {50, 0, 3900, true}, {50, -1, 3900, false},
+        {50, 490, 3900, true}, {50, 491, 3900, false}, {50, 0, 3900, true}, {50, -1, 3900, false},
         {90, 250, 3900, true}, {91, 250, 3900, false},
-        {54, 441, 3999, true}, {55, 441, 3999, false}, {54, 441, 4000, false},
+        {54, 431, 3999, true}, {55, 431, 3999, false}, {54, 431, 4000, false},
         {50, 250, 3600, true}, {50, 250, 3599, false},
     };
     for (const Case &c : cases)
@@ -1160,7 +1163,7 @@ void entryGates() {
         }
     for (const erhaipower::limits::Profile *p : {&kOpd2415, &kOpd2413}) {
         Sim sim(p);
-        sim.deliver();   // at 50 %
+        sim.deliver(p == &kOpd2415 ? 55 : 61);   // at 50 %
         sim.in.gauge.soc = 91;
         sim.run(460);   // a frame gap: re-arm and handshake again
         assert(sim.s.rehandshakes == 1);
@@ -1171,32 +1174,41 @@ void entryGates() {
     }
 }
 
-// 27. SUPERVOOC current gear (OPD2415): the battery temperature plus 1.0 C through general_strategy_data. Rising:
-// code 61, 44 above 38.5 C, 32 above 41.0 C; falling: 44 at 40.0 C, 61 at 37.5 C. Lower codes go to the adapter at
-// its next ASK_CURRENT without a re-handshake; a session that started hot re-handshakes once when the gear rises
-// above its first request, then not again. OPD2413 has no gear.
+// 27. SUPERVOOC current gear (OPD2415): the battery temperature plus 1.0 C through general_strategy_data, levels
+// 22/19/14/10 as bus codes 55/47/35/27. Rising: 55, 47 above 37.5 C, 35 above 38.5 C, 27 above 41.0 C; falling: 35
+// at 40.0 C, 47 at 37.5 C, 55 at 36.5 C. Lower codes go to the adapter at its next ASK_CURRENT without a
+// re-handshake; a session that started hot re-handshakes once when the gear rises above its first request, then not
+// again. OPD2413 has no gear.
 void svoocGear() {
     auto ask = [](Sim &sim) { sim.flow(300); return msbFirst(sim.frame(svooc(AskCurrent))); };
     {
         Sim sim(&kOpd2415);
+        sim.in.gauge.temp = 365;
+        sim.deliver(55);
         sim.in.gauge.temp = 375;
-        sim.deliver();   // asks 61
-        sim.in.gauge.temp = 385;
-        assert(ask(sim) == 61);
-        sim.in.gauge.temp = 386;
-        assert(ask(sim) == 44);
-        sim.in.gauge.temp = 410;
-        assert(ask(sim) == 44);
-        sim.in.gauge.temp = 411;
-        assert(ask(sim) == 32);
-        sim.in.gauge.temp = 401;
-        assert(ask(sim) == 32);
-        sim.in.gauge.temp = 400;
-        assert(ask(sim) == 44);
+        assert(ask(sim) == 55);
         sim.in.gauge.temp = 376;
-        assert(ask(sim) == 44);
+        assert(ask(sim) == 47);
+        sim.in.gauge.temp = 385;
+        assert(ask(sim) == 47);
+        sim.in.gauge.temp = 386;
+        assert(ask(sim) == 35);
+        sim.in.gauge.temp = 410;
+        assert(ask(sim) == 35);
+        sim.in.gauge.temp = 411;
+        assert(ask(sim) == 27);
+        sim.in.gauge.temp = 401;
+        assert(ask(sim) == 27);
+        sim.in.gauge.temp = 400;
+        assert(ask(sim) == 35);
+        sim.in.gauge.temp = 376;
+        assert(ask(sim) == 35);
         sim.in.gauge.temp = 375;
-        assert(ask(sim) == 61);
+        assert(ask(sim) == 47);
+        sim.in.gauge.temp = 366;
+        assert(ask(sim) == 47);
+        sim.in.gauge.temp = 365;
+        assert(ask(sim) == 55);
         assert(sim.s.rehandshakes == 0 && sim.out.status.delivering);
     }
     {
@@ -1212,10 +1224,10 @@ void svoocGear() {
         sim.pump[0].vbusMv = 2 * sim.pump[0].vbatMv + 150;
         sim.pump[0].ibusMa = sim.pump[1].ibusMa = 2000;
         sim.send(svooc(IsVbusOk));
-        assert(msbFirst(sim.send(svooc(AskCurrent))) == 32);
+        assert(msbFirst(sim.send(svooc(AskCurrent))) == 27);
         sim.flow(1000);
         assert(sim.s.rehandshakes == 0);
-        sim.in.gauge.temp = 400;   // 41.0 C to the table: one row down, 44 above the first request
+        sim.in.gauge.temp = 400;   // 41.0 C to the table: one row down, 35 above the first request
         sim.flow(500);
         assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "temperature-ceiling"));
         sim.handshake();
@@ -1230,6 +1242,89 @@ void svoocGear() {
         sim.deliver();
         sim.in.gauge.temp = 420;
         assert(ask(sim) == 61);
+    }
+}
+
+// 27b. The warm gate and its hysteresis (OPD2415; stock oplus_vooc_rang_rise_update and WARM_FULL_VOTER, the
+// threshold lowered by an assumed 2.0 C): the shell proxy rising above 44.0 C mid-delivery (battery 43.5 C, below
+// the curve's own 44.0 C boundary) re-handshakes ("warm-range") and the entry gate declines at 4000 mV or more; the
+// session reports WarmLowered. At lower SOC and voltage the re-handshake delivers again and does not repeat. The
+// model's warm state lowers the threshold at the first handshake; a new attachment forgets the session's own.
+void warmGate() {
+    using erhaipower::limits::WarmLowered;
+    using erhaipower::limits::WarmFull;
+    {
+        Sim sim(&kOpd2415);
+        sim.in.gauge.soc = 60;
+        sim.in.gauge.mv = 4050;
+        sim.in.gauge.temp = 420;
+        sim.deliver(27);
+        assert(sim.out.status.delivering && sim.out.status.warm == 0);
+        sim.in.gauge.temp = 435;
+        sim.flow(500);
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "warm-range"));
+        assert(sim.out.status.warm == WarmLowered);
+        sim.handshake();
+        sim.flow(250);
+        assert(!sim.out.status.delivering && sim.out.status.end == PumpStatus::Declined &&
+               !strcmp(sim.s.lastExit, "entry-gate") && !sim.pump[0].on() && !sim.routed);
+    }
+    {
+        Sim sim(&kOpd2415);
+        sim.in.gauge.soc = 50;
+        sim.in.gauge.mv = 3900;
+        sim.in.gauge.temp = 420;
+        sim.deliver(27);
+        sim.in.gauge.temp = 435;
+        sim.flow(500);
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "warm-range"));
+        sim.handshake();
+        sim.flow(250);
+        assert(sim.out.status.delivering);
+        sim.in.gauge.temp = 436;
+        sim.flow(3000);
+        assert(sim.s.rehandshakes == 1 && sim.out.status.delivering);
+    }
+    for (int temp : {411, 410}) {   // the model's lowered threshold: 42.0 C shell
+        Sim sim(&kOpd2415);
+        sim.in.want.warm = WarmLowered;
+        sim.in.gauge.soc = 60;
+        sim.in.gauge.mv = 4050;
+        sim.in.gauge.temp = temp;
+        sim.open();
+        sim.handshake();
+        sim.flow(250);
+        assert(sim.out.status.delivering == (temp == 410));
+    }
+    for (int temp : {411, 410}) {   // after a warm full: whatever SOC and voltage
+        Sim sim(&kOpd2415);
+        sim.in.want.warm = WarmLowered | WarmFull;
+        sim.in.gauge.temp = temp;
+        sim.open();
+        sim.handshake();
+        sim.flow(250);
+        assert(sim.out.status.delivering == (temp == 410));
+    }
+    {   // a new attachment forgets the session's own state (the model keeps the plug-in's)
+        Sim sim(&kOpd2415);
+        sim.in.gauge.temp = 435;
+        sim.deliver(27);
+        assert(sim.out.status.warm == WarmLowered);
+        sim.close();
+        sim.in.want.attachment++;
+        sim.in.gauge.temp = 250;
+        sim.run(100);
+        assert(sim.out.status.warm == 0);
+    }
+    {   // OPD2413: no warm gate, no trigger, nothing reported
+        Sim sim(&kOpd2413);
+        sim.in.gauge.soc = 60;
+        sim.in.gauge.mv = 4050;
+        sim.in.gauge.temp = 420;
+        sim.deliver(35);   // its warm curve row
+        sim.in.gauge.temp = 435;
+        sim.flow(3000);
+        assert(sim.s.rehandshakes == 0 && sim.out.status.delivering && sim.out.status.warm == 0);
     }
 }
 
@@ -1248,7 +1343,7 @@ void ppsLimits() {
     {
         Bench b(true, &pps);
         b.sim.in.gauge.soc = 55;
-        b.sim.in.gauge.temp = 441;
+        b.sim.in.gauge.temp = 431;
         b.open(5000);
         assert(b.sim.out.status.end == PumpStatus::Failed && !strcmp(b.sim.s.lastExit, "entry-gate"));
     }
@@ -1300,6 +1395,7 @@ int main() {
     declinedAsk();
     entryGates();
     svoocGear();
+    warmGate();
     ppsLimits();
-    puts("pump session: 29 scenarios ok");
+    puts("pump session: 30 scenarios ok");
 }

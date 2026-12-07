@@ -636,38 +636,45 @@ int main(int argc, char **argv) {
                "full %d, reopened %d, opens %u, tails %u, cell phase %d, pump end %d", full, reopened, w.opens,
                w.tailsTaken, w.m.cell.phase, w.st.end);
     }
-    if (want("warm2415")) {   // OPD2415: delivering at 43.0 C with the cell at 4050 mV, then 44.5 C. The pump's own
-        // temperature-range re-handshake meets the warm entry gate (vbat >= 4000 mV): the session ends Declined, the
-        // pumps stop before the buck input is released and the buck charges; no tail, no reopen while warm; after
-        // cooling the session opens again after its backoff.
+    if (want("warm2415")) {   // OPD2415: delivering at 42.0 C battery (43.0 C shell proxy) with the cell at 4050 mV,
+        // then 43.5 C battery: below the curve's own 44.0 C boundary, above 44.0 C on the shell proxy. The pump's
+        // warm-range re-handshake meets the warm entry gate (vbat >= 4000 mV): the session ends Declined, the pumps
+        // stop before the buck input is released and the buck charges; no tail, no reopen while warm. The warm
+        // threshold is now 42.0 C shell (stock VOOC_TEMP_RANGE_THD, assumed 2.0 C): no reopen at 42.5 C shell
+        // (41.5 C battery), a reopen after the backoff at 42.0 C shell.
         for (const ep::limits::Profile *p : {&ep::limits::kOpd2415, &ep::limits::kOpd2413}) {
+            const bool opd2415 = p == &ep::limits::kOpd2415;
             World w(p);
-            w.tempDdc = 430; w.cellMv = 4050;
+            w.tempDdc = opd2415 ? 420 : 430; w.cellMv = 4050;
             const bool ok = w.delivering();
             w.run(3000);
             const size_t mark = w.events.size();
             const unsigned opensBefore = w.opens;
-            w.tempDdc = 445;
+            w.tempDdc = opd2415 ? 435 : 445;
             const bool stopped = w.until([&] {
                 return !w.pumpOn() && !w.m.supply.pump.open && !w.m.supply.pump.closing && !w.m.supply.suspended; },
                 30000);
             w.run(5000);
             const bool buck = w.buckActive();
             const char *exit = w.s->lastExit ? w.s->lastExit : "-";
+            const char *retry = w.s->lastRetry ? w.s->lastRetry : "-";
             const bool declined = w.st.end == PumpStatus::Declined && !strcmp(exit, "entry-gate");
             w.run(120000);
             const bool stayedOff = w.opens == opensBefore && !w.pumpOn();
-            w.tempDdc = 430;
+            w.tempDdc = 415;
+            const bool early = w.until([&] { return w.m.pumpWant.session; }, 300000);
+            w.tempDdc = 410;
             const bool reopened = w.until([&] { return w.m.pumpWant.session; }, 600000);
             if (verbose) w.dump(mark);
-            if (p == &ep::limits::kOpd2415)
-                report("warm2415", ok && stopped && buck && declined && stayedOff && reopened && !w.tailsTaken &&
-                       !w.m.cell.ffc() && !w.overlapMs,
-                       "pumps off and buck charging after the warm re-handshake (Declined entry-gate), no tail or FFC, "
-                       "no reopen while warm, reopened after cooling, no overlap",
-                       "delivered %d, stopped %d, buck %d, end %d exit %s, stayed off %d, reopened %d, tails %u, "
-                       "overlap %llu ms", ok, stopped, buck, w.st.end, exit, stayedOff, reopened, w.tailsTaken,
-                       (unsigned long long)w.overlapMs);
+            if (opd2415)
+                report("warm2415", ok && stopped && buck && declined && !strcmp(retry, "warm-range") && stayedOff &&
+                       !early && reopened && !w.tailsTaken && !w.m.cell.ffc() && !w.overlapMs,
+                       "pumps off and buck charging after the warm-range re-handshake at 43.5 C battery (Declined "
+                       "entry-gate), no tail or FFC, no reopen while warm or at 42.5 C shell, reopened at 42.0 C shell, "
+                       "no overlap",
+                       "delivered %d, stopped %d, buck %d, end %d exit %s retry %s, stayed off %d, reopened at 41.5 C "
+                       "battery %d, at 41.0 C %d, tails %u, overlap %llu ms", ok, stopped, buck, w.st.end, exit, retry,
+                       stayedOff, early, reopened, w.tailsTaken, (unsigned long long)w.overlapMs);
             else   // OPD2413 has no entry gate: its warm curve ends the session at 4050 mV with the normal tail.
                 report("warm2413", ok && strcmp(exit, "entry-gate") && w.tailsTaken == 1 && !w.overlapMs,
                        "OPD2413: no entry gate; the session ends on its own warm curve with the tail",

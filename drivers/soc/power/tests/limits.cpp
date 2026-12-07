@@ -39,25 +39,42 @@ int main() {
         assert(entry(&kOpd2413, Svooc, soc, temp, mv) == None && entry(&kOpd2413, Pps, soc, temp, mv) == None);
     }
 
-    // OPD2415, each gate at its boundary (vooc_high_temp 500 and vooc_low_temp 0: refused above and below;
-    // vooc_high_soc 90 in 0.01 %; above vooc_normal_high_temp 440 refused at SOC >= 55 % or vbat >= 4000 mV;
-    // below the highest vooc_bad_volt, 3600 mV).
+    // OPD2415, each gate at its boundary, on the shell proxy (battery + shellOffset 1.0 C) except the cold gate
+    // (vooc_high_temp 500 and vooc_low_temp 0: refused above and below; vooc_high_soc 90 in 0.01 %; above
+    // vooc_normal_high_temp 440 refused at SOC >= 55 % or vbat >= 4000 mV; below the highest vooc_bad_volt, 3600 mV).
     const Profile *p = &kOpd2415;
-    // (3900 mV: above 44.0 C, 4000 mV is already the warm gate)
-    assert(entry(p, Svooc, 5000, 500, 3900) == None && entry(p, Svooc, 5000, 501, 3900) == ColdOrHot);
-    assert(entry(p, Svooc, 5000, 500, 4000) == Warm);
+    assert(p->shellOffset == 10 && p->warmHyst == 20);
+    // (3900 mV: above 43.0 C battery, 4000 mV is already the warm gate)
+    assert(entry(p, Svooc, 5000, 490, 3900) == None && entry(p, Svooc, 5000, 491, 3900) == ColdOrHot);
+    assert(entry(p, Svooc, 5000, 490, 4000) == Warm);
+    // The cold gate on the battery itself: the proxy would admit a battery at -0.1 C.
     assert(entry(p, Svooc, 5000, 0, 4000) == None && entry(p, Svooc, 5000, -1, 4000) == ColdOrHot);
     assert(entry(p, Svooc, 9000, 250, 4000) == None && entry(p, Svooc, 9001, 250, 4000) == HighSoc);
-    assert(entry(p, Svooc, 8000, 440, 4100) == None);                 // the warm band starts above 44.0 C
-    assert(entry(p, Svooc, 5499, 441, 3999) == None);
-    assert(entry(p, Svooc, 5500, 441, 3999) == Warm && entry(p, Svooc, 5499, 441, 4000) == Warm);
+    assert(entry(p, Svooc, 8000, 430, 4100) == None);                 // the warm band starts above 44.0 C shell
+    assert(entry(p, Svooc, 5499, 431, 3999) == None);
+    assert(entry(p, Svooc, 5500, 431, 3999) == Warm && entry(p, Svooc, 5499, 431, 4000) == Warm);
+    // Battery 43.1 C and 49.1 C: inside the stock gates on the battery, outside on the shell proxy.
+    assert(entry(p, Svooc, 6000, 431, 4050) == Warm && entry(p, Svooc, 5000, 491, 3900) == ColdOrHot);
     assert(entry(p, Svooc, 5000, 250, 3600) == None && entry(p, Svooc, 5000, 250, 3599) == BadVoltage);
+
+    // The warm state of a plug-in: once the shell proxy was above 44.0 C the warm threshold is 42.0 C (stock
+    // VOOC_TEMP_RANGE_THD, assumed 2.0 C); after a warm full any entry above it is refused, whatever SOC and voltage.
+    assert(warmSeen(p, 430) == 0 && warmSeen(p, 431) == WarmLowered && warmSeen(&kOpd2413, 600) == 0);
+    assert(warmSeen(nullptr, 600) == 0);
+    assert(warmBar(p, 0) == 440 && warmBar(p, WarmLowered) == 420 && warmBar(p, WarmFull) == 420);
+    assert(entry(p, Svooc, 6000, 430, 4050, WarmLowered) == Warm && entry(p, Svooc, 6000, 411, 4050, WarmLowered) == Warm);
+    assert(entry(p, Svooc, 6000, 410, 4050, WarmLowered) == None);
+    assert(entry(p, Svooc, 5000, 431, 3900, WarmLowered) == None);    // the SOC and voltage conditions still apply
+    assert(entry(p, Svooc, 5000, 411, 3900, WarmFull) == Warm && entry(p, Svooc, 5000, 410, 3900, WarmFull) == None);
+    for (uint8_t w : {uint8_t(0), uint8_t(WarmLowered), uint8_t(WarmLowered | WarmFull)})
+        assert(entry(&kOpd2413, Svooc, 9500, 460, 4200, w) == None);
     // PPS: off on OPD2415 until its PPS power class is known; the gates are the same once it is.
     assert(entry(p, Pps, 5000, 250, 4000) == NoPps);
     Profile pps = kOpd2415;
     pps.pps = true;
-    assert(entry(&pps, Pps, 5000, 250, 4000) == None && entry(&pps, Pps, 5500, 441, 3999) == Warm);
-    assert(entry(&pps, Pps, 9001, 250, 4000) == HighSoc && entry(&pps, Pps, 5000, 501, 3900) == ColdOrHot);
+    assert(entry(&pps, Pps, 5000, 250, 4000) == None && entry(&pps, Pps, 5500, 431, 3999) == Warm);
+    assert(entry(&pps, Pps, 9001, 250, 4000) == HighSoc && entry(&pps, Pps, 5000, 491, 3900) == ColdOrHot);
+    assert(entry(&pps, Pps, 6000, 411, 4050, WarmLowered) == Warm);
 
     // Every table: next indices inside it, cool below heat, ceilings never rising with the row.
     for (const GearTable *t : {&kOpd2415.svoocGears, &kOpd2415.ppsGears, &kOpd2415.ppsHot}) {
@@ -69,26 +86,33 @@ int main() {
             if (i) assert(r.value <= t->rows[i - 1].value);
         }
     }
-    for (unsigned i = 0; i < kOpd2415.svoocGears.count; i++) assert(kOpd2415.svoocGears.rows[i].value <= 61);
+    // SUPERVOOC levels 22/19/14/10 through svooc_2_0_curr_table (11000/9500/7000/5500 battery mA), halved on the bus
+    // and floored to 100 mA codes; all below the port's ceiling 61.
+    {
+        static const unsigned codes[] = {55, 47, 35, 27};
+        assert(kOpd2415.svoocGears.count == 4);
+        for (unsigned i = 0; i < 4; i++) assert(kOpd2415.svoocGears.rows[i].value == codes[i] && codes[i] <= 61);
+    }
     assert(!kOpd2413.svoocGears.count && !kOpd2413.ppsGears.count && !kOpd2413.ppsHot.count);
 
-    // SUPERVOOC gear (stock temperatures; the session adds gearOffset). Rising: 61 to 38.5, 61 above 38.5 (level
-    // 19), 44 above 39.5 (level 14), 32 above 42.0 (level 10). Falling: 44 at 41.0, 61 at 38.5. Equality stays.
+    // SUPERVOOC gear (stock temperatures; the session uses the shell proxy). Rising: 55 to 38.5, 47 above 38.5
+    // (level 19), 35 above 39.5 (level 14), 27 above 42.0 (level 10). Falling: 35 at 41.0, 47 at 38.5, 55 at 37.5.
+    // Equality stays.
     const GearTable &sv = kOpd2415.svoocGears;
-    assert(walk(sv, {{300, 61}, {385, 61}, {386, 61}, {395, 61}, {396, 44}, {420, 44}, {421, 32}, {500, 32}}));
-    assert(walk(sv, {{450, 32}, {411, 32}, {410, 44}, {386, 44}, {385, 61}, {376, 61}, {375, 61}}));
+    assert(walk(sv, {{300, 55}, {385, 55}, {386, 47}, {395, 47}, {396, 35}, {420, 35}, {421, 27}, {500, 27}}));
+    assert(walk(sv, {{450, 27}, {411, 27}, {410, 35}, {386, 35}, {385, 47}, {376, 47}, {375, 55}}));
     // Several rows up in one sample (the vendor loop), one row down per changed sample (also the vendor loop: a
     // fall of several rows is taken one row per new temperature, an unchanged one moves nothing).
-    assert(walk(sv, {{300, 61}, {430, 32}}));
-    assert(walk(sv, {{450, 32}, {300, 44}, {300, 44}, {299, 61}}));
+    assert(walk(sv, {{300, 55}, {430, 27}}));
+    assert(walk(sv, {{450, 27}, {300, 35}, {300, 35}, {299, 47}, {298, 55}}));
     // The start: the first row whose heat bound is not below the temperature, the last above all of them.
     Gear g;
     g.start(sv, 386);
     assert(g.index == 1);
     g.start(sv, 441);
     assert(g.index == 3);
-    // With the offset: battery 38.6 C is 39.6 C to the table, so code 44 from battery 38.6 C (doc P1: from 38.5).
-    assert(walk(sv, {{375 + kOpd2415.gearOffset, 61}, {386 + kOpd2415.gearOffset, 44}, {411 + kOpd2415.gearOffset, 32}}));
+    // With the offset: battery 37.6 C is 38.6 C to the table (47), battery 38.6 C is 39.6 C (35), 41.1 C is 42.1 C (27).
+    assert(walk(sv, {{shellTemp(p, 375), 55}, {shellTemp(p, 376), 47}, {shellTemp(p, 386), 35}, {shellTemp(p, 411), 27}}));
 
     // PPS gear, bus mA (half the table's values): 3650 to 38.5, 2500 above 38.5, 2000 above 40.5, 1750 above 42.0,
     // 1000 above 43.0; falling 1750 at 42.0, 2000 at 41.0, 2500 at 39.5, 3650 at 37.5.
@@ -107,7 +131,9 @@ int main() {
 
     // P3: the shared bound is below the 10 ms reading of fastchg_timeout_time_init (3018.8 s) and the ADSP 7.8 h.
     assert(kPumpBudgetMs < 3018800 && kOpd2413.pumpBudgetMs == kPumpBudgetMs && kOpd2415.pumpBudgetMs == kPumpBudgetMs);
-    assert(kOpd2415.stallRearms == 2 && kOpd2413.stallRearms == 0);
+    // The stall re-arm cap is per project, declared variant or not.
+    assert(stallRearmsFor(24976) == 2 && stallRearmsFor(24926) == 0 && stallRearmsFor(0) == 0);
     puts("PASS: project table, OPD2413 without gates, OPD2415 entry gates at each boundary, PPS off on OPD2415, "
-         "table shape, SUPERVOOC/PPS gears rising, falling and multi-row, start rows, offset, broken table, budget");
+         "shell proxy, warm state, table shape, SUPERVOOC/PPS gears rising, falling and multi-row, start rows, offset, "
+         "broken table, budget, stall cap per project");
 }

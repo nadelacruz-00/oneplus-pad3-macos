@@ -36,6 +36,7 @@ struct PumpStatus {
     bool exhausted = false;        // entering timed out three times with these source capabilities
     uint16_t ppsCellMa = 0;        // the cell row's current; the model limits FCC to twice it
     uint16_t ppsTargetMa = 0;      // the bus current the session aims at; the entry input limit
+    uint8_t warm = 0;              // limits::WarmLowered once the session saw the shell proxy above the warm gate in this attachment
 };
 // What the model wants from the pump session each tick.
 struct PumpWant {
@@ -51,6 +52,7 @@ struct PumpWant {
     bool ppsEntered = false;       // every write of the entry sequence was acknowledged
     uint16_t ppsMv = 0, ppsMa = 0; // the request the firmware acknowledged last
     bool ppsRefused = false;       // the last request was refused
+    uint8_t warm = 0;              // limits::WarmLowered / WarmFull of this plug-in: the session's entry gate uses the lowered warm threshold
 };
 
 // Field-wise equality: a change on either side wakes the other side.
@@ -59,7 +61,8 @@ inline bool operator==(const PumpStatus &a, const PumpStatus &b) {
         a.needsBuckOff == b.needsBuckOff && a.buckReady == b.buckReady && a.blocked == b.blocked &&
         a.faulted == b.faulted && a.end == b.end && a.seen == b.seen && a.sourceLost == b.sourceLost &&
         a.ppsReady == b.ppsReady && a.ppsWantMv == b.ppsWantMv && a.ppsWantMa == b.ppsWantMa &&
-        a.exhausted == b.exhausted && a.ppsCellMa == b.ppsCellMa && a.ppsTargetMa == b.ppsTargetMa;
+        a.exhausted == b.exhausted && a.ppsCellMa == b.ppsCellMa && a.ppsTargetMa == b.ppsTargetMa &&
+        a.warm == b.warm;
 }
 inline bool operator!=(const PumpStatus &a, const PumpStatus &b) { return !(a == b); }
 inline bool operator==(const PumpWant &a, const PumpWant &b) {
@@ -67,7 +70,7 @@ inline bool operator==(const PumpWant &a, const PumpWant &b) {
         a.online == b.online && a.attachment == b.attachment && a.sequence == b.sequence &&
         a.kind == b.kind && a.ppsMinMv == b.ppsMinMv && a.ppsMaxMv == b.ppsMaxMv &&
         a.ppsLimitMa == b.ppsLimitMa && a.ppsEntered == b.ppsEntered && a.ppsMv == b.ppsMv &&
-        a.ppsMa == b.ppsMa && a.ppsRefused == b.ppsRefused;
+        a.ppsMa == b.ppsMa && a.ppsRefused == b.ppsRefused && a.warm == b.warm;
 }
 inline bool operator!=(const PumpWant &a, const PumpWant &b) { return !(a == b); }
 }
