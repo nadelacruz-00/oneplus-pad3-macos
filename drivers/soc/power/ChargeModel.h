@@ -15,11 +15,15 @@
 #pragma once
 #include "ChargeCell.h"
 #include "ChargeEnvelope.h"
+#include "ChargeLimits.h"
 #include "ChargeSupply.h"
 
 namespace erhaipower {
 struct ChargeModel {
     uint32_t fixedMv = 9000, maxInputUA = 3000000, pumpSourceUA = 2000000, otgBoostMa = 0; // board values (otgBoostMa == 0: no OTG source)
+    const limits::Profile *profile = nullptr;   // the project's fast-path limits; nullptr: no pump session
+    unsigned stallRearms = 0;         // limits::stallRearmsFor(project): stall re-arms without a recovery; 0 unlimited
+    uint64_t sleptMs = 0;             // sleep since start, not in the decision clock (wake)
     Cell cell;
     Supply supply;
     Levers levers;
@@ -104,8 +108,9 @@ struct ChargeModel {
         // A restarted firmware starts with the boost off and source detection disabled.
         otgRequest = otgReady = otgVbus = otgMaTried = false;
     }
-    // After a system sleep the firmware may have changed anything.
-    void wake() { levers.forget(); }
+    // After a system sleep the firmware may have changed anything. The decision clock stood still for the slept
+    // ms; the firmware's timers did not.
+    void wake(uint64_t slept = 0) { levers.forget(); sleptMs += slept; }
 
     void ack(int result, uint64_t now) {
         if (!levers.inFlight) return;
@@ -155,6 +160,17 @@ struct ChargeModel {
             else if (!holdSince) detaching = false;    // back, with its tail
         }
         ppsCaps(f, s);
+        // ... and the plug detection gone while offline ends it.
+        if (!online && f.usb.known && f.usb.cidKnown && !f.usb.cid) {
+            supply.pump.usedMs = 0;
+            supply.pump.expired = false;
+            supply.pump.warm = 0;
+        }
+        // P1: the plug-in's warm state, from the model's battery samples and from the session's own (which may see
+        // the shell proxy above the warm gate between two decisions).
+        if (online && f.battery.known) supply.pump.warm |= limits::warmSeen(profile, f.battery.temp);
+        if (online && profile && profile->entryGates && f.pump.seen == pumpWant.sequence)
+            supply.pump.warm |= f.pump.warm & limits::WarmLowered;
         if (hold) { publish(now); return {}; }
         if (f.battery.known)
             held = validLimit(f.limit) && f.limit && f.limit < kLimitMax &&
@@ -167,6 +183,7 @@ struct ChargeModel {
         pumpFirst = false;
         if (online && f.usb.known) pumpRoute(f, s, now);
         else if (!online && ppsRevert(f, now)) supply.leave();   // offline the revert needs no VBUS
+        if (online) pumpGuard(f, now);
         const bool session = online && (r.open || r.closing);
         if (online && !session) supervise(f, now);
 
@@ -263,6 +280,7 @@ private:
         pumpWant.ppsRefused = pps && r.pps.refused;
         pumpWant.buckSampled = false;
         pumpWant.buckUA = 0;
+        pumpWant.warm = r.warm;
     }
     // The model ends an attachment for the pump session: it detaches.
     void nextAttachment(uint64_t now) {
@@ -299,7 +317,7 @@ private:
             // A failure that the source's own reset caused is no failure of
             // the pump path; one the session had before is kept through it.
             // PPS has no backoff: the fixed contract takes over.
-            if (st.end == PumpStatus::Tail) startTail(now);
+            if (st.end == PumpStatus::Tail) startTail(f, now);
             else if (!svooc) r.pps.fellBack = true;
             else if (!st.sourceLost) r.fail(now);
         }
@@ -312,6 +330,7 @@ private:
                 r.resulted = true;
                 if (svooc) r.fail(now);
                 else r.pps.fellBack = true;
+                r.usedMs += now - r.openedAt;
                 r.open = false;
                 closed();
             }
@@ -321,8 +340,13 @@ private:
         else if (now >= r.closingAt + PumpRoute::closeMs(r.kind)) { pumpCloseTimeouts++; closed(); }
     }
     // A normal pump end hands the cell to the buck tail (qcom_battmgr_tail_owned).
-    void startTail(uint64_t now) {
+    void startTail(const Facts &f, uint64_t now) {
         PumpRoute &r = supply.pump;
+        // WARM_FULL_VOTER: a full at or above the lowered warm threshold (stock FASTCHG_TEMP_RANGE_WARM, :1457-1466)
+        // refuses any entry at or above limits::warmFullBar until removal.
+        if (f.battery.known && profile && profile->entryGates &&
+            limits::shellTemp(profile, f.battery.temp) >= limits::warmBar(profile, limits::WarmLowered))
+            r.warm |= limits::WarmLowered | limits::WarmFull;
         r.tail = r.tailServed = true;
         r.tailOff = false;
         r.tailKind = r.kind;
@@ -336,6 +360,7 @@ private:
     void withdraw(uint64_t now) {
         PumpRoute &r = supply.pump;
         if (!r.open) return;
+        r.usedMs += now - r.openedAt;
         r.open = false;
         r.closing = true;
         r.closingAt = now;
@@ -365,6 +390,7 @@ private:
         PumpRoute &r = supply.pump;
         r = {};
         r.blocked = old.blocked;
+        r.usedMs = old.usedMs; r.expired = old.expired; r.warm = old.warm;
         r.backoff = old.backoff; r.failures = old.failures; r.retryAt = old.retryAt;
         r.detected = old.detected; r.detectedAt = old.detectedAt;
         // ... and its retry, also from 9 V where only a reason brings the pump back.
@@ -377,6 +403,25 @@ private:
     // The cell side lets the pump start or keep running (can_probe).
     bool pumpCellOk(const Facts &f) const {
         return cell.phase != Cell::Full && !cell.disable && !cell.timeLimited && !held && !f.stop && !f.inputSuspend;
+    }
+    // A pump session may open (or a handshake re-enter): a known, qualified cell (OPLUS gauge auth == 1 and
+    // hmac == 1; also for SUPERVOOC, whose unqualified cell is otherwise left to the buck's non-standard limits
+    // only after the session), the pump's time on this attachment not spent, and the project's entry gates with
+    // this plug-in's warm state.
+    bool fastEntry(const Facts &f, limits::Kind kind) const {
+        return f.battery.known && f.battery.qualified && !supply.pump.expired &&
+            limits::entry(profile, kind, f.battery.capacity, f.battery.temp, f.battery.mv, supply.pump.warm) ==
+            limits::None;
+    }
+    // While a session runs the cell supervisor stands aside (supervise() is not called): the session is withdrawn
+    // once the cell is no longer known or qualified or the pump's time budget is spent. The pump session ends
+    // itself at the cell OVP, outside the curve's temperatures and at its full; the entry gates stay entry gates.
+    // Runs online whether or not the USB fields are known.
+    void pumpGuard(const Facts &f, uint64_t now) {
+        PumpRoute &r = supply.pump;
+        const uint64_t budget = profile ? profile->pumpBudgetMs : 0;
+        if (budget && r.usedMs + (r.open ? now - r.openedAt : 0) >= budget) r.expired = true;
+        if (r.open && (!profile || r.expired || !f.battery.known || !f.battery.qualified)) withdraw(now);
     }
     // The driver and the cell supervisor permit a raised input.
     bool raiseAllowed(const Facts &f) const {
@@ -437,6 +482,8 @@ private:
         const bool unmeasured = (st.ready || st.ppsReady) && !reported &&
             (!pumpWant.online || now < gateAt + PumpRoute::openMs);
         const bool canProbe = dedicated && pumpCellOk(f) && !st.blocked;
+        // canProbe keeps an open SUPERVOOC session; admit opens one (and reserves its retry).
+        const bool admit = canProbe && fastEntry(f, limits::Svooc);
         if (fresh && st.delivering) {
             if (svooc) { r.svooc.deliveredNow(now); r.failures = 0; r.backoff = false; r.svooc.restore = false; }
             else { r.pps.slots.deliveredNow(now); r.pps.slots.restore = false; }
@@ -450,8 +497,8 @@ private:
         const bool stable = (supply.raisedPath() && supply.risen(f)) || (fresh && st.delivering);
         if (stable && !r.stableSeen) { r.stableSeen = true; r.stableSince = now; }
         const bool ppsOk = ppsApdo && st.ppsReady && !st.blocked && !r.blocked && !st.exhausted && !r.tail &&
-            pumpCellOk(f) && raiseAllowed(f) && ppsCellOk(f);
-        if (!canProbe || r.tail) r.reserved = false;
+            pumpCellOk(f) && raiseAllowed(f) && ppsCellOk(f) && fastEntry(f, limits::Pps);
+        if (!admit || r.tail) r.reserved = false;
         else if (stable && !r.reserved && !r.closing && !(r.open && svooc) && st.ready && !r.blocked &&
                  (r.once || r.evidence || r.svooc.delivered) && r.svooc.take(now, r.stableSince)) {
             r.once = false;
@@ -499,20 +546,20 @@ private:
             supply.path == Supply::Base && !supply.suspended &&
             !supply.pdoTouched && !supply.qcTouched && !supply.iclTouched &&
             f.usb.vbusUV >= PumpRoute::idleMinUV && f.usb.vbusUV <= PumpRoute::idleMaxUV;
-        const bool idle = canProbe && quiet;
+        const bool idle = admit && quiet;
         const bool allowed = st.ready && !r.blocked && (r.reserved || !r.backoff || now >= r.retryAt);
         // PPS in its retry slot, or where SUPERVOOC will not run, at once at
         // 5 V; after a PPS session that failed, the fixed contract first
         // where it can take over (pps_cp_rearm_ms is 0: no other hold-off).
         const bool fixedFirst = r.pps.fellBack && s.fixedUA && now >= supply.backoffUntil && f.usb.iclUA &&
             raiseAllowed(f);
-        const bool ppsMay = ppsOk && !r.reserved && (r.pps.reserved || (!(allowed && canProbe) && !fixedFirst));
+        const bool ppsMay = ppsOk && !r.reserved && (r.pps.reserved || (!(allowed && admit) && !fixedFirst));
         const bool ppsIdle = ppsMay && quiet;
         // Within the same 3 s, a pump that may start once the cell side holds
         // its plan keeps the source at 5 V: 9 V would only delay it.
         if (!ppsMay || ppsIdle || supply.path != Supply::Base) r.pps.waiting = false;
         else if (!r.pps.waiting) { r.pps.waiting = true; r.pps.waitSince = now; }
-        pumpFirst = unmeasured || (allowed && !r.tail && canProbe && now < gateAt + PumpRoute::openMs &&
+        pumpFirst = unmeasured || (allowed && !r.tail && admit && now < gateAt + PumpRoute::openMs &&
             supply.path == Supply::Base && !idle) || (r.pps.waiting && now < r.pps.waitSince + PumpRoute::openMs);
         if (r.reserved && !idle && now < r.reserveUntil) return;
         if (idle && allowed && !r.pps.reserved) { openSession(PumpWant::Svooc, s, now); return; }
@@ -669,7 +716,7 @@ private:
         else if (r.tail) why = Supply::PumpDone;
         else if (r.blocked) why = Supply::PumpFaulted;
         else if (f.pump.blocked) why = Supply::PumpBlocked;
-        else if (!pumpCellOk(f)) why = Supply::CellGate;
+        else if (!pumpCellOk(f) || !fastEntry(f, limits::Svooc)) why = Supply::CellGate;
         else if (r.backoff && !r.evidence) why = Supply::PumpDeclined;
         else if (r.backoff || r.reserved) why = Supply::PumpBackoff;
     }
@@ -687,7 +734,7 @@ private:
         else if (f.pump.blocked) why = Supply::PumpBlocked;
         else if (!ppsApdo) why = Supply::NoApdo;
         else if (f.pump.exhausted) why = Supply::PpsExhausted;
-        else if (!pumpCellOk(f) || !ppsCellOk(f)) why = Supply::CellGate;
+        else if (!pumpCellOk(f) || !ppsCellOk(f) || !fastEntry(f, limits::Pps)) why = Supply::CellGate;
         else why = Supply::PumpBackoff;
     }
 
@@ -749,7 +796,12 @@ private:
         // (buck_release) and restore the input votes.
         if (!attachmentEnded) nextAttachment(now);
         attachmentEnded = true;
+        const PumpRoute kept = supply.pump;
         supply.unplug();
+        // The pump's time budget belongs to the plug: VBUS gone with the plug still detected keeps it (see decide).
+        if (f.usb.cidKnown && f.usb.cid) {
+            supply.pump.usedMs = kept.usedMs; supply.pump.expired = kept.expired; supply.pump.warm = kept.warm;
+        }
         if (cell.phase == Cell::Off) return false;
         releasing = true;
         releaseEnable = cell.phase != Cell::Full && !cell.overVoltage &&
@@ -793,7 +845,12 @@ private:
         cell.recharged = false;
         // The firmware's own charge timers can end a charge the AP wants:
         // the enable is off until the next sample, then on again.
-        if (cell.stalled(sample, !cell.disable && !cell.timeLimited && !held, now)) stallOff = true;
+        // The project may cap the re-arms that brought no sustained recovery (limits::stallRearmsFor): a stall
+        // cannot tell a timer stop from a thermal one. A load stall that recovered does not count, one stall
+        // episode leaves one strike, and the ADSP timeout after the last re-arm (sleep included) allows one more.
+        if (cell.stalled(sample, !cell.disable && !cell.timeLimited && !held, now, stallRearms, now + sleptMs))
+            stallOff = true;
+        cell.recovery(sample, now);
     }
 
     // qcom_battmgr_buck_apply.

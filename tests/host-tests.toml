@@ -332,6 +332,11 @@ paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol drivers/soc/power/tests/charge.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-limits"
+paths = ["drivers/soc/power/ChargeLimits.h", "drivers/soc/power/tests/limits.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/limits.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "power-reserve"
 paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/tests/reserve.cpp"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp -o $OUT/t && $OUT/t"

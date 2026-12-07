@@ -447,6 +447,8 @@ static void telemetry(uint64_t clock) {
     }
     put("BackoffMS", m.supply.backoffUntil > clock ? m.supply.backoffUntil - clock : 0);
     put("Rearms", m.cell.rearms);
+    put("StallStrikes", m.cell.stallStrikes);
+    put("PumpWarm", m.supply.pump.warm);
     put("PumpOpenTimeouts", m.pumpOpenTimeouts);
     put("PumpCloseTimeouts", m.pumpCloseTimeouts);
     put("PPSRevertRefusals", m.ppsRevertRefusals);
@@ -719,7 +721,7 @@ static void worker(void *, wait_result_t) {
                 uint64_t slept = wokeAt - sleepStart;
                 if (session.deadline) session.deadline += slept;
                 asleep += slept;
-                session.model.wake();
+                session.model.wake(slept);
                 PianoChargeContract &c = session.contract;
                 if (c.sent_ms) c.sent_ms += slept;
                 if (c.command_ms) c.command_ms += slept;
@@ -754,6 +756,14 @@ static bool start(IOService *service) {
     session.model.maxInputUA = ERHAI_PD_INPUT_MAX_UA;
     session.model.pumpSourceUA = ERHAI_PUMP_SOURCE_5V_UA;
     session.model.otgBoostMa = ERHAI_OTG_BOOST_MA;
+    // The project's fast-path limits; an unknown project or OPD2415 variant gets no pump session (the buck still
+    // charges).
+    session.model.profile = limits::forProject(ERHAI_PROJECT_ID, ERHAI_STOCK_VARIANT);
+    // The buck's stall re-arm cap is per project, also without a declared variant.
+    session.model.stallRearms = limits::stallRearmsFor(ERHAI_PROJECT_ID);
+    number("ChargeProject", ERHAI_PROJECT_ID);
+    number("ChargeVariant", ERHAI_STOCK_VARIANT);
+    flag("FastPathLimits", session.model.profile != nullptr);
     flag("ChargerServiceReady", false); flag("TelemetryValid", false); flag("PMICChannelUp", false);
     thread_t th;
     if (kernel_thread_start(worker, nullptr, &th) != KERN_SUCCESS) {

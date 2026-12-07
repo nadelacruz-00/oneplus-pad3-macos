@@ -39,6 +39,12 @@ struct Cell {
     // stalled()
     bool stallTiming = false, timeLimited = false;
     unsigned stallRetries = 0, rearms = 0;
+    // Re-arms since the cell last took current for recoverMs in all (the project's cap counts these), that time and
+    // the last sample it was counted at. A stall episode runs from its first re-arm until the cell takes current
+    // again; it leaves one strike (episodeBase + 1). rearmWall: the last re-arm on the clock that runs in sleep.
+    unsigned stallStrikes = 0, episodeBase = 0;
+    bool stallEpisode = false;
+    uint64_t recoveredMs = 0, recoveryAt = 0, rearmWall = 0;
     uint64_t stallSince = 0, chargeSince = 0;
 
     static int ageMv(int cycles) {
@@ -228,11 +234,20 @@ struct Cell {
     // firmware charging heartbeats (30 s each) while charging is wanted below
     // the full threshold and inside the firmware JEITA window (0..55 C,
     // regions 2..7). Repeated cycles in one stall back off up to 16 minutes.
+    // With a cap (limits::stallRearmsFor), a re-arm is due only while the
+    // strikes are below it, or once timeoutMs passed since the last re-arm on
+    // the clock that runs in sleep (wall): the ADSP timer runs while the AP
+    // sleeps, and if the re-arm restarted it (assumed, not verified), no
+    // timer stop can come sooner. Either way a stop waits at most timeoutMs.
+    // A continuous stop that a re-arm does not end is re-armed cap times,
+    // then once per timeoutMs. The stall is still timed while capped.
     static constexpr int stallMa = 50;
     static constexpr uint64_t stallMs = 60000;
     static constexpr unsigned stallMaxShift = 4;
+    // adsp_dtb /sw/core/pmic/battman/platform_cfg chg-done-timer-ms = <0x1ac7780>.
+    static constexpr uint64_t timeoutMs = 28080000;
 
-    bool stalled(const CellSample &s, bool enabled, uint64_t now) {
+    bool stalled(const CellSample &s, bool enabled, uint64_t now, unsigned cap, uint64_t wall) {
         const unsigned shift = stallRetries < stallMaxShift ? stallRetries : stallMaxShift;
         if (!enabled || disable || timeLimited || (phase != Normal && phase != FfcFast) ||
             tempRegion < 2 || tempRegion > 7 || s.mv >= cutoffMv || s.ma > stallMa) {
@@ -246,10 +261,34 @@ struct Cell {
             return false;
         }
         if (now < stallSince + (stallMs << shift)) return false;
+        if (cap && stallStrikes >= cap && wall < rearmWall + timeoutMs) return false;
         stallTiming = false;
         stallRetries++;
         rearms++;
+        if (!stallEpisode) { stallEpisode = true; episodeBase = stallStrikes; }
+        stallStrikes++;
+        rearmWall = wall;
+        recoveredMs = 0;
         return true;
+    }
+
+    // A re-arm counts against the cap until the cell took more than stallMa for recoverMs in all since the last
+    // re-arm: a stall under load that recovered, or a timer stop that the re-arm ended, gives its strike back, also
+    // when the load dips the current between samples. Only sampled charge current counts (each sample at most
+    // recoverStepMs, so the time of a pump session or a gap between samples does not); a hold, a stop or a
+    // temperature region outside 2..7 adds nothing. The first sample with charge current ends a stall episode: its
+    // re-arms leave one strike.
+    static constexpr uint64_t recoverMs = 30 * 60000, recoverStepMs = 60000;
+    void recovery(const CellSample &s, uint64_t now) {
+        const uint64_t step = recoveryAt && now > recoveryAt ? now - recoveryAt : 0;
+        recoveryAt = now;
+        if (s.ma <= stallMa) return;
+        if (stallEpisode) {
+            stallEpisode = false;
+            if (stallStrikes > episodeBase + 1) stallStrikes = episodeBase + 1;
+        }
+        recoveredMs += step < recoverStepMs ? step : recoverStepMs;
+        if (recoveredMs >= recoverMs) { stallStrikes = 0; recoveredMs = 0; }
     }
 
     // The vendor AP charger's ceiling on one charge (oplus_chg_comm.c
