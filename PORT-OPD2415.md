@@ -7,9 +7,11 @@ This repository is an **unofficial, independent port** of
 It is kept separate from upstream: please report problems with this port here, not upstream.
 
 > **Status: experimental.** Gate A (read-only RAM installer inspect) passes on an OPD2415: the model
-> check passes, `oplusboot.prjname=24976` and the GPT geometry are confirmed on the device. macOS has
-> not booted on an OPD2415 yet (Gate B pending). Installing erases the tablet. Do not use it on a device
-> you are not prepared to recover over EDL.
+> check passes, `oplusboot.prjname=24976` and the GPT geometry are confirmed on the device. Gate B
+> passes: the diagnostic XNU kernel boots from RAM on the OPD2415 bootloader (display, RAM, thermal,
+> keyboard and audio drivers start). Gate C passes: the read-only install plan is complete. macOS has not
+> been installed on an OPD2415 yet. Installing erases the tablet. Do not use it on a device you are not
+> prepared to recover over EDL.
 
 ## Why a port is possible
 
@@ -35,7 +37,12 @@ The other pinned stock firmware is identical or build drift. `gen80000_zap.mbn` 
    configures its serial gadget; the `lab:` init change reopens the port instead of letting init exit
    (which panicked the kernel).
 2. **Gate B:** `fastboot boot` of the diagnostic `boot.img`: XNU must start on the OPD2415 bootloader. Nothing is written.
-3. **Gate C:** a dry-run install prints only `PLAN` lines.
+   Passed: XNU ran the full 300 s and reset itself. The diagnostic image has no `native-ufs-root=1`, so the UFS
+   host is never brought up and `ErhaiAdsp` reports `error 6` (ENXIO) for `modem:adsp_dtb`; that is expected
+   there. The OPD2415 modem image has the `image/adsp_dtb.*` and `image/adsp.*` files the driver expects.
+3. **Gate C:** a dry-run install prints only `PLAN` lines. Passed with `--lab-preview-slot-b` and
+   `--lab-preview-foreign-gpt` (lab only, read-only install plan): the lab tablet runs slot B and carries a
+   third-party Ubuntu GPT after partition 14. Both flags are refused with `--erase-android`.
 
 Upstream's installer requires active **slot A**. Make sure slot A carries the same OPD2415 firmware as slot B
 before installing. Never flash an OxygenOS build at or above 16.0.3.500 (anti-rollback).
