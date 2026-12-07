@@ -32,6 +32,7 @@ from layout import (
     Partition,
     Table,
     commands,
+    foreign,
     need,
     parse,
     plan,
@@ -63,6 +64,13 @@ TRIAL_BOOT_ARGS = f'piano-reset-after={TRIAL_RESET_SECONDS}'
 # Derived from TRIAL_RESET_SECONDS plus the 120 s RAM-session reconnect ceiling: measured pre-XNU boot
 # (ABL + UEFI + 3 s multi-OS menu + DarwinBoot) is ~20 s and warm reset into the RAM installer is <25 s.
 TRIAL_RECONNECT_SECONDS = TRIAL_RESET_SECONDS + 120
+# LAB ONLY (lab/opd2415): written to the backup directory just before restore-android loads a saved third-party
+# GPT, removed when that restore completes. Without it, a live third-party GPT means no restore is in progress.
+LAB_RESTORE_MARKER = 'lab-foreign-restore-in-progress'
+FOREIGN_TRIPLET = ('LAB: a third-party GPT does not prove that boot_a, init_boot_a and vendor_boot_a are stock Android; '
+                   'nothing was written. Supply the original full triplet with --android-backup (for example boot.img, '
+                   'init_boot.img and vendor_boot.img of the installed OTA, named boot_a.img, init_boot_a.img and '
+                   'vendor_boot_a.img)')
 
 
 def decode_sdam_pair(val, inv):
@@ -120,6 +128,8 @@ class Installer:
         self.verified = set()
         self.board_toml = Path(board_toml)
         self.gop_toml = Path(gop_toml)
+        # LAB ONLY: the real (third-party) GPT when self.table holds a stock-userdata view of it.
+        self.lab_real_table = None
 
     def file(self, role):
         entry = self.manifest['files'][role]
@@ -178,6 +188,7 @@ class Installer:
         need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
         self.raw = raw
         self.table = parse(raw)
+        self.lab_real_table = None
         if getattr(self.args, 'lab_inspect_current_gpt', False):
             # LAB ONLY (lab/opd2415): read the identity and memory map from a GPT that is not yet in the
             # install layout. cli() allows this flag with the read-only inspect action only.
@@ -206,8 +217,40 @@ class Installer:
                   ', '.join(f'{p.number}:{p.name}' for p in real.parts[14:]) + ' (read-only plan, no writes)',
                   flush=True)
         else:
-            self.existing = validate(self.table)
-        show(getattr(self, "lab_real_table", self.table))
+            try:
+                self.existing = validate(self.table)
+            except ValueError:
+                if not (getattr(self.args, 'lab_replace_foreign_gpt', False) and
+                        self.args.action in ('install', 'restore-android')):
+                    raise
+                self.replace_foreign_view()
+        show(self.lab_real_table or self.table)
+
+    def replace_foreign_view(self):
+        """LAB ONLY (lab/opd2415), --lab-replace-foreign-gpt: plan (and, with --erase-android, execute) the install
+        over the OPD2415's third-party Ubuntu GPT. layout.foreign() accepts that one shape only; the install plans
+        from a stock-userdata view, deletes every real partition after #14 and keeps #15's unique GUID and flags.
+        Only sessions whose live GPT fails upstream validation get here: after the GPT write, reconnects validate
+        normally. Every active-slot check stays in force. For restore-android, restore_android() decides: it re-runs
+        only a restore of this same saved table that stopped after its GPT load (LAB_RESTORE_MARKER present)."""
+        real = self.table
+        stock, removed = foreign(real)
+        self.existing = 'foreign'
+        self.lab_real_table = real
+        self.table = stock
+        if self.args.action == 'restore-android':
+            print('LAB: the live GPT is the recorded third-party table; restore-android re-runs only a stopped '
+                  'restore of this same saved table', flush=True)
+            return
+        print('LAB: --lab-replace-foreign-gpt: this GPT is not an installer layout. The installation DELETES these '
+              'partitions and everything on them:', flush=True)
+        print('LAB:   #   First LBA     Last LBA            Bytes        GiB  Type GUID                             '
+              'Unique GUID                           Name', flush=True)
+        for p in removed:
+            print(f'LAB: {p.number:3} {p.first:11} {p.last:12} {p.size:16} {p.size / GIB:10.2f}  {p.kind}  '
+                  f'{p.guid}  {p.name}', flush=True)
+        print(f'LAB: {len(removed)} partitions, {sum(p.size for p in removed)} bytes. #1-14 are unchanged; #15 '
+              'is recreated as Android-typed userdata with the same unique GUID.', flush=True)
 
     def inspect(self):
         if self.args.memory_output:
@@ -286,6 +329,8 @@ class Installer:
             source = 'current-stock-layout'
             for name in TRIPLET:
                 os.link(current / (name + '.img'), android / (name + '.img'))
+        elif self.existing == 'foreign':
+            raise ValueError(FOREIGN_TRIPLET)
         elif any(p.name == 'linux_rootfs' for p in self.table.parts):
             source = 'erhai-switch-android-archive'
             self.channel.run('installer-device android-archive')
@@ -304,9 +349,13 @@ class Installer:
         for name in TRIPLET:
             path = android / (name + '.img')
             android_info[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)}
-        save_json(backup / 'backup.json', dict(serial=self.args.serial, disk_guid=self.table.guid,
-                  table_sha256=digest(backup / 'table.txt'), gpt_sha256=digest(backup / 'gpt.bin'),
-                  current=info, android=android_info, android_source=source))
+        record = dict(serial=self.args.serial, disk_guid=self.table.guid,
+                      table_sha256=digest(backup / 'table.txt'), gpt_sha256=digest(backup / 'gpt.bin'),
+                      current=info, android=android_info, android_source=source)
+        if self.existing == 'foreign':
+            # LAB ONLY: table.txt and gpt.bin hold the third-party GPT; restore-android needs the lab flag for it.
+            record['lab_foreign_gpt'] = True
+        save_json(backup / 'backup.json', record)
         return backup
 
     def validate_bundle(self):
@@ -358,7 +407,7 @@ class Installer:
         print('Proposed layout (all Android, Linux and macOS user data will be lost):')
         show(new)
         new.parts = [replace(p, guid=str(uuid.uuid4()).upper()) if not p.guid else p for p in new.parts]
-        cmd = commands(getattr(self, 'lab_real_table', self.table), new)
+        cmd = commands(self.lab_real_table or self.table, new)
         self.preview('installer-device boot-info')
         self.preview_sensor_read()
         self.preview('sgdisk --backup=/run/gpt.bin ' + CFG['disk'])
@@ -371,6 +420,9 @@ class Installer:
             self.preview('copy original host Android triplet -> ' + str(self.work / 'backup/android'))
         elif self.existing == 'stock':
             self.preview('retain current stock triplet -> ' + str(self.work / 'backup/android'))
+        elif self.existing == 'foreign':
+            self.preview('REFUSE before any write: a third-party GPT does not prove a stock triplet; '
+                         'supply --android-backup')
         elif any(p.name == 'linux_rootfs' for p in self.table.parts):
             self.preview('installer-device android-archive')
             for name in TRIPLET:
@@ -410,6 +462,7 @@ class Installer:
         if not self.apply:
             print('Read-only plan. Add --erase-android to execute this destructive installation.')
             return
+        need(self.existing != 'foreign' or self.args.android_backup, FOREIGN_TRIPLET)
         self.verify_files(['root', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         live_sizes = self.boot_info()
@@ -443,7 +496,7 @@ class Installer:
         self.save_state()
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-        original = self.table
+        original = self.lab_real_table or self.table
         self.park_boot()
         need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
         self.channel.run('blockdev --setrw ' + CFG['disk'])
@@ -927,7 +980,35 @@ class Installer:
         need(digest(backup / 'table.txt') == record['table_sha256'] and
              digest(backup / 'gpt.bin') == record['gpt_sha256'], 'GPT backup differs from saved record')
         original = parse((backup / 'table.txt').read_text())
-        validate(original)
+        if record.get('lab_foreign_gpt'):
+            # LAB ONLY: the saved GPT is the third-party table the installation replaced; restore it byte for byte.
+            need(getattr(self.args, 'lab_replace_foreign_gpt', False),
+                 'This backup holds a third-party GPT (lab_foreign_gpt); add --lab-replace-foreign-gpt to restore it')
+            foreign(original)
+        else:
+            validate(original)
+        marker = backup / LAB_RESTORE_MARKER
+        if self.existing == 'foreign':
+            # LAB ONLY: the live GPT is still (or again) the third-party table. Re-run only a stopped restore of
+            # exactly this saved table; anything else would erase #15 userdata of an intact third-party install.
+            need(record.get('lab_foreign_gpt'),
+                 'LAB: the live GPT is a third-party table but this backup was not taken over one; refusing, '
+                 'nothing was written')
+            need(original == self.lab_real_table,
+                 'LAB: the live third-party GPT differs from the table saved in this backup; refusing, nothing was written')
+            need(marker.is_file() and marker.read_text().strip() == record['gpt_sha256'],
+                 f'LAB: the live GPT is the saved third-party table and no restore-android of this backup is in '
+                 f'progress ({marker} is missing). Either an installation stopped before its GPT write (nothing '
+                 f'after #14 was deleted; to undo it, flash {backup}/current/boot_a.img to boot_a) or a restore '
+                 f'already finished. Refusing: restore-android would erase #15 userdata. Nothing was written')
+            data = original.parts[14]
+            print(f'LAB: re-running a stopped restore of the saved third-party GPT. fastboot erase userdata ERASES '
+                  f'#15 userdata (LBA {data.first}-{data.last}, {data.size} bytes, {data.size / GIB:.2f} GiB); the '
+                  'entries of #16-18 are left as they are.', flush=True)
+        if record.get('lab_foreign_gpt'):
+            print('LAB: restoring the saved third-party GPT. Partitions after #15 come back as entries only: the '
+                  'installation may have overwritten their old filesystems; restore them from a host backup.',
+                  flush=True)
         need(original.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
         for name in TRIPLET:
             path = backup / 'android' / (name + '.img')
@@ -949,6 +1030,8 @@ class Installer:
         self.park_boot()
         self.channel.upload(backup / 'gpt.bin', '/run/restore-gpt.bin')
         need(self.channel.run('sha256sum /run/restore-gpt.bin').split()[0] == record['gpt_sha256'], 'GPT transfer mismatch')
+        if record.get('lab_foreign_gpt'):
+            marker.write_text(record['gpt_sha256'] + '\n')
         self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.channel.run('sgdisk --load-backup=/run/restore-gpt.bin ' + CFG['disk'])
         need('No problems found' in self.channel.run('sgdisk --verify ' + CFG['disk']), 'Restored GPT is invalid')
@@ -959,6 +1042,7 @@ class Installer:
             self.fb.run('erase', name)
         for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
             self.fb.flash(name, backup / 'android' / (name + '.img'))
+        marker.unlink(missing_ok=True)
         self.fb.run('reboot')
         print('Original Android boot and saved GPT restored. Complete Android setup again.')
         print('This does not recover erased files or old Linux/macOS filesystems. Keep the bootloader unlocked.')
@@ -989,6 +1073,10 @@ def cli(argv=None):
                    help='LAB ONLY: allow the read-only install plan (no --erase-android) while slot B is active')
     p.add_argument('--lab-preview-foreign-gpt', action='store_true',
                    help='LAB ONLY: read-only install plan over a third-party GPT after #14 (no --erase-android)')
+    p.add_argument('--lab-replace-foreign-gpt', action='store_true',
+                   help='LAB ONLY: install over the OPD2415 third-party Ubuntu GPT (#15 userdata at the stock start, '
+                        'then non-overlapping partitions), deleting every partition after #14; restore-android: '
+                        'accept a backup of that GPT. Needs --android-backup with --erase-android')
     args = p.parse_args(argv)
     if args.action in ('install', 'resume', 'update') and not args.bundle:
         p.error('--bundle is required')
@@ -1002,6 +1090,10 @@ def cli(argv=None):
         p.error('--lab-inspect-slot-b applies to inspect only')
     if args.lab_preview_foreign_gpt and (args.action != 'install' or args.erase_android or args.execute):
         p.error('--lab-preview-foreign-gpt applies to the read-only install plan only (install without --erase-android)')
+    if args.lab_replace_foreign_gpt and args.action not in ('install', 'restore-android'):
+        p.error('--lab-replace-foreign-gpt applies to install and restore-android only')
+    if args.lab_replace_foreign_gpt and (args.lab_preview_foreign_gpt or args.lab_inspect_current_gpt):
+        p.error('--lab-replace-foreign-gpt excludes --lab-preview-foreign-gpt and --lab-inspect-current-gpt')
     if args.lab_preview_slot_b and (args.action != 'install' or args.erase_android or args.execute):
         p.error('--lab-preview-slot-b applies to the read-only install plan only (install without --erase-android)')
     if args.execute and args.action != 'update':
