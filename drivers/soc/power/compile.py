@@ -24,6 +24,11 @@ if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127
 project = toml['installer']['project_id']
 if not project.isdigit():
     raise ValueError('[installer] project_id must be a decimal project id')
+# ChargeLimits.h limits::Variant; absent (OPD2413) or "unknown": no OPD2415 pump session.
+variants = {'unknown': 0, 'maxim': 1, 'bq27541': 2}
+variant = board.get('stock_variant', 'unknown')
+if variant not in variants:
+    raise ValueError('[power] stock_variant must be one of ' + ', '.join(variants))
 (work/'ErhaiPowerBoard.h').write_text(
     '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
     f'#define ERHAI_PMIC_CHANNEL {json.dumps(board["glink_channel"])}\n'
@@ -32,7 +37,8 @@ if not project.isdigit():
     f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}\n'
     f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}\n'
     f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}\n'
-    f'#define ERHAI_PROJECT_ID {int(project)}u\n')
+    f'#define ERHAI_PROJECT_ID {int(project)}u\n'
+    f'#define ERHAI_STOCK_VARIANT {variants[variant]}u\n')
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiPower',
     [here/'ErhaiPower.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',

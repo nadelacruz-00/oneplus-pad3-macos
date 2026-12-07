@@ -157,6 +157,11 @@ struct ChargeModel {
             else if (!holdSince) detaching = false;    // back, with its tail
         }
         ppsCaps(f, s);
+        // ... and the plug detection gone while offline ends it.
+        if (!online && f.usb.known && f.usb.cidKnown && !f.usb.cid) {
+            supply.pump.usedMs = 0;
+            supply.pump.expired = false;
+        }
         if (hold) { publish(now); return {}; }
         if (f.battery.known)
             held = validLimit(f.limit) && f.limit && f.limit < kLimitMax &&
@@ -774,7 +779,10 @@ private:
         // (buck_release) and restore the input votes.
         if (!attachmentEnded) nextAttachment(now);
         attachmentEnded = true;
+        const PumpRoute kept = supply.pump;
         supply.unplug();
+        // The pump's time budget belongs to the plug: VBUS gone with the plug still detected keeps it (see decide).
+        if (f.usb.cidKnown && f.usb.cid) { supply.pump.usedMs = kept.usedMs; supply.pump.expired = kept.expired; }
         if (cell.phase == Cell::Off) return false;
         releasing = true;
         releaseEnable = cell.phase != Cell::Full && !cell.overVoltage &&

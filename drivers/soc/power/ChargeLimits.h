@@ -131,10 +131,18 @@ static constexpr Profile kOpd2415 = {
     2,
 };
 
+// Which family of the OPD2415 overlays the tablet runs (boards/erhai/board.toml [power] stock_variant): 03/12/15 carry
+// maxim_gauge, 07/08/14 (EU) an external bq27541 gauge, external_gauge_support on the pump node and other PPS power.
+// Their SUPERVOOC values are the same, but the review makes identifying it a precondition for pump charging
+// (charging-verify.md P2, P8): undeclared, OPD2415 gets no pump session of either kind.
+enum Variant : unsigned { VariantUnknown = 0, VariantMaxim = 1, VariantBq27541 = 2 };
+
 // The profile of a project (oplus,project-id, boards/erhai/board.toml [installer] project_id, which the installer
-// checks against oplusboot.prjname); nullptr: unknown, no pump.
-constexpr const Profile *forProject(unsigned project) {
-    return project == 24926 ? &kOpd2413 : project == 24976 ? &kOpd2415 : nullptr;
+// checks against oplusboot.prjname) and its declared variant; nullptr: no pump session. OPD2413 has no variant.
+constexpr const Profile *forProject(unsigned project, unsigned variant) {
+    return project == 24926 ? &kOpd2413
+        : project == 24976 && (variant == VariantMaxim || variant == VariantBq27541) ? &kOpd2415
+        : nullptr;
 }
 
 enum Kind : uint8_t { Svooc, Pps };

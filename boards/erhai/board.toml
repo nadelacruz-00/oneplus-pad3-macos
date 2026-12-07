@@ -242,6 +242,10 @@ fixed_pd_mv = 9000
 fixed_pd_max_input_ua = 3000000
 # Input limit at 5 V for a charger known to speak SUPERVOOC (stock input-power-mw, 10 W).
 pump_source_5v_input_ua = 2000000
+# OPD2415 stock overlay family, for the charge pump limits (drivers/soc/power/ChargeLimits.h): "maxim" (dtbo 03/12/15,
+# maxim_gauge) or "bq27541" (07/08/14, EU). "unknown" keeps both pumps off, buck charging only, until it is identified
+# on the device (charging-verify.md P8). OPD2413 (project 24926) ignores it.
+stock_variant = "unknown"
 # 5 V OTG boost current limit on the USB-C connector (OTG_BOOST_CURRENT_MA in qcom_battmgr.c at erhai-v0.12.2); 0 disables OTG source mode.
 otg_boost_ma = 1250
 glink_channel = "PMIC_RTR_ADSP_APPS"

@@ -75,12 +75,20 @@ where only the inactive slot's modem partition exists, the driver retries and th
 `[installer] project_id` in `boards/erhai/board.toml` selects them. It is the value the installer checks against
 `oplusboot.prjname`. A project without a profile gets no pump session; the buck still charges.
 
+OPD2415 also needs `[power] stock_variant`: `"maxim"` (stock overlays 03/12/15) or `"bq27541"` (07/08/14, EU). It ships
+as `"unknown"`, which keeps both pumps off (no SUPERVOOC, no PPS, buck only). Change it only after the variant and
+the gauge's `auth == 1 && hmac == 1` have been confirmed on the tablet.
+
 - OPD2413 (24926) keeps the upstream behaviour.
-- OPD2415 (24976) adds the stock entry gates of the OTA dtbo:
+- OPD2415 (24976) with a declared variant adds the stock entry gates of the OTA dtbo:
   - no fast entry below 0 C or above 50.0 C;
   - none above 90 % SOC;
   - none above 44.0 C at 55 % SOC or more, or at 4000 mV or more;
   - none below 3600 mV.
+
+  The gates apply at every SUPERVOOC handshake, the pump's own re-handshakes included. One of these happens when the
+  battery crosses 44.0 C, so a session ends there (pumps off, buck charging) if the warm gate applies. It opens again
+  after cooling.
 - OPD2415 also adds the shell-temperature current gears, driven by the battery temperature plus 1.0 C, because the
   port reads no shell sensor.
 - PPS is off on OPD2415 until its PPS power class (33 W or 55 W) is known.
@@ -89,7 +97,9 @@ where only the inactive slot's modem partition exists, the driver retries and th
 Both projects share two limits:
 - A pump session needs a qualified cell (gauge auth and hmac both 1), and a session whose cell stops being known or
   qualified is withdrawn.
-- One attachment's pump time is bounded at 45 minutes, all sessions together.
+- One attachment's pump time is bounded at 45 minutes, all sessions together. The budget is kept while the plug is
+  still detected, even across a loss of VBUS, and starts again only after the plug is removed. This also applies to
+  OPD2413.
 
 The evidence, the unresolved units and the tests are in the lab's `charging-verify.md`.
 

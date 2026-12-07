@@ -688,8 +688,17 @@ int main() {
         s.f.usb.online = false; s.f.usb.vbusUV = 200000; s.run(1200, 400);
         s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.run(600000, 1000);
         assert(s.m.pumpWant.attachment != attachment && s.m.supply.pump.expired && !s.m.pumpWant.session);
-        // Removal (no VBUS, no plug for over 3 s), then a new attachment: a new budget.
-        s.f.usb.cid = 0; s.f.usb.online = false; s.f.usb.vbusUV = 0; s.f.port.connected = false; s.run(12000, 1000);
+        // VBUS gone for longer than a reset (8 s) with the plug still detected: a removal for the cell, not for the
+        // budget; VBUS back, still no session.
+        s.f.usb.online = false; s.f.usb.vbusUV = 0; s.run(8000, 1000);
+        assert(!s.m.online && s.m.supply.pump.expired);
+        s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.run(120000, 1000);
+        assert(s.m.online && s.m.supply.pump.expired && !s.m.pumpWant.session);
+        // Removal: VBUS goes first (the plug still detected, the budget kept), then the plug while offline: a new
+        // budget for the next attachment.
+        s.f.usb.online = false; s.f.usb.vbusUV = 0; s.run(8000, 1000);
+        assert(!s.m.online && s.m.supply.pump.expired);
+        s.f.usb.cid = 0; s.f.port.connected = false; s.run(4000, 1000);
         assert(!s.m.online && !s.m.supply.pump.expired && s.m.supply.pump.usedMs == 0);
         s.f.pump = {}; s.f.pump.ready = true; s.f.pump.seen = s.m.pumpWant.sequence;
         s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.f.port.connected = true; s.run(4000, 1000);
@@ -712,7 +721,9 @@ int main() {
                 if (!s.m.pumpWant.session) assert(s.m.supply.reason == Supply::CellGate && s.lastEnable() == 1);
             }
     }
-    { // P1: the entry gates are not exit conditions: past 90 % or into the warm band the session runs to its end.
+    { // P1: the model never withdraws a session on an entry gate: past 90 % or into the warm band it stays open.
+      // (The pump session itself checks the gates again at each handshake, its own re-handshakes included:
+      // session.cpp entryGates, seam warm2415.)
         Sim s; s.m.profile = &limits::kOpd2415; s.brick(); s.f.battery.capacity = 8900; s.tick(1000);
         assert(s.m.pumpWant.session);
         s.f.pump.responded = s.f.pump.delivering = true; s.tick(1000);
@@ -748,5 +759,5 @@ int main() {
          "pump sessions, retries, protections, buck tail, source reset, guessed sources, close and open timeouts, stale reports, "
          "QC detection, rise and failure, PPS entry, requests, buck, 3 A and 5 A sources, revert and hand-over, retry slot, "
          "refusals, exhausted, close timeout, SUPERVOOC first, removal, fast-path limits: qualified cell, withdrawal, time "
-         "budget, OPD2415 entry gates, gates not exits, OPD2415 without PPS, no profile, stall re-arm cap");
+         "budget, OPD2415 entry gates, no withdrawal on a gate, OPD2415 without PPS, no profile, stall re-arm cap");
 }

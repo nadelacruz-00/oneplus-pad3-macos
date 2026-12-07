@@ -754,9 +754,11 @@ static bool start(IOService *service) {
     session.model.maxInputUA = ERHAI_PD_INPUT_MAX_UA;
     session.model.pumpSourceUA = ERHAI_PUMP_SOURCE_5V_UA;
     session.model.otgBoostMa = ERHAI_OTG_BOOST_MA;
-    // The project's fast-path limits; an unknown project gets no pump session (the buck still charges).
-    session.model.profile = limits::forProject(ERHAI_PROJECT_ID);
+    // The project's fast-path limits; an unknown project or OPD2415 variant gets no pump session (the buck still
+    // charges).
+    session.model.profile = limits::forProject(ERHAI_PROJECT_ID, ERHAI_STOCK_VARIANT);
     number("ChargeProject", ERHAI_PROJECT_ID);
+    number("ChargeVariant", ERHAI_STOCK_VARIANT);
     flag("FastPathLimits", session.model.profile != nullptr);
     flag("ChargerServiceReady", false); flag("TelemetryValid", false); flag("PMICChannelUp", false);
     thread_t th;

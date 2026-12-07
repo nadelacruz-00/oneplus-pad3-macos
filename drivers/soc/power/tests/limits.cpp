@@ -23,9 +23,12 @@ static bool walk(const GearTable &t, std::initializer_list<std::pair<int, unsign
 }
 
 int main() {
-    // The project table: the ids the installer checks against oplusboot.prjname; any other id has no pump.
-    assert(forProject(24926) == &kOpd2413 && forProject(24976) == &kOpd2415);
-    assert(!forProject(0) && !forProject(24924) && !forProject(24974));
+    // The project table: the ids the installer checks against oplusboot.prjname; any other id has no pump. OPD2415
+    // has a profile only with a declared variant (board.toml [power] stock_variant); OPD2413 has none to declare.
+    for (unsigned v : {0u, 1u, 2u, 3u}) assert(forProject(24926, v) == &kOpd2413);
+    assert(!forProject(24976, VariantUnknown) && !forProject(24976, 3));
+    assert(forProject(24976, VariantMaxim) == &kOpd2415 && forProject(24976, VariantBq27541) == &kOpd2415);
+    assert(!forProject(0, 1) && !forProject(24924, 1) && !forProject(24974, 1));
 
     // No profile: no entry of either kind.
     assert(entry(nullptr, Svooc, 5000, 250, 4000) == NoProfile && entry(nullptr, Pps, 5000, 250, 4000) == NoProfile);

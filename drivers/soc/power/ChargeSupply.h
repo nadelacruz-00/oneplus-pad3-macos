@@ -71,7 +71,8 @@ struct PumpRoute {
     bool evidence = false;            // the source answered SVOOC during this attachment
     bool blocked = false;             // a protection ended the pump path, both profiles, until removal
     // The pump's time on this attachment (both profiles, closed sessions) and its end: once the board's budget is
-    // spent no session opens until removal; like blocked, kept across a source's reset.
+    // spent no session opens until removal; like blocked, kept across a source's reset, and by the model also across
+    // a longer loss of VBUS while the plug is still detected.
     uint64_t usedMs = 0;
     bool expired = false;
     bool backoff = false;
