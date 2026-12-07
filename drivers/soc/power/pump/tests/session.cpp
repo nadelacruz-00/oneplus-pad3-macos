@@ -618,6 +618,25 @@ void config() {
         Input in;
         assert(!s.step(in).status.ready);
     }
+    // The shipped OPD2415 without a declared variant (no profile): after the failed probe, a wanted session of
+    // either kind, an interrupt and a suspend still touch no chip and route no D+/D-.
+    for (const PumpWant::Kind kind : {PumpWant::Svooc, PumpWant::Pps}) {
+        Session s(Sim::hardware(&sim), {4850000, 4500000, nullptr});
+        sim.log.clear(); sim.routed = false;
+        assert(!s.probe(true, true));
+        Input in;
+        in.want.online = in.want.session = true; in.want.attachment = 1; in.want.kind = kind;
+        in.want.buckSampled = true; in.want.buckUA = 0;
+        in.gauge = {true, 50, 250, 3900, 0, 0};
+        for (int i = 0; i < 100; i++) {
+            sim.now += 100;
+            const PumpStatus st = s.step(in).status;
+            assert(!st.ready && !st.ppsReady && !st.delivering && !st.needsBuckOff);
+        }
+        s.irq(sim.now);
+        s.suspend();
+        assert(sim.log.empty() && !sim.routed);
+    }
     for (const Session::Config &c : {Session::Config{3500000, 1200000, p}, Session::Config{5075000, 5700000, p}}) {
         Session s(Sim::hardware(&sim), c);
         assert(s.probe(true, true));

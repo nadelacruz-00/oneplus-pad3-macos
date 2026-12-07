@@ -182,6 +182,9 @@ public:
     // D+/D- switch wait for that step(), and no frame is handled until it ran.
     // Nothing touches the chips while a stop is pending: during its fence (as in Linux) and until step() finished it.
     bool irq(uint64_t arrivedMs) {
+        // A session without a valid configuration (no project profile included) never touches a chip; its driver
+        // does not arm the interrupt either.
+        if (!configOk_) return false;
         now_ = hw_.nowMs(hw_.ctx);
         immediate_ = false;
         if (!stopping_) {

@@ -704,6 +704,24 @@ int main() {
         s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.f.port.connected = true; s.run(4000, 1000);
         assert(s.m.pumpWant.session);
     }
+    { // P3: a session still delivering when VBUS goes counts too: after the adapter's 1.2 s reset and after an 8 s
+      // loss with the plug detected, the next session gets only what is left of the 45 min.
+        for (const unsigned lossMs : {1200u, 8000u}) {
+            Sim s; s.brick(); s.tick(1000); assert(s.m.pumpWant.session);
+            s.f.pump.responded = s.f.pump.delivering = true; s.run(40 * 60000);
+            assert(s.m.pumpWant.session && !s.m.supply.pump.usedMs);
+            s.f.pump.delivering = false; s.f.usb.cidKnown = true; s.f.usb.cid = 1;
+            s.f.usb.online = false; s.f.usb.vbusUV = 0; s.run(lossMs, 400);
+            assert(s.m.supply.pump.usedMs >= 40 * 60000 && !s.m.supply.pump.expired);
+            s.f.pump = {}; s.f.pump.ready = true; s.f.pump.seen = s.m.pumpWant.sequence;
+            s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.run(4000, 1000);
+            assert(s.m.pumpWant.session && s.m.supply.pump.usedMs >= 40 * 60000);
+            s.f.pump.responded = s.f.pump.delivering = true; s.run(4 * 60000); assert(s.m.pumpWant.session);
+            s.run(2 * 60000);
+            assert(!s.m.pumpWant.session && s.m.supply.pump.expired);
+            assert(s.m.supply.pump.usedMs < limits::kPumpBudgetMs + 5000);
+        }
+    }
     { // P1 (OPD2415): the entry gates at their boundaries (temperature 0..50.0 C, SOC up to 90.00 %, above 44.0 C
       // SOC below 55 % and the cell below 4000 mV, not below 3600 mV). OPD2413 opens in every case.
         struct Case { int temp; unsigned soc; int mv; bool open; };
