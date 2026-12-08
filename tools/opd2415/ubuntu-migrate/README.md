@@ -179,6 +179,7 @@ default UKI, delete the test `.efi`, and check that rEFInd's default entry did n
     rootfs has no such module). The port's boot image arms the Gunyah watchdog (30 s bark / 32 s bite) and UniXNU
     hands off with it running, so this kernel would be reset about 32 s after every UniXNU boot. `check` reports it
     as a WIPE item. Needs a kernel with `CONFIG_GUNYAH_WATCHDOG=y` (themojoman rebuild or request) before the wipe.
+    How to build it on the tablet: [WATCHDOG-KERNEL.md](WATCHDOG-KERNEL.md) (done in the lab on 2026-12-08).
   - If Ubuntu does not come up under UniXNU, macOS is unaffected, but Ubuntu needs a different boot
     (`type="efi"` UKI entry, PLAN.md 5.5) or kernel work.
 - **The SDAM read at 0xbc may be UNVERIFIED** (sysfs window). If the kernel's nvmem core refused a cell

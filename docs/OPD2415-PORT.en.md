@@ -120,12 +120,73 @@ To reach Ubuntu while slot A is active and not installed yet, boot the old boot 
 
 1. Copy the kit to the tablet, after `tools/opd2415/ubuntu-migrate/tools/snapshot-port.sh` has generated its `port/` folder. exFAT drops the executable bit, so start the scripts with `python3`.
 2. `sudo python3 ./erhai-migrate check` (read-only). It must say `READY to apply`. Its `WIPE` items name what must be fixed before the install.
-3. **[writes to tablet]** A kernel with `CONFIG_GUNYAH_WATCHDOG=y`. UniXNU hands off with the Gunyah watchdog armed (30 s bark, 32 s bite); a kernel without the driver resets about 32 s after every UniXNU boot. The lab built TheMojoMan's 7.3.6 kernel from the same source and configuration plus that option, installed it with `dpkg -i`, and kept the previous `.deb` and UKI for rollback. The built-in driver stops the watchdog during probe. `sudo python3 /usr/lib/erhai-migrate/erhai-uefi kconfig` must print `=y`.
+3. **[writes to tablet]** A kernel with `CONFIG_GUNYAH_WATCHDOG=y`. UniXNU hands off with the Gunyah watchdog armed (30 s bark, 32 s bite); a kernel without the driver resets about 32 s after every UniXNU boot. The lab built TheMojoMan's 7.3.6 kernel from the same source and configuration plus that option, installed it with `dpkg -i`, and kept the previous `.deb` and UKI for rollback. The built-in driver stops the watchdog during probe. `sudo python3 /usr/lib/erhai-migrate/erhai-uefi kconfig` must print `=y`. The build, check, install and rollback steps are in [WATCHDOG-KERNEL.md](../tools/opd2415/ubuntu-migrate/WATCHDOG-KERNEL.md).
 4. **[writes to tablet]** `sudo python3 ./erhai-migrate apply`. It publishes `/boot/erhai -> erhai.a` with `vmlinuz` (uncompressed EFI-stub Image), `dtb`, an empty `initrd.img` and `cmdline` (`root=PARTLABEL=linux_rootfs ...`), moves the DTB's RTC offset cell from SDAM2 0x50 (the Stage 0 mailbox) to 0xbc (`board.toml [rtc] sdam_offset`, shared with macOS), switches `/` in `/etc/fstab` to `UUID=`, installs `boot-switch` with guarded systemd units and kernel and dpkg hooks, and writes `/etc/erhai-migrate/identity.env`. Every changed file is backed up first, and `revert` undoes everything. Copy `identity.env` to the SSD.
 5. Restart Ubuntu as above (`sudo reboot bootloader`, then `fastboot boot boot_b.img`) and check `findmnt / /home`.
-6. **[writes to tablet]** Rehearsal (required): build a test UKI from the published set with the RTC writers masked (the `ukify build` command in the kit README), boot it once with Wi-Fi off (pick it in rEFInd after `fastboot boot boot_b.img`), and run `sudo python3 ./erhai-migrate verify-sdam`. It must report `ZERO` for 0xbc..0xbf. Then restart into the normal entry the same way, delete the test UKI, and check that `sudo python3 ./erhai-migrate status` says `READY`.
+6. **[writes to tablet]** Rehearsal (required): build a test UKI from the published set with the RTC writers masked (the `ukify build` command in the kit README), boot it once with Wi-Fi off (pick it in rEFInd after `fastboot boot boot_b.img`), and run `sudo python3 ./erhai-migrate verify-sdam`. It must report `ZERO` for 0xbc..0xbf. Then restart into the normal entry the same way, delete the test UKI, and check that `sudo python3 ./erhai-migrate status` says `READY`. See the rehearsal notes below.
 7. Final backup, per [UBUNTU-BACKUP.md](../tools/opd2415/ubuntu-migrate/UBUNTU-BACKUP.md) §4: inventory and GPT backup, close applications, then `rootfs.tar.zst` and `home.tar.zst` with `--xattrs --acls --numeric-owner --one-file-system`, `esp.img`, and a `SHA256SUMS` file. The root archive must contain `/boot/erhai*` and `/etc/erhai-migrate/identity.env`.
 8. Second copy on the computer (§5): copy the folder from the SSD, then `sha256sum -c SHA256SUMS` and `zstd -t` on both archives. Install only after this copy is verified.
+
+### Lab notes from the Ubuntu migration (2026-12-08)
+
+**`check` before the kernel change.** The first `check` gave `READY to apply` with 0 blockers and two `WIPE` items:
+the Gunyah watchdog (fixed by the rebuilt kernel) and `target 0xbc..0xbf is not verified: short read at 0xbc`.
+
+**SDAM2 read through sysfs.** `/sys/bus/nvmem/devices/spmi_sdam1/nvmem` is only 128 bytes, so a read at 0xbc
+through that file gets 0 bytes. In `drivers/nvmem/qcom-spmi-sdam.c` the valid window is
+`SDAM_MEM_START` (0x40) to 0x40 + size - 1 (0xbf), but `sdam_config.size` is only the size (128). The rehearsal
+showed that this does not block the moved cell: the kernel creates `cells/rtc-offset@bc,0`, reads it, and
+`rtc-pm8xxx` registers `rtc0`. `verify-sdam` reads through that cell. Writes to 0xbc were not tested before the
+install, because the rehearsal masks every RTC writer.
+
+**Rehearsal without network.** The rehearsal boot has Wi-Fi off, so a networked assistant cannot run in it. Put
+the checks in one script and save the output to a file, then read the file after the normal reboot:
+
+```sh
+cd <kit dir>
+{ cat /proc/cmdline; nmcli -t radio wifi
+  systemctl is-enabled erhai-rtc-sync.service erhai-rtc-sync.timer systemd-timesyncd.service
+  python3 ./erhai-migrate verify-sdam; echo "verify-sdam exit=$?"
+  ls -l /sys/class/rtc/; date; dmesg | grep -i -e nvmem -e rtc -e sdam
+  python3 ./erhai-migrate status; echo "status exit=$?"
+} 2>&1 | sudo tee rehearsal.log        # run the block as root
+```
+
+Lab result: `verify-sdam` gave `ZERO` (`00000000` through `cells/rtc-offset@bc,0`), and `status` gave
+`READY for the final backup and the wipe: yes`. Expected side effects:
+- The masked units show `masked-runtime`.
+- The clock starts at 1970. The new offset cell is empty and there is no NTP, so the system time is the raw RTC
+  count. On the first networked boot from the published set, NTP sets the time and the kernel writes the offset
+  to 0xbc.
+- Ubuntu 26.04 has no `hwclock` (exit 127). `ls /sys/class/rtc/` and `dmesg` give the same information.
+
+**rEFInd default.** The lab `refind.conf` has no `default_selection`, so rEFInd starts the last booted entry. After
+the rehearsal, boot the normal UKI once before you delete the test UKI. Then the default does not move.
+
+**Partition #15 `userdata` in the final backup.** On the lab tablet, #15 had no file system signature (`blkid` and
+`wipefs -n` were empty). Samples of 1 MiB blocks showed incompressible data in some places (0-2 GiB, 6 GiB,
+15 GiB, 20 GiB, 32 GiB) and zeros in the rest. This is old Android userdata with device-bound encryption. It cannot
+be read or restored, so it was not archived. The finding was written to `NOTES.txt`. Commands (read-only):
+
+```sh
+D=/dev/disk/by-partlabel/userdata
+sudo wipefs -n $D
+for off in 0 1024 4096 16384 65536; do
+  echo "MiB $off: $(sudo dd if=$D bs=1M skip=$off count=1 status=none | tr -d '\0' | wc -c) non-zero bytes"
+done
+```
+
+**Quiesce.** Stop Waydroid before the archives (`waydroid session stop`, then
+`sudo systemctl stop waydroid-container`), and close Steam.
+
+**Archive results.** `rootfs.tar.zst` 6.8 GB in about 1 minute, `home.tar.zst` 87.9 GB in about 8 minutes, to a
+USB SSD with exFAT. GNU tar exit code 1 means only "file changed as we read it". In the lab it was
+`./var/lib/lxcfs` (a FUSE mount point) and `./<user>` (the home directory of the running session). Both are
+harmless. `Cannot flistxattr: Operation not supported` warnings are on special files and are also harmless.
+
+**Size of `/home`.** `linux_data` is 174726316032 bytes (approximately 162.7 GiB). Compare it with the used space
+of `/home` (`lsblk -b -o NAME,FSUSED`) before the archive. On the lab tablet `/home` used 156.6 GB, so the margin
+was only approximately 18 GB.
 
 ## Install and recovery
 
