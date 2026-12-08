@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # OnePlus Pad 3 (OPD2415) bring-up
 
-This page records how the OnePlus Pad 3 (OPD2415, board `erhai`, OnePlus project 24976) was brought from a tablet running stock firmware on slot B with a third-party Ubuntu dual boot to the `linux-macos` layout of this port. It is written so that the same steps can be repeated. The differences from the Pad 2 Pro, the status of the port and the credits are in [PORT-OPD2415.md](../PORT-OPD2415.md). The general procedure, which this page does not repeat, is in [installation](INSTALL.en.md).
+This page records how the OnePlus Pad 3 (OPD2415, board `erhai`, OnePlus project 24976) was brought from a tablet running stock firmware on slot B with a third-party Ubuntu dual boot to the `linux-macos` layout of this port. It is written so that the same steps can be repeated. The differences from the Pad 2 Pro and the credits are in [PORT-OPD2415.md](../PORT-OPD2415.md); its status note was written before the install described here. The general procedure, which this page does not repeat, is in [installation](INSTALL.en.md).
 
 > [!CAUTION]
 > This is a lab procedure for one tablet, not a supported installation. It erases the tablet, writes the slot A boot chain (xbl, tz, abl and others) and changes GPT attributes. A mistake in the boot chain can leave a tablet that only EDL can recover. Read the whole page before you start, keep the backups listed below, and check every value against your own tablet: numbers on this page are the lab tablet's.
@@ -43,7 +43,7 @@ The OPD2415 helper scripts are in [tools/opd2415/](../tools/opd2415/):
 
 ## Slot A alignment
 
-The installer supports only active slot A, and writes `boot_a`. On the lab tablet slot A held older firmware than slot B: 30 of the A/B pairs (besides `boot` and `recovery`) differed from the 16.0.1.302 payload. Slot B matched the OTA exactly. Slot A was therefore made byte-identical to slot B before switching.
+Gates A, B and C (see [Gates](#gates)) first passed read-only from slot B, before any of the writes below. The installer supports only active slot A, and writes `boot_a`. On the lab tablet slot A held older firmware than slot B: 30 of the A/B pairs (besides `boot` and `recovery`) differed from the 16.0.1.302 payload. Slot B matched the OTA exactly. Slot A was therefore made byte-identical to slot B before switching.
 
 | Partitions | How | Why |
 | --- | --- | --- |
@@ -82,10 +82,10 @@ Before the switch:
 2. **[writes to tablet]** Park the RAM installer in `boot_a`: `fastboot -s <SN> flash boot_a <bundle>/installer.img`. It fills the partition and carries an AVB footer. Read `boot_a` back from the RAM installer: its sha256 must equal `installer.img`. Any later normal boot of slot A now starts only the read-only RAM installer, which returns to fastboot after its 900 s session, never stock Android over the wrong `super` metadata.
 3. Prepare the rollback: [slot-b-remark.md](../tools/opd2415/slot-b-remark.md), and the retry-budget rule in [Boot path and retry count](#boot-path-and-retry-count).
 
-Then:
+Then **[writes to tablet]** switch the slot (`--set-active` rewrites GPT type GUIDs and attributes on every LUN):
 
 ```sh
-fastboot -s <SN> --set-active=a        # [writes to tablet]: GPT type GUIDs and attributes on every LUN
+fastboot -s <SN> --set-active=a
 fastboot -s <SN> reboot bootloader     # never a plain reboot here
 fastboot -s <SN> getvar current-slot   # a
 fastboot -s <SN> getvar slot-successful:a; fastboot -s <SN> getvar slot-retry-count:a
@@ -116,14 +116,14 @@ No write happens until all three gates pass. Each boots the RAM installer or a k
 
 The install deletes partitions 15-18, Ubuntu included. Ubuntu is prepared first, so that the same root file system boots from the UniXNU menu's `type="linux"` entry after a file-level restore onto `linux_rootfs` and `linux_data`. The kit and its full description are in [tools/opd2415/ubuntu-migrate/](../tools/opd2415/ubuntu-migrate/README.md).
 
-To reach Ubuntu while slot A is active and not installed yet, boot the old boot image without changing the slot (see [Boot path and retry count](#boot-path-and-retry-count)).
+To reach Ubuntu while slot A is active and not installed yet, boot the old boot image without changing the slot: from Ubuntu `sudo reboot bootloader`, then `fastboot -s <SN> boot boot_b.img`. Wherever the kit README says "reboot through rEFInd", restart this way; a normal reboot lands in the parked RAM installer and uses up a slot-A retry (see [Boot path and retry count](#boot-path-and-retry-count)).
 
 1. Copy the kit to the tablet, after `tools/opd2415/ubuntu-migrate/tools/snapshot-port.sh` has generated its `port/` folder. exFAT drops the executable bit, so start the scripts with `python3`.
 2. `sudo python3 ./erhai-migrate check` (read-only). It must say `READY to apply`. Its `WIPE` items name what must be fixed before the install.
 3. **[writes to tablet]** A kernel with `CONFIG_GUNYAH_WATCHDOG=y`. UniXNU hands off with the Gunyah watchdog armed (30 s bark, 32 s bite); a kernel without the driver resets about 32 s after every UniXNU boot. The lab built TheMojoMan's 7.3.6 kernel from the same source and configuration plus that option, installed it with `dpkg -i`, and kept the previous `.deb` and UKI for rollback. The built-in driver stops the watchdog during probe. `sudo python3 /usr/lib/erhai-migrate/erhai-uefi kconfig` must print `=y`.
 4. **[writes to tablet]** `sudo python3 ./erhai-migrate apply`. It publishes `/boot/erhai -> erhai.a` with `vmlinuz` (uncompressed EFI-stub Image), `dtb`, an empty `initrd.img` and `cmdline` (`root=PARTLABEL=linux_rootfs ...`), moves the DTB's RTC offset cell from SDAM2 0x50 (the Stage 0 mailbox) to 0xbc (`board.toml [rtc] sdam_offset`, shared with macOS), switches `/` in `/etc/fstab` to `UUID=`, installs `boot-switch` with guarded systemd units and kernel and dpkg hooks, and writes `/etc/erhai-migrate/identity.env`. Every changed file is backed up first, and `revert` undoes everything. Copy `identity.env` to the SSD.
-5. Reboot normally through the old boot path and check `findmnt / /home`.
-6. **[writes to tablet]** Rehearsal (required): build a test UKI from the published set with the RTC writers masked (the `ukify build` command in the kit README), boot it once with Wi-Fi off, and run `sudo python3 ./erhai-migrate verify-sdam`. It must report `ZERO` for 0xbc..0xbf. Then boot the normal entry, delete the test UKI, and check that `sudo python3 ./erhai-migrate status` says `READY`.
+5. Restart Ubuntu as above (`sudo reboot bootloader`, then `fastboot boot boot_b.img`) and check `findmnt / /home`.
+6. **[writes to tablet]** Rehearsal (required): build a test UKI from the published set with the RTC writers masked (the `ukify build` command in the kit README), boot it once with Wi-Fi off (pick it in rEFInd after `fastboot boot boot_b.img`), and run `sudo python3 ./erhai-migrate verify-sdam`. It must report `ZERO` for 0xbc..0xbf. Then restart into the normal entry the same way, delete the test UKI, and check that `sudo python3 ./erhai-migrate status` says `READY`.
 7. Final backup, per [UBUNTU-BACKUP.md](../tools/opd2415/ubuntu-migrate/UBUNTU-BACKUP.md) §4: inventory and GPT backup, close applications, then `rootfs.tar.zst` and `home.tar.zst` with `--xattrs --acls --numeric-owner --one-file-system`, `esp.img`, and a `SHA256SUMS` file. The root archive must contain `/boot/erhai*` and `/etc/erhai-migrate/identity.env`.
 8. Second copy on the computer (§5): copy the folder from the SSD, then `sha256sum -c SHA256SUMS` and `zstd -t` on both archives. Install only after this copy is verified.
 
@@ -159,7 +159,9 @@ Keep the whole `--work` directory. The general recovery table is in [installatio
 
 ## Ubuntu restore
 
-After the install, `linux_rootfs` and `linux_data` are empty. What the restore must keep is in [RESTORE.md](../tools/opd2415/ubuntu-migrate/RESTORE.md) §1:
+After the install, `linux_rootfs` and `linux_data` are empty.
+
+Status on the lab tablet: the root image was built with the script below and its sparse round trip verified on the computer. The flash, the first Ubuntu boot under UniXNU and the `/home` restore had not been carried out when this page was written, so the steps after the image build are the prepared procedure, not a record. What the restore must keep is in [RESTORE.md](../tools/opd2415/ubuntu-migrate/RESTORE.md) §1:
 - the file system UUIDs and labels from `identity.env` (`/etc/fstab` mounts by `UUID=`; with a wrong UUID `/home`, which is `nofail`, comes up silently empty);
 - 4096-byte blocks and only the INCOMPAT features that UniXNU's `Ext4Dxe` reads: no `inline_data`, `encrypt`, `casefold`, `ea_inode` or `meta_bg`;
 - a clean file system (Ext4Dxe does not replay a journal);
@@ -178,7 +180,8 @@ img2simg -s <out>/linux_rootfs.img <out>/linux_rootfs.simg
 simg2img <out>/linux_rootfs.simg <out>/roundtrip.img && cmp <out>/linux_rootfs.img <out>/roundtrip.img
 ```
 
-- `mkfs.ext4 -d` carries owners, modes, setuid bits, file capabilities and other xattrs, but **not POSIX ACLs**. On the lab rootfs the journal directory and the tpm2-tss keystore lost theirs. Run `sudo systemd-tmpfiles --create` after the first boot to re-apply them.
+- The script always builds both images. For route 2 below you need only `linux_rootfs.img`: you may stop it once it prints `rootfs built`.
+- `mkfs.ext4 -d` carries owners, modes, setuid bits, file capabilities and other xattrs, but **not POSIX ACLs**. On the lab rootfs the journal directory and the tpm2-tss keystore lost theirs. **[writes to tablet]** Run `sudo systemd-tmpfiles --create` after the first boot to re-apply them.
 - `img2simg -s` makes a sparse image: the lab root image was about 16 GiB of 60.
 - Check the round trip with `simg2img` into a file. It cannot write to a pipe ("lseek failed").
 
@@ -191,7 +194,7 @@ fastboot -s <SN> erase linux_data
 fastboot -s <SN> -S 256M flash linux_data <out>/linux_data.img
 ```
 
-Do not flash anything else, and do not touch `boot_a`. At about 13 MB/s over usbipd, a `/home` of about 157 GB takes 3.5 hours or more.
+Do not flash anything else, and do not touch `boot_a`. At about 13 MB/s over usbipd, a `/home` of about 157 GB takes 3.5 hours or more. After the first boot, **[writes to tablet]** run `sudo systemd-tmpfiles --create`.
 
 **Route 2: flash the root, restore `/home` on the tablet** (faster):
 1. **[writes to tablet]** Flash only `linux_rootfs`, as in route 1.
