@@ -174,6 +174,16 @@ class Installer:
     def wait_ram_session(self, timeout=120):
         if self.channel is None:
             self.channel = Serial(self.args.port, timeout=timeout, serial=self.args.serial)
+        # The ACM port can enumerate before the tablet's shell reads it: a first command written then is lost
+        # and its reply never comes. Replies carry a per-command token, so probe until one is answered.
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self.channel.run('echo ready', timeout=5, quiet=True)
+                break
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('RAM installer shell did not answer on its USB serial') from None
         raw = self.channel.run('installer-device inspect')
         model = re.search(r'^MODEL=(.*)$', raw, re.M)
         cmdline = re.search(r'^CMDLINE=(.*)$', raw, re.M)
