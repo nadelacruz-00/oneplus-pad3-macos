@@ -215,10 +215,10 @@ Before the install, each normal boot of slot A uses one retry. The maximum is 7.
 The install erases the old Ubuntu partitions. To start Ubuntu from the UniXNU menu after the install, prepare it before the install. Use the `erhai-migrate` kit in [tools/opd2415/ubuntu-migrate/](tools/opd2415/ubuntu-migrate/README.md):
 
 1. Run `sudo python3 ./erhai-migrate check`. The output must be `READY to apply`.
-2. Install a kernel with `CONFIG_GUNYAH_WATCHDOG=y`. Without this option, Ubuntu restarts approximately 32 s after each UniXNU boot.
+2. Install a kernel with `CONFIG_GUNYAH_WATCHDOG=y`. Without this option, Ubuntu restarts approximately 32 s after each UniXNU boot. [WATCHDOG-KERNEL.md](tools/opd2415/ubuntu-migrate/WATCHDOG-KERNEL.md) tells how to build it on the tablet.
 3. Run `sudo python3 ./erhai-migrate apply`.
-4. Do the test boot. Then run `verify-sdam`.
-5. Make the final backup: `rootfs.tar.zst`, `home.tar.zst`, `esp.img` and `SHA256SUMS`.
+4. Do the test boot with Wi-Fi off. Then run `verify-sdam`. The result must be `ZERO`.
+5. Make the final backup: `rootfs.tar.zst`, `home.tar.zst`, `esp.img` and `SHA256SUMS`. Before the backup, make sure that `/home` fits in `linux_data` (approximately 162.7 GiB).
 6. Copy the final backup to the computer. Check the copy.
 
 [Ubuntu migration and backup](docs/OPD2415-PORT.en.md#ubuntu-migration-and-backup) gives the details.
