@@ -1,158 +1,279 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 <div align="center">
 
-# Native macOS on the OnePlus Pad 2 Pro
+# Native macOS on the OnePlus Pad 3 (OPD2415)
 
-**Your next Mac doesn't have to be a Mac**
+**An unofficial port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) to the OnePlus Pad 3**
 
-The OnePlus Pad 2 Pro runs macOS directly, with touch, a pressure-sensitive stylus and the magnetic keyboard; the CPU performance of its Snapdragon 8 Elite sits between Apple M2 and M3.
-
-[![release](https://img.shields.io/badge/release-v0.6.1_preview-orange)](CHANGELOG.en.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
-
-[Highlights](#highlights) · [Status](#status) · [Install](#install) · [FAQ](#faq) · [How it works](#how-it-works) · [Sponsor](#sponsor)
+[Status](#status) · [Findings](#findings) · [Before you start](#before-you-start) · [Step by step](#step-by-step) · [Updating](#updating-macos) · [Recovery](#if-something-goes-wrong) · [Credits](#credits)
 
 </div>
 
-> **OnePlus Pad 3 (OPD2415) port.** This is an unofficial, independent port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) to the OnePlus Pad 3. It is experimental, but macOS boots and runs on an OPD2415: version 0.6.3 is installed on the lab tablet, with Ubuntu restored next to it under the UniXNU boot menu. On the Pad 3 the stylus does not work yet and dragging windows runs at about 40 fps; the table below is upstream's, for the Pad 2 Pro. Read [PORT-OPD2415.md](PORT-OPD2415.md) for status, differences and credits; the text below is upstream's README.
+> [!CAUTION]
+> **Experimental. Installing erases the tablet and rewrites its slot A boot chain.** A mistake can leave a tablet that only EDL (Qualcomm emergency download) can recover. This page records what was done on one tablet. Check every value against your own device, and do not start unless you could recover it over EDL.
 
-> **Preview release**: some features are still in development. Installing erases all data on the tablet; back it up first and read the [disclaimer](#disclaimer) at the end.
+macOS 27.3 (the upstream 0.6.3 release) runs natively on a OnePlus Pad 3, next to Ubuntu, both started from the UniXNU boot menu. Almost everything is upstream's work for the Pad 2 Pro (OPD2413). The two tablets share the board ("erhai", Snapdragon 8 Elite SM8750), panel, touch controller, keyboard cover and 512 GB disk. This fork adds what the Pad 3 needs, records what was measured on it, and documents how the lab tablet was brought there.
 
-Currently supports the 512 GB OnePlus Pad 2 Pro (OPD2413), with 12 GB or 16 GB of RAM.
-
-## Highlights
-
-- **Native execution**: the XNU kernel drives the hardware directly, with no virtualization layer; all eight CPU cores are enabled, with performance on par with Linux on the same device.
-- **Flagship performance**: Snapdragon 8 Elite, with CPU performance between Apple M2 and M3; the Adreno 830 GPU provides hardware graphics acceleration.
-- **Touch-enabled macOS**: a 13.2-inch 3.4K touchscreen at 120 Hz. Touchscreen Macs are currently found only in Apple's high-end MacBook Pro.
-- **Exceptional value**: a macOS device with touch and stylus support for the price of a tablet.
-- **Mobile productivity**: the active stylus supports pressure and tilt; the magnetic keyboard cover has an integrated trackpad that works as a native trackpad, with three- and four-finger gestures, suited to development, writing and everyday office work.
-- **Three operating systems**: Android, Ubuntu and macOS can be installed on the same device and switched from the unified boot menu or via `boot-switch`.
-- **Fully open source**: kernel patches, drivers and toolchain are all open source; every external dependency is pinned by version and checksum, and the whole system builds locally from source.
-
-Current limitations are listed under [Status](#status).
-
-Technical details are in the article [“安卓平板移植 macOS：你的下一台 Mac，何必是 Mac？”](https://mp.weixin.qq.com/s/4pZE2k48yLtNTpnrZCMwJA) (in Chinese) on the WeChat official account 熵减矩阵.
-
-Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](https://xhslink.cn/o/7ioJZ8wAado).
+Please report problems with this port in this repository, not upstream. Upstream's own README (feature list, FAQ, how it works) is in [UPSTREAM-README.md](UPSTREAM-README.md).
 
 ## Status
 
-✅ supported　🟡 partially supported　❌ not yet supported
+Measured on the lab tablet (OPD2415, 512 GB, 16 GB RAM) with macOS port 0.6.3, on 2026-12-08.
 
-| Status | Feature | Notes |
+| | Feature | Result on the OnePlus Pad 3 |
 | :---: | --- | --- |
-| ✅ | System | macOS 27.3 developer beta, boots straight to the desktop; runs arm64 apps, including ad-hoc signed ones |
-| ✅ | Performance | All eight CPU cores enabled; about 14.8 GiB usable on the 16 GB model |
-| ✅ | Storage | Installed on the internal storage; data persists across restarts |
-| ✅ | Display and graphics | Adreno 830 hardware acceleration, 120 Hz refresh rate, [five HiDPI scales](docs/hidpi.en.md) |
-| ✅ | Brightness and rotation | Brightness control, native auto-brightness and auto-rotation in all four orientations, with touch following |
-| ✅ | Touchscreen | Native multi-touch: direct finger operation, scrolling with momentum, pinch zoom and multi-finger gestures; shows the on-screen keyboard automatically when the keyboard cover is detached with no external keyboard connected, hides it when reattached, and works on the lock screen and at the login window |
-| ✅ | Stylus | Writing with pressure and tilt; charging the stylus under macOS is not yet supported |
-| ✅ | Keyboard cover | Keyboard with Mac key positions (Command on both sides of the space bar, Option outside it, the magnifier key as fn), media keys, Caps Lock indicator and trackpad |
-| ✅ | Trackpad | The keyboard cover's trackpad works as a native trackpad: tap, drag, secondary click, scrolling with momentum, zoom; three or four fingers switch desktops and open Mission Control; adjustable in the Trackpad pane of System Settings |
-| ✅ | Wi‑Fi | Connects to 5 GHz WPA2 networks from the system Wi‑Fi menu |
-| ✅ | Audio | Playback on six speakers; recording on the two built-in microphones, 48 kHz stereo |
-| ✅ | Battery and charging | Battery level, with low-battery warnings and automatic sleep before the battery runs out; the stock 67 W SUPERVOOC charger and USB PD chargers with PPS charge directly through the two charge pumps, other USB PD and QC chargers at 9 V; charging stops when full, with the charge voltage and current following the cell temperature. A computer's USB port supplies too little power, so the battery still drains |
-| ✅ | Sleep and wake | Wake by power key, opening the keyboard cover or timer; Wi‑Fi reconnects after wake; closing the cover turns the screen off |
-| ✅ | Thermal protection | Reads hardware temperatures and throttles automatically when overheating |
-| 🟡 | Camera | Photos with front and rear cameras through the ErhaiCamera app (fixed focus); video recording is not yet supported and other apps cannot access the cameras |
-| ✅ | Flashlight | Run `piano-torch on` or `piano-torch off` in Terminal |
-| ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the UniXNU boot menu, the menu bar or `boot-switch` |
-| ✅ | Menu bar | Shows CPU, memory, charging protocol and power; restarts into Ubuntu or Android in one click; checks for project updates and shows the release notes |
-| ✅ | USB-C peripherals | External USB devices and docks (keyboards, mice, flash drives), including 5 V OTG power and powered docks |
-| ✅ | Bluetooth | Classic and LE Bluetooth; pairs with keyboards, mice and headphones, and keeps pairings across restarts |
-| ✅ | Video playback | Hardware decoding for H.264, HEVC (8-bit and 10-bit), VP9 and AV1, including 4K, through VideoToolbox; used by default in Safari, and for H.264 video in Chrome 159 or later; Chrome 158 or earlier decodes in software |
-| ❌ | External displays | Video output is not yet supported |
-| ❌ | Deep standby | In development |
-| ❌ | Apple Account, iCloud, App Store | In development |
-| ❌ | Online system updates, FileVault | Not yet supported |
-| ❌ | x86 apps | Only arm64 apps are supported |
+| ✅ | Install | Installed with `tools/install` in the `linux-macos` layout (macOS + Ubuntu) |
+| ✅ | Boot | Stage 0 → UniXNU menu → macOS or Ubuntu |
+| ✅ | Display | 3392×2400 at 120 Hz (vblank measured at 8.33 ms), HiDPI scales |
+| ✅ | Touchscreen, keyboard cover, trackpad | Work as on the Pad 2 Pro |
+| ✅ | Wi‑Fi | Works, using the OPD2415's own `bdwlan.elf` |
+| ✅ | Bluetooth | Works (WCN7860, firmware `BTFW.GANGES`) |
+| ✅ | Charging | Charges through the buck charger. Fast charging (SUPERVOOC/PPS) is deliberately off; see [Findings](#charging) |
+| ✅ | In-place updates | `tools/install update` took the tablet from 0.6.1 to 0.6.3 without touching the system volume or data |
+| ✅ | Ubuntu dual boot | Ubuntu (TheMojoMan's erhai kernel) boots from the UniXNU menu after the install |
+| 🟡 | Window dragging | About 40 fps rather than 120 while dragging windows; the cursor and light redraws run at 120 Hz. See [Findings](#display-and-gpu) |
+| ❌ | Stylus (OnePlus Stylo 2) | No pen input under macOS. The same pen works under Ubuntu. See [Findings](#stylus) |
+| ❌ | Stylus charging | Not supported under macOS (as upstream) |
 
-**Roadmap**: deep standby; Apple Account, iCloud and the App Store; external displays, stylus charging.
+Everything else (audio, sensors, sleep, cameras, video decoding) is upstream's work and is expected to behave as in the [upstream status table](UPSTREAM-README.md#status). It has not been checked item by item on the Pad 3.
 
-## Install
+## Findings
 
-**Requirements**
+### What differs from the Pad 2 Pro
 
-- A OnePlus Pad 2 Pro (OPD2413), 512 GB (12 GB or 16 GB of RAM), with an unlocked bootloader
-- An x86_64 Linux host (at least 8 CPUs) with Docker and about 70 GiB of free disk space; full requirements in [Build](docs/BUILD.en.md)
-- An Apple Account (a free one suffices) to download the Xcode SDKs and the Kernel Debug Kit (KDK) from Apple's developer site; where to place them is described in [Build](docs/BUILD.en.md)
-- A USB-C data cable
-- The source of this repository's [latest release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) (`git clone --branch <release tag>`); the `dev` branch is work in progress, not for installing
+| Item | OPD2413 (upstream) | OPD2415 (this port) | How it was found |
+|---|---|---|---|
+| `oplusboot.prjname` | 24926 | **24976** | Read on the device (Gate A) |
+| GPT `super` last LBA | 3617585 | **3228633** | `OPD2415_EDL.zip:IMAGES/rawprogram0.xml` |
+| `userdata` first LBA | 3617586 | **3228634** | same |
+| Wi‑Fi `bdwlan.elf` | OPD2413 build | **OPD2415 16.0.1.302 (EX01) `odm.img`** | OTA comparison |
+| LUN0 GPT types of `vbmeta_system` / `vbmeta_vendor` with slot A active | upstream values | **reversed** (`FE3AB853-…` on the active slot) | GPT dumps before and after `--set-active=a` |
+| RTC offset in SDAM | n/a | `0xbc` (shared by macOS and Ubuntu) | `boards/erhai/board.toml [rtc]` |
 
-> Installing **erases all data on the tablet** (Android, Linux and macOS). Back it up first.
+The rest of the pinned stock firmware is identical or only build drift. `gen80000_zap.mbn` differs only in its OEM signature. The full list with the charging work and ADSP firmware handling is in [PORT-OPD2415.md](PORT-OPD2415.md).
 
-Put the tablet in fastboot mode and connect it to the host with the cable. `DEVICE_SERIAL` is the serial number shown by `fastboot devices`.
+### Display and GPU
 
-1. **Build the bundle**: `--layout` accepts `macos` (macOS only), `android-macos`, `linux-macos` or `android-linux-macos`.
+- The panel runs at a real **120 Hz**: the display driver's vblank interval is 8.33 ms. A cursor-only trace delivers frames every 8.34 ms (p50).
+- **Dragging a window runs at about 40 fps** (one new frame every 25 ms, three vblanks). Each frame takes about **20 ms of GPU render time** (p50 19.8 ms) with the GPU at 80 % busy.
+- The GPU already runs at its **fused maximum of 1100 MHz** (speed bin 2, `speed-bin 0xe8`). No power profile or thermal limit caps it, so there is no clock headroom to unlock.
+- The cost does **not** scale with pixels: at the 225 % scale (21 % fewer pixels) render time is still 19.9 ms. Reduce Transparency, a still wallpaper and quitting other apps do not help either. It is a fixed per-frame cost in the Metal-on-Adreno path, probably the same on the Pad 2 Pro.
+- Leads for a fix, best first: the GPU's LLCC system-cache slices (only one slice is activated under macOS), SMMU stalls in the paged GPU memory mode, and a fixed extra pass or cross-queue wait per frame.
 
+### Stylus
+
+- The pen is not a Bluetooth device for drawing. The NT36536 touch controller detects it, and the driver publishes it as "NT36536 Active Pen" (`ErhaiStylusHID`).
+- On the Pad 3, `erhai-pen on` turns pen scanning on without error (`ErhaiPenScan = Yes`, `ErhaiPenScanError = No`). But the controller sends **no pen reports at all**: no input and no driver log lines while writing.
+- The pen was fully charged and worked under Ubuntu on the same tablet hours earlier, so the fault is on the macOS side. The driver sends the Pad 2 Pro's pen-scan command (`0x107f`/`0x117f` to register `0x130950`). The Pad 3 and Stylo 2 probably need a different command or pen-protocol setting. The next step is comparing with the NT36536 pen setup in the working Linux driver.
+
+### Charging
+
+`[power] stock_variant` for OPD2415 ships as `"unknown"`. That keeps both charge pumps off: no SUPERVOOC and no PPS. The buck charger still charges. Fast charging stays off until the battery gauge variant and its qualification are confirmed on the tablet. The details and the stock limits that would apply are in [PORT-OPD2415.md](PORT-OPD2415.md#charging-limits).
+
+### Installer fix
+
+Over WSL2 and usbipd, the RAM installer's USB serial port can appear before the tablet's shell reads it, so the first command after a RAM boot was lost and the install stopped with `Serial response timed out`. `wait_ram_session` now probes with `echo ready` until the shell answers.
+
+### How to measure it yourself
+
+The diagnostic commands (frame traces, GPU clock, pen and Bluetooth state) are in [docs/OPD2415-DIAGNOSTICS.md](docs/OPD2415-DIAGNOSTICS.md).
+
+## Before you start
+
+**Never install OxygenOS 16.0.3.500 or later.** It raises the anti-rollback index. **Never use `fastboot --slot all`.**
+
+You need:
+
+| What | Details |
+|---|---|
+| Tablet | OnePlus Pad 3 (OPD2415), 512 GB, **bootloader unlocked**, and `fastboot flashing unlock_critical` done. The lab tablet ran OxygenOS 16.0.1.302 (EX01) |
+| Battery | 80 % or more for the install |
+| Computer | Linux, or Windows 11 with WSL2 (the lab setup). For the build: x86-64 with Docker and KVM, about 200 GB free, 32 GB RAM recommended |
+| Apple files | iPhoneOS SDK from Xcode 26.5, macOS SDK from Xcode 26.1, Kernel Debug Kit 26.5.2 (Apple Developer sign-in required); see [build inputs](docs/BUILD.en.md#inputs) |
+| USB | A USB-C data cable. On WSL2: [usbipd-win](https://github.com/dorssel/usbipd-win) |
+| Backup disk | An external SSD large enough for raw partition dumps plus your Ubuntu `/home` |
+| Stock firmware | The full OTA zip of the build your tablet runs, with its MD5 checked |
+
+Commands below use `<SN>` for your tablet's fastboot serial (`fastboot devices`) and `<bundle>` for the built bundle directory. **Every step marked ⚠️ writes to the tablet.** Everything else is read-only or runs on the computer.
+
+## Step by step
+
+The full lab procedure, with every check and the reason for it, is in [docs/OPD2415-PORT.en.md](docs/OPD2415-PORT.en.md). These steps follow it in order.
+
+### 1. Set up the computer
+
+```sh
+git clone https://github.com/nadelacruz-00/oneplus-pad3-macos.git
+cd oneplus-pad3-macos
+sudo install -m 644 tools/installer/70-onepluspad-2pro-macos-installer.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+```
+
+On WSL2, bind the tablet once in an administrator PowerShell, then attach it whenever it changes mode (fastboot, RAM installer):
+
+```powershell
+usbipd list
+usbipd bind --busid <BUSID>
+usbipd attach --wsl --auto-attach --busid <BUSID>
+```
+
+Put the tablet in **bootloader fastboot**: hold Volume Down + Power from off, or run `sudo reboot bootloader` in Ubuntu. Check that `fastboot devices` lists it.
+
+### 2. Back everything up
+
+Before any write, from Linux on the tablet (read-only) and onto the external SSD, then copy to the computer and verify:
+
+1. A raw dump of every partition of both slots, plus `sgdisk --backup` of every LUN (`sda` to `sdf`), with a `SHA256SUMS` file.
+2. The full OTA zip of the running firmware.
+3. If you have Ubuntu: a file-level backup of it, as in [UBUNTU-BACKUP.md](tools/opd2415/ubuntu-migrate/UBUNTU-BACKUP.md).
+
+### 3. Build the bundle
+
+Put the Apple files in an inputs directory as [BUILD.en.md](docs/BUILD.en.md#inputs) describes. With the tablet in fastboot (the build boots it once from RAM to read its memory map, and writes nothing):
+
+```sh
+tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout linux-macos --serial <SN>
+```
+
+The bundle lands in `/path/to/build/bundle-linux-macos`. The first build takes about an hour or more; later builds reuse the inputs and caches (about 30 minutes for 0.6.3). Use `--layout macos` if you don't want Ubuntu.
+
+### 4. Make slot A match slot B ⚠️
+
+The installer works only on **active slot A**. On the lab tablet, slot A held older firmware than slot B, so 30 partitions of slot A were made byte-identical to slot B:
+- 15 with `fastboot flash <p>_a`, each image zero-padded to the full partition size;
+- 15 critical ones (xbl, tz, abl and others, which ABL refuses to flash) copied with [tools/opd2415/ram-copy-a.py](tools/opd2415/ram-copy-a.py) inside the RAM installer, first with `--dry-run`.
+
+Follow [Slot A alignment](docs/OPD2415-PORT.en.md#slot-a-alignment) exactly. Skip this step only if every slot A partition already matches slot B.
+
+### 5. Switch to slot A ⚠️
+
+1. Keep the slot A boot triplet (`boot_a.img`, `init_boot_a.img`, `vendor_boot_a.img`) from your dumps in one folder, the `--android-backup` folder.
+2. Park the RAM installer in `boot_a`, so that a stray boot of slot A can't start Android on the wrong metadata:
    ```sh
-   tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout macos --serial DEVICE_SERIAL
+   fastboot -s <SN> flash boot_a <bundle>/installer.img
+   ```
+3. Switch, and always go back to the bootloader (never a plain reboot here):
+   ```sh
+   fastboot -s <SN> --set-active=a
+   fastboot -s <SN> reboot bootloader
+   fastboot -s <SN> getvar current-slot          # must print a
+   fastboot -s <SN> getvar slot-retry-count:a
    ```
 
-2. **Install**: without `--erase-android` the installer only previews its actions and writes nothing; once they look right, add the flag to execute. Before writing, the installer backs up the partition table and boot partitions to the host.
+Each normal boot of slot A before the install uses up one retry (7 at most). Keep normal reboots to a minimum; see [Boot path and retry count](docs/OPD2415-PORT.en.md#boot-path-and-retry-count).
 
+### 6. Pass the three gates (read-only)
+
+| Gate | Command | Passes when |
+|---|---|---|
+| A | `python3 tools/install inspect --serial <SN> --bundle <bundle> --lab-inspect-current-gpt` | Model check passes and `oplusboot.prjname=24976` is read |
+| B | `fastboot -s <SN> boot <build>/boot.img` (diagnostic image) | XNU runs about 300 s and resets itself; hold Volume Down so it lands in fastboot |
+| C | `python3 tools/install install --serial <SN> --bundle <bundle> --layout linux-macos --work <new dir> --lab-replace-foreign-gpt --android-backup <dir>` | Only `PLAN` lines, then `Returned to fastboot without issuing storage write commands` |
+
+`--lab-replace-foreign-gpt` accepts only the exact Ubuntu dual-boot GPT recorded for the lab tablet (`LAB_FOREIGN_GPT` in `tools/installer/layout.py`). **On another tablet, read your GPT read-only and update that constant and its test first.** Likewise check LUN0 entries 6–9 against the pins in `boards/erhai/board.toml`.
+
+### 7. Prepare Ubuntu to survive the install (optional) ⚠️
+
+The install deletes the old Ubuntu partitions. To bring Ubuntu back afterwards under the UniXNU menu, prepare it first with the `erhai-migrate` kit in [tools/opd2415/ubuntu-migrate/](tools/opd2415/ubuntu-migrate/README.md):
+1. `sudo python3 ./erhai-migrate check` must say `READY to apply`.
+2. Install a kernel with `CONFIG_GUNYAH_WATCHDOG=y`. Without it, Ubuntu resets about 32 s after every UniXNU boot.
+3. Run `sudo python3 ./erhai-migrate apply`, do the rehearsal boot, and check `verify-sdam`.
+4. Take the final backup (`rootfs.tar.zst`, `home.tar.zst`, `esp.img`, `SHA256SUMS`) and verify a second copy on the computer.
+
+Details are in [Ubuntu migration and backup](docs/OPD2415-PORT.en.md#ubuntu-migration-and-backup). To reach Ubuntu before the install without using a slot A retry: `sudo reboot bootloader` in Ubuntu, then `fastboot -s <SN> boot boot_b.img`.
+
+### 8. Install ⚠️
+
+Slot A active, bootloader fastboot, battery at 80 % or more, Gate C passed on this exact bundle:
+
+```sh
+python3 tools/install install --serial <SN> --bundle <bundle> --layout linux-macos \
+  --work <new private dir> --lab-replace-foreign-gpt \
+  --android-backup <dir with boot_a.img, init_boot_a.img, vendor_boot_a.img> --erase-android
+```
+
+It backs up the GPT and boot triplet to `--work/backup/`, writes the new partition table, flashes the macOS partitions, trial-boots from RAM, and flashes `boot_a` last. Over usbipd most of the time is `macos_root` (about 28 minutes); `macos_data` then sits silent for about 5 minutes while the bootloader erases it.
+
+**If it stops midway**, keep the `--work` folder and go back to fastboot. Then run `resume`, first without and then with `--erase-android`:
+
+```sh
+python3 tools/install resume --serial <SN> --bundle <bundle> --work <same dir>
+python3 tools/install resume --serial <SN> --bundle <bundle> --work <same dir> --erase-android
+```
+
+Then `fastboot -s <SN> reboot`. Pick **macOS** in the UniXNU menu; hold a volume key at power-on to show it.
+
+### 9. Restore Ubuntu (optional) ⚠️
+
+After the install, `linux_rootfs` and `linux_data` are empty. The fast route:
+
+1. On the computer, build the root image from your backup, without root (it needs e2fsprogs 1.47.1+ with libarchive):
    ```sh
-   python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-macos \
-     --layout macos --work /path/to/private-install --erase-android
+   tools/opd2415/build-ubuntu-images.sh <verified backup dir> <out>
+   img2simg -s <out>/linux_rootfs.img <out>/linux_rootfs.simg
    ```
+2. Flash only the root file system (about 20 minutes over usbipd):
+   ```sh
+   fastboot -s <SN> erase linux_rootfs
+   fastboot -s <SN> -S 256M flash linux_rootfs <out>/linux_rootfs.simg
+   fastboot -s <SN> reboot
+   ```
+3. Pick **Ubuntu** in the UniXNU menu. At the login screen press **Ctrl+Alt+F3** and log in on the text console. Don't start the desktop: `/home` is still empty.
+4. Plug in the backup SSD, mount it, and restore `/home` with [restore-home-on-tablet.sh](tools/opd2415/restore-home-on-tablet.sh). Run it once read-only to check, then with `--format`:
+   ```sh
+   lsblk -o NAME,SIZE,FSTYPE,LABEL
+   sudo mkdir -p /mnt/ssd && sudo mount /dev/sdX1 /mnt/ssd
+   sudo bash restore-home-on-tablet.sh /mnt/ssd/<backup folder>
+   sudo bash restore-home-on-tablet.sh /mnt/ssd/<backup folder> --format
+   sudo reboot
+   ```
+5. In Ubuntu, check that `findmnt / /home` shows `linux_rootfs` and `linux_data`, and that `sudo erhai-uefi status` is OK.
 
-3. **First boot**: boots macOS by default (multi-boot layouts display the UniXNU menu; on `macos` only, hold a Volume key at power-on to open the menu). See the [FAQ](docs/FAQ.en.md#what-are-the-default-account-and-password) for the default account and password, and change it after first login.
+### 10. Check macOS
 
-Multi-boot installation, upgrades and restoring Android are covered in [Install, upgrade and recovery](docs/INSTALL.en.md).
+In macOS Terminal:
+```sh
+sysctl -a | grep -i piano_bt        # Bluetooth firmware loaded
+erhai-bench modes                   # 120 Hz modes listed
+```
+Switch between systems from the UniXNU menu, the macOS menu bar app, or `boot-switch` in Ubuntu.
 
-## FAQ
+## Updating macOS
 
-- [Which devices are supported](docs/FAQ.en.md#which-devices-are-supported) (currently 512 GB OPD2413 with 12 GB or 16 GB RAM; the installer verifies model and layout)
-- [Will it erase my data, and can I go back to Android](docs/FAQ.en.md#will-it-erase-my-data-and-can-i-go-back-to-android) (erases all user data; host backups restore stock Android via `tools/install restore-android`)
-- [Why do I have to build it myself instead of downloading it](docs/FAQ.en.md#why-do-i-have-to-build-it-myself-instead-of-downloading-it) (contains Apple files and GPL/APSL-linked code, so build outputs cannot be distributed)
-- [Can I use the App Store and iCloud](docs/FAQ.en.md#can-i-use-the-app-store-and-icloud) (in development; for now, install arm64 apps directly from developers' websites)
-- [How to upgrade](docs/INSTALL.en.md#upgrade) (build a new bundle and run `tools/install update` while keeping user files and settings)
-- [How do I rescue a broken installation](docs/FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact for fastboot, with automatic fallback and resume support)
+Updates replace only the boot files on the ESP: no reinstall, and your files stay. Rebuild the bundle from the new source (step 3), put the tablet in fastboot, then:
 
-More answers are in the [FAQ](docs/FAQ.en.md). To report a problem, open an [issue](../../issues); to contribute, read [CONTRIBUTING](CONTRIBUTING.en.md); for security issues, see [SECURITY](SECURITY.en.md).
+```sh
+python3 tools/install update --serial <SN> --bundle <new bundle> --work <dir>            # read-only plan
+python3 tools/install update --serial <SN> --bundle <new bundle> --work <dir> --execute  # writes the ESP ⚠️
+```
 
-## How it works
+The plan refuses if the new bundle needs a full reinstall (a different system volume or memory map). The previous kernel is kept as `BOOT.PREV.BIN`, and the boot menu falls back to it if the new one fails to boot. 0.6.1 → 0.6.3 changed only `BOOT.BIN` and took under 5 minutes.
 
-On the host, `tools/build` locally assembles Apple's macOS system files with open-source XNU patches, native drivers and the project image, and `tools/install` writes the dedicated macOS partitions over USB. The stock boot chain (XBL → ABL, with Gunyah at EL2) stays untouched; Stage 0 in `boot_a` launches board UEFI and the `UniXNU.efi` menu, which hands off via DarwinBoot to EL1 XNU and native drivers on macOS while coexisting with Android and Ubuntu.
+## If something goes wrong
 
-The drivers follow this device's mainline Linux port, [linux-sm8750](https://github.com/yzddmr6/linux-sm8750); the full boot flow, repository layout and subsystem references are in [Architecture](docs/ARCHITECTURE.en.md).
+- **Back to fastboot:** hold Volume Down + Power, or pick `Fastboot`, the last entry in the UniXNU menu.
+- **Install stopped midway:** see `resume` in [step 8](#8-install-). Keep the `--work` folder.
+- **Slot A retries running low:** read `slot-retry-count:a` in fastboot before normal boots, and stop at 3 or less ([details](docs/OPD2415-PORT.en.md#boot-path-and-retry-count)).
+- **A new Ubuntu kernel doesn't boot:** run `sudo /usr/lib/erhai-migrate/erhai-uefi rollback` from a working Ubuntu.
+- **General recovery** (restoring Android, the GPT backup): see [installation](docs/INSTALL.en.md#installation-stopped-midway).
+- **Last resort:** EDL with the stock firmware package for your build.
 
-## Sponsor
+## Repository layout for this port
 
-Porting macOS to a new mobile platform means implementing kernel patches and device drivers from scratch and debugging them repeatedly on real hardware, which takes substantial effort. This project is developed and maintained independently by its author. If it is useful to you, a donation helps accelerate its development. Entirely voluntary; thank you for your support.
+| Path | What it is |
+|---|---|
+| [PORT-OPD2415.md](PORT-OPD2415.md) | Board differences, bring-up gates, ADSP firmware slot, charging limits |
+| [docs/OPD2415-PORT.en.md](docs/OPD2415-PORT.en.md) | The full lab procedure with every check |
+| [docs/OPD2415-DIAGNOSTICS.md](docs/OPD2415-DIAGNOSTICS.md) | Commands and measured results for display, GPU, stylus and Bluetooth |
+| [tools/opd2415/](tools/opd2415/) | Slot alignment, Ubuntu migration kit, image build and `/home` restore scripts |
+| [UPSTREAM-README.md](UPSTREAM-README.md) | Upstream's README for the Pad 2 Pro |
 
-Thank you to everyone who has donated; see the [sponsor list](SPONSORS.md).
+## Credits
 
-Technical articles are published on the WeChat official account 熵减矩阵.
+The macOS port itself is the work of **[yzddmr6](https://github.com/yzddmr6)** and the upstream contributors, whose full history is kept in this repository: [bigshezhang](https://github.com/bigshezhang), [EnglandLobster](https://github.com/EnglandLobster), leozhang, [xtyxtyx](https://github.com/xtyxtyx), [Jack4A](https://github.com/Jack4A), [linux0922](https://github.com/linux0922) and [wuyi-levard](https://github.com/wuyi-levard). Please consider [sponsoring upstream](SPONSORS.md).
 
-<div align="center">
-<table>
-<tr><th>WeChat tip</th><th>WeChat official account: 熵减矩阵</th></tr>
-<tr>
-<td align="center"><img src="docs/images/sponsor-wechat.png" height="260" alt="WeChat tip code"></td>
-<td align="center"><img src="docs/images/wechat-official-account.png" height="260" alt="WeChat official account: 熵减矩阵"></td>
-</tr>
-</table>
-</div>
+The OPD2415 changes are by [nadelacruz-00](https://github.com/nadelacruz-00), with help from Claude (Anthropic). The Ubuntu side of the dual boot uses TheMojoMan's erhai kernel.
 
-## Acknowledgements
+## License and disclaimer
 
-This project uses code or designs from UniXNU, Leo Zhang's UniXNU-xiaomipad8pro, Droid-VM, Mesa (Turnip), SunUEFI and community ports to several SM8750 devices. Sources and licences in full are in [NOTICE](NOTICE).
-
-## License
-
-Original code is BSD-2-Clause-Patent, XNU patches APSL-2.0, code taken from Linux GPL-2.0-only, Mesa/Turnip patches MIT, project images CC-BY-4.0. The SPDX identifier in each file is authoritative; full texts are in [LICENSES/](LICENSES/), and third-party sources and the bundled stock firmware are described in [NOTICE](NOTICE). This repository publishes source only; build output must not be distributed, see the [FAQ](docs/FAQ.en.md) for why.
-
-## Disclaimer
-
-<details>
-<summary>By downloading, building, installing or using this project you confirm that you have read and agree to these terms (click to expand)</summary>
-
-- This project is an experimental preview provided "as is", without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose and non-infringement.
-- Unlocking the bootloader, repartitioning and installing a third-party system carry risks, including total data loss, an unbootable tablet, a void warranty or other damage. Decide for yourself whether you accept these risks, and back up before installing.
-- In no event shall the authors or contributors be liable for any direct or indirect damage arising from installing or using this project, and no after-sales support is provided.
-- If you do not agree with these terms, do not install.
-- This project is not affiliated with or endorsed by Apple, Qualcomm or OnePlus. macOS is a trademark of Apple Inc. This repository neither contains nor distributes Apple binaries or macOS system files; you obtain the system files from Apple locally, must comply with Apple's software license agreements when using them, and are responsible for confirming that you do.
-
-</details>
+Licensing is unchanged from upstream: see [NOTICE](NOTICE) and [LICENSES/](LICENSES/). Apple files are not distributed: you build the bundle yourself. Bundled stock firmware, including the OPD2415 `bdwlan.elf`, carries a provenance label only and grants no rights. This project is not affiliated with Apple, Qualcomm, OnePlus or the upstream project. You use it at your own risk; read [upstream's disclaimer](UPSTREAM-README.md#disclaimer).

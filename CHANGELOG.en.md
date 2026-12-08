@@ -192,7 +192,7 @@ A fix release for the problems found in daily use on the night 0.1.0 was publish
 
 2026-11-30
 
-The first preview that can be installed and used day to day. Some features are still in development, and it is not yet recommended as your main system; read the [disclaimer](README.md#disclaimer) before use.
+The first preview that can be installed and used day to day. Some features are still in development, and it is not yet recommended as your main system; read the [disclaimer](UPSTREAM-README.md#disclaimer) before use.
 
 ### What it can do
 
@@ -217,4 +217,4 @@ The first preview that can be installed and used day to day. Some features are s
 - The installer supports only the 512 GB model.
 - With dual boot, Ubuntu's kernel package is held at its current version.
 
-Details for each item are in the [status on the front page](README.md).
+Details for each item are in the [status on the front page](UPSTREAM-README.md).

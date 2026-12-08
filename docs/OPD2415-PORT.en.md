@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # OnePlus Pad 3 (OPD2415) bring-up
 
-This page records how the OnePlus Pad 3 (OPD2415, board `erhai`, OnePlus project 24976) was brought from a tablet running stock firmware on slot B with a third-party Ubuntu dual boot to the `linux-macos` layout of this port. It is written so that the same steps can be repeated. The differences from the Pad 2 Pro and the credits are in [PORT-OPD2415.md](../PORT-OPD2415.md); its status note was written before the install described here. The general procedure, which this page does not repeat, is in [installation](INSTALL.en.md).
+This page records how the OnePlus Pad 3 (OPD2415, board `erhai`, OnePlus project 24976) was brought from a tablet running stock firmware on slot B with a third-party Ubuntu dual boot to the `linux-macos` layout of this port. It is written so that the same steps can be repeated. The differences from the Pad 2 Pro and the credits are in [PORT-OPD2415.md](../PORT-OPD2415.md). The general procedure, which this page does not repeat, is in [installation](INSTALL.en.md).
 
 > [!CAUTION]
 > This is a lab procedure for one tablet, not a supported installation. It erases the tablet, writes the slot A boot chain (xbl, tz, abl and others) and changes GPT attributes. A mistake in the boot chain can leave a tablet that only EDL can recover. Read the whole page before you start, keep the backups listed below, and check every value against your own tablet: numbers on this page are the lab tablet's.
@@ -225,7 +225,7 @@ Nothing on the tablet marks slot A successful. ABL takes one retry from slot A o
 
 ## Known issues
 
-- **Bluetooth does not work under macOS on OPD2415.** Under investigation.
+- **The stylus gives no input under macOS on OPD2415**, and dragging windows runs at about 40 fps. See [OPD2415-DIAGNOSTICS.md](OPD2415-DIAGNOSTICS.md). Bluetooth works on 0.6.3.
 - **POSIX ACLs after a root image built with `mkfs.ext4 -d`**: lost (journal directory, tpm2-tss keystore) until `sudo systemd-tmpfiles --create` runs. `restore-home-on-tablet.sh` runs it; on route 1 run it yourself after the first boot.
 - **Fast charging is off.** `stock_variant = "unknown"`, so `limits::forProject()` in `drivers/soc/power/ChargeLimits.h` returns no profile for project 24976. There is no pump session (no SUPERVOOC, no PPS); the buck charger still charges. Change it only after the stock overlay family and the gauge qualification are confirmed on the tablet ([PORT-OPD2415.md](../PORT-OPD2415.md#charging-limits)).
 - **The lab flags fit one tablet.** `LAB_FOREIGN_GPT` and the LUN0 pins are the lab tablet's measured values. Check yours read-only before relying on them.
