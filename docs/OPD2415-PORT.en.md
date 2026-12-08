@@ -161,7 +161,7 @@ Keep the whole `--work` directory. The general recovery table is in [installatio
 
 After the install, `linux_rootfs` and `linux_data` are empty.
 
-Status on the lab tablet: the root image was built with the script below and its sparse round trip verified on the computer. The flash, the first Ubuntu boot under UniXNU and the `/home` restore had not been carried out when this page was written, so the steps after the image build are the prepared procedure, not a record. What the restore must keep is in [RESTORE.md](../tools/opd2415/ubuntu-migrate/RESTORE.md) §1:
+Status on the lab tablet: the root image was built with the script below and its sparse round trip verified on the computer. On 2026-12-08 the sparse image was flashed to `linux_rootfs` (68 chunks, about 20 minutes over usbipd), Ubuntu booted from the UniXNU menu, and `/home` was restored on the tablet from an external SSD with `restore-home-on-tablet.sh` (check mode, then `--format`). The steps below are the procedure that was followed. What the restore must keep is in [RESTORE.md](../tools/opd2415/ubuntu-migrate/RESTORE.md) §1:
 - the file system UUIDs and labels from `identity.env` (`/etc/fstab` mounts by `UUID=`; with a wrong UUID `/home`, which is `nofail`, comes up silently empty);
 - 4096-byte blocks and only the INCOMPAT features that UniXNU's `Ext4Dxe` reads: no `inline_data`, `encrypt`, `casefold`, `ea_inode` or `meta_bg`;
 - a clean file system (Ext4Dxe does not replay a journal);
