@@ -1,0 +1,1144 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# erhai-migrate (OPD2415 Phase 4): publish themojoman's kernel where the port's UniXNU reads it,
+# and keep everything away from the Stage 0 SDAM2 mailbox.
+"""erhai-uefi: UniXNU kernel-set publisher and SDAM2 guard for themojoman's Ubuntu on OPD2415.
+
+Subcommands
+  publish   [--root R] [--kver K] [--force] [--dry-run] [--if-configured] [--hook NAME] [--quiet-unchanged]
+  status    [--root R]
+  rollback  [--root R]   point /boot/erhai at the previous set and hold it (publish --force resumes)
+  rtc-guard --for healthy|rtc-sync [--root R]     (systemd ExecCondition helper; exit 0 = run, 1 = skip)
+  dtb-inspect DTB
+  dtb-move-rtc IN OUT [--to 0xbc]
+  sdam-read [--root R] OFFSET LENGTH        whole-device sysfs file (ends at 0x7f on this tablet)
+  sdam-cell-read [--root R] OFFSET LENGTH   the per-cell sysfs file of a live DT cell at OFFSET
+  kconfig [IMAGE]                           CONFIG_GUNYAH_WATCHDOG of a kernel Image (default: /boot/erhai/vmlinuz)
+
+Where the files go (port v0.6.1 sources, lab/opd2415):
+  * boot/menu/config.py:36,50-53       LINUX_BOOT_DIR = "/boot/erhai"; vmlinuz, initrd.img, dtb, cmdline
+  * bundle-linux-macos/unixnu.toml:25-33 type="linux", volume="linux_rootfs", the same four paths
+  * firmware/ufs-loader/EspVolume.c:116-131  only a Linux-typed partition named exactly linux_rootfs is exposed
+  * tools/boot-switch/linux/stage-uefi-linux:127-158  A/B publish: /boot/erhai -> erhai.a | erhai.b,
+    written to the inactive slot, then an atomic symlink flip, then EXT4_IOC_CHECKPOINT so the
+    journal-less Ext4Dxe sees the files
+  * stage-uefi-linux:52-61             vmlinuz must be an uncompressed arm64 Image with a PE/COFF EFI stub
+  * firmware/boot-manager/BootHandoff.h:318-320 + ErhaiBootBridge.c:327-332  Linux is only listed in the
+    menu (installed-os bitmap) when all four files exist
+
+SDAM2 layout (boards/erhai/board.toml, tools/boot-hook.py):
+  * board.toml:635-641  Stage 0 mailbox 0x50..0x57 (request +0..+1, guard counters +2..+7; handoff.h:71-77)
+  * board.toml:642-643  boot-stage marker 0x70..0x71
+  * board.toml:397-398  s2idle telemetry 0x68..0x6f
+  * board.toml:385-387  [rtc] sdam_offset = 0xbc: the port's own RTC offset cell (4-byte LE "UTC - count",
+                        kernel/patches/.../arm64-keep-a-time-set-in-the-PMIC-RTC-s-offset-cell.patch:148-173)
+  * boot-hook.py:41-42  stock/reserved bytes
+  * board.toml:644-648  sysfs nvmem node: of_node ends in pmic@0/nvram@7100, byte 0x44 == 0x04
+"""
+import argparse
+import fcntl
+import gzip
+import zlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import sys
+import time
+
+# ---- constants (see module docstring for the port citations) -------------------------------------
+BOOT_DIR_REL = "boot/erhai"
+SLOT_FILES = ("vmlinuz", "initrd.img", "dtb", "cmdline")
+EXT4_IOC_CHECKPOINT = 0x4004662B  # stage-uefi-linux:23-24
+
+SDAM_OF_SUFFIX = "pmic@0/nvram@7100"
+SDAM_HEADER_OFFSET = 0x44
+SDAM_HEADER_VALUE = 0x04
+SDAM_DATA_START = 0x40
+MAILBOX = range(0x50, 0x58)
+STAGE_MARKER = range(0x70, 0x72)
+SLEEP_POLL = range(0x68, 0x70)
+REBOOT_REASON = 0x48
+SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
+SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
+PORT_RTC_OFFSET = 0xBC
+RTC_FROM = 0x50
+RTC_LEN = 4
+
+INSTALLED_OS_REL = "proc/device-tree/chosen/erhai,installed-os"
+# Partition names the macOS install (layout linux-macos) creates (port tools/installer/layout.py:26,122-126).
+# Their presence in /sys/class/block/*/uevent means "after the install", whatever booted this kernel.
+POST_INSTALL_PARTNAMES = ("linux_rootfs", "macos_esp")
+MANIFEST_REL = "var/lib/erhai-migrate/manifest.json"
+CONF_REL = "etc/erhai-migrate/uefi.conf"
+STATE_DIR_REL = "var/lib/erhai-migrate"
+STATE_REL = STATE_DIR_REL + "/uefi-state.json"
+FAILED_REL = STATE_DIR_REL + "/PUBLISH-FAILED"
+LOCK_REL = STATE_DIR_REL + "/lock"
+
+# themojoman oneplus-erhai-linux-7.3 postinst (var/lib/dpkg/info/oneplus-erhai-linux-7.3.postinst, step 4)
+# builds its UKI with exactly these arguments after root=PARTLABEL=<label>; also the .cmdline of
+# /boot/7.3.6-b6.efi. The UKI carries no .initrd section.
+THEMOJOMAN_ARGS = ("rootwait rw rootfstype=ext4 fw_devlink=off console=tty0 loglevel=4 clk_ignore_unused "
+                   "pd_ignore_unused panic=30 usbcore.autosuspend=-1 log_buf_len=8M")
+CONF_DEFAULTS = {
+    "ROOT_SPEC": "PARTLABEL=linux_rootfs",
+    "CMDLINE_ARGS": THEMOJOMAN_ARGS,
+    "INITRD": "empty",
+    "RTC_TO": "0xbc",
+    "KVER": "",
+}
+
+
+class Fail(Exception):
+    pass
+
+
+def need(cond, msg):
+    if not cond:
+        raise Fail(msg)
+
+
+def rp(root, rel):
+    return Path(root) / rel.lstrip("/")
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---- flattened device tree (read + same-size in-place edits only) -------------------------------
+FDT_MAGIC = 0xD00DFEED
+
+
+class FdtNode:
+    def __init__(self, path, name, name_off, parent):
+        self.path, self.name, self.name_off, self.parent = path, name, name_off, parent
+        self.props = {}  # name -> (value offset in blob, length)
+        self.children = []
+
+
+class Fdt:
+    def __init__(self, blob):
+        need(len(blob) >= 40, "DTB too short")
+        (magic, total, off_struct, off_strings, _rsv, version, _lc, _cpu, size_strings,
+         size_struct) = struct.unpack_from(">10I", blob, 0)
+        need(magic == FDT_MAGIC, "not a flattened device tree (bad magic)")
+        need(version >= 17 and total <= len(blob), "unsupported or truncated DTB")
+        self.blob = bytearray(blob[:total])
+        self.off_strings, self.size_strings = off_strings, size_strings
+        self.nodes = {}
+        self.order = []
+        pos, end, stack = off_struct, off_struct + size_struct, []
+        while pos < end:
+            (tok,) = struct.unpack_from(">I", self.blob, pos)
+            pos += 4
+            if tok == 1:
+                nul = self.blob.index(b"\0", pos)
+                name = self.blob[pos:nul].decode("ascii")
+                parent = stack[-1] if stack else None
+                path = "/" if parent is None else (parent.path.rstrip("/") + "/" + name)
+                node = FdtNode(path, name, pos, parent)
+                if parent is not None:
+                    parent.children.append(node)
+                need(path not in self.nodes, f"duplicate DT node {path}")
+                self.nodes[path] = node
+                self.order.append(node)
+                stack.append(node)
+                pos = (nul + 1 + 3) & ~3
+            elif tok == 2:
+                need(stack, "unbalanced FDT_END_NODE")
+                stack.pop()
+            elif tok == 3:
+                length, nameoff = struct.unpack_from(">II", self.blob, pos)
+                pos += 8
+                need(stack, "property outside a node")
+                stack[-1].props[self.string(nameoff)] = (pos, length)
+                pos = (pos + length + 3) & ~3
+            elif tok == 4:
+                continue
+            elif tok == 9:
+                break
+            else:
+                raise Fail(f"bad FDT token {tok:#x}")
+        need(not stack, "unterminated DT node")
+
+    def string(self, off):
+        start = self.off_strings + off
+        return self.blob[start:self.blob.index(b"\0", start)].decode("ascii")
+
+    def prop(self, node, name):
+        if name not in node.props:
+            return None
+        off, length = node.props[name]
+        return bytes(self.blob[off:off + length])
+
+    def u32s(self, node, name):
+        raw = self.prop(node, name)
+        if raw is None:
+            return None
+        need(len(raw) % 4 == 0, f"{node.path}:{name} is not a u32 array")
+        return list(struct.unpack(f">{len(raw) // 4}I", raw))
+
+
+def sdam_cells(fdt):
+    """(sdam node, [rtc-offset nodes], [all cell children as (node, off, len)])."""
+    sdams = [n for n in fdt.order if n.path.endswith("/" + SDAM_OF_SUFFIX)]
+    need(len(sdams) == 1, f"expected exactly one DT node ending in {SDAM_OF_SUFFIX}, found {len(sdams)}")
+    sdam = sdams[0]
+    need(fdt.u32s(sdam, "#address-cells") == [1] and fdt.u32s(sdam, "#size-cells") == [1],
+         f"{sdam.path}: expected #address-cells = #size-cells = 1")
+    cells = []
+    for child in sdam.children:
+        reg = fdt.u32s(child, "reg")
+        if reg is not None:
+            need(len(reg) == 2, f"{child.path}: reg must be one <offset length> pair")
+            cells.append((child, reg[0], reg[1]))
+    rtc = [c for c in sdam.children if c.name.split("@")[0] == "rtc-offset"]
+    return sdam, rtc, cells
+
+
+def rtc_consumers(fdt, phandle):
+    out = []
+    for n in fdt.order:
+        cells = fdt.u32s(n, "nvmem-cells") if "nvmem-cells" in n.props else None
+        if not cells or phandle not in cells:
+            continue
+        names = (fdt.prop(n, "nvmem-cell-names") or b"").split(b"\0")
+        idx = cells.index(phandle)
+        if idx < len(names) and names[idx] == b"offset":
+            out.append(n)
+    return out
+
+
+def dtb_inspect(blob):
+    fdt = Fdt(blob)
+    sdam, rtc, cells = sdam_cells(fdt)
+    info = {"sdam": sdam.path, "cells": [{"path": c.path, "offset": o, "length": ln} for c, o, ln in cells],
+            "rtc": None}
+    if len(rtc) == 1:
+        node = rtc[0]
+        reg = fdt.u32s(node, "reg") or []
+        ph = fdt.u32s(node, "phandle")
+        info["rtc"] = {"path": node.path, "offset": reg[0] if reg else None, "length": reg[1] if reg else None,
+                       "phandle": ph[0] if ph else None,
+                       "consumers": [c.path for c in rtc_consumers(fdt, ph[0])] if ph else []}
+    elif rtc:
+        info["rtc_error"] = f"{len(rtc)} rtc-offset nodes"
+    return info
+
+
+def overlaps(a_off, a_len, rng):
+    return any(b in rng for b in range(a_off, a_off + a_len))
+
+
+def dtb_move_rtc(blob, to=PORT_RTC_OFFSET):
+    """Return (new_blob, 'moved'|'already'). Fails closed on any shape other than the two known ones."""
+    # 0x40 + SDAM_SIZE*32 is this kit's reading of SDAM_SIZE (assumption); the port itself only states that
+    # stock DT cells reach 0xa2 and that sm8750-erhai.dts uses rtc-offset@bc (board.toml:386, test_boot_hook.py:406)
+    need(to + RTC_LEN <= SDAM_DATA_START + SDAM_HEADER_VALUE * 32, f"target {to:#x} beyond 0x40 + SDAM_SIZE*32")
+    for name, rng in (("Stage 0 mailbox", MAILBOX), ("boot-stage marker", STAGE_MARKER),
+                      ("s2idle telemetry", SLEEP_POLL), ("reserved/stock SDAM bytes", SDAM_RESERVED)):
+        need(not overlaps(to, RTC_LEN, rng), f"target {to:#x}..{to + RTC_LEN - 1:#x} overlaps the {name}")
+    fdt = Fdt(blob)
+    sdam, rtc, cells = sdam_cells(fdt)
+    need(len(rtc) == 1, f"{sdam.path}: expected exactly one rtc-offset cell, found {len(rtc)}")
+    node = rtc[0]
+    off, length = fdt.u32s(node, "reg")
+    ph = fdt.u32s(node, "phandle")
+    need(ph is not None and len(ph) == 1, f"{node.path}: no phandle")
+    users = rtc_consumers(fdt, ph[0])
+    need(len(users) >= 1, f"{node.path}: no node uses it as nvmem cell \"offset\"")
+    others = [(c, o, ln) for c, o, ln in cells if c is not node]
+
+    def check_others():
+        for c, o, ln in others:
+            need(not overlaps(o, ln, MAILBOX), f"{c.path} ({o:#x}+{ln}) also overlaps the Stage 0 mailbox")
+            need(not overlaps(o, ln, range(to, to + RTC_LEN)), f"{c.path} ({o:#x}+{ln}) overlaps target {to:#x}")
+
+    if (off, length) == (to, RTC_LEN):
+        check_others()
+        return bytes(fdt.blob), "already"
+    need((off, length) == (RTC_FROM, RTC_LEN) and node.name == f"rtc-offset@{RTC_FROM:x}",
+         f"{node.path}: unexpected cell reg <{off:#x} {length:#x}>; only <{RTC_FROM:#x} 4> (move) or "
+         f"<{to:#x} 4> (already moved) are accepted")
+    check_others()
+    new_name = f"rtc-offset@{to:x}"
+    need(len(new_name) == len(node.name), "node rename must keep the name length")
+    out = bytearray(fdt.blob)
+    reg_off, _ = node.props["reg"]
+    struct.pack_into(">I", out, reg_off, to)
+    out[node.name_off:node.name_off + len(new_name)] = new_name.encode("ascii")
+    old_path, new_path = node.path, node.path[: -len(node.name)] + new_name
+    syms = fdt.nodes.get("/__symbols__")
+    if syms is not None:
+        for pname, (voff, vlen) in syms.props.items():
+            if bytes(out[voff:voff + vlen]) == old_path.encode() + b"\0":
+                out[voff:voff + vlen] = new_path.encode() + b"\0"
+    # verify: re-parse, exactly one cell at `to`, same phandle, consumer unchanged, nothing else moved
+    chk = Fdt(bytes(out))
+    _, rtc2, _ = sdam_cells(chk)
+    need(len(rtc2) == 1 and rtc2[0].path == new_path, "post-check: renamed node missing")
+    need(chk.u32s(rtc2[0], "reg") == [to, RTC_LEN] and chk.u32s(rtc2[0], "phandle") == ph,
+         "post-check: reg/phandle mismatch")
+    need([c.path for c in rtc_consumers(chk, ph[0])] == [u.path for u in users], "post-check: consumer changed")
+    diff = sum(1 for a, b in zip(fdt.blob, out) if a != b)
+    need(1 <= diff <= 3 + 2 * (len(syms.props) if syms else 0), f"post-check: {diff} bytes changed")
+    return bytes(out), "moved"
+
+
+# ---- SDAM2 via sysfs nvmem (read-only; mirrors tools/boot-switch/boot-switch.c:333-385) ---------
+def find_sdam_nvmem(root):
+    base = rp(root, "sys/bus/nvmem/devices")
+    found, notes = [], []
+    if not base.is_dir():
+        return None, [f"{base} missing"]
+    for entry in sorted(base.iterdir()):
+        if not entry.name.startswith("spmi_sdam"):
+            continue
+        of = entry / "of_node"
+        try:
+            link = os.readlink(of)
+        except OSError:
+            notes.append(f"{entry.name}: no of_node link")
+            continue
+        if not link.rstrip("/").endswith("/" + SDAM_OF_SUFFIX):
+            continue
+        nv = entry / "nvmem"
+        try:
+            with open(nv, "rb") as fp:
+                hdr = os.pread(fp.fileno(), 1, SDAM_HEADER_OFFSET)
+        except OSError as exc:
+            notes.append(f"{entry.name}: {exc.strerror}")
+            continue
+        if hdr != bytes([SDAM_HEADER_VALUE]):
+            notes.append(f"{entry.name}: header 0x44 = {hdr.hex() or 'EOF'}, expected {SDAM_HEADER_VALUE:02x}")
+            continue
+        found.append(nv)
+    if len(found) != 1:
+        return None, notes + [f"{len(found)} SDAM nvmem nodes ending in {SDAM_OF_SUFFIX} with header 0x04"]
+    return found[0], notes
+
+
+def sdam_read(root, offset, length):
+    """{'device', 'status': ZERO|NONZERO|UNVERIFIED, 'bytes'} -- never treats a short read as zero."""
+    dev, notes = find_sdam_nvmem(root)
+    res = {"device": str(dev) if dev else None, "offset": offset, "length": length, "notes": notes,
+           "bytes": None, "status": "UNVERIFIED"}
+    if dev is None:
+        return res
+    try:
+        with open(dev, "rb") as fp:
+            data, pos = b"", offset
+            while len(data) < length:
+                chunk = os.pread(fp.fileno(), length - len(data), pos)
+                if not chunk:
+                    break
+                data += chunk
+                pos += len(chunk)
+    except OSError as exc:
+        res["notes"].append(f"read {offset:#x}+{length}: {exc.strerror}")
+        return res
+    if len(data) != length:
+        res["notes"].append(f"short read at {offset:#x}: got {len(data)} of {length} bytes")
+        return res
+    res["bytes"] = data.hex()
+    res["status"] = "ZERO" if not any(data) else "NONZERO"
+    return res
+
+
+def sdam_cell_read(root, offset, length):
+    """Read a live nvmem cell through its own sysfs file (Linux >= 6.8 with CONFIG_NVMEM_SYSFS=y:
+    /sys/bus/nvmem/devices/<dev>/cells/<name>@<offset>[,<bit>]). The whole-device file ends at 0x7f on
+    this tablet (board.toml:397,636), but a cell the DT places beyond it is still read through the
+    driver. Only a cell the booted DT defines at OFFSET has such a file. Never treats a short read as zero."""
+    dev, notes = find_sdam_nvmem(root)
+    res = {"device": str(dev) if dev else None, "offset": offset, "length": length, "notes": notes,
+           "bytes": None, "status": "UNVERIFIED", "method": "cell", "cell": None}
+    if dev is None:
+        return res
+    cells = dev.parent / "cells"
+    if not cells.is_dir():
+        res["notes"].append(f"{cells} missing (kernel without nvmem cell sysfs?)")
+        return res
+    pat = re.compile(r"[^@/]+@%x(,0)?" % offset)
+    hits = sorted(c for c in cells.iterdir() if pat.fullmatch(c.name))
+    if len(hits) != 1:
+        res["notes"].append(f"{len(hits)} cell files for offset {offset:#x} in {cells} "
+                            f"(present: {' '.join(sorted(c.name for c in cells.iterdir())) or 'none'})")
+        return res
+    res["cell"] = str(hits[0])
+    try:
+        data = hits[0].read_bytes()
+    except OSError as exc:
+        res["notes"].append(f"read {hits[0]}: {exc.strerror}")
+        return res
+    if len(data) != length:
+        res["notes"].append(f"{hits[0].name}: got {len(data)} bytes, expected {length}")
+        return res
+    res["bytes"] = data.hex()
+    res["status"] = "ZERO" if not any(data) else "NONZERO"
+    return res
+
+
+# ---- kernel configuration (IKCONFIG) ------------------------------------------------------------
+def ikconfig(image):
+    """The kernel .config embedded by CONFIG_IKCONFIG (gzip between IKCFG_ST and IKCFG_ED), or None."""
+    i = image.find(b"IKCFG_ST")
+    if i < 0:
+        return None
+    try:
+        text = zlib.decompressobj(31).decompress(image[i + 8:i + 8 + (8 << 20)])
+    except zlib.error:
+        return None
+    conf = {}
+    for line in text.decode("utf-8", "replace").splitlines():
+        m = re.fullmatch(r"(CONFIG_\w+)=(.*)", line)
+        if m:
+            conf[m.group(1)] = m.group(2)
+        else:
+            m = re.fullmatch(r"# (CONFIG_\w+) is not set", line)
+            if m:
+                conf[m.group(1)] = "n"
+    return conf
+
+
+def gunyah_wdt(image):
+    """'y', 'm', 'n' or 'unknown' (no IKCONFIG). The port's boot image arms the Gunyah watchdog
+    (30 s bark / 32 s bite: tools/boot-build-kc.py:238-241, tools/boot-build-diagnostics.py:18-26,
+    boot/diagnostic/entry.S:14-26), UniXNU only pings it (ErhaiBootBridge.c:170-177, Boot.c:221 right
+    before StartImage) and never disarms it, so a Linux started by UniXNU must feed it itself."""
+    conf = ikconfig(image)
+    if conf is None:
+        return "unknown"
+    return conf.get("CONFIG_GUNYAH_WATCHDOG", "n")
+
+
+# ---- live device tree and boot world (for the ExecCondition guard) ------------------------------
+def live_rtc_cell(root):
+    """((path, offset, length), None) for the one live rtc-offset cell under pmic@0/nvram@7100, else
+    (None, reason). Never raises."""
+    base = rp(root, "proc/device-tree")
+    if not base.is_dir():
+        return None, "no live device tree"
+    hits, errors = [], []
+    for dirpath, dirnames, _files in os.walk(base):
+        p = Path(dirpath)
+        if p.name == "nvram@7100" and p.parent.name == "pmic@0":
+            for d in dirnames:
+                if d.split("@")[0] == "rtc-offset":
+                    try:
+                        raw = (p / d / "reg").read_bytes()
+                    except OSError as exc:
+                        errors.append(f"{p / d}/reg: {exc.strerror}")
+                        continue
+                    if len(raw) == 8:
+                        hits.append((str(p / d), *struct.unpack(">II", raw)))
+                    else:
+                        errors.append(f"{p / d}/reg: {len(raw)} bytes")
+            dirnames[:] = []
+    if len(hits) != 1 or errors:
+        return None, f"{len(hits)} live rtc-offset cells under pmic@0/nvram@7100" + (
+            f" ({'; '.join(errors)})" if errors else "")
+    return hits[0], None
+
+
+def post_install(root):
+    """True when the macOS install has happened: UniXNU booted this kernel (/chosen/erhai,installed-os,
+    set only by the type="linux" FDT transplant, ErhaiBootBridge.c:122), or the GPT has the partitions
+    the installer creates (any boot path, including a type="efi" UKI). Never raises."""
+    try:
+        if rp(root, INSTALLED_OS_REL).exists():
+            return True
+        block = rp(root, "sys/class/block")
+        if block.is_dir():
+            for dev in block.iterdir():
+                try:
+                    text = (dev / "uevent").read_text(errors="replace")
+                except OSError:
+                    continue
+                if any(f"PARTNAME={n}" in text.splitlines() for n in POST_INSTALL_PARTNAMES):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def recorded_gate(root):
+    """The SDAM2 target gate erhai-migrate recorded ('ZERO', 'NONZERO', 'UNVERIFIED' or None)."""
+    try:
+        return (json.loads(rp(root, MANIFEST_REL).read_text(encoding="utf-8")).get("sdam_gate") or {}).get("status")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def rtc_guard(root, who):
+    """(exit code, message): 0 = run the unit, 1 = skip it.
+
+    healthy  (boot-switch clear-attempts writes SDAM2 0x52..0x57, handoff.h:75-77):
+      before the install: always skip -- the rEFInd UKI's RTC offset lives in 0x50..0x53;
+      after the install: skip only if the live cell is positively inside the mailbox; an unknown
+      cell runs it (a skipped healthy pauses Ubuntu after 2 boots, BootHandoff.h:166-186).
+    rtc-sync (only stops the userspace store; the kernel's CONFIG_RTC_SYSTOHC=y still writes the cell):
+      before the install: run (today's behaviour), except in a rehearsal boot of the moved DTB while the
+      0xbc gate is not verified ZERO;
+      after the install: skip, loudly, only if the live cell is positively inside the mailbox.
+    Any internal error runs the unit for rtc-sync and post-install healthy."""
+    post = post_install(root)
+    if who == "healthy":
+        if not post:
+            return 1, ("before the macOS install (no installed-os, no linux_rootfs/macos_esp partition): "
+                       "skip; clear-attempts would overwrite the RTC offset at 0x50..0x53")
+        cell, why = live_rtc_cell(root)
+        if cell is not None and overlaps(cell[1], cell[2], MAILBOX):
+            return 1, (f"ERROR: the live RTC offset cell {cell[1]:#x}+{cell[2]} is inside the Stage 0 mailbox "
+                       "0x50..0x57: this kernel was booted with a DTB other than /boot/erhai/dtb; skip "
+                       "clear-attempts (fix: boot the UniXNU type=\"linux\" entry or a UKI built from /boot/erhai/dtb)")
+        return 0, f"after the install; live RTC cell {f'{cell[1]:#x}+{cell[2]}' if cell else 'unknown (' + why + ')'}: run"
+    if not post:
+        if recorded_gate(root) == "ZERO":
+            return 0, "before the install: run"
+        cell, _ = live_rtc_cell(root)
+        if cell is not None and not overlaps(cell[1], cell[2], MAILBOX):
+            return 1, (f"rehearsal boot (live RTC cell at {cell[1]:#x}) and SDAM2 {cell[1]:#x} is not verified "
+                       "ZERO yet (erhai-migrate verify-sdam): skip the store")
+        return 0, "before the install: run"
+    cell, why = live_rtc_cell(root)
+    if cell is not None and overlaps(cell[1], cell[2], MAILBOX):
+        return 1, (f"ERROR: after the install the live RTC offset cell is {cell[1]:#x}+{cell[2]}, inside the Stage 0 "
+                   "mailbox 0x50..0x57: skip the store. The kernel (CONFIG_RTC_SYSTOHC) still writes it after an "
+                   "NTP sync; boot /boot/erhai/dtb (UniXNU type=\"linux\") instead")
+    return 0, "after the install: run"
+
+
+def cmd_rtc_guard(args):
+    try:
+        code, msg = rtc_guard(args.root, args.for_)
+    except Exception as exc:   # noqa: BLE001 -- an ExecCondition must never fail on an internal error
+        code, msg = 0, f"internal error ({exc!r}); run"
+        if args.for_ == "healthy" and not post_install(args.root):
+            code = 1
+    print(f"erhai-uefi rtc-guard --for {args.for_}: {msg}", file=sys.stderr)
+    return code
+
+
+# ---- configuration and kernel selection --------------------------------------------------------
+def load_conf(root):
+    path = rp(root, CONF_REL)
+    if not path.is_file():
+        return None
+    conf = dict(CONF_DEFAULTS)
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        need("=" in line, f"{path}:{n}: expected KEY=VALUE")
+        key, val = line.split("=", 1)
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        need(key in CONF_DEFAULTS, f"{path}:{n}: unknown key {key}")
+        conf[key] = val
+    need(conf["INITRD"] in ("empty", "dracut"), f"{path}: INITRD must be empty or dracut")
+    need(re.fullmatch(r"(PARTLABEL|PARTUUID)=\S+|/dev/\S+", conf["ROOT_SPEC"]) is not None,
+         f"{path}: ROOT_SPEC must be PARTLABEL=, PARTUUID= or /dev/... (no initramfs resolves UUID=)")
+    need(all(0x20 <= ord(c) < 0x7F for c in conf["CMDLINE_ARGS"]), "CMDLINE_ARGS must be printable ASCII")
+    need(not any(t.startswith("root=") for t in conf["CMDLINE_ARGS"].split()),
+         "CMDLINE_ARGS must not contain root= (set ROOT_SPEC)")
+    conf["RTC_TO"] = int(conf["RTC_TO"], 0)
+    return conf
+
+
+def vkey(s):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
+
+
+def kernel_candidates(root):
+    boot = rp(root, "boot")
+    out = []
+    for f in sorted(boot.glob("vmlinuz-*")):
+        k = f.name[len("vmlinuz-"):]
+        if re.search(r"\.(dpkg-[a-z]+|bak|old|orig|tmp)$|~$", k):
+            continue
+        if f.is_file() and (boot / f"dtb-{k}").is_file():
+            out.append(k)
+    return sorted(out, key=vkey)
+
+
+def modules_dir(root, kver):
+    for rel in (f"usr/lib/modules/{kver}", f"lib/modules/{kver}"):
+        if rp(root, rel).is_dir():
+            return rp(root, rel)
+    return None
+
+
+def select_kernel(root, conf, kver=None):
+    cands = kernel_candidates(root)
+    want = kver or conf.get("KVER") or (cands[-1] if cands else None)
+    need(want is not None, f"no kernel in {rp(root, 'boot')} with both vmlinuz-<kver> and dtb-<kver>")
+    need(want in cands, f"kernel {want}: need {rp(root, 'boot')}/vmlinuz-{want} and dtb-{want}")
+    return want, cands
+
+
+def verify_efi_stub(linux):
+    # tools/boot-switch/linux/stage-uefi-linux:52-61
+    need(len(linux) >= 0x100 and linux[56:60] == b"ARMd", "Expected an uncompressed arm64 Linux Image")
+    need(linux[:2] == b"MZ", "Linux Image lacks an MZ/PE EFI stub header")
+    pe = struct.unpack_from("<I", linux, 0x3C)[0]
+    need(0x40 <= pe <= len(linux) - 24 and linux[pe:pe + 4] == b"PE\0\0", "invalid PE/COFF EFI stub header")
+    machine = struct.unpack_from("<H", linux, pe + 4)[0]
+    need(machine == 0xAA64, f"Expected AArch64 PE machine type (0xaa64), got {machine:#x}")
+
+
+def empty_initramfs():
+    """newc cpio with only the TRAILER!!! entry, padded to 512 bytes (what `cpio -o -H newc </dev/null` writes).
+    The kernel unpacks it, finds no /init and mounts root= itself, exactly as with today's initrd-less UKI."""
+    name = b"TRAILER!!!\0"
+    hdr = b"070701" + b"".join(b"%08X" % v for v in (0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(name), 0))
+    body = hdr + name
+    body += b"\0" * (-len(body) % 4)
+    return body + b"\0" * (-len(body) % 512)
+
+
+def source_digest(root, conf, kver):
+    boot = rp(root, "boot")
+    d = {"kver": kver,
+         "vmlinuz": sha256((boot / f"vmlinuz-{kver}").read_bytes()),
+         "dtb": sha256((boot / f"dtb-{kver}").read_bytes()),
+         "conf": sha256(json.dumps({k: conf[k] for k in sorted(conf)}, sort_keys=True).encode())}
+    if conf["INITRD"] == "dracut":
+        d["initrd"] = sha256((boot / f"initrd.img-{kver}").read_bytes())
+    else:
+        d["initrd"] = "empty"
+    return d
+
+
+def build_set(root, conf, kver):
+    boot = rp(root, "boot")
+    raw = (boot / f"vmlinuz-{kver}").read_bytes()
+    if raw[:2] == b"\x1f\x8b":
+        linux = gzip.decompress(raw)
+    else:
+        linux = raw
+    verify_efi_stub(linux)
+    dtb, rtc_action = dtb_move_rtc((boot / f"dtb-{kver}").read_bytes(), conf["RTC_TO"])
+    if conf["INITRD"] == "dracut":
+        p = boot / f"initrd.img-{kver}"
+        need(p.is_file(), f"INITRD=dracut but {p} is missing")
+        initrd = p.read_bytes()
+    else:
+        initrd = empty_initramfs()
+    cmdline = f"root={conf['ROOT_SPEC']} {conf['CMDLINE_ARGS']}".strip()
+    payload = {"vmlinuz": linux, "initrd.img": initrd, "dtb": dtb, "cmdline": cmdline.encode("ascii") + b"\n"}
+    return payload, rtc_action
+
+
+# ---- A/B publish (same layout and order as stage-uefi-linux:103-158) ----------------------------
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def checkpoint_dir(path, live):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+        if not live or os.environ.get("ERHAI_SWITCH_ACTIVATE") == "0":
+            print("erhai-uefi: note: skipped ext4 journal checkpoint (offline root or ERHAI_SWITCH_ACTIVATE=0)",
+                  file=sys.stderr)
+            return
+        try:
+            fcntl.ioctl(fd, EXT4_IOC_CHECKPOINT, struct.pack("=I", 0))
+        except OSError as exc:
+            raise Fail(f"EXT4_IOC_CHECKPOINT failed on {path}: {exc.strerror}") from exc
+    finally:
+        os.close(fd)
+
+
+def active_slot(root):
+    link = rp(root, BOOT_DIR_REL)
+    if not os.path.lexists(link):
+        return None
+    need(link.is_symlink(), f"{link} exists and is not a symlink")
+    return os.readlink(link)
+
+
+def publish_boot_files(root, payloads, live, checkpoint=True):
+    """stage-uefi-linux:127-158. With checkpoint=False the caller records the flip, then calls
+    checkpoint_dir() itself, so a failed EXT4_IOC_CHECKPOINT is never mistaken for 'unchanged'."""
+    boot_dir = rp(root, BOOT_DIR_REL)
+    parent = boot_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    parent = parent.resolve()
+    name = boot_dir.name
+    boot_link = parent / name
+    need(not os.path.lexists(boot_link) or boot_link.is_symlink(), f"{boot_link} exists and is not a symlink")
+    slot_a, slot_b = f"{name}.a", f"{name}.b"
+    active = os.readlink(boot_link) if boot_link.is_symlink() else ""
+    next_slot = slot_b if (active == slot_a or active.endswith(f"/{slot_a}")) else slot_a
+    slot_dir = parent / next_slot
+    shutil.rmtree(slot_dir, ignore_errors=True)
+    slot_dir.mkdir(mode=0o755)
+    for filename in SLOT_FILES:
+        with (slot_dir / filename).open("wb") as fp:
+            fp.write(payloads[filename])
+            fp.flush()
+            os.fsync(fp.fileno())
+    fsync_dir(slot_dir)
+    tmp_link = parent / f".{name}.tmp.{os.getpid()}"
+    try:
+        tmp_link.unlink(missing_ok=True)
+        os.symlink(next_slot, tmp_link)
+        os.replace(tmp_link, boot_link)
+    finally:
+        if tmp_link.is_symlink() or tmp_link.exists():
+            tmp_link.unlink(missing_ok=True)
+    if checkpoint:
+        checkpoint_dir(parent, live)
+    return next_slot, active or None
+
+
+def read_state(root):
+    p = rp(root, STATE_REL)
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(root, state):
+    p = rp(root, STATE_REL)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fp:
+        fp.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        fp.flush()
+        os.fsync(fp.fileno())
+    os.replace(tmp, p)
+    fsync_dir(p.parent)
+
+
+class CheckpointFailed(Fail):
+    """The A/B link already points at the new set, but the ext4 journal was not checkpointed."""
+
+
+def checkpoint_published(root, live, state, what):
+    """Checkpoint /boot after a flip that write_state() already recorded with needs_checkpoint."""
+    try:
+        checkpoint_dir(rp(root, "boot").resolve(), live)
+    except Fail as exc:
+        raise CheckpointFailed(f"{what}, but NOT checkpointed: {exc}. Ext4Dxe (no journal replay) may not see "
+                               "it until the next successful `erhai-uefi publish` (it retries)") from exc
+    state.pop("needs_checkpoint", None)
+    write_state(root, state)
+
+
+def modules_fingerprint(root, kver):
+    """sha256 over (path, size, mtime) of /usr/lib/modules/<kver>: a same-kver rebuild (+bN) replaces the
+    tree in place (oneplus-erhai-linux-7.3.list has no +bN in the path) and dpkg stamps new mtimes."""
+    d = modules_dir(root, kver)
+    if d is None:
+        return None
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(d):
+        dirnames.sort()
+        for name in sorted(filenames):
+            f = Path(dirpath) / name
+            try:
+                st = f.lstat()
+            except OSError:
+                continue
+            h.update(f"{f.relative_to(d)}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
+def kept_slot_warning(root, state, slot):
+    """A warning string if /boot/<slot> would run against modules that were replaced since it was published."""
+    info = (state.get("slots") or {}).get(slot)
+    if not info:
+        return f"/boot/{slot}: no modules record (published by an older erhai-uefi); its modules are unchecked"
+    now = modules_fingerprint(root, info.get("kver", ""))
+    if now is None:
+        return f"/boot/{slot} ({info.get('kver')}): /usr/lib/modules/{info.get('kver')} is gone"
+    if now != info.get("modules"):
+        return (f"/boot/{slot} ({info.get('kver')}): /usr/lib/modules/{info.get('kver')} was replaced since it was "
+                "published (same-kver rebuild?); that kernel would load another build's modules (no modversions)")
+    return None
+
+
+class Lock:
+    def __init__(self, root):
+        self.path = rp(root, LOCK_REL)
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fp = open(self.path, "a+")
+        fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+        self.fp.close()
+
+
+def slot_matches(root, slot, published):
+    d = rp(root, "boot") / slot
+    for f in SLOT_FILES:
+        p = d / f
+        if not p.is_file() or p.stat().st_size != published.get(f, {}).get("size"):
+            return False
+    return True
+
+
+def publish(root, kver=None, force=False, dry_run=False, hook=None, quiet_unchanged=False, conf=None):
+    """Returns a result dict. Never touches /boot/dtb-*, /boot/vmlinuz-* or themojoman's UKIs."""
+    root = str(root)
+    live = os.path.realpath(root) == "/"
+    conf = conf if conf is not None else load_conf(root)
+    need(conf is not None, f"{rp(root, CONF_REL)} missing (run erhai-migrate apply)")
+    if live:
+        need(os.stat("/boot").st_dev == os.stat("/").st_dev,
+             "/boot is a separate filesystem; UniXNU reads /boot/erhai from the linux_rootfs volume itself")
+    kver, cands = select_kernel(root, conf, kver)
+    src = source_digest(root, conf, kver)
+    state = read_state(root)
+    active = active_slot(root)
+    res = {"kver": kver, "candidates": cands, "active_before": active, "hook": hook}
+    if state.get("needs_checkpoint") and not dry_run:
+        checkpoint_published(root, live, state, f"/boot/erhai -> {active} was flipped earlier")
+        print(f"erhai-uefi: /boot/erhai -> {active}: the pending ext4 checkpoint is done now")
+    if state.get("hold") and not force:
+        res.update(action="held", slot=active)
+        if not quiet_unchanged:
+            print(f"erhai-uefi: held on /boot/{active} after a rollback; `erhai-uefi publish --force` resumes")
+        return res
+    if (not force and state.get("source") == src and active and active == state.get("slot")
+            and slot_matches(root, active, state.get("published", {}))):
+        res.update(action="unchanged", slot=active)
+        if not quiet_unchanged:
+            print(f"erhai-uefi: {kver} already published in /boot/{active} (unchanged)")
+        return res
+    payload, rtc_action = build_set(root, conf, kver)
+    res["rtc"] = rtc_action
+    res["gunyah_wdt"] = wdt = gunyah_wdt(payload["vmlinuz"])
+    published = {f: {"size": len(b), "sha256": sha256(b)} for f, b in payload.items()}
+    if active and not force:
+        cur = rp(root, "boot") / active
+        if all((cur / f).is_file() and sha256((cur / f).read_bytes()) == published[f]["sha256"] for f in SLOT_FILES):
+            res.update(action="unchanged", slot=active)
+            if not dry_run:
+                keep = {k: state[k] for k in ("slots", "previous_slot") if k in state}
+                write_state(root, {"source": src, "slot": active, "published": published,
+                                   "time": int(time.time()), "kver": kver, **keep})
+            if not quiet_unchanged:
+                print(f"erhai-uefi: {kver} already published in /boot/{active} (content identical)")
+            return res
+    if dry_run:
+        res.update(action="would-publish", published=published,
+                   cmdline=payload["cmdline"].decode().strip())
+        return res
+    if active and wdt not in ("y", "m") and not force:
+        cur = rp(root, "boot") / active / "vmlinuz"
+        if cur.is_file() and gunyah_wdt(cur.read_bytes()) in ("y", "m"):
+            raise Fail(f"{kver} has CONFIG_GUNYAH_WATCHDOG={wdt} but the published /boot/{active} kernel has it: "
+                       "under UniXNU the armed Gunyah watchdog would reset the tablet ~32 s after boot. Kept the "
+                       "current set (`erhai-uefi publish --force` overrides)")
+    if kver and not modules_dir(root, kver):
+        print(f"erhai-uefi: WARNING: no /usr/lib/modules/{kver}; the published kernel will boot without modules",
+              file=sys.stderr)
+    slot, previous = publish_boot_files(root, payload, live, checkpoint=False)
+    slots = {k: v for k, v in (state.get("slots") or {}).items() if k != slot}
+    slots[slot] = {"kver": kver, "modules": modules_fingerprint(root, kver), "time": int(time.time())}
+    new_state = {"source": src, "slot": slot, "published": published, "time": int(time.time()),
+                 "kver": kver, "previous_slot": previous, "slots": slots, "needs_checkpoint": True}
+    write_state(root, new_state)
+    rp(root, FAILED_REL).unlink(missing_ok=True)
+    checkpoint_published(root, live, new_state, f"published {kver} to /boot/{slot} (/boot/erhai -> {slot})")
+    res.update(action="published", slot=slot, previous=previous, published=published,
+               cmdline=payload["cmdline"].decode().strip())
+    print(f"erhai-uefi: published {kver} to /boot/{slot} (/boot/erhai -> {slot}; previous set: "
+          f"{'/boot/' + previous if previous else 'none'}); DTB RTC cell {rtc_action} to {conf['RTC_TO']:#x}")
+    if wdt not in ("y", "m"):
+        print(f"erhai-uefi: WARNING: {kver} has CONFIG_GUNYAH_WATCHDOG={wdt}: started by UniXNU it is expected to be "
+              "reset by the Gunyah watchdog ~32 s after boot (README.md, go/no-go)", file=sys.stderr)
+    return res
+
+
+def cmd_publish(args):
+    root = args.root
+    if os.environ.get("DPKG_ROOT") not in (None, "", "/"):
+        print(f"erhai-uefi: DPKG_ROOT={os.environ['DPKG_ROOT']}: not the running system, skipping", file=sys.stderr)
+        return 0
+    if args.if_configured and not rp(root, CONF_REL).is_file():
+        return 0
+    try:
+        with Lock(root):
+            res = publish(root, kver=args.kver, force=args.force, dry_run=args.dry_run, hook=args.hook,
+                          quiet_unchanged=args.quiet_unchanged)
+    except CheckpointFailed as exc:
+        msg = f"erhai-uefi: ERROR: {exc}"
+        print(msg, file=sys.stderr)
+        try:
+            p = rp(root, FAILED_REL)
+            p.write_text(time.strftime("%Y-%m-%dT%H:%M:%S ") + (args.hook or "manual") + ": " + str(exc) + "\n")
+        except OSError:
+            pass
+        return 1
+    except (Fail, OSError, ValueError) as exc:
+        msg = f"erhai-uefi: ERROR: {exc}; the previously published set (if any) is unchanged"
+        print(msg, file=sys.stderr)
+        if not args.dry_run:
+            try:
+                p = rp(root, FAILED_REL)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(time.strftime("%Y-%m-%dT%H:%M:%S ") + (args.hook or "manual") + ": " + str(exc) + "\n")
+            except OSError:
+                pass
+        return 1
+    if args.dry_run:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
+def rollback(root):
+    root = str(root)
+    live = os.path.realpath(root) == "/"
+    active = active_slot(root)
+    need(active in ("erhai.a", "erhai.b"), "nothing published")
+    other = "erhai.b" if active == "erhai.a" else "erhai.a"
+    d = rp(root, "boot") / other
+    need(all((d / f).is_file() for f in SLOT_FILES), f"/boot/{other} is not a complete set")
+    state = read_state(root)
+    warning = kept_slot_warning(root, state, other)
+    if warning:
+        print(f"erhai-uefi: WARNING: {warning}", file=sys.stderr)
+    parent = rp(root, "boot").resolve()
+    tmp_link = parent / f".erhai.tmp.{os.getpid()}"
+    tmp_link.unlink(missing_ok=True)
+    os.symlink(other, tmp_link)
+    os.replace(tmp_link, parent / "erhai")
+    state.update(slot=other, previous_slot=active, hold=True, time=int(time.time()), needs_checkpoint=True)
+    slot_kver = ((state.get("slots") or {}).get(other) or {}).get("kver")
+    if slot_kver:
+        state["kver"] = slot_kver
+    state["published"] = {f: {"size": (d / f).stat().st_size, "sha256": sha256((d / f).read_bytes())}
+                          for f in SLOT_FILES}
+    state.pop("source", None)
+    write_state(root, state)
+    checkpoint_published(root, live, state, f"/boot/erhai -> {other} (rollback)")
+    print(f"erhai-uefi: /boot/erhai -> {other} (was {active}); held until `erhai-uefi publish --force`")
+    return other
+
+
+def status(root):
+    lines, ok = [], True
+    conf = load_conf(root)
+    if conf is None:
+        return False, [f"not configured: {rp(root, CONF_REL)} missing"]
+    active = active_slot(root)
+    st = read_state(root)
+    if not active:
+        return False, ["/boot/erhai does not exist: nothing published (UniXNU would hide Ubuntu)"]
+    lines.append(f"/boot/erhai -> {active}; kernel {st.get('kver', '?')}")
+    for f in SLOT_FILES:
+        p = rp(root, "boot") / active / f
+        want = st.get("published", {}).get(f, {}).get("sha256")
+        have = sha256(p.read_bytes()) if p.is_file() else None
+        good = have is not None and have == want
+        ok &= good
+        lines.append(f"  {f:10} {'OK ' if good else 'BAD'} {have or 'missing'}")
+    dtb = rp(root, "boot") / active / "dtb"
+    if dtb.is_file():
+        info = dtb_inspect(dtb.read_bytes())
+        r = info.get("rtc") or {}
+        good = r.get("offset") == conf["RTC_TO"]
+        ok &= good
+        lines.append(f"  dtb rtc-offset cell: {r.get('path')} reg <{r.get('offset', 0):#x} {r.get('length')}>"
+                     f" {'OK' if good else 'WRONG'}")
+    cmd = rp(root, "boot") / active / "cmdline"
+    if cmd.is_file():
+        lines.append("  cmdline: " + cmd.read_text().strip())
+    vml = rp(root, "boot") / active / "vmlinuz"
+    if vml.is_file():
+        wdt = gunyah_wdt(vml.read_bytes())
+        if wdt == "y":
+            lines.append("  kernel CONFIG_GUNYAH_WATCHDOG=y: OK (UniXNU hands over with the Gunyah watchdog armed)")
+        elif wdt == "m":
+            lines.append("  kernel CONFIG_GUNYAH_WATCHDOG=m: WARN: the module must load and be fed within ~30 s of "
+                         "UniXNU's last ping (no initramfs; udev loads it after the root mount)")
+        elif rp(root, INSTALLED_OS_REL).exists():
+            lines.append(f"  kernel CONFIG_GUNYAH_WATCHDOG={wdt}: WARN (this boot came from UniXNU and is running, so "
+                         "something else feeds or disarmed the watchdog)")
+        else:
+            ok = False
+            lines.append(f"  kernel CONFIG_GUNYAH_WATCHDOG={wdt}: PRE-WIPE BLOCKER: started by UniXNU this kernel is "
+                         "expected to be reset by the armed Gunyah watchdog ~32 s after boot (README.md, go/no-go)")
+    if st.get("needs_checkpoint"):
+        ok = False
+        lines.append("NOT CHECKPOINTED: /boot/erhai was flipped but EXT4_IOC_CHECKPOINT failed; run "
+                     "`erhai-uefi publish` again")
+    other = "erhai.b" if active.endswith("erhai.a") else "erhai.a"
+    if (rp(root, "boot") / other).is_dir():
+        lines.append(f"previous set kept in /boot/{other} (manual fallback: `erhai-uefi rollback`)")
+        warning = kept_slot_warning(root, st, other)
+        if warning:
+            lines.append(f"  WARN: {warning}")
+    post = post_install(root)
+    cell, why = live_rtc_cell(root)
+    if cell is None:
+        lines.append(f"live RTC offset cell: {why}")
+    elif overlaps(cell[1], cell[2], MAILBOX):
+        if post:
+            ok = False
+            lines.append(f"ERROR: live RTC offset cell at {cell[1]:#x} is inside the Stage 0 mailbox after the install: "
+                         "this boot did not use /boot/erhai/dtb; the kernel writes the cell after every NTP sync")
+        else:
+            lines.append(f"live RTC offset cell at {cell[1]:#x} (rEFInd UKI, before the install: expected)")
+    else:
+        lines.append(f"live RTC offset cell at {cell[1]:#x}: outside the Stage 0 mailbox")
+    if post:
+        for uki, cell_off in uki_rtc_cells(root):
+            if cell_off is not None and cell_off in MAILBOX:
+                lines.append(f"  WARN: /boot/{uki} embeds a DTB with the RTC cell at {cell_off:#x}: never use it as a "
+                             "UniXNU type=\"efi\" entry (build one from /boot/erhai/{vmlinuz,dtb}, README.md)")
+    if st.get("hold"):
+        lines.append("HOLD: rolled back by hand; kernel upgrades are not published until `publish --force`")
+    failed = rp(root, FAILED_REL)
+    if failed.is_file():
+        ok = False
+        lines.append("LAST PUBLISH FAILED: " + failed.read_text().strip())
+    try:
+        cands = kernel_candidates(root)
+        newest = conf.get("KVER") or (cands[-1] if cands else None)
+        if st.get("hold"):
+            pass
+        elif newest and newest != st.get("kver"):
+            ok = False
+            lines.append(f"STALE: newest installed kernel is {newest}, published is {st.get('kver')}")
+        elif newest and st.get("source") != source_digest(root, conf, newest):
+            ok = False
+            lines.append(f"STALE: /boot/vmlinuz-{newest} or dtb-{newest} changed since the last publish")
+    except (Fail, OSError) as exc:
+        ok = False
+        lines.append(f"cannot check staleness: {exc}")
+    return ok, lines
+
+
+def pe_sections(blob):
+    """{name: bytes} of a PE/COFF image (a UKI), or {} if it is not one."""
+    try:
+        pe = struct.unpack_from("<I", blob, 0x3C)[0]
+        if blob[:2] != b"MZ" or blob[pe:pe + 4] != b"PE\0\0":
+            return {}
+        n = struct.unpack_from("<H", blob, pe + 6)[0]
+        opt = struct.unpack_from("<H", blob, pe + 20)[0]
+        out = {}
+        for i in range(n):
+            name, vs, _va, rs, ra = struct.unpack_from("<8sIIII", blob, pe + 24 + opt + 40 * i)
+            out[name.rstrip(b"\0").decode(errors="replace")] = blob[ra:ra + min(vs, rs)]
+        return out
+    except struct.error:
+        return {}
+
+
+def uki_rtc_cells(root):
+    """[(name, offset of the embedded DTB's rtc-offset cell or None)] for /boot/*.efi."""
+    out = []
+    for f in sorted(rp(root, "boot").glob("*.efi")):
+        try:
+            dtb = pe_sections(f.read_bytes()).get(".dtb")
+            info = dtb_inspect(dtb) if dtb else {}
+        except (OSError, Fail, ValueError, struct.error):
+            info = {}
+        out.append((f.name, (info.get("rtc") or {}).get("offset")))
+    return out
+
+
+def cmd_status(args):
+    try:
+        ok, lines = status(args.root)
+    except (Fail, OSError, ValueError) as exc:
+        print(f"erhai-uefi: ERROR: {exc}", file=sys.stderr)
+        return 1
+    print("\n".join(lines))
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("publish")
+    p.add_argument("--root", default=os.environ.get("ERHAI_MIGRATE_ROOT") or "/")
+    p.add_argument("--kver")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--if-configured", action="store_true")
+    p.add_argument("--quiet-unchanged", action="store_true")
+    p.add_argument("--hook")
+    p = sub.add_parser("status")
+    p.add_argument("--root", default=os.environ.get("ERHAI_MIGRATE_ROOT") or "/")
+    p = sub.add_parser("rollback")
+    p.add_argument("--root", default=os.environ.get("ERHAI_MIGRATE_ROOT") or "/")
+    p = sub.add_parser("rtc-guard")
+    p.add_argument("--for", dest="for_", choices=("healthy", "rtc-sync"), required=True)
+    p.add_argument("--root", default=os.environ.get("ERHAI_MIGRATE_ROOT") or "/")
+    p = sub.add_parser("dtb-inspect")
+    p.add_argument("dtb")
+    p = sub.add_parser("dtb-move-rtc")
+    p.add_argument("src")
+    p.add_argument("dst")
+    p.add_argument("--to", default="0xbc")
+    p = sub.add_parser("sdam-read")
+    p.add_argument("--root", default=os.environ.get("ERHAI_MIGRATE_ROOT") or "/")
+    p.add_argument("offset")
+    p.add_argument("length")
+    p = sub.add_parser("sdam-cell-read")
+    p.add_argument("--root", default=os.environ.get("ERHAI_MIGRATE_ROOT") or "/")
+    p.add_argument("offset")
+    p.add_argument("length")
+    p = sub.add_parser("kconfig")
+    p.add_argument("image", nargs="?", default=None)
+    p.add_argument("--root", default=os.environ.get("ERHAI_MIGRATE_ROOT") or "/")
+    args = ap.parse_args(argv)
+    if args.cmd == "publish":
+        return cmd_publish(args)
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "rtc-guard":
+        return cmd_rtc_guard(args)
+    if args.cmd == "rollback":
+        try:
+            with Lock(args.root):
+                rollback(args.root)
+        except (Fail, OSError) as exc:
+            print(f"erhai-uefi: ERROR: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    try:
+        if args.cmd == "dtb-inspect":
+            print(json.dumps(dtb_inspect(Path(args.dtb).read_bytes()), indent=2))
+        elif args.cmd == "dtb-move-rtc":
+            out, action = dtb_move_rtc(Path(args.src).read_bytes(), int(args.to, 0))
+            Path(args.dst).write_bytes(out)
+            print(action)
+        elif args.cmd == "sdam-read":
+            print(json.dumps(sdam_read(args.root, int(args.offset, 0), int(args.length, 0)), indent=2))
+        elif args.cmd == "sdam-cell-read":
+            print(json.dumps(sdam_cell_read(args.root, int(args.offset, 0), int(args.length, 0)), indent=2))
+        elif args.cmd == "kconfig":
+            raw = Path(args.image or Path(args.root) / "boot/erhai/vmlinuz").read_bytes()
+            print("CONFIG_GUNYAH_WATCHDOG=" + gunyah_wdt(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw))
+    except (Fail, OSError) as exc:
+        print(f"erhai-uefi: ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# erhai-migrate: OPD2415 Phase 4 (PLAN.md) -- prepare themojoman's Ubuntu for linux_rootfs/linux_data + UniXNU.
+"""erhai-migrate [check|apply|revert|status|verify-sdam] [--root DIR]
+
+  check        (default) read-only: print every finding and every planned change;
+               exit 0 = apply may run, 2 = blocked. Pre-wipe items (WIPE lines) do not block apply.
+  apply        make the changes (idempotent); every changed file gets a timestamped backup
+  revert       undo everything apply did, from the manifest, restoring the original files
+  status       what apply recorded, the published UniXNU kernel set, and whether the system is ready for
+               the final backup and the wipe; exit 0 = ready, 1 = not ready
+  verify-sdam  run in the rehearsal boot only (README): read SDAM2 0xbc..0xbf through the per-cell sysfs
+               file and record the gate in the manifest (the only SDAM-related write: the manifest)
+
+ROOT (environment) or --root selects the target root directory (default /). With a ROOT other than /,
+nothing outside ROOT is read or written; live identity probes (findmnt, blkid, tune2fs) are replaced by
+the JSON file in ERHAI_MIGRATE_PROBE.
+
+See README.md (what changes and why) and RESTORE.md (what the restore must preserve).
+"""
+import argparse
+import difflib
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True  # keep the kit directory free of __pycache__
+KIT = Path(__file__).resolve().parent
+PAYLOAD = KIT / "payload"
+PORT = Path(os.environ.get("ERHAI_MIGRATE_PORT") or (KIT / "port"))
+
+
+def _load_uefi():
+    path = PAYLOAD / "usr/lib/erhai-migrate/erhai-uefi"
+    loader = importlib.machinery.SourceFileLoader("erhai_uefi", str(path))
+    spec = importlib.util.spec_from_loader("erhai_uefi", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+U = _load_uefi()
+Fail = U.Fail
+
+STATE_DIR_REL = "var/lib/erhai-migrate"
+MANIFEST_REL = STATE_DIR_REL + "/manifest.json"
+BACKUP_REL = STATE_DIR_REL + "/backup"
+IDENTITY_REL = "etc/erhai-migrate/identity.env"
+CONF_REL = U.CONF_REL
+# Installed first: the guard tool and the drop-ins exist before any unit they guard (a killed apply
+# must never leave erhai-boot-healthy.service without its guard).
+GUARD_FILES = (
+    ("usr/lib/erhai-migrate/erhai-uefi", 0o755),
+    ("etc/systemd/system/erhai-boot-healthy.service.d/10-erhai-migrate.conf", 0o644),
+    ("etc/systemd/system/erhai-rtc-sync.service.d/10-erhai-migrate.conf", 0o644),
+)
+HOOK_FILES = (
+    ("etc/kernel/postinst.d/zz-erhai-uefi", 0o755),
+    ("etc/kernel/postrm.d/zz-erhai-uefi", 0o755),
+    ("etc/dpkg/dpkg.cfg.d/erhai-uefi", 0o644),
+)
+STATIC_FILES = GUARD_FILES + HOOK_FILES
+TMP_SUFFIX = ".erhai-migrate.tmp"
+# The rehearsal boot must not let anything write the RTC offset before verify-sdam reads it.
+REHEARSAL_MASKS = ("systemd.mask=erhai-rtc-sync.service", "systemd.mask=erhai-rtc-sync.timer",
+                   "systemd.mask=systemd-timesyncd.service")
+PUBLISHED = ("boot/erhai", "boot/erhai.a", "boot/erhai.b")
+OLD_LABELS = ("linux", "data", "esp", "userdata")
+# Ext4Pkg Ext4Dxe (edk2-platforms Features/Ext4Pkg/Ext4Dxe/Superblock.c:17-21) refuses any other
+# INCOMPAT feature; unknown RO_COMPAT features only make it read-only.
+EXT4DXE_INCOMPAT_OK = {"64bit", "dirdata", "flex_bg", "filetype", "extent", "large_dir", "mmp",
+                       "needs_recovery", "metadata_csum_seed"}
+EXT4_INCOMPAT_NAMES = {"compression", "filetype", "needs_recovery", "journal_dev", "meta_bg", "extent", "64bit",
+                       "mmp", "flex_bg", "ea_inode", "dirdata", "metadata_csum_seed", "large_dir", "inline_data",
+                       "encrypt", "casefold", "incompat_lufid"}
+EM_AARCH64 = 183
+
+
+# ---- output -------------------------------------------------------------------------------------
+class Report:
+    def __init__(self):
+        self.blockers, self.warnings, self.prewipe = [], [], []
+
+    def line(self, tag, msg):
+        print(f"[{tag:5}] {msg}")
+
+    def section(self, title):
+        print(f"\n== {title}")
+
+    def ok(self, msg):
+        self.line("OK", msg)
+
+    def info(self, msg):
+        self.line("INFO", msg)
+
+    def warn(self, msg):
+        self.warnings.append(msg)
+        self.line("WARN", msg)
+
+    def block(self, msg):
+        self.blockers.append(msg)
+        self.line("BLOCK", msg)
+
+    def wipe(self, msg):
+        """Does not block apply; must be resolved before the final backup and the wipe."""
+        self.prewipe.append(msg)
+        self.line("WIPE", msg)
+
+
+def rp(root, rel):
+    return Path(root) / rel.lstrip("/")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return 127, "", str(exc)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+# ---- identity probes ----------------------------------------------------------------------------
+def fsinfo(dev):
+    info = {"dev": dev}
+    rc, out, _ = run(["blkid", "-o", "export", dev])
+    if rc == 0:
+        kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        info.update(uuid=kv.get("UUID"), label=kv.get("LABEL"), type=kv.get("TYPE"), partlabel=kv.get("PARTLABEL"))
+    if not info.get("partlabel"):
+        rc, out, _ = run(["lsblk", "-dno", "PARTLABEL", dev])
+        if rc == 0 and out:
+            info["partlabel"] = out.splitlines()[0].strip()
+    rc, out, err = run(["tune2fs", "-l", dev])
+    if rc == 0:
+        kv = {}
+        for line in out.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                kv[k.strip()] = v.strip()
+        info["features"] = kv.get("Filesystem features", "").split()
+        for key, name in (("Block size", "block_size"), ("Blocks per group", "blocks_per_group"),
+                          ("Inode size", "inode_size")):
+            if kv.get(key, "").isdigit():
+                info[name] = int(kv[key])
+        info["state"] = kv.get("Filesystem state")
+        if not info.get("uuid"):
+            info["uuid"] = kv.get("Filesystem UUID")
+        if info.get("label") is None and kv.get("Filesystem volume name") not in (None, "<none>"):
+            info["label"] = kv.get("Filesystem volume name")
+    else:
+        info["features_error"] = err or f"tune2fs rc={rc}"
+    return info
+
+
+def mount_source(path):
+    rc, out, _ = run(["findmnt", "-no", "SOURCE", "--target", path])
+    src = out.splitlines()[0].strip() if rc == 0 and out else ""
+    return re.sub(r"\[.*\]$", "", src)
+
+
+def probe(root, live):
+    fake = os.environ.get("ERHAI_MIGRATE_PROBE")
+    if fake:
+        return json.loads(Path(fake).read_text(encoding="utf-8"))
+    if not live:
+        return {"unavailable": f"ROOT={root} is not / and ERHAI_MIGRATE_PROBE is unset"}
+    p = {}
+    root_src = mount_source("/")
+    p["root"] = fsinfo(os.path.realpath(root_src)) if root_src else {}
+    rc, out, _ = run(["findmnt", "-no", "SOURCE", "/home"])
+    home_src = re.sub(r"\[.*\]$", "", out.splitlines()[0]) if rc == 0 and out else ""
+    p["home_mount"] = fsinfo(os.path.realpath(home_src)) if home_src else None
+    for label in ("data", "esp", "linux", "linux_rootfs", "linux_data"):
+        dev = f"/dev/disk/by-partlabel/{label}"
+        p[f"part_{label}"] = fsinfo(os.path.realpath(dev)) if os.path.exists(dev) else None
+    rc, out, _ = run(["findmnt", "-no", "SOURCE", "/boot"])
+    p["boot_separate"] = bool(rc == 0 and out)
+    try:
+        p["cmdline"] = Path("/proc/cmdline").read_text().strip()
+    except OSError:
+        p["cmdline"] = ""
+    p["uname"] = os.uname().release
+    return p
+
+
+# ---- fstab ----------------------------------------------------------------------------------------
+def rewrite_fstab(text, root_uuid, home_uuid, esp_uuid):
+    """Return (new_text, notes, problems). Only the first field of the / and /home lines changes."""
+    notes, problems, out, saw_root = [], [], [], False
+    for line in text.splitlines(keepends=True):
+        body = line.strip()
+        if not body or body.startswith("#"):
+            out.append(line)
+            continue
+        fields = body.split()
+        if len(fields) < 2:
+            out.append(line)
+            continue
+        spec, mnt = fields[0], fields[1]
+        lead = line[: len(line) - len(line.lstrip())]
+        if mnt == "/":
+            saw_root = True
+            want = f"UUID={root_uuid}"
+            if spec != want:
+                out.append(lead + want + line.lstrip()[len(spec):])
+                notes.append(f"/: {spec} -> {want} (the same filesystem UUID is recreated on linux_rootfs)")
+            else:
+                out.append(line)
+            continue
+        if mnt == "/home":
+            want = f"UUID={home_uuid}"
+            if spec == want:
+                out.append(line)
+                notes.append(f"/home: already {want} (recreated on linux_data with mkfs.ext4 -U)")
+            elif spec in ("PARTLABEL=data", "/dev/disk/by-partlabel/data", "PARTLABEL=linux_data",
+                          "/dev/disk/by-partlabel/linux_data"):
+                out.append(lead + want + line.lstrip()[len(spec):])
+                notes.append(f"/home: {spec} -> {want}")
+            else:
+                problems.append(f"/home is mounted from {spec}, which is not the 'data' partition "
+                                f"(UUID={home_uuid}); refusing to guess")
+                out.append(line)
+            continue
+        if mnt in ("/boot/efi", "/efi") or spec in ("PARTLABEL=esp", "/dev/disk/by-partlabel/esp") or (
+                esp_uuid and spec == f"UUID={esp_uuid}"):
+            out.append("# erhai-migrate: the old esp (#16) is deleted by the macOS install: " + line.lstrip())
+            notes.append(f"{mnt}: {spec} commented out (old esp)")
+            continue
+        m = re.search(r"(PARTLABEL=|by-partlabel/)(%s)\b" % "|".join(OLD_LABELS), spec)
+        if m:
+            problems.append(f"{mnt}: mounted from {spec}; that partition does not exist after the macOS install "
+                            "(edit /etc/fstab yourself; this kit does not guess)")
+        out.append(line)
+    if not saw_root:
+        problems.append("no active / line in fstab")
+    return "".join(out), notes, problems
+
+
+# ---- generated files ------------------------------------------------------------------------------
+def conf_text():
+    d = U.CONF_DEFAULTS
+    return f"""# erhai-migrate: what /usr/lib/erhai-migrate/erhai-uefi publishes to /boot/erhai for the port's UniXNU
+# type="linux" entry (unixnu.toml: volume linux_rootfs, /boot/erhai/{{vmlinuz,initrd.img,dtb,cmdline}}).
+# Read on every publish; edit and run `/usr/lib/erhai-migrate/erhai-uefi publish --force`.
+#
+# ROOT_SPEC: the kernel resolves root= itself (no initramfs), so only PARTLABEL=, PARTUUID= or /dev/... work.
+#   linux_rootfs is the only Linux partition UniXNU exposes (firmware/ufs-loader/EspVolume.c:116-131).
+ROOT_SPEC={d['ROOT_SPEC']}
+# CMDLINE_ARGS: themojoman's UKI arguments after root= (oneplus-erhai-linux postinst step 4), unchanged.
+CMDLINE_ARGS="{d['CMDLINE_ARGS']}"
+# INITRD=empty publishes a trailer-only cpio: same root-mount path as today's initrd-less UKI.
+# INITRD=dracut publishes /boot/initrd.img-<kver> instead (not tested on this tablet).
+INITRD={d['INITRD']}
+# RTC_TO: SDAM2 offset of the rtc-offset nvmem cell in the published DTB (board.toml [rtc] sdam_offset).
+RTC_TO={d['RTC_TO']}
+# KVER: pin a kernel release; empty = newest /boot/vmlinuz-<kver> that has /boot/dtb-<kver>.
+KVER=
+"""
+
+
+def identity_text(pr):
+    r, d = pr.get("root") or {}, pr.get("part_data") or pr.get("part_linux_data") or {}
+
+    def q(v):
+        return '"' + "".join(c for c in str(v if v is not None else "") if c not in '"$`\\') + '"'
+    lines = [
+        "# erhai-migrate identity: recreate these on linux_rootfs / linux_data at restore (RESTORE.md).",
+        "# /etc/fstab mounts / and /home by these filesystem UUIDs.",
+        f"ROOT_FS_UUID={r.get('uuid', '')}",
+        f"ROOT_FS_LABEL={q(r.get('label'))}",
+        f"ROOT_FS_FEATURES={q(','.join(r.get('features') or []))}",
+        f"ROOT_BLOCK_SIZE={r.get('block_size', '')}",
+        f"ROOT_INODE_SIZE={r.get('inode_size', '')}",
+        f"ROOT_OLD_PARTLABEL={r.get('partlabel', '')}",
+        f"HOME_FS_UUID={d.get('uuid', '')}",
+        f"HOME_FS_LABEL={q(d.get('label'))}",
+        f"HOME_FS_FEATURES={q(','.join(d.get('features') or []))}",
+        f"HOME_BLOCK_SIZE={d.get('block_size', '')}",
+        f"HOME_INODE_SIZE={d.get('inode_size', '')}",
+        f"HOME_OLD_PARTLABEL={d.get('partlabel', '')}",
+        "NEW_ROOT_PARTLABEL=linux_rootfs",
+        "NEW_HOME_PARTLABEL=linux_data",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def uki_cmdline(path):
+    b = path.read_bytes()
+    pe = struct.unpack_from("<I", b, 0x3C)[0]
+    if b[pe:pe + 4] != b"PE\0\0":
+        return None, None
+    n = struct.unpack_from("<H", b, pe + 6)[0]
+    opt = struct.unpack_from("<H", b, pe + 20)[0]
+    secs = {}
+    for i in range(n):
+        name, vs, _va, rs, ra = struct.unpack_from("<8sIIII", b, pe + 24 + opt + 40 * i)
+        secs[name.rstrip(b"\0").decode(errors="replace")] = b[ra:ra + min(vs, rs)].rstrip(b"\0").decode(errors="replace")
+    return secs.get(".uname"), secs.get(".cmdline")
+
+
+def elf_machine(path):
+    with open(path, "rb") as fp:
+        h = fp.read(20)
+    if h[:4] != b"\x7fELF":
+        return None
+    return struct.unpack_from("<H", h, 18)[0]
+
+
+# ---- boot-switch staging (port tools/boot-switch/linux/install, DESTDIR into a temp dir) -----------
+def stage_boot_switch(rep, live, workdir):
+    install = PORT / "tools/boot-switch/linux/install"
+    if not install.is_file():
+        rep.block(f"port snapshot missing: {install} (run tools/snapshot-port.sh on the build PC)")
+        return None
+    snap = PORT / "SNAPSHOT"
+    if snap.is_file():
+        commit = dict(line.split("=", 1) for line in snap.read_text().splitlines() if "=" in line).get("commit", "?")
+        rep.info(f"port snapshot {commit[:12]} ({PORT})")
+    binary = os.environ.get("BOOT_SWITCH_BIN")
+    if binary:
+        binary = Path(binary)
+        if not binary.is_file():
+            rep.block(f"BOOT_SWITCH_BIN={binary} missing")
+            return None
+    else:
+        binary = Path(workdir) / "bin/boot-switch"
+        rc, out, err = run([sys.executable, str(PORT / "tools/boot-switch/build.py"), "--host", str(binary),
+                            str(PORT / "boards/erhai/board.toml")])
+        if rc != 0:
+            rep.block(f"cannot build boot-switch with the host compiler (build.py --host): {err or out}")
+            return None
+        rep.ok("boot-switch built from the port snapshot with the host C compiler (build.py --host)")
+    mach = elf_machine(binary)
+    if live:
+        want = {"aarch64": EM_AARCH64, "x86_64": 62}.get(os.uname().machine)
+        if mach != want:
+            rep.block(f"{binary}: ELF machine {mach} does not match this host ({os.uname().machine})")
+            return None
+    stage = Path(workdir) / "stage"
+    stage.mkdir()
+    env = dict(os.environ, DESTDIR=str(stage), BOOT_SWITCH_BIN=str(binary))
+    env.pop("ERHAI_SWITCH_ACTIVATE", None)
+    p = subprocess.run(["sh", str(install)], env=env, capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        rep.block(f"port install (DESTDIR={stage}) failed: {p.stderr.strip() or p.stdout.strip()}")
+        return None
+    items = []
+    for dirpath, dirnames, filenames in os.walk(stage):
+        for name in sorted(dirnames + filenames):
+            full = Path(dirpath) / name
+            rel = str(full.relative_to(stage))
+            if full.is_symlink():
+                items.append({"rel": rel, "kind": "symlink", "target": os.readlink(full)})
+            elif full.is_file():
+                items.append({"rel": rel, "kind": "file", "data": full.read_bytes(),
+                              "mode": full.stat().st_mode & 0o7777})
+    if (stage / "var/lib/erhai/switch").exists():
+        rep.warn("port install staged /var/lib/erhai/switch; unexpected on themojoman's Ubuntu")
+    return sorted(items, key=lambda i: i["rel"])
+
+
+# ---- change engine ------------------------------------------------------------------------------------
+def current(root, item):
+    p = rp(root, item["rel"])
+    if item["kind"] == "symlink":
+        if p.is_symlink():
+            return "same" if os.readlink(p) == item["target"] else "differs"
+        return "differs" if os.path.lexists(p) else "absent"
+    if p.is_symlink():
+        return "differs"
+    if p.is_dir():
+        return "isdir"
+    if not p.exists():
+        return "absent"
+    same = p.read_bytes() == item["data"] and (p.stat().st_mode & 0o7777) == item["mode"]
+    return "same" if same else "differs"
+
+
+def load_manifest(root):
+    p = rp(root, MANIFEST_REL)
+    if not p.is_file():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save_manifest(root, m):
+    p = rp(root, MANIFEST_REL)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fp:
+        fp.write(json.dumps(m, indent=2, sort_keys=True) + "\n")
+        fp.flush()
+        os.fsync(fp.fileno())
+    os.replace(tmp, p)
+    U.fsync_dir(p.parent)
+
+
+def missing_dirs(root, rel_dir):
+    missing, p = [], rp(root, rel_dir)
+    while not os.path.lexists(p):
+        missing.append(p)
+        p = p.parent
+    return [str(d.relative_to(root)) for d in reversed(missing)]
+
+
+def backup(root, rel, ts):
+    src = rp(root, rel)
+    dst = rp(root, f"{BACKUP_REL}/{ts}/{rel}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(dst):
+        dst.unlink()
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copy2(src, dst)
+    return str(dst.relative_to(root))
+
+
+def tmp_path(p):
+    return p.with_name(f".{p.name}{TMP_SUFFIX}")
+
+
+def write_item(root, item, live, keep_owner_of=None):
+    p = rp(root, item["rel"])
+    tmp = tmp_path(p)
+    if os.path.lexists(tmp):
+        tmp.unlink()
+    if item["kind"] == "symlink":
+        os.symlink(item["target"], tmp)
+    else:
+        with open(tmp, "wb") as fp:
+            fp.write(item["data"])
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp, item["mode"])
+        if live and os.geteuid() == 0:
+            st = keep_owner_of
+            os.chown(tmp, st.st_uid if st else 0, st.st_gid if st else 0)
+    os.replace(tmp, p)
+
+
+def journal(root, items, m, ts):
+    """Before the first write, record for every item what it is now and what apply will do to it:
+    absent -> 'created', differs -> 'modified' (backup taken now), same and untracked -> 'preexisting'
+    (revert never touches it). Directories to be created are recorded too. The manifest is fsynced, so
+    a kill at any later point (power loss, SIGKILL, OOM) leaves a manifest that revert can use."""
+    todo = []
+    for it in items:
+        rel = it["rel"]
+        state = current(root, it)
+        entry = m["entries"].get(rel)
+        if state == "isdir":
+            raise Fail(f"/{rel} is a directory")
+        if state == "same":
+            if entry is None and rel not in m["preexisting"]:
+                m["preexisting"].append(rel)
+            continue
+        if state == "differs" and it.get("policy") == "create-only":
+            continue
+        for d in missing_dirs(root, str(Path(rel).parent)):
+            if d not in m["created_dirs"]:
+                m["created_dirs"].append(d)
+        st = None
+        if state == "differs":
+            st = rp(root, rel).lstat()
+            bk = backup(root, rel, ts)
+            if entry is None:
+                entry = {"kind": "modified", "original": bk, "history": []}
+            entry["history"].append(bk)
+        elif entry is None:
+            entry = {"kind": "created", "history": []}
+        if rel in m["preexisting"]:
+            m["preexisting"].remove(rel)
+        entry["pending"] = True
+        m["entries"][rel] = entry
+        todo.append((it, state, st))
+    save_manifest(root, m)
+    return todo
+
+
+def test_kill(index, phase):
+    """Offline test hook: ERHAI_MIGRATE_TEST_KILL=<index>:<before|after> simulates a hard kill."""
+    if os.environ.get("ERHAI_MIGRATE_TEST_KILL") == f"{index}:{phase}":
+        os._exit(137)
+
+
+def apply_items(root, todo, m, live):
+    changed = 0
+    for i, (it, state, st) in enumerate(todo):
+        rel = it["rel"]
+        test_kill(i, "before")
+        for d in missing_dirs(root, str(Path(rel).parent)):
+            rp(root, d).mkdir(mode=0o755)
+        write_item(root, it, live, st)
+        test_kill(i, "after")
+        entry = m["entries"][rel]
+        entry["written"] = it.get("target") or sha(it["data"])
+        entry.pop("pending", None)
+        save_manifest(root, m)
+        changed += 1
+        print(f"  {'modified' if state == 'differs' else 'created':9} /{rel}")
+    return changed
+
+
+# ---- check ------------------------------------------------------------------------------------------
+class Ctx:
+    def __init__(self, root):
+        self.root = os.path.abspath(root)
+        self.live = os.path.realpath(self.root) == "/"
+
+
+def check(ctx, workdir):
+    """Print findings; return (report, items, extras)."""
+    rep, root, live = Report(), ctx.root, ctx.live
+    items, fstab_items, staged, extras = [], [], [], {}
+    manifest = load_manifest(root)
+    extras["manifest"] = manifest
+    print(f"erhai-migrate check: ROOT={root} ({'live system' if live else 'offline directory'})")
+    if live and os.geteuid() != 0:
+        rep.warn("not running as root: the SDAM2 nvmem node and tune2fs need root; expect UNVERIFIED/unknown below")
+
+    rep.section("1. Boot world")
+    installed_os = rp(root, U.INSTALLED_OS_REL).exists()
+    if installed_os:
+        rep.info("booted by UniXNU (/chosen/erhai,installed-os present): this is the restored system")
+    elif U.post_install(root):
+        rep.info("after the macOS install (linux_rootfs/macos_esp partitions exist), not booted by a UniXNU "
+                 "type=\"linux\" entry")
+    else:
+        rep.info("booted without UniXNU (rEFInd + UKI): the pre-install system; the current boot must keep working")
+    cell, why = U.live_rtc_cell(root)
+    if cell:
+        rep.info(f"live RTC offset cell: {cell[0][len(str(rp(root, 'proc/device-tree'))):]} at {cell[1]:#x}+{cell[2]}"
+                 + (" (inside the Stage 0 mailbox; expected before the install)" if U.overlaps(cell[1], cell[2], U.MAILBOX)
+                    else ""))
+    else:
+        rep.info(f"live RTC offset cell: {why}")
+    if manifest:
+        rep.info(f"already applied: first {manifest['first_apply']}, last {manifest['applies'][-1]}")
+
+    rep.section("2. Filesystem identity (fstab must work on linux/data now and on linux_rootfs/linux_data later)")
+    pr = probe(root, live)
+    extras["probe"] = pr
+    if "unavailable" in pr:
+        rep.block(f"identity unknown: {pr['unavailable']}")
+        r, d, esp = {}, {}, {}
+    else:
+        r, esp = pr.get("root") or {}, pr.get("part_esp") or {}
+        d = pr.get("part_data") or pr.get("part_linux_data") or {}
+        rep.info(f"/ is {r.get('dev')} partlabel={r.get('partlabel')} type={r.get('type')} "
+                 f"UUID={r.get('uuid')} LABEL={r.get('label')}")
+        if r.get("type") != "ext4" or not r.get("uuid"):
+            rep.block("/ is not an ext4 filesystem with a UUID")
+        if r.get("partlabel") not in ("linux", "linux_rootfs"):
+            rep.warn(f"/ is on partition '{r.get('partlabel')}', expected 'linux' (now) or 'linux_rootfs' (restored)")
+        if not d:
+            rep.block("no partition labelled 'data' (#18) or 'linux_data' found")
+        else:
+            rep.info(f"partition 'data' is {d.get('dev')} type={d.get('type')} UUID={d.get('uuid')} LABEL={d.get('label')}")
+            hm = pr.get("home_mount") or {}
+            if hm and hm.get("dev") != d.get("dev"):
+                rep.block(f"/home is mounted from {hm.get('dev')}, not from the 'data' partition {d.get('dev')}")
+            elif not hm:
+                rep.warn("/home is not a separate mount right now (nofail?): the backup of /home must come from 'data'")
+        if pr.get("boot_separate"):
+            rep.block("/boot is a separate mount; UniXNU reads /boot/erhai from the linux_rootfs volume itself")
+        for who, fs in (("/", r), ("data", d)):
+            feats = set(fs.get("features") or [])
+            if not feats:
+                rep.warn(f"{who}: filesystem features unknown ({fs.get('features_error', 'not probed')}); run as root")
+                continue
+            bad = sorted((feats & EXT4_INCOMPAT_NAMES) - EXT4DXE_INCOMPAT_OK)
+            if bad:
+                rep.warn(f"{who}: features {bad} are unsupported by the port's Ext4Dxe "
+                         "(Superblock.c:17-21); RESTORE.md's mkfs leaves them out")
+            else:
+                rep.ok(f"{who}: all INCOMPAT features are readable by Ext4Dxe: {' '.join(sorted(feats))}")
+        if r.get("state") and r.get("state") != "clean":
+            rep.info(f"/: filesystem state '{r.get('state')}' (mounted rw; RESTORE.md checks a clean unmount)")
+
+    rep.section("3. /etc/fstab")
+    fstab = rp(root, "etc/fstab")
+    if not fstab.is_file():
+        rep.block("no /etc/fstab")
+    elif not (r.get("uuid") and d.get("uuid")):
+        rep.info("fstab rewrite not computed: the / and 'data' filesystem UUIDs are unknown (see section 2)")
+    else:
+        old = fstab.read_text(encoding="utf-8")
+        new, notes, problems = rewrite_fstab(old, r["uuid"], d["uuid"], esp.get("uuid"))
+        for n in notes:
+            rep.info(n)
+        for p in problems:
+            rep.block(p)
+        if not any(re.match(r"\s*[^#\s]+\s+/boot/efi\s", ln) for ln in old.splitlines()):
+            rep.ok("no active esp (/boot/efi) mount in fstab (already commented out)")
+        if new != old:
+            print("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), "/etc/fstab (now)",
+                                               "/etc/fstab (after apply)")), end="")
+        st = fstab.stat()
+        fstab_items.append({"rel": "etc/fstab", "kind": "file", "data": new.encode(), "mode": st.st_mode & 0o7777,
+                            "label": "fstab"})
+    for base in ("etc/systemd", "etc/default", "usr/local/sbin", "usr/local/bin", "etc/kernel", "etc/crypttab"):
+        bp = rp(root, base)
+        files = [bp] if bp.is_file() else ([f for f in bp.rglob("*") if f.is_file()] if bp.is_dir() else [])
+        for f in files:
+            try:
+                if f.stat().st_size > 1 << 20:
+                    continue
+                txt = f.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for m in re.finditer(r"(PARTLABEL=|by-partlabel/)(%s)\b" % "|".join(OLD_LABELS), txt):
+                rep.warn(f"/{f.relative_to(root)} references {m.group(0)} (gone after the install; not changed)")
+
+    rep.section("4. Kernel set for UniXNU (type=\"linux\": /boot/erhai on linux_rootfs)")
+    conf = U.load_conf(root) or dict(U.CONF_DEFAULTS, RTC_TO=int(U.CONF_DEFAULTS["RTC_TO"], 0))
+    cell_len = U.RTC_LEN
+    try:
+        kver, cands = U.select_kernel(root, conf)
+        rep.info(f"kernels with vmlinuz + dtb: {', '.join(cands)}; publishing {kver}")
+        if not U.modules_dir(root, kver):
+            rep.warn(f"no /usr/lib/modules/{kver}")
+        payload, rtc_action = U.build_set(root, conf, kver)
+        info = U.dtb_inspect(payload["dtb"])
+        cell_len = info["rtc"]["length"]
+        rep.ok(f"/boot/vmlinuz-{kver}: gzip -> uncompressed arm64 Image with an AArch64 PE stub "
+               f"({len(payload['vmlinuz'])} bytes)")
+        rep.ok(f"/boot/dtb-{kver}: rtc-offset cell {rtc_action} -> {info['rtc']['path']} reg <{info['rtc']['offset']:#x} "
+               f"{cell_len}>, phandle {info['rtc']['phandle']:#x} used by {', '.join(info['rtc']['consumers'])}")
+        rep.info(f"cmdline: {payload['cmdline'].decode().strip()}")
+        wdt = U.gunyah_wdt(payload["vmlinuz"])
+        extras["gunyah_wdt"] = wdt
+        if wdt == "y":
+            rep.ok("kernel CONFIG_GUNYAH_WATCHDOG=y: it can feed the Gunyah watchdog UniXNU leaves armed")
+        elif wdt == "m":
+            rep.warn("kernel CONFIG_GUNYAH_WATCHDOG=m: the module must load and be fed within ~30 s of UniXNU's "
+                     "last ping (there is no initramfs; udev loads it only after the root mount)")
+        else:
+            rep.wipe(f"kernel {kver} has CONFIG_GUNYAH_WATCHDOG={wdt} (IKCONFIG of the Image). The port's boot image "
+                     "arms the Gunyah watchdog (30 s bark / 32 s bite, tools/boot-build-kc.py:238) and UniXNU starts "
+                     "Linux with it armed (Boot.c:221 only pings). Expected: Ubuntu resets ~32 s after every UniXNU "
+                     "boot. Needs a kernel with CONFIG_GUNYAH_WATCHDOG=y before the wipe (README.md, go/no-go)")
+        rep.info(f"initrd.img: {'trailer-only cpio, ' + str(len(payload['initrd.img'])) + ' bytes (today' + chr(39) + 's UKI has no initrd)' if conf['INITRD'] == 'empty' else 'dracut /boot/initrd.img-' + kver}")
+        ukis = []
+        for f in rp(root, "boot").glob("*.efi"):
+            try:
+                uname, cl = uki_cmdline(f)
+            except (OSError, struct.error):
+                continue
+            if uname == kver:
+                ukis.append((f.stat().st_mtime, f.name, cl))
+        if ukis:
+            _, name, cl = max(ukis)
+            rest = " ".join(t for t in (cl or "").split() if not t.startswith("root=") and not t.startswith("erhai_lab."))
+            if rest == conf["CMDLINE_ARGS"]:
+                rep.ok(f"cmdline arguments match the newest {kver} UKI /boot/{name}")
+            else:
+                rep.warn(f"/boot/{name} uses '{rest}', the UniXNU cmdline uses '{conf['CMDLINE_ARGS']}'")
+        extras["kver"] = kver
+    except (Fail, OSError, ValueError) as exc:
+        rep.block(f"cannot build the UniXNU kernel set: {exc}")
+    try:
+        active = U.active_slot(root)
+    except Fail as exc:
+        rep.block(str(exc))
+        active = None
+    pre = [x for x in PUBLISHED if os.path.lexists(rp(root, x))]
+    if pre and not manifest:
+        rep.block(f"{', '.join('/' + x for x in pre)} already exist but this kit never ran here; "
+                  "inspect and remove them first")
+    elif active:
+        rep.info(f"currently published: /boot/erhai -> {active}")
+    dpkg_info = sorted(rp(root, "var/lib/dpkg/info").glob("oneplus-erhai-linux-*.postinst"))
+    if dpkg_info:
+        rep.ok(f"themojoman's UKI builder stays as is: /{dpkg_info[-1].relative_to(root)} "
+               "(runs no /etc/kernel/postinst.d; the dpkg post-invoke hook covers it)")
+    else:
+        rep.info("oneplus-erhai-linux-*.postinst not found (UKI builder); nothing of it is touched either way")
+    hooks = sorted(p.name for p in rp(root, "etc/kernel/postinst.d").glob("*")) if rp(root, "etc/kernel/postinst.d").is_dir() else []
+    rep.info(f"/etc/kernel/postinst.d now: {' '.join(hooks) or '(empty)'}; adds zz-erhai-uefi (runs last)")
+    if rp(root, "var/lib/erhai/switch/ubuntu/kernel.json").exists():
+        rep.warn("/var/lib/erhai/switch/ubuntu/kernel.json exists: the port's own erhai-switch pipeline would also "
+                 "publish /boot/erhai")
+
+    rep.section("5. PMIC SDAM2 (read-only, sysfs nvmem)")
+    to = conf["RTC_TO"]
+    port_rtc = None
+    board = PORT / "boards/erhai/board.toml"
+    try:
+        import tomllib
+        cfg = tomllib.loads(board.read_text(encoding="utf-8"))
+        port_rtc = cfg.get("rtc", {}).get("sdam_offset")
+        mb = cfg["boot"]["stage0"]["sdam_offset"]
+        if mb != U.MAILBOX.start:
+            rep.block(f"port board.toml mailbox moved to {mb:#x}; this kit assumes {U.MAILBOX.start:#x}")
+    except (OSError, KeyError, ImportError) as exc:
+        rep.warn(f"cannot read {board}: {exc}")
+    if port_rtc == to:
+        rep.ok(f"target {to:#x}..{to + cell_len - 1:#x} is the port's own RTC offset cell (board.toml [rtc] "
+               "sdam_offset; same 4-byte LE format, so macOS and Ubuntu share one battery-backed clock)")
+    else:
+        rep.block(f"target {to:#x} is not the port's [rtc] sdam_offset ({port_rtc})")
+    for name, rng in (("Stage 0 mailbox 0x50..0x57", U.MAILBOX), ("boot-stage marker 0x70..0x71", U.STAGE_MARKER),
+                      ("s2idle telemetry 0x68..0x6f", U.SLEEP_POLL), ("stock/reserved bytes (boot-hook.py:41-42)",
+                                                                      U.SDAM_RESERVED)):
+        if U.overlaps(to, cell_len, rng):
+            rep.block(f"target {to:#x}+{cell_len} overlaps the {name}")
+    hdr = U.sdam_read(root, U.SDAM_HEADER_OFFSET, 1)
+    mbx = U.sdam_read(root, U.MAILBOX.start, len(U.MAILBOX))
+    tgt = U.sdam_read(root, to, cell_len)
+    extras["sdam"] = {"header": hdr, "mailbox": mbx, "target": tgt}
+    for n in hdr["notes"]:
+        rep.info(f"sdam: {n}")
+    if hdr["device"] is None:
+        rep.block("the SDAM2 nvmem device (of_node .../pmic@0/nvram@7100, byte 0x44 == 0x04, boot-switch.c:344-385) "
+                  "was not found; boot-switch and verify-sdam would not find it either")
+    if hdr["bytes"] is not None:
+        end = U.SDAM_DATA_START + int(hdr["bytes"], 16) * 32
+        rep.info(f"SDAM2 nvmem {hdr['device']}: SDAM_SIZE byte 0x44 = {hdr['bytes']} (if it counts 32-byte "
+                 f"units, the data window is 0x40..{end - 1:#x}; that reading is an assumption, not port-sourced)")
+        if to + cell_len > end:
+            rep.block(f"target {to:#x}+{cell_len} is beyond 0x40 + SDAM_SIZE*32")
+    rep.info(f"mailbox 0x50..0x57 = {mbx['bytes'] or 'unreadable'} (informational: the port installer rewrites "
+             "all 8 bytes, boot/installer/device:91-100, tools/installer/main.py:668,697)")
+    # the per-cell sysfs path verify-sdam relies on, proven on the cell the booted DT defines
+    cell, _why = U.live_rtc_cell(root)
+    if cell is not None:
+        cr = U.sdam_cell_read(root, cell[1], cell[2])
+        extras["cell_read"] = cr
+        bulk = U.sdam_read(root, cell[1], cell[2])
+        if cr["status"] == "UNVERIFIED":
+            rep.warn(f"per-cell sysfs read of the live RTC cell at {cell[1]:#x} failed ({'; '.join(cr['notes'])}); "
+                     "`erhai-migrate verify-sdam` uses the same path in the rehearsal boot")
+        elif bulk["bytes"] is not None and bulk["bytes"] != cr["bytes"]:
+            rep.warn(f"{cr['cell']} = {cr['bytes']} but the device file has {bulk['bytes']} at {cell[1]:#x}")
+        else:
+            rep.ok(f"per-cell sysfs read works: {Path(cr['cell']).name} = {cr['bytes']}"
+                   + (" (matches the device file)" if bulk["bytes"] is not None else ""))
+    gate = (manifest or {}).get("sdam_gate") or {}
+    extras["gate"] = None
+    rng = f"{to:#x}..{to + cell_len - 1:#x}"
+    if gate.get("status") == "ZERO":
+        rep.info(f"target gate passed at {gate['time']} (ZERO via {gate.get('method', 'nvmem')}); not re-tested: {to:#x} "
+                 f"is the shared RTC cell and may hold an offset now (currently {tgt['bytes'] or 'unreadable'})")
+    elif gate.get("status") == "NONZERO":
+        rep.block(f"target {rng} was recorded NONZERO ({gate.get('bytes')}) by verify-sdam: something else uses it")
+    elif tgt["status"] == "ZERO":
+        rep.ok(f"target {rng} reads all-zero (unused)")
+        extras["gate"] = dict(tgt, method="nvmem")
+    elif tgt["status"] == "NONZERO":
+        rep.block(f"target {rng} reads {tgt['bytes']}: something already uses it; refusing")
+    else:
+        extras["gate"] = dict(tgt, method="nvmem")
+        rep.wipe(f"target {rng} is not verified: {'; '.join(tgt['notes'])} (a short read is never taken as zero). "
+                 "Verify it in the rehearsal boot with `erhai-migrate verify-sdam` (README.md) before the final backup")
+
+    rep.section("6. Ubuntu-side boot-switch (port tools/boot-switch/linux/install, DESTDIR staging)")
+    staged = stage_boot_switch(rep, live, workdir) or []
+    for it in staged:
+        it["label"] = "boot-switch"
+    if staged:
+        rep.info("erhai-boot-healthy.service gets a drop-in: it runs only after the macOS install and when the live "
+                 "RTC cell is outside the mailbox (its clear-attempts writes SDAM2 0x52..0x57)")
+        rep.info("erhai-boot-inventory.service and the desktop launchers are inert until UniXNU sets "
+                 "/chosen/erhai,installed-os")
+
+    rep.section("7. RTC sync (themojoman erhai-rtc-sync)")
+    rtc_py = rp(root, "usr/local/sbin/erhai-rtc-sync.py")
+    if rtc_py.is_file():
+        txt = rtc_py.read_text(encoding="utf-8", errors="replace")
+        uses_ioctl = "RTC_SET_TIME" in txt and "/nvmem" not in txt and "sys/bus/nvmem" not in txt
+        rep.info("erhai-rtc-sync.py stores the clock with RTC_SET_TIME; the kernel writes the DT cell, so the script "
+                 "itself has no offset to change" + ("" if uses_ioctl else " (WARN: it mentions nvmem/0x50 -- review)"))
+        rep.info("erhai-rtc-sync.service gets an ExecCondition drop-in. It only stops the userspace store: the kernel "
+                 "(CONFIG_RTC_SYSTOHC=y) writes the cell after an NTP sync whatever the unit does. Only the moved "
+                 "DTB keeps 0x50..0x57 safe")
+    else:
+        rep.info("no /usr/local/sbin/erhai-rtc-sync.py")
+    if not rp(root, "etc/systemd/system/erhai-rtc-sync.service").is_file():
+        rep.info("no erhai-rtc-sync.service in /etc/systemd/system (the drop-in is harmless without it)")
+
+    # write order: guards first, the units they guard later, *.wants links last
+    def kit(files):
+        return [{"rel": rel, "kind": "file", "data": (PAYLOAD / rel).read_bytes(), "mode": mode, "label": "kit"}
+                for rel, mode in files]
+    gen = [{"rel": CONF_REL, "kind": "file", "data": conf_text().encode(), "mode": 0o644,
+            "policy": "create-only", "label": "kit"}]
+    if r.get("uuid") and d.get("uuid"):
+        gen.append({"rel": IDENTITY_REL, "kind": "file", "data": identity_text(pr).encode(), "mode": 0o644,
+                    "label": "identity"})
+    wants = [it for it in staged if re.search(r"\.(wants|requires)/", it["rel"])]
+    units = [it for it in staged if it not in wants]
+    items = kit(GUARD_FILES) + gen + fstab_items + kit(HOOK_FILES) + units + wants
+
+    rep.section("8. Planned changes")
+    for it in items:
+        st = current(root, it)
+        verb = {"absent": "create", "differs": "keep (create-only)" if it.get("policy") == "create-only" else "modify",
+                "same": "unchanged", "isdir": "CONFLICT (directory)"}[st]
+        if st == "isdir":
+            rep.block(f"/{it['rel']} is a directory")
+        print(f"PLAN {verb:18} /{it['rel']}" + (f" -> {it['target']}" if it["kind"] == "symlink" else ""))
+    if extras.get("kver"):
+        res = None
+        try:
+            res = U.publish(root, dry_run=True, conf=conf, quiet_unchanged=True)
+        except (Fail, OSError, ValueError) as exc:
+            rep.block(f"publish dry run: {exc}")
+        if res:
+            if res["action"] == "unchanged":
+                print(f"PLAN unchanged          /boot/erhai -> {res['slot']} ({res['kver']})")
+            else:
+                nxt = "erhai.b" if (res.get("active_before") or "").endswith("erhai.a") else "erhai.a"
+                print(f"PLAN publish            /boot/{nxt}/{{vmlinuz,initrd.img,dtb,cmdline}} ({res['kver']}), "
+                      f"then /boot/erhai -> {nxt}")
+    print("\nNot changed: /boot/vmlinuz-*, /boot/dtb-*, the rEFInd UKIs (/boot/*.efi), the UKI builder, rEFInd, the ESP,"
+          " the GPT, SDAM2.")
+    verdict = "BLOCKED" if rep.blockers else "READY to apply"
+    print(f"\nRESULT: {verdict} ({len(rep.blockers)} blocker(s), {len(rep.warnings)} warning(s))")
+    for b in rep.blockers:
+        print(f"  blocker: {b}")
+    if rep.prewipe:
+        print(f"WIPE:   NOT READY for the final backup and the wipe ({len(rep.prewipe)} open item(s); apply is "
+              "still safe, it changes nothing the current boot uses)")
+        for w in rep.prewipe:
+            print(f"  pre-wipe: {w}")
+    else:
+        print("WIPE:   no open pre-wipe item found by check (`erhai-migrate status` after apply is the gate)")
+    return rep, items, extras
+
+
+# ---- apply / revert / status ------------------------------------------------------------------------------
+def require_root_user(ctx):
+    if ctx.live and os.geteuid() != 0:
+        raise Fail("run as root (sudo) on the live system")
+
+
+def daemon_reload(ctx):
+    if ctx.live and Path("/run/systemd/system").is_dir():
+        run(["systemctl", "daemon-reload"])
+
+
+def cmd_apply(ctx):
+    require_root_user(ctx)
+    os.umask(0o022)
+    with tempfile.TemporaryDirectory(prefix="erhai-migrate.") as work:
+        rep, items, extras = check(ctx, work)
+        if rep.blockers:
+            print("\napply: refused (see blockers above); nothing was changed")
+            return 2
+        ts = time.strftime("%Y%m%dT%H%M%S")
+        root = ctx.root
+        with U.Lock(root):
+            m = load_manifest(root) or {"version": 2, "first_apply": ts, "applies": [], "entries": {},
+                                        "created_dirs": [], "published_created": None}
+            m.setdefault("preexisting", [])
+            print(f"\n== apply {ts}")
+            if m["published_created"] is None:
+                m["published_created"] = not any(os.path.lexists(rp(root, x)) for x in PUBLISHED)
+            new_gate = extras.get("gate")
+            if new_gate and (m.get("sdam_gate") or {}).get("status") not in ("ZERO", "NONZERO"):
+                m["sdam_gate"] = {"time": ts, "status": new_gate["status"], "bytes": new_gate["bytes"],
+                                  "offset": new_gate["offset"], "length": new_gate["length"],
+                                  "method": new_gate["method"], "device": new_gate["device"]}
+            m["applies"].append(ts)
+            todo = journal(root, items, m, ts)      # fsynced before the first write
+            changed = apply_items(root, todo, m, ctx.live)
+            res = U.publish(root, hook="erhai-migrate apply")
+        daemon_reload(ctx)
+        print(f"\napply: {changed} file(s) changed; kernel set {res['action']} (/boot/erhai -> {res.get('slot')})")
+        if changed == 0 and res["action"] == "unchanged":
+            print("apply: nothing to do (already applied)")
+        idf = rp(root, IDENTITY_REL)
+        if idf.is_file():
+            print(f"\n/{IDENTITY_REL} (copy it next to the final backup; RESTORE.md needs it):")
+            print(idf.read_text(), end="")
+        print("\nNext: reboot through rEFInd and confirm Ubuntu still boots; then the rehearsal boot and "
+              "`erhai-migrate verify-sdam` (README.md); then `erhai-migrate status` must say READY before the "
+              "final backup (UBUNTU-BACKUP.md section 4).")
+    return 0
+
+
+def remove_tmp(p):
+    t = tmp_path(p)
+    if os.path.lexists(t) and not t.is_dir():
+        t.unlink()
+
+
+def cmd_revert(ctx):
+    require_root_user(ctx)
+    root = ctx.root
+    m = load_manifest(root)
+    if not m:
+        print("revert: no manifest; nothing was applied here")
+        return 0
+    ts = time.strftime("%Y%m%dT%H%M%S")
+    with U.Lock(root):
+        for rel in sorted(m["entries"], reverse=True):
+            e = m["entries"][rel]
+            p = rp(root, rel)
+            remove_tmp(p)
+            if os.path.lexists(p) and not e.get("pending"):
+                now = os.readlink(p) if p.is_symlink() else (sha(p.read_bytes()) if p.is_file() else None)
+                if now != e.get("written"):
+                    print(f"  note: /{rel} changed after apply; the pre-apply original is restored anyway")
+            if e["kind"] == "created":
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                    print(f"  removed   /{rel}")
+            else:
+                src = rp(root, e["original"])
+                tmp = p.with_name(f".{p.name}.erhai-revert")
+                if os.path.lexists(tmp):
+                    tmp.unlink()
+                if src.is_symlink():
+                    os.symlink(os.readlink(src), tmp)
+                else:
+                    shutil.copy2(src, tmp)
+                os.replace(tmp, p)
+                print(f"  restored  /{rel}")
+        if m.get("published_created"):
+            boot = rp(root, "boot")
+            for stale in list(boot.glob(".erhai.tmp.*")) if boot.is_dir() else []:
+                if stale.is_symlink():
+                    stale.unlink()
+            for rel in PUBLISHED:
+                p = rp(root, rel)
+                if p.is_symlink():
+                    p.unlink()
+                elif p.is_dir():
+                    shutil.rmtree(p)
+                else:
+                    continue
+                print(f"  removed   /{rel}")
+        for rel in sorted(m["created_dirs"], key=lambda s: s.count("/"), reverse=True):
+            p = rp(root, rel)
+            try:
+                p.rmdir()
+                print(f"  rmdir     /{rel}")
+            except OSError:
+                pass
+        keep = rp(root, f"{STATE_DIR_REL}/reverted-{ts}")
+        keep.mkdir(parents=True)
+        for name in ("manifest.json", "backup", "uefi-state.json", "PUBLISH-FAILED"):
+            src = rp(root, f"{STATE_DIR_REL}/{name}")
+            if os.path.lexists(src):
+                shutil.move(str(src), str(keep / name))
+        for name in ("manifest.json.tmp", "uefi-state.json.tmp"):
+            rp(root, f"{STATE_DIR_REL}/{name}").unlink(missing_ok=True)
+    daemon_reload(ctx)
+    print(f"revert: done; manifest and backups kept in /{STATE_DIR_REL}/reverted-{ts}")
+    if m.get("preexisting"):
+        print("revert: left alone (already identical before the first apply): "
+              + ", ".join("/" + r for r in m["preexisting"]))
+    return 0
+
+
+def cmd_status(ctx):
+    m = load_manifest(ctx.root)
+    if not m:
+        print("status: not applied (no manifest)")
+        return 1
+    print(f"applied: first {m['first_apply']}, runs {', '.join(m['applies'])}")
+    gate = m.get("sdam_gate") or {}
+    print(f"SDAM gate: {gate}")
+    for rel, e in sorted(m["entries"].items()):
+        print(f"  {e['kind']:9} /{rel}" + (f"  (original: /{e['original']})" if e["kind"] == "modified" else "")
+              + ("  (PENDING: apply was interrupted; run apply or revert)" if e.get("pending") else ""))
+    for rel in m.get("preexisting", []):
+        print(f"  preexist  /{rel}")
+    ok, lines = U.status(ctx.root)
+    print("\n".join(lines))
+    reasons = [] if ok else ["`erhai-uefi status` reports a problem (lines above)"]
+    if any(e.get("pending") for e in m["entries"].values()):
+        reasons.append("an interrupted apply left PENDING entries")
+    if gate.get("status") != "ZERO":
+        reasons.append(f"SDAM2 {gate.get('offset', 0xbc):#x}..+3 not verified ZERO (gate {gate.get('status')}): "
+                       "boot the rehearsal UKI and run `erhai-migrate verify-sdam` (README.md)")
+    if reasons:
+        print("\nREADY for the final backup and the wipe: NO")
+        for r in reasons:
+            print(f"  - {r}")
+        return 1
+    print("\nREADY for the final backup and the wipe: yes")
+    return 0
+
+
+def writers_masked(root):
+    """The rehearsal boot must have nothing that writes the RTC offset before verify-sdam reads it."""
+    try:
+        cmdline = rp(root, "proc/cmdline").read_text().split()
+    except OSError:
+        cmdline = []
+    missing = [m for m in REHEARSAL_MASKS if m not in cmdline]
+    synced = rp(root, "run/systemd/timesync/synchronized").exists()
+    return missing, synced
+
+
+def cmd_verify_sdam(ctx):
+    require_root_user(ctx)
+    root = ctx.root
+    m = load_manifest(root)
+    if not m:
+        raise Fail("run `erhai-migrate apply` first (it records the gate this command completes)")
+    conf = U.load_conf(root)
+    to = conf["RTC_TO"] if conf else int(U.CONF_DEFAULTS["RTC_TO"], 0)
+    cell, why = U.live_rtc_cell(root)
+    if cell is None or cell[1] != to:
+        raise Fail(f"the live RTC cell is {f'at {cell[1]:#x}' if cell else why}, not at {to:#x}: boot the rehearsal "
+                   "UKI built from /boot/erhai/dtb first (README.md)")
+    if U.post_install(root):
+        raise Fail("this is after the macOS install; the gate belongs to the pre-install rehearsal")
+    res = U.sdam_cell_read(root, to, U.RTC_LEN)
+    print(json.dumps(res, indent=2))
+    missing, synced = writers_masked(root)
+    ts = time.strftime("%Y%m%dT%H%M%S")
+    if res["status"] == "UNVERIFIED":
+        print(f"verify-sdam: UNVERIFIED: {'; '.join(res['notes'])}")
+        return 2
+    if res["status"] == "NONZERO" and (missing or synced):
+        print(f"verify-sdam: {to:#x} reads {res['bytes']}, but a writer may have run in this boot "
+              f"(missing on the cmdline: {' '.join(missing) or 'none'}; NTP synchronized: {synced}). INCONCLUSIVE: "
+              "nothing recorded; reboot the rehearsal UKI with the masks and without network")
+        return 2
+    with U.Lock(root):
+        m = load_manifest(root)
+        old = m.get("sdam_gate") or {}
+        if old.get("status") == "ZERO" and res["status"] != "ZERO":
+            print(f"verify-sdam: the gate was already ZERO ({old.get('time')}); {to:#x} now reads {res['bytes']} "
+                  "(an offset was stored since). Not changed")
+            return 0
+        m["sdam_gate"] = {"time": ts, "status": res["status"], "bytes": res["bytes"], "offset": to,
+                          "length": U.RTC_LEN, "method": "cell", "device": res["device"], "cell": res["cell"],
+                          "previous": old or None}
+        save_manifest(root, m)
+    if res["status"] == "ZERO":
+        print(f"verify-sdam: SDAM2 {to:#x}..{to + U.RTC_LEN - 1:#x} reads all-zero through {res['cell']}: gate ZERO "
+              "recorded in the manifest")
+        return 0
+    print(f"verify-sdam: BLOCK: SDAM2 {to:#x}..{to + U.RTC_LEN - 1:#x} reads {res['bytes']} with every writer masked: "
+          "something else uses it. Recorded NONZERO. Do not wipe; `erhai-migrate revert` and rethink the target")
+    return 2
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", nargs="?", default="check",
+                    choices=("check", "apply", "revert", "status", "verify-sdam"))
+    ap.add_argument("--root", default=os.environ.get("ROOT") or "/")
+    args = ap.parse_args(argv)
+    ctx = Ctx(args.root)
+    try:
+        if args.mode == "check":
+            with tempfile.TemporaryDirectory(prefix="erhai-migrate.") as work:
+                rep, _, _ = check(ctx, work)
+            return 2 if rep.blockers else 0
+        if args.mode == "apply":
+            return cmd_apply(ctx)
+        if args.mode == "revert":
+            return cmd_revert(ctx)
+        if args.mode == "verify-sdam":
+            return cmd_verify_sdam(ctx)
+        return cmd_status(ctx)
+    except (Fail, OSError, ValueError) as exc:
+        print(f"erhai-migrate: ERROR: {exc}", file=sys.stderr)
+        if args.mode in ("apply", "revert"):
+            print("erhai-migrate: the manifest records what was done so far; `erhai-migrate revert` undoes it",
+                  file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

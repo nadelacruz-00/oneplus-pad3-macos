@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# erhai-migrate: after every dpkg run (apt or a manual dpkg -i), republish the kernel set that the
+# port's UniXNU menu boots (/boot/erhai on linux_rootfs). Needed because themojoman's
+# oneplus-erhai-linux-* postinst builds only the rEFInd UKI and never runs /etc/kernel/postinst.d.
+# The publisher is a no-op when nothing changed, skips when DPKG_ROOT is not /, and this line never
+# makes dpkg fail.
+post-invoke=[ ! -x /usr/lib/erhai-migrate/erhai-uefi ] || /usr/lib/erhai-migrate/erhai-uefi publish --if-configured --quiet-unchanged --hook dpkg-post-invoke || echo "erhai-uefi: WARNING: UniXNU kernel publish failed; run /usr/lib/erhai-migrate/erhai-uefi status" >&2

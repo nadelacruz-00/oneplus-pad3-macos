@@ -4,6 +4,8 @@
 # $OUT is a fresh empty directory. A test with "needs" runs only when those environment variables are set:
 #   BUILD  a tools/build output directory: driver-inputs/native and the *-upstream and gpu-source checkouts the
 #          drivers build from, at the commits pinned in pins/ (the tests read the commit from the pin).
+#   ERHAI_MIGRATE_REF  the OPD2415 erhai-migrate kit's reference root (./etc, ./boot and ./usr of your own Ubuntu
+#          rootfs backup; tools/opd2415/ubuntu-migrate/README.md, Tests). It is personal data and stays outside the repo.
 # C and C++ tests build with -Wall -Wextra -Werror and AddressSanitizer/UndefinedBehaviorSanitizer unless noted.
 
 [[test]]
@@ -1310,4 +1312,13 @@ git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_orderly_policy.h \
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_orderly_reboot.c -o "$OUT/t"
 "$OUT/t"
+'''
+
+[[test]]
+name = "opd2415-ubuntu-migrate"
+paths = ["tools/opd2415/ubuntu-migrate/"]
+needs = ["ERHAI_MIGRATE_REF"]
+run = '''
+sh tools/opd2415/ubuntu-migrate/tools/snapshot-port.sh "$PWD" HEAD
+ERHAI_MIGRATE_TESTDIR="$OUT" sh tools/opd2415/ubuntu-migrate/tests/run-tests.sh
 '''

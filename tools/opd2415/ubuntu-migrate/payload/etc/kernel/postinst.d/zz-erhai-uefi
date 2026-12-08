@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# erhai-migrate: republish the kernel set that the port's UniXNU type="linux" entry boots
+# (/boot/erhai -> erhai.a|erhai.b on linux_rootfs). Runs after dracut and the other postinst.d hooks.
+#
+# themojoman's oneplus-erhai-linux-* package does NOT run /etc/kernel/postinst.d (its postinst only
+# builds the rEFInd UKI), so /etc/dpkg/dpkg.cfg.d/erhai-uefi covers that package; this hook covers
+# Debian/Ubuntu linux-image-* packages and installkernel. Both call the same idempotent publisher,
+# which picks the newest kernel that has /boot/vmlinuz-<kver> and /boot/dtb-<kver>.
+# Never fails the kernel installation: a failure is printed and recorded in
+# /var/lib/erhai-migrate/PUBLISH-FAILED, and the previously published set stays in place.
+set -u
+if [ -n "${DEB_MAINT_PARAMS:-}" ]; then
+	eval set -- "$DEB_MAINT_PARAMS"
+	[ "${1:-}" = configure ] || exit 0
+fi
+root="${ERHAI_MIGRATE_ROOT:-}"
+tool="$root/usr/lib/erhai-migrate/erhai-uefi"
+[ -x "$tool" ] || exit 0
+"$tool" publish --root "${root:-/}" --if-configured --hook postinst.d \
+	|| echo "zz-erhai-uefi: WARNING: UniXNU kernel publish failed; see '$tool status'" >&2
+exit 0

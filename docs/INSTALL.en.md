@@ -10,7 +10,7 @@ This page covers the first installation, moving to a new version, and getting ba
 
 ## Preparation
 
-**Tablet**: OnePlus Pad 2 Pro, model OPD2413, 512 GB version (12 GB or 16 GB of RAM), with the bootloader unlocked and slot A active. Ubuntu does not need to be installed first.
+**Tablet**: OnePlus Pad 2 Pro, model OPD2413, 512 GB version (12 GB or 16 GB of RAM), with the bootloader unlocked and slot A active. Ubuntu does not need to be installed first. For the OnePlus Pad 3 (OPD2415) lab port, first read the [OPD2415 bring-up](OPD2415-PORT.en.md).
 
 **Computer**:
 

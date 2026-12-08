@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# erhai-migrate: after a kernel is removed, republish the newest remaining kernel for UniXNU if the
+# removed one was published (a no-op otherwise). The inactive A/B set is left alone.
+set -u
+if [ -n "${DEB_MAINT_PARAMS:-}" ]; then
+	eval set -- "$DEB_MAINT_PARAMS"
+	[ "${1:-}" = remove ] || exit 0
+fi
+root="${ERHAI_MIGRATE_ROOT:-}"
+tool="$root/usr/lib/erhai-migrate/erhai-uefi"
+[ -x "$tool" ] || exit 0
+"$tool" publish --root "${root:-/}" --if-configured --hook postrm.d \
+	|| echo "zz-erhai-uefi: WARNING: UniXNU kernel publish failed; see '$tool status'" >&2
+exit 0
