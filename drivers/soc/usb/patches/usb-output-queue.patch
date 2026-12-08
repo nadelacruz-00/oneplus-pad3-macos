@@ -116,7 +116,7 @@ index 19e29332..7fcf3fa4 100644
  // The data path: outputPacket copies the frame into a queue the USB thread empties into the NTB IN buffer; the USB thread puts the
  // datagrams of each NTB OUT into the other queue, this file's thread turns them into mbufs. Only counts are logged.
  #include <IOKit/IOLib.h>
-@@ -19,7 +18,7 @@
+@@ -19,12 +18,14 @@
  #include <IOKit/network/IOEthernetController.h>
  #include <IOKit/network/IOEthernetInterface.h>
  #include <IOKit/network/IONetworkMedium.h>
@@ -125,7 +125,14 @@ index 19e29332..7fcf3fa4 100644
  #pragma clang diagnostic pop
  #include <libkern/c++/OSString.h>
  #include <kern/thread.h>
-@@ -33,11 +32,14 @@ using namespace pianousb;
+ #include <kern/clock.h>
+ #include <sys/kpi_mbuf.h>
++#include <net/kpi_interface.h>
++#include <net/if.h>
+ #include "UsbNet.h"
+ #include "UsbDescriptors.h"
+ 
+@@ -33,11 +34,14 @@
  namespace {
  constexpr uint32_t kQueueBytes = 64 * 1024;   // each way: about 40 full frames
  constexpr uint32_t kMinWireFrame = 60;        // shorter frames go out zero-padded, as a NIC sends them
@@ -140,7 +147,7 @@ index 19e29332..7fcf3fa4 100644
  bool gLinkUp, gLinkChanged;     // under gNetLock
  uint32_t gLinkBps;
  volatile bool gEnabled;         // the interface is up (enable() .. disable())
-@@ -51,12 +53,27 @@ uint64_t nowNs()
+@@ -51,12 +55,27 @@
  }
  }  // namespace
  
@@ -168,7 +175,7 @@ index 19e29332..7fcf3fa4 100644
  
  protected:
    bool createWorkLoop() override
-@@ -64,6 +81,14 @@ class PianoUsbNet : public IOEthernetController {
+@@ -64,6 +83,14 @@
      fWorkLoop = IOWorkLoop::workLoop();
      return fWorkLoop != nullptr;
    }
@@ -183,7 +190,7 @@ index 19e29332..7fcf3fa4 100644
  
  public:
    bool start(IOService *provider) override;
-@@ -75,20 +100,24 @@ class PianoUsbNet : public IOEthernetController {
+@@ -75,20 +102,24 @@
    }
    IOReturn enable(IONetworkInterface *) override
    {
@@ -210,7 +217,7 @@ index 19e29332..7fcf3fa4 100644
    IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }   // a point-to-point link: the Mac sends what is ours
    IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
    IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
-@@ -100,6 +129,8 @@ class PianoUsbNet : public IOEthernetController {
+@@ -100,6 +131,8 @@
      setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, up ? fMedium : nullptr, up ? bps : 0);
    }
    void deliver(const uint8_t *frame, uint32_t length);
@@ -219,7 +226,7 @@ index 19e29332..7fcf3fa4 100644
    IOEthernetInterface *interface() const { return fInterface; }
  };
  
-@@ -108,6 +139,10 @@ OSDefineMetaClassAndStructors(PianoUsbNet, IOEthernetController)
+@@ -108,6 +141,10 @@
  bool PianoUsbNet::start(IOService *provider)
  {
    if (!IOEthernetController::start(provider)) return false;
@@ -230,7 +237,7 @@ index 19e29332..7fcf3fa4 100644
    OSDictionary *media = OSDictionary::withCapacity(1);
    fMedium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), 480 * 1000000ULL);
    if (!media || !fMedium || !IONetworkMedium::addMedium(media, fMedium) || !publishMediumDictionary(media)) {
-@@ -125,30 +160,79 @@ bool PianoUsbNet::start(IOService *provider)
+@@ -125,30 +162,83 @@
    fInterface->setProperty(kIOBuiltin, false);
    fInterface->setProperty(kIOPrimaryInterface, false);
    fInterface->registerService();
@@ -250,7 +257,7 @@ index 19e29332..7fcf3fa4 100644
 +}
 +
 +void PianoUsbNet::resetTxQueue()
- {
++{
 +  if (fQueue) {
 +    oqSetCapacity(fQueue, 0);
 +    oqStop(fQueue);
@@ -262,7 +269,7 @@ index 19e29332..7fcf3fa4 100644
 +}
 +
 +IOReturn PianoUsbNet::serviceTxAction(OSObject *owner, void *, void *, void *, void *)
-+{
+ {
 +  auto *net = static_cast<PianoUsbNet *>(owner);
 +  IOLockLock(gNetLock);
 +  const bool reset = gTxGate.needsReset(), restart = gTxGate.takeRestart(), enabled = gEnabled;
@@ -317,11 +324,26 @@ index 19e29332..7fcf3fa4 100644
 -  return queued ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
 +  if (result != Result::queued) return kIOReturnOutputDropped;
 +  pianonet::usbKick();
++  if (ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr) {
++    if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
++      ifnet_stat_increment_out(ifp, 1, 0, 0);
++  }
 +  return kIOReturnOutputSuccess;
  }
  
  // The receive thread only (inputPacket calls must be serialized).
-@@ -205,10 +289,12 @@ void counts(char *line, unsigned size)
+@@ -162,6 +252,10 @@
+     return;
+   }
+   fInterface->inputPacket(m, length);
++  if (ifnet_t ifp = fInterface->getIfnet()) {
++    if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
++      ifnet_stat_increment_in(ifp, 1, length, 0);
++  }
+   ++gCount.received;
+   gCount.receivedBytes += length;
+ }
+@@ -205,10 +299,12 @@
  {
    const ncm::NetStats z = {}, &g = gGadget ? *gGadget : z;
    snprintf(line, size, "link %s, %s %s; to the Mac %llu frames %llu bytes (%u NTBs), from the Mac %llu frames %llu bytes (%u NTBs); "
@@ -336,7 +358,7 @@ index 19e29332..7fcf3fa4 100644
  }
  
  // Publishes the controller once IOBSD is up (the family's interface needs BSD), then: link changes and received frames to macOS,
-@@ -225,15 +311,17 @@ void netThread(void *arg, wait_result_t)
+@@ -225,15 +321,17 @@
    uint64_t reported = 0, last[3] = {};
    for (;;) {
      IOLockLock(gNetLock);
@@ -355,7 +377,7 @@ index 19e29332..7fcf3fa4 100644
      if (changed && gNet) {
        gNet->applyLink(up, bps);
        IOLog("PianoDwc3: net: link %s%s\n", up ? "up: the Mac runs the NCM data interface" : "down", up ? (bps > 100000000 ? " (480 Mb/s)" : " (12 Mb/s)") : "");
-@@ -257,7 +345,7 @@ void netThread(void *arg, wait_result_t)
+@@ -257,7 +355,7 @@
      if ((sum[0] != last[0] || sum[1] != last[1] || sum[2] != last[2]) && now - reported > 10000000000ull) {
        reported = now;
        for (unsigned i = 0; i < 3; ++i) last[i] = sum[i];
@@ -364,7 +386,7 @@ index 19e29332..7fcf3fa4 100644
        counts(line, sizeof line);
        IOLog("PianoDwc3: net: %s\n", line);
      }
-@@ -267,9 +355,10 @@ void netThread(void *arg, wait_result_t)
+@@ -267,9 +365,10 @@
  
  namespace pianonet {
  
@@ -376,7 +398,7 @@ index 19e29332..7fcf3fa4 100644
    gNetLock = IOLockAlloc();
    gToHost.buf = static_cast<uint8_t *>(IOMallocData(kQueueBytes));
    gFromHost.buf = static_cast<uint8_t *>(IOMallocData(kQueueBytes));
-@@ -291,6 +380,7 @@ unsigned txNext(uint8_t *dst, unsigned room)
+@@ -291,6 +390,7 @@
    IOLockLock(gNetLock);
    const uint32_t length = gToHost.peek(), wire = length < kMinWireFrame ? kMinWireFrame : length;
    const uint32_t n = length && wire <= room ? gToHost.get(dst, length) : 0;
@@ -384,7 +406,7 @@ index 19e29332..7fcf3fa4 100644
    IOLockUnlock(gNetLock);
    if (!n) return 0;
    for (uint32_t i = n; i < wire; ++i) dst[i] = 0;
-@@ -327,7 +417,10 @@ void link(bool up, uint32_t bitsPerSecond)
+@@ -327,7 +427,10 @@
    gLinkUp = up;
    gLinkBps = bitsPerSecond;
    gLinkChanged = true;

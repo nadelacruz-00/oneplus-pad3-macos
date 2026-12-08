@@ -58,7 +58,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
   --layout macos --work /path/to/private-install
 ```
 
-The preview temporarily boots the RAM installer with `fastboot boot`, checks the model, project ID, device identity and partition table over USB serial, prints the new layout and the write commands, then returns to fastboot without writing. Linux hosts pick the port by the tablet serial number; on macOS with several serial devices, add `--port /dev/cu.usbmodem…`.
+The preview temporarily boots the RAM installer with `fastboot boot`, checks the model, project ID, device identity and partition table over USB serial, prints the new layout and the write commands, then returns to fastboot without writing. Linux and macOS hosts pick the port by the tablet serial number. To select it manually, pass `--port /dev/ttyACM0` on Linux or `--port /dev/cu.usbmodem…` on macOS.
 
 When it looks right, add `--erase-android` to execute. **This repartitioning installation destroys Android, Linux and macOS user data.** Before any write, the installer backs up the partition table and boot partitions to `--work/backup/` and checks the transfers; see [where the backups are](#where-the-backups-are). The stock Android triplet comes from the `erhai-switch` archive (mounted read-only) when Linux is already installed, and is the current triplet on a stock layout; if the boot partitions were modified, or macOS alone was installed before, supply `--android-backup /path/to/original-android` with this tablet's original `boot_a.img`, `init_boot_a.img` and `vendor_boot_a.img`. A modified boot image is not a stock backup. Keep `--work` outside the project checkout and use a new directory for every installation; never overwrite an earlier backup.
 

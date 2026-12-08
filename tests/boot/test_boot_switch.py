@@ -457,6 +457,53 @@ class BootSwitchTests(unittest.TestCase):
         self.assertIn("TryExec=/run/erhai/boot/android",
                       (REPO / "tools/boot-switch/linux/org.erhai.boot.android.desktop").read_text(encoding="utf-8"))
 
+    def test_linux_install_removes_retired_coexistence_artifacts(self):
+        install_script = REPO / "tools/boot-switch/linux/install"
+        subprocess.run(["sh", "-n", str(install_script)], check=True)
+
+        destdir = self.work / "install-destdir"
+        retired_files = (
+            destdir / "usr/lib/erhai/switch/ubuntu-set.d/50-erhai-macos",
+            destdir / "usr/share/applications/org.erhai.macos.restart.desktop",
+            destdir / "usr/share/polkit-1/actions/org.erhai.macos.restart.policy",
+            destdir / "usr/libexec/erhai-macos/restart",
+            destdir / "usr/libexec/erhai-macos/reboot-macos",
+            destdir / "usr/lib/erhai/coexist/compose-coexist",
+            destdir / "usr/lib/erhai/coexist/avbtool.py",
+        )
+        for path in retired_files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("legacy\n", encoding="utf-8")
+
+        env = dict(os.environ, DESTDIR=str(destdir), BOOT_SWITCH_BIN=str(self.bin))
+        subprocess.run(["sh", str(install_script)], env=env, check=True)
+
+        for path in retired_files:
+            self.assertFalse(path.exists(), f"retired file remained: {path}")
+        self.assertFalse((destdir / "usr/libexec/erhai-macos").exists())
+        self.assertFalse((destdir / "usr/lib/erhai/coexist").exists())
+
+        installed_files = (
+            destdir / "usr/bin/boot-switch",
+            destdir / "usr/share/applications/org.erhai.boot.macos.desktop",
+            destdir / "usr/share/applications/org.erhai.boot.android.desktop",
+            destdir / "usr/share/polkit-1/actions/org.erhai.boot.switch.policy",
+            destdir / "usr/lib/erhai/boot-switch/config.py",
+            destdir / "usr/lib/erhai/boot-switch/stage-uefi-linux",
+            destdir / "usr/lib/erhai/boot-switch/sync-desktop-links",
+        )
+        for path in installed_files:
+            self.assertTrue(path.is_file(), f"missing installed file: {path}")
+        self.assertEqual(
+            os.readlink(destdir / "usr/lib/erhai/switch/ubuntu-set.d/50-erhai-uefi"),
+            "/usr/lib/erhai/boot-switch/stage-uefi-linux",
+        )
+
+        subprocess.run(["sh", str(install_script), "--uninstall"], env=env, check=True)
+        for path in installed_files:
+            self.assertFalse(path.exists(), f"file remained after uninstall: {path}")
+        self.assertFalse((destdir / "usr/lib/erhai/switch/ubuntu-set.d/50-erhai-uefi").is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,15 +27,21 @@
 #include <kern/sched_prim.h>
 #include <mach/thread_policy.h>
 #include <sys/random.h>
-#include <PianoIrq.h>
+#include <Sm8750TlmmIrq.h>
 #include "PumpSession.h"
+#include "ErhaiPumpCpuHold.h"
 #include "PumpLink.h"
 #include "TimedI2c.h"
 #include "ErhaiPumpBoard.h"
 #include "PumpRegisters.h"
+#include "ErhaiUsbss.h"
+#include "UsbssSwitch.h"
 
 // PianoThermal: the last good reading of a connector thermistor by its name, with its uptime in ms; 0 or negative.
 extern "C" int piano_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs);
+// Kernel PSCI cpuidle exit-latency hold (piano_pm.c / piano_pm.h, matched with NativeUfs.cpp).
+extern "C" int piano_cpuidle_latency_hold(uint32_t max_exit_us);
+extern "C" void piano_cpuidle_latency_release(int handle);
 
 namespace erhaipump {
 namespace {
@@ -46,19 +52,24 @@ using erhaipower::PumpPower;
 // eGPIO present 11, eGPIO apps enable 12. IO: input level bit 0, output value bit 1.
 constexpr uint32_t kCtlPullUp = 3, kCtlFunction = 0xfu << 2, kCtlConfig = 0x3ffu, kCtlOutputEnable = 1u << 9,
                    kCtlEgpioPresent = 1u << 11, kCtlEgpioEnable = 1u << 12;
-// WCD939x: SWITCH_SETTINGS_ENABLE bits 6:5 switch DisplayPort AUX to the SBU pins (DP_AUXP/AUXM_TO_MGX).
-constexpr uint8_t kSwitchDpAux = 0x60;
-constexpr uint8_t kSwitchDeviceEnable = 0x80, kSwitchDpdmOn = 0x98, kSelectPump = 0x28, kSelectSoc = 0x14;
-constexpr uint8_t kUsbSsUsbMode = 0x0d;   // RCO_EN | USB mode, never standby
 constexpr uint8_t kRxDataDone = 0x02;     // the RX status byte (0x2f) of the primary
 constexpr uint64_t kConnectorMaxAgeMs = 3000;     // PianoThermal reads the thermistors about once a second
 constexpr uint32_t kStretchNs = 1000000;          // a clock held low this long ends the transfer
 constexpr uint32_t kSleepAckUs = 5000000;         // the answer to a sleep notification comes within this
 constexpr uint64_t kSleepRetryMs = 1100;          // a failed stop is over once the pumps' 1 s watchdog ran out
 constexpr uint32_t kTelemetryMs = 1000;
+// Bounded idle wait when no pump or telemetry deadline is active (PianoIrq.h wakeLogMs 60 s window).
+constexpr uint32_t kIdleWaitMs = 60000;
+// Bounded wait for wcd939x_usbss_switch_update over 100 kHz I2C (~15 transfers + 50 us settling).
+constexpr uint64_t kDpReqTimeoutMs = 500;
 // The highest fixed priority a kernel thread gets: the kernel task's base (BASEPRI_KERNEL 81) plus this importance
 // reaches its maximum, MAXPRI_KERNEL 95 (thread_policy.c thread_recompute_priority clamps there).
 constexpr integer_t kImportance = 95 - 81;
+
+struct KernelCpuLatencyPort {
+    int hold(uint32_t limitUs) { return piano_cpuidle_latency_hold(limitUs); }
+    void release(int handle) { piano_cpuidle_latency_release(handle); }
+};
 
 uint64_t uptimeMs()
 {
@@ -260,13 +271,16 @@ class ErhaiPump : public IOService {
     // The pump thread's, once it runs.
     Bus pumps[2], usbss;
     Gpio irqGpio;
-    pianoirq::tlmm::Pin irqPin{};
+    sm8750tlmm::Pin irqPin{};
     pianoirq::Waiter own{};
     volatile uint32_t *word = nullptr;   // the thread's wake-up word: the pin's while it has one
     Session *session = nullptr;
+    CpuLatencyHold cpuHold{};
+    KernelCpuLatencyPort cpuPort{};
     bool ready = false, irqAttached = false, switchPresent = false, held = false;
     bool usable = false;         // a session of either kind can open: SUPERVOOC (ready) or PPS (the primary pump)
     PumpStatus status{};
+    uint8_t activeKind = PumpWant::Svooc;
     uint32_t attachment = 0;     // of the last step()
     uint64_t random = 0;
     // Telemetry taps.
@@ -280,6 +294,10 @@ class ErhaiPump : public IOService {
     IOLock *lock = nullptr;
     bool quit = false, finished = false, threadStarted = false;
     bool modelWoke = false;        // ErhaiPower changed its want
+    bool dpReqBusy = false, dpReqPending = false, dpReqDone = false;
+    bool dpReqDp = false, dpReqUsb = false;
+    uint8_t dpReqOrientation = 0;
+    int dpReqResult = 0;
     void *sleepRef = nullptr;      // a sleep notification waiting for the thread's answer
     uint32_t sleepMessage = 0;
     bool resumed = false;          // the system did not sleep after all, or woke
@@ -305,9 +323,13 @@ class ErhaiPump : public IOService {
     int switchPage(uint16_t reg);
     int switchRead(uint16_t reg, uint8_t *value);
     int switchWrite(uint16_t reg, uint8_t value);
+    usbss::UsbssIo usbssIo();
     int routeDpdm(bool pump);
+    void handleDpRequest();
+    void failPendingDp(int err, bool enterHold = false);
     int connectorTemp(unsigned which, int *mc);
 public:
+    int setDpMode(bool dp, bool usb, uint8_t orientation);
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
@@ -349,18 +371,117 @@ int ErhaiPump::switchWrite(uint16_t reg, uint8_t value)
     return ret ? ret : usbss.write(kUsbssAddress, tx, sizeof tx);
 }
 
+// Global pointer to the active WCD939x-USBSS owner, drained before tearDown() frees the bus or lock.
+static ErhaiPump *gUsbssOwner = nullptr;
+static uint32_t gUsbssCalls = 0;
+
+usbss::UsbssIo ErhaiPump::usbssIo()
+{
+    return {this,
+        [](void *ctx, uint16_t reg, uint8_t *value) {
+            return static_cast<ErhaiPump *>(ctx)->switchRead(reg, value);
+        },
+        [](void *ctx, uint16_t reg, uint8_t value) {
+            return static_cast<ErhaiPump *>(ctx)->switchWrite(reg, value);
+        },
+        [](void *, uint32_t us) {
+            // wcd939x-usbss.c switch off (35 us) / on (15 us) settling delay.
+            IODelay(us);
+        }};
+}
+
 // wcd939x_usbss_dpdm_switch_fast_charge. While DisplayPort holds the switch the pump route is refused and the way
 // back writes nothing (a DisplayPort sink is never a VOOC adapter).
 int ErhaiPump::routeDpdm(bool pump)
 {
-    uint8_t enable = 0;
-    int ret = switchRead(usbss::kSwitchEnable, &enable);
-    if (ret) return ret;
-    if (enable & kSwitchDpAux) return pump ? -16 : 0;
-    ret = switchWrite(usbss::kSwitchEnable, kSwitchDeviceEnable);
-    if (!ret) ret = switchWrite(usbss::kSwitchSelect0, pump ? kSelectPump : kSelectSoc);
-    if (!ret) ret = switchWrite(usbss::kSwitchEnable, kSwitchDpdmOn);
-    if (!ret) ret = switchWrite(usbss::kUsbSsCntl, kUsbSsUsbMode);
+    return usbss::routeDpdm(usbssIo(), pump);
+}
+
+void ErhaiPump::failPendingDp(int err, bool enterHold)
+{
+    IOLockLock(lock);
+    if (enterHold) held = true;
+    if (dpReqPending) {
+        dpReqPending = false;
+        dpReqBusy = false;
+        dpReqResult = err;
+        dpReqDone = true;
+        IOLockWakeup(lock, &dpReqDone, false);
+    }
+    IOLockUnlock(lock);
+}
+
+void ErhaiPump::handleDpRequest()
+{
+    IOLockLock(lock);
+    if (!dpReqPending) {
+        IOLockUnlock(lock);
+        return;
+    }
+    const bool dp = dpReqDp, usb = dpReqUsb;
+    const uint8_t orientation = dpReqOrientation;
+    dpReqPending = false;
+    IOLockUnlock(lock);
+
+    const bool supervoocActive = status.end == PumpStatus::Running && activeKind == PumpWant::Svooc;
+    const int ret = !switchPresent ? usbss::kErrNoDev
+                    : held         ? usbss::kErrBusy
+                                   : usbss::applyDpMode(usbssIo(), dp, usb, orientation, supervoocActive);
+
+    IOLockLock(lock);
+    dpReqResult = ret;
+    dpReqDone = true;
+    dpReqBusy = false;
+    IOLockWakeup(lock, &dpReqDone, false);
+    IOLockUnlock(lock);
+}
+
+int ErhaiPump::setDpMode(bool dp, bool usb, uint8_t orientation)
+{
+    if (orientation > 1) return usbss::kErrInval;
+    IOLockLock(lock);
+    if (quit || finished || !switchPresent) {
+        IOLockUnlock(lock);
+        return usbss::kErrNoDev;
+    }
+    if (held || dpReqBusy) {
+        IOLockUnlock(lock);
+        return usbss::kErrBusy;
+    }
+    dpReqDp = dp;
+    dpReqUsb = usb;
+    dpReqOrientation = orientation;
+    dpReqDone = false;
+    dpReqBusy = true;
+    dpReqPending = true;
+    IOLockUnlock(lock);
+    kick();
+
+    const uint64_t deadline = mach_absolute_time() + ticks(kDpReqTimeoutMs * 1000000ULL);
+    IOLockLock(lock);
+    while (!dpReqDone) {
+        const int wait = IOLockSleepDeadline(lock, &dpReqDone, deadline, THREAD_UNINT);
+        if (wait == THREAD_TIMED_OUT && !dpReqDone) {
+            if (dpReqPending) {
+                dpReqPending = false;
+                dpReqBusy = false;
+                dpReqDone = true;
+            }
+            IOLockUnlock(lock);
+            return usbss::kErrTimedOut;
+        }
+    }
+    const int ret = dpReqResult;
+    IOLockUnlock(lock);
+    return ret;
+}
+
+extern "C" int erhai_usbss_set_dp_mode(bool dp, bool usb, uint8_t orientation)
+{
+    __atomic_add_fetch(&gUsbssCalls, 1, __ATOMIC_ACQ_REL);
+    ErhaiPump *owner = __atomic_load_n(&gUsbssOwner, __ATOMIC_ACQUIRE);
+    const int ret = owner ? owner->setDpMode(dp, usb, orientation) : usbss::kErrNoDev;
+    __atomic_sub_fetch(&gUsbssCalls, 1, __ATOMIC_RELEASE);
     return ret;
 }
 
@@ -451,7 +572,7 @@ void ErhaiPump::setUp()
             irqGpio.write(0, (irqGpio.ctl & ~kCtlConfig) | kCtlPullUp);
             char why[160] = {};
             irqAttached = irqPin.open("ErhaiPump", kIrqGpio, reinterpret_cast<uintptr_t>(irqGpio.regs),
-                                      pianoirq::tlmm::Trigger::falling, why, sizeof why);
+                                      pianoirq::tlmm::Trigger::falling, why, sizeof why, true);
             if (irqAttached) __atomic_store_n(&word, &irqPin.s->gen[irqPin.slot], __ATOMIC_RELEASE);
             else irq.text("why", why);
         }
@@ -464,7 +585,7 @@ void ErhaiPump::setUp()
         switchPresent = !switchRead(usbss::kSwitchEnable, &enable) && !switchRead(usbss::kSwitchSelect0, &select);
         if (switchPresent) {
             const unsigned dnl = (select >> 4) & 3, dpr = (select >> 2) & 3;
-            const bool on = (enable & kSwitchDpdmOn) == kSwitchDpdmOn;
+            const bool on = (enable & usbss::kSwitchDpdmOn) == usbss::kSwitchDpdmOn;
             sw.num("enable", enable);
             sw.num("select", select);
             sw.text("dpdm", !on                    ? "switches off"
@@ -554,7 +675,8 @@ void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt)
         vetoSleepWakeNotification(ref);
         return;
     }
-    held = true;
+    failPendingDp(usbss::kErrBusy, true);
+    cpuHold.release(cpuPort);
     if (irqAttached) irqPin.mask();
     acknowledgeSleepWakeNotification(ref);
 }
@@ -597,13 +719,22 @@ void ErhaiPump::wakeEntry(void *target)
     self->kick();
 }
 
-// Sleeps until the word moves past `seen` or the deadline (absolute time, 0: none) passes.
+// Sleeps until the word moves past `seen` or the deadline (absolute time, 0: bounded idle wait) passes.
+// Active deadlines use TIMEOUT_URGENCY_SYS_CRITICAL with zero leeway so DarkWake timer coalescing
+// (osfmk/kern/timer_call.c timer_call_slop) never stretches SUPERVOOC pump ticks into multi-second gaps.
 void ErhaiPump::sleepUntil(uint32_t seen, uint64_t deadline)
 {
     event_t event = reinterpret_cast<event_t>(const_cast<uint32_t *>(word));
     if (pianoirq::generation(word) != seen) return;
-    if (deadline) assert_wait_deadline(event, THREAD_UNINT, deadline);
-    else assert_wait(event, THREAD_UNINT);
+    if (deadline) {
+        assert_wait_deadline_with_leeway(event, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+    } else {
+        const uint64_t now = mach_absolute_time();
+        const uint64_t waitTicks = ticks(uint64_t(kIdleWaitMs) * 1000000ULL);
+        assert_wait_deadline_with_leeway(event, THREAD_UNINT,
+                                         TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY,
+                                         now + waitTicks, waitTicks / 8);
+    }
     if (pianoirq::generation(word) != seen) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         return;
@@ -714,6 +845,7 @@ void ErhaiPump::telemetry(uint64_t now)
 void ErhaiPump::run()
 {
     setUp();
+    if (switchPresent) __atomic_store_n(&gUsbssOwner, this, __ATOMIC_RELEASE);
     erhai_power_pump_attach(wakeEntry, this);
     sleepNotifier = registerSleepWakeInterest(sleepEntry, this);
     PumpFeed feed = {};
@@ -724,14 +856,14 @@ void ErhaiPump::run()
         const uint32_t seen = pianoirq::generation(word);
         const uint64_t wokeAt = mach_absolute_time();
         IOLockLock(lock);
-        const bool leaving = quit, resume = resumed;
+        const bool leaving = quit, resume = resumed && held;
         resumed = false;
+        if (resume) held = false;
         if (modelWoke) stepDue = true;
         modelWoke = false;
         IOLockUnlock(lock);
         if (leaving) break;
-        if (resume && held) {
-            held = false;
+        if (resume) {
             if (ready) irqPin.arm();
             stepDue = true;
         }
@@ -743,8 +875,13 @@ void ErhaiPump::run()
             if (frame(wokeAt)) stepDue = true;
         }
         sleepRequest(uptimeMs(), sleepRetryAt);
+        if (!held) handleDpRequest();
         erhai_power_pump_sync(&status, false, &feed);
         if (usable && !held && (stepDue || (nextAt && mach_absolute_time() >= nextAt))) {
+            const bool openingSvooc = feed.want.session &&
+                                      feed.want.kind == erhaipower::PumpWant::Svooc &&
+                                      status.seen != feed.want.sequence;
+            cpuHold.sync(cpuPort, CpuLatencyHold::shouldHold(usable, held, status, session->kind(), openingSvooc));
             Input in;
             in.want = feed.want;
             in.gauge = {feed.gaugeKnown, feed.soc, feed.temp, feed.mv, feed.ma, feed.gaugeAgeMs};
@@ -753,6 +890,7 @@ void ErhaiPump::run()
             in.irqPendingSinceMs = irqPin.latched() ? uptimeMs() : 0;
             read_random(&random, sizeof random);
             const Output out = session->step(in);
+            activeKind = in.want.kind;
             attachment = in.want.attachment;
             stepDue = false;
             nextAt = out.nextMs == Session::kIdle ? 0 : mach_absolute_time() + ticks(uint64_t(out.nextMs) * 1000000);
@@ -761,6 +899,9 @@ void ErhaiPump::run()
             status = out.status;
             erhai_power_pump_sync(&status, out.recheck, &feed);
         }
+        cpuHold.sync(cpuPort,
+                     CpuLatencyHold::shouldHold(usable, held, status,
+                                                session ? session->kind() : erhaipower::PumpWant::Svooc));
         telemetry(uptimeMs());
         if (usable && !held && stepDue) continue;
         uint64_t deadline = held ? 0 : nextAt;
@@ -777,6 +918,10 @@ void ErhaiPump::run()
         sleepNotifier->remove();
         sleepNotifier = nullptr;
     }
+    __atomic_store_n(&gUsbssOwner, nullptr, __ATOMIC_RELEASE);
+    failPendingDp(usbss::kErrNoDev);
+    // Drain any in-flight erhai_usbss_set_dp_mode caller before tearDown() releases the I2C bus and lock.
+    while (__atomic_load_n(&gUsbssCalls, __ATOMIC_ACQUIRE) != 0) IOSleep(1);
     tearDown();
     IOLockLock(lock);
     finished = true;
@@ -800,6 +945,7 @@ void ErhaiPump::tearDown()
         }
     }
     status = {};
+    cpuHold.release(cpuPort);
     PumpFeed feed = {};
     erhai_power_pump_sync(&status, true, &feed);
     erhai_power_pump_detach();
@@ -861,6 +1007,7 @@ void ErhaiPump::stop(IOService *provider)
         if (ref) acknowledgeSleepWakeNotification(ref);
         threadStarted = false;
     }
+    cpuHold.release(cpuPort);
     IOService::stop(provider);
 }
 

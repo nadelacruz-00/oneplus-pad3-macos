@@ -1,56 +1,69 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-name: 设计讨论 / Design proposal
-description: 大规模、跨模块、涉及安全边界或根因尚待确认的改动，动手前先对齐设计 / Align on design before coding for large, cross-module, security-boundary or uncertain changes
+name: 架构与设计提案 / Architecture & Design Proposal (RFC)
+description: 跨模块（>2 个模块）、大规模（>300 行非测试代码）、涉及安全隔离边界或根因待对齐的工程设计提案 / Pre-implementation RFC for cross-module, >300 LOC, security-boundary, or architectural changes
 labels: [design]
 body:
   - type: markdown
     attributes:
       value: |
-        请先阅读 [参与贡献](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/CONTRIBUTING.md) 与 [架构](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.md)，按四个问题填写，待维护者答复后再写代码。
-        Please read [CONTRIBUTING](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/CONTRIBUTING.en.md) and [Architecture](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.en.md) first, answer the four questions below, and wait for maintainer feedback before writing code.
+        在编写大规模或跨模块代码前，请先阅读 [CONTRIBUTING.md](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/CONTRIBUTING.md) 与 [ARCHITECTURE.md](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.md)，使用本模板对齐架构边界、参照依据与拆分方案，避免实现后返工。
+        Read [CONTRIBUTING.en.md](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/CONTRIBUTING.en.md) and [ARCHITECTURE.en.md](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.en.md) before writing code. Use this RFC to align on ownership, references, and PR splitting up front.
   - type: textarea
     id: gap
     attributes:
-      label: 1. 差异是什么、值不值得 / 1. What is the gap, and is it worth closing?
-      description: 用户失去了什么，附证据（日志、读数、测量或源码位置）；端到端是否可用，前提是否已满足 / What users lose, with evidence (logs, readings, measurements or source lines); whether it works end-to-end and prerequisites are in place
+      label: 1. 问题定义与端到端价值 / 1. Problem Statement & End-to-End Impact (Gap)
+      description: 当前缺失的能力、性能瓶颈或架构缺陷是什么？附实测数据、日志、寄存器读数或明确源码证据；说明端到端生效所需的前置条件是否已具备 / Concrete user-visible gap backed by measurements, logs, register dumps, or source lines, plus end-to-end prerequisites
     validations:
       required: true
   - type: textarea
     id: origin
     attributes:
-      label: 2. 差异从哪里开始 / 2. Where does the gap begin?
-      description: 对照哪个参照（真 Mac 原版组件或硬件规格 / 本机 Linux 驱动与提交），从现象追到第一次偏离的起点、拟改动的层及同一根源的其他位置 / Which reference (stock macOS on a real Mac, or hardware spec / Linux driver and commit), the first point of divergence, target layer and other places with the same cause
+      label: 2. 行为参照与根因边界 / 2. Reference Specification & Root-Cause Origin
+      description: |
+        明确对齐的权威参照，并定位系统首次偏离参照的模块边界：
+        • 硬件参照：`linux-sm8750` 驱动/设备树的具体文件、函数、寄存器与提交号，或芯片规范章节；
+        • macOS 参照：真 Mac（`Mac17,11`）原版组件的服务类名、属性键、调用链或 ABI 行为；
+        • 归属层与同类核查：拟修改的拥有者模块，以及仓库内是否存在同一根因的其他路径。
     validations:
       required: true
   - type: textarea
     id: minimal
     attributes:
-      label: 3. 最少要多少 / 3. What is the least mechanism needed?
-      description: 优先复用哪些已有机制，为何这是最少改动；是否引入新开关、延时、重试或阈值（及其出处）；失败路径行为 / What existing mechanisms are reused, why this is minimal, any new flags/delays/retries/thresholds with sources, and failure behaviour
+      label: 3. 最小架构机制与接口契约 / 3. Minimal Architecture & Interface Contract
+      description: |
+        阐述核心数据结构、模块接口与状态不变量：
+        • 复用与单路径原则：复用哪些既有设施；确认不引入无硬件依据的开关（boot-arg）、轮询、盲延时或兼容分支（若有新增常数/超时，列出精确出处）；
+        • 并发与生命周期：跨线程/中断共享状态的串行化锁序、DMA/SMMU 映射生命周期及真实错误路径的干净回退行为；
+        • 拆分计划：若预计超过 300 行非测试代码，说明如何拆分为可独立编译、独立验证的小型线性 PR。
     validations:
       required: true
   - type: textarea
     id: verification
     attributes:
-      label: 4. 怎么知道成了 / 4. How do we know it works?
-      description: 与问题来路相称的验证方案（单元测试与审查 / 复现与计数 / 改前、改后、本机 Ubuntu 参照三个数）及构建与真机验收标准 / Validation commensurate with the problem (unit tests + review / reproducer + counts / before, after, Ubuntu reference numbers) and build/hardware criteria
+      label: 4. 验证矩阵与放行判据 / 4. Verification Matrix & Acceptance Criteria
+      description: |
+        与问题性质匹配的量化验收标准：
+        • 确定性逻辑：ASan/UBSan 宿主机单元测试（须说明如何在修改前代码或注入错误时必败）；
+        • 偶发/竞态问题：确定性复现器与多轮压力计数；
+        • 性能/功耗优化：同一量具与条件下的三组对比数据（修改前 / 修改后 / 同机 Ubuntu 原生参照）；
+        • 明确列出本提案暂不覆盖的边界。
     validations:
       required: true
   - type: textarea
     id: scope
     attributes:
-      label: 涉及的模块与预计规模 / Affected modules and estimated scope
-      description: 涉及的目录/模块、预计非测试改动行数，以及是否放宽任何安全、权限或隔离边界 / Directories/modules touched, estimated non-test changed lines, and whether any security, privilege or containment boundary is relaxed
+      label: 5. 影响范围与安全隔离边界 / 5. Affected Scope & Security/Containment Boundary
+      description: 涉及的仓库目录、预计非测试代码净变更行数，以及是否改变用户态权限校验、沙盒规则、SMMU 映射范围或分区写保护策略 / Modules touched, estimated non-test LOC, and any impact on privilege, sandbox, SMMU aperture, or storage write protection
       placeholder: |
-        - 模块 / Modules:
-        - 预计规模 / Estimated lines:
-        - 安全或隔离边界 / Security or containment boundary: 无变化 / unchanged
+        - 涉及模块 / Modules:
+        - 预计非测试代码规模 / Estimated non-test LOC:
+        - 安全、权限与存储隔离边界 / Security & storage boundary: 无变化 / Unchanged
     validations:
       required: true
   - type: checkboxes
     id: privacy
     attributes:
-      label: 个人信息与来源 / Personal information and inputs
+      label: 合规与来源确认 / Compliance & Provenance
       options:
-        - label: 我已确认不含 Apple 恢复镜像/内核/系统卷内容、序列号、无线地址、单机校准、凭据或个人路径 / I confirm this contains no Apple binaries/images, serial numbers, wireless addresses, per-device calibration, credentials or personal paths
+        - label: 我已确认提案不含 Apple 二进制/恢复镜像内容、设备序列号、MAC 地址、单机校准数据、凭据或个人路径 / Confirmed free of Apple binaries/images, serial numbers, wireless addresses, per-device calibration, credentials, or personal paths
           required: true

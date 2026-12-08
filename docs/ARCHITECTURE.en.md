@@ -43,6 +43,22 @@ The stock boot chain (XBL / TZ / Gunyah → unlocked ABL) stays unmodified; Guny
 
 Hardware addresses, timings and power sequences follow this tablet's mainline Linux drivers and device tree as readable specifications, without carrying over vendor or Android software limits.
 
+## Five-plane modular architecture
+
+The kernel, drivers, and userland integration are organized into five modular planes with one-way dependencies and explicit contracts:
+
+| Plane | Scope | Core contract and invariants |
+| --- | --- | --- |
+| Plane 1: Board Contract & Boot Handoff | `boards/<board>/board.toml`, `boot/`, `firmware/` | `board.toml` is the single source of truth for addresses, GPIOs, buses, voltages, and timings; Stage 0, the PMIC SDAM2 cross-reset mailbox, board UEFI / `UniXNU.efi`, and `DarwinBoot` synthesize the Apple Device Tree and hand off to EL1 while leaving stock XBL/TZ/Gunyah/ABL untouched |
+| Plane 2: Kernel Core & Darwin 26 ABI Boundary | `kernel/patches/<xnu version>/` | EL1 4 KiB-page XNU patch series (bijective with `series`); full Darwin 26 / macOS 27.3 syscall, descriptor, and IOKit KPI/vtable parity; callers are authenticated strictly by UID or entitlement, never by process name or blanket sandbox grants |
+| Plane 3: SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane | `drivers/common/`, `drivers/soc/{thermal,power,adsp}/`, `kernel/` | Unified RPMh active/sleep TCS cache, PDC wakeup routing, LLCC and stage-1 SMMU isolation; runqueue/QoS-driven CPU/GMU DVFS, closed-loop junction/skin thermal control bridged to macOS thermal notifications, SUPERVOOC/PPS dual-pump charging with bounded idle latency holds, and `s2idle` rail collapse |
+| Plane 4: Unified Graphics, Display & Media Pipeline | `drivers/soc/{gpu,display,dp,video,camera}/`, `userland/{turnip,metal}/` | Built around four explicit primitives: `FenceTimeline` (monotonic 64-bit fence retirement, read-only shared memstore, and IRQ wakeups with no untimed driver `assert_wait`), `SwapChain` (hardware VSync, multi-pipe DPU scanout, and HiDPI scaling), `GpuVm` (coherent stage-1 SMMU virtual memory and deterministic capacity reclamation), and `ZeroCopySurface` (direct `IOSurface` sharing across Adreno 830 / Turnip / Metal, DPU, and Iris VPU 3.5 VideoToolbox) |
+| Plane 5: Stock Userland Integration & Zero-Modification Policy | `image/`, `userland/` | The Apple system volume on `macos_root` stays unmodified and read-only; all project frameworks, daemons, firmware files, and signed utilities ship exclusively in the read-only Project overlay image and trust cache inside `BOOT.BIN`, integrating with stock macOS services through standard OS contracts |
+
+### De-patchification rule
+
+Patch files under `drivers/` (such as `drivers/**/patches/` and subsystem `.patch` files) are frozen as thin call-out glue against pinned upstream checkouts until the corresponding driver is promoted to an in-tree source directory. All new state machines, protocols, hardware control logic, and policies must be written as standalone C/C++ headers or translation units under `drivers/` and covered by `-Wall -Wextra -Werror` `ASan+UBSan` host unit tests registered in `tests/host-tests.toml`.
+
 ## Boot modes
 
 | Mode | Entry | Use |
@@ -110,10 +126,17 @@ See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data
 | Video decoding | macOS: VideoToolbox; Linux: `qcom/iris` | Iris VPU 3.5 driver attached to VideoToolbox by default, H.264, HEVC, VP9 and AV1 decoded up to the hardware limits; Chrome 158 or earlier decodes in software; `piano-video-vt=0` returns to software decoding throughout | `drivers/soc/video/` |
 | External displays | Linux: `drm/msm/dp`, `phy-qcom-qmp-combo` | USB-C port state is available; actual DP link training and external scanout remain unimplemented | `drivers/soc/dp/` |
 | Cameras | macOS: AVFoundation; Linux: `qcom/camss`, `sc1300cs`, `sc820cs` | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided | `drivers/soc/camera/`, `userland/camera/` |
-| Torch | Linux: `leds-qcom-flash` | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command | `drivers/soc/torch/`, `userland/torch/` |
+| Torch | Linux: `leds-qcom-flash` | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with `erhai-torch` (`piano-torch` kept as a compatibility alias) | `drivers/soc/torch/`, `userland/torch/` |
 
 ## Where the names come from
 
 The OnePlus Pad 2 Pro's codename is `erhai`; drivers and tools written by this project use the `Erhai` / `erhai-` prefix.
 
 Many drivers and boot arguments start with `Piano` / `piano-` (for example PianoVideo, PianoA830, `piano-video=6`, `kern.piano_bootargs`). They come from Leo Zhang's [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro); piano is the codename of the Xiaomi Pad 8 Pro, which uses the same Snapdragon 8 Elite (SM8750) as the OnePlus Pad 2 Pro. These drivers are built from the pinned upstream sources plus this project's patches, so they keep the upstream names and can keep taking upstream fixes. The name does not mean they are specific to the Xiaomi tablet. Sources and licences are in [NOTICE](../NOTICE).
+
+### Layered naming standard
+
+- **Frozen legacy ABI**: existing `Piano*` kext classes, IORegistry service names, and `piano-*` boot-args remain frozen for ABI compatibility.
+- **SoC-common code**: all new SM8750 / Adreno 830 SoC-common directories, classes, and headers must use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`).
+- **Board modules and userland tools**: all new OnePlus Pad 2 Pro board modules and user-facing CLI/GUI tools must use `Erhai*` / `erhai-*`.
+- **No new legacy-prefixed files**: zero new `Piano*` or `piano-*` source files or directories are permitted under `drivers/` or `userland/`.

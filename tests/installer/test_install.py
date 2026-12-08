@@ -248,6 +248,8 @@ class FakeSerial:
                 '\nMOUNTS\nproc /proc proc rw 0 0\ntmpfs /run tmpfs rw 0 0\n')
 
     def run(self, command, **kwargs):
+        if command == 'echo ready':
+            return 'ready'  # wait_ram_session's readiness probe: transport, not an installer step
         self.commands.append(command)
         print('SERIAL ' + command)
         if command == 'installer-device inspect':

@@ -64,7 +64,7 @@ def board():
 
 def kext_version():
     digest = hashlib.sha256()
-    digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']())
+    digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
     for path in [PROJECT / 'pins/wifi.lock.toml', PROJECT / 'tools/build-support/wifi-kexts.py',
                  *sorted(p for p in KEXT.iterdir() if p.is_file() and p.suffix != '.license')]:
         digest.update(path.relative_to(PROJECT).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')

@@ -101,6 +101,7 @@ public:
         return modelReceived_ ? adapterRating(modelVer_) : 0;
     }
     unsigned requestCode() const { return serialRequest_; }
+    PumpWant::Kind kind() const { return kind_; }
 
     // The range checks of sc8547a_probe on the device tree values (L3962-3973).
     Session(const Hardware &hw, const Config &config) : hw_(hw), limits_(config.limits) {
@@ -1290,7 +1291,9 @@ private:
     void serialEnd(const char *why) {
         lastExit = why;
         exits++;
-        // The source's own reset ended it: the last VBUS reading had gone.
+        // The source's own reset ended it: the last VBUS reading had gone
+        // (sample VBUS once if the exit happened during Identify before Deliver polled ADC).
+        if (lastVbusMv_ < 0 && primary_) (void)getVbus(chip_[0]);
         sourceLost_ = lastVbusMv_ >= 0 && lastVbusMv_ < kNormalVbusMinMv;
         serialRequest_ = 0;
         requestPending_ = false;

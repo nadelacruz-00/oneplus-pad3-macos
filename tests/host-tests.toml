@@ -73,9 +73,18 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "touch-irq"
-paths = ["drivers/board/erhai/touch/"]
+paths = ["drivers/board/erhai/touch/", "drivers/common/tlmm/", "boards/erhai/board.toml"]
 needs = ["BUILD"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I\"$BUILD/driver-inputs/native/package/common\" drivers/board/erhai/touch/tests/irq.cpp -o $OUT/t && $OUT/t"
+run = '''
+python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -Idrivers/common/tlmm -I"$OUT" -I"$BUILD/driver-inputs/native/package/common" drivers/board/erhai/touch/tests/irq.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "touch-wake"
+paths = ["drivers/board/erhai/touch/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/wake.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "erhai-backlight"
@@ -198,7 +207,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -214,7 +223,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -236,7 +245,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -264,13 +273,54 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
 [[test]]
+name = "gpu-paged-alias-index"
+paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
+git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
+done
+a="$OUT/package/PianoA830/adreno830"
+k="$OUT/package/PianoA830/kits"
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
+  case "$(basename "$f")" in ArmSmmu4KMmio.c) continue ;; esac
+  cc -std=c11 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
+done
+python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__asm__ volatile(\"dsb sy\":::\"memory\");", "__atomic_thread_fence(__ATOMIC_SEQ_CST);"))' "$a/NativeAdrenoMemory.cpp"
+for s in NativeAdrenoMemory NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoSmmuContext; do
+  c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/ArmSmmu4K" -I"$OUT/package/include" -I"$a/platform/sm8750" \
+    -c "$a/$s.cpp" -o "$OUT/obj/$s.o"
+done
+c++ -std=c++23 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/ArmSmmu4K" -isystem "$OUT/package/include" -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/paged-alias-index.cpp -o "$OUT/obj/paged-alias-index.o"
+c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+"$OUT/t"
+c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+  -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/ArmSmmu4K" -I"$OUT/package/include" -I"$a/platform/sm8750" \
+  -c "$a/tests/test_p1vm.cpp" -o "$OUT/obj/test_p1vm.o"
+c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+  "$OUT/obj/ArmSmmu4K"*.o "$OUT/obj/NativeAdrenoMemory.o" "$OUT/obj/NativeAdrenoSmmuMemory.o" \
+  "$OUT/obj/NativeAdrenoVm.o" "$OUT/obj/NativeAdrenoSmmuContext.o" "$OUT/obj/test_p1vm.o" -lpthread -o "$OUT/p1vm"
+ASAN_OPTIONS=detect_leaks=0 "$OUT/p1vm"
+'''
+
+[[test]]
 name = "gpu-cold-recovery"
 paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml"]
 needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -302,7 +352,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -314,6 +364,40 @@ echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -c "$a/platform/sm8750/Sm8750Rpmh.c" -o "$OUT/rpmh.o"
 c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -I"$OUT/package/include" -I"$a/platform/sm8750" -Idrivers/soc/gpu drivers/soc/gpu/tests/rscc-dump.cpp "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/rpmh.o" -o "$OUT/t"
 "$OUT/t"
+'''
+
+[[test]]
+name = "gpu-error-contract"
+paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
+git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
+done
+a="$OUT/package/PianoA830/adreno830"
+k="$OUT/package/PianoA830/kits"
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -c "$k/AdrenoPM4/AdrenoPM4.c" -o "$OUT/obj/pm4.o"
+for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
+  case "$(basename "$f")" in ArmSmmu4KMmio.c) continue ;; esac
+  cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
+done
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem "$OUT/package/include" -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/error-contract.cpp -o "$OUT/obj/error-contract.o"
+for s in A830Cp NativeAdrenoPwrup NativeAdrenoMemory A830Fence A830Irq A830PowerState A830Recovery Adreno830Status NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoRing NativeAdrenoSubmit NativeAdrenoUserClient NativeAdrenoTimer tests/A830HostSched; do
+  c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -I"$OUT/package/include" -I"$a/platform/sm8750" \
+    -c "$a/$s.cpp" -o "$OUT/obj/$(basename "$s").o"
+done
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
 [[test]]
@@ -363,6 +447,17 @@ paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/power drivers/soc/power/pump/tests/session.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "pump-cpu-hold"
+paths = ["drivers/soc/power/pump/", "drivers/common/tlmm/"]
+needs = ["BUILD"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/power -Idrivers/common/tlmm -I\"$BUILD/driver-inputs/native/package/common\" drivers/soc/power/pump/tests/cpu_hold.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "pump-usbss"
+paths = ["drivers/soc/power/pump/", "drivers/soc/dp/Wcd9390.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/dp drivers/soc/power/pump/tests/usbss.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "sensors-lifecycle"
 paths = ["drivers/soc/sensors/", "pins/sensors.lock.toml"]
 needs = ["BUILD"]
@@ -401,6 +496,16 @@ run = '''
 python3 drivers/soc/thermal/board-header.py boards/erhai/board.toml "$OUT/ErhaiThermalConnectors.h"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal -I"$OUT" -I"$BUILD/driver-inputs/native/package/include" drivers/soc/thermal/tests/channels.cpp -o "$OUT/t"
 "$OUT/t"
+'''
+
+[[test]]
+name = "thermal-envelope-governor"
+paths = ["drivers/soc/thermal/"]
+run = '''
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal drivers/soc/thermal/tests/envelope_governor.cpp -o "$OUT/t_env"
+"$OUT/t_env"
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal drivers/soc/thermal/governor-model.cpp -o "$OUT/t_gov"
+"$OUT/t_gov" >/dev/null
 '''
 
 [[test]]
@@ -526,9 +631,19 @@ paths = ["userland/osk/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/osk_policy.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "thermald-notify-map"
+paths = ["userland/thermald/"]
+run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/thermald userland/thermald/tests/thermal_notify_map.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "menubar-version"
 paths = ["userland/menubar/ErhaiVersion.h", "userland/menubar/tests/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/version_test.c -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "menubar-format"
+paths = ["userland/menubar/StatusFormat.h", "userland/menubar/tests/"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/format_test.c -lm -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-shell-relay"
@@ -667,6 +782,11 @@ name = "display"
 paths = ["drivers/soc/display/", "drivers/soc/frametrace/", "boards/erhai/board.toml", "boards/erhai/gop.toml", "userland/gop-shot/GopShot.h", "pins/kernel.lock.toml", "pins/camera.lock.toml"]
 needs = ["BUILD"]
 run = "bash drivers/soc/display/tests/run-host.sh"
+
+[[test]]
+name = "display-swap-timeline"
+paths = ["drivers/soc/display/SwapChainTimeline.h", "drivers/soc/display/tests/swap-timeline.cpp"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/display drivers/soc/display/tests/swap-timeline.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "gpu-display-hold"
@@ -886,6 +1006,173 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 "$OUT/t"
 '''
 
+[[test]]
+name = "metal-failed-cb-contract"
+paths = [
+  "userland/metal/patches/metal-failed-cb-runtime.patch",
+  "userland/metal/patches/metal-failed-cb-frontend.patch",
+  "tests/metal/test_failed_cb_contract.cpp",
+  "tools/build-support/metal.py",
+]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=CommandBufferContract.h "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
+grep -q 'nmb_event_signal_failed_command' "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
+grep -q 'signal_after_command_failure' "$PWD/userland/metal/patches/metal-failed-cb-runtime.patch"
+! grep -q '@synchronized(self)' "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
+! grep -qE 'ELECTRON|ANGLE|NMB_.*SWITCH|a830fbcoherent' "$PWD/userland/metal/patches/metal-failed-cb-runtime.patch" "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_failed_cb_contract.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "turnip-error-contract"
+paths = [
+  "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch",
+  "userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch",
+  "tests/turnip/test_error_contract.cpp",
+]
+run = '''
+git init -q "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  if grep -q 'src/freedreno/vulkan/tu_knl_darwin\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin.cc "$PWD/$p"
+  fi
+done
+! grep -qE 'TU_DEBUG_A830_FB_COHERENT|a830fbcoherent|ws-oom2|darwin_retry_failed_ns|tu_darwin_capacity_retry' userland/turnip/patches/0048*.patch userland/turnip/patches/0049*.patch
+! grep -q 'kIOReturnNotReady' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+! grep -q '"heap"' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+grep -q 'p_atomic_read(&mem->lazy_initialized)' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+grep -q 'p_atomic_set(&mem->lazy_initialized, true)' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+! grep -q 'rb_tree_foreach_safe' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
+! grep -q 'darwin_retry_failed_ns' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
+! grep -q 'dev->queues' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
+grep -q 'unlikely(!cs->device)' userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch
+python3 - "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch" "$OUT/tu_knl_darwin_slice.inc" "$OUT/tu_device_slice.inc" << 'PY'
+import re, sys
+
+src = open(sys.argv[1]).read()
+lines = src.splitlines(keepends=True)
+
+RET_PREFIXES = (
+    "static void", "static void *", "static bool", "static int", "static VkResult",
+    "static kern_return_t", "static inline int", "static inline bool",
+    "static struct darwin_va_hole *", "static const char *", "bool", "VkResult",
+    'extern "C" __attribute__((visibility("default"))) bool', "void",
+)
+
+def extract_block(buf_lines, start_pat):
+    i = next((idx for idx, l in enumerate(buf_lines) if re.search(start_pat, l)), None)
+    if i is None:
+        raise SystemExit(f"missing pattern: {start_pat}")
+    if i > 0 and buf_lines[i - 1].strip() in RET_PREFIXES:
+        i -= 1
+    depth = 0
+    started = False
+    out = []
+    for idx in range(i, len(buf_lines)):
+        l = buf_lines[idx]
+        out.append(l)
+        depth += l.count("{") - l.count("}")
+        if "{" in l:
+            started = True
+        if started and depth <= 0 and l.startswith("}"):
+            break
+    return "".join(out)
+
+chunks = [
+    extract_block(lines, r"^dw_call_native\("),
+    extract_block(lines, r"^dw_call\("),
+    "static void darwin_va_del(struct darwin_va *va, struct darwin_va_hole *hole);\n",
+    extract_block(lines, r"^dw_close_connection\("),
+    extract_block(lines, r"^dw_put_connection\("),
+    extract_block(lines, r"^dw_connection_failed\("),
+    extract_block(lines, r"^dw_status_to_vk\("),
+    "static VkResult darwin_device_check_status(struct tu_device *device);\n",
+    "static VkResult darwin_collect_retired(struct tu_device *dev);\n",
+    extract_block(lines, r"^darwin_fence_within_quarter_ring\("),
+    extract_block(lines, r"^dw_clear_retired_watermarks\("),
+    extract_block(lines, r"^dw_wait_fence_raw\("),
+    extract_block(lines, r"^dw_wait_fence_locked_free\("),
+    extract_block(lines, r"^darwin_queue_wait_fence\("),
+    extract_block(lines, r"^darwin_submitqueue_new\("),
+    extract_block(lines, r"^darwin_submitqueue_close\("),
+    extract_block(lines, r"^darwin_va_del\("),
+    extract_block(lines, r"^darwin_release_native\("),
+    extract_block(lines, r"^darwin_cache_log\("),
+    extract_block(lines, r"^darwin_cache_evict\("),
+    extract_block(lines, r"^darwin_cache_put\("),
+    extract_block(lines, r"^darwin_cache_flush\("),
+    extract_block(lines, r"^darwin_reap_locked\("),
+    extract_block(lines, r"^darwin_collect_retired\("),
+    extract_block(lines, r"^darwin_capacity_snapshot\("),
+    extract_block(lines, r"^darwin_reap_and_flush_one\("),
+    extract_block(lines, r"^darwin_drain_local_caches\("),
+    extract_block(lines, r"^darwin_newest_retire_fence_locked\("),
+    extract_block(lines, r"^darwin_wait_local_retirement\("),
+    extract_block(lines, r"^darwin_capacity_retry_staged\("),
+    extract_block(lines, r"^tu_darwin_capacity_result\("),
+    extract_block(lines, r"^tu_darwin_capacity_counts\("),
+    extract_block(lines, r"^darwin_capacity_done\("),
+    extract_block(lines, r"^darwin_map_failure\("),
+    extract_block(lines, r"^darwin_bo_init\("),
+    extract_block(lines, r"^darwin_bo_init_host\("),
+    extract_block(lines, r"^darwin_bo_map\("),
+    extract_block(lines, r"^darwin_wait_idle\("),
+    extract_block(lines, r"^darwin_bo_finish\("),
+    "#define DARWIN_SYNC_SIGNALED UINT64_MAX\n",
+    extract_block(lines, r"^struct vk_darwin_sync \{"),
+    extract_block(lines, r"^darwin_cond_timedwait_mono\("),
+    extract_block(lines, r"^darwin_wait_for_submit_locked\("),
+    extract_block(lines, r"^vk_darwin_sync_init\("),
+    extract_block(lines, r"^vk_darwin_sync_reset\("),
+    extract_block(lines, r"^vk_darwin_sync_move\("),
+    extract_block(lines, r"^darwin_sync_wait\("),
+    extract_block(lines, r"^vk_darwin_sync_wait\("),
+    extract_block(lines, r"^darwin_fence_watcher_main\("),
+    extract_block(lines, r"^vk_darwin_timeline_notify\("),
+    extract_block(lines, r"^vk_darwin_timeline_wait_many\("),
+    extract_block(lines, r"^vk_darwin_sync_wait_many\("),
+    extract_block(lines, r"^darwin_note_fence\("),
+    extract_block(lines, r"^darwin_submit_chunk\("),
+    extract_block(lines, r"^darwin_queue_submit\("),
+    extract_block(lines, r"^darwin_trim_stop\("),
+    extract_block(lines, r"^darwin_release_all\("),
+    extract_block(lines, r"^darwin_device_finish\("),
+    extract_block(lines, r"^darwin_device_check_status\("),
+    extract_block(lines, r"^darwin_sparse_vma_init\("),
+]
+open(sys.argv[3], "w").write("\n".join(chunks))
+
+dev_post = []
+in_tu_device = False
+for raw in open(sys.argv[2]):
+    if raw.startswith("diff --git "):
+        in_tu_device = raw.endswith(" b/src/freedreno/vulkan/tu_device.cc\n")
+    elif in_tu_device and raw[:1] in ("+", " ") and not raw.startswith("+++ "):
+        dev_post.append(raw[1:])
+
+dev_chunks = [
+    extract_block(dev_post, r"^tu_heap_budget_try_add\("),
+    extract_block(dev_post, r"^tu_add_to_heap\("),
+    extract_block(dev_post, r"^tu_allocate_lazy_memory\("),
+]
+open(sys.argv[4], "w").write("\n".join(dev_chunks))
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem "$OUT" tests/turnip/test_error_contract.cpp -lpthread -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-surface-import-cache"
+paths = ["userland/metal/patches/metal-surface-import-cache.patch", "tests/metal/test_surface_import_cache.cpp", "tools/build-support/metal.py"]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=SurfaceImportCache.h "$PWD/userland/metal/patches/metal-surface-import-cache.patch"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_surface_import_cache.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
 # Without -Werror: the upstream PianoVideo headers and tests it includes do not build warning-free with GCC.
 [[test]]
 name = "video-zerocopy"
@@ -967,5 +1254,60 @@ paths = ["drivers/common/ramblock/"]
 run = '''
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/common/ramblock drivers/common/ramblock/tests/persist_writeback.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "kernel-darwin26-abi"
+paths = [
+  "kernel/patches/xnu-12377.121.6/series",
+  "kernel/patches/xnu-12377.121.6/sm8750/k273/",
+  "kernel/patches/xnu-12377.121.6/local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch",
+  "tests/kernel/test_darwin26_abi.py",
+  "tests/kernel/test_fd_clofork.c",
+]
+run = '''
+python3 -m unittest tests/kernel/test_darwin26_abi.py
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=bsd/kern/k27_fd_clofork.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/bsd/kern" tests/kernel/test_fd_clofork.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "kernel-rtc-read"
+paths = [
+  "kernel/patches/xnu-12377.121.6/sm8750/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch",
+  "tests/kernel/test_rtc_read.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rtc.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch" \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rtc_read.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "kernel-orderly-reboot"
+paths = [
+  "kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch",
+  "tests/kernel/test_orderly_reboot.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_halt_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_orderly_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"
+! grep -q 'piano-boot-guard-orderly' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_orderly_reboot.c -o "$OUT/t"
 "$OUT/t"
 '''

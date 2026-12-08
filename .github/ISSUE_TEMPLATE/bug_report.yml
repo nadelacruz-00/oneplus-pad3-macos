@@ -1,68 +1,112 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-name: 问题报告 / Bug report
-description: 报告安装或使用中的问题 / Report a problem with installation or use
+name: 问题报告 / Bug Report
+description: 报告系统安装、硬件驱动、性能功耗或应用兼容故障 / Report defects in installation, drivers, performance, power, or app compatibility
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        日志的取法见 [FAQ](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/FAQ.md#怎么取日志)。安全问题请不要在这里提，见 [SECURITY](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/SECURITY.md)。
-        How to collect logs is in the [FAQ](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/FAQ.en.md#how-to-collect-logs). Do not report security problems here; see [SECURITY](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/SECURITY.en.md).
-  - type: input
-    id: version
+        提交前请检索现有 [Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) 避免重复报告。日志采集方法见 [FAQ：怎么取日志](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/FAQ.md#怎么取日志)；安全漏洞请勿公开提交，请通过 [SECURITY](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/SECURITY.md) 私密渠道报告。
+        Please search existing [Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) before filing. See [FAQ: How to collect logs](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/FAQ.en.md#how-to-collect-logs) for diagnostics; report security vulnerabilities privately per [SECURITY](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/SECURITY.en.md).
+  - type: dropdown
+    id: subsystem
     attributes:
-      label: 版本 / Version
-      description: 终端运行 `ioreg -p IODeviceTree -n chosen -r -l`，复制 `system-firmware-version` 一行 / Run `ioreg -p IODeviceTree -n chosen -r -l` in Terminal and copy the `system-firmware-version` line
-      placeholder: onepluspad-2pro-macos <version> (0123456789ab)
+      label: 受影响子系统 / Affected Subsystem
+      options:
+        - 启动菜单与安装器 / Boot Manager & Installer
+        - 显示、GPU 与桌面合成 / Display, GPU & Compositor
+        - 性能、调度与温控 / Performance, Scheduler & Thermal
+        - 电池、快充与待机睡眠 / Battery, Charging & Standby
+        - 触控屏、键盘盖与手写笔 / Touchscreen, Keyboard Cover & Stylus
+        - Wi-Fi 与蓝牙 / Wi-Fi & Bluetooth
+        - 音频播放与麦克风 / Audio & Microphone
+        - USB-C 外设与外接显示 / USB-C Peripherals & External Display
+        - 视频编解码与相机 / Video Codec & Camera
+        - 存储、APFS 与系统服务 / Storage, APFS & System Services
+        - 第三方应用兼容性 / Third-Party App Compatibility
     validations:
       required: true
   - type: input
-    id: model
+    id: version
     attributes:
-      label: 机型 / Model
-      description: 型号和存储容量 / Model number and storage capacity
-      placeholder: OPD2413, 512 GB
+      label: 系统版本与构建提交 / Release & Commit SHA
+      description: 终端执行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` 并粘贴输出 / Output of `system-firmware-version` from `ioreg`
+      placeholder: onepluspad-2pro-macos 0.6.1 (08246480dbe0)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: 硬件规格与外设环境 / Hardware SKU & Peripherals
+      description: 具体型号（如 OPD2413）、内存/存储容量，以及复现时连接的充电器/扩展坞/蓝牙外设 / Model, RAM/storage SKU, and attached charger, dock, or peripheral
+      placeholder: OPD2413, 16 GB / 512 GB; OnePlus 100W SUPERVOOC charger
     validations:
       required: true
   - type: dropdown
     id: layout
     attributes:
-      label: 安装方式 / Installation method
+      label: 分区与启动形态 / Partition & Boot Layout
       options:
-        - 只装 macOS（macos）/ macOS only (macos)
-        - Android 与 macOS 双系统（android-macos）/ Android and macOS dual boot (android-macos)
-        - Linux 与 macOS 双系统（linux-macos）/ Linux and macOS dual boot (linux-macos)
-        - Android、Linux 与 macOS 三系统（android-linux-macos）/ Android, Linux and macOS triple boot (android-linux-macos)
-        - 临时启动（fastboot boot）/ Temporary boot (fastboot boot)
+        - 单系统 macOS（macos）/ macOS only (macos)
+        - Android + macOS 双系统（android-macos）/ Dual boot (android-macos)
+        - Linux + macOS 双系统（linux-macos）/ Dual boot (linux-macos)
+        - Android + Linux + macOS 三系统（android-linux-macos）/ Triple boot (android-linux-macos)
+        - 临时镜像启动（fastboot boot）/ Temporary RAM boot (fastboot boot)
+    validations:
+      required: true
+  - type: dropdown
+    id: reproducibility
+    attributes:
+      label: 复现频率与回归属性 / Reproducibility & Regression
+      options:
+        - 100% 必现（此前版本未测或同样存在）/ Always reproducible (not a known regression)
+        - 版本回归（旧版本正常，升级后必现/高频出现）/ Regression from an earlier release
+        - 条件触发或偶发（需特定负载、时长或外设时序）/ Intermittent or load/timing-dependent
+        - 仅安装或升级阶段触发 / Occurs only during install or update
     validations:
       required: true
   - type: textarea
-    id: problem
+    id: observed
     attributes:
-      label: 出了什么问题 / What happened
-      description: 看到了什么，本来应该怎样 / What you saw, and what you expected instead
+      label: 故障现象与实测指标 / Observed Behavior & Metrics
+      description: 客观描述实际发生的异常现象、报错信息、量化读数（如帧率、CPU 占用、功率、温度）及若属回归的上一正常版本号 / Concrete symptom, error messages, measured metrics, and last working version if a regression
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为 / Expected Behavior
+      description: 对照真 Mac 或同机 Ubuntu/原厂系统应有的正常行为 / Expected behavior compared to a real Mac or same-device Ubuntu/stock OS
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: 复现步骤 / Steps to reproduce
+      label: 最小复现步骤 / Minimal Reproduction Steps
       placeholder: |
-        1.
-        2.
-        3.
+        1. 启动进入桌面，连接 ...
+        2. 执行操作 ...
+        3. 观察到 ...
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: 日志 / Logs
-      description: 系统日志、崩溃报告或 `tools/install` 的完整输出，取法见 FAQ / System log, crash reports or the complete output of `tools/install`; see the FAQ
+      label: 诊断日志与遥测输出 / Diagnostic Logs & Telemetry
+      description: |
+        请粘贴故障时间窗口内的关键日志或子系统遥测（勿粘贴整份未裁剪的数万行日志）：
+        • 通用内核/系统日志：`sudo dmesg | tail -n 120` 或 `log show --last 5m --style compact`
+        • 安装/升级失败：`tools/install` 终端完整输出
+        • 显示/GPU：`ioreg -rn PianoDpu -w0`、`sysctl machdep.piano_gpu_paged`
+        • 充电/待机：`ioreg -rc ErhaiPower -w0`、`ioreg -rc ErhaiPump -w0`、`sysctl machdep.piano_sleep`
+        • 触控/输入：`sysctl machdep.erhai_touch_native`
       render: text
+    validations:
+      required: true
   - type: checkboxes
     id: privacy
     attributes:
-      label: 个人信息 / Personal information
+      label: 隐私脱敏与合规确认 / Sanitization & Compliance
       options:
-        - label: 我已去掉序列号、Wi‑Fi 名称、账户等个人信息 / I have removed serial numbers, Wi‑Fi network names, account names and other personal information
+        - label: 我已移除序列号、MAC/蓝牙地址、Wi-Fi 名称、个人账户及路径信息，且未附带 Apple 系统二进制文件 / I have removed serial numbers, MAC addresses, Wi-Fi SSIDs, account names, and personal paths, and attached no Apple binaries
           required: true

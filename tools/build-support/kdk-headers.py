@@ -25,9 +25,9 @@ import zlib
 from pathlib import Path
 
 PLATFORM = 'System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform/'
+KDK_HEADER_MODULES = ('CoreEntitlements', 'TrustCache', 'CodeSignature', 'TrustedExecutionMonitor')
 WANTED = {
-    'KDK_SDK.pkg/Payload': tuple(PLATFORM + name + '/' for name in
-                                 ('CoreEntitlements', 'TrustCache', 'CodeSignature', 'TrustedExecutionMonitor')),
+    'KDK_SDK.pkg/Payload': tuple(PLATFORM + name + '/' for name in KDK_HEADER_MODULES),
     'KDK.pkg/Payload': ('System/Library/KernelSupport/CoreEntitlements/',),
 }
 

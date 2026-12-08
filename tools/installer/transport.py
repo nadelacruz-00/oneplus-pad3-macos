@@ -8,6 +8,7 @@ import grp
 import gzip
 import os
 from pathlib import Path
+import plistlib
 import select
 import shlex
 import subprocess
@@ -15,6 +16,7 @@ import sys
 import termios
 import time
 import tty
+from xml.parsers.expat import ExpatError
 import zlib
 
 
@@ -71,12 +73,47 @@ def usb_serial(tty):
         return None
 
 
-def installer_ports(serial):
+def macos_serial_ports(serial):
+    """Callouts whose nearest USB device reports the requested serial number."""
+    hint = 'Select the installer serial port with --port'
+    # Include USB subclasses when walking through hubs to the device owning each callout.
+    command = ['/usr/sbin/ioreg', '-alir', '-c', 'IOUSBHostDevice']
+    try:
+        output = subprocess.check_output(command, stderr=subprocess.PIPE)
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = str(error)
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            detail = error.stderr.decode(errors='replace').strip() or detail
+        raise RuntimeError(f'ioreg: {detail}. {hint}') from None
+    try:
+        roots = plistlib.loads(output) if output else []
+        if not isinstance(roots, list):
+            raise plistlib.InvalidFileException('expected a list of USB devices')
+    except (ExpatError, ValueError) as error:
+        raise RuntimeError(f'ioreg: invalid plist ({error}). {hint}') from None
+
+    ports = set()
+    pending = [(root, None) for root in roots]
+    while pending:
+        entry, owner_serial = pending.pop()
+        if 'IOUSBHostDevice' in entry['IOObjectInheritance']:
+            owner_serial = entry.get('USB Serial Number')
+        if owner_serial == serial and 'IOCalloutDevice' in entry:
+            ports.add(entry['IOCalloutDevice'])
+        pending.extend((child, owner_serial) for child in entry.get('IORegistryEntryChildren', ()))
+    return ports
+
+
+def installer_ports(serial=None):
     """Ports the RAM installer of tablet `serial` may be on. Its gadget reports the tablet serial number
-    (boot/installer/init), which on Linux leaves out other ACM devices, such as the macOS debug gadget that
-    the trial boot brings up on the same tablet. macOS hosts list every usbmodem port."""
+    (boot/installer/init), which leaves out other ACM devices, such as the macOS debug gadget that
+    the trial boot brings up on the same tablet."""
     linux = [p for p in glob.glob('/dev/ttyACM*') if serial is None or usb_serial(Path(p).name) == serial]
-    return linux + glob.glob('/dev/cu.usbmodem*')
+    macos = glob.glob('/dev/cu.usbmodem*')
+    if macos and serial is not None:
+        matches = macos_serial_ports(serial)
+        macos = [p for p in macos if p in matches]
+    return linux + macos
 
 
 class Serial:

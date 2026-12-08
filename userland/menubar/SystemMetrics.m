@@ -1,17 +1,34 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // System metrics collector for ErhaiStatus.
-// Closed-menu sampling calls only host_processor_info and host_statistics64.
-// Frequency domains, governor mode, load average, swap, and memory pressure are
-// queried only while the menu is open; battery telemetry is read only from
-// IOPowerSources callbacks and on menu open.
+// Closed-popover sampling uses Mach host counters, 64-bit NET_RT_IFLIST2 byte
+// counters, and lightweight IORegistry power telemetry. Detailed CPU frequency
+// domains, die temperature, swap, pressure, and full battery properties run on
+// popover open.
 #import "SystemMetrics.h"
+#import "StatusFormat.h"
 #include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <net/route.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <time.h>
+
+enum { kErhaiMaxTrackedIfs = 24 };
+
+typedef struct {
+    uint16_t index;
+    char name[16];
+    uint64_t ibytes;
+    uint64_t obytes;
+} ErhaiIfCounter;
 
 static BOOL readSysctlU64(const char *name, uint64_t *out) {
     size_t sz = sizeof(*out);
@@ -73,6 +90,10 @@ static int64_t signExtend32IfNeeded(int64_t v) {
     return v;
 }
 
+static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
+    return c->maxKhz > 0 ? c->maxKhz : c->currentKhz;
+}
+
 @implementation ErhaiMetricsCollector {
     host_t _host;
     vm_size_t _pageSize;
@@ -83,12 +104,24 @@ static int64_t signExtend32IfNeeded(int64_t v) {
     uint64_t _prevNice;
     uint64_t _prevSys;
     uint64_t _prevIdle;
+    ErhaiCpuSample _lastCpuSample;
+
+    uint8_t *_netBuf;
+    size_t _netBufCap;
+    BOOL _haveNetSample;
+    uint64_t _prevNetNs;
+    uint64_t _cumulativeRx;
+    uint64_t _cumulativeTx;
+    unsigned _prevIfCount;
+    ErhaiIfCounter _prevIfs[kErhaiMaxTrackedIfs];
+    ErhaiNetSample _lastNetSample;
+    char _wifiBsdName[16];
 
     unsigned _perfLevelCount;
     unsigned _perfLevelCores[kErhaiMaxClusters];
     unsigned _totalPhysicalCores;
 
-    // Looked up once: both services live as long as the system.
+    // Looked up lazily: services may finish matching after LaunchAgent startup.
     io_service_t _battery;
     io_service_t _thermal;
 }
@@ -102,6 +135,7 @@ static int64_t signExtend32IfNeeded(int64_t v) {
     (void)readSysctlU64("hw.memsize", &_totalMemBytes);
     _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
     _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
+    [self resolveWifiInterfaceName];
 
     int total = 0;
     if (readSysctlInt("hw.physicalcpu", &total) && total > 0) {
@@ -120,6 +154,42 @@ static int64_t signExtend32IfNeeded(int64_t v) {
         }
     }
     return self;
+}
+
+- (void)dealloc {
+    if (_battery) IOObjectRelease(_battery);
+    if (_thermal) IOObjectRelease(_thermal);
+    if (_host) mach_port_deallocate(mach_task_self(), _host);
+    free(_netBuf);
+}
+
+- (void)resolveWifiInterfaceName {
+    if (_wifiBsdName[0] != '\0') return;
+    static const char *const kWifiServices[2] = { "PianoWifiEthernet", "PianoWifi80211" };
+    for (size_t i = 0; i < 2 && _wifiBsdName[0] == '\0'; ++i) {
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kWifiServices[i]));
+        if (!svc) continue;
+        CFTypeRef nameRef = IORegistryEntrySearchCFProperty(svc, kIOServicePlane, CFSTR("BSD Name"),
+                                                            kCFAllocatorDefault, kIORegistryIterateRecursively);
+        IOObjectRelease(svc);
+        if (nameRef) {
+            if (CFGetTypeID(nameRef) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)nameRef, _wifiBsdName, sizeof(_wifiBsdName), kCFStringEncodingUTF8);
+            }
+            CFRelease(nameRef);
+        }
+    }
+}
+
+- (ErhaiNetLinkKind)classifyInterfaceName:(const char *)name {
+    if (!name || name[0] == '\0') return ErhaiNetLinkNone;
+    if (_wifiBsdName[0] != '\0') {
+        if (strcmp(name, _wifiBsdName) == 0) return ErhaiNetLinkWiFi;
+    } else if (strcmp(name, "en0") == 0 || strcmp(name, "en1") == 0) {
+        return ErhaiNetLinkWiFi;
+    }
+    if (strncmp(name, "pdp_ip", 6) == 0) return ErhaiNetLinkCellular;
+    return ErhaiNetLinkEthernet;
 }
 
 - (ErhaiCpuSample)sampleCpu {
@@ -145,12 +215,14 @@ static int64_t signExtend32IfNeeded(int64_t v) {
         uint64_t dSys  = sys - _prevSys;
         uint64_t dIdle = idle - _prevIdle;
         uint64_t dTot  = dUser + dSys + dIdle;
-        if (dTot > 0) {
-            out.userPercent   = 100.0 * (double)dUser / (double)dTot;
-            out.systemPercent = 100.0 * (double)dSys / (double)dTot;
-            out.totalPercent  = 100.0 * (double)(dUser + dSys) / (double)dTot;
-            out.valid = YES;
+        if (dTot == 0) {
+            return _lastCpuSample;
         }
+        out.userPercent   = 100.0 * (double)dUser / (double)dTot;
+        out.systemPercent = 100.0 * (double)dSys / (double)dTot;
+        out.totalPercent  = 100.0 * (double)(dUser + dSys) / (double)dTot;
+        out.valid = YES;
+        _lastCpuSample = out;
     }
     _prevUser = user;
     _prevNice = nice;
@@ -177,18 +249,155 @@ static int64_t signExtend32IfNeeded(int64_t v) {
     out.usedBytes = (appPages + wiredPages + compPages) * (uint64_t)_pageSize;
     if (out.totalBytes > 0) {
         double pct = 100.0 * (double)out.usedBytes / (double)out.totalBytes;
-        if (pct < 0.0) pct = 0.0;
-        if (pct > 100.0) pct = 100.0;
-        out.usedPercent = pct;
+        out.usedPercent = erhai_clamp_percent(pct);
     }
     out.valid = YES;
+    return out;
+}
+
+- (ErhaiNetSample)sampleNetwork {
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (_haveNetSample && nowNs >= _prevNetNs && (nowNs - _prevNetNs) < 50000000ULL) {
+        return _lastNetSample;
+    }
+
+    ErhaiNetSample out = {0};
+    [self resolveWifiInterfaceName];
+
+    int mib[6] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
+    size_t len = 0;
+    BOOL sysctlOk = NO;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        size_t needed = 0;
+        if (sysctl(mib, 6, NULL, &needed, NULL, 0) != 0 || needed == 0) {
+            return _haveNetSample ? _lastNetSample : out;
+        }
+        size_t targetCap = needed + (needed >> 2) + 2048;
+        if (attempt > 0 && _netBufCap * 2 > targetCap) {
+            targetCap = _netBufCap * 2;
+        }
+        if (targetCap > _netBufCap) {
+            uint8_t *nb = (uint8_t *)realloc(_netBuf, targetCap);
+            if (!nb) return _haveNetSample ? _lastNetSample : out;
+            _netBuf = nb;
+            _netBufCap = targetCap;
+        }
+        len = _netBufCap;
+        if (sysctl(mib, 6, _netBuf, &len, NULL, 0) == 0 && len > 0) {
+            sysctlOk = YES;
+            break;
+        }
+        if (errno != ENOMEM) {
+            return _haveNetSample ? _lastNetSample : out;
+        }
+    }
+    if (!sysctlOk) {
+        return _haveNetSample ? _lastNetSample : out;
+    }
+
+    ErhaiIfCounter curIfs[kErhaiMaxTrackedIfs];
+    unsigned curIfCount = 0;
+    uint64_t tickDeltaRx = 0;
+    uint64_t tickDeltaTx = 0;
+
+    int bestRank = 0;
+    uint64_t bestTraffic = 0;
+    ErhaiNetLinkKind bestKind = ErhaiNetLinkNone;
+    char bestName[16] = {0};
+
+    size_t off = 0;
+    const size_t minDlOffset = sizeof(struct if_msghdr2) + offsetof(struct sockaddr_dl, sdl_data);
+    ErhaiRtMsgView view;
+    while (erhai_rtmsg_next(_netBuf, len, &off, &view)) {
+        if (view.type == RTM_IFINFO2 && view.msglen >= minDlOffset) {
+            struct if_msghdr2 ifm2;
+            memcpy(&ifm2, view.payload, sizeof(ifm2));
+            const int reqFlags = IFF_UP | IFF_RUNNING;
+            if ((ifm2.ifm_flags & reqFlags) == reqFlags && !(ifm2.ifm_flags & IFF_LOOPBACK)) {
+                char ifname[16];
+                if (erhai_extract_rt_ifname(view.payload, view.msglen,
+                                            sizeof(struct if_msghdr2),
+                                            offsetof(struct sockaddr_dl, sdl_family),
+                                            offsetof(struct sockaddr_dl, sdl_nlen),
+                                            offsetof(struct sockaddr_dl, sdl_data),
+                                            AF_LINK, ifname, sizeof(ifname)) &&
+                    erhai_is_counted_net_interface(ifname)) {
+                    uint64_t ib = ifm2.ifm_data.ifi_ibytes;
+                    uint64_t ob = ifm2.ifm_data.ifi_obytes;
+                    uint64_t ifDelta = 0;
+
+                    if (_haveNetSample) {
+                        for (unsigned p = 0; p < _prevIfCount; ++p) {
+                            if (_prevIfs[p].index == ifm2.ifm_index &&
+                                strcmp(_prevIfs[p].name, ifname) == 0) {
+                                uint64_t dRx = ib >= _prevIfs[p].ibytes ? (ib - _prevIfs[p].ibytes) : 0;
+                                uint64_t dTx = ob >= _prevIfs[p].obytes ? (ob - _prevIfs[p].obytes) : 0;
+                                tickDeltaRx += dRx;
+                                tickDeltaTx += dTx;
+                                ifDelta = dRx + dTx;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (curIfCount < kErhaiMaxTrackedIfs) {
+                        ErhaiIfCounter *slot = &curIfs[curIfCount++];
+                        slot->index = ifm2.ifm_index;
+                        memcpy(slot->name, ifname, sizeof(slot->name));
+                        slot->ibytes = ib;
+                        slot->obytes = ob;
+                    }
+
+                    ErhaiNetLinkKind kind = [self classifyInterfaceName:ifname];
+                    // Prefer an interface carrying live packets or real received frames over an empty stub en0.
+                    int rank = (ifDelta > 0) ? 4 : ((ib > 0) ? (kind == ErhaiNetLinkWiFi ? 3 : 2) : 1);
+                    if (rank > bestRank || (rank == bestRank && ifDelta > bestTraffic)) {
+                        bestRank = rank;
+                        bestTraffic = ifDelta;
+                        bestKind = kind;
+                        memcpy(bestName, ifname, sizeof(bestName));
+                    }
+                }
+            }
+        }
+    }
+
+    uint64_t prevCumRx = _cumulativeRx;
+    uint64_t prevCumTx = _cumulativeTx;
+    _cumulativeRx += tickDeltaRx;
+    _cumulativeTx += tickDeltaTx;
+
+    double dtSec = (_haveNetSample && nowNs > _prevNetNs) ? (double)(nowNs - _prevNetNs) / 1e9 : 0.0;
+    out.valid = YES;
+    out.activeLink = curIfCount > 0;
+    out.primaryKind = out.activeLink ? bestKind : ErhaiNetLinkNone;
+    memcpy(out.primaryInterface, bestName, sizeof(out.primaryInterface));
+    if (_haveNetSample && dtSec <= 15.0) {
+        out.rxBytesPerSec = erhai_compute_net_rate(prevCumRx, _cumulativeRx, dtSec);
+        out.txBytesPerSec = erhai_compute_net_rate(prevCumTx, _cumulativeTx, dtSec);
+    } else {
+        out.rxBytesPerSec = 0;
+        out.txBytesPerSec = 0;
+    }
+    out.sessionRxBytes = _cumulativeRx;
+    out.sessionTxBytes = _cumulativeTx;
+
+    _prevIfCount = curIfCount;
+    if (curIfCount > 0) {
+        memcpy(_prevIfs, curIfs, (size_t)curIfCount * sizeof(ErhaiIfCounter));
+    }
+    _prevNetNs = nowNs;
+    _haveNetSample = YES;
+    _lastNetSample = out;
     return out;
 }
 
 - (ErhaiMenuDetails)sampleMenuDetails {
     ErhaiMenuDetails out = {0};
 
-    // CPU frequency domains from PianoThermal.
+    if (!_thermal) {
+        _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
+    }
     io_service_t thermal = _thermal;
     if (thermal) {
         for (unsigned d = 0; d < kErhaiMaxClusters; ++d) {
@@ -209,25 +418,35 @@ static int64_t signExtend32IfNeeded(int64_t v) {
                 c->valid = hasCur && cur > 0;
             }
         }
+
+        int64_t rawDeciC = 0;
+        if (regReadInt64(thermal, CFSTR("hottest-cpu-deci-c"), &rawDeciC)) {
+            int64_t deciC = signExtend32IfNeeded(rawDeciC);
+            if (deciC > -200 && deciC < 1500) {
+                out.cpuTempValid = YES;
+                out.cpuTempC = (double)deciC / 10.0;
+            }
+        }
     }
 
-    // Match hw.perflevelN core counts (ordered fastest first by XNU) to SCMI domains by max frequency.
-    if (out.clusterCount > 0) {
-        if (_perfLevelCount == out.clusterCount) {
-            unsigned order[kErhaiMaxClusters];
-            for (unsigned i = 0; i < out.clusterCount; ++i) order[i] = i;
-            // Sort domain indices descending by maxKhz so index 0 matches perflevel0 (Performance).
-            for (unsigned i = 0; i < out.clusterCount; ++i) {
-                for (unsigned j = i + 1; j < out.clusterCount; ++j) {
-                    if (out.clusters[order[j]].maxKhz > out.clusters[order[i]].maxKhz) {
-                        unsigned tmp = order[i];
-                        order[i] = order[j];
-                        order[j] = tmp;
-                    }
+    // Sort domains descending by maxKhz (fallback currentKhz) so Prime comes first (e.g. 3.51 / 1.56 GHz).
+    if (out.clusterCount > 1) {
+        for (unsigned i = 0; i < out.clusterCount; ++i) {
+            for (unsigned j = i + 1; j < out.clusterCount; ++j) {
+                uint32_t ki = clusterSortKey(&out.clusters[i]);
+                uint32_t kj = clusterSortKey(&out.clusters[j]);
+                if (kj > ki || (kj == ki && out.clusters[j].currentKhz > out.clusters[i].currentKhz)) {
+                    ErhaiClusterInfo tmp = out.clusters[i];
+                    out.clusters[i] = out.clusters[j];
+                    out.clusters[j] = tmp;
                 }
             }
+        }
+    }
+    if (out.clusterCount > 0) {
+        if (_perfLevelCount == out.clusterCount) {
             for (unsigned p = 0; p < _perfLevelCount; ++p) {
-                out.clusters[order[p]].cores = _perfLevelCores[p];
+                out.clusters[p].cores = _perfLevelCores[p];
             }
         } else if (out.clusterCount == 1 && _totalPhysicalCores > 0) {
             out.clusters[0].cores = _totalPhysicalCores;
@@ -267,6 +486,9 @@ static int64_t signExtend32IfNeeded(int64_t v) {
     out.timeToFullMin = 65535;
     out.timeToEmptyMin = 65535;
 
+    if (!_battery) {
+        _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    }
     io_service_t batt = _battery;
     if (!batt) return out;
 
@@ -275,6 +497,8 @@ static int64_t signExtend32IfNeeded(int64_t v) {
     BOOL hasExt = regReadBool(batt, CFSTR(kIOPMPSExternalConnectedKey), &ext);
     out.externalConnected = hasExt ? ext : rawExt;
     out.online = hasRawExt ? rawExt : ext;
+    (void)regReadBool(batt, CFSTR(kIOPMPSIsChargingKey), &out.charging);
+    (void)regReadBool(batt, CFSTR("FullyCharged"), &out.fullyCharged);
 
     CFTypeRef telRef = IORegistryEntryCreateCFProperty(batt, CFSTR("PowerTelemetryData"), kCFAllocatorDefault, 0);
     if (telRef && CFGetTypeID(telRef) == CFDictionaryGetTypeID()) {
@@ -306,8 +530,6 @@ static int64_t signExtend32IfNeeded(int64_t v) {
             if (out.percent > 100) out.percent = 100;
             out.valid = YES;
         }
-        (void)regReadBool(batt, CFSTR(kIOPMPSIsChargingKey), &out.charging);
-        (void)regReadBool(batt, CFSTR("FullyCharged"), &out.fullyCharged);
         if (regReadInt64(batt, CFSTR(kIOPMPSVoltageKey), &volt) && volt > 0) {
             out.voltageMv = (int)volt;
         }

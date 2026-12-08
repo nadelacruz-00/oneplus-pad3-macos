@@ -173,7 +173,9 @@ def display_abi_version():
         'members': members,
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-    state.update((REPO / 'tools/build-support/drivers.py').read_bytes())
+    audio = audio_tools()
+    state.update(b'drivers.py\0' + audio['drivers_py_digest']('display-abi') + b'\0')
+    audio['hash_kernel_abi_patches'](state, REPO)
     return state.hexdigest()
 
 
@@ -285,7 +287,7 @@ def ensure_collection_env(output, inputs):
 
 def storage_version():
     # Storage and common drivers share headers and kext compiler inputs.
-    state = hashlib.sha256(audio_tools()['compiler_inputs']())
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('storage'))
     files = [REPO / 'pins/keystore.lock.toml', REPO / 'pins/software-aes.lock.toml', REPO / 'boot/stage0/handoff.h']
     for folder in ('drivers/common', 'drivers/soc/ufs'):
         files += sorted(f for f in (REPO / folder).rglob('*')
@@ -299,7 +301,7 @@ def gpu_version():
     root = REPO / 'drivers/soc/gpu'
     policy = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['gpu']
     state = hashlib.sha256(json.dumps(policy, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('gpu'))
     state.update((REPO / 'pins/gpu.lock.toml').read_bytes())
     state.update((REPO / 'drivers/soc/frametrace/FrameTrace.h').read_bytes())
     for path in sorted(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.patch', '.cpp', '.h', '.json')):
@@ -310,7 +312,7 @@ def gpu_version():
 def usb_version():
     usb = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['usb']
     state = hashlib.sha256(json.dumps(usb, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('usb'))
     state.update((REPO / 'pins/usb-host.lock.toml').read_bytes())
     for path in sorted((REPO / 'drivers/soc/usb/host').iterdir()):
         if path.is_file() and path.suffix in ('.patch', '.json', '.py', '.cpp', '.h'):
@@ -324,7 +326,7 @@ def keyboard_version():
     cfg = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
     board = dict(cfg['keyboard'], hall_gpio=cfg['sleep']['hall_gpio'], hall_active_low=cfg['sleep']['hall_active_low'])
     state = hashlib.sha256(json.dumps(board, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('keyboard'))
     directory = REPO / 'drivers/board/erhai/keyboard'
     files = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix in ('.cpp', '.h', '.py', '.json'))
     for path in [REPO / 'pins/keyboard.lock.toml', *files]:
@@ -335,14 +337,20 @@ def keyboard_version():
 def backlight_version():
     spec = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['display']
     state = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('backlight'))
+    state.update(display_abi_version().encode())
     folder = REPO / 'drivers/board/erhai/backlight'
     files = sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.h', '.py', '.xml', '.json'))
-    adapter = REPO / 'drivers/soc/display/dpu'
-    files += [adapter / n for n in ('board-header.py', 'PianoDpu.json', 'erhai-dpu.patch')]
+    display_root = REPO / 'drivers/soc/display'
+    display_patches = sorted(display_root.rglob('*.patch'))
+    display_units = sorted(
+        p for p in display_root.rglob('*')
+        if p.is_file() and 'tests' not in p.relative_to(display_root).parts
+        and p.suffix in ('.cpp', '.c', '.h', '.py', '.json')
+    )
+    files += display_units
     files += [REPO / 'pins/camera.lock.toml', REPO / 'userland/gop-shot/GopShot.h', REPO / 'boards/erhai/gop.toml',
               REPO / 'drivers/soc/frametrace/FrameTrace.h']
-    display_patches = sorted((REPO / 'drivers/soc/display').glob('*.patch'))
     for path in [*display_patches, *files]:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -351,7 +359,7 @@ def backlight_version():
 def touch_version():
     panel = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['display']['panel']
     state = hashlib.sha256(json.dumps(panel, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('touch'))
     folder = REPO / 'drivers/board/erhai/touch'
     files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix in ('.cpp', '.h', '.json', '.py'))
     for path in files:
@@ -366,7 +374,7 @@ def rotate_tools():
 def input_version():
     spec = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['input']
     state = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('input'))
     for path in [REPO / 'drivers/board/erhai/input/erhai-buttons.patch']:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -383,7 +391,7 @@ def power_version():
     state = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
     power = REPO / 'drivers/soc/power'
     files = sorted(p for p in power.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.json', '.py'))
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('power'))
     # The battery publisher and GLINK client compile against headers staged from pins/audio.lock.toml + audio/adsp patches.
     audio_inputs = [
         REPO / 'pins/power.lock.toml',
@@ -406,7 +414,7 @@ def wifi_tools():
 
 
 def thermal_version():
-    state = hashlib.sha256(audio_tools()['compiler_inputs']())
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('thermal'))
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['thermal']
     state.update(json.dumps(board, sort_keys=True).encode())
     for path in sorted((REPO / 'drivers/soc/thermal').rglob('*')):
@@ -416,7 +424,7 @@ def thermal_version():
 
 
 def policy_version():
-    state = hashlib.sha256(audio_tools()['compiler_inputs']())
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('policy'))
     for path in [REPO / 'drivers/common/policy/policy-hardening.patch', REPO / 'drivers/common/policy/PianoPolicy.json']:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -427,7 +435,7 @@ def video_version():
     pins = tomllib.loads((REPO / 'pins/vendor-firmware.lock.toml').read_text())['file']
     fw_pin = next(entry for entry in pins if entry['path'] == board['firmware_path'])
     state = hashlib.sha256(json.dumps([board, fw_pin], sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('video'))
     video = REPO / 'drivers/soc/video'
     for path in (REPO / 'pins/video.lock.toml', video / 'erhai-video.patch', video / 'PianoVideo.json',
                  video / 'video-pin.py'):
@@ -439,7 +447,7 @@ def sensors_version():
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
     inputs = [board['sensors'], board['audio']['smmu'], board['audio']['smmu_size']]
     state = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('sensors'))
     folder = REPO / 'drivers/soc/sensors'
     for path in [REPO / 'pins/sensors.lock.toml', folder / 'PianoSensors.json',
                  folder / 'board-header.py', folder / 'erhai-sensors.patch', folder / 'service-lifecycle.patch']:
@@ -450,7 +458,7 @@ def sensors_version():
 def bluetooth_version():
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['wifi']
     state = hashlib.sha256(json.dumps(board, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']())
+    state.update(audio_tools()['compiler_inputs']('bluetooth'))
     bt_dir = REPO / 'drivers/soc/bluetooth'
     files = sorted(p for p in bt_dir.rglob('*') if p.is_file() and p.suffix != '.license')
     for path in [REPO / 'pins/bluetooth.lock.toml', REPO / 'pins/wifi.lock.toml',
@@ -463,7 +471,7 @@ def bluetooth_version():
 def extra_version(name):
     # Each extra driver hashes only the board.toml section it reads: torch and dp read none at compile time;
     # camera reads [camera] only (drivers/soc/camera/board-header.py).
-    state = hashlib.sha256(audio_tools()['compiler_inputs']())
+    state = hashlib.sha256(audio_tools()['compiler_inputs'](name))
     files = []
     if name == 'camera':
         cam_cfg = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['camera']
@@ -1000,6 +1008,27 @@ def build_kernel_fresh(output, inputs, *, replace=False):
     print(output / 'builder/out/k27/kernel.macho')
 
 
+XNU_HEADER_TREES = ('osfmk/', 'pexpert/', 'bsd/', 'iokit/', 'libkern/', 'libsa/', 'security/', 'san/', 'EXTERNAL_HEADERS/')
+
+
+def classify_kernel_update(changed):
+    """Return 'incremental', 'refresh-headers', or 'full' for XNU files changed between series syncs."""
+    kdk_modules = set(runpy.run_path(str(REPO / 'tools/build-support/kdk-headers.py'))['KDK_HEADER_MODULES'])
+    refresh_headers = False
+    for path in changed:
+        p = Path(path)
+        if any(part in kdk_modules for part in p.parts):
+            return 'full'
+        suf = p.suffix.lower()
+        if suf in ('.c', '.cc', '.cpp', '.s'):
+            continue
+        if suf in ('.h', '.hpp') and path.startswith(XNU_HEADER_TREES):
+            refresh_headers = True
+            continue
+        return 'full'
+    return 'refresh-headers' if refresh_headers else 'incremental'
+
+
 def update_kernel(output, inputs):
     # Fast-forward an existing generated source tree. A temporary xnu-tree sync
     # validates the complete public series without changing timestamps on the old
@@ -1020,21 +1049,25 @@ def update_kernel(output, inputs):
     reference = inputs / 'git/xnu'
     if not reference.is_dir():
         reference = output / 'builder/out/x12377/xnu-m'
+    mode = 'incremental'
     with tempfile.TemporaryDirectory(dir=output) as staging:
         donor = Path(staging) / 'xnu'
         run(sys.executable, REPO / 'tools/xnu-tree', 'sync', donor, '--reference', reference)
         run(*git, 'fetch', '-q', donor, 'HEAD')
         changed = subprocess.check_output([*git, 'diff', '--name-only', 'HEAD', 'FETCH_HEAD'], text=True).splitlines()
-        if any(Path(f).suffix.lower() not in ('.c', '.cc', '.cpp', '.s')
-               and not (f.startswith(('osfmk/', 'pexpert/')) and Path(f).suffix == '.h') for f in changed):
-            sys.exit('Kernel headers or build inputs changed; use a fresh output to regenerate the SDK and kext ABI')
-        # The tree is derived from the series: its history need not lead to the new one (an earlier patch changed, so every
-        # later commit differs), and a fast-forward-only merge refused such updates. It has no local changes (checked above)
-        # and only sources differ, so take the new tree; git rewrites only the files that differ, which keeps the build
-        # incremental.
-        run(*git, 'reset', '-q', '--hard', 'FETCH_HEAD')
-        run(*git, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
-    in_container(output, inputs, PIN['container']['image'], 'kernel.py', '--incremental')
+        mode = classify_kernel_update(changed)
+        if mode != 'full':
+            # The tree is derived from the series: its history need not lead to the new one (an earlier patch changed, so every
+            # later commit differs), and a fast-forward-only merge refused such updates. It has no local changes (checked above)
+            # and only C/C++/asm sources or non-KDK XNU headers differ, so take the new tree; git rewrites only the files that
+            # differ, which keeps the build incremental.
+            run(*git, 'reset', '-q', '--hard', 'FETCH_HEAD')
+            run(*git, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
+    if mode == 'full':
+        build_kernel_fresh(output, inputs, replace=True)
+        return
+    kernel_flags = ['--incremental', *(['--refresh-headers'] if mode == 'refresh-headers' else [])]
+    in_container(output, inputs, PIN['container']['image'], 'kernel.py', *kernel_flags)
     (output / 'builder/out/k27/kernel.from-cache').unlink(missing_ok=True)
     (output / 'builder/out/k27/kernel.inputs.sha256').write_text(kver)
     (output / 'builder/out/k27/kernel.local-sdk.sha256').write_text(kver)
@@ -1280,7 +1313,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
         gpu = board['gpu']
         args += (f' piano-gpu-mem={gpu["memory"]} piano-gpu-mem-cap-mib={gpu["mapped_cap_mib"]}'
-                 f' piano-gpu-mem-ws-reserve-mib={gpu["render_reserve_mib"]}')
+                 f' piano-gpu-mem-ws-reserve-mib={gpu["render_reserve_mib"]}'
+                 f' piano-gpu-idle={gpu["idle_mode"]} piano-gpu-idle-ddr={gpu["idle_ddr_level"]}')
         rtc_off = board['rtc']['sdam_offset']
         sleep_cfg = board['sleep']
         args += ' piano-backlight=2 piano-rotate=3 native-gop-display-builtin=1 piano-input=1 piano-cpuidle=2'

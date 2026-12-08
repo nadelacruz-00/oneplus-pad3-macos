@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // ErhaiStatus: lightweight macOS menu bar utility for OnePlus Pad 2 Pro.
-// Displays live CPU/memory/charging telemetry, switches OS via ErhaiBootMailbox,
-// checks GitHub Releases for updates, and shows project version and notices.
+// Displays live CPU/memory/network/charging telemetry in a Retina template bar
+// item and Apple Control Center–style Bento popover, switches OS via
+// ErhaiBootMailbox, checks GitHub Releases for updates, and shows notices.
 #import <AppKit/AppKit.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import "BootSwitch.h"
+#import "MenuBarRenderer.h"
+#import "StatusFormat.h"
+#import "StatusPopoverView.h"
+#import "StatusPrefs.h"
 #import "SystemMetrics.h"
 #import "UpdateChecker.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
-
-static NSString *const kPrefShowCpu    = @"ShowCPU";
-static NSString *const kPrefShowMemory = @"ShowMemory";
-static NSString *const kPrefShowPower  = @"ShowPower";
+#include <time.h>
 
 static NSString *const kIdentityVersionPath = @"/Library/Application Support/onepluspad-2pro-macos/VERSION";
 static NSString *const kIdentityNoticePath  = @"/Library/Application Support/onepluspad-2pro-macos/NOTICE";
@@ -40,66 +42,12 @@ static NSString *readInstalledCommit(void) {
     return nil;
 }
 
-// From the version numbers and kern.osversion: operatingSystemVersionString is localised prose.
-static NSString *formattedMacOSVersion(void) {
+static NSString *shortMacOSVersion(void) {
     NSOperatingSystemVersion v = [NSProcessInfo processInfo].operatingSystemVersion;
     NSString *num = v.patchVersion
         ? [NSString stringWithFormat:@"%ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion]
         : [NSString stringWithFormat:@"%ld.%ld", (long)v.majorVersion, (long)v.minorVersion];
-    char build[32];
-    size_t len = sizeof(build);
-    if (sysctlbyname("kern.osversion", build, &len, NULL, 0) != 0) return [@"macOS " stringByAppendingString:num];
-    return [NSString stringWithFormat:@"macOS %@ (%s)", num, build];
-}
-
-static NSString *formatBytes(uint64_t bytes) {
-    if (bytes == 0) return @"0 B";
-    static const double kKiB = 1024.0;
-    static const double kMiB = 1024.0 * 1024.0;
-    static const double kGiB = 1024.0 * 1024.0 * 1024.0;
-    if ((double)bytes >= kGiB) {
-        double gb = (double)bytes / kGiB;
-        if (fabs(gb - round(gb)) < 0.05 && gb >= 10.0) {
-            return [NSString stringWithFormat:@"%.0f GB", gb];
-        }
-        return [NSString stringWithFormat:@"%.1f GB", gb];
-    }
-    if ((double)bytes >= kMiB) {
-        return [NSString stringWithFormat:@"%.0f MB", (double)bytes / kMiB];
-    }
-    if ((double)bytes >= kKiB) {
-        return [NSString stringWithFormat:@"%.0f KB", (double)bytes / kKiB];
-    }
-    return [NSString stringWithFormat:@"%llu B", (unsigned long long)bytes];
-}
-
-static NSString *formatTimeMinutes(unsigned minutes, BOOL toFull) {
-    if (minutes == 0 || minutes >= 65535) return nil;
-    unsigned h = minutes / 60;
-    unsigned m = minutes % 60;
-    if (h == 0) {
-        return [NSString stringWithFormat:L(toFull ? @"power.timeToFullMin" : @"power.timeToEmptyMin"), m];
-    }
-    if (m == 0) {
-        return [NSString stringWithFormat:L(toFull ? @"power.timeToFullHrExact" : @"power.timeToEmptyHrExact"), h];
-    }
-    return [NSString stringWithFormat:L(toFull ? @"power.timeToFullHr" : @"power.timeToEmptyHr"), h, m];
-}
-
-static NSString *localizedThermalState(NSProcessInfoThermalState state) {
-    switch (state) {
-        case NSProcessInfoThermalStateNominal:  return L(@"thermal.nominal");
-        case NSProcessInfoThermalStateFair:     return L(@"thermal.fair");
-        case NSProcessInfoThermalStateSerious:  return L(@"thermal.serious");
-        case NSProcessInfoThermalStateCritical: return L(@"thermal.critical");
-    }
-    return L(@"thermal.nominal");
-}
-
-static NSString *localizedPressure(int level) {
-    if (level >= 4) return L(@"mem.pressure.critical");
-    if (level >= 2) return L(@"mem.pressure.warn");
-    return L(@"mem.pressure.normal");
+    return [@"macOS " stringByAppendingString:num];
 }
 
 static NSString *localizedTargetName(NSString *target) {
@@ -111,117 +59,143 @@ static NSString *localizedTargetName(NSString *target) {
     return target;
 }
 
-static NSAttributedString *styledPrimaryRow(NSString *text) {
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.tabStops = @[
-        [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:64.0 options:@{}],
-    ];
-    NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: [NSColor labelColor],
-        NSParagraphStyleAttributeName: ps,
-    };
-    return [[NSAttributedString alloc] initWithString:text attributes:attrs];
+static ErhaiStatusPrefs defaultStatusPrefs(void) {
+    ErhaiStatusPrefs p;
+    p.showBarIdentity = YES;
+    p.showBarNetwork = YES;
+    p.showCpu = YES;
+    p.showMemory = YES;
+    p.showPower = YES;
+    p.showPowerOnBattery = NO;
+    p.barCompactStacked = YES;
+    p.showPanelIdentity = YES;
+    p.showPanelCompute = YES;
+    p.showPanelNetwork = YES;
+    p.showPanelPower = YES;
+    p.showPanelBootSwitch = YES;
+    p.expandPowerDetails = NO;
+    p.refreshIntervalSec = 2.0;
+    return p;
 }
 
-static NSAttributedString *styledDetailRow(NSString *text) {
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.firstLineHeadIndent = 12.0;
-    ps.headIndent = 12.0;
-    NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
-        NSParagraphStyleAttributeName: ps,
+static NSDictionary<NSString *, id> *defaultPrefsDictionary(void) {
+    return @{
+        kPrefShowBarIdentity:    @YES,
+        kPrefShowBarNetwork:     @YES,
+        kPrefShowCpu:            @YES,
+        kPrefShowMemory:         @YES,
+        kPrefShowPower:          @YES,
+        kPrefShowPowerOnBattery: @NO,
+        kPrefBarCompactStacked:  @YES,
+        kPrefShowPanelIdentity:   @YES,
+        kPrefShowPanelCompute:    @YES,
+        kPrefShowPanelNetwork:    @YES,
+        kPrefShowPanelPower:      @YES,
+        kPrefShowPanelBootSwitch: @YES,
+        kPrefExpandPowerDetails:  @NO,
+        kPrefRefreshIntervalSec:  @(2.0),
     };
-    return [[NSAttributedString alloc] initWithString:text attributes:attrs];
 }
 
-static NSAttributedString *styledInfoRow(NSString *text) {
-    NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
-    };
-    return [[NSAttributedString alloc] initWithString:text attributes:attrs];
+static ErhaiStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
+    ErhaiStatusPrefs p;
+    p.showBarIdentity = [d boolForKey:kPrefShowBarIdentity];
+    p.showBarNetwork = [d boolForKey:kPrefShowBarNetwork];
+    p.showCpu = [d boolForKey:kPrefShowCpu];
+    p.showMemory = [d boolForKey:kPrefShowMemory];
+    p.showPower = [d boolForKey:kPrefShowPower];
+    p.showPowerOnBattery = [d boolForKey:kPrefShowPowerOnBattery];
+    p.barCompactStacked = [d boolForKey:kPrefBarCompactStacked];
+    p.showPanelIdentity = [d boolForKey:kPrefShowPanelIdentity];
+    p.showPanelCompute = [d boolForKey:kPrefShowPanelCompute];
+    p.showPanelNetwork = [d boolForKey:kPrefShowPanelNetwork];
+    p.showPanelPower = [d boolForKey:kPrefShowPanelPower];
+    p.showPanelBootSwitch = [d boolForKey:kPrefShowPanelBootSwitch];
+    p.expandPowerDetails = [d boolForKey:kPrefExpandPowerDetails];
+    p.refreshIntervalSec = erhai_clamp_refresh_interval([d doubleForKey:kPrefRefreshIntervalSec]);
+    return p;
+}
+
+static void saveStatusPrefs(NSUserDefaults *d, ErhaiStatusPrefs p) {
+    [d setBool:p.showBarIdentity forKey:kPrefShowBarIdentity];
+    [d setBool:p.showBarNetwork forKey:kPrefShowBarNetwork];
+    [d setBool:p.showCpu forKey:kPrefShowCpu];
+    [d setBool:p.showMemory forKey:kPrefShowMemory];
+    [d setBool:p.showPower forKey:kPrefShowPower];
+    [d setBool:p.showPowerOnBattery forKey:kPrefShowPowerOnBattery];
+    [d setBool:p.barCompactStacked forKey:kPrefBarCompactStacked];
+    [d setBool:p.showPanelIdentity forKey:kPrefShowPanelIdentity];
+    [d setBool:p.showPanelCompute forKey:kPrefShowPanelCompute];
+    [d setBool:p.showPanelNetwork forKey:kPrefShowPanelNetwork];
+    [d setBool:p.showPanelPower forKey:kPrefShowPanelPower];
+    [d setBool:p.showPanelBootSwitch forKey:kPrefShowPanelBootSwitch];
+    [d setBool:p.expandPowerDetails forKey:kPrefExpandPowerDetails];
+    [d setDouble:erhai_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
 }
 
 static void limitedPowerCallback(void *context);
 
-@interface ErhaiStatusApp : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@interface ErhaiStatusApp : NSObject <NSApplicationDelegate, NSPopoverDelegate, ErhaiStatusPopoverDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
-@property (nonatomic, strong) NSMenu *menu;
+@property (nonatomic, strong) NSPopover *popover;
+@property (nonatomic, strong) NSMenu *adminMenu;
 @end
 
 @implementation ErhaiStatusApp {
     ErhaiMetricsCollector *_metrics;
+    ErhaiMenuBarRenderer *_barRenderer;
+    ErhaiStatusPopoverController *_popoverController;
     ErhaiUpdateController *_updater;
     NSString *_appVersion;
     NSString *_commitShort;
 
+    ErhaiStatusPrefs _prefs;
+    NSString *_lastBarSignature;
+
     ErhaiCpuSample _cpu;
     ErhaiMemSample _mem;
+    ErhaiNetSample _net;
     ErhaiMenuDetails _details;
     ErhaiPowerSample _power;
     NSProcessInfoThermalState _thermalState;
 
-    BOOL _showCpu;
-    BOOL _showMemory;
-    BOOL _showPower;
-    NSString *_lastTitleSignature;
+    double _cpuHistory[kErhaiSparklineCap];
+    unsigned _cpuHistoryCount;
+    double _rxHistory[kErhaiSparklineCap];
+    double _txHistory[kErhaiSparklineCap];
+    unsigned _netHistoryCount;
 
-    BOOL _menuOpen;
+    BOOL _popoverOpen;
     BOOL _screenAsleep;
     BOOL _sessionActive;
+    uint64_t _lastPopoverCloseTick;
+    NSTimer *_launchOpenTimer;
+    unsigned _launchOpenStepsLeft;
+    BOOL _launchOpenCustomize;
     NSTimer *_idleTimer;
-    NSTimer *_menuTimer;
+    double _idleTimerInterval;
+    NSTimer *_popoverTimer;
     CFRunLoopSourceRef _limitedPowerSource;
 
-    NSFont *_barFont;
-    NSImage *_boltIcon;
-    NSImage *_gaugeIcon;
-
-    NSMenuItem *_cpuHeaderItem;
-    NSMenuItem *_cpuUsageItem;
-    NSMenuItem *_cpuDetailItem;
-    NSMenuItem *_memHeaderItem;
-    NSMenuItem *_memDetailItem;
-    NSMenuItem *_powerHeaderItem;
-    NSMenuItem *_powerAdapterItem;
-    NSMenuItem *_powerInputItem;
-    NSMenuItem *_powerBatteryItem;
-    NSMenuItem *_thermalItem;
-
-    NSMenuItem *_switchSepItem;
-    NSMenuItem *_ubuntuItem;
-    NSMenuItem *_androidItem;
-    NSMenuItem *_pendingItem;
-
-    NSMenuItem *_versionItem;
-    NSMenuItem *_updateItem;
-    NSMenuItem *_changelogItem;
-    NSMenuItem *_aboutItem;
-
-    NSMenuItem *_dispCpuItem;
-    NSMenuItem *_dispMemItem;
-    NSMenuItem *_dispPowerItem;
+    NSMenuItem *_updateMenuItem;
+    NSMenuItem *_changelogMenuItem;
+    NSMenuItem *_customizeMenuItem;
+    NSMenuItem *_aboutMenuItem;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults registerDefaults:@{
-        kPrefShowCpu: @YES,
-        kPrefShowMemory: @YES,
-        kPrefShowPower: @YES,
-    }];
-    _showCpu = [defaults boolForKey:kPrefShowCpu];
-    _showMemory = [defaults boolForKey:kPrefShowMemory];
-    _showPower = [defaults boolForKey:kPrefShowPower];
-    // Read, not assumed: launchd may start the agent with the screens asleep or the session switched out.
+    [defaults registerDefaults:defaultPrefsDictionary()];
+    _prefs = loadStatusPrefs(defaults);
+
+    // Read actual console/display sleep state: launchd may start the agent while screens are asleep.
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-    _sessionActive = [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue];
+    _sessionActive = session ? [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] : YES;
     _screenAsleep = CGDisplayIsAsleep(CGMainDisplayID());
 
     _metrics = [[ErhaiMetricsCollector alloc] init];
+    _barRenderer = [[ErhaiMenuBarRenderer alloc] init];
     _appVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.0.0";
     _commitShort = readInstalledCommit();
     _thermalState = [NSProcessInfo processInfo].thermalState;
@@ -229,11 +203,11 @@ static void limitedPowerCallback(void *context);
     _updater = [[ErhaiUpdateController alloc] initWithCurrentVersion:_appVersion];
     __weak typeof(self) weakSelf = self;
     _updater.onStateChange = ^{
-        [weakSelf refreshUpdateItem];
+        [weakSelf refreshUpdateState];
     };
 
-    [self prepareBarResources];
-    [self buildStatusMenu];
+    [self buildStatusBarAndPopover];
+    [self buildAdminMenu];
 
     NSNotificationCenter *ws = [NSWorkspace sharedWorkspace].notificationCenter;
     [ws addObserver:self selector:@selector(onScreenSleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
@@ -248,17 +222,25 @@ static void limitedPowerCallback(void *context);
                                                  name:NSProcessInfoThermalStateDidChangeNotification
                                                object:nil];
 
-    // Baseline sample so the first title shows memory and power immediately.
+    // Baseline sample so the menu bar renders live metrics immediately.
     _cpu = [_metrics sampleCpu];
     _mem = [_metrics sampleMemory];
+    _net = [_metrics sampleNetwork];
     _power = [_metrics readPowerFull:NO];
-    [self updateStatusTitle];
+    [self pushNetSparklineSample];
+    [self updateStatusBarImage];
     [self updateActiveSubscriptions];
 
-    if ([defaults boolForKey:@"OpenMenuAtLaunch"]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self.statusItem.button performClick:nil];
-        });
+    BOOL openMenu = [defaults boolForKey:@"OpenMenuAtLaunch"];
+    BOOL openCust = [defaults boolForKey:@"OpenCustomizeAtLaunch"];
+    if (openMenu || openCust) {
+        _launchOpenCustomize = openCust;
+        _launchOpenStepsLeft = 12;
+        _launchOpenTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
+                                                            target:self
+                                                          selector:@selector(stepLaunchOpenPopover:)
+                                                          userInfo:nil
+                                                           repeats:YES];
     }
 }
 
@@ -269,149 +251,148 @@ static void limitedPowerCallback(void *context);
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (void)prepareBarResources {
-    CGFloat barSize = [NSFont menuBarFontOfSize:0].pointSize;
-    _barFont = [NSFont monospacedDigitSystemFontOfSize:barSize weight:NSFontWeightRegular];
-    // The menu bar's own size, as the system's status items draw their symbols.
-    NSImageSymbolConfiguration *symCfg =
-        [NSImageSymbolConfiguration configurationWithPointSize:barSize
-                                                        weight:NSFontWeightRegular
-                                                         scale:NSImageSymbolScaleMedium];
-    _boltIcon = [[NSImage imageWithSystemSymbolName:@"bolt" accessibilityDescription:@"Power"]
-                 imageWithSymbolConfiguration:symCfg];
-    _boltIcon.template = YES;
-    _gaugeIcon = [[NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.33percent"
-                            accessibilityDescription:@"ErhaiStatus"] imageWithSymbolConfiguration:symCfg];
-    _gaugeIcon.template = YES;
-}
-
-- (NSMenuItem *)makeInfoItem {
-    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"" action:NULL keyEquivalent:@""];
-    item.enabled = NO;
-    return item;
-}
-
-- (void)buildStatusMenu {
+- (void)buildStatusBarAndPopover {
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    self.menu = [[NSMenu alloc] initWithTitle:@""];
-    self.menu.autoenablesItems = NO;
-    self.menu.delegate = self;
+    NSStatusBarButton *btn = self.statusItem.button;
+    btn.title = @"";
+    btn.imagePosition = NSImageOnly;
+    btn.target = self;
+    btn.action = @selector(togglePopover:);
+    [btn sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)];
 
-    _cpuHeaderItem = [self makeInfoItem];
-    _cpuUsageItem = [self makeInfoItem];
-    _cpuDetailItem = [self makeInfoItem];
-    _memHeaderItem = [self makeInfoItem];
-    _memDetailItem = [self makeInfoItem];
-    _powerHeaderItem = [self makeInfoItem];
-    _powerAdapterItem = [self makeInfoItem];
-    _powerInputItem = [self makeInfoItem];
-    _powerBatteryItem = [self makeInfoItem];
-    _thermalItem = [self makeInfoItem];
+    _popoverController = [[ErhaiStatusPopoverController alloc] initWithAppVersion:_appVersion
+                                                                       macOSLabel:shortMacOSVersion()
+                                                                            prefs:_prefs];
+    _popoverController.delegate = self;
 
-    [self.menu addItem:_cpuHeaderItem];
-    [self.menu addItem:_cpuUsageItem];
-    [self.menu addItem:_cpuDetailItem];
-    [self.menu addItem:_memHeaderItem];
-    [self.menu addItem:_memDetailItem];
-    [self.menu addItem:_powerHeaderItem];
-    [self.menu addItem:_powerAdapterItem];
-    [self.menu addItem:_powerInputItem];
-    [self.menu addItem:_powerBatteryItem];
-    [self.menu addItem:_thermalItem];
+    self.popover = [[NSPopover alloc] init];
+    self.popover.behavior = NSPopoverBehaviorTransient;
+    self.popover.animates = YES;
+    self.popover.delegate = self;
+    self.popover.contentViewController = _popoverController;
+    _popoverController.owningPopover = self.popover;
+}
 
-    _switchSepItem = [NSMenuItem separatorItem];
-    [self.menu addItem:_switchSepItem];
+- (void)buildAdminMenu {
+    self.adminMenu = [[NSMenu alloc] initWithTitle:@""];
+    self.adminMenu.autoenablesItems = NO;
 
-    _ubuntuItem = [[NSMenuItem alloc] initWithTitle:L(@"switch.ubuntu")
-                                             action:@selector(switchToUbuntu:)
-                                      keyEquivalent:@""];
-    _ubuntuItem.target = self;
-    [self.menu addItem:_ubuntuItem];
+    _updateMenuItem = [[NSMenuItem alloc] initWithTitle:L(@"update.check")
+                                                 action:@selector(handleUpdateAction:)
+                                          keyEquivalent:@""];
+    _updateMenuItem.target = self;
+    [self.adminMenu addItem:_updateMenuItem];
 
-    _androidItem = [[NSMenuItem alloc] initWithTitle:L(@"switch.android")
-                                              action:@selector(switchToAndroid:)
-                                       keyEquivalent:@""];
-    _androidItem.target = self;
-    [self.menu addItem:_androidItem];
+    _changelogMenuItem = [[NSMenuItem alloc] initWithTitle:L(@"update.changelog")
+                                                    action:@selector(showChangelog:)
+                                             keyEquivalent:@""];
+    _changelogMenuItem.target = self;
+    [self.adminMenu addItem:_changelogMenuItem];
 
-    _pendingItem = [[NSMenuItem alloc] initWithTitle:@""
-                                              action:@selector(cancelPendingSwitch:)
-                                       keyEquivalent:@""];
-    _pendingItem.target = self;
-    _pendingItem.hidden = YES;
-    [self.menu addItem:_pendingItem];
+    _customizeMenuItem = [[NSMenuItem alloc] initWithTitle:L(@"admin.customize")
+                                                    action:@selector(openCustomizeFromMenu:)
+                                             keyEquivalent:@""];
+    _customizeMenuItem.target = self;
+    [self.adminMenu addItem:_customizeMenuItem];
 
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    NSString *verStr = _commitShort
-        ? [NSString stringWithFormat:@"onepluspad-2pro-macos %@ (%@) · %@",
-           _appVersion, _commitShort, formattedMacOSVersion()]
-        : [NSString stringWithFormat:@"onepluspad-2pro-macos %@ · %@",
-           _appVersion, formattedMacOSVersion()];
-    _versionItem = [self makeInfoItem];
-    _versionItem.attributedTitle = styledInfoRow(verStr);
-    [self.menu addItem:_versionItem];
-
-    _updateItem = [[NSMenuItem alloc] initWithTitle:L(@"update.check")
-                                             action:@selector(handleUpdateAction:)
-                                      keyEquivalent:@""];
-    _updateItem.target = self;
-    [self.menu addItem:_updateItem];
-
-    _changelogItem = [[NSMenuItem alloc] initWithTitle:L(@"update.changelog")
-                                                action:@selector(showChangelog:)
+    _aboutMenuItem = [[NSMenuItem alloc] initWithTitle:L(@"about.menu")
+                                                action:@selector(showAbout:)
                                          keyEquivalent:@""];
-    _changelogItem.target = self;
-    [self.menu addItem:_changelogItem];
+    _aboutMenuItem.target = self;
+    [self.adminMenu addItem:_aboutMenuItem];
 
-    _aboutItem = [[NSMenuItem alloc] initWithTitle:L(@"about.menu")
-                                            action:@selector(showAbout:)
-                                     keyEquivalent:@""];
-    _aboutItem.target = self;
-    [self.menu addItem:_aboutItem];
-
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem *displayParent = [[NSMenuItem alloc] initWithTitle:L(@"display.menu")
-                                                           action:NULL
-                                                    keyEquivalent:@""];
-    NSMenu *displaySub = [[NSMenu alloc] initWithTitle:L(@"display.menu")];
-    displaySub.autoenablesItems = NO;
-
-    _dispCpuItem = [[NSMenuItem alloc] initWithTitle:L(@"display.cpu")
-                                              action:@selector(toggleDisplayCpu:)
-                                       keyEquivalent:@""];
-    _dispCpuItem.target = self;
-    _dispCpuItem.state = _showCpu ? NSControlStateValueOn : NSControlStateValueOff;
-    [displaySub addItem:_dispCpuItem];
-
-    _dispMemItem = [[NSMenuItem alloc] initWithTitle:L(@"display.memory")
-                                              action:@selector(toggleDisplayMemory:)
-                                       keyEquivalent:@""];
-    _dispMemItem.target = self;
-    _dispMemItem.state = _showMemory ? NSControlStateValueOn : NSControlStateValueOff;
-    [displaySub addItem:_dispMemItem];
-
-    _dispPowerItem = [[NSMenuItem alloc] initWithTitle:L(@"display.power")
-                                                action:@selector(toggleDisplayPower:)
-                                         keyEquivalent:@""];
-    _dispPowerItem.target = self;
-    _dispPowerItem.state = _showPower ? NSControlStateValueOn : NSControlStateValueOff;
-    [displaySub addItem:_dispPowerItem];
-
-    displayParent.submenu = displaySub;
-    [self.menu addItem:displayParent];
+    [self.adminMenu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:L(@"app.quit")
                                                       action:@selector(quitApp:)
                                                keyEquivalent:@"q"];
     quitItem.target = self;
-    [self.menu addItem:quitItem];
-
-    self.statusItem.menu = self.menu;
+    [self.adminMenu addItem:quitItem];
 }
 
-#pragma mark - Timers, Power Sources, and Workspace Sleep Lifecycle
+#pragma mark - Sparklines & Bar Image
+
+- (void)pushCpuSparklineSample {
+    if (!_cpu.valid) return;
+    erhai_sparkline_push(_cpuHistory, kErhaiSparklineCap, &_cpuHistoryCount,
+                         erhai_clamp_percent(_cpu.totalPercent));
+}
+
+- (void)pushNetSparklineSample {
+    if (!_net.valid) return;
+    unsigned rxCount = _netHistoryCount;
+    unsigned txCount = _netHistoryCount;
+    erhai_sparkline_push(_rxHistory, kErhaiSparklineCap, &rxCount, (double)_net.rxBytesPerSec);
+    erhai_sparkline_push(_txHistory, kErhaiSparklineCap, &txCount, (double)_net.txBytesPerSec);
+    _netHistoryCount = rxCount;
+}
+
+- (void)updateStatusBarImage {
+    NSString *sig = [_barRenderer signatureForPrefs:_prefs
+                                                cpu:_cpu
+                                             memory:_mem
+                                            network:_net
+                                              power:_power];
+    if ([sig isEqualToString:_lastBarSignature]) return;
+    _lastBarSignature = sig;
+
+    NSImage *img = [_barRenderer renderImageForPrefs:_prefs
+                                                 cpu:_cpu
+                                              memory:_mem
+                                             network:_net
+                                               power:_power];
+    self.statusItem.button.image = img;
+}
+
+- (void)refreshPopoverTelemetry {
+    [_popoverController updateWithCpu:_cpu
+                         cpuSparkline:_cpuHistory
+                             cpuCount:_cpuHistoryCount
+                               memory:_mem
+                              details:_details
+                              network:_net
+                          rxSparkline:_rxHistory
+                          txSparkline:_txHistory
+                             netCount:_netHistoryCount
+                                power:_power
+                         thermalState:_thermalState];
+}
+
+- (void)refreshPopoverBootSwitch {
+    [_popoverController updateBootSwitchHaveLinux:erhaiHaveLinux()
+                                      haveAndroid:erhaiHaveAndroid()
+                                      pendingNext:erhaiPendingNext()];
+}
+
+- (void)refreshUpdateState {
+    switch (_updater.state) {
+        case ErhaiUpdateStateIdle:
+            _updateMenuItem.title = L(@"update.check");
+            _updateMenuItem.enabled = YES;
+            break;
+        case ErhaiUpdateStateChecking:
+            _updateMenuItem.title = L(@"update.checking");
+            _updateMenuItem.enabled = NO;
+            break;
+        case ErhaiUpdateStateUpToDate:
+            _updateMenuItem.title = L(@"update.upToDate");
+            _updateMenuItem.enabled = YES;
+            break;
+        case ErhaiUpdateStateAvailable:
+            _updateMenuItem.title = [NSString stringWithFormat:L(@"update.available"),
+                                     _updater.latestAvailableVersion ?: @""];
+            _updateMenuItem.enabled = YES;
+            break;
+        case ErhaiUpdateStateFailed:
+            _updateMenuItem.title = L(@"update.failed");
+            _updateMenuItem.enabled = YES;
+            break;
+    }
+    [_popoverController updateReleaseState:_updater.state
+                             latestVersion:_updater.latestAvailableVersion];
+}
+
+#pragma mark - Timers, Power Sources, and Zero-Wakeup Sleep Lifecycle
 
 - (BOOL)isSuspended {
     return _screenAsleep || !_sessionActive;
@@ -432,358 +413,323 @@ static void limitedPowerCallback(void *context);
     _limitedPowerSource = NULL;
 }
 
-- (void)updatePowerSubscriptions {
-    if ([self isSuspended]) [self detachLimitedPowerSource];
-    else [self attachLimitedPowerSource];
-}
-
 - (void)stopAllTimersAndPowerSources {
+    [_launchOpenTimer invalidate];
+    _launchOpenTimer = nil;
     [_idleTimer invalidate];
     _idleTimer = nil;
-    [_menuTimer invalidate];
-    _menuTimer = nil;
+    _idleTimerInterval = 0.0;
+    [_popoverTimer invalidate];
+    _popoverTimer = nil;
     [self detachLimitedPowerSource];
 }
 
 - (void)updateActiveSubscriptions {
     if ([self isSuspended]) {
+        if (self.popover.shown) {
+            [self.popover performClose:nil];
+        }
         [self stopAllTimersAndPowerSources];
         return;
     }
-    BOOL needIdleTimer = _showCpu || _showMemory || (_showPower && _power.online);
-    if (needIdleTimer && !_idleTimer) {
-        _idleTimer = [NSTimer timerWithTimeInterval:2.0
-                                             target:self
-                                           selector:@selector(tickIdle:)
-                                           userInfo:nil
-                                            repeats:YES];
-        _idleTimer.tolerance = 0.5;
-        [[NSRunLoop mainRunLoop] addTimer:_idleTimer forMode:NSDefaultRunLoopMode];
-    } else if (!needIdleTimer && _idleTimer) {
+
+    [self attachLimitedPowerSource];
+
+    if (_popoverOpen) {
         [_idleTimer invalidate];
         _idleTimer = nil;
+        _idleTimerInterval = 0.0;
+
+        double baseIv = erhai_clamp_refresh_interval(_prefs.refreshIntervalSec);
+        double openIv = baseIv < 1.0 ? baseIv : 1.0;
+        if (!_popoverTimer) {
+            _popoverTimer = [NSTimer timerWithTimeInterval:openIv
+                                                    target:self
+                                                  selector:@selector(tickPopoverOpen:)
+                                                  userInfo:nil
+                                                   repeats:YES];
+            _popoverTimer.tolerance = 0.1 * openIv;
+            [[NSRunLoop mainRunLoop] addTimer:_popoverTimer forMode:NSRunLoopCommonModes];
+        }
+        return;
     }
-    [self updatePowerSubscriptions];
+
+    [_popoverTimer invalidate];
+    _popoverTimer = nil;
+
+    BOOL showPowerInBar = _prefs.showPower && (_power.online || _prefs.showPowerOnBattery);
+    BOOL needIdleTimer = _prefs.showCpu || _prefs.showMemory || _prefs.showBarNetwork || showPowerInBar;
+    double desiredIv = erhai_clamp_refresh_interval(_prefs.refreshIntervalSec);
+
+    if (needIdleTimer) {
+        if (_idleTimer && fabs(_idleTimerInterval - desiredIv) > 0.05) {
+            [_idleTimer invalidate];
+            _idleTimer = nil;
+        }
+        if (!_idleTimer) {
+            _idleTimerInterval = desiredIv;
+            _idleTimer = [NSTimer timerWithTimeInterval:desiredIv
+                                                 target:self
+                                               selector:@selector(tickIdle:)
+                                               userInfo:nil
+                                                repeats:YES];
+            _idleTimer.tolerance = 0.25 * desiredIv;
+            [[NSRunLoop mainRunLoop] addTimer:_idleTimer forMode:NSDefaultRunLoopMode];
+        }
+    } else if (_idleTimer) {
+        [_idleTimer invalidate];
+        _idleTimer = nil;
+        _idleTimerInterval = 0.0;
+    }
 }
 
-- (void)onScreenSleep:(NSNotification *)n { (void)n; _screenAsleep = YES; [self updateActiveSubscriptions]; }
-- (void)onWillSleep:(NSNotification *)n   { (void)n; _screenAsleep = YES; [self updateActiveSubscriptions]; }
-- (void)onScreenWake:(NSNotification *)n  { (void)n; _screenAsleep = NO; [self resumeAfterWake]; }
-- (void)onDidWake:(NSNotification *)n     { (void)n; _screenAsleep = NO; [self resumeAfterWake]; }
+- (void)onScreenSleep:(NSNotification *)n   { (void)n; _screenAsleep = YES; [self updateActiveSubscriptions]; }
+- (void)onWillSleep:(NSNotification *)n     { (void)n; _screenAsleep = YES; [self updateActiveSubscriptions]; }
+- (void)onScreenWake:(NSNotification *)n    { (void)n; _screenAsleep = NO; [self resumeAfterWake]; }
+- (void)onDidWake:(NSNotification *)n       { (void)n; _screenAsleep = NO; [self resumeAfterWake]; }
 - (void)onSessionResign:(NSNotification *)n { (void)n; _sessionActive = NO; [self updateActiveSubscriptions]; }
 - (void)onSessionBecome:(NSNotification *)n { (void)n; _sessionActive = YES; [self resumeAfterWake]; }
 
 - (void)resumeAfterWake {
     if ([self isSuspended]) return;
-    _power = [_metrics readPowerFull:_menuOpen];
+    _power = [_metrics readPowerFull:_popoverOpen];
     _cpu = [_metrics sampleCpu];
     _mem = [_metrics sampleMemory];
-    [self updateStatusTitle];
+    _net = [_metrics sampleNetwork];
+    [self pushCpuSparklineSample];
+    [self pushNetSparklineSample];
+    [self updateStatusBarImage];
     [self updateActiveSubscriptions];
-    if (_menuOpen) {
+    if (_popoverOpen) {
         _details = [_metrics sampleMenuDetails];
-        [self refreshMenuRows];
+        [self refreshPopoverTelemetry];
+        [self refreshPopoverBootSwitch];
     }
 }
 
 - (void)onThermalChange:(NSNotification *)n {
     (void)n;
     _thermalState = [NSProcessInfo processInfo].thermalState;
-    if (_menuOpen) {
-        [self refreshThermalRow];
+    if (_popoverOpen) {
+        [self refreshPopoverTelemetry];
     }
 }
 
 - (void)handleLimitedPowerEvent {
     if ([self isSuspended]) return;
-    _power = [_metrics readPowerFull:_menuOpen];
+    _power = [_metrics readPowerFull:_popoverOpen];
     [self updateActiveSubscriptions];
-    [self updateStatusTitle];
-    if (_menuOpen) [self refreshPowerRows];
+    [self updateStatusBarImage];
+    if (_popoverOpen) {
+        [self refreshPopoverTelemetry];
+    }
 }
 
 - (void)tickIdle:(NSTimer *)timer {
     (void)timer;
-    if ([self isSuspended] || _menuOpen) return;
-    if (_showCpu) _cpu = [_metrics sampleCpu];
-    if (_showMemory) _mem = [_metrics sampleMemory];
-    if (_showPower && _power.online) _power = [_metrics readPowerFull:NO];
-    [self updateStatusTitle];
+    if ([self isSuspended] || _popoverOpen) return;
+    if (_prefs.showCpu) {
+        _cpu = [_metrics sampleCpu];
+        [self pushCpuSparklineSample];
+    }
+    if (_prefs.showMemory) {
+        _mem = [_metrics sampleMemory];
+    }
+    if (_prefs.showBarNetwork) {
+        _net = [_metrics sampleNetwork];
+        [self pushNetSparklineSample];
+    }
+    if (_prefs.showPower && (_power.online || _prefs.showPowerOnBattery)) {
+        _power = [_metrics readPowerFull:NO];
+    }
+    [self updateStatusBarImage];
 }
 
-- (void)tickMenuOpen:(NSTimer *)timer {
+- (void)tickPopoverOpen:(NSTimer *)timer {
     (void)timer;
-    if (!_menuOpen || [self isSuspended]) return;
+    if (!_popoverOpen || [self isSuspended]) return;
     _cpu = [_metrics sampleCpu];
     _mem = [_metrics sampleMemory];
+    _net = [_metrics sampleNetwork];
     _details = [_metrics sampleMenuDetails];
     _power = [_metrics readPowerFull:YES];
     _thermalState = [NSProcessInfo processInfo].thermalState;
-    [self updateStatusTitle];
-    [self refreshMenuRows];
+    [self pushCpuSparklineSample];
+    [self pushNetSparklineSample];
+    [self updateStatusBarImage];
+    [self refreshPopoverTelemetry];
 }
 
-#pragma mark - Status Bar Title
+#pragma mark - Popover Opening & NSPopoverDelegate
 
-- (void)appendSymbol:(NSImage *)icon text:(NSString *)text to:(NSMutableAttributedString *)out {
-    if (out.length > 0) {
-        [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"  "
-                                                                    attributes:@{NSFontAttributeName: _barFont}]];
+- (void)stepLaunchOpenPopover:(NSTimer *)timer {
+    (void)timer;
+    if (_launchOpenStepsLeft == 0) {
+        [_launchOpenTimer invalidate];
+        _launchOpenTimer = nil;
+        return;
     }
-    if (icon) {
-        NSTextAttachment *att = [[NSTextAttachment alloc] init];
-        att.image = icon;
-        NSSize sz = icon.size;
-        CGFloat y = round((_barFont.capHeight - sz.height) * 0.5);
-        att.bounds = NSMakeRect(0, y, sz.width, sz.height);
-        [out appendAttributedString:[NSAttributedString attributedStringWithAttachment:att]];
-        if (text.length > 0) {
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@" "
-                                                                        attributes:@{NSFontAttributeName: _barFont}]];
+    --_launchOpenStepsLeft;
+
+    NSStatusBarButton *btn = self.statusItem.button;
+    if ([self isSuspended] || !btn || !btn.window || !btn.window.screen || btn.bounds.size.width <= 0.0) {
+        if (_launchOpenStepsLeft == 0) {
+            [_launchOpenTimer invalidate];
+            _launchOpenTimer = nil;
         }
+        return;
     }
-    if (text.length > 0) {
-        [out appendAttributedString:[[NSAttributedString alloc] initWithString:text
-                                                                    attributes:@{NSFontAttributeName: _barFont}]];
+
+    [_launchOpenTimer invalidate];
+    _launchOpenTimer = nil;
+    self.popover.behavior = NSPopoverBehaviorApplicationDefined;
+    _popoverController.customizeMode = _launchOpenCustomize;
+    [NSApp activateIgnoringOtherApps:YES];
+    if (!self.popover.shown) {
+        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     }
 }
 
-- (void)updateStatusTitle {
-    int cpuPct = _cpu.valid ? (int)llround(_cpu.totalPercent) : -1;
-    int memPct = _mem.valid ? (int)llround(_mem.usedPercent) : -1;
-    BOOL showPowerNow = _showPower && _power.online;
-    // Tenths of a watt: a computer port gives 2-3 W, where whole watts say little.
-    int deciwatts = showPowerNow ? (int)llround((double)_power.systemPowerInMw / 100.0) : -1;
+- (void)togglePopover:(id)sender {
+    (void)sender;
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (!btn) return;
 
-    NSString *sig = [NSString stringWithFormat:@"C%d:%d|M%d:%d|P%d:%d",
-                     _showCpu, cpuPct, _showMemory, memPct, showPowerNow, deciwatts];
-    if ([sig isEqualToString:_lastTitleSignature]) return;
-    _lastTitleSignature = sig;
+    self.popover.behavior = NSPopoverBehaviorTransient;
 
-    NSMutableAttributedString *title = [[NSMutableAttributedString alloc] init];
-    if (_showCpu) {
-        NSString *t = cpuPct >= 0 ? [NSString stringWithFormat:@"%d%%", cpuPct] : @"--";
-        [self appendSymbol:nil text:[NSString stringWithFormat:L(@"bar.cpu"), t] to:title];
+    NSEvent *ev = [NSApp currentEvent];
+    BOOL isRightClick = ev && (ev.type == NSEventTypeRightMouseDown ||
+                               ev.type == NSEventTypeRightMouseUp ||
+                               ((ev.type == NSEventTypeLeftMouseDown || ev.type == NSEventTypeLeftMouseUp) &&
+                                (ev.modifierFlags & NSEventModifierFlagControl)));
+    if (isRightClick) {
+        if (self.popover.shown) {
+            [self.popover performClose:nil];
+        }
+        [self popoverRequestShowAdminMenuFromView:btn];
+        return;
     }
-    if (_showMemory) {
-        NSString *t = memPct >= 0 ? [NSString stringWithFormat:@"%d%%", memPct] : @"--";
-        [self appendSymbol:nil text:[NSString stringWithFormat:L(@"bar.memory"), t] to:title];
+
+    if (self.popover.shown) {
+        [self.popover performClose:nil];
+    } else {
+        uint64_t nowTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (_lastPopoverCloseTick > 0 && nowTick >= _lastPopoverCloseTick &&
+            (nowTick - _lastPopoverCloseTick) < 150000000ULL) {
+            return;
+        }
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     }
-    if (showPowerNow) {
-        NSString *t = deciwatts < 100 ? [NSString stringWithFormat:@"%.1f W", deciwatts / 10.0]
-                                      : [NSString stringWithFormat:@"%d W", (deciwatts + 5) / 10];
-        [self appendSymbol:_boltIcon text:t to:title];
-    }
-    if (title.length == 0) {
-        [self appendSymbol:_gaugeIcon text:@"" to:title];
-    }
-    self.statusItem.button.attributedTitle = title;
 }
 
-#pragma mark - NSMenuDelegate & Menu Rendering
-
-- (void)menuWillOpen:(NSMenu *)menu {
-    (void)menu;
-    _menuOpen = YES;
+- (void)popoverWillShow:(NSNotification *)notification {
+    (void)notification;
+    _popoverOpen = YES;
     _cpu = [_metrics sampleCpu];
     _mem = [_metrics sampleMemory];
+    _net = [_metrics sampleNetwork];
     _details = [_metrics sampleMenuDetails];
     _power = [_metrics readPowerFull:YES];
     _thermalState = [NSProcessInfo processInfo].thermalState;
+    [self pushCpuSparklineSample];
+    [self pushNetSparklineSample];
 
-    [self updateStatusTitle];
-    [self refreshMenuRows];
-    [self refreshSwitchItems];
-    [self refreshUpdateItem];
-    [self updatePowerSubscriptions];
-
-    [_menuTimer invalidate];
-    _menuTimer = [NSTimer timerWithTimeInterval:1.0
-                                         target:self
-                                       selector:@selector(tickMenuOpen:)
-                                       userInfo:nil
-                                        repeats:YES];
-    _menuTimer.tolerance = 0.1;
-    [[NSRunLoop mainRunLoop] addTimer:_menuTimer forMode:NSRunLoopCommonModes];
+    [self updateStatusBarImage];
+    [self refreshPopoverTelemetry];
+    [self refreshPopoverBootSwitch];
+    [self refreshUpdateState];
+    [self updateActiveSubscriptions];
 
     [_updater checkIfDue];
 }
 
-- (void)menuDidClose:(NSMenu *)menu {
-    (void)menu;
-    _menuOpen = NO;
-    [_menuTimer invalidate];
-    _menuTimer = nil;
-    [self updatePowerSubscriptions];
+- (void)popoverDidClose:(NSNotification *)notification {
+    (void)notification;
+    _popoverOpen = NO;
+    _lastPopoverCloseTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (_popoverController.isCustomizeMode) {
+        _popoverController.customizeMode = NO;
+    }
+    [self updateActiveSubscriptions];
 }
 
-- (void)refreshMenuRows {
-    // Each section: a "label<tab>value" header, then indented detail rows.
-    NSMutableArray<NSString *> *usageParts = [NSMutableArray array];
-    if (_cpu.valid) {
-        _cpuHeaderItem.attributedTitle = styledPrimaryRow(
-            [NSString stringWithFormat:L(@"cpu.header"), (int)llround(_cpu.totalPercent)]);
-        [usageParts addObject:[NSString stringWithFormat:L(@"cpu.usage"),
-                               (int)llround(_cpu.userPercent), (int)llround(_cpu.systemPercent)]];
-    } else {
-        _cpuHeaderItem.attributedTitle = styledPrimaryRow(L(@"cpu.headerUnknown"));
-    }
-    if (_details.loadValid) {
-        [usageParts addObject:[NSString stringWithFormat:L(@"cpu.load"), _details.load1m]];
-    }
-    _cpuUsageItem.hidden = usageParts.count == 0;
-    _cpuUsageItem.attributedTitle = styledDetailRow([usageParts componentsJoinedByString:@" · "]);
+#pragma mark - ErhaiStatusPopoverDelegate & Admin Actions
 
-    NSMutableArray<NSString *> *cpuParts = [NSMutableArray array];
-    for (unsigned i = 0; i < _details.clusterCount; ++i) {
-        const ErhaiClusterInfo *c = &_details.clusters[i];
-        if (!c->valid) continue;
-        double ghz = (double)c->currentKhz / 1000000.0;
-        if (c->cores > 0) {
-            [cpuParts addObject:[NSString stringWithFormat:L(@"cpu.cluster"), c->cores, ghz]];
-        } else {
-            [cpuParts addObject:[NSString stringWithFormat:L(@"cpu.clusterNoCount"), ghz]];
-        }
+- (void)applyUpdatedPrefs:(ErhaiStatusPrefs)prefs {
+    _prefs = prefs;
+    _prefs.refreshIntervalSec = erhai_clamp_refresh_interval(_prefs.refreshIntervalSec);
+    saveStatusPrefs([NSUserDefaults standardUserDefaults], _prefs);
+
+    if (_prefs.showCpu && !_cpu.valid) {
+        _cpu = [_metrics sampleCpu];
+        [self pushCpuSparklineSample];
     }
-    if (_details.cpuModeValid) {
-        NSString *modeName = _details.cpuMode == 0 ? L(@"cpu.governor.boot")
-            : (_details.cpuMode == 1 ? L(@"cpu.governor.fixed") : L(@"cpu.governor.auto"));
-        [cpuParts addObject:[NSString stringWithFormat:L(@"cpu.governor"), modeName]];
+    if (_prefs.showMemory && !_mem.valid) {
+        _mem = [_metrics sampleMemory];
     }
-    if (cpuParts.count > 0) {
-        _cpuDetailItem.hidden = NO;
-        _cpuDetailItem.attributedTitle = styledDetailRow([cpuParts componentsJoinedByString:@" · "]);
-    } else {
-        _cpuDetailItem.hidden = YES;
+    if (_prefs.showBarNetwork && !_net.valid) {
+        _net = [_metrics sampleNetwork];
+        [self pushNetSparklineSample];
+    }
+    if (_prefs.showPower && (_power.online || _prefs.showPowerOnBattery)) {
+        _power = [_metrics readPowerFull:_popoverOpen];
     }
 
-    _memHeaderItem.attributedTitle = styledPrimaryRow([NSString stringWithFormat:L(@"mem.header"),
-                                                       formatBytes(_mem.usedBytes), formatBytes(_mem.totalBytes)]);
-    NSString *compStr = formatBytes(_mem.compressedBytes);
-    NSString *memLine = (_details.swapValid || _details.pressureValid)
-        ? [NSString stringWithFormat:L(@"mem.detail"),
-           localizedPressure(_details.pressureValid ? _details.pressureLevel : 1), compStr,
-           formatBytes(_details.swapValid ? _details.swapUsedBytes : 0)]
-        : [NSString stringWithFormat:L(@"mem.compressed"), compStr];
-    _memDetailItem.attributedTitle = styledDetailRow(memLine);
-
-    [self refreshPowerRows];
-    [self refreshThermalRow];
+    _lastBarSignature = nil;
+    [self updateStatusBarImage];
+    [self updateActiveSubscriptions];
 }
 
-- (void)refreshPowerRows {
-    if (!_power.valid) {
-        _powerHeaderItem.attributedTitle = styledPrimaryRow(L(@"power.header.unavailable"));
-        _powerAdapterItem.hidden = YES;
-        _powerInputItem.hidden = YES;
-        _powerBatteryItem.hidden = YES;
+- (void)popoverDidUpdatePrefs:(ErhaiStatusPrefs)prefs {
+    [self applyUpdatedPrefs:prefs];
+}
+
+- (void)popoverDidResetDefaultPrefs {
+    ErhaiStatusPrefs defs = defaultStatusPrefs();
+    [_popoverController setPrefs:defs];
+    [self applyUpdatedPrefs:defs];
+}
+
+- (void)popoverRequestOpenProjectURL {
+    NSURL *url = [NSURL URLWithString:kProjectURLString];
+    if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+}
+
+- (void)popoverRequestShowChangelog {
+    if (self.popover.shown) {
+        [self.popover performClose:nil];
+    }
+    [_updater showChangelogPanel];
+}
+
+- (void)popoverRequestShowAdminMenuFromView:(NSView *)anchorView {
+    [self refreshUpdateState];
+    NSPoint pt = NSMakePoint(0.0, anchorView.bounds.size.height + 4.0);
+    [self.adminMenu popUpMenuPositioningItem:nil atLocation:pt inView:anchorView];
+}
+
+- (void)popoverRequestSwitchOS:(NSString *)target {
+    if (self.popover.shown) {
+        [self.popover performClose:nil];
+    }
+    [self confirmAndSwitchTo:target];
+}
+
+- (void)popoverRequestCancelPendingSwitch {
+    NSString *err = nil;
+    if (!erhaiPerformSwitch(@"none", NO, &err)) {
+        if (self.popover.shown) [self.popover performClose:nil];
+        NSAlert *errAlert = [[NSAlert alloc] init];
+        errAlert.alertStyle = NSAlertStyleWarning;
+        errAlert.messageText = L(@"switch.errorTitle");
+        errAlert.informativeText = err ?: @"";
+        [NSApp activateIgnoringOtherApps:YES];
+        [errAlert runModal];
         return;
     }
-
-    NSString *hdrFmt;
-    if (_power.charging) hdrFmt = L(@"power.header.charging");
-    else if (_power.online && _power.fullyCharged) hdrFmt = L(@"power.header.full");
-    else if (_power.online) hdrFmt = L(@"power.header.external");
-    else hdrFmt = L(@"power.header.battery");
-    _powerHeaderItem.attributedTitle = styledPrimaryRow([NSString stringWithFormat:hdrFmt, _power.percent]);
-
-    if (_power.online && _power.adapterDescription[0] != '\0') {
-        NSString *desc = [NSString stringWithUTF8String:_power.adapterDescription];
-        NSString *line = _power.adapterWatts > 0
-            ? [NSString stringWithFormat:L(@"power.adapterWithWatts"), desc, _power.adapterWatts]
-            : desc;
-        _powerAdapterItem.hidden = NO;
-        _powerAdapterItem.attributedTitle = styledDetailRow(line);
-    } else {
-        _powerAdapterItem.hidden = YES;
-    }
-
-    if (_power.online) {
-        double v = (double)_power.systemVoltageInMv / 1000.0;
-        double a = (double)_power.systemCurrentInMa / 1000.0;
-        double w = (double)_power.systemPowerInMw / 1000.0;
-        _powerInputItem.hidden = NO;
-        _powerInputItem.attributedTitle = styledDetailRow([NSString stringWithFormat:L(@"power.input"), v, a, w]);
-    } else {
-        _powerInputItem.hidden = YES;
-    }
-
-    NSMutableArray<NSString *> *battParts = [NSMutableArray array];
-    double battW = (double)_power.batteryPowerMw / 1000.0;
-    NSString *sign = battW > 0.05 ? @"+" : (battW < -0.05 ? @"-" : @"");
-    [battParts addObject:[NSString stringWithFormat:L(@"power.battery"), sign, fabs(battW)]];
-    [battParts addObject:[NSString stringWithFormat:L(@"power.systemLoad"), (double)_power.systemLoadMw / 1000.0]];
-
-    NSString *timeStr = _power.charging
-        ? formatTimeMinutes(_power.timeToFullMin, YES)
-        : (!_power.online ? formatTimeMinutes(_power.timeToEmptyMin, NO) : nil);
-    if (timeStr) [battParts addObject:timeStr];
-    if (_power.temperatureValid) {
-        [battParts addObject:[NSString stringWithFormat:L(@"power.temp"), _power.temperatureC]];
-    }
-    _powerBatteryItem.hidden = NO;
-    _powerBatteryItem.attributedTitle = styledDetailRow([battParts componentsJoinedByString:@" · "]);
+    [self refreshPopoverBootSwitch];
 }
-
-- (void)refreshThermalRow {
-    NSString *line = [NSString stringWithFormat:L(@"thermal.line"), localizedThermalState(_thermalState)];
-    _thermalItem.attributedTitle = styledDetailRow(line);
-}
-
-- (void)refreshSwitchItems {
-    BOOL haveLinux = erhaiHaveLinux();
-    BOOL haveAndroid = erhaiHaveAndroid();
-    NSString *pending = erhaiPendingNext();
-
-    _ubuntuItem.hidden = !haveLinux;
-    _ubuntuItem.enabled = haveLinux;
-
-    if (haveAndroid) {
-        _androidItem.title = L(@"switch.android");
-        _androidItem.action = @selector(switchToAndroid:);
-        _androidItem.enabled = YES;
-    } else {
-        _androidItem.title = L(@"switch.androidNotInstalled");
-        _androidItem.action = NULL;
-        _androidItem.enabled = NO;
-    }
-
-    if (pending.length > 0) {
-        _pendingItem.title = [NSString stringWithFormat:L(@"switch.pending"), localizedTargetName(pending)];
-        _pendingItem.hidden = NO;
-        _pendingItem.enabled = YES;
-    } else {
-        _pendingItem.hidden = YES;
-    }
-}
-
-- (void)refreshUpdateItem {
-    switch (_updater.state) {
-        case ErhaiUpdateStateIdle:
-            _updateItem.title = L(@"update.check");
-            _updateItem.enabled = YES;
-            break;
-        case ErhaiUpdateStateChecking:
-            _updateItem.title = L(@"update.checking");
-            _updateItem.enabled = NO;
-            break;
-        case ErhaiUpdateStateUpToDate:
-            _updateItem.title = L(@"update.upToDate");
-            _updateItem.enabled = YES;
-            break;
-        case ErhaiUpdateStateAvailable:
-            _updateItem.title = [NSString stringWithFormat:L(@"update.available"),
-                                 _updater.latestAvailableVersion ?: @""];
-            _updateItem.enabled = YES;
-            break;
-        case ErhaiUpdateStateFailed:
-            _updateItem.title = L(@"update.failed");
-            _updateItem.enabled = YES;
-            break;
-    }
-}
-
-#pragma mark - Actions
 
 - (void)confirmAndSwitchTo:(NSString *)target {
     NSAlert *alert = [[NSAlert alloc] init];
@@ -806,25 +752,21 @@ static void limitedPowerCallback(void *context);
     }
 }
 
-- (void)switchToUbuntu:(id)sender  { (void)sender; [self confirmAndSwitchTo:@"linux"]; }
-- (void)switchToAndroid:(id)sender { (void)sender; [self confirmAndSwitchTo:@"android"]; }
-
-- (void)cancelPendingSwitch:(id)sender {
+- (void)openCustomizeFromMenu:(id)sender {
     (void)sender;
-    NSString *err = nil;
-    if (!erhaiPerformSwitch(@"none", NO, &err)) {
-        NSAlert *errAlert = [[NSAlert alloc] init];
-        errAlert.alertStyle = NSAlertStyleWarning;
-        errAlert.messageText = L(@"switch.errorTitle");
-        errAlert.informativeText = err ?: @"";
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (!btn) return;
+    _popoverController.customizeMode = YES;
+    if (!self.popover.shown) {
         [NSApp activateIgnoringOtherApps:YES];
-        [errAlert runModal];
+        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     }
 }
 
 - (void)handleUpdateAction:(id)sender {
     (void)sender;
     if (_updater.state == ErhaiUpdateStateAvailable) {
+        if (self.popover.shown) [self.popover performClose:nil];
         [_updater showChangelogPanel];
     } else {
         [_updater checkNow];
@@ -833,11 +775,14 @@ static void limitedPowerCallback(void *context);
 
 - (void)showChangelog:(id)sender {
     (void)sender;
-    [_updater showChangelogPanel];
+    [self popoverRequestShowChangelog];
 }
 
 - (void)showAbout:(id)sender {
     (void)sender;
+    if (self.popover.shown) {
+        [self.popover performClose:nil];
+    }
     NSMutableParagraphStyle *center = [[NSMutableParagraphStyle alloc] init];
     center.alignment = NSTextAlignmentCenter;
     center.lineSpacing = 3.0;
@@ -871,36 +816,6 @@ static void limitedPowerCallback(void *context);
 
     [NSApp activateIgnoringOtherApps:YES];
     [NSApp orderFrontStandardAboutPanelWithOptions:opts];
-}
-
-- (void)toggleDisplayCpu:(id)sender {
-    (void)sender;
-    _showCpu = !_showCpu;
-    _dispCpuItem.state = _showCpu ? NSControlStateValueOn : NSControlStateValueOff;
-    [[NSUserDefaults standardUserDefaults] setBool:_showCpu forKey:kPrefShowCpu];
-    if (_showCpu) _cpu = [_metrics sampleCpu];
-    [self updateActiveSubscriptions];
-    [self updateStatusTitle];
-}
-
-- (void)toggleDisplayMemory:(id)sender {
-    (void)sender;
-    _showMemory = !_showMemory;
-    _dispMemItem.state = _showMemory ? NSControlStateValueOn : NSControlStateValueOff;
-    [[NSUserDefaults standardUserDefaults] setBool:_showMemory forKey:kPrefShowMemory];
-    if (_showMemory) _mem = [_metrics sampleMemory];
-    [self updateActiveSubscriptions];
-    [self updateStatusTitle];
-}
-
-- (void)toggleDisplayPower:(id)sender {
-    (void)sender;
-    _showPower = !_showPower;
-    _dispPowerItem.state = _showPower ? NSControlStateValueOn : NSControlStateValueOff;
-    [[NSUserDefaults standardUserDefaults] setBool:_showPower forKey:kPrefShowPower];
-    if (_showPower) _power = [_metrics readPowerFull:_menuOpen];
-    [self updateActiveSubscriptions];
-    [self updateStatusTitle];
 }
 
 - (void)quitApp:(id)sender {

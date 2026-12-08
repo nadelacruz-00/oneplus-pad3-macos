@@ -149,6 +149,10 @@ if [ -f "drivers/soc/display/tests/flip-boot-back.cpp" ]; then
   "$OUT/flip-boot-back"
 fi
 
+$CXX_BIN -std=c++20 -O1 -pthread $FLAGS -Idrivers/soc/display \
+  drivers/soc/display/tests/swap-timeline.cpp -o "$OUT/swap-timeline"
+"$OUT/swap-timeline"
+
 $CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"$OUT/src/package/NativeGopDisplay" \
   drivers/soc/display/tests/display-hold.cpp -o "$OUT/display-hold"
 "$OUT/display-hold"

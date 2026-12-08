@@ -8,7 +8,7 @@
 #      coexistence image so subsequent apt kernel upgrades never rewrite boot_a).
 #   2. Run `install [--ext4-dxe Ext4Dxe.efi]` on Ubuntu to stage Ext4Dxe.efi onto
 #      macos_esp (if not already placed by the installer bundle), install boot-switch
-#      and 50-erhai-uefi, remove 50-erhai-macos, and checkpoint /boot/erhai.
+#      and 50-erhai-uefi, remove retired ABL-coexistence artifacts, and checkpoint /boot/erhai.
 set -eu
 
 usage() {
@@ -46,6 +46,11 @@ multi_wants_dir="$unit_dir/multi-user.target.wants"
 hooks_dir="$root/usr/lib/erhai/switch/ubuntu-set.d"
 uefi_hook="$hooks_dir/50-erhai-uefi"
 legacy_coexist_hook="$hooks_dir/50-erhai-macos"
+legacy_macos_desktop="$apps_dir/org.erhai.macos.restart.desktop"
+legacy_macos_policy="$actions_dir/org.erhai.macos.restart.policy"
+legacy_macos_libexec="$root/usr/libexec/erhai-macos"
+legacy_coexist_lib="$root/usr/lib/erhai/coexist"
+legacy_android_desktop=/usr/share/applications/erhai-switch-to-android.desktop
 store="$root/var/lib/erhai/switch"
 
 if [ "$mode" = uninstall ]; then
@@ -56,6 +61,13 @@ if [ "$mode" = uninstall ]; then
   rm -f "$actions_dir/org.erhai.boot.switch.policy"
   rm -f "$bin_dir/boot-switch"
   rm -rf "$kit_dir"
+  if [ -z "$root" ] && command -v dpkg-divert >/dev/null 2>&1; then
+    dpkg-divert --package erhai-boot-switch --remove --rename \
+      --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
+  fi
+  if [ -z "$root" ] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$apps_dir" 2>/dev/null || true
+  fi
   exit 0
 fi
 
@@ -124,8 +136,18 @@ ln -sfn ../erhai-boot-healthy.service "$wants_dir/erhai-boot-healthy.service"
 install -D -m 0644 erhai-boot-inventory.service "$unit_dir/erhai-boot-inventory.service"
 ln -sfn ../erhai-boot-inventory.service "$multi_wants_dir/erhai-boot-inventory.service"
 
-rm -f "$legacy_coexist_hook"
+rm -f "$legacy_coexist_hook" "$legacy_macos_desktop" "$legacy_macos_policy"
+rm -rf "$legacy_macos_libexec" "$legacy_coexist_lib"
 ln -sfn "$kit/stage-uefi-linux" "$uefi_hook"
+
+if [ -z "$root" ] && command -v dpkg-divert >/dev/null 2>&1; then
+  dpkg-divert --package erhai-boot-switch --add --rename \
+    --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
+fi
+
+if [ -z "$root" ] && command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$apps_dir" 2>/dev/null || true
+fi
 
 if [ -z "$root" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true

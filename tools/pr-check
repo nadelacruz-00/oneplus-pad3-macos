@@ -22,7 +22,7 @@ The third form checks that a pre-code plan file answers all four questions of CO
 to challenge the plan in a fresh session before writing code.
 """
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -33,10 +33,12 @@ import sys
 import tempfile
 import tomllib
 
-GATES = ('merge', 'message', 'hygiene', 'series', 'dead', 'template', 'tests', 'source', 'history', 'pins', 'board', 'size', 'plan')
+GATES = ('merge', 'message', 'hygiene', 'series', 'dead', 'template', 'tests', 'arch', 'source', 'history', 'pins', 'board', 'size', 'plan')
 LEVELS = ('FAIL', 'NOTE', 'CHECK')
 CODE = {'.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm', '.py', '.sh', '.S', '.swift'}
+C_FAMILY = {'.c', '.cc', '.cpp', '.h', '.hpp'}
 HASH_COMMENT = {'.py', '.sh'}
+HOST_TEST_CODE_THRESHOLD = 40
 REVIEW_SECTIONS = ('Purpose and method', 'Design rules', 'What is not merged', 'Process')
 PLAN_SECTIONS = ('Purpose and method', 'Before writing code', 'Design rules', 'What is not merged')
 EXAMPLES = 'docs/contributing-examples.en.md'
@@ -69,12 +71,20 @@ COMMENT_BLOCK = re.compile(r'<!--.*?-->', re.S)
 DESIGN_ISSUE_LINE = re.compile(r'^(?:设计\s*issue\s*/\s*Design issue|设计\s*issue|Design issue)\s*[:：][ \t]*(.*)$',
                                re.M | re.I)
 BARE_NA = re.compile(r'^(?:n/?a|none|no|无|不适用|-+)\.?$', re.I)
+ORIGIN_TRAILER = re.compile(r'^Origin:\s+\S', re.M)
+PROC_SELFNAME = re.compile(r'\bproc_selfname\s*[(]')
+SANDBOX_GRANT = re.compile(r'NativeSandboxGrant')
+UNTIMED_ASSERT_W = re.compile(r'\bassert_' + r'wait\s*[(]')
+SPDX_ID = re.compile(r'SPDX-License-Identifier:\s*(.+)')
+PATCH_META = ('+++', '---', '@@', 'diff --git', 'diff ', 'index ', 'new file mode', 'deleted file mode',
+              'old mode', 'new mode', 'similarity index', 'dissimilarity index', 'rename from ', 'rename to ',
+              'copy from ', 'copy to ', 'Binary files ', 'GIT binary patch', '\\')
 PLAN_NUMBER = re.compile(r'^(?:(?:Q|问)\s*)?([1-4])(?:[.)、．\s]|$)', re.I)
 PLAN_QUESTIONS = (
-    (1, 'Q1 (gap & value)', re.compile(r'差异是什么|值不值得|\bgap\b', re.I)),
-    (2, 'Q2 (origin & layer)', re.compile(r'从哪里开始|起点|根因|\borigin\b|\bbegin\b|\broot cause\b', re.I)),
-    (3, 'Q3 (least mechanism)', re.compile(r'最少要多少|最少机制|\bleast\b|\bminimal\b', re.I)),
-    (4, 'Q4 (verification)', re.compile(r'怎么知道成了|验收|验证|\bhow do we know\b|\bverif|\bvalidat', re.I)),
+    (1, 'Q1 (gap & value)', re.compile(r'差异是什么|值不值得|问题定义|端到端价值|\bgap\b|\bproblem statement\b|\bend-to-end\b', re.I)),
+    (2, 'Q2 (origin & layer)', re.compile(r'从哪里开始|起点|根因|行为参照|\borigin\b|\bbegin\b|\broot[- ]cause\b|\breference specification\b', re.I)),
+    (3, 'Q3 (least mechanism)', re.compile(r'最少要多少|最少机制|最小架构|接口契约|\bleast\b|\bminimal\b|\binterface contract\b', re.I)),
+    (4, 'Q4 (verification)', re.compile(r'怎么知道成了|验收|验证|放行判据|\bhow do we know\b|\bverif|\bvalidat|\bacceptance criteria\b', re.I)),
 )
 PLAN_PROMPT = """You are this project's maintainer reviewing a pre-code plan. Challenge every assumption before any code is
 written. No praise, no summary, no optional polish; name what is missing or wrong.
@@ -178,35 +188,171 @@ def parse_diff(text):
     return files
 
 
+def _scan_line(line, hash_comment, block):
+    """Scan a single line with incoming block-comment state -> (code, comment, uncommented, block)."""
+    code, comment, uncommented, i, n = [], [], [], 0, len(line)
+    while i < n:
+        if block:
+            j = line.find('*/', i)
+            comment.append(line[i:] if j < 0 else line[i:j])
+            i, block = (n, True) if j < 0 else (j + 2, False)
+        elif hash_comment and line[i] == '#' and (i == 0 or line[i - 1].isspace()):
+            comment.append(line[i + 1:])
+            i = n
+        elif not hash_comment and line.startswith('//', i):
+            comment.append(line[i + 2:])
+            i = n
+        elif not hash_comment and line.startswith('/*', i):
+            block, i = True, i + 2
+        elif line[i] in '"\'' and not (line[i] == "'" and i and line[i - 1].isalnum()):
+            quote, j = line[i], i + 1
+            while j < n and line[j] != quote:
+                j += 2 if line[j] == '\\' else 1
+            code.append(quote * 2)
+            uncommented.append(line[i:min(n, j + 1)])
+            i = j + 1
+        else:
+            code.append(line[i])
+            uncommented.append(line[i])
+            i += 1
+    cleaned_comment = ' '.join(c.strip().lstrip('*').strip() for c in comment).strip()
+    return ''.join(code), cleaned_comment, ''.join(uncommented), block
+
+
 def scan(lines, hash_comment):
     """(code, comment) of each line: the code with strings and comments blanked, the comments' text."""
     out, block = [], False
     for line in lines:
-        code, comment, i, n = [], [], 0, len(line)
-        while i < n:
-            if block:
-                j = line.find('*/', i)
-                comment.append(line[i:] if j < 0 else line[i:j])
-                i, block = (n, True) if j < 0 else (j + 2, False)
-            elif hash_comment and line[i] == '#' and (i == 0 or line[i - 1].isspace()):
-                comment.append(line[i + 1:])
-                i = n
-            elif not hash_comment and line.startswith('//', i):
-                comment.append(line[i + 2:])
-                i = n
-            elif not hash_comment and line.startswith('/*', i):
-                block, i = True, i + 2
-            elif line[i] in '"\'' and not (line[i] == "'" and i and line[i - 1].isalnum()):
-                quote, j = line[i], i + 1
-                while j < n and line[j] != quote:
-                    j += 2 if line[j] == '\\' else 1
-                code.append(quote * 2)
-                i = j + 1
-            else:
-                code.append(line[i])
-                i += 1
-        out.append((''.join(code), ' '.join(c.strip().lstrip('*').strip() for c in comment).strip()))
+        code, comment, _, block = _scan_line(line, hash_comment, block)
+        out.append((code, comment))
     return out
+
+
+def _clean_patch_path(raw_target):
+    tok = raw_target.split('\t')[0].strip()
+    return '' if tok == '/dev/null' else re.sub(r'^[ab]/', '', tok)
+
+
+def index_patch_lines(raw_lines):
+    """Per-1-based-line metadata for a .patch file: (is_inner_change, inner_path, code_body, uncommented, payload)."""
+    indexed = {}
+    inner, in_hunk, plus_block, minus_block = '', False, False, False
+    for idx, line in enumerate(raw_lines, 1):
+        if (m := re.match(r'diff --git a/(\S+) b/(\S+)', line)):
+            inner = m[2] if m[2] != '/dev/null' else m[1]
+            in_hunk = plus_block = minus_block = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if line.startswith('--- '):
+            cand = _clean_patch_path(line[4:])
+            if cand:
+                inner = cand
+            in_hunk = plus_block = minus_block = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if line.startswith('+++ '):
+            cand = _clean_patch_path(line[4:])
+            if cand:
+                inner = cand
+            in_hunk = plus_block = minus_block = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if line.startswith('@@ '):
+            in_hunk = True
+            plus_block = minus_block = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if line == '-- ' or line.startswith(PATCH_META):
+            if line == '-- ':
+                in_hunk = False
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        if not in_hunk or not line or line[0] not in ('+', '-', ' '):
+            indexed[idx] = (False, inner, '', '', '')
+            continue
+        hash_c = Path(inner).suffix in HASH_COMMENT
+        payload = line[1:]
+        if line[0] == ' ':
+            _, _, _, plus_block = _scan_line(payload, hash_c, plus_block)
+            _, _, _, minus_block = _scan_line(payload, hash_c, minus_block)
+            indexed[idx] = (False, inner, '', '', payload)
+        elif line[0] == '+':
+            code, _, uncom, plus_block = _scan_line(payload, hash_c, plus_block)
+            indexed[idx] = (True, inner, code, uncom, payload)
+        else:
+            code, _, uncom, minus_block = _scan_line(payload, hash_c, minus_block)
+            indexed[idx] = (True, inner, code, uncom, payload)
+    return indexed
+
+
+def diff_effective_stats(files, old_rev, new_rev):
+    """Return (non_test_changed, effective_code_changed, test_changed) with inner-patch line counting."""
+    non_test, code_changed, test_changed = 0, 0, False
+    patch_cache = {}
+
+    def get_patch_index(rev, path):
+        if (rev, path) not in patch_cache:
+            patch_cache[rev, path] = index_patch_lines(show(rev, path))
+        return patch_cache[rev, path]
+
+    for f in files:
+        if f.binary:
+            continue
+        path = f.old if f.status == 'D' else f.new
+        if not is_patch(path):
+            if is_test(f.new) or is_test(f.old) or path == 'tests/host-tests.toml':
+                if any(k != ' ' for k, _, _, _ in f.lines):
+                    test_changed = True
+                continue
+            changed_entries = [(k, o, n, t) for k, o, n, t in f.lines if k != ' ']
+            non_test += len(changed_entries)
+            if Path(path).suffix in CODE and changed_entries:
+                old_scan = scan(show(old_rev, f.old), Path(f.old).suffix in HASH_COMMENT) if f.status != 'A' else []
+                new_scan = scan(show(new_rev, f.new), Path(f.new).suffix in HASH_COMMENT) if f.status != 'D' else []
+                for k, o, n, t in changed_entries:
+                    if k == '+' and n is not None and n <= len(new_scan):
+                        body = new_scan[n - 1][0]
+                    elif k == '-' and o is not None and o <= len(old_scan):
+                        body = old_scan[o - 1][0]
+                    else:
+                        body = scan([t], Path(path).suffix in HASH_COMMENT)[0][0]
+                    if body.strip():
+                        code_changed += 1
+            continue
+
+        old_idx = get_patch_index(old_rev, f.old) if f.status != 'A' else {}
+        new_idx = get_patch_index(new_rev, f.new) if f.status != 'D' else {}
+        plus_records, minus_records = [], []
+        for k, o, n, t in f.lines:
+            if k == '+':
+                rec = new_idx.get(n)
+                if rec and rec[0]:
+                    plus_records.append((rec[1], t, rec[2]))
+            elif k == '-':
+                rec = old_idx.get(o)
+                if rec and rec[0]:
+                    minus_records.append((rec[1], t, rec[2]))
+        # Cancel unchanged inner +/- lines that merely shifted between outer hunks in the same patch.
+        minus_keys = Counter((inner_p, raw_t) for inner_p, raw_t, _ in minus_records)
+        plus_keys = Counter((inner_p, raw_t) for inner_p, raw_t, _ in plus_records)
+        shared = minus_keys & plus_keys
+        for records in (plus_records, minus_records):
+            skip = Counter(shared)
+            for inner_p, raw_t, body in records:
+                key = (inner_p, raw_t)
+                if skip[key] > 0:
+                    skip[key] -= 1
+                    continue
+                if inner_p and is_test(inner_p):
+                    test_changed = True
+                    continue
+                if not body.strip():
+                    continue
+                non_test += 1
+                inner_suf = Path(inner_p).suffix
+                if inner_suf in CODE or (not inner_suf and path.startswith(('kernel/', 'drivers/', 'userland/', 'boot/', 'firmware/'))):
+                    code_changed += 1
+    return non_test, code_changed, test_changed
 
 
 class Source:
@@ -216,20 +362,39 @@ class Source:
         self.patch = is_patch(path)
         raw = show(rev, path)
         if not self.patch:
-            self.scanned = scan(raw, Path(path).suffix in HASH_COMMENT)
+            self.scanned = []
+            self.uncommented = []
+            block, hash_c = False, Path(path).suffix in HASH_COMMENT
+            for line in raw:
+                code, comment, uncom, block = _scan_line(line, hash_c, block)
+                self.scanned.append((code, comment))
+                self.uncommented.append(uncom)
+            self.inners = [path] * len(raw)
             return
-        self.scanned, inner = [], ''
-        for line in raw:
-            if line.startswith('+++ '):
-                inner = line[4:]
-            body = line[1:] if line[:1] in ' +' else ''
-            self.scanned.append(scan([body], Path(inner).suffix in HASH_COMMENT)[0])
+        self.scanned, self.uncommented, self.inners = [], [], []
+        for idx, meta in sorted(index_patch_lines(raw).items()):
+            is_chg, inner, code, uncom, payload = meta
+            if not is_chg and payload:
+                c_body, c_comm = scan([payload], Path(inner).suffix in HASH_COMMENT)[0]
+                self.scanned.append((c_body, c_comm))
+                self.uncommented.append(payload)
+            elif is_chg:
+                _, c_comm = scan([payload], Path(inner).suffix in HASH_COMMENT)[0]
+                self.scanned.append((code, c_comm))
+                self.uncommented.append(uncom)
+            else:
+                self.scanned.append(('', ''))
+                self.uncommented.append('')
+            self.inners.append(inner)
 
     def added(self, text):
         """The line's own text if it adds code: for a patch file, only a line its patch adds."""
         if not self.patch:
             return text
         return text[1:] if text.startswith('+') and not text.startswith('+++') else None
+
+    def inner_path(self, number):
+        return self.inners[number - 1] if 1 <= number <= len(self.inners) else ''
 
     def cited(self, number):
         window = ' '.join(comment for _, comment in self.scanned[max(0, number - 4):number])
@@ -272,14 +437,95 @@ def nonzero(text):
     return any(not ZERO.fullmatch(m[0]) for m in LITERAL.finditer(text))
 
 
+def _has_gpl_only_spdx(line):
+    match = SPDX_ID.search(line)
+    if not match:
+        return False
+    expr = re.sub(r'(?:\*/|-->)\s*$', '', match[1]).strip()
+    if not re.search(r'GPL', expr):
+        return False
+    return not (re.search(r'\bOR\b', expr) and re.search(r'\b(?:BSD|MIT)\b', expr))
+
+
+def _driver_listed_in_notice(path, inner_target, notice_text):
+    if not notice_text:
+        return False
+    candidates = [path.removesuffix('.license')]
+    if inner_target and inner_target != path:
+        candidates.append(inner_target.removesuffix('.license'))
+    for eff in candidates:
+        base = Path(eff).name
+        if re.search(r'(?<![\w/.-])' + re.escape(eff) + r'(?![\w.-])', notice_text):
+            return True
+        if base and re.search(r'(?<![\w.-])' + re.escape(base) + r'(?![\w.-])', notice_text):
+            return True
+        parts = Path(eff).parts[:-1]
+        for depth in range(3, len(parts) + 1):
+            anc = '/'.join(parts[:depth])
+            if re.search(r'(?<![\w/.-])' + re.escape(anc) + r'(?![/\w.-]|\s*\()', notice_text):
+                return True
+    return False
+
+
+def _check_gpl_spdx(path, inner_target, where, line_text, notice_text):
+    if not _has_gpl_only_spdx(line_text):
+        return
+    if path.startswith(('kernel/', 'boot/menu/', 'userland/')):
+        report('FAIL', 'arch', where,
+               f'GPL-only SPDX licence "{line_text.strip()}" in {path.split("/")[0]}/; '
+               'use APSL-2.0 (kernel/), BSD, MIT, or a dual BSD/MIT licence (OR)')
+    elif path.startswith('drivers/') and not is_test(path) and not (inner_target and is_test(inner_target)):
+        if not _driver_listed_in_notice(path, inner_target, notice_text):
+            report('FAIL', 'arch', where,
+                   f'GPL-only SPDX licence "{line_text.strip()}" in drivers/ without a matching NOTICE entry; '
+                   'list the imported GPL file or directory in NOTICE in the same commit, or use BSD/MIT')
+
+
+def _check_new_file_naming(rev, short, path, existing_dirs_cache):
+    if not path.startswith(('drivers/', 'userland/')):
+        return
+    if rev not in existing_dirs_cache:
+        listed = git('ls-tree', '-d', '-r', '--name-only', f'{rev}^', 'drivers', 'userland', check=False) or ''
+        existing_dirs_cache[rev] = set(listed.splitlines())
+    existing_dirs = existing_dirs_cache[rev]
+    bad = None
+    p = Path(path)
+    if p.name.startswith(('Piano', 'piano-')):
+        bad = p.name
+    else:
+        parts = p.parts[:-1]
+        for depth in range(2, len(parts) + 1):
+            sub = '/'.join(parts[:depth])
+            if sub not in existing_dirs and parts[depth - 1].startswith(('Piano', 'piano-')):
+                bad = sub
+                break
+    if bad:
+        report('FAIL', 'arch', f'{short}:{path}',
+               f'newly added file uses legacy Piano*/piano-* naming ("{bad}"); '
+               'use Sm8750*/Adreno830* (sm8750_*/adreno830_*) for SoC-common code and Erhai*/erhai-* for board modules and tools')
+
+
 def check_lines(rev, short, files, pins):
     sources = {}
+    existing_dirs_cache = {}
+    notice_text = None
+
+    def get_notice():
+        nonlocal notice_text
+        if notice_text is None:
+            notice_text = '\n'.join(show(rev, 'NOTICE'))
+        return notice_text
+
     for f in files:
         path = f.new
         if f.binary:
             continue
+        if f.status == 'A':
+            _check_new_file_naming(rev, short, path, existing_dirs_cache)
         code = Path(path).suffix in CODE or (is_patch(path) and path.startswith(('kernel/', 'drivers/')))
         markdown = path.endswith('.md')
+        in_kernel_or_drivers = path.startswith(('kernel/', 'drivers/'))
+        in_spdx_guarded = path.startswith(('kernel/', 'drivers/', 'boot/menu/', 'userland/'))
         if f.status == 'D':
             if is_test(f.old):
                 report('FAIL', 'dead', f'{short}:{f.old}', 'deletes a test file; keep the test, and change what it checks '
@@ -294,16 +540,33 @@ def check_lines(rev, short, files, pins):
         if not any(kind == '+' for kind, _, _, _ in f.lines):
             continue
         source = sources.setdefault(path, Source(rev, path))
-        for kind, _, number, text in f.lines:
+        moved_lines = Counter()
+        if f.status != 'A':
+            for kind, _, _, raw_minus in f.lines:
+                if kind == '-':
+                    prev = (raw_minus[1:] if is_patch(f.old) and raw_minus.startswith('+') and not raw_minus.startswith('+++')
+                            else (None if is_patch(f.old) else raw_minus))
+                    if prev is not None:
+                        moved_lines[prev.strip()] += 1
+        for kind, _, number, raw_text in f.lines:
             if kind != '+':
                 continue
-            text = source.added(text)
+            where = f'{short}:{path}:{number}'
+            if in_spdx_guarded and is_patch(path) and not raw_text.startswith(('+', '-', ' ')):
+                _check_gpl_spdx(path, '', where, raw_text, get_notice())
+            text = source.added(raw_text)
             if text is None:
                 continue
-            where = f'{short}:{path}:{number}'
+            is_moved = False
+            if moved_lines[text.strip()] > 0:
+                moved_lines[text.strip()] -= 1
+                is_moved = True
             if not markdown and DEAD.search(text):
                 report('FAIL', 'dead', where, f'"{text.strip()}" is a leftover (disabled code, a to-do marker or a silenced '
                        'warning); remove it and fix the cause instead')
+            inner_target = source.inner_path(number) if source.patch else path
+            if in_spdx_guarded and not markdown and not is_moved:
+                _check_gpl_spdx(path, inner_target, where, text, get_notice())
             if (not markdown and not path.startswith(('pins/', 'LICENSES/')) and not path.endswith('.license')
                     and not re.search(r'<!DOCTYPE|\bxmlns\b', text)):
                 for url in URL.findall(text):
@@ -316,12 +579,24 @@ def check_lines(rev, short, files, pins):
             if not code:
                 continue
             body, comment = source.scanned[number - 1]
+            uncommented = source.uncommented[number - 1]
+            if in_kernel_or_drivers and not is_moved and (PROC_SELFNAME.search(body) or SANDBOX_GRANT.search(uncommented)):
+                report('FAIL', 'arch', where,
+                       'process-name check or sandbox bypass (proc_selfname / NativeSandboxGrant) in kernel/ or drivers/; '
+                       'authenticate callers by UID or entitlement instead')
+            if (path.startswith('drivers/') and not is_moved and not is_test(path)
+                    and (not inner_target or not is_test(inner_target))
+                    and Path(inner_target or path).suffix in C_FAMILY
+                    and UNTIMED_ASSERT_W.search(body)):
+                report('FAIL', 'arch', where,
+                       'untimed assert_wait() in driver code; '
+                       'use assert_wait_deadline() or assert_wait_timeout() with a cited hardware timeout')
             if not body.strip() and CODE_COMMENT.match(comment.rstrip('*/ ')):
                 report('CHECK', 'dead', where, f'comment "{comment}" reads like commented-out code')
             hits = [m[0].rstrip('( ') for m in SLEEP_CALL.finditer(body) if nonzero(arguments(body, m.end()))]
             hits += [m[1] or m[3] for m in ASSIGN.finditer(body)
                      if WAIT_NAME.search(m[1] or m[3]) and not ZERO.fullmatch(m[2] or m[4])]
-            if hits and not is_test(path) and not source.cited(number):
+            if hits and not is_test(path) and (not inner_target or not is_test(inner_target)) and not source.cited(number):
                 report('CHECK', 'source', where, f'{", ".join(dict.fromkeys(hits))} with a literal value and no source '
                        '(Linux file or function, datasheet section, commit) in a comment on this line or the 3 above')
 
@@ -523,12 +798,15 @@ def check(base, head, merge_base, body_path, tests):
     pins = '\n'.join(git('show', f'{head}:{p}') for p in git('ls-tree', '--name-only', head, 'pins/').split()
                      if p.endswith('.toml'))
     info, diffs = [], {}
+    local_commits_present = False
     for rev in commits:
         short = rev[:7]
         subject, _, body = git('log', '-1', '--format=%s%n%b', rev).partition('\n')
         diffs[rev] = parse_diff(git('diff', '--no-color', '--no-ext-diff', '-M', f'{rev}^', rev))
         info.append((rev, short, subject))
-        changed = sum(1 for f in diffs[rev] if not is_test(f.new) for k, _, _, _ in f.lines if k != ' ')
+        if not ORIGIN_TRAILER.search(body):
+            local_commits_present = True
+        changed, _, _ = diff_effective_stats(diffs[rev], f'{rev}^', rev)
         check_message(rev, short, subject, body, changed)
         check_lines(rev, short, diffs[rev], pins)
     check_history(info, diffs)
@@ -540,7 +818,11 @@ def check(base, head, merge_base, body_path, tests):
     design_val = design_issue_value(Path(body_path).read_text(encoding='utf-8', errors='replace')) if body_path else None
     has_design = bool(design_val) and not BARE_NA.fullmatch(design_val)
     oversized = []
-    total = sum(1 for f in whole if not is_test(f.new) for k, _, _, _ in f.lines if k != ' ')
+    total, total_code, test_changed = diff_effective_stats(whole, merge_base, head)
+    if local_commits_present and total_code > HOST_TEST_CODE_THRESHOLD and not test_changed:
+        report('FAIL', 'tests', f'{merge_base[:7]}..{head[:7]}',
+               f'{total_code} effective changed non-test code lines without host test updates; '
+               'add or update a host unit test under tests/ (or in tests/host-tests.toml)')
     if total > 300:
         oversized.append(f'{total} changed non-test lines')
     modules = sorted({'/'.join(f.new.split('/')[:-1][:2]) for f in whole if '/' in f.new and not is_test(f.new)})

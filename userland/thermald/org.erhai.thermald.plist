@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Event-driven root LaunchDaemon bridging PianoThermal thermal-state updates
+     to com.apple.system.thermalpressurelevel for ProcessInfo.thermalState. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.erhai.thermald</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/erhai-thermald</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>

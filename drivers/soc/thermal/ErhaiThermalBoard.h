@@ -7,10 +7,19 @@
 namespace erhai {
 struct Controller { uint32_t tm; unsigned count, passiveLast; };
 constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,8},{0xc22b000,9,0}};
-// TSENS values are tenths of a degree. XO uses the ADC driver's millidegrees.
-constexpr int cpuTrip=1180, cpuHyst=80, gpuTrip=1050, gpuHyst=50, critical=1250;
-constexpr int xoPassive=88000, xoUpper=90000, xoClear=80000, xoHot=100000;
-constexpr unsigned xoGpuKhz=734000, lowestGpuKhz=160000;
+// TSENS values are tenths of a degree (deci-C). XO uses the ADC driver's millidegrees.
+// 4-stage closed-loop CPU thermal envelope (sm8750.dtsi cpu-thermal junction limits):
+//   Stage 0 Nominal  (< 80.0 C): 100% uncapped full hardware OPP
+//   Stage 1 Fair     (>= 80.0 C, release < 77.0 C): 85-88% max OPP
+//   Stage 2 Serious  (>= 88.0 C, release < 85.0 C): 70-75% max OPP
+//   Stage 3 Critical (>= 95.0 C, release < 91.5 C; emergency clamp >= 102.0 C, release < 99.0 C)
+constexpr int cpuFairEnter = 800, cpuFairRelease = 770;
+constexpr int cpuSeriousEnter = 880, cpuSeriousRelease = 850;
+constexpr int cpuCriticalEnter = 950, cpuCriticalRelease = 915;
+constexpr int cpuClampEnter = 1020, cpuClampRelease = 990;
+constexpr int gpuTrip = 1050, gpuHyst = 50, critical = 1250;
+constexpr int xoPassive = 88000, xoUpper = 90000, xoClear = 80000, xoHot = 100000;
+constexpr unsigned xoGpuKhz = 734000, lowestGpuKhz = 160000;
 }
 namespace pianothermal::scmi {
 constexpr uint64_t kShmemTx=0x17b4e000, kMboxTx=0x17830000;

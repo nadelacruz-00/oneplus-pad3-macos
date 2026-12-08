@@ -35,6 +35,7 @@ struct ChargeModel {
     uint32_t fccSaved = 0;
     uint64_t correctAt[2] = {};       // CHG_EN, FCC readback corrections
     uint64_t holdSince = 0;           // a pump source's VBUS reset, 0 none
+    uint64_t voocOnlineKeepUntil = 0; // 3 s vooc_online_keep deadline across SUPERVOOC VBUS dips, 0 none
     bool detaching = false;           // the source went away: the attachment ends once the session closed
     bool attachmentEnded = false;     // the attachment counter moved during this offline period
     unsigned pumpCloseTimeouts = 0;   // withdrawn sessions taken as closed without a report (telemetry)
@@ -82,9 +83,16 @@ struct ChargeModel {
             holdSince != 0 || supply.ppsDirty ||
             (online && (r.open || r.closing || r.reserved || r.pps.reserved || pumpFirst));
     }
+    // Genuine Type-C / UCSI disconnect or OTG host role cancels vooc_online_keep immediately.
+    bool typecDisconnected(const Facts &f) const {
+        return (f.port.known && (!f.port.connected || !f.port.sink)) || (otgBoostMa != 0 && otgRequest);
+    }
+    bool voocKeepActive(const Facts &f, uint64_t now) const {
+        return voocOnlineKeepUntil != 0 && now < voocOnlineKeepUntil && !typecDisconnected(f);
+    }
     // A kept pump tail outlives the source's power: the plug is detected,
     // nothing arrives. Past the reset window that source charges nothing.
-    bool unpowered(uint64_t now) const { return holdSince && now >= holdSince + PumpRoute::resetMs; }
+    bool unpowered(uint64_t now) const { return holdSince && now >= holdSince + PumpRoute::voocOnlineKeepMs; }
     // A computer port needs no wake lock; a pump source that came back from
     // its reset as one, or a pump tail, does.
     bool computerPort(const Facts &f) const {
@@ -151,12 +159,13 @@ struct ChargeModel {
         if (otgBoostMa && otgRequest) f.usb.online = false;
         const Source s = classify(f, fixedMv);
         scriptEnded(now);
+        noteSvoocEvidence(f);
         pumpResult(f, now);
         // A pump source resetting its output is no removal: only the pump
         // session closes, nothing is written.
         const bool hold = edges(f, s, now);
         if (detaching && f.usb.known && !supply.pump.open && !supply.pump.closing) {
-            if (!keepTail(f, now)) endAttachment(now);
+            if (!keepTail(f, now)) endAttachment(f, now);
             else if (!holdSince) detaching = false;    // back, with its tail
         }
         ppsCaps(f, s);
@@ -374,18 +383,30 @@ private:
         supply.aiclDone = false;
     }
     // qcom_battmgr_keep_serial_tail: a reset after a normal SUPERVOOC end is
-    // no removal while the plug is detected or VBUS is above 2.5 V.
+    // no removal while the plug is detected or VBUS is above 2.5 V, unless
+    // Type-C / UCSI reports an actual disconnect.
     bool keepTail(const Facts &f, uint64_t now) const {
+        if (typecDisconnected(f)) return false;
         const PumpRoute &r = supply.pump;
         return r.tail && r.tailKind == PumpWant::Svooc &&
-            (now < r.tailAt + PumpRoute::resetMs || (f.usb.cidKnown && f.usb.cid) || f.usb.vbusUV >= PumpRoute::presentUV);
+            (now < r.tailAt + PumpRoute::voocOnlineKeepMs || (f.usb.cidKnown && f.usb.cid) ||
+             f.usb.vbusUV >= PumpRoute::presentUV);
+    }
+    void noteSvoocEvidence(const Facts &f) {
+        if (!online) return;
+        PumpRoute &r = supply.pump;
+        const PumpStatus &st = f.pump;
+        const bool fresh = st.seen == pumpWant.sequence || (r.open && st.seen == r.openSeq);
+        if ((st.ready && fresh && (st.responded || (r.kind == PumpWant::Svooc && st.delivering))) ||
+            (f.usb.known && f.usb.realKnown && f.usb.realType == 9))
+            r.evidence = true;
     }
     // Linux's offline pass, here once the session is closed: what was learnt
     // about this attachment goes, so evidence never reaches the next source.
-    // Kept until removal: a protection lock, and failures with their backoff
-    // (only failures from before the reset are counted; Linux clears both
-    // here, so the reset a failed session causes would undo them).
-    void endAttachment(uint64_t now) {
+    // Kept until removal: a protection lock, failures with their backoff, and
+    // SUPERVOOC evidence across a 3 s vooc_online_keep VBUS dip while Type-C
+    // remains connected (c4a700495bb7).
+    void endAttachment(const Facts &f, uint64_t now) {
         const PumpRoute old = supply.pump;
         PumpRoute &r = supply.pump;
         r = {};
@@ -393,6 +414,7 @@ private:
         r.usedMs = old.usedMs; r.expired = old.expired; r.warm = old.warm;
         r.backoff = old.backoff; r.failures = old.failures; r.retryAt = old.retryAt;
         r.detected = old.detected; r.detectedAt = old.detectedAt;
+        r.evidence = old.evidence && voocKeepActive(f, now);
         // ... and its retry, also from 9 V where only a reason brings the pump back.
         r.once = old.backoff;
         nextAttachment(now);
@@ -761,28 +783,39 @@ private:
         if (f.battery.fccKnown && fcc.known && fcc.value != f.battery.fccUA && now >= correctAt[1]) {
             fcc = {}; correctAt[1] = now + Levers::retryMs;
         }
+        const bool disconnected = typecDisconnected(f);
+        if (disconnected) voocOnlineKeepUntil = 0;
         if (!f.usb.known) return holdSince != 0;
         if (s.online == online) {
             // VBUS is back after a pump source's reset; the firmware saw a removal.
-            if (holdSince) { holdSince = 0; levers.forget(); supply.aiclDone = false; attachmentEnded = false; }
+            if (holdSince) {
+                holdSince = 0;
+                voocOnlineKeepUntil = 0;
+                levers.forget();
+                supply.aiclDone = false;
+                attachmentEnded = false;
+            }
             return false;
         }
-        // A SUPERVOOC adapter cuts VBUS for about 1.15 s when its session
-        // ends. That is no removal within 3 s, and while a pump tail runs
-        // not later either as long as the plug detection or VBUS says the
-        // adapter is there (SERIAL_RESET_MS, qcom_battmgr_keep_serial_tail).
-        // The session is withdrawn at once; the attachment ends (for the
-        // pump) once it is closed, unless the tail is kept. A session still
-        // closing holds it too: its pumps own the input until they are off.
+        // A SUPERVOOC adapter cuts VBUS to 0.2-0.6 V for 1.15-1.56 s during
+        // handshake -> fast-charge, re-handshake or fast-charge -> buck tail
+        // transitions (OnePlus Linux c4a700495bb7). Keep online for the 3 s
+        // vooc_online_keep window unless Type-C / UCSI disconnected; while a
+        // session is closing, hold only until its pumps turn off.
         const PumpRoute &r = supply.pump;
-        if (online && !holdSince && (r.evidence || r.open || r.closing)) {
+        const bool svoocHold = !disconnected &&
+            (r.evidence || ((r.open || r.closing) && r.kind == PumpWant::Svooc) ||
+             (r.tail && r.tailKind == PumpWant::Svooc));
+        if (online && !holdSince && (svoocHold || r.open || r.closing)) {
             holdSince = now;
+            if (svoocHold) voocOnlineKeepUntil = now + PumpRoute::voocOnlineKeepMs;
             levers.forget();
             detaching = true;
             withdraw(now);
         }
-        if (online && holdSince && (now < holdSince + PumpRoute::resetMs || keepTail(f, now) || r.closing)) return true;
+        if (online && holdSince && (voocKeepActive(f, now) || keepTail(f, now) || r.closing)) return true;
         holdSince = 0;
+        voocOnlineKeepUntil = 0;
         levers.forget();
         stallOff = false;
         online = s.online;

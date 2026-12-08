@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from project_identity import bundle
 
 APP_CONFIG = {'copyright': ''}
-SOURCES = ('SystemMetrics', 'BootSwitch', 'UpdateChecker', 'main')
+SOURCES = ('SystemMetrics', 'BootSwitch', 'UpdateChecker', 'MenuBarRenderer', 'StatusPopoverView', 'main')
 
 
 def build(work):
@@ -67,6 +67,7 @@ def build(work):
         ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
         '-syslibroot', sdk, '-o', str(binary), *objects,
         '-framework', 'AppKit', '-framework', 'Foundation', '-framework', 'CoreFoundation',
+        '-framework', 'CoreGraphics', '-framework', 'QuartzCore',
         '-framework', 'CoreServices', '-framework', 'ApplicationServices', '-framework', 'IOKit',
         '-lobjc', '-lSystem',
     ], check=True)

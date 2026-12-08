@@ -1050,7 +1050,7 @@ def cli(argv=None):
     p.add_argument('--android-backup', type=Path, help='Original full boot_a.img/init_boot_a.img/vendor_boot_a.img')
     p.add_argument('--installer-image', type=Path, help='RAM image, required for restore without a bundle')
     p.add_argument('--memory-output', type=Path, help='inspect: export this tablet memory map for the build')
-    p.add_argument('--port', help='Optional USB ACM path; auto-detected by the tablet serial number on Linux, or when exactly one exists')
+    p.add_argument('--port', help='Override the USB ACM path selected by the tablet serial number')
     p.add_argument('--fastboot', default='fastboot', help='Fastboot executable')
     p.add_argument('--erase-android', action='store_true', help='Execute the printed transaction (install/restore destroy data)')
     p.add_argument('--execute', action='store_true', help='update: write the printed ESP changes')

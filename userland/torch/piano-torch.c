@@ -83,21 +83,22 @@ static kern_return_t request(io_service_t s, long long ma, long long seconds)
 
 int main(int argc, char **argv)
 {
+  const char *prog = torch_program_name(argc > 0 ? argv[0] : NULL);
   struct arguments args;
   if (!parse_arguments(argc, argv, &args)) {
-    fprintf(stderr, "usage: piano-torch [on [MA [SECONDS]] | off | toggle | status]\n");
+    fprintf(stderr, "usage: %s [on [MA [SECONDS]] | off | toggle | status]\n", prog);
     return 2;
   }
   io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTorch"));
   if (!s) {
-    fprintf(stderr, "piano-torch: no PianoTorch service (boot with piano-torch=2)\n");
+    fprintf(stderr, "%s: no PianoTorch service (boot with piano-torch=2)\n", prog);
     return 2;
   }
   const int want = args.command == STATUS ? -1 : args.command == TOGGLE ? !lit(s) : args.command == ON;
   if (want >= 0) {
     const kern_return_t r = request(s, want ? args.ma : 0, args.seconds);
     if (r != KERN_SUCCESS) {
-      fprintf(stderr, "piano-torch: the kext refused the request: %#x%s\n", r,
+      fprintf(stderr, "%s: the kext refused the request: %#x%s\n", prog, r,
               r == kIOReturnNotPrivileged ? " (not an administrator: use sudo)"
               : r == kIOReturnUnsupported ? " (piano-torch=1: read-only)"
               : r == kIOReturnNotReady ? " (control is not up: see the status)" : "");

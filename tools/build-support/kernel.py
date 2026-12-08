@@ -90,6 +90,36 @@ def build_headers():
         X / 'kdk', env=dict(os.environ, TMPDIR=str(tmp)))
 
 
+def refresh_fakeroot_headers():
+    """Incrementally run XNU installhdrs and update only changed header files in fakeroot."""
+    ENV['gunyah_mk']()
+    hdrs_obj = X / 'build/xnu/hdrs-obj'
+    hdrs_dst = X / 'build/xnu/hdrs-dst'
+    fakeroot = X / 'fakeroot'
+    for source in (WORK / 'k27/iig').rglob('*'):
+        if source.is_file():
+            target = hdrs_obj / source.relative_to(WORK / 'k27/iig')
+            if not target.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(source, target)
+    logs = X / 'build/fakeroot-logs'
+    logs.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, XNU_BUILD_TARGET='installhdrs', XNU_TREE='../k27/xnu', XNU_OBJ='hdrs',
+               XNU_ARCH='arm64e', JOBS=JOBS,
+               XNU_DEPLOYMENT_TARGET_FLAGS='-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX')
+    with (logs / 'installhdrs.log').open('w') as log:
+        run('bash', WORK / 'k27/x12377/build-kernel.sh', env=env, stdout=log, stderr=subprocess.STDOUT)
+    for src in hdrs_dst.rglob('*'):
+        if src.is_file() and not src.is_symlink():
+            dst = fakeroot / src.relative_to(hdrs_dst)
+            data = src.read_bytes()
+            if not dst.is_file() or dst.read_bytes() != data:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.unlink(missing_ok=True)
+                dst.write_bytes(data)
+                dst.chmod(0o444)
+
+
 def compile_platform_object(name, source, obj_name='native-obj'):
     """Compile a single platform driver object using the kernel's C++ recipe through ccache."""
     tree = X / 'build/xnu' / obj_name / 'DEVELOPMENT_ARM64_BCM2837'
@@ -206,8 +236,12 @@ if __name__ == '__main__':
         obj_name = sys.argv[5] if len(sys.argv) >= 6 and sys.argv[4] == '--obj' else 'native-obj'
         compile_platform_object(sys.argv[2], sys.argv[3], obj_name)
     else:
-        incremental = sys.argv[1:] == ['--incremental']
+        flags = set(sys.argv[1:])
+        incremental = '--incremental' in flags
+        refresh_headers = '--refresh-headers' in flags
         if not incremental:
             build_tools()
             build_headers()
+        elif refresh_headers:
+            refresh_fakeroot_headers()
         build_kernel(incremental)

@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import pty
 import shlex
 import subprocess
@@ -20,6 +21,21 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/installer'))
 import transport
 from transport import Fastboot, Serial
+
+
+def usb_device(serial, *ports, children=(), kind='IOUSBHostDevice'):
+    entry = {'IOObjectClass': kind, 'IOObjectInheritance': ['IOUSBDevice', 'IOUSBHostDevice'],
+             'IORegistryEntryChildren': list(children)}
+    if kind != 'IOUSBHostDevice':
+        entry['IOObjectInheritance'].append(kind)
+    if serial is not None:
+        entry['USB Serial Number'] = serial
+    for port in ports:
+        client = {'IOObjectInheritance': ['IOSerialBSDClient'], 'IOCalloutDevice': port}
+        driver = {'IOObjectInheritance': ['AppleUSBACMData'], 'IORegistryEntryChildren': [client]}
+        entry['IORegistryEntryChildren'].append(
+            {'IOObjectInheritance': ['IOUSBHostInterface'], 'IORegistryEntryChildren': [driver]})
+    return entry
 
 
 class TransportTest(unittest.TestCase):
@@ -78,6 +94,69 @@ class TransportTest(unittest.TestCase):
                 unittest.mock.patch.object(transport, 'usb_serial', lambda tty: ports['/dev/' + tty]):
             self.assertEqual(transport.installer_ports('28330443'), ['/dev/ttyACM2'])
             self.assertEqual(transport.installer_ports(None), sorted(ports))
+
+    def test_macos_installer_port_is_chosen_by_usb_device_serial(self):
+        ram = '/dev/cu.usbmodemdecafbad1'
+        other = '/dev/cu.usbmodemdecafbad11'
+        serialless = '/dev/cu.usbmodemfeedface1'
+        debug = [f'/dev/cu.usbmodemPIANODBG{i}' for i in (1, 3, 5)]
+        ports = [*debug, ram, other, serialless]
+        registry = plistlib.dumps([
+            usb_device('PIANODBG', *debug),
+            # A downstream device must override the upstream hub's serial, even when it has none.
+            usb_device('feedface', children=(
+                usb_device('decafbad', ram, kind='FixtureUSBHostDevice'),
+                usb_device(None, serialless, kind='FixtureUSBHostDevice'),
+            )),
+            usb_device('decafbad1', other),
+        ])
+        with unittest.mock.patch.object(transport.glob, 'glob', lambda p: ports if 'usbmodem' in p else []), \
+                unittest.mock.patch.object(transport.subprocess, 'check_output', return_value=registry) as ioreg:
+            self.assertEqual(transport.installer_ports(None), ports)
+            ioreg.assert_not_called()
+            self.assertEqual(transport.installer_ports('decafbad'), [ram])
+            self.assertEqual(transport.installer_ports('decafbad1'), [other])
+            self.assertEqual(transport.installer_ports('feedface'), [])
+            self.assertEqual(transport.installer_ports('missing'), [])
+            ioreg.reset_mock()
+            self.assertEqual(transport.installer_ports(), ports)
+            ioreg.assert_not_called()
+
+    def test_macos_registry_errors_explain_the_port_override(self):
+        with unittest.mock.patch.object(transport.glob, 'glob',
+                                        lambda p: ['/dev/cu.usbmodemfixture1'] if 'usbmodem' in p else []), \
+                unittest.mock.patch.object(transport.subprocess, 'check_output') as ioreg:
+            ioreg.return_value = b''
+            self.assertEqual(transport.installer_ports('fixture'), [])
+            for data in (b'not a plist', b'<?xml version="1.0"?><plist><array>', plistlib.dumps({})):
+                with self.subTest(data=data):
+                    ioreg.return_value = data
+                    with self.assertRaisesRegex(RuntimeError, r'ioreg: invalid plist.*--port'):
+                        transport.installer_ports('fixture')
+            for error, detail in ((subprocess.CalledProcessError(1, 'ioreg', output=b'', stderr=b'access denied'),
+                                   'access denied'), (OSError('launch failed'), 'launch failed')):
+                with self.subTest(error=error):
+                    ioreg.side_effect = error
+                    with self.assertRaisesRegex(RuntimeError, f'ioreg: {detail}.*--port'):
+                        transport.installer_ports('fixture')
+
+    def test_macos_serial_waits_past_debug_ports_for_the_ram_installer(self):
+        ram = '/dev/cu.usbmodemdecafbad1'
+        debug = [f'/dev/cu.usbmodemPIANODBG{i}' for i in (1, 3, 5)]
+        ports = iter([debug, [*debug, ram]])
+        debug_device = usb_device('PIANODBG', *debug)
+        registries = [plistlib.dumps([debug_device]), plistlib.dumps([debug_device, usb_device('decafbad', ram)])]
+        with unittest.mock.patch.object(transport.glob, 'glob', lambda p: next(ports) if 'usbmodem' in p else []), \
+                unittest.mock.patch.object(transport.subprocess, 'check_output', side_effect=registries), \
+                unittest.mock.patch.object(transport.Path, 'exists', return_value=True), \
+                unittest.mock.patch.object(transport.time, 'sleep') as sleep, \
+                unittest.mock.patch.object(transport.os, 'open', return_value=42) as open_port, \
+                unittest.mock.patch.object(transport.tty, 'setraw'), \
+                unittest.mock.patch.object(transport.termios, 'tcgetattr', return_value=[0] * 7), \
+                unittest.mock.patch.object(transport.termios, 'tcsetattr'):
+            Serial(serial='decafbad')
+            sleep.assert_called_once_with(1)
+            open_port.assert_called_once_with(ram, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
 
     def test_fastboot_executable_records_exact_argv(self):
         with tempfile.TemporaryDirectory(dir=REPO / 'out') as directory:

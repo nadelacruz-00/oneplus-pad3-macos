@@ -1972,7 +1972,17 @@ diff -ruN a/package/PianoWifi/PianoWifiEthernet.cpp b/package/PianoWifi/PianoWif
  }
  
  // A received frame, on PianoWifi's thread (one at a time): into an mbuf of the family's and up the stack.
-@@ -203,7 +214,6 @@
+@@ -197,13 +208,16 @@
+     return;
+   }
+   self->fInterface->inputPacket(m, length);
++  if (ifnet_t ifp = self->fInterface->getIfnet()) {
++    if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
++      ifnet_stat_increment_in(ifp, 1, length, 0);
++  }
+   ++self->fRxFrames;
+   if (self->fRxLogged < 6) {
+     ++self->fRxLogged;
      note("in: frame %llu, %u bytes, type %#06x, %s", self->fRxFrames, length, unsigned(frame[12] << 8 | frame[13]),
           (frame[0] & 1) ? "group addressed" : "to us");
    }
@@ -1980,7 +1990,7 @@ diff -ruN a/package/PianoWifi/PianoWifiEthernet.cpp b/package/PianoWifi/PianoWif
  }
  
  // The link's state, on PianoWifi's thread (and once from the attach).
-@@ -218,6 +228,7 @@
+@@ -218,6 +232,7 @@
      if (!same) note("the station's address is not the interface's: its frames would carry the wrong source (the interface "
                      "keeps its own; docs §13.7)");
    }
@@ -1988,7 +1998,7 @@ diff -ruN a/package/PianoWifi/PianoWifiEthernet.cpp b/package/PianoWifi/PianoWif
    if (now == self->fLinkUp) { self->syncRunning(now); return; }
    self->fLinkUp = now;
    ++self->fLinkChanges;
-@@ -245,38 +256,74 @@
+@@ -245,38 +260,81 @@
    }
  }
  
@@ -2056,7 +2066,14 @@ diff -ruN a/package/PianoWifi/PianoWifiEthernet.cpp b/package/PianoWifi/PianoWif
 -  ++fTxFrames;
 -  if ((fTxFrames & 255) == 0) counters("every 256 frames out");
 -  return kIOReturnOutputSuccess;
-+  if (!rc) { ++fTxFrames; return kIOReturnOutputSuccess; }
++  if (!rc) {
++    if (ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr) {
++      if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
++        ifnet_stat_increment_out(ifp, 1, 0, 0);
++    }
++    ++fTxFrames;
++    return kIOReturnOutputSuccess;
++  }
 +  ++fTxDrops;
 +  if (rc == ENETDOWN) ++fTxDown;
 +  else if (rc == EMSGSIZE) ++fTxSize;
@@ -2087,7 +2104,7 @@ diff -ruN a/package/PianoWifi/PianoWifiEthernet.cpp b/package/PianoWifi/PianoWif
  // in and primary — so configd's saved naming gives it en0 again. Off by default: the interface takes its own address and the
  // next free unit (boot 10i). Returns true once no interface is named en0 any more.
  // The stack's own view of en0: an ifnet of that name (ifnet_find_by_name), and an interface in the registry that carries it.
-@@ -401,6 +448,10 @@
+@@ -401,6 +459,10 @@
  bool PianoWifiEthernet::start(IOService *provider)
  {
    if (!IOEthernetController::start(provider)) return false;
@@ -2098,7 +2115,7 @@ diff -ruN a/package/PianoWifi/PianoWifiEthernet.cpp b/package/PianoWifi/PianoWif
    // piano-wifi-en0: by default at level 8 (piano-wifi=8, since boot 10o-en0) this interface takes en0 over from
    // PianoNullEthernet; the same default as PianoWifi's, whose station takes the null's address for it.
    uint32_t level = 0, takeEn0 = 0;
-@@ -492,7 +543,7 @@
+@@ -492,7 +554,7 @@
    client.ctx = this;
    client.input = &PianoWifiEthernet::netInput;
    client.link = &PianoWifiEthernet::netLink;
@@ -2107,7 +2124,7 @@ diff -ruN a/package/PianoWifi/PianoWifiEthernet.cpp b/package/PianoWifi/PianoWif
    fAttached = rc == 0;
    // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0
    // until then, which is why boot 10a's "en0 published" was taken for the BSD name it never had.
-@@ -509,6 +560,7 @@
+@@ -509,6 +571,7 @@
  {
    if (fAttached) piano_wifi_net_detach(this);   // returns when no callback of ours runs
    fAttached = false;

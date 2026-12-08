@@ -1,0 +1,801 @@
+SPDX-License-Identifier: MIT
+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro e6b679160c2bb81d7886ca931bb0d906323fd80b
+
+Unify GPU driver fence rollover (skipping reserved zero), cancellable multi-part
+memory wiring/import, ring recovery barrier poisoning, and GBIF SCACHE readback
+verification on top of the hang-containment and cold-recovery series.diff --git a/package/PianoA830/adreno830/A830Cp.cpp b/package/PianoA830/adreno830/A830Cp.cpp
+index 92b3269..7fee8db 100644
+--- a/package/PianoA830/adreno830/A830Cp.cpp
++++ b/package/PianoA830/adreno830/A830Cp.cpp
+@@ -252,11 +252,23 @@ IOReturn A830Cp::initLocked(const A830HwInitConfig &config)
+         A830_TRY(write(A830CpStepBicubic,A8XX_TPL1_BICUBIC_WEIGHTS_TABLE(i),A830HwInitBicubic[i]));
+     /* 9. UCHE client prefetch. */
+     A830_TRY(write(A830CpStepClientPf,A8XX_UCHE_CLIENT_PF,A830_UCHE_CLIENT_PF_VALUE));
+-    /* 9a. (M11) the GPU blocks' LLCC sub-cache id, only when the GPU slice is active (KGSL _llc_configure_gpu_scid);
+-     *     rewritten at every GX power-up because these registers do not survive it. */
++    /* 9a. Program the GPU route after both slices are active. Confirm both GBIF words before starting the CP. */
+     if(config.llcc_scid) {
+-        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,A8XX_GBIF_SCACHE_CNTL1_SCID(config.llcc_scid)));
+-        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,A8XX_GBIF_SCACHE_CNTL0_SCID(config.llcc_scid)));
++        const uint32_t want1=A8XX_GBIF_SCACHE_CNTL1_SCID(config.llcc_scid);
++        const uint32_t want0=A8XX_GBIF_SCACHE_CNTL0_SCID(config.llcc_scid);
++        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,want1));
++        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,want0));
++        A830_TRY(barrier(A830CpStepScache));
++        const IOReturn read1=read(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,&record_.scache_cntl1);
++        const A830CpFailure first=failure_;
++        const IOReturn read0=read(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,&record_.scache_cntl0);
++        record_.scache_valid=(read1?0u:2u)|(read0?0u:1u);
++        if(read1) {failure_=first;return read1;}
++        if(read0)return read0;
++        if(record_.scache_cntl1!=want1)
++            return fail(A830CpStepScache,A830ReasonReadback,A8XX_GBIF_SCACHE_CNTL1,record_.scache_cntl1,want1,kIOReturnIOError);
++        if(record_.scache_cntl0!=want0)
++            return fail(A830CpStepScache,A830ReasonReadback,A8XX_GBIF_SCACHE_CNTL0,record_.scache_cntl0,want0,kIOReturnIOError);
+     }
+     /* 10. The non-context table pipe by pipe: PIPE_NONE entries with the aperture at 0, then BR, BV, AQE0/1, DDE_BR/BV. */
+     for(uint32_t pipe=A8XX_PIPE_NONE;pipe<=A8XX_PIPE_DDE_BV;++pipe) {
+@@ -321,6 +333,7 @@ IOReturn A830Cp::hwInit(const A830HwInitConfig &config)
+         return fail(A830CpStepClearHalt,A830ReasonArgument,0,config.highest_bank_bit,A830_HIGHEST_BANK_BIT,kIOReturnBadArgument);
+     io_error_=false;
+     lock();
++    record_.scache_cntl1=record_.scache_cntl0=record_.scache_valid=0;
+     IOReturn status=initLocked(config);
+     if(status) {
+         const A830CpFailure first=failure_;
+diff --git a/package/PianoA830/adreno830/A830Cp.h b/package/PianoA830/adreno830/A830Cp.h
+index 9e39440..2e0c1e9 100644
+--- a/package/PianoA830/adreno830/A830Cp.h
++++ b/package/PianoA830/adreno830/A830Cp.h
+@@ -146,6 +146,8 @@ struct A830CpRecord {
+     uint32_t gbif_ack[3];                   /* recovery halt acknowledges: RBBM GX, client, arbiter */
+     uint32_t hw_inits,cp_starts,secure_exits;
+     uint32_t sgfsr_before,sgfsr_after;      /* annibale with the A830CpHealth hook: sGFSR around the SQE start */
++    uint32_t scache_cntl1,scache_cntl0;     /* step 9a GBIF readback */
++    uint32_t scache_valid;                /* bit 0: CNTL0 read succeeded; bit 1: CNTL1 read succeeded */
+ };
+ 
+ class A830Cp final {
+diff --git a/package/PianoA830/adreno830/A830Fence.cpp b/package/PianoA830/adreno830/A830Fence.cpp
+index 33233a0..1befa9e 100644
+--- a/package/PianoA830/adreno830/A830Fence.cpp
++++ b/package/PianoA830/adreno830/A830Fence.cpp
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "A830Fence.h"
++#include "NativeAdrenoFenceSeq.h"
+ #include "A830Irq.h"
+ #include "A830Regs.h"
+ #include "Adreno830Status.h"
+@@ -309,8 +310,8 @@ void A830Fence::queueSubmitted(uint32_t seq,uint64_t now,uint32_t flags)
+ {
+     /* The jobs this one waits behind, itself included (seq is not visible to the CP yet: at least 1). The stamp keeps the depth: the
+      * jobs from seq - depth + 1 on were still in the ring when this one was handed over. */
+-    const int32_t ahead=static_cast<int32_t>(seq-completed());
+-    const uint32_t depth=ahead>0?uint32_t(ahead):1u;
++    const uint32_t done=completed();
++    const uint32_t depth=int32_t(seq-done)>0?NativeAdrenoFenceDistance(done,seq):1u;
+     __atomic_store_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],stampOf(seq,now,flags,depth),__ATOMIC_RELEASE);
+     atomicMax(&q_depth_,depth);
+     __atomic_fetch_add(&q_submitted_,1u,__ATOMIC_RELAXED);
+@@ -354,19 +355,23 @@ void A830Fence::queuePass(uint64_t now)
+     /* Single production writer of status.retired: hardware fence progress, not successful wait/query calls. The queue
+      * accountant owns (seen, done] once across IRQ/wait/DCVS callers; recovery's forced seqnos were skipped above. Count the
+      * whole wrap-safe delta, including completions too old for the latency stamp ring, without changing the status ABI. */
+-    adreno830_status_add64(&adreno830_status.retired,uint32_t(done-seen));
++    const uint32_t count=NativeAdrenoFenceDistance(seen,done);
++    adreno830_status_add64(&adreno830_status.retired,count);
+ #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+     erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuRetire,done,seen,polled?1u:0u);
+ #endif
+     /* Only the newest A830FenceQueueStamps seqnos can still have their stamp. */
+-    uint32_t first=seen+1,missed=0;
+-    if(done-seen>A830FenceQueueStamps) {missed=done-seen-A830FenceQueueStamps;first=done-A830FenceQueueStamps+1;}
++    uint32_t first=NativeAdrenoNextFence(seen),missed=0;
++    if(count>A830FenceQueueStamps) {
++        missed=count-A830FenceQueueStamps;
++        first=NativeAdrenoFenceBack(done,A830FenceQueueStamps-1);
++    }
+     q_missed_total_+=missed;
+     /* This pass's completion time, never before the previous pass's (a caller's clock may have been read before it). */
+     const uint64_t at=now<q_done_at_?q_done_at_:now;
+     uint64_t measured=0,sum=0,longest=0,rs=0,rsSum=0,rsLongest=0,fw=0,fwSum=0,fwLongest=0,ext=0,extSum=0,extLongest=0;
+     uint32_t slow=0,fwOver=0;
+-    for(uint32_t seq=first;;++seq) {
++    for(uint32_t seq=first;;seq=NativeAdrenoNextFence(seq)) {
+         const uint64_t stamp=__atomic_load_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],__ATOMIC_ACQUIRE);
+         QueueJob &job=q_jobs_[seq&(A830FenceQueueStamps-1)];
+         job.seq=seq;job.ext_before=q_ext_total_;job.missed_before=q_missed_total_;job.start=job.service=0;job.source=kJobUnknown;
+@@ -428,7 +433,7 @@ bool A830Fence::externalAhead(uint32_t seq,uint32_t depth,uint64_t stamped,uint6
+     /* The jobs from oldest on were in the ring at the stamp: their external service since then, without what the oldest one had
+      * already run by the stamp. Unknown when the oldest was not accounted here (skipped, or before start()) or a job from it on
+      * completed without its stamp. */
+-    const uint32_t first=seq-depth+1;
++    const uint32_t first=NativeAdrenoFenceBack(seq,depth-1);
+     const QueueJob &oldest=q_jobs_[first&(A830FenceQueueStamps-1)];
+     if(oldest.seq!=first || oldest.missed_before!=q_missed_total_)return false;
+     uint64_t total=q_ext_total_-oldest.ext_before;
+diff --git a/package/PianoA830/adreno830/Adreno830Start.cpp b/package/PianoA830/adreno830/Adreno830Start.cpp
+index 9238b69..4df6d80 100644
+--- a/package/PianoA830/adreno830/Adreno830Start.cpp
++++ b/package/PianoA830/adreno830/Adreno830Start.cpp
+@@ -5,6 +5,7 @@
+  * recovery (A830Recovery) run later: the same stage bodies, re-entered without the once-per-boot parts. The bring-up
+  * profile (A830Profile.h) is set in S0; what it changes here is listed in Adreno830Start.h. */
+ #include "Adreno830Start.h"
++#include "NativeAdrenoFenceSeq.h"
+ #include "Adreno830Status.h"
+ #include "A830Profile.h"
+ #include "A830Regs.h"
+@@ -1903,6 +1904,13 @@ IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f)
+     config.ubwc_mode=b->ubwc_mode;config.highest_bank_bit=b->highest_bank_bit;config.min_access_length=b->min_access_length;
+     config.gmem_base=A830_GMEM_BASE;config.uche_trap_base=A830_UCHE_TRAP_ADDR;config.llcc_scid=d->llcc_scid;
+     IOReturn r=d->cp.hwInit(config);
++    if(config.llcc_scid) {
++#ifndef ADRENO830_HOST_TEST
++        const auto &readback=d->cp.record();
++        IOLog("A830 LLCC GBIF CNTL1=%08x CNTL0=%08x valid=%u hw_init=%x\n",
++              readback.scache_cntl1,readback.scache_cntl0,readback.scache_valid,unsigned(r));
++#endif
++    }
+     if(r!=kIOReturnSuccess)return cpFailure(f,r);
+     if((r=d->cp.loadMicrocode(GpuSqeIova,GpuAqeIova))!=kIOReturnSuccess)return cpFailure(f,r);
+     const NativeAdrenoGpuBuffer &ring=d->buffers[GpuBufferRing],&memptrs=d->buffers[GpuBufferMemptrs];
+@@ -2581,7 +2589,11 @@ void opIrqEnable(void *,uint32_t lines,bool enable)
+ uint32_t opLastSubmitted(void *) {return g830.ring.lastSubmitted();}
+ uint32_t opRetired(void *) {return g830.fence.completed();}
+ /* A830RecoveryOps: the publish shell's gate and fault accounting, the fence, the interrupt lines, the CP pipe registers. */
+-uint32_t ropFailInflight(void *) {return g830.ring.outstanding();}
++uint32_t ropFailInflight(void *)
++{
++    const uint32_t done=g830.fence.completed(),issued=g830.ring.lastSubmitted();
++    return int32_t(issued-done)>0?NativeAdrenoFenceDistance(done,issued):0;
++}
+ /* The publish shell halts the ring and faults the connections with work in flight whatever the cause; only a hang a client's job can
+  * produce (A830FaultBlamesClient) is also charged to the process whose job the CP stood in. UniXNU-piano (2026-11-22): a replaying
+  * recovery only halts the shell here; the plan charges and faults the culprit alone. */
+diff --git a/package/PianoA830/adreno830/NativeAdrenoFenceSeq.h b/package/PianoA830/adreno830/NativeAdrenoFenceSeq.h
+new file mode 100644
+index 0000000..717707a
+--- /dev/null
++++ b/package/PianoA830/adreno830/NativeAdrenoFenceSeq.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_FENCE_SEQ_H
++#define NATIVE_ADRENO_FENCE_SEQ_H
++
++#include <stdint.h>
++
++/* Fence zero is reserved by ABI v2. Relative ordering uses the raw 32-bit
++ * counter within a half range. Walks and counts omit the hole at rollover. */
++constexpr uint32_t NativeAdrenoNextFence(uint32_t fence)
++{
++    return fence==UINT32_MAX?1u:fence+1;
++}
++constexpr uint32_t NativeAdrenoFenceDistance(uint32_t from,uint32_t to)
++{
++    return to-from-uint32_t(to<from);
++}
++constexpr uint32_t NativeAdrenoFenceBack(uint32_t fence,uint32_t steps)
++{
++    return fence-steps-uint32_t(fence<=steps);
++}
++
++#endif
+diff --git a/package/PianoA830/adreno830/NativeAdrenoMemory.cpp b/package/PianoA830/adreno830/NativeAdrenoMemory.cpp
+index 934f1f2..a41a5a8 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoMemory.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoMemory.cpp
+@@ -49,14 +49,30 @@ volatile uint64_t native_adreno_p0b_submit[3];
+  * wiring parts of its own batch too and then waiting until every part answered. A batch lives on the caller's stack: it leaves the
+  * queue (under the lock) before the caller returns, and a worker only touches it under the lock or between taking a part and
+  * counting it done. */
++namespace {
++inline void memoryBarrier()
++{
++#if defined(__aarch64__)
++    __asm__ volatile("dsb sy" ::: "memory");
++#else
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++}
+ extern "C" {volatile uint32_t native_adreno_wire_workers;volatile uint64_t native_adreno_wire_stats[6];
+ volatile uint32_t native_adreno_wire_priority=NativeAdrenoWirePriorityDefault;}
+ namespace {
+-struct WireBatch {IOBufferMemoryDescriptor **parts;IOReturn *results;unsigned count,next,done;WireBatch *link;};
++struct WireBatch {
++    IOBufferMemoryDescriptor **parts;
++    IOReturn *results;
++    const volatile uint32_t *cancel;
++    unsigned count,next,done;
++    WireBatch *link;
++};
+ WireBatch *wireHead;
+ unsigned wireThreads;
+ #ifdef ADRENO830_HOST_TEST
+-std::mutex wireMutex;std::condition_variable wireCv;
++std::mutex &wireMutex=*new std::mutex;std::condition_variable &wireCv=*new std::condition_variable;
+ struct WireLocked {std::unique_lock<std::mutex> l{wireMutex};};
+ void wireWaitLocked(WireLocked &w) {wireCv.wait(w.l);}
+ void wireWakeLocked() {wireCv.notify_all();}
+@@ -86,9 +102,23 @@ void wireUnlink(WireBatch *batch)
+ {
+     for(WireBatch **at=&wireHead;*at;at=&(*at)->link)if(*at==batch) {*at=batch->link;return;}
+ }
++bool wireCancelled(const volatile uint32_t *cancel)
++{
++    return cancel && __atomic_load_n(cancel,__ATOMIC_ACQUIRE);
++}
++/* A batch can stop taking parts, but still owns every prepare already running. */
++void wireSkip(WireBatch &batch)
++{
++    while(batch.next<batch.count) {
++        batch.results[batch.next++]=kIOReturnAborted;
++        ++batch.done;
++    }
++    if(batch.done==batch.count)wireWakeLocked();
++}
+ /* Under the lock: one part taken, wired without it, counted done under it again. */
+ void wireOne(WireLocked &w,WireBatch *b,bool worker)
+ {
++    if(wireCancelled(b->cancel)) {wireSkip(*b);return;}
+     const unsigned i=b->next++;
+     IOBufferMemoryDescriptor *part=b->parts[i];
+ #ifdef ADRENO830_HOST_TEST
+@@ -103,7 +133,9 @@ void wireOne(WireLocked &w,WireBatch *b,bool worker)
+ #endif
+     b->results[i]=r;
+     if(worker)__atomic_fetch_add(&native_adreno_wire_stats[5],1u,__ATOMIC_RELAXED);
+-    if(++b->done==b->count)wireWakeLocked();
++    ++b->done;
++    if(r!=kIOReturnSuccess)wireSkip(*b);
++    else if(b->done==b->count)wireWakeLocked();
+ }
+ /* The worker's own priority (P1d): THREAD_PRECEDENCE_POLICY's importance is relative to kernel_task's BASEPRI_KERNEL. */
+ uint32_t wireWanted()
+@@ -164,12 +196,19 @@ void wireStart(unsigned wanted)
+         __atomic_fetch_add(&native_adreno_wire_stats[4],1u,__ATOMIC_RELAXED);
+     }
+ }
+-/* Every part prepared (results[i] each), by the workers and this thread. */
+-void wireParts(IOBufferMemoryDescriptor **parts,IOReturn *results,unsigned count,unsigned workers)
++/* Report every part's result, including parts skipped after failure or close. */
++void wireParts(IOBufferMemoryDescriptor **parts,IOReturn *results,unsigned count,unsigned workers,const volatile uint32_t *cancel)
+ {
+-    if(!workers || !wireReady()) {for(unsigned i=0;i<count;++i)results[i]=parts[i]->prepare();return;}
++    if(!workers || !wireReady()) {
++        bool stop=false;
++        for(unsigned i=0;i<count;++i) {
++            results[i]=stop || wireCancelled(cancel)?kIOReturnAborted:parts[i]->prepare();
++            stop=results[i]!=kIOReturnSuccess;
++        }
++        return;
++    }
+     wireStart(workers);
+-    WireBatch b={parts,results,count,0,0,nullptr};
++    WireBatch b={parts,results,cancel,count,0,0,nullptr};
+     WireLocked w;
+     WireBatch **tail=&wireHead;while(*tail)tail=&(*tail)->link;
+     *tail=&b;
+@@ -718,23 +757,21 @@ IOReturn NativeAdrenoMemory::finishPooled()
+             bzero_phys(span.physical,bytes);
+ #endif
+         }
+-#if defined(__aarch64__)
+-        __asm__ volatile("dsb sy":::"memory");
+-#endif
++        memoryBarrier();
+         unzeroed_=false;
+         return kIOReturnSuccess;
+     }
+ #ifdef ADRENO830_MACOS
+     if(!mapping_) {   /* UniXNU-piano: cut from several extents (poolTakeMany, a write-combined pool only): each through the pool's mapping */
+         for(size_t i=0;i<span_count_;++i)bzero(pool.virt+(spans_[i].physical-pool.physical),(size_t)spans_[i].bytes);
+-        __asm__ volatile("dsb sy":::"memory");
++        memoryBarrier();
+         unzeroed_=false;
+         return kIOReturnSuccess;
+     }
+ #endif
+     bzero(mapping_,bytes_);
+     /* Through a write-combined pool's own mapping the zeros go to DRAM; the barrier completes them. */
+-    if(pool.write_combined)__asm__ volatile("dsb sy":::"memory");
++    if(pool.write_combined)memoryBarrier();
+     else {
+         const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoClean);
+         if(status)return status;
+@@ -763,6 +800,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
+     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget || budget>NativeAdrenoMemoryMaxBytes)
+         return kIOReturnBadArgument;
+     if(bytes>budget)return kIOReturnNoResources;
++    if(wireCancelled(cancel_)) {failure_={"prepare",kIOReturnAborted};return kIOReturnAborted;}
+     NativeAdrenoCpuState cpu{};
+     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess) {failure_={"cpu-abi",status};return status;}
+     uint64_t limit=UINT64_C(1)<<bits;
+@@ -815,6 +853,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
+     unmapped_=vm;write_combined_=vm && wc;
+     accountBacking(bytes,vm);accounted_=true;
+     prepared_=true;bytes_=bytes;mapping_=descriptor_->getBytesNoCopy();
++    if(wireCancelled(cancel_)) {failure_={"prepare",kIOReturnAborted};(void)release();return kIOReturnAborted;}
+     status=kIOReturnUnsupported;
+     failure_.stage="layout";
+     if((vm?mapping_!=nullptr:(!mapping_ || ((uintptr_t)mapping_&4095) || bytes>UINTPTR_MAX-(uintptr_t)mapping_)) ||
+@@ -843,11 +882,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
+         /* VM provided the zeros, then set WCOMB if requested. Complete zero-fill publication before the GPU sees pages.
+          * Cached mode still needs the physical cache path because mapping_ is deliberately null. */
+         status=wc?kIOReturnSuccess:maintainImported(0,bytes,NativeAdrenoClean);
+-#if defined(__aarch64__)
+-        __asm__ volatile("dsb sy" ::: "memory");
+-#else
+-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+-#endif
++        memoryBarrier();
+     } else {
+         bzero(mapping_,bytes);
+         status=NativeAdrenoMaintainOwnedPages(mapping_,bytes,NativeAdrenoClean);
+@@ -1139,14 +1174,16 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned
+     if(wc)options|=kIOMapWriteCombineCache;
+     IOReturn results[NativeAdrenoWireMaxParts];
+     for(unsigned i=0;i<count;++i) {
++        if(wireCancelled(cancel_)) {failure_={"prepare",kIOReturnAborted};releaseParts();return kIOReturnAborted;}
+         const size_t size=i+1<count?each:bytes-each*(count-1);
+         parts_[i]=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,size,4096);
+         if(!parts_[i]) {releaseParts();return kIOReturnNoMemory;}
+         results[i]=kIOReturnSuccess;
+     }
+-    wireParts(parts_,results,count,__atomic_load_n(&native_adreno_wire_workers,__ATOMIC_RELAXED));
++    wireParts(parts_,results,count,__atomic_load_n(&native_adreno_wire_workers,__ATOMIC_RELAXED),cancel_);
+     IOReturn status=kIOReturnSuccess;
+     for(unsigned i=0;i<count;++i)if(results[i]!=kIOReturnSuccess && !status)status=results[i];
++    if(!status && wireCancelled(cancel_))status=kIOReturnAborted;
+     if(status) {
+         /* the parts that were wired are completed before they go */
+         failure_={"prepare",status};
+@@ -1187,11 +1224,7 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned
+     if(!multi_) {status=kIOReturnNoMemory;failure_.status=status;(void)release();return status;}
+     failure_.stage="zero-cache";
+     status=wc?kIOReturnSuccess:maintainImported(0,bytes,NativeAdrenoClean);
+-#if defined(__aarch64__)
+-    __asm__ volatile("dsb sy" ::: "memory");
+-#else
+-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+-#endif
++    memoryBarrier();
+     if(status) {failure_.status=status;(void)release();return status;}
+     failure_={};
+     __atomic_fetch_add(&native_adreno_wire_stats[0],1u,__ATOMIC_RELAXED);
+diff --git a/package/PianoA830/adreno830/NativeAdrenoMemory.h b/package/PianoA830/adreno830/NativeAdrenoMemory.h
+index 9478aee..9a5c825 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoMemory.h
++++ b/package/PianoA830/adreno830/NativeAdrenoMemory.h
+@@ -133,6 +133,7 @@ class NativeAdrenoMemory final {
+     bool read_only_=false,device_=false,live_import_=false;
+     bool unmapped_=false,accounted_=false;
+     NativeAdrenoMemoryFailure failure_{};
++    const volatile uint32_t *cancel_=nullptr;
+     IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,bool);
+     void *mapping_=nullptr;
+     NativeAdrenoPhysicalSpan *spans_=nullptr;
+@@ -166,6 +167,7 @@ public:
+     IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget,bool pooled=false);
+     /* Only the user BO fallback opts in; kernel objects and explicit contiguous requests keep allocate().
+      * Named VM object, no lifetime KVA, explicitly prepared until fences and CPU leases retire. */
++    void setCancel(const volatile uint32_t *cancel) {cancel_=cancel;}
+     IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined)
+     {return allocateBacking(bytes,bits,false,budget,false,true,write_combined);}
+     static void setUnmappedUser(bool enabled);
+diff --git a/package/PianoA830/adreno830/NativeAdrenoPublish.cpp b/package/PianoA830/adreno830/NativeAdrenoPublish.cpp
+index 1f92cff..a53a6dc 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoPublish.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoPublish.cpp
+@@ -701,6 +701,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
+         if(g.timer)box->core.attachTimer(g.timer);
+         if(g.info)box->core.attachDeviceInfo(g.info);
+         box->core.attachStatus(&box->status);   /* counted per connection from here on (ARCHITECTURE 4.13.4) */
++        box->core.setAllocationCancel(&closing_);
+         /* The queue meter's attribution (ARCHITECTURE 4.13.5): the render server's jobs, in whatever slot it got, against everyone's. */
+         box->core.setRenderServer(render_server);
+         if(terms.reserve)
+@@ -793,6 +794,7 @@ IOReturn AGXDeviceUserClient::clientClose()
+         IOLockLock(lock_);
+         if(live_) {
+             const uint64_t peak=box_->core.windowPeak();
++            box_->core.setAllocationCancel(nullptr);
+             /* Match existing 2 s (2000000 us) client close wait before parking an orphan slot. */
+             const IOReturn status=box_->core.releaseAll(&g.clock,2000000);
+             live_=false;
+diff --git a/package/PianoA830/adreno830/NativeAdrenoRing.cpp b/package/PianoA830/adreno830/NativeAdrenoRing.cpp
+index 5930397..e53c19d 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoRing.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoRing.cpp
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoRing.h"
++#include "NativeAdrenoFenceSeq.h"
+ #include "A830Regs.h"
+ #include "AdrenoPM4.h"
+ #include <IOKit/IOLib.h>
+@@ -273,7 +274,7 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
+     fence_=static_cast<volatile uint32_t *>(fence);fence_bytes_=fence_bytes;fence_iova_=fence_iova;
+     for(size_t i=0;i<ring_bytes_/4;++i)ring_[i]=0;
+     for(size_t i=0;i<fence_bytes_/4;++i)fence_[i]=0;
+-    next_=rptr_shadow_=seqno_=completed_=submissions_=0;
++    next_=rptr_shadow_=completed_=submissions_=0;issued_=0;
+     reset_pending_=true;   /* the first user submission enters a fresh context */
+     attached_=true;return kIOReturnSuccess;
+ }
+@@ -286,7 +287,7 @@ IOReturn NativeAdrenoRing::detach()
+     else if(outstanding())status=kIOReturnBusy;
+     else {
+         attached_=false;ring_=nullptr;fence_=nullptr;ring_bytes_=fence_bytes_=0;
+-        ring_iova_=fence_iova_=0;next_=rptr_shadow_=seqno_=completed_=submissions_=0;
++        ring_iova_=fence_iova_=0;next_=rptr_shadow_=completed_=submissions_=0;issued_=0;
+     }
+     leave();
+     return status;
+@@ -330,9 +331,10 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+     IOReturn status=kIOReturnSuccess;
+     do {
+         if(!attached_ || poisoned()) {status=kIOReturnNotReady;break;}
+-        /* A replay takes back a fence this ring issued, after the one it follows: after < replay <= seqno_ (sequence numbers). */
+-        if(replay && ((int32_t)(replay-after)<=0 || (int32_t)(seqno_-replay)<0)) {status=kIOReturnBadArgument;break;}
+-        const uint32_t seq=replay?replay:seqno_+1,waitFor=replay?after:seqno_;
++        /* A replay takes back a fence this ring issued, after the one it follows. */
++        if(replay && ((int32_t)(replay-after)<=0 || !issuedFence(replay))) {status=kIOReturnBadArgument;break;}
++        const uint32_t previous=uint32_t(issued_);
++        const uint32_t seq=replay?replay:NativeAdrenoNextFence(previous),waitFor=replay?after:previous;
+         const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
+         const bool framed=kind==RingFenceFramed,reset=framed && reset_pending_;
+         const uint32_t extra=kind==RingFenceNone?0:extraWords(framed,reset);
+@@ -366,14 +368,23 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+             if(reset)reset_pending_=false;
+         }
+         else {
+-            __atomic_store_n(&seqno_,seqno_+1,__ATOMIC_RELEASE);
+-            *fence=seqno_;
++            __atomic_store_n(&issued_,issued_+(previous==UINT32_MAX?2u:1u),__ATOMIC_RELEASE);
++            *fence=seq;
+             if(reset)reset_pending_=false;
+         }
+     } while(false);
+     leave();
+     return status;
+ }
++bool NativeAdrenoRing::issuedFence(uint32_t fence) const
++{
++    const uint64_t issued=__atomic_load_n(&issued_,__ATOMIC_ACQUIRE);
++    return fence && (issued>>32 || fence<=issued) && int32_t(uint32_t(issued)-fence)>=0;
++}
++uint32_t NativeAdrenoRing::outstanding() const
++{
++    return NativeAdrenoFenceDistance(completedFence(),lastSubmitted());
++}
+ void NativeAdrenoRing::noteCompleted(uint32_t value)
+ {
+     uint32_t seen=__atomic_load_n(&completed_,__ATOMIC_RELAXED);
+@@ -406,7 +417,7 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
+ {
+     if(observed)*observed=0;
+     if(!attached_ || poisoned())return NativeAdrenoRingFencePoisoned;
+-    if(!fence || (int32_t)(fence-lastSubmitted())>0)return NativeAdrenoRingFenceArgument;
++    if(!issuedFence(fence))return NativeAdrenoRingFenceArgument;
+     if(!waiter_.wait)return poll(fence,clock,timeout_us,observed,true);
+     uint32_t seen=0;
+     const IOReturn result=waiter_.wait(waiter_.cookie,fence,timeout_us,&seen);
+@@ -423,7 +434,7 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,const Native
+ {
+     if(observed)*observed=0;
+     if(!attached_ || poisoned())return NativeAdrenoRingFencePoisoned;
+-    if(!fence || (int32_t)(fence-lastSubmitted())>0)return NativeAdrenoRingFenceArgument;
++    if(!issuedFence(fence))return NativeAdrenoRingFenceArgument;
+     if(!waiter_.wait || !timeout_us)return poll(fence,clock,timeout_us,observed,false);
+     uint32_t seen=0;
+     const IOReturn result=waiter_.wait(waiter_.cookie,fence,timeout_us,&seen);
+@@ -445,7 +456,7 @@ IOReturn NativeAdrenoRing::waitForSpace(size_t word_count,bool framed,const Nati
+         const uint64_t spent=clock && clock->now_us?clock->now_us(clock->cookie)-start:timeout_us;
+         if(spent>=timeout_us)return kIOReturnTimeout;
+         /* The CP frees space as it retires work: sleep until the next fence completes (the oldest outstanding one). */
+-        const uint32_t next=completedFence()+1;
++        const uint32_t next=NativeAdrenoNextFence(completedFence());
+         if(waiter_.wait && (int32_t)(next-lastSubmitted())<=0) {
+             uint32_t seen=0;
+             const IOReturn result=waiter_.wait(waiter_.cookie,next,uint32_t(timeout_us-spent),&seen);
+@@ -462,18 +473,22 @@ IOReturn NativeAdrenoRing::recover(uint32_t *last,const uint32_t *restart)
+     if(!attached_)status=kIOReturnNotReady;
+     else {
+         for(size_t i=0;i<ring_bytes_/4;++i)ring_[i]=0;
+-        const uint32_t issued=seqno_;
++        const uint32_t issued=lastSubmitted();
+         /* A restart fence past the last one issued is none: every waiter wakes, as without one. */
+         const uint32_t to=restart && (int32_t)(issued-*restart)>=0?*restart:issued;
++        if(io_.barrier(io_.cookie)) {
++            status=poison();
++            leave();
++            return status;
++        }
+         /* Fence waiters and the watchdog still read memptrs while the ring is halted. */
+         __atomic_store_n(&fence_[A830_MEMPTRS_RPTR/4],0u,__ATOMIC_RELAXED);
+         __atomic_store_n(&fence_[A830_MEMPTRS_BV_RPTR/4],0u,__ATOMIC_RELAXED);
+         __atomic_store_n(&fence_[NativeAdrenoRingFenceBvOffset/4],to,__ATOMIC_RELAXED);
+         __atomic_store_n(&fence_[A830_MEMPTRS_FENCE/4],to,__ATOMIC_RELEASE);
+         __atomic_thread_fence(__ATOMIC_RELEASE);
+-        if(io_.barrier(io_.cookie))status=kIOReturnIOError;
+         next_=rptr_shadow_=0;
+-        noteCompleted(to);
++        __atomic_store_n(&completed_,to,__ATOMIC_RELEASE);
+         __atomic_store_n(&poisoned_,false,__ATOMIC_RELEASE);reset_pending_=true;
+         if(last)*last=issued;
+     }
+diff --git a/package/PianoA830/adreno830/NativeAdrenoRing.h b/package/PianoA830/adreno830/NativeAdrenoRing.h
+index 25a21cc..731caee 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoRing.h
++++ b/package/PianoA830/adreno830/NativeAdrenoRing.h
+@@ -126,7 +126,8 @@ class NativeAdrenoRing final {
+     volatile uint32_t *ring_=nullptr,*fence_=nullptr;
+     size_t ring_bytes_=0,fence_bytes_=0;
+     uint64_t ring_iova_=0,fence_iova_=0;
+-    uint32_t next_=0,rptr_shadow_=0,seqno_=0,completed_=0,submissions_=0,replays_=0;
++    uint32_t next_=0,rptr_shadow_=0,completed_=0,submissions_=0,replays_=0;
++    uint64_t issued_=0;   /* low word is the ABI fence, high word counts wraps */
+     bool attached_=false,poisoned_=false,reset_pending_=false;
+     uint32_t context_=0;
+     IOReturn poison();
+@@ -225,9 +226,18 @@ public:
+ #endif
+     bool attached() const {return attached_;}
+     bool poisoned() const {return __atomic_load_n(&poisoned_,__ATOMIC_ACQUIRE);}
+-    uint32_t outstanding() const {return seqno_-__atomic_load_n(&completed_,__ATOMIC_ACQUIRE);}
+-    uint32_t lastSubmitted() const {return __atomic_load_n(&seqno_,__ATOMIC_ACQUIRE);}   /* the newest fence handed out */
++    uint32_t outstanding() const;
++    uint32_t lastSubmitted() const {return uint32_t(__atomic_load_n(&issued_,__ATOMIC_ACQUIRE));}
++    bool issuedFence(uint32_t fence) const;
+     uint32_t completedFence() const {return __atomic_load_n(&completed_,__ATOMIC_ACQUIRE);}
++#ifdef ADRENO830_HOST_TEST
++    void seedFence(uint32_t fence)
++    {
++        issued_=completed_=fence;
++        fence_[1]=fence;
++        fence_[3]=fence;
++    }
++#endif
+     uint32_t submissions() const {return submissions_;}
+     uint32_t readPointer() const {return rptr_shadow_;}       /* the BR RPTR shadow last read */
+     uint32_t writeIndex() const {return next_;}               /* the WPTR last published */
+diff --git a/package/PianoA830/adreno830/NativeAdrenoSubmit.cpp b/package/PianoA830/adreno830/NativeAdrenoSubmit.cpp
+index 5d4bd95..70904e9 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoSubmit.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoSubmit.cpp
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoSubmit.h"
++#include "NativeAdrenoFenceSeq.h"
+ #include "A830Regs.h"
+ #include "AdrenoPM4.h"
+ #include <IOKit/IOLib.h>
+@@ -60,7 +61,7 @@ NativeAdrenoRingFence NativeAdrenoSubmit::state(uint32_t fence,uint32_t *observe
+ {
+     const uint32_t value=completedValue();
+     if(observed)*observed=value;
+-    if(!ring_ || !fence || !atOrAfter(ring_->lastSubmitted(),fence))return NativeAdrenoRingFenceArgument;
++    if(!ring_ || !ring_->issuedFence(fence))return NativeAdrenoRingFenceArgument;
+     return atOrAfter(value,fence)?NativeAdrenoRingFenceComplete:NativeAdrenoRingFenceTimeout;
+ }
+ NativeAdrenoSubmit::Job *NativeAdrenoSubmit::findLocked(uint32_t fence)
+@@ -94,7 +95,7 @@ IOReturn NativeAdrenoSubmit::releaseLocked(Job &job)
+     IOReturn status=kIOReturnSuccess;
+     uint32_t pending=0;
+     for(uint32_t i=0;i<job.count;++i) {
+-        const IOReturn retired=vm_->retireJobAfterCompletion(job.handles[i]);
++        const IOReturn retired=vm_->retireJobAfterCompletion(job.handles[i],job.fence);
+         if(retired) {status=retired;job.handles[pending++]=job.handles[i];}
+         else ++stats_.references_retired;
+     }
+@@ -251,7 +252,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
+         }
+         /* The ring completes in order: the next fence to complete is the one after the CP's completed fence. */
+         const uint32_t done=completedValue(),newest=ring_->lastSubmitted();
+-        if(retry_fence)*retry_fence=atOrAfter(done,newest)?newest:done+1;
++        if(retry_fence)*retry_fence=atOrAfter(done,newest)?newest:NativeAdrenoNextFence(done);
+         ++stats_.retries;
+         return SUBMIT_REFUSE(QueueFull,NativeAdrenoSubmitRetry);
+     }
+@@ -356,7 +357,7 @@ IOReturn NativeAdrenoSubmit::retireCompleted()
+ }
+ bool NativeAdrenoSubmit::issued(uint64_t fence) const
+ {
+-    return attached_ && ring_ && fence && fence<=UINT32_MAX && atOrAfter(ring_->lastSubmitted(),(uint32_t)fence);
++    return attached_ && ring_ && fence<=UINT32_MAX && ring_->issuedFence(uint32_t(fence));
+ }
+ bool NativeAdrenoSubmit::completed(uint32_t fence) const
+ {
+@@ -372,11 +373,13 @@ IOReturn NativeAdrenoSubmit::rangesInFlight(uint32_t completed,uint32_t issued,N
+     *ranges=0;
+     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+     if(!attached_)return kIOReturnNotReady;
+-    const uint32_t count=issued-completed;
+-    if(count>NativeAdrenoSubmitHistory)return kIOReturnUnsupported;   /* also a completed fence past the issued one */
++    if(!atOrAfter(issued,completed))return kIOReturnUnsupported;
++    const uint32_t count=NativeAdrenoFenceDistance(completed,issued);
++    if(count>NativeAdrenoSubmitHistory)return kIOReturnUnsupported;
+     NativeAdrenoRangeMask mask=0;
+-    for(uint32_t i=1;i<=count;++i) {
+-        const uint32_t fence=completed+i;
++    uint32_t fence=completed;
++    for(uint32_t i=0;i<count;++i) {
++        fence=NativeAdrenoNextFence(fence);
+         const uint64_t entry=history_[fence%NativeAdrenoSubmitHistory];
+         if(!(entry>>63) || uint32_t(entry)!=fence)return kIOReturnUnsupported;
+         mask|=NativeAdrenoRangeBit(uint32_t(entry>>32)&(NativeAdrenoSubmitRanges-1));
+@@ -403,7 +406,7 @@ IOReturn NativeAdrenoSubmit::halt(NativeAdrenoRangeMask *ranges_in_flight,uint32
+          * passed (a poisoned object retires nothing) and a poisoned commit's job (fence 0, never issued) are not in flight on the CP:
+          * never chosen, and with no other job there is no culprit. */
+         if(!job.fence || atOrAfter(done,job.fence))continue;
+-        const uint32_t ahead=job.fence-done;
++        const uint32_t ahead=NativeAdrenoFenceDistance(done,job.fence);
+         if(ahead<distance) {distance=ahead;oldest=job.queue/NativeAdrenoSubmitRangeQueues;}
+     }
+     if(ranges_in_flight)*ranges_in_flight=ranges;
+@@ -456,9 +459,9 @@ uint32_t NativeAdrenoSubmit::orderLocked(uint32_t from,uint32_t *order) const
+     for(uint32_t i=0;i<NativeAdrenoSubmitJobs;++i) {
+         const Job &job=jobs_[i];
+         if(!job.active || !job.fence || atOrAfter(from,job.fence))continue;
+-        const uint32_t ahead=job.fence-from;
++        const uint32_t ahead=NativeAdrenoFenceDistance(from,job.fence);
+         uint32_t at=n++;
+-        while(at && jobs_[order[at-1]].fence-from>ahead) {order[at]=order[at-1];--at;}
++        while(at && NativeAdrenoFenceDistance(from,jobs_[order[at-1]].fence)>ahead) {order[at]=order[at-1];--at;}
+         order[at]=i;
+     }
+     return n;
+@@ -482,7 +485,7 @@ IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out)
+     const uint32_t n=poisoned_?0:orderLocked(p.done,order);
+     /* The culprit, for a client's cause only: the job the CP stood in, the one right after the completed fence (the one ring runs in
+      * order); never a job the CP passed, never a kernel fence (then there is no job at done + 1 and the plan falls back). */
+-    if(charge && n && jobs_[order[0]].fence==p.done+1) {
++    if(charge && n && jobs_[order[0]].fence==NativeAdrenoNextFence(p.done)) {
+         p.culprit_range=jobs_[order[0]].queue/NativeAdrenoSubmitRangeQueues;
+         p.culprit_fence=jobs_[order[0]].fence;
+         p.culprit_context=jobs_[order[0]].context;
+@@ -495,7 +498,7 @@ IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out)
+     const uint32_t skip=p.culprit_fence?1u:0u;
+     if(poisoned_)p.fallback=NativeAdrenoSubmitFallbackPoisoned;
+     /* Every fence in (done, issued] must be a job of this object: the replayed jobs complete them, the last one the newest. */
+-    else if(p.issued-p.done!=n)p.fallback=NativeAdrenoSubmitFallbackGap;
++    else if(!atOrAfter(p.issued,p.done) || NativeAdrenoFenceDistance(p.done,p.issued)!=n)p.fallback=NativeAdrenoSubmitFallbackGap;
+     else {
+         for(uint32_t i=skip;i<n;++i)if(!jobs_[order[i]].kept && !jobs_[order[i]].cancelled)p.fallback=NativeAdrenoSubmitFallbackNoStore;
+     }
+diff --git a/package/PianoA830/adreno830/NativeAdrenoUserClient.cpp b/package/PianoA830/adreno830/NativeAdrenoUserClient.cpp
+index e598298..8c8914f 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoUserClient.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoUserClient.cpp
+@@ -420,6 +420,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
+     alloc_refusal_={};   /* UniXNU-piano: this call's refusal only */
+ #endif
+     if(!open_)return ALLOC_REFUSE(NotOpen,BoAlloc,kIOReturnNotReady,0,0,0);
++    if(allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))return kIOReturnAborted;
+     const uint64_t limit=maxObjectBytes();
+     const bool gpuPrivate=request->contiguous==NativeAdrenoBoAllocGpuPrivate;
+     const bool contiguous=request->contiguous==1;
+@@ -476,7 +477,9 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
+         if(status) {
+             if(pageable && !contiguous) {
+                 p0b_path=NativeAdrenoPathUser;
++                entry->memory.setCancel(allocation_cancel_);
+                 status=entry->memory.allocateUser((size_t)request->bytes,output_bits_,(size_t)request->bytes,native_adreno_wc_enabled);
++                entry->memory.setCancel(nullptr);
+             } else {
+                 p0b_path=NativeAdrenoPathMapped;
+                 status=entry->memory.allocate((size_t)request->bytes,output_bits_,contiguous,(size_t)request->bytes);
+@@ -493,6 +496,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
+     const bool backed=!status;   /* UniXNU-piano: a failure from here on is the write-combined attribute's */
+ #endif
+     if(!status && native_adreno_wc_enabled)status=entry->memory.makeWriteCombined();
++    if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
+     if(status) {
+         NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][2],1);
+         NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][3],request->bytes);
+@@ -556,6 +560,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
+     alloc_refusal_={};   /* UniXNU-piano: this call's refusal only */
+ #endif
+     if(!open_)return ALLOC_REFUSE(NotOpen,BoImport,kIOReturnNotReady,0,0,0);
++    if(allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))return kIOReturnAborted;
+     native_adreno_import_diag[0]=native_adreno_import_diag[0]+1;
+     const uint64_t limit=maxObjectBytes();
+     if(!task || !request->address || ((request->address|request->bytes)&4095) || !request->bytes || request->bytes>limit) {
+@@ -586,6 +591,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
+         /* The stage is shared by all connections: copy it before dropping the Memory lock, and before cleanup. */
+         if(status) {failure=entry->memory.lastFailure();import_stage=scanout?5u:native_adreno_import_stage;}
+ #endif
++        if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
+         if(status)releaseEntry(*entry);
+     }
+     if(status) {
+diff --git a/package/PianoA830/adreno830/NativeAdrenoUserClient.h b/package/PianoA830/adreno830/NativeAdrenoUserClient.h
+index a431015..bbe8e3a 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoUserClient.h
++++ b/package/PianoA830/adreno830/NativeAdrenoUserClient.h
+@@ -181,6 +181,7 @@ class NativeAdrenoUserClient final {
+     Entry *free();
+     void clear(Entry &);
+     void publish(Entry &);
++    const volatile uint32_t *allocation_cancel_=nullptr;
+     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *);
+     IOReturn zeroPooled(Entry &,const NativeAdrenoRingClock *);   /* a pooled BO's zero fill, timed for the call meter */
+     void releaseEntry(Entry &);   /* a failed allocation/import: release what it left, quarantine the slot if that fails */
+@@ -267,6 +268,7 @@ public:
+     IOReturn query(NativeAdrenoAbiParams *);
+     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
+     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *clock=nullptr);
++    void setAllocationCancel(const volatile uint32_t *cancel) {allocation_cancel_=cancel;}
+     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);
+     /* BoImport: pins the caller's pages. Only the IOKit wrapper can call it, with the calling task; dispatch() refuses the method
+      * because it has no task (the kernel mailbox path cannot import). An address range inside the task's scanout mapping (setScanout)
+diff --git a/package/PianoA830/adreno830/NativeAdrenoVm.cpp b/package/PianoA830/adreno830/NativeAdrenoVm.cpp
+index db36ce4..907a272 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoVm.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoVm.cpp
+@@ -1015,14 +1015,18 @@ IOReturn NativeAdrenoVm::holdJob(uint64_t handle)
+     IOReturn status=record->memory->holdForDevice();if(status)return status;
+     ++record->jobs;return kIOReturnSuccess;
+ }
+-IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle)
++IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle,uint32_t fence)
+ {
+     if(!attached_)return kIOReturnNotReady;
+     VM_LOCKED;
+     if(poisoned_)return kIOReturnNotReady;
+     Mapping *record=find(handle);if(!record || !record->jobs)return kIOReturnBadArgument;
+     IOReturn status=record->memory->retireAfterQuiescence();if(status)return status;
+-    --record->jobs;return kIOReturnSuccess;
++    --record->jobs;
++    /* Job references still protect any other uses. Clear the retired watermark
++     * before it can age out of the half-range comparison while the BO is idle. */
++    if(fence && record->last_use==fence)record->last_use=0;
++    return kIOReturnSuccess;
+ }
+ 
+ /* ---------------------------------------------------------------------------------------------------------------------------------
+diff --git a/package/PianoA830/adreno830/NativeAdrenoVm.h b/package/PianoA830/adreno830/NativeAdrenoVm.h
+index 831dd79..a6fdf97 100644
+--- a/package/PianoA830/adreno830/NativeAdrenoVm.h
++++ b/package/PianoA830/adreno830/NativeAdrenoVm.h
+@@ -287,7 +287,7 @@ public:
+     IOReturn holdJob(uint64_t handle);
+     /* Only a scheduler's actual successful GPU completion may call this.
+      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
+-    IOReturn retireJobAfterCompletion(uint64_t handle);
++    IOReturn retireJobAfterCompletion(uint64_t handle,uint32_t fence=0);
+     /* The fence the CP writes when a submission completed (memptrs + 4, the BR fence; 32 bits wrap) for unmap and idle. Null:
+      * a mapping that was ever used counts as busy. */
+     void setFenceSource(const volatile uint32_t *completed);
+diff --git a/package/PianoA830/adreno830/tests/XnuMemoryFixture.h b/package/PianoA830/adreno830/tests/XnuMemoryFixture.h
+index 55fe4e1..0a32074 100644
+--- a/package/PianoA830/adreno830/tests/XnuMemoryFixture.h
++++ b/package/PianoA830/adreno830/tests/XnuMemoryFixture.h
+@@ -16,7 +16,7 @@ using IOByteCount=size_t;
+ using addr64_t=uint64_t;
+ constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
+  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
+- kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8;
++ kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnAborted=static_cast<IOReturn>(0xe00002ebu);
+ using IODirection=unsigned;
+ constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000;
+ constexpr unsigned kIOMemoryPageable=0x100000,kIOMapWriteCombineCache=0x200000;
+@@ -41,6 +41,7 @@ struct MemoryFixture {
+     /* UniXNU-piano (GPU-PAGED P1b): prepare() of a pageable object spends this long per 4 KiB page (the tablet's wiring is 0.5-3 us per
+      * page); prepare call number prepare_fail_at (1-based, all objects) fails. prepare() may run on several threads at once. */
+     unsigned prepare_ns_per_page=0,prepare_fail_at=0,prepare_calls=0;
++    IOReturn (*prepare_hook)(size_t bytes)=nullptr;
+     unsigned multi_created=0,multi_live=0;
+     IOReturn cpu_status=kIOReturnSuccess;
+     SegmentMode mode=Contiguous;
+@@ -106,6 +107,7 @@ public:
+             const auto until=std::chrono::steady_clock::now()+std::chrono::nanoseconds(uint64_t(fixture.prepare_ns_per_page)*(bytes/4096));
+             while(std::chrono::steady_clock::now()<until) {}
+         }
++        if(!fail && fixture.prepare_hook)return fixture.prepare_hook(bytes);
+         return fail?kIOReturnIOError:kIOReturnSuccess;
+     }
+     IOReturn complete() {std::lock_guard<std::recursive_mutex> guard(lock());++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}

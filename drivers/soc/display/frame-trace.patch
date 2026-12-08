@@ -204,7 +204,13 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  }   // namespace goprefresh
 --- a/package/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/package/NativeGopDisplay/NativeGopDisplay.cpp
-@@ -64,6 +64,7 @@
+@@ -59,11 +59,13 @@
+ #include "../PianoBacklight/PianoBacklightClient.h"
+ #include "../PianoTouch/PianoTouchClient.h"
+ #include "GopRefresh.h"                        // the fixed refresh contract (native-gop-display-120=1; tests/gop_host.cpp)
++#include "SwapChainTimeline.h"                 // 120 Hz triple-buffered swap_wait retirement & VBlank timeline
+ #include "GopColorLog.h"                       // the Night Shift observer (native-gop-display-color-log=1; tests/gop_host.cpp)
+ #include "GopShot.h"
  #include "GopShotDiagnostics.h"
  #include "CopyRows.h"
  #include "../include/PianoGpuQualificationDisplay.h"
@@ -212,7 +218,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  static void qualificationDisplay(const PianoGpuQualificationDisplay *evidence) {
      uint32_t enabled=0;
      if(!PE_parse_boot_argn("piano-gpu-r3b",&enabled,sizeof enabled) || enabled!=1)return;
-@@ -122,6 +123,20 @@
+@@ -122,6 +124,20 @@
      gCopyThreadsRegistered = false;
  }
  
@@ -233,7 +239,14 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  // Every line of an instance names it: "NativeGopDisplay: " (the panel), "NativeGopDisplay-ext: " (D6's second display).
  #define GOPLOG(fmt, ...) IOLog("NativeGopDisplay%s: " fmt, logTag(), ##__VA_ARGS__)
  #define GOPSTATUS(...) do { if (fStatusLog) GOPLOG(__VA_ARGS__); } while (0)
-@@ -147,6 +162,7 @@
+@@ -141,12 +157,14 @@
+ static constexpr size_t kCurrentSwap = 8192;
+ static constexpr size_t kSwapQueueFirst = 8200;
+ static constexpr size_t kSwapQueueLast = 8208;
++static constexpr size_t kFenceQueueFirst = kSwapQueueFirst + 16;
+ static constexpr size_t kDisplayWidth = 8624;
+ static constexpr size_t kDisplayHeight = 8628;
+ static constexpr size_t kLastCompletedSwap = 8636;
  static constexpr size_t kSystemPowerState = 8652;
  static constexpr size_t kAPIPowerState = 8656;
  static constexpr size_t kHardwarePowered = 8660;
@@ -241,7 +254,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  // 27.0.1's kSwapInfoHeld (+7634) is AppleParavirtDisplay's own field in the family's tail padding (no family function touches it,
  // and a NativeGopDisplay never writes it: always 0 there); in 27.3's larger instance that place is the family's. Not read: never held.
  static constexpr size_t kSwapInfoTime = 264;
-@@ -156,6 +172,7 @@
+@@ -156,6 +174,7 @@
  static constexpr size_t kSwapID = 1140;
  static constexpr size_t kSwapDropReasons = 1164;
  static constexpr size_t kSwapInfoA = 1072;
@@ -249,7 +262,31 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  static constexpr size_t kSwapInfoB = 1136;
  static constexpr size_t kSwapMainSurface = 3336;
  static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
-@@ -255,6 +272,12 @@
+@@ -173,6 +192,7 @@
+ static constexpr bool kRecBrightnessKnown = true;
+ static constexpr size_t kRecBrightnessSet = 0x3b4;
+ static constexpr size_t kRecBrightnessNits = 0x3be;
++static constexpr size_t kRecSwapID = 0xd8;
+ static constexpr size_t kNotifyAsyncReference = 24;
+ static constexpr size_t kNotifyMask = 120;
+ static constexpr size_t kNotifyLastTime = 128;
+@@ -184,6 +204,7 @@
+ static constexpr size_t kCurrentSwap = 6720;       // the swap being programmed
+ static constexpr size_t kSwapQueueFirst = 6728;    // TAILQ head of the pending swaps
+ static constexpr size_t kSwapQueueLast = 6736;     // its tqh_last
++static constexpr size_t kFenceQueueFirst = kSwapQueueFirst + 16; // TAILQ head of fence-pending swaps
+ static constexpr size_t kDisplayWidth = 7152;      // display_width() / display_height()
+ static constexpr size_t kDisplayHeight = 7156;
+ static constexpr size_t kLastCompletedSwap = 7164; // u32: the swap swap_complete_gated finished last
+@@ -224,6 +245,7 @@
+ static constexpr size_t kSwapPrev = 3392;
+ static constexpr bool kRecBrightnessKnown = false;   // the 27.0.1 record's layout was not read
+ static constexpr size_t kRecBrightnessSet = 0, kRecBrightnessNits = 0;
++static constexpr size_t kRecSwapID = 0x98;
+ // IOMFBNotifyRequest
+ static constexpr size_t kNotifyAsyncReference = 24;   // OSAsyncReference64 of the user client
+ static constexpr size_t kNotifyMask = 120;            // which swap info words the client wants; bit 31: as 32-bit halves
+@@ -255,6 +277,12 @@
  bool iomfbSetDisplayRefreshProperties(IOMobileFramebufferLegacy *) __asm("__ZN25IOMobileFramebufferLegacy27setDisplayRefreshPropertiesEv");
  void iomfbSwapInfoDispatch(IOMobileFramebufferLegacy *, void *)
      __asm("__ZN25IOMobileFramebufferLegacy31swap_info_notify_dispatch_gatedEPNS_12SwapInfoBlobE");
@@ -262,7 +299,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  IOReturn userClientSendAsyncResult(io_user_reference_t *reference, IOReturn, io_user_reference_t *args, UInt32 count, IOOptionBits)
      __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");   // protected in IOUserClient.h
  uint64_t ioSurfaceWidth(const IOSurface *) __asm("__ZNK9IOSurface8getWidthEv");
-@@ -296,6 +319,7 @@
+@@ -296,6 +324,7 @@
      IOReturn stop_hardware_gated() override;
      IOReturn swap_begin_gated() override;
      IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int) override;
@@ -270,7 +307,15 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      IOReturn swap_submit(IOMFBSwapRec *, IOUserClient *, unsigned int *) override;
      IOReturn verify_swap(IOMFBSwapIORequest *) override;
      IOReturn swap_layer_map(IOMFBSwapIORequest *, unsigned int) override;
-@@ -450,6 +474,7 @@
+@@ -319,6 +348,7 @@
+     IOReturn do_swap_info_notify_gated(IOMFBNotifyRequest *, const SwapInfoBlob *) override;
+     IOReturn notify_swap_done_gated(unsigned int, ::SwapInfoBlob *, unsigned int *, unsigned int) override;
+     IOReturn notify_crc_ready_gated(unsigned int) override;
++    IOReturn abort_swap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *, IOMFBSwapCompletionState) override;
+     bool are_timings_enabled() const override;
+     IOReturn do_power_state_change_gated() override;
+     IOReturn get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) const override;
+@@ -450,6 +480,7 @@
      // completions it climbed in every animation and looked like a stall (queue6's images, 114-400 a boot).
      uint64_t fSubmitted, fStalled, fBehind;
      uint64_t fSubmitTime[16], fFenceWaits, fFenceWaitNs, fFenceWaitMaxNs;   // swap submitted -> programmed (IOSurface fences)
@@ -278,7 +323,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      uint64_t fLastFrameTime, fSecondStart, fSecondFrames, fPeakFps;
      uint64_t fCopyRequestTime, fWakeMaxNs, fWakeLate, fVBLDue, fVBLLateMaxNs, fVBLLate;
      // The kernel mappings of the last surfaces copied (WindowServer swaps a few framebuffers in turn). Since 2026-11-12 a surface's
-@@ -627,9 +652,33 @@
+@@ -627,9 +658,43 @@
      // (each such frame reads black: its "cannot map" line).
      uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
      uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
@@ -310,10 +355,20 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +    void dpuVsyncDisable();
 +    static void vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq);
 +    static void vsyncAction(OSObject *, IOInterruptEventSource *, int);
++    IOLock *fSwapWaitLock = nullptr;
++    gopswap::SwapChainTimeline fSwapTimeline{};
++    bool fSwapWaitStopping = false;
++    uint32_t fSwapWaitActive = 0;
++    uint32_t fSubmittingSwaps = 0;
++    bool anySwapQueueActive() const;
++    void recordSwapCompleted(uint32_t swapID);
++    void recordVblankEdge(uint64_t edgeAbs, uint64_t hwSeq);
++    void wakeSwapWaiters();
++    void stopSwapWaiters();
      SwapInfo fSwapInfo[kSwapInfoRing];   // held while kSwapInfoHeld is set, sent in order afterwards
      // The frame on screen (fPipe's layer 0) is composed again on a few ticks after its swap (1, 2, 4, 8, 16, 30): a renderer that
      // swapped before its work was done (a GPU) is shown complete once it finishes. Only while the family keeps it on screen (it does
-@@ -903,6 +952,8 @@
+@@ -903,6 +968,8 @@
      PE_parse_boot_argn("native-gop-display-gpu-fence", &gpuFence, sizeof(gpuFence));
      fGpuFences = gpuFence != 0;
      fGpuFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-fences");
@@ -322,7 +377,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
      fCopyThreads = 6;
      PE_parse_boot_argn("native-gop-display-copy-threads", &fCopyThreads, sizeof(fCopyThreads));
-@@ -912,6 +963,11 @@
+@@ -912,6 +979,11 @@
          __atomic_store_n(&gCopyThreads, fCopyThreads, __ATOMIC_RELEASE);
          registerNativeGopCopyThreadsSysctl();
          fCopyThreadsSysctl = true;
@@ -334,7 +389,37 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      }
      unsigned copyAB = 0;
      PE_parse_boot_argn("native-gop-display-copy-ab", &copyAB, sizeof(copyAB));
-@@ -1171,6 +1227,12 @@
+@@ -1107,12 +1179,20 @@
+     fShotEpoch = 0;
+     fShotBusy = {};
+     fCopyLock = IOLockAlloc();
++    fSwapWaitLock = IOLockAlloc();
++    fSwapTimeline.reset();
++    fSwapWaitStopping = false;
++    fSwapWaitActive = 0;
++    fSubmittingSwaps = 0;
+     thread_t copier = nullptr;
+-    if (!fCopyLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
++    if (!fCopyLock || !fSwapWaitLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
+         GOPLOG("no copy thread\n");
+         if (fCopyLock)
+             IOLockFree(fCopyLock);
+         fCopyLock = nullptr;
++        if (fSwapWaitLock)
++            IOLockFree(fSwapWaitLock);
++        fSwapWaitLock = nullptr;
+         OSSafeReleaseNULL(fScanoutMap);
+         OSSafeReleaseNULL(fRamSurface);
+         fScanout = nullptr;
+@@ -1126,6 +1206,7 @@
+     if (!IOMobileFramebufferLegacy::start(provider)) {
+         GOPLOG("IOMobileFramebufferLegacy::start failed\n");
+         stopCopies();
++        stopSwapWaiters();
+         OSSafeReleaseNULL(fScanoutMap);
+         OSSafeReleaseNULL(fRamSurface);
+         fScanout = nullptr;
+@@ -1171,8 +1252,15 @@
          unregisterNativeGopCopyThreadsSysctl();
          fCopyThreadsSysctl = false;
      }
@@ -346,8 +431,11 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +    }
      IOMobileFramebufferLegacy::stop(provider);
      stopCopies();
++    stopSwapWaiters();
      releaseSurfaceMaps();
-@@ -1202,8 +1264,11 @@
+     if (fTables)
+         IOFree(fTables, sizeof(gopcompose::Tables));
+@@ -1202,8 +1290,11 @@
      OSSafeReleaseNULL(fPlugTimer);
      OSSafeReleaseNULL(fGpu);
      OSSafeReleaseNULL(fGpuFenceSymbol);
@@ -359,7 +447,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      OSSafeReleaseNULL(fJobDone);
      OSSafeReleaseNULL(fDpuSlices);
      OSSafeReleaseNULL(fDpuSwapSymbol);
-@@ -1234,6 +1299,13 @@
+@@ -1234,6 +1325,13 @@
          fDefer = gopcompose::kDeferNever;
          GOPLOG("no work-loop source for the deferred completions: every swap completes at once, flip mode off\n");
      }
@@ -373,7 +461,19 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      if (fExternal) {   // D6: the plug schedule's timer, on the same work loop
          fPlugTimer = IOTimerEventSource::timerEventSource(this, plugFired);
          if (!fPlugTimer || getWorkLoop()->addEventSource(fPlugTimer) != kIOReturnSuccess) {
-@@ -1262,8 +1334,14 @@
+@@ -1242,6 +1340,11 @@
+         }
+     }
+     fVBL->enable();
++    if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
++        IOLockLock(waitLock);
++        fSwapWaitStopping = false;
++        IOLockUnlock(waitLock);
++    }
+     at<uint8_t>(this, kHardwareStarted) = 1;
+     PMinit();
+     getPlatform()->PMRegisterDevice(getProvider(), this);   // the provider is no power-managed AppleARMIODevice here
+@@ -1262,8 +1365,14 @@
      }
      // The panel is always there: report it plugged in (the digital out state IOMobileFramebufferGetDigitalOutState answers). Unplugged
      // (0), WindowServer kept the display disabled and composited a virtual one as the main display.
@@ -388,7 +488,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      return true;
  }
  
-@@ -1276,6 +1354,23 @@
+@@ -1276,10 +1385,33 @@
      }
      if (fJobDone)   // released in stop(), once the copy thread (which fires it) has ended
          getWorkLoop()->removeEventSource(fJobDone);
@@ -412,16 +512,52 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      if (fPlugTimer) {   // released in stop()
          fPlugTimer->cancelTimeout();
          getWorkLoop()->removeEventSource(fPlugTimer);
-@@ -1336,6 +1431,8 @@
+     }
++    if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
++        IOLockLock(waitLock);
++        fSwapWaitStopping = true;
++        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
++        IOLockUnlock(waitLock);
++    }
+     return kIOReturnSuccess;
+ }
+ 
+@@ -1336,6 +1468,10 @@
          if (late > display->fVBLLateMaxNs)
              display->fVBLLateMaxNs = late;
      }
 +    if (!display->fExternal && !display->fHwVsyncLive)
 +        display->dispatchVsyncNotify(now, display->effectivePeriodAbs());
++    if (display->fExternal || !display->fHwVsyncLive)
++        display->recordVblankEdge(now, display->fTickRuns);
      display->swap_begin_gated();
  }
  
-@@ -1364,8 +1461,13 @@
+@@ -1344,12 +1480,22 @@
+ {
+     if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) || !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
+         return false;
++    IOMFBSwapIORequest *tail = nullptr;
++    for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it;
++         it = at<IOMFBSwapIORequest *>(it, kSwapNext))
++        tail = it;
++    const uint32_t tailSwapID = tail ? at<uint32_t>(tail, kSwapID) : 0;
+     if (dropObsoleteSwaps_gated())
+         return false;
+     dropNoOpSwaps_gated();
+     dropAbortedSwaps_gated(false);
+     dropDummySwaps_gated();
+-    return at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
++    if (!at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)) {
++        if (tailSwapID)
++            recordSwapCompleted(tailSwapID);
++        return false;
++    }
++    return true;
+ }
+ 
+ // AppleParavirtDisplay::swap_begin_gated: the family calls it when a swap is submitted, the VBL timer every refresh.
+@@ -1364,8 +1510,14 @@
          return kIOReturnSuccess;
      }
      uint64_t frames = fFrames;
@@ -432,10 +568,23 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +            timedHeld = true;
 +            break;
 +        }
++        const uint32_t swapID = at<uint32_t>(swap, kSwapID);
          at<IOMFBSwapIORequest *>(this, kCurrentSwap) = swap;
          iomfbUpdateSwapInfoState(this, swap, 2);
          IOMFBSwapIORequest *next = at<IOMFBSwapIORequest *>(swap, kSwapNext);
-@@ -1397,16 +1499,18 @@
+@@ -1377,8 +1529,11 @@
+         *prev = next;
+         if ((at<uint32_t>(swap, kSwapDropReasons) & ~8u) == 0) {
+             program_hardware_gated();
++            if (!at<IOMFBSwapIORequest *>(this, kCurrentSwap))
++                recordSwapCompleted(swapID);
+         } else {
+             dropSwap_gated(swap, false);
++            recordSwapCompleted(swapID);
+             fDropped++;
+         }
+     }
+@@ -1397,16 +1552,18 @@
          fThumbRequested = true;
          queueRefresh(refresh);
      }
@@ -464,7 +613,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      }
      // About every 10 s while swaps arrive (by the clock since 2026-11-12: the tick stops while nothing moves, so counting its calls no
      // longer measures time; a period that spans such a stop is longer, and its length is logged).
-@@ -1525,33 +1629,44 @@
+@@ -1525,33 +1682,44 @@
          fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
          fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
      }
@@ -472,14 +621,6 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 -    if (fExternal && !fPlugged && !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)) {
 -        fVBLDue = 0;
 -        return kIOReturnSuccess;
--    }
--    // Flip mode, and native-gop-display-vbl=2 (the default with damage copies): no tick while nothing needs one (a deferred swap
--    // completes from jobDoneAction, a ready one makes the family call this, swap_queue_finalize_gated).
--    if (gopcompose::vblIdleStops(fFlipMode || fVblIdleStop, fPipe.refreshLeft, __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
--                                 fWaitingSwap != nullptr, at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr)) {
--        if (!fVblIdle)
--            fIdleStops++;
--        fVblIdle = true;
 +    const bool vsyncClients = !fExternal && vsyncClientsWanted();
 +    const bool hasActivity = fFrames != frames ||
 +                             at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr ||
@@ -490,7 +631,14 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +        ensureDpuVsync();
 +        if (hasActivity)
 +            dpuVsyncActivity();
-+    }
+     }
+-    // Flip mode, and native-gop-display-vbl=2 (the default with damage copies): no tick while nothing needs one (a deferred swap
+-    // completes from jobDoneAction, a ready one makes the family call this, swap_queue_finalize_gated).
+-    if (gopcompose::vblIdleStops(fFlipMode || fVblIdleStop, fPipe.refreshLeft, __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
+-                                 fWaitingSwap != nullptr, at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr)) {
+-        if (!fVblIdle)
+-            fIdleStops++;
+-        fVblIdle = true;
 +    const goprefresh::VblDecision vbl = goprefresh::chooseVblSource(
 +        fHwVsyncLive && fVsyncEvent != nullptr, fPowerPublished && !fPowerPublishedOn,
 +        fExternal, fPlugged, fFlipMode || fVblIdleStop, fVblDarkStop, fPipe.refreshLeft,
@@ -532,10 +680,15 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      uint64_t period;
      nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
      if (fRefreshContract) {   // GopRefresh.h nextDeadline: on a grid one period apart; a submission mid-period keeps the phase
-@@ -1562,6 +1677,177 @@
+@@ -1562,35 +1730,424 @@
      return fVBL->setTimeoutUS(1000000 / fRefreshHz);
  }
  
+-// CoreAnimation asks swap_wait, without blocking, whether its last swaps are done before it composes the next frame. The family
+-// answers kIOReturnBusy for the last completed swap as long as no later one replaces it (a display controller is still scanning it
+-// out). Here the panel shows a copy, so it is done: told it is busy, WindowServer updated at about 10 frames a second however little
+-// it drew (measured with the VM-era display kext). The surfaces themselves stay on their layers (the family hands one back only when a
+-// later swap replaces it, and such a swap waits while the copy thread reads it: GopCompose.h admitSwap).
 +bool NativeGopDisplay::vsyncClientsWanted() const
 +{
 +#if NATIVE_GOP_IOMFB_ABI == 2
@@ -697,37 +850,209 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +{
 +    auto *display = static_cast<NativeGopDisplay *>(owner);
 +    const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
++    const uint64_t edgeSeq = __atomic_load_n(&display->fVsyncSeq, __ATOMIC_ACQUIRE);
 +    uint64_t nominalAbs = 0;
 +    nanoseconds_to_absolutetime(1000000000ULL / (display->fRefreshHz ? display->fRefreshHz : 60u), &nominalAbs);
 +    if (edgeAbs && display->fPeriodTracker.record(edgeAbs, nominalAbs))
 +        __atomic_store_n(&display->fCalibratedPeriodAbs, display->fPeriodTracker.periodAbs, __ATOMIC_RELEASE);
 +    display->dispatchVsyncNotify(edgeAbs, display->effectivePeriodAbs());
++    display->recordVblankEdge(edgeAbs, edgeSeq);
 +    display->fTickRuns++;
 +    display->fHwVsyncTicks++;
 +    display->swap_begin_gated();
 +}
 +
- // CoreAnimation asks swap_wait, without blocking, whether its last swaps are done before it composes the next frame. The family
- // answers kIOReturnBusy for the last completed swap as long as no later one replaces it (a display controller is still scanning it
- // out). Here the panel shows a copy, so it is done: told it is busy, WindowServer updated at about 10 frames a second however little
-@@ -1569,11 +1855,14 @@
- // later swap replaces it, and such a swap waits while the copy thread reads it: GopCompose.h admitSwap).
++bool NativeGopDisplay::anySwapQueueActive() const
++{
++    auto *self = const_cast<NativeGopDisplay *>(this);
++    return __atomic_load_n(&at<IOMFBSwapIORequest *>(self, kCurrentSwap), __ATOMIC_ACQUIRE) != nullptr ||
++           __atomic_load_n(&at<IOMFBSwapIORequest *>(self, kSwapQueueFirst), __ATOMIC_ACQUIRE) != nullptr ||
++           __atomic_load_n(&at<IOMFBSwapIORequest *>(self, kFenceQueueFirst), __ATOMIC_ACQUIRE) != nullptr;
++}
++
++void NativeGopDisplay::wakeSwapWaiters()
++{
++    IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
++    if (!lock)
++        return;
++    IOLockLock(lock);
++    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
++    IOLockUnlock(lock);
++}
++
++void NativeGopDisplay::stopSwapWaiters()
++{
++    IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
++    if (!lock)
++        return;
++    IOLockLock(lock);
++    fSwapWaitStopping = true;
++    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
++    while (fSwapWaitActive != 0)
++        IOLockSleep(lock, &fSwapWaitActive, THREAD_UNINT);
++    __atomic_store_n(&fSwapWaitLock, static_cast<IOLock *>(nullptr), __ATOMIC_RELEASE);
++    IOLockUnlock(lock);
++    IOLockFree(lock);
++}
++
++void NativeGopDisplay::recordSwapCompleted(uint32_t swapID)
++{
++    IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
++    if (!lock)
++        return;
++    uint64_t latchAbs = __atomic_load_n(&fLastLatchAbs, __ATOMIC_ACQUIRE);
++    if (!latchAbs)
++        latchAbs = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
++    uint64_t latchNs = 0;
++    if (latchAbs)
++        absolutetime_to_nanoseconds(latchAbs, &latchNs);
++    const uint32_t familyLast = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
++    IOLockLock(lock);
++    if (swapID)
++        fSwapTimeline.noteComplete(swapID, latchNs);
++    fSwapTimeline.syncCompleted(familyLast);
++    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
++    IOLockUnlock(lock);
++}
++
++void NativeGopDisplay::recordVblankEdge(uint64_t edgeAbs, uint64_t hwSeq)
++{
++    IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
++    if (!lock)
++        return;
++    uint64_t tsNs = 0;
++    if (edgeAbs)
++        absolutetime_to_nanoseconds(edgeAbs, &tsNs);
++    const uint32_t familyLast = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
++    IOLockLock(lock);
++    fSwapTimeline.noteVblank(hwSeq, tsNs);
++    fSwapTimeline.syncCompleted(familyLast);
++    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
++    IOLockUnlock(lock);
++}
++
++IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIORequestHeadName *head,
++                                            IOMFBSwapCompletionState state)
++{
++    const uint32_t abortedID = swap ? at<uint32_t>(swap, kSwapID) : 0;
++    const IOReturn ret = IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
++    if (IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
++        const uint32_t familyLast = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
++        const bool queuesBusy = anySwapQueueActive();
++        IOLockLock(lock);
++        fSwapTimeline.syncCompleted(familyLast);
++        fSwapTimeline.onAbortSwap(abortedID, queuesBusy || fSubmittingSwaps != 0);
++        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
++        IOLockUnlock(lock);
++    }
++    return ret;
++}
++
++// SwapChainTimeline.h implements the 120 Hz triple-buffered swap_wait contract across all SkyLight / CoreAnimation option modes:
++// wrap-safe retirement for any swapID <= completedSwapID, power-state delegation (modes 3/4), non-blocking poll (bit 31), and
++// bounded assert_wait_deadline waiting (<= 25 ms = 3 VBlanks at 120 Hz) woken on DPU flip latch or hardware VBlank IRQ.
  IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
  {
 -    IOReturn result = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
-+    const IOReturn familyResult = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
-+    IOReturn result = familyResult;
-     if (result == kIOReturnBusy && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, kLastCompletedSwap)) {
-         fWaitReleased++;
+-    if (result == kIOReturnBusy && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, kLastCompletedSwap)) {
+-        fWaitReleased++;
 -        return kIOReturnSuccess;
-+        result = kIOReturnSuccess;
++    IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
++    const bool offline = (__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
++                         __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0;
++    if (!waitLock || offline || gopswap::isPowerWaitOption(options)) {
++        const IOReturn familyResult = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
++        ERHAI_TRACE(fTrace, kErhaiTraceSwapWait, swapID, goprefresh::packSwapWaitB(familyResult, familyResult),
++                    goprefresh::packSwapWaitC(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE), options));
++        return familyResult;
++    }
++
++    if ((options & gopswap::kSwapWaitNonBlocking) == 0 && !fExternal)
++        dpuVsyncActivity();
++
++    IOReturn result = kIOReturnSuccess;
++    bool unexpectedFailure = false;
++    bool delegateOffline = false;
++    IOLockLock(waitLock);
++    if (fSwapWaitStopping) {
++        IOLockUnlock(waitLock);
++        return kIOReturnOffline;
      }
-+    ERHAI_TRACE(fTrace, kErhaiTraceSwapWait, swapID, goprefresh::packSwapWaitB(familyResult, result),
-+                goprefresh::packSwapWaitC(at<uint32_t>(this, kLastCompletedSwap), options));
-     if (result != kIOReturnSuccess && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
+-    if (result != kIOReturnSuccess && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
++    ++fSwapWaitActive;
++    const uint64_t entryVblanks = fSwapTimeline.vblankCount;
++    uint64_t deadlineAbs = 0;
++    for (;;) {
++        if (fSwapWaitStopping) {
++            result = kIOReturnOffline;
++            break;
++        }
++        if ((__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
++            __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0) {
++            delegateOffline = true;
++            break;
++        }
++        fSwapTimeline.syncCompleted(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE));
++        const bool queueActive = anySwapQueueActive() || fSubmittingSwaps != 0;
++        if (!queueActive)
++            fSwapTimeline.reconcileIdleQueue();
++        const gopswap::WaitDecision decision = fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive);
++        if (decision.verdict == gopswap::WaitVerdict::CompleteNow) {
++            fWaitReleased++;
++            result = kIOReturnSuccess;
++            break;
++        }
++        if (decision.verdict == gopswap::WaitVerdict::NonBlockingBusy) {
++            result = kIOReturnBusy;
++            break;
++        }
++        const uint64_t nowAbs = mach_absolute_time();
++        if (!deadlineAbs) {
++            uint64_t budgetAbs = 0;
++            nanoseconds_to_absolutetime(decision.waitBudgetNs, &budgetAbs);
++            deadlineAbs = nowAbs + budgetAbs;
++        }
++        if (nowAbs >= deadlineAbs) {
++            fWaitReleased++;
++            result = kIOReturnSuccess;
++            break;
++        }
++        // XNU osfmk/kern/sched_prim.c & Linux panel-novatek-nt36536.c (3 VBlanks = 25 ms bound): arm wait under fSwapWaitLock.
++        const wait_result_t wr = assert_wait_deadline(reinterpret_cast<event_t>(&fSwapTimeline), THREAD_ABORTSAFE, deadlineAbs);
++        IOLockUnlock(waitLock);
++        wait_result_t blockRes = wr;
++        if (wr == THREAD_WAITING)
++            blockRes = thread_block(THREAD_CONTINUE_NULL);
++        IOLockLock(waitLock);
++        if (fSwapWaitStopping) {
++            result = kIOReturnOffline;
++            break;
++        }
++        if (blockRes == THREAD_INTERRUPTED) {
++            result = kIOReturnAborted;
++            unexpectedFailure = true;
++            break;
++        }
++    }
++    --fSwapWaitActive;
++    if (fSwapWaitStopping && fSwapWaitActive == 0)
++        IOLockWakeup(waitLock, &fSwapWaitActive, true);
++    IOLockUnlock(waitLock);
++
++    if (delegateOffline)
++        return IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
++
++    const uint32_t lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
++    ERHAI_TRACE(fTrace, kErhaiTraceSwapWait, swapID, goprefresh::packSwapWaitB(result, result),
++                goprefresh::packSwapWaitC(lastDone, options));
++    if (unexpectedFailure && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
          GOPLOG("swap_wait(%u, 0x%x, %u) = 0x%x (%llu failures): last %u power %u/%u powered %u started 0x%x current %p queue %p\n",
-               swapID, options, timeout, result, fWaitFailures, at<uint32_t>(this, kLastCompletedSwap), at<uint32_t>(this, kSystemPowerState),
-@@ -1582,12 +1871,24 @@
+-              swapID, options, timeout, result, fWaitFailures, at<uint32_t>(this, kLastCompletedSwap), at<uint32_t>(this, kSystemPowerState),
+-              at<uint32_t>(this, kAPIPowerState), at<uint32_t>(this, kHardwarePowered), at<uint8_t>(this, kHardwareStarted),
++              swapID, options, timeout, result, fWaitFailures, lastDone, at<uint32_t>(this, kSystemPowerState),
++              at<uint32_t>(this, kAPIPowerState), __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE),
++              at<uint8_t>(this, kHardwareStarted),
+               at<IOMFBSwapIORequest *>(this, kCurrentSwap), at<IOMFBSwapIORequest *>(this, kSwapQueueFirst));
      return result;
  }
  
@@ -744,19 +1069,66 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsigned int *out)
  {
 -    if (rec)
+-        fSubmitTime[reinterpret_cast<const uint32_t *>(rec)[38] % 16] = mach_absolute_time();
++    uint32_t recSwapID = 0;
 +    if (rec) {
-         fSubmitTime[reinterpret_cast<const uint32_t *>(rec)[38] % 16] = mach_absolute_time();
-+        erhaiTrace(fTrace, kErhaiTraceSwapSubmit, reinterpret_cast<const uint32_t *>(rec)[38]);
++        memcpy(&recSwapID, reinterpret_cast<const uint8_t *>(rec) + kRecSwapID, sizeof(recSwapID));
++        fSubmitTime[recSwapID % 16] = mach_absolute_time();
++        erhaiTrace(fTrace, kErhaiTraceSwapSubmit, recSwapID);
++    }
++    uint32_t prevSubmitted = 0;
++    bool prevHadSubmitted = false;
++    IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
++    if (waitLock) {
++        IOLockLock(waitLock);
++        ++fSubmittingSwaps;
++        prevSubmitted = fSwapTimeline.submittedSwapID;
++        prevHadSubmitted = fSwapTimeline.hasSubmitted;
++        if (recSwapID)
++            fSwapTimeline.noteSubmit(recSwapID);
++        IOLockUnlock(waitLock);
 +    }
 +    if (!fExternal)
 +        dpuVsyncActivity();
      if (rec && fBacklightCallout)
          swapBrightness(reinterpret_cast<const uint8_t *>(rec));
-     return IOMobileFramebufferLegacy::swap_submit(rec, client, out);
-@@ -1628,6 +1929,12 @@
+-    return IOMobileFramebufferLegacy::swap_submit(rec, client, out);
++    const IOReturn ret = IOMobileFramebufferLegacy::swap_submit(rec, client, out);
++    if (waitLock) {
++        const bool queuesBusy = anySwapQueueActive();
++        IOLockLock(waitLock);
++        --fSubmittingSwaps;
++        if (ret != kIOReturnSuccess) {
++            if (recSwapID)
++                fSwapTimeline.rollbackSubmit(recSwapID, prevSubmitted, prevHadSubmitted);
++            fSwapTimeline.syncCompleted(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE));
++            if (!queuesBusy && fSubmittingSwaps == 0)
++                fSwapTimeline.reconcileIdleQueue();
++            thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
++        } else {
++            if (out && *out)
++                fSwapTimeline.noteSubmit(*out);
++            fSwapTimeline.syncCompleted(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE));
++            if (!queuesBusy && fSubmittingSwaps == 0) {
++                fSwapTimeline.reconcileIdleQueue();
++                thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
++            }
++        }
++        IOLockUnlock(waitLock);
++    }
++    return ret;
+ }
+ 
+ // AppleParavirtDisplay::do_power_state_change_gated: the display is on while both the system and WindowServer (setAPIPowerState)
+@@ -1626,8 +2183,16 @@
+     if (on == fDisplayOn)
+         return kIOReturnSuccess;
      fDisplayOn = on;
-     at<uint32_t>(this, kHardwarePowered) = on;
+-    at<uint32_t>(this, kHardwarePowered) = on;
++    __atomic_store_n(&at<uint32_t>(this, kHardwarePowered), uint32_t(on), __ATOMIC_RELEASE);
      GOPLOG("display %s\n", on ? "on" : "off");
++    if (!on)
++        wakeSwapWaiters();
 +    if (!on && !fExternal) {
 +        dpuVsyncDisable();
 +        fPeriodTracker.reset();
@@ -766,7 +1138,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      // y12m merge (M4 + M5): with piano-dpu-panel=1 the copy worker hands the transition to PianoDpu synchronously (setPanelPower,
      // M5a), and PianoDpu replays Night Shift inside that wake; Night Shift alone keeps M4's notify from this gate
      if (!fDpuPanel && fDpuNightShift) {   // PCC replay only (PianoDpu's thread)
-@@ -1891,10 +2198,21 @@
+@@ -1891,10 +2456,21 @@
          layers.mask &= ~2u;
          layers.surface[1] = nullptr;
      }
@@ -790,18 +1162,21 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      for (const void *taken : change.taken)   // the layers' own references
          if (taken)
              reinterpret_cast<const OSObject *>(taken)->retain();
-@@ -2055,8 +2373,10 @@
+@@ -2054,9 +2630,13 @@
+     display->fDeferNs += waited;
      if (waited > display->fDeferMaxNs)
          display->fDeferMaxNs = waited;
++    const uint32_t doneSwapID = at<uint32_t>(swap, kSwapID);
      display->fPipe.swapDone(__atomic_load_n(&display->fLastFlipped, __ATOMIC_ACQUIRE));
 +    display->fPendingRelbufAbs = display->fExternal ? 0ull : __atomic_load_n(&display->fLastLatchAbs, __ATOMIC_ACQUIRE);
      if (at<IOMFBSwapIORequest *>(display, kCurrentSwap) == swap)
          display->swap_complete_gated();
 +    display->fPendingRelbufAbs = 0;
++    display->recordSwapCompleted(doneSwapID);
      display->swap_begin_gated();
  }
  
-@@ -2245,7 +2565,11 @@
+@@ -2245,7 +2825,11 @@
      PianoDpuFlipRequest request{};
      bool copied = false, latched = false;
      if (plan.tryFlip) {
@@ -814,7 +1189,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
              *flipped = true;
              latched = request.latched != 0;
              fFlips++;
-@@ -2301,6 +2625,16 @@
+@@ -2301,6 +2885,16 @@
      if (!fExternal && (latched || copied) && job.content && job.content != fPresentedContent) {
          fPresentedContent = job.content;
          ++fPresented;
@@ -831,7 +1206,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
          if (latched) ++fPresentedFlips; else ++fPresentedCopies;
          setProperty("frames-shown", fPresented, 64);
          setProperty("frames-flipped", fPresentedFlips, 64);
-@@ -2309,7 +2643,7 @@
+@@ -2309,7 +2903,7 @@
  }
  
  // The newest fence the GPU handed out (the swap path only: it also looks PianoA830's service up, once a second until found).
@@ -840,7 +1215,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  {
      if (!fGpuFences || !fGpuFenceSymbol)
          return false;
-@@ -2331,7 +2665,10 @@
+@@ -2331,7 +2925,10 @@
                gpu->getName(), fGpuFenceWaitMs);
      }
      uint32_t retired = 0;
@@ -852,7 +1227,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  }
  
  // The copy thread: until the GPU retired fence (32-bit sequence numbers), at most fGpuFenceWaitMs (the hang guard). True when the GPU
-@@ -2453,6 +2790,8 @@
+@@ -2453,6 +3050,8 @@
          bool answered = false;   // a GPU that does not answer has no fence to go by: drawn as without fences
          const bool retired = !job.fenced || waitGpuFence(job.fence, &answered) || !answered;
          const bool covered = job.fenced && answered && retired;
@@ -861,7 +1236,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
          bool flipped = false;
          if (fShotEnabled)
              __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_ACQ_REL);
-@@ -3712,8 +4051,17 @@
+@@ -3712,8 +4311,17 @@
  IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob *, unsigned int *, unsigned int)
  {
      IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
@@ -880,7 +1255,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      SwapInfo *info = &fSwapInfo[fSwapInfoWrite];
      *info = {swapID, {at<uint64_t>(this, kSwapInfoTime), 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
      if (swapInfoHeld(this)) {
-@@ -3736,7 +4084,8 @@
+@@ -3736,7 +4344,8 @@
      for (unsigned word = 0; word < 5; word++) {
          if (!(mask >> word & 1))
              continue;
@@ -1072,7 +1447,10 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
    void sleepMs(uint32_t ms) { IOSleep(ms); }
  
 -  static void handler(void *context)
--  {
++  static void handler(void *context);
++  template <class Fn>
++  void withIntrLock(Fn &&fn)
+   {
 -    KernelHw *h = static_cast<KernelHw *>(context);
 -    const uint32_t bits = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
 -                                           [h](uint64_t pa, uint32_t v) { wr32(h->mdss + uintptr_t(pa - kMdss), v); });
@@ -1080,10 +1458,6 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 -    if (bits) {
 -      __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
 -      h->waiter.kick();
-+  static void handler(void *context);
-+  template <class Fn>
-+  void withIntrLock(Fn &&fn)
-+  {
 +    IOSimpleLock *lock = ensureIntrLock();
 +    if (!lock) {
 +      fn();

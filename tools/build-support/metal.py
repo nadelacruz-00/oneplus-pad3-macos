@@ -69,9 +69,12 @@ def main():
                        (METAL, 'metal-command-buffer-monitor-deadlock'), (METAL, 'metal-compositor-worker-scheduling'),
                        (METAL, 'metal-compositor-worker-adapt'), (BUILDER, 'metal-runtime-worker-start'),
                        (BUILDER, 'metal-scheduled-on-submit'),
+                       (BUILDER, 'metal-failed-cb-runtime'),
                        (METAL, 'metal-display-hold'),
                        (METAL, 'metal-oop-compiler-xpc'),
-                       (METAL, 'metal-app-compat')):
+                       (METAL, 'metal-app-compat'),
+                       (METAL, 'metal-failed-cb-frontend'),
+                       (METAL, 'metal-surface-import-cache')):
         run('patch', '--batch', '--fuzz=0', '-p1', '-d', base, '-i', PROJECT / f'userland/metal/patches/{name}.patch')
     units = [('plugin', BUILDER / 'overlay/metal/NativeAdrenoMetalPlugin.mm'),
              ('frontend', METAL / 'NativeBridgeMetalFrontend.mm'),

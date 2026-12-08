@@ -404,16 +404,61 @@ int main() {
         s.f.pump.responded = s.f.pump.delivering = s.f.pump.needsBuckOff = true; s.tick(1000);
         assert(s.m.supply.suspended && s.m.levers.same(Icl, 0));
         size_t at = s.mark(); s.reject = Icl;
-        s.f.usb.online = false; s.f.usb.vbusUV = 0; s.f.port.connected = false; s.run(2000, 1000);
-        assert(s.m.online && s.mark() == at);                           // the 3 s hold
+        s.f.usb.online = false; s.f.usb.vbusUV = 0; s.run(2000, 1000);
+        assert(s.m.online && s.mark() == at);                           // the 3 s hold while cable stays attached
         s.run(10000, 1000);
         assert(!s.m.online && !s.m.pumpWant.session && !s.m.supply.pump.evidence && s.m.supply.path == Supply::Base);
         assert(s.m.supply.suspended && s.count(Icl, at) >= 2 && s.find(Icl, 0xffffffffu, at) >= 0);
         s.reject = -1; s.run(8000);                                     // next try after the 4 s lever retry
         assert(!s.m.supply.suspended && !s.m.supply.vote);
+        s.f.port.connected = false; s.tick(1000);
         at = s.mark(); s.f.pump = {}; s.f.pump.ready = true; s.f.pump.seen = s.m.pumpWant.sequence;
         s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.f.port.connected = true; s.tick(1000);
         assert(s.m.pumpWant.session && s.count(Icl, at) == 0 && s.lastEnable() == 1);   // no suspension carried over
+    }
+    { // Issue #105: 3 s vooc_online_keep across SUPERVOOC handshake/tail VBUS dips (0.2-0.6 V for
+      // 1.15-1.56 s) preserves SUPERVOOC evidence across SDP reclassification (adapterType 1), while
+      // genuine Type-C / UCSI disconnect cancels vooc_online_keep immediately without lingering 3 s.
+        Sim h; h.brick(); h.tick(1000);
+        assert(h.m.pumpWant.session && h.m.pumpWant.kind == PumpWant::Svooc);
+        // Handshake completes right as the adapter drops VBUS to 0.4 V for 1.56 s.
+        h.f.pump.responded = true; h.f.pump.end = PumpStatus::Failed; h.f.pump.sourceLost = true;
+        h.f.usb.online = false; h.f.usb.vbusUV = 400000;
+        h.run(1560, 390);
+        assert(h.m.online && !h.m.unpowered(h.now) && h.m.supply.pump.failures == 0 && !h.m.supply.pump.backoff);
+        assert(h.m.supply.pump.evidence);
+        // VBUS returns at 5 V reclassified by ADSP battmgr as SDP (adapterType 1, 4 W): SUPERVOOC reopens.
+        h.f.usb.online = true; h.f.usb.vbusUV = 5000000; h.f.usb.adapterType = 1;
+        h.tick(1000);
+        assert(h.m.online && h.m.supply.pump.evidence && !h.m.computerPort(h.f));
+        assert(h.m.pumpWant.session && h.m.pumpWant.kind == PumpWant::Svooc);
+
+        // Fast-charge -> buck tail VBUS dip (1.56 s) returning as SDP keeps the 2 A (10 W) buck tail vote.
+        Sim bt; bt.brick(); bt.tail(); bt.tick(500);
+        const size_t tailAt = bt.mark();
+        bt.f.usb.cidKnown = true; bt.f.usb.cid = 1;
+        bt.f.usb.online = false; bt.f.usb.vbusUV = 300000;
+        bt.run(1560, 390);
+        assert(bt.m.online && bt.m.supply.pump.tail && bt.m.supply.pump.evidence);
+        bt.f.usb.online = true; bt.f.usb.vbusUV = 5000000; bt.f.usb.adapterType = 1;
+        bt.tick(1000);
+        assert(bt.find(Icl, 2000000, tailAt) >= 0 && !bt.m.computerPort(bt.f));
+
+        // Genuine Type-C unplug during active delivery cancels vooc_online_keep immediately once pumps close.
+        Sim u; u.brick(); u.tick(1000);
+        u.f.pump.responded = u.f.pump.delivering = u.f.pump.needsBuckOff = true; u.tick(1000);
+        const size_t unplugAt = u.mark();
+        u.f.usb.online = false; u.f.usb.vbusUV = 0; u.f.port.connected = false;
+        u.tick(200);   // withdraw -> pump stops in Sim::step()
+        u.tick(200);   // 400 ms total << 3000 ms: immediately offline and ICL released
+        assert(!u.m.online && !u.m.supply.pump.evidence && u.find(Icl, 0xffffffffu, unplugAt) >= 0);
+
+        // Genuine Type-C unplug during buck tail drops online in 0 ms (first decision) even if cid lingered.
+        Sim ut; ut.brick(); ut.tail(); ut.tick(500);
+        ut.f.usb.cidKnown = true; ut.f.usb.cid = 1;
+        ut.f.usb.online = false; ut.f.usb.vbusUV = 400000; ut.f.port.connected = false;
+        ut.tick(100);
+        assert(!ut.m.online && !ut.m.supply.pump.tail && !ut.m.supply.pump.evidence);
     }
     { // Unknown or Type-C current without PD: one try once BC1.2 detection is over, none after no answer.
       // A computer port named after a moment of unknown type is never tried.

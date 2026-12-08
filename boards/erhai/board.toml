@@ -89,6 +89,11 @@ vendor_id = 0x610
 product_id = 0x8750
 scales_percent = [150, 175, 200, 225, 250]
 
+# Linux sm8750-erhai.dts pinctrl@f100000: gpio-reserved-ranges = <36 4>, <74 1>;
+# GPIO48..51 are HLOS Touch SPI4 (MISO, MOSI, CLK, CS), not TrustZone-reserved.
+[tlmm]
+reserved_ranges = [[36, 4], [74, 1]]
+
 # Linux sm8750-erhai.dts at 658c139dd9f3f51acd019545febb65f7a7956be2.
 [wifi]
 wlan_en = 16
@@ -510,6 +515,11 @@ memory = "paged"
 # about half of this board's 15144 MiB, and the first figure to revisit with measured desktop peaks.
 mapped_cap_mib = 7168
 render_reserve_mib = 1536
+# GPU idle power management (piano-gpu-idle, piano-gpu-idle-ddr): mode 2 enables GMU slumber and drops
+# host DDR/CX/MX votes when idle. The 3392x2400@120 Hz dual-DSI panel needs a minimum DDR floor of level 8
+# while lit to avoid DPU scanout underruns; the driver's default slumber and rail floor (0x140) apply.
+idle_mode = 2
+idle_ddr_level = 8
 
 # OPD2415 (lab/opd2415) 512 GB stock geometry: OPD2415_EDL.zip:IMAGES/rawprogram0.xml,
 # super start 369388, 2859246 sectors (last 3228633); userdata starts at 3228634.

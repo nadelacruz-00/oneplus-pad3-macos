@@ -557,6 +557,25 @@ int main(int argc, char **argv) {
                (unsigned long long)back, w.m.supply.pump.backoff, w.m.supply.pump.failures,
                w.m.pumpWant.attachment - attachment, w.m.online, (unsigned long long)w.overlapMs);
     }
+    if (want("reset_sdp")) {   // Issue #105: VBUS cut 1.56 s returning reclassified as SDP (adapterType 1) re-enters SUPERVOOC.
+        World w;
+        w.delivering();
+        w.run(2000);
+        const uint32_t attachment = w.m.pumpWant.attachment;
+        const uint64_t cut = w.now;
+        w.cutUntil = w.now + 1560; w.vbusMv = 5000;
+        w.chip[0].ibusMa = w.chip[1].ibusMa = 0;
+        w.as = World::AIdle; w.armSeen = w.armGen;
+        w.adapterType = 1;   // ADSP battmgr reclassifies returning 5 V as SDP (4 W)
+        w.until([&] { return w.now > cut + 1560 && w.chip[0].on() && w.as == World::ARun; }, 40000);
+        const uint64_t back = w.now - cut;
+        report("reset_sdp", back < 10000 && w.m.supply.pump.evidence && !w.m.supply.pump.backoff &&
+               w.m.pumpWant.attachment == attachment + 1 && w.m.online && !w.overlapMs,
+               "delivering again within 10 s even after SDP reclassification, evidence kept across 1.56 s VBUS dip",
+               "delivering again %llu ms after the cut, evidence %d, backoff %d, attachment +%u, online %d, overlap %llu ms",
+               (unsigned long long)back, w.m.supply.pump.evidence, w.m.supply.pump.backoff,
+               w.m.pumpWant.attachment - attachment, w.m.online, (unsigned long long)w.overlapMs);
+    }
     if (want("slowfw")) {   // The model's refresh while rising at 1, 2 and 3 s against the pump's 4 s allow deadline.
         char got[256] = ""; size_t n = 0; bool ok = true;
         for (unsigned period : {1000u, 2000u, 3000u}) {

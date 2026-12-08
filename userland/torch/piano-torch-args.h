@@ -48,4 +48,12 @@ static inline bool parse_arguments(int argc, char *const argv[], struct argument
   return true;
 }
 
+static inline const char *torch_program_name(const char *argv0)
+{
+  if (!argv0 || !argv0[0]) return "erhai-torch";
+  const char *slash = strrchr(argv0, '/');
+  const char *base = slash ? slash + 1 : argv0;
+  return base[0] ? base : "erhai-torch";
+}
+
 #endif

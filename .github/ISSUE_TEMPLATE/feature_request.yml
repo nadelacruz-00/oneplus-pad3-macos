@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: 功能与硬件适配建议 / Feature & Capability Request
+description: 建议新增硬件子系统支持、macOS 原生特性适配或开发工具改进（非故障报告）/ Propose support for an unimplemented hardware feature, macOS capability, or tooling improvement
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先查看 [README 支持状态与后续计划](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/README.md#支持状态) 以及开放的 [Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues)，确认该项尚未在路线图或既有讨论中跟踪。若你准备亲自编写代码实现该功能，请改用 **架构与设计提案 (RFC)** 模板。
+        Check the [README Support Status & Roadmap](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/README.en.md#status) and open [Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) first. If you plan to implement it yourself, open an **Architecture & Design Proposal (RFC)** instead.
+  - type: dropdown
+    id: category
+    attributes:
+      label: 能力所属领域 / Capability Domain
+      options:
+        - 硬件外设与传感器驱动 / Hardware Peripheral & Sensor Driver
+        - 图形、显示与多媒体加速 / Graphics, Display & Media Acceleration
+        - 电源管理、快充协议与待机续航 / Power, Fast Charging & Standby
+        - macOS 系统服务与生态特性（如 Apple ID / 接力）/ macOS System Services & Ecosystem
+        - 多系统启动、安装器与多存储规格（如 256 GB）/ Boot, Installer & Storage SKUs
+        - 构建工具链、测试基建与文档 / Build System, Test Infrastructure & Docs
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 目标场景与预期体验 / Use Case & Target Behavior
+      description: 说明希望支持的具体能力、实际使用场景，以及在真 Mac 或同机原厂 Android / Ubuntu 下的对应表现 / Describe the capability, user workflow, and how it behaves on a real Mac or stock OS / Ubuntu
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: 已知技术线索或参照（可选）/ Technical Context or Prior Art (Optional)
+      description: 若掌握同机型 `linux-sm8750` 驱动、设备树节点、寄存器/日志线索或同芯片开源实现，请在此附链接与许可信息 / Relevant `linux-sm8750` drivers, DT nodes, logs, or open-source references with license details
+  - type: checkboxes
+    id: check
+    attributes:
+      label: 重复性与合规确认 / Deduplication & Compliance
+      options:
+        - label: 我已检索现有 Issues 与 README 路线图，且内容不含 Apple 专有二进制或设备私有标识 / I searched existing Issues and the README roadmap, and included no Apple binaries or private device identifiers
+          required: true

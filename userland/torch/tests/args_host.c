@@ -55,5 +55,14 @@ int main(void)
   assert(!parse_arguments(4, (char *[]){"piano-torch", "on", "50", ""}, &args));
   assert(!parse_arguments(4, (char *[]){"piano-torch", "on", "50", "-1"}, &args));
   assert(!parse_arguments(4, (char *[]){"piano-torch", "on", "50", "9999999999999s"}, &args));
+  assert(parse_arguments(1, (char *[]){"erhai-torch"}, &args) && args.command == STATUS);
+  assert(parse_arguments(2, (char *[]){"erhai-torch", "on"}, &args) && args.command == ON && args.ma == -1);
+  assert(parse_arguments(2, (char *[]){"erhai-torch", "off"}, &args) && args.command == OFF && args.ma == 0);
+  assert(strcmp(torch_program_name("erhai-torch"), "erhai-torch") == 0);
+  assert(strcmp(torch_program_name("/usr/local/bin/erhai-torch"), "erhai-torch") == 0);
+  assert(strcmp(torch_program_name("/opt/erhai/bin/piano-torch"), "piano-torch") == 0);
+  assert(strcmp(torch_program_name(NULL), "erhai-torch") == 0);
+  assert(strcmp(torch_program_name(""), "erhai-torch") == 0);
+  assert(strcmp(torch_program_name("/"), "erhai-torch") == 0);
   return 0;
 }

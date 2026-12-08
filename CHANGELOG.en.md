@@ -3,6 +3,28 @@
 
 [中文](CHANGELOG.md)
 
+## 0.6.3
+
+2026-12-08
+
+An emergency hotfix and status-bar release: fixes the `0.6.2` regression that polled physical low level on NT36536's falling-edge `GPIO162` interrupt line, causing dead touch after boot and a 100% CPU core spin (#119, #122); redesigns `ErhaiStatus` with a Control Center Bento popover and live network throughput; and fixes interface packet/RX-byte counters under macOS 27 `Skywalk`. Upgrading from `0.6.0`, `0.6.1` or `0.6.2` only updates the boot files on the ESP.
+
+- **Emergency fix — Touch and idle CPU**: `0.6.2` polled `GPIO162`'s physical pin level in `ErhaiTouch`'s wake state machine and worker wait loop, whereas the OnePlus Pad 2 Pro routes NT36536 as `IRQ_TYPE_EDGE_FALLING` with `bias-disable` whose idle pin state rests low. This trapped the worker in an unarmed bit-banged SPI4 polling storm, breaking touch input after boot while saturating a CPU core at idle. `ErhaiTouch` now removes level polling completely, relies solely on TLMM `INTR_RAW_STATUS_EN` falling-edge hardware latching, restores untimed interrupt blocking when idle while preserving post-wake cascade SRAM reload and `GPIO48..51` unblocking (#106), gates synthetic `erhai_touch_inject` on an armed hardware IRQ, and exposes IRQ arm/latch/edge telemetry in `sysctl machdep.erhai_touch_native`. Thanks to `minjeg` (#119 bisection) and `Gydio` (#122).
+- **Menu bar and network statistics**: redesigned `ErhaiStatus` with a compact Retina two-line menu bar (`yzddmr6` pill, live `↑/↓` network speed, CPU, memory, and power/battery), a Control Center Bento popover with 30-second sparklines and inline item/interval customization, and fixed `PianoWifiEthernet` / `PianoUsbNet` interface packet and RX-byte accounting under macOS 27 `IFCAP_SKYWALK`.
+
+## 0.6.2
+
+2026-12-08
+
+A fix and performance release: completes the 120 Hz `swap_wait` swapchain timeline contract to lift the 30 fps compositing fallback lock; introduces an 80–102 °C four-stage proportional closed-loop thermal envelope, runqueue-continuous DVFS scheduling and live `ProcessInfo.thermalState` bridging; fixes display-off SUPERVOOC wattage drop and post-wake NT36536 touch loss; and lands an `O(N)` GPU paged-VM alias index, a render-server cross-flip `IOSurface` import cache, hardened fence/Turnip/Metal error contracts and macOS 27.3 kernel syscall ABI fixes. Upgrading from 0.6.0 or 0.6.1 only updates the boot files on the ESP.
+
+- **Display and 120 Hz compositing**: fixed `NativeGopDisplay::swap_wait` returning `kIOReturnBusy` (`0xe00002d5`) across CoreAnimation triple-buffered swapchains and non-zero SkyLight option flags, and fixed the macOS 27.3 `IOMFBSwapRec` `swapID` offset in `swap_submit`, adding wrap-safe timeline retirement and aborted-swap reconciliation so animations no longer fall back to 30 fps (#91).
+- **Thermal control and CPU DVFS**: replaced the single 118 °C cliff threshold with an 80 / 88 / 95 / 102 °C four-stage hysteresis-backed proportional ceiling (keeping the full 4.32 GHz / 3.53 GHz hardware ceiling uncapped below 80 °C), bridged `IOPMrootDomain` and an event-driven `erhai-thermald` daemon to update `ProcessInfo.thermalState` (#92), and preserved per-CPU runqueue utilization across context switches with an interactive ~1.69 GHz activity floor strictly subordinate to the thermal ceiling.
+- **Fast charging, power and Type-C**: held a 44 µs CPU idle exit-latency vote, uncoalesced high-urgency deadlines and `GPIO163` PDC wake during active SUPERVOOC sessions together with a 3-second VBUS-dip online retention window (cancelled immediately on physical unplug), fixing SUPERVOOC dropping from 45 W to 4 W after the screen turns off (#105); exported thread-safe WCD939x-USBSS DisplayPort Alt-Mode switching from `ErhaiPump` (PR #46, by bigshezhang).
+- **Touch and Bluetooth**: `ErhaiTouch` now follows display power transitions, reloads master+slave NT36536 cascade SRAM after the 500 ms TDDI settle window on wake, drains active-low `GPIO162` frames and reads board-specific TLMM reserved ranges so `GPIO48..51` (`SPI4`) is unblocked (#106); the Bluetooth H4 shim adds HFP/eSCO HCI-over-UART routing, controller SCO MTU bounds and Broadcom WBS VSC handling (PR #56, by bigshezhang).
+- **Graphics, video and kernel ABI**: replaced the `O(total_spans)` GPU paged-VM alias scan with an `O(N)` per-PFN index, cutting desktop import cost to ~0.055 µs/page (PR #110, by wuyi-levard); retained orphaned render-server `IOSurface` imports across swapchain flips (capped at 256 MiB / 64 entries and wired to `gpu-reclaim`) to avoid per-frame `BoImport`/`BoFree` churn in `WindowServer` (PR #111, by wuyi-levard); enabled Adreno 830 `idle mode 2` with `idle_ddr_level = 8` by default (PR #81, by bigshezhang); hardened 32-bit fence rollover, Turnip staged capacity recovery and failed command-buffer signal completion; admitted H.264 streams with `gaps_in_frame_num_value_allowed_flag=1` on the Iris VPU (PR #109, by EnglandLobster); and fixed macOS 27.3 `pipe2`, `FD_CLOFORK`, `fchflagsat`, `fsctlat`, PMIC RTC carry retries and orderly reboot restart reasons.
+- **Boot, tools and build system**: matched the RAM installer serial port by tablet serial on macOS hosts (PR #108, by EnglandLobster); cleaned retired coexistence launcher files and diverted legacy `boot_a`-overwriting icons in Ubuntu's `boot-switch` installer; added the `erhai-torch` CLI alias; decoupled per-driver build cache keys and incremental kernel header refreshes, and structured Issue/PR templates and `tools/pr-check` architectural invariants.
+
 ## 0.6.1
 
 2026-12-07

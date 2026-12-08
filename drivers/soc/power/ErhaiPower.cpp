@@ -16,6 +16,7 @@
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 
 namespace erhaipower {
@@ -706,13 +707,21 @@ static void worker(void *, wait_result_t) {
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != PianoContractIdle ? 100 : 1000;
-            // A pump session's refresh comes on time.
-            if (ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running) &&
-                session.refresh > now && session.refresh - now < delay)
+            const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
+            // A pump session's refresh comes on time, without DarkWake timer coalescing (timer_call.c).
+            if (pumping && session.refresh > now && session.refresh - now < delay)
                 delay = unsigned(session.refresh - now);
             uint64_t sleepStart = uptimeMs();
             clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
-            IOLockSleepDeadline(runtime.lock, &runtime.wake, deadline, THREAD_UNINT);
+            if (pumping) {
+                assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&runtime.wake), THREAD_UNINT,
+                                                 TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+                IOLockUnlock(runtime.lock);
+                thread_block(THREAD_CONTINUE_NULL);
+                IOLockLock(runtime.lock);
+            } else {
+                IOLockSleepDeadline(runtime.lock, &runtime.wake, deadline, THREAD_UNINT);
+            }
             uint64_t wokeAt = uptimeMs();
             if (wokeAt > sleepStart + delay + 1500) {
                 // mach_absolute_time advances across s2idle retention; shift active

@@ -1,0 +1,693 @@
+SPDX-License-Identifier: MIT
+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 1bcbbfaa tooling/metal/turnip-a830/mesa/0012-turnip-darwin-capacity-recovery.patch
+
+Unify VA, BoAlloc, BoImport and BoMap capacity exhaustion into staged
+deterministic recovery (local cache drain, synchronous local retirement fence
+wait, then bounded peer reclaim only for shared kernel memory/resources) with
+no global cooldown lockout or heap retries, use wait-free CAS for heap budget
+admission, and fix failure pointer and lazy initialization atomicity races.
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 0ed576e..da93a39 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3620,27 +3620,48 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+ /* iPadOS has no Khronos loader: a consumer that opens a loader by path (the metal2vulkan runtime behind the native Metal device) opens this
+  * library and looks up the loader's name. Turnip is the only driver there, so the loader's entry is the driver's own. */
+ PUBLIC
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ vkGetInstanceProcAddr(VkInstance instance, const char *pName)
+ {
+    return tu_GetInstanceProcAddr(instance, pName);
+ }
+ #endif
+ 
++static bool
++tu_heap_budget_try_add(struct vk_memory_budget *budget, uint64_t size,
++                       uint64_t heap_size)
++{
++   uint64_t old = p_atomic_read(&budget->heap_used[0]);
++   for (;;) {
++      if (size > heap_size || old > heap_size - size)
++         return false;
++      uint64_t cur = p_atomic_cmpxchg(&budget->heap_used[0], old, old + size);
++      if (cur == old)
++         return true;
++      old = cur;
++   }
++}
++
+ static VkResult
+ tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
+ {
+    struct tu_memory_heap *mem_heap = &dev->physical_device->heap;
+-   if (!vk_memory_budget_try_add(dev->physical_device->memory_budget, 0,
+-                                 bo->size, mem_heap->size)) {
++   if (!tu_heap_budget_try_add(dev->physical_device->memory_budget,
++                               bo->size, mem_heap->size)) {
+       tu_bo_finish(dev, bo);
++#ifdef TU_HAS_DARWIN
++      if (dev->darwin_retire)
++         return tu_darwin_capacity_result(
++            dev, vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                           "Out of heap memory"));
++#endif
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                        "Out of heap memory");
+    }
+    return VK_SUCCESS;
+ }
+ 
+ static VkResult
+ _tu_init_memory(struct tu_device *device,
+                 struct tu_device_memory *mem,
+                 VkMemoryPropertyFlags mem_property,
+@@ -3694,23 +3715,24 @@ tu_create_memory(struct tu_device *device,
+    VkResult result = _tu_init_memory(device, mem, mem_property, alloc_flags,
+                                      size, 0, 0, name);
+ 
+    if (result != VK_SUCCESS) {
+       vk_object_free(&device->vk, NULL, mem);
+       return result;
+    }
+ 
+    if (!mem->lazy) {
+       result = tu_add_to_heap(device, mem->bo);
+-      mem->iova = mem->bo->iova;
+-
+-      if (result != VK_SUCCESS) {
++      if (result == VK_SUCCESS) {
++         mem->iova = mem->bo->iova;
++      } else {
++         mem->bo = NULL;
+          vk_object_free(&device->vk, NULL, mem);
+          return result;
+       }
+    }
+ 
+    *mem_out = mem;
+    return VK_SUCCESS;
+ }
+ 
+ static struct tu_device_memory *
+@@ -3903,21 +3925,24 @@ tu_AllocateMemory(VkDevice _device,
+          device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
+ 
+       result = _tu_init_memory(device, mem, mem_property, alloc_flags,
+                                pAllocateInfo->allocationSize, alignment,
+                                client_address,
+                                name);
+    }
+ 
+    if (result == VK_SUCCESS && !mem->lazy) {
+       result = tu_add_to_heap(device, mem->bo);
+-      mem->iova = mem->bo->iova;
++      if (result == VK_SUCCESS)
++         mem->iova = mem->bo->iova;
++      else
++         mem->bo = NULL;
+    }
+ 
+    if (result != VK_SUCCESS) {
+       vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+       tu_memory_emit_report(device, /* mem */ NULL, pAllocateInfo, result);
+       return result;
+    }
+ 
+    const VkMemoryDedicatedAllocateInfo *dedicate_info =
+       vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+@@ -3985,49 +4010,49 @@ tu_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
+    pMemoryHostPointerProperties->memoryTypeBits = device->physical_device->has_cached_coherent_memory ? 3u : 1u;
+    return VK_SUCCESS;
+ }
+ 
+ VkResult
+ tu_allocate_lazy_memory(struct tu_device *dev,
+                         struct tu_device_memory *mem)
+ {
+    assert(mem->lazy);
+ 
+-   if (mem->lazy_initialized) {
++   if (p_atomic_read(&mem->lazy_initialized)) {
+       if (mem->bo)
+          return VK_SUCCESS;
+       else
+          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
+    VkResult result = VK_SUCCESS;
+    mtx_lock(&mem->lazy_mutex);
+-   if (!mem->lazy_initialized) {
++   if (!p_atomic_read(&mem->lazy_initialized)) {
+       char name[64] = "lazy vkAlloc()";
+       if (dev->bo_sizes)
+          snprintf(name, ARRAY_SIZE(name), "lazy vkAlloc(%ldkb)",
+                   static_cast<long>(DIV_ROUND_UP(mem->size, 1024)));
+       result =
+          tu_bo_init_new_explicit_iova(dev, &mem->vk.base,
+                                       &mem->bo, mem->size, 0, 0, 0,
+                                       TU_BO_ALLOC_NO_FLAGS,
+                                       &mem->lazy_vma, name);
+-      mem->lazy_initialized = true;
+ 
+       if (result == VK_SUCCESS) {
+          result = tu_add_to_heap(dev, mem->bo);
+ 
+          if (result != VK_SUCCESS) {
+-            tu_bo_finish(dev, mem->bo);
++            /* tu_add_to_heap already finishes a refused BO. */
+             mem->bo = NULL;
+          }
+       }
++      p_atomic_set(&mem->lazy_initialized, true);
+    }
+    mtx_unlock(&mem->lazy_mutex);
+ 
+    /* Fail if another thread won the race and failed to allocate a BO */
+    if (result == VK_SUCCESS && !mem->bo) {
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
+    return result;
+ }
+@@ -4131,21 +4156,22 @@ tu_InvalidateMappedMemoryRanges(VkDevice _device,
+    return sync_cache(_device, TU_MEM_SYNC_CACHE_FROM_GPU, memoryRangeCount,
+                      pMemoryRanges);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ tu_GetDeviceMemoryCommitment(VkDevice device,
+                              VkDeviceMemory _memory,
+                              VkDeviceSize *pCommittedMemoryInBytes)
+ {
+    VK_FROM_HANDLE(tu_device_memory, memory, _memory);
+-   *pCommittedMemoryInBytes = memory->lazy_initialized ? memory->size : 0;
++   *pCommittedMemoryInBytes =
++      (p_atomic_read(&memory->lazy_initialized) && memory->bo) ? memory->size : 0;
+ }
+ 
+ static VkResult
+ tu_get_msrtss_temporary(struct tu_device *dev,
+                         struct tu_device_memory **mem_out,
+                         uint64_t size, bool depth)
+ {
+    struct tu_device_memory **msrtss_temporary =
+       depth ? &dev->msrtss_depth_temporary : &dev->msrtss_color_temporary;
+ 
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 28556cc..7effc0e 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -318,6 +318,12 @@ tu_drm_device_init(struct tu_device *dev);
+ void
+ tu_drm_device_finish(struct tu_device *dev);
+ 
++#ifdef TU_HAS_DARWIN
++/* Capacity recovery is called only after the failed operation releases its locks.
++ * It never evicts live resources or bypasses a native retirement/lease gate. */
++VkResult tu_darwin_capacity_result(struct tu_device *dev, VkResult result);
++#endif
++
+ int
+ tu_device_get_gpu_timestamp(struct tu_device *dev,
+                             uint64_t *ts);
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 2bef446..ccc0737 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -862,7 +862,7 @@ darwin_cache_log(struct darwin_retire_state *retire)
+            (unsigned long long)st->small_evictions);
+    fprintf(stderr, "NativeAdreno BO cache: %llu given back after the age, %llu idle trims, %llu reclaims asked, %llu answered, %llu "
+            "BoAlloc waits for memory, %llu of them made it\n", (unsigned long long)st->aged, (unsigned long long)st->trims,
+-           (unsigned long long)st->reclaims_asked, (unsigned long long)st->reclaims_seen, (unsigned long long)st->retries,
++           (unsigned long long)p_atomic_read(&st->reclaims_asked), (unsigned long long)st->reclaims_seen, (unsigned long long)st->retries,
+            (unsigned long long)st->retry_wins);
+ }
+ 
+@@ -979,7 +979,8 @@ darwin_cache_flush(struct tu_device *dev, struct darwin_retire_state *retire)
+ {
+    bool any = retire->cache_count != 0;
+    for (unsigned i = retire->cache_count; i-- > 0;)
+-      darwin_cache_evict(dev, retire, i);
++      if (darwin_cache_evict(dev, retire, i) != VK_SUCCESS && retire->failure != VK_SUCCESS)
++         break;
+    if (any)
+       ++retire->cache_stats.flushes;
+    return any;
+@@ -1061,7 +1062,7 @@ darwin_ask_reclaim(struct darwin_retire_state *retire)
+    if (then && now - then < 50000000ull)
+       return;
+    p_atomic_set(&last, now);
+-   ++retire->cache_stats.reclaims_asked;
++   p_atomic_inc(&retire->cache_stats.reclaims_asked);
+    notify_post(DARWIN_RECLAIM_NOTIFICATION);
+ }
+ 
+@@ -1187,38 +1188,252 @@ darwin_collect_retired(struct tu_device *dev)
+    return result;
+ }
+ 
+-/* 0009: a BoAlloc that found no memory (darwin_bo_init) waits for the other GPU processes' caches: the first wait asks them for it
+- * (darwin_ask_reclaim), each one reaps this process's own freed BOs. False: give up (five waits, or a whole series failed less than a
+- * second ago). */
+-static uint64_t darwin_retry_failed_ns;   /* when the last whole series failed; 0 after one that succeeded */
++/* Staged deterministic capacity recovery across VA, BoAlloc, BoImport and BoMap (no global failure cooldown). */
++static void
++darwin_capacity_snapshot(struct tu_device *dev, const char *stage, uint64_t bytes)
++{
++   static const char *stages[] = {"iova", "alloc", "import", "map", "sparse-iova"};
++   static uint64_t failures[ARRAY_SIZE(stages) + 1];
++   unsigned index = 0;
++   while (index < ARRAY_SIZE(stages) && strcmp(stage, stages[index]))
++      ++index;
++   const uint64_t n = p_atomic_inc_return(&failures[index]);
++   uint64_t mark = 1;
++   while (mark < n && mark <= UINT64_MAX / 10)
++      mark *= 10;
++   if (mark != n)
++      return;
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   pthread_mutex_lock(&retire->lock);
++   pthread_mutex_lock(&darwin_va_lock);
++   const uint64_t used = darwin_conn_va.used, holes = darwin_conn_va.holes;
++   struct rb_node *last = rb_tree_last(&darwin_conn_va.size);
++   const uint64_t largest = last ? rb_node_data(struct darwin_va_hole, last, by_size)->size : 0;
++   pthread_mutex_unlock(&darwin_va_lock);
++   const uint64_t cached = retire->cache_bytes, pending = retire->count;
++   const VkResult failure = retire->failure;
++   pthread_mutex_unlock(&retire->lock);
++   mesa_loge("NativeAdreno capacity: pid=%d stage=%s state=post-rollback request=%llu va=%llu/%llu largest=%llu holes=%llu "
++             "heap=%llu/%llu cached=%llu pending=%llu failure=%d count=%llu",
++             getpid(), stage, (unsigned long long)bytes, (unsigned long long)used,
++             (unsigned long long)dev->physical_device->va_size, (unsigned long long)largest,
++             (unsigned long long)holes, (unsigned long long)vk_memory_budget_used(dev->physical_device->memory_budget, 0),
++             (unsigned long long)dev->physical_device->heap.size, (unsigned long long)cached,
++             (unsigned long long)pending, failure, (unsigned long long)n);
++}
++
++static VkResult
++darwin_reap_and_flush_one(struct tu_device *d, struct darwin_retire_state *r, bool *reclaimed)
++{
++   pthread_mutex_lock(&r->lock);
++   pthread_mutex_lock(&darwin_va_lock);
++   const uint64_t before_va = darwin_conn_va.used;
++   pthread_mutex_unlock(&darwin_va_lock);
++   const unsigned before_held = r->count + r->cache_count;
++
++   VkResult collected = darwin_reap_locked(d, r);
++   if (collected == VK_SUCCESS)
++      darwin_cache_flush(d, r);
++
++   pthread_mutex_lock(&darwin_va_lock);
++   const uint64_t after_va = darwin_conn_va.used;
++   pthread_mutex_unlock(&darwin_va_lock);
++   const unsigned after_held = r->count + r->cache_count;
++
++   if (after_va < before_va || after_held < before_held)
++      *reclaimed = true;
++
++   if (collected != VK_SUCCESS && r->failure == VK_SUCCESS)
++      r->failure = collected;
++   collected = r->failure != VK_SUCCESS ? r->failure : collected;
++   pthread_mutex_unlock(&r->lock);
++   return collected;
++}
++
++static VkResult
++darwin_drain_local_caches(struct tu_device *dev, struct darwin_retire_state *retire, bool *reclaimed)
++{
++   VkResult collected = darwin_reap_and_flush_one(dev, retire, reclaimed);
++   if (collected != VK_SUCCESS)
++      return collected;
++   pthread_mutex_lock(&darwin_devices_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(darwin_devices); ++i) {
++      struct darwin_retire_state *other = darwin_devices[i];
++      if (!other || other == retire)
++         continue;
++      VkResult r = darwin_reap_and_flush_one(other->dev, other, reclaimed);
++      if (r != VK_SUCCESS && collected == VK_SUCCESS)
++         collected = r;
++   }
++   pthread_mutex_unlock(&darwin_devices_lock);
++   return collected;
++}
++
++static void
++darwin_newest_retire_fence_locked(const struct darwin_retire_state *r, bool *found, uint32_t *newest)
++{
++   for (unsigned i = 0; i < r->count; ++i) {
++      const struct darwin_retired_bo *bo = &r->entries[(r->head + i) % r->capacity];
++      if (!bo->fence)
++         continue;
++      if (!*found || (uint32_t)(*newest - bo->fence) >= 0x40000000u ||
++          (int32_t)(bo->fence - *newest) > 0) {
++         *newest = bo->fence;
++         *found = true;
++      }
++   }
++}
++
++static VkResult
++darwin_wait_local_retirement(struct tu_device *dev, struct darwin_retire_state *retire, bool *reclaimed)
++{
++   bool found = false;
++   uint32_t wait_fence = 0;
++
++   pthread_mutex_lock(&retire->lock);
++   darwin_newest_retire_fence_locked(retire, &found, &wait_fence);
++   pthread_mutex_unlock(&retire->lock);
++
++   pthread_mutex_lock(&darwin_devices_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(darwin_devices); ++i) {
++      struct darwin_retire_state *other = darwin_devices[i];
++      if (!other || other == retire)
++         continue;
++      pthread_mutex_lock(&other->lock);
++      darwin_newest_retire_fence_locked(other, &found, &wait_fence);
++      pthread_mutex_unlock(&other->lock);
++   }
++   pthread_mutex_unlock(&darwin_devices_lock);
++
++   if (!found)
++      return VK_SUCCESS;
++
++   /* Bounded 5 s kernel fence wait matching darwin_release_all; hangcheck terminates a wedged ring sooner. */
++   VkResult wr = dw_wait_fence_raw(dev, wait_fence, os_time_get_nano() + 5000000000ull);
++   if (wr != VK_SUCCESS && wr != VK_TIMEOUT) {
++      pthread_mutex_lock(&retire->lock);
++      if (retire->failure == VK_SUCCESS)
++         retire->failure = wr;
++      pthread_mutex_unlock(&retire->lock);
++      return wr;
++   }
++   return darwin_drain_local_caches(dev, retire, reclaimed);
++}
++
+ static bool
+-darwin_retry_wait(struct darwin_retire_state *retire, unsigned retries)
++darwin_capacity_retry_staged(struct tu_device *dev, const char *stage, uint64_t bytes,
++                             unsigned retries, unsigned *ipc_waits)
+ {
+-   if (retries >= 5)
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   if (!retire || retries >= 8)
++      return false;
++   if (!retries)
++      darwin_capacity_snapshot(dev, stage, bytes);
++
++   const bool local_only = !strcmp(stage, "iova") || !strcmp(stage, "sparse-iova");
++
++   /* Tier 1: drain this process's completed retire queue and BO caches with zero sleep and zero IPC. */
++   bool reclaimed = false;
++   VkResult collected = darwin_drain_local_caches(dev, retire, &reclaimed);
++   if (collected != VK_SUCCESS)
+       return false;
+-   if (!retries) {
+-      const uint64_t failed = p_atomic_read(&darwin_retry_failed_ns);
+-      if (failed && os_time_get_nano() - failed < 1000000000ull)
+-         return false;
+-      darwin_ask_reclaim(retire);
++   if (reclaimed) {
++      pthread_mutex_lock(&retire->lock);
++      ++retire->cache_stats.retries;
++      pthread_mutex_unlock(&retire->lock);
++      return true;
+    }
+-   usleep(4000u << retries);
++
++   /* Tier 2: synchronously wait on this process's in-flight retirement fences and reclaim immediately. */
++   collected = darwin_wait_local_retirement(dev, retire, &reclaimed);
++   if (collected != VK_SUCCESS)
++      return false;
++   if (reclaimed) {
++      pthread_mutex_lock(&retire->lock);
++      ++retire->cache_stats.retries;
++      pthread_mutex_unlock(&retire->lock);
++      return true;
++   }
++
++   /* Connection-private IOVA cannot be freed by other processes; stop immediately once local BOs are drained. */
++   if (local_only)
++      return false;
++
++   /* Tier 3: local caches and retiring BOs are empty; notify peer GPU processes via darwin_ask_reclaim (at most 3 waits). */
++   const unsigned wait_idx = ipc_waits ? *ipc_waits : retries;
++   if (wait_idx >= 3)
++      return false;
++   if (ipc_waits)
++      ++(*ipc_waits);
++   darwin_ask_reclaim(retire);
++   usleep(4000u << wait_idx);
+    pthread_mutex_lock(&retire->lock);
+    ++retire->cache_stats.retries;
+-   if (darwin_reap_locked(retire->dev, retire) == VK_SUCCESS)
+-      darwin_cache_trim(retire->dev, retire);
+    pthread_mutex_unlock(&retire->lock);
+-   return true;
++   bool after_ipc = false;
++   return darwin_drain_local_caches(dev, retire, &after_ipc) == VK_SUCCESS;
++}
++
++VkResult
++tu_darwin_capacity_result(struct tu_device *dev, VkResult result)
++{
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   if (!retire)
++      return result;
++   pthread_mutex_lock(&retire->lock);
++   if (retire->failure != VK_SUCCESS)
++      result = retire->failure;
++   pthread_mutex_unlock(&retire->lock);
++   return result;
++}
++
++extern "C" __attribute__((visibility("default"))) bool tu_darwin_capacity_counts(uint64_t out[14]);
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_capacity_counts(uint64_t out[14])
++{
++   if (!out)
++      return false;
++   memset(out, 0, 14 * sizeof(*out));
++   pthread_mutex_lock(&darwin_devices_lock);
++   struct darwin_retire_state *retire = NULL;
++   for (unsigned i = 0; i < ARRAY_SIZE(darwin_devices); ++i)
++      if (darwin_devices[i]) {
++         retire = darwin_devices[i];
++         break;
++      }
++   if (retire) {
++      struct tu_device *dev = retire->dev;
++      pthread_mutex_lock(&retire->lock);
++      pthread_mutex_lock(&darwin_va_lock);
++      out[0] = darwin_conn_va.used;
++      out[1] = dev->physical_device->va_size;
++      struct rb_node *last = rb_tree_last(&darwin_conn_va.size);
++      out[2] = last ? rb_node_data(struct darwin_va_hole, last, by_size)->size : 0;
++      out[3] = darwin_conn_va.holes;
++      pthread_mutex_unlock(&darwin_va_lock);
++      out[4] = vk_memory_budget_used(dev->physical_device->memory_budget, 0);
++      out[5] = dev->physical_device->heap.size;
++      out[6] = retire->cache_bytes;
++      out[7] = retire->count;
++      out[8] = retire->cache_stats.retries;
++      out[9] = retire->cache_stats.retry_wins;
++      out[10] = p_atomic_read(&retire->cache_stats.reclaims_asked);
++      out[11] = retire->cache_stats.reclaims_seen;
++      out[12] = retire->failure;
++      out[13] = 1;
++      pthread_mutex_unlock(&retire->lock);
++   }
++   pthread_mutex_unlock(&darwin_devices_lock);
++   return retire != NULL;
+ }
+ 
+-/* 0009: the series' outcome, on stderr the first time and then every 10th, 100th, ... of each. */
+ static void
+-darwin_retry_done(struct darwin_retire_state *retire, unsigned retries, bool made)
++darwin_capacity_done(struct tu_device *dev, unsigned retries, bool made)
+ {
+    if (!retries)
+       return;
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    static uint64_t outcomes[2];
+-   p_atomic_set(&darwin_retry_failed_ns, made ? 0 : os_time_get_nano());
+    if (made) {
+       pthread_mutex_lock(&retire->lock);
+       ++retire->cache_stats.retry_wins;
+@@ -1229,9 +1444,9 @@ darwin_retry_done(struct darwin_retire_state *retire, unsigned retries, bool mad
+    while (mark < n)
+       mark *= 10;
+    if (mark == n)
+-      mesa_loge("NativeAdreno: a BoAlloc found no memory; every GPU process was asked for its cached BOs; %s after %u wait%s "
+-                "(%llu time%s)", made ? "made" : "still none", retries, retries == 1 ? "" : "s", (unsigned long long)n,
+-                n == 1 ? "" : "s");
++      mesa_loge("NativeAdreno: capacity recovery %s after %u attempt%s (%llu time%s)",
++                made ? "succeeded" : "exhausted", retries, retries == 1 ? "" : "s",
++                (unsigned long long)n, n == 1 ? "" : "s");
+ }
+ 
+ static VkResult
+@@ -1388,23 +1603,22 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+       }
+    }
+ 
+-   unsigned retries = 0;   /* 0009 */
+-   for (bool flushed = false; !reused;) {
++   unsigned retries = 0, ipc_waits = 0;
++   for (; !reused;) {
+       VkResult result = VK_SUCCESS;
+       if (lazy_vma)
+          iova = lazy_vma->msm.iova;
+       else
+          result = darwin_allocate_iova(dev, alloc_size, client_iova, flags, &iova);
+-      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !flushed) {
+-         flushed = true;
+-         pthread_mutex_lock(&retire->lock);
+-         bool any = darwin_cache_flush(dev, retire);
+-         pthread_mutex_unlock(&retire->lock);
+-         if (any)
++      if (result != VK_SUCCESS) {
++         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
++             darwin_capacity_retry_staged(dev, "iova", alloc_size, retries, &ipc_waits)) {
++            ++retries;
+             continue;
++         }
++         darwin_capacity_done(dev, retries, false);
++         return tu_darwin_capacity_result(dev, result);
+       }
+-      if (result != VK_SUCCESS)
+-         return result;
+ 
+       NativeAdrenoAbiBoAlloc alloc = {.bytes = alloc_size, .align_log2 = 12, .contiguous = 0};
+       NativeAdrenoAbiBoAllocReply reply = {};
+@@ -1412,25 +1626,14 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+       if (kr != KERN_SUCCESS) {
+          if (!lazy_vma)
+             darwin_free_iova(dev, iova, alloc_size);
+-         if (!flushed) {   /* the kernel pool may be held by cached BOs */
+-            flushed = true;
+-            pthread_mutex_lock(&retire->lock);
+-            bool any = darwin_cache_flush(dev, retire);
+-            pthread_mutex_unlock(&retire->lock);
+-            if (any)
+-               continue;
+-         }
+-         /* 0009: no memory even with this process's cache given back: every GPU process is asked for its cache and the BO is tried
+-          * again after 4, 8, 16, 32 and 64 ms (once a whole series failed, not again for a second: a process that cannot have memory
+-          * must not stall each allocation). */
+-         if (kr == kIOReturnNoMemory && darwin_retry_wait(retire, retries)) {
++         if ((kr == kIOReturnNoMemory || kr == kIOReturnNoResources) &&
++             darwin_capacity_retry_staged(dev, "alloc", alloc_size, retries, &ipc_waits)) {
+             ++retries;
+             continue;
+          }
+-         darwin_retry_done(retire, retries, false);
+-         return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoAlloc failed: 0x%x", kr);
++         darwin_capacity_done(dev, retries, false);
++         return tu_darwin_capacity_result(dev, vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoAlloc failed: 0x%x", kr));
+       }
+-      darwin_retry_done(retire, retries, true);
+ 
+       NativeAdrenoAbiBoMap map = {
+          .handle = reply.handle,
+@@ -1442,8 +1645,17 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+       NativeAdrenoAbiBoMapReply mapped = {};
+       kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+       if (kr != KERN_SUCCESS) {
+-         return darwin_map_failure(dev, reply.handle, iova, alloc_size, kr, !lazy_vma);
++         result = darwin_map_failure(dev, reply.handle, iova, alloc_size, kr, !lazy_vma);
++         if (result != VK_ERROR_DEVICE_LOST &&
++             (kr == kIOReturnNoMemory || kr == kIOReturnNoResources) &&
++             darwin_capacity_retry_staged(dev, "map", alloc_size, retries, &ipc_waits)) {
++            ++retries;
++            continue;
++         }
++         darwin_capacity_done(dev, retries, false);
++         return tu_darwin_capacity_result(dev, result);
+       }
++      darwin_capacity_done(dev, retries, true);
+       handle = reply.handle;
+       if (lazy_vma)   /* its address now goes with the BO (darwin_bo_finish), not with the VMA */
+          lazy_vma->msm.backs_lazy_bo = true;
+@@ -1500,23 +1712,43 @@ darwin_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer,
+    VkResult collected = darwin_collect_retired(dev);
+    if (collected != VK_SUCCESS)
+       return collected;
+-   uint64_t iova;
+-   VkResult result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+-   NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
++   uint64_t iova = 0;
++   unsigned retries = 0, ipc_waits = 0;
+    NativeAdrenoAbiBoAllocReply reply = {};
+-   kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
+-   if (kr != KERN_SUCCESS) {
+-      darwin_free_iova(dev, iova, size);
+-      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "BoImport failed: 0x%x", kr);
+-   }
+-   NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
+-   NativeAdrenoAbiBoMapReply mapped = {};
+-   kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+-   if (kr != KERN_SUCCESS) {
+-      return darwin_map_failure(dev, reply.handle, iova, size, kr);
++   for (;;) {
++      VkResult result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
++      const char *stage = "iova";
++      bool capacity = result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      if (result == VK_SUCCESS) {
++         NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
++         reply = {};
++         kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
++         if (kr != KERN_SUCCESS) {
++            darwin_free_iova(dev, iova, size);
++            capacity = kr == kIOReturnNoMemory || kr == kIOReturnNoResources;
++            stage = "import";
++            result = vk_errorf(dev, capacity ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                               "BoImport failed: 0x%x", kr);
++         } else {
++            NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
++            NativeAdrenoAbiBoMapReply mapped = {};
++            kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++            if (kr == KERN_SUCCESS) {
++               darwin_capacity_done(dev, retries, true);
++               break;
++            }
++            result = darwin_map_failure(dev, reply.handle, iova, size, kr);
++            capacity = result != VK_ERROR_DEVICE_LOST &&
++                       (kr == kIOReturnNoMemory || kr == kIOReturnNoResources);
++            stage = "map";
++         }
++      }
++      if (capacity && darwin_capacity_retry_staged(dev, stage, size, retries, &ipc_waits)) {
++         ++retries;
++         continue;
++      }
++      darwin_capacity_done(dev, retries, false);
++      return tu_darwin_capacity_result(dev, result);
+    }
+ 
+    uint32_t gem_handle = (uint32_t)reply.handle;
+@@ -2608,10 +2840,19 @@ darwin_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
+    out_vma->flags = flags;
+    out_vma->msm.size = size;
+    out_vma->msm.backs_lazy_bo = false;
+-   VkResult result = darwin_allocate_iova(dev, size, client_iova, bo_flags, &out_vma->msm.iova);
++   unsigned retries = 0, ipc_waits = 0;
++   VkResult result;
++   do {
++      result = darwin_allocate_iova(dev, size, client_iova, bo_flags, &out_vma->msm.iova);
++      if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY ||
++          !darwin_capacity_retry_staged(dev, "sparse-iova", size, retries, &ipc_waits))
++         break;
++      ++retries;
++   } while (true);
++   darwin_capacity_done(dev, retries, result == VK_SUCCESS);
+    if (result == VK_SUCCESS)
+       *out_iova = out_vma->msm.iova;
+-   return result;
++   return tu_darwin_capacity_result(dev, result);
+ }
+ 
+ static void

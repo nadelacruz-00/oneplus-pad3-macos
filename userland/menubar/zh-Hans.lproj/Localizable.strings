@@ -1,52 +1,66 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-"bar.cpu" = "CPU %@";
-"bar.memory" = "内存 %@";
+"bar.micro.cpu" = "CPU";
+"bar.micro.mem" = "内存";
+"bar.micro.charging" = "充电";
+"bar.micro.external" = "供电";
+"bar.micro.battery" = "功耗";
 
-"cpu.header" = "CPU\t%d%%";
-"cpu.headerUnknown" = "CPU\t--";
-"cpu.usage" = "用户 %d%% · 系统 %d%%";
-"cpu.cluster" = "%u 核 %.2f GHz";
-"cpu.clusterNoCount" = "%.2f GHz";
-"cpu.governor" = "调频 %@";
-"cpu.governor.boot" = "开机";
-"cpu.governor.fixed" = "固定";
-"cpu.governor.auto" = "自动";
-"cpu.load" = "负载 %.2f";
+"header.customize.tip" = "自定义菜单栏与详情面板";
+"header.more.tip" = "更多选项";
+"panel.empty.hint" = "已隐藏全部模块，点击右上角滑块开启";
 
-"mem.header" = "内存\t%@ / %@";
-"mem.detail" = "压力 %@ · 压缩 %@ · 交换 %@";
-"mem.compressed" = "压缩 %@";
+"panel.cpu.title" = "处理器";
+"panel.cpu.userSys" = "用户 %d%% · 系统 %d%%";
+
+"panel.mem.title" = "内存";
 "mem.pressure.normal" = "正常";
 "mem.pressure.warn" = "警告";
 "mem.pressure.critical" = "严重";
 
-"power.header.charging" = "电源\t充电中 %d%%";
-"power.header.full" = "电源\t已充满 %d%%";
-"power.header.external" = "电源\t已接电源 %d%%";
-"power.header.battery" = "电源\t电池供电 %d%%";
-"power.header.unavailable" = "电源\t不可用";
-"power.adapterWithWatts" = "%@ · 适配器 %u W";
-"power.input" = "输入 %.1f V · %.2f A · %.1f W";
-"power.battery" = "电池 %@%.1f W";
-"power.systemLoad" = "整机 %.1f W";
+"panel.net.title" = "实时网速";
+"panel.net.wifi" = "Wi-Fi";
+"panel.net.usb" = "USB";
+"panel.net.cellular" = "蜂窝";
+"panel.net.offline" = "离线";
+"panel.net.session" = "累计 ↓ %@ · ↑ %@";
+
+"panel.power.charging" = "充电中 · %d%%";
+"panel.power.full" = "已充满 · %d%%";
+"panel.power.external" = "外部供电 · %d%%";
+"panel.power.battery" = "电池供电 · %d%%";
+"panel.power.unavailable" = "电源不可用";
+"panel.power.fastTag" = "快充";
+"panel.power.usbTag" = "USB";
+"panel.power.drawBadge" = "功耗 %@";
+"panel.power.externalSub" = "外部电源供电";
+"panel.power.chargingSub" = "正在充电";
+"panel.power.batterySub" = "电池放电中";
+"panel.power.detail.input" = "输入 %.1f V · %.2f A";
+"panel.power.detail.cell" = "电芯 %.2f V · %.2f A";
+"panel.power.detail.batt" = "电池 %@%.1f W";
+"panel.power.detail.sys" = "整机 %.1f W";
+
 "power.timeToFullMin" = "约 %u 分钟充满";
 "power.timeToFullHr" = "约 %u 小时 %u 分钟充满";
 "power.timeToFullHrExact" = "约 %u 小时充满";
 "power.timeToEmptyMin" = "约 %u 分钟剩余";
 "power.timeToEmptyHr" = "约 %u 小时 %u 分钟剩余";
 "power.timeToEmptyHrExact" = "约 %u 小时剩余";
-"power.temp" = "%.1f °C";
 
-"thermal.line" = "热状态 %@";
+"panel.thermal.withTemp" = "温控%@ · 电池 %.0f°C";
+"panel.thermal.only" = "温控%@";
 "thermal.nominal" = "正常";
 "thermal.fair" = "偏高";
 "thermal.serious" = "严重";
 "thermal.critical" = "过热";
 
-"switch.ubuntu" = "重启到 Ubuntu…";
-"switch.android" = "重启到 Android…";
-"switch.androidNotInstalled" = "Android（未安装）";
-"switch.pending" = "下次启动：%@ — 取消";
+"panel.switch.pending" = "下次启动：%@";
+"panel.switch.cancel" = "取消";
+"panel.switch.ubuntu" = "重启到 Ubuntu";
+"panel.switch.ubuntuMissing" = "Ubuntu 未安装";
+"panel.switch.android" = "重启到 Android";
+"panel.switch.androidMissing" = "Android 未安装";
+
 "switch.target.linux" = "Ubuntu";
 "switch.target.android" = "Android";
 "switch.target.macos" = "macOS";
@@ -56,6 +70,35 @@
 "switch.confirmButton" = "重启";
 "switch.cancelButton" = "取消";
 "switch.errorTitle" = "无法切换系统";
+
+"cust.bar.section" = "菜单栏显示";
+"cust.bar.identity" = "署名 (yzddmr6)";
+"cust.bar.network" = "实时网速";
+"cust.bar.cpu" = "CPU 占用";
+"cust.bar.memory" = "内存占用";
+"cust.bar.power" = "充电功率";
+"cust.bar.powerBattery" = "电池时显示功耗";
+"cust.bar.style" = "布局样式";
+"cust.bar.style.stacked" = "紧凑双行";
+"cust.bar.style.single" = "单行极简";
+
+"cust.panel.section" = "详情面板模块";
+"cust.panel.identity" = "顶部署名 (@yzddmr6)";
+"cust.panel.compute" = "CPU 与内存";
+"cust.panel.network" = "实时网速";
+"cust.panel.power" = "电源与温控";
+"cust.panel.switch" = "多系统切换";
+"cust.panel.powerDetails" = "展开电气详情";
+
+"cust.refresh.section" = "刷新间隔";
+"cust.refresh.1s" = "1 秒";
+"cust.refresh.2s" = "2 秒";
+"cust.refresh.5s" = "5 秒";
+"cust.refresh.10s" = "10 秒";
+"cust.reset" = "恢复默认";
+"cust.done" = "完成";
+
+"admin.customize" = "自定义显示…";
 
 "update.check" = "检查更新";
 "update.checking" = "正在检查更新…";
@@ -78,10 +121,5 @@
 "about.license" = "许可：BSD-2-Clause-Patent";
 "about.project" = "项目：";
 "about.notices" = "第三方声明：";
-
-"display.menu" = "菜单栏显示";
-"display.cpu" = "CPU";
-"display.memory" = "内存";
-"display.power" = "充电功率";
 
 "app.quit" = "退出";

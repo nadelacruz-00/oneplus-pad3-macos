@@ -69,6 +69,8 @@ sm8750/k27/0068-k27-piano-halt-trace-1-markers-on-the-halt-restart-path.patch
 sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch
 sm8750/k27/0070-k27-cs-native4k-skip-accepts-only-the-blobs-it-published-review-M4.patch
 sm8750/k273/0001-darwin26-syscalls.patch
+sm8750/k273/0002-k273-pipe2-retval-abi.patch
+sm8750/k273/0003-k273-pipe2-clofork.patch
 local/Append-early-kernel-console-output-to-the-ramoops-console-zo.patch
 local/arm64-capture-a-boot-framebuffer-thumbnail-before-timed-rese.patch
 local/arm-skip-panic-region-writes-on-console-only-boots.patch
@@ -122,3 +124,6 @@ local/arm64-dump-DISP-RSC-status-and-TCSes-on-sleep-entry.patch
 local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch
 local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch
 local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch
+local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch
+local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch
+local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch

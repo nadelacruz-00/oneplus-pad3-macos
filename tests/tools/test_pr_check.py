@@ -237,6 +237,260 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('FAIL series kernel/patches/xnu-test/series: duplicate entry "local/first-change.patch"',
                           res.stdout)
 
+    def test_new_rfc_headings_and_issue_templates_compatible(self):
+        rfc_zh = (
+            '### 问题定义与端到端价值\n实测窗口合成掉帧至 30 fps。\n\n'
+            '### 行为参照与根因边界\n对照真 Mac IOMobileFramebuffer swap_wait 非零标志语义。\n\n'
+            '### 最小架构机制与接口契约\n在拥有者模块按请求号精确等待，不加开关。\n\n'
+            '### 验证矩阵与放行判据\n宿主机 ASan 单测改前必败、改后通过。\n'
+        )
+        rfc_en = (
+            '### Problem Statement & End-to-End Impact\nContinuous animation drops to 30 fps.\n\n'
+            '### Reference Specification & Root-Cause Origin\nStock macOS swap_wait accepts non-zero option bits.\n\n'
+            '### Minimal Architecture & Interface Contract\nHandle all option flags in the owning swap waiter.\n\n'
+            '### Verification Matrix & Acceptance Criteria\nASan host unit test fails pre-fix and passes post-fix.\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, text in enumerate((rfc_zh, rfc_en)):
+                plan = Path(tmp) / f'rfc_{idx}.md'
+                plan.write_text(text, encoding='utf-8')
+                res = self.run_check(REPO, '--plan', str(plan))
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            # Unfilled PR template directly from .github/pull_request_template.md fails every section cleanly.
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            (repo / 'docs/note.md').write_text('<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->\n# Note\n',
+                                               encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'docs: add sample note')
+            res = self.run_check(repo, '--base', 'main',
+                                 '--pr-body', str(REPO / '.github/pull_request_template.md'), '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL template 设计 issue / Design issue', res.stdout)
+            self.assertIn('FAIL template ## 自审 / Self-review', res.stdout)
+
+        for tmpl in ('bug_report.yml', 'design.yml', 'feature_request.yml'):
+            path = REPO / '.github/ISSUE_TEMPLATE' / tmpl
+            self.assertTrue(path.is_file(), f'missing {tmpl}')
+            head = path.read_text(encoding='utf-8').splitlines()[:5]
+            self.assertTrue(any('SPDX-License-Identifier:' in l for l in head), f'missing SPDX in {tmpl}')
+
+    def test_inner_patch_effective_line_counter_and_host_test_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            pdir = repo / 'drivers/soc/sample'
+            pdir.mkdir(parents=True)
+
+            # 1. Patch with >55 outer lines (headers, context, comments, blanks) but only 6 effective inner code lines:
+            # must NOT trigger the >40 host-test gate.
+            context = ''.join(f' int ctx_{i} = {i};\n' for i in range(45))
+            comments = ''.join(f'+// explanatory comment {i}\n+\n' for i in range(8))
+            inner_code = ''.join(f'+int changed_{i} = {i};\n' for i in range(6))
+            patch_body = (
+                '# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                'diff --git a/package/Sample/Sample.cpp b/package/Sample/Sample.cpp\n'
+                'index 1111111..2222222 100644\n'
+                '--- a/package/Sample/Sample.cpp\n'
+                '+++ b/package/Sample/Sample.cpp\n'
+                '@@ -1,45 +1,67 @@\n'
+                + context + comments + inner_code
+            )
+            (pdir / 'small-change.patch').write_text(patch_body, encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers/sample: patch six effective lines with large context')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn('FAIL tests', res.stdout)
+
+            # 2. Patch with 45 effective inner non-test code lines and no host test update: must FAIL the tests gate.
+            big_inner_code = ''.join(f'+int logic_{i} = {i};\n' for i in range(45))
+            (pdir / 'small-change.patch').write_text(
+                '# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                'diff --git a/package/Sample/Sample.cpp b/package/Sample/Sample.cpp\n'
+                '--- a/package/Sample/Sample.cpp\n'
+                '+++ b/package/Sample/Sample.cpp\n'
+                '@@ -1,3 +1,48 @@\n'
+                ' int base = 0;\n'
+                + big_inner_code,
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '--amend',
+                    '-m', 'drivers/sample: add forty-five effective patch code lines',
+                    '-m', 'Verify the >40 effective changed code lines host-test gate.')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL tests ', res.stdout)
+            self.assertIn('45 effective changed non-test code lines without host test updates', res.stdout)
+
+            # 3. Adding an inner test hunk inside the same .patch satisfies test_changed without inflating non-test lines.
+            (pdir / 'small-change.patch').write_text(
+                (pdir / 'small-change.patch').read_text(encoding='utf-8')
+                + 'diff --git a/package/Sample/tests/sample_host.cpp b/package/Sample/tests/sample_host.cpp\n'
+                + '--- a/package/Sample/tests/sample_host.cpp\n'
+                + '+++ b/package/Sample/tests/sample_host.cpp\n'
+                + '@@ -1,2 +1,4 @@\n'
+                + '+assert(logic_1 == 1);\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_architectural_invariants_reject_violations_and_allow_clean_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            # Pre-seed an existing legacy file with pre-existing legacy constructs on main to verify zero false positives
+            # when untouched or when lines around it are edited.
+            legacy_dir = repo / 'drivers/soc/legacy'
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / 'PianoLegacy.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                'void existing_fn(void *ev) {\n'
+                '    assert_wait(ev, 0);\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers/legacy: seed pre-existing baseline')
+
+            # Case 1: editing an existing Piano* file with clean timed wait & comment mentioning proc_selfname passes.
+            run_git(repo, 'checkout', '-q', '-b', 'clean-edit')
+            (legacy_dir / 'PianoLegacy.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                '// Authenticate via entitlement, never proc_selfname( or NativeSandboxGrant.\n'
+                '// Timeout from linux drivers/soc/qcom/sample.c.\n'
+                'void existing_fn(void *ev) {\n'
+                '    assert_wait(ev, 0);\n'
+                '    assert_wait_deadline(ev, 0, 100);\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            # Host mock under tests/ may define or call assert_wait( without failing.
+            tdir = legacy_dir / 'tests'
+            tdir.mkdir()
+            (tdir / 'mock_host.cpp').write_text(
+                '// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause-Patent\n'
+                'int assert_wait(void *ev, int irq) { return ev != nullptr ? irq : -1; }\n',
+                encoding='utf-8',
+            )
+            # Clean SoC and board new file names pass.
+            (legacy_dir / 'Sm8750Helper.h').write_text(
+                '// SPDX-License-Identifier: MIT OR GPL-2.0-only\n#pragma once\n',
+                encoding='utf-8',
+            )
+            ub = repo / 'userland/torch'
+            ub.mkdir(parents=True)
+            (ub / 'erhai-torch.c').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\nint main(void) { return 0; }\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers, userland: clean edits and dual-licensed additions')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            # Case 2: process-name security bypass (proc_selfname / NativeSandboxGrant) in kernel/ or drivers/ fails.
+            run_git(repo, 'checkout', '-q', 'main')
+            run_git(repo, 'checkout', '-q', '-b', 'bad-sec')
+            (legacy_dir / 'ErhaiGate.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                'void check(char *buf) { proc_selfname(buf, 16); }\n'
+                'const char *kKey = "NativeSandboxGrant";\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers/legacy: add process-name check')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL arch ', res.stdout)
+            self.assertIn('proc_selfname / NativeSandboxGrant', res.stdout)
+
+            # Case 3a: GPL-only SPDX license in kernel/, boot/menu/, or userland/ ALWAYS fails (even if NOTICE names it).
+            run_git(repo, 'checkout', '-q', 'main')
+            run_git(repo, 'checkout', '-q', '-b', 'bad-kernel-gpl')
+            (repo / 'NOTICE').write_text('SPDX-License-Identifier: BSD-2-Clause-Patent\n0001-gpl.patch\nmenu_gpl.py\n',
+                                         encoding='utf-8')
+            kp = repo / 'kernel/patches/xnu-gpl'
+            kp.mkdir(parents=True)
+            (kp / '0001-gpl.patch').write_text('# SPDX-License-Identifier: GPL-2.0-only\n', encoding='utf-8')
+            (kp / 'series').write_text('# SPDX-License-Identifier: APSL-2.0\n0001-gpl.patch\n', encoding='utf-8')
+            bm = repo / 'boot/menu'
+            bm.mkdir(parents=True)
+            (bm / 'menu_gpl.py').write_text('# SPDX-License-Identifier: GPL-2.0-only\n', encoding='utf-8')
+            ul = repo / 'userland/sample'
+            ul.mkdir(parents=True)
+            (ul / 'erhai-gpl.c').write_text('// SPDX-License-Identifier: GPL-2.0-only\nint x;\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'kernel, boot, userland: test gpl rejection')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('GPL-only SPDX licence "# SPDX-License-Identifier: GPL-2.0-only" in kernel/', res.stdout)
+            self.assertIn('GPL-only SPDX licence "# SPDX-License-Identifier: GPL-2.0-only" in boot/', res.stdout)
+            self.assertIn('GPL-only SPDX licence "// SPDX-License-Identifier: GPL-2.0-only" in userland/', res.stdout)
+
+            # Case 3b: GPL-only SPDX license in drivers/ fails without NOTICE entry, passes once listed in NOTICE.
+            run_git(repo, 'checkout', '-q', 'main')
+            run_git(repo, 'checkout', '-q', '-b', 'driver-gpl-notice')
+            (legacy_dir / 'Sm8750GplOnly.h').write_text(
+                '// SPDX-License-Identifier: GPL-2.0-only\n#pragma once\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers/legacy: add unlisted gpl-only header')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL arch ', res.stdout)
+            self.assertIn('without a matching NOTICE entry', res.stdout)
+
+            (repo / 'NOTICE').write_text(
+                'SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                'Imported Linux register definitions: drivers/soc/legacy/Sm8750GplOnly.h (GPL-2.0-only).\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', 'NOTICE')
+            run_git(repo, 'commit', '-q', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            # Case 4: untimed assert_wait( in drivers/ non-test C/C++/header fails.
+            run_git(repo, 'checkout', '-q', 'main')
+            run_git(repo, 'checkout', '-q', '-b', 'bad-wait')
+            (legacy_dir / 'ErhaiWait.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                'void block_forever(void *ev) { assert_wait(ev, 0); }\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers/legacy: add untimed wait')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL arch ', res.stdout)
+            self.assertIn('untimed assert_wait()', res.stdout)
+
+            # Case 5: newly added Piano* / piano-* file or directory under drivers/ or userland/ fails.
+            run_git(repo, 'checkout', '-q', 'main')
+            run_git(repo, 'checkout', '-q', '-b', 'bad-name')
+            (repo / 'drivers/soc/PianoNew').mkdir(parents=True)
+            (repo / 'drivers/soc/PianoNew/Core.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\nint x;\n',
+                encoding='utf-8',
+            )
+            (repo / 'userland/util').mkdir(parents=True)
+            (repo / 'userland/util/piano-tool.c').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\nint main(void) { return 0; }\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers, userland: add forbidden piano names')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('PianoNew', res.stdout)
+            self.assertIn('piano-tool.c', res.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

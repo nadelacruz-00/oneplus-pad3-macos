@@ -27,6 +27,57 @@ PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
 GLUE = K27 / 'NativeKextGlue.cpp'
 os.environ['PIANO_K27_TREE'] = str(WORK)
 
+DRIVER_SPECS = {
+    'gpu': {
+        'patches': (
+            'a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
+            'hangcheck-timeout', 'display-hold', 'hang-containment', 'gmu-cold-recovery', 'rscc-dump',
+            'sleep-drop-display-floor', 'slumber-zero-vote',
+            'paged-alias-index', 'error-contract',
+        ),
+    },
+    'backlight': {
+        'pre_patches': ('gop-brightness.patch',),
+        'patches': (
+            'dpu/erhai-dpu.patch', 'display-smoothness.patch', 'gop-native-scaling.patch',
+            'hidpi-board-limits.patch', 'hidpi-cpu-fallback.patch', 'hidpi-gop-shot.patch',
+            'frame-trace.patch', 'flip-no-black-flash.patch', 'display-hold.patch',
+            'dpu/sleep-scanout-status.patch', 'dpu-sleep-scanout.patch',
+        ),
+    },
+    'usb': {
+        'dwc3_patches': (
+            'erhai-usb.patch', 'usb-output-queue.patch', 'usb-wedge-recovery.patch',
+            'usb-host-repeater.patch', 'usb-acm-rx.patch', 'usb-shared.patch', 'usb-smmu-dram.patch',
+            'usb-handoff-cancel.patch', 'usb-sleep-clocks-gdsc.patch',
+        ),
+        'host_patches': (
+            'erhai-usb-host.patch', 'erhai-usb-host-loan.patch', 'session-lifecycle.patch', 'nub-interrupt.patch',
+            'host-role.patch', '../patches/usb-shared.patch', 'smmu-dram.patch',
+            'dock-power.patch', 'stack-a2-match.patch', 'handoff-cancel.patch', 'lpm-ucsi-wake.patch',
+        ),
+    },
+    'input': {
+        'patches': ('erhai-buttons.patch',),
+    },
+    'policy': {
+        'patches': ('policy-hardening.patch',),
+    },
+    'bluetooth': {
+        'patches': ('erhai-bluetooth.patch', 'se6-irq-fifo.patch'),
+    },
+    'video': {
+        'patches': ('erhai-video.patch',),
+    },
+    'sensors': {
+        'patches': ('erhai-sensors.patch', 'service-lifecycle.patch'),
+    },
+    'storage': {
+        'network_patches': ('null-ethernet-address.patch',),
+        'crypto_patches': ('fairplay-uid-selectors.patch',),
+    },
+}
+
 
 @contextmanager
 def stage_dir(name):
@@ -202,14 +253,7 @@ def graphics():
             'package/PianoA830', 'package/include')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        for name in ('a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
-                     'hangcheck-timeout', 'display-hold',
-                     'hang-containment',
-                     'gmu-cold-recovery',
-                     'rscc-dump',
-                     'sleep-drop-display-floor',
-                     'slumber-zero-vote',
-                     ):
+        for name in DRIVER_SPECS['gpu']['patches']:
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
         compile_graphics(stage / 'package/PianoA830')
@@ -249,34 +293,23 @@ def backlight():
             'package/include', 'package/PianoBacklight/PianoBacklightClient.h', 'package/PianoTouch/PianoTouchClient.h')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-            '-i', DRIVERS / 'soc/display/gop-brightness.patch')
+        for pre in DRIVER_SPECS['backlight']['pre_patches']:
+            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+                '-i', DRIVERS / 'soc/display' / pre)
         shutil.copyfile(PROJECT / 'userland/gop-shot/GopShot.h', stage / 'package/NativeGopDisplay/GopShot.h')
         shutil.copyfile('/build/display-headers/PianoGpuQualificationDisplay.h', stage / 'package/include/PianoGpuQualificationDisplay.h')
         shutil.copyfile('/build/display-headers/PianoTouchClient.h', stage / 'package/PianoTouch/PianoTouchClient.h')
         adapter = DRIVERS / 'soc/display/dpu'
         run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
             INCLUDE / 'ErhaiDpuBoard.h')
-        for name in (
-            'dpu/erhai-dpu.patch',
-            'display-smoothness.patch',
-            'gop-native-scaling.patch',
-            'hidpi-board-limits.patch',
-            'hidpi-cpu-fallback.patch',
-            'hidpi-gop-shot.patch',
-            'frame-trace.patch',
-            'flip-no-black-flash.patch',
-            'display-hold.patch',
-            'dpu/sleep-scanout-status.patch',
-            'dpu-sleep-scanout.patch',
-        ):
+        for name in DRIVER_SPECS['backlight']['patches']:
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/display' / name)
         dpu = stage / 'package/PianoDpu'
         compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
                        [INCLUDE, adapter], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
         compile_driver('NativeGopDisplay', [stage / 'package/NativeGopDisplay/NativeGopDisplay.cpp'],
-                       [INCLUDE], ['NATIVE_GOP_IOMFB_ABI=2'])
+                       [INCLUDE, DRIVERS / 'soc/display'], ['NATIVE_GOP_IOMFB_ABI=2'])
 
 
 def storage_driver(persistent=False):
@@ -303,9 +336,7 @@ def usb_host():
             'tooling/k27/k27_tree.py', 'tooling/k27/kext/PianoUsbHostStackA2.json')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        for name in ('erhai-usb-host.patch', 'erhai-usb-host-loan.patch', 'session-lifecycle.patch', 'nub-interrupt.patch',
-                     'host-role.patch', '../patches/usb-shared.patch', 'smmu-dram.patch',
-                     'dock-power.patch', 'stack-a2-match.patch', 'handoff-cancel.patch', 'lpm-ucsi-wake.patch'):
+        for name in DRIVER_SPECS['usb']['host_patches']:
             run('patch', '--batch', '--fuzz=0', '-p1', '-d', stage, '-i', host / name)
         pkg = stage / 'package'
         compile_driver('PianoUsbHost', [pkg / 'PianoUsbHost/PianoUsbHost.cpp'],
@@ -345,9 +376,7 @@ def usb_driver():
             'package/PianoUsbHost/SmmuIdentity.h', 'package/common/PianoIrq.h')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        for patch in ('erhai-usb.patch', 'usb-output-queue.patch', 'usb-wedge-recovery.patch',
-                      'usb-host-repeater.patch', 'usb-acm-rx.patch', 'usb-shared.patch', 'usb-smmu-dram.patch',
-                      'usb-handoff-cancel.patch', 'usb-sleep-clocks-gdsc.patch'):
+        for patch in DRIVER_SPECS['usb']['dwc3_patches']:
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/usb/patches' / patch)
         usb = stage / 'package/PianoDwc3'
@@ -377,8 +406,9 @@ def input_driver():
             'package/include/PianoDisplayFollow.h', 'package/include/PianoSpmi.h')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-            '-i', DRIVERS / 'board/erhai/input/erhai-buttons.patch')
+        for patch in DRIVER_SPECS['input']['patches']:
+            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+                '-i', DRIVERS / 'board/erhai/input' / patch)
         inp = stage / 'package/PianoInput'
         compile_driver('PianoInput', [inp / 'PianoInput.cpp'],
                        [inp, stage / 'package/include', INCLUDE],
@@ -418,8 +448,9 @@ def policy_driver():
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoPolicy')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-            '-i', DRIVERS / 'common/policy/policy-hardening.patch')
+        for patch in DRIVER_SPECS['policy']['patches']:
+            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+                '-i', DRIVERS / 'common/policy' / patch)
         policy = stage / 'package/PianoPolicy'
         source = policy / 'PianoPolicy.cpp'
         source.write_text(replace_exact(source.read_text(), '"PianoKeyboard", "IOPMPowerSource"',
@@ -440,7 +471,7 @@ def bluetooth_driver():
     with tarfile.open(archive) as files:
         files.extractall(stage, filter='data')
     archive.unlink()
-    for bt_patch in ('erhai-bluetooth.patch', 'se6-irq-fifo.patch'):
+    for bt_patch in DRIVER_SPECS['bluetooth']['patches']:
         run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
             '-i', DRIVERS / 'soc/bluetooth' / bt_patch)
     board_header = Path('/build/bluetooth/ErhaiWifiBoard.h')
@@ -466,8 +497,9 @@ def video_driver():
             'package/PianoVideo', 'package/include')
         with tarfile.open(archive) as files:
             files.extractall(root, filter='data')
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
-            '-i', video / 'erhai-video.patch')
+        for patch in DRIVER_SPECS['video']['patches']:
+            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
+                '-i', video / patch)
         run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
             PROJECT / 'pins/vendor-firmware.lock.toml', root / 'ErhaiVideoBoard.h')
         package = root / 'package'
@@ -488,7 +520,7 @@ def sensors_driver():
             'package/PianoSensors', 'package/PianoAuto', 'package/include')
         with tarfile.open(archive) as files:
             files.extractall(root, filter='data')
-        for patch in ('erhai-sensors.patch', 'service-lifecycle.patch'):
+        for patch in DRIVER_SPECS['sensors']['patches']:
             run('patch', '--batch', '--fuzz=0', '-p1', '-d', root, '-i', folder / patch)
         pkg = root / 'package'
         sensors = pkg / 'PianoSensors'
@@ -531,8 +563,9 @@ def null_ethernet():
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoNullEthernet')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-            '-i', DRIVERS / 'common/network/null-ethernet-address.patch')
+        for patch in DRIVER_SPECS['storage']['network_patches']:
+            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+                '-i', DRIVERS / 'common/network' / patch)
         compile_driver('PianoNullEthernet', [stage / 'package/PianoNullEthernet/PianoNullEthernet.cpp'], [INCLUDE])
 
 
@@ -555,8 +588,9 @@ def software_aes():
             actual = hashlib.sha256((stage / rel).read_bytes()).hexdigest()
             if actual != expected:
                 raise ValueError(f'SoftwareAES {rel}: digest {actual} != pinned {expected}')
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-            '-i', DRIVERS / 'common/crypto/fairplay-uid-selectors.patch')
+        for patch in DRIVER_SPECS['storage']['crypto_patches']:
+            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+                '-i', DRIVERS / 'common/crypto' / patch)
         compile_driver('SoftwareAES', [stage / 'NativeAES.cpp'], [stage],
                        defines=['NATIVE_AES_DARWIN26=1'],
                        descriptor=DRIVERS / 'common/crypto/SoftwareAES.json')

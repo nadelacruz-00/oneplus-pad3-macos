@@ -47,7 +47,10 @@ struct PumpRoute {
     static constexpr unsigned retryMaxShift = 4;
     static constexpr uint64_t reserveMs = 15000;      // a retry from raised power waits this long for 5 V
     static constexpr uint32_t idleMinUV = 4000000, idleMaxUV = 5500000;
-    static constexpr uint64_t resetMs = 3000;         // a SUPERVOOC reset is not a removal within this
+    // OnePlus Linux c4a700495bb7 (qcom_battmgr.c SERIAL_RESET_MS / vooc_online_keep):
+    // a SUPERVOOC VBUS dip (0.2-0.6 V for 1.15-1.56 s) is not a removal within 3 s.
+    static constexpr uint64_t voocOnlineKeepMs = 3000;
+    static constexpr uint64_t resetMs = voocOnlineKeepMs;
     static constexpr uint32_t presentUV = 2500000;    // ... nor later with VBUS above this
     // A withdrawn session that has not reported closed within this is taken
     // as closed: the pumps' own watchdog has stopped them by then (1 s for

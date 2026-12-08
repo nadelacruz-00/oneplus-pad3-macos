@@ -35,8 +35,8 @@ Source only; build outputs must not be distributed
   and qmp-sm8750-dp.tbl, drivers/soc/camera/SmartSens.h, SmartSensTables.h
   and CameraTables.h, drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h and ChargeEnvelope.h,
-  drivers/soc/power/pump/PumpRegisters.h and PumpSession.h and the backlight
-  register table in drivers/board/erhai/backlight/vendor.
+  drivers/soc/power/pump/PumpRegisters.h, PumpSession.h and UsbssSwitch.h and
+  the backlight register table in drivers/board/erhai/backlight/vendor.
   The build outputs (BOOT.BIN, the kernel collection, the system volumes and
   the installer bundles) contain Apple files and combine code under these
   licences. Each user builds them locally for their own tablet. They must
@@ -118,7 +118,9 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
     lenzhang/UniXNU-xiaomipad8pro
     2438556c77c90c22c7b76e57eb8b40c44b35f1af, patches/k27 and patches/k273;
   sm8750/k27/0075 and 0076 from lenzhang/UniXNU-xiaomipad8pro
-    751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb, patches/k27.
+    751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb, patches/k27;
+  sm8750/k273/0002 and 0003 from lenzhang/UniXNU-xiaomipad8pro
+    e6b679160c2bb81d7886ca931bb0d906323fd80b, patches/k273.
   Each file is the upstream patch with an Origin: line naming its source
   repository and commit. Original author names, dates and messages are
   retained. Mailboxes without email addresses (0067 through 0070) use the
@@ -127,6 +129,10 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   (UniXNU-piano, 2026-11-18).
   Local patches append the retained console, framebuffer capture and desktop
   resource configuration without rewriting the imported changes.
+  The PMIC RTC carry retry check adapts patches/k27/0060 from
+  lenzhang/UniXNU-xiaomipad8pro e6b679160c2bb81d7886ca931bb0d906323fd80b.
+  The orderly reboot restart-reason policy adapts patches/k27/0080 from
+  the same revision.
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
@@ -171,7 +177,9 @@ Native build inputs
   package/include headers it uses come from UniXNU-xiaomipad8pro
   5ba8df86d8957842d5f6e7a26b22b492b1e2746e (pins/gpu.lock.toml; adreno830/
   and kits/ MIT, board/ BSD-2-Clause-Patent), and drivers/soc/gpu/*.patch
-  adapt it to this board.
+  adapt it to this board (error-contract.patch ports fence rollover, wire
+  cancellation and GBIF SCACHE readback verification from UniXNU-xiaomipad8pro
+  e6b679160c2bb81d7886ca931bb0d906323fd80b).
   drivers/common/network/include holds the twelve headers of
   apple-oss-distributions/IONetworkingFamily
   bb910e2b458939f6b1f53c0fa6907f258b431ea4 that the network drivers
@@ -204,8 +212,11 @@ Native build inputs
   timeline wait-many watcher and fence-watcher QoS from UniXNU/UniXNU
   2fb08828e6dcc0d1a5ac95dae74bc5cea7f61a7e and
   9051705b8d56da1faedb04f16baf6c4b7cfc8223 (patches/mesa; Jelly10086,
-  allenwdk). Each patch names its origin, authors and what the rebase
-  changed.
+  allenwdk), and capacity recovery, fence rollover preservation, transport
+  error handling, VA tree teardown and tu_cs_add_bo guards from
+  lenzhang/UniXNU-xiaomipad8pro 1bcbbfaa, e6b67916 and f51637c9
+  (tooling/metal/turnip-a830/mesa). Each patch names its origin, authors
+  and what the rebase changed.
 
   Graphics linking uses the Apple Command Line Tools package locally with
   Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the
@@ -233,6 +244,11 @@ Native build inputs
   commits a3cd6e5a, f5c5de0f and 1175c1ee; MIT, Copyright (c) 2026, Leo Zhang)
   for SPI device answers, app MTLGPUFamilyMac2/barycentric queries,
   MTLTargetDeviceArchitecture and 0xCAFEBABE fat AIR slice loading.
+  userland/metal/patches/metal-failed-cb-runtime and metal-failed-cb-frontend
+  (with CommandBufferContract.h) port drawable presentation completion gating
+  and failed command-buffer signal and callback completion from
+  lenzhang/UniXNU-xiaomipad8pro e6b67916 and 1bcbbfaa
+  (tooling/metal/turnip-a830; MIT, Copyright (c) 2026, Leo Zhang).
   userland/metal/patches/metal-device-startup.patch updates
   NativeAdrenoMetalPlugin.mm (with MetalCacheDir.h) to probe
   com.apple.metal/<owner>/m2v at m2v/v1 depth, following

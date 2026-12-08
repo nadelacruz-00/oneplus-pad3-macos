@@ -61,8 +61,10 @@ An unusual design is not on this list. If the reference does not apply — the h
 ## Self-review before opening a pull request
 
 1. **Hard checks.** Run `tools/pr-check --pr-body <description file>` and fix every FAIL, rewriting commits until none remain; confirm that each commit builds with `tools/build`. It runs the affected host tests and the mechanical checks; CHECK lines go to the review. CI runs the same checker on every pull request.
-2. **Itemised review.** Give the whole output of `tools/pr-check --review --pr-body <description file>` to a fresh session without the context in which the code was written — preferably a stronger model or one from another vendor, ideally able to open the repository and the cited sources. The [review prompt](.github/review-prompt.md) asks for tables, not just a verdict: each new number, switch, behaviour, test and claim against its source, deciding fact, reference, caught defect or evidence, plus overlap with existing work and what serialises any state shared between contexts. Resolve every row that lacks one, usually by deleting code, and review again in a fresh session until the verdict is ACCEPT, or answer each remaining objection in the pull request.
-3. **Description.** Fill in the [pull request template](.github/pull_request_template.md) and paste the final tables into its Self-review section.
+2. **Tiered self-review.** Scale the review depth to the change's size and risk:
+   - **Lightweight self-review** (single module, `<= 100` effective changed non-test code lines, and no concurrency, IRQ, DMA, lock, power/lifecycle-state, or ABI/security-boundary changes): full `T1–T6` tables are not required; paste the `tools/pr-check` result (`0 FAIL`) together with a concise root-cause and verification note covering constant sources, single-path behaviour, memory safety, overlap check, and pre-fix failing test verification.
+   - **Full adversarial self-review** (`> 100` effective changed non-test code lines, cross-module changes, or any concurrency, IRQ, DMA, lock, timer, power/lifecycle-state, or security-boundary change): give the whole output of `tools/pr-check --review --pr-body <description file>` to a fresh session without the context in which the code was written (preferably a stronger model or one from another vendor, able to open the repository and cited sources), fill in the `T1–T6` adversarial self-review tables per the [review prompt](.github/review-prompt.md), and resolve every non-`OK` row until the verdict is `ACCEPT` (or answer remaining objections in the pull request).
+3. **Description.** Fill in the [pull request template](.github/pull_request_template.md) and paste the concise self-review note or final `T1–T6` tables into its Self-review section.
 
 Testing on a device is yours to do. Nothing in this repository's documentation authorises a tool or agent to flash, wipe or reboot a device.
 
@@ -72,6 +74,13 @@ Testing on a device is yours to do. Nothing in this repository's documentation a
 
 - **One gap per pull request** (one topic), based on the latest `dev` and opened against `dev` (`main` only takes `dev` at a release); a design issue first in the cases listed under [Before writing code](#before-writing-code).
 - **Responding to review**: default to evidence or deletion. Before introducing a recovery, retry, timeout or fallback, explain how the failure it guards against happens in the real system. In a revision, list every mechanism added since the previous version.
+
+### Layered naming standard
+
+- Existing `Piano*` kext classes, IORegistry service names, and `piano-*` boot-args are frozen for ABI compatibility.
+- All **new** SM8750 / Adreno 830 SoC-common directories, classes, and headers must use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`).
+- All **new** OnePlus Pad 2 Pro board modules and user-facing tools must use `Erhai*` / `erhai-*`.
+- Zero new `Piano*` / `piano-*` source files or directories are allowed.
 
 ### Hard rules
 
@@ -90,6 +99,9 @@ These rules have no exceptions:
 
 ### How pull requests are handled
 
-- A pull request that fails the hard checks, leaves the description empty, does not answer the four questions or makes an oversized change without prior design agreement is closed with reasons rather than reviewed line by line. You are welcome to reopen it once fixed.
-- When the evidence is valuable but the fix is at the wrong layer, the maintainer rewrites it at the root cause, credits you with `Co-Authored-By:` when your code carries over and `Reported-by:` or `Suggested-by:` otherwise, and names the matching example.
+Maintainers triage pull requests across three ROI tiers:
+
+- **Tier 1 (Direct Merge + Maintainer Polish)**: sound root cause and architectural layer (`tools/pr-check` passing, constants sourced, tests able to fail); minor style, citation, test, or edge-case issues fixable in `<= 15` minutes are merged and polished directly by maintainers without review round-trips.
+- **Tier 2 (Single-Pass Actionable Review)**: sound architectural layer and direction, with `> 15` minutes of rework needed; maintainers post all blockers in one structured pass.
+- **Tier 3 (Close & Redirect)**: wrong architectural layer, ungrounded delays/retries/polling/switches, missing prior design agreement on oversized changes, or review/audit effort exceeding a clean root-cause implementation; maintainers explain the root cause and close promptly (when the evidence is valuable, maintainers implement a clean root-cause fix and credit `Co-Authored-By:` if code carries over, or `Reported-by:` / `Suggested-by:` otherwise).
 - An issue with only evidence (logs, register readings, steps to reproduce) is a good contribution too.

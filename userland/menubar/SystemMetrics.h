@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// System metrics reader for ErhaiStatus: lightweight closed-menu Mach counters,
-// on-demand open-menu frequency/load/swap/pressure readers, and event-driven
-// AppleSmartBattery reader using only standard IOKit power keys.
+// System metrics reader for ErhaiStatus: lightweight Mach CPU/VM counters,
+// 64-bit NET_RT_IFLIST2 live network throughput, sorted CPU cluster frequency
+// domains, and AppleSmartBattery power telemetry.
 #import <Foundation/Foundation.h>
 
 typedef struct {
@@ -19,6 +19,24 @@ typedef struct {
     double usedPercent;
 } ErhaiMemSample;
 
+typedef NS_ENUM(NSInteger, ErhaiNetLinkKind) {
+    ErhaiNetLinkNone = 0,
+    ErhaiNetLinkWiFi,
+    ErhaiNetLinkEthernet,
+    ErhaiNetLinkCellular,
+};
+
+typedef struct {
+    BOOL valid;
+    BOOL activeLink;
+    ErhaiNetLinkKind primaryKind;
+    char primaryInterface[16];
+    uint64_t rxBytesPerSec;
+    uint64_t txBytesPerSec;
+    uint64_t sessionRxBytes;
+    uint64_t sessionTxBytes;
+} ErhaiNetSample;
+
 typedef struct {
     unsigned cores;
     uint32_t currentKhz;
@@ -33,6 +51,8 @@ typedef struct {
     ErhaiClusterInfo clusters[kErhaiMaxClusters];
     BOOL cpuModeValid;
     int cpuMode;          // kern.erhai_cpu.mode: 0 boot, 1 fixed, 2 load governor
+    BOOL cpuTempValid;
+    double cpuTempC;      // PianoThermal hottest-cpu-deci-c / 10.0
     BOOL loadValid;
     double load1m;
     BOOL swapValid;
@@ -69,6 +89,7 @@ typedef struct {
 - (instancetype)init;
 - (ErhaiCpuSample)sampleCpu;
 - (ErhaiMemSample)sampleMemory;
+- (ErhaiNetSample)sampleNetwork;
 - (ErhaiMenuDetails)sampleMenuDetails;
 - (ErhaiPowerSample)readPowerFull:(BOOL)full;
 

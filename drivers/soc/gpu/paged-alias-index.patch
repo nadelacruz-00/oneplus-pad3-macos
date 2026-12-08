@@ -1,0 +1,417 @@
+--- a/package/PianoA830/adreno830/NativeAdrenoVm.h
++++ b/package/PianoA830/adreno830/NativeAdrenoVm.h
+@@ -221,6 +221,17 @@
+         uint64_t retired[NativeAdrenoVmPagedTrimBatch]{};
+         NativeAdrenoVmPagedStats stats{};
+         size_t short_pages=0;                              /* table pages the last refused map lacked (0: another reason) */
++        /* Per-PFN unprivileged alias index: each bucket owns an exact 4096-byte leaf (1024 x uint32_t) covering 4 MiB of PA
++         * (key = pa >> 22). Each word is 0 (unmapped) or ((count << 2) | cls2) where cls2 = (writeback & 1) | ((shareability & 1) << 1).
++         * With 30 count bits (>> cap_bytes / 4096 = 1,835,008), refcount cannot overflow. */
++        struct AliasBucket {
++            uint32_t key;
++            uint32_t active;
++            uint32_t *pages;
++        };
++        AliasBucket *alias_buckets=nullptr;
++        size_t alias_cap=0,alias_used=0;
++        bool short_alias=false;
+     };
+     PagedState *pg_=nullptr;
+     void *grow_lock_=nullptr;
+@@ -231,6 +242,13 @@
+     int chunkAt(uint64_t physical) const;
+     bool onTables(uint64_t physical,uint64_t bytes) const;
+     IOReturn addChunk(size_t bytes);
++    PagedState::AliasBucket *aliasFind(uint32_t key) const;
++    bool aliasHasAll(const NativeAdrenoMemory *) const;
++    IOReturn growAlias(const NativeAdrenoMemory *);
++    void aliasRecord(const NativeAdrenoMemory *,unsigned cls2);
++    void aliasDrop(const NativeAdrenoMemory *);
++    uint64_t findConflictIova(uint64_t physical,unsigned mine) const;
++    void releaseAliasState();
+     IOReturn preflightPaged(const NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned) const;
+     IOReturn mapPagedLocked(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *,bool client,bool keep_reserve);
+     IOReturn mapPaged(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *,bool client,size_t keep_objects,bool keep_reserve,
+--- a/package/PianoA830/adreno830/NativeAdrenoVm.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoVm.cpp
+@@ -698,6 +698,7 @@
+         native_adreno_trace_stage=13;
+         if(paged)return paged;
+         clock.lap(1,3);
++        if(!(record->permissions&ArmSmmu4KPrivileged))aliasDrop(record->memory);
+         erase(at,1,0);record->mapped_spans=0;result_.completed_spans=spans;
+     } else {
+     if(at>=spanCount() || ranges_[at].iova!=record->iova || spans>spanCount()-at)return fail(ArmSmmu4KStateMismatch);
+@@ -1185,6 +1186,7 @@
+     ranges_=NativeAdrenoNewMeta(ArmSmmu4KRange,NativeAdrenoVmMaxObjects);
+     mappings_=NativeAdrenoNewMeta(Mapping,NativeAdrenoVmMaxObjects);
+     const auto undo=[&](IOReturn status) {
++        releaseAliasState();
+         for(size_t i=0;i<pg_->chunk_count;++i)releaseChunk(pg_->chunks[i]);
+         delete pg_;pg_=nullptr;paged_=false;
+         if(ranges_)NativeAdrenoDeleteMeta(ranges_,ArmSmmu4KRange,NativeAdrenoVmMaxObjects);
+@@ -1238,9 +1240,210 @@
+     attached_=true;
+     return kIOReturnSuccess;
+ }
++namespace {
++inline size_t aliasSlot(uint32_t key,size_t cap)
++{
++    uint32_t h=key*2654435761u;
++    return size_t(h^(h>>16))&(cap-1);
++}
++inline unsigned aliasCls2(unsigned writeback,unsigned shareability)
++{return (writeback&1u)|((shareability&1u)<<1);}
++}
++NativeAdrenoVm::PagedState::AliasBucket *NativeAdrenoVm::aliasFind(uint32_t key) const
++{
++    if(!pg_->alias_buckets || !pg_->alias_cap)return nullptr;
++    const size_t mask=pg_->alias_cap-1;
++    for(size_t i=aliasSlot(key,pg_->alias_cap);pg_->alias_buckets[i].pages;i=(i+1)&mask)
++        if(pg_->alias_buckets[i].key==key)return &pg_->alias_buckets[i];
++    return nullptr;
++}
++bool NativeAdrenoVm::aliasHasAll(const NativeAdrenoMemory *memory) const
++{
++    bool has_last=false;uint32_t last_key=0;
++    for(size_t j=0;j<memory->spanCount();++j) {
++        uint64_t cur=memory->spans()[j].physical;
++        const uint64_t end=cur+memory->spans()[j].bytes;
++        while(cur<end) {
++            const uint32_t key=uint32_t(cur>>22);
++            const uint64_t stop=end<((uint64_t(key)+1ULL)<<22)?end:((uint64_t(key)+1ULL)<<22);
++            if(!has_last || key!=last_key) {
++                has_last=true;last_key=key;
++                if(!aliasFind(key))return false;
++            }
++            cur=stop;
++        }
++    }
++    return true;
++}
++/* Serialized by grow_lock_; only growAlias mutates alias_buckets/alias_cap/alias_used (under VM_LOCKED), so reading the
++ * table layout and immutable bucket keys under grow_lock_ alone is data-race free while all allocations happen outside VM_LOCKED. */
++IOReturn NativeAdrenoVm::growAlias(const NativeAdrenoMemory *memory)
++{
++    growLockTake(grow_lock_);
++    uint32_t *seen=nullptr;
++    size_t seen_cap=0,unique=0;
++    bool ok=true,has_last=false;uint32_t last_key=0;
++    for(size_t j=0;ok && j<memory->spanCount();++j) {
++        uint64_t cur=memory->spans()[j].physical;
++        const uint64_t end=cur+memory->spans()[j].bytes;
++        while(ok && cur<end) {
++            const uint32_t key=uint32_t(cur>>22);
++            const uint64_t stop=end<((uint64_t(key)+1ULL)<<22)?end:((uint64_t(key)+1ULL)<<22);
++            if(!has_last || key!=last_key) {
++                has_last=true;last_key=key;
++                if(!aliasFind(key)) {
++                    if((unique+1)*2>seen_cap) {
++                        const size_t next_cap=seen_cap?seen_cap*2:16;
++                        uint32_t *next=NativeAdrenoNewMeta(uint32_t,next_cap);
++                        if(!next) {ok=false;break;}
++                        memset(next,0,next_cap*sizeof(*next));
++                        for(size_t i=0;i<seen_cap;++i) {
++                            if(!seen[i])continue;
++                            size_t s=aliasSlot(seen[i]-1u,next_cap);
++                            while(next[s])s=(s+1)&(next_cap-1);
++                            next[s]=seen[i];
++                        }
++                        if(seen)NativeAdrenoDeleteMeta(seen,uint32_t,seen_cap);
++                        seen=next;seen_cap=next_cap;
++                    }
++                    const size_t mask=seen_cap-1;
++                    size_t s=aliasSlot(key,seen_cap);
++                    while(seen[s] && seen[s]!=key+1u)s=(s+1)&mask;
++                    if(!seen[s]) {seen[s]=key+1u;++unique;}
++                }
++            }
++            cur=stop;
++        }
++    }
++    if(!ok || !unique) {
++        if(seen)NativeAdrenoDeleteMeta(seen,uint32_t,seen_cap);
++        growLockDrop(grow_lock_);
++        return ok?kIOReturnSuccess:kIOReturnNoMemory;
++    }
++    PagedState::AliasBucket *fresh=IONew(PagedState::AliasBucket,unique);
++    size_t made=0;
++    ok=fresh!=nullptr;
++    for(size_t i=0;ok && i<seen_cap;++i) {
++        if(!seen[i])continue;
++        uint32_t *pages=NativeAdrenoNewMeta(uint32_t,1024);
++        if(!pages) {ok=false;break;}
++        memset(pages,0,1024*sizeof(*pages));
++        fresh[made++]={seen[i]-1u,0,pages};
++    }
++    NativeAdrenoDeleteMeta(seen,uint32_t,seen_cap);
++    size_t want_cap=pg_->alias_cap?pg_->alias_cap:1;
++    while((pg_->alias_used+unique)*2>want_cap)want_cap*=2;
++    PagedState::AliasBucket *new_buckets=nullptr;
++    if(ok && want_cap>pg_->alias_cap) {
++        new_buckets=IONew(PagedState::AliasBucket,want_cap);
++        if(!new_buckets)ok=false;
++        else memset(new_buckets,0,want_cap*sizeof(*new_buckets));
++    }
++    PagedState::AliasBucket *old_buckets=nullptr;
++    size_t old_cap=0;
++    IOReturn result=ok?kIOReturnSuccess:kIOReturnNoMemory;
++    if(ok) {
++        VM_LOCKED;
++        if(!attached_ || poisoned_) {
++            result=kIOReturnNotReady;
++        } else {
++            if(new_buckets) {
++                const size_t mask=want_cap-1;
++                for(size_t i=0;i<pg_->alias_cap;++i) {
++                    if(!pg_->alias_buckets[i].pages)continue;
++                    size_t s=aliasSlot(pg_->alias_buckets[i].key,want_cap);
++                    while(new_buckets[s].pages)s=(s+1)&mask;
++                    new_buckets[s]=pg_->alias_buckets[i];
++                }
++                old_buckets=pg_->alias_buckets;old_cap=pg_->alias_cap;
++                pg_->alias_buckets=new_buckets;pg_->alias_cap=want_cap;
++                new_buckets=nullptr;
++            }
++            const size_t mask=pg_->alias_cap-1;
++            for(size_t i=0;i<made;++i) {
++                size_t s=aliasSlot(fresh[i].key,pg_->alias_cap);
++                while(pg_->alias_buckets[s].pages)s=(s+1)&mask;
++                pg_->alias_buckets[s]=fresh[i];
++                ++pg_->alias_used;
++                fresh[i].pages=nullptr;
++            }
++        }
++    }
++    (void)old_cap;
++    if(old_buckets)IODelete(old_buckets,PagedState::AliasBucket,old_cap);
++    if(new_buckets)IODelete(new_buckets,PagedState::AliasBucket,want_cap);
++    for(size_t i=0;i<made;++i)if(fresh[i].pages)NativeAdrenoDeleteMeta(fresh[i].pages,uint32_t,1024);
++    if(fresh)IODelete(fresh,PagedState::AliasBucket,unique);
++    growLockDrop(grow_lock_);
++    return result;
++}
++void NativeAdrenoVm::aliasRecord(const NativeAdrenoMemory *memory,unsigned cls2)
++{
++    bool has_last=false;uint32_t last_key=0;
++    PagedState::AliasBucket *last_b=nullptr;
++    for(size_t j=0;j<memory->spanCount();++j) {
++        uint64_t cur=memory->spans()[j].physical;
++        const uint64_t end=cur+memory->spans()[j].bytes;
++        while(cur<end) {
++            const uint32_t key=uint32_t(cur>>22);
++            const uint64_t stop=end<((uint64_t(key)+1ULL)<<22)?end:((uint64_t(key)+1ULL)<<22);
++            PagedState::AliasBucket *b=(has_last && key==last_key)?last_b:aliasFind(key);
++            has_last=true;last_key=key;last_b=b;
++            for(uint64_t p=cur;p<stop;p+=4096) {
++                uint32_t &e=b->pages[(p>>12)&1023u];
++                if(!e) {e=(1u<<2)|cls2;++b->active;}
++                else e+=1u<<2;
++            }
++            cur=stop;
++        }
++    }
++}
++void NativeAdrenoVm::aliasDrop(const NativeAdrenoMemory *memory)
++{
++    bool has_last=false;uint32_t last_key=0;
++    PagedState::AliasBucket *last_b=nullptr;
++    for(size_t j=0;j<memory->spanCount();++j) {
++        uint64_t cur=memory->spans()[j].physical;
++        const uint64_t end=cur+memory->spans()[j].bytes;
++        while(cur<end) {
++            const uint32_t key=uint32_t(cur>>22);
++            const uint64_t stop=end<((uint64_t(key)+1ULL)<<22)?end:((uint64_t(key)+1ULL)<<22);
++            PagedState::AliasBucket *b=(has_last && key==last_key)?last_b:aliasFind(key);
++            has_last=true;last_key=key;last_b=b;
++            for(uint64_t p=cur;p<stop;p+=4096) {
++                uint32_t &e=b->pages[(p>>12)&1023u];
++                if((e>>2)==1u) {e=0;--b->active;}
++                else e-=1u<<2;
++            }
++            cur=stop;
++        }
++    }
++}
++uint64_t NativeAdrenoVm::findConflictIova(uint64_t physical,unsigned mine) const
++{
++    for(size_t s=0;s<high_;++s) {
++        const Mapping &m=mappings_[s];
++        if(!m.memory)continue;
++        const unsigned cls=aliasClass(m.permissions,m.writeback,m.shareability)&15;
++        if(cls==mine || (cls&8))continue;
++        for(size_t a=0;a<m.memory->spanCount();++a) {
++            const auto &theirs=m.memory->spans()[a];
++            if(overlap(theirs.physical,theirs.bytes,physical,4096))return m.iova;
++        }
++    }
++    return 0;
++}
++void NativeAdrenoVm::releaseAliasState()
++{
++    if(!pg_ || !pg_->alias_buckets)return;
++    for(size_t i=0;i<pg_->alias_cap;++i)
++        if(pg_->alias_buckets[i].pages)NativeAdrenoDeleteMeta(pg_->alias_buckets[i].pages,uint32_t,1024);
++    IODelete(pg_->alias_buckets,PagedState::AliasBucket,pg_->alias_cap);
++    pg_->alias_buckets=nullptr;pg_->alias_cap=0;pg_->alias_used=0;pg_->short_alias=false;
++}
+ /* The paged preflight: request, aperture, reserved windows, read-only rules, records, overlap with a record, every span inside the
+- * output size and on no table page, and the cross-class alias rule (DESIGN 2.5): own BOs and kernel buffers own their pages; an import
+- * or the scanout is compared only with the mappings of another unprivileged class (none at coherence 0). */
++ * output size and on no table page, and the cross-class alias rule (DESIGN 2.5): every unprivileged mapping (own BO, import or scanout)
++ * is checked in O(n) pages against the per-PFN unprivileged alias index (skipped when no other unprivileged class is mapped). */
+ IOReturn NativeAdrenoVm::preflightPaged(const NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,
+     unsigned shareability) const
+ {
+@@ -1268,27 +1471,30 @@
+         offset+=span.bytes;
+     }
+     if(offset!=bytes)return VM_REFUSE(Pages,kIOReturnBadArgument,memory->spanCount(),offset,bytes,memory);
+-    if(!memory->imported() && !memory->scanout())return kIOReturnSuccess;
++    if(permissions&ArmSmmu4KPrivileged)return kIOReturnSuccess;
+     const unsigned mine=aliasClass(permissions,writeback,shareability)&15;
+     size_t other=0;
+     for(unsigned k=0;k<16;++k)if(k!=mine && !(k&8))other+=class_spans_[k];
+     if(!other)return kIOReturnSuccess;
+-    const size_t n=memory->spanCount();
+-    uint32_t *order=pg_->config.alias_scratch;
+-    const bool indexed=order && n<=pg_->config.alias_scratch_entries;
+-    if(indexed)for(size_t i=0;i<n;++i)order[i]=uint32_t(i);
+-    NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> index(memory->spans(),order,indexed?n:0);
+-    for(size_t s=0;s<high_;++s) {
+-        const Mapping &m=mappings_[s];
+-        if(!m.memory)continue;
+-        const unsigned cls=aliasClass(m.permissions,m.writeback,m.shareability)&15;
+-        if(cls==mine || (cls&8))continue;
+-        for(size_t a=0;a<m.memory->spanCount();++a) {
+-            const auto &theirs=m.memory->spans()[a];
+-            bool hit=false;
+-            if(indexed)hit=index.overlaps(theirs.physical,theirs.bytes);
+-            else for(size_t b=0;b<n && !hit;++b)hit=overlap(theirs.physical,theirs.bytes,memory->spans()[b].physical,memory->spans()[b].bytes);
+-            if(hit)return VM_REFUSE(Alias,kIOReturnBadArgument,theirs.physical,m.iova,mine,memory);
++    const unsigned mine2=aliasCls2(writeback,shareability);
++    bool has_last=false;uint32_t last_key=0;
++    const PagedState::AliasBucket *last_b=nullptr;
++    for(size_t j=0;j<memory->spanCount();++j) {
++        uint64_t cur=memory->spans()[j].physical;
++        const uint64_t end=cur+memory->spans()[j].bytes;
++        while(cur<end) {
++            const uint32_t key=uint32_t(cur>>22);
++            const uint64_t stop=end<((uint64_t(key)+1ULL)<<22)?end:((uint64_t(key)+1ULL)<<22);
++            const PagedState::AliasBucket *b=(has_last && key==last_key)?last_b:aliasFind(key);
++            has_last=true;last_key=key;last_b=b;
++            if(b && b->active) {
++                for(uint64_t p=cur;p<stop;p+=4096) {
++                    const uint32_t e=b->pages[(p>>12)&1023u];
++                    if(e && (e&3u)!=mine2)
++                        return VM_REFUSE(Alias,kIOReturnBadArgument,p,findConflictIova(p,mine),mine,memory);
++                }
++            }
++            cur=stop;
+         }
+     }
+     return kIOReturnSuccess;
+@@ -1296,7 +1502,7 @@
+ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,
+     unsigned shareability,uint64_t *handle,bool client,bool keep_reserve)
+ {
+-    if(!handle)return kIOReturnBadArgument;*handle=0;result_={};pg_->short_pages=0;
++    if(!handle)return kIOReturnBadArgument;*handle=0;result_={};pg_->short_pages=0;pg_->short_alias=false;
+ #ifdef ADRENO830_MACOS
+     refusal_={};
+ #endif
+@@ -1315,6 +1521,7 @@
+         return VM_REFUSE(ReserveBytes,kIOReturnNoResources,bytes_,bytes,pg_->config.reserve_bytes,memory);
+     }
+     IOReturn checked=preflightPaged(memory,iova,permissions,writeback,shareability);if(checked)return checked;
++    if(!(permissions&ArmSmmu4KPrivileged) && !aliasHasAll(memory)) {pg_->short_alias=true;return kIOReturnNoResources;}
+     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
+     /* Reserve, then commit: the table pages this map needs, from the free list, before the device reference and the record. */
+     size_t need=0;
+@@ -1368,6 +1575,7 @@
+     const size_t slot=size_t(record-mappings_);
+     ranges_[spanCount()]={iova,uint64_t(slot),bytes,permissions,writeback,shareability};
+     insert(1,0);record->mapped_spans=1;result_.completed_spans=memory->spanCount();
++    if(!(permissions&ArmSmmu4KPrivileged))aliasRecord(memory,aliasCls2(writeback,shareability));
+     if(needsSubmitMaintenance(memory,permissions,writeback))linkMaintained(*record);
+     clock.lap(0,4);clock.done(0,bytes);
+     {
+@@ -1391,29 +1599,53 @@
+ {
+     (void)refusal;
+     size_t want=memory && memory->bytes()?ArmSmmu4KPagedWorstCase(&pg_->space,iova,memory->bytes()):0;
+-    for(unsigned attempt=0;;++attempt) {
++    bool grew_tables=false,grew_alias=false;
++    for(;;) {
+         if(want+NativeAdrenoVmPagedSpare>__atomic_load_n(&pg_->free_pages,__ATOMIC_RELAXED))(void)growTables(want+NativeAdrenoVmPagedSpare);
+-        VM_LOCKED;
++        bool need_alias=false;
++        IOReturn status;
++        {
++            VM_LOCKED;
+ #ifdef ADRENO830_MACOS
+-        refusal_={};
++            refusal_={};
+ #endif
+-        IOReturn status;
+-        if(keep_objects && objects_+1+keep_objects>NativeAdrenoVmMaxObjects) {
+-            native_adreno_vm_reserve_refused[0]=native_adreno_vm_reserve_refused[0]+1;pg_->short_pages=0;
+-            status=VM_REFUSE(ReserveObjects,kIOReturnNoResources,objects_,keep_objects,0,memory);
+-        } else status=mapPagedLocked(memory,iova,permissions,writeback,shareability,handle,client,keep_reserve);
+-        if(status==kIOReturnNoResources && pg_->short_pages && !attempt) {
+-            ++pg_->stats.grow_retries;want=pg_->short_pages;continue;   /* another map took the pages: grow outside the lock, once more */
+-        }
+-        if(status==kIOReturnNoResources && pg_->short_pages)++pg_->stats.refused_tables;
++            if(keep_objects && objects_+1+keep_objects>NativeAdrenoVmMaxObjects) {
++                native_adreno_vm_reserve_refused[0]=native_adreno_vm_reserve_refused[0]+1;pg_->short_pages=0;pg_->short_alias=false;
++                status=VM_REFUSE(ReserveObjects,kIOReturnNoResources,objects_,keep_objects,0,memory);
++            } else status=mapPagedLocked(memory,iova,permissions,writeback,shareability,handle,client,keep_reserve);
++            if(status==kIOReturnNoResources && pg_->short_alias && !grew_alias) {
++                need_alias=true;pg_->short_alias=false;grew_alias=true;
++            } else if(status==kIOReturnNoResources && pg_->short_pages && !grew_tables) {
++                ++pg_->stats.grow_retries;want=pg_->short_pages;grew_tables=true;
++                continue;   /* another map took the pages: grow outside the lock, once more */
++            } else {
++                if(status==kIOReturnNoResources && pg_->short_pages)++pg_->stats.refused_tables;
+ #ifdef ADRENO830_MACOS
+-        if(refusal) {
+-            *refusal=status?refusal_:NativeAdrenoVmRefusal{};
+-            refusal->objects=objects_;refusal->spans=spanCount();refusal->capacity=capacity_;refusal->bytes=bytes_;
+-            refusal->keep_objects=keep_objects;refusal->keep_spans=keep_reserve?pg_->config.reserve_bytes>>20:0;
++                if(refusal) {
++                    *refusal=status?refusal_:NativeAdrenoVmRefusal{};
++                    refusal->objects=objects_;refusal->spans=spanCount();refusal->capacity=capacity_;refusal->bytes=bytes_;
++                    refusal->keep_objects=keep_objects;refusal->keep_spans=keep_reserve?pg_->config.reserve_bytes>>20:0;
++                }
++#endif
++                return status;
++            }
+         }
++        if(need_alias) {
++            const IOReturn grown=growAlias(memory);
++            if(grown) {
++                VM_LOCKED;
++                if(grown==kIOReturnNotReady)(void)VM_REFUSE(NotReady,grown,attached_,poisoned_,0,memory);
++                else (void)VM_REFUSE(Tables,grown,0,pg_->alias_used,pg_->alias_cap,memory);
++#ifdef ADRENO830_MACOS
++                if(refusal) {
++                    *refusal=refusal_;
++                    refusal->objects=objects_;refusal->spans=spanCount();refusal->capacity=capacity_;refusal->bytes=bytes_;
++                    refusal->keep_objects=keep_objects;refusal->keep_spans=keep_reserve?pg_->config.reserve_bytes>>20:0;
++                }
+ #endif
+-        return status;
++                return grown;
++            }
++        }
+     }
+ }
+ /* UniXNU-piano (GPU-PAGED P1b): the unmapped ranges are kept by 2 MiB block (the span of one level-3 table), neighbours merged; with
+@@ -1584,6 +1816,7 @@
+         index_.release();ranges_=nullptr;mappings_=nullptr;capacity_=0;
+     }
+     if(lock_) {lockFree(lock_);lock_=nullptr;}
++    releaseAliasState();
+     for(size_t i=0;i<pg_->chunk_count;++i)releaseChunk(pg_->chunks[i]);
+     delete pg_;pg_=nullptr;paged_=false;
+     if(grow_lock_) {growLockFree(grow_lock_);grow_lock_=nullptr;}

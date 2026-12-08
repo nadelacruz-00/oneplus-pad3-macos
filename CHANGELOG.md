@@ -3,6 +3,28 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.6.3
+
+2026-12-08
+
+紧急修复与体验增强版：修复 `0.6.2` 误对 `GPIO162` 下降沿中断线做低电平轮询导致的开机触控完全失灵与高 CPU 空转（#119、#122）；重设计 `ErhaiStatus` 状态栏为 Bento 面板并支持实时网速显示，同时修复 macOS 27 `Skywalk` 网卡接收统计。从 `0.6.0`、`0.6.1` 或 `0.6.2` 升级只需更新 ESP 上的启动文件。
+
+- **紧急修复 · 触控与待机功耗**：`0.6.2` 在 `ErhaiTouch` 唤醒状态机与等待路径中对 NT36536 `GPIO162` 轮询物理低电平；而在本机硬件上 `GPIO162` 配置为下降沿触发（`IRQ_TYPE_EDGE_FALLING` + `bias-disable`）且空闲时静态处于低电平，致使驱动困在未挂中断的 SPI4 轮询风暴中，既导致开机后触控完全无响应，又在桌面空载时持续占满一颗大核触发温控。现已彻底移除电平轮询、仅凭 TLMM `INTR_RAW_STATUS_EN` 硬件锁存下降沿并恢复无手指触碰时的零定时阻塞，同时保留亮屏后主从级联固件重载与 `GPIO48..51` 掩码修复（#106）；补齐 `machdep.erhai_touch_native` 中断就绪与边沿计数遥测，并禁止合成注入路径绕过硬件中断状态检测。致谢 `minjeg`（#119 精准二分定位）与 `Gydio`（#122 报告并复现）。
+- **状态栏与网络统计**：重设计 `ErhaiStatus` 菜单栏微件，采用 Retina 双行紧凑布局显示 `yzddmr6` 徽标与实时 `↑/↓` 网速、CPU、内存、功耗/电量，弹出控制中心风格 Bento 面板（含 30 秒历史曲线与网速详情），并支持在面板内直接自定义显示项与刷新间隔；修复 `PianoWifiEthernet` 与 `PianoUsbNet` 在 macOS 27 `IFCAP_SKYWALK` 启用后内核不再同步 `dlil` 接口接收字节与包数统计导致网速恒为 0 的问题。
+
+## 0.6.2
+
+2026-12-08
+
+修复与体验增强版：补齐 120 Hz 显示交换链 `swap_wait` 时间线契约以解除 30 fps 合成退避锁；建立 80–102 °C 四级比例闭环温控、运行队列连续 DVFS 调频与 `ProcessInfo.thermalState` 系统热状态桥接；修复息屏后 SUPERVOOC 快充回落与亮屏后 NT36536 触控失灵；升级 GPU 分页虚拟内存 `O(N)` 别名索引、渲染服务跨帧 `IOSurface` 导入缓存、Fence/Turnip/Metal 错误契约与 macOS 27.3 内核系统调用 ABI。从 0.6.0 或 0.6.1 升级只需更新 ESP 上的启动文件。
+
+- **显示与 120 Hz 合成**：修复 `NativeGopDisplay::swap_wait` 在 CoreAnimation 三缓冲队列及非零 SkyLight 标志位下误返 `kIOReturnBusy`（`0xe00002d5`）以及 `swap_submit` 读取 macOS 27.3 `IOMFBSwapRec` 偏移错位的问题，补齐跨回绕翻转时间线与取消帧对账契约，解除连续动画 30 fps 退避锁（#91）。
+- **温控与 CPU 调频**：将原先 118 °C 单点断崖阈值升级为 80 / 88 / 95 / 102 °C 四级带迟滞比例闭环温控（80 °C 以下保持 4.32 GHz / 3.53 GHz 满血频率上限），桥接 `IOPMrootDomain` 与事件驱动守护 `erhai-thermald` 实时更新系统 `ProcessInfo.thermalState`（#92）；CPU 调频器在线程切换时保持每核运行队列利用率连续并提供约 1.69 GHz 交互突发下限（严格服从温控上限）。
+- **快充、电源与 Type-C**：SUPERVOOC 快充会话期间持有 44 µs CPU 空闲退出延迟投票、高精度无合并定时器与 `GPIO163` PDC 唤醒，并在重握手与尾段 VBUS 瞬时掉压期间维持 3 秒在线窗口（真实拔线即时清除），修复息屏后快充从 45 W 跌落至 4 W 的问题（#105）；从 `ErhaiPump` 导出线程安全的 WCD939x-USBSS DisplayPort 模式切换接口（PR #46，作者 bigshezhang）。
+- **触控与蓝牙**：`ErhaiTouch` 跟随显示电源状态，亮屏后经 500 ms TDDI 稳定窗口重载 NT36536 主从级联固件并排空 `GPIO162` 低电平帧，同时按板级设备树修正 TLMM 保留引脚掩码释放 `GPIO48..51`（#106）；蓝牙 H4 shim 补齐 HFP/eSCO 语音路由、控制器 SCO MTU 边界与 Broadcom WBS VSC 处理（PR #56，作者 bigshezhang）。
+- **图形、视频与内核 ABI**：GPU 分页 VM 物理页别名扫描升级为 `O(N)` 按 PFN 稀疏索引，桌面导入延迟降至约 0.055 µs/页（PR #110，作者 wuyi-levard）；`WindowServer` 保留跨帧切换的 `IOSurface` 导入缓存（设 256 MiB / 64 项孤儿上限并联动 `gpu-reclaim`），消除每帧重复 `BoImport`/`BoFree` 开销（PR #111，作者 wuyi-levard）；默认启用 Adreno 830 `idle mode 2` 与 `idle_ddr_level = 8`（PR #81，作者 bigshezhang）；加固 32 位栅栏回绕、Turnip 容量回收与失败命令缓冲区的事件推进契约；Iris VPU 放行 `gaps_in_frame_num_value_allowed_flag=1` 的 H.264 码流（PR #109，作者 EnglandLobster）；补齐 macOS 27.3 `pipe2`、`FD_CLOFORK`、`fchflagsat`、`fsctlat` 内核 ABI、PMIC RTC 跨进位读校验与有序重启原因恢复。
+- **启动、工具与工程构建**：macOS 主机端安装器按平板序列号自动匹配 RAM 安装器串口（PR #108，作者 EnglandLobster）；Ubuntu `boot-switch` 安装脚本自动清理旧共存残留入口并屏蔽改写 `boot_a` 的旧切换器图标；新增 `erhai-torch` 命令别名；解耦构建驱动缓存键与增量内核头文件刷新，补齐结构化 Issue/PR 模板与 `tools/pr-check` 架构门禁。
+
 ## 0.6.1
 
 2026-12-07

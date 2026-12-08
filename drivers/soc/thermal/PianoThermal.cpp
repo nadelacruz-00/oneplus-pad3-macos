@@ -7,10 +7,16 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
 #include <machine/machine_routines.h>
@@ -18,6 +24,7 @@
 #include "PmicAdc.h"
 #include "ErhaiThermalConnectors.h"   // generated from boards/erhai/board.toml [thermal] (board-header.py)
 #include "Governor.h"
+#include "ThermalEnvelope.h"
 using namespace pianothermal;
 
 extern "C" {
@@ -165,7 +172,10 @@ void contextSwitch(perfcontrol_event, uint32_t cpu, uint64_t timestamp, uint32_t
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
     auto &ds = schedState.sched[d];
     if (!ds.shouldUpdate(timestamp)) return;
-    const uint32_t reqKhz = tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz);
+    const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
+    const uint32_t thermalCapKhz =
+        capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
+    const uint32_t reqKhz = tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz);
     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     const uint32_t idleNow = tracker.idleCount(cpu);
@@ -246,7 +256,16 @@ class PianoThermal : public IOService {
     char fastSwitchReason[128]{};
     int appliedClassPolicy = -1;
     void applyClassPolicy();
-    unsigned active[3]{}, gpuKhz = 0, xoStage = 0, lastPressure[2]{};
+    envelope::DomainEnvelope cpuEnv[2]{};
+    uint32_t cpuPermille[2] = {1000u, 1000u};
+    int hottestCpuDeciC[2] = {-2049, -2049};
+    unsigned activeGpu = 0, gpuKhz = 0, xoStage = 0, lastPressure[2]{};
+    int publishedThermalState = -1;
+    uint32_t publishedWarningLevel = UINT32_MAX;
+    uint32_t publishedSpeedLimitPct = 0;
+    unsigned onlineCpuCount = 8;
+    const OSSymbol *symThermalWarning = nullptr;
+    const OSSymbol *symCpuPowerLimits = nullptr;
     adc::Err connectorErr[sizeof(adc::connectors) / sizeof(adc::connectors[0])]{};
     bool parked = false, halting = false, attached = false;
     uint64_t polls = 0;
@@ -256,7 +275,8 @@ class PianoThermal : public IOService {
     void initScmi();
     void initAdc();
     void readConnectors();
-    void scaleCpu(unsigned domain, unsigned pressure, uint64_t now, bool critical);
+    void publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC);
+    void scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned pressure, uint64_t now, bool critical);
     void poll();
     void cleanup();
     static void tick(OSObject *owner, IOTimerEventSource *) { static_cast<PianoThermal *>(owner)->poll(); }
@@ -422,7 +442,47 @@ void PianoThermal::applyClassPolicy() {
     setProperty("all-clusters", value != 0);
 }
 
-void PianoThermal::scaleCpu(unsigned d, unsigned pressure, uint64_t now, bool critical) {
+void PianoThermal::publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC) {
+    const int32_t stateVal = static_cast<int32_t>(stage);
+    const uint32_t warnLevel = envelope::iopmThermalWarningLevel(stage);
+    __atomic_store_n(&piano_thermal_state, stateVal, __ATOMIC_RELEASE);
+    setProperty("thermal-state", uint64_t(uint32_t(stateVal)), 32);
+    setProperty("thermal-warning-level", warnLevel, 32);
+    setProperty("cpu-speed-limit", speedLimitPct, 32);
+    if (peakCpuDeciC > -2049)
+        setProperty("hottest-cpu-deci-c", uint64_t(uint32_t(peakCpuDeciC)), 32);
+
+    IOPMrootDomain *root = getPMRootDomain();
+    if (root && symThermalWarning && warnLevel != publishedWarningLevel) {
+        if (root->systemPowerEventOccurred(symThermalWarning, warnLevel) == kIOReturnSuccess)
+            publishedWarningLevel = warnLevel;
+    }
+    if (root && symCpuPowerLimits && (speedLimitPct != publishedSpeedLimitPct || stateVal != publishedThermalState)) {
+        OSDictionary *limits = OSDictionary::withCapacity(3);
+        OSNumber *speedNum = OSNumber::withNumber(speedLimitPct, 32);
+        OSNumber *cpusNum = OSNumber::withNumber(onlineCpuCount, 32);
+        OSNumber *schedNum = OSNumber::withNumber(100ULL, 32);
+        if (limits && speedNum && cpusNum && schedNum) {
+            limits->setObject(kIOPMCPUPowerLimitProcessorSpeedKey, speedNum);
+            limits->setObject(kIOPMCPUPowerLimitProcessorCountKey, cpusNum);
+            limits->setObject(kIOPMCPUPowerLimitSchedulerTimeKey, schedNum);
+            if (root->systemPowerEventOccurred(symCpuPowerLimits, limits) == kIOReturnSuccess)
+                publishedSpeedLimitPct = speedLimitPct;
+        }
+        OSSafeReleaseNULL(schedNum);
+        OSSafeReleaseNULL(cpusNum);
+        OSSafeReleaseNULL(speedNum);
+        OSSafeReleaseNULL(limits);
+    }
+    if (stateVal != publishedThermalState) {
+        IOLog("PianoThermal: thermal state %d -> %d (IOPM warning %u, CPU speed limit %u%%, peak CPU %d deci-C)\n",
+              publishedThermalState, stateVal, warnLevel, speedLimitPct, peakCpuDeciC);
+        publishedThermalState = stateVal;
+        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("thermal-state"));
+    }
+}
+
+void PianoThermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned pressure, uint64_t now, bool critical) {
     auto &dom = domains[d];
     if (!dom.count) return;
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
@@ -440,14 +500,14 @@ void PianoThermal::scaleCpu(unsigned d, unsigned pressure, uint64_t now, bool cr
             const unsigned capLevel = scmi::fastestAtMost(dom, cap);
             if (ceiling > capLevel) ceiling = capLevel;
         }
-        if (pressure == 2) ceiling = 0;
-        else if (pressure == 1 && ceiling) --ceiling;
+        if (ceiling > thermalCeilingLevel) ceiling = thermalCeilingLevel;
     }
 
     auto &ds = schedState.sched[d];
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
+    const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
     const uint32_t reqKhz = (taskDemand && !critical)
-        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d])
+        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz)
         : 0;
 
     int status = 0;
@@ -525,6 +585,11 @@ void PianoThermal::scaleCpu(unsigned d, unsigned pressure, uint64_t now, bool cr
     snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-thermal-pressure", d); setProperty(name, pressure, 32);
+    snprintf(name, sizeof(name), "cpu%u-thermal-permille", d); setProperty(name, cpuPermille[d], 32);
+    if (hottestCpuDeciC[d] > -2049) {
+        snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
+        setProperty(name, uint64_t(uint32_t(hottestCpuDeciC[d])), 32);
+    }
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
@@ -548,7 +613,7 @@ void PianoThermal::poll() {
     bool critical = false;
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].base) continue;
-        int peak = -2049;
+        int peak = -2049, passivePeak = -2049;
         unsigned hottest = 0, valid = 0;
         for (unsigned s = 0; s < erhai::tsens[c].count; ++s) {
             // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
@@ -571,10 +636,16 @@ void PianoThermal::poll() {
             ++valid;
             if (temp >= erhai::critical) critical = true;
             if (s == 0 || s > erhai::tsens[c].passiveLast) continue;
-            int trip = c == 2 ? erhai::gpuTrip : erhai::cpuTrip;
-            int hyst = c == 2 ? erhai::gpuHyst : erhai::cpuHyst;
-            if (temp >= trip) active[c] |= 1u << s;
-            if (temp < trip - hyst) active[c] &= ~(1u << s);
+            if (c < 2) {
+                if (temp > passivePeak) passivePeak = temp;
+            } else if (c == 2) {
+                if (temp >= erhai::gpuTrip) activeGpu |= 1u << s;
+                if (temp < erhai::gpuTrip - erhai::gpuHyst) activeGpu &= ~(1u << s);
+            }
+        }
+        if (c < 2 && passivePeak > -2049) {
+            hottestCpuDeciC[c] = passivePeak;
+            cpuEnv[c].update(passivePeak);
         }
         if (doLog || critical) {
             if (valid) IOLog("PianoThermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
@@ -583,8 +654,8 @@ void PianoThermal::poll() {
     }
     if (critical) {
         const uint64_t critNow = mach_absolute_time();
-        for (unsigned d = 0; d < 2; ++d) scaleCpu(d, 2, critNow, true);
-        piano_thermal_state = 3;
+        for (unsigned d = 0; d < 2; ++d) scaleCpu(d, 0u, 3u, critNow, true);
+        publishThermalPressure(envelope::Stage::Critical, 15u, erhai::critical);
         adreno830_dcvs_park();
         if (!halting) {
             halting = true;
@@ -611,20 +682,36 @@ void PianoThermal::poll() {
     }
     const uint64_t now = mach_absolute_time();
     for (unsigned d = 0; d < 2; ++d) {
-        lastPressure[d] = active[d] ? 2 : xoStage;
+        cpuPermille[d] = envelope::packageCoupledPermille(cpuEnv[d], cpuEnv[1u - d]);
+        const envelope::Stage peerCrit =
+            cpuEnv[1u - d].stage == envelope::Stage::Critical ? envelope::Stage::Critical : envelope::Stage::Nominal;
+        lastPressure[d] = unsigned(envelope::combineSystemStage(cpuEnv[d].stage, peerCrit, false, xoStage));
         if (!domains[d].count) continue;
-        scaleCpu(d, lastPressure[d], now, false);
+        const unsigned envCeiling = envelope::ceilingLevelForPermille(domains[d], cpuPermille[d], xoStage);
+        scaleCpu(d, envCeiling, lastPressure[d], now, false);
     }
-    unsigned cap = active[2] ? erhai::lowestGpuKhz : (xoStage ? erhai::xoGpuKhz : 0);
+    unsigned cap = activeGpu ? erhai::lowestGpuKhz : (xoStage ? erhai::xoGpuKhz : 0);
     if (!parked && gpuKhz != cap) {
         if (gpuCeiling(cap)) gpuKhz = cap;
         else if (cap) { adreno830_dcvs_park(); parked = true; }
     }
-    piano_thermal_state = (active[0] || active[1] || active[2] || xoStage) ? 2 : 0;
+    const envelope::Stage sysStage =
+        envelope::combineSystemStage(cpuEnv[0].stage, cpuEnv[1].stage, activeGpu != 0, xoStage);
+    uint32_t effPermille = cpuPermille[0] < cpuPermille[1] ? cpuPermille[0] : cpuPermille[1];
+    if (xoStage >= 2u) effPermille = 0u;
+    else if (xoStage == 1u && effPermille > 880u) effPermille = 880u;
+    const uint32_t minDomKhz = domains[1].count ? domains[1].levels[0].khz : (domains[0].count ? domains[0].levels[0].khz : 0u);
+    const uint32_t maxDomKhz = domains[1].count ? domains[1].levels[domains[1].count - 1].khz
+                                                : (domains[0].count ? domains[0].levels[domains[0].count - 1].khz : 0u);
+    const uint32_t speedPct = envelope::cpuSpeedLimitPercent(effPermille, minDomKhz, maxDomKhz);
+    const int peakCpu = hottestCpuDeciC[0] > hottestCpuDeciC[1] ? hottestCpuDeciC[0] : hottestCpuDeciC[1];
+    publishThermalPressure(sysStage, speedPct, peakCpu);
     if (doLog) {
         uint32_t flags = 0;
         int temperature = adreno830_thermal_state(&flags);
-        IOLog("PianoThermal: GPU %d deci-C flags %#x; thermal state %d\n", temperature, flags, piano_thermal_state);
+        IOLog("PianoThermal: GPU %d deci-C flags %#x; thermal state %d (CPU peak %d/%d deci-C, permille %u/%u)\n",
+              temperature, flags, piano_thermal_state, hottestCpuDeciC[0], hottestCpuDeciC[1],
+              cpuPermille[0], cpuPermille[1]);
     }
     timer->setTimeoutMS(kThermalPeriodMs);
 }
@@ -646,6 +733,8 @@ void PianoThermal::cleanup() {
     }
     OSSafeReleaseNULL(timer);
     OSSafeReleaseNULL(loop);
+    OSSafeReleaseNULL(symThermalWarning);
+    OSSafeReleaseNULL(symCpuPowerLimits);
     for (unsigned d = 0; d < 2; ++d) {
         fcSetChanMap[d].close();
         fcSetDbMap[d].close();
@@ -666,6 +755,10 @@ bool PianoThermal::start(IOService *provider) {
     loop = IOWorkLoop::workLoop();
     timer = IOTimerEventSource::timerEventSource(this, tick);
     shutdownCall = thread_call_allocate(halt, nullptr);
+    symThermalWarning = OSSymbol::withCStringNoCopy(kIOPMThermalLevelWarningKey);
+    symCpuPowerLimits = OSSymbol::withCStringNoCopy(kIOPMCPUPowerLimitsKey);
+    if (const auto *topo = ml_get_topology_info(); topo && topo->num_cpus)
+        onlineCpuCount = topo->num_cpus;
     const bool ready = loop && timer && shutdownCall &&
                      loop->addEventSource(timer) == kIOReturnSuccess;
     __atomic_store_n(&attached, ready, __ATOMIC_RELEASE);

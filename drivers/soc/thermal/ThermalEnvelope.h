@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+
+#include <stdint.h>
+#include "ErhaiThermalBoard.h"
+#include "Scmi.h"
+
+namespace pianothermal::envelope {
+
+// 4-stage thermal pressure levels matching NSProcessInfoThermalState (0..3):
+//   0 Nominal (< 80.0 C): 100% uncapped hardware OPP
+//   1 Fair    (>= 80.0 C, release < 77.0 C): 85-88% max OPP
+//   2 Serious (>= 88.0 C, release < 85.0 C): 70-75% max OPP
+//   3 Critical(>= 95.0 C, release < 91.5 C; hard clamp >= 102.0 C, release < 99.0 C): 35-50% -> min active OPP
+enum class Stage : uint8_t {
+    Nominal = 0,
+    Fair = 1,
+    Serious = 2,
+    Critical = 3,
+};
+
+struct EnvelopeConfig {
+    int fairEnter = erhai::cpuFairEnter;
+    int fairRelease = erhai::cpuFairRelease;
+    int seriousEnter = erhai::cpuSeriousEnter;
+    int seriousRelease = erhai::cpuSeriousRelease;
+    int criticalEnter = erhai::cpuCriticalEnter;
+    int criticalRelease = erhai::cpuCriticalRelease;
+    int clampEnter = erhai::cpuClampEnter;
+    int clampRelease = erhai::cpuClampRelease;
+    // Require > 3.0 C cooling within an active stage before relaxing the proportional ceiling upward,
+    // preventing OPP chatter under +/- 1.5 C (3.0 C peak-to-peak) sensor ripple.
+    int relaxDeadbandDeciC = 31;
+    // Asymmetric cooling filter divisor (100 ms ticks): heating tracks raw TSENS immediately (0 lag);
+    // cooling decays controlDeciC by ceil((controlDeciC - tempDeciC) / coolDecayDiv) per tick (~1.0 s tau).
+    uint32_t coolDecayDiv = 10;
+    // Minimum 100 ms ticks to hold after any downward ceiling clamp before relaxing upward (400 ms).
+    uint32_t releaseHoldTicks = 4;
+    // Maximum upward ceiling relaxation per 100 ms tick (40 permille/tick = 40%/s smooth ramp), preventing
+    // bang-bang overshoot across Oryon's steep junction self-heating curve while keeping downward clamps instant.
+    uint32_t maxUpSlewPermille = 40;
+    uint32_t fairHiPermille = 880;
+    uint32_t fairLoPermille = 850;
+    uint32_t seriousHiPermille = 750;
+    uint32_t seriousLoPermille = 700;
+    uint32_t criticalHiPermille = 500;
+    uint32_t criticalLoPermille = 350;
+};
+
+constexpr uint32_t lerpDownPermille(int tempDeciC, int tStart, int tEnd, uint32_t hiPermille, uint32_t loPermille)
+{
+    if (tempDeciC <= tStart)
+        return hiPermille;
+    if (tempDeciC >= tEnd || tEnd <= tStart)
+        return loPermille;
+    const uint64_t span = static_cast<uint64_t>(tEnd - tStart);
+    const uint64_t pos = static_cast<uint64_t>(tempDeciC - tStart);
+    return hiPermille - static_cast<uint32_t>((static_cast<uint64_t>(hiPermille - loPermille) * pos) / span);
+}
+
+constexpr uint32_t rawStagePermille(Stage stage, bool hardClamp, int tempDeciC, const EnvelopeConfig &cfg)
+{
+    switch (stage) {
+    case Stage::Nominal:
+        return 1000u;
+    case Stage::Fair:
+        return lerpDownPermille(tempDeciC, cfg.fairEnter, cfg.seriousEnter, cfg.fairHiPermille, cfg.fairLoPermille);
+    case Stage::Serious:
+        return lerpDownPermille(tempDeciC, cfg.seriousEnter, cfg.criticalEnter,
+                                cfg.seriousHiPermille, cfg.seriousLoPermille);
+    case Stage::Critical:
+        if (hardClamp)
+            return 0u;
+        return lerpDownPermille(tempDeciC, cfg.criticalEnter, cfg.clampEnter,
+                                cfg.criticalHiPermille, cfg.criticalLoPermille);
+    }
+    return 1000u;
+}
+
+constexpr uint32_t stageLoPermille(Stage stage, bool hardClamp, const EnvelopeConfig &cfg)
+{
+    switch (stage) {
+    case Stage::Nominal:
+        return 1000u;
+    case Stage::Fair:
+        return cfg.fairLoPermille;
+    case Stage::Serious:
+        return cfg.seriousLoPermille;
+    case Stage::Critical:
+        return hardClamp ? 0u : cfg.criticalLoPermille;
+    }
+    return 1000u;
+}
+
+constexpr bool belowStageRelease(Stage stage, int controlDeciC, const EnvelopeConfig &cfg)
+{
+    switch (stage) {
+    case Stage::Nominal:
+        return true;
+    case Stage::Fair:
+        return controlDeciC < cfg.fairRelease;
+    case Stage::Serious:
+        return controlDeciC < cfg.seriousRelease;
+    case Stage::Critical:
+        return controlDeciC < cfg.criticalRelease;
+    }
+    return false;
+}
+
+struct DomainEnvelope {
+    Stage stage = Stage::Nominal;
+    bool hardClamp = false;
+    bool initialized = false;
+    uint32_t ceilingPermille = 1000u;
+    uint32_t holdTicks = 0u;
+    int controlDeciC = 0;
+    int anchorDeciC = 0;
+    int lastTempDeciC = 0;
+
+    constexpr void reset()
+    {
+        *this = DomainEnvelope{};
+    }
+
+    constexpr void update(int tempDeciC, const EnvelopeConfig &cfg = {})
+    {
+        lastTempDeciC = tempDeciC;
+        if (!initialized) {
+            initialized = true;
+            controlDeciC = tempDeciC;
+            if (controlDeciC >= cfg.criticalEnter)
+                stage = Stage::Critical;
+            else if (controlDeciC >= cfg.seriousEnter)
+                stage = Stage::Serious;
+            else if (controlDeciC >= cfg.fairEnter)
+                stage = Stage::Fair;
+            else
+                stage = Stage::Nominal;
+            hardClamp = (controlDeciC >= cfg.clampEnter);
+            ceilingPermille = rawStagePermille(stage, hardClamp, controlDeciC, cfg);
+            anchorDeciC = controlDeciC;
+            holdTicks = (stage > Stage::Nominal) ? cfg.releaseHoldTicks : 0u;
+            return;
+        }
+
+        // Instant attack on heating; damped exponential decay on cooling (~1.0 s tau at 100 ms ticks).
+        if (tempDeciC >= controlDeciC || cfg.coolDecayDiv <= 1u) {
+            controlDeciC = tempDeciC;
+        } else {
+            const int delta = controlDeciC - tempDeciC;
+            const int step = (delta + static_cast<int>(cfg.coolDecayDiv) - 1) / static_cast<int>(cfg.coolDecayDiv);
+            controlDeciC -= (step > 0 ? step : 1);
+        }
+
+        Stage next = stage;
+        if (controlDeciC >= cfg.criticalEnter)
+            next = Stage::Critical;
+        else if (controlDeciC >= cfg.seriousEnter && next < Stage::Serious)
+            next = Stage::Serious;
+        else if (controlDeciC >= cfg.fairEnter && next < Stage::Fair)
+            next = Stage::Fair;
+
+        bool nextClamp = hardClamp;
+        if (controlDeciC >= cfg.clampEnter)
+            nextClamp = true;
+
+        const bool escalated = (next > stage) || (nextClamp && !hardClamp);
+        const uint32_t curRaw = rawStagePermille(next, nextClamp, controlDeciC, cfg);
+
+        // Immediate downward clamp: zero latency and zero downward slew restriction.
+        if (escalated || curRaw < ceilingPermille) {
+            stage = next;
+            hardClamp = nextClamp;
+            ceilingPermille = curRaw;
+            anchorDeciC = controlDeciC;
+            holdTicks = cfg.releaseHoldTicks;
+            return;
+        }
+        if (curRaw == ceilingPermille && !hardClamp && !belowStageRelease(stage, controlDeciC, cfg)) {
+            if (controlDeciC > anchorDeciC)
+                anchorDeciC = controlDeciC;
+            return;
+        }
+
+        // Hold protective ceiling after any downward clamp before relaxing upward.
+        if (holdTicks > 0u) {
+            --holdTicks;
+            return;
+        }
+
+        uint32_t slewBudget = cfg.maxUpSlewPermille ? cfg.maxUpSlewPermille : 1000u;
+
+        if (hardClamp && controlDeciC < cfg.clampRelease) {
+            hardClamp = false;
+            if (ceilingPermille < cfg.criticalLoPermille) {
+                const uint32_t jump = cfg.criticalLoPermille - ceilingPermille;
+                ceilingPermille = cfg.criticalLoPermille;
+                slewBudget = (slewBudget > jump) ? (slewBudget - jump) : 0u;
+            }
+        }
+        if (hardClamp)
+            return;
+
+        const uint32_t stageRaw = rawStagePermille(stage, false, controlDeciC, cfg);
+        const bool canRelaxInStage =
+            (anchorDeciC - controlDeciC) >= cfg.relaxDeadbandDeciC ||
+            belowStageRelease(stage, controlDeciC, cfg) ||
+            ceilingPermille < stageLoPermille(stage, false, cfg);
+        if (canRelaxInStage && stageRaw > ceilingPermille && slewBudget > 0u) {
+            const uint32_t gap = stageRaw - ceilingPermille;
+            const uint32_t step = gap < slewBudget ? gap : slewBudget;
+            ceilingPermille += step;
+            slewBudget -= step;
+            if (ceilingPermille >= stageRaw && !belowStageRelease(stage, controlDeciC, cfg))
+                anchorDeciC = controlDeciC;
+        } else if (!canRelaxInStage && controlDeciC > anchorDeciC) {
+            anchorDeciC = controlDeciC;
+        }
+
+        // Single-stage step-down once controlDeciC crosses release AND ceiling reached current stage top.
+        Stage down = stage;
+        if (stage == Stage::Critical && controlDeciC < cfg.criticalRelease &&
+            ceilingPermille >= cfg.criticalHiPermille) {
+            down = Stage::Serious;
+        } else if (stage == Stage::Serious && controlDeciC < cfg.seriousRelease &&
+                   ceilingPermille >= cfg.seriousHiPermille) {
+            down = Stage::Fair;
+        } else if (stage == Stage::Fair && controlDeciC < cfg.fairRelease &&
+                   ceilingPermille >= cfg.fairHiPermille) {
+            down = Stage::Nominal;
+        }
+
+        if (down != stage) {
+            stage = down;
+            const uint32_t downRaw = rawStagePermille(stage, false, controlDeciC, cfg);
+            if (downRaw > ceilingPermille && slewBudget > 0u) {
+                const uint32_t gap = downRaw - ceilingPermille;
+                const uint32_t step = gap < slewBudget ? gap : slewBudget;
+                ceilingPermille += step;
+            }
+            if (ceilingPermille >= downRaw)
+                anchorDeciC = controlDeciC;
+        }
+    }
+
+    constexpr uint32_t ceilingKhz(uint32_t minKhz, uint32_t maxKhz) const
+    {
+        if (ceilingPermille >= 1000u)
+            return maxKhz;
+        if (hardClamp || ceilingPermille == 0u)
+            return minKhz;
+        const uint32_t scaled = static_cast<uint32_t>((static_cast<uint64_t>(maxKhz) * ceilingPermille) / 1000u);
+        return scaled < minKhz ? minKhz : scaled;
+    }
+
+    unsigned ceilingLevel(const scmi::Domain &dom) const
+    {
+        if (!dom.count)
+            return 0u;
+        if (ceilingPermille >= 1000u)
+            return dom.count - 1u;
+        if (hardClamp || ceilingPermille == 0u)
+            return 0u;
+        const uint32_t capKhz = ceilingKhz(dom.levels[0].khz, dom.levels[dom.count - 1u].khz);
+        return scmi::fastestAtMost(dom, capKhz);
+    }
+};
+
+// When either CPU cluster enters Stage 3 Critical (>= 95.0 C), share its protective permille ceiling across
+// both Oryon domains so sustained 8-core die power converges below 100 C instead of cross-heating.
+constexpr uint32_t packageCoupledPermille(const DomainEnvelope &own, const DomainEnvelope &peer)
+{
+    if (peer.stage == Stage::Critical && peer.ceilingPermille < own.ceilingPermille)
+        return peer.ceilingPermille;
+    return own.ceilingPermille;
+}
+
+inline unsigned ceilingLevelForPermille(const scmi::Domain &dom, uint32_t permille, unsigned xoStage = 0)
+{
+    if (!dom.count)
+        return 0u;
+    unsigned level = dom.count - 1u;
+    if (permille == 0u) {
+        level = 0u;
+    } else if (permille < 1000u) {
+        const uint32_t minKhz = dom.levels[0].khz;
+        const uint32_t maxKhz = dom.levels[dom.count - 1u].khz;
+        uint32_t capKhz = static_cast<uint32_t>((static_cast<uint64_t>(maxKhz) * permille) / 1000u);
+        if (capKhz < minKhz)
+            capKhz = minKhz;
+        level = scmi::fastestAtMost(dom, capKhz);
+    }
+    if (xoStage >= 2u)
+        level = 0u;
+    else if (xoStage == 1u && level > 0u && permille >= 1000u)
+        --level;
+    return level;
+}
+
+constexpr Stage combineSystemStage(Stage cpu0, Stage cpu1, bool gpuHot, unsigned xoStage)
+{
+    Stage s = cpu0 > cpu1 ? cpu0 : cpu1;
+    if ((gpuHot || xoStage >= 2u) && s < Stage::Serious)
+        s = Stage::Serious;
+    else if (xoStage == 1u && s < Stage::Fair)
+        s = Stage::Fair;
+    return s;
+}
+
+// XNU iokit/IOKit/pwr_mgt/IOPM.h & iokit/Kernel/IOPMrootDomain.cpp:8827-8830:
+// Levels >= 100 (Warning/Trap) set IOPMrootDomain::thermalWarningState = 1, causing
+// checkSystemCanSustainFullWake() to refuse display wake and force idle sleep.
+// Keep IOPM thermal levels strictly in the non-sleep-trapping tiers (< 100):
+//   Nominal        -> kIOPMThermalLevelNormal   (0)
+//   Fair / Serious -> kIOPMThermalLevelDanger   (5; differentiated via CPU_Speed_Limit)
+//   Critical       -> kIOPMThermalLevelCritical (10)
+constexpr uint32_t iopmThermalWarningLevel(Stage s)
+{
+    switch (s) {
+    case Stage::Nominal:
+        return 0u;
+    case Stage::Fair:
+    case Stage::Serious:
+        return 5u;
+    case Stage::Critical:
+        return 10u;
+    }
+    return 0u;
+}
+
+constexpr uint32_t cpuSpeedLimitPercent(uint32_t effectivePermille, uint32_t minKhz = 0, uint32_t maxKhz = 0)
+{
+    if (effectivePermille >= 1000u)
+        return 100u;
+    uint32_t floorPct = 15u;
+    if (minKhz && maxKhz && minKhz <= maxKhz) {
+        floorPct = static_cast<uint32_t>((static_cast<uint64_t>(minKhz) * 100ULL + maxKhz / 2ULL) / maxKhz);
+        if (floorPct < 1u)
+            floorPct = 1u;
+    }
+    if (effectivePermille == 0u)
+        return floorPct;
+    const uint32_t pct = (effectivePermille + 5u) / 10u;
+    return pct < floorPct ? floorPct : (pct > 100u ? 100u : pct);
+}
+
+}  // namespace pianothermal::envelope

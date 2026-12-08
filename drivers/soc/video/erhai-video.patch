@@ -6581,18 +6581,33 @@ index c21f659..d37d42b 100644
      Fixture baseline;baseline.tx.expectedProfile=0;baseline.tx.expectedPoc=2;
      baseline.tx.psc.profile=0;baseline.tx.psc.poc=2;baseline.peer.pscProfile=profile;baseline.peer.pscPoc=2;
 diff --git a/package/PianoVideo/tests/vt_contract_host.cpp b/package/PianoVideo/tests/vt_contract_host.cpp
-index 9ad40d5..ceb08aa 100644
+index 9ad40d5..371d815 100644
 --- a/package/PianoVideo/tests/vt_contract_host.cpp
 +++ b/package/PianoVideo/tests/vt_contract_host.cpp
-@@ -2,6 +2,7 @@
+@@ -2,8 +2,10 @@
  // Copyright (c) 2026 Leo Zhang.
  #include "PianoVideoVTContract.h"
  #include "HEVCFixture.h"
 +#include "../VideoZeroCopy.h"
  #include <cstdio>
  #include <cstring>
++#include <tuple>
  #include <vector>
-@@ -91,7 +92,7 @@ static void streamTests() {
+ using namespace pianovideo;
+ static int failures;
+@@ -24,9 +26,9 @@ struct BitWriter {
+     return out;
+   }
+ };
+-static std::vector<uint8_t> makeSps(unsigned profile=77,unsigned poc=0,unsigned refs=2,unsigned width=19,bool fields=false,bool crop=false,unsigned reorder=1) {
++static std::vector<uint8_t> makeSps(unsigned profile=77,unsigned poc=0,unsigned refs=2,unsigned width=19,bool fields=false,bool crop=false,unsigned reorder=1,bool gaps=false) {
+   BitWriter b; b.put(profile,8);b.put(profile==66?0xc0:0x40,8);b.put(13,8);b.ue(0);b.ue(0);b.ue(poc);if(!poc)b.ue(1);
+-  b.ue(refs);b.put(0,1);b.ue(width);b.ue(14);b.put(!fields,1);b.put(1,1);b.put(crop,1);
++  b.ue(refs);b.put(gaps,1);b.ue(width);b.ue(14);b.put(!fields,1);b.put(1,1);b.put(crop,1);
+   b.put(1,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);
+   b.put(1,1);b.put(1,1);b.ue(0);b.ue(0);b.ue(9);b.ue(9);b.ue(reorder);b.ue(refs);
+   return b.nal(0x67);
+@@ -91,7 +93,7 @@ static void streamTests() {
    fdsc.body=formatBody.data();for(unsigned n=0;n<formatBody.size();++n){fdsc.size=n;CHECK(!vtcontract::sampleFormat(fdsc,wrapped));}
    CHECK(c.same(c));avc::Config different=c;different.pps[2]^=1;CHECK(!c.same(different));
    CHECK(!avc::config(nullptr,0,different));
@@ -6601,7 +6616,7 @@ index 9ad40d5..ceb08aa 100644
      auto bad=avcc(invalid,p);CHECK(!avc::config(bad.data(),uint32_t(bad.size()),different));
    }
    for(auto invalid:{makePps(true,1),makePps(true,0,true),makePps(true,0,false,1)}){
-@@ -108,19 +109,23 @@ static void streamTests() {
+@@ -108,19 +110,23 @@ static void streamTests() {
      auto bytes=vtcontract::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),uint32_t(normalized.size()),wrapped,true);
      CHECK(bytes==normalized.size()&&avc::normalized(normalized.data(),bytes,c));
      CHECK(!vtcontract::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),bytes-1,wrapped,true));
@@ -6633,7 +6648,105 @@ index 9ad40d5..ceb08aa 100644
    auto empty=std::vector<uint8_t>{};appendNal(empty,s);appendNal(empty,p);CHECK(!avc::accessUnit(empty.data(),uint32_t(empty.size()),c));
    auto protectedHeader=samples[1];protectedHeader[4]|=0x80;CHECK(!avc::accessUnit(protectedHeader.data(),uint32_t(protectedHeader.size()),c));
    auto badLength=samples[1];vtwire::put32(badLength.data(),uint32_t(badLength.size()));CHECK(!avc::accessUnit(badLength.data(),uint32_t(badLength.size()),c));
-@@ -161,17 +166,26 @@ static void hevcContractTests() {
+@@ -130,6 +136,97 @@ static void streamTests() {
+   uint8_t forbidden[]={0x61,0,0,1};CHECK(!avc::ebsp(forbidden,sizeof forbidden));forbidden[3]=3;CHECK(!avc::ebsp(forbidden,sizeof forbidden));
+   uint8_t escaped[]={0x61,0,0,3,2};CHECK(avc::ebsp(escaped,sizeof escaped));escaped[4]=4;CHECK(!avc::ebsp(escaped,sizeof escaped));
+ }
++static void avcGapTests() {
++  using namespace vtwire;
++  const auto sps = makeSps(77, 0, 2, 19, false, false, 1, true);
++  avc::Sps gaps, control;
++  CHECK(avc::sps(sps.data(), uint32_t(sps.size()), gaps));
++  const auto noGaps = makeSps();
++  CHECK(avc::sps(noGaps.data(), uint32_t(noGaps.size()), control));
++  const auto fields = [](const avc::Sps &s) {
++    return std::tie(s.id, s.profile, s.level, s.constraints, s.refs, s.pocType, s.frameBits, s.pocBits,
++                    s.maxReorder, s.maxDpb, s.codedWidth, s.codedHeight, s.width, s.height,
++                    s.left, s.top, s.right, s.bottom, s.color);
++  };
++  CHECK(fields(gaps) == fields(control));
++  for (const auto &invalid : {makeSps(77, 0, 17, 19, false, false, 1, true),
++                              makeSps(77, 0, 2, 512, false, false, 1, true),
++                              makeSps(77, 0, 2, 19, false, false, 17, true)})
++    CHECK(!avc::sps(invalid.data(), uint32_t(invalid.size()), gaps));
++
++  // Decoder configuration from the public BV1sF1rzWERJ 296x640 AVC DASH track.
++  const uint8_t record[] = {
++    0x01,0x64,0x00,0x33,0xff,0xe1,0x00,0x23,0x27,0x64,0x00,0x33,0xac,0x13,0x1a,0x58,
++    0x4c,0x14,0x79,0x7f,0xfd,0x51,0x81,0x51,0x0d,0xa8,0x08,0x08,0x0a,0x00,0x00,0x03,
++    0x00,0x02,0x00,0x00,0x03,0x00,0x78,0x1e,0x2c,0x49,0x0b,0x01,0x00,0x05,0x28,0xee,
++    0x02,0xbc,0xb0,0xfd,0xf8,0xf8,0x00,
++  };
++  const uint32_t spsBytes = record[7];
++  for (uint32_t n = 0; n < spsBytes; ++n) {
++    const std::vector<uint8_t> prefix(record + 8, record + 8 + n);
++    CHECK(!avc::sps(prefix.data(), n, gaps));
++  }
++  avc::Config prefixCfg;
++  for (uint32_t n = 0; n < sizeof record; ++n) {
++    const std::vector<uint8_t> prefix(record, record + n);
++    CHECK(avc::config(prefix.data(), n, prefixCfg) == (n == sizeof record - 4));
++  }
++  std::vector<uint8_t> badExt(record, record + sizeof record);
++  badExt.back() ^= 1;
++  CHECK(!avc::config(badExt.data(), uint32_t(badExt.size()), prefixCfg));
++
++  const uint8_t colr[] = {'n','c','l','x',0,1,0,1,0,1,0};
++  std::vector<uint8_t> fds(86);
++  appendAtom(fds, cc("avcC"), record, sizeof record);
++  appendAtom(fds, cc("colr"), colr, sizeof colr);
++  fds.resize(fds.size() + 4); // QuickTime extension terminator
++  put32(fds.data(), uint32_t(fds.size()));
++  put32(fds.data() + 4, cc("avc1"));
++  put32(fds.data() + 32, (296u << 16) | 640u);
++  std::vector<uint8_t> request(HeaderBytes + 16 + fds.size());
++  const uint8_t uuid[16] = {};
++  Writer writer(request.data(), uint32_t(request.size()));
++  writer.header(cc("dsta"), FlagRequest, uuid, 103);
++  auto *param = request.data() + HeaderBytes;
++  put32(param, uint32_t(16 + fds.size()));
++  put32(param + 4, cc("para"));
++  put32(param + 8, cc(",fds"));
++  put32(param + 12, cc("=fds"));
++  memcpy(param + 16, fds.data(), fds.size());
++  codec::Config cfg;
++  vtcontract::FormatReport report;
++  for (auto type : {cc("dsta"), cc("dcan")}) {
++    put32(request.data() + 8, type);
++    CHECK(vtcontract::formatRequest(request.data(), uint32_t(request.size()), report, &cfg));
++    CHECK(!strcmp(report.decision, "accept") && report.avcBytes == 55 &&
++          report.width == 296 && report.height == 640 && report.terminalZero);
++  }
++  if (!cfg.avc.valid()) return; // The failed admission assertions already report the regression.
++  CHECK(cfg.avc.s.profile == 100 && cfg.avc.s.level == 51 &&
++        cfg.avc.s.codedWidth == 304 && cfg.avc.s.codedHeight == 640 &&
++        cfg.avc.s.width == 296 && cfg.avc.s.height == 640 &&
++        cfg.avc.s.frameBits == 12 && cfg.avc.s.pocType == 0 && cfg.avc.s.pocBits == 16 &&
++        cfg.avc.s.refs == 4 && cfg.avc.s.maxReorder == 3 && cfg.avc.s.maxDpb == 4 &&
++        cfg.avc.hfiProfile() == 4 && cfg.avc.hfiLevel() == 15);
++  const auto fdsc = sampleFormatBody({record, record + sizeof record}, false, false, cc("avc1"), 296, 640);
++  Atom fdscAtom{cc("fdsc"), fdsc.data(), uint32_t(fdsc.size())};
++  CHECK(vtcontract::sampleFormat(fdscAtom, cfg));
++  std::vector<uint8_t> clearedRecord(record, record + sizeof record);
++  clearedRecord[15] ^= 0x08; // clear gaps_in_frame_num_value_allowed_flag
++  const auto mismatchFdsc = sampleFormatBody(clearedRecord, false, false, cc("avc1"), 296, 640);
++  Atom mismatchAtom{cc("fdsc"), mismatchFdsc.data(), uint32_t(mismatchFdsc.size())};
++  CHECK(!vtcontract::sampleFormat(mismatchAtom, cfg));
++  std::vector<uint8_t> sample;
++  appendNal(sample, picture(cfg.avc, 2, 0, 0, 0, true));
++  const auto frame = frameRequest(sample, 1, 1, 0, 72, &fdsc);
++  vtcontract::InputReport input;
++  CHECK(vtcontract::inputRequest(frame.data(), uint32_t(frame.size()), input, &cfg));
++  std::vector<uint8_t> normalized(cfg.parameterBytes() + sample.size());
++  CHECK(vtcontract::normalize(sample.data(), uint32_t(sample.size()), normalized.data(),
++                              uint32_t(normalized.size()), cfg, true) == normalized.size());
++  CHECK(avc::normalized(normalized.data(), uint32_t(normalized.size()), cfg.avc));
++  CHECK(cfg.avc.spsBytes == spsBytes && !memcmp(normalized.data() + 4, record + 8, spsBytes));
++}
+ static void hevcContractTests() {
+   using namespace vtwire;
+   for(unsigned depth:{8u,10u}){
+@@ -161,17 +258,26 @@ static void hevcContractTests() {
      --d.width;CHECK(!vtcontract::format(d,&report,&parsed));++d.width;
      const auto original=extensions;extensions.insert(extensions.end()-4,original.begin(),original.end()-4);
      d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());CHECK(!vtcontract::format(d,&report,&parsed));
@@ -6669,7 +6782,7 @@ index 9ad40d5..ceb08aa 100644
      }
      CHECK(codec::nativeAdmitted(cfg));
    }
-@@ -197,26 +211,249 @@ struct PlistView {
+@@ -197,26 +303,250 @@ struct PlistView {
  };
  static void capabilitiesTests(){
    using namespace vtwire;uint8_t bytes[4096];Plist p;
@@ -6928,11 +7041,12 @@ index 9ad40d5..ceb08aa 100644
  }
  int main() {
 -  streamTests();hevcContractTests();capabilitiesTests();
++  avcGapTests();
 +  streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();vp9AndAv1ContractTests();
    uint8_t sample[252], au[287];
    vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);
    CHECK(vtcontract::sample(sample,sizeof sample));
-@@ -243,6 +480,54 @@ int main() {
+@@ -243,6 +573,54 @@ int main() {
    vtcontract::Surface parsed;CHECK(vtcontract::surfaceResult(locked,sizeof locked,27,parsed));
    CHECK(!vtcontract::surfaceResult(locked,sizeof locked-1,27,parsed));CHECK(!vtcontract::surfaceResult(locked,sizeof locked,28,parsed));
    locked[0x88+0x6c]=1;CHECK(!vtcontract::surfaceResult(locked,sizeof locked,27,parsed));locked[0x88+0x6c]=0;
@@ -6987,7 +7101,7 @@ index 9ad40d5..ceb08aa 100644
    vtcontract::State st; CHECK(!st.accept());st.started=true;CHECK(st.accept());CHECK(!st.accept());CHECK(st.success());
    st.cancel();CHECK(!st.success());CHECK(st.complete());CHECK(!st.complete());CHECK(!st.accept());
    vtcontract::State finished;finished.started=true;finished.finish();CHECK(!finished.terminal&&finished.accept());finished.finish();CHECK(finished.terminal&&!finished.accept());
-@@ -332,5 +617,125 @@ int main() {
+@@ -332,5 +710,125 @@ int main() {
    uint8_t plist[48]={};memcpy(plist,"bplist00",8);plist[8]=0x5f;plist[9]=0x1f;plist[16]=8;
    plist[22]=1;plist[23]=1;vtwire::put64(plist+24,1);vtwire::put64(plist+32,0);vtwire::put64(plist+40,16);
    char name[96];CHECK(!vtwire::plistString(plist,sizeof plist,name,sizeof name));
@@ -7448,7 +7562,7 @@ index 0000000..4f7028a
 +
 +} }
 diff --git a/package/PianoVideo/vt/PianoVideoAVC.h b/package/PianoVideo/vt/PianoVideoAVC.h
-index e827a39..bbbf5be 100644
+index e827a39..80c4cad 100644
 --- a/package/PianoVideo/vt/PianoVideoAVC.h
 +++ b/package/PianoVideo/vt/PianoVideoAVC.h
 @@ -1,13 +1,15 @@
@@ -7484,7 +7598,7 @@ index e827a39..bbbf5be 100644
    if (!s.pocType) { s.pocBits = b.ue() + 4; if (s.pocBits > 16) return false; }
    s.refs = b.ue();
 -  if (s.refs > 4 || b.read(1)) return false; // no frame_num gaps
-+  if (s.refs > 16 || b.read(1)) return false; // no frame_num gaps
++  if (s.refs > 16) return false; b.read(1); // H.264 §7.4.2.1.1 gaps_in_frame_num_value_allowed_flag
    const uint32_t mbw = b.ue() + 1, mbh = b.ue() + 1;
 -  if (!b.good || !mbw || !mbh || mbw > 120 || mbh > 68 || !b.read(1)) return false; // progressive only
 +  if (!b.good || !mbw || !mbh || mbw > caps::kMaxWidth / 16u || mbh > caps::kMaxHeight / 16u ||

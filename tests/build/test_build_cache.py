@@ -526,22 +526,34 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(len(r0), 64)
         self.assertIn('usr/local/libexec/erhai-osk', util['REQUIRED'])
         self.assertIn('Library/LaunchAgents/org.erhai.osk.plist', util['REQUIRED'])
+        self.assertIn('usr/local/libexec/erhai-thermald', util['BINARIES'])
+        self.assertIn('usr/local/libexec/erhai-thermald', util['REQUIRED'])
+        self.assertIn('Library/LaunchDaemons/org.erhai.thermald.plist', util['REQUIRED'])
         self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['BINARIES'])
         self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['REQUIRED'])
+        self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
+        self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
+        self.assertIn('usr/local/bin/piano-torch', util['BINARIES'])
         self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/erhai-bt-probe', util['BINARIES'])
+        self.assertIn('usr/local/bin/erhai-abi-probe', util['DEV_BINARIES'])
+        self.assertIn('usr/local/bin/erhai-abi-probe', util['REQUIRED'])
+        self.assertNotIn('usr/local/bin/erhai-abi-probe', util['BINARIES'])
 
-        # Utilities track userland sources (including usb-shell patch, osk and bt-probe), camera ABI headers, and VERSION.
+        # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, and VERSION.
         for rel in (
             'userland/torch/piano-torch.c',
             'userland/usb-shell/nonblocking-relay.patch',
             'userland/osk/erhai-osk.m',
+            'userland/thermald/erhai-thermald.c',
+            'userland/thermald/build.py',
             'userland/menubar/main.m',
             'userland/menubar/build.py',
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
+            'userland/abi-probe/erhai-abi-probe.c',
             'drivers/soc/camera/PianoCameraABI.h',
         ):
             p = repo / rel
@@ -821,6 +833,73 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual((dest / 'a.txt').read_text(), 'clean\n')
         self.assertFalse((dest / 'junk.tmp').exists())
         self.assertEqual((dest / 'keep/cached').read_text(), 'stay')
+
+    def test_backlight_nested_patch_and_decoupled_driver_and_kernel_abi_keys(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers', 'kernel'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+
+        base_versions = build_mod['driver_versions']()
+        base_display_abi = build_mod['display_abi_version']()
+        base_kernel = build_mod['kernel_version']()
+
+        # (a) Nested patch changes under drivers/soc/display/dpu/*.patch MUST invalidate backlight_version() only.
+        nested_patch = repo / 'drivers/soc/display/dpu/sleep-scanout-status.patch'
+        orig_nested = nested_patch.read_text()
+        nested_patch.write_text(orig_nested + '\n')
+        after_nested = build_mod['driver_versions']()
+        self.assertNotEqual(after_nested['backlight'], base_versions['backlight'])
+        for grp, ver in base_versions.items():
+            if grp != 'backlight':
+                self.assertEqual(after_nested[grp], ver, f'{grp} changed on nested dpu patch edit')
+        nested_patch.write_text(orig_nested)
+        self.assertEqual(build_mod['backlight_version'](), base_versions['backlight'])
+
+        # (b) Editing one driver's patch list in drivers.py ONLY changes that driver group's version.
+        drivers_py = repo / 'tools/build-support/drivers.py'
+        orig_drivers_py = drivers_py.read_text()
+        self.assertIn("'slumber-zero-vote',", orig_drivers_py)
+        drivers_py.write_text(orig_drivers_py.replace("'slumber-zero-vote',", "'slumber-zero-vote', 'test-extra-gpu-patch',"))
+        after_gpu_spec = build_mod['driver_versions']()
+        self.assertNotEqual(after_gpu_spec['gpu'], base_versions['gpu'])
+        self.assertEqual(build_mod['display_abi_version'](), base_display_abi)
+        for grp, ver in base_versions.items():
+            if grp != 'gpu':
+                self.assertEqual(after_gpu_spec[grp], ver, f'{grp} changed when only gpu spec in drivers.py changed')
+
+        # Changing shared compile_driver() in drivers.py still invalidates all driver groups deterministically.
+        drivers_py.write_text(orig_drivers_py.replace('PIANO_KEXT_NAME=', 'PIANO_KEXT_TAG='))
+        after_shared = build_mod['driver_versions']()
+        for grp, ver in base_versions.items():
+            self.assertNotEqual(after_shared[grp], ver, f'{grp} missed shared drivers.py change')
+        drivers_py.write_text(orig_drivers_py)
+        self.assertEqual(build_mod['driver_versions'](), base_versions)
+
+        # (c) Changing a .c-only bsd/ kernel patch updates kernel_version(), NOT display_abi_version() or driver keys.
+        bsd_c_patch = repo / 'kernel/patches/xnu-12377.121.6/droidvm/0024-union-mounts-a-name-missing-from-a-read-only-union-l.patch'
+        orig_bsd_c = bsd_c_patch.read_text()
+        bsd_c_patch.write_text(orig_bsd_c + '\n')
+        self.assertNotEqual(build_mod['kernel_version'](), base_kernel)
+        self.assertEqual(build_mod['display_abi_version'](), base_display_abi)
+        self.assertEqual(build_mod['driver_versions'](), base_versions)
+        bsd_c_patch.write_text(orig_bsd_c)
+
+        # Conversely, changing a kernel patch that touches a .h / osfmk / iokit header invalidates display_abi_version() and drivers.
+        hdr_patch = repo / 'kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch'
+        orig_hdr = hdr_patch.read_text()
+        hdr_patch.write_text(orig_hdr + '\n')
+        self.assertNotEqual(build_mod['display_abi_version'](), base_display_abi)
+        self.assertNotEqual(build_mod['gpu_version'](), base_versions['gpu'])
+        hdr_patch.write_text(orig_hdr)
+
+        # (d) Incremental kernel-update classification allows bsd/ and iokit/ .h edits while gating KDK headers and build configs.
+        classify = build_mod['classify_kernel_update']
+        self.assertEqual(classify(['bsd/kern/kern_descrip.c']), 'incremental')
+        self.assertEqual(classify(['bsd/kern/kern_descrip.c', 'osfmk/arm64/piano_rpmh.h']), 'refresh-headers')
+        self.assertEqual(classify(['bsd/kern/kern_descrip.c', 'bsd/sys/k27_fd_clofork.h']), 'refresh-headers')
+        self.assertEqual(classify(['iokit/IOKit/IOService.h']), 'refresh-headers')
+        self.assertEqual(classify(['EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h']), 'full')
+        self.assertEqual(classify(['EXTERNAL_HEADERS/TrustCache/API.h']), 'full')
+        self.assertEqual(classify(['bsd/kern/syscalls.master']), 'full')
 
 
 if __name__ == '__main__':
