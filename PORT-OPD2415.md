@@ -9,9 +9,21 @@ It is kept separate from upstream: please report problems with this port here, n
 > **Status: experimental.** Gate A (read-only RAM installer inspect) passes on an OPD2415: the model
 > check passes, `oplusboot.prjname=24976` and the GPT geometry are confirmed on the device. Gate B
 > passes: the diagnostic XNU kernel boots from RAM on the OPD2415 bootloader (display, RAM, thermal,
-> keyboard and audio drivers start). Gate C passes: the read-only install plan is complete. macOS has not
-> been installed on an OPD2415 yet. Installing erases the tablet. Do not use it on a device you are not
-> prepared to recover over EDL.
+> keyboard and audio drivers start). Gate C passes: the read-only install plan is complete. macOS is
+> installed and boots on an OPD2415: 0.6.1 was installed on 2026-12-08 and updated in place to 0.6.3 the
+> same day. The Ubuntu restore next to it under UniXNU is in progress. Installing erases the tablet. Do not use it on a
+> device you are not prepared to recover over EDL.
+
+## Verified on the OPD2415 (macOS 0.6.3)
+
+| | Feature | Result on the lab tablet |
+| :---: | --- | --- |
+| ✅ | Boot, display, touch, keyboard cover, Wi‑Fi, charging | Work as on the Pad 2 Pro |
+| ✅ | Bluetooth | Works (WCN7860 firmware `BTFW.GANGES`) |
+| ✅ | In-place update | `tools/install update` from 0.6.1 to 0.6.3 (only `BOOT.BIN` changed) |
+| 🟡 | Window dragging | Panel runs at 120 Hz and the cursor is smooth, but dragging a window runs at about 40 fps: each frame takes about 20 ms of GPU time at the fused 1100 MHz maximum, whatever the scale. Probably the same on the Pad 2 Pro |
+| ❌ | Stylus (OnePlus Stylo 2) | Pen scanning turns on without error, but the touch controller sends no pen reports; the same pen works under Ubuntu. Under investigation |
+| ❌ | Stylus charging | Not supported under macOS (as upstream) |
 
 ## Why a port is possible
 

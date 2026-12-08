@@ -13,7 +13,7 @@ The OnePlus Pad 2 Pro runs macOS directly, with touch, a pressure-sensitive styl
 
 </div>
 
-> **OnePlus Pad 3 (OPD2415) port.** This is an unofficial, independent port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) to the OnePlus Pad 3. It is experimental: the read-only installer check (Gate A) passes on an OPD2415, but macOS has not booted on one yet. Read [PORT-OPD2415.md](PORT-OPD2415.md) for status, differences and credits; the text below is upstream's README.
+> **OnePlus Pad 3 (OPD2415) port.** This is an unofficial, independent port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) to the OnePlus Pad 3. It is experimental, but macOS boots and runs on an OPD2415: version 0.6.3 is installed on the lab tablet, with Ubuntu being restored next to it. On the Pad 3 the stylus does not work yet and dragging windows runs at about 40 fps; the table below is upstream's, for the Pad 2 Pro. Read [PORT-OPD2415.md](PORT-OPD2415.md) for status, differences and credits; the text below is upstream's README.
 
 > **Preview release**: some features are still in development. Installing erases all data on the tablet; back it up first and read the [disclaimer](#disclaimer) at the end.
 
