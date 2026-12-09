@@ -15,12 +15,12 @@
 // across multi-thread handoffs (effective_util = max(cpu_rq_util, thread_util))
 // so rapid WindowServer / Metal / worker context switches do not reset core
 // demand, plus a decaying ~1.69 GHz interactive activity floor subordinate to
-// PianoThermal's thermal ceiling.
+// Sm8750Thermal's thermal ceiling.
 #pragma once
 #include <stdint.h>
 #include "Scmi.h"
 
-namespace pianothermal::governor {
+namespace sm8750thermal::governor {
 
 constexpr unsigned kFracBits = 30;
 constexpr uint64_t kOneFrac = uint64_t(1) << kFracBits;
@@ -187,8 +187,13 @@ class Tracker {
     const uint64_t prevBurstSlot = __atomic_load_n(&core.burstSlot, __ATOMIC_RELAXED);
     const uint64_t bStamp = base + (prevBurstSlot >> 12);
     uint32_t burst = uint32_t(prevBurstSlot & 2047u);
-    if (halfLife && now > bStamp) {
-      burst = fade(burst, remains(now - bStamp, halfLife >> 1));
+    if (!off && on && halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
+        (now - core.lastIdleStamp) >= (halfLife >> 4)) {
+      // Clear stale burst history when waking from >= 2 ms idle so periodic background timers
+      // across the 6-core cluster cannot accumulate into a permanent 1.69 GHz cluster floor.
+      burst = 0;
+    } else if (halfLife && now > bStamp) {
+      burst = fade(burst, remains(now - bStamp, halfLife >> 2));
     }
     if (off && on) {
       burst += kHandoffBoost;
@@ -287,11 +292,15 @@ class Tracker {
   uint32_t coreInteractiveFloorKhz(unsigned cpu, uint64_t now) const
   {
     if (cpu >= kCores || !halfLife) return 0;
+    // Only actively running cores may request the interactive floor; entering idle releases the
+    // domain immediately to 384 MHz / 1.018 GHz instead of holding 1.69 GHz across quiet gaps.
+    const uint64_t slot = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
+    if (!(slot >> 11 & 1)) return 0u;
     const uint64_t bSlot = __atomic_load_n(&cores[cpu].burstSlot, __ATOMIC_RELAXED);
     uint32_t burst = uint32_t(bSlot & 2047u);
     if (!burst) return 0;
     const uint64_t bStamp = base + (bSlot >> 12);
-    if (now > bStamp) burst = fade(burst, remains(now - bStamp, halfLife >> 1));
+    if (now > bStamp) burst = fade(burst, remains(now - bStamp, halfLife >> 2));
     return burst >= kInteractiveThreshold ? kInteractiveFloorKhz : 0u;
   }
 
@@ -330,6 +339,8 @@ inline unsigned loadLevel(const scmi::Domain &dom, unsigned current, unsigned pe
   return scmi::slowestAtLeast(dom, uint32_t(uint64_t(dom.levels[current].khz) * permille / kTargetPermille));
 }
 
+enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
+
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
   uint64_t rateLimitAbs = 0;
@@ -358,18 +369,22 @@ struct SchedutilDomain {
     return idleNow == prev;
   }
 
-  // Commit a fast-channel switch if ceiling-clamped target differs and rate limit allows (or force=true
-  // when clamping down for thermal/cap changes). Caller serializes concurrent writers per domain.
-  bool commitFast(uint64_t now, unsigned target, bool force = false, unsigned *committed = nullptr)
+  // Caller holds the domain lock. Measure the firmware interval from the completed
+  // register/doorbell write, even when the load sample originated much earlier.
+  template <typename Clock>
+  int commitFast(const scmi::FastChannel &fc, const scmi::Domain &dom, unsigned target,
+                 Clock clock, FastRequest request = FastRequest::Demand)
   {
     target = clampLevel(target);
-    if (!force && !shouldUpdate(now)) return false;
-    if (target == __atomic_load_n(&nextLevel, __ATOMIC_RELAXED)) return false;
-    __atomic_store_n(&lastUpdate, now, __ATOMIC_RELEASE);
+    const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
+    if ((request == FastRequest::RiseOnly && target <= current) ||
+        (request == FastRequest::Demand && target == current) ||
+        (request != FastRequest::Clamp && !shouldUpdate(clock())) ||
+        !scmi::fastLevelSet(fc, dom, target)) return -1;
+    __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
-    if (committed) *committed = target;
-    return true;
+    return int(target);
   }
 };
 
-}  // namespace pianothermal::governor
+}  // namespace sm8750thermal::governor

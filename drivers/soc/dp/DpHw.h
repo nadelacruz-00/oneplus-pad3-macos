@@ -4,7 +4,7 @@
 #pragma once
 #include <stdint.h>
 
-namespace pianodp {
+namespace sm8750dp {
 
 // ---------------------------------------------------------------------------------------------------- the DP controller (DT)
 // reg = ahb af54000 (0x104), aux af54200 (0xc0), link af55000 (0x770), p0 af56000 (0x9c), p1 af57000 (0x9c, MST: unused).
@@ -95,4 +95,4 @@ enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kM
 // 8b/10b: a lane carries rate x 8 / 10 of payload.
 constexpr uint32_t kRateRbr = 1620, kRateHbr = 2700, kRateHbr2 = 5400, kRateMaxMbps = 8100;
 
-}  // namespace pianodp
+}  // namespace sm8750dp

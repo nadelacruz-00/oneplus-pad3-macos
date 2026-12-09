@@ -91,7 +91,7 @@ license = "LicenseRef-OnePlus-C34-Stock"
 redistribution_note = "Taken unchanged from OnePlus OTA C.34; no separate redistribution license was found."
 
 [[file]]
-path = "firmware/vendor/erhai/PianoVideo/vpu35_4v.mbn"
+path = "firmware/vendor/erhai/Sm8750Video/vpu35_4v.mbn"
 image = "vendor.img"
 member = "/firmware/vpu35_4v.mbn"
 sha256 = "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65"

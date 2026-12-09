@@ -1,24 +1,30 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // System metrics collector for ErhaiStatus.
 // Closed-popover sampling uses Mach host counters, 64-bit NET_RT_IFLIST2 byte
-// counters, and lightweight IORegistry power telemetry. Detailed CPU frequency
-// domains, die temperature, swap, pressure, and full battery properties run on
-// popover open.
+// counters, and lightweight IORegistry power telemetry. Detailed CPU clusters,
+// thermal/speed limits, swap, pressure, IPv4 addresses, GPU/display/backlight,
+// UFS storage, and uptime are sampled only while the popover is open.
 #import "SystemMetrics.h"
 #import "StatusFormat.h"
+#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/route.h>
+#include <netinet/in.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <time.h>
 
 enum { kErhaiMaxTrackedIfs = 24 };
@@ -38,6 +44,14 @@ static BOOL readSysctlU64(const char *name, uint64_t *out) {
 static BOOL readSysctlInt(const char *name, int *out) {
     size_t sz = sizeof(*out);
     return sysctlbyname(name, out, &sz, NULL, 0) == 0 && sz == sizeof(*out);
+}
+
+static BOOL readSysctlStr(const char *name, char *buf, size_t cap) {
+    if (!buf || cap == 0) return NO;
+    size_t sz = cap;
+    if (sysctlbyname(name, buf, &sz, NULL, 0) != 0) return NO;
+    buf[cap - 1] = '\0';
+    return buf[0] != '\0';
 }
 
 static BOOL cfReadInt64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
@@ -124,6 +138,8 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     // Looked up lazily: services may finish matching after LaunchAgent startup.
     io_service_t _battery;
     io_service_t _thermal;
+    io_service_t _dpu;
+    io_service_t _backlight;
 }
 
 - (instancetype)init {
@@ -134,7 +150,9 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     (void)host_page_size(_host, &_pageSize);
     (void)readSysctlU64("hw.memsize", &_totalMemBytes);
     _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
-    _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
+    _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
+    _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
+    _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"));
     [self resolveWifiInterfaceName];
 
     int total = 0;
@@ -159,6 +177,8 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
 - (void)dealloc {
     if (_battery) IOObjectRelease(_battery);
     if (_thermal) IOObjectRelease(_thermal);
+    if (_dpu) IOObjectRelease(_dpu);
+    if (_backlight) IOObjectRelease(_backlight);
     if (_host) mach_port_deallocate(mach_task_self(), _host);
     free(_netBuf);
 }
@@ -245,8 +265,11 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     uint64_t wiredPages = vm.wire_count;
     uint64_t compPages = vm.compressor_page_count;
 
+    out.appBytes = appPages * (uint64_t)_pageSize;
+    out.wiredBytes = wiredPages * (uint64_t)_pageSize;
     out.compressedBytes = compPages * (uint64_t)_pageSize;
     out.usedBytes = (appPages + wiredPages + compPages) * (uint64_t)_pageSize;
+    out.availableBytes = out.totalBytes > out.usedBytes ? (out.totalBytes - out.usedBytes) : 0;
     if (out.totalBytes > 0) {
         double pct = 100.0 * (double)out.usedBytes / (double)out.totalBytes;
         out.usedPercent = erhai_clamp_percent(pct);
@@ -299,6 +322,9 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     unsigned curIfCount = 0;
     uint64_t tickDeltaRx = 0;
     uint64_t tickDeltaTx = 0;
+    uint64_t totalRxPkts = 0;
+    uint64_t totalTxPkts = 0;
+    uint64_t totalErrs = 0;
 
     int bestRank = 0;
     uint64_t bestTraffic = 0;
@@ -324,6 +350,9 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
                     erhai_is_counted_net_interface(ifname)) {
                     uint64_t ib = ifm2.ifm_data.ifi_ibytes;
                     uint64_t ob = ifm2.ifm_data.ifi_obytes;
+                    totalRxPkts += ifm2.ifm_data.ifi_ipackets;
+                    totalTxPkts += ifm2.ifm_data.ifi_opackets;
+                    totalErrs += ifm2.ifm_data.ifi_ierrors + ifm2.ifm_data.ifi_oerrors;
                     uint64_t ifDelta = 0;
 
                     if (_haveNetSample) {
@@ -381,6 +410,9 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
     out.sessionRxBytes = _cumulativeRx;
     out.sessionTxBytes = _cumulativeTx;
+    out.totalRxPackets = totalRxPkts;
+    out.totalTxPackets = totalTxPkts;
+    out.totalErrors = totalErrs;
 
     _prevIfCount = curIfCount;
     if (curIfCount > 0) {
@@ -392,29 +424,84 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     return out;
 }
 
-- (ErhaiMenuDetails)sampleMenuDetails {
+- (void)sampleIPv4AddressesInto:(ErhaiMenuDetails *)out primaryInterface:(const char *)primaryIf {
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap) return;
+
+    size_t listUsed = 0;
+    BOOL primaryRoutable = NO;
+    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
+        if (ifa->ifa_flags & IFF_LOOPBACK) continue;
+        if (!erhai_is_counted_net_interface(ifa->ifa_name)) continue;
+
+        char ipBuf[INET_ADDRSTRLEN] = {0};
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
+        BOOL routable = (strncmp(ipBuf, "169.254.", 8) != 0);
+
+        BOOL isPrimaryIf = (primaryIf && primaryIf[0] != '\0' && strcmp(ifa->ifa_name, primaryIf) == 0);
+        if (isPrimaryIf) {
+            if (out->primaryIpv4[0] == '\0' || (!primaryRoutable && routable)) {
+                snprintf(out->primaryIpv4, sizeof(out->primaryIpv4), "%s", ipBuf);
+                primaryRoutable = routable;
+            }
+        }
+
+        if (listUsed < sizeof(out->activeIfList) - 4) {
+            int wrote = snprintf(out->activeIfList + listUsed,
+                                 sizeof(out->activeIfList) - listUsed,
+                                 "%s%s:%s", listUsed ? " · " : "", ifa->ifa_name, ipBuf);
+            if (wrote > 0) {
+                size_t adv = (size_t)wrote;
+                listUsed += (adv < sizeof(out->activeIfList) - listUsed) ? adv : (sizeof(out->activeIfList) - 1 - listUsed);
+            }
+        }
+    }
+    freeifaddrs(ifap);
+}
+
+- (ErhaiMenuDetails)sampleMenuDetailsForPrimaryInterface:(const char *)primaryIf {
     ErhaiMenuDetails out = {0};
 
     if (!_thermal) {
-        _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
+        _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
     }
     io_service_t thermal = _thermal;
     if (thermal) {
         for (unsigned d = 0; d < kErhaiMaxClusters; ++d) {
-            char curKey[32], maxKey[32];
+            char curKey[32], maxKey[32], ceilKey[32], hotKey[32];
             snprintf(curKey, sizeof(curKey), "cpu%u-current-khz", d);
             snprintf(maxKey, sizeof(maxKey), "cpu%u-max-khz", d);
+            snprintf(ceilKey, sizeof(ceilKey), "cpu%u-ceiling-khz", d);
+            snprintf(hotKey, sizeof(hotKey), "cpu%u-hottest-deci-c", d);
             CFStringRef cfCur = CFStringCreateWithCString(kCFAllocatorDefault, curKey, kCFStringEncodingUTF8);
             CFStringRef cfMax = CFStringCreateWithCString(kCFAllocatorDefault, maxKey, kCFStringEncodingUTF8);
-            int64_t cur = 0, mx = 0;
+            CFStringRef cfCeil = CFStringCreateWithCString(kCFAllocatorDefault, ceilKey, kCFStringEncodingUTF8);
+            CFStringRef cfHot = CFStringCreateWithCString(kCFAllocatorDefault, hotKey, kCFStringEncodingUTF8);
+            int64_t cur = 0, mx = 0, cl = 0, hot = 0;
             BOOL hasCur = cfCur && regReadInt64(thermal, cfCur, &cur);
             BOOL hasMax = cfMax && regReadInt64(thermal, cfMax, &mx);
+            BOOL hasCeil = cfCeil && regReadInt64(thermal, cfCeil, &cl);
+            BOOL hasHot = cfHot && regReadInt64(thermal, cfHot, &hot);
             if (cfCur) CFRelease(cfCur);
             if (cfMax) CFRelease(cfMax);
+            if (cfCeil) CFRelease(cfCeil);
+            if (cfHot) CFRelease(cfHot);
             if (hasCur || hasMax) {
                 ErhaiClusterInfo *c = &out.clusters[out.clusterCount++];
                 c->currentKhz = hasCur && cur > 0 ? (uint32_t)cur : 0;
                 c->maxKhz = hasMax && mx > 0 ? (uint32_t)mx : 0;
+                c->ceilingKhz = hasCeil && cl > 0 ? (uint32_t)cl : c->maxKhz;
+                if (hasHot) {
+                    int64_t deciC = signExtend32IfNeeded(hot);
+                    if (deciC > -200 && deciC < 1500) {
+                        c->tempValid = YES;
+                        c->tempC = (double)deciC / 10.0;
+                    }
+                }
                 c->valid = hasCur && cur > 0;
             }
         }
@@ -426,6 +513,12 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
                 out.cpuTempValid = YES;
                 out.cpuTempC = (double)deciC / 10.0;
             }
+        }
+
+        int64_t limitPct = 0;
+        if (regReadInt64(thermal, CFSTR("cpu-speed-limit"), &limitPct) && limitPct >= 0 && limitPct <= 100) {
+            out.speedLimitValid = YES;
+            out.cpuSpeedLimitPct = (uint32_t)limitPct;
         }
     }
 
@@ -460,9 +553,11 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
 
     double loads[3] = {0};
-    if (getloadavg(loads, 3) >= 1) {
+    if (getloadavg(loads, 3) >= 3) {
         out.loadValid = YES;
         out.load1m = loads[0];
+        out.load5m = loads[1];
+        out.load15m = loads[2];
     }
 
     struct xsw_usage xsw = {0};
@@ -470,6 +565,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     if (sysctlbyname("vm.swapusage", &xsw, &xswSize, NULL, 0) == 0 && xswSize >= sizeof(xsw)) {
         out.swapValid = YES;
         out.swapUsedBytes = xsw.xsu_used;
+        out.swapTotalBytes = xsw.xsu_total;
     }
 
     int pressure = 0;
@@ -477,6 +573,94 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
         out.pressureValid = YES;
         out.pressureLevel = pressure;
     }
+
+    [self sampleIPv4AddressesInto:&out primaryInterface:primaryIf];
+
+    int gpuAvail = 0, gpuUser = 0, gpuIrq = 0;
+    if (readSysctlInt("machdep.piano_gpu_max_available_mhz", &gpuAvail) && gpuAvail > 0) {
+        out.gpuValid = YES;
+        out.gpuMaxMhz = (uint32_t)gpuAvail;
+        if (readSysctlInt("machdep.piano_gpu_max_mhz", &gpuUser) && gpuUser > 0) {
+            out.gpuCeilingMhz = (uint32_t)gpuUser;
+        } else {
+            out.gpuCeilingMhz = out.gpuMaxMhz;
+        }
+        if (readSysctlInt("machdep.piano_gpu_irq_active", &gpuIrq)) {
+            out.gpuIrqActive = (gpuIrq != 0);
+        }
+    }
+
+    CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+    if (dmode) {
+        size_t pw = CGDisplayModeGetPixelWidth(dmode);
+        size_t ph = CGDisplayModeGetPixelHeight(dmode);
+        double hz = CGDisplayModeGetRefreshRate(dmode);
+        if (pw > 0 && ph > 0) {
+            out.displayValid = YES;
+            out.displayWidthPx = (uint32_t)pw;
+            out.displayHeightPx = (uint32_t)ph;
+            out.displayRefreshHz = hz > 1.0 ? (uint32_t)llround(hz) : 0;
+        }
+        CGDisplayModeRelease(dmode);
+    }
+    if (!_dpu) {
+        _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
+    }
+    if (_dpu) {
+        int64_t dpuHz = 0;
+        if (regReadInt64(_dpu, CFSTR("piano-dpu-refresh-hz"), &dpuHz) && dpuHz > 0) {
+            out.displayValid = YES;
+            out.displayRefreshHz = (uint32_t)dpuHz;
+        }
+    }
+
+    if (!_backlight) {
+        _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"));
+    }
+    if (_backlight) {
+        CFTypeRef dpRef = IORegistryEntryCreateCFProperty(_backlight, CFSTR("IODisplayParameters"),
+                                                          kCFAllocatorDefault, 0);
+        if (dpRef && CFGetTypeID(dpRef) == CFDictionaryGetTypeID()) {
+            CFTypeRef bRef = CFDictionaryGetValue((CFDictionaryRef)dpRef, CFSTR("brightness"));
+            if (bRef && CFGetTypeID(bRef) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef bDict = (CFDictionaryRef)bRef;
+                int64_t val = 0, bmax = 0;
+                if (cfReadInt64(bDict, CFSTR("value"), &val) &&
+                    cfReadInt64(bDict, CFSTR("max"), &bmax) && bmax > 0) {
+                    int pct = (int)llround(100.0 * (double)val / (double)bmax);
+                    if (pct < 0) pct = 0;
+                    if (pct > 100) pct = 100;
+                    out.backlightValid = YES;
+                    out.backlightPct = pct;
+                }
+            }
+        }
+        if (dpRef) CFRelease(dpRef);
+    }
+
+    struct statfs fs;
+    if (statfs("/System/Volumes/Data", &fs) == 0 || statfs("/", &fs) == 0) {
+        uint64_t bsize = (uint64_t)fs.f_bsize;
+        uint64_t total = (uint64_t)fs.f_blocks * bsize;
+        uint64_t avail = (uint64_t)fs.f_bavail * bsize;
+        if (total > 0) {
+            out.storageValid = YES;
+            out.storageTotalBytes = total;
+            out.storageAvailBytes = avail;
+            out.storageUsedBytes = total > avail ? (total - avail) : 0;
+        }
+    }
+
+    struct timeval bt = {0};
+    size_t btSize = sizeof(bt);
+    if (sysctlbyname("kern.boottime", &bt, &btSize, NULL, 0) == 0 && bt.tv_sec > 0) {
+        time_t nowSec = time(NULL);
+        if (nowSec > bt.tv_sec) {
+            out.uptimeValid = YES;
+            out.uptimeSeconds = (uint64_t)(nowSec - bt.tv_sec);
+        }
+    }
+    (void)readSysctlStr("kern.osrelease", out.kernelRelease, sizeof(out.kernelRelease));
 
     return out;
 }

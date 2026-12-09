@@ -10,7 +10,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         if (!strcmp(argv[i], "--status")) status = YES;
         else if (!strcmp(argv[i], "--probe")) probe = YES;
         else if ((!strcmp(argv[i], "--rear") || !strcmp(argv[i], "--front")) && i+1<argc) {
-            sensor = !strcmp(argv[i], "--rear") ? kPianoCameraRear : kPianoCameraFront;
+            sensor = !strcmp(argv[i], "--rear") ? kSm8750CameraRear : kSm8750CameraFront;
             path = @(argv[++i]);
         } else if (!strcmp(argv[i], "--frames") && i+1<argc) {
             char *end = NULL; errno = 0; unsigned long n = strtoul(argv[++i], &end, 10);
@@ -22,7 +22,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     CameraClient *client = [CameraClient new];
     if (![client open]) { fprintf(stderr,"Camera open: 0x%x\n",client.lastError); return 1; }
     if (status) {
-        PianoCameraFrameInfo f = {0};
+        Sm8750CameraFrameInfo f = {0};
         if (![client status:&f]) { fprintf(stderr,"Camera status: 0x%x\n",client.lastError); return 1; }
         printf("version=%u level=%u status=%u sequence=%u sensor=%u size=%ux%u\n",f.version,f.level,f.status,f.sequence,f.sensor,f.width,f.height);
     }

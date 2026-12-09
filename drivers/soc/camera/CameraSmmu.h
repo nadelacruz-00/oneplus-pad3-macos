@@ -6,7 +6,7 @@
 #include "CameraHw.h"
 #include "CameraSmmuWindow.h"
 
-namespace pianocamera {
+namespace sm8750camera {
 
 enum class Route : uint8_t { refused, bypass, bypassBank, window };
 inline const char *routeName(Route r)
@@ -184,4 +184,4 @@ inline bool smmuWritable(const RoutePlan &p, uint32_t off)
   return off >= p.window.cb && off < p.window.cb + 0x800 && !(off & 3);
 }
 
-}  // namespace pianocamera
+}  // namespace sm8750camera

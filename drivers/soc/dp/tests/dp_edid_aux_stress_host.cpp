@@ -7,8 +7,8 @@
 #include <span>
 
 namespace {
-using namespace pianodp;
-using namespace pianodp::test;
+using namespace sm8750dp;
+using namespace sm8750dp::test;
 
 constexpr size_t kChecksum = kEdidBlockBytes - 1;
 constexpr Descriptor kVga60{0xd5, 0x09, 0x80, 160, 0x20, 0xe0, 45, 0x10, 16, 96, 0xa2, 0, 0, 0, 0, 0, 0, 0x18};
@@ -336,8 +336,8 @@ struct StressSink {
     DpQmpPhySettings settings;
     CHECK(lookupDpQmpPhy(rate, attempt.drive, settings));
     const bool high = rate == kDpHbr2Khz;
-    const auto &swingTable = high ? piano_dp_qmp_swing_hbr3_hbr2 : piano_dp_qmp_swing_hbr_rbr;
-    const auto &preTable = high ? piano_dp_qmp_pre_emphasis_hbr3_hbr2 : piano_dp_qmp_pre_emphasis_hbr_rbr;
+    const auto &swingTable = high ? sm8750_dp_qmp_swing_hbr3_hbr2 : sm8750_dp_qmp_swing_hbr_rbr;
+    const auto &preTable = high ? sm8750_dp_qmp_pre_emphasis_hbr3_hbr2 : sm8750_dp_qmp_pre_emphasis_hbr_rbr;
     CHECK(settings.rate->link_clk_hz == rate * 1000u);
     CHECK(settings.swing == swingTable[swing][preemphasis] && settings.preemphasis == preTable[swing][preemphasis]);
     return true;
@@ -593,5 +593,5 @@ int main()
   testNativeAuxErrors();
   testFallbackAndQmp();
   testHpdStorm();
-  std::puts("PianoDp EDID/AUX stress: passed (352 EDID retry scripts, 20 native AUX faults, 30 QMP settings, 256 HPD cycles)");
+  std::puts("Sm8750Dp EDID/AUX stress: passed (352 EDID retry scripts, 20 native AUX faults, 30 QMP settings, 256 HPD cycles)");
 }

@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include "CameraHw.h"
 
-namespace pianocamera {
+namespace sm8750camera {
 
 enum class CciResult : uint8_t { ok, nack, error, timeout, resetTimeout, queueBusy, tooLong, notReady, badRead };
 inline const char *cciName(CciResult r)
@@ -183,4 +183,4 @@ class CciMaster {
   CciIo io_;
 };
 
-}  // namespace pianocamera
+}  // namespace sm8750camera

@@ -14,7 +14,7 @@
 #include <limits>
 #include <vector>
 
-using namespace pianodp;
+using namespace sm8750dp;
 using Pattern = DpTrainingPattern;
 using Aux = DpAuxStatus;
 using Train = DpTrainStatus;
@@ -1256,16 +1256,16 @@ static void testBranchHotplug()
 
 static void testQmpTables()
 {
-  static_assert(piano_dp_qmp_piano_max_mbps * 100 == kDpHbr3Khz);
+  static_assert(sm8750_dp_qmp_sm8750_max_mbps * 100 == kDpHbr3Khz);
   const struct {
     uint32_t rateKhz;
-    const PianoDpQmpWrite *overlay;
+    const Sm8750DpQmpWrite *overlay;
     const uint8_t (&swing)[4][4], (&pre)[4][4];
   } supported[] = {
-    {kDpRbrKhz, piano_dp_qmp_serdes_rbr, piano_dp_qmp_swing_hbr_rbr, piano_dp_qmp_pre_emphasis_hbr_rbr},
-    {kDpHbrKhz, piano_dp_qmp_serdes_hbr, piano_dp_qmp_swing_hbr_rbr, piano_dp_qmp_pre_emphasis_hbr_rbr},
-    {kDpHbr2Khz, piano_dp_qmp_serdes_hbr2, piano_dp_qmp_swing_hbr3_hbr2, piano_dp_qmp_pre_emphasis_hbr3_hbr2},
-    {kDpHbr3Khz, piano_dp_qmp_serdes_hbr3, piano_dp_qmp_swing_hbr3_hbr2, piano_dp_qmp_pre_emphasis_hbr3_hbr2},
+    {kDpRbrKhz, sm8750_dp_qmp_serdes_rbr, sm8750_dp_qmp_swing_hbr_rbr, sm8750_dp_qmp_pre_emphasis_hbr_rbr},
+    {kDpHbrKhz, sm8750_dp_qmp_serdes_hbr, sm8750_dp_qmp_swing_hbr_rbr, sm8750_dp_qmp_pre_emphasis_hbr_rbr},
+    {kDpHbr2Khz, sm8750_dp_qmp_serdes_hbr2, sm8750_dp_qmp_swing_hbr3_hbr2, sm8750_dp_qmp_pre_emphasis_hbr3_hbr2},
+    {kDpHbr3Khz, sm8750_dp_qmp_serdes_hbr3, sm8750_dp_qmp_swing_hbr3_hbr2, sm8750_dp_qmp_pre_emphasis_hbr3_hbr2},
   };
   DpQmpPhySettings settings;
   for (const auto &rate : supported) {
@@ -1317,6 +1317,6 @@ int main()
   testHpdIrq();
   testBranchHotplug();
   testQmpTables();
-  std::printf("PianoDp D0/D1/D2/D6 host tests: %s\n", failures ? "failed" : "passed");
+  std::printf("Sm8750Dp D0/D1/D2/D6 host tests: %s\n", failures ? "failed" : "passed");
   return failures != 0;
 }

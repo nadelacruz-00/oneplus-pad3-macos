@@ -12,7 +12,7 @@
 #ifndef PIANO_POWER_SPMI_OBSERVER_H
 #define PIANO_POWER_SPMI_OBSERVER_H
 #include <stdint.h>
-#include "PianoSpmi.h"   // the SPMI lock and the transactions every kext shares
+#include "Sm8750Spmi.h"   // the SPMI lock and the transactions every kext shares
 
 namespace pianopower {
 
@@ -76,44 +76,44 @@ inline Apid spmiFindApid(const Io &io, const Arbiter &a, uint16_t ppid)
   return found;
 }
 
-enum class ReadResult : uint8_t { ok, error, timeout };   // pianospmi::Result's values
-inline ReadResult fromShared(pianospmi::Result r) { return ReadResult(uint8_t(r)); }
+enum class ReadResult : uint8_t { ok, error, timeout };   // sm8750spmi::Result's values
+inline ReadResult fromShared(sm8750spmi::Result r) { return ReadResult(uint8_t(r)); }
 
 // One observer command: bytes (1..8) registers from `reg` of the peripheral at `apid`; *status gets the channel's last status word.
-// The transaction itself is package/include/PianoSpmi.h's, under the SPMI lock every kext shares (one transaction at a time on the
+// The transaction itself is Sm8750Spmi.h's, under the SPMI lock every kext shares (one transaction at a time on the
 // arbiter: the 2026-11-12/13 probes lost reads, and read wrong values with an "ok" status, while several kexts drove it at once).
 inline ReadResult spmiReadOnce(const Io &io, int apid, uint8_t reg, uint8_t *value, unsigned bytes, uint32_t *status = nullptr)
 {
   if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return ReadResult::error;
   const uint32_t ch = kObsvStride * uint32_t(apid);
-  return fromShared(pianospmi::readOnce([&](uint32_t off) { return io.rd(io.ctx, Window::obsv, ch + off); },
-                                        [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Window::obsv, ch + off, v); },
-                                        [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, value, bytes, status));
+  return fromShared(sm8750spmi::readOnce([&](uint32_t off) { return io.rd(io.ctx, Window::obsv, ch + off); },
+                                         [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Window::obsv, ch + off, v); },
+                                         [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, value, bytes, status));
 }
 
 // spmiReadOnce, again up to four more times 500 us apart when the channel reports a failure or does not finish in time (a denial is
-// final): with the DSP starting (piano-power=2 piano-power-delay=0) and PianoThermal's ADC rounds on the bus, single observer reads
+// final): with the DSP starting (erhai-power=2 erhai-power-delay=0) and Sm8750Thermal's ADC rounds on the bus, single observer reads
 // came back failed (the 2026-11-12 23:03 probe: three of PianoWifi's regulator TYPE reads, so level 2 found no regulator and stopped
-// at step -201). PianoSpmi.h's read(): the lock is free between the tries, and a command that timed out was given up to 5 ms more
+// at step -201). Sm8750Spmi.h's read(): the lock is free between the tries, and a command that timed out was given up to 5 ms more
 // inside its hold, so a new command never overtakes it.
 inline ReadResult spmiRead(const Io &io, int apid, uint8_t reg, uint8_t *value, unsigned bytes, uint32_t *status = nullptr)
 {
   if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return ReadResult::error;
   const uint32_t ch = kObsvStride * uint32_t(apid);
-  return fromShared(pianospmi::read([&](uint32_t off) { return io.rd(io.ctx, Window::obsv, ch + off); },
-                                    [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Window::obsv, ch + off, v); },
-                                    [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, value, bytes, status));
+  return fromShared(sm8750spmi::read([&](uint32_t off) { return io.rd(io.ctx, Window::obsv, ch + off); },
+                                     [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Window::obsv, ch + off, v); },
+                                     [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, value, bytes, status));
 }
 
-// spmiRead until two reads in a row agree (PianoSpmi.h readStable): for values whose misreading is dangerous, as a peripheral's
+// spmiRead until two reads in a row agree (Sm8750Spmi.h readStable): for values whose misreading is dangerous, as a peripheral's
 // TYPE/SUBTYPE, which decides whose registers the next reads take for a regulator's (v34p: an LDO's TYPE read 0x00 "ok").
 inline ReadResult spmiReadStable(const Io &io, int apid, uint8_t reg, uint8_t *value, unsigned bytes, uint32_t *status = nullptr)
 {
   if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return ReadResult::error;
   const uint32_t ch = kObsvStride * uint32_t(apid);
-  return fromShared(pianospmi::readStable([&](uint32_t off) { return io.rd(io.ctx, Window::obsv, ch + off); },
-                                          [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Window::obsv, ch + off, v); },
-                                          [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, value, bytes, status));
+  return fromShared(sm8750spmi::readStable([&](uint32_t off) { return io.rd(io.ctx, Window::obsv, ch + off); },
+                                           [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Window::obsv, ch + off, v); },
+                                           [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, value, bytes, status));
 }
 
 inline const char *resultName(ReadResult r) { return r == ReadResult::ok ? "ok" : r == ReadResult::error ? "error" : "timeout"; }

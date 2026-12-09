@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: lenzhang/UniXNU-xiaomipad8pro@2438556c77c90c22c7b76e57eb8b40c44b35f1af
-#ifndef PIANO_THERMAL_SCMI_H
-#define PIANO_THERMAL_SCMI_H
+#ifndef SM8750_THERMAL_SCMI_H
+#define SM8750_THERMAL_SCMI_H
 #include <stddef.h>
 #include <stdint.h>
 #include "ErhaiThermalBoard.h"
 
-namespace pianothermal {
+namespace sm8750thermal {
 namespace scmi {
 
 constexpr uint32_t kChanStatus = 0x04, kChanFlags = 0x10, kLength = 0x14, kHeader = 0x18, kPayload = 0x1c;
@@ -472,6 +472,6 @@ inline unsigned slowestAtLeast(const Domain &d, uint32_t khz)
 }
 
 }  // namespace scmi
-}  // namespace pianothermal
+}  // namespace sm8750thermal
 
 #endif

@@ -1,0 +1,283 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 4eacf9b..6c2ed56 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -241,6 +241,9 @@ static uint32_t threadCpuUs() {
+ }
+ static uint32_t threadIdLow() {uint64_t id=0;pthread_threadid_np(NULL,&id);return (uint32_t)id;}
+ static bool traceWanted() {static const bool on=diagOn() && nativeIsRenderServer();return on;}
++static void traceCommandThread(uint32_t &cpu,uint32_t &tid) {
++ if(traceWanted()){cpu=threadCpuUs();tid=threadIdLow();}
++}
+ static void tracePush(const TraceRec &rec) {
+  if(!traceWanted())return;
+  if(rec.type==12 && (rec.a>=40 || !native_gpu_latency_stage(rec.a)))return;
+@@ -268,21 +271,22 @@ static void traceThread(uint32_t role) {
+  }
+ }
+ // Types 14/15 persist CPU-side phases beside runtime stages in frames.trace.
+-static void frontStage(uint64_t command,uint64_t commit,uint32_t phase,uint64_t bytes=0,uint32_t surfaces=0) {
+- if(!diagOn())return;
++// Gate at the call site: the commit index and surface count are Objective-C messages.
++#define FRONT_STAGE(...) do { if(traceWanted())recordFrontStage(__VA_ARGS__); } while(0)
++static void recordFrontStage(uint64_t command,uint64_t commit,uint32_t phase,uint64_t bytes=0,uint32_t surfaces=0) {
+  uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
+  TraceRec rec={};rec.type=15;rec.t0=nowUs();rec.t1=command;rec.t2=commit;rec.t3=tEncodeBatchId;
+  rec.a=phase;rec.b=(uint32_t)tid;rec.c=surfaces;rec.d=(uint32_t)(bytes>>10);tracePush(rec);
+ }
+ // d: at a batch's end (phase 3), the CPU time the encoding thread spent in it, in us (the rest of its run was waiting).
+ static void batchStage(uint64_t batch,uint32_t phase,uint64_t queuedUs,uint32_t tasks,uint32_t depth,uint32_t cpuUs=0) {
+- if(!diagOn())return;
++ if(!traceWanted())return;
+  TraceRec rec={};rec.type=14;rec.t0=nowUs();rec.t1=batch;rec.t2=queuedUs;rec.a=phase;rec.b=tasks;rec.c=depth;rec.d=cpuUs;rec.tid=threadIdLow();tracePush(rec);
+ }
+ static thread_local uint64_t tDetailCommand;
+ static std::atomic<uint64_t> gDetailSequence{0};
+ static uint64_t blockInvoke(id block) {
+- if(!block)return 0;
++ if(!traceWanted() || !block)return 0;
+  uintptr_t function=0;memcpy(&function,(const char *)(__bridge const void *)block+16,sizeof function);return function;
+ }
+ static void detailDefinition(uint64_t key,const char *label) {
+@@ -320,7 +324,7 @@ struct DetailCommandScope {
+ struct DetailSpan {
+  uint64_t id=0,began=0,command=0,object=0,function=0,parent=0;uint32_t kind=0;bool announced=false;
+  DetailSpan(uint32_t k,uint64_t o,uint64_t f=0,bool announce=false):object(o),function(f),kind(k),announced(announce) {
+-  if(!diagOn())return;
++  if(!traceWanted())return;
+   id=++gDetailSequence;began=nowUs();command=tDetailCommand;
+   if(announce){detailPoint(id,kind,1,command,object,function,0,parent,0);began=nowUs();}
+  }
+@@ -3448,9 +3452,9 @@ static EncodeThread &encodeThread() {
+     else encodeAdoptReference();
+     renderWorkers().adopt(pthread_self());
+     batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
+-    const uint64_t cpuBefore=diagOn()?threadCpuUs():0;
++    const uint64_t cpuBefore=traceWanted()?threadCpuUs():0;
+     @autoreleasepool {batch->run();}
+-    batchStage(batch->serial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
++    batchStage(batch->serial,3,batch->enqueuedUs,tasks,depth,traceWanted()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
+     lock.lock();t.spare.push_back(batch);t.done++;if(t.drains)t.idle.notify_all();
+    }
+    return nullptr;
+@@ -3466,7 +3470,7 @@ static void encodeFlush() {
+  EncodeThread &t=encodeThread();
+  uint64_t serial,queuedUs;uint32_t tasks,depth;bool wake;
+  {std::lock_guard<std::mutex> lock(t.lock);
+-  tBatch->serial=serial=++t.queued;tBatch->enqueuedUs=queuedUs=nowUs();
++  tBatch->serial=serial=++t.queued;tBatch->enqueuedUs=queuedUs=traceWanted()?nowUs():0;
+   tasks=(uint32_t)tBatch->count;depth=(uint32_t)t.batches.size();
+   t.batches.push_back(tBatch);tBatch=nullptr;wake=t.sleeping;
+  }
+@@ -3507,12 +3511,13 @@ template<class F> struct TracedEncodeCall {
+  }
+ };
+ template<class F> static void encodeLater(F &&work,const char *label,uint32_t line,uint64_t command) {
+- if(!diagOn()){encodeLaterRaw(std::forward<F>(work));return;}
++ if(!traceWanted()){encodeLaterRaw(std::forward<F>(work));return;}
+  using Closure=std::decay_t<F>;
+  encodeLaterRaw(TracedEncodeCall<Closure>{std::optional<Closure>(std::forward<F>(work)),label,line,
+                 ++gDetailSequence,command,0,nowUs()});
+ }
+-#define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
++#define ENCODE_CALL(...) encodeLater(__VA_ARGS__,__func__,__LINE__,traceWanted()?encodeCommandOf(self):0)
++#define ENCODE(...) ENCODE_CALL([=]{__VA_ARGS__;})
+ // The display hold of the DroidVM board's virtio GPU (its DroidVMVirtioGpu3D.cpp hold(), an op past DroidVMVirtgpuABI.h's through
+ // NativeAdreno's tunnel). CoreAnimation's commitAndWaitUntilSubmitted waits until the work is submitted, which with the encoding
+ // thread means until the thread has translated the frame's last calls: a page swipe at 2048x2732 held the render server's display
+@@ -3890,8 +3895,11 @@ static uint64_t encodeCommandOf(id object) {
+  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
+  if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+  if(!encodeThreadOn()){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
+- const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
+- ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
++ std::vector<uint8_t> copy;
++ if(bytes && length)copy.assign((const uint8_t *)bytes,(const uint8_t *)bytes+length);
++ ENCODE_CALL([=,copy=std::move(copy)] {
++  [self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"];
++ });
+ }
+ - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
+  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
+@@ -4818,8 +4826,13 @@ static char kUserDictionaryKey;
+ // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
+ - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+ - (instancetype)init {
+- if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_encodedSignals=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+- if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
++ if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
++ if(self){
++  traceNumber=++gFrameNumber;createdUs=nowUs();traceCommandThread(createCpu,createTid);
++  earlyEligible=onRenderServerThread();
++  if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}
++  FRONT_STAGE(traceNumber,0,1);
++ }
+  return self;
+ }
+ - (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self disown];nmb_command_buffer_release(_handle);}
+@@ -5131,6 +5144,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
+  if(self.committed){[self refuse:@"event encoded after commit"];return;}
+  if(signal){
+   std::lock_guard<std::mutex> lock(_callbackLock);
++  if(!_encodedSignals)_encodedSignals=[NSMutableArray array];
+   [_encodedSignals addObject:@[(NBEvent *)event,@(value)]];
+  }
+  ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
+@@ -5170,9 +5184,9 @@ static void noteSampleBuffers(id attachments,const char *what) {
+  surfacesync::end(surfaceTicket);   // its GPU work is done: a lock of its surfaces waits for it no more
+  DetailCommandScope commandScope(traceNumber);
+  traceThread(3);
+- frontStage(traceNumber,self.commitIndex,8);
++ FRONT_STAGE(traceNumber,self.commitIndex,8);
+  const uint64_t flushed=flushSurfaces(_surfaces);
+- frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
++ FRONT_STAGE(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
+  if(_dumpAppIndex) {
+   if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
+   else dumpWrite("native-metal dump cb %llu: pass snapshots failed: %s\n",(unsigned long long)_dumpAppIndex,self.error.localizedDescription.UTF8String?:"command refused");
+@@ -5189,7 +5203,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
+  }
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+- frontStage(traceNumber,self.commitIndex,10);
++ FRONT_STAGE(traceNumber,self.commitIndex,10);
+  NSArray *releaseSurfaces;
+  {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces=_surfacesInUse;_surfacesInUse=nil;}
+  for(NBTexture *texture in releaseSurfaces)IOSurfaceDecrementUseCount(texture.surface);
+@@ -5198,7 +5212,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+  // Surfaces this command buffer kept alive may now have no other owner: drop immediately in clients, or after 2 s idle in the render server.
+  trimHeldImports(false);
+- frontStage(traceNumber,self.commitIndex,11);
++ FRONT_STAGE(traceNumber,self.commitIndex,11);
+  const bool failed=self.failedLocally || nmb_command_buffer_status(_handle)!=MTLCommandBufferStatusCompleted;
+  // The runtime reports Vulkan's DeviceLost as Metal's code 11 (see -error).
+  const bool lost=!self.failedLocally && nmb_command_buffer_metal_error_code(_handle)==11;
+@@ -5219,7 +5233,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
+   // A frontend refusal or a failed submission must still run un-delivered scheduled handlers strictly before completed handlers.
+   if(!_schedulingDelivered){_schedulingDelivered=true;scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];leaveScheduling=true;}
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+-  encodedSignals=[_encodedSignals copy];[_encodedSignals removeAllObjects];
++  encodedSignals=_encodedSignals;_encodedSignals=nil;
+  }
+  if(failed) {
+   for(NSArray *pair in encodedSignals) {
+@@ -5241,7 +5255,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
+   watched.clear();[_sampled removeAllObjects];
+  }
+  void (^run)(void)=^{
+-  frontStage(self->traceNumber,self.commitIndex,12);
++  FRONT_STAGE(self->traceNumber,self.commitIndex,12);
+   DetailCommandScope commandScope(self->traceNumber);
+   if(leaveScheduling){
+    for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
+@@ -5253,19 +5267,19 @@ static void noteSampleBuffers(id attachments,const char *what) {
+   {std::lock_guard<std::mutex> lock(self->_callbackLock);self->_completionDelivered=YES;lateCompleted=[self->_completedHandlers copy];[self->_completedHandlers removeAllObjects];waiters=self->_completionWaiters;self->_completionWaiters=nil;}
+   for(MTLCommandBufferHandler block in lateCompleted)block((id<MTLCommandBuffer>)self);
+   for(MTLCommandBufferHandler block in waiters)block((id<MTLCommandBuffer>)self);
+-  frontStage(self->traceNumber,self.commitIndex,13);
++  FRONT_STAGE(self->traceNumber,self.commitIndex,13);
+   dispatch_group_leave(self->_handlers);
+   if(lost)endRenderServerAfterGpuLoss();
+  };
+  dispatch_queue_t queue=_queue.completionQueue;
+  if(queue)dispatch_async(queue,run);else run();
+- frontStage(traceNumber,self.commitIndex,14);
++ FRONT_STAGE(traceNumber,self.commitIndex,14);
+ }
+ - (void)commit {
+  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
+  self.committed=YES;
+  self.committedUs=nowUs();
+- commitCpu=threadCpuUs();commitTid=threadIdLow();
++ traceCommandThread(commitCpu,commitTid);
+  {
+   std::lock_guard<std::mutex> lock(gCommitLock);
+   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
+@@ -5291,14 +5305,14 @@ static void noteSampleBuffers(id attachments,const char *what) {
+   if(counted){std::lock_guard<std::mutex> lock(_surfaceUseLock);_surfacesInUse=counted;}
+  }
+  surfaceTicket=surfacesync::begin(_surfaces,_writtenSurfaces);   // before the commit returns: the caller may lock a surface next
+- frontStage(traceNumber,self.commitIndex,2);
++ FRONT_STAGE(traceNumber,self.commitIndex,2);
+  ENCODE([self submit]);
+  encodeFlush();
+ }
+ // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
+ - (void)submit {
+  DetailCommandScope commandScope(traceNumber);
+- frontStage(traceNumber,self.commitIndex,3);
++ FRONT_STAGE(traceNumber,self.commitIndex,3);
+  std::unique_lock<std::recursive_mutex> wallpaperLock(gWallpaperLock,std::defer_lock);
+  if(freezeWallpaperOn()) {
+   wallpaperLock.lock();
+@@ -5311,23 +5325,27 @@ static void noteSampleBuffers(id attachments,const char *what) {
+   ++gWallpaperAllowed;
+  }
+  if(!self.encodeFailure) {
+-  frontStage(traceNumber,self.commitIndex,4);
++  FRONT_STAGE(traceNumber,self.commitIndex,4);
+   const uint64_t flushed=flushSurfaces(_surfaces);
+-  frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
++  FRONT_STAGE(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
+   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
+   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
+   surfacesync::awaitWriters(surfaceTicket);   // the render server's reads of other processes' surfaces wait for their writers
+   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
+   void *context=(__bridge_retained void *)self;
+-  const uint64_t appIndex=self.dumpReadback?0:gAppCommits.fetch_add(1)+1;
+-  const auto range=dumpRange();
+-  const bool capture=appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
++  static const bool countAppCommits=dumpDescribes();
++  uint64_t appIndex=0;bool capture=false;
++  if(countAppCommits && !self.dumpReadback) {
++   appIndex=gAppCommits.fetch_add(1)+1;
++   const auto range=dumpRange();
++   capture=range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
++  }
+   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
+-  frontStage(traceNumber,self.commitIndex,6);
++  FRONT_STAGE(traceNumber,self.commitIndex,6);
+   if(((!self.scheduledOnSubmit && !_writtenSurfaces.count) || nmb_command_buffer_set_scheduled_on_submit(_handle,true)) &&
+      nmb_command_buffer_on_completed(_handle,completed,context) &&
+      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+-   frontStage(traceNumber,self.commitIndex,7);
++   FRONT_STAGE(traceNumber,self.commitIndex,7);
+    self.submitted=YES;
+    if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
+    [self fireEarly];return;
+@@ -5357,9 +5375,9 @@ static void noteSampleBuffers(id attachments,const char *what) {
+   gWaitTimeouts++;
+   NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
+  }
+- const uint32_t cpuStart=threadCpuUs();
++ const uint32_t cpuStart=traceWanted()?threadCpuUs():0;
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
+- {
++ if(traceWanted()) {
+   TraceRec rec={};rec.type=2;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
+   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
+  }
+@@ -5373,9 +5391,9 @@ static void noteSampleBuffers(id attachments,const char *what) {
+  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
+   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+  }
+- const uint32_t cpuStart=threadCpuUs();
++ const uint32_t cpuStart=traceWanted()?threadCpuUs():0;
+  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+- {
++ if(traceWanted()) {
+   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
+   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
+  }
+@@ -5419,7 +5437,7 @@ static void completed(void *context) {
+   CommitRecord &r=gCommitRing[commandBuffer.commitIndex%32];
+   if(r.index==commandBuffer.commitIndex) {
+    r.callbackUs=took;
+-   {
++   if(traceWanted()) {
+     traceStartWriter();traceNote(commandBuffer->createTid);
+     if(commandBuffer->commitTid!=commandBuffer->createTid)traceNote(commandBuffer->commitTid);
+     TraceRec rec={};rec.type=1;rec.idx=r.index;rec.t0=commandBuffer->createdUs;rec.t1=r.committedUs;rec.t2=r.scheduledUs>=0?r.committedUs+(uint64_t)r.scheduledUs:0;

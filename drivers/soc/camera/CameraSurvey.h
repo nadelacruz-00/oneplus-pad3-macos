@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// PianoCamera level 1 (piano-camera=1): the read-only survey of the camera hardware as the boot chain left it, and the checks that
+// Sm8750Camera level 1 (sm8750-camera=1): the read-only survey of the camera hardware as the boot chain left it, and the checks that
 // decide whether level 2 may power a sensor. Portable: every access is a load through Loader::rd (the kernel maps the page on
 // demand), every PMIC access an observer read through Pmic, the cmd-db lookup a read of the copied database; nothing here stores
 // (tooling/k27/build-native-piano-camera.sh greps it). Host tests: tests/camera_host.cpp (a register model that refuses a load from a
@@ -8,14 +8,14 @@
 //
 // What is read, in this order (each part can be turned off by its boot argument):
 //   GCC      the camera branches (AHB, XO, the MCLK controller's AHB, HF/SF AXI, QMIP), the QUP2 vote word and SE1's branches
-//   CAMCC    (piano-camera-cc) the GDSCs, the branches and clock sources of the camera path, the PLLs' MODE/OPMODE/L
-//   MCLKCC   (piano-camera-mclkcc) PLL0, MCLK0..7 (source, divider, M/N, branch), the sleep branch
-//   CAMSS    (piano-camera-blocks) CCI0's version and state, CSID/TFE versions: only for a block that is powered and clocked
-//   QUP2 SE1 the GENI engine's firmware word and protocol, only while its four branches run (piano-camera-qup)
+//   CAMCC    (sm8750-camera-cc) the GDSCs, the branches and clock sources of the camera path, the PLLs' MODE/OPMODE/L
+//   MCLKCC   (sm8750-camera-mclkcc) PLL0, MCLK0..7 (source, divider, M/N, branch), the sleep branch
+//   CAMSS    (sm8750-camera-blocks) CCI0's version and state, CSID/TFE versions: only for a block that is powered and clocked
+//   QUP2 SE1 the GENI engine's firmware word and protocol, only while its four branches run (sm8750-camera-qup)
 //   TLMM     the board camera pins (configuration and level)
-//   PMIC     (piano-camera-spmi) the sensor/CSIPHY LDO records over the SPMI observer: type, ready, set point, mode, enable; cmd-db
+//   PMIC     (sm8750-camera-spmi) the sensor/CSIPHY LDO records over the SPMI observer: type, ready, set point, mode, enable; cmd-db
 //            addresses of the rail resources
-//   SMMU     (piano-camera-smmu) the stream-match groups covering 0x1c00..0x1c1f and their banks
+//   SMMU     (sm8750-camera-smmu) the stream-match groups covering 0x1c00..0x1c1f and their banks
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -28,7 +28,7 @@ void *operator new(size_t, void *) noexcept;
 #endif
 #include "CameraHw.h"
 
-namespace pianocamera {
+namespace sm8750camera {
 
 // Reset large objects in place instead of building a temporary on the kernel stack.
 template <class T>
@@ -199,10 +199,10 @@ class Surveyor {
     renew(s);
     gcc(s);
     // A clock controller is read only while GCC clocks its AHB interface (Linux keeps both branches on from GCC's probe).
-    if (!o_.cc) s.cc.why = "piano-camera-cc=0";
+    if (!o_.cc) s.cc.why = "sm8750-camera-cc=0";
     else if (!gccClockOn(s.gcc.cameraAhb)) s.cc.why = "GCC camera AHB off (its registers are not clocked)";
     else camcc(s);
-    if (!o_.mclkcc) s.mclk.why = "piano-camera-mclkcc=0";
+    if (!o_.mclkcc) s.mclk.why = "sm8750-camera-mclkcc=0";
     else if (!gccClockOn(s.gcc.mclkAhb)) s.mclk.why = "GCC MCLK-controller AHB off (its registers are not clocked)";
     else mclkcc(s);
     if (o_.blocks) blocks(s);
@@ -480,7 +480,7 @@ inline const char *sensorRefusal(const Survey &s, Sensor which, const BusChoice 
 {
   const bool rear = which == Sensor::rear;
   const SensorFacts &f = kSensors[rear ? 0 : 1];
-  if (!s.mclk.read) return s.mclk.why && !strcmp(s.mclk.why, "piano-camera-mclkcc=0") ? "the MCLK controller was not read (piano-camera-mclkcc=0)"
+  if (!s.mclk.read) return s.mclk.why && !strcmp(s.mclk.why, "sm8750-camera-mclkcc=0") ? "the MCLK controller was not read (sm8750-camera-mclkcc=0)"
                                                                                        : "the MCLK controller was not read (its GCC AHB is off)";
   if (branchEnabled(s.mclk.branch[f.mclk]) || branchRunning(s.mclk.branch[f.mclk])) return "its MCLK branch is already on";
   if (!rear && pinDrivenHigh(s.pins[kPinFrontReset].cfg, s.pins[kPinFrontReset].io)) return "sensor reset already released";
@@ -488,11 +488,11 @@ inline const char *sensorRefusal(const Survey &s, Sensor which, const BusChoice 
   for (unsigned i = first; i < first + count; ++i)
     if (const char *why = railRefusal(s, i, bus.blind)) return why;
   if (rear && bus.rearCci) {
-    if (!s.cc.read) return "CAMCC was not read (piano-camera-cc=0): use piano-camera-rear-bus=1";
+    if (!s.cc.read) return "CAMCC was not read (sm8750-camera-cc=0): use sm8750-camera-rear-bus=1";
     if (branchEnabled(s.cc.branchAt(kCcCci0)) && s.cci.read && (s.cci.curCount[0] || s.cci.curCount[1]))
       return "CCI0 is running with queued words (someone else drives it)";
   }
   return nullptr;
 }
 
-}  // namespace pianocamera
+}  // namespace sm8750camera

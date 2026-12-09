@@ -22,8 +22,8 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 该命令只生成主机上的镜像与安装文件。相机相关流程如下，`output` 指 `--output` 指定的仓库外目录：
 
 1. `tools/build:extra_drivers()` 按 `pins/camera.lock.toml` 的固定提交取得公共头、SPMI/CmdDb 头与 `NativeKextGlue.cpp`，展开至 `output/camera/`。
-2. `tools/build-support/drivers.py:extra_driver('camera')` 从板级 TOML 生成 `ErhaiCameraBoard.h`，调用 `build-kext.py`，输出至 `output/native-kexts/PianoCamera/` 并发布描述文件。
-3. `tools/build-support/collection.py` 已将 `PianoCamera` 纳入 `MODULES`；bundle 为 `com.unixnu.driver.PianoCamera`，依赖 `ARMPlatformStandIn` 和 `PianoA830`，沿用集合读回的依赖校验。
+2. `tools/build-support/drivers.py:extra_driver('camera')` 从板级 TOML 生成 `ErhaiCameraBoard.h`，调用 `build-kext.py`，输出至 `output/native-kexts/Sm8750Camera/` 并发布描述文件。
+3. `tools/build-support/collection.py` 已将 `Sm8750Camera` 纳入 `MODULES`；bundle 为 `org.erhai.driver.Sm8750Camera`，依赖 `ARMPlatformStandIn` 和 `PianoA830`，沿用集合读回的依赖校验。
 4. `tools/build-support/utilities.py` 调用 `userland/camera/build.py`，编译、签名 App 和 CLI，生成 `output/utilities/install/` 与 `output/utilities/install.tar`。
 5. `tools/build-support/desktop.py` 自动将安装清单纳入 Data 卷，并通过 `utilities.py:trust()` 把最终签名程序的 CDHash 合入桌面 TrustCache。
 
@@ -35,13 +35,13 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 DMA 使用受管、物理连续的内存，每页检查 `pmap_valid_address`；启动时可预留内存，但不触碰相机 MMIO。当前实现不直接映射 board.toml 的 `camera`/`camera-2` 保留区，不需要新增保留内存条目。ISP 在用户态执行，内核不使用浮点。
 
-正常生产启动不必加 `piano-camera` 参数：服务发布后等待客户端请求。`piano-camera=1` 明确运行只读 survey；`=2` 运行上电读 ID；`=3` 运行有界 RAW 抓帧；`=5` 明确运行 survey 后提供客户端服务。默认 native BGGR，黑电平 64，用户态 ISP 完成 180° 旋转。`piano-camera-full=1` 选择全尺寸，否则使用 binning。彩条模式未实现，显式请求会拒绝，不会把场景帧伪装成彩条。
+正常生产启动不必加 `sm8750-camera` 参数：服务发布后等待客户端请求。`sm8750-camera=1` 明确运行只读 survey；`=2` 运行上电读 ID；`=3` 运行有界 RAW 抓帧；`=5` 明确运行 survey 后提供客户端服务。默认 native BGGR，黑电平 64，用户态 ISP 完成 180° 旋转。`sm8750-camera-full=1` 选择全尺寸，否则使用 binning。彩条模式未实现，显式请求会拒绝，不会把场景帧伪装成彩条。
 
-实时流（ABI 2）在 16 MiB 早期预留内使用两块交替 DMA 目标缓冲发布传感器送出的每一帧（binning 模式约 30 fps）：每次 `BUF_DONE` 到达后立即将另一块挂给硬件同时由 CPU 消费已完成的那块，并在停流关闭写主控前排空仍在途的目标缓冲。全尺寸模式（`piano-camera-full=1`）在 16 MiB 预留内放不下两块目标，自动使用单目标；有界抓帧（`piano-camera=3`）始终使用单目标。停流日志 `abi2 live stopped …` 在原有字段之后追加 `sof`、`bufdone`、`missed`（硬件未写入的帧）、`slotfull`（三个槽均被占用而丢弃的帧）、`drained`（停流前等写完、不发布的那一块）和 `targets`。
+实时流（ABI 2）在 16 MiB 早期预留内使用两块交替 DMA 目标缓冲发布传感器送出的每一帧（binning 模式约 30 fps）：每次 `BUF_DONE` 到达后立即将另一块挂给硬件同时由 CPU 消费已完成的那块，并在停流关闭写主控前排空仍在途的目标缓冲。全尺寸模式（`sm8750-camera-full=1`）在 16 MiB 预留内放不下两块目标，自动使用单目标；有界抓帧（`sm8750-camera=3`）始终使用单目标。停流日志 `abi2 live stopped …` 在原有字段之后追加 `sof`、`bufdone`、`missed`（硬件未写入的帧）、`slotfull`（三个槽均被占用而丢弃的帧）、`drained`（停流前等写完、不发布的那一块）和 `targets`。
 
 ## 专用 App 与 CLI
 
-安装文件为 `output/utilities/install/Applications/ErhaiCamera.app` 和 `output/utilities/install/usr/local/bin/erhai-camera`。完整桌面配方将它们装入 Data 卷对应的 `/Applications/ErhaiCamera.app` 与 `/usr/local/bin/erhai-camera`，不安装相机 LaunchDaemon。目标与链接架构均为 arm64e，使用现有容器编译和 Apple linker socket；两个程序带 `com.unixnu.piano-camera.client` entitlement，通过 ABI 2 访问驱动。
+安装文件为 `output/utilities/install/Applications/ErhaiCamera.app` 和 `output/utilities/install/usr/local/bin/erhai-camera`。完整桌面配方将它们装入 Data 卷对应的 `/Applications/ErhaiCamera.app` 与 `/usr/local/bin/erhai-camera`，不安装相机 LaunchDaemon。目标与链接架构均为 arm64e，使用现有容器编译和 Apple linker socket；两个程序带 `org.erhai.camera.client` entitlement，通过 ABI 2 访问驱动。
 
 App 提供前后摄选择、连续取帧预览与 PNG 保存。CLI 支持 `--status`、`--rear PNG`、`--front PNG` 和 `--frames N`；后者取 N 帧后保存最后一帧，不生成视频。
 

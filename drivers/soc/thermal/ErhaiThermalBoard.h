@@ -21,11 +21,11 @@ constexpr int gpuTrip = 1050, gpuHyst = 50, critical = 1250;
 constexpr int xoPassive = 88000, xoUpper = 90000, xoClear = 80000, xoHot = 100000;
 constexpr unsigned xoGpuKhz = 734000, lowestGpuKhz = 160000;
 }
-namespace pianothermal::scmi {
+namespace sm8750thermal::scmi {
 constexpr uint64_t kShmemTx=0x17b4e000, kMboxTx=0x17830000;
 constexpr uint32_t kDoorbell=0x104, kShmemBytes=0x200;
 }
-namespace pianothermal::adc {
+namespace sm8750thermal::adc {
 constexpr uint64_t kSpmiCore=0xc400000, kSpmiCnfg=0xc42d000, kSpmiObsv=0xc440000, kSpmiChnls=0xc500000;
 constexpr uint32_t kCoreBytes=0x3000, kCnfgBytes=0x1000, kObsvBytes=0x8000, kChnlBytes=0x1000;
 enum class Gen : uint8_t { gen3, gen4 };

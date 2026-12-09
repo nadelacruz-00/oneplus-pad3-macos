@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace pianodp::test {
+namespace sm8750dp::test {
 using Aux = DpAuxStatus;
 using Pattern = DpTrainingPattern;
 using Hotplug = DpHotplugStatus;
@@ -421,4 +421,4 @@ inline void active(const Handoff &h, uint32_t rate, unsigned lanes, unsigned wid
   CHECK(!h.notices.empty() && (h.notices.back() == Notice{generation, true, kBothPaths, true, true, true, 0}));
 }
 
-} // namespace pianodp::test
+} // namespace sm8750dp::test

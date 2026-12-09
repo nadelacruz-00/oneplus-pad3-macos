@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'tools/installer'))
 from main import digest, memory_identity
 from sparse import encode, logical_size, MAGIC
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, SECTOR, need, data_capacity_mib
+from layout import DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, SECTOR, need, data_capacity_mib
 sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config
 sys.path.insert(0, str(REPO / 'image'))
@@ -127,12 +127,24 @@ def main():
     p.add_argument('--output', type=Path)
     p.add_argument('--layout', choices=LAYOUTS, required=True,
                    help='Target layout; build a separate full-capacity payload for each layout')
+    p.add_argument('--disk-gib', type=int, choices=sorted(DISK_PRESETS), default=512,
+                   help='Target UFS SKU in GB for data sizing (256 or 512, default: 512)')
+    p.add_argument('--disk-sectors', type=int,
+                   help='Exact 4096-byte disk sectors from target GPT (overrides --disk-gib)')
+    p.add_argument('--android-gib', type=int,
+                   help='Android userdata allocation in GiB (default: board minimum)')
+    p.add_argument('--linux-gib', type=int,
+                   help='Total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
     p.add_argument('--print-data-size-mib', action='store_true',
                    help='Print the build capacity from --root and --layout, without packaging')
     args = p.parse_args()
     if not args.root:
         p.error('--root is required')
-    capacity = data_capacity_mib(args.layout, args.root.stat().st_size)
+    sectors = args.disk_sectors or DISK_PRESETS[args.disk_gib]
+    capacity = data_capacity_mib(
+        args.layout, args.root.stat().st_size,
+        disk_sectors=sectors, android_gib=args.android_gib, linux_gib=args.linux_gib,
+    )
     if args.print_data_size_mib:
         print(capacity)
         return
@@ -170,6 +182,11 @@ def main():
             native_args = ['--root-code-sha256', code_sha,
                            '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
                            '--data-size-mib', str(args.data_size_mib), '--layout', args.layout]
+            native_args += ['--disk-sectors', str(args.disk_sectors)] if args.disk_sectors else ['--disk-gib', str(args.disk_gib)]
+            if args.android_gib is not None:
+                native_args += ['--android-gib', str(args.android_gib)]
+            if args.linux_gib is not None:
+                native_args += ['--linux-gib', str(args.linux_gib)]
             if reused:
                 native_args += ['--root-sha256', reused[0], '--root-sparse-sha256', reused[1]]
             for key in ('installer_image', 'root', 'payload', 'esp_files', 'stage0', 'uefi_esp', 'memory_map', 'root_inputs'):

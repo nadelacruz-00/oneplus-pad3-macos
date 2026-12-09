@@ -1,37 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Retina vector template NSImage renderer for the ErhaiStatus menu bar item.
-// Draws pure black with calibrated alpha levels on a template = YES canvas so
-// macOS NSStatusBarButton automatically adapts to dark/light menu bars and
-// pressed highlight states without colour mismatches.
+// Native single-line SF Symbol template NSImage renderer for the ErhaiStatus
+// menu bar item (plus optional dual-row network throughput mode).
 #import "MenuBarRenderer.h"
 #import "StatusFormat.h"
 #include <math.h>
 #include <string.h>
 
-static NSString *LBar(NSString *key) {
-    return NSLocalizedString(key, nil);
-}
-
-static NSString *const kCreatorHandle = @"yzddmr6";
 static const CGFloat kBarHeight       = 22.0;
 static const CGFloat kOuterMarginX    = 4.0;
-static const CGFloat kStackedGapX     = 7.0;
-static const CGFloat kSingleLineGapX  = 8.0;
-
-static const CGFloat kColWidthNet     = 64.0;
-static const CGFloat kColWidthCpu     = 32.0;
-static const CGFloat kColWidthMem     = 32.0;
-static const CGFloat kColWidthPower   = 38.0;
-
-static NSFont *roundedSemiboldFont(CGFloat size) {
-    NSFont *base = [NSFont systemFontOfSize:size weight:NSFontWeightSemibold];
-    NSFontDescriptor *rounded = [base.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-    if (rounded) {
-        NSFont *f = [NSFont fontWithDescriptor:rounded size:size];
-        if (f) return f;
-    }
-    return base;
-}
+static const CGFloat kItemGapX        = 11.0;
+static const CGFloat kIconTextGapX    = 4.0;
+static const CGFloat kNetDualColWidth = 64.0;
 
 static uint64_t effectiveBarPowerMw(ErhaiPowerSample power) {
     if (power.online) {
@@ -56,46 +35,36 @@ static NSString *formatBarPowerString(ErhaiPowerSample power) {
     uint64_t mw = effectiveBarPowerMw(power);
     int deciwatts = (int)llround((double)mw / 100.0);
     if (deciwatts < 100) {
-        return [NSString stringWithFormat:@"%.1fW", (double)deciwatts / 10.0];
+        return [NSString stringWithFormat:@"%.1f W", (double)deciwatts / 10.0];
     }
-    return [NSString stringWithFormat:@"%dW", (deciwatts + 5) / 10];
+    return [NSString stringWithFormat:@"%d W", (deciwatts + 5) / 10];
 }
 
-static NSString *barPowerMicroLabel(ErhaiPowerSample power) {
-    if (power.online) {
-        return power.charging ? LBar(@"bar.micro.charging") : LBar(@"bar.micro.external");
-    }
-    return LBar(@"bar.micro.battery");
+static BOOL isFastPowerSample(ErhaiPowerSample power) {
+    if (!power.online) return NO;
+    if (power.systemPowerInMw >= 18000ULL || power.adapterWatts >= 18) return YES;
+    return power.adapterDescription[0] != '\0' &&
+           strcasestr(power.adapterDescription, "VOOC") != NULL;
 }
 
-static void drawRightAlignedText(NSString *text, NSDictionary<NSAttributedStringKey, id> *attrs,
-                                 CGFloat rightX, CGFloat y) {
-    NSSize sz = [text sizeWithAttributes:attrs];
-    [text drawAtPoint:NSMakePoint(rightX - sz.width, y) withAttributes:attrs];
-}
-
-static void drawRightAlignedMicroLabel(NSString *text, NSDictionary<NSAttributedStringKey, id> *attrs,
-                                       CGFloat rightX) {
-    NSSize sz = [text sizeWithAttributes:attrs];
-    CGFloat topY = fmax(0.0, round(9.5 - sz.height));
-    [text drawAtPoint:NSMakePoint(rightX - sz.width, topY) withAttributes:attrs];
-}
-
-static void drawCenteredSingleLabel(NSString *text, NSDictionary<NSAttributedStringKey, id> *attrs,
-                                    CGFloat leftX) {
-    NSSize sz = [text sizeWithAttributes:attrs];
-    CGFloat y = (kBarHeight - sz.height) * 0.5;
-    [text drawAtPoint:NSMakePoint(leftX, y) withAttributes:attrs];
+static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weight, NSImageSymbolScale scale) {
+    NSImageSymbolConfiguration *cfg =
+        [NSImageSymbolConfiguration configurationWithPointSize:ptSize weight:weight scale:scale];
+    NSImage *img = [[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]
+                    imageWithSymbolConfiguration:cfg];
+    img.template = YES;
+    return img;
 }
 
 @implementation ErhaiMenuBarRenderer {
-    NSFont *_pillFont;
-    NSFont *_microFont;
-    NSFont *_stackedValueFont;
-    NSFont *_stackedNetFont;
-    NSFont *_singleLabelFont;
-    NSFont *_singleValueFont;
-    NSImage *_boltSingleIcon;
+    NSFont *_barFont;
+    NSFont *_netDualFont;
+    NSImage *_cpuIcon;
+    NSImage *_memIcon;
+    NSImage *_netDownIcon;
+    NSImage *_netUpIcon;
+    NSImage *_boltIcon;
+    NSImage *_boltFastIcon;
     NSImage *_fallbackGaugeIcon;
 }
 
@@ -103,31 +72,19 @@ static void drawCenteredSingleLabel(NSString *text, NSDictionary<NSAttributedStr
     self = [super init];
     if (!self) return nil;
 
-    _pillFont = roundedSemiboldFont(10.5);
-    _microFont = [NSFont systemFontOfSize:7.5 weight:NSFontWeightBold];
-    _stackedValueFont = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightSemibold];
-    _stackedNetFont = [NSFont monospacedDigitSystemFontOfSize:8.5 weight:NSFontWeightSemibold];
-    _singleLabelFont = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
-    _singleValueFont = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
-
-    NSImageSymbolConfiguration *boltCfg =
-        [NSImageSymbolConfiguration configurationWithPointSize:10.5
-                                                        weight:NSFontWeightMedium
-                                                         scale:NSImageSymbolScaleSmall];
-    _boltSingleIcon = [[NSImage imageWithSystemSymbolName:@"bolt.fill" accessibilityDescription:nil]
-                       imageWithSymbolConfiguration:boltCfg];
-    _boltSingleIcon.template = YES;
-
     CGFloat barSize = [NSFont menuBarFontOfSize:0].pointSize;
     if (barSize <= 0.0) barSize = 13.0;
-    NSImageSymbolConfiguration *symCfg =
-        [NSImageSymbolConfiguration configurationWithPointSize:barSize
-                                                        weight:NSFontWeightRegular
-                                                         scale:NSImageSymbolScaleMedium];
-    _fallbackGaugeIcon = [[NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.33percent"
-                                     accessibilityDescription:@"ErhaiStatus"]
-                          imageWithSymbolConfiguration:symCfg];
-    _fallbackGaugeIcon.template = YES;
+    _barFont = [NSFont monospacedDigitSystemFontOfSize:barSize weight:NSFontWeightRegular];
+    _netDualFont = [NSFont monospacedDigitSystemFontOfSize:8.5 weight:NSFontWeightSemibold];
+
+    _cpuIcon = makeBarSymbol(@"cpu", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
+    _memIcon = makeBarSymbol(@"square.stack.3d.up", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
+    _netDownIcon = makeBarSymbol(@"arrow.down", barSize - 1.5, NSFontWeightSemibold, NSImageSymbolScaleSmall);
+    _netUpIcon = makeBarSymbol(@"arrow.up", barSize - 1.5, NSFontWeightSemibold, NSImageSymbolScaleSmall);
+    _boltIcon = makeBarSymbol(@"bolt", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
+    _boltFastIcon = makeBarSymbol(@"bolt.fill", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
+    _fallbackGaugeIcon = makeBarSymbol(@"gauge.with.dots.needle.33percent",
+                                       barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     return self;
 }
 
@@ -142,47 +99,24 @@ static void drawCenteredSingleLabel(NSString *text, NSDictionary<NSAttributedStr
                           power:(ErhaiPowerSample)power {
     char rxBuf[24] = "0 KB/s";
     char txBuf[24] = "0 KB/s";
+    BOOL txDominant = NO;
     if (prefs.showBarNetwork && net.valid) {
         erhai_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
         erhai_format_net_rate(net.txBytesPerSec, txBuf, sizeof(txBuf));
+        txDominant = (net.txBytesPerSec > net.rxBytesPerSec && net.txBytesPerSec >= 1024ULL);
     }
     int cpuPct = (prefs.showCpu && cpu.valid) ? (int)llround(erhai_clamp_percent(cpu.totalPercent)) : -1;
     int memPct = (prefs.showMemory && mem.valid) ? (int)llround(erhai_clamp_percent(mem.usedPercent)) : -1;
     BOOL showPwr = [self shouldShowPowerForPrefs:prefs power:power];
-    NSString *pwrLbl = showPwr ? barPowerMicroLabel(power) : @"";
+    BOOL fastPwr = showPwr && isFastPowerSample(power);
     NSString *pwrVal = showPwr ? formatBarPowerString(power) : @"";
 
-    return [NSString stringWithFormat:@"S%d|I%d|N%d:%s:%s|C%d:%d|M%d:%d|P%d:%d:%@:%@",
-            prefs.barCompactStacked ? 1 : 0,
-            prefs.showBarIdentity ? 1 : 0,
-            prefs.showBarNetwork ? 1 : 0, rxBuf, txBuf,
+    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%d:%@",
+            prefs.barNetDualStacked ? 1 : 0,
             prefs.showCpu ? 1 : 0, cpuPct,
             prefs.showMemory ? 1 : 0, memPct,
-            showPwr ? 1 : 0, power.online ? 1 : 0, pwrLbl, pwrVal];
-}
-
-- (CGFloat)identityPillWidth {
-    NSSize textSz = [kCreatorHandle sizeWithAttributes:@{ NSFontAttributeName: _pillFont }];
-    return ceil(textSz.width) + 12.0;
-}
-
-- (void)drawIdentityPillAtX:(CGFloat)x width:(CGFloat)pillWidth {
-    NSRect pillRect = NSMakeRect(x + 0.5, 3.0, pillWidth - 1.0, 16.0);
-    NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:5.0 yRadius:5.0];
-    [[NSColor colorWithWhite:0.0 alpha:0.13] setFill];
-    [pillPath fill];
-    pillPath.lineWidth = 1.0;
-    [[NSColor colorWithWhite:0.0 alpha:0.28] setStroke];
-    [pillPath stroke];
-
-    NSDictionary<NSAttributedStringKey, id> *attrs = @{
-        NSFontAttributeName: _pillFont,
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.95],
-    };
-    NSSize textSz = [kCreatorHandle sizeWithAttributes:attrs];
-    CGFloat tx = x + (pillWidth - textSz.width) * 0.5;
-    CGFloat ty = 3.0 + (16.0 - textSz.height) * 0.5;
-    [kCreatorHandle drawAtPoint:NSMakePoint(tx, ty) withAttributes:attrs];
+            prefs.showBarNetwork ? 1 : 0, txDominant ? 1 : 0, rxBuf, txBuf,
+            showPwr ? 1 : 0, fastPwr ? 1 : 0, pwrVal];
 }
 
 - (NSImage *)renderImageForPrefs:(ErhaiStatusPrefs)prefs
@@ -191,8 +125,7 @@ static void drawCenteredSingleLabel(NSString *text, NSDictionary<NSAttributedStr
                          network:(ErhaiNetSample)net
                            power:(ErhaiPowerSample)power {
     BOOL showPowerNow = [self shouldShowPowerForPrefs:prefs power:power];
-    BOOL anyItem = prefs.showBarIdentity || prefs.showBarNetwork || prefs.showCpu ||
-                   prefs.showMemory || showPowerNow;
+    BOOL anyItem = prefs.showCpu || prefs.showMemory || prefs.showBarNetwork || showPowerNow;
     if (!anyItem) {
         if (_fallbackGaugeIcon) return _fallbackGaugeIcon;
         NSImage *dot = [NSImage imageWithSize:NSMakeSize(18.0, kBarHeight)
@@ -200,7 +133,7 @@ static void drawCenteredSingleLabel(NSString *text, NSDictionary<NSAttributedStr
                                drawingHandler:^BOOL(NSRect dstRect) {
             (void)dstRect;
             NSBezierPath *p = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(5.0, 7.0, 8.0, 8.0)];
-            [[NSColor colorWithWhite:0.0 alpha:0.90] setFill];
+            [[NSColor blackColor] setFill];
             [p fill];
             return YES;
         }];
@@ -210,14 +143,16 @@ static void drawCenteredSingleLabel(NSString *text, NSDictionary<NSAttributedStr
 
     char rxBuf[24] = "0 KB/s";
     char txBuf[24] = "0 KB/s";
+    BOOL txDominant = NO;
     if (net.valid) {
         erhai_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
         erhai_format_net_rate(net.txBytesPerSec, txBuf, sizeof(txBuf));
+        txDominant = (net.txBytesPerSec > net.rxBytesPerSec && net.txBytesPerSec >= 1024ULL);
     }
     NSString *rxText = [NSString stringWithUTF8String:rxBuf];
     NSString *txText = [NSString stringWithUTF8String:txBuf];
-    BOOL rxIdle = (strcmp(rxBuf, "0 KB/s") == 0);
-    BOOL txIdle = (strcmp(txBuf, "0 KB/s") == 0);
+    NSString *singleNetText = txDominant ? txText : rxText;
+    NSImage *netIcon = txDominant ? _netUpIcon : _netDownIcon;
 
     NSString *cpuStr = cpu.valid
         ? [NSString stringWithFormat:@"%d%%", (int)llround(erhai_clamp_percent(cpu.totalPercent))]
@@ -225,228 +160,115 @@ static void drawCenteredSingleLabel(NSString *text, NSDictionary<NSAttributedStr
     NSString *memStr = mem.valid
         ? [NSString stringWithFormat:@"%d%%", (int)llround(erhai_clamp_percent(mem.usedPercent))]
         : @"--";
-    NSString *cpuMicro = LBar(@"bar.micro.cpu");
-    NSString *memMicro = LBar(@"bar.micro.mem");
-    NSString *pwrMicro = barPowerMicroLabel(power);
     NSString *pwrStr = formatBarPowerString(power);
+    NSImage *pwrIcon = isFastPowerSample(power) ? (_boltFastIcon ?: _boltIcon) : _boltIcon;
 
-    CGFloat pillW = prefs.showBarIdentity ? [self identityPillWidth] : 0.0;
-
-    if (prefs.barCompactStacked) {
-        return [self renderCompactStackedWithPrefs:prefs
-                                             pillW:pillW
-                                            rxText:rxText
-                                            txText:txText
-                                            rxIdle:rxIdle
-                                            txIdle:txIdle
-                                          cpuMicro:cpuMicro
-                                            cpuStr:cpuStr
-                                          memMicro:memMicro
-                                            memStr:memStr
-                                      showPowerNow:showPowerNow
-                                          pwrMicro:pwrMicro
-                                            pwrStr:pwrStr];
-    }
-
-    return [self renderSingleLineWithPrefs:prefs
-                                     pillW:pillW
-                                    rxText:rxText
-                                    rxIdle:rxIdle
-                                  cpuMicro:cpuMicro
-                                    cpuStr:cpuStr
-                                  memMicro:memMicro
-                                    memStr:memStr
-                              showPowerNow:showPowerNow
-                                     power:power
-                                    pwrStr:pwrStr];
-}
-
-- (NSImage *)renderCompactStackedWithPrefs:(ErhaiStatusPrefs)prefs
-                                     pillW:(CGFloat)pillW
-                                    rxText:(NSString *)rxText
-                                    txText:(NSString *)txText
-                                    rxIdle:(BOOL)rxIdle
-                                    txIdle:(BOOL)txIdle
-                                  cpuMicro:(NSString *)cpuMicro
-                                    cpuStr:(NSString *)cpuStr
-                                  memMicro:(NSString *)memMicro
-                                    memStr:(NSString *)memStr
-                              showPowerNow:(BOOL)showPowerNow
-                                  pwrMicro:(NSString *)pwrMicro
-                                    pwrStr:(NSString *)pwrStr {
-    CGFloat x = kOuterMarginX;
-    unsigned cols = 0;
-    if (prefs.showBarIdentity) { x += pillW; ++cols; }
-    if (prefs.showBarNetwork)  { if (cols++) x += kStackedGapX; x += kColWidthNet; }
-    if (prefs.showCpu)         { if (cols++) x += kStackedGapX; x += kColWidthCpu; }
-    if (prefs.showMemory)      { if (cols++) x += kStackedGapX; x += kColWidthMem; }
-    if (showPowerNow)          { if (cols++) x += kStackedGapX; x += kColWidthPower; }
-    CGFloat totalWidth = ceil(x + kOuterMarginX);
-
-    NSFont *microFont = _microFont;
-    NSFont *valFont = _stackedValueFont;
-    NSFont *netFont = _stackedNetFont;
-
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(totalWidth, kBarHeight)
-                                  flipped:YES
-                           drawingHandler:^BOOL(NSRect dstRect) {
-        (void)dstRect;
-        NSDictionary<NSAttributedStringKey, id> *microAttrs = @{
-            NSFontAttributeName: microFont,
-            NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.58],
-        };
-        NSDictionary<NSAttributedStringKey, id> *valAttrs = @{
-            NSFontAttributeName: valFont,
-            NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.95],
-        };
-        NSDictionary<NSAttributedStringKey, id> *netActiveAttrs = @{
-            NSFontAttributeName: netFont,
-            NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.95],
-        };
-        NSDictionary<NSAttributedStringKey, id> *netIdleAttrs = @{
-            NSFontAttributeName: netFont,
-            NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.55],
-        };
-
-        CGFloat curX = kOuterMarginX;
-        unsigned drawn = 0;
-
-        if (prefs.showBarIdentity) {
-            [self drawIdentityPillAtX:curX width:pillW];
-            curX += pillW;
-            ++drawn;
-        }
-        if (prefs.showBarNetwork) {
-            if (drawn++) curX += kStackedGapX;
-            CGFloat rightEdge = curX + kColWidthNet;
-            NSString *upLine = [NSString stringWithFormat:@"↑ %@", txText];
-            NSString *dnLine = [NSString stringWithFormat:@"↓ %@", rxText];
-            drawRightAlignedText(upLine, txIdle ? netIdleAttrs : netActiveAttrs, rightEdge, 1.0);
-            drawRightAlignedText(dnLine, rxIdle ? netIdleAttrs : netActiveAttrs, rightEdge, 11.0);
-            curX += kColWidthNet;
-        }
-        if (prefs.showCpu) {
-            if (drawn++) curX += kStackedGapX;
-            CGFloat rightEdge = curX + kColWidthCpu;
-            drawRightAlignedMicroLabel(cpuMicro, microAttrs, rightEdge);
-            drawRightAlignedText(cpuStr, valAttrs, rightEdge, 10.0);
-            curX += kColWidthCpu;
-        }
-        if (prefs.showMemory) {
-            if (drawn++) curX += kStackedGapX;
-            CGFloat rightEdge = curX + kColWidthMem;
-            drawRightAlignedMicroLabel(memMicro, microAttrs, rightEdge);
-            drawRightAlignedText(memStr, valAttrs, rightEdge, 10.0);
-            curX += kColWidthMem;
-        }
-        if (showPowerNow) {
-            if (drawn++) curX += kStackedGapX;
-            CGFloat rightEdge = curX + kColWidthPower;
-            drawRightAlignedMicroLabel(pwrMicro, microAttrs, rightEdge);
-            drawRightAlignedText(pwrStr, valAttrs, rightEdge, 10.0);
-        }
-        return YES;
-    }];
-    img.template = YES;
-    return img;
-}
-
-- (NSImage *)renderSingleLineWithPrefs:(ErhaiStatusPrefs)prefs
-                                 pillW:(CGFloat)pillW
-                                rxText:(NSString *)rxText
-                                rxIdle:(BOOL)rxIdle
-                              cpuMicro:(NSString *)cpuMicro
-                                cpuStr:(NSString *)cpuStr
-                              memMicro:(NSString *)memMicro
-                                memStr:(NSString *)memStr
-                          showPowerNow:(BOOL)showPowerNow
-                                 power:(ErhaiPowerSample)power
-                                pwrStr:(NSString *)pwrStr {
-    NSDictionary<NSAttributedStringKey, id> *lblAttrs = @{
-        NSFontAttributeName: _singleLabelFont,
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.60],
-    };
     NSDictionary<NSAttributedStringKey, id> *valAttrs = @{
-        NSFontAttributeName: _singleValueFont,
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.95],
+        NSFontAttributeName: _barFont,
+        NSForegroundColorAttributeName: [NSColor blackColor],
     };
-    NSDictionary<NSAttributedStringKey, id> *idleValAttrs = @{
-        NSFontAttributeName: _singleValueFont,
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.55],
+    NSDictionary<NSAttributedStringKey, id> *netDualAttrs = @{
+        NSFontAttributeName: _netDualFont,
+        NSForegroundColorAttributeName: [NSColor blackColor],
     };
+    NSDictionary<NSAttributedStringKey, id> *netDualIdleAttrs = @{
+        NSFontAttributeName: _netDualFont,
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.65],
+    };
+    BOOL rxIdle = (strcmp(rxBuf, "0 KB/s") == 0);
+    BOOL txIdle = (strcmp(txBuf, "0 KB/s") == 0);
 
-    const CGFloat netSlotW = 76.0;
-    const CGFloat pctValW = 36.0;
-    const CGFloat pwrValW = 38.0;
-    CGFloat cpuLblW = ceil([cpuMicro sizeWithAttributes:lblAttrs].width);
-    CGFloat memLblW = ceil([memMicro sizeWithAttributes:lblAttrs].width);
-    NSString *battLbl = LBar(@"bar.micro.battery");
-    NSImage *boltIcon = _boltSingleIcon;
-    CGFloat pwrLblW = (power.online && boltIcon)
-        ? ceil(boltIcon.size.width)
-        : ceil([battLbl sizeWithAttributes:lblAttrs].width);
+    // Measure item slots cleanly so widths stay balanced without jumpy jitter.
+    CGFloat cpuIconW = _cpuIcon ? ceil(_cpuIcon.size.width) : 0.0;
+    CGFloat cpuValW = MAX(ceil([cpuStr sizeWithAttributes:valAttrs].width),
+                          ceil([@"99%" sizeWithAttributes:valAttrs].width));
+    CGFloat cpuSlotW = cpuIconW + (cpuIconW > 0.0 ? kIconTextGapX : 0.0) + cpuValW;
 
-    CGFloat cpuSlotW = cpuLblW + 3.0 + pctValW;
-    CGFloat memSlotW = memLblW + 3.0 + pctValW;
-    CGFloat pwrSlotW = pwrLblW + 3.0 + pwrValW;
+    CGFloat memIconW = _memIcon ? ceil(_memIcon.size.width) : 0.0;
+    CGFloat memValW = MAX(ceil([memStr sizeWithAttributes:valAttrs].width),
+                          ceil([@"99%" sizeWithAttributes:valAttrs].width));
+    CGFloat memSlotW = memIconW + (memIconW > 0.0 ? kIconTextGapX : 0.0) + memValW;
 
-    CGFloat x = kOuterMarginX;
+    CGFloat netIconW = netIcon ? ceil(netIcon.size.width) : 0.0;
+    CGFloat netSingleW = netIconW + (netIconW > 0.0 ? 3.0 : 0.0) +
+                         MAX(ceil([singleNetText sizeWithAttributes:valAttrs].width),
+                             ceil([@"0.0 MB/s" sizeWithAttributes:valAttrs].width));
+    CGFloat netSlotW = prefs.barNetDualStacked ? kNetDualColWidth : netSingleW;
+
+    CGFloat pwrIconW = pwrIcon ? ceil(pwrIcon.size.width) : 0.0;
+    CGFloat pwrValW = MAX(ceil([pwrStr sizeWithAttributes:valAttrs].width),
+                          ceil([@"9.9 W" sizeWithAttributes:valAttrs].width));
+    CGFloat pwrSlotW = pwrIconW + (pwrIconW > 0.0 ? kIconTextGapX : 0.0) + pwrValW;
+
+    CGFloat totalX = kOuterMarginX;
     unsigned cols = 0;
-    if (prefs.showBarIdentity) { x += pillW; ++cols; }
-    if (prefs.showBarNetwork)  { if (cols++) x += kSingleLineGapX; x += netSlotW; }
-    if (prefs.showCpu)         { if (cols++) x += kSingleLineGapX; x += cpuSlotW; }
-    if (prefs.showMemory)      { if (cols++) x += kSingleLineGapX; x += memSlotW; }
-    if (showPowerNow)          { if (cols++) x += kSingleLineGapX; x += pwrSlotW; }
-    CGFloat totalWidth = ceil(x + kOuterMarginX);
+    if (prefs.showCpu)        { totalX += cpuSlotW; ++cols; }
+    if (prefs.showMemory)     { if (cols++) totalX += kItemGapX; totalX += memSlotW; }
+    if (prefs.showBarNetwork) { if (cols++) totalX += kItemGapX; totalX += netSlotW; }
+    if (showPowerNow)         { if (cols++) totalX += kItemGapX; totalX += pwrSlotW; }
+    CGFloat totalWidth = ceil(totalX + kOuterMarginX);
 
-    CGFloat valH = [@"99%" sizeWithAttributes:valAttrs].height;
-    CGFloat valY = (kBarHeight - valH) * 0.5;
+    CGFloat lineH = [@"99%" sizeWithAttributes:valAttrs].height;
+    CGFloat textY = (kBarHeight - lineH) * 0.5;
+
+    NSImage *cpuImg = _cpuIcon;
+    NSImage *memImg = _memIcon;
 
     NSImage *img = [NSImage imageWithSize:NSMakeSize(totalWidth, kBarHeight)
                                   flipped:YES
                            drawingHandler:^BOOL(NSRect dstRect) {
         (void)dstRect;
-        CGFloat curX = kOuterMarginX;
+        CGFloat x = kOuterMarginX;
         unsigned drawn = 0;
 
-        if (prefs.showBarIdentity) {
-            [self drawIdentityPillAtX:curX width:pillW];
-            curX += pillW;
-            ++drawn;
-        }
-        if (prefs.showBarNetwork) {
-            if (drawn++) curX += kSingleLineGapX;
-            drawCenteredSingleLabel(@"↓", lblAttrs, curX);
-            drawRightAlignedText(rxText, rxIdle ? idleValAttrs : valAttrs, curX + netSlotW, valY);
-            curX += netSlotW;
-        }
-        if (prefs.showCpu) {
-            if (drawn++) curX += kSingleLineGapX;
-            drawCenteredSingleLabel(cpuMicro, lblAttrs, curX);
-            drawRightAlignedText(cpuStr, valAttrs, curX + cpuSlotW, valY);
-            curX += cpuSlotW;
-        }
-        if (prefs.showMemory) {
-            if (drawn++) curX += kSingleLineGapX;
-            drawCenteredSingleLabel(memMicro, lblAttrs, curX);
-            drawRightAlignedText(memStr, valAttrs, curX + memSlotW, valY);
-            curX += memSlotW;
-        }
-        if (showPowerNow) {
-            if (drawn++) curX += kSingleLineGapX;
-            if (power.online && boltIcon) {
-                NSSize bSz = boltIcon.size;
-                NSRect bRect = NSMakeRect(curX, (kBarHeight - bSz.height) * 0.5, bSz.width, bSz.height);
-                [boltIcon drawInRect:bRect
+        void (^drawIconText)(CGFloat, NSImage *, CGFloat, CGFloat, NSString *, CGFloat) =
+            ^(CGFloat slotX, NSImage *icon, CGFloat iconW, CGFloat gap, NSString *val, CGFloat slotRight) {
+                if (icon) {
+                    NSSize isz = icon.size;
+                    CGFloat iy = (kBarHeight - isz.height) * 0.5;
+                    [icon drawInRect:NSMakeRect(slotX, iy, isz.width, isz.height)
                             fromRect:NSZeroRect
                            operation:NSCompositingOperationSourceOver
-                            fraction:0.60
+                            fraction:1.0
                       respectFlipped:YES
                                hints:nil];
+                }
+                CGFloat vx = slotX + iconW + (icon ? gap : 0.0);
+                NSSize vsz = [val sizeWithAttributes:valAttrs];
+                CGFloat rightEdge = MAX(vx + vsz.width, slotRight);
+                [val drawAtPoint:NSMakePoint(rightEdge - vsz.width, textY) withAttributes:valAttrs];
+            };
+
+        if (prefs.showCpu) {
+            drawIconText(x, cpuImg, cpuIconW, kIconTextGapX, cpuStr, x + cpuSlotW);
+            x += cpuSlotW;
+            ++drawn;
+        }
+        if (prefs.showMemory) {
+            if (drawn++) x += kItemGapX;
+            drawIconText(x, memImg, memIconW, kIconTextGapX, memStr, x + memSlotW);
+            x += memSlotW;
+        }
+        if (prefs.showBarNetwork) {
+            if (drawn++) x += kItemGapX;
+            if (prefs.barNetDualStacked) {
+                CGFloat rightEdge = x + kNetDualColWidth;
+                NSString *upLine = [NSString stringWithFormat:@"↑ %@", txText];
+                NSString *dnLine = [NSString stringWithFormat:@"↓ %@", rxText];
+                NSDictionary<NSAttributedStringKey, id> *upAttr = txIdle ? netDualIdleAttrs : netDualAttrs;
+                NSDictionary<NSAttributedStringKey, id> *dnAttr = rxIdle ? netDualIdleAttrs : netDualAttrs;
+                NSSize upSz = [upLine sizeWithAttributes:upAttr];
+                NSSize dnSz = [dnLine sizeWithAttributes:dnAttr];
+                [upLine drawAtPoint:NSMakePoint(rightEdge - upSz.width, 1.0) withAttributes:upAttr];
+                [dnLine drawAtPoint:NSMakePoint(rightEdge - dnSz.width, 11.0) withAttributes:dnAttr];
             } else {
-                drawCenteredSingleLabel(battLbl, lblAttrs, curX);
+                drawIconText(x, netIcon, netIconW, 3.0, singleNetText, x + netSlotW);
             }
-            drawRightAlignedText(pwrStr, valAttrs, curX + pwrSlotW, valY);
+            x += netSlotW;
+        }
+        if (showPowerNow) {
+            if (drawn++) x += kItemGapX;
+            drawIconText(x, pwrIcon, pwrIconW, kIconTextGapX, pwrStr, x + pwrSlotW);
         }
         return YES;
     }];

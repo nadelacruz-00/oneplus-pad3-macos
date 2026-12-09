@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // package/PianoWifi/WifiSmmuWindow.h of this repository (sha256 0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5),
-// with the namespace changed to pianocamera, WifiHw.h replaced by CameraHw.h (and the window's two constants it took from there,
-// below), and these lines added: PianoWifi is not modified. PianoCamera level 3 maps its frame buffer with it for stream 0x1c00 when
+// with the namespace changed to sm8750camera, WifiHw.h replaced by CameraHw.h (and the window's two constants it took from there,
+// below), and these lines added: PianoWifi is not modified. Sm8750Camera level 3 maps its frame buffer with it for stream 0x1c00 when
 // the boot chain left the stream no route (CameraSmmu.h decides). The original's comment follows; "level 4/5", "the chip" and "the
 // firmware's regions" are PianoWifi's.
 // Translating context bank with a bounded 32-bit DMA window and 2 MiB blocks.
@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include "CameraHw.h"
 
-namespace pianocamera {
+namespace sm8750camera {
 constexpr uint32_t kIovaWindowBase = 0x20000000;   // 512 MiB: inside the first 1 GiB of a 32-bit input space (WifiHw.h's value)
 constexpr uint32_t kIovaBlockBytes = 2u << 20;
 namespace iova {
@@ -263,4 +263,4 @@ inline Fault fault(const Plan &p, Read rd)
 }
 
 }  // namespace iova
-}  // namespace pianocamera
+}  // namespace sm8750camera

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Compile PianoCamera using the current XNU C++ recipe, without rebuilding a KC.
+"""Compile Sm8750Camera using the current XNU C++ recipe, without rebuilding a KC.
 Arguments: recipe.json pinned-package-directory NativeKextGlue.cpp generated-header-directory output-directory
 Run in the same path layout/container as the recipe. The package is from camera.lock.toml.
 """
@@ -17,7 +17,7 @@ def build(recipe, package, glue, generated, output):
     output.mkdir(parents=True, exist_ok=True)
     ccache = '/usr/bin/ccache'
     objects=[]
-    for file in (source/'PianoCamera.cpp', Path(glue).resolve()):
+    for file in (source/'Sm8750Camera.cpp', Path(glue).resolve()):
         obj=output/(file.stem+'.o')
         args=iter(record['arguments']); command=[ccache] if os.access(ccache, os.X_OK) else []
         for arg in args:
@@ -31,7 +31,7 @@ def build(recipe, package, glue, generated, output):
         for include in (source, generated, package/'include', package/'PianoPower', package/'PianoKeyboard',
                         source.parents[1]/'common/smmu'):
             command += ['-I',str(include)]
-        command += ['-DPIANO_KEXT_NAME="PianoCamera"','-UTARGET_OS_OSX','-DTARGET_OS_OSX=1',
+        command += ['-DPIANO_KEXT_NAME="Camera"','-UTARGET_OS_OSX','-DTARGET_OS_OSX=1',
                     '-Wno-c99-designator','-Wno-reorder-init-list','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-missing-designated-field-initializers',
                     '-Wno-deprecated-enum-enum-conversion','-Wno-unnecessary-virtual-specifier',
                     '-Wframe-larger-than=6144','-fstack-usage','-Wno-reorder-init-list']
@@ -39,7 +39,7 @@ def build(recipe, package, glue, generated, output):
         if result.returncode: sys.exit(result.stdout+result.stderr)
         objects.append(str(obj))
     (output/'objects.json').write_text(json.dumps(objects,indent=2)+'\n')
-    spec=json.loads((source/'PianoCamera.json').read_text());spec['objects']=str(output/'objects.json')
-    (output/'PianoCamera.json').write_text(json.dumps(spec,indent=2)+'\n')
-    print('PianoCamera: compiled arm64e objects and KC descriptor')
+    spec=json.loads((source/'Sm8750Camera.json').read_text());spec['objects']=str(output/'objects.json')
+    (output/'Sm8750Camera.json').write_text(json.dumps(spec,indent=2)+'\n')
+    print('Sm8750Camera: compiled arm64e objects and KC descriptor')
 if __name__=='__main__': build(*sys.argv[1:])

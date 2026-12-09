@@ -411,7 +411,7 @@ carveout_base = 0x9c300000
 carveout_size = 0x800000
 firmware_name = "qcom/sm8750/erhai/vpu35_4v.mbn"
 # Size and SHA-256 live in pins/vendor-firmware.lock.toml under this path.
-firmware_path = "PianoVideo/vpu35_4v.mbn"
+firmware_path = "Sm8750Video/vpu35_4v.mbn"
 
 # ABL device tree, reserved-memory and ADSP compute-cb@3. The Linux mount
 # matrix describes bmi3x0. Light/proximity uses stk3b6x and magnetism mxg4300.
@@ -504,7 +504,7 @@ rails = [["ldoi1", 8, 1, 1200], ["ldob4", 1, 4, 1800], ["ldob16", 1, 16, 2800],
 
 [gpu]
 # linux-sm8750 erhai-v0.12.2, sm8750.dtsi gpuss0..7 trips: passive 105 C, hysteresis 5 C.
-# PianoThermal owns the 125 C critical shutdown for all SoC zones.
+# Sm8750Thermal owns the 125 C critical shutdown for all SoC zones.
 thermal_passive_mc = 105000
 thermal_hysteresis_mc = 5000
 # GPU memory model (piano-gpu-mem): "paged" maps each buffer with one record and builds the

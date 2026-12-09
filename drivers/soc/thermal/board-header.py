@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Generate the board's connector thermistor channels for PianoThermal."""
+"""Generate the board's connector thermistor channels for Sm8750Thermal."""
 import json
 from pathlib import Path
 import sys
@@ -14,5 +14,5 @@ Path(sys.argv[2]).write_text('\n'.join([
     '// SPDX-License-Identifier: BSD-2-Clause-Patent',
     '// Generated from boards/erhai/board.toml [thermal].',
     '#pragma once',
-    'namespace pianothermal::adc {',
+    'namespace sm8750thermal::adc {',
     'constexpr ChannelDesc connectors[] = {', *rows, '};', '}', '']))

@@ -1,0 +1,59 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -6,6 +6,7 @@
+ #include <libkern/c++/OSSymbol.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
+ 
+ // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
+ // not exported to IOKit; the IRQ path calls the real kernel implementation.
+@@ -655,7 +656,9 @@
+       if (spi != nullptr) {
+         armcpu_irq_phase = 7;
+         spi->count = spi->count + 1;
+-        armcpu_spi_cpu_counts[spi - gSpi][logicalId] = armcpu_spi_cpu_counts[spi - gSpi][logicalId] + 1;
++        // Only this logical CPU increments its cell, with IRQs masked.
++        auto *cell = &armcpu_spi_cpu_counts[spi - gSpi][logicalId];
++        __atomic_store_n (cell, __atomic_load_n (cell, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+         spi->handler (spi->context);
+       } else if (intid >= 32 && gDist != 0) {
+         armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
+@@ -927,3 +930,35 @@
+   }
+   return 0;
+ }
++
++// A cell counts calls to an attached SPI handler on that CPU. Read in thread context.
++static int armcpu_spi_counts_sysctl SYSCTL_HANDLER_ARGS
++{
++  if (int error = proc_suser (req->p)) { return error; }
++  // One uint32 INTID, one space and uint64 per CPU, then a newline and terminator.
++  char row[sizeof ("4294967295") + ARMCPU_SMP_SLOTS * (sizeof (" 18446744073709551615") - 1) + 1];
++  size_t length = scnprintf (row, sizeof (row), "INTID");
++  for (unsigned cpu = 0; cpu < ARMCPU_SMP_SLOTS; cpu++) {
++    length += scnprintf (row + length, sizeof (row) - length, " CPU%u", cpu);
++  }
++  row[length++] = '\n';
++  if (!req->oldptr) {
++    // More lines may attach or counts gain digits between the size query and copyout.
++    return SYSCTL_OUT (req, nullptr, length + ARMCPU_SPI_SLOTS * sizeof (row) + 1);
++  }
++  int error = SYSCTL_OUT (req, row, length);
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  for (uint32_t slot = 0; !error && slot < used; slot++) {
++    length = scnprintf (row, sizeof (row), "%u", gSpi[slot].id);
++    for (unsigned cpu = 0; cpu < ARMCPU_SMP_SLOTS; cpu++) {
++      const uint64_t count = __atomic_load_n (&armcpu_spi_cpu_counts[slot][cpu], __ATOMIC_RELAXED);
++      length += scnprintf (row + length, sizeof (row) - length, " %llu", (unsigned long long)count);
++    }
++    row[length++] = '\n';
++    error = SYSCTL_OUT (req, row, length);
++  }
++  return error ? error : SYSCTL_OUT (req, "", 1);
++}
++
++static SYSCTL_PROC (_machdep, OID_AUTO, gic_spi_counts, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++                    nullptr, 0, armcpu_spi_counts_sysctl, "A", "Attached SPI deliveries per logical CPU");

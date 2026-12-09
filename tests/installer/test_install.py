@@ -1199,8 +1199,8 @@ class Acceptance(unittest.TestCase):
         self.assertNotIn('macos_nvram', str(writes3))
         self.assertEqual(app3.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app3.file('payload').read_bytes())
 
-    def test_update_refuses_legacy_or_mismatched_boot_a(self):
-        # Stock unhooked Android v4 boot_a, legacy direct v2 boot_a, mismatched stage0 and mismatched UEFI are refused.
+    def test_update_refuses_legacy_boot_a(self):
+        # Stock unhooked Android v4 boot_a and legacy direct v2 boot_a are refused.
         legacy_v2_path = self.root / 'legacy-v2.img'
         HOOK['seal_boot_image'](
             HOOK['write_v2_boot'](make_arm64_image(b'legacy-direct'), b'', make_arm64_image(b'dtb'), b'', 0,
@@ -1218,32 +1218,105 @@ class Acceptance(unittest.TestCase):
                     self.run_app(app)
                 self.assertFalse(self.writes(app))
 
-        bad_stage0 = bytearray(self.stage0_bytes)
-        bad_stage0[0] = 0xAA
-        app_s0 = self.app(action='update', apply=True, layout='macos', bundle=self.bundle)
-        app_s0.args.work = app_s0.work = self.root / 'refuse-stage0'
-        (self.bundle / 'stage0').write_bytes(bad_stage0)
-        self.manifest['files']['stage0']['bytes'] = len(bad_stage0)
-        self.manifest['files']['stage0']['sha256'] = sha(bytes(bad_stage0))
-        (self.bundle / 'install.json').write_text(json.dumps(self.manifest))
-        app_s0.manifest = json.loads((self.bundle / 'install.json').read_text())
-        with self.assertRaisesRegex(ValueError, 'Stage 0.*differ.*reinstall'):
-            self.run_app(app_s0)
-        self.assertFalse(self.writes(app_s0))
-
-        self.bundle, self.manifest = self.make_bundle('macos', self.root / 'bundle-uefi-mismatch')
+    def test_update_rehooks_boot_a_when_stage0_or_uefi_changes(self):
         other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
         other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
                                            b'', 0, (0xA8000000, 0, 0, 0))
-        (self.bundle / 'uefi_esp').write_bytes(other_uefi)
-        self.manifest['files']['uefi_esp']['bytes'] = len(other_uefi)
-        self.manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
-        (self.bundle / 'install.json').write_text(json.dumps(self.manifest))
-        app_uefi = self.app(action='update', apply=True, layout='macos', bundle=self.bundle)
-        app_uefi.args.work = app_uefi.work = self.root / 'refuse-uefi'
-        with self.assertRaisesRegex(ValueError, 'board UEFI in boot_a differs.*reinstall'):
-            self.run_app(app_uefi)
-        self.assertFalse(self.writes(app_uefi))
+        bad_stage0 = bytearray(self.stage0_bytes)
+        bad_stage0[0] = 0xAA
+        cases = (
+            ('stage0-macos', 'macos', 'stage0', bytes(bad_stage0)),
+            ('uefi-macos', 'macos', 'uefi_esp', other_uefi),
+            ('uefi-alm', 'android-linux-macos', 'uefi_esp', other_uefi),
+        )
+        for label, target_layout, key, replacement in cases:
+            with self.subTest(case=label):
+                bundle, manifest = self.make_bundle(target_layout, self.root / f'bundle-{label}')
+                (bundle / key).write_bytes(replacement)
+                manifest['files'][key]['bytes'] = len(replacement)
+                manifest['files'][key]['sha256'] = sha(replacement)
+                (bundle / 'install.json').write_text(json.dumps(manifest))
+                app = self.app(action='update', apply=True, layout=target_layout, bundle=bundle)
+                app.args.work = app.work = self.root / f'rehook-{label}'
+                live_before = app.channel.live['boot_a']
+                self.run_app(app)
+                self.assertNotEqual(app.channel.live['boot_a'], live_before)
+                flashes = [c for c in app.fb.commands if 'flash' in c]
+                self.assertEqual([c[-2] for c in flashes], ['boot_a', 'boot_a'])
+                self.assertTrue(any(c and c[0] == 'boot' and c[-1].endswith('boot-target.img')
+                                    for c in app.fb.commands))
+                self.assertNotIn('macos_root', str(self.writes(app)))
+                self.assertNotIn('macos_data', str(self.writes(app)))
+                self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'], b'old payload')
+                self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
+
+    def test_update_boot_a_rollback_and_readback_failure(self):
+        other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
+        other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
+                                           b'', 0, (0xA8000000, 0, 0, 0))
+        bundle, manifest = self.make_bundle('macos', self.root / 'bundle-rollback')
+        (bundle / 'uefi_esp').write_bytes(other_uefi)
+        manifest['files']['uefi_esp']['bytes'] = len(other_uefi)
+        manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
+        (bundle / 'install.json').write_text(json.dumps(manifest))
+
+        # Unhealthy trial boot rolls back both ESP updates and original boot_a.
+        app_trial_fail = self.app(action='update', apply=True, layout='macos', bundle=bundle)
+        app_trial_fail.args.work = app_trial_fail.work = self.root / 'trial-fail'
+        live_before = app_trial_fail.channel.live['boot_a']
+        app_trial_fail.channel.trial_boot_mode = 'xnu_hang'
+        with self.assertRaisesRegex(ValueError, 'original boot_a and ESP updates were rolled back'):
+            self.run_app(app_trial_fail)
+        self.assertEqual(app_trial_fail.channel.live['boot_a'], live_before)
+        self.assertEqual(app_trial_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+        self.assertEqual([c[-2] for c in app_trial_fail.fb.commands if 'flash' in c], ['boot_a', 'boot_a'])
+
+        # boot_a readback mismatch restores backup boot_a and ESP files, then raises ValueError.
+        app_readback_fail = self.app(action='update', apply=True, layout='macos', bundle=bundle)
+        app_readback_fail.args.work = app_readback_fail.work = self.root / 'readback-fail'
+        orig_ch_run = app_readback_fail.channel.run
+
+        def wrong_readback(command, **kw):
+            flashes = [c for c in app_readback_fail.fb.commands if 'flash' in c]
+            if command == 'sha256sum /dev/disk/by-partlabel/boot_a' and len(flashes) >= 2:
+                return '0' * 64 + '  /dev/disk/by-partlabel/boot_a\n'
+            return orig_ch_run(command, **kw)
+
+        app_readback_fail.channel.run = wrong_readback
+        with self.assertRaisesRegex(ValueError, 'Updated boot_a readback mismatch; restored original boot_a and ESP'):
+            self.run_app(app_readback_fail)
+        self.assertEqual(app_readback_fail.channel.live['boot_a'], live_before)
+        self.assertEqual(app_readback_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+        flashes = [c[-2] for c in app_readback_fail.fb.commands if 'flash' in c]
+        self.assertEqual(flashes, ['boot_a', 'boot_a', 'boot_a'])
+
+    def test_256gb_and_custom_android_linux_allocations(self):
+        from layout import DISK_PRESETS
+        s512, s256 = DISK_PRESETS[512], DISK_PRESETS[256]
+        base = stock_table()
+        t_in = replace(base, sectors=s256, last=s256 - 6,
+                       parts=base.parts[:-1] + [replace(base.parts[-1], last=s256 - 6)])
+        with self.assertRaisesRegex(ValueError, 'linux-gib applies only'):
+            plan(t_in, 'macos', 48 * GIB, 8 * GIB, linux_gib=72)
+        t256 = plan(t_in, 'android-linux-macos', 48 * GIB, 8 * GIB,
+                    android_gib=64, linux_gib=72)
+        by_name = {p.name: p for p in t256.parts}
+        self.assertEqual(by_name['userdata'].size, 64 * GIB)
+        self.assertEqual(by_name['linux_rootfs'].size + by_name['linux_data'].size, 72 * GIB)
+        self.assertGreater(by_name['macos_data'].size, 0)
+        cap_512 = data_capacity_mib('android-linux-macos', 16 * 1024**3, disk_sectors=s512)
+        cap_256 = data_capacity_mib('android-linux-macos', 16 * 1024**3, disk_sectors=s256,
+                                    android_gib=64, linux_gib=72)
+        self.assertLess(cap_256, cap_512)
+        fake_root = self.root / 'sparse-16g.img'
+        with fake_root.open('wb') as f:
+            f.truncate(16 * 1024**3)
+        pack_out = subprocess.run(
+            [sys.executable, str(REPO / 'tools/installer-pack'), '--layout', 'macos',
+             '--root', str(fake_root), '--disk-gib', '256', '--print-data-size-mib'],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertGreater(int(pack_out.stdout.strip()), 0)
 
     def test_update_changes_the_project_image_and_keeps_data(self):
         for i, before in enumerate(('b' * 64, None)):
@@ -1342,6 +1415,34 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(len(set(m for _, m, _, _ in kept)), 3)
         self.assertEqual(len(set(s for _, _, s, _ in kept)), 3)
         self.assertEqual(len(set(b for _, _, _, b in kept)), 3)
+
+    def test_install_reuses_valid_work_identity(self):
+        app = self.app(apply=True, table=stock_table())
+        path = app.work / 'identity/IDENTITY.BIN'
+        path.parent.mkdir(parents=True)
+        data = identity.ensure(None)
+        path.write_bytes(data)
+        self.run_app(app)
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(app.channel.files['/run/esp/' + identity.FILE], data)
+
+    def test_install_rejects_invalid_work_identity(self):
+        data = identity.ensure(None)
+        for case, record, error in (
+            ('checksum', data[:-1] + bytes([data[-1] ^ 1]), 'Identity file checksum differs'),
+            ('truncated', data[:-1], 'Not a version 2 identity file'),
+            ('magic', b'BAD!' + data[4:], 'Not a version 2 identity file'),
+        ):
+            with self.subTest(case=case):
+                app = self.app(apply=True, table=stock_table())
+                app.args.work = app.work = self.root / case
+                path = app.work / 'identity/IDENTITY.BIN'
+                path.parent.mkdir(parents=True)
+                path.write_bytes(record)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.run_app(app)
+                self.assertFalse(self.writes(app))
+                self.assertEqual(path.read_bytes(), record)
 
     def test_update_keeps_the_identity_and_adds_a_missing_one(self):
         v1_ecid, v1_mac = bytes.fromhex('1122334455667788'), bytes.fromhex('020000000001')

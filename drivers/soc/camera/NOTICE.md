@@ -3,7 +3,7 @@
 
 The following adapted files originate from `https://github.com/lenzhang/UniXNU-xiaomipad8pro`, commit `751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb`, `package/PianoCamera`, under BSD-2-Clause-Patent, copyright (c) 2026 Leo Zhang:
 
-- `BitI2c.h`, `CameraHw.h`, `CameraIsp.h`, `CameraPlan.h`, `CameraPower.h`, `CameraRpmh.h`, `CameraSmmu.h`, `CameraSmmuWindow.h`, `CameraStream.h`, `CameraSurvey.h`, `CciMaster.h`, `PianoCamera.cpp`, `PianoCameraABI.h`, `tests/camera_host.cpp`.
+- `BitI2c.h`, `CameraHw.h`, `CameraIsp.h`, `CameraPlan.h`, `CameraPower.h`, `CameraRpmh.h`, `CameraSmmu.h`, `CameraSmmuWindow.h`, `CameraStream.h`, `CameraSurvey.h`, `CciMaster.h`, `Sm8750Camera.cpp`, `Sm8750CameraABI.h`, `tests/camera_host.cpp`.
 - The build consumes `package/include/`, `package/PianoPower/SpmiObserver.h`, `package/PianoKeyboard/CmdDb.h`, and `tooling/k27/NativeKextGlue.cpp` from the same pinned commit. Their original notices remain in those dependencies. `PianoMmVotes.h` uses the multimedia vote storage provided by PianoA830.
 
 The original BSD license is retained in `LICENSE`. Board configuration, sensor sequencing, SMMU synchronization, DMA validation, idle startup and client shutdown have been adapted.

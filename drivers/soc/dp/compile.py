@@ -6,5 +6,5 @@ import runpy
 here = Path(__file__).resolve().parent
 source = Path('/build/audio/source/package')
 drivers = runpy.run_path('/project/tools/build-support/drivers.py')
-drivers['compile_driver']('PianoDp', [here/'PianoDp.cpp'],
-    [here, source/'include'], descriptor=here/'PianoDp.json')
+drivers['compile_driver']('Sm8750Dp', [here/'Sm8750Dp.cpp'],
+    [here, source/'include'], descriptor=here/'Sm8750Dp.json')

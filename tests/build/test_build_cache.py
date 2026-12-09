@@ -493,21 +493,46 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(build_mod['usb_version'](), u0)
         self.assertNotEqual(build_mod['storage_version'](), st0)
 
-    def test_bluetooth_key_tracks_hci_shim_and_patch(self):
+    def test_bluetooth_key_tracks_sources_and_ignores_tests(self):
         repo = cloned_repo(self.root, ['tools', 'drivers', 'pins'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         b0 = build_mod['bluetooth_version']()
         for rel in (
             'drivers/soc/bluetooth/ErhaiBtHciShim.h',
-            'drivers/soc/bluetooth/erhai-bluetooth.patch',
-            'pins/bluetooth.lock.toml',
+            'drivers/soc/bluetooth/Sm8750Bluetooth.cpp',
+            'pins/kernel.lock.toml',
         ):
             p = repo / rel
             orig = p.read_text()
             p.write_text(orig + '\n')
             self.assertNotEqual(build_mod['bluetooth_version'](), b0, f'{rel} did not invalidate bluetooth_version()')
             p.write_text(orig)
+        test_file = repo / 'drivers/soc/bluetooth/tests/hci_shim.cpp'
+        orig_test = test_file.read_text()
+        test_file.write_text(orig_test + '\n')
         self.assertEqual(build_mod['bluetooth_version'](), b0)
+        test_file.write_text(orig_test)
+        self.assertEqual(build_mod['bluetooth_version'](), b0)
+
+    def test_video_key_tracks_sources_and_ignores_tests(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        v0 = build_mod['video_version']()
+        for rel in (
+            'drivers/soc/video/Sm8750Video.cpp',
+            'drivers/soc/video/VideoSession.h',
+            'drivers/soc/video/vt/Sm8750VideoVTHost.cpp',
+        ):
+            p = repo / rel
+            orig = p.read_text()
+            p.write_text(orig + '\n')
+            self.assertNotEqual(build_mod['video_version'](), v0, f'{rel} did not invalidate video_version()')
+            p.write_text(orig)
+        test_file = repo / 'drivers/soc/video/tests/bringup_host.cpp'
+        orig_test = test_file.read_text()
+        test_file.write_text(orig_test + '\n')
+        self.assertEqual(build_mod['video_version'](), v0)
+        test_file.write_text(orig_test)
 
     def test_userland_keys_track_their_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'tools', 'userland', 'drivers', 'VERSION'])
@@ -533,7 +558,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
         self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
-        self.assertIn('usr/local/bin/piano-torch', util['BINARIES'])
+        self.assertNotIn('usr/local/bin/piano-torch', util['BINARIES'])
         self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
@@ -544,7 +569,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, and VERSION.
         for rel in (
-            'userland/torch/piano-torch.c',
+            'userland/torch/erhai-torch.c',
             'userland/usb-shell/nonblocking-relay.patch',
             'userland/osk/erhai-osk.m',
             'userland/thermald/erhai-thermald.c',
@@ -554,7 +579,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
             'userland/abi-probe/erhai-abi-probe.c',
-            'drivers/soc/camera/PianoCameraABI.h',
+            'drivers/soc/camera/Sm8750CameraABI.h',
         ):
             p = repo / rel
             orig = p.read_text()
@@ -645,6 +670,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'tools/erhai-memory.py',
             *(p.relative_to(repo).as_posix() for p in sorted((repo / 'firmware/boot-manager').iterdir())
               if p.is_file() and p.suffix in ('.c', '.h', '.inf', '.patch')),
+            'firmware/boot-manager/generated/PickerAssets.h',
         ]
         for rel in shared_fw_files:
             p = repo / rel

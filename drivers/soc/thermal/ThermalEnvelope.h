@@ -5,7 +5,7 @@
 #include "ErhaiThermalBoard.h"
 #include "Scmi.h"
 
-namespace pianothermal::envelope {
+namespace sm8750thermal::envelope {
 
 // 4-stage thermal pressure levels matching NSProcessInfoThermalState (0..3):
 //   0 Nominal (< 80.0 C): 100% uncapped hardware OPP
@@ -122,7 +122,7 @@ struct DomainEnvelope {
         *this = DomainEnvelope{};
     }
 
-    constexpr void update(int tempDeciC, const EnvelopeConfig &cfg = {})
+    constexpr void update(int tempDeciC, const EnvelopeConfig &cfg = {}, bool allowRelax = true)
     {
         lastTempDeciC = tempDeciC;
         if (!initialized) {
@@ -171,11 +171,12 @@ struct DomainEnvelope {
         if (escalated || curRaw < ceilingPermille) {
             stage = next;
             hardClamp = nextClamp;
-            ceilingPermille = curRaw;
+            if (allowRelax || curRaw < ceilingPermille) ceilingPermille = curRaw;
             anchorDeciC = controlDeciC;
             holdTicks = cfg.releaseHoldTicks;
             return;
         }
+        if (!allowRelax) return;
         if (curRaw == ceilingPermille && !hardClamp && !belowStageRelease(stage, controlDeciC, cfg)) {
             if (controlDeciC > anchorDeciC)
                 anchorDeciC = controlDeciC;
@@ -266,6 +267,80 @@ struct DomainEnvelope {
     }
 };
 
+// sm8750.dtsi gpuss0..7 on TSENS2: passive at 105 C with 5 C hysteresis.
+// The GPUSS cooling maps target only the GPU. Earlier mitigation uses the board envelope.
+constexpr EnvelopeConfig gpuConfig()
+{
+    EnvelopeConfig cfg{};
+    cfg.clampEnter = erhai::gpuTrip;
+    cfg.clampRelease = erhai::gpuTrip - erhai::gpuHyst;
+    return cfg;
+}
+
+struct GpuScan {
+    int peak = -2049;  // Below the signed 12-bit TSENS range.
+    unsigned confirmed = 0;
+
+    void sample(int temp, bool valid)
+    {
+        if (temp > peak) peak = temp;
+        // A repeated reading with VALID clear can tighten protection. It cannot
+        // prove cooling. Treat the saturated negative endpoint the same way.
+        if (valid && temp != -2048) ++confirmed;
+    }
+};
+
+struct GpuEnvelope {
+    DomainEnvelope domain{};
+    bool passiveTrip = false;
+
+    void update(const GpuScan &scan)
+    {
+        const bool complete = scan.confirmed == erhai::tsens[2].passiveLast;
+        if (scan.peak >= erhai::gpuTrip) passiveTrip = true;
+        else if (complete && scan.peak < gpuConfig().clampRelease) passiveTrip = false;
+
+        int peak = scan.peak;
+        if (!scan.confirmed || (!domain.initialized && !complete)) {
+            if (peak < erhai::gpuTrip) peak = erhai::gpuTrip;
+        }
+        // A missing probe might have supplied the previous hottest reading.
+        if (complete || !domain.initialized || peak > domain.controlDeciC)
+            domain.update(peak, gpuConfig(), complete);
+    }
+
+    unsigned ceilingKhz(unsigned maxMhz, unsigned xoStage) const
+    {
+        unsigned cap = domain.ceilingPermille < 1000u
+                     ? domain.ceilingKhz(erhai::lowestGpuKhz, maxMhz * 1000u) : 0u;
+        if (xoStage && (!cap || cap > erhai::xoGpuKhz)) cap = erhai::xoGpuKhz;
+        return cap;
+    }
+
+    unsigned cpuCeiling(unsigned cpuPermille) const
+    {
+        // Board policy shares the 95 C Critical entry and the 70% Serious lower bound with both CPU clusters.
+        const unsigned shared = gpuConfig().seriousLoPermille;
+        return domain.stage == Stage::Critical && shared < cpuPermille ? shared : cpuPermille;
+    }
+
+    Stage pressure() const { return domain.stage == Stage::Critical ? Stage::Serious : domain.stage; }
+};
+
+struct GpuVote {
+    unsigned acceptedKhz = 0;  // Last accepted thermal slot request, before OPP rounding.
+
+    template <typename Vote, typename ParkIfAbove>
+    void update(unsigned cap, unsigned required, Vote vote, ParkIfAbove parkIfAbove)
+    {
+        if (cap == acceptedKhz) return;
+        if (vote(cap)) acceptedKhz = cap;
+        else if (required) parkIfAbove(required);
+        // Leave failed votes pending on the existing poll. A pre-registration
+        // park can be a no-op; a live DCVS park lasts for the boot.
+    }
+};
+
 // When either CPU cluster enters Stage 3 Critical (>= 95.0 C), share its protective permille ceiling across
 // both Oryon domains so sustained 8-core die power converges below 100 C instead of cross-heating.
 constexpr uint32_t packageCoupledPermille(const DomainEnvelope &own, const DomainEnvelope &peer)
@@ -297,10 +372,11 @@ inline unsigned ceilingLevelForPermille(const scmi::Domain &dom, uint32_t permil
     return level;
 }
 
-constexpr Stage combineSystemStage(Stage cpu0, Stage cpu1, bool gpuHot, unsigned xoStage)
+constexpr Stage combineSystemStage(Stage cpu0, Stage cpu1, Stage gpu, unsigned xoStage)
 {
     Stage s = cpu0 > cpu1 ? cpu0 : cpu1;
-    if ((gpuHot || xoStage >= 2u) && s < Stage::Serious)
+    if (gpu > s) s = gpu;
+    if (xoStage >= 2u && s < Stage::Serious)
         s = Stage::Serious;
     else if (xoStage == 1u && s < Stage::Fair)
         s = Stage::Fair;
@@ -344,4 +420,4 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t effectivePermille, uint32_t min
     return pct < floorPct ? floorPct : (pct > 100u ? 100u : pct);
 }
 
-}  // namespace pianothermal::envelope
+}  // namespace sm8750thermal::envelope

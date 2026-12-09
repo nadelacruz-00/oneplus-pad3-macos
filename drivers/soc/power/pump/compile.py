@@ -45,7 +45,7 @@ work.mkdir(exist_ok=True)
     f'constexpr uint8_t kUsbssAddress = {usbss["sbu_i2c_address"]:#x};',
     f'constexpr Session::Config kSessionConfig = {{{pump["battery_overvoltage_uv"]}, {pump["input_overcurrent_ua"]}, '
     f'erhaipower::limits::forProject({int(project)}u, {variants[variant]}u)}};',
-    '// The session\'s connector thermistors (0 battery, 1 USB) by their PianoThermal names.',
+    '// The session\'s connector thermistors (0 battery, 1 USB) by their Sm8750Thermal names.',
     f'constexpr const char *kConnectors[2] = {{{", ".join(json.dumps(n) for n in pump["connectors"])}}};',
     '}', '']))
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))

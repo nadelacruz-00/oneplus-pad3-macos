@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define ERHAI_THERMAL_SERVICE_CLASS "PianoThermal"
+#define ERHAI_THERMAL_SERVICE_CLASS "Sm8750Thermal"
 #define ERHAI_THERMAL_STATE_PROP "thermal-state"
 #define ERHAI_THERMAL_NOTIFY_NAME "com.apple.system.thermalpressurelevel"
 

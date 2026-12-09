@@ -238,6 +238,16 @@ static void test_rt_iflist2_heterogeneous_records(void) {
     assert(rx_sum == 123456789ULL);
     assert(tx_sum == 9876543ULL);
 
+    /* Uptime formatters (minutes, hours, days, zero-safety). */
+    char up[32];
+    assert(strcmp(erhai_format_uptime_en(0, NULL, 0), "") == 0);
+    assert(strcmp(erhai_format_uptime_en(15, up, sizeof(up)), "1m") == 0);
+    assert(strcmp(erhai_format_uptime_en(3720, up, sizeof(up)), "1h 2m") == 0);
+    assert(strcmp(erhai_format_uptime_en(90000, up, sizeof(up)), "1d 1h") == 0);
+    assert(strcmp(erhai_format_uptime_zh(15, up, sizeof(up)), "1 分钟") == 0);
+    assert(strcmp(erhai_format_uptime_zh(3720, up, sizeof(up)), "1 小时 2 分") == 0);
+    assert(strcmp(erhai_format_uptime_zh(90000, up, sizeof(up)), "1 天 1 小时") == 0);
+
     /* Malformed msglen < 4 or truncated tail terminates cleanly without over-read. */
     uint8_t bad_zero[8] = { 0, 0, 5, kFakeIfInfo2, 0, 0, 0, 0 };
     size_t bad_off = 0;

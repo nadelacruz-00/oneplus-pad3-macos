@@ -4,6 +4,7 @@
 // that the generated unixnu.toml samples parse with the firmware's parser.
 // The mailbox record format itself is tested with stage 0 (tests/boot).
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,15 +12,22 @@
 
 #include "../BootHandoff.h"
 #include "../ButtonsLogic.h"
+#include "../PickerLogic.h"
+
+#define STATIC        static
+#define CONST         const
+#define PICKER_CHAR16 wchar_t
+typedef uint8_t       UINT8;
+typedef int8_t        INT8;
+typedef uint16_t      UINT16;
+typedef uint32_t      UINT32;
+#include "../generated/PickerAssets.h"
 
 #ifdef UNIXNU_TOML_SRC
 #include <stdarg.h>
-#include <stddef.h>
 typedef void      VOID;
 typedef char      CHAR8;
 typedef uint16_t  CHAR16;
-typedef uint8_t   UINT8;
-typedef uint32_t  UINT32;
 typedef uint64_t  UINT64;
 typedef int64_t   INT64;
 typedef size_t    UINTN;
@@ -31,8 +39,6 @@ typedef uint64_t  EFI_STATUS;
 #define IN
 #define OUT
 #define OPTIONAL
-#define CONST const
-#define STATIC static
 #define EFIAPI
 #define EFI_SUCCESS           0ULL
 #define EFI_INVALID_PARAMETER 0x8000000000000002ULL
@@ -603,6 +609,175 @@ static void test_installed_os_inventory_and_filtering(void)
     assert(strcmp(filtered_ids[at.entry_index], "macos") == 0);
 }
 
+static unsigned decode_rle_count(const UINT8 *rle, size_t max_bytes, unsigned expected_pixels)
+{
+    unsigned pixels = 0U;
+    size_t pos = 0U;
+    while (pixels < expected_pixels) {
+        assert(pos < max_bytes);
+        UINT8 b = rle[pos++];
+        pixels += (unsigned)(b >> 2) + 1U;
+    }
+    return pixels;
+}
+
+static void test_picker_layout_touch_and_assets(void)
+{
+    /* 1. Layout non-overlap across 1..4 OS entries at native 3392x2400 and min 1600x900. */
+    const pkr_u32 sizes[2][2] = { { 3392U, 2400U }, { 1600U, 900U } };
+    for (unsigned s = 0U; s < 2U; ++s) {
+        for (pkr_u32 os_n = 1U; os_n <= PICKER_MAX_OS; ++os_n) {
+            pkr_u32 total_entries = os_n + 3U; /* OSes + Reset/Shutdown/Fastboot */
+            pkr_u32 util_mask = ((1U << 3U) - 1U) << os_n;
+            struct picker_layout lay;
+            assert(picker_compute_layout(sizes[s][0], sizes[s][1], total_entries, util_mask, &lay) == 1);
+            assert(lay.count == total_entries + 1U);
+            assert(lay.os_count == os_n);
+            assert(lay.lang_slot == total_entries);
+            assert(lay.top_h < lay.notice_y);
+            assert(lay.notice_y + PICKER_FONT_HEIGHT + 8U <= lay.slots[0].y);
+            assert(lay.slots[0].y + lay.slots[0].h < lay.status_y);
+            assert(lay.status_y + PICKER_FONT_HEIGHT + 8U <= lay.slots[os_n].y);
+            assert(lay.slots[os_n].h >= PICKER_FONT_HEIGHT);
+            assert(lay.slots[os_n].w >= 270U);
+            assert(lay.slots[os_n].y + lay.slots[os_n].h < lay.hint_y);
+            assert(lay.hint_y + PICKER_FONT_HEIGHT + 8U <= lay.h);
+
+            for (pkr_u32 i = 0U; i < lay.count; ++i) {
+                const struct picker_slot *a = &lay.slots[i];
+                assert(a->x + a->w <= lay.w && a->y + a->h <= lay.h);
+                /* Center & corner hit-tests return exact slot index. */
+                assert(picker_hit_test(&lay, a->x + a->w / 2U, a->y + a->h / 2U) == (int)i);
+                assert(picker_hit_test(&lay, a->x, a->y) == (int)i);
+                assert(picker_hit_test(&lay, a->x + a->w - 1U, a->y + a->h - 1U) == (int)i);
+                for (pkr_u32 j = i + 1U; j < lay.count; ++j) {
+                    const struct picker_slot *b = &lay.slots[j];
+                    int sep = (a->x + a->w <= b->x) || (b->x + b->w <= a->x) ||
+                              (a->y + a->h <= b->y) || (b->y + b->h <= a->y);
+                    assert(sep);
+                }
+            }
+            assert(picker_hit_test(&lay, 0U, 0U) == -1);
+        }
+    }
+
+    /* 2. Rejection / fallback cases (portrait, small screen, 0 OS, >4 OS, overflow). */
+    struct picker_layout bad;
+    assert(picker_compute_layout(1080U, 2400U, 4U, 0x0EU, &bad) == 0);
+    assert(picker_compute_layout(1280U, 720U, 4U, 0x0EU, &bad) == 0);
+    assert(picker_compute_layout(3392U, 2400U, 3U, 0x07U, &bad) == 0); /* 0 OS */
+    assert(picker_compute_layout(3392U, 2400U, 5U, 0x00U, &bad) == 0); /* 5 OS > 4 */
+    assert(picker_compute_layout(3392U, 2400U, PICKER_MAX_SLOTS, 0U, &bad) == 0);
+    assert(picker_compute_layout(3392U, 2400U, UINT32_MAX, 0U, &bad) == 0);
+
+    /* 3. Touch/key parity tap resolution and absolute pointer coordinate scaling. */
+    assert(picker_resolve_tap(0U, -1, 6U) == PICKER_TAP_NONE);
+    assert(picker_resolve_tap(0U, 2, 6U) == PICKER_TAP_SELECT);
+    assert(picker_resolve_tap(2U, 2, 6U) == PICKER_TAP_ACTIVATE);
+    assert(picker_resolve_tap(0U, 6, 6U) == PICKER_TAP_LANG);
+    assert(picker_resolve_tap(6U, 6, 6U) == PICKER_TAP_LANG);
+
+    assert(picker_scale_coord(0ULL, 0ULL, 1000ULL, 3392U) == 0U);
+    assert(picker_scale_coord(1000ULL, 0ULL, 1000ULL, 3392U) == 3391U);
+    assert(picker_scale_coord(500ULL, 0ULL, 1000ULL, 3392U) == 1695U);
+    assert(picker_scale_coord(2000ULL, 0ULL, 1000ULL, 3392U) == 3391U);
+    assert(picker_scale_coord(10ULL, 100ULL, 100ULL, 3392U) == 0U);
+    assert(picker_scale_coord(10ULL, 0ULL, 100ULL, 0U) == 0U);
+
+    /* Confirm touch zones: left=prev, middle=ok, right=next (with choices); outer=cancel (no choices). */
+    assert(picker_confirm_zone(100U, 3392U, 1) == PICKER_CFM_PREV);
+    assert(picker_confirm_zone(1696U, 3392U, 1) == PICKER_CFM_OK);
+    assert(picker_confirm_zone(3200U, 3392U, 1) == PICKER_CFM_NEXT);
+    assert(picker_confirm_zone(100U, 3392U, 0) == PICKER_CFM_CANCEL);
+    assert(picker_confirm_zone(1696U, 3392U, 0) == PICKER_CFM_OK);
+    assert(picker_confirm_zone(3200U, 3392U, 0) == PICKER_CFM_CANCEL);
+    assert(picker_confirm_zone(0U, 2U, 1) == PICKER_CFM_CANCEL);
+
+    /* 4. Generated PickerAssets.h integrity: sorted glyphs, RLE counts, full glyph & BootHandoff coverage. */
+    for (unsigned i = 0U; i < 4U; ++i) {
+        size_t off = gPickerOsIconOff[i];
+        assert(off < sizeof(gPickerIconRle));
+        assert(decode_rle_count(&gPickerIconRle[off], sizeof(gPickerIconRle) - off,
+               PICKER_OS_ICON_PX * PICKER_OS_ICON_PX) == PICKER_OS_ICON_PX * PICKER_OS_ICON_PX);
+    }
+    for (unsigned i = 0U; i < 4U; ++i) {
+        size_t off = gPickerUtilIconOff[i];
+        assert(off < sizeof(gPickerIconRle));
+        assert(decode_rle_count(&gPickerIconRle[off], sizeof(gPickerIconRle) - off,
+               PICKER_UT_ICON_PX * PICKER_UT_ICON_PX) == PICKER_UT_ICON_PX * PICKER_UT_ICON_PX);
+    }
+    for (unsigned i = 0U; i < PICKER_GLYPH_COUNT; ++i) {
+        if (i > 0U) assert(gPickerGlyphs[i - 1U].Cp < gPickerGlyphs[i].Cp);
+        unsigned expect = (unsigned)gPickerGlyphs[i].W * (unsigned)gPickerGlyphs[i].H;
+        if (expect > 0U) {
+            size_t off = gPickerGlyphs[i].Off;
+            assert(off < sizeof(gPickerGlyphRle));
+            assert(decode_rle_count(&gPickerGlyphRle[off], sizeof(gPickerGlyphRle) - off, expect) == expect);
+        }
+    }
+    /* Verify every codepoint in gPickerStr and gPickerNotices exists in gPickerGlyphs. */
+    for (unsigned lang = 0U; lang < 2U; ++lang) {
+        for (unsigned i = 0U; i < PICKER_STR_COUNT; ++i) {
+            for (const PICKER_CHAR16 *p = gPickerStr[lang][i]; *p != 0; ++p) {
+                unsigned lo = 0U, hi = PICKER_GLYPH_COUNT, found = 0U;
+                while (lo < hi) {
+                    unsigned mid = lo + (hi - lo) / 2U;
+                    if (gPickerGlyphs[mid].Cp == (UINT16)*p) { found = 1U; break; }
+                    if (gPickerGlyphs[mid].Cp < (UINT16)*p) lo = mid + 1U; else hi = mid;
+                }
+                assert(found == 1U);
+            }
+        }
+    }
+    /* Verify all 6 actual BootHandoff.h notice strings are translated in gPickerNotices. */
+    const char *ids_n[] = { "macos", "android" };
+    struct stage0_record hr;
+    memset(&hr, 0, sizeof(hr));
+    hr.flags = STAGE0_HF_REQ_CLEAR_ERR;
+    const char *n_clear = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, 0).notice;
+    memset(&hr, 0, sizeof(hr));
+    hr.target = STAGE0_ID_LINUX;
+    const char *n_missing = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, 0).notice;
+    memset(&hr, 0, sizeof(hr));
+    hr.attempts[STAGE0_ATTEMPT_BOOT_BIN] = BOOT_GUARD_PAUSE_ATTEMPTS;
+    const char *n_prev = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, 1).notice;
+    const char *handoff_notices[6] = {
+        n_clear, n_missing, n_prev,
+        boot_entry_pause_notice("macos"),
+        boot_entry_pause_notice("linux"),
+        boot_entry_pause_notice("other"),
+    };
+    for (unsigned i = 0U; i < 6U; ++i) {
+        assert(handoff_notices[i] != NULL);
+        unsigned matched = 0U;
+        for (unsigned j = 0U; j < PICKER_NOTICE_COUNT; ++j) {
+            unsigned eq = 1U;
+            size_t k = 0U;
+            for (; handoff_notices[i][k] != '\0'; ++k) {
+                if ((unsigned char)handoff_notices[i][k] != (unsigned)gPickerNotices[j].En[k]) {
+                    eq = 0U;
+                    break;
+                }
+            }
+            if (eq && gPickerNotices[j].En[k] == 0) {
+                assert(gPickerNotices[j].Zh != NULL && gPickerNotices[j].Zh[0] != 0);
+                for (const PICKER_CHAR16 *p = gPickerNotices[j].Zh; *p != 0; ++p) {
+                    unsigned lo = 0U, hi = PICKER_GLYPH_COUNT, found = 0U;
+                    while (lo < hi) {
+                        unsigned mid = lo + (hi - lo) / 2U;
+                        if (gPickerGlyphs[mid].Cp == (UINT16)*p) { found = 1U; break; }
+                        if (gPickerGlyphs[mid].Cp < (UINT16)*p) lo = mid + 1U; else hi = mid;
+                    }
+                    assert(found == 1U);
+                }
+                matched = 1U;
+                break;
+            }
+        }
+        assert(matched == 1U);
+    }
+}
+
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
@@ -611,6 +786,7 @@ int main(int argc, char **argv)
     test_terminal_and_launcher_outcomes();
     test_erhai_buttons_logic();
     test_installed_os_inventory_and_filtering();
+    test_picker_layout_touch_and_assets();
 
 #ifdef UNIXNU_TOML_SRC
     if (argc == 5) {

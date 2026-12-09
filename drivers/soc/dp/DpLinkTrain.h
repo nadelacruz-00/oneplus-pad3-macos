@@ -4,7 +4,7 @@
 #pragma once
 #include "DpEdid.h"
 
-namespace pianodp {
+namespace sm8750dp {
 
 enum class DpAuxStatus : uint8_t { Ack, Nack, Timeout, Defer, ShortTransfer, IoError };
 enum class DpTrainingPattern : uint8_t { Disabled, Tps1, Tps2, Tps3, Tps4 };
@@ -244,7 +244,7 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
   DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {},
                        .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
   constexpr uint32_t rates[] = {kDpHbr3Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
-  static_assert(rates[0] == kPianoDpMaxRateKhz);
+  static_assert(rates[0] == kSm8750DpMaxRateKhz);
   const unsigned maxLanes = pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes;
   // Check lower rates before dropping lanes, including when CR passes but EQ fails.
   for (unsigned lanes = maxLanes; lanes; lanes /= 2) {
@@ -326,4 +326,4 @@ constexpr bool computeDpMsaTu(const DpTiming &mode, DpLink link, DpMsaTu &out)
   return true;
 }
 
-} // namespace pianodp
+} // namespace sm8750dp

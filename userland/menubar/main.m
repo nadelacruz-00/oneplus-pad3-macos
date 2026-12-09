@@ -61,75 +61,67 @@ static NSString *localizedTargetName(NSString *target) {
 
 static ErhaiStatusPrefs defaultStatusPrefs(void) {
     ErhaiStatusPrefs p;
-    p.showBarIdentity = YES;
-    p.showBarNetwork = YES;
     p.showCpu = YES;
     p.showMemory = YES;
+    p.showBarNetwork = YES;
     p.showPower = YES;
     p.showPowerOnBattery = NO;
-    p.barCompactStacked = YES;
-    p.showPanelIdentity = YES;
+    p.barNetDualStacked = NO;
     p.showPanelCompute = YES;
     p.showPanelNetwork = YES;
     p.showPanelPower = YES;
     p.showPanelBootSwitch = YES;
-    p.expandPowerDetails = NO;
+    p.expandAllDetails = NO;
     p.refreshIntervalSec = 2.0;
     return p;
 }
 
 static NSDictionary<NSString *, id> *defaultPrefsDictionary(void) {
     return @{
-        kPrefShowBarIdentity:    @YES,
-        kPrefShowBarNetwork:     @YES,
         kPrefShowCpu:            @YES,
         kPrefShowMemory:         @YES,
+        kPrefShowBarNetwork:     @YES,
         kPrefShowPower:          @YES,
         kPrefShowPowerOnBattery: @NO,
-        kPrefBarCompactStacked:  @YES,
-        kPrefShowPanelIdentity:   @YES,
+        kPrefBarNetDualStacked:  @NO,
         kPrefShowPanelCompute:    @YES,
         kPrefShowPanelNetwork:    @YES,
         kPrefShowPanelPower:      @YES,
         kPrefShowPanelBootSwitch: @YES,
-        kPrefExpandPowerDetails:  @NO,
+        kPrefExpandAllDetails:    @NO,
         kPrefRefreshIntervalSec:  @(2.0),
     };
 }
 
 static ErhaiStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
     ErhaiStatusPrefs p;
-    p.showBarIdentity = [d boolForKey:kPrefShowBarIdentity];
-    p.showBarNetwork = [d boolForKey:kPrefShowBarNetwork];
     p.showCpu = [d boolForKey:kPrefShowCpu];
     p.showMemory = [d boolForKey:kPrefShowMemory];
+    p.showBarNetwork = [d boolForKey:kPrefShowBarNetwork];
     p.showPower = [d boolForKey:kPrefShowPower];
     p.showPowerOnBattery = [d boolForKey:kPrefShowPowerOnBattery];
-    p.barCompactStacked = [d boolForKey:kPrefBarCompactStacked];
-    p.showPanelIdentity = [d boolForKey:kPrefShowPanelIdentity];
+    p.barNetDualStacked = [d boolForKey:kPrefBarNetDualStacked];
     p.showPanelCompute = [d boolForKey:kPrefShowPanelCompute];
     p.showPanelNetwork = [d boolForKey:kPrefShowPanelNetwork];
     p.showPanelPower = [d boolForKey:kPrefShowPanelPower];
     p.showPanelBootSwitch = [d boolForKey:kPrefShowPanelBootSwitch];
-    p.expandPowerDetails = [d boolForKey:kPrefExpandPowerDetails];
+    p.expandAllDetails = [d boolForKey:kPrefExpandAllDetails];
     p.refreshIntervalSec = erhai_clamp_refresh_interval([d doubleForKey:kPrefRefreshIntervalSec]);
     return p;
 }
 
 static void saveStatusPrefs(NSUserDefaults *d, ErhaiStatusPrefs p) {
-    [d setBool:p.showBarIdentity forKey:kPrefShowBarIdentity];
-    [d setBool:p.showBarNetwork forKey:kPrefShowBarNetwork];
     [d setBool:p.showCpu forKey:kPrefShowCpu];
     [d setBool:p.showMemory forKey:kPrefShowMemory];
+    [d setBool:p.showBarNetwork forKey:kPrefShowBarNetwork];
     [d setBool:p.showPower forKey:kPrefShowPower];
     [d setBool:p.showPowerOnBattery forKey:kPrefShowPowerOnBattery];
-    [d setBool:p.barCompactStacked forKey:kPrefBarCompactStacked];
-    [d setBool:p.showPanelIdentity forKey:kPrefShowPanelIdentity];
+    [d setBool:p.barNetDualStacked forKey:kPrefBarNetDualStacked];
     [d setBool:p.showPanelCompute forKey:kPrefShowPanelCompute];
     [d setBool:p.showPanelNetwork forKey:kPrefShowPanelNetwork];
     [d setBool:p.showPanelPower forKey:kPrefShowPanelPower];
     [d setBool:p.showPanelBootSwitch forKey:kPrefShowPanelBootSwitch];
-    [d setBool:p.expandPowerDetails forKey:kPrefExpandPowerDetails];
+    [d setBool:p.expandAllDetails forKey:kPrefExpandAllDetails];
     [d setDouble:erhai_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
 }
 
@@ -172,6 +164,7 @@ static void limitedPowerCallback(void *context);
     NSTimer *_launchOpenTimer;
     unsigned _launchOpenStepsLeft;
     BOOL _launchOpenCustomize;
+    BOOL _launchOpenExpanded;
     NSTimer *_idleTimer;
     double _idleTimerInterval;
     NSTimer *_popoverTimer;
@@ -233,8 +226,15 @@ static void limitedPowerCallback(void *context);
 
     BOOL openMenu = [defaults boolForKey:@"OpenMenuAtLaunch"];
     BOOL openCust = [defaults boolForKey:@"OpenCustomizeAtLaunch"];
-    if (openMenu || openCust) {
+    BOOL openExpanded = [defaults boolForKey:@"OpenExpandedAtLaunch"];
+    BOOL openAbout = [defaults boolForKey:@"OpenAboutAtLaunch"];
+    if (openAbout) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showAbout:nil];
+        });
+    } else if (openMenu || openCust || openExpanded) {
         _launchOpenCustomize = openCust;
+        _launchOpenExpanded = openExpanded;
         _launchOpenStepsLeft = 12;
         _launchOpenTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                                             target:self
@@ -262,6 +262,7 @@ static void limitedPowerCallback(void *context);
 
     _popoverController = [[ErhaiStatusPopoverController alloc] initWithAppVersion:_appVersion
                                                                        macOSLabel:shortMacOSVersion()
+                                                                      commitShort:_commitShort
                                                                             prefs:_prefs];
     _popoverController.delegate = self;
 
@@ -501,7 +502,7 @@ static void limitedPowerCallback(void *context);
     [self updateStatusBarImage];
     [self updateActiveSubscriptions];
     if (_popoverOpen) {
-        _details = [_metrics sampleMenuDetails];
+        _details = [_metrics sampleMenuDetailsForPrimaryInterface:_net.primaryInterface];
         [self refreshPopoverTelemetry];
         [self refreshPopoverBootSwitch];
     }
@@ -551,7 +552,7 @@ static void limitedPowerCallback(void *context);
     _cpu = [_metrics sampleCpu];
     _mem = [_metrics sampleMemory];
     _net = [_metrics sampleNetwork];
-    _details = [_metrics sampleMenuDetails];
+    _details = [_metrics sampleMenuDetailsForPrimaryInterface:_net.primaryInterface];
     _power = [_metrics readPowerFull:YES];
     _thermalState = [NSProcessInfo processInfo].thermalState;
     [self pushCpuSparklineSample];
@@ -583,11 +584,16 @@ static void limitedPowerCallback(void *context);
     [_launchOpenTimer invalidate];
     _launchOpenTimer = nil;
     self.popover.behavior = NSPopoverBehaviorApplicationDefined;
+    self.popover.animates = NO;
+    if (_launchOpenExpanded) {
+        _popoverController.expandAllDetails = YES;
+    }
     _popoverController.customizeMode = _launchOpenCustomize;
     [NSApp activateIgnoringOtherApps:YES];
     if (!self.popover.shown) {
         [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     }
+    self.popover.animates = YES;
 }
 
 - (void)togglePopover:(id)sender {
@@ -629,7 +635,7 @@ static void limitedPowerCallback(void *context);
     _cpu = [_metrics sampleCpu];
     _mem = [_metrics sampleMemory];
     _net = [_metrics sampleNetwork];
-    _details = [_metrics sampleMenuDetails];
+    _details = [_metrics sampleMenuDetailsForPrimaryInterface:_net.primaryInterface];
     _power = [_metrics readPowerFull:YES];
     _thermalState = [NSProcessInfo processInfo].thermalState;
     [self pushCpuSparklineSample];

@@ -8,9 +8,12 @@
 > [!CAUTION]
 > 安装会清空平板上的全部数据：Android、Linux、macOS 的用户数据都会丢失。安装器只备份分区表和启动分区，不备份你的文件。请先自己备份。
 
+> [!TIP]
+> 如果需要让 AI 编程助手引导完成构建、全新安装或无损升级，可直接阅读 [AI Agent 安装、升级与恢复契约](AGENT-INSTALL.md)。
+
 ## 准备
 
-**平板**：一加平板 2 Pro，型号 OPD2413，512 GB 版本（内存 12 GB 或 16 GB）；Bootloader 已解锁，当前活动槽是 A。不需要先装 Ubuntu。一加平板 3（OPD2415）实验移植请先阅读 [OPD2415 移植过程](OPD2415-PORT.en.md)（英文）。
+**平板**：一加平板 2 Pro，型号 OPD2413，256 GB 或 512 GB 版本（内存 12 GB 或 16 GB）；Bootloader 已解锁，当前活动槽是 A。不需要先装 Ubuntu。一加平板 3（OPD2415）实验移植请先阅读 [OPD2415 移植过程](OPD2415-PORT.en.md)（英文）。
 
 **电脑**：
 
@@ -43,8 +46,8 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout mac
 
 | 分区 | 安装时 |
 | --- | --- |
-| Android 的 `userdata`、`metadata` | 擦除；四种形态下 `userdata` 均缩到 16 GiB |
-| `userdata` 之后的空间 | 重新分成 macOS 的四个分区（`macos_esp`、`macos_nvram`、`macos_root`、`macos_data`）；含 Linux 的形态与 macOS 平分这部分空间，另建 `linux_rootfs`（60 GiB）与 `linux_data` |
+| Android 的 `userdata`、`metadata` | 擦除；四种形态下默认将 `userdata` 缩到 16 GiB，也可用 `--android-gib` 指定容量 |
+| `userdata` 之后的空间 | 重新分成 macOS 的四个分区（`macos_esp`、`macos_nvram`、`macos_root`、`macos_data`）；含 Linux 的形态默认将剩余空间与 macOS 对半平分（或用 `--linux-gib` 指定，至少 68 GiB），另建 `linux_rootfs`（60 GiB）与 `linux_data` |
 | `boot_a` | 先放 RAM 安装环境；分区与 ESP 全部写完并经 `fastboot boot` 临时启动核验默认系统后，一次性写入 Stage 0 启动镜像并整分区读回核对 |
 | `init_boot_a`、`vendor_boot_a` | 安装、升级都不写；含 Android 形态若发现这两个分区不是原厂内容会拒绝安装并提示先恢复原厂 Android；恢复 Android 时刷回原厂三件套 |
 | 原厂引导程序和固件（xbl、abl、tz、hyp、aop、devcfg、uefi）、Android 系统分区、B 槽、vbmeta、persist 和校准分区、dtbo、recovery、misc | 安装、升级都不写 |
@@ -64,7 +67,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 需要安装或 `resume` 完成后的首次开机直接进入指定系统时，可加 `--next-boot macos|linux|android`（仅限当前布局包含的系统）；该请求只生效一次，菜单默认项不变。
 
-安装器接受已知的 512 GB 原厂布局及已有的单/双/三系统布局，不认识的直接拒绝。四种形态的空间分配如下：
+安装器支持 256 GB 与 512 GB UFS 磁盘几何（`--disk-gib 256|512` 或 `--disk-sectors`，可通过 `--android-gib` / `--linux-gib` 调整比例，构建安装包时须传入一致参数）以及已有的单/双/三系统布局，不认识的直接拒绝。512 GB 默认参数下四种形态的空间分配如下：
 
 | `--layout` | 分配 | 开机 |
 | --- | --- | --- |
@@ -103,20 +106,21 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 ## 升级
 
-已装好的系统换成新版本，用 `tools/install update`。**它只更新 ESP 上的启动组件：不擦 Android，不写 `boot_a`、系统卷和 Data，不改分区表**，你的文件和设置都留着。
+已装好的系统换成新版本，用 `tools/install update`。**它只更新启动组件（ESP 及必要时重挂的 `boot_a`）：不擦 Android，不写系统卷和 Data，不改分区表**，你的文件和设置都留着。
 
 | 内容 | 升级时 |
 | --- | --- |
 | ESP 上的 `BOOT.BIN`、`VERSION`、`UniXNU.efi`（及含 Linux 时的 `Ext4Dxe.efi`） | 旧的 `BOOT.BIN` 与 `UniXNU.efi` 先轮转为 `BOOT.PREV.BIN` 与 `UniXNU.prev.efi`，再原子写入新版本 |
+| `boot_a` | 与新包一致时不动；若 `stage0` 或板级 UEFI 有变化且当前带统一 Stage 0，则先备份旧 `boot_a` 并将 RAM 安装环境停泊进 `boot_a`，自动保留原有 Android 内核（如有）重新挂载、`fastboot boot` 临时试跑并校验 PMIC SDAM2 启动守卫计数清零后，写入新 `boot_a` 并做全分区 SHA-256 读回核对 |
 | ESP 上的 `EFI/UniXNU/unixnu.toml` | 保留用户已有的菜单配置，升级不改写也不补写 |
 | ESP 上的其他固件、校准文件和身份文件 | 保留；没有传感器校准包时补写；身份文件缺失时生成 v2，若是旧版 v1 则保留原有 ECID 与 Wi‑Fi 地址、补齐序列号和 MLB 后升级为 v2，在更新启动组件之前写入 |
-| `boot_a`、NVRAM（`macos_nvram`）、系统卷（`macos_root`）、Data（你的文件和设置）、Android、Linux、分区表 | 不动 |
+| NVRAM（`macos_nvram`）、系统卷（`macos_root`）、Data（你的文件和设置）、Android、Linux、分区表 | 不动 |
 
 项目自己的组件（图形插件、Wi‑Fi 和蓝牙服务、相机应用、命令行工具、外设固件）在 `BOOT.BIN` 的只读项目映像里，装在 `/opt/erhai`；`/usr/local/bin` 里的命令和“应用程序”里的应用是指向它的链接，每次启动时自动核对，这些目录照常可写。从更早的版本升级时，旧版本留在这些目录里的项目文件，第一次启动时移到 `/private/var/db/erhai-relocated/`，不会删除。
 
 安装器按已装的 `VERSION` 判断能不能升级，不能就拒绝，什么都不写：
 
-- `boot_a` 须带有与本安装包一致的 Stage 0 与板级 UEFI；未启用统一启动管理器的旧安装或 `stage0` / `uefi-esp` 已变化时拒绝升级并提示重装。
+- `boot_a` 须带有统一 Stage 0；未启用统一启动管理器的旧版直启/原厂 `boot_a` 无法直接识别重挂，仍会拒绝升级并提示重装；当 `stage0` 或 `uefi-esp` 更新时，安装器会自动无损重挂并校验 `boot_a`，无需再重装。
 - 新安装包的系统卷和 Data 容量要和已装的一样。安装器核对系统卷的代码身份（全部程序的代码签名哈希）、构建输入（Apple 系统映像、系统卷里的文件和组装脚本）和 Data 长度，不要求镜像逐字节相同，所以重新克隆仓库、换目录重建之后照样能升级。换系统卷或者改 Data 容量要重新安装。
 - ESP 上没有可识别的 `VERSION` 时拒绝，不猜兼容性。
 
@@ -129,7 +133,7 @@ python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle
   --work /path/to/private-update --execute
 ```
 
-两条命令都先显示已装的版本和新版本，包括项目映像的标识 `project_sha256`。执行时先把旧的 ESP 启动组件备份到 `--work/update-backup/<时间>/`（每次升级一个目录，同一个 `--work` 可以反复使用）；若 ESP 上缺少身份文件或仍为旧版 v1，则先在保留原有 ECID 与 Wi‑Fi 地址的前提下写出 v2 身份文件，再将旧 `BOOT.BIN` / `UniXNU.efi` 轮转为 `.PREV`，写 `.NEW` 文件、同步并改名；缺少传感器校准包时一并补写。完成后平板自动重启进新版本。旧写法 `--erase-android` 在这里和 `--execute` 等效。
+两条命令都先显示已装的版本和新版本，包括项目映像的标识 `project_sha256`。执行时先把旧的 ESP 启动组件备份到 `--work/update-backup/<时间>/`（每次升级一个目录，同一个 `--work` 可以反复使用）；若 ESP 上缺少身份文件或仍为旧版 v1，则先在保留原有 ECID 与 Wi‑Fi 地址的前提下写出 v2 身份文件，再将旧 `BOOT.BIN` / `UniXNU.efi` 轮转为 `.PREV`，写 `.NEW` 文件、同步并改名；若新包的 `stage0` 或板级 UEFI 与当前 `boot_a` 不同，还会先备份旧 `boot_a` 并将 RAM 安装环境停泊进 `boot_a`，经 `fastboot boot` 临时试跑与 PMIC SDAM2 启动守卫计数校验后写入新 `boot_a` 并做全分区 SHA-256 读回（失败则自动回滚 ESP `.PREV` 与原 `boot_a`）；缺少传感器校准包时一并补写。完成后平板自动重启进新版本。旧写法 `--erase-android` 在这里和 `--execute` 等效。
 
 **回退**：新版本连续启动失败时会自动回退到 `.PREV` 载荷并停在菜单（见[启动守卫与回退](ARCHITECTURE.md#启动守卫与回退)）；也可以保留旧的安装包，用旧安装包再运行一次 `update` 换回旧版。
 
@@ -148,7 +152,7 @@ python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle
 | `backup/android/` | 原厂 Android 的这三个启动分区 | 恢复 Android；带 Android 形态在主机合成 `boot_a` |
 | `install-state.json` | 安装做到了哪一步 | 安装中断后续跑 |
 | `identity/IDENTITY.BIN` | 安装时为这台平板生成的 v2 身份（ECID、Wi‑Fi 地址/ROM、序列号和 MLB） | 记录；ESP 上的身份文件丢了时可以照它补回 |
-| `update-backup/<时间>/` | 每次升级前的 `BOOT.BIN`、`VERSION`、`UniXNU.efi` 等 ESP 组件；升级补写或升级 v1 身份时备份的 `IDENTITY.BIN.prev` 与写出的 `IDENTITY.BIN` | 升级以后出问题时对照、回退 |
+| `update-backup/<时间>/` | 每次升级前的 `BOOT.BIN`、`VERSION`、`UniXNU.efi` 等 ESP 组件（以及发生变化时备份的旧 `boot_a.img`）；升级补写或升级 v1 身份时备份的 `IDENTITY.BIN.prev` 与写出的 `IDENTITY.BIN` | 升级以后出问题时对照、回退 |
 
 要保留每次安装和升级的整个 `--work` 目录，以及对应的安装包（恢复时要用里面的 RAM 安装环境 `installer.img`）。这些备份是恢复 Android 的唯一依据，只有分区表和启动分区，**不含你的文件**。B 槽不是回退方案。
 

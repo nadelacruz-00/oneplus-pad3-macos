@@ -391,7 +391,9 @@ class Installer:
         self.check_memory()
         need(self.manifest.get('layout') == self.args.layout, 'Bundle was built for a different layout')
         self.validate_next_boot()
-        new = plan(self.table, self.args.layout, self.manifest['root_bytes'], self.manifest['data_bytes'])
+        new = plan(self.table, self.args.layout, self.manifest['root_bytes'], self.manifest['data_bytes'],
+                   android_gib=getattr(self.args, 'android_gib', None),
+                   linux_gib=getattr(self.args, 'linux_gib', None))
         systems = LAYOUT_SYSTEMS[self.args.layout]
         print('Proposed layout (all Android, Linux and macOS user data will be lost):')
         show(new)
@@ -601,7 +603,9 @@ class Installer:
         """The v2 identity this installation writes to the ESP (tools/installer/identity.py), prepared through
         identity.ensure() and kept in --work/identity."""
         path = self.work / 'identity/IDENTITY.BIN'
-        if not path.is_file():
+        if path.is_file():
+            identity.unpack(path.read_bytes())
+        else:
             data = identity.ensure(None)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open('xb') as stream:
@@ -821,7 +825,7 @@ class Installer:
         return installed
 
     def update(self):
-        """Upgrade ESP components in place (rotating BOOT.PREV.BIN and UniXNU.prev.efi); boot_a is never written."""
+        """Upgrade ESP components in place, and re-hook Stage 0 / UEFI in boot_a after trial boot if needed."""
         self.validate_bundle()
         self.check_memory()
         installed = self.installed_version()
@@ -836,7 +840,8 @@ class Installer:
             managed.append(('ext4_dxe', 'EFI/UniXNU/Ext4Dxe.efi', None))
 
         backup = self.work / 'update-backup' / time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
-        self.preview('download /dev/disk/by-partlabel/boot_a (verify Stage 0 and board UEFI match bundle)')
+        self.preview('download /dev/disk/by-partlabel/boot_a (verify Stage 0 and board UEFI match bundle; '
+                     're-hook and trial-boot if changed)')
         self.preview(f'mkdir -p /run/esp; mount -t vfat -o ro {esp_device} /run/esp')
         for _, rel, _ in managed:
             self.preview(f'if [ -f /run/esp/{rel} ]; then sha256sum /run/esp/{rel}; fi')
@@ -854,9 +859,11 @@ class Installer:
                 self.preview(f'when /run/esp/{rel} changes: cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
                              f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync')
             self.preview(f'cp /run/{name}.NEW /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync')
-        self.preview('sync; reboot-bootloader; fastboot reboot (boot_a untouched)')
+        self.preview('when boot_a Stage 0 or board UEFI differs: re-hook boot_a, park installer.img in boot_a, '
+                     f'trial-boot with "{TRIAL_BOOT_ARGS}", verify PMIC SDAM2 guard counters clear, '
+                     'then flash boot_a and readback; otherwise reboot via fastboot (boot_a untouched)')
         if not self.apply:
-            print('Read-only update plan. Add --execute to write ESP updates; boot_a, Android and Data are untouched.')
+            print('Read-only update plan. Add --execute to apply updates; Android and macOS Data/Root partitions are untouched.')
             return
 
         need(isinstance(installed, dict), 'The ESP has no readable VERSION; a boot-only update cannot check compatibility')
@@ -875,22 +882,44 @@ class Installer:
         need(installed['data_bytes'] == self.manifest['data_bytes'], 'The logical Data size differs from this bundle\'s')
         self.verify_files([role for role, _, _ in managed] + ['stage0', 'uefi_esp'])
 
+        hook_mod = runpy.run_path(str(HOOK_TOOL))
         with tempfile.TemporaryDirectory() as temporary:
             boot_copy = Path(temporary) / 'boot_a.img'
             self.channel.download('/dev/disk/by-partlabel/boot_a', boot_copy)
             expected_boot = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[0]
             need(digest(boot_copy) == expected_boot, 'boot_a transfer mismatch while checking Stage 0')
-            matches = runpy.run_path(str(HOOK_TOOL))['matches_stage0_and_uefi']
-            ok, reason = matches(
-                boot_copy.read_bytes(),
+            boot_bytes = boot_copy.read_bytes()
+            boot_ok, reason = hook_mod['matches_stage0_and_uefi'](
+                boot_bytes,
                 stage0_path=self.file('stage0'),
                 uefi_path=self.file('uefi_esp'),
                 board_path=self.board_toml,
                 gop_path=self.gop_toml,
             )
-            need(ok, f'{reason}; reinstall with this bundle')
+            boot_target = None
+            if not boot_ok:
+                hook_info = hook_mod['inspect_hooked_boot'](boot_bytes)
+                need(hook_info is not None, f'{reason}; reinstall with this bundle')
+                boot_backup = backup / 'boot_a.img'
+                backup.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(boot_copy, boot_backup)
+                have_android = bool(hook_info['have_android'])
+                self.work.mkdir(parents=True, exist_ok=True)
+                boot_target = self.work / 'boot-target.img'
+                hook_mod['hook_boot_image'](
+                    android_path=boot_backup if have_android else None,
+                    no_android=not have_android,
+                    stage0_path=self.file('stage0'),
+                    uefi_path=self.file('uefi_esp'),
+                    output_path=boot_target,
+                    board_path=self.board_toml,
+                    gop_path=self.gop_toml,
+                    avbtool_path=AVBTOOL,
+                )
+                need(boot_target.stat().st_size == len(boot_bytes),
+                     f'Re-hooked boot_a ({boot_target.stat().st_size} B) differs from live boot_a ({len(boot_bytes)} B)')
 
-        backup.mkdir(parents=True)
+        backup.mkdir(parents=True, exist_ok=True)
         self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o ro {esp_device} /run/esp')
         try:
             present = lambda rel: self.channel.run(f'if [ -f /run/esp/{rel} ]; then echo present; fi') == 'present'
@@ -901,6 +930,7 @@ class Installer:
             changed = [(role, rel, prev_rel) for role, rel, prev_rel in managed
                        if live.get(role) != self.manifest['files'][role]['sha256']]
             has_pack, has_identity = present(sensors.PACK), present(identity.FILE)
+            has_toml = present('EFI/UniXNU/unixnu.toml')
             existing_identity = None
             if has_identity:
                 id_sha = self.channel.run(f'sha256sum /run/esp/{identity.FILE}').split()[0]
@@ -910,11 +940,18 @@ class Installer:
                 existing_identity = prev_id.read_bytes()
             ensured_identity = identity.ensure(existing_identity)
             identity_changed = ensured_identity != existing_identity
+            backed_up = []
             for role, rel, _ in changed:
                 if role in live:
                     dst = backup / PurePosixPath(rel).name
                     self.channel.download('/run/esp/' + rel, dst)
                     need(digest(dst) == live[role], f'{rel} backup transfer mismatch')
+                    backed_up.append((dst, rel))
+            if boot_target is not None and has_toml:
+                toml_sha = self.channel.run('sha256sum /run/esp/EFI/UniXNU/unixnu.toml').split()[0]
+                toml_bak = backup / 'unixnu.toml'
+                self.channel.download('/run/esp/EFI/UniXNU/unixnu.toml', toml_bak)
+                need(digest(toml_bak) == toml_sha, 'unixnu.toml backup transfer mismatch')
             self.channel.run('umount /run/esp')
 
             pack = None if has_pack else self.sensor_pack()
@@ -952,13 +989,89 @@ class Installer:
 
         if pack:
             self.install_files([(pack, sensors.PACK)], esp_device)
+
+        if boot_target is not None:
+            want_boot_sha = digest(boot_target)
+            trial_systems = LAYOUT_SYSTEMS[self.manifest['layout']]
+            trial_toml = self.work / 'unixnu-update-trial.toml'
+            trial_toml.write_text(
+                menu_config.generate_unixnu_toml(
+                    trial_systems,
+                    board_config=self.board_toml,
+                    macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS),
+                ),
+                encoding='utf-8',
+            )
+            self.channel.reboot_bootloader()
+            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+            self.park_boot(mismatch_message='boot_a does not hold the RAM installer before update trial boot; stop')
+            self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp_device)
+            self.channel.run('installer-device clear-boot-state')
+            self.channel.reboot_bootloader()
+            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+            self.fb.run('boot', boot_target)
+            try:
+                self.wait_after_trial_boot()
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f'Trial boot of updated boot_a did not return to the RAM installer within '
+                    f'{TRIAL_RECONNECT_SECONDS} s ({exc}); boot_a holds the sealed RAM installer and the '
+                    f'previous boot_a backup is at {backup / "boot_a.img"}. Force a reboot to bootloader '
+                    'fastboot and either restore boot_a from backup or rerun update.'
+                ) from None
+            report = self.channel.run('installer-device check-default-boot')
+            sdam_match = re.search(r'^SDAM_B64=(\S*)$', report, re.M)
+            try:
+                sdam = base64.b64decode(sdam_match[1]) if sdam_match and sdam_match[1] else b''
+            except binascii.Error:
+                sdam = b''
+            healthy = len(sdam) == STAGE0_SDAM_BYTES and decode_sdam_guard(sdam) == (0, 0, 0, 0)
+            if has_toml:
+                self.install_files([(backup / 'unixnu.toml', 'EFI/UniXNU/unixnu.toml')], esp_device)
+            else:
+                self.channel.run('blockdev --setrw ' + CFG['disk'])
+                self.channel.run(f'mkdir -p /run/esp && mount -t vfat -o rw {esp_device} /run/esp && '
+                                 'rm -f /run/esp/EFI/UniXNU/unixnu.toml && sync; '
+                                 'if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
+            if not healthy:
+                if backed_up:
+                    self.install_files(backed_up, esp_device)
+                self.channel.run('installer-device clear-sdam-guard')
+                self.channel.reboot_bootloader()
+                need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+                self.fb.flash('boot_a', backup / 'boot_a.img')
+                self.reconnect()
+                need(self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1] == [expected_boot],
+                     'Failed to restore original boot_a after unhealthy trial boot')
+                self.channel.reboot_bootloader()
+                need(False,
+                     'Temporary boot of updated boot_a did not clear the PMIC SDAM2 guard counters; '
+                     'original boot_a and ESP updates were rolled back')
+            self.channel.reboot_bootloader()
+            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+            self.fb.flash('boot_a', boot_target)
+            self.reconnect()
+            got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
+            if got != [want_boot_sha]:
+                print('WARNING updated boot_a readback differed; restoring original boot_a.', flush=True)
+                if backed_up:
+                    self.install_files(backed_up, esp_device)
+                self.channel.reboot_bootloader()
+                need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+                self.fb.flash('boot_a', backup / 'boot_a.img')
+                self.fb.run('reboot')
+                need(False, 'Updated boot_a readback mismatch; restored original boot_a and ESP files')
+
         self.channel.reboot_bootloader()
         identity_note = ('; identity added' if existing_identity is None
                          else ('; identity upgraded to v2' if identity_changed else ''))
-        print('ESP boot components ' + ('updated' if changed else 'unchanged') +
+        boot_note = ('boot_a (Stage 0/UEFI) and ESP' if boot_target is not None
+                     else ('ESP boot components' if changed else 'ESP'))
+        print(boot_note + (' updated' if (changed or boot_target is not None) else ' unchanged') +
               ('; sensor pack added' if pack else '') +
               identity_note +
-              '. boot_a, Root and Data were not written.')
+              ('. Root and Data were not written.' if boot_target is not None
+               else '. boot_a, Root and Data were not written.'))
         self.fb.run('reboot')
 
     def restore_android(self):
@@ -1043,6 +1156,8 @@ def cli(argv=None):
     p.add_argument('--serial', required=True)
     p.add_argument('--bundle', type=Path, help='Local bundle produced by tools/installer-pack')
     p.add_argument('--layout', choices=LAYOUTS, default='macos')
+    p.add_argument('--android-gib', type=int, help='install: Android userdata size in GiB (default: board minimum)')
+    p.add_argument('--linux-gib', type=int, help='install: total Linux (rootfs + data) size in GiB (default: 50/50 split)')
     p.add_argument('--next-boot', choices=menu_config.SYSTEM_ORDER,
                    help='One-shot OS to boot once after install/resume (menu default unchanged)')
     p.add_argument('--work', type=Path, default=Path('erhai-install'), help='Private host backup and scratch directory')
@@ -1090,6 +1205,10 @@ def cli(argv=None):
     if args.next_boot and args.action == 'install' and args.next_boot not in LAYOUT_SYSTEMS[args.layout]:
         p.error(f'--next-boot {args.next_boot} is not in layout {args.layout} '
                 f'(available: {", ".join(LAYOUT_SYSTEMS[args.layout])})')
+    if (args.android_gib is not None or args.linux_gib is not None) and args.action != 'install':
+        p.error('--android-gib and --linux-gib apply to install')
+    if args.linux_gib is not None and 'linux' not in LAYOUT_SYSTEMS[args.layout]:
+        p.error(f'--linux-gib requires a Linux layout (not {args.layout})')
     if not re.fullmatch(r'[A-Za-z0-9_-]+', args.serial):
         p.error('Invalid serial')
     os.umask(0o077)

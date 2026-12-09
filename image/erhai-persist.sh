@@ -19,25 +19,43 @@ clock=/private/var/db/erhai-clock
 say() { printf 'erhai-persist: %s\n' "$*"; }
 
 # nvram -p prints NAME<tab>VALUE, binary values percent-encoded; nvram -f reads the same lines back.
-current() { /usr/sbin/nvram -p 2>/dev/null | /usr/bin/awk -F '\t' 'NF >= 2'; }
+current() {
+    dump=$(/usr/sbin/nvram -p 2>/dev/null) || return 1
+    printf '%s\n' "$dump" | /usr/bin/awk -F '\t' '
+        NF >= 2 && $1 != "" { found = 1; print }
+        END { if (!found) exit 1 }'
+}
 
 # The variables set this boot before us, and those the kernel writes for itself, are not ours to keep.
 keep() {
     /usr/bin/awk -F '\t' -v base="$baseline" '
-        BEGIN { while ((getline line < base) > 0) { split(line, f, "\t"); skip[f[1]] = 1 } }
+        BEGIN {
+            while ((status = getline line < base) > 0) { split(line, f, "\t"); skip[f[1]] = 1 }
+            if (status < 0) exit 1
+        }
         !($1 in skip) && $1 != "boot-args" && $1 != "aapl,panic-info" && $1 !~ /^panicmedic/'
 }
 
+# An empty filtered set represents deletion of the last saved variable.
+write_records() { [ -z "$1" ] || printf '%s\n' "$1"; }
+
 save() {
-    current | keep > "$saved.new" && /bin/mv -f "$saved.new" "$saved"
+    records=$(current) || return 1
+    records=$(printf '%s\n' "$records" | keep) || return 1
+    write_records "$records" | /usr/bin/cmp -s - "$saved" 2>/dev/null && return 0
+    write_records "$records" > "$saved.new" && /bin/mv -f "$saved.new" "$saved"
 }
 
 # A new boot: record what the loader and kernel set, then put back what earlier boots kept.
 session=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)
 if [ "$session" != "$(/bin/cat "$dir/session" 2>/dev/null)" ]; then
-    current > "$baseline"
+    if ! current > "$baseline.new" || ! /bin/mv -f "$baseline.new" "$baseline"; then
+        /bin/rm -f "$baseline.new"
+        say "could not capture boot NVRAM"
+        exit 1
+    fi
     if [ -s "$saved" ]; then
-        keep < "$saved" > "$dir/restore.txt"
+        keep < "$saved" > "$dir/restore.txt" || exit 1
         # One at a time: nvram -f stops at the first variable it may not set (some belong to entitled system daemons), and a
         # failed whole restore left nothing to save, so everything was lost at the next save. A variable not taken is dropped.
         restored=0 refused=
@@ -102,13 +120,11 @@ if [ ! -f "$dir/named" ]; then
     fi
 fi
 
-trap 'save; /usr/bin/touch "$clock"; exit 0' TERM INT HUP
+trap 'save || say "could not save NVRAM"; /usr/bin/touch "$clock"; exit 0' TERM INT HUP
 /usr/bin/touch "$clock"
 ticks=0
 while :; do
-    if ! current | keep | /usr/bin/cmp -s - "$saved" 2>/dev/null; then
-        save
-    fi
+    save || say "could not save NVRAM"
     ticks=$((ticks + 1))
     if [ "$ticks" -ge 10 ]; then
         /usr/bin/touch "$clock"

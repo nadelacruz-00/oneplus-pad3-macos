@@ -6,8 +6,8 @@
 
 namespace {
 
-using pianobt::ErhaiBtGeniIrqOps;
-using pianobt::ErhaiBtWakeGate;
+using sm8750bt::ErhaiBtGeniIrqOps;
+using sm8750bt::ErhaiBtWakeGate;
 
 static void testGeniSIrqNarrowAndFlush()
 {

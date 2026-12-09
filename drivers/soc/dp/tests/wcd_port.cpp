@@ -2,7 +2,7 @@
 #include "DpPort.h"
 #include <assert.h>
 #include <stdio.h>
-using namespace pianodp;
+using namespace sm8750dp;
 int main() {
     for (unsigned orientation=0;orientation<2;++orientation) for (unsigned pin=3;pin<=6;++pin) {
         bool usb=pin==4||pin==6;

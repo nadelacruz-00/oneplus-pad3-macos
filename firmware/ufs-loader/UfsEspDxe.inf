@@ -12,8 +12,8 @@
   EspVolume.c
   Transport.c
   Stream.cpp
-  PianoGpt.c
-  PianoUfsDmaLayout.c
+  UfsGpt.c
+  UfsDmaLayout.c
 
 [Packages]
   ArmPkg/ArmPkg.dec

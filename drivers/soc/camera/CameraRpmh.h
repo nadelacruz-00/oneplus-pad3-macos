@@ -24,7 +24,7 @@ struct piano_rpmh_cmd {
 extern "C" int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
 #endif
 
-namespace pianocamera {
+namespace sm8750camera {
 
 using pianokeyboard::RscLayout;
 
@@ -133,4 +133,4 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
 #endif
 }
 
-}  // namespace pianocamera
+}  // namespace sm8750camera

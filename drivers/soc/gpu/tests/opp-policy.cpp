@@ -4,6 +4,8 @@
 #include "A830Profile.h"
 #include "erhai/ErhaiGpuInputs.h"
 #include "ErhaiGpuPolicy.h"
+#include "Adreno830OppMax.h"
+#include "../../thermal/ThermalEnvelope.h"
 
 static const Adreno830Level bins[][16] = {PIANO_GPU_BIN0_LEVELS, PIANO_GPU_BIN1_LEVELS,
     PIANO_GPU_BIN2_LEVELS, PIANO_GPU_BIN3_LEVELS, PIANO_GPU_BIN4_LEVELS, PIANO_GPU_BIN5_LEVELS};
@@ -222,8 +224,61 @@ static void testHangcheckAlignment()
     CHECK(recovery.pending() && recovery.stats().reports==1);
 }
 
+static void testThermalVoteRounding()
+{
+    A830PowerState power;
+    A830Recovery recovery;
+    A830Dcvs dcvs;
+    A830DcvsConfig config;
+    config.acd=true;
+    initBin2(power,recovery,dcvs,config);
+    sm8750thermal::envelope::GpuVote slot;
+    unsigned attempts=0;
+    bool online=true;
+    auto vote=[&](unsigned khz) {
+        ++attempts;
+        if(online)adreno830_dcvs_set_ceiling(khz);
+        return online;
+    };
+    auto update=[&](unsigned khz,unsigned required) {
+        slot.update(khz,required,vote,adreno830_dcvs_park_if_above);
+        dcvs.serviceTick(gEnv.now);
+        return dcvs.khz(dcvs.ceiling());
+    };
+
+    CHECK(update(825000,0)==734000);
+    online=false;
+    CHECK(update(734000,734000)==734000);
+    CHECK(update(734000,734000)==734000 && attempts==3);
+    online=true;
+    CHECK(update(734000,734000)==734000 && attempts==4);
+    CHECK(update(0,0)==1100000);  // A permanent park would prevent this release.
+    online=false;
+    adreno830_dcvs_set_ceiling(525000);  // Another client holds a tighter slot.
+    CHECK(update(734000,734000)==525000);
+    adreno830_dcvs_set_ceiling(0);
+    CHECK(update(734000,734000)==160000);  // An unprotected 1100 MHz bin still parks.
+}
+
+static void testOppMaxPublication()
+{
+    for (unsigned bin = 0; bin < 6; ++bin) {
+        Adreno830OppMax published;
+        A830VoteTables votes{};
+        CHECK(published.mhz() == 0);
+        for (unsigned i = 0; i < counts[bin]; ++i) {
+            votes.level[i] = bins[bin][i];
+            ++votes.levels;
+            CHECK(published.mhz() == 0);
+        }
+        published.publish(votes);
+        CHECK(published.mhz() == bins[bin][counts[bin] - 1].khz / 1000);
+    }
+}
+
 int main()
 {
+    testOppMaxPublication();
     for (unsigned bin=0; bin<6; ++bin) {
         resetAll();
         adreno830_profile_value=A830ProfileAnnibale;
@@ -260,6 +315,7 @@ int main()
         temperature=1010;step();CHECK(dcvs.ceiling()==1);
         temperature=990;step();CHECK(dcvs.ceiling()==counts[bin]);
     }
+    testThermalVoteRounding();
     testDeadlineBoost();
     testIdleExitWindow();
     testHangcheckAlignment();

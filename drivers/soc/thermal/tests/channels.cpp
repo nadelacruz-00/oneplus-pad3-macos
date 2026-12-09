@@ -12,8 +12,8 @@
 #include "PmicAdc.h"
 #include "ErhaiThermalConnectors.h"
 
-using namespace pianothermal;
-using namespace pianothermal::adc;
+using namespace sm8750thermal;
+using namespace sm8750thermal::adc;
 
 namespace {
 int failures = 0;

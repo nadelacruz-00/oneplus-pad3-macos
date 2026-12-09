@@ -6,8 +6,8 @@
 #include "DpHandoffModel.h"
 
 namespace {
-using namespace pianodp;
-using namespace pianodp::test;
+using namespace sm8750dp;
+using namespace sm8750dp::test;
 
 void testDebounceAndIrqStorm()
 {
@@ -234,5 +234,5 @@ int main()
   testTrainingUnplugAndStreamRollback();
   testModeAdmission();
   testSleepAndWake();
-  std::puts("PianoDp D6 handoff host tests: passed");
+  std::puts("Sm8750Dp D6 handoff host tests: passed");
 }

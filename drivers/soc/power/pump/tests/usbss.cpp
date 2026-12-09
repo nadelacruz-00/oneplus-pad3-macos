@@ -70,8 +70,8 @@ struct MockUsbss {
 
     bool matchesDpPlan(bool dp, bool usb, unsigned orientation) const
     {
-        const pianodp::WcdPlan plan = pianodp::wcdPlan(dp, usb, orientation);
-        return pianodp::wcdMatches(plan, [&](uint16_t reg, uint8_t &val) {
+        const sm8750dp::WcdPlan plan = sm8750dp::wcdPlan(dp, usb, orientation);
+        return sm8750dp::wcdMatches(plan, [&](uint16_t reg, uint8_t &val) {
             auto it = regs.find(reg);
             val = it == regs.end() ? 0 : it->second;
             return true;
@@ -95,7 +95,7 @@ static void testNormalToDpAndBack()
     // 1. 4-lane DP, normal orientation (dp=true, usb=false, orientation=0)
     check(applyDpMode(m.io(), true, false, 0, false) == 0, "4-lane DP normal succeeds");
     check(m.delays.size() == 2 && m.delays[0] == 35 && m.delays[1] == 15, "settling delays 35us off / 15us on");
-    check(m.matchesDpPlan(true, false, 0), "4-lane DP normal matches PianoDp wcdPlan");
+    check(m.matchesDpPlan(true, false, 0), "4-lane DP normal matches Sm8750Dp wcdPlan");
     check(m.regs[kSwitchEnable] == 0xe0, "4-lane DP sets DEVICE_ENABLE | DP_AUX");
     check(m.regs[kSwitchSelect0] == 0x40, "4-lane DP normal selects SBU normal");
     check((m.regs[kUsbSsCntl] & 0x08) == 0x08, "RCO_EN preserved in kUsbSsCntl");
@@ -112,7 +112,7 @@ static void testNormalToDpAndBack()
     m.clearTrace();
     check(applyDpMode(m.io(), true, true, 1, false) == 0, "2-lane DP + USB flipped succeeds");
     check(m.delays.size() == 2 && m.delays[0] == 35 && m.delays[1] == 15, "2-lane DP settling delays 35us / 15us");
-    check(m.matchesDpPlan(true, true, 1), "2-lane DP + USB flipped matches PianoDp wcdPlan");
+    check(m.matchesDpPlan(true, true, 1), "2-lane DP + USB flipped matches Sm8750Dp wcdPlan");
     check(m.regs[kSwitchEnable] == 0xf8, "2-lane DP + USB sets DEVICE_ENABLE | DPDM | DP_AUX");
     check(m.regs[kSwitchSelect0] == 0x94, "2-lane DP + USB flipped selects SoC + SBU reverse");
 
@@ -120,7 +120,7 @@ static void testNormalToDpAndBack()
     m.clearTrace();
     check(applyDpMode(m.io(), false, true, 0, false) == 0, "restore normal USB succeeds");
     check(m.delays.size() == 2 && m.delays[0] == 35 && m.delays[1] == 15, "restore USB settling delays 35us / 15us");
-    check(m.matchesDpPlan(false, true, 0), "normal USB matches PianoDp wcdPlan");
+    check(m.matchesDpPlan(false, true, 0), "normal USB matches Sm8750Dp wcdPlan");
     check(m.regs[kSwitchEnable] == kSwitchDpdmOn, "normal USB restores kSwitchDpdmOn");
     check(m.regs[kSwitchSelect0] == kSelectSoc, "normal USB restores kSelectSoc");
 }

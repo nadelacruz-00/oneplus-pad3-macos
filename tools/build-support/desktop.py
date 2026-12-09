@@ -27,7 +27,7 @@ BUNDLE = 'NativeAdrenoMetal.bundle'
 # sealed system's are listed. The Data volume itself holds the user's data and settings only.
 PROJECT_MOUNTS = (
     'Library/Application Support/onepluspad-2pro-macos',
-    'Library/Firmware/PianoVideo',
+    'Library/Firmware/Sm8750Video',
     'Library/Firmware/WCN7860',
     'Library/Firmware/novatek',
     'System/Library/Extensions',
@@ -129,7 +129,7 @@ def touch_firmware():
 
 
 def video_firmware():
-    """The Iris VPU firmware at the path PianoVideo reads, checked against its stock pin."""
+    """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
     member = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['video']['firmware_path']
     pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
     pin, = [f for f in pins['file'] if f['path'] == member]

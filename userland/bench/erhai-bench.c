@@ -259,7 +259,7 @@ static int cmd_frequency(void) {
         char key[48];
         uint64_t khz = 0;
         snprintf(key, sizeof(key), "cpu%u-current-khz", i);
-        if (ioreg_u64("PianoThermal", key, &khz)) {
+        if (ioreg_u64("Sm8750Thermal", key, &khz)) {
             fprintf(stderr, "%s unavailable\n", key);
             error = 1;
         } else {
@@ -1285,10 +1285,10 @@ static int cmd_telemetry(unsigned seconds) {
 #ifdef __APPLE__
     uint32_t lv0[32] = {0}, lv1[32] = {0};
     uint64_t r0_a[32] = {0}, r1_a[32] = {0}, r0_b[32] = {0}, r1_b[32] = {0};
-    size_t n0 = ioreg_u32_data("PianoThermal", "cpu0-levels-khz", lv0, 32);
-    size_t n1 = ioreg_u32_data("PianoThermal", "cpu1-levels-khz", lv1, 32);
-    size_t m0a = ioreg_u64_array("PianoThermal", "cpu0-residency-ms", r0_a, 32);
-    size_t m1a = ioreg_u64_array("PianoThermal", "cpu1-residency-ms", r1_a, 32);
+    size_t n0 = ioreg_u32_data("Sm8750Thermal", "cpu0-levels-khz", lv0, 32);
+    size_t n1 = ioreg_u32_data("Sm8750Thermal", "cpu1-levels-khz", lv1, 32);
+    size_t m0a = ioreg_u64_array("Sm8750Thermal", "cpu0-residency-ms", r0_a, 32);
+    size_t m1a = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_a, 32);
     int64_t t_deci = 0;
     if (ioreg_num("AppleSmartBattery", "Temperature", &t_deci) == 0) start_temp_mc = t_deci * 100;
 
@@ -1305,8 +1305,8 @@ static int cmd_telemetry(unsigned seconds) {
         if (s < seconds) sleep_ms_exact(1000);
     }
 
-    size_t m0b = ioreg_u64_array("PianoThermal", "cpu0-residency-ms", r0_b, 32);
-    size_t m1b = ioreg_u64_array("PianoThermal", "cpu1-residency-ms", r1_b, 32);
+    size_t m0b = ioreg_u64_array("Sm8750Thermal", "cpu0-residency-ms", r0_b, 32);
+    size_t m1b = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_b, 32);
     if (ioreg_num("AppleSmartBattery", "Temperature", &t_deci) == 0) end_temp_mc = t_deci * 100;
 
     ErhaiDist db;

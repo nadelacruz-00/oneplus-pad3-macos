@@ -67,8 +67,6 @@ struct Gauge {
 struct Input {
     PumpWant want;                  // want.online starts the connector monitor, want.attachment detaches on a change
     Gauge gauge;
-    int fastChgType = -1;           // battmgr USB property 26 (VOOC_FAST_CHG_TYPE), negative when unknown
-    int realType = -1;              // battmgr USB property 11 (USB_REAL_TYPE), negative when unknown
     uint64_t irqPendingSinceMs = 0; // a falling edge seen and not yet passed to irq(), 0 none
 };
 
@@ -248,8 +246,6 @@ private:
     // sc8547a.c constants.
     static constexpr uint64_t kIdentifyMs = 4000;      // identify_ms, SC8547_AUTO_IDENTIFY_MS
     static constexpr unsigned kIdentifyRetries = 3;    // identify_retries
-    static constexpr int kFastChgSvoocMin = 2;         // adsp_fastchg_svooc_min
-    static constexpr int kVoocRealType = 9;            // adsp_vooc_real_type
     static constexpr uint64_t kAttachSettleMs = 300, kAttachPollMs = 250;
     static constexpr uint64_t kCurveSampleMs = 500, kSustainedMs = 5000;
     // The vendor's frame watchdog (oplus_voocphy.h VOOC_COMMU_EVENT_TIME): every valid frame restarts it, and a
@@ -1392,13 +1388,9 @@ private:
         state_ = Identify;
         identifyDeadline_ = now_ + kIdentifyMs;
     }
-    // A slow adapter: re-arm the identify window while it shows VOOC signs.
-    bool autoIdentifyRetry(const Input &in) {
+    // A slow adapter: re-arm the identify window only after PHY activity.
+    bool autoIdentifyRetry() {
         if (identRetries_ >= kIdentifyRetries) return false;
-        // Consult the charger firmware only for an as-yet unidentified, silent source.
-        if (!responded_ && !sawAny_ &&
-            ((in.fastChgType >= 0 && (in.fastChgType & 0x7f) >= kFastChgSvoocMin) || in.realType == kVoocRealType))
-            responded_ = true;
         if (!responded_ && !sawAny_) return false;
         identRetries_++;
         voocArmHw();
@@ -1410,7 +1402,7 @@ private:
     void autoIdentifyTick(const Input &in, int gret, int soc, int temp, int cellMv) {
         if (!checkOk_ || !modelReceived_) {
             if (now_ < identifyDeadline_) return;
-            if (autoIdentifyRetry(in)) return;
+            if (autoIdentifyRetry()) return;
             autoDecline("no-vooc-response");
             return;
         }

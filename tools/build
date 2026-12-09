@@ -437,8 +437,9 @@ def video_version():
     state = hashlib.sha256(json.dumps([board, fw_pin], sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('video'))
     video = REPO / 'drivers/soc/video'
-    for path in (REPO / 'pins/video.lock.toml', video / 'erhai-video.patch', video / 'PianoVideo.json',
-                 video / 'video-pin.py'):
+    files = sorted(p for p in video.rglob('*')
+                   if p.is_file() and 'tests' not in p.relative_to(video).parts and p.suffix != '.license')
+    for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
@@ -460,8 +461,9 @@ def bluetooth_version():
     state = hashlib.sha256(json.dumps(board, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('bluetooth'))
     bt_dir = REPO / 'drivers/soc/bluetooth'
-    files = sorted(p for p in bt_dir.rglob('*') if p.is_file() and p.suffix != '.license')
-    for path in [REPO / 'pins/bluetooth.lock.toml', REPO / 'pins/wifi.lock.toml',
+    files = sorted(p for p in bt_dir.rglob('*')
+                   if p.is_file() and 'tests' not in p.relative_to(bt_dir).parts and p.suffix != '.license')
+    for path in [REPO / 'pins/kernel.lock.toml', REPO / 'pins/wifi.lock.toml',
                  REPO / 'drivers/soc/wifi/erhai-wifi.patch',
                  REPO / 'drivers/soc/wifi/board-header.py', *files]:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -476,7 +478,7 @@ def extra_version(name):
     if name == 'camera':
         cam_cfg = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['camera']
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
-        files += [REPO / 'pins/camera.lock.toml', REPO / 'drivers/soc/camera/PianoCamera.json.license']
+        files += [REPO / 'pins/camera.lock.toml', REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
     else:
         # torch and dp include headers staged from pins/audio.lock.toml (/build/audio/source/package/include).
         files += [REPO / 'pins/audio.lock.toml', REPO / 'tools/build-support/audio.py',
@@ -528,21 +530,21 @@ def _driver_artifacts(output, group, persistent=False):
     modules = {
         'gpu': ['PianoA830'],
         'usb': ['PianoDwc3', 'PianoUsbHost', 'PianoXhciHost'],
-        'backlight': ['PianoBacklight', 'PianoDpu', 'NativeGopDisplay'],
+        'backlight': ['ErhaiBacklight', 'PianoDpu', 'NativeGopDisplay'],
         'touch': ['ErhaiTouch'],
         'input': ['PianoInput'],
-        'thermal': ['PianoThermal'],
+        'thermal': ['Sm8750Thermal'],
         'policy': ['PianoPolicy'],
-        'video': ['PianoVideo'],
+        'video': ['Sm8750Video'],
         'sensors': ['PianoSensors'],
-        'bluetooth': ['PianoBluetooth'],
+        'bluetooth': ['Sm8750Bluetooth'],
         'wifi': ['PianoWifi', 'PianoWifiEthernet'],
         'audio': ['ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput'],
         'power': ['ErhaiPower', 'ErhaiPump'],
         'keyboard': ['ErhaiKeyboard'],
-        'torch': ['PianoTorch'],
-        'dp': ['PianoDp'],
-        'camera': ['PianoCamera'],
+        'torch': ['Sm8750Torch'],
+        'dp': ['Sm8750Dp'],
+        'camera': ['Sm8750Camera'],
     }[group]
     items = []
     for n in modules:
@@ -551,7 +553,7 @@ def _driver_artifacts(output, group, persistent=False):
     if group == 'usb':
         items.append(('PianoUsbHostStackA2.json', objects / 'PianoUsbHostStackA2.json'))
     if group == 'camera':
-        items.append(('PianoCamera.json.license', objects / 'PianoCamera.json.license'))
+        items.append(('Sm8750Camera.json.license', objects / 'Sm8750Camera.json.license'))
     return items
 
 
@@ -635,22 +637,12 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
         for member in ('include/PianoGpuQualificationDisplay.h', 'PianoTouch/PianoTouchClient.h'):
             (headers / Path(member).name).write_bytes(subprocess.check_output(
                 ['git', '-C', source, 'show', pin['commit'] + ':package/' + member]))
-    if 'bluetooth' in missing:
-        pin = tomllib.loads((REPO / 'pins/bluetooth.lock.toml').read_text())['source']
-        destination = output / 'bluetooth-upstream'
-        cached = output / 'wifi-upstream'
-        if not destination.exists() and cached.is_dir():
-            run('git', 'clone', '-q', '--shared', '--no-checkout', cached, destination)
-        checkout('bluetooth', pin, inputs, destination, objects_only=True)
     if 'bluetooth' in missing or 'wifi' in missing:
         wifi['stage'](output, wifi['source'](output, inputs, checkout), True)
         wifi_staged = True
     if 'usb' in missing:
         pin = tomllib.loads((REPO / 'pins/usb-host.lock.toml').read_text())['source']
         checkout('usb-host', pin, inputs, output / 'usb-host-upstream', objects_only=True)
-    if 'video' in missing:
-        pin = tomllib.loads((REPO / 'pins/video.lock.toml').read_text())['source']
-        checkout('video', pin, inputs, output / 'video-source', objects_only=True)
     if 'gpu' in missing:
         gpu_source(output, inputs)
     if 'sensors' in missing:
@@ -1112,6 +1104,7 @@ def firmware_version(esp, memory_map, board_config=None):
                                                  'DarwinBundle.c', 'DarwinBundle.h')]
     files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/boot-manager').iterdir()
                     if p.is_file() and p.suffix in ('.c', '.h', '.inf', '.patch'))
+    files += ['firmware/boot-manager/generated/PickerAssets.h']
     files += ['boot/darwin/DarwinBoot/' + name for name in ('Entry.S', 'BootArgs.h', 'WindowSize.h', 'DarwinBoot.c')]
     if esp:
         files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Erhai.h', 'drivers/soc/ufs/SmmuTakeover.h']
@@ -1317,7 +1310,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' piano-gpu-idle={gpu["idle_mode"]} piano-gpu-idle-ddr={gpu["idle_ddr_level"]}')
         rtc_off = board['rtc']['sdam_offset']
         sleep_cfg = board['sleep']
-        args += ' piano-backlight=2 piano-rotate=3 native-gop-display-builtin=1 piano-input=1 piano-cpuidle=2'
+        args += ' erhai-backlight=2 piano-rotate=3 native-gop-display-builtin=1 piano-input=1 piano-cpuidle=2'
         args += f' piano-rtc=1 piano-rtc-sdam-offset={rtc_off:#x}'
         # piano-gpu-cohtest=1: the GPU self-test proves cached IO coherence (the Adreno SMMU is dma-coherent in Linux's
         # sm8750.dtsi) and then maps GPU-writable shared buffers cached and coherent instead of uncached.
@@ -1330,12 +1323,12 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' piano-llcc-island=0 piano-llcc-island-live=1 piano-sleep-wake=0x3'
                  f' piano-policy-lid={int(sleep_cfg["lid_enabled"])} piano-policy-lid-sleep-ac=1'
                  f' piano-sleep-hall-gpio={sleep_cfg["hall_gpio"]} piano-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
-                 f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 piano-wifi-sleepoff=2 piano-bt=5')
-        args += ' piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 native-gop-display-120=1 piano-dpu-pcc=1 piano-dpu-ahb-vote=1 piano-dpu-clean-skip=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 piano-torch=2 piano-dp=1'
+                 f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 piano-wifi-sleepoff=2 sm8750-bt=5')
+        args += ' piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 native-gop-display-120=1 piano-dpu-pcc=1 piano-dpu-ahb-vote=1 piano-dpu-clean-skip=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 sm8750-torch=2 piano-dp=1'
         # Publish the SM8750 Iris VPU 3.5 decoder to VideoToolbox at boot (allocates ~6 MiB core UC/SMMU
-        # tables and registers kern.piano_video_vt at stage 2; per-session DMA arenas are allocated
-        # dynamically and freed on clean close). Set piano-video-vt=0 to stay on software decode.
-        args += ' piano-video=6 piano-video-vt=1 piano-sensors=4'
+        # tables and registers kern.sm8750_video_vt at stage 2; per-session DMA arenas are allocated
+        # dynamically and freed on clean close). Set sm8750-video-vt=0 to stay on software decode.
+        args += ' sm8750-video=6 sm8750-video-vt=1 piano-sensors=4'
         args += ' piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1'
     else:
         config = firmware_lock['erhai']
@@ -1573,13 +1566,16 @@ def stage0(output, inputs):
     print(target)
 
 
-def data_capacity(layout):
+def data_capacity(layout, disk_sectors=None, android_gib=None, linux_gib=None):
     """The Data capacity in MiB that fills the macOS share of an install layout, as a function of root.img."""
-    capacity = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['data_capacity_mib']
-    return lambda root: capacity(layout, root.stat().st_size)
+    mod = runpy.run_path(str(REPO / 'tools/installer/layout.py'))
+    capacity = mod['data_capacity_mib']
+    return lambda root: capacity(layout, root.stat().st_size,
+                                 disk_sectors=disk_sectors, android_gib=android_gib, linux_gib=linux_gib)
 
 
-def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False):
+def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False,
+           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1623,12 +1619,16 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
         step('Memory map, read from the tablet in bootloader fastboot (read-only RAM session)',
              python, REPO / 'tools/install', 'inspect', '--serial', serial or 'SERIAL',
              '--installer-image', installer / 'installer.img', '--memory-output', memory_map)
+    sectors = disk_sectors or _layout_names()['DISK_PRESETS'][disk_gib]
+    size_args = (['--disk-sectors', str(sectors)] +
+                 (['--android-gib', str(android_gib)] if android_gib is not None else []) +
+                 (['--linux-gib', str(linux_gib)] if linux_gib is not None else []))
     step(f'Desktop with Data sized for the {layout} layout; up-to-date products are reused',
          python, __file__, 'desktop', '--inputs', inputs, '--output', output, '--esp', '--persistent-data',
-         '--reset-after', 0, '--layout', layout, '--memory-map', memory_map, *(['--recipe', recipe] if recipe else []),
-         *(['--development'] if development else []))
+         '--reset-after', 0, '--layout', layout, '--memory-map', memory_map, *size_args,
+         *(['--recipe', recipe] if recipe else []), *(['--development'] if development else []))
     root = volumes / 'root.img'
-    size = data_capacity(layout)(root) if root.is_file() else 'MIB'
+    size = data_capacity(layout, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)(root) if root.is_file() else 'MIB'
     if dry_run and root.is_file():
         data = volumes / 'data.img'
         seed = data.stat().st_size >> 20 if data.is_file() else None
@@ -1647,6 +1647,7 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
     step('Install bundle', python, REPO / 'tools/installer-pack', '--inputs', inputs,
          '--installer-image', installer / 'installer.img', '--root', root, '--payload', output / 'BOOT.BIN',
          '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout, '--data-size-mib', size,
+         *size_args,
          '--memory-map', memory_map,
          '--version', (REPO / 'VERSION').read_text().strip(), '--esp-files', esp_stage,
          '--output', work / 'bundle')
@@ -1661,7 +1662,9 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
 
 
 def main():
-    layouts = _layout_names()['LAYOUTS']
+    layout_mod = _layout_names()
+    layouts = layout_mod['LAYOUTS']
+    presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'metal', 'turnip-source', 'turnip', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle'])
     parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
@@ -1679,6 +1682,14 @@ def main():
     parser.add_argument('--data-size-mib', type=int, help='APFS Data capacity in MiB (default: 51200)')
     parser.add_argument('--layout', choices=layouts,
                         help='size Data to fill the macOS share of this install layout (desktop, volumes); bundle for it')
+    parser.add_argument('--disk-gib', type=int, choices=presets, default=512,
+                        help='target UFS SKU in GB for layout Data sizing (256 or 512, default: 512)')
+    parser.add_argument('--disk-sectors', type=int,
+                        help='exact 4096-byte disk sectors from target GPT (overrides --disk-gib)')
+    parser.add_argument('--android-gib', type=int,
+                        help='Android userdata allocation in GiB (default: board minimum)')
+    parser.add_argument('--linux-gib', type=int,
+                        help='total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
     parser.add_argument('--memory-map', type=Path, help='target ABL/DDR map from tools/erhai-memory.py')
     parser.add_argument('--serial', help='bundle: read a missing memory map from this tablet in bootloader fastboot')
     parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
@@ -1712,7 +1723,9 @@ def main():
         parser.error('--layout sizes Data from the root image; omit --data-size-mib')
     if args.target != 'bundle' and (args.serial or args.esp_files or args.dry_run):
         parser.error('--serial, --esp-files and --dry-run require bundle')
-    data_size = data_capacity(args.layout) if args.layout else args.data_size_mib or 51200
+    sectors = args.disk_sectors or layout_mod['DISK_PRESETS'][args.disk_gib]
+    data_size = (data_capacity(args.layout, disk_sectors=sectors, android_gib=args.android_gib,
+                               linux_gib=args.linux_gib) if args.layout else args.data_size_mib or 51200)
     output = args.output.resolve()
     if output.is_relative_to(REPO):
         parser.error('Build outside the source repository to keep Apple and stock files local')
@@ -1731,7 +1744,9 @@ def main():
 def _dispatch(args, output, inputs, mode, data_size, memory_map):
     if args.target == 'bundle':
         bundle(output, inputs, args.layout, memory_map.resolve(), args.serial, args.recipe and args.recipe.resolve(),
-               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development)
+               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development,
+               disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
+               android_gib=args.android_gib, linux_gib=args.linux_gib)
         return
     kernel = output / 'builder/out/k27/kernel.macho'
     if args.target == 'kernel-update':

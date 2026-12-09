@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 
-namespace pianocamera {
+namespace sm8750camera {
 
 struct PlanItem {
   const char *name;
@@ -15,7 +15,7 @@ struct PlanItem {
   uint8_t mclk24;    // the rear's MCLK at 24 MHz (level 3's default)
   uint8_t pattern;   // level 3: the rear's colour bars (1) or the scene (0)
   uint8_t frames;    // level 3
-  uint16_t stop;     // piano-camera-stop (0: none)
+  uint16_t stop;     // sm8750-camera-stop (0: none)
 };
 
 // Named diagnostic sequences; all sensors use 24 MHz and real scene data.
@@ -39,7 +39,7 @@ struct Plan {
   unsigned count = 0;
   int error = 0;          // 0, -1 an unknown name (at `bad`), -2 more than kPlanMax, -3 empty
   unsigned bad = 0;       // the unknown name's offset in the string
-  uint8_t level = 0;      // the highest level named (piano-camera's level for probe and the power tree)
+  uint8_t level = 0;      // the highest level named (sm8750-camera's level for probe and the power tree)
 };
 
 // NAME[,NAME...]; a name may repeat (two runs of the same image). Spaces end the string (a boot argument has none).
@@ -76,4 +76,4 @@ inline Plan parsePlan(const char *s)
 // Whether the plan goes on after an item (see the top): its power-down complete and no buffer kept.
 inline bool planGoesOn(bool cleanOff, bool bufferKept) { return cleanOff && !bufferKept; }
 
-}  // namespace pianocamera
+}  // namespace sm8750camera

@@ -68,6 +68,8 @@ struct World {
     bool plugged = true;
     bool pd = false;
     int adapterType = 2;                   // DCP; PD sources report 17
+    int realType = -1;
+    unsigned usbMaxUA = 0;
     uint64_t cutUntil = 0;
     // cell
     int cellMv = 3900, soc = 50, tempDdc = 250, cpExtraMv = 0, buckMa = 2000;
@@ -108,6 +110,7 @@ struct World {
     // observations
     uint64_t overlapMs = 0;
     unsigned pdoWhilePump = 0, tailsTaken = 0, opens = 0, icl2aAfter = 0;
+    unsigned frames = 0, responseReports = 0;
     unsigned ppsRefusals = 0, qcProbes = 0, outsideApdo = 0, ppsOpens = 0, aicls = 0;
     uint64_t revertedAt = 0; ep::Write revertWrite;   // the decision that completed a PPS revert, and its write
     uint64_t curveAt = 0, readyAt = 0, deliverAt = 0;
@@ -211,6 +214,8 @@ struct World {
         f.battery.fccUA = fcc; f.battery.fccMaxUA = 6000000; f.battery.enable = chgEn;
         f.usb.known = true; f.usb.online = online(); f.usb.vbusUV = online() ? uint32_t(vbusMv) * 1000 : 0;
         f.usb.adapterType = online() ? uint32_t(adapterType) : 0; f.usb.iclUA = icl;
+        f.usb.realKnown = realType >= 0; f.usb.realType = f.usb.realKnown ? uint32_t(realType) : 0;
+        f.usb.maxKnown = usbMaxUA != 0; f.usb.maxUA = usbMaxUA;
         f.usb.ibusKnown = true; f.usb.ibusUA = buckActive() ? 1200000 : 1000;
         f.usb.cidKnown = true; f.usb.cid = plugged;
         f.port.known = true; f.port.connected = plugged; f.port.sink = plugged;
@@ -310,6 +315,7 @@ struct World {
         const PumpStatus old = st;
         const Output out = s->step(in);
         st = out.status;
+        responseReports += st.responded;
         if (st.end != old.end) {
             ev("pump end %d -> %d (%s)", old.end, st.end, s->lastExit ? s->lastExit : "-");
             if (st.end == PumpStatus::Tail && cutAtTail) cutVbus();
@@ -328,6 +334,7 @@ struct World {
         chip[0].ibusMa = chip[1].ibusMa = 0;
     }
     uint16_t frame(uint8_t rx) {
+        frames++;
         chip[0].r[0x2e] = rx; chip[0].r[0x2f] = 0x02;
         if (s->irq(now)) pumpStep();
         return uint16_t(chip[0].r[0x2c] | chip[0].r[0x2d] << 8);
@@ -605,6 +612,60 @@ int main(int argc, char **argv) {
                "D+/D- to the pump %u times after the replug, routed %d, responded %d, evidence %d, 2 A votes %u, session %d",
                w.routedToPump - routes, w.routed, w.st.responded, w.m.supply.pump.evidence, w.icl2aAfter - votes,
                w.m.pumpWant.session);
+    }
+    if (want("brickid-replug")) {
+        // Both peers can report BrickID with BC operation mode and the
+        // UCSI partner data bit set. Those UCSI fields and USB property 26
+        // (zero here) are not source-policy inputs. BC makes port.pd false.
+        World w;
+        w.adapterType = w.realType = 9; w.usbMaxUA = 2000000;
+        const bool first = w.until([&] { return w.chip[0].on() && w.chip[1].on() && w.st.delivering; }, 10000);
+        report("brickid-first", first && w.frames && w.st.responded && w.routedToPump == 1 && !w.overlapMs,
+               "one probe on a fresh 9/9 Oppo attachment, real frames, both pumps delivering",
+               "route claims %u, frames %u, responded %d, dual delivery %d",
+               w.routedToPump, w.frames, w.st.responded, first);
+
+        const uint32_t attachment = w.m.pumpWant.attachment;
+        w.plugged = false; w.vbusMv = 0; w.chip[0].ibusMa = w.chip[1].ibusMa = 0; w.as = World::AIdle;
+        w.run(4618);  // on-battery to external-power interval in the replug report
+        const bool detached = !w.routed && !w.pumpOn() && w.m.pumpWant.attachment != attachment;
+        const uint32_t macAttachment = w.m.pumpWant.attachment;
+        const unsigned routes = w.routedToPump, votes = w.icl2aAfter, frames = w.frames, replies = w.responseReports;
+        w.plugged = true; w.vbusMv = 4865; w.adapterSvooc = false;
+        const bool claimed = w.until([&] { return w.routed; }, 10000);
+        const uint64_t armAt = w.now;
+        // The 4 s identify window, with one 250 ms monitor interval.
+        const bool released = claimed && w.until([&] { return !w.routed; }, 4251);
+        const uint64_t held = w.now - armAt;
+        w.run(120000);
+        if (verbose) w.dump();
+        report("brickid-mac", detached && released && held >= 4000 && w.routedToPump == routes + 1 &&
+               w.frames == frames && w.responseReports == replies && !w.m.supply.pump.evidence &&
+               w.icl2aAfter == votes && !w.routed && !w.pumpOn() && !w.m.pumpWant.session &&
+               w.m.pumpWant.attachment == macAttachment && w.m.supply.path == ep::Supply::Base,
+               "one bounded silent probe, SoC route returned, 120 s with no reclaims, fake responses or 2 A votes",
+               "detached %d, released %d after %llu ms, route claims %u, frames %u, response reports %u, 2 A votes %u, path %u",
+               detached, released, (unsigned long long)held, w.routedToPump - routes, w.frames - frames,
+               w.responseReports - replies, w.icl2aAfter - votes, unsigned(w.m.supply.path));
+
+        w.plugged = false; w.vbusMv = 0;
+        w.run(4618);
+        const unsigned before = w.routedToPump;
+        w.plugged = true; w.vbusMv = 5000; w.adapterSvooc = true;
+        const bool again = w.until([&] { return w.chip[0].on() && w.chip[1].on() && w.st.delivering; }, 10000);
+        report("brickid-return", again && w.m.pumpWant.attachment != macAttachment && w.routedToPump == before + 1,
+               "a new attachment gets its own first probe and delivers",
+               "route claims %u, dual delivery %d", w.routedToPump - before, again);
+    }
+    if (want("sdp")) {
+        World w;
+        w.adapterSvooc = false; w.adapterType = w.realType = 1;
+        w.run(120000);
+        report("sdp", !w.routed && !w.routedToPump && !w.opens && !w.icl2aAfter && !w.responseReports &&
+               w.m.supply.path == ep::Supply::Base,
+               "a 1/1 computer port keeps the SoC route without a probe or 2 A vote",
+               "route claims %u, opens %u, 2 A votes %u, path %u",
+               w.routedToPump, w.opens, w.icl2aAfter, unsigned(w.m.supply.path));
     }
     if (want("rawdetach")) {   // The shell detaches only on want.attachment: the tail survives the adapter's reset.
         World w;

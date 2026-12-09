@@ -1,0 +1,72 @@
+SPDX-License-Identifier: MIT
+
+Origin: https://github.com/UniXNU/AdrenoMetal c50c839a17cfb0c6a003210a14772f7d54c27a14 (PR #88)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 6c2ed56..a3fd579 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -6252,6 +6252,9 @@ @interface NBDeviceMethods : NSObject
+ @end
+ static void fillBaseLimits(id device);
+ @implementation NBDeviceMethods
++// The frontend provides neither counter sample buffers nor sparse placement.
++- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point {(void)point;return NO;}
++- (BOOL)supportsPlacementSparse {return NO;}
+ - (NSString *)name {return gName;}
+ // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
+ // shader processors count as eight cores, which only sizes MPS's kernel choices.
+@@ -6331,7 +6334,7 @@ - (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);
+  NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
+ }
+ // The options only choose Apple's event storage; the event is the same.
+-- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
++- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
+ - (id<MTLFence>)newFence {
+  NmbFence *handle=nmb_fence_new(gDevice);if(!handle)return nil;
+  NBFence *fence=[NBFence new];fence.handle=handle;return (id<MTLFence>)fence;
+@@ -7000,6 +7003,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
+ }
+ static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
+ static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
++static BOOL signedFlagArgAnswer(id,SEL cmd,NSInteger arg) {return askAnswer(cmd,(NSUInteger)arg)!=0;}
+ // droidvmFamilyBlockers: the rows of Apple's tables that keep a GPU family (a raw MTLGPUFamily) from being claimed on this device, each with
+ // its state, one per line (nmb_device_family_blockers): what gfxprobe families prints for a family supportsFamily: answers false.
+ static NSString *familyBlockers(id,SEL,NSInteger family) {
+@@ -7175,6 +7179,7 @@ static void installAnswers(Class cls) {
+    break;
+   case NMB_ANSWER_COUNT_ARG: class_addMethod(cls,sel,(IMP)countArgAnswer,"Q24@0:8Q16");break;
+   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
++  case NMB_ANSWER_FLAG_SIGNED_ARG: class_addMethod(cls,sel,(IMP)signedFlagArgAnswer,"B24@0:8q16");break;
+   }
+  }
+  if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index 4672b7b..4276cad 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -142,7 +142,7 @@ size_t nmb_last_warning(char *out, size_t size);
+ bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
+ /* Device queries the runtime answers by Metal selector: Apple's private counts and flags where the device has an answer of its own,
+  * and the public queries. A selector's kind says its result and argument. */
+-enum {NMB_ANSWER_COUNT = 0, NMB_ANSWER_FLAG = 1, NMB_ANSWER_COUNT_ARG = 2, NMB_ANSWER_FLAG_ARG = 3};
++enum {NMB_ANSWER_COUNT = 0, NMB_ANSWER_FLAG = 1, NMB_ANSWER_COUNT_ARG = 2, NMB_ANSWER_FLAG_ARG = 3, NMB_ANSWER_FLAG_SIGNED_ARG = 4};
+ const char *nmb_device_answer_selector(size_t index, uint32_t *kind /* NMB_ANSWER_* */); /* NULL past the last */
+ bool nmb_device_answer(const NmbDevice *, const char *selector, uint64_t arg, uint64_t *out); /* false: no answer, nmb_last_error says why */
+ size_t nmb_device_vendor_name(const NmbDevice *, char *out, size_t size);
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 64b8429..fca85aa 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -1419,9 +1419,9 @@ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
+     ("supportsTextureSampleCount:", 3),
+     ("supportsVertexAmplificationCount:", 3),
+     ("supportsRasterizationRateMapWithLayerCount:", 3),
+-    ("supportsFamily:", 3),
++    ("supportsFamily:", 4),
+     ("supportsPrimitiveType:", 3),
+-    ("supportsTextureWriteRoundingMode:", 3),
++    ("supportsTextureWriteRoundingMode:", 4),
+ ];
+ 
+ /// Every selector `nmb_device_answer` takes, with its kind, as C strings.

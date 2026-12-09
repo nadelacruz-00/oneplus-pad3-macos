@@ -14,6 +14,7 @@ Licences
   IONetworkingFamily headers       APSL-1.1
   Code from Linux and VoodooInput  GPL-2.0-only
   Mesa and Turnip patches          MIT
+  Boot picker bitmap font subset   OFL-1.1
   Bundled stock firmware           LicenseRef-OnePlus-C34-Stock and
                                    LicenseRef-LICENSE.qcom
   docs/images (photographs)        CC-BY-4.0
@@ -35,7 +36,8 @@ Source only; build outputs must not be distributed
   and qmp-sm8750-dp.tbl, drivers/soc/camera/SmartSens.h, SmartSensTables.h
   and CameraTables.h, drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h and ChargeEnvelope.h,
-  drivers/soc/power/pump/PumpRegisters.h, PumpSession.h and UsbssSwitch.h and
+  drivers/soc/power/pump/PumpRegisters.h, PumpSession.h and UsbssSwitch.h,
+  drivers/soc/video/VideoGeometry.h and
   the backlight register table in drivers/board/erhai/backlight/vendor.
   The build outputs (BOOT.BIN, the kernel collection, the system volumes and
   the installer bundles) contain Apple files and combine code under these
@@ -187,6 +189,9 @@ Native build inputs
   Copyright (c) 1998-2008, 2021 Apple Inc.; section 7 of that licence also
   permits use under APSL-2.0).
 
+  The Metal patch metal-render-state-dedup ports UniXNU/AdrenoMetal (MIT)
+  1ec39241a3648ed18024d6434dc8797c32e93d82.
+
   The host builds the Metal frontend and bridge using Droid-VM/NativeMetal
   7e5c5210c5b17d9f41bf0063b7ec5f4cb71d42f5 and steelbrain/metal2vulkan
   46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71, the revisions pinned in the
@@ -195,7 +200,11 @@ Native build inputs
   and metal-runtime-worker-start port UniXNU/AdrenoMetal (MIT)
   545f65bf3395ad80407faffc13aec7bf98e458d9 and
   bfb49d4e7230e03898a51dea0d51c2ba79e69645; metal-compositor-worker-adapt
-  fits them to the pinned metal2vulkan. The native Turnip tree is
+  fits them to the pinned metal2vulkan. The Metal patch
+  metal-purgeable-placement-arc ports UniXNU/AdrenoMetal (MIT)
+  b077ca6e4ea58119f12c3a5ace4075f52132b988. The Metal patch
+  metal-device-query-abi ports EnglandLobster's UniXNU/AdrenoMetal change
+  c50c839a17cfb0c6a003210a14772f7d54c27a14 (MIT). The native Turnip tree is
   Mesa (MIT) 6faf5977d56fb4d7b859a6047590e30b2573f811 from
   https://gitlab.freedesktop.org/mesa/mesa with the series in
   userland/turnip/patches (MIT, as the Mesa files). The series imports the
@@ -217,6 +226,10 @@ Native build inputs
   lenzhang/UniXNU-xiaomipad8pro 1bcbbfaa, e6b67916 and f51637c9
   (tooling/metal/turnip-a830/mesa). Each patch names its origin, authors
   and what the rebase changed.
+  The render-area tile culling patch 0053 uses the T1 design from
+  Thxsry/unixnu-elden f1609a8417ad34aabbedb9244040832be232663d
+  (turnip-r41-p4-tile-cull-load-store-pred; MIT; Thxsry) as a reference
+  for reusing Mesa's geometric visibility test.
 
   Graphics linking uses the Apple Command Line Tools package locally with
   Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the
@@ -587,13 +600,15 @@ USB host controller and Type-C observations
 
 SM8750 Iris video decoding
   Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-  PianoVideo and shared headers are built from Leo Zhang's
-  UniXNU-xiaomipad8pro source pinned in pins/video.lock.toml, with board changes
-  in drivers/soc/video. BSD-2-Clause-Patent, except for the MIT Sm8750Scm
-  client from Adreno830 (1a1321056ffc5428ae925f4680093718b46ca7c2).
+  drivers/soc/video (including Sm8750MmVotes.h from package/include/PianoMmVotes.h)
+  is promoted from Leo Zhang's UniXNU-xiaomipad8pro source at that revision,
+  with board changes for OnePlus Pad 2 Pro. BSD-2-Clause-Patent, except for
+  the MIT Sm8750Scm client from Adreno830 (1a1321056ffc5428ae925f4680093718b46ca7c2)
+  and GPL-2.0-only drivers/soc/video/VideoGeometry.h (derived from Linux
+  drivers/media/platform/qcom/iris/{iris_vpu_buffer.c,iris_vpu_buffer.h,iris_buffer.c}).
   The VT frontend derives from UniXNU-droidvm-piano at
   706338e309b410a1f04d87eb3ae009612577aedf, BSD-2-Clause-Patent.
-  Original notices are in package/PianoVideo/{LICENSE,UPSTREAM} and vt/.
+  Original notices are in drivers/soc/video/{LICENSE,UPSTREAM} and vt/.
 
 Sensor driver, FastRPC file pack and orientation and light policies
   Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
@@ -605,7 +620,7 @@ Sensor driver, FastRPC file pack and orientation and light policies
 Native peripheral and display integration:
 - Leo Zhang, https://github.com/lenzhang/UniXNU-xiaomipad8pro,
   751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb, BSD-2-Clause-Patent:
-  PianoTorch/piano-torch, PianoDp state machine, PianoCamera framework,
+  Sm8750Torch/erhai-torch (adapted from PianoTorch/piano-torch), Sm8750Dp state machine, Sm8750Camera framework,
   DPU M2, Night Shift and gop-shot; A830 fence snapshots
   (1d91601, a939f26, 1c86f45); Bluetooth LE mask/NVM fixes (553f6af, 2f3c0e2).
   XNU patches 0075/0076 are APSL-2.0.
@@ -641,13 +656,16 @@ Native peripheral and display integration:
   7f8d6bedde479a01f4a05d6d0581b43c7fd20a01, GPL-2.0-only,
   drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c;
   copyright 2011-2015 The Linux Foundation and 2016-2018 Linaro Ltd.
-- The Bluetooth kernel source base is UniXNU-xiaomipad8pro
+- The Bluetooth kernel source base (promoted into direct in-tree C/C++
+  sources under drivers/soc/bluetooth/, with Sm8750Bluetooth.cpp and
+  ErhaiBtUartIrq.h) is UniXNU-xiaomipad8pro
   3365412ecd7bfe63fd7a7c83e309a25c8bec6119 (BSD-2-Clause-Patent).
   drivers/soc/bluetooth/ErhaiBtHciShim.h and the /dev/cu.BLTH serial handoff
-  and drain changes in erhai-bluetooth.patch adapt package/PadBluetoothHciShim.inc
-  and patches/bluetooth/qbt_tty.patch from https://github.com/breezeczz/UniXNU-caihong
+  and drain changes in QbtTty.c / Sm8750Bluetooth.cpp adapt
+  package/PadBluetoothHciShim.inc and patches/bluetooth/qbt_tty.patch from
+  https://github.com/breezeczz/UniXNU-caihong
   53670d214535f8a69907c4aef3f140197b7024f6 (breezeczz, BSD-2-Clause-Patent,
-  pins/bluetooth.lock.toml).
+  pins/kernel.lock.toml).
   Display qualification and panel power contract headers are from
   751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb of the same repository.
 - NativeKeyStoreEvents contributors, https://github.com/UniXNU/AppleKeyStoreState,
@@ -725,6 +743,16 @@ Disk image tools
   switch/erhai-switch-install-ubuntu-images GPL-2.0-only,
   switch/switch-common.sh MIT) when Linux is already installed. Apart from avbtool.py,
   none of these tools is included in this repository.
+
+Boot picker bitmap font subset (OFL-1.1)
+  firmware/boot-manager/generated/PickerAssets.h contains a static bitmap
+  glyph subset generated deterministically by tools/gen-picker-assets.py from
+  Noto Sans CJK SC Regular
+  (SHA-256 b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a),
+  Copyright 2014-2021 Adobe and Google Inc., licensed under SIL Open Font
+  License 1.1 (LICENSES/OFL-1.1.txt). The derived table contains printable
+  ASCII (0x20..0x7E) and the Simplified Chinese / punctuation codepoints
+  referenced by the built-in bilingual boot picker strings.
 
 Apple inputs (never included)
   The build reads Apple files that each user obtains from Apple under

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// erhai-thermald: event-driven root LaunchDaemon bridging PianoThermal's IORegistry
+// erhai-thermald: event-driven root LaunchDaemon bridging Sm8750Thermal's IORegistry
 // "thermal-state" (0..3) property-change notifications to macOS's root-owned
 // "com.apple.system.thermalpressurelevel" notify(3) token consumed by Foundation
 // ProcessInfo.thermalState and powerd. Zero polling or timers.

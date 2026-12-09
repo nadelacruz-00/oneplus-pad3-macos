@@ -530,9 +530,22 @@ int main() {
         Sim c; c.dcp(); c.f.usb.adapterType = 1; c.run(60000); assert(c.count(QcDetect) == 0);
         Sim b; b.brick(); b.tick(1000); b.f.pump.responded = true; b.f.pump.end = PumpStatus::Failed; b.run(120000);
         assert(b.count(QcDetect) == 0 && b.count(Qc) == 0);
-        // An SVOOC brick the firmware names (real type 9) while the pumps are not ready: no detection either.
+        // BrickID in REAL_TYPE alone is no serial response. A DCP can still be tested for QC.
         Sim n; n.dcp(); n.f.usb.realKnown = true; n.f.usb.realType = 9; n.run(60000);
-        assert(n.count(QcDetect) == 0 && n.count(Qc) == 0);
+        assert(n.count(QcDetect) && n.count(Qc) == 0 && !n.m.supply.pump.evidence && n.find(Icl, 2000000) < 0);
+        // An unconfirmed BrickID probe stays stopped on 9, while reclassification to DCP retains dedicated/QC routing.
+        Sim r; r.brick(); r.f.usb.adapterType = 9; r.tick(1000);
+        r.f.pump.end = PumpStatus::Failed; r.tick(1000);
+        assert(r.m.supply.pump.brickIdTried && !r.m.supply.pump.evidence && !r.m.pumpWant.session);
+        r.run(60000); assert(!r.m.pumpWant.session);
+        r.f.usb.adapterType = 2; r.tick(1000);
+        assert(r.m.pumpWant.session);
+        r.f.pump.end = PumpStatus::Failed; r.run(10000);
+        assert(!r.m.pumpWant.session && r.count(QcDetect) >= 1);
+        Sim m; m.dcp(); m.f.usb.adapterType = 9; m.tick(1000);
+        assert(m.m.supply.pump.missing);
+        m.f.usb.adapterType = 2; m.f.pump.ready = true; m.tick(1000);
+        assert(m.m.pumpWant.session);
     }
     { // QC that has not risen 350 ms after the request: 5 V, the saved limit, 15 s back off; at 11 V too.
         Sim s; s.dcp(); s.f.usb.adapterType = 0x81; s.tick(1000);

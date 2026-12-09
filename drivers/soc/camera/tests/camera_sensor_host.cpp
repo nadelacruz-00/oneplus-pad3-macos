@@ -86,10 +86,10 @@ void sensorTests(Sensor sensor, const BoardSensor &board) {
 }
 void ispTests() {
     constexpr unsigned w=8,h=4,stride=10;
-    uint8_t raw[h*stride]={},rgb[24],bgra[32]; float work[24]; PianoIspStats st{};
+    uint8_t raw[h*stride]={},rgb[24],bgra[32]; float work[24]; Sm8750IspStats st{};
     for (unsigned phase=0;phase<4;++phase) {
         for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x) {
-            unsigned channel=pianoBayerChannel(phase,y%2,x%2);
+            unsigned channel=sm8750BayerChannel(phase,y%2,x%2);
             unsigned value=64+(x<4 ? 80 : 160)*(channel==1 ? 2 : 1);
             auto *g=raw+y*stride+x/4*5;
             g[x%4]=value>>2; g[4]=uint8_t((g[4]&~(3u<<(2*(x%4))))|((value&3)<<(2*(x%4))));
@@ -108,36 +108,36 @@ void ispTests() {
 // that filter must stay red and blue under the order the kext reports, and swap under RGGB.
 static void colourTests() {
     constexpr unsigned w=16,h=4,stride=20;
-    static_assert(pianocamera::kSensorBayer==kPianoCameraBGGR);
-    uint8_t raw[h*stride]={},rgb[8*2*3],bgra[8*2*4]; float work[8*2*3]; PianoIspStats st{};
+    static_assert(sm8750camera::kSensorBayer==kSm8750CameraBGGR);
+    uint8_t raw[h*stride]={},rgb[8*2*3],bgra[8*2*4]; float work[8*2*3]; Sm8750IspStats st{};
     for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x) {
-        const unsigned channel=pianoBayerChannel(kPianoCameraBGGR,y%2,x%2);   // the physical filter
+        const unsigned channel=sm8750BayerChannel(kSm8750CameraBGGR,y%2,x%2);   // the physical filter
         static const unsigned red[3]={600,150,120}, blue[3]={120,170,600};
         const unsigned value=64+(x<8 ? red : blue)[channel];
         auto *g=raw+y*stride+x/4*5;
         g[x%4]=value>>2; g[4]=uint8_t((g[4]&~(3u<<(2*(x%4))))|((value&3)<<(2*(x%4))));
     }
-    assert(!erhaiPreview(raw,w,h,stride,pianocamera::kSensorBayer,64,1,work,rgb,bgra,&st));
+    assert(!erhaiPreview(raw,w,h,stride,sm8750camera::kSensorBayer,64,1,work,rgb,bgra,&st));
     assert(rgb[0]>rgb[2]+40 && rgb[7*3+2]>rgb[7*3]+40);           // left red, right blue (before the rotation)
     assert(bgra[2]<bgra[0] && bgra[7*4+2]>bgra[7*4]);             // rotated 180 degrees into BGRA: blue first, red last
-    assert(!erhaiPreview(raw,w,h,stride,kPianoCameraRGGB,64,1,work,rgb,bgra,&st));
+    assert(!erhaiPreview(raw,w,h,stride,kSm8750CameraRGGB,64,1,work,rgb,bgra,&st));
     assert(rgb[0]<rgb[2] && rgb[7*3+2]<rgb[7*3]);                 // the old report swaps them
 }
 static void srgbTableTests() {
-    const uint8_t *lut = pianoSrgbTable();
-    assert(pianoSrgbTable() == lut);
+    const uint8_t *lut = sm8750SrgbTable();
+    assert(sm8750SrgbTable() == lut);
     int worst = 0;
     for (uint32_t i = 0; i <= (1u << 20); ++i) {
         const float v = float(i) / float(1u << 20);
-        worst = std::max(worst, std::abs(int(lut[pianoSrgbIndex(v)]) - int(pianoSrgb8(v))));
+        worst = std::max(worst, std::abs(int(lut[sm8750SrgbIndex(v)]) - int(sm8750Srgb8(v))));
     }
     assert(worst <= 1);
-    for (uint32_t i = 1; i <= kPianoSrgbSteps; ++i) assert(lut[i] >= lut[i - 1]);
-    assert(lut[0] == 0 && lut[kPianoSrgbSteps] == 255);
-    assert(pianoSrgbIndex(NAN) == 0 && pianoSrgbIndex(-1.f) == 0 && pianoSrgbIndex(0.f) == 0);
-    assert(pianoSrgbIndex(std::nextafter(1.f, 0.f)) == kPianoSrgbSteps && pianoSrgbIndex(1.f) == kPianoSrgbSteps &&
-           pianoSrgbIndex(2.f) == kPianoSrgbSteps && pianoSrgbIndex(INFINITY) == kPianoSrgbSteps);
-    // Ramp frame through pianoIsp against direct pianoSrgb8 on the same work buffer.
+    for (uint32_t i = 1; i <= kSm8750SrgbSteps; ++i) assert(lut[i] >= lut[i - 1]);
+    assert(lut[0] == 0 && lut[kSm8750SrgbSteps] == 255);
+    assert(sm8750SrgbIndex(NAN) == 0 && sm8750SrgbIndex(-1.f) == 0 && sm8750SrgbIndex(0.f) == 0);
+    assert(sm8750SrgbIndex(std::nextafter(1.f, 0.f)) == kSm8750SrgbSteps && sm8750SrgbIndex(1.f) == kSm8750SrgbSteps &&
+           sm8750SrgbIndex(2.f) == kSm8750SrgbSteps && sm8750SrgbIndex(INFINITY) == kSm8750SrgbSteps);
+    // Ramp frame through sm8750Isp against direct sm8750Srgb8 on the same work buffer.
     const uint32_t w = 2104, h = 1560, stride = ((w / 4 * 5) + 15) & ~15u;
     std::vector<uint8_t> raw(size_t(stride) * h);
     for (uint32_t y = 0; y < h; ++y)
@@ -150,22 +150,22 @@ static void srgbTableTests() {
                 q[4] |= uint8_t((v & 3u) << (2 * k));
             }
         }
-    PianoIspLayout layout;
-    assert(pianoIspLayout(w, h, stride, raw.size(), 1, &layout) == 0);
+    Sm8750IspLayout layout;
+    assert(sm8750IspLayout(w, h, stride, raw.size(), 1, &layout) == 0);
     std::vector<float> work(layout.samples);
     std::vector<uint8_t> rgb(layout.samples), ref(layout.samples), rgb2(layout.samples);
-    PianoIspStats st{}, again{};
-    assert(pianoIsp(raw.data(), raw.size(), w, h, stride, pianocamera::kSensorBayer, 64, 1,
-                    work.data(), layout.samples, rgb.data(), layout.samples, &st) == 0);
+    Sm8750IspStats st{}, again{};
+    assert(sm8750Isp(raw.data(), raw.size(), w, h, stride, sm8750camera::kSensorBayer, 64, 1,
+                     work.data(), layout.samples, rgb.data(), layout.samples, &st) == 0);
     const float full = float(1023u - 64u);
     for (size_t i = 0; i < layout.samples / 3; ++i)
         for (int ch = 0; ch < 3; ++ch)
-            ref[i * 3 + ch] = pianoSrgb8(work[i * 3 + ch] * st.gain[ch] * st.digital / full);
+            ref[i * 3 + ch] = sm8750Srgb8(work[i * 3 + ch] * st.gain[ch] * st.digital / full);
     int diff = 0;
     for (size_t i = 0; i < layout.samples; ++i) diff = std::max(diff, std::abs(int(rgb[i]) - int(ref[i])));
     assert(diff <= 1);
-    assert(pianoIsp(raw.data(), raw.size(), w, h, stride, pianocamera::kSensorBayer, 64, 1,
-                    work.data(), layout.samples, rgb2.data(), layout.samples, &again) == 0);
+    assert(sm8750Isp(raw.data(), raw.size(), w, h, stride, sm8750camera::kSensorBayer, 64, 1,
+                     work.data(), layout.samples, rgb2.data(), layout.samples, &again) == 0);
     assert(!std::memcmp(&st, &again, sizeof st) && rgb == rgb2);
 }
 int main() {

@@ -397,8 +397,8 @@ private:
         PumpRoute &r = supply.pump;
         const PumpStatus &st = f.pump;
         const bool fresh = st.seen == pumpWant.sequence || (r.open && st.seen == r.openSeq);
-        if ((st.ready && fresh && (st.responded || (r.kind == PumpWant::Svooc && st.delivering))) ||
-            (f.usb.known && f.usb.realKnown && f.usb.realType == 9))
+        // Only the PHY can confirm a SUPERVOOC source for this attachment.
+        if (st.ready && fresh && (st.responded || (r.kind == PumpWant::Svooc && st.delivering)))
             r.evidence = true;
     }
     // Linux's offline pass, here once the session is closed: what was learnt
@@ -478,12 +478,8 @@ private:
         // A report from before the session saw the current want may still
         // describe the previous attachment.
         const bool fresh = st.seen == pumpWant.sequence;
-        // Evidence of an SVOOC source for this attachment: its answer, a
-        // delivery, or the firmware's own classification (real type 9),
-        // which holds whether or not the pumps are ready (what the source is
-        // decides QC and the 5 V vote; readiness decides only the session).
-        if ((st.ready && fresh && (st.responded || (svooc && st.delivering))) ||
-            (f.usb.realKnown && f.usb.realType == 9))
+        // Only the PHY can confirm a SUPERVOOC source for this attachment.
+        if (st.ready && fresh && (st.responded || (svooc && st.delivering)))
             r.evidence = true;
         // One protection latch in the session ends both profiles.
         if (fresh && (st.ready || st.ppsReady) && st.faulted) r.blocked = true;
@@ -497,7 +493,10 @@ private:
         // A source that may be a charger gets one try per attachment, once
         // BC1.2 detection is over; no SVOOC answer, no second one.
         const bool guess = s.guess && !r.guessTried && now >= r.detectedAt + PumpRoute::guessMs;
-        const bool dedicated = s.dedicated || r.evidence || guess;
+        // Once APSD names BrickID, try immediately. Keep the open probe
+        // eligible until it reports its result, even though it used its try.
+        const bool canClaimDpdm = !r.brickIdTried || (r.open && svooc);
+        const bool dedicated = r.evidence || s.dedicated || (canClaimDpdm && s.brickId) || guess;
         // Not measured is not hot: until a report saw the source online (3 s
         // at most) the connector gate says nothing.
         const bool reported = pumpWant.online && int32_t(st.seen - gateSeq) >= 0;
@@ -598,6 +597,7 @@ private:
         r.acked = r.resulted = false;
         if (kind == PumpWant::Svooc) {
             r.once = r.svooc.restore = false;
+            if (s.brickId) r.brickIdTried = true;
             if (!s.dedicated && !r.evidence) r.guessTried = true;
             supply.path = Supply::Pump;
             return;
@@ -732,7 +732,7 @@ private:
     // Why the pump is not in use, where it could be.
     void pumpReason(const Facts &f, const Source &s) {
         const PumpRoute &r = supply.pump;
-        if (!online || !f.pump.ready || !(s.dedicated || r.evidence)) return;
+        if (!online || !f.pump.ready || !(s.dedicated || s.brickId || r.evidence)) return;
         Supply::Reason &why = supply.reason;
         if (supply.path == Supply::Pump) why = Supply::InUse;
         else if (r.tail) why = Supply::PumpDone;

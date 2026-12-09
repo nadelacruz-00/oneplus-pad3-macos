@@ -37,8 +37,8 @@
 #include "ErhaiUsbss.h"
 #include "UsbssSwitch.h"
 
-// PianoThermal: the last good reading of a connector thermistor by its name, with its uptime in ms; 0 or negative.
-extern "C" int piano_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs);
+// Sm8750Thermal: the last good reading of a connector thermistor by its name, with its uptime in ms; 0 or negative.
+extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs);
 // Kernel PSCI cpuidle exit-latency hold (piano_pm.c / piano_pm.h, matched with NativeUfs.cpp).
 extern "C" int piano_cpuidle_latency_hold(uint32_t max_exit_us);
 extern "C" void piano_cpuidle_latency_release(int handle);
@@ -53,7 +53,7 @@ using erhaipower::PumpPower;
 constexpr uint32_t kCtlPullUp = 3, kCtlFunction = 0xfu << 2, kCtlConfig = 0x3ffu, kCtlOutputEnable = 1u << 9,
                    kCtlEgpioPresent = 1u << 11, kCtlEgpioEnable = 1u << 12;
 constexpr uint8_t kRxDataDone = 0x02;     // the RX status byte (0x2f) of the primary
-constexpr uint64_t kConnectorMaxAgeMs = 3000;     // PianoThermal reads the thermistors about once a second
+constexpr uint64_t kConnectorMaxAgeMs = 3000;     // Sm8750Thermal reads the thermistors about once a second
 constexpr uint32_t kStretchNs = 1000000;          // a clock held low this long ends the transfer
 constexpr uint32_t kSleepAckUs = 5000000;         // the answer to a sleep notification comes within this
 constexpr uint64_t kSleepRetryMs = 1100;          // a failed stop is over once the pumps' 1 s watchdog ran out
@@ -489,7 +489,7 @@ int ErhaiPump::connectorTemp(unsigned which, int *mc)
 {
     int32_t milliC = 0;
     uint64_t at = 0;
-    int ret = piano_thermal_connector(kConnectors[which & 1], &milliC, &at);
+    int ret = sm8750_thermal_connector(kConnectors[which & 1], &milliC, &at);
     if (!ret && uptimeMs() > at + kConnectorMaxAgeMs) ret = kENODATA;
     connectorResult[which & 1] = ret;
     if (!ret) *mc = connectorMc[which & 1] = milliC;
@@ -885,8 +885,6 @@ void ErhaiPump::run()
             Input in;
             in.want = feed.want;
             in.gauge = {feed.gaugeKnown, feed.soc, feed.temp, feed.mv, feed.ma, feed.gaugeAgeMs};
-            in.fastChgType = feed.fastChgType;
-            in.realType = feed.realType;
             in.irqPendingSinceMs = irqPin.latched() ? uptimeMs() : 0;
             read_random(&random, sizeof random);
             const Output out = session->step(in);

@@ -4,7 +4,7 @@
 
 #pragma once
 #include <stdint.h>
-namespace pianothermal::ntc {
+namespace sm8750thermal::ntc {
 inline uint64_t ohmsOf(uint32_t code,uint32_t fs,uint32_t pullup) {
     return uint64_t(code)*pullup/(fs-code);
 }

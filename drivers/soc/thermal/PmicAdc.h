@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: lenzhang/UniXNU-xiaomipad8pro@2438556c77c90c22c7b76e57eb8b40c44b35f1af
-#ifndef PIANO_THERMAL_PMIC_ADC_H
-#define PIANO_THERMAL_PMIC_ADC_H
+#ifndef SM8750_THERMAL_PMIC_ADC_H
+#define SM8750_THERMAL_PMIC_ADC_H
 #include <stdint.h>
 #include <PianoSpmi.h>   // the SPMI lock and the transactions every kext shares
 #include "ErhaiThermalBoard.h"
 #include "Thermistor.h"
 
-namespace pianothermal::adc {
+namespace sm8750thermal::adc {
 
 // ------------------------------------------------------------------------------------------------------------- the arbiter
 constexpr uint32_t kMaxApids = 1024, kApidMap = 0x2000, kObsvStride = 0x20, kChnlStride = 0x1000;
@@ -381,5 +381,5 @@ class Adc {
   }
 };
 
-} // namespace pianothermal::adc
+} // namespace sm8750thermal::adc
 #endif

@@ -10,7 +10,7 @@
 #include <stdio.h>
 #endif
 
-namespace pianobacklight {
+namespace erhaibacklight {
 
 struct LampState {
     unsigned code = 0;
@@ -157,11 +157,11 @@ inline void formatSleepLine(char *buf, size_t cap, uint32_t sleepSeq, bool readO
     if (!buf || !cap) return;
     const bool off = readOk && s[0].fullyOff() && s[1].fullyOff();
     snprintf(buf, cap,
-             "PianoBacklight: sleep #%u: lamps %s (code %u/%u, control 0x%x/0x%x, sinks 0x%x/0x%x)",
+             "ErhaiBacklight: sleep #%u: lamps %s (code %u/%u, control 0x%x/0x%x, sinks 0x%x/0x%x)",
              sleepSeq, off ? "off" : "ON",
              s[0].code, s[1].code,
              unsigned(s[0].control), unsigned(s[1].control),
              unsigned(s[0].sinks), unsigned(s[1].sinks));
 }
 
-}  // namespace pianobacklight
+}  // namespace erhaibacklight

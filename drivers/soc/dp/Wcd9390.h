@@ -5,7 +5,7 @@
 // Copyright (C) 2023 Linaro Ltd.
 #pragma once
 #include <stdint.h>
-namespace pianodp {
+namespace sm8750dp {
 struct WcdRegister { uint16_t address; uint8_t mask, value; };
 struct WcdPlan { WcdRegister registers[16]; unsigned count; bool valid; };
 inline WcdPlan wcdPlan(bool dp, bool usb, unsigned orientation) {

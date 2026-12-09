@@ -29,6 +29,11 @@ extern const uint8_t verified_root_key[];
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSIterator.h>
 #include <IOKit/IOBSD.h>
+#if defined(NATIVE_UFS_UNVERIFIED_ROOT) && NATIVE_UFS_UNVERIFIED_ROOT && !(defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK)
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSUnserialize.h>
+#include <uuid/uuid.h>
+#endif
 
 #include "../../common/block-io/DiskIdentity.h"
 #include <kern/thread.h>
@@ -2081,6 +2086,116 @@ static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)
   return found;
 }
 
+static uint64_t rootNowNs ()
+{
+  uint64_t ns;
+  absolutetime_to_nanoseconds (mach_absolute_time (), &ns);
+  return ns;
+}
+
+// XNU iokit/IOKit/IOLib.h:628 takes unsigned milliseconds; round a partial millisecond up.
+static void rootSleepNs (uint64_t ns)
+{
+  IOSleep (static_cast<unsigned> ((ns + kMillisecondScale - 1) / kMillisecondScale));
+}
+
+#if defined(NATIVE_UFS_UNVERIFIED_ROOT) && NATIVE_UFS_UNVERIFIED_ROOT && !(defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK)
+// Follow the selectors used by native_owner_systemos_volume_uuid and IOFindBSDRoot.
+// Other window labels and other valid root selectors have no per-window UUID.
+static void chosenVolumeUuid (const char *label, uuid_string_t uuid)
+{
+  const bool system = !strcmp (label, "SystemOS");
+  if (!system && strcmp (label, "OS")) return;
+  IORegistryEntry *chosen = IORegistryEntry::fromPath ("/chosen", gIODTPlane);
+  if (!chosen) return;
+  OSObject *selector = chosen->copyProperty (system ? "owner-systemos-uuid" : "root-matching");
+  chosen->release ();
+  OSData *data = OSDynamicCast (OSData, selector);
+  const char *bytes = data ? static_cast<const char *> (data->getBytesNoCopy ()) : nullptr;
+  const unsigned length = data ? data->getLength () : 0;
+  uuid_t parsed;
+  if (bytes && length && !bytes[length - 1]) {
+    if (system) {
+      if (length == sizeof (uuid_string_t) && !uuid_parse (bytes, parsed)) uuid_unparse_upper (parsed, uuid);
+    } else {
+      OSObject *decoded = OSUnserializeXML (bytes, length);
+      OSDictionary *dict = OSDynamicCast (OSDictionary, decoded);
+      OSString *provider = dict ? OSDynamicCast (OSString, dict->getObject (kIOProviderClassKey)) : nullptr;
+      OSDictionary *props = dict ? OSDynamicCast (OSDictionary, dict->getObject (kIOPropertyMatchKey)) : nullptr;
+      OSString *id = props ? OSDynamicCast (OSString, props->getObject ("UUID")) : nullptr;
+      if (id && ufsIsBootVolumeSelector (dict->getCount (), provider ? provider->getCStringNoCopy () : nullptr, props->getCount ()) &&
+          id->getLength () == sizeof (uuid_string_t) - 1 && !uuid_parse (id->getCStringNoCopy (), parsed))
+        strlcpy (uuid, id->getCStringNoCopy (), sizeof (uuid_string_t));
+      OSSafeReleaseNULL (decoded);
+    }
+  }
+  OSSafeReleaseNULL (selector);
+}
+
+static UfsMediaWait waitForWindowVolume (NativeUfsBlock *window, const char *uuid)
+{
+  OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+  OSDictionary *parent = IOService::registryEntryIDMatching (window->getRegistryEntryID ());
+  OSDictionary *properties = OSDictionary::withCapacity (1);
+  OSString *wanted = OSString::withCString (uuid);
+  UfsMediaWait result = UfsMediaWait::Error;
+  if (matching && matching->getObject (kIOProviderClassKey) && parent && parent->getObject (kIORegistryEntryIDKey) &&
+      properties && wanted && properties->setObject ("UUID", wanted) &&
+      matching->setObject (kIOPropertyMatchKey, properties) && matching->setObject (kIOParentMatchKey, parent)) {
+    struct Operations {
+      OSDictionary *matching;
+      NativeUfsBlock *window;
+      const char *uuid;
+      uint64_t now () { return rootNowNs (); }
+      void sleep (uint64_t ns) { rootSleepNs (ns); }
+      IOService *wait (uint64_t ns) { return IOService::waitForMatchingService (matching, ns); }
+      bool ready (IOService *media) {
+        OSDictionary *snapshot = media->dictionaryWithProperties ();
+        if (!snapshot) return false;
+        struct Properties {
+          OSDictionary *dict;
+          const char *string (const char *key) const {
+            OSString *value = OSDynamicCast (OSString, dict->getObject (key));
+            return value ? value->getCStringNoCopy () : nullptr;
+          }
+          bool number (const char *key) const { return OSDynamicCast (OSNumber, dict->getObject (key)) != nullptr; }
+        };
+        const bool usable = ufsHasBsdVolume (Properties{snapshot}, uuid);
+        snapshot->release ();
+        if (!usable) return false;
+        // IOParentMatch also follows legacy aliases; require the physical window.
+        IORegistryIterator *parents = IORegistryIterator::iterateOver (
+          media, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents);
+        const bool found = parents && ufsMediaHasAncestor (*parents, window);
+        OSSafeReleaseNULL (parents);
+        return found && !window->isInactive () && !media->isInactive () && (media->getState () & kIOServiceMatchedState);
+      }
+      bool findReady () {
+        OSIterator *iter = IOService::getMatchingServices (matching);
+        bool found = false;
+        while (iter && iter->isValid () && !found) {
+          IOService *media = OSDynamicCast (IOService, iter->getNextObject ());
+          if (!media) break;
+          found = ready (media);
+        }
+        OSSafeReleaseNULL (iter);
+        return found;
+      }
+    } ops = { matching, window, uuid };
+    result = ufsWaitForVolume (ops);
+    if (result == UfsMediaWait::Error)
+      IOLog ("NativeUfs: %s volume match returned early without media (unverified)\n", window->windowLabel ());
+  } else {
+    IOLog ("NativeUfs: %s volume matching dictionary failed (unverified)\n", window->windowLabel ());
+  }
+  OSSafeReleaseNULL (wanted);
+  OSSafeReleaseNULL (properties);
+  OSSafeReleaseNULL (parent);
+  OSSafeReleaseNULL (matching);
+  return result;
+}
+#endif
+
 // What sits below the window in the service plane, matched or not (getMatchingServices lists only services whose matching has
 // finished, so media held up in matching would not show): each entry's class, BSD name, busy count and whether its matching is done.
 static void captureMissingMedia (const char *uuid, IOService *window)
@@ -2120,14 +2235,29 @@ static void publishThread (void *, wait_result_t)
   // for the lock (the same deadlock NativeRamBlock's publishWhenBSDMatched avoids). Seen on the tablet as "!BSD", both windows busy
   // for 30 s and no root, whenever the windows came up before IOBSD (a slower display start or an accelerator shifted the timing).
   // The same match as IOKitBSDInit's "!BSD" wait: IOResources once its matching for the IOBSD resource has finished.
-  if (OSDictionary *matching = IOService::serviceMatching ("IOResources")) {
-    if (const OSSymbol *bsd = OSSymbol::withCString (kIOBSDKey)) { matching->setObject ("IOResourceMatched", bsd); bsd->release (); }
-    rootStage ("waiting for IOBSD");
-    if (IOService *resources = IOService::waitForMatchingService (matching, 60ULL * kSecondScale)) resources->release ();
-    else IOLog ("NativeUfs: IOBSD not matched after 60 s; publishing anyway\n");
-    matching->release ();
-  }
   struct Operations {
+    void sleep (uint64_t ns) { rootSleepNs (ns); }
+    uint64_t now () { return rootNowNs (); }
+    bool waitForBsd (uint64_t ns, bool &matched) {
+      OSDictionary *matching = IOService::serviceMatching ("IOResources");
+      const OSSymbol *bsd = OSSymbol::withCString (kIOBSDKey);
+      const bool valid = matching && matching->getObject (kIOProviderClassKey) && bsd &&
+        matching->setObject (kIOResourceMatchedKey, bsd);
+      if (valid) {
+        rootStage ("waiting for IOBSD");
+        IOService *resources = IOService::waitForMatchingService (matching, ns);
+        matched = resources != nullptr;
+        OSSafeReleaseNULL (resources);
+      }
+      OSSafeReleaseNULL (bsd);
+      OSSafeReleaseNULL (matching);
+      return valid;
+    }
+    void bsdWaitFailed (bool valid) {
+      IOLog ("NativeUfs: IOBSD %s; published=0; waiting until the 60 s deadline\n",
+             valid ? "wait returned early without a match" : "matching dictionary failed");
+    }
+    void bsdTimedOut () { IOLog ("NativeUfs: IOBSD not matched after 60 s; published=0; publishing anyway\n"); }
     bool start (unsigned index) {
       NativeUfsBlock *device = gPendingDevice[index];
       rootStage ("root window service start");
@@ -2147,9 +2277,18 @@ static void publishThread (void *, wait_result_t)
       bool ready = false;
 #if defined(NATIVE_UFS_UNVERIFIED_ROOT) && NATIVE_UFS_UNVERIFIED_ROOT && !(defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK)
       if (!uuid[0]) {
-        unsigned tick = 0;
-        for (; tick < 300 && (tick < 5 || device->getBusyState ()); ++tick) IOSleep (100);
-        IOLog ("NativeUfs: %s matched after %u ms (busy %u, unverified)\n", device->windowLabel (), tick * 100, device->getBusyState ());
+        uuid_string_t chosenUuid = {};
+        chosenVolumeUuid (device->windowLabel (), chosenUuid);
+        const UfsMediaWait result = chosenUuid[0] ? waitForWindowVolume (device, chosenUuid) : UfsMediaWait::Error;
+        unsigned ticks = ufsSettleUnverifiedWindow (result, *device, [] (unsigned ms) { IOSleep (ms); });
+        if (ticks) {
+          IOLog ("NativeUfs: %s %s; %s after %u ms (unverified)\n", device->windowLabel (),
+                 chosenUuid[0] ? "volume match unavailable" : "has no boot volume selector",
+                 ticks == 300 ? "busy wait timed out" : "window quiet", ticks * 100);
+        } else {
+          IOLog ("NativeUfs: %s volume %s (unverified)\n", device->windowLabel (),
+                 result == UfsMediaWait::Ready ? "ready" : "timed out after 30 s; continuing");
+        }
         return true;
       }
 #endif
@@ -2174,9 +2313,9 @@ static void publishThread (void *, wait_result_t)
     }
     void discard (unsigned index) { discardPendingWindow (index); }
   } operations;
-  UfsRootPublicationResult result = ufsPublishRootWindows (operations, gPublicationPlan);
+  UfsRootPublicationResult result = ufsPublishAfterBsd (operations, gPublicationPlan);
   if (result.phase != UfsRootPhase::Complete) {
-    gRootDiagnostic.result = result.phase == UfsRootPhase::Start ? kIOReturnIOError : kIOReturnTimeout;
+    gRootDiagnostic.result = result.phase == UfsRootPhase::Media ? kIOReturnTimeout : kIOReturnIOError;
     const char *reason = result.phase == UfsRootPhase::Start ? "root window service start failed" :
       (!strcmp (gPendingDevice[result.index]->windowLabel (), "SystemOS") ?
        "SystemOS signed volume not found" : "signed root window volume not found");
@@ -2666,7 +2805,7 @@ bool NativeUfs::startRoot (IOService *provider)
       return true;
 #elif defined(NATIVE_UFS_UNVERIFIED_ROOT) && NATIVE_UFS_UNVERIFIED_ROOT
       // UniXNU-piano development build: the windows are published unverified, as k27's NativeVirtioBlock disks are in the VM.
-      // No identity: wait() takes the window's own matching as its readiness. Owner-signed policies replace this before release.
+      // The boot selectors identify the OS and SystemOS media; they do not verify the windows.
       IOLog ("NativeUfs: UNVERIFIED development root: %u windows published without owner policies\n", gPending);
       return true;
 #else

@@ -7,7 +7,7 @@
 
 namespace {
 
-using pianobt::ErhaiBtHciShim;
+using sm8750bt::ErhaiBtHciShim;
 
 struct Fifo {
   std::vector<uint8_t> bytes;
@@ -386,6 +386,242 @@ static void testHfpScoVscRoutingAndFraming()
   assert(shim.scoMtu == 0u);
 }
 
+static void testLeAclPacketBoundarySanitization()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+
+  // 1. Register LE handle 0x0040 via LE Connection Complete (0x3e/0x01) delivered 1 byte at a time
+  //    with backpressure (deliver returns 0 first, then 1) to ensure trial pass never corrupts tracking.
+  const uint8_t leConnEv[] = {
+      0x04, 0x3e, 0x13, 0x01, 0x00, 0x40, 0x00, 0x00,
+      0x00, 1, 2, 3, 4, 5, 6, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
+  };
+  std::vector<uint8_t> rxOut;
+  size_t off = 0;
+  bool stallOnce = true;
+  while (off < sizeof(leConnEv)) {
+    const size_t took = shim.forwardRealRx(leConnEv + off, sizeof(leConnEv) - off, [&](const uint8_t *p, size_t n) {
+      if (stallOnce) {
+        stallOnce = false;
+        return size_t(0);
+      }
+      const size_t take = n > 0 ? 1u : 0u;
+      rxOut.insert(rxOut.end(), p, p + take);
+      return take;
+    });
+    off += took;
+  }
+  assert(rxOut.size() == sizeof(leConnEv));
+  assert(shim.isLeHandle(0x0040u));
+
+  // Also register LE handle 0x0142 via LE Enhanced Connection Complete v1 (0x3e/0x0a)
+  // and verify failed LE Connection Complete (status 0x02) does NOT register handle 0x0099.
+  const uint8_t leEnhConnEv[] = {
+      0x04, 0x3e, 0x1f, 0x0a, 0x00, 0x42, 0x01, 0x00,
+      0x00, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
+  };
+  const uint8_t leFailEv[] = {
+      0x04, 0x3e, 0x13, 0x01, 0x02, 0x99, 0x00, 0x00,
+      0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  };
+  const uint8_t brConnEv[] = {
+      0x04, 0x03, 0x0b, 0x00, 0x0c, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00,
+  };
+  auto feedRx = [&](const uint8_t *ev, size_t len) {
+    shim.forwardRealRx(ev, len, [&](const uint8_t *, size_t n) { return n; });
+  };
+  feedRx(leEnhConnEv, sizeof(leEnhConnEv));
+  feedRx(leFailEv, sizeof(leFailEv));
+  feedRx(brConnEv, sizeof(brConnEv));
+  assert(shim.isLeHandle(0x0142u));
+  assert(!shim.isLeHandle(0x0099u));
+  assert(!shim.isLeHandle(0x000cu));
+
+  // 2. ATT Exchange MTU Request (MTU 185 and MTU 293) on LE handles with PB=0b10 (0x20) must be rewritten to PB=0b00 (0x00).
+  //    Continuation PB=0b01 (0x10) on LE and PB=0b10 on Classic BR/EDR 0x000c must stay untouched.
+  Fifo txIn;
+  txIn.push({0x02, 0x40, 0x20, 0x07, 0x00, 0x03, 0x00, 0x04, 0x00, 0x02, 0xb9, 0x00});  // LE 0x0040 PB=0b10 -> 0b00
+  txIn.push({0x02, 0x42, 0x21, 0x07, 0x00, 0x03, 0x00, 0x04, 0x00, 0x02, 0x25, 0x01});  // LE 0x0142 PB=0b10 -> 0b00
+  txIn.push({0x02, 0x40, 0x10, 0x02, 0x00, 0xaa, 0xbb});                                // LE 0x0040 PB=0b01 kept
+  txIn.push({0x02, 0x0c, 0x20, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00});                    // BR/EDR 0x000c PB=0b10 kept
+
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 4u && toHost.empty());
+  assert(shim.leAclPbFixed == 2u);
+  assert(toCtrl[0][2] == 0x00u);
+  assert(toCtrl[1][2] == 0x01u);
+  assert(toCtrl[2][2] == 0x10u);
+  assert(toCtrl[3][2] == 0x20u);
+
+  // 3. Full 2064-byte ACL RX frame (2069 wire bytes == kMaxRxFrameBytes) stays framed, while an oversized
+  //    RX 0x02 glitch resets rxFramer instead of swallowing subsequent LE Connection Complete (0x3e/0x29).
+  std::vector<uint8_t> maxAcl(5u + ErhaiBtHciShim::kTxBufBytes, 0x77u);
+  maxAcl[0] = 0x02u;
+  maxAcl[1] = 0x40u;
+  maxAcl[2] = 0x20u;
+  maxAcl[3] = uint8_t(ErhaiBtHciShim::kTxBufBytes & 0xffu);
+  maxAcl[4] = uint8_t(ErhaiBtHciShim::kTxBufBytes >> 8);
+  feedRx(maxAcl.data(), maxAcl.size());
+  assert(shim.rxFramer.pos == 0u);
+
+  const uint8_t badAcl[] = {0x02, 0x40, 0x20, 0xff, 0xff};
+  const uint8_t leEnhV2Ev[] = {
+      0x04, 0x3e, 0x1f, 0x29, 0x00, 0x55, 0x00, 0x00,
+      0x00, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
+  };
+  feedRx(badAcl, sizeof(badAcl));
+  feedRx(leEnhV2Ev, sizeof(leEnhV2Ev));
+  assert(shim.isLeHandle(0x0055u));
+
+  // Synchronous_Connection_Complete (0x2c) clears an LE handle if the numeric handle ID is reused by eSCO.
+  const uint8_t syncConnEv[] = {
+      0x04, 0x2c, 0x11, 0x00, 0x55, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 0x01, 0x00, 0x3c, 0x00, 0x3c, 0x00, 0x00,
+  };
+  feedRx(syncConnEv, sizeof(syncConnEv));
+  assert(!shim.isLeHandle(0x0055u));
+
+  // 4. Disconnection Complete (0x05) removes LE handle 0x0040; HCI_Reset (0x0c03) clears remaining handles.
+  const uint8_t discEv[] = {0x04, 0x05, 0x04, 0x00, 0x40, 0x00, 0x16};
+  feedRx(discEv, sizeof(discEv));
+  assert(!shim.isLeHandle(0x0040u));
+  assert(shim.isLeHandle(0x0142u));
+  txIn.push({0x02, 0x40, 0x20, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00});  // disconnected handle untouched
+  txIn.push({0x01, 0x03, 0x0c, 0x00});                                // HCI_Reset clears all LE handles
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 6u);
+  assert(toCtrl[4][2] == 0x20u);
+  assert(shim.leHandleCount == 0u);
+}
+
+static void testLeEventMaskAndLinkReadySynthesis()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+
+  // 1. WCN7860 0x2003 features: DLE (feat0 & 0x20), 2M PHY (feat1 & 0x01), leFeatures[5] = 0x65 (PAwR bits 43..44 = 0).
+  const uint8_t wcnLeFeatEv[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+      0x3f, 0x01, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00,
+  };
+  shim.forwardRealRx(wcnLeFeatEv, sizeof(wcnLeFeatEv), [](const uint8_t *, size_t n) { return n; });
+  assert(shim.hasLeFeatures && shim.leFeatures[5] == 0x65u);
+
+  // macOS bluetoothd LE_Set_Event_Mask with bit 40 (params[5] & 0x01 = 0x01): bit 40 stripped, ready bits 0x40/0x08 added.
+  Fifo txIn;
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00});
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0][4 + 5] & 0x01u) == 0u);
+  assert((toCtrl[0][4 + 0] & 0x40u) != 0u);
+  assert((toCtrl[0][4 + 1] & 0x08u) != 0u);
+  assert(shim.leMaskPatched == 1u);
+
+  // Controller with PAwR support (leFeatures[5] = 0x6d, bit 43 set) keeps bit 40 intact.
+  const uint8_t pawrLeFeatEv[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+      0x3f, 0x01, 0x00, 0x00, 0x00, 0x6d, 0x00, 0x00,
+  };
+  shim.forwardRealRx(pawrLeFeatEv, sizeof(pawrLeFeatEv), [](const uint8_t *, size_t n) { return n; });
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x5f, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u && (toCtrl[1][4 + 5] & 0x01u) == 0x01u);
+
+  // HCI_Reset clears learned local LE features; restore WCN7860 0x2003 features afterward.
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(!shim.hasLeFeatures);
+  shim.forwardRealRx(wcnLeFeatEv, sizeof(wcnLeFeatEv), [](const uint8_t *, size_t n) { return n; });
+
+  // 2. Passive BLE 5.0 peer (0x3e/0x04 with feat0=0x20, feat1=0x01) followed back-to-back by 0x02 ACL RX:
+  //    forwardRealRx must break at the 0x3e/0x04 boundary so synthetic 0x3e/0x07 & 0x3e/0x0c drain FIRST.
+  const uint8_t conn40[] = {
+      0x04, 0x3e, 0x13, 0x01, 0x00, 0x40, 0x00, 0x00,
+      0x00, 1, 2, 3, 4, 5, 6, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
+  };
+  shim.forwardRealRx(conn40, sizeof(conn40), [](const uint8_t *, size_t n) { return n; });
+
+  std::vector<uint8_t> combined = {
+      0x04, 0x3e, 0x0c, 0x04, 0x00, 0x40, 0x00,
+      0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // remote DLE + 2M PHY
+      0x02, 0x40, 0x20, 0x07, 0x00, 0x03, 0x00, 0x04, 0x00, 0x02, 0x17, 0x00,
+  };
+  std::vector<uint8_t> streamOut;
+  size_t off = 0;
+  auto pushOut = [&](const uint8_t *p, size_t n) {
+    streamOut.insert(streamOut.end(), p, p + n);
+    return n;
+  };
+  off += shim.forwardRealRx(combined.data() + off, combined.size() - off, pushOut);
+  assert(off == 15u);              // stopped cleanly right after 0x3e/0x04
+  assert(shim.rxAvailable() == 23u);  // 14 B (0x3e/0x07) + 9 B (0x3e/0x0c) queued
+  shim.drainRx(pushOut);
+  assert(shim.rxAvailable() == 0u);
+  off += shim.forwardRealRx(combined.data() + off, combined.size() - off, pushOut);
+  assert(off == combined.size());
+  // Order in streamOut: [0..15) 0x3e/0x04, [15..29) 0x3e/0x07, [29..38) 0x3e/0x0c, [38..50) 0x02 ACL RX.
+  assert(streamOut.size() == 15u + 14u + 9u + 12u);
+  assert(streamOut[15] == 0x04u && streamOut[16] == 0x3eu && streamOut[18] == 0x07u);
+  assert(streamOut[29] == 0x04u && streamOut[30] == 0x3eu && streamOut[32] == 0x0cu);
+  assert(streamOut[38] == 0x02u);
+
+  // No duplicates when a second 0x3e/0x04 arrives for 0x0040, or when controller already sent 0x3e/0x07+0x0c before 0x3e/0x04.
+  const uint8_t remFeat40[] = {
+      0x04, 0x3e, 0x0c, 0x04, 0x00, 0x40, 0x00, 0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  shim.forwardRealRx(remFeat40, sizeof(remFeat40), pushOut);
+  assert(shim.rxAvailable() == 0u);
+
+  const uint8_t conn41[] = {
+      0x04, 0x3e, 0x13, 0x01, 0x00, 0x41, 0x00, 0x00,
+      0x00, 3, 2, 3, 4, 5, 6, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
+  };
+  const uint8_t realLen41[14] = {0x04, 0x3e, 0x0b, 0x07, 0x41, 0x00, 0xfb, 0x00, 0x48, 0x08, 0xfb, 0x00, 0x48, 0x08};
+  const uint8_t realPhy41[9] = {0x04, 0x3e, 0x06, 0x0c, 0x00, 0x41, 0x00, 0x02, 0x02};
+  const uint8_t remFeat41[] = {
+      0x04, 0x3e, 0x0c, 0x04, 0x00, 0x41, 0x00, 0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  shim.forwardRealRx(conn41, sizeof(conn41), pushOut);
+  shim.forwardRealRx(realLen41, sizeof(realLen41), pushOut);
+  shim.forwardRealRx(realPhy41, sizeof(realPhy41), pushOut);
+  shim.forwardRealRx(remFeat41, sizeof(remFeat41), pushOut);
+  assert(shim.rxAvailable() == 0u);
+
+  // BLE 4.0 peer (remote feat0=0x01, feat1=0x00) produces zero synthesized ready events.
+  const uint8_t conn42[] = {
+      0x04, 0x3e, 0x13, 0x01, 0x00, 0x42, 0x00, 0x00,
+      0x00, 2, 2, 3, 4, 5, 6, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
+  };
+  const uint8_t ble40Combined[] = {
+      0x04, 0x3e, 0x0c, 0x04, 0x00, 0x42, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x02, 0x42, 0x20, 0x02, 0x00, 0xaa, 0xbb,
+  };
+  shim.forwardRealRx(conn42, sizeof(conn42), pushOut);
+  size_t off42 = shim.forwardRealRx(ble40Combined, sizeof(ble40Combined), pushOut);
+  assert(off42 == sizeof(ble40Combined) && shim.rxAvailable() == 0u);
+
+  // VSC queued while a real RX frame is mid-flight stops forwardRealRx at the frame boundary.
+  const uint8_t part1[] = {0x04, 0x0e, 0x04, 0x01};
+  const uint8_t restAndNext[] = {0x03, 0x0c, 0x00, 0x04, 0x0f, 0x04, 0x00, 0x01, 0x01, 0x04};
+  const uint8_t vscEv[] = {0x04, 0x0e, 0x04, 0x01, 0x01, 0xfc, 0x00};
+  streamOut.clear();
+  assert(shim.forwardRealRx(part1, sizeof(part1), pushOut) == sizeof(part1));
+  assert(shim.rxFramer.pos == sizeof(part1));
+  assert(shim.enqueueRx(vscEv, sizeof(vscEv)));
+  const size_t stoppedAt = shim.forwardRealRx(restAndNext, sizeof(restAndNext), pushOut);
+  assert(stoppedAt == 3u && shim.rxFramer.pos == 0u);
+  shim.drainRx(pushOut);
+  assert(shim.rxAvailable() == 0u);
+  assert(shim.forwardRealRx(restAndNext + stoppedAt, sizeof(restAndNext) - stoppedAt, pushOut) ==
+         sizeof(restAndNext) - stoppedAt);
+  assert(streamOut.size() == 7u + sizeof(vscEv) + 7u);
+  assert(streamOut[7] == 0x04u && streamOut[11] == 0x01u && streamOut[12] == 0xfcu);
+}
+
 }  // namespace
 
 int main()
@@ -394,6 +630,8 @@ int main()
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
   testHfpScoVscRoutingAndFraming();
-  std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address sanitization, HFP/SCO routing, oversized drop and A2DP MTU PASS");
+  testLeAclPacketBoundarySanitization();
+  testLeEventMaskAndLinkReadySynthesis();
+  std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }

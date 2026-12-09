@@ -120,7 +120,6 @@ static void wakeWorker() {
 extern "C" void erhai_power_pump_sync(const PumpStatus *status, bool recheck, PumpFeed *out) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     *out = {};
-    out->fastChgType = out->realType = -1;
     out->gaugeAgeMs = UINT32_MAX;
     if (!lock) return;
     const uint64_t now = uptimeMs();
@@ -631,8 +630,6 @@ static void feedPump(uint64_t now) {
         const int gauge[] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
         for (int g : gauge) if (session.readAt[g] < at) at = session.readAt[g];
     }
-    feed.fastChgType = has(PbmUsbFastType) ? v[PbmUsbFastType] : -1;
-    feed.realType = has(PbmUsbRealType) ? v[PbmUsbRealType] : -1;
     IOLockLock(runtime.lock);
     const bool changed = feed.want != pumpLink.feed.want;
     pumpLink.feed = feed;

@@ -1,11 +1,11 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PM8550 register model. Board wiring: sm8750-erhai.dts, erhai-v0.12.2.
-#ifndef PIANO_TORCH_FLASH_HW_H
-#define PIANO_TORCH_FLASH_HW_H
+#ifndef SM8750_TORCH_FLASH_HW_H
+#define SM8750_TORCH_FLASH_HW_H
 #include <stdint.h>
 
-namespace pianotorch {
+namespace sm8750torch {
 
 // ---------------------------------------------------------------------------------------------------- where the module is
 #ifdef KERNEL
@@ -58,32 +58,32 @@ constexpr uint8_t kSts2Thermal = kSts2Otst1 | kSts2Otst2 | kSts2BobThermOverload
 constexpr uint8_t kSts2Current = kSts2BclIbat | kSts2BobIlimS1 | kSts2BobIlimS2;
 constexpr uint8_t kSts2Voltage = kSts2VphLow;
 
-// --------------------------------------------------------------------------------------------------------- piano's wiring
-constexpr uint8_t kPianoChannelMask = 0x0f;          // led-sources <1 4> and <2 3>
-constexpr unsigned kPianoChannels = 4;
+// --------------------------------------------------------------------------------------------------------- erhai's wiring
+constexpr uint8_t kSm8750ChannelMask = 0x0f;          // led-sources <1 4> and <2 3>
+constexpr unsigned kSm8750Channels = 4;
 constexpr unsigned kTorchStepUa = 5000;              // with the IRESOLUTION bit set
 constexpr unsigned kFlashStepUa = 12500;             // with the IRESOLUTION bit clear
 constexpr unsigned kUbuntuTorchMaxMa = 1000;          // led-max-microamp 100000 for the lamp (both channels)
 constexpr unsigned kFactoryTorchMaxMa = 1000;         // Two LED pairs, each rated 500 mA in torch mode.
-constexpr unsigned kTorchMinMa = kPianoChannels * kTorchStepUa / 1000;   // 10: one step on each channel
+constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 10: one step on each channel
 
 // The two other channels' bits of a register that holds one bit per channel.
 constexpr uint8_t kPair0Mask = 0x09, kPair1Mask = 0x06;
-constexpr uint8_t kOtherChannelMask = 0x0f & uint8_t(~kPianoChannelMask);
+constexpr uint8_t kOtherChannelMask = 0x0f & uint8_t(~kSm8750ChannelMask);
 
-// ITARGET for a total lamp current split over piano's two channels (Linux's rounding: the per-channel current + 1 uA, divided
+// ITARGET for a total lamp current split over erhai's two channels (Linux's rounding: the per-channel current + 1 uA, divided
 // by the step, minus one; at least 0). 50 mA -> 4 (25 mA a channel), 100 mA -> 9 (50 mA).
 constexpr uint8_t itargetForMa(unsigned totalMa)
 {
-  const unsigned perUa = totalMa * 1000 / kPianoChannels + 1;
+  const unsigned perUa = totalMa * 1000 / kSm8750Channels + 1;
   return perUa > kTorchStepUa ? uint8_t(perUa / kTorchStepUa - 1) : uint8_t(0);
 }
 // The lamp current an ITARGET gives with both channels on (torch steps).
-constexpr unsigned maForItarget(uint8_t itarget) { return (unsigned(itarget & kItargetMask) + 1) * kTorchStepUa / 1000 * kPianoChannels; }
+constexpr unsigned maForItarget(uint8_t itarget) { return (unsigned(itarget & kItargetMask) + 1) * kTorchStepUa / 1000 * kSm8750Channels; }
 // Linux's clamp for a lamp limit: the per-channel limit in torch steps, minus one (9 for 100 mA).
 constexpr uint8_t clampForMa(unsigned totalMa)
 {
-  const unsigned steps = totalMa * 1000 / kPianoChannels / kTorchStepUa;
+  const unsigned steps = totalMa * 1000 / kSm8750Channels / kTorchStepUa;
   return steps ? uint8_t(steps - 1) : uint8_t(0);
 }
 
@@ -136,8 +136,8 @@ inline Faults decodeFaults(uint8_t status1, uint8_t status2, uint8_t status3, ui
   return f;
 }
 
-}  // namespace pianotorch
+}  // namespace sm8750torch
 #endif
 
-static_assert(pianotorch::itargetForMa(400) == 19, "four 100 mA channels");
-static_assert(pianotorch::clampForMa(1000) == 49, "four 250 mA channels");
+static_assert(sm8750torch::itargetForMa(400) == 19, "four 100 mA channels");
+static_assert(sm8750torch::clampForMa(1000) == 49, "four 250 mA channels");

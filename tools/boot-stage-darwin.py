@@ -145,6 +145,9 @@ def main():
     shutil.copyfile(bm_src / "ErhaiBootTerminal.h", unixnu_lib / "ErhaiBootTerminal.h")
     shutil.copyfile(bm_src / "LinuxFdtTransplant.h", unixnu_lib / "LinuxFdtTransplant.h")
     shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")
+    shutil.copyfile(bm_src / "PickerLogic.h", unixnu_lib / "PickerLogic.h")
+    shutil.copyfile(bm_src / "UiPicker.c", unixnu_lib / "UiPicker.c")
+    shutil.copyfile(bm_src / "generated/PickerAssets.h", unixnu_lib / "PickerAssets.h")
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", unixnu_lib / "Checkpoint.h")
 
     rt_dir = board / "RtPropertiesLib"

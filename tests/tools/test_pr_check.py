@@ -491,6 +491,34 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('PianoNew', res.stdout)
             self.assertIn('piano-tool.c', res.stdout)
 
+            # Case 6: net-added legacy class/namespace/JSON descriptor inside non-patch in-tree modules fails,
+            # while `using namespace pianopower;` (external contract import) stays allowed.
+            run_git(repo, 'checkout', '-q', 'main')
+            run_git(repo, 'checkout', '-q', '-b', 'using-ns-ok')
+            (legacy_dir / 'Sm8750Bar.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                'void f() { using namespace pianopower; }\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers/legacy: allow external using namespace import')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            run_git(repo, 'checkout', '-q', 'main')
+            run_git(repo, 'checkout', '-q', '-b', 'bad-in-tree-symbol')
+            (legacy_dir / 'Sm8750Foo.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                'namespace pianofoo { class PianoFoo {}; }\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'drivers/legacy: add legacy class inside promoted module')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL arch ', res.stdout)
+            self.assertIn('Sm8750Foo.cpp', res.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

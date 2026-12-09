@@ -32,7 +32,7 @@ def build(output):
     bundle(info, APP_CONFIG)
     (app / 'Info.plist').write_bytes(plistlib.dumps(info))
     entitlement = output / 'camera-entitlements.plist'
-    entitlement.write_bytes(plistlib.dumps({'com.unixnu.piano-camera.client': True}))
+    entitlement.write_bytes(plistlib.dumps({'org.erhai.camera.client': True}))
     for entry, binary, identifier in [('main', cli, 'org.unixnu.erhai-camera'),
                                       ('App', app / 'MacOS/ErhaiCamera', 'org.unixnu.ErhaiCamera')]:
         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk,

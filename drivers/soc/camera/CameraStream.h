@@ -8,21 +8,21 @@
 #include "CameraSmmu.h"
 #include "CameraTables.h"   // generated from data/camera (tooling/camera/sensor-tables.py header)
 
-namespace pianocamera {
+namespace sm8750camera {
 
 struct StreamOptions {
-  unsigned frames = 2;            // BUF_DONEs to collect (piano-camera-frames, 1..8)
+  unsigned frames = 2;            // BUF_DONEs to collect (sm8750-camera-frames, 1..8)
   bool live = false;              // one private DMA address queued at a time, until the owner cancels
   unsigned liveProbeFrames = 0;   // a bounded live run keeps its frames out of the client ring
   bool liveDiagnostics = false;
   bool full = false;              // full sensor readout instead of binning
-  bool pattern = false;            // the rear's colour bars (piano-camera-pattern; 0: the scene)
-  unsigned timeoutMs = 3000;      // the stream's hard bound from stream-on (piano-camera-timeout-ms, 500..10000)
+  bool pattern = false;            // the rear's colour bars (sm8750-camera-pattern; 0: the scene)
+  unsigned timeoutMs = 3000;      // the stream's hard bound from stream-on (sm8750-camera-timeout-ms, 500..10000)
   unsigned firstFrameMs = 1000, frameMs = 200, pollUs = 100, lateMs = 100;
   unsigned staleUs = 1000;        // a BUF_DONE this soon after stream-on or the previous frame is stale, not a frame (30 fps: 33 ms)
-  unsigned gain = 1024;             // the rear's analogue gain code with its colour bars (32 = 1x; piano-camera-gain)
-  int stopAt = 0;                 // piano-camera-stop: power down after this step (300..331)
-  // The exposure loop (the scene: the front always, the rear without its colour bars; piano-camera-ae=0 leaves it out): from the
+  unsigned gain = 1024;             // the rear's analogue gain code with its colour bars (32 = 1x; sm8750-camera-gain)
+  int stopAt = 0;                 // sm8750-camera-stop: power down after this step (300..331)
+  // The exposure loop (the scene: the front always, the rear without its colour bars; sm8750-camera-ae=0 leaves it out): from the
   // driver's defaults, a sample of every frame after a change, exposure x gain scaled toward aeTarget above black, aeSteps samples
   // at most, aeSettle frames after each change before its sample (the sensors apply a new exposure a frame or two later).
   bool ae = true;
@@ -139,7 +139,7 @@ inline const char *streamFailureName(StreamFailure f)
   case StreamFailure::table: return "a sensor table write failed";
   case StreamFailure::noFrame: return "no frame arrived";
   case StreamFailure::frameTimeout: return "the frames stopped (or the stream's deadline passed)";
-  case StreamFailure::stopped: return "stopped (piano-camera-stop)";
+  case StreamFailure::stopped: return "stopped (sm8750-camera-stop)";
   case StreamFailure::guard: return "the write master changed the DMA guard";
   }
   return "?";
@@ -283,7 +283,7 @@ inline bool frameLayout(uint32_t width, uint32_t height, FrameLayout &layout)
 struct PairLayout {
   uint32_t payload = 0, second = 0, arena = 0;
 };
-constexpr uint32_t kLiveArenaCap = 16u << 20;   // PianoCamera.cpp: the early DMA reserve (kRawCap)
+constexpr uint32_t kLiveArenaCap = 16u << 20;   // Sm8750Camera.cpp: the early DMA reserve (kRawCap)
 inline bool pairLayout(uint32_t width, uint32_t height, PairLayout &p)
 {
   p = {};
@@ -966,7 +966,7 @@ class Stream {
     r_.gain = 1024;
     r_.readBack = true;
     if (stopHere(kStepL3Sensor2)) {
-      ops.note("stopped before stream-on (piano-camera-stop=%d): the tables and controls written, the stream-on table not", opt.stopAt);
+      ops.note("stopped before stream-on (sm8750-camera-stop=%d): the tables and controls written, the stream-on table not", opt.stopAt);
       return false;
     }
     // What CSID-lite0 holds before any frame (a BUF_DONE or error set now is not the sensor's), logged and cleared, so the stream
@@ -1604,4 +1604,4 @@ class Stream {
   unsigned sofLogged_ = 0, eofLogged_ = 0;
 };
 
-}  // namespace pianocamera
+}  // namespace sm8750camera

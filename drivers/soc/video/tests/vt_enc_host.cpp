@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+// Host ASan+UBSan unit tests for VideoToolbox paravirtualized H.264 encoder protocol:
+//   - encs / esup / Epba / Efds / Eemt wire builders & 16 KiB fragmentation
+//   - bplist00 PlistView (bool/int/IEEE-754 float&double/string/array/dict)
+//   - EncSettings compression property mapping & AutoLevel calculation
+//   - Annex-B -> AVCC conversion & avcC cross-checked by Sm8750VideoAVC.h
+//   - sbuf (=sbf) serialization cross-checked by Sm8750VideoVTContract.h
+//   - NV12 (420v / 420f) IOSurface -> HFI RAW active-plane copy
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+#include "vt/Sm8750VideoVTEncoder.h"
+#include "vt/Sm8750VideoAVC.h"
+#include "vt/Sm8750VideoHEVC.h"
+#include "vt/Sm8750VideoCodec.h"
+#include "vt/Sm8750VideoVTContract.h"
+#include "HEVCFixture.h"
+
+using namespace vtwire;
+using namespace sm8750video;
+using namespace sm8750video::vtenc;
+
+namespace {
+
+// Helper to craft a single-object bplist00 real (float32 or float64) for PlistView tests.
+std::vector<uint8_t> makeRealPlist(uint64_t ieeeBits, bool isDouble)
+{
+  std::vector<uint8_t> b;
+  const char hdr[8] = {'b','p','l','i','s','t','0','0'};
+  b.insert(b.end(), hdr, hdr + 8);
+  b.push_back(isDouble ? 0x23 : 0x22);
+  const unsigned nbytes = isDouble ? 8 : 4;
+  for (int i = int(nbytes) - 1; i >= 0; --i) b.push_back(uint8_t((ieeeBits >> (i * 8)) & 0xff));
+  const uint32_t tbl = uint32_t(b.size());
+  b.push_back(8); // offset of object 0
+  uint8_t trailer[32] = {};
+  trailer[6] = 1; // offsetSize
+  trailer[7] = 1; // refSize
+  put64(trailer + 8, 1);
+  put64(trailer + 16, 0);
+  put64(trailer + 24, tbl);
+  b.insert(b.end(), trailer, trailer + 32);
+  return b;
+}
+
+void testInventoryAndProperties()
+{
+  // 1. encs inventory entry matches macOS 27.3 format (VTCodecType is integer 'avc1').
+  {
+    Plist p;
+    const int entry = inventoryEntry(p);
+    const int arr = p.array(&entry, 1);
+    uint8_t buf[1024];
+    const uint32_t len = p.write(arr, buf, sizeof buf);
+    assert(len > 40);
+    PlistView pv;
+    assert(pv.parse(buf, len));
+    uint64_t refs[2] = {};
+    uint32_t cnt = 0;
+    assert(pv.arrayItems(pv.topObject, refs, 2, cnt) && cnt == 1);
+    bool sawId = false, sawType = false, sawRating = false, sawName = false;
+    assert(pv.forEachDict(refs[0], [&](const char *k, uint64_t vr) {
+      if (!strcmp(k, "CMClassImplementationID")) {
+        char s[64]; assert(pv.asString(vr, s, sizeof s) && !strcmp(s, kAvcEncoderId));
+        sawId = true;
+      } else if (!strcmp(k, "VTCodecType")) {
+        int64_t v = 0; assert(pv.asInt(vr, v) && uint32_t(v) == cc("avc1"));
+        sawType = true;
+      } else if (!strcmp(k, "VTRating")) {
+        int64_t v = 0; assert(pv.asInt(vr, v) && v == 400);
+        sawRating = true;
+      } else if (!strcmp(k, "VTCodecName")) {
+        char s[32]; assert(pv.asString(vr, s, sizeof s) && !strcmp(s, "H.264"));
+        sawName = true;
+      }
+      return true;
+    }));
+    assert(sawId && sawType && sawRating && sawName);
+  }
+
+  // 2. esup supported property dictionary builds cleanly inside Plist limits.
+  {
+    Plist p;
+    const int sup = supportedProperties(p);
+    assert(p.ok());
+    uint8_t buf[2048];
+    const uint32_t len = p.write(sup, buf, sizeof buf);
+    assert(len > 100);
+    PlistView pv;
+    assert(pv.parse(buf, len));
+    unsigned props = 0;
+    assert(pv.forEachDict(pv.topObject, [&](const char *, uint64_t) { ++props; return true; }));
+    assert(props == 18);
+  }
+
+  // 3. Epba source pixel buffer attributes declare both 420v and 420f.
+  {
+    Plist p;
+    const int pba = pixelBufferAttributes(p, 1920, 1080);
+    uint8_t buf[512];
+    const uint32_t len = p.write(pba, buf, sizeof buf);
+    assert(len > 40);
+    PlistView pv;
+    assert(pv.parse(buf, len));
+    bool sawFmts = false;
+    assert(pv.forEachDict(pv.topObject, [&](const char *k, uint64_t vr) {
+      if (!strcmp(k, "PixelFormatType")) {
+        uint64_t refs[4] = {}; uint32_t cnt = 0;
+        assert(pv.arrayItems(vr, refs, 4, cnt) && cnt == 2);
+        int64_t f0 = 0, f1 = 0;
+        assert(pv.asInt(refs[0], f0) && pv.asInt(refs[1], f1));
+        assert(uint32_t(f0) == cc("420v") && uint32_t(f1) == cc("420f"));
+        sawFmts = true;
+      }
+      return true;
+    }));
+    assert(sawFmts);
+  }
+
+  // 4. EncSettings property parsing (including IEEE-754 float/double Quality & AutoLevel).
+  {
+    for (bool realTime : {false, true}) {
+      for (bool speed : {false, true}) {
+        EncSettings vga;
+        vga.width = 640; vga.height = 480; vga.fps = 30;
+        vga.averageBitRate = 6000000;
+        vga.realTime = realTime; vga.prioritizeSpeed = speed;
+        const auto vbr = vga.toHfiParams();
+        assert(vbr.rateControl == 0 && !vbr.stage1 && vbr.level == 9 && vbr.bitrate == 6000000);
+        vga.averageBitRate = 0; vga.qualityMilli = 750;
+        const auto cq = vga.toHfiParams();
+        assert(cq.rateControl == 2 && cq.stage1 == (realTime || speed));
+        vga.constantBitRate = 6000000;
+        const auto cbr = vga.toHfiParams();
+        assert(cbr.rateControl == 1 && cbr.stage1);
+      }
+    }
+    EncSettings st;
+    st.width = 3840; st.height = 2160; st.fps = 60;
+    assert(st.toHfiParams().level == 16); // Level 5.2 for 4K60
+    st.fps = 30;
+    assert(st.toHfiParams().level == 15); // Level 5.1 for 4K30
+    st.width = 1920; st.height = 1080; st.fps = 60;
+    assert(st.toHfiParams().level == 13); // Level 4.2 for 1080p60
+
+    // Set Quality = 0.75 (IEEE-754 double 0x3fe8000000000000) and float32 0.5 (0x3f000000).
+    auto q75 = makeRealPlist(0x3fe8000000000000ull, true);
+    PlistView pv;
+    assert(pv.parse(q75.data(), uint32_t(q75.size())));
+    assert(st.applyProperty("Quality", pv, pv.topObject) == 0);
+    assert(st.qualityMilli == 750);
+    auto hp = st.toHfiParams();
+    assert(hp.rateControl == 2 && hp.qpValid && hp.minQp < hp.maxQp);
+
+    auto q50 = makeRealPlist(0x3f000000u, false);
+    assert(pv.parse(q50.data(), uint32_t(q50.size())));
+    assert(st.applyProperty("Quality", pv, pv.topObject) == 0);
+    assert(st.qualityMilli == 500);
+
+    // Set ConstantBitRate -> RC=1, stage1=true.
+    Plist p;
+    const int br = p.integer(6000000);
+    uint8_t buf[256];
+    uint32_t len = p.write(br, buf, sizeof buf);
+    assert(pv.parse(buf, len));
+    assert(st.applyProperty("ConstantBitRate", pv, pv.topObject) == 0);
+    hp = st.toHfiParams();
+    assert(hp.rateControl == 1 && hp.stage1 && hp.bitrate == 6000000u && hp.peakBitrate == 6000000u);
+
+    // AllowFrameReordering=true is accepted and clamped to false on readback.
+    Plist pb; const int tNode = pb.boolean(true);
+    len = pb.write(tNode, buf, sizeof buf);
+    assert(pv.parse(buf, len));
+    assert(st.applyProperty("AllowFrameReordering", pv, pv.topObject) == 0);
+    Plist ro; int roVal = -1;
+    assert(st.copyProperty("AllowFrameReordering", true, ro, roVal) == 0);
+    len = ro.write(roVal, buf, sizeof buf);
+    assert(pv.parse(buf, len));
+    bool bOut = true;
+    assert(pv.asBool(pv.topObject, bOut) && !bOut);
+
+    // Unknown property returns kVTPropertyNotSupportedErr (-12900).
+    assert(st.applyProperty("NonExistentProperty", pv, pv.topObject) == -12900);
+
+    // ProfileLevel lock once esta/session starts returns kVTPropertyReadOnlyErr (-12901).
+    {
+      Plist pp;
+      const int pl = pp.string("H264_Main_AutoLevel");
+      len = pp.write(pl, buf, sizeof buf);
+      assert(pv.parse(buf, len));
+      assert(st.applyProperty("ProfileLevel", pv, pv.topObject, true) == -12901);
+      assert(st.applyProperty("ProfileLevel", pv, pv.topObject, false) == 0);
+      assert(st.hfiProfile == 2);
+    }
+
+    // packedColorInfo maps PQ (16), HLG (18), and fullRange bit 25.
+    {
+      EncSettings cs;
+      assert(cs.packedColorInfo(false) == 0x14000003u);
+      assert((cs.packedColorInfo(true) & (1u << 25)) != 0);
+      cs.hasColorPrimaries = true; strcpy(cs.colorPrimaries, "ITU_R_2020");
+      cs.hasTransfer = true; strcpy(cs.transferFunction, "SMPTE_ST_2084_PQ");
+      cs.hasMatrix = true; strcpy(cs.ycbcrMatrix, "ITU_R_2020");
+      const uint32_t pqLim = cs.packedColorInfo(false);
+      assert(((pqLim >> 16) & 0xffu) == 9 && ((pqLim >> 8) & 0xffu) == 16 && (pqLim & 0xffu) == 9);
+      assert((pqLim & (1u << 24)) != 0 && (pqLim & (1u << 25)) == 0);
+      const uint32_t pqFull = cs.packedColorInfo(true);
+      assert((pqFull & (1u << 25)) != 0);
+
+      strcpy(cs.transferFunction, "ITU_R_2100_HLG");
+      const uint32_t hlg = cs.packedColorInfo(false);
+      assert(((hlg >> 8) & 0xffu) == 18);
+    }
+
+    // copyProperty covers every esup property cleanly (-12900 when unset, round-trip when set).
+    {
+      EncSettings cp;
+      Plist out;
+      int node = -1;
+      assert(cp.copyProperty("DataRateLimits", false, out, node) == -12900);
+      assert(cp.copyProperty("Quality", false, out, node) == -12900);
+      assert(cp.copyProperty("ColorPrimaries", false, out, node) == -12900);
+      assert(cp.copyProperty("TransferFunction", false, out, node) == -12900);
+      assert(cp.copyProperty("YCbCrMatrix", false, out, node) == -12900);
+
+      Plist ap;
+      const int drItems[2] = {ap.integer(2500000), ap.realBits(0x3ff0000000000000ull)};
+      uint8_t abuf[512];
+      uint32_t alen = ap.write(ap.array(drItems, 2), abuf, sizeof abuf);
+      assert(pv.parse(abuf, alen) && cp.applyProperty("DataRateLimits", pv, pv.topObject) == 0);
+      assert(pv.parse(q75.data(), uint32_t(q75.size())) && cp.applyProperty("Quality", pv, pv.topObject) == 0);
+      Plist mkd; alen = mkd.write(mkd.realBits(0x4004000000000000ull), abuf, sizeof abuf); // 2.5 s
+      assert(pv.parse(abuf, alen) && cp.applyProperty("MaxKeyFrameIntervalDuration", pv, pv.topObject) == 0);
+      Plist mfd; alen = mfd.write(mfd.integer(3), abuf, sizeof abuf);
+      assert(pv.parse(abuf, alen) && cp.applyProperty("MaxFrameDelayCount", pv, pv.topObject) == 0);
+      Plist ps; alen = ps.write(ps.boolean(true), abuf, sizeof abuf);
+      assert(pv.parse(abuf, alen) && cp.applyProperty("PrioritizeEncodingSpeedOverQuality", pv, pv.topObject) == 0);
+      Plist cpr; alen = cpr.write(cpr.string("ITU_R_2020"), abuf, sizeof abuf);
+      assert(pv.parse(abuf, alen) && cp.applyProperty("ColorPrimaries", pv, pv.topObject) == 0);
+      Plist xfr; alen = xfr.write(xfr.string("SMPTE_ST_2084_PQ"), abuf, sizeof abuf);
+      assert(pv.parse(abuf, alen) && cp.applyProperty("TransferFunction", pv, pv.topObject) == 0);
+      Plist mat; alen = mat.write(mat.string("ITU_R_2020"), abuf, sizeof abuf);
+      assert(pv.parse(abuf, alen) && cp.applyProperty("YCbCrMatrix", pv, pv.topObject) == 0);
+
+      auto readBack = [&](const char *k, std::vector<uint8_t> &rawOut) -> PlistView {
+        Plist out;
+        node = -1;
+        assert(cp.copyProperty(k, true, out, node) == 0);
+        rawOut.resize(512);
+        const uint32_t ol = out.write(node, rawOut.data(), uint32_t(rawOut.size()));
+        assert(ol > 0);
+        rawOut.resize(ol);
+        PlistView res;
+        assert(res.parse(rawOut.data(), ol));
+        return res;
+      };
+      {
+        std::vector<uint8_t> tmp;
+        auto rv = readBack("DataRateLimits", tmp);
+        uint64_t refs[2] = {}; uint32_t cnt = 0;
+        int64_t bytes = 0, ms = 0;
+        assert(rv.arrayItems(rv.topObject, refs, 2, cnt) && cnt == 2);
+        assert(rv.asInt(refs[0], bytes) && bytes == 2500000);
+        assert(rv.asNumberScaled(refs[1], 1000, ms) && ms == 1000);
+      }
+      {
+        std::vector<uint8_t> tmp;
+        auto rv = readBack("Quality", tmp);
+        int64_t qv = 0;
+        assert(rv.asNumberScaled(rv.topObject, 1000, qv) && qv == 750);
+      }
+      {
+        std::vector<uint8_t> tmp;
+        auto rv = readBack("MaxKeyFrameIntervalDuration", tmp);
+        int64_t dv = 0;
+        assert(rv.asNumberScaled(rv.topObject, 1000, dv) && dv == 2500);
+      }
+      {
+        std::vector<uint8_t> tmp;
+        auto rv = readBack("MaxFrameDelayCount", tmp);
+        int64_t iv = 0;
+        assert(rv.asInt(rv.topObject, iv) && iv == 3);
+      }
+      {
+        std::vector<uint8_t> tmp;
+        auto rv = readBack("PrioritizeEncodingSpeedOverQuality", tmp);
+        bool bv = false;
+        assert(rv.asBool(rv.topObject, bv) && bv);
+      }
+      {
+        char sbuf[64] = {};
+        std::vector<uint8_t> tmp1, tmp2, tmp3;
+        auto rv1 = readBack("ColorPrimaries", tmp1);
+        assert(rv1.asString(rv1.topObject, sbuf, sizeof sbuf) && !strcmp(sbuf, "ITU_R_2020"));
+        auto rv2 = readBack("TransferFunction", tmp2);
+        assert(rv2.asString(rv2.topObject, sbuf, sizeof sbuf) && !strcmp(sbuf, "SMPTE_ST_2084_PQ"));
+        auto rv3 = readBack("YCbCrMatrix", tmp3);
+        assert(rv3.asString(rv3.topObject, sbuf, sizeof sbuf) && !strcmp(sbuf, "ITU_R_2020"));
+      }
+    }
+  }
+  std::printf("vt_enc_host: inventory, esup, Epba & EncSettings PASS\n");
+}
+
+void testAnnexBAndAvccAndSbuf()
+{
+  // Real Baseline 320x240 SPS/PPS + IDR from VideoFixture.h (known valid for Sm8750VideoAVC.h!).
+  // Use the exact H.264 320x240 Baseline SPS/PPS and IDR slice from session::kAccessUnit.
+  const uint8_t *fix = session::kAccessUnit;
+  const uint32_t fixLen = sizeof(session::kAccessUnit);
+
+  // Build an Annex-B bitstream mixing 4-byte & 3-byte start codes, AUD, Filler, SPS, PPS, SEI, and IDR.
+  std::vector<uint8_t> annexb;
+  auto pushBytes = [&](std::initializer_list<uint8_t> bs) { annexb.insert(annexb.end(), bs); };
+  // AUD (type 9) with 4-byte start code -> must be stripped
+  pushBytes({0, 0, 0, 1, 0x09, 0x10});
+  // SPS + PPS + IDR from fixture (already 4-byte Annex-B!)
+  annexb.insert(annexb.end(), fix, fix + fixLen);
+  // Filler (type 12) with 3-byte start code -> must be stripped
+  pushBytes({0, 0, 1, 0x0c, 0xff, 0xff, 0x80, 0x00});
+
+  AvcParamSets ps;
+  uint8_t avcc[4096];
+  uint32_t avccLen = 0;
+  bool isSync = false, psUpdated = false;
+  assert(convertAnnexBToAvcc(annexb.data(), uint32_t(annexb.size()), avcc, sizeof avcc, avccLen, ps, isSync, psUpdated));
+  assert(isSync && psUpdated && ps.valid());
+
+  // Build avcC and cross-verify against Sm8750VideoAVC.h::config() and ::accessUnit()!
+  uint8_t avcC[kMaxAvcC];
+  const uint32_t avcCLen = buildAvcC(ps, avcC, sizeof avcC);
+  assert(avcCLen > 11);
+  codec::Config decodedCfg;
+  assert(codec::parseAvc(avcC, avcCLen, decodedCfg));
+  assert(decodedCfg.s.width == 320 && decodedCfg.s.height == 240);
+  codec::Picture pic;
+  assert(codec::accessUnit(avcc, avccLen, decodedCfg, &pic));
+  assert(pic.idr);
+
+  // Serialize IDR =sbf (with fdsc) and cross-verify against Sm8750VideoVTContract.h!
+  EncSettings settings;
+  settings.width = 320; settings.height = 240;
+  const Time pts{0, 90000, 1, 0}, dur{3000, 90000, 1, 0};
+  uint8_t sbuf[4096];
+  const uint32_t sbufLen = serializeSampleBuffer(
+    avcc, avccLen, avcC, avcCLen, 320, 240, pts, dur, true, true, &settings, sbuf, sizeof sbuf);
+  assert(sbufLen > avccLen);
+
+  Atom sbufAtom, fdscAtom, saryAtom, arayAtom, dictAtom, attVal;
+  assert(vtcontract::unique(sbuf, sbufLen, cc("sbuf"), sbufAtom));
+  assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("fdsc"), fdscAtom));
+  // Sm8750VideoVTContract::sampleFormat validates mdia/codc/vdim/extn/dict/idxk(49)/idxk(105)/avcC!
+  assert(vtcontract::sampleFormat(fdscAtom, decodedCfg));
+  // Verify sary -> aray -> dict -> idxk(4) DependsOnOthers = false.
+  assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("sary"), saryAtom));
+  assert(vtcontract::unique(saryAtom.body, saryAtom.size, cc("aray"), arayAtom));
+  assert(vtcontract::unique(arayAtom.body, arayAtom.size, cc("dict"), dictAtom));
+  assert(vtcontract::dictionaryEntry(dictAtom.body, dictAtom.size, 4, "DependsOnOthers", attVal));
+  assert(attVal.type == cc("bulv"));
+  PlistView bp;
+  bool dep = true;
+  assert(bp.parse(attVal.body, attVal.size) && bp.asBool(bp.topObject, dep) && !dep);
+
+  // Also test non-keyframe P-frame sary: NotSync(0)=true & DependsOnOthers(4)=true.
+  const uint8_t pSliceAnnexB[] = {0, 0, 1, 0x41, 0x9a, 0x24, 0x00, 0x80};
+  uint32_t pLen = 0;
+  bool pSync = true, pUpd = true;
+  assert(convertAnnexBToAvcc(pSliceAnnexB, sizeof pSliceAnnexB, avcc, sizeof avcc, pLen, ps, pSync, pUpd));
+  assert(!pSync && !pUpd && pLen == 9);
+  const uint32_t pSbufLen = serializeSampleBuffer(
+    avcc, pLen, avcC, avcCLen, 320, 240, Time{3000, 90000, 1, 0}, dur, false, false, nullptr, sbuf, sizeof sbuf);
+  assert(pSbufLen > pLen);
+  assert(vtcontract::unique(sbuf, pSbufLen, cc("sbuf"), sbufAtom));
+  assert(!find(sbufAtom.body, sbufAtom.size, cc("fdsc"), fdscAtom));
+  assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("sary"), saryAtom));
+  assert(vtcontract::unique(saryAtom.body, saryAtom.size, cc("aray"), arayAtom));
+  assert(vtcontract::unique(arayAtom.body, arayAtom.size, cc("dict"), dictAtom));
+  assert(vtcontract::dictionaryEntry(dictAtom.body, dictAtom.size, 0, "NotSync", attVal));
+  bool notSync = false;
+  assert(bp.parse(attVal.body, attVal.size) && bp.asBool(bp.topObject, notSync) && notSync);
+  assert(vtcontract::dictionaryEntry(dictAtom.body, dictAtom.size, 4, "DependsOnOthers", attVal));
+  assert(bp.parse(attVal.body, attVal.size) && bp.asBool(bp.topObject, dep) && dep);
+
+  // Reject malformed Annex-B (forbidden bit set, truncated, no start code, zero capacity).
+  const uint8_t badForbidden[] = {0, 0, 0, 1, 0xe5, 0x00};
+  assert(!convertAnnexBToAvcc(badForbidden, sizeof badForbidden, avcc, sizeof avcc, pLen, ps, pSync, pUpd));
+  const uint8_t noStart[] = {0x11, 0x22, 0x33, 0x44, 0x55};
+  assert(!convertAnnexBToAvcc(noStart, sizeof noStart, avcc, sizeof avcc, pLen, ps, pSync, pUpd));
+  assert(!convertAnnexBToAvcc(annexb.data(), uint32_t(annexb.size()), avcc, 4, pLen, ps, pSync, pUpd));
+
+  std::printf("vt_enc_host: Annex-B -> AVCC, avcC & sbuf PASS\n");
+}
+
+void testHevcSettingsAnnexBHvcCAndSbuf()
+{
+  // 1. HEVC encs inventory entry ('hvc1', "HEVC", VTRating=400).
+  {
+    Plist p;
+    const int entry = inventoryEntry(p, true);
+    uint8_t buf[512];
+    const uint32_t n = p.write(entry, buf, sizeof buf);
+    assert(n > 0);
+    PlistView pv;
+    assert(pv.parse(buf, n));
+    bool sawId = false, sawCodec = false, sawName = false, sawRating = false;
+    assert(pv.forEachDict(pv.topObject, [&](const char *k, uint64_t v) {
+      char s[96] = {};
+      int64_t iv = 0;
+      if (!strcmp(k, "CMClassImplementationID") && pv.asString(v, s, sizeof s) && !strcmp(s, kHevcEncoderId)) sawId = true;
+      if (!strcmp(k, "VTCodecName") && pv.asString(v, s, sizeof s) && !strcmp(s, "HEVC")) sawName = true;
+      if (!strcmp(k, "VTCodecType") && pv.asInt(v, iv) && uint32_t(iv) == cc("hvc1")) sawCodec = true;
+      if (!strcmp(k, "VTRating") && pv.asInt(v, iv) && iv == 400) sawRating = true;
+      return true;
+    }));
+    assert(sawId && sawCodec && sawName && sawRating);
+  }
+
+  // 2. HEVC settings & auto-level matching Sm8750VideoHEVC.h level().
+  {
+    EncSettings st;
+    st.configureCodec(true);
+    st.width = 3840; st.height = 2160; st.fps = 60;
+    auto hp = st.toHfiParams();
+    assert(hp.hevc && hp.profile == 0 && hp.tier == 0 && hp.level == sm8750video::hevc::level(153));
+    assert(EncSettings::autoHevcLevel(1280, 720, 30) == sm8750video::hevc::level(93));
+    assert(EncSettings::autoHevcLevel(1920, 1080, 30) == sm8750video::hevc::level(120));
+    assert(EncSettings::autoHevcLevel(1920, 1080, 60) == sm8750video::hevc::level(123));
+    assert(EncSettings::autoHevcLevel(3840, 2160, 30) == sm8750video::hevc::level(150));
+
+    auto setStr = [&](const char *k, const char *val) {
+      Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);
+      PlistView pv; assert(pv.parse(b, n));
+      return st.applyProperty(k, pv, pv.topObject);
+    };
+    assert(setStr("H264EntropyMode", "CABAC") == -12900);
+    assert(setStr("ProfileLevel", "HEVC_Main12_AutoLevel") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main10_5_1") == 0);
+    assert(st.bitDepth == 10 && st.toHfiParams().profile == 2 && st.toHfiParams().bitDepth == 10 &&
+           st.toHfiParams().level == sm8750video::hevc::level(153));
+    assert(setStr("ProfileLevel", "HEVC_Main_4_1") == 0);
+    assert(st.bitDepth == 8 && st.toHfiParams().profile == 0 && st.toHfiParams().level == sm8750video::hevc::level(123));
+    Plist cp; int outNode = -1;
+    assert(st.copyProperty("H264EntropyMode", true, cp, outNode) == -12900);
+
+    // Verify Epba pixel formats: H.264 exposes 420v/420f (128 B stride);
+    // HEVC exposes 420v/420f + x420/xf20 (256 B stride) so 8-bit and Main10 profiles set post-Create both work.
+    for (bool hevcMode : {false, true}) {
+      Plist ep; uint8_t eb[512];
+      const uint32_t en = ep.write(pixelBufferAttributes(ep, 1920, 1080, hevcMode), eb, sizeof eb);
+      PlistView epv; assert(epv.parse(eb, en));
+      bool sawX420 = false, sawXf20 = false, saw420v = false, saw420f = false;
+      int64_t alignVal = 0;
+      assert(epv.forEachDict(epv.topObject, [&](const char *k, uint64_t v) {
+        if (!strcmp(k, "PixelFormatType")) {
+          uint64_t refs[4] = {}; uint32_t cnt = 0;
+          assert(epv.arrayItems(v, refs, 4, cnt) && cnt == (hevcMode ? 4u : 2u));
+          for (uint32_t i = 0; i < cnt; ++i) {
+            int64_t f = 0; assert(epv.asInt(refs[i], f));
+            if (uint32_t(f) == cc("x420")) sawX420 = true;
+            if (uint32_t(f) == cc("xf20")) sawXf20 = true;
+            if (uint32_t(f) == cc("420v")) saw420v = true;
+            if (uint32_t(f) == cc("420f")) saw420f = true;
+          }
+        }
+        if (!strcmp(k, "BytesPerRowAlignment")) assert(epv.asInt(v, alignVal));
+        return true;
+      }));
+      assert(alignVal == (hevcMode ? 256 : 128));
+      assert(saw420v && saw420f);
+      if (hevcMode) assert(sawX420 && sawXf20);
+      else          assert(!sawX420 && !sawXf20);
+    }
+
+    // ProfileLevel mutation from HEVC_Main_4_1 -> HEVC_Main10_AutoLevel once locked returns -12901.
+    {
+      Plist p; uint8_t b[256];
+      const uint32_t n = p.write(p.string("HEVC_Main10_AutoLevel"), b, sizeof b);
+      PlistView pv; assert(pv.parse(b, n));
+      assert(st.applyProperty("ProfileLevel", pv, pv.topObject, true) == -12901);
+      assert(st.bitDepth == 8 && st.toHfiParams().bitDepth == 8);
+    }
+  }
+
+  // 3. Real HEVC Annex-B (AUD + VPS + SPS + PPS + Filler + IDR_W_RADL) -> HVCC + hvcC,
+  //    reverse-verified through Sm8750VideoHEVC.h::config() & accessUnit() AND vtcontract::sampleFormat()!
+  {
+    hevcfixture::Fixture fx(8, true, 1920, 1080, 120);
+    const auto idrSlice = fx.slice(19, 2); // IDR_W_RADL
+    const auto pSlice = fx.slice(1, 1);    // TRAIL_R
+    const auto craSlice = fx.slice(21, 2); // CRA_NUT
+
+    std::vector<uint8_t> annexb;
+    auto putSc = [&](const uint8_t *nal, size_t len) {
+      annexb.insert(annexb.end(), {0, 0, 0, 1});
+      annexb.insert(annexb.end(), nal, nal + len);
+    };
+    const uint8_t aud[] = {0x46, 0x01, 0x10};    // AUD (type 35) -> must be dropped
+    const uint8_t filler[] = {0x4c, 0x01, 0xff}; // FD (type 38) -> must be dropped
+    putSc(aud, sizeof aud);
+    putSc(fx.vps.data(), fx.vps.size());
+    putSc(fx.sps.data(), fx.sps.size());
+    putSc(fx.pps.data(), fx.pps.size());
+    putSc(filler, sizeof filler);
+    putSc(idrSlice.data(), idrSlice.size());
+
+    HevcParamSets ps;
+    uint8_t hvcc[4096];
+    uint32_t hvccLen = 0;
+    bool isSync = false, psUpd = false;
+    assert(convertHevcAnnexBToHvcc(annexb.data(), uint32_t(annexb.size()),
+                                   hvcc, sizeof hvcc, hvccLen, ps, isSync, psUpd));
+    assert(isSync && psUpd && ps.valid());
+    hevcfixture::Bytes expectedHvcc;
+    hevcfixture::append(expectedHvcc, idrSlice);
+    assert(hvccLen == expectedHvcc.size() && memcmp(hvcc, expectedHvcc.data(), hvccLen) == 0);
+
+    uint8_t hvcC[kMaxHvcC];
+    const uint32_t hvcCLen = buildHvcC(ps, hvcC, sizeof hvcC);
+    assert(hvcCLen == fx.hvcc.size());
+    assert(memcmp(hvcC, fx.hvcc.data(), hvcCLen) == 0);
+
+    // Reverse-validate through existing Sm8750VideoHEVC.h admission parser!
+    sm8750video::hevc::Config cfg;
+    assert(sm8750video::hevc::config(hvcC, hvcCLen, cfg));
+    assert(cfg.s.width == 1920 && cfg.s.height == 1080 && cfg.s.depth == 8);
+    assert(cfg.hfiProfile() == 0 && cfg.hfiTier() == 0 && cfg.hfiLevel() == 5);
+    sm8750video::hevc::Picture pic;
+    assert(sm8750video::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
+
+    // Serialize HEVC IDR sbuf and reverse-validate through vtcontract::sampleFormat()!
+    codec::Config decodedCfg;
+    assert(codec::parseHevc(hvcC, hvcCLen, decodedCfg));
+    Time pts{0, 90000, 1, 0}, dur{3000, 90000, 1, 0};
+    uint8_t sbuf[4096];
+    const uint32_t sbufLen = serializeSampleBuffer(
+      hvcc, hvccLen, hvcC, hvcCLen, 1920, 1080, pts, dur, true, true, nullptr, sbuf, sizeof sbuf, true);
+    assert(sbufLen > 0);
+    Atom sbufAtom, fdscAtom;
+    assert(vtcontract::unique(sbuf, sbufLen, cc("sbuf"), sbufAtom));
+    assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("fdsc"), fdscAtom));
+    assert(vtcontract::sampleFormat(fdscAtom, decodedCfg));
+
+    // Verify TRAIL_R P-frame is non-sync and CRA_NUT is sync.
+    std::vector<uint8_t> pAnnex{0, 0, 0, 1};
+    pAnnex.insert(pAnnex.end(), pSlice.begin(), pSlice.end());
+    uint32_t pLen = 0; bool pSync = true, pUpd = true;
+    assert(convertHevcAnnexBToHvcc(pAnnex.data(), uint32_t(pAnnex.size()),
+                                   hvcc, sizeof hvcc, pLen, ps, pSync, pUpd));
+    assert(!pSync && !pUpd);
+    assert(sm8750video::hevc::accessUnit(hvcc, pLen, cfg, &pic) && !pic.idr);
+
+    std::vector<uint8_t> craAnnex{0, 0, 0, 1};
+    craAnnex.insert(craAnnex.end(), craSlice.begin(), craSlice.end());
+    bool craSync = false, craUpd = false;
+    assert(convertHevcAnnexBToHvcc(craAnnex.data(), uint32_t(craAnnex.size()),
+                                   hvcc, sizeof hvcc, pLen, ps, craSync, craUpd));
+    assert(craSync);
+
+    // Verify HEVC Efds message carries ,cod='hvc1' and valid ,ext plist.
+    const uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    EncSettings st; st.configureCodec(true);
+    uint8_t efds[1536];
+    auto efdsP = std::make_unique<Plist>();
+    const uint32_t efdsLen = buildEfdsMessage(*efdsP, sessUuid, 202, 1920, 1080, hvcC, hvcCLen, st, efds, sizeof efds, true);
+    assert(efdsLen > HeaderBytes && vtcontract::message(efds, efdsLen));
+    int32_t cod = 0;
+    assert(paramS32(efds, efdsLen, cc(",cod"), cod) && uint32_t(cod) == cc("hvc1"));
+  }
+
+  // 4. Real HEVC 10-bit Main10 Annex-B -> HVCC + 10-bit hvcC, reverse-verified by Sm8750VideoHEVC.h!
+  {
+    hevcfixture::Fixture fx10(10, true, 3840, 2160, 153);
+    const auto idr10 = fx10.slice(19, 2);
+    std::vector<uint8_t> annexb;
+    auto putSc = [&](const std::vector<uint8_t> &n) {
+      annexb.insert(annexb.end(), {0, 0, 0, 1});
+      annexb.insert(annexb.end(), n.begin(), n.end());
+    };
+    putSc(fx10.vps); putSc(fx10.sps); putSc(fx10.pps); putSc(idr10);
+
+    HevcParamSets ps; uint8_t hvcc[4096]; uint32_t hvccLen = 0; bool isSync = false, psUpd = false;
+    assert(convertHevcAnnexBToHvcc(annexb.data(), uint32_t(annexb.size()), hvcc, sizeof hvcc, hvccLen, ps, isSync, psUpd));
+    assert(isSync && psUpd && ps.valid());
+    uint8_t hvcC[kMaxHvcC];
+    const uint32_t hvcCLen = buildHvcC(ps, hvcC, sizeof hvcC);
+    assert(hvcCLen == fx10.hvcc.size() && memcmp(hvcC, fx10.hvcc.data(), hvcCLen) == 0);
+    assert((hvcC[1] & 31) == 2 && (hvcC[17] & 7) == 2 && (hvcC[18] & 7) == 2); // Main10 + 10-bit luma/chroma
+
+    sm8750video::hevc::Config cfg;
+    assert(sm8750video::hevc::config(hvcC, hvcCLen, cfg));
+    assert(cfg.s.depth == 10 && cfg.hfiProfile() == 2 && cfg.hfiLevel() == 8 && cfg.s.width == 3840 && cfg.s.height == 2160);
+    sm8750video::hevc::Picture pic;
+    assert(sm8750video::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
+  }
+  std::printf("vt_enc_host: HEVC 8+10-bit encs, settings, Annex-B -> HVCC/hvcC (Sm8750VideoHEVC.h) & sbuf PASS\n");
+}
+
+void testEfdsAndEemtFragmentation()
+{
+  const uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+  const uint8_t inUuid[16] = {0xaa,0xbb,0xcc,1,2,3,4,5,6,7,8,9,10,11,12,13};
+
+  // 1. Efds wire message layout check (,cod, ,wdt, ,hgt, ,ext).
+  {
+    const uint8_t dummyAvcC[16] = {1, 0x64, 0, 0x28, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0, 0x28, 1, 0, 2, 0x68};
+    EncSettings st;
+    st.hasColorPrimaries = true; strcpy(st.colorPrimaries, "ITU_R_709_2");
+    uint8_t msg[1024];
+    auto efdsP = std::make_unique<Plist>();
+    const uint32_t len = buildEfdsMessage(*efdsP, sessUuid, 201, 1920, 1080, dummyAvcC, sizeof dummyAvcC, st, msg, sizeof msg);
+    assert(len > HeaderBytes && vtcontract::message(msg, len));
+    Header h;
+    assert(header(msg, len, h) && h.type == cc("Efds") && h.flags == FlagHostRequest && h.request == 201);
+    int32_t cod = 0, w = 0, ht = 0;
+    assert(paramS32(msg, len, cc(",cod"), cod) && uint32_t(cod) == cc("avc1"));
+    assert(paramS32(msg, len, cc(",wdt"), w) && w == 1920);
+    assert(paramS32(msg, len, cc(",hgt"), ht) && ht == 1080);
+    Param ext;
+    assert(param(msg, len, cc(",ext"), ext) && ext.type == cc("=pls"));
+    PlistView pv;
+    assert(pv.parse(ext.value, ext.size));
+  }
+
+  // 2. Large 500 KiB sbuf fragments cleanly into <= 16 KiB Eemt chunks and reassembles byte-for-byte!
+  {
+    std::vector<uint8_t> bigSbuf(500 * 1024);
+    for (size_t i = 0; i < bigSbuf.size(); ++i) bigSbuf[i] = uint8_t((i * 131u + 7u) & 0xffu);
+    uint8_t chunk[kEemtChunkLimit];
+    std::vector<uint8_t> reassembled;
+    unsigned chunkCount = 0;
+    bool sawFinal = false;
+
+    const bool ok = emitEemt(
+      sessUuid, 305, 1000, 0, 1u, inUuid, bigSbuf.data(), uint32_t(bigSbuf.size()), chunk,
+      [&](const uint8_t *bytes, uint32_t n, bool isFinal) {
+        assert(n <= kEemtChunkLimit && vtcontract::message(bytes, n));
+        Header h;
+        assert(header(bytes, n, h) && h.type == cc("Eemt"));
+        if (isFinal) {
+          assert(h.flags == FlagHostRequest && h.request == 305);
+          sawFinal = true;
+        } else {
+          assert(h.flags == FlagFragment && h.request == 0);
+        }
+        if (chunkCount == 0) {
+          int64_t tok = 0; int32_t err = -1, efl = 0; Param uui;
+          assert(paramS64(bytes, n, cc(",frm"), tok) && tok == 1000);
+          assert(paramS32(bytes, n, cc(",err"), err) && err == 0);
+          assert(paramS32(bytes, n, cc(",efl"), efl) && efl == 1);
+          assert(param(bytes, n, cc(",uui"), uui) && uui.size == 16 && memcmp(uui.value, inUuid, 16) == 0);
+        }
+        Param sbf;
+        assert(param(bytes, n, cc(",sbf"), sbf) && sbf.type == cc("=sbf") && sbf.size > 0);
+        reassembled.insert(reassembled.end(), sbf.value, sbf.value + sbf.size);
+        ++chunkCount;
+        return true;
+      });
+    assert(ok && sawFinal && chunkCount >= 31);
+    assert(reassembled == bigSbuf);
+  }
+
+  // 3. Small sbuf emits in a single unfragmented Eemt chunk.
+  {
+    const uint8_t small[128] = {1, 2, 3, 4};
+    uint8_t chunk[kEemtChunkLimit];
+    unsigned count = 0;
+    assert(emitEemt(sessUuid, 306, 1001, 0, 1u, inUuid, small, sizeof small, chunk,
+                    [&](const uint8_t *bytes, uint32_t n, bool isFinal) {
+                      Header h;
+                      assert(header(bytes, n, h) && h.flags == FlagHostRequest && h.request == 306 && isFinal);
+                      ++count;
+                      return true;
+                    }));
+    assert(count == 1);
+  }
+  std::printf("vt_enc_host: Efds & 16 KiB Eemt fragmentation PASS\n");
+}
+
+void testSurfaceCopy()
+{
+  session::EncGeometry g;
+  assert(g.configure(320, 240));
+  for (uint32_t fmt : {cc("420v"), cc("420f")}) {
+    vtcontract::Surface s;
+    s.base = 0x100000;
+    s.id = 7;
+    s.format = fmt;
+    s.planes = 2;
+    s.plane[0] = {320, 240, 0, 352, 0};          // padded stride 352 != HFI stride 384
+    s.plane[1] = {160, 120, 352 * 240, 352, 0};
+    s.size = 352 * 360;
+
+    std::vector<uint8_t> src(s.size, 0);
+    for (uint32_t y = 0; y < 240; ++y)
+      for (uint32_t x = 0; x < 320; ++x)
+        src[s.plane[0].offset + y * 352 + x] = uint8_t((x + y) & 0xff);
+    for (uint32_t y = 0; y < 120; ++y)
+      for (uint32_t x = 0; x < 320; ++x)
+        src[s.plane[1].offset + y * 352 + x] = uint8_t((0x80 + x - y) & 0xff);
+
+    std::vector<uint8_t> raw(g.raw, 0);
+    assert(copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
+    for (uint32_t y = 0; y < 240; ++y)
+      for (uint32_t x = 0; x < 320; ++x)
+        assert(raw[y * g.stride + x] == uint8_t((x + y) & 0xff));
+    for (uint32_t y = 0; y < 120; ++y)
+      for (uint32_t x = 0; x < 320; ++x)
+        assert(raw[g.uvOffset + y * g.stride + x] == uint8_t((0x80 + x - y) & 0xff));
+
+    // Reject nonlinear or unsupported format (BGRA).
+    s.plane[0].nonlinear = 1;
+    assert(!copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
+    s.plane[0].nonlinear = 0;
+    s.format = cc("BGRA");
+    assert(!copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
+    s.format = cc("x420");
+    assert(!copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
+  }
+
+  // P010 10-bit (x420 / xf20) 16-bit/sample active-plane copy into 256-byte aligned HFI RAW buffer.
+  session::EncGeometry g10;
+  assert(g10.configure(320, 240, false, false, true, 10));
+  for (uint32_t fmt : {cc("x420"), cc("xf20")}) {
+    const uint32_t srcStride = 704; // padded > 640 (320 * 2)
+    vtcontract::Surface s;
+    s.base = 0x200000; s.id = 8; s.format = fmt; s.planes = 2;
+    s.plane[0] = {320, 240, 0, srcStride, 0};
+    s.plane[1] = {160, 120, uint64_t(srcStride) * 240, srcStride, 0};
+    s.size = uint64_t(srcStride) * 360;
+    std::vector<uint8_t> src(size_t(s.size), 0), raw(g10.raw, 0);
+    for (uint32_t y = 0; y < 240; ++y)
+      for (uint32_t x = 0; x < 640; ++x) src[y * srcStride + x] = uint8_t((x * 3 + y) & 0xff);
+    for (uint32_t y = 0; y < 120; ++y)
+      for (uint32_t x = 0; x < 640; ++x) src[s.plane[1].offset + y * srcStride + x] = uint8_t((0x40 + x - y) & 0xff);
+    assert(copySurfaceToRaw(s, src.data(), g10, raw.data(), uint32_t(raw.size())));
+    for (uint32_t y = 0; y < 240; ++y)
+      for (uint32_t x = 0; x < 640; ++x) assert(raw[y * g10.stride + x] == uint8_t((x * 3 + y) & 0xff));
+    for (uint32_t y = 0; y < 120; ++y)
+      for (uint32_t x = 0; x < 640; ++x) assert(raw[g10.uvOffset + y * g10.stride + x] == uint8_t((0x40 + x - y) & 0xff));
+    // Verify cross-depth surface conversion: 420v (NV12) -> P010 and x420 (P010) -> NV12.
+    s.format = cc("420v");
+    s.plane[0] = {320, 240, 0, 352, 0};
+    s.plane[1] = {160, 120, 352 * 240, 352, 0};
+    s.size = 352 * 360;
+    std::vector<uint8_t> nvSrc(s.size, 0x9a);
+    std::fill(raw.begin(), raw.end(), 0);
+    assert(copySurfaceToRaw(s, nvSrc.data(), g10, raw.data(), uint32_t(raw.size())));
+    assert(raw[0] == 0x00 && raw[1] == 0x9a && raw[g10.uvOffset] == 0x00 && raw[g10.uvOffset + 1] == 0x9a);
+
+    s.format = cc("x420");
+    s.plane[0] = {320, 240, 0, srcStride, 0};
+    s.plane[1] = {160, 120, srcStride * 240, srcStride, 0};
+    s.size = srcStride * 360;
+    std::fill(raw.begin(), raw.end(), 0);
+    assert(copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
+    for (uint32_t y = 0; y < 240; ++y)
+      for (uint32_t x = 0; x < 320; ++x) assert(raw[y * g.stride + x] == src[y * srcStride + x * 2 + 1]);
+  }
+  std::printf("vt_enc_host: NV12 420v/420f & P010 x420/xf20 active-plane copy PASS\n");
+}
+
+void testScalarBplistParity()
+{
+  // Verify zero-stack AtomBuf scalar bplist00 emitters match vtwire::Plist::write() byte-for-byte.
+  for (bool v : {false, true}) {
+    auto p = std::make_unique<Plist>();
+    const int top = p->boolean(v);
+    uint8_t ref[128] = {}, atomOut[128] = {};
+    const uint32_t refLen = p->write(top, ref, sizeof ref);
+    AtomBuf ab{atomOut, sizeof atomOut, 0, true};
+    ab.boolPlistAtom(cc("bulv"), v);
+    assert(ab.good && ab.len == 8 + refLen && memcmp(atomOut + 8, ref, refLen) == 0);
+  }
+  const char *strs[] = {"", "H.264", "12345678901234", "123456789012345", "CVImageBufferColorPrimaries"};
+  for (const char *s : strs) {
+    auto p = std::make_unique<Plist>();
+    const int top = p->string(s);
+    uint8_t ref[512] = {}, atomOut[512] = {};
+    const uint32_t refLen = p->write(top, ref, sizeof ref);
+    AtomBuf ab{atomOut, sizeof atomOut, 0, true};
+    ab.stringPlistAtom(cc("strk"), s);
+    assert(ab.good && ab.len == 8 + refLen && memcmp(atomOut + 8, ref, refLen) == 0);
+  }
+  const uint32_t dataLens[] = {0u, 14u, 15u, 48u, 255u, 256u, 320u};
+  for (uint32_t dl : dataLens) {
+    std::vector<uint8_t> blob(dl ? dl : 1u, 0);
+    for (uint32_t i = 0; i < dl; ++i) blob[i] = uint8_t((i * 37 + 11) & 0xffu);
+    auto p = std::make_unique<Plist>();
+    const int top = p->data(blob.data(), dl);
+    uint8_t ref[1024] = {}, atomOut[1024] = {};
+    const uint32_t refLen = p->write(top, ref, sizeof ref);
+    AtomBuf ab{atomOut, sizeof atomOut, 0, true};
+    ab.dataPlistAtom(cc("datv"), blob.data(), dl);
+    assert(ab.good && ab.len == 8 + refLen && memcmp(atomOut + 8, ref, refLen) == 0);
+  }
+  std::printf("vt_enc_host: zero-stack scalar bplist00 parity PASS\n");
+}
+
+} // namespace
+
+int main()
+{
+  testInventoryAndProperties();
+  testAnnexBAndAvccAndSbuf();
+  testHevcSettingsAnnexBHvcCAndSbuf();
+  testEfdsAndEemtFragmentation();
+  testSurfaceCopy();
+  testScalarBplistParity();
+  std::printf("vt_enc_host: ALL PASS\n");
+  return 0;
+}

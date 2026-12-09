@@ -13,7 +13,7 @@
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
-    "com.unixnu.driver.PianoThermal": "1.0.0",
+    "org.erhai.driver.Sm8750Thermal": "1.0.0",
     "org.erhai.driver.ErhaiPower": "1.0.0"
   },
   "personalities": {

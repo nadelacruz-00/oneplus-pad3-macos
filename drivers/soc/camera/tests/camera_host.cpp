@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests of PianoCamera's portable parts against a board model:
+// Host tests of Sm8750Camera's portable parts against a board model:
 //   - the clock controllers and CAMSS with their gates (a load or store to CAMCC without GCC's camera AHB, to the MCLK controller
 //     without its AHB, to CCI0 or a CSID/TFE without TITAN_TOP and their clocks, to QUP2 SE1 without its clocks: a "stall", a
 //     failure); branches, RCGs, the TITAN_TOP GDSC, the MCLK PLL; TLMM with open-drain bus lines whose pull-ups need the sensor's
@@ -18,7 +18,7 @@
 #include "CameraStream.h"
 #include "CameraPlan.h"
 #include "CameraIsp.h"
-#include "PianoCameraABI.h"
+#include "Sm8750CameraABI.h"
 #include "CameraTables.h"
 #include "CameraReset.h"
 #include "CameraLease.h"
@@ -34,7 +34,7 @@
 #include <string>
 #include <vector>
 
-using namespace pianocamera;
+using namespace sm8750camera;
 static int failures;
 #define CHECK(c)                                                                 \
   do {                                                                           \
@@ -1167,16 +1167,16 @@ struct TestOps {
     lastRaw = raw;
     liveSequence = seq;
     liveSOF = sof;
-    LiveSlotState state[3]={slotWriting,slotFree,slotFree}; PianoCameraLiveFrame frames[3]={};
+    LiveSlotState state[3]={slotWriting,slotFree,slotFree}; Sm8750CameraLiveFrame frames[3]={};
     // Model the UserClient's private CPU copy; clients never map the DMA target.
     std::vector<uint8_t> payload(raw,raw+result.frameBytes);
-    frames[0]=describeLiveFrame(result.which==Sensor::rear ? kPianoCameraRear:kPianoCameraFront,
+    frames[0]=describeLiveFrame(result.which==Sensor::rear ? kSm8750CameraRear:kSm8750CameraFront,
         0,result.width,result.height,result.frameBytes,result.exposure,result.gain,seq,sof,missing);
     state[0]=slotReady;
     const unsigned slot=leaseOldest(state,frames); CHECK(slot==0);
     const auto &f=frames[slot];
-    CHECK(f.bytes==payload.size() && f.stride*f.height==f.bytes && f.bayer==kPianoCameraBGGR && f.black==64);
-    CHECK(pianoRaw10(payload.data(),0)>f.black);
+    CHECK(f.bytes==payload.size() && f.stride*f.height==f.bytes && f.bayer==kSm8750CameraBGGR && f.black==64);
+    CHECK(sm8750Raw10(payload.data(),0)>f.black);
     CHECK(releaseLease(state,frames,{2,slot,seq}));
     ++liveFrames;
     if (liveFrameDelayUs && (!liveFrameDelayAt || liveFrames == liveFrameDelayAt)) udelay(liveFrameDelayUs);
@@ -1241,7 +1241,7 @@ struct TestOps {
     va_end(ap);
     notes.push_back(line);
     log.push_back(line);
-    // The console cuts a line at 255 characters with its "PianoCamera: " prefix (c3r): every line must fit.
+    // The console cuts a line at 255 characters with its "Sm8750Camera: " prefix (c3r): every line must fit.
     if (std::strlen(line) + 13 > 254) b.violations.push_back(std::string("a log line too long for the console: ") + line);
   }
   long logIndex(const char *prefix) const
@@ -1278,7 +1278,7 @@ struct Rig {
   Loader loader{&b, bRd};
   Pmic pmic{&b, bApid, bPmicRead, bCmdDb};
   SurveyOptions so;
-  Survey survey() { return pianocamera::survey(loader, pmic, so); }
+  Survey survey() { return sm8750camera::survey(loader, pmic, so); }
   SensorResult run(Sensor w, const PowerOptions &po)
   {
     Survey s = survey();
@@ -1344,7 +1344,7 @@ static void testStream(bool front, bool live, bool full=false) {
   if(live) CHECK(r.ops.liveFrames==4);
   else if (!r.ops.kept.empty()) {
     const size_t pixels=size_t(res.width/2)*(res.height/2);
-    std::vector<float> work(pixels*3); std::vector<uint8_t> rgb(pixels*3),bgra(pixels*4); PianoIspStats st{};
+    std::vector<float> work(pixels*3); std::vector<uint8_t> rgb(pixels*3),bgra(pixels*4); Sm8750IspStats st{};
     CHECK(erhaiPreview(r.ops.kept.data(),res.width,res.height,res.stats.stride,kSensorBayer,64,1,
                       work.data(),rgb.data(),bgra.data(),&st)==0);
     CHECK(st.width==res.width/2 && st.height==res.height/2 && bgra[3]==255 && bgra[0]>0);
@@ -1373,7 +1373,7 @@ static void testFailures() {
                                    [&](uint8_t r,uint8_t v){regs[r]=v;return true;}));
 }
 static void testClient() {
-  LiveSlotState states[3]={slotReady,slotReady,slotReady}; PianoCameraLiveFrame frames[3]={};
+  LiveSlotState states[3]={slotReady,slotReady,slotReady}; Sm8750CameraLiveFrame frames[3]={};
   frames[0].sequence=10; frames[1].sequence=12; frames[2].sequence=11;
   CHECK(leaseOldest(states,frames)==0); CHECK(leaseOldest(states,frames)==2);
   CHECK(!releaseLease(states,frames,{2,0,9})); CHECK(states[0]==slotHeld);

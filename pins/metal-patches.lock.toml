@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+
+[source.device-query-abi]
+url = "https://github.com/UniXNU/AdrenoMetal"
+commit = "c50c839a17cfb0c6a003210a14772f7d54c27a14"
+license = "MIT"

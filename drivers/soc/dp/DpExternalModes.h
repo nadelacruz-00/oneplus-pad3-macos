@@ -5,7 +5,7 @@
 #include "DpFake.h"
 #include "DpLinkTrain.h"
 
-namespace pianodp {
+namespace sm8750dp {
 
 enum class DpPixelFormat : uint8_t { Rgb8, Rgb10, Ycbcr420 };
 
@@ -37,7 +37,7 @@ constexpr uint32_t kDpExternalMaxPixelKhz = 594000;  // CTA UHD at 60 Hz
 inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format)
 {
   DpExternalModes table;
-  if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > kPianoDpMaxRateKhz ||
+  if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return table;
 
   for (unsigned source = 0; source < 2; ++source) {
@@ -70,4 +70,4 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   return table;
 }
 
-} // namespace pianodp
+} // namespace sm8750dp

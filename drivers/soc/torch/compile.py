@@ -6,5 +6,5 @@ import runpy
 here = Path(__file__).resolve().parent
 source = Path('/build/audio/source/package')
 drivers = runpy.run_path('/project/tools/build-support/drivers.py')
-drivers['compile_driver']('PianoTorch', [here/'PianoTorch.cpp'],
-    [here, source/'include'], descriptor=here/'PianoTorch.json')
+drivers['compile_driver']('Sm8750Torch', [here/'Sm8750Torch.cpp'],
+    [here, source/'include'], descriptor=here/'Sm8750Torch.json')

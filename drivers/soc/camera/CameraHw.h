@@ -6,7 +6,7 @@
 #include "ErhaiCameraBoard.h"
 #include "SmartSens.h"
 
-namespace pianocamera {
+namespace sm8750camera {
 
 // ------------------------------------------------------------------------------------------------------------ the blocks
 constexpr uint64_t kGcc = 0x00100000;
@@ -324,7 +324,7 @@ inline uint32_t csiTimerRcg(unsigned n) { return erhaicamera::phyTimerRcg(n); }
 // --- the votes (package/include/PianoMmVotes.h): CAMCC's power domains MMCX and MXC at low_svs (DT camcc required-opps; its PLLs
 // run on MXC). MXC is voted (nothing else natively holds it). MMCX is not: the boot display's vote (DRV-2, NOM_L1, which the lit
 // panel's MDP needs) already holds it above low_svs, and any DRV-2 MMCX vote of ours would replace the boot's (need 0: the helper
-// sends nothing for a resource no client needs); the floor (piano-camera-mmcx-floor) is still declared, so another client's MMCX
+// sends nothing for a resource no client needs); the floor (sm8750-camera-mmcx-floor) is still declared, so another client's MMCX
 // vote never goes below it. BCM MM1 on: the hf path qnm_camnoc_hf is one of MM1's nodes (ICC). The rest of the camera's interconnect paths (MM0 qns_mem_noc_hf, SH1, SH0/MC0/ACV for DDR, CN0 for the ahb
 // path) are not voted: the display (MM0, from the boot) and PianoA830 (DDR at its host level, CN0) hold them above what a bounded
 // RAW stream moves (4080 x 3072 RAW10 at 30 fps: 470 MB/s; Linux's hf_mnoc vote 472/926 MB/s).
@@ -415,4 +415,4 @@ constexpr ExposureFacts kFrontExposure = {0x3e00, 3, 2, 4, 1000, 0x3e08, 1, 1024
 constexpr unsigned kRawBlack = 64;      // SmartSens RAW10 fixed black level
 constexpr unsigned kRawSaturated = 1000;
 
-}  // namespace pianocamera
+}  // namespace sm8750camera

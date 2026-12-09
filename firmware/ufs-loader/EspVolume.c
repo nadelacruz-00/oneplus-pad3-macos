@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "EspVolume.h"
-#include "PianoGpt.h"
+#include "UfsGpt.h"
 #include <Guid/Gpt.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -100,9 +100,9 @@ static EFI_STATUS FindPartitions(UINT64 Last, UINT32 BlockBytes)
     mWindows[1].Found = mWindows[1].Invalid = FALSE;
     UINT8 *sector = AllocatePool(BlockBytes);
     if (!sector) return EFI_OUT_OF_RESOURCES;
-    PIANO_GPT_HEADER header;
+    UFS_GPT_HEADER header;
     EFI_STATUS status = UfsRead(1, 1, sector);
-    if (!EFI_ERROR(status)) status = PianoGptParseHeader(sector, BlockBytes, Last, BlockBytes, &header);
+    if (!EFI_ERROR(status)) status = UfsGptParseHeader(sector, BlockBytes, Last, BlockBytes, &header);
     FreePool(sector);
     if (EFI_ERROR(status)) return status;
     UINTN blocks = (header.ArrayBytes + BlockBytes - 1) / BlockBytes;
@@ -110,7 +110,7 @@ static EFI_STATUS FindPartitions(UINT64 Last, UINT32 BlockBytes)
     if (!entries) return EFI_OUT_OF_RESOURCES;
     status = UfsRead((UINT32)header.EntryLba, (UINT16)blocks, entries);
     UINTN active;
-    if (!EFI_ERROR(status)) status = PianoGptCheckEntries(entries, header.ArrayBytes, &header, &active);
+    if (!EFI_ERROR(status)) status = UfsGptCheckEntries(entries, header.ArrayBytes, &header, &active);
     if (!EFI_ERROR(status)) {
         STATIC CONST EFI_GUID EspType = EFI_PART_TYPE_EFI_SYSTEM_PART_GUID;
         // Discoverable Partitions Specification Linux filesystem data GUID.
@@ -211,7 +211,7 @@ VOID UfsRecord(struct mailbox *Box, CONST CHAR8 *Text)
     UINT8 record[128] = {0};
     UINT32 crc;
     AsciiSPrint((CHAR8 *)record, sizeof(record)-4, "%a", Text);
-    crc = PianoGptCrc32(record, sizeof(record)-4);
+    crc = UfsGptCrc32(record, sizeof(record)-4);
     CopyMem(record+sizeof(record)-4, &crc, 4);
     volatile UINT8 *data = (volatile UINT8 *)(UINTN)(Box->base + 12);
     for (UINTN i = 0; i < 17; ++i) {

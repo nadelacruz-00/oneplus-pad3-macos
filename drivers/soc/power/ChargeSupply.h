@@ -98,6 +98,7 @@ struct PumpRoute {
     uint32_t detected = ~0u;          // the adapter type a failure count belongs to
     uint64_t detectedAt = 0;
     bool guessTried = false;          // the one try at a guessed source was made
+    bool brickIdTried = false;        // a BrickID probe owns one try until there is a PHY answer
     // PPS (erhai_pps.c). No hold-off at 5 V: a session that fails hands the
     // input to the fixed contract, and PPS comes back from it in its retry
     // slots; without a fixed contract it is tried again at once.

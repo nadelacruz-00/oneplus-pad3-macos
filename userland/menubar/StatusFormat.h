@@ -220,4 +220,34 @@ static inline bool erhai_is_counted_net_interface(const char *name) {
     return true;
 }
 
+static inline const char *erhai_format_uptime_en(uint64_t seconds, char *buf, size_t cap) {
+    if (!buf || cap == 0) return "";
+    uint64_t mins = seconds / 60ULL;
+    uint64_t hours = mins / 60ULL;
+    uint64_t days = hours / 24ULL;
+    if (days > 0) {
+        snprintf(buf, cap, "%llud %lluh", (unsigned long long)days, (unsigned long long)(hours % 24ULL));
+    } else if (hours > 0) {
+        snprintf(buf, cap, "%lluh %llum", (unsigned long long)hours, (unsigned long long)(mins % 60ULL));
+    } else {
+        snprintf(buf, cap, "%llum", (unsigned long long)(mins > 0 ? mins : 1ULL));
+    }
+    return buf;
+}
+
+static inline const char *erhai_format_uptime_zh(uint64_t seconds, char *buf, size_t cap) {
+    if (!buf || cap == 0) return "";
+    uint64_t mins = seconds / 60ULL;
+    uint64_t hours = mins / 60ULL;
+    uint64_t days = hours / 24ULL;
+    if (days > 0) {
+        snprintf(buf, cap, "%llu 天 %llu 小时", (unsigned long long)days, (unsigned long long)(hours % 24ULL));
+    } else if (hours > 0) {
+        snprintf(buf, cap, "%llu 小时 %llu 分", (unsigned long long)hours, (unsigned long long)(mins % 60ULL));
+    } else {
+        snprintf(buf, cap, "%llu 分钟", (unsigned long long)(mins > 0 ? mins : 1ULL));
+    }
+    return buf;
+}
+
 #endif /* ERHAI_MENUBAR_STATUS_FORMAT_H */

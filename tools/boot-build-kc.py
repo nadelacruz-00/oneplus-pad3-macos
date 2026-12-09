@@ -55,7 +55,7 @@ USERLAND_BOOT_PREFIXES = (
     "data-",
     "piano-wifi-",
     "piano-rotate",
-    "piano-bt",
+    "sm8750-bt",
     "piano-usb-shell",
 )
 

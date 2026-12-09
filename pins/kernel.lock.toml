@@ -11,3 +11,8 @@ commit = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
 name = "native"
 url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
 commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+
+[[origin]]
+name = "caihong"
+url = "https://github.com/breezeczz/UniXNU-caihong"
+commit = "53670d214535f8a69907c4aef3f140197b7024f6"

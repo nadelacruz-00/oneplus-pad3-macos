@@ -15,6 +15,8 @@ SECTOR = CFG['sector_bytes']
 MIB = 1024 ** 2
 GIB = 1024 ** 3
 ALIGN = CFG['alignment_bytes'] // SECTOR
+MIN_DISK_SECTORS = 180 * GIB // SECTOR
+DISK_PRESETS = {256: 60817408, 512: CFG['disk_sectors']}
 APFS = '7C3457EF-0000-11AA-AA11-00306543ECAC'
 EFI = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
 LINUX = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
@@ -99,8 +101,8 @@ def parse(text):
 
 
 def validate(table):
-    need(table.sectors == CFG['disk_sectors'] and table.last == CFG['last_usable_lba'],
-         'Only the documented 512 GB disk geometry is supported')
+    need(table.sectors >= MIN_DISK_SECTORS and table.last == table.sectors - 6,
+         'Only supported UFS disk geometries (>= 256 GB) are accepted')
     need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
     need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
     for part, fixed in zip(table.parts, CFG['protected']):
@@ -125,7 +127,7 @@ def validate(table):
                    ['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data'],
                    ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, 'macos_root', 'macos_data']),
          'Unrecognized partition layout')
-    need(data.size % GIB == 0 and CFG['android_gib'] * GIB <= data.size <= 200 * GIB,
+    need(data.size % GIB == 0 and CFG['android_gib'] * GIB <= data.size,
          'Unrecognized Android allocation')
     need(tail[0].first == align(data.last + 1) and tail[-1].last == table.last,
          'Unrecognized layout endpoints')
@@ -147,12 +149,10 @@ def validate(table):
                  ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, 'macos_root', 'macos_data']):
         legacy = (NVRAM_NAME not in names and data.size == 200 * GIB and
                   table.part('linux_data').size == 100 * GIB and table.part('macos_root').size == 48 * GIB)
-        linux_bytes = sum(p.size for p in tail if p.name.startswith('linux_'))
-        macos_bytes = sum(p.size for p in tail if p.name.startswith('macos_'))
-        current = data.size == CFG['android_gib'] * GIB and abs(linux_bytes - macos_bytes) <= ALIGN * SECTOR
+        current = (tail[0].size == CFG['linux_root_gib'] * GIB and
+                   table.part('linux_data').size >= ALIGN * SECTOR)
         need(legacy or current, 'Unrecognized three-system allocation')
         return 'linux-macos'
-    need(data.size == CFG['android_gib'] * GIB, 'Unrecognized macOS-only allocation')
     return 'macos'
 
 
@@ -212,25 +212,37 @@ def foreign(table):
     return stock, table.parts[14:]
 
 
-def plan(table, layout, root_bytes, data_bytes):
+def plan(table, layout, root_bytes, data_bytes, *, android_gib=None, linux_gib=None):
     validate(table)
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
     need(root_bytes > 0 and root_bytes % SECTOR == 0, 'Invalid root logical length')
     nvram_bytes = CFG['macos_nvram_mib'] * MIB
     need(nvram_bytes > 0 and nvram_bytes % (ALIGN * SECTOR) == 0, 'Invalid NVRAM size')
-    user = replace(table.part('userdata'), last=CFG['userdata_first_lba'] + CFG['android_gib'] * GIB // SECTOR - 1)
+    android_gib = CFG['android_gib'] if android_gib is None else android_gib
+    need(isinstance(android_gib, int) and android_gib >= CFG['android_gib'],
+         f'android-gib must be at least {CFG["android_gib"]} GiB')
+    user_last = CFG['userdata_first_lba'] + android_gib * GIB // SECTOR - 1
+    need(user_last < table.last, 'Android allocation exceeds disk')
+    user = replace(table.part('userdata'), last=user_last)
     cursor = align(user.last + 1)
     parts = table.parts[:14] + [user]
     def add(name, blocks):
         nonlocal cursor
-        need(blocks > 0, f'No room for {name}')
+        need(blocks > 0 and cursor + blocks - 1 <= table.last, f'No room for {name}')
         parts.append(Partition(len(parts) + 1, cursor, cursor + blocks - 1, name, TYPES[name], ''))
         cursor += blocks
     if 'linux' in LAYOUT_SYSTEMS[layout]:
-        linux_blocks = ((table.last + 1 - cursor + ALIGN) // (2 * ALIGN)) * ALIGN
         root_blocks = CFG['linux_root_gib'] * GIB // SECTOR
+        if linux_gib is not None:
+            need(isinstance(linux_gib, int) and linux_gib >= CFG['linux_root_gib'] + 8,
+                 f'linux-gib must be at least {CFG["linux_root_gib"] + 8} GiB')
+            linux_blocks = align(linux_gib * GIB // SECTOR)
+        else:
+            linux_blocks = ((table.last + 1 - cursor + ALIGN) // (2 * ALIGN)) * ALIGN
         add('linux_rootfs', root_blocks)
         add('linux_data', linux_blocks - root_blocks)
+    else:
+        need(linux_gib is None, '--linux-gib applies only to layouts with Linux')
     add('macos_esp', GIB // SECTOR)
     add(NVRAM_NAME, nvram_bytes // SECTOR)
     add('macos_root', max(align(root_bytes // SECTOR), CFG['macos_root_gib'] * GIB // SECTOR))
@@ -261,14 +273,16 @@ def show(table):
         print(f'{p.number:6}  {p.first:13}  {p.last:13}  {p.size:14}  {p.name}')
 
 
-def data_capacity_mib(layout, root_bytes):
+def data_capacity_mib(layout, root_bytes, *, disk_sectors=None, last_usable_lba=None,
+                      android_gib=None, linux_gib=None):
     """Largest whole-MiB logical Data volume after overlay metadata."""
+    sectors = CFG['disk_sectors'] if disk_sectors is None else disk_sectors
+    last = (CFG['last_usable_lba'] if disk_sectors is None else sectors - 6) if last_usable_lba is None else last_usable_lba
     parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '')
              for p in CFG['protected']]
-    parts.append(Partition(15, CFG['userdata_first_lba'], CFG['last_usable_lba'],
-                           'userdata', ANDROID, ''))
-    table = Table(CFG['disk_sectors'], CFG['last_usable_lba'], '', parts)
-    capacity = plan(table, layout, root_bytes, 0).part('macos_data').size // SECTOR
+    parts.append(Partition(15, CFG['userdata_first_lba'], last, 'userdata', ANDROID, ''))
+    table = Table(sectors, last, '', parts)
+    capacity = plan(table, layout, root_bytes, 0, android_gib=android_gib, linux_gib=linux_gib).part('macos_data').size // SECTOR
     low, high = 0, capacity
     while low < high:
         n = (low + high + 1) // 2

@@ -16,11 +16,11 @@ INPUTS = Path('/build/driver-inputs')
 OBJECTS = Path('/build/native-kexts')
 KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
 MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDisplay', 'PianoNullEthernet',
-           'SoftwareAES', 'ErhaiBootMailbox', 'ErhaiTouch', 'PianoA830', 'PianoVideo', 'PianoDpu', 'PianoInput',
-           'PianoThermal', 'PianoPolicy', 'PianoDwc3', 'PianoWifi', 'PianoWifiEthernet', 'PianoBluetooth',
-           'ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPower', 'ErhaiPump', 'PianoBacklight',
-           'ErhaiKeyboard', 'PianoSensors', 'PianoUsbHost', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoTorch',
-           'PianoDp', 'PianoCamera')
+           'SoftwareAES', 'ErhaiBootMailbox', 'ErhaiTouch', 'PianoA830', 'Sm8750Video', 'PianoDpu', 'PianoInput',
+           'Sm8750Thermal', 'PianoPolicy', 'PianoDwc3', 'PianoWifi', 'PianoWifiEthernet', 'Sm8750Bluetooth',
+           'ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPower', 'ErhaiPump', 'ErhaiBacklight',
+           'ErhaiKeyboard', 'PianoSensors', 'PianoUsbHost', 'PianoUsbHostStackA2', 'PianoXhciHost', 'Sm8750Torch',
+           'Sm8750Dp', 'Sm8750Camera')
 
 
 TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
@@ -152,6 +152,49 @@ def load_copyrights(specs, driver_root):
     return copyrights
 
 
+def verify_bluetooth_stack(path, bluetooth, standin):
+    """Verify the linked Bluetooth family, singleton gating, and inert hardware personalities."""
+    sys.path.insert(0, str(WORK / 'scripts'))
+    from fileset_kc import Kernelcache
+    collection = Kernelcache(path.read_bytes())
+    info = next(s for s in collection.segments if s['name'] == '__PRELINK_INFO')['sections'][0]
+    start = info['fileoff']
+    entries = {row['CFBundleIdentifier']: row for row in plistlib.loads(collection.data[start:start + info['size']].rstrip(b'\0'))['_PrelinkInfoDictionary']}
+    executables = set(collection.entries)
+    problems = []
+    for bundle_id, entry in entries.items():
+        absent = sorted(set(entry.get('OSBundleLibraries', {})) - set(entries))
+        if absent:
+            problems.append(f'{bundle_id}: unresolved library metadata {", ".join(absent)}')
+    usb_profile = any(b in entries for b in ('com.unixnu.driver.PianoUsbHostStack', 'com.unixnu.driver.PianoUsbHostStackA2'))
+    if standin['bundle'] not in executables:
+        problems.append('native platform stand-in executable absent')
+    for bundle_id in standin.get('stands_in_for', ()):
+        if bundle_id in entries:
+            problems.append(f'{bundle_id}: Apple-only hardware implementation was retained')
+    for bundle_id, patches in bluetooth['patch_personalities'].items():
+        if usb_profile and bundle_id != 'com.apple.iokit.IOBluetoothFamily':
+            continue
+        entry = entries.get(bundle_id)
+        if entry is None:
+            problems.append(f'{bundle_id}: absent from collection')
+            continue
+        personalities = entry.get('IOKitPersonalities', {})
+        for name, props in personalities.items():
+            if bundle_id == 'com.apple.iokit.IOBluetoothFamily' and name == 'IOBluetoothHCIController':
+                if props.get('IOProviderClass') != 'IOResources' or props.get('IOResourceMatch') != 'Sm8750BluetoothStack':
+                    problems.append('Bluetooth singleton is not gated on Sm8750BluetoothStack')
+            elif props.get('IOProviderClass') != 'Sm8750BluetoothUnusedHardware':
+                problems.append(f'{bundle_id}/{name}: hardware personality remains active')
+        if set(personalities) != set(patches):
+            problems.append(f'{bundle_id}: personality set differs from reviewed dependency closure')
+    if 'com.apple.iokit.IOBluetoothFamily' not in executables:
+        problems.append('BluetoothFamily executable absent (a fake personality is insufficient)')
+    if problems:
+        raise ValueError('\n'.join(problems))
+    print('Bluetooth stack: real Family retained, singleton gated, imported hardware personalities inert')
+
+
 def main():
     native = INPUTS / 'native'
     persistent = sys.argv[1:] == ['--persistent-data']
@@ -175,10 +218,10 @@ def main():
         normalized = staging / 'desktop_collection.normalized.bin'
         subprocess.run(['python3', native / 'tooling/k27/normalize-bluetooth-codeless.py', base, normalized], check=True)
         # The USB profile gates these two IOResources personalities itself.
-        index = MODULES.index('PianoBluetooth')
+        index = MODULES.index('Sm8750Bluetooth')
         bluetooth = json.loads(specs[index].read_text())
         del bluetooth['patch_personalities']['com.apple.iokit.IOUSBHostFamily']
-        specs[index] = staging / 'PianoBluetooth.json'
+        specs[index] = staging / 'Sm8750Bluetooth.json'
         specs[index].write_text(json.dumps(bluetooth))
         # Stamp every locally linked descriptor, including codeless bundles.
         identity = runpy.run_path('/project/tools/project_identity.py')
@@ -237,7 +280,7 @@ def main():
         compacted = staging / 'collection.compact.bin'
         subprocess.run(['python3', native / 'tooling/k273/compact-kc-linkedit.py', candidate, compacted], check=True)
         compacted.replace(candidate)
-        subprocess.run(['python3', native / 'tooling/k27/check-bluetooth-stack.py', candidate], check=True)
+        verify_bluetooth_stack(candidate, bluetooth, json.loads((OBJECT_STANDIN := specs[MODULES.index('ARMPlatformStandIn')]).read_text()))
         descriptors = [json.loads(path.read_text()) for path in specs]
         readback(candidate, {s['bundle'] for s in descriptors if 'objects' in s},
                  {s['bundle'] for s in descriptors if 'objects' not in s})

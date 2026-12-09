@@ -123,20 +123,20 @@ See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data
 | Sensors (auto-brightness and auto-rotation) | macOS: `IOHIDEventService` | Ambient-light sensor exposed as a native HID event service to CoreBrightness for automatic brightness; accelerometer-driven four-edge screen rotation with synchronized touch coordinate mapping | `drivers/soc/sensors/`, `drivers/soc/adsp/` |
 | Sleep and wake | macOS: `IOPMrootDomain`; Linux: `pm8941-pwrkey` | `s2idle` system sleep with power-key, hall-lid and timer wake, plus automatic Wi‑Fi rejoin | `kernel/`, `drivers/board/erhai/input/`, `drivers/soc/power/` |
 | USB-C | macOS: `IOUSBHostFamily`; Linux: `ucsi_glink`, `dwc3` | Type-C UCSI role notifications and xHCI host controller loan/return switching; CDC-NCM networking and kernel logs are on by default, while the USB root shell, input injection and `erhai-bt-probe` require `--development`, see [Security](../SECURITY.en.md) | `drivers/soc/usb/`, `drivers/soc/power/`, `userland/usb-shell/` |
-| Video decoding | macOS: VideoToolbox; Linux: `qcom/iris` | Iris VPU 3.5 driver attached to VideoToolbox by default, H.264, HEVC, VP9 and AV1 decoded up to the hardware limits; Chrome 158 or earlier decodes in software; `piano-video-vt=0` returns to software decoding throughout | `drivers/soc/video/` |
+| Video decoding | macOS: VideoToolbox; Linux: `qcom/iris` | Iris VPU 3.5 driver attached to VideoToolbox by default, H.264, HEVC, VP9 and AV1 decoded up to the hardware limits; Chrome 158 or earlier decodes in software; `sm8750-video-vt=0` returns to software decoding throughout | `drivers/soc/video/` |
 | External displays | Linux: `drm/msm/dp`, `phy-qcom-qmp-combo` | USB-C port state is available; actual DP link training and external scanout remain unimplemented | `drivers/soc/dp/` |
 | Cameras | macOS: AVFoundation; Linux: `qcom/camss`, `sc1300cs`, `sc820cs` | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided | `drivers/soc/camera/`, `userland/camera/` |
-| Torch | Linux: `leds-qcom-flash` | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with `erhai-torch` (`piano-torch` kept as a compatibility alias) | `drivers/soc/torch/`, `userland/torch/` |
+| Torch | Linux: `leds-qcom-flash` | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with `erhai-torch` | `drivers/soc/torch/`, `userland/torch/` |
 
 ## Where the names come from
 
-The OnePlus Pad 2 Pro's codename is `erhai`; drivers and tools written by this project use the `Erhai` / `erhai-` prefix.
+The OnePlus Pad 2 Pro's codename is `erhai`; drivers, board modules, firmware loaders and userland tools maintained directly in this repository use `Erhai` / `erhai-` (or `Ufs*`), and promoted SM8750 / Adreno 830 SoC-common drivers use `Sm8750` / `sm8750-` (or `Adreno830`).
 
-Many drivers and boot arguments start with `Piano` / `piano-` (for example PianoVideo, PianoA830, `piano-video=6`, `kern.piano_bootargs`). They come from Leo Zhang's [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro); piano is the codename of the Xiaomi Pad 8 Pro, which uses the same Snapdragon 8 Elite (SM8750) as the OnePlus Pad 2 Pro. These drivers are built from the pinned upstream sources plus this project's patches, so they keep the upstream names and can keep taking upstream fixes. The name does not mean they are specific to the Xiaomi tablet. Sources and licences are in [NOTICE](../NOTICE).
+A small set of unpromoted `.patch`-stacked drivers and kernel patches keep the upstream `Piano` / `piano-` prefix (for example `PianoA830`, `PianoDpu`, `kern.piano_bootargs`). They come from Leo Zhang's [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro), where `piano` is the Xiaomi Pad 8 Pro (also Snapdragon 8 Elite SM8750), so patch-stacked code keeps upstream symbols while tracking upstream fixes. Whenever a module is promoted into direct in-tree C++ source (`Sm8750Video`, `Sm8750Bluetooth`, `Sm8750Thermal`, `Sm8750Camera`, `Sm8750Dp`, `Sm8750Torch`, `ErhaiBacklight`), owned `Piano*` names are replaced as part of promotion. Sources and licences are in [NOTICE](../NOTICE).
 
 ### Layered naming standard
 
-- **Frozen legacy ABI**: existing `Piano*` kext classes, IORegistry service names, and `piano-*` boot-args remain frozen for ABI compatibility.
-- **SoC-common code**: all new SM8750 / Adreno 830 SoC-common directories, classes, and headers must use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`).
-- **Board modules and userland tools**: all new OnePlus Pad 2 Pro board modules and user-facing CLI/GUI tools must use `Erhai*` / `erhai-*`.
-- **No new legacy-prefixed files**: zero new `Piano*` or `piano-*` source files or directories are permitted under `drivers/` or `userland/`.
+- **Unpromoted patch-stack freeze**: only unpromoted `.patch` driver stacks and `kernel/patches/` retain upstream `Piano*` / `piano-*` identifiers until promoted to direct in-tree source.
+- **SoC-common code**: all in-tree promoted and newly added SM8750 / Adreno 830 SoC-common directories, classes, bundles and headers use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`, `sm8750-*`).
+- **Board modules, firmware loaders and userland**: all in-tree and newly added board drivers, UEFI helpers and CLI/GUI tools use `Erhai*` / `erhai-*` / `Ufs*`.
+- **No legacy prefixes in-tree**: zero new `Piano*` / `piano-*` files or directories are permitted under `drivers/`, `userland/` or `firmware/`, and non-patch in-tree modules must not introduce `Piano*` classes, namespaces or kext descriptors.

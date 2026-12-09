@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Queue and link takeover follow the board's NativeUfs RootQueue.h.
-// The wire-format constructors come from Project-SunUEFI (PianoUfsDmaLayout.c).
+// The wire-format constructors come from Project-SunUEFI (UfsDmaLayout.c).
 #include "Transport.h"
-#include "PianoUfsDmaLayout.h"
+#include "UfsDmaLayout.h"
 #include "BoardRegisters.h"
 #include <Library/BaseMemoryLib.h>
 #include <Library/CacheMaintenanceLib.h>
@@ -71,30 +71,30 @@ static EFI_STATUS Submit(UINTN Bytes)
 {
     if (ReadReg(0x58) || ReadReg(0x78)) return EFI_NOT_READY;
     if (Bytes) WriteBackInvalidateDataCacheRange(mData, Bytes);
-    WriteBackInvalidateDataCacheRange(mCommand, PIANO_UFS_UCD_BYTES);
+    WriteBackInvalidateDataCacheRange(mCommand, UFS_UCD_BYTES);
     WriteBackInvalidateDataCacheRange(mTrl, 32);
     WriteReg(0x58, 1);
     if (!WaitReg(0x58, 1, 0, 1000)) return EFI_TIMEOUT;
     InvalidateDataCacheRange(mTrl, 32);
-    InvalidateDataCacheRange(mCommand, PIANO_UFS_UCD_BYTES);
+    InvalidateDataCacheRange(mCommand, UFS_UCD_BYTES);
     if (Bytes) InvalidateDataCacheRange(mData, Bytes);
     if ((ReadReg(0x20) & FATAL_STATUS) || mTrl[8]) return EFI_DEVICE_ERROR;
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS Scsi(PIANO_UFS_READ_COMMAND Command, UINT32 Lba, UINT16 Blocks, UINT32 Bytes)
+static EFI_STATUS Scsi(UFS_READ_COMMAND Command, UINT32 Lba, UINT16 Blocks, UINT32 Bytes)
 {
     UINT32 transferred;
     EFI_STATUS status;
     for (UINTN attempt = 0; attempt < 3; ++attempt) {
-        status = PianoUfsBuildReadCommand(mTrl, 32, mCommand, PIANO_UFS_UCD_BYTES,
+        status = UfsBuildReadCommand(mTrl, 32, mCommand, UFS_UCD_BYTES,
             COMMAND_IOVA, DATA_IOVA, Bytes, 0, 0, Command, Lba, Blocks);
         if (EFI_ERROR(status)) return status;
         status = Submit(Bytes);
         if (EFI_ERROR(status)) return status;
-        status = PianoUfsCheckReadResponse(mTrl, mCommand, 0, Bytes, &transferred);
+        status = UfsCheckReadResponse(mTrl, mCommand, 0, Bytes, &transferred);
         if (!EFI_ERROR(status)) return transferred == Bytes ? EFI_SUCCESS : EFI_BAD_BUFFER_SIZE;
-        if (!PianoUfsReadRetryable(mTrl, mCommand, 0, 0, Bytes)) break;
+        if (!UfsReadRetryable(mTrl, mCommand, 0, 0, Bytes)) break;
         UINT64 readyAt = counter() + frequency() / 100;
         while (counter() < readyAt) {}
     }
@@ -103,25 +103,25 @@ static EFI_STATUS Scsi(PIANO_UFS_READ_COMMAND Command, UINT32 Lba, UINT16 Blocks
 
 static EFI_STATUS WakeDevice(VOID)
 {
-    EFI_STATUS status = PianoUfsBuildNop(mTrl, 32, mCommand, PIANO_UFS_UCD_BYTES, COMMAND_IOVA, 0);
+    EFI_STATUS status = UfsBuildNop(mTrl, 32, mCommand, UFS_UCD_BYTES, COMMAND_IOVA, 0);
     if (!EFI_ERROR(status)) status = Submit(0);
-    if (!EFI_ERROR(status)) status = PianoUfsCheckNop(mTrl, mCommand, 0);
+    if (!EFI_ERROR(status)) status = UfsCheckNop(mTrl, mCommand, 0);
     if (EFI_ERROR(status)) return status;
-    status = PianoUfsBuildReadPowerMode(mTrl, 32, mCommand, PIANO_UFS_UCD_BYTES, COMMAND_IOVA, 0);
+    status = UfsBuildReadPowerMode(mTrl, 32, mCommand, UFS_UCD_BYTES, COMMAND_IOVA, 0);
     if (!EFI_ERROR(status)) status = Submit(0);
     if (EFI_ERROR(status)) return status;
-    UINT8 *reply = mCommand + PIANO_UFS_RESPONSE_OFFSET;
+    UINT8 *reply = mCommand + UFS_RESPONSE_OFFSET;
     if ((reply[0] & 0x3f) != 0x36 || reply[3] || reply[6] || reply[12] != 3 || reply[13] != 2)
         return EFI_DEVICE_ERROR;
     if (reply[23] == 0x11 || !reply[23]) return EFI_SUCCESS;
     if (reply[23] != 0x22 && reply[23] != 0x33) return EFI_NOT_READY;
     for (UINTN attempt = 0; attempt < 3; ++attempt) {
         UINT32 transferred;
-        status = PianoUfsBuildResumeActive(mTrl, 32, mCommand, PIANO_UFS_UCD_BYTES, COMMAND_IOVA, 0);
+        status = UfsBuildResumeActive(mTrl, 32, mCommand, UFS_UCD_BYTES, COMMAND_IOVA, 0);
         if (!EFI_ERROR(status)) status = Submit(0);
         if (EFI_ERROR(status)) return status;
-        status = PianoUfsCheckReadResponse(mTrl, mCommand, 0, 0, &transferred);
-        if (!EFI_ERROR(status) || !PianoUfsReadRetryable(mTrl,mCommand,0,0xd0,0)) break;
+        status = UfsCheckReadResponse(mTrl, mCommand, 0, 0, &transferred);
+        if (!EFI_ERROR(status) || !UfsReadRetryable(mTrl,mCommand,0,0xd0,0)) break;
     }
     return status;
 }
@@ -170,8 +170,8 @@ EFI_STATUS UfsStart(struct mailbox *Box, UINT64 *Last, UINT32 *BlockBytes)
     status = WakeDevice();
     if (EFI_ERROR(status)) return status;
     Stage(Box, "UFS LUN0 capacity");
-    status = Scsi(PianoUfsReadCapacity16, 0, 0, 32);
-    if (!EFI_ERROR(status)) status = PianoUfsParseCapacity(mData, 32, Last, BlockBytes);
+    status = Scsi(UfsReadCapacity16, 0, 0, 32);
+    if (!EFI_ERROR(status)) status = UfsParseCapacity(mData, 32, Last, BlockBytes);
     if (!EFI_ERROR(status)) mBlockBytes = *BlockBytes;
     return status;
 }
@@ -179,7 +179,7 @@ EFI_STATUS UfsRead(UINT32 Lba, UINT16 Blocks, VOID *Buffer)
 {
     UINT32 bytes = Blocks * mBlockBytes;
     if (!Blocks || !Buffer || !mBlockBytes || bytes > UFS_DATA_BYTES) return EFI_BAD_BUFFER_SIZE;
-    EFI_STATUS status = Scsi(PianoUfsReadLba10, Lba, Blocks, bytes);
+    EFI_STATUS status = Scsi(UfsReadLba10, Lba, Blocks, bytes);
     if (!EFI_ERROR(status)) CopyMem(Buffer, mData, bytes);
     return status;
 }

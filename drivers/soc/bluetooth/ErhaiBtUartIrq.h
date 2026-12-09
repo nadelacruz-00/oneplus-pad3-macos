@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Portable helpers for PianoBluetooth's QUP2 SE6 GIC SPI 461 (INTID 493) RX interrupt wakeup
+// Portable helpers for Sm8750Bluetooth's QUP2 SE6 GIC SPI 461 (INTID 493) RX interrupt wakeup
 // (Linux sm8750.dtsi serial@898000, include/linux/soc/qcom/geni-se.h, drivers/tty/serial/qcom_geni_serial.c).
 #pragma once
 #include <stddef.h>
@@ -14,7 +14,7 @@
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 #endif
 
-namespace pianobt {
+namespace sm8750bt {
 
 // Race-free wait generation gate (same assert_wait + generation recheck pattern as KeyboardUart.cpp).
 struct ErhaiBtWakeGate {
@@ -221,10 +221,10 @@ struct ErhaiBtUartIrq {
 
   void publish(IOService *svc) const
   {
-    svc->setProperty("piano-bt-irq-active", attached);
-    svc->setProperty("piano-bt-irq-count", __atomic_load_n(&irqCount, __ATOMIC_RELAXED), 64);
+    svc->setProperty("sm8750-bt-irq-active", attached);
+    svc->setProperty("sm8750-bt-irq-count", __atomic_load_n(&irqCount, __ATOMIC_RELAXED), 64);
   }
 };
 #endif
 
-}  // namespace pianobt
+}  // namespace sm8750bt

@@ -1,18 +1,26 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-"bar.micro.cpu" = "CPU";
-"bar.micro.mem" = "内存";
-"bar.micro.charging" = "充电";
-"bar.micro.external" = "供电";
-"bar.micro.battery" = "功耗";
-
+"header.expand.tip" = "展开 / 收起全部硬件与系统参数";
 "header.customize.tip" = "自定义菜单栏与详情面板";
 "header.more.tip" = "更多选项";
 "panel.empty.hint" = "已隐藏全部模块，点击右上角滑块开启";
+"panel.expand.more" = "展开全部参数";
+"panel.expand.less" = "收起详细参数";
 
 "panel.cpu.title" = "处理器";
 "panel.cpu.userSys" = "用户 %d%% · 系统 %d%%";
+"panel.cpu.kv.load" = "负载";
+"panel.cpu.kv.split" = "占比";
+"panel.cpu.kv.prime" = "2P 超大";
+"panel.cpu.kv.perf" = "6E 性能";
+"panel.cpu.gov.boot" = "默认";
+"panel.cpu.gov.fixed" = "定频";
+"panel.cpu.gov.load" = "按负载";
 
 "panel.mem.title" = "内存";
+"panel.mem.kv.app" = "应用内存";
+"panel.mem.kv.wired" = "联动内存";
+"panel.mem.kv.comp" = "压缩内存";
+"panel.mem.kv.availSwap" = "可用 / 交换";
 "mem.pressure.normal" = "正常";
 "mem.pressure.warn" = "警告";
 "mem.pressure.critical" = "严重";
@@ -23,6 +31,9 @@
 "panel.net.cellular" = "蜂窝";
 "panel.net.offline" = "离线";
 "panel.net.session" = "累计 ↓ %@ · ↑ %@";
+"panel.net.kv.iface" = "活动接口";
+"panel.net.kv.packets" = "报文计数";
+"panel.net.packets.val" = "收 %@ · 发 %@ · 错 %@";
 
 "panel.power.charging" = "充电中 · %d%%";
 "panel.power.full" = "已充满 · %d%%";
@@ -35,10 +46,18 @@
 "panel.power.externalSub" = "外部电源供电";
 "panel.power.chargingSub" = "正在充电";
 "panel.power.batterySub" = "电池放电中";
-"panel.power.detail.input" = "输入 %.1f V · %.2f A";
-"panel.power.detail.cell" = "电芯 %.2f V · %.2f A";
-"panel.power.detail.batt" = "电池 %@%.1f W";
-"panel.power.detail.sys" = "整机 %.1f W";
+"panel.power.kv.input" = "外部输入";
+"panel.power.kv.cell" = "电芯采样";
+"panel.power.kv.battSys" = "电芯 / 整机";
+"panel.power.kv.thermal" = "温控调频";
+"panel.power.val.battSys" = "电芯 %@%.1f W · 整机 %.1f W";
+"panel.power.val.therm" = "CPU %.0f°C · 限幅 %u%% · %@";
+
+"panel.hw.title" = "硬件与系统";
+"panel.hw.kv.gfx" = "图形显示";
+"panel.hw.kv.ufs" = "屏幕 / 存储";
+"panel.hw.kv.sys" = "运行时长";
+"panel.hw.uptimeFmt" = "已运行 %@ · XNU %@";
 
 "power.timeToFullMin" = "约 %u 分钟充满";
 "power.timeToFullHr" = "约 %u 小时 %u 分钟充满";
@@ -72,23 +91,21 @@
 "switch.errorTitle" = "无法切换系统";
 
 "cust.bar.section" = "菜单栏显示";
-"cust.bar.identity" = "署名 (yzddmr6)";
-"cust.bar.network" = "实时网速";
 "cust.bar.cpu" = "CPU 占用";
 "cust.bar.memory" = "内存占用";
+"cust.bar.network" = "实时网速";
 "cust.bar.power" = "充电功率";
 "cust.bar.powerBattery" = "电池时显示功耗";
-"cust.bar.style" = "布局样式";
-"cust.bar.style.stacked" = "紧凑双行";
-"cust.bar.style.single" = "单行极简";
+"cust.bar.netStyle" = "网速样式";
+"cust.bar.netSingle" = "单行图标";
+"cust.bar.netDual" = "上下行双排";
 
 "cust.panel.section" = "详情面板模块";
-"cust.panel.identity" = "顶部署名 (@yzddmr6)";
 "cust.panel.compute" = "CPU 与内存";
 "cust.panel.network" = "实时网速";
 "cust.panel.power" = "电源与温控";
 "cust.panel.switch" = "多系统切换";
-"cust.panel.powerDetails" = "展开电气详情";
+"cust.panel.expandDefault" = "默认展开全部参数";
 
 "cust.refresh.section" = "刷新间隔";
 "cust.refresh.1s" = "1 秒";

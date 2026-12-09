@@ -481,28 +481,65 @@ def _check_gpl_spdx(path, inner_target, where, line_text, notice_text):
                    'list the imported GPL file or directory in NOTICE in the same commit, or use BSD/MIT')
 
 
+LEGACY_PATCH_PREFIXES = (
+    'drivers/common/network/', 'drivers/common/policy/', 'drivers/board/erhai/input/',
+    'drivers/soc/display/', 'drivers/soc/gpu/', 'drivers/soc/sensors/',
+    'drivers/soc/usb/', 'drivers/soc/wifi/', 'userland/usb-shell/',
+)
+IN_TREE_LEGACY_DEF = re.compile(
+    r'\bclass\s+' + 'Piano' + r'\w+\b'
+    r'|\bnamespace\s+' + 'piano' + r'\w+\b'
+    r'|"(?:name|IOClass)"\s*:\s*"' + 'Piano'
+    r'|"CFBundleIdentifier"\s*:\s*"[^"]*' + 'Piano'
+)
+
+
 def _check_new_file_naming(rev, short, path, existing_dirs_cache):
-    if not path.startswith(('drivers/', 'userland/')):
+    if not path.startswith(('drivers/', 'userland/', 'firmware/')):
         return
     if rev not in existing_dirs_cache:
-        listed = git('ls-tree', '-d', '-r', '--name-only', f'{rev}^', 'drivers', 'userland', check=False) or ''
+        listed = git('ls-tree', '-d', '-r', '--name-only', f'{rev}^', 'drivers', 'userland', 'firmware', check=False) or ''
         existing_dirs_cache[rev] = set(listed.splitlines())
     existing_dirs = existing_dirs_cache[rev]
     bad = None
     p = Path(path)
-    if p.name.startswith(('Piano', 'piano-')):
+    if p.name.startswith(('Piano', 'piano-', 'piano_')):
         bad = p.name
     else:
         parts = p.parts[:-1]
         for depth in range(2, len(parts) + 1):
             sub = '/'.join(parts[:depth])
-            if sub not in existing_dirs and parts[depth - 1].startswith(('Piano', 'piano-')):
+            if sub not in existing_dirs and parts[depth - 1].startswith(('Piano', 'piano-', 'piano_')):
                 bad = sub
                 break
     if bad:
         report('FAIL', 'arch', f'{short}:{path}',
                f'newly added file uses legacy Piano*/piano-* naming ("{bad}"); '
                'use Sm8750*/Adreno830* (sm8750_*/adreno830_*) for SoC-common code and Erhai*/erhai-* for board modules and tools')
+
+
+def check_in_tree_naming(head, whole):
+    short = head[:7]
+    for f in whole:
+        path = f.new
+        if f.status == 'D' or f.binary or is_patch(path) or is_test(path):
+            continue
+        if not path.startswith(('drivers/', 'userland/', 'firmware/')) or path.startswith(LEGACY_PATCH_PREFIXES):
+            continue
+        if Path(path).suffix not in (CODE | {'.json'}):
+            continue
+        removed = Counter(line.strip() for kind, _, _, line in f.lines if kind == '-')
+        for kind, _, number, line in f.lines:
+            if kind != '+':
+                continue
+            if removed[line.strip()] > 0:
+                removed[line.strip()] -= 1
+                continue
+            cleaned = re.sub(r'\busing\s+namespace\s+\w+\s*;', '', line)
+            if IN_TREE_LEGACY_DEF.search(cleaned):
+                report('FAIL', 'arch', f'{short}:{path}:{number}',
+                       'in-tree promoted module introduces legacy Piano*/piano* class, namespace, or descriptor; '
+                       'use Sm8750*/Adreno830* for SoC modules and Erhai*/Ufs* for board or firmware modules')
 
 
 def check_lines(rev, short, files, pins):
@@ -812,6 +849,7 @@ def check(base, head, merge_base, body_path, tests):
     check_history(info, diffs)
     whole = parse_diff(git('diff', '--no-color', '--no-ext-diff', '-M', merge_base, head))
     check_hygiene(merge_base, head, [(f.new, f.binary) for f in whole if f.status == 'A'])
+    check_in_tree_naming(head, whole)
     check_patch_series(head)
     if body_path:
         check_template(base, body_path)

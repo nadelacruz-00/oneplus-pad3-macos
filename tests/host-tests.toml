@@ -126,7 +126,17 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 [[test]]
 name = "bluetooth-hci-shim"
 paths = ["drivers/soc/bluetooth/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "bluetooth-h4-att-mtu-replay"
+paths = ["drivers/soc/bluetooth/"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/h4_att_mtu_replay.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "bluetooth-h4-decoder-replay"
+paths = ["drivers/soc/bluetooth/"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/h4_decoder_replay.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "bluetooth-uart-irq"
@@ -135,15 +145,41 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "bluetooth-nvm"
-paths = ["drivers/soc/bluetooth/", "pins/bluetooth.lock.toml"]
+paths = ["drivers/soc/bluetooth/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/nvm.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "bluetooth-host"
+paths = ["drivers/soc/bluetooth/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests \
+  drivers/soc/bluetooth/tests/bt_host.cpp -o "$OUT/bt_host"
+"$OUT/bt_host"
+'''
+
+[[test]]
+name = "bluetooth-bringup"
+paths = ["drivers/soc/bluetooth/", "boards/erhai/board.toml", "pins/kernel.lock.toml"]
 needs = ["BUILD"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/bluetooth.lock.toml | head -n1)
-git -C "$BUILD/bluetooth-upstream" archive "$c" package/PianoBluetooth | tar -x -C "$OUT"
-patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/bluetooth/erhai-bluetooth.patch"
-patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/bluetooth/se6-irq-fifo.patch"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoBluetooth" drivers/soc/bluetooth/tests/nvm.cpp -o "$OUT/t"
-"$OUT/t"
+c=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
+git -C "$BUILD/driver-inputs/native" archive "$c" package/PianoPower package/PianoKeyboard package/include | tar -x -C "$OUT"
+python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests \
+  -I"$OUT/package/PianoKeyboard" -I"$OUT/package/include" \
+  drivers/soc/bluetooth/tests/bt_bringup_host.cpp -o "$OUT/bt_bringup_host"
+"$OUT/bt_bringup_host"
+mkdir -p "$OUT/inc/IOKit" "$OUT/inc/sys"
+printf '#include <string.h>\n#include <errno.h>\n' > "$OUT/inc/sys/systm.h"
+printf '#include <stddef.h>\nextern void *bt_fw_alloc(size_t);\nextern void bt_fw_free(void *);\n#define IOMallocType(t) ((t *)bt_fw_alloc(sizeof(t)))\n#define IOFreeType(p,t) bt_fw_free(p)\n#define IOLog(...) ((void)0)\n' > "$OUT/inc/IOKit/IOLib.h"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/inc" -Idrivers/soc/bluetooth -I"$OUT/package/PianoPower" \
+  drivers/soc/bluetooth/tests/firmware_host.c drivers/soc/bluetooth/BtFirmware.c \
+  "$OUT/package/PianoPower/FatVolume.c" -o "$OUT/fw_host"
+"$OUT/fw_host"
 '''
 
 [[test]]
@@ -203,13 +239,47 @@ paths = ["drivers/soc/dp/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp drivers/soc/dp/tests/wcd_port.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "gpu-retired-fence-memstore"
+paths = ["drivers/soc/gpu/", "userland/turnip/patches/0050-turnip-darwin-retired-fence-memstore.patch"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/gpu/tests/retired-fence-memstore.cpp -lpthread -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "gpu-retired-fence-memstore-a830"
+paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
+git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
+  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
+done
+a="$OUT/package/PianoA830/adreno830"
+k="$OUT/package/PianoA830/kits"
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DGPU_TEST_WITH_A830FENCE \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem "$OUT/package/include" -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/retired-fence-memstore.cpp -o "$OUT/obj/retired-fence-memstore.o"
+for s in A830Fence A830Irq Adreno830Status tests/A830HostSched; do
+  c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -I"$OUT/package/include" -I"$a/platform/sm8750" \
+    -c "$a/$s.cpp" -o "$OUT/obj/$(basename "$s").o"
+done
+c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+'''
+
+[[test]]
 name = "gpu-bin-selection"
 paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml"]
 needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -220,12 +290,12 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 # Without -Werror: the upstream A830 headers it includes do not build warning-free with GCC.
 [[test]]
 name = "gpu-opp-policy"
-paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml", "boards/erhai/board.toml"]
+paths = ["drivers/soc/gpu/", "drivers/soc/thermal/ThermalEnvelope.h", "pins/gpu.lock.toml", "boards/erhai/board.toml"]
 needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -236,7 +306,7 @@ done
 echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
 python3 -c 'import sys, tomllib; g = tomllib.load(open("boards/erhai/board.toml", "rb"))["gpu"]; print("#pragma once\n#define ERHAI_GPU_PASSIVE_MC %d\n#define ERHAI_GPU_HYSTERESIS_MC %d" % (g["thermal_passive_mc"], g["thermal_hysteresis_mc"]))' > "$OUT/ErhaiGpuPolicy.h"
 cc -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -I"$OUT/package/include" -c "$a/platform/sm8750/Sm8750Tsens.c" -o "$OUT/tsens.o"
-c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -I"$OUT/host" -I"$a/tests" -I"$a" -I"$OUT/package/include" -I"$a/platform/sm8750" -Idrivers/soc/gpu -I"$OUT" drivers/soc/gpu/tests/opp-policy.cpp "$a/A830Dcvs.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/tsens.o" -o "$OUT/t"
+c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -I"$OUT/package/include" -I"$a/platform/sm8750" -Idrivers/soc/gpu -I"$OUT" drivers/soc/gpu/tests/opp-policy.cpp "$a/A830Dcvs.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/tsens.o" -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -247,7 +317,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -281,7 +351,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -322,7 +392,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -354,7 +424,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -375,7 +445,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote paged-alias-index error-contract retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -529,6 +599,11 @@ python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifi
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -isystem "$OUT/package/PianoWifi" -I"$OUT/package/include" drivers/soc/wifi/tests/pcie_sleep_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "ufs-root-publication"
+paths = ["drivers/soc/ufs/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/root_publication.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "ufs-sleep-clocks"
@@ -740,8 +815,16 @@ run = "python3 boot/menu/test_config.py"
 
 [[test]]
 name = "boot-manager"
-paths = ["firmware/boot-manager/", "boot/stage0/handoff.h"]
-run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o $OUT/t && $OUT/t"
+paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "tools/gen-picker-assets.py"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o "$OUT/t"
+"$OUT/t"
+FONT=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+PIN_SHA=b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a
+if [ -f "$FONT" ] && [ "$(sha256sum "$FONT" | awk '{print $1}')" = "$PIN_SHA" ] && python3 -c "import PIL" 2>/dev/null; then
+  python3 tools/gen-picker-assets.py --check
+fi
+'''
 
 [[test]]
 name = "boot-mailbox-inventory"
@@ -943,15 +1026,10 @@ python3 tests/tools/test_read_sleep_forensics.py
 name = "video-bringup"
 paths = [
   "drivers/soc/video/",
-  "pins/video.lock.toml",
   "boards/erhai/board.toml",
   "pins/vendor-firmware.lock.toml",
 ]
-needs = ["BUILD"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/video.lock.toml | head -n1)
-git -C "$BUILD/video-source" archive "$c" package/PianoVideo package/include | tar -x -C "$OUT"
-patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/video/erhai-video.patch"
 python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
 mkdir -p "$OUT/shim/CommonCrypto"
 cat > "$OUT/shim/CommonCrypto/CommonDigest.h" << 'EOF'
@@ -967,10 +1045,10 @@ typedef uint32_t CC_LONG;
 static inline void CC_SHA256(const void *d, CC_LONG n, unsigned char *md) { SHA256((const unsigned char *)d, n, md); }
 EOF
 cc -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -c "$OUT/package/PianoVideo/QcomMdt.c" -o "$OUT/QcomMdt.o"
+  -c drivers/soc/video/QcomMdt.c -o "$OUT/QcomMdt.o"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$OUT/shim" -I"$OUT" -I"$OUT/package/PianoVideo" -I"$OUT/package/include" \
-  "$OUT/package/PianoVideo/tests/bringup_host.cpp" "$OUT/QcomMdt.o" -lcrypto -o "$OUT/t"
+  -I"$OUT/shim" -I"$OUT" -Idrivers/soc/video \
+  drivers/soc/video/tests/bringup_host.cpp "$OUT/QcomMdt.o" -lcrypto -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1009,6 +1087,23 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "metal-render-state-cache"
+paths = [
+  "userland/metal/patches/metal-render-state-dedup.patch",
+  "tests/metal/test_render_state_cache.cpp",
+  "tools/build-support/metal.py",
+]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=RenderStateCache.h "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
+! grep -qE '^\+.*objc_(get|set)AssociatedObject' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
+grep -q '_cachedPipeline=' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
+grep -q '_cachedDepthStencil=' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_render_state_cache.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "metal-failed-cb-contract"
 paths = [
   "userland/metal/patches/metal-failed-cb-runtime.patch",
@@ -1028,10 +1123,43 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "metal-submit-batch-bookkeeping"
+paths = [
+  "userland/metal/patches/metal-submit-batch-bookkeeping.patch",
+  "tests/metal/submit_expressions.py",
+  "tests/metal/test_submit_bookkeeping.rs",
+  "tools/build-support/metal.py",
+]
+run = '''
+python3 tests/metal/submit_expressions.py userland/metal/patches/metal-submit-batch-bookkeeping.patch > "$OUT/expressions.rs"
+SUBMIT_EXPRESSIONS="$OUT/expressions.rs" rustc --edition 2021 --test tests/metal/test_submit_bookkeeping.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-purgeable-placement-arc"
+paths = [
+  "userland/metal/patches/metal-purgeable-placement-arc.patch",
+  "tests/metal/test_purgeable_placement_arc.rs",
+  "tools/build-support/metal.py",
+]
+run = '''
+PATCH="$PWD/userland/metal/patches/metal-purgeable-placement-arc.patch"
+grep -q "object: Option<Arc<T>>" "$PATCH"
+grep -q "Placed(Arc<T>)" "$PATCH"
+grep -q "slot.object.as_ref()" "$PATCH"
+grep -q "pub trait Kind: Sized + Send + Sync" "$PATCH"
+rustc --edition 2021 --test tests/metal/test_purgeable_placement_arc.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "turnip-error-contract"
 paths = [
   "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch",
   "userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch",
+  "userland/turnip/patches/0050-turnip-darwin-retired-fence-memstore.patch",
+  "userland/turnip/patches/0051-turnip-darwin-bo-cache-async-reclaim.patch",
   "tests/turnip/test_error_contract.cpp",
 ]
 run = '''
@@ -1058,7 +1186,7 @@ lines = src.splitlines(keepends=True)
 
 RET_PREFIXES = (
     "static void", "static void *", "static bool", "static int", "static VkResult",
-    "static kern_return_t", "static inline int", "static inline bool",
+    "static kern_return_t", "static inline void", "static inline int", "static inline bool",
     "static struct darwin_va_hole *", "static const char *", "bool", "VkResult",
     'extern "C" __attribute__((visibility("default"))) bool', "void",
 )
@@ -1094,6 +1222,8 @@ chunks = [
     "static VkResult darwin_collect_retired(struct tu_device *dev);\n",
     extract_block(lines, r"^darwin_fence_within_quarter_ring\("),
     extract_block(lines, r"^dw_clear_retired_watermarks\("),
+    extract_block(lines, r"^dw_fence_sync_epoch\("),
+    extract_block(lines, r"^dw_fence_poll_memstore\("),
     extract_block(lines, r"^dw_wait_fence_raw\("),
     extract_block(lines, r"^dw_wait_fence_locked_free\("),
     extract_block(lines, r"^darwin_queue_wait_fence\("),
@@ -1103,6 +1233,7 @@ chunks = [
     extract_block(lines, r"^darwin_release_native\("),
     extract_block(lines, r"^darwin_cache_log\("),
     extract_block(lines, r"^darwin_cache_evict\("),
+    extract_block(lines, r"^darwin_cache_evict_unlocked\("),
     extract_block(lines, r"^darwin_cache_put\("),
     extract_block(lines, r"^darwin_cache_flush\("),
     extract_block(lines, r"^darwin_reap_locked\("),
@@ -1175,20 +1306,30 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 "$OUT/t"
 '''
 
-# Without -Werror: the upstream PianoVideo headers and tests it includes do not build warning-free with GCC.
+[[test]]
+name = "metal-sandbox-shader-cache"
+paths = [
+  "userland/metal/patches/metal-sandbox-shader-cache.patch",
+  "tests/metal/test_sandbox_shader_cache.cpp",
+  "tools/build-support/metal.py",
+]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=SandboxShaderCache.h "$PWD/userland/metal/patches/metal-sandbox-shader-cache.patch"
+grep -q 'com.apple.metal' "$PWD/userland/metal/patches/metal-sandbox-shader-cache.patch"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_sandbox_shader_cache.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+# Without -Werror: the upstream Video headers and tests it includes do not build warning-free with GCC.
 [[test]]
 name = "video-zerocopy"
 paths = [
   "drivers/soc/video/",
-  "pins/video.lock.toml",
   "boards/erhai/board.toml",
   "pins/vendor-firmware.lock.toml",
 ]
-needs = ["BUILD"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/video.lock.toml | head -n1)
-git -C "$BUILD/video-source" archive "$c" package/PianoVideo package/include | tar -x -C "$OUT"
-patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/video/erhai-video.patch"
 python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
 mkdir -p "$OUT/host/CommonCrypto"
 cat > "$OUT/host/CommonCrypto/CommonDigest.h" << 'EOF'
@@ -1217,17 +1358,73 @@ static inline unsigned char *CC_SHA256(const void *data, CC_LONG len, unsigned c
   return md;
 }
 EOF
-for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host; do
+for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host video_host vt_host; do
   extra=""
   case "$t" in
     session_host|stream_host) extra="-lcrypto" ;;
   esac
   c++ -std=c++17 -O1 -Wall -Wextra \
     -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I"$OUT/host" -I"$OUT" -I"$OUT/package/include" -I"$OUT/package/PianoVideo" -I"$OUT/package/PianoVideo/vt" \
-    "$OUT/package/PianoVideo/tests/$t.cpp" $extra -o "$OUT/$t"
+    -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
+    "drivers/soc/video/tests/$t.cpp" $extra -o "$OUT/$t"
   "$OUT/$t"
 done
+'''
+
+# Without -Werror: the upstream Video headers it includes do not build warning-free with GCC.
+[[test]]
+name = "video-encode"
+paths = [
+  "drivers/soc/video/",
+  "boards/erhai/board.toml",
+  "pins/vendor-firmware.lock.toml",
+]
+run = '''
+python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
+mkdir -p "$OUT/host/CommonCrypto" "$OUT/enc_stubs/IOKit" "$OUT/enc_stubs/kern" "$OUT/enc_stubs/pexpert"
+cat > "$OUT/host/CommonCrypto/CommonDigest.h" << 'EOF'
+#pragma once
+#include <openssl/evp.h>
+#define CC_SHA256_DIGEST_LENGTH 32
+typedef unsigned CC_LONG;
+typedef struct { EVP_MD_CTX *ctx; } CC_SHA256_CTX;
+static inline int CC_SHA256_Init(CC_SHA256_CTX *c) {
+  c->ctx = EVP_MD_CTX_new();
+  return c->ctx && EVP_DigestInit_ex(c->ctx, EVP_sha256(), nullptr) == 1;
+}
+static inline int CC_SHA256_Update(CC_SHA256_CTX *c, const void *data, CC_LONG len) {
+  return EVP_DigestUpdate(c->ctx, data, len) == 1;
+}
+static inline int CC_SHA256_Final(unsigned char *md, CC_SHA256_CTX *c) {
+  unsigned int out = 0;
+  int ok = EVP_DigestFinal_ex(c->ctx, md, &out) == 1;
+  EVP_MD_CTX_free(c->ctx);
+  c->ctx = nullptr;
+  return ok;
+}
+static inline unsigned char *CC_SHA256(const void *data, CC_LONG len, unsigned char *md) {
+  unsigned int out = 0;
+  EVP_Digest(data, len, md, &out, EVP_sha256(), nullptr);
+  return md;
+}
+EOF
+for h in IOKit/IOLib.h IOKit/IOService.h IOKit/IOUserClient.h IOKit/IOMemoryDescriptor.h kern/task.h kern/thread.h kern/clock.h pexpert/pexpert.h; do
+  echo '#include "EncHostFixture.h"' > "$OUT/enc_stubs/$h"
+done
+for t in enc_host vt_enc_host; do
+  c++ -std=c++17 -O1 -Wall -Wextra \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
+    "drivers/soc/video/tests/$t.cpp" -o "$OUT/$t"
+  "$OUT/$t"
+done
+c++ -std=c++17 -O1 -Wall -Wextra \
+  -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/enc_stubs" -Idrivers/soc/video/tests -I"$OUT/host" -I"$OUT" \
+  -Idrivers/soc/video -Idrivers/soc/video/vt \
+  drivers/soc/video/tests/vt_enc_host_session.cpp drivers/soc/video/vt/Sm8750VideoVTEncHost.cpp \
+  -lpthread -o "$OUT/vt_enc_host_session"
+"$OUT/vt_enc_host_session"
 '''
 
 [[test]]
@@ -1321,4 +1518,153 @@ needs = ["ERHAI_MIGRATE_REF"]
 run = '''
 sh tools/opd2415/ubuntu-migrate/tools/snapshot-port.sh "$PWD" HEAD
 ERHAI_MIGRATE_TESTDIR="$OUT" sh tools/opd2415/ubuntu-migrate/tests/run-tests.sh
+'''
+
+[[test]]
+name = "turnip-tile-cull-render-area"
+paths = ["userland/turnip/patches/", "tests/turnip/test_tile_cull_render_area.cpp"]
+needs = ["MESA_SOURCE"]
+run = '''
+export LC_ALL=C
+mkdir "$OUT/mesa"
+git -C "$MESA_SOURCE" archive 6faf5977d56fb4d7b859a6047590e30b2573f811 | tar -x -C "$OUT/mesa"
+for p in userland/turnip/patches/{0001..0053}-*.patch; do
+  patch --batch --forward --fuzz=0 -p1 -d "$OUT/mesa" -i "$PWD/$p" > "$OUT/patch.log" ||
+    { cat "$OUT/patch.log"; exit 1; }
+  if grep -E 'succeeded .*\((offset|fuzz)' "$OUT/patch.log"; then
+    echo "Non-exact hunks in $p"
+    exit 1
+  fi
+done
+echo "Mesa 0001..0053: zero fuzz and zero offsets"
+
+python3 - "$OUT/mesa/src/freedreno/vulkan" > "$OUT/tile_cull.inc" <<'PY'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+cmd = (root / "tu_cmd_buffer.cc").read_text()
+query = (root / "tu_query_pool.cc").read_text()
+
+def between(text, first, after):
+    start = text.index(first)
+    return text[start:text.index(after, start)]
+
+print(between((root / "tu_cmd_buffer.h").read_text(),
+              "static inline uint32_t\ntu_fdm_num_layers(", "\n#endif"))
+print(between((root / "tu_tile_config.cc").read_text(),
+              "static bool\nrects_intersect(", "\nstatic bool\ntry_merge_tiles("))
+print(between(cmd, "template <chip CHIP>\nstatic bool\ntu_can_cull_render_area_tiles(",
+              "\ntemplate <chip CHIP>\nstatic void\ntu_cmd_render_tiles("))
+# Keep the production cull decision and traversal through the tile replay call.
+render = between(cmd, "tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,",
+                 "\nstatic void\ntu_cmd_render_sysmem(")
+print("""
+template <chip CHIP>
+static void replay_tiles(tu_cmd_buffer *cmd, const tu_vsc_config *vsc)
+{
+   const bool has_fdm = false;
+   tu_tile_config *tiles = nullptr;
+   const VkOffset2D *fdm_offsets = nullptr;
+   const auto rp_ctx = nullptr;
+""")
+print(between(render, "   const bool cull_disjoint_tiles =", "\n\n"))
+print(between(render, "   for (uint32_t py = 0;", "   tu6_tile_render_end<CHIP>("))
+print("}")
+
+# Exercise the scope bookkeeping used by query commands and secondary/chain merges.
+def wrap(name, args, source, first, after):
+    print(f"static void {name}({args}) {{")
+    print(between(source, first, after))
+    print("}")
+
+wrap("begin_query", "tu_cmd_buffer *cmdbuf", query,
+     "   cmdbuf->state.active_queries++;", "   switch (pool->vk.query_type)")
+wrap("end_query", "tu_cmd_buffer *cmdbuf", query,
+     "   cmdbuf->state.active_queries--;", "   switch (pool->vk.query_type)")
+wrap("write_timestamp", "tu_cmd_buffer *cmd", query,
+     "   if (cmd->state.pass)\n      cmd->state.rp.has_queries = true;",
+     "   /* Inside a render pass, just write the timestamp")
+wrap("begin_conditional", "tu_cmd_buffer *cmd", cmd,
+     "   cmd->state.predication_active = true;",
+     "   /* Conditional rendering inside a renderpass")
+wrap("begin_renderpass", "tu_cmd_buffer *cmd", cmd,
+     "   cmd->state.rp.has_conditional_rendering |=", "   cmd->state.fdm_enabled")
+wrap("record_rendering_flags", "tu_cmd_buffer *cmd, bool suspending, bool resuming", cmd,
+     "   cmd->state.rp.has_suspend_resume |=", "\n\n")
+wrap("merge_pass", "tu_render_pass_state *dst, const tu_render_pass_state *src", cmd,
+     "   dst->has_queries |=", "   dst->has_prim_generated_query_in_rp")
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -isystem "$OUT" -isystem "$OUT/mesa/include" tests/turnip/test_tile_cull_render_area.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "kernel-armcpu-spi-counts"
+paths = [
+  "kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch",
+  "tests/kernel/test_armcpu_spi_counts.cpp",
+]
+run = '''
+# Exercise the controller's actual added handler with a bounded host sysctl copyout.
+sed -n '/^+static int armcpu_spi_counts_sysctl /,/^+}/s/^+//p' \
+  kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch > "$OUT/armcpu-spi-counts.inc"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/kernel/test_armcpu_spi_counts.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-submit-frontend"
+paths = ["userland/metal/patches/", "tools/build-support/metal.py", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
+needs = ["BUILD"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/submit_frontend.py "$BUILD" "$OUT"
+c++ -std=c++17 -O1 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/metal/test_submit_frontend.cpp -o "$OUT/t"
+unset SHENG_DIAG TEST_RENDER_SERVER TEST_DUMP_ARMED NATIVE_METAL_DUMP_CB
+"$OUT/t"
+SHENG_DIAG=1 NATIVE_METAL_DUMP_CB=5:2 "$OUT/t"
+SHENG_DIAG=1 TEST_RENDER_SERVER=1 TEST_DUMP_ARMED=1 "$OUT/t"
+'''
+
+[[test]]
+name = "metal-device-query-abi"
+paths = ["userland/metal/patches/metal-device-query-abi.patch", "tests/metal/test_device_query_abi"]
+needs = ["BUILD", "METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_query_abi.py "$BUILD" "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-function-attribute-classes"
+paths = ["userland/metal/patches/metal-function-attribute-classes.patch", "tests/metal/test_function_attribute_classes.py"]
+needs = ["BUILD", "METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_function_attribute_classes.py "$BUILD" "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-texture-hazard-mode"
+paths = ["userland/metal/patches/metal-texture-hazard-mode.patch", "tests/metal/test_texture_hazard_mode.py"]
+needs = ["BUILD", "METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_hazard_mode.py "$BUILD" "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-texture-layout-protocol"
+paths = ["userland/metal/patches/metal-texture-layout-protocol.patch", "tests/metal/test_texture_layout_protocol.py"]
+needs = ["BUILD", "METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_layout_protocol.py "$BUILD" "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-resource-group-membership"
+paths = ["userland/metal/patches/metal-resource-group-membership.patch", "tests/metal/test_resource_group_membership.py"]
+needs = ["BUILD", "METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_resource_group_membership.py "$BUILD" "$OUT" "$METAL_SDK"
 '''

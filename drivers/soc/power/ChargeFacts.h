@@ -47,6 +47,7 @@ struct Source {
     bool online = false, computerPort = false, portKnown = false, pd = false;
     bool listed = false;             // a source list starting with vSafe5V is known
     bool dedicated = false;          // a charger, not a data port: the AP may take its D+/D-
+    bool brickId = false;            // BC1.2 finished, but both a charger and a data port can report BrickID
     bool guess = false;              // unknown or Type-C current without PD: perhaps a charger
     uint32_t fixedUA = 0;            // current of the board's fixed PDO, 0 none
     bool hvdcp = false;              // the firmware detected HVDCP: QC may raise VBUS
@@ -73,18 +74,20 @@ inline Source classify(const Facts &f, uint32_t fixedMv) {
     // POWER_SUPPLY_USB_TYPE_SDP (1) and _CDP (3). PD_SDP (17) is a PD source.
     s.computerPort = s.online && (f.usb.adapterType == 1 || f.usb.adapterType == 3);
     s.pd = f.port.connected && f.port.sink && f.port.pd;
-    // Without a PD partner: HVDCP (0x80..0x82 in property 7 or 11), DCP (2)
-    // or an Apple brick (9). Unknown and Type-C current (0, 5) take the USB
-    // data role in Linux, which this driver does not see: such a source is
-    // only a guess, worth one try per attachment.
+    // Without a PD partner: HVDCP (0x80..0x82 in property 7 or 11) or DCP
+    // (2). Firmware can report BrickID (9) for both a fresh SUPERVOOC
+    // charger and a data port. Unknown and Type-C current (0, 5) take
+    // the USB data role in Linux and are only guesses.
     const uint32_t type = f.usb.adapterType, real = f.usb.realKnown ? f.usb.realType : 0;
     s.hvdcp = s.online && ((type >= 0x80 && type <= 0x82) || (real >= 0x80 && real <= 0x82));
     s.dcp = s.online && type == 2 && !s.hvdcp;
-    s.dedicated = s.hvdcp || s.dcp || (s.online && type == 9);
+    s.dedicated = s.hvdcp || s.dcp;
     // A PD source whose list could not be read (the firmware list publishes
     // as empty) is not known: an empty list is no evidence about 9 V.
     s.portKnown = f.port.known && !(s.pd && !f.port.pdos);
-    if (!s.portKnown) { s.pd = false; return s; }
+    if (!s.portKnown) s.pd = false;
+    s.brickId = s.online && !s.pd && type == 9;
+    if (!s.portKnown) return s;
     if (s.pd) s.dedicated = false;
     s.guess = s.online && !s.pd && (type == 0 || type == 5);
     // The mandatory first object must be vSafe5V. Never infer a fixed

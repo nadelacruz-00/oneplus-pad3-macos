@@ -95,7 +95,7 @@ sha256 = "06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746"
 license = "LicenseRef-OnePlus-C34-Stock"
 
 [[file]]
-path = "PianoVideo/vpu35_4v.mbn"
+path = "Sm8750Video/vpu35_4v.mbn"
 image = "vendor.img"
 member = "/firmware/vpu35_4v.mbn"
 size = 2417352

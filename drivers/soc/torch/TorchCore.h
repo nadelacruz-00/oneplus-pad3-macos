@@ -1,12 +1,12 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoTorch's portable part (docs/drivers/torch.md section 4): the SPMI write channel, the level 1 survey of the PM8550 flash
+// Sm8750Torch's portable part (docs/drivers/torch.md section 4): the SPMI write channel, the level 1 survey of the PM8550 flash
 // module, the only writes level 2 makes (an allowlist of registers of that one peripheral, each written read-modify-write
 // under its mask and read back), the torch on/off sequences, and the guard that turns the torch off (time limit, the module's own
 // fault and over-temperature bits, the SoC and battery temperatures other drivers publish, a lost or unreadable state).
-// No I/O of its own: reads and writes go through a Bus the kext (PianoTorch.cpp) or the host test (tests/torch_host.cpp) gives.
-#ifndef PIANO_TORCH_CORE_H
-#define PIANO_TORCH_CORE_H
+// No I/O of its own: reads and writes go through a Bus the kext (Sm8750Torch.cpp) or the host test (tests/torch_host.cpp) gives.
+#ifndef SM8750_TORCH_CORE_H
+#define SM8750_TORCH_CORE_H
 #include <stdint.h>
 #ifdef KERNEL
 #include <libkern/libkern.h>
@@ -15,9 +15,9 @@
 #include <string.h>
 #endif
 #include "FlashHw.h"
-#include "PianoSpmi.h"   // the SPMI lock and the transactions every kext shares
+#include "Sm8750Spmi.h"   // the SPMI lock and the transactions every kext shares
 
-namespace pianotorch {
+namespace sm8750torch {
 
 // A diagnostic switch needs an explicit =1 token. The last mention of the switch wins.
 inline bool bootSwitchEnabled(const char *args, const char *name)
@@ -50,12 +50,12 @@ struct ChnlIo {
 enum class WriteResult : uint8_t { ok, error, timeout };
 
 // One register write of one byte (spmi-pmic-arb v7: the data first, then the command; status bit 0 done, bits 1-3 failure): the
-// transaction is package/include/PianoSpmi.h's, under the SPMI lock every kext shares.
+// transaction is Sm8750Spmi.h's, under the SPMI lock every kext shares.
 inline WriteResult spmiWriteByte(const ChnlIo &io, uint8_t reg, uint8_t value, uint32_t *status = nullptr)
 {
-  return WriteResult(uint8_t(pianospmi::write([&](uint32_t off) { return io.rd(io.ctx, off); },
-                                              [&](uint32_t off, uint32_t v) { io.wr(io.ctx, off, v); },
-                                              [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, &value, 1, status)));
+  return WriteResult(uint8_t(sm8750spmi::write([&](uint32_t off) { return io.rd(io.ctx, off); },
+                                               [&](uint32_t off, uint32_t v) { io.wr(io.ctx, off, v); },
+                                               [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, &value, 1, status)));
 }
 
 // ------------------------------------------------------------------------------------------------------------- the bus
@@ -90,7 +90,7 @@ struct Survey {
   // The four-channel decode (meaningful with fourChannel).
   bool moduleEn() const { return reg[kRegModuleEn] & kModuleEnBit; }
   uint8_t chanEn() const { return reg[kRegChanEn] & 0x0f; }
-  bool lit() const { return moduleEn() && (chanEn() & kPianoChannelMask); }
+  bool lit() const { return moduleEn() && (chanEn() & kSm8750ChannelMask); }
   ChannelView channel(unsigned ch) const
   {
     ChannelView v;
@@ -101,7 +101,7 @@ struct Survey {
     v.on = chanEn() & (1u << ch);
     return v;
   }
-  Faults faults() const { return decodeFaults(reg[kRegStatus1], reg[kRegStatus2], reg[kRegStatus3], kPianoChannelMask); }
+  Faults faults() const { return decodeFaults(reg[kRegStatus1], reg[kRegStatus2], reg[kRegStatus3], kSm8750ChannelMask); }
 };
 
 inline Survey survey(const Bus &bus, bool stopOnFailure = false)
@@ -141,8 +141,8 @@ inline Survey survey(const Bus &bus, bool stopOnFailure = false)
 }
 
 // Why level 2 must not write, or nullptr. ownerEe: the owner of the flash APID (cnfg); the arbiter drops another EE's writes.
-// channels: the channels this driver drives (kPianoChannelMask normally; the probe may name another pair).
-inline const char *writeRefusal(const Survey &s, int apid, uint32_t ownerEe, uint8_t channels = kPianoChannelMask)
+// channels: the channels this driver drives (kSm8750ChannelMask normally; the probe may name another pair).
+inline const char *writeRefusal(const Survey &s, int apid, uint32_t ownerEe, uint8_t channels = kSm8750ChannelMask)
 {
   if (apid < 0) return "the flash module's PPID 0x1ee is not in the SPMI arbiter's APID map";
   if (ownerEe != 0) return "the flash APID belongs to another execution environment (owner EE is not 0): the arbiter refuses our writes";
@@ -202,7 +202,7 @@ constexpr unsigned kLadderLevelsMa[] = {100, 200, 300, 400};
 constexpr unsigned kLadderWindowSeconds = 10, kLadderWindowMs = kLadderWindowSeconds * 1000;
 constexpr uint8_t kProbeFlashItarget = 1, kProbeFlashTicks = 8;
 constexpr unsigned kProbeFlashMs = kProbeFlashTicks * kTimerStepMs;
-constexpr unsigned kProbeFlashMa = (kProbeFlashItarget + 1) * kPianoChannels * kFlashStepUa / 1000;
+constexpr unsigned kProbeFlashMa = (kProbeFlashItarget + 1) * kSm8750Channels * kFlashStepUa / 1000;
 constexpr unsigned kProbeMaxSeconds = 60, kProbePollMs = 500, kPulsePollMs = 20;
 static_assert(kProbeFlashMa == 100 && kProbeFlashMa <= kHardMaxMa && kProbeFlashTicks == 8 && kProbeFlashMs == 80,
               "bounded T4 pulse");
@@ -233,7 +233,7 @@ class Controller {
   void setBus(const Bus &bus, bool allowSpare)
   {
     bus_ = bus;
-    channels_ = allowSpare ? kPianoChannelMask | kOtherChannelMask : kPianoChannelMask;
+    channels_ = allowSpare ? kSm8750ChannelMask | kOtherChannelMask : kSm8750ChannelMask;
   }
 
   // The survey's bytes as the last known values (a masked write whose read fails merges into these, so off() still writes).
@@ -275,9 +275,9 @@ class Controller {
   }
 
  public:
-  // Torch on at itarget over the channels of mask (one bit a channel, piano's pair by default), with Linux's torch settings:
+  // Torch on at itarget over the channels of mask (one bit a channel, erhai's pair by default), with Linux's torch settings:
   // software strobe, 5 mA steps, no safety timer, the clamp set for maxMa. Stops at the first failure; the caller runs off().
-  StepResult on(uint8_t itarget, uint8_t clamp, uint8_t mask = kPianoChannelMask)
+  StepResult on(uint8_t itarget, uint8_t clamp, uint8_t mask = kSm8750ChannelMask)
   {
     StepResult r;
     if (!allowChannels(r, mask)) return r;
@@ -303,7 +303,7 @@ class Controller {
   // separate from the ordinary torch path so a probe can prove the timed mode
   // without leaving a level-triggered torch behind.  The caller always follows
   // this with off(), even though the module's timer should have disabled it.
-  StepResult flashPulse(uint8_t itarget, uint8_t timerTicks, uint8_t mask = kPianoChannelMask)
+  StepResult flashPulse(uint8_t itarget, uint8_t timerTicks, uint8_t mask = kSm8750ChannelMask)
   {
     StepResult r;
     if (!timerTicks || timerTicks > kProbeFlashTicks) {
@@ -329,7 +329,7 @@ class Controller {
   }
 
   // Torch off: channels, module, current to the lowest step. Every step is tried even after a failure.
-  StepResult off(uint8_t mask = kPianoChannelMask)
+  StepResult off(uint8_t mask = kSm8750ChannelMask)
   {
     StepResult r;
     if (!allowChannels(r, mask)) return r;
@@ -396,7 +396,7 @@ class Controller {
     unsigned channels = 0;
     for (unsigned ch = 0; ch < kChannels4ch; ++ch) channels += (mask >> ch) & 1u;
     // Keep the pair's per-channel ceiling even when a single channel is selected.
-    if (channels < kPianoChannels) channels = kPianoChannels;
+    if (channels < kSm8750Channels) channels = kSm8750Channels;
     return uint8_t(maxMa * 1000 / (channels * stepUa) - 1);
   }
 
@@ -417,7 +417,7 @@ class Controller {
     return false;
   }
   Bus bus_;
-  uint8_t channels_ = kPianoChannelMask;
+  uint8_t channels_ = kSm8750ChannelMask;
   uint8_t cache_[256] = {};
   bool known_[256] = {};
 };
@@ -440,8 +440,8 @@ inline const char *reasonName(Reason r)
     case Reason::pmicVoltage: return "the module's low-supply bit";
     case Reason::shortCircuit: return "a channel's short-circuit bit";
     case Reason::channelOpen: return "a channel's open-circuit bit (the LED, its supply, or the wiring is absent: register-perfect but no light)";
-    case Reason::socHot: return "the SoC temperature (PianoThermal)";
-    case Reason::batteryHot: return "the battery temperature (PianoPower)";
+    case Reason::socHot: return "the SoC temperature (Sm8750Thermal)";
+    case Reason::batteryHot: return "the battery temperature (ErhaiPower)";
     case Reason::statusUnreadable: return "the status could not be read";
     case Reason::lostState: return "the module or channel enables differ from the requested state";
     case Reason::writeFailed: return "a write or its read-back failed";
@@ -454,7 +454,7 @@ inline const char *reasonName(Reason r)
 }
 
 struct GuardConfig {
-  uint32_t defaultS = 0;        // piano-torch-timeout: the auto-off of a request without its own time
+  uint32_t defaultS = 0;        // sm8750-torch-timeout: the auto-off of a request without its own time
   uint32_t maxS = UINT32_MAX;           // no request lasts longer
   int32_t socMaxDeci = 0;       // Optional user ceiling; PMIC thermal protection is always active.
   int32_t batteryMaxCenti = 0; // Optional user ceiling in centiC.
@@ -486,7 +486,7 @@ inline Reason supplyFault(uint8_t status2)
 
 // A known safety trip takes precedence over unreadable fields and pair-specific open faults.
 inline Reason judge(const Controller::Live &l, unsigned &unreadable, const Temperatures &t, const GuardConfig &c,
-                    uint8_t mask = kPianoChannelMask)
+                    uint8_t mask = kSm8750ChannelMask)
 {
   const Reason hot = refuseOn(t, c);
   if (hot != Reason::none) return hot;
@@ -513,7 +513,7 @@ inline Reason ladderDarkFault(const Controller::Live &l, const Temperatures &t, 
   if (l.statusOk) {
     const Reason supply = supplyFault(l.status2);
     if (supply != Reason::none) return supply;
-    const Faults f = decodeFaults(l.status1, l.status2, l.status3, kPianoChannelMask);
+    const Faults f = decodeFaults(l.status1, l.status2, l.status3, kSm8750ChannelMask);
     if (f.shortCircuit) return Reason::shortCircuit;
     if (f.open) return Reason::channelOpen;
     if (f.timeout) return Reason::pmicTimer;
@@ -561,7 +561,7 @@ class Torch {
     if (!s.moduleEn() && !s.chanEn()) return {};
     if (operational()) return turnOff(nowMs, Reason::bootFoundOn);
     // Startup may finish surveying while the power callback has control blocked.
-    mask_ = kPianoChannelMask;
+    mask_ = kSm8750ChannelMask;
     lastReason_ = Reason::bootFoundOn;
     return {};
   }
@@ -572,7 +572,7 @@ class Torch {
     if (!ma) return turnOff(nowMs, offReason);
     if (!seconds) seconds = cfg_.defaultS;
     if (seconds > cfg_.maxS) seconds = cfg_.maxS;
-    return activate(nowMs, ma, uint64_t(seconds) * 1000, t, kPianoChannelMask, false, false);
+    return activate(nowMs, ma, uint64_t(seconds) * 1000, t, kSm8750ChannelMask, false, false);
   }
 
   Outcome requestProbe(uint64_t nowMs, unsigned ma, unsigned durationMs, const Temperatures &t, uint8_t mask, bool flash)
@@ -582,8 +582,8 @@ class Torch {
       o.reason = diagnosticAbort_;
       return o;
     }
-    if ((mask != kPianoChannelMask && !(allowSpare_ && mask == kOtherChannelMask)) ||
-        (flash && (mask != kPianoChannelMask || maxMa_ < kProbeFlashMa))) {
+    if ((mask != kSm8750ChannelMask && !(allowSpare_ && mask == kOtherChannelMask)) ||
+        (flash && (mask != kSm8750ChannelMask || maxMa_ < kProbeFlashMa))) {
       o.reason = Reason::writeFailed;
       return o;
     }
@@ -599,7 +599,7 @@ class Torch {
     const Reason hot = refuseOn(t, cfg_);
     if (hot != Reason::none && lit_) return turnOff(nowMs, hot);
     // A confirmed open on the factory pair can leave the alternate pair worth testing. All module-wide faults stop T4.
-    const bool alternate = diagnostic && mask == kOtherChannelMask && lastMask_ == kPianoChannelMask &&
+    const bool alternate = diagnostic && mask == kOtherChannelMask && lastMask_ == kSm8750ChannelMask &&
                            coolReason_ == Reason::channelOpen;
     Reason refused = hot;
     if (powerBlock_ != Reason::none) refused = powerBlock_;
@@ -696,7 +696,7 @@ class Torch {
   Outcome turnOff(uint64_t nowMs, Reason why)
   {
     Outcome o;
-    if (!mask_) mask_ = kPianoChannelMask;
+    if (!mask_) mask_ = kSm8750ChannelMask;
     lastMask_ = mask_;
     o.steps = ctl_.off(mask_);
     if (!o.steps.ok) {
@@ -733,7 +733,7 @@ class Torch {
   const GuardConfig &config() const { return cfg_; }
   Controller &controller() { return ctl_; }
 
-  // One line for the piano-torch-state property and the log.
+  // One line for the sm8750-torch-state property and the log.
   void describe(uint64_t nowMs, char *out, unsigned size) const
   {
     if (lit_) {
@@ -773,5 +773,5 @@ class Torch {
   Reason powerBlock_ = Reason::none, diagnosticAbort_ = Reason::none;
 };
 
-}  // namespace pianotorch
+}  // namespace sm8750torch
 #endif

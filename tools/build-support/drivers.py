@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,7 @@ DRIVER_SPECS = {
             'a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
             'hangcheck-timeout', 'display-hold', 'hang-containment', 'gmu-cold-recovery', 'rscc-dump',
             'sleep-drop-display-floor', 'slumber-zero-vote',
-            'paged-alias-index', 'error-contract',
+            'paged-alias-index', 'error-contract', 'retired-fence-memstore',
         ),
     },
     'backlight': {
@@ -62,12 +63,6 @@ DRIVER_SPECS = {
     },
     'policy': {
         'patches': ('policy-hardening.patch',),
-    },
-    'bluetooth': {
-        'patches': ('erhai-bluetooth.patch', 'se6-irq-fifo.patch'),
-    },
-    'video': {
-        'patches': ('erhai-video.patch',),
     },
     'sensors': {
         'patches': ('erhai-sensors.patch', 'service-lifecycle.patch'),
@@ -110,6 +105,13 @@ def replace_exact(text, old, new, label):
     return text.replace(old, new)
 
 
+def replace_count(text, old, new, expected, label):
+    found = text.count(old)
+    if found != expected:
+        raise ValueError(f'Unexpected {label} source (expected {expected} match(es) for {old!r}, got {found})')
+    return text.replace(old, new)
+
+
 def _compile_objects(name, sources, target, includes=(), defines=(),
                      c_recipe='bsd/DEVELOPMENT/bsd_init.o.json'):
     tree = WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837'
@@ -144,7 +146,8 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
             index += 1
         for include in includes:
             command += ['-I', str(include)]
-        command += ['-I', str(PACKAGE / 'include'), f'-DPIANO_KEXT_NAME="{name}"']
+        tag_name = re.sub(r'^(Sm8750|Adreno830|Erhai)', '', name) or name
+        command += ['-I', str(PACKAGE / 'include'), f'-DPIANO_KEXT_NAME="{tag_name}"']
         for define in defines:
             command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
         command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
@@ -284,8 +287,8 @@ def compile_graphics(root):
 def backlight():
     panel = DRIVERS / 'board/erhai/backlight'
     run(sys.executable, panel / 'generate.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiBacklightBoard.h')
-    compile_driver('PianoBacklight', [panel / 'Backlight.cpp'], [INCLUDE, PACKAGE / 'PianoBacklight'],
-                   descriptor=panel / 'PianoBacklight.json')
+    compile_driver('ErhaiBacklight', [panel / 'Backlight.cpp'], [INCLUDE, PACKAGE / 'PianoBacklight'],
+                   descriptor=panel / 'ErhaiBacklight.json')
     with stage_dir('display') as stage:
         archive = stage / 'display.tar'
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/NativeGopDisplay',
@@ -305,6 +308,25 @@ def backlight():
         for name in DRIVER_SPECS['backlight']['patches']:
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/display' / name)
+        for rel, replacements in [
+            ('package/PianoBacklight/PianoBacklightClient.h', [
+                ('"PianoBacklightDisplay"', '"ErhaiBacklightDisplay"', 2),
+                ('"PianoBacklightStep"', '"ErhaiBacklightStep"', 2),
+                ('"PianoBacklightAmbient"', '"ErhaiBacklightAmbient"', 2),
+                ('"PianoBacklight"', '"ErhaiBacklight"', 1),
+            ]),
+            ('package/NativeGopDisplay/NativeGopDisplay.cpp', [
+                ('"PianoBacklightDisplay"', '"ErhaiBacklightDisplay"', 1),
+                ('"PianoBacklightNits"', '"ErhaiBacklightNits"', 1),
+                ('"PianoBacklight"', '"ErhaiBacklight"', 2),
+                ('"piano-backlight"', '"erhai-backlight"', 1),
+            ]),
+        ]:
+            target_file = stage / rel
+            text = target_file.read_text()
+            for old, new, expected in replacements:
+                text = replace_count(text, old, new, expected, f'{rel} {old}')
+            target_file.write_text(text)
         dpu = stage / 'package/PianoDpu'
         compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
                        [INCLUDE, adapter], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
@@ -373,15 +395,27 @@ def usb_driver():
         # Start from the pin even if an older build modified this checkout.
         archive = stage / 'usb.tar'
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoDwc3',
-            'package/PianoUsbHost/SmmuIdentity.h', 'package/common/PianoIrq.h')
+            'package/PianoUsbHost/SmmuIdentity.h', 'package/common/PianoIrq.h',
+            'package/PianoBacklight/PianoBacklightClient.h')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
         for patch in DRIVER_SPECS['usb']['dwc3_patches']:
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/usb/patches' / patch)
+        bkl_hdr = stage / 'package/PianoBacklight/PianoBacklightClient.h'
+        bkl_text = bkl_hdr.read_text()
+        for old, new, expected in [
+            ('"PianoBacklightDisplay"', '"ErhaiBacklightDisplay"', 2),
+            ('"PianoBacklightStep"', '"ErhaiBacklightStep"', 2),
+            ('"PianoBacklightAmbient"', '"ErhaiBacklightAmbient"', 2),
+            ('"PianoBacklight"', '"ErhaiBacklight"', 1),
+        ]:
+            bkl_text = replace_count(bkl_text, old, new, expected, f'usb backlight {old}')
+        bkl_hdr.write_text(bkl_text)
         usb = stage / 'package/PianoDwc3'
         compile_driver('PianoDwc3', [usb / 'PianoDwc3.cpp', usb / 'PianoUsbNet.cpp'],
-                       [usb, *(PACKAGE / d for d in ('PianoKeyboard', 'PianoBacklight', 'PianoBluetooth', 'PianoPower')),
+                       [usb, stage / 'package/PianoBacklight',
+                        *(PACKAGE / d for d in ('PianoKeyboard', 'PianoBluetooth', 'PianoPower')),
                         INCLUDE, headers], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'])
 
     usb_host()
@@ -453,61 +487,58 @@ def policy_driver():
                 '-i', DRIVERS / 'common/policy' / patch)
         policy = stage / 'package/PianoPolicy'
         source = policy / 'PianoPolicy.cpp'
-        source.write_text(replace_exact(source.read_text(), '"PianoKeyboard", "IOPMPowerSource"',
-                                        '"ErhaiKeyboard", "IOPMPowerSource"', 'policy cover service'))
-        compile_driver('PianoPolicy', [source], [policy, INCLUDE], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'])
+        text = replace_exact(source.read_text(), '"PianoKeyboard", "IOPMPowerSource"',
+                             '"ErhaiKeyboard", "IOPMPowerSource"', 'policy cover service')
+        text = replace_count(text, 'piano_thermal_state', 'sm8750_thermal_state', 4, 'policy thermal symbol')
+        text = replace_count(text, '"PianoThermal"', '"Sm8750Thermal"', 2, 'policy thermal service')
+        source.write_text(text)
+        policy_spec = json.loads((K27 / 'kext/PianoPolicy.json').read_text())
+        libs = policy_spec.setdefault('libraries', {})
+        if 'com.unixnu.driver.PianoThermal' not in libs:
+            raise ValueError('Unexpected PianoPolicy.json (missing com.unixnu.driver.PianoThermal)')
+        libs['org.erhai.driver.Sm8750Thermal'] = libs.pop('com.unixnu.driver.PianoThermal')
+        staged_spec = stage / 'PianoPolicy.json'
+        staged_spec.write_text(json.dumps(policy_spec, indent=2) + '\n')
+        compile_driver('PianoPolicy', [source], [policy, INCLUDE], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+                       descriptor=staged_spec)
 
 
 def bluetooth_driver():
-    pin = tomllib.loads((PROJECT / 'pins/bluetooth.lock.toml').read_text())['source']
+    bt = DRIVERS / 'soc/bluetooth'
     stage = Path('/build/bluetooth/kernel-source')
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
     archive = stage / 'bt.tar'
-    run('git', '-C', '/build/bluetooth-upstream', 'archive', '--output', archive, pin['commit'],
-        'package/PianoBluetooth', 'package/PianoPower/FatVolume.c', 'package/PianoPower/FatVolume.h',
+    run('git', '-C', str(NATIVE), 'archive', '--output', archive, 'HEAD',
+        'package/PianoPower/FatVolume.c', 'package/PianoPower/FatVolume.h',
         'package/PianoPower/SpmiObserver.h', 'package/PianoKeyboard/CmdDb.h',
         'package/include/PianoPowerContract.h')
     with tarfile.open(archive) as files:
         files.extractall(stage, filter='data')
     archive.unlink()
-    for bt_patch in DRIVER_SPECS['bluetooth']['patches']:
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-            '-i', DRIVERS / 'soc/bluetooth' / bt_patch)
     board_header = Path('/build/bluetooth/ErhaiWifiBoard.h')
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/erhai/board.toml', board_header)
-    bt = stage / 'package/PianoBluetooth'
     wcn_inc = Path('/build/wifi/kernel-source/package/include')
     if not (wcn_inc / 'PianoWcnRails.h').is_file():
         raise FileNotFoundError(f'Missing staged PianoWcnRails.h at {wcn_inc}')
-    includes = ['/build/bluetooth', bt, DRIVERS / 'soc/bluetooth', wcn_inc, stage / 'package/PianoPower',
+    includes = ['/build/bluetooth', bt, wcn_inc, stage / 'package/PianoPower',
                 stage / 'package/PianoKeyboard', stage / 'package/include', INCLUDE]
-    sources = [bt / 'PianoBluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
+    sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
                stage / 'package/PianoPower/FatVolume.c']
-    compile_driver('PianoBluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-                   descriptor=DRIVERS / 'soc/bluetooth/PianoBluetooth.json')
+    compile_driver('Sm8750Bluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+                   descriptor=bt / 'Sm8750Bluetooth.json')
 
 
 def video_driver():
     video = DRIVERS / 'soc/video'
-    pin = tomllib.loads((PROJECT / 'pins/video.lock.toml').read_text())['source']
-    with stage_dir('video') as root:
-        archive = root / 'video.tar'
-        run('git', '-C', '/build/video-source', 'archive', '--output', archive, pin['commit'],
-            'package/PianoVideo', 'package/include')
-        with tarfile.open(archive) as files:
-            files.extractall(root, filter='data')
-        for patch in DRIVER_SPECS['video']['patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
-                '-i', video / patch)
-        run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
-            PROJECT / 'pins/vendor-firmware.lock.toml', root / 'ErhaiVideoBoard.h')
-        package = root / 'package'
-        vpu = package / 'PianoVideo'
-        sources = [vpu / name for name in ('PianoVideo.cpp', 'QcomMdt.c', 'Sm8750Scm.c',
-                   'vt/PianoVideoVTParavirt.cpp', 'vt/PianoVideoVTHost.cpp')]
-        compile_driver('PianoVideo', sources, [root, vpu, package / 'include', INCLUDE],
-                       ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=video / 'PianoVideo.json')
+    stage_common_headers()
+    run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
+        PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
+    sources = [video / name for name in ('Sm8750Video.cpp', 'QcomMdt.c', 'Sm8750Scm.c',
+               'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp',
+               'vt/Sm8750VideoVTEncHost.cpp')]
+    compile_driver('Sm8750Video', sources, [video, video / 'vt', INCLUDE],
+                   ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=video / 'Sm8750Video.json')
 
 
 def sensors_driver():
@@ -545,15 +576,15 @@ def extra_driver(name):
         run(sys.executable, DRIVERS / 'soc' / name / 'compile.py')
         return
     root = Path('/build/camera')
-    shutil.rmtree(OUTPUT / 'PianoCamera', ignore_errors=True)
+    shutil.rmtree(OUTPUT / 'Sm8750Camera', ignore_errors=True)
     run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiCameraBoard.h')
     run(sys.executable, DRIVERS / 'soc/camera/build-kext.py',
         WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
-        root / 'package', root / 'tooling/k27/NativeKextGlue.cpp', root, OUTPUT / 'PianoCamera')
-    spec = json.loads((OUTPUT / 'PianoCamera/PianoCamera.json').read_text())
+        root / 'package', root / 'tooling/k27/NativeKextGlue.cpp', root, OUTPUT / 'Sm8750Camera')
+    spec = json.loads((OUTPUT / 'Sm8750Camera/Sm8750Camera.json').read_text())
     spec.pop('SPDX-License-Identifier', None)
-    (OUTPUT / 'PianoCamera.json').write_text(json.dumps(spec, indent=2) + '\n')
-    shutil.copyfile(DRIVERS / 'soc/camera/PianoCamera.json.license', OUTPUT / 'PianoCamera.json.license')
+    (OUTPUT / 'Sm8750Camera.json').write_text(json.dumps(spec, indent=2) + '\n')
+    shutil.copyfile(DRIVERS / 'soc/camera/Sm8750Camera.json.license', OUTPUT / 'Sm8750Camera.json.license')
 
 
 def null_ethernet():
@@ -573,7 +604,7 @@ def thermal_driver():
     thermal = DRIVERS / 'soc/thermal'
     stage_common_headers()
     run(sys.executable, thermal / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiThermalConnectors.h')
-    compile_driver('PianoThermal', [thermal / 'PianoThermal.cpp'], [INCLUDE], descriptor=thermal / 'PianoThermal.json')
+    compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE], descriptor=thermal / 'Sm8750Thermal.json')
 
 
 def software_aes():

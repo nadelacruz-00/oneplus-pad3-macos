@@ -6,12 +6,12 @@
 #include <stdint.h>
 #include "DpPort.h"
 
-namespace pianodp {
+namespace sm8750dp {
 
 constexpr size_t kEdidBlockBytes = 128, kEdidMaxBlocks = 4;
 constexpr size_t kEdidMaxBytes = kEdidBlockBytes * kEdidMaxBlocks;
 constexpr uint32_t kDpRbrKhz = kRateRbr * 100, kDpHbrKhz = kRateHbr * 100, kDpHbr2Khz = kRateHbr2 * 100;
-constexpr uint32_t kDpHbr3Khz = 810000, kPianoDpMaxRateKhz = kRateMaxMbps * 100;
+constexpr uint32_t kDpHbr3Khz = 810000, kSm8750DpMaxRateKhz = kRateMaxMbps * 100;
 
 struct DpLink {
   uint32_t rateKhz = 0;  // link symbol clock, one symbol per ten wire bits per lane
@@ -395,4 +395,4 @@ inline const EdidMode *preferredFittingMode(const EdidInfo &info, DpLink link)
   return nullptr;
 }
 
-} // namespace pianodp
+} // namespace sm8750dp

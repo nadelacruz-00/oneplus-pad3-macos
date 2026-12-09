@@ -1,34 +1,34 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoDp D6: the macOS-side probe of an external display, with no DP code and no hardware. NativeGopDisplay publishes a second
+// Sm8750Dp D6: the macOS-side probe of an external display, with no DP code and no hardware. NativeGopDisplay publishes a second
 // IOMobileFramebuffer instance on its own AppleParavirtGPU nub (DisplayPortCount 2), backed by a RAM surface instead of the panel's
 // boot framebuffer, that starts disconnected and is hot-plugged on a timer: does WindowServer extend the desktop onto it?
 // (docs/drivers/displayport.md D6, section 4.5.) This header is the part both kexts share, portable and host-tested
 // (tests/dp_host.cpp): the boot arguments into one configuration, and the plug schedule. NativeGopDisplay includes it (as it includes
-// PianoDpu's flip request); PianoDp includes it to log the D6 configuration with its own lines.
+// PianoDpu's flip request); Sm8750Dp includes it to log the D6 configuration with its own lines.
 //
-// Arguments (all off without piano-dp >= 1, like every PianoDp slice):
-//   piano-dp-fake=S          hot-plug S seconds after the second display started (1..3600; 0 or absent: no second display)
-//   piano-dp-fake-boot=1     the second display connected from its start instead (the "two displays fixed from boot" fallback)
-//   piano-dp-fake-unplug=U   then alternate every U seconds (5..3600): unplug, plug, ... (0: stays plugged)
-//   piano-dp-fake-cycles=N   with U: N plugs in all (1..50, default 1), ending plugged
-//   piano-dp-fake-mode=WxH@HZ  its one timing (default 1920x1080@60; 640..3840 x 480..2160, 24..120 Hz; W even)
-//   piano-dp-fake-mm=WxH     its physical size in mm (default 527x296, a 24-inch 16:9 monitor; 100..2000 each)
-//   piano-dp-fake-primary=N  the "primary" property it publishes (default 0, as the panel's; 1 to try the other value)
+// Arguments (all off without sm8750-dp >= 1, like every Sm8750Dp slice):
+//   sm8750-dp-fake=S          hot-plug S seconds after the second display started (1..3600; 0 or absent: no second display)
+//   sm8750-dp-fake-boot=1     the second display connected from its start instead (the "two displays fixed from boot" fallback)
+//   sm8750-dp-fake-unplug=U   then alternate every U seconds (5..3600): unplug, plug, ... (0: stays plugged)
+//   sm8750-dp-fake-cycles=N   with U: N plugs in all (1..50, default 1), ending plugged
+//   sm8750-dp-fake-mode=WxH@HZ  its one timing (default 1920x1080@60; 640..3840 x 480..2160, 24..120 Hz; W even)
+//   sm8750-dp-fake-mm=WxH     its physical size in mm (default 527x296, a 24-inch 16:9 monitor; 100..2000 each)
+//   sm8750-dp-fake-primary=N  the "primary" property it publishes (default 0, as the panel's; 1 to try the other value)
 #pragma once
 #include <stdint.h>
 
-namespace pianodp {
+namespace sm8750dp {
 
 struct FakeArgs {
-  uint32_t dp = 0;             // piano-dp
-  uint32_t plug = 0;           // piano-dp-fake
-  uint32_t boot = 0;           // piano-dp-fake-boot
-  uint32_t unplug = 0;         // piano-dp-fake-unplug
-  uint32_t cycles = 0;         // piano-dp-fake-cycles (0: not given)
-  uint32_t primary = 0;        // piano-dp-fake-primary
-  const char *mode = nullptr;  // piano-dp-fake-mode (nullptr: not given)
-  const char *mm = nullptr;    // piano-dp-fake-mm
+  uint32_t dp = 0;             // sm8750-dp
+  uint32_t plug = 0;           // sm8750-dp-fake
+  uint32_t boot = 0;           // sm8750-dp-fake-boot
+  uint32_t unplug = 0;         // sm8750-dp-fake-unplug
+  uint32_t cycles = 0;         // sm8750-dp-fake-cycles (0: not given)
+  uint32_t primary = 0;        // sm8750-dp-fake-primary
+  const char *mode = nullptr;  // sm8750-dp-fake-mode (nullptr: not given)
+  const char *mm = nullptr;    // sm8750-dp-fake-mm
 };
 struct FakeConfig {
   bool armed = false;          // the second display exists (and the nub reports two display ports)
@@ -88,17 +88,17 @@ inline FakeConfig fakeConfig(const FakeArgs &a)
 {
   FakeConfig c;
   if (a.dp < 1) {
-    c.note = "piano-dp is 0";
+    c.note = "sm8750-dp is 0";
     return c;
   }
   if (!a.plug && !a.boot) {
-    c.note = "neither piano-dp-fake=S nor piano-dp-fake-boot=1";
+    c.note = "neither sm8750-dp-fake=S nor sm8750-dp-fake-boot=1";
     return c;
   }
   c.atBoot = a.boot != 0;
   if (!c.atBoot) {
     if (a.plug > 3600) {
-      c.note = "piano-dp-fake above 3600 s: off";
+      c.note = "sm8750-dp-fake above 3600 s: off";
       return c;
     }
     c.plugS = a.plug;
@@ -106,11 +106,11 @@ inline FakeConfig fakeConfig(const FakeArgs &a)
   c.armed = true;
   if (a.unplug) {
     if (a.unplug >= 5 && a.unplug <= 3600) c.unplugS = a.unplug;
-    else c.note = "piano-dp-fake-unplug outside 5..3600: stays plugged";
+    else c.note = "sm8750-dp-fake-unplug outside 5..3600: stays plugged";
   }
   if (a.cycles) {
     if (a.cycles <= 50) c.cycles = a.cycles;
-    else c.note = "piano-dp-fake-cycles above 50: 1";
+    else c.note = "sm8750-dp-fake-cycles above 50: 1";
   }
   if (!c.unplugS) c.cycles = 1;
   uint32_t w = 0, h = 0, hz = 0;
@@ -120,7 +120,7 @@ inline FakeConfig fakeConfig(const FakeArgs &a)
       c.height = h;
       c.hz = hz;
     } else {
-      c.note = "piano-dp-fake-mode not WxH@HZ within 640..3840 x 480..2160 @ 24..120 (W even): 1920x1080@60";
+      c.note = "sm8750-dp-fake-mode not WxH@HZ within 640..3840 x 480..2160 @ 24..120 (W even): 1920x1080@60";
     }
   }
   if (a.mm) {
@@ -128,7 +128,7 @@ inline FakeConfig fakeConfig(const FakeArgs &a)
       c.widthMm = w;
       c.heightMm = h;
     } else {
-      c.note = "piano-dp-fake-mm not WxH within 100..2000 mm: 527x296";
+      c.note = "sm8750-dp-fake-mm not WxH within 100..2000 mm: 527x296";
     }
   }
   c.primary = a.primary;
@@ -137,7 +137,7 @@ inline FakeConfig fakeConfig(const FakeArgs &a)
 
 // The schedule: the second display is connected from base = (atBoot ? 0 : plugS) seconds after its start, then with unplugS it
 // alternates every unplugS seconds, cycles connections in all, ending connected. Event k (from 0) of that list; the start-up
-// connection of piano-dp-fake-boot is the initial state, not an event.
+// connection of sm8750-dp-fake-boot is the initial state, not an event.
 struct PlugStep {
   bool valid = false;
   bool connect = false;
@@ -164,7 +164,7 @@ inline PlugStep plugStep(const FakeConfig &c, uint32_t k)
 
 // The second display's identity: a UUID of its own (the panel's ends in 8750), so WindowServer keeps its arrangement apart.
 constexpr const char *kFakeUuid = "4E474F50-4449-5350-0001-0000000000D6";
-constexpr const char *kFakeProductName = "PianoDp test display";
+constexpr const char *kFakeProductName = "Sm8750Dp test display";
 constexpr uint32_t kFakeProductId = 0xd6;
 
-}  // namespace pianodp
+}  // namespace sm8750dp

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""erhai-persist.sh: replace only unset or macOS default computer names; keep user-chosen names."""
+"""Host tests for the NVRAM and computer name persistence daemon."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -164,6 +164,78 @@ class PersistComputerName(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIsNone(final)
         self.assertFalse(named)
+
+
+class PersistNvram(unittest.TestCase):
+    old = 'setting\tbefore\n'
+    baseline = 'loader\tdefault\n'
+
+    def run_daemon(self, root, dump, status, new_boot=False, missing_baseline=False):
+        db = root / 'db/erhai-persist'
+        db.mkdir(parents=True)
+        (db / 'named').touch()
+        (db / 'session').write_text('old-boot\n' if new_boot else 'this-boot\n')
+        if not missing_baseline:
+            (db / 'nvram-boot.txt').write_text(self.baseline)
+        (db / 'nvram.txt').write_text(self.old)
+        (root / 'original-snapshot').hardlink_to(db / 'nvram.txt')
+        (root / 'dump').write_text(dump)
+        stubs = {
+            'sysctl': 'echo this-boot',
+            'nvram': 'if [ "$1" = -f ]; then touch restored; exit 0; fi\n'
+                     f'cat dump\nexit {status}',
+            # Observe the periodic save, then make the signal save start from a known file.
+            'sleep': 'cp db/erhai-persist/nvram.txt polled\n'
+                     'cp initial db/erhai-persist/nvram.txt\nkill -TERM "$PPID"',
+        }
+        (root / 'initial').write_text(self.old)
+        for name, body in stubs.items():
+            cmd = root / name
+            cmd.write_text('#!/bin/sh\n' + body + '\n')
+            cmd.chmod(0o755)
+        script = root / 'persist.sh'
+        script.write_text(rewrite_script(root, root))
+        return subprocess.run(['/bin/sh', str(script)], cwd=root, capture_output=True,
+                              text=True, timeout=10)
+
+    def test_periodic_and_signal_save(self):
+        for name, dump, status, expected in (
+            ('updated', 'loader\tdefault\nsetting\t\n', 0, 'setting\t\n'),
+            ('unchanged', self.old, 0, self.old),
+            ('partial error', 'setting\tpartial\n', 1, self.old),
+            ('read error', '', 1, self.old),
+            ('empty dump', '', 0, self.old),
+            ('no valid records', 'malformed\n\tvalue\n', 0, self.old),
+            ('all excluded', self.baseline, 0, ''),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                proc = self.run_daemon(root, dump, status)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((root / 'polled').read_text(), expected)
+                saved = root / 'db/erhai-persist/nvram.txt'
+                self.assertEqual(saved.read_text(), expected)
+                self.assertEqual(saved.samefile(root / 'original-snapshot'), expected == self.old)
+
+    def test_unreadable_baseline_keeps_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = self.run_daemon(root, 'setting\tchanged\n', 0, missing_baseline=True)
+            self.assertIn('could not save NVRAM', proc.stdout)
+            self.assertEqual((root / 'polled').read_text(), self.old)
+            self.assertTrue((root / 'db/erhai-persist/nvram.txt').samefile(root / 'original-snapshot'))
+
+    def test_failed_boot_read_preserves_state_for_retry(self):
+        for dump, status in (('setting\tpartial\n', 1), ('', 0)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                proc = self.run_daemon(root, dump, status, new_boot=True)
+                db = root / 'db/erhai-persist'
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual((db / 'nvram-boot.txt').read_text(), self.baseline)
+                self.assertEqual((db / 'nvram.txt').read_text(), self.old)
+                self.assertEqual((db / 'session').read_text(), 'old-boot\n')
+                self.assertFalse((root / 'restored').exists())
 
 
 if __name__ == '__main__':

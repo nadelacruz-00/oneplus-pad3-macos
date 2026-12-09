@@ -125,6 +125,10 @@ def compile_platform_object(name, source, obj_name='native-obj'):
     tree = X / 'build/xnu' / obj_name / 'DEVELOPMENT_ARM64_BCM2837'
     record = json.JSONDecoder().raw_decode((tree / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text())[0]
     source = Path(source).resolve()
+    if name == 'ArmCpu':
+        # build-platform-cpu.sh has just regenerated this source from the pinned upstream patches.
+        counts = PROJECT / 'kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch'
+        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', counts, cwd=source.parent)
     out = X / 'native-kexts' / name
     out.mkdir(parents=True, exist_ok=True)
     destination = out / (source.stem + '.o')

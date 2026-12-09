@@ -14,8 +14,6 @@ struct PumpFeed {
     int32_t temp;               // 0.1 C
     int32_t mv, ma;             // cell voltage; current, charging positive
     uint32_t gaugeAgeMs;        // how long ago the oldest of the four was read
-    int32_t fastChgType;        // battery manager USB property 26, negative when unknown
-    int32_t realType;           // USB property 11, negative when unknown
 };
 // What the pump delivers, for the adapter details while it holds the input (zero otherwise).
 struct PumpPower {

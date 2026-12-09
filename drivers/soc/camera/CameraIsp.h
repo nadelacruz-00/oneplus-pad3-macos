@@ -13,24 +13,24 @@ typedef struct {
   float gain[3];      // the white balance gains
   float digital;      // the digital gain
   uint32_t width, height;
-} PianoIspStats;
+} Sm8750IspStats;
 
 // One 10-bit pixel of a MIPI-packed RAW10 line.
-static inline uint32_t pianoRaw10(const uint8_t *line, uint32_t x)
+static inline uint32_t sm8750Raw10(const uint8_t *line, uint32_t x)
 {
   const uint8_t *g = line + (size_t)(x / 4) * 5;
   const uint32_t k = x & 3u;
   return (uint32_t)g[k] << 2 | ((uint32_t)(g[4] >> (2 * k)) & 3u);
 }
 
-// The channel (0 R, 1 G, 2 B) at row y, column x (PianoCameraABI.h: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR).
-static inline int pianoBayerChannel(uint32_t bayer, uint32_t y, uint32_t x)
+// The channel (0 R, 1 G, 2 B) at row y, column x (Sm8750CameraABI.h: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR).
+static inline int sm8750BayerChannel(uint32_t bayer, uint32_t y, uint32_t x)
 {
   static const int order[4][4] = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};
   return order[bayer & 3u][(y & 1u) * 2 + (x & 1u)];
 }
 
-static inline uint8_t pianoSrgb8(float v)
+static inline uint8_t sm8750Srgb8(float v)
 {
   if (!(v > 0.f)) return 0;  // Also maps NaN to black before the integer conversion.
   if (v >= 1.f) return 255;
@@ -40,30 +40,30 @@ static inline uint8_t pianoSrgb8(float v)
 
 // IEC 61966-2-1 sRGB max slope is 12.92 * 255 = 3294.6 codes/unit on [0, 0.0031308];
 // 4095 steps cap nearest-entry input error at 1/8190 (~0.402 code), guaranteeing <= 1 LSB.
-enum { kPianoSrgbSteps = 4095 };
-static uint8_t pianoSrgbLut[kPianoSrgbSteps + 1];
-static inline void pianoSrgbInit(void)
+enum { kSm8750SrgbSteps = 4095 };
+static uint8_t sm8750SrgbLut[kSm8750SrgbSteps + 1];
+static inline void sm8750SrgbInit(void)
 {
-  for (uint32_t i = 0; i <= kPianoSrgbSteps; ++i) pianoSrgbLut[i] = pianoSrgb8((float)i / (float)kPianoSrgbSteps);
+  for (uint32_t i = 0; i <= kSm8750SrgbSteps; ++i) sm8750SrgbLut[i] = sm8750Srgb8((float)i / (float)kSm8750SrgbSteps);
 }
-static inline const uint8_t *pianoSrgbTable(void)
+static inline const uint8_t *sm8750SrgbTable(void)
 {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
-  pthread_once(&once, pianoSrgbInit);
-  return pianoSrgbLut;
+  pthread_once(&once, sm8750SrgbInit);
+  return sm8750SrgbLut;
 }
-static inline uint32_t pianoSrgbIndex(float v)  // NaN and negatives map to 0, >= 1 to kPianoSrgbSteps.
+static inline uint32_t sm8750SrgbIndex(float v)  // NaN and negatives map to 0, >= 1 to kSm8750SrgbSteps.
 {
-  return !(v > 0.f) ? 0u : v >= 1.f ? (uint32_t)kPianoSrgbSteps : (uint32_t)(v * (float)kPianoSrgbSteps + 0.5f);
+  return !(v > 0.f) ? 0u : v >= 1.f ? (uint32_t)kSm8750SrgbSteps : (uint32_t)(v * (float)kSm8750SrgbSteps + 0.5f);
 }
 
 typedef struct {
   uint32_t width, height;
   size_t samples;  // elements in each output, with three channels per pixel
-} PianoIspLayout;
+} Sm8750IspLayout;
 
-static inline int pianoIspLayout(uint32_t width, uint32_t height, uint32_t stride, size_t rawBytes,
-                                 uint32_t scale, PianoIspLayout *out)
+static inline int sm8750IspLayout(uint32_t width, uint32_t height, uint32_t stride, size_t rawBytes,
+                                  uint32_t scale, Sm8750IspLayout *out)
 {
   const uint64_t packed = (uint64_t)(width / 4) * 5;
   // Complete RAW10 groups per row and at least one complete output pixel.
@@ -80,13 +80,13 @@ static inline int pianoIspLayout(uint32_t width, uint32_t height, uint32_t strid
 }
 
 // `workCount` is in floats and `rgbBytes` is in bytes. Returns -1 before accessing invalid buffers or geometry.
-static inline int pianoIsp(const uint8_t *raw, size_t rawBytes, uint32_t width, uint32_t height, uint32_t stride,
-                           uint32_t bayer, uint32_t black, uint32_t scale, float *work, size_t workCount,
-                           uint8_t *rgb, size_t rgbBytes, PianoIspStats *st)
+static inline int sm8750Isp(const uint8_t *raw, size_t rawBytes, uint32_t width, uint32_t height, uint32_t stride,
+                            uint32_t bayer, uint32_t black, uint32_t scale, float *work, size_t workCount,
+                            uint8_t *rgb, size_t rgbBytes, Sm8750IspStats *st)
 {
-  PianoIspLayout layout;
+  Sm8750IspLayout layout;
   if (!raw || !work || !rgb || !st || bayer > 3 || black >= 1023 ||
-      pianoIspLayout(width, height, stride, rawBytes, scale, &layout) ||
+      sm8750IspLayout(width, height, stride, rawBytes, scale, &layout) ||
       workCount < layout.samples || rgbBytes < layout.samples) return -1;
   const uint32_t ow = layout.width, oh = layout.height;
   const float area = (float)((uint64_t)scale * scale);
@@ -100,10 +100,10 @@ static inline int pianoIsp(const uint8_t *raw, size_t rawBytes, uint32_t width, 
         const uint8_t *l0 = raw + (uint64_t)y * stride, *l1 = l0 + stride;
         for (uint32_t qx = 0; qx < scale; ++qx) {
           const uint32_t x = (ox * scale + qx) * 2;
-          const uint32_t v[4] = {pianoRaw10(l0, x), pianoRaw10(l0, x + 1), pianoRaw10(l1, x), pianoRaw10(l1, x + 1)};
+          const uint32_t v[4] = {sm8750Raw10(l0, x), sm8750Raw10(l0, x + 1), sm8750Raw10(l1, x), sm8750Raw10(l1, x + 1)};
           for (uint32_t k = 0; k < 4; ++k) {
             const float a = v[k] > black ? (float)(v[k] - black) : 0.f;
-            const int ch = pianoBayerChannel(bayer, k / 2, k % 2);
+            const int ch = sm8750BayerChannel(bayer, k / 2, k % 2);
             c[ch] += ch == 1 ? a * 0.5f : a;
           }
         }
@@ -140,17 +140,17 @@ static inline int pianoIsp(const uint8_t *raw, size_t rawBytes, uint32_t width, 
     }
   float k = 0.92f * 1023.f / (float)(p99 + 1);
   st->digital = k < 1.f ? 1.f : k > 16.f ? 16.f : k;
-  const uint8_t *lut = pianoSrgbTable();
+  const uint8_t *lut = sm8750SrgbTable();
   for (uint64_t i = 0; i < n; ++i)
     for (int ch = 0; ch < 3; ++ch)
-      rgb[i * 3 + ch] = lut[pianoSrgbIndex(work[i * 3 + ch] * st->gain[ch] * st->digital / full)];
+      rgb[i * 3 + ch] = lut[sm8750SrgbIndex(work[i * 3 + ch] * st->gain[ch] * st->digital / full)];
   st->width = ow;
   st->height = oh;
   return 0;
 }
 
 // A box-averaged thumbnail of an RGB image (tw x th, RGB bytes).
-static inline void pianoThumb(const uint8_t *rgb, uint32_t w, uint32_t h, uint32_t tw, uint32_t th, uint8_t *out)
+static inline void sm8750Thumb(const uint8_t *rgb, uint32_t w, uint32_t h, uint32_t tw, uint32_t th, uint8_t *out)
 {
   const uint64_t pixels = (uint64_t)w * h;
   if (!rgb || !out || !pixels || pixels > SIZE_MAX / 3 || pixels > UINT64_MAX / 255 ||

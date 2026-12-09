@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Load-sequence model of the PianoThermal CPU governor, built and run on the host:
+// Load-sequence model of the Sm8750Thermal CPU governor, built and run on the host:
 //   c++ -std=c++17 -O2 -Wall -Wextra -I drivers/soc/thermal drivers/soc/thermal/governor-model.cpp -o governor-model
 //   ./governor-model
 // Eight cores in two shared-clock domains (cores 0-5, cores 6-7); a priority scheduler in the manner
@@ -14,7 +14,7 @@
 #include <vector>
 #include "Governor.h"
 
-using namespace pianothermal;
+using namespace sm8750thermal;
 
 namespace {
 constexpr uint64_t kTicksPerUs = 192;   // timestamps in 1/192 us here; only ratios matter
@@ -89,7 +89,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
     sched[d].nextLevel = policy == Policy::max ? 15u : 0u;
     sched[d].maxLevel = 15u;
   }
-  unsigned level[2] = {policy == Policy::max ? 15u : 0u, policy == Policy::max ? 15u : 0u};
+  uint32_t level[2] = {policy == Policy::max ? 15u : 0u, policy == Policy::max ? 15u : 0u};
   governor::Tracker tracker;
   tracker.halfLife = 32000 * kTicksPerUs;
   tracker.base = 0;
@@ -99,6 +99,11 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
   bool prevValid = false;
   for (auto &t : threads) t.nextRelease = uint64_t(t.phaseMs * 1000) * kTicksPerUs;
   Result result;
+  auto switchLevel = [&](unsigned d, uint64_t now, unsigned target) {
+    const scmi::FastChannel fc{&level[d]};  // The model's firmware keys equal their OPP indices.
+    if (sched[d].commitFast(fc, dom[d], target, [now] { return now; }) >= 0)
+      result.trace[d].push_back({now, level[d]});
+  };
   double khzTime[2]{};
   unsigned counted = 0, top[2]{}, low[2]{};
   const uint64_t end = uint64_t(seconds * 1e6) * kTicksPerUs, warm = 1000000 * kTicksPerUs;
@@ -169,11 +174,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
         } else {
           sched[d].savedIdle[c] = idleNow;
         }
-        unsigned committed = 0;
-        if (sched[d].commitFast(now, target, false, &committed) && committed != level[d]) {
-          level[d] = committed;
-          result.trace[d].push_back({now, committed});
-        }
+        switchLevel(d, now, target);
       }
     }
     for (unsigned c = 0; c < kCores; ++c) {
@@ -205,11 +206,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
         const uint32_t curKhz = dom[d].levels[level[d]].khz;
         const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, dom[d].levels[15].khz);
         const unsigned liveTarget = scmi::slowestAtLeast(dom[d], reqKhz);
-        unsigned committed = 0;
-        if (sched[d].commitFast(now, liveTarget, false, &committed) && committed != level[d]) {
-          level[d] = committed;
-          result.trace[d].push_back({now, committed});
-        }
+        switchLevel(d, now, liveTarget);
       }
       result.levels[d].push_back(level[d]);
       if (now > warm) { top[d] += level[d] == 15; low[d] += level[d] <= 2; }
@@ -294,10 +291,13 @@ int main()
     governor::SchedutilDomain sd{};
     sd.rateLimitAbs = 100;
     sd.maxLevel = 6;
-    unsigned committed = 99;
-    check(sd.commitFast(1000, 15, false, &committed) && committed == 6,
+    scmi::Domain dom{};
+    dom.count = 16;
+    uint32_t reg = 0;
+    const scmi::FastChannel fc{&reg};
+    check(sd.commitFast(fc, dom, 15, [] { return 1000; }) == 6,
           "SchedutilDomain: commitFast clamps target by maxLevel");
-    check(sd.commitFast(1010, 4, true, &committed) && committed == 4,
+    check(sd.commitFast(fc, dom, 4, [] { return 1010; }, governor::FastRequest::Clamp) == 4,
           "SchedutilDomain: force=true overrides rate limit for thermal/cap clamp");
   }
   {

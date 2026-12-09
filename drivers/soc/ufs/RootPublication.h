@@ -72,6 +72,24 @@ static UfsRootPublicationResult ufsPublishRootWindows (Ops &ops, const UfsRootPl
   }
   return { UfsRootPhase::Complete, plan.count, published };
 }
+// XNU matches the IOBSD resource before any APFS window can start. Preserve
+// the original deadline even if a strict matching dictionary or wait fails.
+template <class Ops>
+static UfsRootPublicationResult ufsPublishAfterBsd (Ops &ops, const UfsRootPlan &plan)
+{
+  // NativeUfs.cpp:2126 at fe12bdc gives IOBSD 60 s before publishing anyway.
+  constexpr uint64_t timeout = 60ULL * 1000000000;
+  const uint64_t deadline = ops.now () + timeout;
+  bool matched = false;
+  const bool valid = ops.waitForBsd (timeout, matched);
+  if (!valid || !matched) {
+    if (!valid || ops.now () < deadline) ops.bsdWaitFailed (valid);
+    for (uint64_t now = ops.now (); now < deadline; now = ops.now ())
+      ops.sleep (deadline - now);
+    ops.bsdTimedOut ();
+  }
+  return ufsPublishRootWindows (ops, plan);
+}
 // A same-UUID IOMedia is ready only when its parent traversal reaches the
 // actual verified window. An invalid or overlong iterator fails closed.
 template <class Iterator, class Entry>
@@ -83,4 +101,57 @@ static bool ufsMediaHasAncestor (Iterator &iterator, Entry *window)
     if (entry == window) return iterator.isValid ();
   }
   return false;
+}
+
+// Shape emitted by the ADT builder. Never drop extra XNU matching constraints.
+static inline bool ufsIsBootVolumeSelector (unsigned keys, const char *provider, unsigned properties)
+{
+  return keys == 2 && provider && !strcmp (provider, "IOMedia") && properties == 1;
+}
+
+template <class Properties>
+static bool ufsHasBsdVolume (const Properties &properties, const char *wanted)
+{
+  const char *uuid = properties.string ("UUID");
+  const char *name = properties.string (kIOBSDNameKey);
+  return uuid && !strcmp (uuid, wanted) && name && name[0] &&
+    properties.number (kIOBSDMajorKey) && properties.number (kIOBSDMinorKey);
+}
+
+// A matched volume can precede its BSD properties. Only this exceptional case
+// needs the existing 100 ms media recheck, within the same 30 s window budget.
+enum class UfsMediaWait { Ready, Timeout, Error };
+
+// Without a usable notification, preserve the original bounded busy wait.
+template <class Device, class Sleep>
+static unsigned ufsSettleUnverifiedWindow (UfsMediaWait result, Device &device, Sleep sleep)
+{
+  unsigned tick = 0;
+  // NativeUfs.cpp:2149-2154 at fe12bdc gave matching five 100 ms ticks, and up to 300 while busy.
+  if (result == UfsMediaWait::Error)
+    for (; tick < 300 && (tick < 5 || device.getBusyState ()); ++tick) sleep (100);
+  return tick;
+}
+
+template <class Ops>
+static UfsMediaWait ufsWaitForVolume (Ops &ops)
+{
+  constexpr uint64_t ms = 1000000;
+  const uint64_t deadline = ops.now () + 30000 * ms;
+  auto *media = ops.wait (30000 * ms);
+  if (!media) return ops.now () >= deadline ? UfsMediaWait::Timeout : UfsMediaWait::Error;
+  const bool ready = ops.now () < deadline && ops.ready (media);
+  media->release ();
+  if (ops.now () >= deadline) return UfsMediaWait::Timeout;
+  if (ready) return UfsMediaWait::Ready;
+  while (ops.now () < deadline) {
+    const bool found = ops.findReady ();
+    const uint64_t now = ops.now ();
+    if (now >= deadline) break;
+    if (found) return UfsMediaWait::Ready;
+    const uint64_t remaining = deadline - now;
+    // NativeUfs.cpp:2150-2151 at fe12bdc used 300 checks spaced 100 ms apart, a 30 s budget.
+    ops.sleep (remaining < 100 * ms ? remaining : 100 * ms);
+  }
+  return UfsMediaWait::Timeout;
 }

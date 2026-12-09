@@ -4,7 +4,7 @@
 #pragma once
 #include "DpExternalModes.h"
 
-namespace pianodp {
+namespace sm8750dp {
 
 enum class DpHotplugStatus : uint8_t {
   Disconnected, Active, InvalidPinLanes, EdidAuxError, BadEdid, TrainFailed, NoMode, StreamFailed,
@@ -167,4 +167,4 @@ class DpHotplug {
   }
 };
 
-} // namespace pianodp
+} // namespace sm8750dp

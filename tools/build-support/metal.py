@@ -60,8 +60,7 @@ def _compile_objc(item):
         '-I', METAL, src, '-o', GFX / (name + '.o'))
 
 
-def main():
-    _link_sdk()
+def _apply_patches():
     for base, name in ((METAL, 'metal-native-display'), (METAL, 'metal-cache-argument'),
                        (METAL, 'metal-optional-shader-cache'), (METAL, 'metal-encode-thread-handshake'),
                        (METAL, 'metal-compiler-arguments'), (METAL, 'metal-function-reflection'),
@@ -70,12 +69,27 @@ def main():
                        (METAL, 'metal-compositor-worker-adapt'), (BUILDER, 'metal-runtime-worker-start'),
                        (BUILDER, 'metal-scheduled-on-submit'),
                        (BUILDER, 'metal-failed-cb-runtime'),
+                       (BUILDER, 'metal-submit-batch-bookkeeping'),
+                       (METAL, 'metal-render-state-dedup'),
                        (METAL, 'metal-display-hold'),
+                       (METAL, 'metal-purgeable-placement-arc'),
                        (METAL, 'metal-oop-compiler-xpc'),
                        (METAL, 'metal-app-compat'),
                        (METAL, 'metal-failed-cb-frontend'),
-                       (METAL, 'metal-surface-import-cache')):
+                       (METAL, 'metal-surface-import-cache'),
+                       (METAL, 'metal-sandbox-shader-cache'),
+                       (METAL, 'metal-submit-overhead'),
+                       (METAL, 'metal-device-query-abi'),
+                       (METAL, 'metal-function-attribute-classes'),
+                       (METAL, 'metal-texture-hazard-mode'),
+                       (METAL, 'metal-texture-layout-protocol'),
+                       (METAL, 'metal-resource-group-membership')):
         run('patch', '--batch', '--fuzz=0', '-p1', '-d', base, '-i', PROJECT / f'userland/metal/patches/{name}.patch')
+
+
+def main():
+    _link_sdk()
+    _apply_patches()
     units = [('plugin', BUILDER / 'overlay/metal/NativeAdrenoMetalPlugin.mm'),
              ('frontend', METAL / 'NativeBridgeMetalFrontend.mm'),
              ('reporter', NATIVE / 'tooling/metal/turnip-a830/abort_reporter.mm')]

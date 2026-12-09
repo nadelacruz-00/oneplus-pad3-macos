@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Apple Control Center–style Bento popover view controller for ErhaiStatus:
-// live Dashboard Mode (Compute, Network, Power/Thermal, Multi-OS Boot Switch)
-// and inline Customize Mode.
+// Dashboard Mode with Progressive Disclosure ("Expand All Parameters") and
+// inline Customize Mode.
 #import <AppKit/AppKit.h>
 #import "StatusFormat.h"
 #import "StatusPrefs.h"
@@ -27,9 +27,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) id<ErhaiStatusPopoverDelegate> delegate;
 @property (nonatomic, weak, nullable) NSPopover *owningPopover;
 @property (nonatomic, assign, getter=isCustomizeMode) BOOL customizeMode;
+@property (nonatomic, assign) BOOL expandAllDetails;
 
 - (instancetype)initWithAppVersion:(NSString *)appVersion
                         macOSLabel:(NSString *)macOSLabel
+                       commitShort:(nullable NSString *)commitShort
                              prefs:(ErhaiStatusPrefs)prefs;
 
 - (void)setPrefs:(ErhaiStatusPrefs)prefs;

@@ -17,7 +17,7 @@ octets = ", ".join(f"0x{byte:02x}" for byte in digest)
 Path(sys.argv[3]).write_text(f"""// SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdint.h>
-namespace pianovideo {{
+namespace sm8750video {{
 constexpr const char *kFirmwareFsPath = {json.dumps("/Library/Firmware/" + member)};
 constexpr const char *kFirmwareName = {json.dumps(board["firmware_name"])};
 constexpr uint32_t kFirmwareBytes = {pin["size"]};

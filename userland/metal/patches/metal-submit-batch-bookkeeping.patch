@@ -1,0 +1,106 @@
+SPDX-License-Identifier: MIT
+
+Install the runtime batch submission changes on the pinned Metal patch stack.
+
+diff --git a/patches/metal2vulkan-macos/0014-submit-batch-bookkeeping.patch b/patches/metal2vulkan-macos/0014-submit-batch-bookkeeping.patch
+new file mode 100644
+--- /dev/null
++++ b/patches/metal2vulkan-macos/0014-submit-batch-bookkeeping.patch
+@@ -0,0 +1,86 @@
++SPDX-License-Identifier: MIT
++
++Avoid visiting command handles without a diagnostic hook and reuse submit bookkeeping.
++
++diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++@@ -1351,13 +1351,11 @@
++                 false => work.insert(0, lead),
++             }
++         }
++-        for command in work.iter().chain(finale.iter()) {
++-            crate::stage_trace::diagnostic_link(
++-                Arc::as_ptr(self) as u64,
++-                ash::vk::Handle::as_raw(*command),
++-                index as u64,
++-            );
++-        }
+++        crate::stage_trace::diagnostic_links(
+++            Arc::as_ptr(self) as u64,
+++            work.iter().chain(&finale).map(|command| ash::vk::Handle::as_raw(*command)),
+++            index as u64,
+++        );
++         // The pieces the batch's segments cut its work into (`RecordedSegment::piece_ends`,
++         // `rate_mapped_pass.rs`'s **Pieces**): each but the last a `VkSubmitInfo` of its own that
++         // signals its `VkQueue`'s timeline of pieces (`QueueSlot::pieces`), so no driver merges it
++@@ -1379,8 +1377,6 @@
++         };
++         let piece_values: Vec<u64> = (0..pieces as u64).map(|k| piece_from + k).collect();
++         let piece_semaphore = [shared.queues[queue].pieces];
++-        let starts: Vec<usize> = [0].into_iter().chain(cuts.iter().copied()).collect();
++-        let ends: Vec<usize> = cuts.iter().copied().chain([work.len()]).collect();
++         let mut work_timelines: Vec<vk::TimelineSemaphoreSubmitInfo> = (0..=pieces)
++             .map(|k| {
++                 let waits: &[u64] = match k {
++@@ -1397,7 +1393,11 @@
++             })
++             .collect();
++         let mut infos: Vec<vk::SubmitInfo> = Vec::with_capacity(pieces + 2);
+++        let mut piece_start = 0;
++         for (k, timeline) in work_timelines.iter_mut().enumerate() {
+++            let end = cuts.get(k).copied().unwrap_or(work.len());
+++            let commands = &work[piece_start..end];
+++            piece_start = end;
++             let (waits, stages): (&[vk::Semaphore], &[vk::PipelineStageFlags]) = match k {
++                 0 => (&wait_semaphores[..], &wait_stages[..]),
++                 _ => (&[], &[]),
++@@ -1410,7 +1410,7 @@
++                 vk::SubmitInfo::default()
++                     .wait_semaphores(waits)
++                     .wait_dst_stage_mask(stages)
++-                    .command_buffers(&work[starts[k]..ends[k]])
+++                    .command_buffers(commands)
++                     .signal_semaphores(signals)
++                     .push_next(timeline),
++             );
++@@ -1440,7 +1440,10 @@
++             .signal_semaphores(&signal_semaphores)
++             .push_next(&mut end_timeline);
++         match (single, folded) {
++-            (true, _) => infos = vec![second],
+++            (true, _) => {
+++                infos.clear();
+++                infos.push(second);
+++            }
++             (false, true) => {}
++             (false, false) => infos.push(second),
++         }
++diff --git a/crates/metal2vulkan-runtime/src/stage_trace.rs b/crates/metal2vulkan-runtime/src/stage_trace.rs
++--- a/crates/metal2vulkan-runtime/src/stage_trace.rs
+++++ b/crates/metal2vulkan-runtime/src/stage_trace.rs
++@@ -239,8 +239,10 @@
++     let _ = DIAGNOSTIC_HOOK.set(hook);
++ }
++ /// Link a command buffer to its Vulkan work, including batches later grouped by the scheduler.
++-pub(crate) fn diagnostic_link(id: u64, command: u64, batch: u64) {
+++pub(crate) fn diagnostic_links(id: u64, commands: impl Iterator<Item = u64>, batch: u64) {
++     if let Some(hook) = DIAGNOSTIC_HOOK.get() {
++-        hook(45, id, command, batch);
++-    }
++-}
+++        for command in commands {
+++            hook(45, id, command, batch);
+++        }
+++    }
+++}
+diff --git a/scripts/build-metal-bridge-macos.py b/scripts/build-metal-bridge-macos.py
+--- a/scripts/build-metal-bridge-macos.py
++++ b/scripts/build-metal-bridge-macos.py
+@@ -53,6 +53,7 @@
+     ROOT / 'patches/metal2vulkan-macos/0012-scheduled-on-submit.patch',
+     # Raise encoded event timelines after command-buffer failure
+     ROOT / 'patches/metal2vulkan-macos/0013-failed-command-buffer-signals.patch',
++    ROOT / 'patches/metal2vulkan-macos/0014-submit-batch-bookkeeping.patch',
+ ]
+ pin = '46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71'
+ if _MAIN and not PATCHES[0].stem.endswith(pin[:8]):

@@ -278,6 +278,20 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  extern "C" int adreno830_dcvs_set_input_floor(uint32_t mhz)
  {
      if(mhz && (mhz<160 || mhz>1100))return -2;
+@@ -929,3 +1073,13 @@ extern "C" void adreno830_dcvs_park(void)
+ #ifdef ADRENO830_MACOS
++extern "C" void adreno830_dcvs_park_if_above(uint32_t requiredKhz)
++{
++    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE)) {
++        // A cleared external ceiling permits the top OPP; all slots share DCVS rounding.
++        const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
++        const uint8_t level=dcvs->levelAtMost(khz?khz:UINT32_MAX);
++        if(dcvs->khz(level)>requiredKhz)dcvs->park();
++    }
++}
++
+ /* UniXNU-piano (A830Dcvs.h): stored for the service tick, which this wakes once the DCVS runs. */
+ extern "C" void adreno830_dcvs_set_ceiling(uint32_t khz)
 --- a/package/PianoA830/adreno830/A830Dcvs.h
 +++ b/package/PianoA830/adreno830/A830Dcvs.h
 @@ -121,6 +121,8 @@ struct A830DcvsConfig {
@@ -359,6 +373,11 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  int adreno830_dcvs_set_input_floor(uint32_t mhz);   /* 0 off, else 160..1100 MHz; -1 before the DCVS runs */
  uint32_t adreno830_dcvs_input_floor(void);           /* MHz in force, 0 off */
  /* piano-gpu-boost (PianoGpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
+@@ -354,3 +380,4 @@ void adreno830_dcvs_park(void);
+ void adreno830_dcvs_set_ceiling(uint32_t khz);
++void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
+ #endif
+ /* PaganiInput's touch frame counter; this driver carries a weak zero definition so it links without the input driver. */
 --- a/package/PianoA830/adreno830/A830Irq.cpp
 +++ b/package/PianoA830/adreno830/A830Irq.cpp
 @@ -254,6 +254,26 @@ IOReturn A830Irq::attach(uint32_t intid)
@@ -428,15 +447,24 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      uint32_t holders() const {return __atomic_load_n(&refs_,__ATOMIC_SEQ_CST);}
 --- a/package/PianoA830/adreno830/Adreno830Start.cpp
 +++ b/package/PianoA830/adreno830/Adreno830Start.cpp
-@@ -27,6 +27,7 @@
+@@ -27,6 +27,8 @@
  #include "A830Bind.h"
  #include "../../include/PianoGpuQualificationDisplay.h"
  #include <stdarg.h>
++#include <Adreno830OppMax.h>
 +#include <ErhaiGpuPolicy.h>
  #ifdef ADRENO830_MACOS
  #include "A830Idle.h"
  #include "A830Suspend.h"
-@@ -1244,7 +1245,7 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
+@@ -108,6 +110,7 @@ struct Adreno830Device {
+     uint32_t speed_bin;                 /* A830VotesNoFuse when the fuse read failed */
+     Sm8750GpuLevelTable levels;
+     A830VoteTables votes;
++    Adreno830OppMax oppMax;
+     A830GmuBlocks gmu_blocks;
+     /* S1/S2 */
+     Sm8750RpmhIo cmd_db_io,drv2_io;
+@@ -1244,7 +1247,7 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
       * pagani-gpu-maxlevel: the annibale profile keeps the whole selected table too (A830VotesFullTable). */
      adreno830_status_step(A830S0StepVotes);
      const uint32_t options=((b->knobs.hfi&1u)?uint32_t(A830VotesLinuxDependency):0u)|
@@ -445,7 +473,15 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      if((r=A830Votes::build(d->rpmh,*b,d->levels,options,&d->votes))!=kIOReturnSuccess)
          return refuse(f,A830S0StepVotes,A830ReasonCmdDb,d->votes.error_resource,
                        uint64_t(d->votes.error_step)<<16|(d->votes.error_value&0xffff),0,r);
-@@ -2218,7 +2219,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
+@@ -1295,6 +1298,7 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
+     adreno830_status_step(A830S0StepGmuImage);
+     if((r=A830GmuFirmware::parse(b->gmu_fw.bytes,size_t(b->gmu_fw.length),&d->gmu_blocks))!=kIOReturnSuccess)
+         return refuse(f,A830S0StepGmuImage,A830ReasonFirmware,0,r,0,r);
++    d->oppMax.publish(d->votes);
+     return kIOReturnSuccess;
+ }
+ 
+@@ -2218,7 +2222,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
                 irqErrorNoted};
      /* annibale with pagani-gpu-irq=1: its hw_init masks every RBBM interrupt; A830Irq unmasks the fence one itself while 332
       * is attached (after the attach below, again after every re-initialization of the device side). */
@@ -454,7 +490,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      irq.softwareFaultSnapshot=b->qualification_r3b==1;
      IOReturn r=d->irq.start(irq);
      if(r!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,0,r,0,r);
-@@ -2820,13 +2821,15 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
+@@ -2820,13 +2824,15 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
      return next;
  }
  #endif
@@ -471,7 +507,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  }
  void dcvsMemoryRow(void *,uint32_t *pool,uint32_t *used,uint32_t *imports,uint32_t *coherent)
  {
-@@ -3041,6 +3044,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
+@@ -3041,6 +3047,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
          return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_daily,1,kIOReturnBadArgument);
      if(b->qualification_fullopp && (!fullopp || !config.qualificationR3b))
          return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_fullopp,1,kIOReturnBadArgument);
@@ -479,7 +515,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      config.governor=b->knobs.dcvs!=0;
      /* gpu/fullopp1 (ANALYSIS.md 3.2): pagani-gpu-governor=2, KGSL's open constants: 10 ms windows on the timer (no TE windows), the idle
       * rule at 80 ms (the idle timer), no 734 MHz sustain limit, the race to the top without needing the input floor. */
-@@ -3058,7 +3062,11 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
+@@ -3058,7 +3065,11 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
      config.maxLevel=uint8_t(b->knobs.maxlevel);   /* pagani-gpu-maxlevel: the ceiling level (S0 checked <= 16) */
      config.thermalTargetDeci=int32_t(b->knobs.ttarget)*10;   /* pagani-gpu-ttarget (S0 checked 50..100 C) */
      config.fixedLevel=uint8_t(b->knobs.perf);
@@ -492,7 +528,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      config.abVote=d->hfi.abSupported();
      config.initialLevel=d->level;config.initialBus=d->bus;
      config.hostBootKbps=adreno830_ddr_kbps(b->knobs.ddr_boot);
-@@ -3067,7 +3075,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
+@@ -3067,7 +3078,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
  #ifdef ADRENO830_MACOS
      /* UniXNU-piano (A830Idle.h): from piano-gpu-idle=1 on no wake boost (an isolated frame runs at the floor) and the idle window;
       * from 2 on the idle votes. */
@@ -501,14 +537,14 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
      gIdleDdrFloorKbps=config.hostFloorKbps;
      /* Mode 2: the boot bandwidth vote goes now that the GMU votes the GPU's own (S5, and at every wake): the host DDR vote falls to
-@@ -3432,3 +3440,17 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
+@@ -3432,3 +3443,17 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
      else {strlcpy(out,gGpuState[at],size);}
      return strlen(out);
  }
 +
 +extern "C" uint32_t erhai_gpu_max_mhz(void)
 +{
-+    return g830.votes.levels?g830.votes.level[g830.votes.levels-1].khz/1000:0;
++    return g830.oppMax.mhz();
 +}
 +extern "C" uint32_t erhai_gpu_irq_control(int value)
 +{

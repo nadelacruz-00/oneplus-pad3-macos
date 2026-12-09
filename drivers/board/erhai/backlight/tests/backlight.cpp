@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for PianoBacklight synchronous sleep-off, dark wake, and KTZ8868 verification.
+// Host tests for ErhaiBacklight synchronous sleep-off, dark wake, and KTZ8868 verification.
 
 #include "BacklightLogic.h"
 
@@ -8,7 +8,7 @@
 #include <cstring>
 #include <vector>
 
-using namespace pianobacklight;
+using namespace erhaibacklight;
 
 static unsigned gChecks = 0;
 static unsigned gFailures = 0;
@@ -97,7 +97,7 @@ static void testSleepForcesOffEvenWithLitDisplayPower()
 
   char line[160];
   formatSleepLine(line, sizeof line, 1u, ok, rb);
-  CHECK(!std::strcmp(line, "PianoBacklight: sleep #1: lamps off (code 0/0, control 0x0/0x0, sinks 0x0/0x0)"));
+  CHECK(!std::strcmp(line, "ErhaiBacklight: sleep #1: lamps off (code 0/0, control 0x0/0x0, sinks 0x0/0x0)"));
 }
 
 static void testDarkWakeStaysOffThenDisplayOnRestores()
@@ -205,7 +205,7 @@ static void testRetryAndFailureReporting()
     CHECK(!ok);
     char line[160];
     formatSleepLine(line, sizeof line, 2u, ok, rb);
-    CHECK(std::strstr(line, "PianoBacklight: sleep #2: lamps ON ") == line);
+    CHECK(std::strstr(line, "ErhaiBacklight: sleep #2: lamps ON ") == line);
   }
 }
 

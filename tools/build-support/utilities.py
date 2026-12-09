@@ -13,7 +13,7 @@ import tarfile
 import tomllib
 
 PROJECT = Path(__file__).resolve().parents[2]
-BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/piano-torch', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
+BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/pianousb-shell',
@@ -96,8 +96,7 @@ def _container_compile():
     signer = '/build/graphics-tools/rcodesign'
     for name, folder, src_file, frameworks in [
         ('gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
-        ('piano-torch', 'torch', 'piano-torch.c', ('CoreFoundation', 'IOKit')),
-        ('erhai-torch', 'torch', 'piano-torch.c', ('CoreFoundation', 'IOKit')),
+        ('erhai-torch', 'torch', 'erhai-torch.c', ('CoreFoundation', 'IOKit')),
         ('erhai-pen', 'stylus', 'erhai-pen.c', ('CoreFoundation', 'IOKit')),
         ('erhai-bench', 'bench', 'erhai-bench.c', ('CoreFoundation', 'CoreGraphics', 'IOKit')),
     ]:

@@ -1,6 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoDp D2: the DSP's USB-C port notifications (PMIC GLINK owner 0x800c, opcode 0x16) as PianoPower hands them over
+// Sm8750Dp D2: the DSP's USB-C port notifications (PMIC GLINK owner 0x800c, opcode 0x16) as ErhaiPower hands them over
 // (PianoAdspContract.h, piano_port_events): the decoder, the pin-assignment table, the link budget and the per-port HPD state machine
 // whose transitions the kext logs (attach, detach, DisplayPort entry and exit, pin assignment, orientation, HPD up/down, IRQ_HPD).
 // Portable, no I/O and no allocation (host tests in tests/dp_host.cpp). Nothing here sends anything: the acknowledgement after every
@@ -11,7 +11,7 @@
 #include "DpHw.h"
 #include "Wcd9390.h"
 
-namespace pianodp {
+namespace sm8750dp {
 
 // ------------------------------------------------------------------------------------------------------------ the decoder
 struct PortEvent {
@@ -219,4 +219,4 @@ inline PlugPlan plugPlan(const PortState &s)
   return p;
 }
 
-}  // namespace pianodp
+}  // namespace sm8750dp

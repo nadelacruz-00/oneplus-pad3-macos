@@ -3,6 +3,36 @@
 
 [中文](CHANGELOG.md)
 
+## 0.7.1
+
+2026-12-09
+
+A fix release: resolves the kernel panic triggered when pairing BLE mice and Classic Bluetooth HID keyboards or mice, adds 256 GB storage support with flexible Android/Linux partition sizing and lossless `boot_a` re-hooking during in-place upgrades, and introduces a guided setup contract for AI agents. Upgrading from `0.6.x` or `0.7.0` uses `tools/install update` directly without repartitioning or losing data.
+
+- **Kernel crash on Bluetooth mice and keyboards (#140, #159)**: once `0.7.0` fixed WCN7860 ATT MTU negotiation, BLE mice finally completed GATT HID setup—only to hit the same instant reboot when spawning `AppleUserHIDDrivers` as Classic BT 3.0 mice (#140). The cross-compiled XNU kernel lacked compiler-emitted signed Block descriptor handling, so when Apple's `IOHIDFamily.kext` passed a `ptrauth_key_asda`-signed descriptor into `_Block_copy` / `_Block_get_descriptor`, the kernel dereferenced the raw pointer and took an immediate data abort. Importing `lateautumn233`'s signed macOS Block descriptor fix resolves crashes on both Classic HID and BLE HOGP mice and keyboards.
+- **Metal bridge and 640×480 video encoding**: aligned per-pipe 4-pipe AVC 8-bit line scratch buffer sizes, gated bitstream queueing on `kCmdStart` port acknowledgements, and kept VBR on stage 2 in `Sm8750Video` so `640×480` H.264 hardware encoding works cleanly (PR #160, by `bigshezhang`), and completed Metal unsupported capability/selector checks (PR #154), function attribute classes (PR #155), texture hazard tracking reporting (PR #156), block texture layout registration (PR #157), and resource group membership (PR #158, by `EnglandLobster`).
+- **Boot picker watchdog and lossless `boot_a` upgrades**: kept feeding the Gunyah watchdog inside the graphical boot picker's Tools submenu instead of timing out after 32 seconds; `tools/install update` now checks `stage0` and board UEFI alongside the ESP and automatically re-hooks `boot_a` (backing up old `boot_a`, parking the RAM installer during a PMIC SDAM2 `fastboot boot` trial check, flashing with full SHA-256 readback verification, and rolling back both ESP and `boot_a` on failure) so UEFI updates no longer require wiping and reinstalling.
+- **256 GB support, custom partition sizing, and AI agent guide**: added 256 GB UFS disk sizing (`--disk-gib 256` / `--disk-sectors`, verified with 12 GB / 16 GB RAM) and custom `--android-gib` / `--linux-gib` partition allocations; added the Chinese [AI agent install and upgrade guide](docs/AGENT-INSTALL.md) so users can point an AI coding assistant at a single URL to walk through building, installing, upgrading, and recovery safely.
+
+## 0.7.0
+
+2026-12-09
+
+Major release: 4K hardware video encoding, BLE GATT link-readiness stability, light-load power & GPU thermal governance, `volfs` Spotlight indexing, and a bilingual touch graphical boot picker. Upgrading from `0.6.x` only updates the boot files on the ESP (`tools/install update`).
+
+- **4K hardware video encoding (`Sm8750Video`)**: promoted the Iris VPU 3.5 driver to in-tree C++ source and wired zero-copy `VideoToolbox` hardware encoding up to 4K for `H.264 (avc1)`, `HEVC 8-bit (hvc1)`, and `HEVC 10-bit Main10 (P010)` (PRs #66–#68, closes #64).
+- **Light-load power, CPU DVFS and progressive GPU thermal envelope**:
+  - Fixed light-load desktop pinning at the `1.69 GHz` interactive floor and periodic 6-core timer wakeups accumulating across sleep (#141): `coreInteractiveFloorKhz` now gates on the core's active running bit, tightens burst decay to `8 ms`, and clears stale burst history after `>= 2 ms` of idle so both CPU clusters drop back cleanly to `384 MHz` / `1.018 GHz` minimum OPPs.
+  - Added a 4-stage progressive `GpuEnvelope` (`80 / 88 / 95 / 105 °C`) coupled with both CPU clusters at Critical thermal load instead of throttling only at `105 °C` (PR #148, by bigshezhang), added `QUANTUM_EXPIRY` rise reevaluation, post-MMIO rate-limit accounting and atomic `CallbackScope` drain on stop (PR #146, by bigshezhang).
+  - Skipped per-command-buffer `threadCpuUs()` tracing overhead and transient submit vector allocations when frame capture is disabled (PR #144, by bigshezhang); aligned XO ADC polling with the 60 s cadence and bounded unconfirmed BrickID SUPERVOOC probing to one attempt.
+- **Bluetooth BLE stability and H4 framing (`Sm8750Bluetooth`)**: promoted the WCN7860 UART driver to in-tree C++ source; masked unsupported BT 5.4 PAwR bit 40 in `LE_Set_Event_Mask` from `0x2003` features (preventing silent controller ACL RX drops), normalized LE ACL PB flags, and synthesized missing `0x3e/0x07` & `0x3e/0x0c` readiness events for passive BLE 5.0 peripherals—fixing ATT MTU 185 stalls and 30 s `reason=22` disconnects (#74, #123, #151); fixed multi-chunk oversized TX discard draining and fresh `fRxDecoder` resets in `ErhaiBtHciShim` (PR #150, by bigshezhang).
+- **`volfs` and Data volume Spotlight indexing**: enabled `CONFIG_VOLFS` with union mount `volfs` parent traversal in XNU VFS (PR #131, by wuyi-levard), resolving `mds` `_oidParentForOid` failures and restoring Spotlight indexing across `/System/Volumes/Data` and user directories.
+- **Graphics, Metal, kernel and boot tools**:
+  - Exposed a read-only retired-fence `Memstore` page to Turnip (PR #65, by bigshezhang), added lock-free async BO cache aging, on-chip `GMEM` preference for lazy transient attachments and A8XX GMEM outside-render-area tile culling (PR #127, by bigshezhang), sandboxed `MTLCompilerService` shader compilation caching, render encoder state deduplication and `Arc`-retained purgeable placements (PR #120, by bigshezhang).
+  - Added privileged `sysctl machdep.gic_spi_counts` per-CPU GIC SPI delivery counters (PR #145, by bigshezhang), `/chosen`-matched BSD root volume publication removing redundant 500 ms waits (PR #147, by bigshezhang), installer v2 identity validation (PR #137, by bigshezhang) and atomic NVRAM snapshot preservation (PR #138, by bigshezhang).
+- **Menu bar `ErhaiStatus 2.1` and bilingual graphical boot picker**: switched `ErhaiStatus` to a clean icon-first Retina bar with author attribution inside the popover and added an "Expand All Details" mode showing full CPU/GPU/thermal/display/UFS telemetry; added a dark minimalist EN/ZH touch graphical picker to `UniXNU` (PR #139, by wuyi-levard, closes #107) while preserving all boot safety notices and `.PREV` fallback.
+- **In-tree architecture naming**: standardized all promoted in-tree C++ modules (`Sm8750Thermal`, `ErhaiBacklight`, `Sm8750Camera`, `Sm8750Dp`, `Sm8750Torch`, `Sm8750Video`, `Sm8750Bluetooth`, `UfsGpt`/`UfsDmaLayout`, `erhai-thermald`/`erhai-bench`/`ErhaiStatus`) enforced by `tools/pr-check`.
+
 ## 0.6.3
 
 2026-12-08

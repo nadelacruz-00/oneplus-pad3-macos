@@ -89,7 +89,7 @@ struct Lamp {
     Pin sda, scl;
     BitI2c bus;
     bool muxed = false;
-    using State = pianobacklight::LampState;
+    using State = erhaibacklight::LampState;
     bool acquire(unsigned i) {
         if (!sda.acquire(kPins[i][0]) || !scl.acquire(kPins[i][1])) return false;
         bus.configure({this,
@@ -188,14 +188,14 @@ class NativeProperties {
 
 }  // namespace
 
-class PianoBacklight : public IOService {
-    OSDeclareDefaultStructors(PianoBacklight)
+class ErhaiBacklight : public IOService {
+    OSDeclareDefaultStructors(ErhaiBacklight)
     Lamp lamps[2];
     IOLock *stateLock = nullptr;
     IOLock *hwLock = nullptr;
     thread_call_t work = nullptr;
     bool pmJoined = false;
-    pianobacklight::PolicyState policy{};
+    erhaibacklight::PolicyState policy{};
     uint64_t failures = 0;
     static void applyCall(thread_call_param_t self, thread_call_param_t);
     bool publish(unsigned code, bool calibration);
@@ -211,9 +211,9 @@ public:
     using IOService::callPlatformFunction;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
-OSDefineMetaClassAndStructors(PianoBacklight, IOService)
+OSDefineMetaClassAndStructors(ErhaiBacklight, IOService)
 
-bool PianoBacklight::publish(unsigned code, bool calibration) {
+bool ErhaiBacklight::publish(unsigned code, bool calibration) {
     const uint32_t lo = kPanel[kMinLevel].nits, hi = kPanel[kLastLevel].nits;
     const uint32_t nits = code ? kPanel[nearest(code, true)].nits : 0;
     NativeProperties params(*this);
@@ -224,7 +224,7 @@ bool PianoBacklight::publish(unsigned code, bool calibration) {
     const uint32_t table[] = {lo, kPanel[(kMinLevel + kLastLevel) / 2].nits, hi};
     NativeProperties props(*this);
     // No force-brightness-control, as on the Apple silicon backlight nodes: brightness arrives with the
-    // swap (PianoBacklightNits), and WindowServer's sandbox allows brightness-nits only on AppleARMBacklight.
+    // swap (ErhaiBacklightNits), and WindowServer's sandbox allows brightness-nits only on AppleARMBacklight.
     return props.number("lMinProduct", table[0]) && props.number("lMidProduct", table[1]) &&
         props.number("lMaxProduct", table[2]) && props.number("lMinPanel", table[0]) &&
         props.number("lMidPanel", table[1]) && props.number("lMaxPanel", table[2]) &&
@@ -236,7 +236,7 @@ bool PianoBacklight::publish(unsigned code, bool calibration) {
         setProperty("backlight-control", true);
 }
 
-void PianoBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq) {
+void ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq) {
     for (unsigned i = 0; i < 2; ++i) {
         setProperty(i == 0 ? "erhai-primary-code" : "erhai-secondary-code", uint64_t(readback[i].code), 32);
         setProperty(i == 0 ? "erhai-primary-control" : "erhai-secondary-control", uint64_t(readback[i].control), 32);
@@ -253,10 +253,10 @@ void PianoBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsi
     setProperty("erhai-backlight-request", seq, 64);
 }
 
-bool PianoBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
+bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
     IOLockLock(hwLock);
     LampArrayIo io{lamps};
-    const bool ok = pianobacklight::syncLamps(
+    const bool ok = erhaibacklight::syncLamps(
         io, [&io](unsigned ms) { io.finishBurst(); IOSleep(ms); }, kSinks,
         [this](bool &r, unsigned &c, bool &o, uint64_t &s) {
             IOLockLock(stateLock);
@@ -278,13 +278,13 @@ bool PianoBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
     return ok;
 }
 
-void PianoBacklight::applyCall(thread_call_param_t arg, thread_call_param_t) {
-    auto *self = static_cast<PianoBacklight *>(arg);
+void ErhaiBacklight::applyCall(thread_call_param_t arg, thread_call_param_t) {
+    auto *self = static_cast<ErhaiBacklight *>(arg);
     Lamp::State readback[2]{};
     (void)self->syncNow(readback);
 }
 
-IOReturn PianoBacklight::request(bool powerRequest, int64_t value, bool sync) {
+IOReturn ErhaiBacklight::request(bool powerRequest, int64_t value, bool sync) {
     IOLockLock(stateLock);
     if (!policy.ready) { IOLockUnlock(stateLock); return kIOReturnNotReady; }
     if (powerRequest) policy.displayPower = value != 0;
@@ -299,7 +299,7 @@ IOReturn PianoBacklight::request(bool powerRequest, int64_t value, bool sync) {
     return syncNow(readback) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-IOReturn PianoBacklight::setPowerState(unsigned long powerStateOrdinal, IOService *) {
+IOReturn ErhaiBacklight::setPowerState(unsigned long powerStateOrdinal, IOService *) {
     const bool wake = powerStateOrdinal != 0;
     IOLockLock(stateLock);
     if (!policy.ready) { IOLockUnlock(stateLock); return kIOPMAckImplied; }
@@ -313,21 +313,21 @@ IOReturn PianoBacklight::setPowerState(unsigned long powerStateOrdinal, IOServic
     (void)syncNow(readback, &ok);
     if (!wake) {
         char line[160];
-        pianobacklight::formatSleepLine(line, sizeof(line), sleepId, ok, readback);
+        erhaibacklight::formatSleepLine(line, sizeof(line), sleepId, ok, readback);
         IOLog("%s\n", line);
     }
     return kIOPMAckImplied;
 }
 
-IOReturn PianoBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
-    if (name && name->isEqualTo("PianoBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
-    if (name && name->isEqualTo("PianoBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
+IOReturn ErhaiBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    if (name && name->isEqualTo("ErhaiBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
+    if (name && name->isEqualTo("ErhaiBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
-bool PianoBacklight::start(IOService *provider) {
+bool ErhaiBacklight::start(IOService *provider) {
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("piano-backlight", &enabled, sizeof(enabled)) || enabled != 2) return false;
+    if (!PE_parse_boot_argn("erhai-backlight", &enabled, sizeof(enabled)) || enabled != 2) return false;
     if (!IOService::start(provider)) return false;
     stateLock = IOLockAlloc();
     hwLock = IOLockAlloc();
@@ -335,7 +335,7 @@ bool PianoBacklight::start(IOService *provider) {
     Lamp::State s[2]{};
     LampArrayIo io{lamps};
     if (!stateLock || !hwLock || !work || !lamps[0].acquire(0) || !lamps[1].acquire(1) ||
-        !pianobacklight::readLampState(io, 0, s[0]) || !pianobacklight::readLampState(io, 1, s[1])) {
+        !erhaibacklight::readLampState(io, 0, s[0]) || !erhaibacklight::readLampState(io, 1, s[1])) {
         shutdown();
         return false;
     }
@@ -343,7 +343,7 @@ bool PianoBacklight::start(IOService *provider) {
     policy.displayPower = s[0].on();
     policy.systemAwake = true;
     Lamp::State rb[2]{};
-    if (!pianobacklight::applyLamps(io, [&io](unsigned ms) { io.finishBurst(); IOSleep(ms); }, policy.target, policy.displayPower, kSinks, rb) ||
+    if (!erhaibacklight::applyLamps(io, [&io](unsigned ms) { io.finishBurst(); IOSleep(ms); }, policy.target, policy.displayPower, kSinks, rb) ||
         !publish(policy.displayPower ? policy.target : 0, true)) {
         shutdown();
         return false;
@@ -369,7 +369,7 @@ bool PianoBacklight::start(IOService *provider) {
     return true;
 }
 
-void PianoBacklight::shutdown() {
+void ErhaiBacklight::shutdown() {
     bool wasReady = false;
     if (stateLock) {
         IOLockLock(stateLock);
@@ -398,8 +398,8 @@ void PianoBacklight::shutdown() {
     }
     for (Lamp &lamp : lamps) lamp.close();
 }
-void PianoBacklight::stop(IOService *provider) { shutdown(); IOService::stop(provider); }
-void PianoBacklight::free() {
+void ErhaiBacklight::stop(IOService *provider) { shutdown(); IOService::stop(provider); }
+void ErhaiBacklight::free() {
     shutdown();
     if (stateLock) { IOLockFree(stateLock); stateLock = nullptr; }
     if (hwLock) { IOLockFree(hwLock); hwLock = nullptr; }

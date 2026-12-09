@@ -32,7 +32,7 @@ def stage(tree, esp_name, linux_rootfs_name):
     dest.mkdir()
     common = ("EspVolume.c", "EspVolume.h", "Transport.c", "Transport.h", "Stream.cpp", "UfsEspDxe.c", "UfsEspDxe.inf")
     # The wire layouts and the GPT reader are Project-SunUEFI's uefi/core/storage files (see NOTICE).
-    sunuefi = ("PianoUfsDmaLayout.c", "PianoUfsDmaLayout.h", "PianoGpt.c", "PianoGpt.h")
+    sunuefi = ("UfsDmaLayout.c", "UfsDmaLayout.h", "UfsGpt.c", "UfsGpt.h")
     for name in (*common, *sunuefi):
         shutil.copyfile(LOADER / name, dest / name)
     for name in ("SmmuTakeover.h", "Erhai.h"):
