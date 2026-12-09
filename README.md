@@ -5,14 +5,14 @@
 
 **An unofficial port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) to the OnePlus Pad 3**
 
-[Status](#status) · [Findings](#findings) · [Before you start](#before-you-start) · [Step by step](#step-by-step) · [Updating](#update-macos) · [Recovery](#if-a-problem-occurs) · [Credits](#credits)
+[Status](#status) · [Findings](#findings) · [Before you start](#before-you-start) · [Step by step](#step-by-step) · [Updating](#update-macos) · [Recovery](#if-a-problem-occurs) · [Agent guide](docs/OPD2415-AGENT-INSTALL.md) · [Credits](#credits)
 
 </div>
 
 > [!CAUTION]
 > **This port is experimental. The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. Then only EDL (Qualcomm emergency download) can recover it. This page records the procedure on one tablet. Compare each value with your own tablet. Do not start if you cannot recover the tablet with EDL.
 
-macOS 27.3 runs natively on a OnePlus Pad 3. The macOS port version is 0.6.3, the upstream release. Ubuntu runs on the same tablet. The UniXNU boot menu starts each system.
+macOS 27.3 runs natively on a OnePlus Pad 3. The macOS port version is 0.7.1, the upstream release. Ubuntu runs on the same tablet. The UniXNU boot menu starts each system.
 
 Upstream wrote almost all of the port for the Pad 2 Pro (OPD2413). The two tablets use the same board ("erhai", Snapdragon 8 Elite SM8750). They also use the same panel, touch controller, keyboard cover and 512 GB disk. This fork adds the changes that the Pad 3 needs. It also records the measurements on the Pad 3 and the procedure for the lab tablet.
 
@@ -20,7 +20,7 @@ Report problems with this port in this repository, not upstream. The upstream RE
 
 ## Status
 
-These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.6.3, 2026-12-08.
+These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.7.1, 2026-12-09.
 
 | | Feature | Result on the OnePlus Pad 3 |
 | :---: | --- | --- |
@@ -31,7 +31,8 @@ These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.
 | ✅ | Wi‑Fi | Operates with the OPD2415 `bdwlan.elf` file |
 | ✅ | Bluetooth | Operates (WCN7860, firmware `BTFW.GANGES`) |
 | ✅ | Charging | The buck charger charges the battery. Fast charging (SUPERVOOC and PPS) is off on purpose. Refer to [Charging](#charging) |
-| ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3. It did not change the system volume or the user data |
+| ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, then to 0.7.1 (ESP and `boot_a`). It did not change the system volume or the user data |
+| ✅ | Slot health | Slot A is marked successful, and `boot_b` is a copy of `boot_a`. Refer to [step 11](#11-mark-slot-a-successful-) |
 | ✅ | Ubuntu dual boot | Ubuntu (TheMojoMan's erhai kernel) starts from the UniXNU menu after the install |
 | 🟡 | Window drag | Approximately 40 fps, not 120. The cursor and small redraws operate at 120 Hz. Refer to [Screen and GPU](#screen-and-gpu) |
 | ❌ | Stylus (OnePlus Stylo 2) | No pen input in macOS. The same pen operates in Ubuntu. Refer to [Stylus](#stylus) |
@@ -314,9 +315,21 @@ After the install, `linux_rootfs` and `linux_data` are empty. This procedure is 
 
 To change to the other system, use the UniXNU menu, the macOS menu bar app, or `boot-switch` in Ubuntu.
 
+### 11. Mark slot A successful ⚠️
+
+Do this step immediately after the install and after each update that writes `boot_a`.
+
+No Android service runs on the tablet after the install. Thus nothing sets the "successful" bit of slot A. The bootloader then takes one retry from slot A at each boot. When no retries remain, it starts slot B. On the lab tablet, slot B held the old Ubuntu boot chain, and the tablet started a boot loop.
+
+1. In Ubuntu, set bit 54 ("successful") of `boot_a`, and copy `boot_a` to `boot_b`. [State 5 of the agent guide](docs/OPD2415-AGENT-INSTALL.md#state-5-slot-health-after-each-install-or-update) gives the script. The script does all checks first, and it keeps a backup of the old `boot_b`.
+2. Run `sudo reboot bootloader`. Then make sure that `getvar slot-successful:a` is `yes`.
+3. Do two normal boots. After each boot, read `slot-retry-count:a` in fastboot. The value must not decrease.
+
+If slot A fails later, slot B then starts the same UniXNU menu, not a boot loop.
+
 ## Update macOS
 
-An update changes only the boot files on the ESP. It does not install the system again, and it keeps your files.
+An update changes the boot files on the ESP. If the Stage 0 or the board UEFI changed, it also writes `boot_a`, after a trial boot. It does not install the system again, and it keeps your files.
 
 1. Build a new bundle from the new source (step 3).
 2. Put the tablet in bootloader fastboot.
@@ -328,10 +341,12 @@ An update changes only the boot files on the ESP. It does not install the system
    ```sh
    python3 tools/install update --serial <SN> --bundle <new bundle> --work <dir> --execute
    ```
+   If the update writes `boot_a`, the tablet does a trial boot. It can start macOS, then it resets into fastboot after a maximum of 180 s. Do not touch the tablet during this time.
+5. If the update wrote `boot_a`, do [step 11](#11-mark-slot-a-successful-) again.
 
 The plan stops with an error if the new bundle needs a full install. A different system volume or memory map needs a full install.
 
-The update keeps the old kernel as `BOOT.PREV.BIN`. If the new kernel does not boot, the boot menu starts the old kernel. The update from 0.6.1 to 0.6.3 changed only `BOOT.BIN`. It took less than 5 minutes.
+The update keeps the old kernel as `BOOT.PREV.BIN`. If the new kernel does not boot, the boot menu starts the old kernel. The update from 0.6.1 to 0.6.3 changed only `BOOT.BIN`. It took less than 5 minutes. The update from 0.6.3 to 0.7.1 also changed the board UEFI in `boot_a`. It took approximately 6 minutes, with the trial boot.
 
 ## If a problem occurs
 
@@ -339,6 +354,7 @@ The update keeps the old kernel as `BOOT.PREV.BIN`. If the new kernel does not b
 |---|---|
 | You must get to fastboot | Hold Volume Down and Power. Or select `Fastboot`, the last item in the UniXNU menu |
 | The install stopped before the end | Do the `resume` procedure in [step 8](#8-install-). Keep the `--work` directory |
+| The tablet starts slot B and does a boot loop | Hold Volume Down at the reset to get fastboot. Run `fastboot -s <SN> --set-active=a`. Then do [step 11](#11-mark-slot-a-successful-) |
 | The slot A retry count is low | Read `slot-retry-count:a` in fastboot before each normal boot. Stop at 3 or less. Refer to [the details](docs/OPD2415-PORT.en.md#boot-path-and-retry-count) |
 | A new Ubuntu kernel does not boot | In a Ubuntu that starts, run `sudo /usr/lib/erhai-migrate/erhai-uefi rollback` |
 | Android or GPT recovery | Refer to [installation](docs/INSTALL.en.md#installation-stopped-midway) |
@@ -351,6 +367,7 @@ The update keeps the old kernel as `BOOT.PREV.BIN`. If the new kernel does not b
 | [PORT-OPD2415.md](PORT-OPD2415.md) | Board differences, bring-up gates, ADSP firmware slot, charging limits |
 | [docs/OPD2415-PORT.en.md](docs/OPD2415-PORT.en.md) | The full lab procedure with each check |
 | [docs/OPD2415-DIAGNOSTICS.md](docs/OPD2415-DIAGNOSTICS.md) | Commands and measured results for the screen, GPU, stylus and Bluetooth |
+| [docs/OPD2415-AGENT-INSTALL.md](docs/OPD2415-AGENT-INSTALL.md) | Procedure for AI agents: build, install, update, merge upstream, slot health and recovery |
 | [tools/opd2415/](tools/opd2415/) | Scripts for slot alignment, Ubuntu migration, image build and `/home` restore |
 | [UPSTREAM-README.md](UPSTREAM-README.md) | The upstream README for the Pad 2 Pro |
 
