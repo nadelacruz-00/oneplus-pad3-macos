@@ -6,6 +6,7 @@
 // validates and enqueues. The worker pumps HFI during asynchronous guest waits;
 // output lookups/maps are scoped to a copy. Synchronous completion stays on the worker.
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #include <IOKit/IOService.h>
@@ -563,7 +564,8 @@ void worker(void *arg,wait_result_t){
             }else{
               ++s->zcRefused;
               if(s->zcRefused==1||strcmp(s->zcLastRefusal,refusal))
-                IOLog("Sm8750VideoVT: zerocopy copy-fallback %s session %u sid %u fmt %08x/%08x p0 %llu/%llu p1 %llu/%llu want %u/%u crop %u/%u bindRc %d\n",
+                erhai_log::logf("Sm8750VideoVT: ",
+                      "zerocopy copy-fallback %s session %u sid %u fmt %08x/%08x p0 %llu/%llu p1 %llu/%llu want %u/%u crop %u/%u bindRc %d",
                       refusal,s->native,surfaceID,v.format,l.format,v.plane[0].offset,v.plane[0].stride,
                       v.plane[1].offset,v.plane[1].stride,l.stride,l.uvOffset,l.cropLeft,l.cropTop,bindRc);
               s->zcLastRefusal=refusal;
@@ -843,7 +845,8 @@ void worker(void *arg,wait_result_t){
   IOLog("Sm8750VideoVT V6: worker close session %u status %d pending0 cancelled %u surface-open %u surface-close %u maps %u high-water %u worker-joined-next 1\n",
         s->native,s->closeError,s->frames.cancelled,s->surfaceOpens,s->surfaceCloses,s->maps,s->frames.highWater);
   const uint64_t sessionIrqs=sm8750_video_native_irq_count()-irqStart;
-  IOLog("Sm8750VideoVT: copy stats session %u frames %llu total-us %llu max-us %llu irqs %llu wakeups %llu zc-frames %llu zc-refused %llu last-refusal %s\n",
+  erhai_log::logf("Sm8750VideoVT: ",
+        "copy stats session %u frames %llu total-us %llu max-us %llu irqs %llu wakeups %llu zc-frames %llu zc-refused %llu last-refusal %s",
         s->native,(unsigned long long)s->copyFrames,(unsigned long long)s->copyTotalUs,(unsigned long long)s->copyMaxUs,
         (unsigned long long)sessionIrqs,(unsigned long long)s->workerWakeups,(unsigned long long)s->zcFrames,
         (unsigned long long)s->zcRefused,s->zcLastRefusal);
@@ -862,7 +865,8 @@ void teardown(Session *s) {
 void destroy(Session *s){if(!s)return;teardown(s);IOLockFree(s->lock);delete s;}
 bool descriptor(Client *c,const Header &h,const uint8_t *m,uint32_t n,contract::FormatReport &r,sm8750video::codec::Config *config) {
   const bool valid=contract::formatRequest(m,n,r,config);
-  IOLog("Sm8750VideoVT V5b: format %c%c%c%c request %llu pid %d fds-type %08x bytes %u declared %u codec %08x size %ux%u extensions %u atoms %u terminal-zero4 %u avcC %u decision %s\n",
+  erhai_log::logf("Sm8750VideoVT V5b: ",
+    "format %c%c%c%c request %llu pid %d fds-type %08x bytes %u declared %u codec %08x size %ux%u extensions %u atoms %u terminal-zero4 %u avcC %u decision %s",
     int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,c->pid,
     r.parameterType,r.bytes,r.declared,r.codec,r.width,r.height,r.extensionBytes,r.atomBytes,unsigned(r.terminalZero),r.avcBytes,r.decision);
   if(!valid&&!strcmp(r.decision,"hevc-native-envelope"))

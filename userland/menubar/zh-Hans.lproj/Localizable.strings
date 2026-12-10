@@ -58,6 +58,8 @@
 "panel.hw.kv.ufs" = "屏幕 / 存储";
 "panel.hw.kv.sys" = "运行时长";
 "panel.hw.uptimeFmt" = "已运行 %@ · XNU %@";
+"panel.hw.usbResetFmt" = "上次复位于 USB 第 %u 步";
+"panel.hw.usbResetPanicFmt" = "上次复位于 USB 第 %u 步（内核 panic）";
 
 "power.timeToFullMin" = "约 %u 分钟充满";
 "power.timeToFullHr" = "约 %u 小时 %u 分钟充满";

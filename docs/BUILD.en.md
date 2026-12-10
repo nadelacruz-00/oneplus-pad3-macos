@@ -1,11 +1,19 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# Building on x86_64 Linux
+# Building on Linux or Apple Silicon Macs
 
 [中文](BUILD.md)
 
 Installation, upgrades and recovery are in [installation](INSTALL.en.md). SDK `settings_sha256` checks only `SDKSettings.json`, not the entire SDK; acquisition sources are the Apple Developer Downloads pages in the lockfile.
 
-Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach that starts containers with SYS_ADMIN, SYS_PTRACE and `seccomp=unconfined` (the Apple linker container; rootless Docker and Podman may refuse). Docker refuses more CPUs than the host has, and several build containers request 8, so the host needs at least 8 CPUs. On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`. `tools/build bundle` checks all of this, the disk space and the Apple inputs before its first step and lists every problem at once. Keep the input and output directories outside the repository. The kernel, drivers and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot. Allow about 8 GiB of working space for a boot image with cached sources. System volumes require additional space for the Apple inputs and root image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Build products (kernel, drivers, kernel collection, system volumes, Data seed, project image, trust caches and similar) are cached by content hash under `products/` in the input directory, shared across output directories, keeping the two most recent entries per kind; use a fresh output directory after changing a source or pin, and unchanged parts are restored from the cache.
+Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach that starts containers with SYS_ADMIN, SYS_PTRACE and `seccomp=unconfined` (the Apple linker container; rootless Docker and Podman may refuse). Docker refuses more CPUs than the host has, and several build containers request 8, so the host needs at least 8 CPUs. On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`. `tools/build bundle` checks all of this, the disk space and the Apple inputs before its first step and lists every problem at once. The host tests `tools/pr-check` runs also need `rustc` (`sudo apt install rustc`). Keep the input and output directories outside the repository. The kernel, drivers and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot. Allow about 8 GiB of working space for a boot image with cached sources. System volumes require additional space for the Apple inputs and root image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Build products (kernel, drivers, kernel collection, system volumes, Data seed, project image, trust caches and similar) are cached by content hash under `products/` in the input directory, shared across output directories, keeping the two most recent entries per kind; use a fresh output directory after changing a source or pin, and unchanged parts are restored from the cache.
+
+## Apple Silicon build host
+
+Building on a Mac is a second, community-contributed method. The maintainers build releases and run regression tests on x86_64 Linux hosts; the Mac path relies on community testing.
+
+Install Python 3.12 or newer, Xcode Command Line Tools, and Docker Desktop with `linux/amd64` execution enabled. Allocate at least 8 CPUs and 14 GiB of RAM to its VM. Reserve 75 GiB for a fresh output on a local APFS volume outside the repository, plus space for inputs and Docker images. The same `tools/build bundle` command and SDK pins apply on both hosts. For IPSW downloads install Python `cryptography`; macOS supplies the LZFSE decoder through its Compression library.
+
+Compilers still run in the pinned Linux image. For graphics links on Mac, the offline compiler sends requests over Docker stdio to a sandboxed `ld-classic` extracted from the pinned CLTools package. Native APFS staging and inventory use `sudo`; build from a trusted checkout and run the main command as your own user. System volumes assembled on the two hosts record different input identities, so bundles built on one host are not guaranteed to upgrade an installation built on the other: build updates on the same kind of host as the installation, and reinstall after switching hosts.
 
 ## Target memory map
 
@@ -20,7 +28,7 @@ Without Ubuntu on the tablet, `tools/build bundle --serial DEVICE_SERIAL` reads 
 
 ## Complete desktop build
 
-To produce an install bundle, run [`tools/build bundle`](#standalone-installer-and-bundle) instead; it includes this step. After placing the inputs below, run one command from this clone. Use a fresh output directory and a Linux filesystem that supports sparse files. The build stages sources, compilers, firmware, graphics libraries, APFS volumes and the boot image locally. Allow about 70 GiB of free working space in addition to input archives and Docker images.
+To produce an install bundle, run [`tools/build bundle`](#standalone-installer-and-bundle) instead; it includes this step. After placing the inputs below, run one command from this clone. Use a fresh output directory and a local filesystem that supports sparse files. The build stages sources, compilers, firmware, graphics libraries, APFS volumes and the boot image locally. Allow about 70 GiB of free working space in addition to input archives and Docker images.
 
 ```sh
 tools/build desktop --inputs /path/to/inputs --output /path/to/build --persistent-data
@@ -39,6 +47,8 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 ```
 
 This produces `boot-esp-persistent.img` and a separate `BOOT.BIN`. The boot image contains the shim, board UEFI and ABL device tree. The bundle contains the KC, Apple device tree, Data seed, project image and trust cache. Omitting `--persistent-data` produces `boot-esp.img`. The `boot` target also accepts `--esp` with an existing seed, project image and trust cache. Both Data variants write the selected payload to `BOOT.BIN` in the output directory.
+
+On macOS, the boot image and `BOOT.BIN` for each mode are in the same published directory, `boot-esp-persistent/` or `boot-esp/`, under the output directory. Resolve that directory once when consuming both files. Each successful rebuild retains its previous generation in the build directory.
 
 The ESP firmware uses its own `firmware-esp/` build tree and `erhai-esp.fd` output. An existing output directory can supply the kernel, matching collection, graphics and system volumes. The UFS reader sources are in `firmware/ufs-loader/`. UEFI identifies the read-only window by its ESP type GUID and `macos_esp` GPT name and opens `EFI/DARWIN/BOOT.BIN` on FAT32.
 
@@ -107,7 +117,9 @@ The desktop build finishes bundle metadata, signing and all file overlays before
 
 ## APFS volumes
 
-The build host needs x86_64 QEMU with access to `/dev/kvm`, busybox-static, GNU tar, cpio, make, gcc-13, dpkg-deb, and the libelf runtime used by the kernel tools. The `desktop` and `volumes` targets fetch the guest kernel image, common headers and amd64 generic headers from a fixed Ubuntu snapshot, extract the three packages (about 31.5 MiB) into the output directory, and build the APFS module there. The host keeps its own kernel. For offline builds, place the three files named under `guest.debs` in `pins/image-tools.lock.toml` directly in `--inputs`. A disposable Linux guest reads and writes the local APFS images.
+A Linux build host needs x86_64 QEMU with access to `/dev/kvm`, busybox-static, GNU tar, cpio, make, gcc-13, dpkg-deb, and the libelf runtime used by the kernel tools. The `desktop` and `volumes` targets fetch the guest kernel image, common headers and amd64 generic headers from a fixed Ubuntu snapshot, extract the three packages (about 31.5 MiB) into the output directory, and build the APFS module there. The host keeps its own kernel. For offline builds, place the three files named under `guest.debs` in `pins/image-tools.lock.toml` directly in `--inputs`. A disposable Linux guest reads and writes the local APFS images.
+
+On macOS, the host uses its native `hdiutil`, `newfs_apfs`, `mount_apfs` and `fsck_apfs`. Volume staging and inventory use `sudo` to preserve ownership and read protected files. The copy verifies protection and visibility flags on the destination APFS volume. If the host refuses a required flag, the build stops and reports the path and flags.
 
 ```sh
 tools/build volumes --inputs /path/to/inputs --output /path/to/build
@@ -121,7 +133,7 @@ This writes `volumes/root.img` (OS and SystemOS), `volumes/data.img` (50 GiB spa
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`metal` applies the project patches to the pinned NativeMetal, metal2vulkan and builder sources. It compiles the single-plane IOSurface frontend, plugin entry point, error reporter and arm64e Rust bridge archive. The three objects are under `metal/`, and the archive is under `metal/builder/out/metal/bridge/target/arm64e-apple-darwin/release/`. Online builds use the dated official Rust nightly and Cargo.lock. Offline inputs can include `git/NativeMetal`, `git/metal2vulkan` and the standard `rustup/` and `cargo/` caches, including rust-src and the crate registry.
+`metal` compiles the in-tree Metal frontend and bridge sources (`userland/metal/NativeMetal`) and plugin entry point (`userland/metal/macOS-DroidVM`), and patches the pinned metal2vulkan with the series in `userland/metal/patches/series`. It produces the single-plane IOSurface frontend, plugin entry point, error reporter and arm64e Rust bridge archive. The three objects are under `metal/`, and the archive is under `metal/builder/out/metal/bridge/target/arm64e-apple-darwin/release/`. Online builds use the dated official Rust nightly and Cargo.lock. Offline inputs can include `git/metal2vulkan` and the standard `rustup/` and `cargo/` caches, including rust-src and the crate registry.
 
 `turnip-source` takes the pinned upstream Mesa, applies the series in `userland/turnip/patches` in order (each file names its origin) and prepares the native driver ABI headers under `turnip/mesa` and `turnip/abi`. Supply an optional mirror as `git/mesa`. The `turnip` target builds the arm64e dylib using Apple ld-classic inside Darling. `graphics` also links the native Metal bundle, seals it with the pinned rcodesign, and builds the firmware loader and Metal probe. The resulting files are under `graphics/`. Optional local downloads for this stage are `debs_20260608.zip` and `apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz`. Darling uses a separate local Docker container with SYS_ADMIN and SYS_PTRACE for its runtime. The Linux cross-compiler communicates with ld-classic over a local link-request socket.
 
@@ -219,14 +231,14 @@ Project bundle attribution comes from the required `copyright` field in each dri
 
 ## Standalone installer and bundle
 
-The installation host needs only Python and fastboot. One command on the Linux build host produces the install bundle:
+The installation host needs only Python and fastboot. One command on the build host produces the install bundle:
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build \
   --layout linux-macos --serial DEVICE_SERIAL
 ```
 
-`--layout` accepts four layouts: `macos` (single boot), `android-macos`, `linux-macos` and `android-linux-macos`, with optional `--disk-gib 256|512` (default `512`), `--disk-sectors`, `--android-gib`, and `--linux-gib` to tailor storage sizing. Before the first step the command checks the host programs and libraries, Docker and the privileges of the Apple linker container, `/dev/kvm`, the free space of the output and Docker filesystems, the memory map or `--serial`, and the Apple inputs with their SHA-256 values; it lists every problem at once and exits without building. It then builds the XNU kernel first, the step that uses the iPhoneOS SDK and the KDK, so that a wrong Apple input stops the build within minutes. The command then builds `stage0.bin` and the RAM installer with the released Linux kernel; then the desktop, always in the configuration an installation uses (`--esp --persistent-data --reset-after 0`); and finally packs `UniXNU.efi` (plus `Ext4Dxe.efi` for Linux layouts), `unixnu.toml`, `stage0.bin`, `boot-esp-persistent.img` and the system images into `bundle-<layout>/` in the output directory and prints the installation preview command. The Data capacity follows from the layout, disk/partition options, and actual root length: the same build assembles the root first and then builds a Data seed of that capacity. A bundle carries no tablet's identity: the ECID in the device tree (XNU derives the hardware UUID from it, and the Bluetooth address follows from it) and the Wi‑Fi address are placeholders, and the installer generates both for each tablet at installation, see [Installation](INSTALL.en.md#installation); tablets with the same memory map can share one bundle, while a different memory map requires rebuilding, see [Target memory map](#target-memory-map).
+`--layout` accepts four layouts: `macos` (single boot), `android-macos`, `linux-macos` and `android-linux-macos`, with optional `--disk-gib 256|512` (default `512`), `--disk-sectors`, `--android-gib`, and `--linux-gib` to tailor storage sizing. Before the first step the command checks the host programs and libraries, Docker, platform-specific tools (including linker container privileges and `/dev/kvm` on Linux), the free space of the output and Docker filesystems, the memory map or `--serial`, and the Apple inputs with their SHA-256 values; it lists every problem at once and exits without building. It then builds the XNU kernel first, the step that uses the iPhoneOS SDK and the KDK, so that a wrong Apple input stops the build within minutes. The command then builds `stage0.bin` and the RAM installer with the released Linux kernel; then the desktop, always in the configuration an installation uses (`--esp --persistent-data --reset-after 0`); and finally packs `UniXNU.efi` (plus `Ext4Dxe.efi` for Linux layouts), `unixnu.toml`, `stage0.bin`, `boot-esp-persistent.img` and the system images into `bundle-<layout>/` in the output directory and prints the installation preview command. The Data capacity follows from the layout, disk/partition options, and actual root length: the same build assembles the root first and then builds a Data seed of that capacity. A bundle carries no tablet's identity: the ECID in the device tree (XNU derives the hardware UUID from it, and the Bluetooth address follows from it) and the Wi‑Fi address are placeholders, and the installer generates both for each tablet at installation, see [Installation](INSTALL.en.md#installation); tablets with the same memory map can share one bundle, while a different memory map requires rebuilding, see [Target memory map](#target-memory-map).
 
 When `--inputs` holds no memory map `erhai-memory.json`, `--serial` makes the command boot the tablet once into the RAM installer it has just built, before the desktop build starts, read the map without writing anything, and save it in `--inputs`; the tablet then returns to fastboot. Put the tablet in bootloader fastboot and connect USB before starting, with the host's serial rule installed as described in [preparation](INSTALL.en.md#preparation). With a memory map already in place, for example one read from Ubuntu as described [above](#target-memory-map), omit `--serial`; the command then does not touch the tablet.
 
@@ -235,6 +247,8 @@ In an output directory where `desktop` has already run, the kernel, drivers, fir
 `--esp-files /path/to/esp-files` adds any extra shared ESP files at their relative ESP paths. Files in a bundle are the same on every tablet: the installer generates the sensor pack and the identity file for each tablet, so leave them out of here, or every tablet installed from the bundle would use one tablet's calibration. `--recipe` works as for `desktop`.
 
 Default builds already include USB NCM networking and kernel logs; `--development` additionally enables the unauthenticated USB root shell, remote HID / touch / keyboard injection and stages `erhai-bt-probe`, for developers debugging a test device only. Leave it off on devices in daily use; see [Security](../SECURITY.en.md) for the exact boundaries.
+
+A development `boot` or `desktop` build also accepts `--boot-arg NAME[=VALUE]` (repeatable): it adds a kernel boot argument, or replaces the default of the same name.
 
 Bundles can be large and contain Apple files and device inputs; keep them local. See [installation](INSTALL.en.md#installation). Offline regressions do not touch devices:
 
@@ -247,7 +261,7 @@ The first command also accepts `--recorded-gpt /path/to/private-gpt-capture.txt`
 
 ### Step by step (developers)
 
-`bundle` runs the following steps in order; run one by hand when changing or debugging it. These steps run on the Linux build host in fixed containers. The RAM installer uses the pinned released Linux Image and device tree without depending on installed Ubuntu; `boot/installer/socinfo.ko` is a module of the same release and changes with the kernel (see `pins/installer.lock.toml`). BusyBox, distribution `sgdisk` and runtime libraries are locked in `pins/installer.lock.toml`; downloads are checked without modifying host packages.
+`bundle` runs the following steps in order; run one by hand when changing or debugging it. These steps run on the build host and in pinned Linux containers. The RAM installer uses the pinned released Linux Image and device tree without depending on installed Ubuntu; `boot/installer/socinfo.ko` is a module of the same release and changes with the kernel (see `pins/installer.lock.toml`). BusyBox, distribution `sgdisk` and runtime libraries are locked in `pins/installer.lock.toml`; downloads are checked without modifying host packages.
 
 ```sh
 python3 tools/installer-build --inputs /path/to/inputs --output /path/to/ram-installer

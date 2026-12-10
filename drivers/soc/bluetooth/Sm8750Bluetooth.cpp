@@ -35,6 +35,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/libkern.h>
@@ -130,13 +131,18 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[400];
+  char line[erhai_log::kFormatBufSize];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  const int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  if (qbt_bt_trace_enabled) IOLog("Sm8750Bluetooth: %s [uptime_ms=%llu]\n", line, qbt_bt_uptime_ms());
-  else IOLog("Sm8750Bluetooth: %s\n", line);
+  if (n < 0) line[0] = '\0';
+  if (qbt_bt_trace_enabled) {
+    const size_t used = strlen(line);
+    if (used + 1 < sizeof line)
+      snprintf(line + used, sizeof line - used, " [uptime_ms=%llu]", qbt_bt_uptime_ms());
+  }
+  erhai_log::logLine("Sm8750Bluetooth: ", line);
 }
 
 void stage(int32_t value, const char *what)
@@ -949,7 +955,7 @@ class Sm8750Bluetooth : public IOService {
   static int transportPower(void *, bool);
   static void thread(void *self, wait_result_t);
   IOLock *fLock = nullptr;
-  bool fWant = false, fSuspended = false, fJoined = false;
+  bool fWant = false, fSuspended = false, fUartSuspended = false, fJoined = false;
   unsigned fRuns = 0;
   bool fTransport = false, fPowerRequest = false;
   int fBootError = EAGAIN;
@@ -973,6 +979,7 @@ class Sm8750Bluetooth : public IOService {
   IOReturn setPowerState(unsigned long state, IOService *device) override;
   void systemWillShutdown(IOOptionBits specifier) override;
   void quiesce(const char *why);
+  void tearDownRadio(int err);
 };
 
 OSDefineMetaClassAndStructors(Sm8750Bluetooth, IOService)
@@ -1551,7 +1558,8 @@ void Sm8750Bluetooth::run()
                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
                         !gB.port.rawHave && !qbt_transport_tx_pending() && !drainPending;
       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
-      const bool rxNow = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+      const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
+                         (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
                              fWant || fPowerRequest || fSuspended ||
                              fUartIrq.wake.load() != obs ||
@@ -1565,6 +1573,25 @@ void Sm8750Bluetooth::run()
   }
 }
 
+void Sm8750Bluetooth::tearDownRadio(int err)
+{
+  fUartIrq.mask(true);
+  safeOff(gB, gHw, bringupOptions(gArgs.level, false));
+  gB.port.raw = nullptr;
+  gB.port.rawHave = 0;
+  fObserved = 0;
+  fRxDecoder.reset();
+  fBootError = err;
+  fUartSuspended = false;
+  setProperty("sm8750-bt-host-ready", false);
+  if (fTransport) {
+    fShim->resetController();
+    fSessionActive = false;
+    qbt_transport_power_result(false, err, nullptr, kOperBaud);
+    qbt_transport_finish_close();
+  }
+}
+
 // Off: whatever runs stops at its next poll, then everything this driver holds is let go (BtBringup.h safeOff). Synchronous: the
 // engine's cancels, one SPMI write, the vote word and at most six rail transactions.
 void Sm8750Bluetooth::quiesce(const char *why)
@@ -1572,21 +1599,8 @@ void Sm8750Bluetooth::quiesce(const char *why)
   __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
   IOLockLock(fLock);
   const bool wasUp = gB.up;
-  fUartIrq.mask(true);
-  safeOff(gB, gHw, bringupOptions(gArgs.level, false));
-  gB.port.raw = nullptr;
-  gB.port.rawHave = 0;
-  fObserved = 0;
-  fRxDecoder.reset();
-  fBootError = ENETDOWN;
+  tearDownRadio(ENETDOWN);
   fSuspended = true;
-  setProperty("sm8750-bt-host-ready", false);
-  if (fTransport) {
-    fShim->resetController();
-    fSessionActive = false;
-    qbt_transport_power_result(false, ENETDOWN, nullptr, kOperBaud);
-    qbt_transport_finish_close();
-  }
   __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
   IOLockUnlock(fLock);
   note("%s: the radio is off (%s; BT_EN low, the UART stopped, the clock votes and the rails let go; rails state %#x)", why,
@@ -1597,12 +1611,53 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
 {
   if (!fLock || gArgs.level < 2) return pianopower::kAckNow;
   if (state == pianopower::kOff) {
+    __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
+    IOLockLock(fLock);
+    if (fSuspended) {
+      __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
+      IOLockUnlock(fLock);
+      return pianopower::kAckNow;
+    }
+    if (sleepMode(fTransport && !fBootError, gB.up, gB.power.high, gB.power.railsHeld, gB.port.baud) == SleepMode::kParkUart) {
+      fUartIrq.mask(true);
+      const int rc = uartSuspend(gB, gHw);
+      if (rc == kBtOk) {
+        fSuspended = true;
+        fUartSuspended = true;
+        __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
+        const size_t buffered = gB.port.rawHave;
+        IOLockUnlock(fLock);
+        note("system sleep: UART parked at %u baud (BT_EN high, rails %#x kept, %zu RX bytes buffered)", gB.port.baud,
+             piano_wcn_load(&piano_wcn_rails_state), buffered);
+        return pianopower::kAckNow;
+      }
+    }
+    IOLockUnlock(fLock);
     quiesce("system sleep");
     return pianopower::kAckNow;
   }
   IOLockLock(fLock);
   if (fSuspended) {
     fSuspended = false;
+    if (fUartSuspended) {
+      fUartSuspended = false;
+      const int rc = uartResume(gB, gHw, bringupOptions(4, false));
+      if (rc == kBtOk) {
+        uint32_t rb = 0;
+        (void)fUartIrq.bindAndAttach(gWin[kWinSe].va, rb);
+        fUartIrq.kick();
+        const uint32_t ios = gB.uart.ios;
+        const uint32_t baud = gB.port.baud;
+        IOLockUnlock(fLock);
+        note("system wake: UART restored at %u baud (IOS %08x, BT_EN high, rails %#x)", baud, ios,
+             piano_wcn_load(&piano_wcn_rails_state));
+        return pianopower::kAckNow;
+      }
+      tearDownRadio(EIO);
+      IOLockUnlock(fLock);
+      note("system wake: UART resume FAILED (%d: %s); radio off", rc, bringupErrorName(rc));
+      return pianopower::kAckNow;
+    }
     fWant = true;
     fBootError = EAGAIN;
     if (fTransport) qbt_transport_boot_pending();

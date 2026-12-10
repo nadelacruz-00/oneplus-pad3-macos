@@ -19,9 +19,9 @@ This page covers the first installation, moving to a new version, and getting ba
 
 | Purpose | Requirements |
 | --- | --- |
-| Building the bundle | An x86_64 Linux computer (at least 8 CPUs) with Docker, Python 3.12 or later, Git, GNU patch and dpkg-deb; assembling the system volume also needs QEMU with access to `/dev/kvm`; the full list is in [building](BUILD.en.md). About 70 GiB free on a Linux file system that supports sparse files; the build needs access to Apple and GitHub |
+| Building the bundle | An x86_64 Linux computer with KVM or an Apple Silicon Mac with Docker Desktop. See the [build requirements](BUILD.en.md) for tools, inputs and disk space |
 | Apple developer files | The iPhoneOS SDK from Xcode 26.5, the macOS SDK from Xcode 26.1 and Kernel Debug Kit 26.5.2, downloaded from the Apple Developer website, which requires signing in; where to put them is in [build inputs](BUILD.en.md#inputs) |
-| Installing | A Linux or macOS computer with Python 3.11 or later, fastboot and permission to access USB serial devices. It can be the same Linux computer as the build host |
+| Installing | A Linux or macOS computer with Python 3.11 or later, fastboot and permission to access USB serial devices. The same computer can build and install the bundle |
 | Connection | A USB-C data cable |
 | Source | The [latest release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) tag of this repository (`git clone --branch <release tag>`); the `dev` branch is work in progress, not for installing |
 
@@ -122,6 +122,7 @@ The installer decides from the installed `VERSION` whether an upgrade applies; i
 
 - `boot_a` must already carry unified Stage 0 (legacy direct-boot or stock `boot_a` images are still refused with a prompt to reinstall); when `stage0` or `uefi-esp` changes on a unified install, `update` automatically re-hooks and verifies `boot_a` in place without reinstalling.
 - The new bundle's system volume and Data capacity must match the installed ones. The installer checks the system volume's code identity (the code-signing hashes of all its programs), its build inputs (the Apple system images, the files on the volume and the scripts that assemble it) and the Data length, not the image bytes, so a fresh clone or a rebuild in another directory still upgrades in place. Changing the system volume or the Data capacity needs a new installation.
+- Build updates on the same kind of host (Linux or Mac) as the installation. Bundles built on the two hosts are not guaranteed to upgrade each other; reinstall after switching hosts.
 - Without a recognizable `VERSION` on the ESP it refuses rather than guess compatibility.
 
 Build the new version's bundle as in [preparation](#preparation), with the installed layout; put the tablet in fastboot, preview, then execute:

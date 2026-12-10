@@ -4,6 +4,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
@@ -204,12 +205,10 @@ void reportStack()
 void note(const char *fmt, ...)
 {
   stackMark();
-  char line[400];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  erhai_log::vlogf("Sm8750Camera: ", fmt, ap);
   va_end(ap);
-  IOLog("Sm8750Camera: %s\n", line);
 }
 
 void stage(int32_t value, const char *what)
@@ -802,12 +801,10 @@ class Ops {
   void note(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
   {
     stackMark();
-    char line[400];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    erhai_log::vlogf("Sm8750Camera: ", fmt, ap);
     va_end(ap);
-    IOLog("Sm8750Camera: %s\n", line);
   }
   // Level 5 must reserve before the desktop fragments wired memory. This costs
   // 16 MiB + 16 KiB for the service's lifetime, not one allocation per app start.

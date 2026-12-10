@@ -43,6 +43,8 @@ def version():
         PROJECT / 'tools/build-support/darling.py',
         PROJECT / 'drivers/soc/sensors/erhai-rotated.patch',
     ]
+    if sys.platform == 'darwin':
+        paths.append(PROJECT / 'tools/build-support/darling_macos.py')
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](state, PROJECT, paths)
     return state.hexdigest()

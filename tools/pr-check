@@ -24,6 +24,7 @@ to challenge the plan in a fresh session before writing code.
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import functools
 import os
 from pathlib import Path
 import re
@@ -494,8 +495,45 @@ IN_TREE_LEGACY_DEF = re.compile(
 )
 
 
+@functools.cache
+def _has_origin(rev, directory):
+    return git('cat-file', '-e', f'{rev}:{directory}/ORIGIN.toml', check=False) is not None
+
+
+def _in_origin_tree(rev, path):
+    """A tree imported from upstream, with its ORIGIN.toml at the root, keeps the upstream names."""
+    parts = Path(path).parts[:-1]
+    return any(_has_origin(rev, '/'.join(parts[:depth])) for depth in range(1, len(parts) + 1))
+
+
+@functools.cache
+def _blobs(rev):
+    return {line.split()[2] for line in git('ls-tree', '-r', rev).splitlines()}
+
+
+def _copy_kept(rev, path):
+    """A file deleted at rev whose content stays in the tree: one of two identical copies removed."""
+    blob = git('rev-parse', '--verify', '-q', f'{rev}^:{path}', check=False)
+    return blob is not None and blob.strip() in _blobs(rev)
+
+
+# The build and registration files an import commit updates along with its tree.
+IMPORT_SUPPORT = ('NOTICE', 'pins/', 'tools/build', 'tests/host-tests.toml', 'tests/build/')
+
+
+def is_import(rev, body, files):
+    """An Origin:-trailed commit whose every change is in a tree with an ORIGIN.toml (the patches it replaces
+    included) or in IMPORT_SUPPORT: its lines in the tree are upstream's or applied patches', so they are exempt from
+    the line and size gates. Local changes to such a tree carry no Origin: and are checked in full."""
+    paths = [f.old if f.status == 'D' else f.new for f in files]
+    return bool(ORIGIN_TRAILER.search(body)) and all(_in_origin_tree(rev, p) or p.startswith(IMPORT_SUPPORT)
+                                                     for p in paths)
+
+
 def _check_new_file_naming(rev, short, path, existing_dirs_cache):
     if not path.startswith(('drivers/', 'userland/', 'firmware/')):
+        return
+    if _in_origin_tree(rev, path):
         return
     if rev not in existing_dirs_cache:
         listed = git('ls-tree', '-d', '-r', '--name-only', f'{rev}^', 'drivers', 'userland', 'firmware', check=False) or ''
@@ -526,6 +564,8 @@ def check_in_tree_naming(head, whole):
             continue
         if not path.startswith(('drivers/', 'userland/', 'firmware/')) or path.startswith(LEGACY_PATCH_PREFIXES):
             continue
+        if _in_origin_tree(head, path):
+            continue
         if Path(path).suffix not in (CODE | {'.json'}):
             continue
         removed = Counter(line.strip() for kind, _, _, line in f.lines if kind == '-')
@@ -542,7 +582,7 @@ def check_in_tree_naming(head, whole):
                        'use Sm8750*/Adreno830* for SoC modules and Erhai*/Ufs* for board or firmware modules')
 
 
-def check_lines(rev, short, files, pins):
+def check_lines(rev, short, files, pins, imported=False):
     sources = {}
     existing_dirs_cache = {}
     notice_text = None
@@ -559,16 +599,17 @@ def check_lines(rev, short, files, pins):
             continue
         if f.status == 'A':
             _check_new_file_naming(rev, short, path, existing_dirs_cache)
+        upstream = imported and _in_origin_tree(rev, f.old if f.status == 'D' else path)
         code = Path(path).suffix in CODE or (is_patch(path) and path.startswith(('kernel/', 'drivers/')))
         markdown = path.endswith('.md')
         in_kernel_or_drivers = path.startswith(('kernel/', 'drivers/'))
         in_spdx_guarded = path.startswith(('kernel/', 'drivers/', 'boot/menu/', 'userland/'))
         if f.status == 'D':
-            if is_test(f.old):
+            if is_test(f.old) and not upstream and not _copy_kept(rev, f.old):
                 report('FAIL', 'dead', f'{short}:{f.old}', 'deletes a test file; keep the test, and change what it checks '
                        'only together with the behaviour it checks, saying why in the commit message')
             continue
-        if is_test(f.old) and f.status != 'A':
+        if is_test(f.old) and f.status != 'A' and not upstream:
             removed = sum(1 for kind, _, _, text in f.lines if kind == '-' and ASSERTION.search(text))
             added = sum(1 for kind, _, _, text in f.lines if kind == '+' and ASSERTION.search(text))
             if removed > added:
@@ -598,12 +639,14 @@ def check_lines(rev, short, files, pins):
             if moved_lines[text.strip()] > 0:
                 moved_lines[text.strip()] -= 1
                 is_moved = True
-            if not markdown and DEAD.search(text):
+            if not markdown and not upstream and DEAD.search(text):
                 report('FAIL', 'dead', where, f'"{text.strip()}" is a leftover (disabled code, a to-do marker or a silenced '
                        'warning); remove it and fix the cause instead')
             inner_target = source.inner_path(number) if source.patch else path
             if in_spdx_guarded and not markdown and not is_moved:
                 _check_gpl_spdx(path, inner_target, where, text, get_notice())
+            if upstream:
+                continue
             if (not markdown and not path.startswith(('pins/', 'LICENSES/')) and not path.endswith('.license')
                     and not re.search(r'<!DOCTYPE|\bxmlns\b', text)):
                 for url in URL.findall(text):
@@ -767,6 +810,25 @@ def check_template(base, body_path):
                    '"N/A" with the reason')
 
 
+HEREDOC = re.compile(r'<<-?\s*([\'"]?)(\w+)\1')
+
+
+def check_test_table(head):
+    """bash -e ignores the status of a negated command (`! cmd`), so such a line asserts nothing."""
+    text = git('show', f'{head}:tests/host-tests.toml', check=False)
+    for test in tomllib.loads(text).get('test', []) if text else []:
+        end = None
+        for line in test['run'].replace('\\\n', ' ').splitlines():
+            if end:
+                end = None if line.strip() == end else end
+                continue
+            if heredoc := HEREDOC.search(line):
+                end = heredoc.group(2)
+            if re.match(r'\s*!\s', line) and '||' not in line:
+                report('FAIL', 'tests', test['name'], f'"{line.strip()[:60]}" never fails the test: bash -e ignores the '
+                       'status of a command negated with "!"; write "! cmd || exit 1"')
+
+
 def check_tests(commits, diffs):
     jobs, skipped = [], defaultdict(list)
     for rev, short, _ in commits:
@@ -834,7 +896,7 @@ def check(base, head, merge_base, body_path, tests):
                'the history is linear')
     pins = '\n'.join(git('show', f'{head}:{p}') for p in git('ls-tree', '--name-only', head, 'pins/').split()
                      if p.endswith('.toml'))
-    info, diffs = [], {}
+    info, diffs, stats, local = [], {}, {}, []
     local_commits_present = False
     for rev in commits:
         short = rev[:7]
@@ -843,27 +905,38 @@ def check(base, head, merge_base, body_path, tests):
         info.append((rev, short, subject))
         if not ORIGIN_TRAILER.search(body):
             local_commits_present = True
-        changed, _, _ = diff_effective_stats(diffs[rev], f'{rev}^', rev)
-        check_message(rev, short, subject, body, changed)
-        check_lines(rev, short, diffs[rev], pins)
+        imported = is_import(rev, body, diffs[rev])
+        if not imported:
+            local.append(rev)
+        stats[rev] = diff_effective_stats(diffs[rev], f'{rev}^', rev)
+        check_message(rev, short, subject, body, stats[rev][0])
+        check_lines(rev, short, diffs[rev], pins, imported)
     check_history(info, diffs)
     whole = parse_diff(git('diff', '--no-color', '--no-ext-diff', '-M', merge_base, head))
     check_hygiene(merge_base, head, [(f.new, f.binary) for f in whole if f.status == 'A'])
     check_in_tree_naming(head, whole)
     check_patch_series(head)
+    check_test_table(head)
     if body_path:
         check_template(base, body_path)
     design_val = design_issue_value(Path(body_path).read_text(encoding='utf-8', errors='replace')) if body_path else None
     has_design = bool(design_val) and not BARE_NA.fullmatch(design_val)
     oversized = []
-    total, total_code, test_changed = diff_effective_stats(whole, merge_base, head)
+    if len(local) == len(commits):
+        sized = whole
+        total, total_code, test_changed = diff_effective_stats(whole, merge_base, head)
+    else:
+        # Import commits do not count towards the size: sum the local commits instead.
+        sized = [f for rev in local for f in diffs[rev]]
+        total, total_code = (sum(stats[rev][i] for rev in local) for i in (0, 1))
+        test_changed = any(stats[rev][2] for rev in local)
     if local_commits_present and total_code > HOST_TEST_CODE_THRESHOLD and not test_changed:
         report('FAIL', 'tests', f'{merge_base[:7]}..{head[:7]}',
                f'{total_code} effective changed non-test code lines without host test updates; '
                'add or update a host unit test under tests/ (or in tests/host-tests.toml)')
     if total > 300:
         oversized.append(f'{total} changed non-test lines')
-    modules = sorted({'/'.join(f.new.split('/')[:-1][:2]) for f in whole if '/' in f.new and not is_test(f.new)})
+    modules = sorted({'/'.join(f.new.split('/')[:-1][:2]) for f in sized if '/' in f.new and not is_test(f.new)})
     if len(modules) > 2:
         oversized.append(f'changes {len(modules)} modules ({", ".join(modules)})')
     for reason in oversized:

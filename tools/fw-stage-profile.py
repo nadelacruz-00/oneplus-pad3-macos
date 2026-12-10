@@ -45,11 +45,6 @@ fdf.write_text(text.split("  !include Include/APRIORI.inc")[0] + """  APRIORI DX
 
 [FV.FVMAIN_COMPACT]""" + text.split("[FV.FVMAIN_COMPACT]")[1])
 memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
-rows = memory.read_text().splitlines(keepends=True)
-memory.write_text("".join(row.replace("0xA7100000, 0x00300000", "0xA7000000, 0x00400000")
-                          .replace('0x16000000, 0x02000000', '0x16000000, 0x06000000')
-                          for row in rows if '"FD_Reserved"' not in row and '"Erhai_High_RAM"' not in row))
-edit(memory, '  {"Info_Blk"', '  {"CPU_Vectors", 0xA7600000, 0x1000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK},\n  {"Info_Blk"')
 # The driver's HobLib reads the same physical handoff after SEC enables the MMU.
 edit(memory, "NS_DEVICE}\n};", 'NS_DEVICE},\n  {0}\n};\n#include "DiagnosticMemory.c.inc"')
 edit(memory, '*MemoryDescriptorCount = ARRAY_SIZE (gMemoryDescriptor);', '*MemoryDescriptorCount = mRegionCount;')

@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# The GPU kernel driver: package/PianoA830 and the shared headers it includes from package/include, both
-# taken at this commit. It is pinned apart from the native origin in kernel.lock.toml because the driver
-# moves to the upstream line with paged GPU memory (one record per mapping, page tables built on demand,
-# 64 client slots with a 4 GiB window each in a 256 GiB aperture), while the kernel patches and the other
-# drivers stay at their own pins. The driver's imports resolve against that kernel, and the words it
-# shares with other drivers (the SPMI, DRV-2, GCC vote and SCM locks) keep their layout. Turnip's copy of
-# NativeAdrenoABI.h comes from the same commit.
+# Turnip's copy of NativeAdrenoABI.h: the header at the upstream commit of the GPU kernel driver, which
+# drivers/soc/gpu holds (ORIGIN.toml). That driver is on the upstream line with paged GPU memory (one
+# record per mapping, page tables built on demand, 64 client slots with a 4 GiB window each in a 256 GiB
+# aperture), apart from the native origin in kernel.lock.toml.
 [source]
 url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro.git"
 commit = "5ba8df86d8957842d5f6e7a26b22b492b1e2746e"

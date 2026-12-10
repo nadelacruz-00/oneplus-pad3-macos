@@ -2016,6 +2016,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     } else {
         _hwKvSysVal.stringValue = @"--";
     }
+    if (details.lastResetUsbStep) {
+        // The step number and whether the kernel panicked: what a report of the reset needs (the log has the whole line).
+        NSString *reset = [NSString stringWithFormat:LPop((details.lastResetUsbStep & 0x80) ? @"panel.hw.usbResetPanicFmt"
+                                                                                            : @"panel.hw.usbResetFmt"),
+                           details.lastResetUsbStep & 0x3f];
+        _hwKvSysVal.stringValue = [NSString stringWithFormat:@"%@ · %@", _hwKvSysVal.stringValue, reset];
+    }
 }
 
 - (void)refreshPowerCardWithPower:(ErhaiPowerSample)power

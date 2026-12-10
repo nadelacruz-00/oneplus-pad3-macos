@@ -519,6 +519,90 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('FAIL arch ', res.stdout)
             self.assertIn('Sm8750Foo.cpp', res.stdout)
 
+    def test_upstream_tree_import_is_exempt_from_line_and_size_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'import')
+            tree = repo / 'drivers/soc/upstream'
+            (tree / 'PianoUp').mkdir(parents=True)
+            (tree / 'ORIGIN.toml').write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\n', encoding='utf-8')
+            (tree / 'PianoUp/PianoUp.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                '#pragma clang diagnostic ' 'ignored "-Wunused-variable"\n'
+                'void name(char *buf) { proc_selfname(buf, 16); }\nclass PianoUp {};\n' + ''.join(f'int v{i} = {i};\n' for i in range(400)),
+                encoding='utf-8')
+            (repo / 'NOTICE').write_text('SPDX-License-Identifier: BSD-2-Clause-Patent\ndrivers/soc/upstream\n',
+                                         encoding='utf-8')
+            run_git(repo, 'add', '.')
+            origin = 'Origin: upstream 0123456789abcdef0123456789abcdef01234567'
+            message = ['-m', 'upstream: import the driver from upstream', '-m', 'Take the upstream files unchanged.']
+            run_git(repo, 'commit', '-q', *message, '-m', origin)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn('CHECK size', res.stdout)
+
+            # Without Origin:, the same lines are local code and checked in full.
+            run_git(repo, 'commit', '-q', '--amend', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL dead ', res.stdout)
+            self.assertIn('FAIL arch ', res.stdout)
+            self.assertIn('CHECK size', res.stdout)
+
+            # Neither is an Origin: commit that also changes code outside the tree.
+            (repo / 'drivers/soc/local.cpp').write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\nint x;\n',
+                                                        encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '--amend', *message, '-m', origin)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL arch ', res.stdout)
+
+
+    def test_removing_one_of_two_identical_test_copies_keeps_the_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            body = '// SPDX-License-Identifier: BSD-2-Clause-Patent\nint main(void) { return 0; }\n'
+            for tree in ('a', 'b'):
+                (repo / f'drivers/soc/{tree}/tests').mkdir(parents=True)
+                (repo / f'drivers/soc/{tree}/tests/check.c').write_text(body, encoding='utf-8')
+            (repo / 'drivers/soc/b/tests/only.c').write_text(body + '// b\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: two copies of a test')
+            run_git(repo, 'checkout', '-q', '-b', 'dedupe')
+            run_git(repo, 'rm', '-q', 'drivers/soc/b/tests/check.c')
+            message = ['-m', 'b: use the test of a', '-m', 'The copy in b is identical to the one in a.']
+            run_git(repo, 'commit', '-q', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertNotIn('FAIL dead ', res.stdout)
+
+            # A test whose content is nowhere else is still a deleted test.
+            run_git(repo, 'rm', '-q', 'drivers/soc/b/tests/only.c')
+            run_git(repo, 'commit', '-q', '--amend', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertIn('FAIL dead ', res.stdout)
+            self.assertIn('only.c', res.stdout)
+
+    def test_negated_host_test_line_must_fail_the_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            (repo / 'tests').mkdir()
+            table = repo / 'tests/host-tests.toml'
+            run = "! grep -q bad README\\ntrue\\ncat <<'EOF'\\n! not shell\\nEOF\\n"
+            table.write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                             f'[[test]]\nname = "absent"\npaths = ["README"]\nrun = "{run}"\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'tests: forbid a string', '-m', 'Assert that README never says bad.')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertIn('FAIL tests absent: "! grep -q bad README" never fails the test', res.stdout)
+            self.assertNotIn('! not shell', res.stdout)
+
+            table.write_text(table.read_text(encoding='utf-8').replace('README\\n', 'README || exit 1\\n', 1),
+                             encoding='utf-8')
+            run_git(repo, 'commit', '-q', '-a', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertNotIn('FAIL tests absent', res.stdout)
 
 if __name__ == '__main__':
     unittest.main()

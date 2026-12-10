@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""Compile the actual changed expressions from the nested board patch into the Rust host test."""
+"""Compile the actual changed expressions from the runtime patch into the Rust host test."""
 from pathlib import Path
 import sys
 
-outer = Path(sys.argv[1]).read_text().splitlines()
-# The builder patch creates the runtime patch, before its build script registration.
-inner = [line[1:] for line in outer if line.startswith("+") and not line.startswith("+++")]
+inner = Path(sys.argv[1]).read_text().splitlines()
 post = "\n".join(line[1:] for line in inner if line.startswith((" ", "+")) and not line.startswith("+++"))
 
 def section(start, end):

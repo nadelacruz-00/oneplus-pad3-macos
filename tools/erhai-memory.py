@@ -169,8 +169,8 @@ def fd_map(info, text):
                 rows.append(row(f'{name}Boot{i}',x,y,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
         else:
             rows.append(line)
-            # NoHob device memory (DBI) is absent from GetMemoryMap. Keep it
-            # explicitly, together with board-declared reserved/runtime regions.
+            # Device memory, which GetMemoryMap omits, and reserved or runtime
+            # rows stay the firmware's.
             if any(word in attrs.split(',')[0] for word in ('NoHob','AddDev')) or re.search(r'\b(Reserv|RtData|RtCode|MmIO)\b',attrs):
                 fixed += spans
     additions = []

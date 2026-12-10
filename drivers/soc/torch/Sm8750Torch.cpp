@@ -21,6 +21,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/libkern.h>
@@ -77,12 +78,10 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[400];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  erhai_log::vlogf("Sm8750Torch: ", fmt, ap);
   va_end(ap);
-  IOLog("Sm8750Torch: %s\n", line);
 }
 
 void stage(int32_t value, const char *what)

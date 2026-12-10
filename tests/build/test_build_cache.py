@@ -245,6 +245,69 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_linker_changes_invalidate_local_and_shared_graphics(self):
+        repo = cloned_repo(self.root, ['tools'])
+        build = runpy.run_path(str(repo / 'tools/build'))
+        out = self.root / 'out'
+        out.mkdir()
+        artifact = out / 'linked'
+        artifact.write_bytes(b'linked')
+        items = [('linked', artifact)]
+        cache = self.root / 'cache'
+        with patch.object(sys, 'platform', 'linux'):
+            linux = build['graphics_versions']()
+        with patch.object(sys, 'platform', 'darwin'):
+            initial = build['graphics_versions']()
+            with patch.dict(build['PIN']['cltools'], sha256='a' * 64):
+                upgraded = build['graphics_versions']()
+            bridge = repo / 'tools/build-support/darling_macos.py'
+            bridge.write_text(bridge.read_text() + '\n')
+            changed = build['graphics_versions']()
+            for name in ('turnip', 'graphics'):
+                self.assertEqual(len({keys[name] for keys in (linux, initial, upgraded, changed)}), 4)
+                stamp = out / f'{name}.inputs.sha256'
+                for stale in (linux[name], initial[name], upgraded[name]):
+                    stamp.write_text(stale)
+                    product_cache.store_tree(cache, name, stale, items)
+                    self.assertFalse(build['graphics_current'](out, name))
+                    self.assertIsNone(product_cache.restore_tree(cache, name, changed[name], items))
+
+    def test_desktop_linker_changes_invalidate_only_darwin(self):
+        repo = cloned_repo(self.root, ['tools'])
+        versions = {
+            name: runpy.run_path(str(repo / f'tools/build-support/{name}.py'))['version']
+            for name in ('utilities', 'rotate')
+        }
+
+        def keys(platform):
+            with patch.object(sys, 'platform', platform):
+                return {name: version() for name, version in versions.items()}
+
+        linux = keys('linux')
+        darwin = keys('darwin')
+        bridge = repo / 'tools/build-support/darling_macos.py'
+        bridge.write_bytes(bridge.read_bytes() + b'\n')
+        self.assertEqual(keys('linux'), linux)
+        changed = keys('darwin')
+        for name in versions:
+            with self.subTest(tool=name):
+                self.assertNotEqual(darwin[name], linux[name])
+                self.assertNotEqual(changed[name], darwin[name])
+        for name in versions:
+            recipe = repo / f'tools/build-support/{name}.py'
+            recipe.write_bytes(recipe.read_bytes() + b'\n')
+        changed_linux = keys('linux')
+        for name in versions:
+            self.assertNotEqual(changed_linux[name], linux[name])
+
+    def test_docker_vm_limits_requested_jobs(self):
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        with patch.object(sys, 'platform', 'darwin'), patch.dict(os.environ, ERHAI_BUILD_JOBS='16'), \
+             patch.object(subprocess, 'check_output', return_value='8'):
+            self.assertEqual(build['build_jobs'](), '8')
+            self.assertEqual(build['build_jobs'](16), '8')
+            self.assertEqual(build['build_jobs'](4), '4')
+
     def test_board_toml_scoping_for_turnip_torch_dp_camera_touch(self):
         repo = cloned_repo(self.root, ['boards', 'image', 'tools'])
         board_path = repo / 'boards/erhai/board.toml'
@@ -345,6 +408,40 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(id0, id1)
         self.assertNotEqual(key0, key1)
 
+    def test_native_data_helper_does_not_change_root_inputs(self):
+        repo = cloned_repo(self.root, ['image', 'tools'])
+        desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        profile = self.root / 'profile.toml'
+        profile.write_text('')
+        with patch.object(root_inputs, 'REPO', repo), patch.object(sys, 'platform', 'darwin'):
+            before = desktop['_recipe_volume_digests'](profile)
+            identity = root_inputs.identity(before['SystemOS'])
+            helper = repo / 'image/apfs_macos.py'
+            helper.write_text(helper.read_text().replace("localized = 'English.lproj'", "localized = 'French.lproj'"))
+            after = desktop['_recipe_volume_digests'](profile)
+            self.assertNotEqual(before['Data'], after['Data'])
+            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
+            # Documentation and the inactive Linux recipe have no effect on the native layout.
+            root_key = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))['root_cache_key']
+            tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
+            cache_before = root_key(identity, tools)
+            original = helper.read_text()
+            self.assertIn('"""Copy file contents and metadata', original)
+            helper.write_text(original.replace('"""Copy file contents and metadata', '"""Copy archive members'))
+            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
+            self.assertNotEqual(cache_before, root_key(identity, tools))
+            script = repo / 'image/system-template.sh'
+            script.write_text(script.read_text() + '# another Linux recipe comment\n')
+            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
+            recipe = repo / 'image/system-macos.toml'
+            original = recipe.read_text()
+            for old, new in [('nobrowse,owners', 'nobrowse,noowners'), ('.Trashes', '.Changed'),
+                             ('"--xattrs"', '"--no-xattrs"'), ('"-p", ', ''),
+                             ('0x00188081', '0x00008000'), ('sbin/mount.real', 'sbin/mount.saved')]:
+                with self.subTest(old=old):
+                    recipe.write_text(original.replace(old, new))
+                    self.assertNotEqual(identity, root_inputs.identity(after['SystemOS']))
+
     def test_kernel_toolchain_change_disallows_incremental_build(self):
         repo = cloned_repo(self.root, ['tools', 'pins', 'kernel'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
@@ -431,6 +528,15 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertFalse(destination.with_name('Lib.partial').exists())
         build_mod['checkout']('Lib', dict(unreachable, url=f'file://{upstream}'), inputs, destination)
 
+    def test_boot_arg_replaces_a_default_or_appends(self):
+        build_mod = runpy.run_path(str(REPO / 'tools/build'))
+        merge, valid = build_mod['merge_boot_args'], build_mod['BOOT_ARG'].fullmatch
+        with patch('sys.stdout', io.StringIO()):
+            self.assertEqual(merge('-v piano-reset-after=900 a=1', ['piano-reset-after=600', 'piano-panic-test=1', '-v']),
+                             '-v piano-reset-after=600 a=1 piano-panic-test=1')
+        self.assertTrue(valid('piano-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
+        self.assertFalse(valid('a b') or valid('a="b"') or valid("a='b'") or valid('') or valid('a='))
+
     def test_ensure_native_checkout_checks_head_when_git_exists(self):
         build_mod = runpy.run_path(str(REPO / 'tools/build'))
         out = self.root / 'out'
@@ -451,20 +557,23 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                         'def main(', "'sdk-headers'", "'display-abi'"):
             self.assertNotIn(removed, source, f'drivers.py still contains removed code {removed!r}')
 
-    def test_usb_key_tracks_new_patches_and_host_patches(self):
+    def test_usb_key_tracks_the_device_and_host_trees_and_ignores_tests(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         u0 = build_mod['usb_version']()
         for rel in (
-            'drivers/soc/usb/patches/usb-acm-rx.patch',
-            'drivers/soc/usb/patches/usb-smmu-dram.patch',
-            'drivers/soc/usb/host/handoff-cancel.patch',
+            'drivers/soc/usb/PianoDwc3/PianoDwc3.cpp',
+            'drivers/soc/usb/common/PianoIrq.h',
+            'drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp',
+            'drivers/soc/usb/host/tooling/k27/xhci-abi.py',
         ):
             p = repo / rel
             orig = p.read_text()
             p.write_text(orig + '\n')
             self.assertNotEqual(build_mod['usb_version'](), u0, f'{rel} did not invalidate usb_version()')
             p.write_text(orig)
+        test_file = repo / 'drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp'
+        test_file.write_text(test_file.read_text() + '\n')
         self.assertEqual(build_mod['usb_version'](), u0)
 
     def test_touch_key_tracks_board_header_script(self):
@@ -475,11 +584,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         p.write_text(p.read_text() + '\n# touch test\n')
         self.assertNotEqual(build_mod['touch_version'](), t0)
 
-    def test_sensors_key_tracks_patches(self):
+    def test_sensors_key_tracks_sources(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         s0 = build_mod['sensors_version']()
-        p = repo / 'drivers/soc/sensors/erhai-sensors.patch'
+        p = repo / 'drivers/soc/sensors/PianoSensors/PianoSensors.cpp'
         p.write_text(p.read_text() + '\n')
         self.assertNotEqual(build_mod['sensors_version'](), s0)
 
@@ -612,6 +721,15 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(v1, v2)
         self.assertRegex(v1, r'built=\d{4}-\d{2}-\d{2}\n$')
 
+    def test_project_identity_drops_files_of_an_earlier_stage(self):
+        identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
+        root = self.root / 'identity'
+        stale = identity['stage'](root) / 'components/drivers/removed/LICENSE'
+        stale.parent.mkdir(parents=True)
+        stale.write_text('a licence of a tree since removed\n')
+        identity['stage'](root)
+        self.assertFalse(stale.exists())
+
     def test_storage_key_tracks_platform_keystore(self):
         repo = cloned_repo(self.root, ['tools', 'drivers', 'pins'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
@@ -621,7 +739,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'drivers/common/platform/ARMPlatformStandIn.json',
             'drivers/common/crypto/SoftwareAES.json',
             'pins/keystore.lock.toml',
-            'pins/software-aes.lock.toml',
+            'drivers/common/crypto/NativeAES.cpp',
         ):
             p = repo / rel
             orig = p.read_text()
@@ -868,29 +986,29 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         base_display_abi = build_mod['display_abi_version']()
         base_kernel = build_mod['kernel_version']()
 
-        # (a) Nested patch changes under drivers/soc/display/dpu/*.patch MUST invalidate backlight_version() only.
-        nested_patch = repo / 'drivers/soc/display/dpu/sleep-scanout-status.patch'
-        orig_nested = nested_patch.read_text()
-        nested_patch.write_text(orig_nested + '\n')
+        # (a) Changes in the nested in-tree display sources (drivers/soc/display/PianoDpu) MUST invalidate backlight_version() only.
+        nested_source = repo / 'drivers/soc/display/PianoDpu/DpuSlices.cpp'
+        orig_nested = nested_source.read_text()
+        nested_source.write_text(orig_nested + '\n')
         after_nested = build_mod['driver_versions']()
         self.assertNotEqual(after_nested['backlight'], base_versions['backlight'])
         for grp, ver in base_versions.items():
             if grp != 'backlight':
-                self.assertEqual(after_nested[grp], ver, f'{grp} changed on nested dpu patch edit')
-        nested_patch.write_text(orig_nested)
+                self.assertEqual(after_nested[grp], ver, f'{grp} changed on nested dpu source edit')
+        nested_source.write_text(orig_nested)
         self.assertEqual(build_mod['backlight_version'](), base_versions['backlight'])
 
-        # (b) Editing one driver's patch list in drivers.py ONLY changes that driver group's version.
+        # (b) Editing one driver's recipe in drivers.py ONLY changes that driver group's version.
         drivers_py = repo / 'tools/build-support/drivers.py'
         orig_drivers_py = drivers_py.read_text()
-        self.assertIn("'slumber-zero-vote',", orig_drivers_py)
-        drivers_py.write_text(orig_drivers_py.replace("'slumber-zero-vote',", "'slumber-zero-vote', 'test-extra-gpu-patch',"))
-        after_gpu_spec = build_mod['driver_versions']()
-        self.assertNotEqual(after_gpu_spec['gpu'], base_versions['gpu'])
+        self.assertIn("'common/policy/PianoPolicy'", orig_drivers_py)
+        drivers_py.write_text(orig_drivers_py.replace("'common/policy/PianoPolicy'", "'common/policy/PianoPolicyTest'"))
+        after_policy_spec = build_mod['driver_versions']()
+        self.assertNotEqual(after_policy_spec['policy'], base_versions['policy'])
         self.assertEqual(build_mod['display_abi_version'](), base_display_abi)
         for grp, ver in base_versions.items():
-            if grp != 'gpu':
-                self.assertEqual(after_gpu_spec[grp], ver, f'{grp} changed when only gpu spec in drivers.py changed')
+            if grp != 'policy':
+                self.assertEqual(after_policy_spec[grp], ver, f'{grp} changed when only policy spec in drivers.py changed')
 
         # Changing shared compile_driver() in drivers.py still invalidates all driver groups deterministically.
         drivers_py.write_text(orig_drivers_py.replace('PIANO_KEXT_NAME=', 'PIANO_KEXT_TAG='))

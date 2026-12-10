@@ -1,5 +1,0 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
-[source]
-url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro.git"
-commit = "3365412ecd7bfe63fd7a7c83e309a25c8bec6119"
-license = "BSD-2-Clause-Patent"

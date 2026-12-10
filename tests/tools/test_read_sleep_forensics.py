@@ -122,6 +122,15 @@ class ReadSleepForensicsTest(unittest.TestCase):
         self.assertTrue(info1["cxsd_inc"] and info1["ddr_inc"] and info1["exited"])
         self.assertFalse(info1["aosd_inc"])
 
+        # The reset cause in the wake reason's high half leaves the forensics as they were.
+        buf[0x6e] |= 0x70
+        info2 = MOD.decode_sdam2(bytes(buf), 0x68, 0x48)
+        self.assertEqual((info2["wake_reason_name"], info2["reset_cause"]), ("timer", 7))
+        cause_only = bytearray(0x80)
+        cause_only[0x6e] = 0x10
+        info3 = MOD.decode_sdam2(bytes(cause_only), 0x68, 0x48)
+        self.assertEqual((info3["wake_reason_name"], info3["reset_cause"]), ("none", 1))
+
     def test_rejects_short_sdam_image(self) -> None:
         with self.assertRaises(ValueError):
             MOD.decode_sdam2(b"\x00" * 0x6A, 0x68, 0x48)

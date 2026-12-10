@@ -1,43 +1,14 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile the frontend's production decisions on Linux, replacing its OS/Metal endpoints."""
-import importlib.util
-import json
 from pathlib import Path
-import subprocess
 import sys
-import tomllib
+
+# The frontend and bridge sources the build compiles.
+NATIVE_METAL = Path('userland/metal/NativeMetal')
 
 
-def pinned_native_sources(build, out, files):
-    project = Path.cwd()
-    builder = build / 'metal/builder'
-    pin = tomllib.loads(Path('pins/kernel-build.lock.toml').read_text())['builder']['commit']
-    lock = subprocess.check_output(['git', '-C', builder, 'show', pin + ':configs/env.lock.json'])
-    native = json.loads(lock)['git']['NativeMetal']
-    for file in files:
-        source = out / file
-        source.parent.mkdir(parents=True, exist_ok=True)
-        source.write_bytes(subprocess.check_output(['git', '-C', builder / native['path'], 'show',
-                                                    native['commit'] + ':' + file]))
-    spec = importlib.util.spec_from_file_location('metal', 'tools/build-support/metal.py')
-    metal = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(metal)
-    metal.PROJECT = project
-    subprocess.run(['git', 'init', '-q', out], check=True)
-
-    def apply_native(*args):
-        if args[args.index('-d') + 1] == metal.METAL:
-            subprocess.run(['git', '-C', out, 'apply', *('--include=' + file for file in files), args[-1]],
-                           check=True)
-
-    metal.run = apply_native
-    metal._apply_patches()
-
-
-def pinned_frontend(build, out):
-    file = 'NativeBridgeMetalFrontend.mm'
-    pinned_native_sources(build, out, [file])
-    return (out / file).read_text()
+def frontend_source():
+    return (NATIVE_METAL / 'NativeBridgeMetalFrontend.mm').read_text()
 
 
 def between(source, start, end):
@@ -88,5 +59,4 @@ def emit(src, out):
 
 
 if __name__ == '__main__':
-    build, out = map(Path, sys.argv[1:])
-    emit(pinned_frontend(build, out), out)
+    emit(frontend_source(), Path(sys.argv[1]))

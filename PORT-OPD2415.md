@@ -63,8 +63,8 @@ The other pinned stock firmware is identical or build drift. `gen80000_zap.mbn` 
 
 ## ADSP firmware slot
 
-`ErhaiAdsp` reads the ADSP images from the active slot's modem partition first (`erhai-adsp.patch`,
-`PianoAdspFirmware.c`). XNU never sees `androidboot.slot_suffix`: stage0 reads only the boot mode from the ABL
+`ErhaiAdsp` reads the ADSP images from the active slot's modem partition first (`drivers/soc/power/PianoPower/PianoAdspFirmware.c`;
+before 0.7.2 it was part of `erhai-adsp.patch`). XNU never sees `androidboot.slot_suffix`: stage0 reads only the boot mode from the ABL
 command line, and the XNU command line is the build's boot-args plus the boot menu's. The driver therefore reads the
 GPT entries of `modem_a` and `modem_b`: Qualcomm's ABL sets attribute bit 50 (active) on every partition of the
 active slot. The lab tablet's GPT backup (LUN 4, 2026-12-07, current slot B) holds `modem_a` `0x103b000000000000` and

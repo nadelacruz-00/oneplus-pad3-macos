@@ -1,0 +1,105 @@
+PianoDpu is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Level 1: a read-only survey; level 2 (B1b): the zero-copy
+flips (DpuSmmu.h, DpuFlip.h, DpuFlip.cpp, PianoDpuFlipClient.h, tests/dpu_flip_host.cpp; provenance in the B1b paragraph at the end);
+the opt-in writing slices B1c (refresh), B1d (Night Light), B1e (panel sleep) (DpuSlices.h/.cpp, DpuRefresh.h, DpuPcc.h, DpuPanel.h,
+tests/dpu_model.h and dpu_{refresh,pcc,panel}_host.cpp; their facts below). What it takes from other work, and from where:
+
+UniXNU-piano (this repository), BSD-2-Clause-Patent:
+  package/PianoAudio/PianoAudio.cpp (sha256 cb0499f7fa02dec2919101843c70a1d3d7b9eed389c77625ac032782321f6a8a): the kext's shape
+    (probe gate on the boot argument, a survey thread, the post-mortem stage word, MMIO pages mapped on demand and loaded with an
+    explicit ldr, one summary property, repeated samples), re-written for this driver.
+  package/PianoAudio/AudioSurvey.h (sha256 a1c982501ad281c1a59b10de809cf50177d9c91b455d4bab8528fbfa256dea0e) and
+  package/PianoWifi/WifiSurvey.h (sha256 41a9703bf079dfd4f86fe5073399c788725d43e7dc0ad4306b36ffd16c9aa219): surveySmmu / s2crType
+    re-expressed for the DPU's four streams, with the bank's CBAR/CBA2R/SCTLR/TCR/TCR2/TTBR0/MAIR0/FSR (PianoWifi read a matching
+    bank's SCTLR on this SMMU) and a route verdict.
+  package/PianoAudio/tests/audio_host.cpp (sha256 dfe2b7d81ac2cbe4a0633bf4441107c192a352cb448e0df663a74e0709298833): the
+    register-model harness (Soc, CHECK), re-used in tests/dpu_host.cpp.
+
+UniXNU community code (facts only, no code copied; read for what other SM8x50 ports read and what they measured):
+  GopFramebuffer (unixnu-research/GopFramebuffer, BSD-2-Clause-Patent) NativeLegacyDisplay.cpp (sha256
+    e30354b7255fda259a25f3f7f22ecaff8c1c584196f8e54e6c402c03022d5770): the address-only flip (SRC0_ADDR + YSTRIDE0 of the scanning
+    pipes, CTL FLUSH, no START in video mode), its fence rule and IOSurface windows. The donor of B1b (docs/drivers/dpu.md section 4).
+  ShengUfs (unixnu-research/ShengUfs, BSD-2-Clause-Patent sources) NativeUfs.cpp (sha256
+    257fe82d29e80708f7eff65842d3382f3cff6d81416686452bceb776a3813132): the display stream's SMMU readout and its in-place translation
+    window (dpuEnable, native_ufs_dpu_map), measured on SM8550 under the same hypervisor family. The donor of B1b's SMMU step.
+  UniXNU-sheng (BSD-2-Clause-Patent) package/DisplayTimingProbe.cpp (sha256
+    2f65657b55a766ec18de8d1cb059ffdde7f59daefae6b6849fa0bcd93b31324f): the frame counter read twice for the refresh (its INTF engine
+    word at +0x6c is not the timing engine enable; this survey reads +0x0).
+  hackios-xnu-kernel-k90 (APSL 2.0, an SM8750 phone): facts only (the display clocks must be checked before an MDSS load; the
+    branch list), no code read into this package.
+
+UniXNU-sm8750-common (BSD-2-Clause-Patent) kits/Sm8750Platform/PeripheralIO.h (sha256
+  d014288207411510edaf12d5b2a16a45413d7183d81b80f7bac56d7facc5c8ce): the DSI command FIFO route on SM8750 (dsi_panel_packet_mode:
+  the busy check, the FIFO words and the short-packet header, TEST_PATTERN_GEN_CTRL 0x30006, CMD_DMA_CTRL bits 31/30/28/26, the
+  +0x390 word, the length, the trigger, the done bit, the restore with the +0x1ec pulse), re-written for both links of a video-mode
+  panel in DpuPanel.h (no code copied).
+
+The writing slices' facts (specifications only, nothing copied):
+  Project-SunUEFI patches/linux/7.3/0002-display.patch (GPL-2.0; sha256
+    5eae6fca95b4b772c996c941c58ca13423c6ac2c836291791b434839579ee2c2): the seamless VFP update on piano: one vblank waited, the DSI
+    timing DB mode (msm-relative 0x1e8) / TOTAL / timing flush (0x1e4) on the clock master then the slave, INTF_VSYNC_PERIOD_F0 =
+    vtotal * htotal and the CTL INTF flush, DB mode cleared after the commit completed; programmable fetch kept off (DpuRefresh.h).
+  The Ubuntu piano kernel's msm (GPL-2.0, below): dsi_host.c (sha256 94ed063d4a9b568e3385c699276c82933d534ef4e6d80d4d8e425f9deb3f960e:
+    the video-mode command transfer: CMD_MODE_EN beside video, CMD_DMA_CTRL's LOW_POWER, TRIG_CTRL with BLOCK_DMA_WITHIN_FRAME, a
+    bonded pair's commands on DSI0 then DSI1), registers/display/dsi.xml (sha256
+    1e112f0d439b884dfeb56668810d62dd65da22084323bdf868b7ff5a688ae4a8: CMD_DMA_CTRL, DMA_LEN, TRIG_CTRL, TRIG_DMA, STATUS0,
+    INTR_CTRL, TEST_PATTERN_GEN_CTRL fields), disp/dpu1/dpu_encoder_phys_vid.c (sha256
+    d8408037f42d59e2f20fc5aedb1813d22acba863c18e0c18758cc4f0fde137c3: the CTL flush before a timing engine starts, master first; a
+    stop waits for its frame end), dpu_hw_intf.c (INTF_STATUS bit 0, INTF_CONFIG bit 31 programmable fetch, the counter enable 3),
+    dpu_hw_ctl.c (CTL_INTF_FLUSH, CTL_DSPP_n_FLUSH bit 4, CTL_FLUSH bits 31 and 29), dpu_hwio.h (INTR_CLEAR 0x18), dpu_hw_dspp.c and
+    dpu_crtc.c (the PCC's coefficient places, the CTM mapping), drm/panel/panel-novatek-nt36532.c (MIPI_DSI_MODE_LPM; display-off
+    20 ms, sleep-in 100 ms, sleep-out 120 ms, display-on 10 ms).
+  The stock panel XML (below): DSITermSequence 05 28, FF 14, 05 10, FF 64; the init's end 05 11, FF 78, 05 29.
+  Asahi Linux (github.com/AsahiLinux/linux, branch asahi, GPL-2.0-only OR MIT) drivers/gpu/drm/apple/iomfb.h (iomfb_set_matrix_req:
+    a location word and nine 64-bit words) and iomfb_template.c (the identity as 1 << 32 on the diagonal, DRM's S31.32 CTM passed
+    through): the layout taken for IOMFBColorFixedMatrix (DpuPcc.h), to be confirmed by B1d-0's log.
+  The iOS gamma table layout (3 x 257 32-bit words, 0xc0c bytes, channels at words 0x001/0x102/0x203) as public open-source iOS
+    night-light tools (GammaThingy) wrote it, from memory of their published code, not re-read: the hypothesis behind
+    piano-dpu-pcc=2 only, to be confirmed by B1d-0's log.
+
+Specifications only (no code, comment or table copied; GPL-2.0): the Ubuntu piano kernel (unixnu-research/ubuntu-ref/kernel, branch
+piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01): drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h (sha256
+114e33e2b01d55edeaf7940c16742327babb3bf9780e910596f61944fb999e82; block bases, interrupt bits), dpu_hw_sspp.c, dpu_hw_ctl.c,
+dpu_hw_lm.c, dpu_hw_dspp.c, dpu_hw_intf.c, dpu_hw_dsc_1_2.c, dpu_hw_merge3d.c, dpu_hw_interrupts.c, dpu_hwio.h, dpu_hw_catalog.c
+(register offsets and field layouts), dpu_crtc.c (the PCC's S3.15 coefficients), msm/registers/display/dsi.xml and dsi/dsi_host.c
+(the DSI 6G registers and how msm programs the bonded/DSC timing), msm_kms.c (the DPU's 32-bit address space),
+clk/qcom/dispcc-sm8750.c and gcc-sm8750.c (the display clock branches; gcc's kept-on CLK_ENABLE list with 0x27004 and its hwcg
+bit 1), clk-branch.c and clk-branch.h (CBCR bits 0/1/31, the halt check skipped in hardware clock gating mode: DpuAhbVote.h), iommu/arm/arm-smmu/arm-smmu-qcom.c (the SM8750 MDSS boot
+route kept as identity; moving it to the emulated bypass bank resets the SoC), drm/panel/panel-novatek-nt36532.c (sha256
+0e7a9692367e70493f712d0e7237c8c4e27da7886ea4134b342fddffeeb89e08; the piano modes, the rate-group registers, the off sequence).
+Project-SunUEFI (per-file licences; its docs and its GPL-2.0 Linux patches read for facts only): docs/devel/hardware/oem-refresh.md,
+display-resume.md, display-depth.md, docs/archive/display-clock/piano-display-smmu-observer.md (0x800 -> bank 2 under UEFI),
+patches/linux/7.3/0002-display.patch (the seamless VFP update: the DSI timing double buffer, INTF_VSYNC_PERIOD_F0).
+
+Data: the piano boot DT (out/inputs/piano-boot.dtb, sha256 50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840): every
+block address, the MDSS interrupt and its children, the SMMU streams, the splash region and the boot framebuffer's DDR vote. The stock
+panel XML (unixnu-research/piano-uefi/uefi/Binaries/piano/RawFiles/Panel_P81_42_02_0a_dualdsi_dsc_vid.xml, sha256
+64bb1cd81a9b4c669377aea9128e3d4c0fe8cd8abf66a7353253d379f7faa099; proprietary stock firmware data, read for its timing and command
+facts only, not redistributed): the per-link timing, the link rate, DSC, the term sequence.
+
+Not read and not used for anything: any Qualcomm or Xiaomi binary (the DPU/DSI firmware paths of ABL, the display DXEs), the
+calibration and demura data, Unixnu-SM8750-Piano (GPL-3.0).
+
+B1b (2026-11-11), new code; what it re-expresses (no code copied) and the facts it uses:
+  UniXNU-piano package/NativeUfs/NativeUfs.cpp (sha256 e7158292b263f8e81fc9e6861d9772f3a76a958acd1f449265d3a025ba986700), whose
+    dpuEnable / native_ufs_dpu_map / dpuTlbFlush came from ShengUfs (BSD-2-Clause-Patent): the in-place enable of the display bank
+    (translation off -> a table of 1 GiB identity blocks for 2-4 GiB plus 32 MiB windows at 0x10000000, TCR T0SZ 32 with EPD1,
+    TCR2 SEP 7 (SEP 0 faulted every IOVA with bit 31 set: sheng i564), MAIR0 attribute 0 = 0x44, SCTLR M|CFRE|CFIE so a fault
+    terminates, TLBIALL + TLBSYNC + TLBSTATUS on the bank page, a 50 ms FSR watch of the display's own fetches and the undo), measured
+    on SM8550 under the same hypervisor family. DpuSmmu.h is written anew: the stage decided from the bank, IDR2's output size, the
+    found SCTLR bits kept, a guard page per window, read-only windows, no self-referencing table, the bank-on take-over through the
+    walk, and every step host-tested.
+  GopFramebuffer NativeLegacyDisplay.cpp (sha256 e30354b7255fda259a25f3f7f22ecaff8c1c584196f8e54e6c402c03022d5770, listed above):
+    the address-only flip (SRC0 + YSTRIDE0 of the scanning pipes, CTL_FLUSH with their bits, no START in video mode), the latch seen
+    as CTL_FLUSH reading back 0 (5.4 ms on sheng), the fence before the flip, the LRU windows never evicting the shown or pending
+    one, the flip back to the boot memory when the copy runs. DpuFlip.h is written anew for DPU 12's survey path (per-rect offsets,
+    multirect, the alpha bit), a vsync interrupt instead of a timer poll, the reverts.
+  UniXNU-piano package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): the apps
+    SMMU's register offsets and the rule that a store comes from a general register (never wzr) with non-zero values for the TLB
+    operations (Qualcomm's trapped SMMU MMIO).
+  UniXNU-piano package/common/PianoIrq.h (sha256 ef924cd402caa63f5fe2a46dc2686c2672790f8187a830f13011ab2e6b085a60): used as is
+    (SpiLine, Waiter, MissGuard, armcpu_spi_attach): the MDSS SPI 83 and the watch's wake-up.
+  ARM IHI 0062 (ARM System Memory Management Unit Architecture Specification, SMMU v2) and the ARM ARM's VMSAv8-64 translation
+    table format: the global and context bank registers and fields, the stage 1 and stage 2 descriptors. Public specifications.
+  The Linux msm DPU driver (GPL-2.0, specification only, listed above): TOP0 INTR_EN/STATUS/CLEAR at +0x10/0x14/0x18 and that the
+  status latches whatever the enable (dpu_hw_interrupts.c), the per-rect source address and stride registers of a multirect pipe
+  (dpu_hw_sspp.c), SRCC3_EN. Nothing copied.

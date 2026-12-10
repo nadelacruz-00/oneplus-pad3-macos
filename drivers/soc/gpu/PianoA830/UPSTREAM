@@ -1,0 +1,218 @@
+PianoA830 is the Adreno830 A830 kernel GPU driver (OnePlus 13T lineage) as a k27 native kext for piano, with piano's own board glue
+(board/, BSD-2-Clause-Patent, LICENSE). What it takes from other work, and from where:
+
+Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), main 1a1321056ffc5428ae925f4680093718b46ca7c2
+(unixnu.lock pin."Adreno830"), MIT (adreno830/LICENSE, sha256 16fbc0170994a48f60938d9f0d992d3bad113383cf90882f75c206e079c2a2dc).
+  Copied into adreno830/: every file of the repository except docs/ and AGENTS.md (the design documents stay upstream; read them
+  there), 137 files unchanged (sha256 equal to the originals). Hardware-proven on the 13T: S0-S10 and a GPU-composited desktop under
+  iPadOS 17.7.11 (gpu-native-plan.md section 2). Changed, every change marked "UniXNU-piano" in a comment and compiled only with
+  -DADRENO830_MACOS (the host tests build without it, so they test the upstream code paths):
+    Adreno830Start.cpp      215e565650d176cd28c2e11e79e098195474add04ea5ae054b15e9eaa4ff0b0f -> 96ce2e8e7189bd500fab30e67c2088eac5b8e3bb4b68ec3c94610cab624faba9
+      S9 publishMetal without the iPadOS-only staged IOAcceleratorES (no IOGPUFamily load, no static class initializer, no
+      g_kernel_kmod_info): prepare/commit report steps 4/5; the macOS accelerator is the kext's AGXAccelerator personality on the
+      NativeAdrenoGpuPublished service native_adreno_publish registers. The 128 KiB cmd-db snapshot on the heap (allocated once by
+      adreno830_start): the k27 collection's largest __DATA gap for a native kext is about 166 KiB. 2026-11-11: the fence and recovery
+      watchdogs take piano-gpu-hang-ms (adreno830_board_hang_ms, 0: their 2 s), and the hang verdict's snapshot goes to
+      native_adreno_note_hang_snapshot (a weak no-op here, the shell's definition prints it). 2026-11-11, the GPU's idle power
+      (A830Idle.h, piano-gpu-idle through the board hooks adreno830_board_idle/_event, weak defaults here: mode 0): bindPower turns
+      off the touch pre-wake from mode 1 and selects P1's full slumber after piano-gpu-idle-ms in mode 2 (unless pagani-gpu-slumber
+      chose); stageDcvs drops the wake boost and sets the idle window from mode 1, and in mode 2 drops the boot DDR vote to the
+      display's floor (unless pagani-gpu-ddr-floor chose one: the GMU votes the GPU's own) and hands the DCVS the idle votes
+      (dcvsIdleTick: the host DDR vote to the display's floor and the rails through Sm8750RpmhHostRailsIdle after the quiet time, back
+      at the next submission, the slumber/wake/vote lines and the minute's summary, a failed vote undone and final). 2026-11-11, the
+      kernel-wide secure-call lock (package/include/PianoScmLock.h, docs/scm-lock.md) through the board hook adreno830_board_scm_hold
+      (weak no-op here): scmLock/scmUnlock take and give one hold after/before the driver's SCM mutex, and stageZap holds it across
+      the ZAP's load (PAS 13 init_image .. auth_and_reset); the board (PianoA830.cpp) defines the word sm8750_scm_owner.
+      2026-11-11, the synchronous trace (piano-gpu-trace=3, docs/forensics-2026-11-11.md): traceAccess gives the tracer's lock back
+      before it returns (as before) and then, when the access got a line of its own, calls the board hook boot_progress_trace_sync
+      (weak no-op here), so the board can print that line from the caller's context before the access is made. Nothing else changes:
+      the tracer, its lock and the line format are upstream's. 2026-11-11, the system suspend (A830Suspend.h, piano-gpu-suspend=1
+      through the board): a host-vote mutex (bindPower) the DCVS thread's idle votes and floor raises (dcvsIdleTick, dcvsHostDdr) take
+      and stand aside under while the suspend gate is shut; adreno830_suspend_gpu (A830PowerState::suspend), adreno830_suspend_votes
+      (the DDR to the display's floor or the keepalive minimum, then the rails through Sm8750RpmhHostRailsSet, a failure put back),
+      adreno830_resume_votes (rails, then DDR, as found), adreno830_resume_gpu (A830PowerState::resume) and adreno830_host_votes.
+    A830Idle.h              (new)                                                            -> b90f05f80501078f9de1429a51d73b9644278b35ae8fcd167c15abc738848512
+      2026-11-11, MIT, this repository's: the idle policy's configuration, the scanout's DDR floor, the idle votes' state machine, the
+      transitions' line rule and the board hooks' declarations.
+    A830Suspend.h           (new)                                                            -> 179467c1bc8e47fcca176b12eb957fc86b909f5fe05852e4c6eca64dde066bbd
+      2026-11-11, MIT, this repository's: the system suspend's configuration, the DDR and rail targets, the four-step machine, the
+      report and the orchestrator's entry points. 2026-11-12: cancelWanted (a failed entry) and the config's cancel, for the board's
+      opt-in cancel of the sleep (piano-gpu-suspend-cancel=1, k27 0064).
+    A830Dcvs.h              2e3cfc36d1cedc7c912d42b5fdb743ca44326b7876f30379f0c9dabebd1944fa -> f2b18a507774a1beda67863c8d0dad5cd67e1100ddcde506de6efd8be4348ab3
+    A830Dcvs.cpp            6e457f98e72fe052b4b7fb0057ea2a8003e78fbaa3cc8784b291270690a0f016 -> 661f3cdcc621bd83c26577085578765913d1915f7910a8645c08b83b88db6d51
+      2026-11-11: A830DcvsConfig::idleWindowMs (the window while the governor idles at the floor; the first submission still wakes
+      the thread and the windows are 16 ms again) and A830DcvsOps::idleTick (the orchestrator's idle votes, every service tick).
+      2026-11-11, docs/drivers/thermal.md §10.5: adreno830_dcvs_set_ceiling(khz), a reversible external ceiling (0 clears) below
+      the knob and thermal ones, taken by init and every service tick (one wake per change); the board's "piano-gpu-ceiling"
+      platform function calls it (PianoThermal's passive trip, later Low Power Mode). Without a caller nothing changes.
+    A830PowerState.h        0d0f10c3940e0be938714024fea1d13d51e311c0e8c45a8d8e8884a82adcb856 -> 6260101645217ccc368ed7c5d00e40b196477b91143ce4fac624562805db6f03
+    A830PowerState.cpp      4ee2dc29829d0dacd6cf1e774a1a511a4ad91b1293e2664431ca8e8b4c15199c -> 7ca609f1ada2c3e0a835b070fcc76917f3b1b7fba3ad403fcf219529c7fd8940
+      2026-11-11: A830PowerStats::slumberBlocked: a failed P1 slumber entry or wake ends P1 for the boot (as the screen rule's
+      screenBlocked; the recovery takes the GPU back as before). 2026-11-11, the system suspend's gate (A830Suspend.h): suspend()
+      shuts it (acquire() then waits for resume() without the mutex, up to A830PowerConfig::suspendWaitMs, instead of waking the GPU;
+      wakeLocked refuses every reason but the new A830WakeSuspend; tick() does nothing), waits for quiet and enters the full slumber
+      through the existing enterLocked (from a CX-keeping slumber through a wake); resume() opens it and optionally wakes the GPU.
+    platform/sm8750/Sm8750Rpmh.h a39f9324d152faf7b83063d71784555031d5c4e4f142b359478ccf656562843f -> ce528d8560e0c081019fb47b61407c8f6da0648d79ec18bade06cd51b75e2f54
+    platform/sm8750/Sm8750Rpmh.c 5ef9d62301c3519eb447da85b475cf477367b9dc53b12ad1f1ef1ac82a1a7f1d -> 2afbbe8c4b8d7fb6effa1e30bfc2a1a56fb94c6149e5af752b5bcbfa7c9692a5
+      2026-11-11: Sm8750RpmhHostRailsIdle, the idle rails (lowering only, cx first, one TCS through Sm8750RpmhWriteActive and its
+      DRV-2 lock). 2026-11-11: Sm8750RpmhHostRailsSet, the rails at given levels (the suspend's, hlvl 0 included; mx first when
+      either rises, cx first when both fall; one TCS, the same lock).
+    tests/A830PowerFakes.h  2993b53b13f77646b43ca807861e77083d16050ff3e4e3774e3688c3a0fdd040 -> 39d3da9e3549693516d59f9e0ba6e4e310c917591e632778cd639214ad638ed2
+    tests/test_start.cpp    83099b66827778ab36df93100fe1301c3c8dd284108bb2c2e06ec265ee986a47 -> eaeeaf8ab526f44a09c57a21df25137420ed753e7f1f40b50e2791cf6c33e241
+    tests/test_sm8750_rpmh.c be1c38fb9ada8dbb8ee084d9e13331640092d0883452feceff293abbdb226cc5 -> aba4c2af9df5b9744a5697c5f68916ff49007022e93d0add78473ecfab7253bc
+    tests/test_a830idle.cpp (new)                                                            -> 94e91269cf6394b33297b022eccc0ddce0ccec2bbfc3cc10f0db0e8d39743ae9
+      2026-11-11, the ADRENO830_MACOS pass only where the code is: the idle ops field in the fakes' table, the RPMh double and the
+      board hooks of test_start (mode 0 unless a case sets it; the pinned PASS line unchanged, a line of its own for piano-gpu-idle),
+      the idle rails' TCS order, lock and refusals in test_sm8750_rpmh; test_a830idle (both passes): the scanout floor, the idle
+      votes' state machine and line rule, the DCVS floor and idle window, the idle hook, the external ceiling, slumberBlocked.
+    tests/test_a830suspend.cpp (new)                                                         -> 486d492034c950516480f24b9610a3b391768862169ef5511f0ba9229185175d
+      2026-11-11, the system suspend: test_a830suspend (both passes: the targets and the four-step machine; ADRENO830_MACOS: the gate
+      on the register model), the suspend/resume and RailsSet doubles and the orchestrator's cases in test_start (a PASS line of its
+      own), RailsSet's TCS order, lock and refusals in test_sm8750_rpmh.
+    NativeAdrenoPublish.cpp d2a85cbcb4ad29df03a05c9f4e3edc0120358ab90a731cb61b083accf93bd31f -> 335408b0a16ea4093e43cfd39ab1f0fd76f2f14408899ca07f6ed6141ef4d68e
+      the render server is WindowServer (kRenderServer/isRenderServer at the six "backboardd" sites, as UniXNU Adreno740 7487f72);
+      native_adreno_fences() for the display's fence rule (as Adreno740's, over the ring's lastSubmitted and the memptrs fence word).
+      2026-11-11, the session's GPU events on the console (boot_progress_gpu_event, rate-limited by NativeAdrenoEventNote): a failed
+      call (process, pid, slot, ABI method, IOReturn), a refused open and why, a recovery's culprit and failed jobs, the hang snapshot,
+      a page fault and whose window, the device lost, and the live clients with their memory when they change (at most every 10 s).
+      2026-11-12, the address space (run attend4): a refused BoMap's reason in a line after its "call failed" line
+      (NativeAdrenoMapRefusalLine), and every 30 s while it changes, and at the tick after a refusal, the VM's records and ranges, the
+      BO pool and what is outside it, then each connection's mappings against its window (NativeAdrenoMapLines.h).
+      2026-11-12, the idle wakeups (docs/power.md "Idle wakeups by driver"): the render server's mailbox server paced by
+      board/PianoGpuIdle.h's MailboxPace (the doorbell's rings counted; a look every 100 ms while the requests come rung, the poll of
+      before otherwise or with piano-gpu-mailbox-poll=1; the display-off wait), native_adreno_mailbox_pace / _display for the board.
+      2026-11-12, the per-object limit: a refused BoAlloc's or BoImport's reason in a line after its "call failed" line
+      (NativeAdrenoAllocRefusalLine), as BoMap's.
+      2026-11-12 (desk-dev): the failure lines are counted per process (noteEvent's pid: WindowServer's second instance failed every
+      BoAlloc unseen behind the first one's count of 10000), and with the address-space lines a va/sizes line for each client holding
+      128 MiB or more (NativeAdrenoVaSizesLine).
+    NativeAdrenoPublish.h   b266fa844b199254611f2bb1fc0bfca6dedd1c73535cf442838b07527e74a854 -> 008a58db913c33dc9a3edcac6ca99e264e5ab3a7e280f67326a2cbd8fc2484cb
+      macOS process lists (NativeAdrenoSandboxGrantList, NativeAdrenoLargeClientList) in place of iPadOS's. 2026-11-11: the event
+      lines' helpers (method and IOReturn names, the routine answers, the first-then-every-decade table), host-tested by
+      tooling/k27/run-a830-host-tests.py (macos_events).
+      2026-11-12: macOS's 16 GiB window table (the render server 3.5 GiB up to 4 GiB, large 768 MiB, small 320 MiB, none across a
+      multiple of 4 GiB; the first desktop had WindowServer at 1153 of 1536 MiB and iconservicesagent at 490 of 512), checked at
+      compile time and in tests/test_vamap.cpp. 2026-11-12: native_adreno_mailbox_pace / _display declared (ADRENO830_MACOS).
+      2026-11-12 (desk-dev): NativeAdrenoEventKey holds the pid of its last occurrence; another process of the same name starts its
+      count again (NativeAdrenoEventNote's `pid`, 0: never restarts).
+    Adreno830Status.h       9626f67c6f430b06562fa1be64598e8956929541c7954d1e1c84a394bf49df8a -> 4bc97572307f59e6a174295c0dea76dada0e971e0349ba96739499dcfc1ef6e6
+    Adreno830Status.cpp     0e4e7b2b218a0df73f9c688623658302f4ce5da8fba7dc716cad6afe8993e7b1 -> 43d652bd67bcf750f277e4db052a3f6e8fb3226e293e97de37f9e1d5fcce0fc7
+      2026-11-11: the board hooks boot_progress_gpu_event and adreno830_board_hang_ms, declared and given weak defaults.
+    A830Recovery.h          be274c0781de5ed0e44c01da50f1e45467fbd89f6efdb8a5c3ab3d941284630c -> 18729f79ba9d0813a241deb76211a17862e7636553a46eda041bd29629c31a50
+      2026-11-11: native_adreno_note_hang_snapshot declared.
+    NativeAdrenoMemory.cpp  ea99b5e92be53377467c830bb63e5043597e543692ec20087711ba4d67770b1c -> d902dab1ee66cc96004252fe276e6c162eae38751cc8e211ebce7d381b70a722
+      the pool's 128 KiB extent table on the heap, allocated with the pool (same __DATA reason). 2026-11-12: the backing objects'
+      bound NativeAdrenoMemoryMaxBytes (NativeAdrenoMemory.h) in allocatePooled, allocate, importTask and importDevice, and
+      poolLargestFree (the largest free extent, for the BoAlloc refusal line).
+      2026-11-12 (run desk-dev: 168 MiB free in extents of at most 19, a 49 MiB BoAlloc sent to XNU, which had no pages to wire):
+      a BO no single free extent of a write-combined pool holds is cut from up to NativeAdrenoPoolMaxPieces (poolTakeMany: the largest
+      first, the last one best fit; each piece one span, counted in the extents bound), never for a one-span request (takePooled's
+      `contiguous`); such a BO has no kernel mapping (finishPooled zeroes it by span, makeWriteCombined takes the flag), and release
+      gives every span's extent back; native_adreno_pool_split counts them.
+      2026-11-12 (the 13 GiB boot's vm_page_unwire panic): reservePool refuses a block above NativeAdrenoContiguousMaxBytes
+      (2 GiB less a page) and allocate a contiguous BO above it, unasked: XNU's kernel map refuses such a mapping only after
+      kmem_alloc_contig has taken the pages, which k27 up to 0064 gives back gobbled (patches/k27/0065).
+    NativeAdrenoMemory.h    40f40ae2a6c52e3a873dadbb21449a09506c6ae19a118f12a76ca85400173a56 -> b9a89ab454748c7f8f4be2e6184008da8b2ef825e0667877fe5b361e9636435e
+      2026-11-12: NativeAdrenoMemoryMaxBytes, 4 GiB less a page (the largest allocation Turnip's size fields describe) instead of
+      upstream's 256 MiB (Metal's 16384x16384 textures are 1 GiB at 4 bytes a texel), the same 256 MiB in upstream builds;
+      poolLargestFree declared.
+      2026-11-12: NativeAdrenoPoolMaxPieces (64) and allocatePooled's `contiguous` (default false).
+      2026-11-12: NativeAdrenoContiguousMaxBytes (2 GiB less a page, XNU's largest kernel mapping).
+    NativeAdrenoVm.h        bc1cb145ab04473c45e639b9de4508179d5c25cc855ce7077596e51f26744a30 -> f8eb5d48e5810949cb1a8c0b7b5ce119cfbb0bb03bb4361f2a0c6ce6b038cda6
+    NativeAdrenoVm.cpp      20a64d996dc2b11747c3fea2a268b03a8ed313667fd378a2476aff7dcb25b263 -> d671ef7521e99e4e89a0f44b0d14f738a8b8ddb3f913d45ac58a3049081aaf77
+      2026-11-12: the table's range capacity 524288 (NativeAdrenoVmMaxSpans, twice upstream's: WindowServer's BoMap answered
+      NoResources when the 262144 ran out, run attend4), and why a map was refused (NativeAdrenoVmWhy, lastRefusal: the records told
+      apart from the ranges, the render server's reserves, the aperture, a reserved window, an overlap, the pages, an alias), recorded
+      through VM_REFUSE, which upstream builds expand to the status alone.
+    NativeAdrenoGpuContext.cpp b7edcf828acd90deb280b8f31e410f8b9b70683bdb1c2d2e151378bb50fd8ae0 -> 1e800b309b01022178506cdcbaef402c4eb84d46806159cadacde31967300c96
+      2026-11-12: the shared VM attached with NativeAdrenoVmMaxSpans ranges.
+    NativeAdrenoUserClient.h ca1be816d370d80a8b779aec209019bc86518b59917111a7c78445365f5f8fe0 -> 8ffbd6a9ee5ba88aa58e0e285b5a65b2f5123a7ea0004f04876e84b468040ecf
+    NativeAdrenoUserClient.cpp e64292502b73086ae8a0e460c4a9f32014b0907fe8435e54c1c5c44c172b650d -> 6ca8552b9c304271514c48ed700c2afcf766c026d6a417886a0cb73ab683c534
+      2026-11-12: why the last BoMap was refused (NativeAdrenoMapWhy, lastMapRefusal: the request's fields, the handle, already mapped,
+      outside the window with its figures, the scanout read-only, or the VM's reason) through MAP_REFUSE (upstream builds: the status
+      alone), and the live mappings' count, ranges and bytes (mapUsage) for the address-space lines. 2026-11-12: the per-object limit
+      is the connection's GPU window (maxObjectBytes, at most NativeAdrenoMemoryMaxBytes: Query's max_bo_bytes and BoAlloc's and
+      BoImport's check; upstream 256 MiB whatever the window: the login window's 4096x2160 video frames and Metal's 16384x16384
+      textures were refused below every real limit), and why the last BoAlloc or BoImport was refused (NativeAdrenoAllocWhy,
+      lastAllocRefusal: the request, the limit with the window, the object slots, the pool's room and XNU's answer, the import's stage)
+      through ALLOC_REFUSE (upstream builds: the status alone); a pooled BO's refusal reads the pool under the lock its release holds.
+      2026-11-12 (desk-dev): allocatePooled is told when the request asked for one span; the live objects by size class
+      (NativeAdrenoSizeUsage: own BOs below 1 MiB, 1-16, 16-64, 64 MiB and more, imports; sizeUsage) for the va/sizes lines.
+    NativeAdrenoMapLines.h  (new)                                                            -> 294bf0f029bd7a473131a56ea6d076ddcadad02297c098d2c4dc854a5fb9d003
+      2026-11-12, MIT, this repository's: the BoMap refusal line and the address-space lines as pure functions; the BoAlloc and
+      BoImport refusal line (NativeAdrenoAllocRefusalLine).
+      2026-11-12 (desk-dev): a connection's live objects by size (NativeAdrenoVaSizesLine).
+    tests/test_vm.cpp       d81e652885397fbbd091f939e601c42afa4a5655d39ab21bd66fb1253ce446cd -> fc2c707d2ed7bb85b06b04466cd6f30b95c873165f933eac4e48db403130a8b0
+    tests/test_userclient.cpp 882247d5763651ac02c1ae26f676d2ffcc3457f28ee6bc1411998b16072bea54 -> bc34fadedebb630dce16a92b110574d71db11e733fb7463af391b19d4e2bf6e9
+    tests/test_memory.cpp   88303705f4af24de2a10528f1a7ac7e4b3cae304f3f90448ea18824ebb2ed6f9 -> 3d2146debb6f47cc19f600161c899ba4df852ebfdac6c46bacdaf4ef26afd9f7
+    tests/test_client.cpp   a2d6eaad86f785e16dc42d367c9ffcf04640ca9a5b7d873603e253df2b596618 -> 21d4cecff1c8fde68dfbbcceced13b7365ceff72f8e69ae5288da8234d63bfa9
+    tests/test_vamap.cpp    (new)                                                            -> a28424f4be27e15ea767febcd3c11f1bcfde8d9347b8b0d92e824bbd5ea5933b
+    tests/hostsim/host_gpu_service.cpp 10a70158b87ef0c1b65de905970ad43475dcb941a3e233c20c9215520b4b3713 -> 4815bea8d8f65610b85844eadf55731b0effd0f0b41528848b49dc229c312228
+    tests/hostsim/deferred_bo.cpp 4e9c181dfdeb25f18993332ef075218d1ffd424b0403b1de6918474f0f46eda4 -> c5df91a99f9be055af76a80e75680d2d1f6683bd9963791ffbcdc64ab258789c
+      2026-11-12: test_vm (ADRENO830_MACOS) the refusal reasons and the 524288-range capacity; test_userclient runs whole in the
+      ADRENO830_MACOS pass (iPadOS's lists and upstream's 16 GiB layout left out there) with the BoMap refusal records and mapping
+      figures; test_vamap (new) the macOS window table and the lines; hostsim HOSTSIM_SLOT_REOPEN (the device's connection in another
+      slot than the probe's, for tooling/metal/check-turnip-a830-host.py's reslot run of Turnip 0006). 2026-11-12, the per-object
+      limit (ADRENO830_MACOS pass): test_userclient Query's limit with and without a window, a BO and an import past the window
+      refused with the limit and the window in the reason, a 288 MiB BO made, every BoAlloc request refusal's reason and a failed
+      allocation's pool figures; test_vamap the BoAlloc and BoImport refusal lines for every reason within the ring's line; test_memory
+      and test_client the bound as NativeAdrenoMemoryMaxBytes and Query's limit; hostsim HOSTSIM_VA=16 (the 16 GiB aperture and its
+      window table), HOSTSIM_POOL_MIB (a BO pool) and the figures the plugin's host checks read (host_gpu_object_limit,
+      host_gpu_window_bytes, host_gpu_alloc_bytes/_largest, host_gpu_import_largest, host_gpu_vm_spans, host_gpu_pool_used_mib).
+      2026-11-12 (desk-dev): test_memory (ADRENO830_MACOS) a BO cut from several free extents (spans in order, zeroed by span,
+      write-combined by flag, every piece given back and merged), a one-span request not cut, more than is free refused with nothing
+      taken, 64 pieces made and 65 refused; test_vamap the va/sizes line and the failure counts per process; test_userclient the size
+      classes; deferred_bo's no-memory and idle-trim modes for Turnip 0009 (tooling/metal/check-turnip-a830-host.py).
+      2026-11-12: test_memory (ADRENO830_MACOS) the best-effort pool from 2048 MiB asks 1024 first and nothing of 2 GiB or more,
+      reservePool and a contiguous BO of 2 GiB refused unasked, 2 GiB less a page asked, a scattered 2 GiB BO still asked.
+  Not compiled into the kext: NativeAdrenoAccelerator.cpp (the iPadOS IOAcceleratorES class), NativeAdrenoClient.cpp and
+  NativeAdrenoBoard.cpp (host-only), tests/ and scripts/ (host tools). The source lists are those of scripts/build-adreno830.py.
+  NativeAdrenoABI.h preserves the v2 wire layout. The optional GPU-private tier adds a Query flag and a value for
+  BoAlloc's existing contiguous field.
+
+ArmSmmu4K (github.com/UniXNU/ArmSmmu4K), 3ba92451bd44bb742d11758fbfcd3a446ecad685, MIT (kits/ArmSmmu4K/LICENSE, sha256
+7a730b868c1ff986cdfc210a7b140ab4e0a31bf7db1d15db901427973efaa70f). The revision Adreno830 1a13210 was built and tested against
+(its docs/PROGRESS.md: "ArmSmmu4K 3ba9245"); the local checkout's 83969cd (UniXNU's catalog pin) has a newer, incompatible
+ArmSmmu4KLiveArena (per-page table allocation) and the archive's 4d0d659 lacks ArmSmmu4KLiveMapContextBatchExclusive. Taken from
+GitHub's archive of that commit: the 8 sources and 8 headers, README.md and LICENSE unchanged; the kit's own tests left out.
+
+AdrenoPM4 (github.com/UniXNU/AdrenoPM4; local unixnu-research/AdrenoPM4), main 282606b528b2595bc4274ea7490b62b323f35a5f, MIT
+(kits/AdrenoPM4/LICENSE, sha256 199298ccf9aba4cfe9d364199ff19b9d0688b07d83b770b313cf80a6a3924c69): AdrenoPM4.c/.h (the PM4 packet
+encoder the ring uses), README.md and LICENSE unchanged; the A740 command helpers and tests left out.
+
+UniXNU-Pagani_SM8750 (github.com/Shad0w23333/UniXNU-Pagani_SM8750), 25b110978fec628cc29bf5bd1b5b5ce830156bfd (unixnu.lock),
+BSD-2-Clause-Patent (sha256 5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b), the 13T's GPU board:
+  package/PaganiGpuBoard.cpp (bd3ae49476ab8b1775f3c7b35f84478a90880cd382ac89ce6890d47aed21bc72) -> board/PianoA830Board.cpp.
+    Kept: fillBoard (every field, the slot/bank policy, ACTLR 0x303, highest bank bit 16), the firmware pins. The pool's default:
+    a quarter of the RAM in 256 MiB steps, 512..2048 MiB (piano_a830_pool_default, PianoA830.h; 2048 on piano), not the 13T's 512.
+    Changed: PIANO_GPU_* inputs; piano-* boot arguments through the getter (the driver's knob table untouched); piano-gpu=1 forces
+    stop=0 (S0 only), piano-gpu=2 defaults the status page to 2; the SoC id from SMEM when it is one of the DT's SoCs; started from
+    the kext's thread instead of Stage7Probe (no async knob).
+  scripts/prepare-pagani-gpu-inputs.py (8adf18e9fd404a6d8a72ef0f23c5b1342ae59e66db65a8109ee95cb52c4e895b)
+    -> tooling/k27/gen-piano-gpu-inputs.py: the FDT reader, the KGSL level-bin extraction, the JSON pin of the runtime values and the
+    header layout; (A) from piano's boot DT instead of the 13T's DTS, (B) from piano's live DT, a cross-check of both, --compare.
+  scripts/build-pagani-gpu.py (c63b3b5eb38d38476ab0781e68b85e8f9016ac24c66cd4f040073dd5583050a4)
+    -> tooling/k27/stage-piano-gpu-firmware.py: pinned, page-aligned .incbin images, the pins header; sizes as literals.
+
+macOS-DroidVM (github.com/Droid-VM/macOS-DroidVM) 11ac316 (branch el1/native-variant),
+BSD-2-Clause-Patent (SPDX headers): overlay/kext/DroidVMGpuKext.cpp (b312016ace4de3a69209626690234ca20ab3e25678b2a7ace1d1234b2109317b)
+and overlay/kext/DroidVMGpu.json (46b6274795be70cf55601616361b801edc8b58b7a9990104408e850e588ce7e7): the AGXAccelerator class (an
+IOAccelerator subclass carrying MetalPluginName/MetalPluginClassName, the logged property reads and opens) and its personality and
+vtable check, in board/PianoA830.cpp and tooling/k27/kext/PianoA830.json. Removed: the starter class, the virtio-gpu hooks and the
+weak NativeAdreno 805c7e4 stubs. The source kext is not linked (the native kext rule, docs/PROJECT-MAP.md rule 8).
+
+This repository's own, not from upstream: board/ (BSD-2-Clause-Patent, but for the derived files above), abi/NativeAdrenoABI.h (a
+wrapper that includes Adreno830's v2 header unchanged and adds the one v1 name Turnip's darwin KMD uses; MIT like the header it
+wraps) and abi/abi_handshake.cpp (BSD-2-Clause-Patent; the KMD's call sequence, run on Adreno830's tests/hostsim by
+tooling/k27/check-a830-abi-host.py).
+
+Data (facts, not code):
+  piano's boot DT out/inputs/piano-boot.dtb (sha256 50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840, the DT ABL
+  hands Ubuntu's mainline kernel) and piano's live stock DT unixnu-research/Unixnu-SM8750-Piano/inputs/piano-live.dtb (sha256
+  ed6e1a3c663fda03e833297170542ad6916791999fc685a6597672a2535ce76b): board/PianoGpuInputs.h and board/piano-gpu-inputs.json.
+  The firmware identities of xiaomipad-8pro-mainline firmware/piano-gpu.json (OS3.0.303.0.WPYCNXM): board/piano-gpu-firmware.json.
+  The firmware itself is never in this repository (embedded at build time from the ignored out/native-kexts/PianoA830/firmware).
+
+Specification only (never copied): Linux drm/msm, KGSL, clk/qcom, soc/qcom llcc-qcom (GPL-2.0; llcc-qcom for the LLCC v6 slice
+layout and ISLAND1's entry behind board/PianoLlccIsland.h, the facts in docs/ubuntu-history/kernel.md §2.2). Adreno830's A830Regs.h
+and the generated A830HwInit.h are register facts as upstream ships them; nothing was added from GPL sources.

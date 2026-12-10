@@ -8,6 +8,7 @@
  * the UART, its speed and the controller's bring-up stay with the board's worker, so the line settings a client sets here are
  * recorded and answered, not applied. */
 #include "qbt_transport.h"
+#include "Sm8750BtTtyState.h"
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/conf.h>
@@ -280,18 +281,14 @@ static int bt_tty_close(dev_t dev __unused,int flags __unused,int devtype __unus
 /* Called with the lock held. 0 while I/O may go on, EAGAIN while the controller starts. */
 static int bt_tty_io_status(void)
 {
-    if(!bt_tty.open || bt_tty.closing) return ENXIO;
-    return bt_tty.boot<0?EAGAIN:bt_tty.boot?EIO:0;
+    return sm8750_bt_tty_io_status(bt_tty.open,bt_tty.closing,bt_tty.boot);
 }
 static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
 {
     uint8_t chunk[512];
     int error=0;
     lck_mtx_lock(&bt_tty_lock);
-    while(!bt_tty.rx_len) {
-        error=bt_tty_io_status();
-        if(error && error!=EAGAIN) break;
-        if(ioflag&IO_NDELAY){error=EAGAIN;break;}
+    while(sm8750_bt_tty_read_step(bt_tty.open,bt_tty.closing,bt_tty.boot,(ioflag&IO_NDELAY)!=0,bt_tty.rx_len,&error)==SM8750_BT_TTY_BLOCK) {
         error=msleep(&bt_tty.rx_len,&bt_tty_lock,PZERO|PCATCH,"btread",NULL);
         if(error) break;
     }
@@ -319,8 +316,8 @@ static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
         uint32_t n=(uint32_t)MIN((user_ssize_t)sizeof(chunk),uio_resid(uio));
         lck_mtx_lock(&bt_tty_lock);
         /* Whole chunks only, so a failed wait leaves the client's data untouched. */
-        while(!(error=bt_tty_io_status()) && n>BT_TTY_FIFO-bt_tty.tx_len) {
-            if(ioflag&IO_NDELAY){error=EAGAIN;break;}
+        while(sm8750_bt_tty_write_step(bt_tty.open,bt_tty.closing,bt_tty.boot,(ioflag&IO_NDELAY)!=0,
+                                       n,bt_tty.tx_len,BT_TTY_FIFO,&error)==SM8750_BT_TTY_BLOCK) {
             error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btwrite",NULL);
             if(error) break;
         }
@@ -329,7 +326,11 @@ static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
         error=uiomove((char *)chunk,(int)n,uio);
         if(error) break;
         lck_mtx_lock(&bt_tty_lock);
-        error=bt_tty_io_status();
+        while(bt_tty_io_status()==EAGAIN && !(ioflag&IO_NDELAY)) {
+            error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btwrite",NULL);
+            if(error) break;
+        }
+        if(!error) error=bt_tty_io_status();
         /* This device has one writer (the daemon's HCI thread); another writer that took the room is reported, not interleaved. */
         if(!error && n>BT_TTY_FIFO-bt_tty.tx_len) error=EIO;
         if(!error) {
@@ -345,13 +346,15 @@ static int bt_tty_select(dev_t dev __unused,int which,void *wql,struct proc *p)
 {
     int ready=0;
     lck_mtx_lock(&bt_tty_lock);
-    int status=bt_tty_io_status();
-    if(which==FREAD) {
-        if(bt_tty.rx_len || (status && status!=EAGAIN)) ready=1;
-        else {bt_tty.rsel_used=true;selrecord(p,&bt_tty.rsel,wql);}
-    } else if(which==FWRITE) {
-        if(bt_tty.tx_len<BT_TTY_FIFO || (status && status!=EAGAIN)) ready=1;
-        else {bt_tty.wsel_used=true;selrecord(p,&bt_tty.wsel,wql);}
+    if(which==FREAD || which==FWRITE) {
+        const bool is_write=(which==FWRITE);
+        if(sm8750_bt_tty_select_ready(bt_tty.open,bt_tty.closing,bt_tty.boot,is_write,bt_tty.rx_len,bt_tty.tx_len,BT_TTY_FIFO)) {
+            ready=1;
+        } else if(is_write) {
+            bt_tty.wsel_used=true;selrecord(p,&bt_tty.wsel,wql);
+        } else {
+            bt_tty.rsel_used=true;selrecord(p,&bt_tty.rsel,wql);
+        }
     }
     lck_mtx_unlock(&bt_tty_lock);
     return ready;

@@ -4,11 +4,11 @@ from pathlib import Path
 import subprocess
 import sys
 
-from submit_frontend import between, pinned_frontend
+from submit_frontend import between, frontend_source
 
 
-build, out, sdk = map(Path, sys.argv[1:])
-frontend = pinned_frontend(build, out)
+out, sdk = map(Path, sys.argv[1:])
+frontend = frontend_source()
 texture = between(frontend, '@implementation NBTexture {', '\n@end')
 program = out / 'texture-hazard.mm'
 program.write_text('''

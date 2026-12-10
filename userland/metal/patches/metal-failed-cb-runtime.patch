@@ -1,44 +1,19 @@
-SPDX-License-Identifier: MIT
+SPDX-License-Identifier: MIT OR Apache-2.0
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 1bcbbfaa tooling/metal/turnip-a830/runtime-failed-command-buffer-signals.patch
 
-Add runtime EventRef::signal_after_command_failure helper to metal2vulkan
-for command buffers that fail locally or finish with error status.
+Advance encoded EventRef timelines cleanly when a command buffer fails
+locally or ends with an error status, without calling Vulkan.
 
-diff --git a/patches/metal2vulkan-macos/0013-failed-command-buffer-signals.patch b/patches/metal2vulkan-macos/0013-failed-command-buffer-signals.patch
-new file mode 100644
-index 0000000..a99fd27
---- /dev/null
-+++ b/patches/metal2vulkan-macos/0013-failed-command-buffer-signals.patch
-@@ -0,0 +1,19 @@
-+SPDX-License-Identifier: MIT OR Apache-2.0
-+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 1bcbbfaa tooling/metal/turnip-a830/runtime-failed-command-buffer-signals.patch
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+index 8ca44c4..a23e862 100644
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -119,2 +119,8 @@ impl EventRef<'_> {
+     }
 +
-+Advance encoded EventRef timelines cleanly when a command buffer fails
-+locally or ends with an error status, without calling Vulkan.
-+
-+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
-+index 8ca44c4..a23e862 100644
-+--- a/crates/metal2vulkan-runtime/src/event.rs
-++++ b/crates/metal2vulkan-runtime/src/event.rs
-+@@ -119,2 +119,8 @@ impl EventRef<'_> {
-+     }
-++
-++    /// Advance the event timeline to at least `value` when a command buffer that
-++    /// encoded this signal fails locally or finishes with an error.
-++    pub fn signal_after_command_failure(&self, value: u64) {
-++        self.shared().set(value);
-++    }
-+ }
-diff --git a/scripts/build-metal-bridge-macos.py b/scripts/build-metal-bridge-macos.py
-index 448aa6b..cd677a5 100644
---- a/scripts/build-metal-bridge-macos.py
-+++ b/scripts/build-metal-bridge-macos.py
-@@ -51,6 +51,8 @@ PATCHES = (_MAIN[-1:] or sorted((NATIVE / 'bridge/patches').glob('*.patch'))) +
-     ROOT / 'patches/metal2vulkan-macos/0011-consumer-worker-start.patch',
-     # Per-command-buffer Scheduled == submitted option on metal2vulkan 46e7cc96
-     ROOT / 'patches/metal2vulkan-macos/0012-scheduled-on-submit.patch',
-+    # Raise encoded event timelines after command-buffer failure
-+    ROOT / 'patches/metal2vulkan-macos/0013-failed-command-buffer-signals.patch',
- ]
- pin = '46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71'
- if _MAIN and not PATCHES[0].stem.endswith(pin[:8]):
++    /// Advance the event timeline to at least `value` when a command buffer that
++    /// encoded this signal fails locally or finishes with an error.
++    pub fn signal_after_command_failure(&self, value: u64) {
++        self.shared().set(value);
++    }
+ }

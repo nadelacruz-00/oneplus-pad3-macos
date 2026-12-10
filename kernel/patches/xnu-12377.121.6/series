@@ -129,3 +129,7 @@ local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch
 local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch
 local/vfs-enable-CONFIG_VOLFS-and-traverse-union-mounts-in-volfs.patch
 local/libkern-support-signed-macos-block-descriptors.patch
+local/arm64-record-how-the-last-session-ended-in-a-PMIC-SDAM-byte.patch
+local/arm64-add-a-boot-argument-armed-panic-test-sysctl.patch
+local/arm64-keep-the-panic-string-and-the-console-before-it-across.patch
+local/vfs-keep-the-SystemOS-and-Data-mounts-until-shutdown.patch

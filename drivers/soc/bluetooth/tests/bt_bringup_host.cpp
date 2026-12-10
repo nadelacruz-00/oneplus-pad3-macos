@@ -603,6 +603,36 @@ static void testWifiFirst()
   CHECK(c.rails.txs == 0 && c.pmicWrites.empty() && c.pmuOwner == PianoWcnTagWifi);
 }
 
+static void testUartSuspendResume()
+{
+  Board b;
+  CHECK(piano_wcn_rails_get(&b.wifi, PIANO_WCN_WLAN) == PianoWcnOk && b.rails.txs == 6);
+  const Hw hw = hwFor(b);
+  const Options o = options(4);
+  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  const size_t pmicBefore = b.pmicWrites.size();
+  const unsigned railsTxsBefore = b.rails.txs;
+  const unsigned resetsBefore = b.chip.resets;
+
+  // Wi-Fi drops its rail owner bit for sleep; Bluetooth parks only the UART and keeps rails + BT_EN alive.
+  CHECK(piano_wcn_rails_put(&b.wifi, PIANO_WCN_WLAN) == PIANO_WCN_BT);
+  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(b.rails.allOn() && b.powered && b.pmicWrites.size() == pmicBefore && b.rails.txs == railsTxsBefore);
+
+  // Wake: Wi-Fi verifies rails, Bluetooth restores UART at 3.2 Mbps with 0 rail txs and 0 PMIC writes.
+  CHECK(piano_wcn_rails_get(&b.wifi, PIANO_WCN_WLAN) == PianoWcnOk);
+  b.se.clear();
+  CHECK(uartResume(gB, hw, o) == kBtOk);
+  CHECK(b.unclocked == 0 && b.hostBaud() == 3200000 && b.pmicWrites.size() == pmicBefore);
+  CHECK(b.rails.txs == railsTxsBefore && b.chip.resets == resetsBefore);
+  uint8_t cmd[4];
+  const size_t cmdLen = cmdPlain(cmd, sizeof cmd, kOpReadLocalVersion);
+  CHECK(cmdLen == 4 && portSend(gB.port, cmd, cmdLen, 500) == kBtOk && b.chip.junk == 0);
+  uint8_t ev[32];
+  CHECK(portEvent(gB.port, ev, sizeof ev, 200) > 0 && ev[0] == kEvCommandComplete);
+  safeOff(gB, hw, o);
+}
+
 static void testFaults()
 {
   struct Case {
@@ -810,6 +840,7 @@ int main()
   testSuccess(true);
   testLevels();
   testWifiFirst();
+  testUartSuspendResume();
   testFaults();
   testRsc();
   testRawBackpressure();

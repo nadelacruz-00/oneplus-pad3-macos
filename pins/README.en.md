@@ -17,15 +17,12 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [keyboard.lock.toml](keyboard.lock.toml)
 - [keystore.lock.toml](keystore.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
-- [power.lock.toml](power.lock.toml)
 - [sensors.lock.toml](sensors.lock.toml)
-- [software-aes.lock.toml](software-aes.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
-- [usb-host.lock.toml](usb-host.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 - [wifi.lock.toml](wifi.lock.toml)
 
-The builder pinned in kernel-build.lock.toml supplies its own locks for NativeMetal, metal2vulkan, Rust and build dependencies. Follow that fixed builder and its lockfiles; do not maintain a second copy of those pins.
+The builder pinned in kernel-build.lock.toml supplies its own locks for metal2vulkan, Rust and build dependencies. Follow that fixed builder and its lockfiles; do not maintain a second copy of those pins.
 
 stock-license-status.lock.toml lists every bundled stock member, including the panel brightness XML, with its redistribution status. Unknown permission is not a license grant.
 

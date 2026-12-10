@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Stage the pinned WCN7860 sources, build the macOS services and installable Data overlay."""
+"""Stage the pinned WCN7860 userland sources, build the macOS services and installable Data overlay."""
 import hashlib
 import json
 import os
@@ -28,19 +28,17 @@ def source(output, inputs, checkout):
     return tree
 
 
-def stage(output, tree, kernel):
+def stage(output, tree):
     work = output / 'wifi'
     work.mkdir(exist_ok=True)
-    destination = work / ('kernel-source' if kernel else 'user-source')
-    patches = [KEXT / 'erhai-wifi.patch', KEXT / 'wifi-sleep-pcie-gdsc.patch'] if kernel else [SERVICES / 'erhai-interface.patch']
+    destination = work / 'user-source'
+    patches = [SERVICES / 'erhai-interface.patch']
     version = LOCK['source']['commit'] + ''.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in patches)
     stamp = destination / '.source-version'
     if stamp.is_file() and stamp.read_text() == version:
         return destination
-    paths = ['package/PianoWifi', 'package/include']
-    if not kernel:
-        paths.extend(['tooling/native/' + n for n in BIN[1:]])
-        paths.append('tooling/userland/piano-airportd-kick')
+    paths = ['package/PianoWifi', 'package/include', *('tooling/native/' + n for n in BIN[1:]),
+             'tooling/userland/piano-airportd-kick']
     with tempfile.TemporaryDirectory(dir=work) as temp:
         root = Path(temp) / 'source'
         root.mkdir()
@@ -65,8 +63,10 @@ def board():
 def kext_version():
     digest = hashlib.sha256()
     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
-    for path in [PROJECT / 'pins/wifi.lock.toml', PROJECT / 'tools/build-support/wifi-kexts.py',
-                 *sorted(p for p in KEXT.iterdir() if p.is_file() and p.suffix != '.license')]:
+    shared = PROJECT / 'drivers/soc/power/include'
+    for path in [PROJECT / 'tools/build-support/wifi-kexts.py',
+                 *sorted(p for p in KEXT.rglob('*') if p.is_file() and 'tests' not in p.relative_to(KEXT).parts),
+                 *sorted(p for p in shared.rglob('*') if p.is_file() and 'tests' not in p.relative_to(shared).parts)]:
         digest.update(path.relative_to(PROJECT).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     digest.update(json.dumps(board(), sort_keys=True).encode())
     return digest.hexdigest()
@@ -172,13 +172,13 @@ def artifacts(output, inputs, build):
         pc['evict'](cache_root, 'wifi-user', key)
     shutil.rmtree(root, ignore_errors=True)
     tree = source(output, inputs, build['checkout'])
-    stage(output, tree, False)
+    stage(output, tree)
     sdk_pin = build['PIN']['mac_sdk']
     sdk = (inputs / sdk_pin['directory']).resolve()
     if not sdk.is_dir() or build['digest'](sdk / 'SDKSettings.json') != sdk_pin['settings_sha256']:
         raise ValueError(f'Supply the pinned macOS SDK at {sdk}')
     image = build['container_image'](inputs, work)
-    jobs = str(max(1, int(os.environ.get('ERHAI_BUILD_JOBS') or os.cpu_count() or 8)))
+    jobs = build['build_jobs']()
     subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none',
                     '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
                     '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',

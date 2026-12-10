@@ -613,7 +613,7 @@ index c54a57a..6df1e8f 100644
    }
  }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index e3e4619..a950272 100644
+index e3e4619..fd3fc80 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
 @@ -12,6 +12,7 @@
@@ -624,7 +624,32 @@ index e3e4619..a950272 100644
  
  #define TICK_MS             100
  #define DEFAULT_ROTATE_SEC  2
-@@ -27,33 +28,34 @@
+@@ -20,6 +21,24 @@
+ #define SCAN_SUSPEND  0x0102
+ #endif
+ 
++//
++// Every menu, submenu and dialog waits for input here and nowhere else, so none
++// can sit idle without feeding the Gunyah watchdog (30 s bark, 32 s bite; Linux
++// drivers/watchdog/gunyah_wdt.c). Events[0] is the caller's periodic TICK_MS
++// timer, which bounds each wait.
++//
++STATIC
++EFI_STATUS
++MenuWait (
++  IN  UINTN      EventCount,
++  IN  EFI_EVENT  *Events,
++  OUT UINTN      *Signaled
++  )
++{
++  ErhaiMenuWatchdogKick ();
++  return gBS->WaitForEvent (EventCount, Events, Signaled);
++}
++
+ //
+ // Physical input = a SimpleTextIn instance that sits on a device path; the
+ // ConSplitter's virtual handle has none.
+@@ -27,33 +46,34 @@
  STATIC
  UINTN
  CountInputDevices (
@@ -675,7 +700,7 @@ index e3e4619..a950272 100644
    return Physical;
  }
  
-@@ -62,20 +64,36 @@ VOID
+@@ -62,20 +82,36 @@ VOID
  DrawCountdown (
    IN UNIXNU_UI      *Ui,
    IN UNIXNU_CONFIG  *Config,
@@ -721,7 +746,7 @@ index e3e4619..a950272 100644
    } else {
      UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
    }
-@@ -83,40 +101,103 @@ DrawCountdown (
+@@ -83,40 +119,100 @@ DrawCountdown (
    UniXNUUiDrawStatus (Ui, 0, Line);
  }
  
@@ -762,7 +787,6 @@ index e3e4619..a950272 100644
    UINTN          Index;
    BOOLEAN        HasInput;
    BOOLEAN        UserActive;
-+  BOOLEAN        FeedWatchdog;
 +  BOOLEAN        CountdownTerminal;
 +  UINTN          CountdownTarget;
 +  UINTN          AutoIndex;
@@ -771,7 +795,6 @@ index e3e4619..a950272 100644
 +  UINTN          IdleLimitMs;
    UINTN          RotateMs;
    UINTN          RotateAccum;
-+  UINTN          WatchdogTicks;
    INTN           LastShownSecond;
    UINTN          Count;
  
@@ -792,7 +815,6 @@ index e3e4619..a950272 100644
 +  KeyEvent          = 0;
 +  TouchDown         = FALSE;
 +  HasInput          = (CountInputDevices (Picker) > 0);
-+  FeedWatchdog      = TRUE;
 +  CountdownTarget   = Config->DefaultIndex;
 +  CountdownTerminal = FALSE;
 +  IdleLimitMs       = ((Config->FallbackTimeout > 0) ? Config->FallbackTimeout : 1) * 1000;
@@ -845,7 +867,7 @@ index e3e4619..a950272 100644
    }
  
    RotateMs = Config->RotateSeconds * 1000;
-@@ -124,17 +205,23 @@ UniXNUMenuRun (
+@@ -124,17 +220,23 @@ UniXNUMenuRun (
      RotateMs = DEFAULT_ROTATE_SEC * 1000;
    }
  
@@ -876,17 +898,15 @@ index e3e4619..a950272 100644
    if (Ui->Notice[0] != L'\0') {
      UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
    }
-@@ -149,32 +236,49 @@ UniXNUMenuRun (
+@@ -149,23 +251,35 @@ UniXNUMenuRun (
      (UINT32)RotateMs
      );
  
 -  if (RemainingMs == 0) {
 -    UniXNULog ("menu: timeout 0, booting default");
 -    return Config->DefaultIndex;
-+  if (FeedWatchdog) {
-+    ErhaiMenuWatchdogKick ();
-   }
- 
+-  }
+-
    Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
    if (EFI_ERROR (Status)) {
 +    if (IsTools) {
@@ -920,9 +940,7 @@ index e3e4619..a950272 100644
  
    UserActive      = FALSE;
    RotateAccum     = 0;
-+  WatchdogTicks   = 0;
-   LastShownSecond = -2;
-   for ( ; ;) {
+@@ -174,11 +288,11 @@ UniXNUMenuRun (
      INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
  
      if (Second != LastShownSecond) {
@@ -931,19 +949,12 @@ index e3e4619..a950272 100644
        LastShownSecond = Second;
      }
  
-@@ -185,13 +289,59 @@ UniXNUMenuRun (
- 
-     Previous = Selected;
-     if (Signaled == 0) {
-+      if (FeedWatchdog) {
-+        // Feed the 30 s bark / 32 s bite Gunyah watchdog (drivers/watchdog/gunyah_wdt.c) every 5 s.
-+        WatchdogTicks++;
-+        if (WatchdogTicks >= 50) {
-+          WatchdogTicks = 0;
-+          ErhaiMenuWatchdogKick ();
-+        }
-+      }
-+
+-    Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
++    Status = MenuWait (EventCount, Events, &Signaled);
+     if (EFI_ERROR (Status)) {
+       break;
+     }
+@@ -188,10 +302,47 @@ UniXNUMenuRun (
        if (RemainingMs > 0) {
          RemainingMs -= TICK_MS;
          if (RemainingMs <= 0) {
@@ -993,7 +1004,7 @@ index e3e4619..a950272 100644
        }
  
        if (!UserActive && (RotateMs > 0) && (Count > 1)) {
-@@ -201,29 +351,66 @@ UniXNUMenuRun (
+@@ -201,29 +352,66 @@ UniXNUMenuRun (
            Selected    = (Selected + 1) % Count;
          }
        }
@@ -1069,7 +1080,7 @@ index e3e4619..a950272 100644
        } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
          Selected = Key.UnicodeChar - L'1';
          UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
-@@ -231,6 +418,11 @@ UniXNUMenuRun (
+@@ -231,6 +419,11 @@ UniXNUMenuRun (
        } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
                   (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
        {
@@ -1081,7 +1092,7 @@ index e3e4619..a950272 100644
          UniXNULog ("menu: enter, booting %u", (UINT32)Selected);
          break;
        }
-@@ -244,9 +436,22 @@ UniXNUMenuRun (
+@@ -244,9 +437,22 @@ UniXNUMenuRun (
  
    gBS->SetTimer (Timer, TimerCancel, 0);
    gBS->CloseEvent (Timer);
@@ -1104,7 +1115,7 @@ index e3e4619..a950272 100644
  //
  // The Tools submenu reuses the ordinary menu loop against a temporary config
  // whose entries are the installed menu plugins plus a leading Back entry. The
-@@ -365,7 +570,7 @@ UniXNUMenuRunTools (
+@@ -365,7 +571,7 @@ UniXNUMenuRunTools (
    CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
    Ui->Notice[0] = L'\0';
    for ( ; ;) {
@@ -1113,7 +1124,7 @@ index e3e4619..a950272 100644
      if ((Selected == 0) || (Selected > PluginCount)) {
        break;
      }
-@@ -403,19 +608,39 @@ Done:
+@@ -403,19 +609,39 @@ Done:
  
  BOOLEAN
  UniXNUMenuConfirm (
@@ -1164,7 +1175,7 @@ index e3e4619..a950272 100644
      UniXNULog ("menu: confirmation needs an input device, cancelled");
      return FALSE;
    }
-@@ -428,39 +653,121 @@ UniXNUMenuConfirm (
+@@ -428,39 +654,121 @@ UniXNUMenuConfirm (
  
    UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
    UniXNUUiDrawStatus (Ui, 0, Line);
@@ -1191,8 +1202,8 @@ index e3e4619..a950272 100644
 +    if (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
 +      TouchDown = (Drain.ActiveButtons & EFI_ABSP_TouchActive) != 0;
 +    }
-+  }
-+
+   }
+ 
 +  Timer  = NULL;
 +  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
 +  if (EFI_ERROR (Status)) {
@@ -1211,7 +1222,7 @@ index e3e4619..a950272 100644
 +  if (gST->ConIn != NULL) {
 +    KeyEvent             = EventCount;
 +    Events[EventCount++] = gST->ConIn->WaitForKey;
-   }
++  }
 +  if (Touch != NULL) {
 +    TouchEvent           = EventCount;
 +    Events[EventCount++] = Touch->WaitForInput;
@@ -1220,7 +1231,7 @@ index e3e4619..a950272 100644
 +  IdleMs      = 0;
 +  Confirmed   = FALSE;
 +  NeedsRedraw = TRUE;
- 
++
    for ( ; ;) {
 -    if (Items > 0) {
 -      UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? L"Cancel" : Entry->ConfirmTitles[Shown]);
@@ -1240,20 +1251,20 @@ index e3e4619..a950272 100644
  
 -    if (EFI_ERROR (gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index))) {
 -      return FALSE;
-+    if (EFI_ERROR (gBS->WaitForEvent (EventCount, Events, &Signaled))) {
++    if (EFI_ERROR (MenuWait (EventCount, Events, &Signaled))) {
 +      break;
-+    }
-+
+     }
+ 
+-    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
 +    if (Signaled == 0) {
 +      IdleMs += TICK_MS;
 +      if (IdleMs >= IdleLimitMs) {
 +        UniXNULog ("menu: confirmation timed out, cancelled");
 +        break;
 +      }
-+      continue;
+       continue;
      }
  
--    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
 +    if ((TouchEvent != 0) && (Signaled == TouchEvent)) {
 +      EFI_ABSOLUTE_POINTER_STATE  Pt;
 +      if (EFI_ERROR (Touch->GetState (Touch, &Pt))) {
@@ -1278,9 +1289,9 @@ index e3e4619..a950272 100644
 +        Key.ScanCode = SCAN_ESC;
 +      }
 +    } else if ((KeyEvent == 0) || EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
-       continue;
-     }
- 
++      continue;
++    }
++
 +    IdleMs = 0;
 +
      if (Items > 0) {
@@ -1298,7 +1309,7 @@ index e3e4619..a950272 100644
          continue;
        }
      }
-@@ -468,16 +775,21 @@ UniXNUMenuConfirm (
+@@ -468,16 +776,21 @@ UniXNUMenuConfirm (
      if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
        if (Items > 0) {
          if (Shown + 1 == Items) {

@@ -63,6 +63,12 @@ tuning = [[0x51, 0x0b], [0x53, 0x07], [0x54, 0x04], [0x57, 0x03]]
 sbu_mux = "qcom,wcd9395-usbss"
 sbu_i2c_bus = 3
 sbu_i2c_address = 0x0e
+# PMIC SDAM2 ([boot.stage0] sdam_ppid): the host hand-off's 4-byte trace across a reset (PianoUsbHost HostTrace.h).
+# 0x72..0x75: inside Linux's nvmem window 0x40..0x7f, after the boot-stage marker and before the stock alarm_log at 0x76.
+trace_sdam_offset = 0x72
+# pmk8550 SDAM5 and SDAM6 (0x7400, 0x7500): the PMIC's PON log FIFO, read only (OnePlus sun-pmic-overlay.dtsi and
+# drivers/soc/qcom/pmic-pon-log.c; Gen3 PON has no reason registers, qpnp-power-on.c).
+pon_log_ppids = [0x074, 0x075]
 
 [display.panel]
 model = "CSOT XN242"
@@ -70,6 +76,30 @@ model = "CSOT XN242"
 size_mm = [274, 193]
 # Linux panel-novatek-nt36536.c, csot_xn242_modes: 1696 pixels a DSI link, two links, by 2400.
 active = [3392, 2400]
+# Linux panel-novatek-nt36536.c, csot_xn242_dsc_cfg: DSC 1.2, bits per component, compressed bits per pixel, the slice
+# (width, height) and slices a DSI link, block prediction. The panel's decoder takes these from its own on-commands (the vendor
+# 0x91 block), never from a DCS PPS.
+dsc = { version = [1, 2], bpc = 8, bpp = 8, slice = [848, 20], slices_per_link = 2, block_prediction = true }
+# csot_xn242_on: the DCS writes before sleep-out, in order, in low power on both links (a two-byte write is a short packet with one
+# parameter, a longer one a long packet). The 0x91 write configures the panel's DSC decoder; no DCS PPS or compression-mode packet
+# is ever sent.
+on_commands = [
+  [0xff, 0x20], [0xfb, 0x01], [0x07, 0x46], [0xff, 0xe0], [0xfb, 0x01], [0xbb, 0x00], [0xff, 0x24], [0xfb, 0x01], [0x98, 0x80],
+  [0xff, 0x23], [0xfb, 0x01], [0x89, 0xa4], [0xff, 0xf0], [0xfb, 0x01], [0xe6, 0x02], [0xff, 0x27], [0xfb, 0x01], [0xd0, 0x31],
+  [0xd1, 0x05], [0xde, 0x40], [0xdf, 0x02], [0xff, 0x10], [0xfb, 0x01],
+  [0x3b, 0x03, 0xe8, 0x1a, 0x04, 0x04, 0x00, 0x80, 0x36, 0x36], [0xb3, 0x40], [0xff, 0x10], [0xfb, 0x01], [0x51, 0x07, 0xff],
+  [0x53, 0x2c], [0x55, 0x00], [0xff, 0x23], [0xfb, 0x01], [0x00, 0x60], [0x07, 0x20], [0x08, 0x01], [0x09, 0x5a], [0x11, 0x05],
+  [0x12, 0xa0], [0x13, 0x01], [0x15, 0xea], [0x16, 0x17], [0x0a, 0x8e], [0x0b, 0x8e], [0x0c, 0x8e], [0x0d, 0x00], [0x19, 0x00],
+  [0x1a, 0x04], [0x1b, 0x08], [0x1c, 0x0c], [0x1d, 0x10], [0x1e, 0x14], [0x1f, 0x18], [0x20, 0x1c], [0x21, 0x20], [0x22, 0x24],
+  [0x23, 0x28], [0x24, 0x2c], [0x25, 0x30], [0x26, 0x34], [0x27, 0x38], [0x28, 0x3c], [0x2a, 0x20], [0x2b, 0x20], [0x30, 0xff],
+  [0x31, 0xfd], [0x32, 0xfc], [0x33, 0xfa], [0x34, 0xf8], [0x35, 0xf6], [0x36, 0xf4], [0x37, 0xf2], [0x38, 0xf0], [0x39, 0xee],
+  [0x3a, 0xec], [0x3b, 0xea], [0x3d, 0xe9], [0x3f, 0xe8], [0x40, 0xe7], [0x41, 0xe6], [0x45, 0xff], [0x46, 0xf9], [0x47, 0xf6],
+  [0x48, 0xf2], [0x49, 0xf0], [0x4a, 0xec], [0x4b, 0xe8], [0x4c, 0xe4], [0x4d, 0xe0], [0x4e, 0xde], [0x4f, 0xd9], [0x50, 0xd6],
+  [0x51, 0xd4], [0x52, 0xc2], [0x53, 0xd0], [0x54, 0xcd], [0x58, 0xff], [0x59, 0xf6], [0x5a, 0xf0], [0x5b, 0xeb], [0x5c, 0xe8],
+  [0x5d, 0xe5], [0x5e, 0xe3], [0x5f, 0xe0], [0x60, 0xde], [0x61, 0xda], [0x62, 0xd7], [0x63, 0xd4], [0x64, 0xd2], [0x65, 0xd0],
+  [0x66, 0xcc], [0x67, 0xc8], [0x6e, 0xb3], [0x6f, 0xd0], [0x70, 0x00], [0x71, 0xb3], [0xff, 0x10], [0xfb, 0x01], [0x90, 0x03],
+  [0x91, 0x89, 0xa8, 0x00, 0x14, 0xd2, 0x00, 0x00, 0x00, 0x02, 0x38, 0x00, 0x0b, 0x05, 0x7a, 0x03, 0x37], [0x92, 0x10, 0xe0],
+]
 
 [[display.panel.modes]]
 hz = 120
@@ -80,6 +110,25 @@ vertical = [26, 2, 230]
 hz = 90
 horizontal_per_link = [210, 80, 160]
 vertical = [26, 2, 52]
+
+# Linux sm8750-erhai.dts panel@0 and panel-novatek-nt36536.c csot_xn242_power_on/_power_off/_reset/_on/_off: vddio is L12B (RPMh
+# "ldob12", panel and touch only), the LCD bias OUTP/OUTN of the master KTZ8868 is switched by gpio111 / gpio14 (its bias follows
+# the pins; HWEN and the bias voltages stay as the backlight left them), reset gpio98 is active low and shared with the touch die.
+# Up: vddio, VSP, VSN, each followed by its on_ms; reset deasserted, asserted, deasserted for reset_ms; the on-commands; sleep-out,
+# sleep_out_ms; display-on, display_on_ms. Down: display-off, display_off_ms; sleep-in, sleep_in_ms; reset asserted, VSN off, VSP
+# off, each followed by its off_ms; vddio off.
+[display.panel.power]
+vddio = "ldob12"
+vsp_gpio = 111
+vsn_gpio = 14
+reset_gpio = 98
+on_ms = [2, 8, 10]
+reset_ms = [10, 5, 10]
+off_ms = [2, 8, 15]
+sleep_out_ms = 120
+display_on_ms = 10
+display_off_ms = 10
+sleep_in_ms = 65
 
 [display.hidpi]
 # Built-in Retina scaled modes (percent of the 3392x2400 panel, rounded to integer logical points
@@ -395,6 +444,20 @@ gpio_vol_up_bit = 0x00
 # Linux sm8750-erhai.dts: pmk8550_sdam_2 rtc-offset@bc.
 sdam_offset = 0xbc
 
+[reset]
+# How the last macOS session ended (piano-reset-cause-sdam, osfmk/arm64/piano_reset_cause.h): the high half of the sleep
+# forensics' wake-reason byte, [sleep] sdam_poll_offset + 6 (tools/build passes it), whose low half is the wake reason (0..9).
+# SDAM2 keeps the forensics across every reset. A byte of its own would first need a write, a restart and a read back: 0x7d,
+# zero in every reading, read 00 after a restart that followed a write of 0xa5. On the device (2026-12-10) the boot after a
+# plain restart read 0x10, after a deliberate panic 0x70, after a panic during a restart 0xf0, and Ubuntu read the byte as
+# 0xf6 after the last of those.
+cause_record = true
+# The panic string and the console before it, kept across the reset (piano-panic-record, osfmk/arm64/piano_panic_record.h): 0x1f800
+# bytes from this offset of pins/firmware.lock.toml's ramoops_base, Linux's ramoops dmesg zone 1 (record-size 0x20000) past
+# the 12-byte header Linux rewrites. Linux writes zone 1's data only on a second oops in one boot; the boot chain's own writes
+# stay in the console zone.
+panic_record_offset = 0x20100
+
 [sleep]
 # Linux sm8750-erhai.dts: switch-lid gpio97, pogo_kb_detect gpio96.
 hall_gpio = 97
@@ -403,7 +466,7 @@ hall_active_low = true
 # Off until the open reading is confirmed on the device; then on by default.
 lid_enabled = true
 kbd_gpio = 96
-# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x57 boot mailbox ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count.
+# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x57 boot mailbox ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count (0x6e's high half the reset cause, [reset]), 0x72..0x75 USB host trace ([usb.host]).
 sdam_poll_offset = 0x68
 
 [video]
@@ -653,7 +716,7 @@ mailbox_base = 0x9cb00000
 # and boot-guard attempt counters (+2..+7), 8 bytes total inside Linux nvmem range 0x40..0x7f.
 # Placed at 0x50..0x57 (all-zero on hardware); avoids 0x40..0x44 (header), 0x48 (restart_reason),
 # 0x49/0x4e (non-zero), 0x58 (wr_thermal_flag), 0x5a..0x5f & 0x67 (rewritten across boots),
-# 0x68..0x6f (sleep telemetry), 0x76..0x7b (alarm_log), and 0x7c (non-zero).
+# 0x68..0x6f (sleep telemetry), 0x72..0x75 (USB host trace), 0x76..0x7b (alarm_log), 0x7c (non-zero) and 0x7d (cleared at every boot).
 sdam_ppid = 0x071
 sdam_offset = 0x50
 # 2-byte PMIC SDAM2 boot-stage marker (+0 current, +1 previous boot: 0xB1 Stage 0, 0xB2 UEFI, 0xB3 DarwinBoot, 0xB4 XNU); all-zero across boots and outside stock DT / firmware cells.

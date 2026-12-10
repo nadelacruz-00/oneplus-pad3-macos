@@ -57,7 +57,7 @@ Linux 主机
 
 ### 去补丁栈化规则
 
-`drivers/` 下的补丁文件（如 `drivers/**/patches/` 及各子系统的 `.patch`）冻结为对接钉住上游源码的薄胶水层（直至对应驱动迁入仓内直管源码目录），不再向上堆叠大段业务逻辑补丁。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
+`drivers/` 下的补丁文件（如 `drivers/**/patches/` 及各子系统的 `.patch`）冻结为对接钉住上游源码的薄胶水层（直至对应驱动迁入仓内直管源码目录），不再向上堆叠大段业务逻辑补丁。从上游整树导入的驱动，上游文件按原路径（去掉开头的 `package/`）放在模块目录，树根 `ORIGIN.toml` 写明来源提交；导入提交之后的历史就是本项目的全部改动，直接改源码，用 `tools/upstream-diff` 查看和三方合并上游的新提交。`userland/metal/` 的 Metal 前端与插件入口也是这样导入的树；它们所用的 metal2vulkan 是大型第三方项目，不收进仓内，本项目对它的改动是 `userland/metal/patches/` 里的一个补丁序列，顺序只看 `series`。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
 
 ## 启动方式
 
@@ -132,11 +132,11 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 一加平板 2 Pro 的代号是 `erhai`，本项目自己写的驱动、板级模块、固件加载器与用户态工具统一用 `Erhai` / `erhai-` 前缀；SM8750 / Adreno 830 芯片级直管驱动统一用 `Sm8750` / `sm8750-`（或 `Adreno830`）前缀。
 
-少数尚未转正、仍以 `.patch` 栈挂载钉住上游仓库的驱动与内核补丁保留上游 `Piano` / `piano-` 前缀（例如 `PianoA830`、`PianoDpu`、`kern.piano_bootargs`）。它们来自 Leo Zhang 的 [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)，piano 是小米平板 8 Pro 的代号，两者同为 SM8750，保留前缀只为无缝继续吸收上游补丁。随着各模块转正为仓内直管源码（如 `Sm8750Video`、`Sm8750Bluetooth`、`Sm8750Thermal`、`Sm8750Camera`、`Sm8750Dp`、`Sm8750Torch`、`ErhaiBacklight`），均同步去除内部 `Piano` 命名。来源和许可见 [NOTICE](../NOTICE)。
+从上游整树导入的驱动（目录里带 `ORIGIN.toml`），以及少数尚未转正、仍以 `.patch` 栈挂载钉住上游仓库的驱动与内核补丁，保留上游 `Piano` / `piano-` 前缀（例如 `PianoA830`、`PianoDpu`、`kern.piano_bootargs`）。它们来自 Leo Zhang 的 [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)，piano 是小米平板 8 Pro 的代号，两者同为 SM8750，保留前缀只为无缝继续吸收上游补丁。随着各模块转正为仓内直管源码（如 `Sm8750Video`、`Sm8750Bluetooth`、`Sm8750Thermal`、`Sm8750Camera`、`Sm8750Dp`、`Sm8750Torch`、`ErhaiBacklight`），均同步去除内部 `Piano` 命名。来源和许可见 [NOTICE](../NOTICE)。
 
 ### 分层命名规范
 
-- **未转正补丁冻结层**：仅尚未转正的 `.patch` 外部驱动栈与 `kernel/patches/` 保留上游 `Piano*` / `piano-*` 命名，待转正进仓内直管源码时同步去除。
+- **未转正补丁冻结层**：仅从上游整树导入的驱动、尚未转正的 `.patch` 外部驱动栈与 `kernel/patches/` 保留上游 `Piano*` / `piano-*` 命名，待转正进仓内直管源码时同步去除。
 - **SoC 通用代码**：所有仓内直管及新增的 SM8750 / Adreno 830 芯片级目录、类、Bundle 与头文件统一采用 `Sm8750*` / `Adreno830*`（或 `sm8750_*` / `adreno830_*`、`sm8750-*`）命名。
 - **板级与用户态**：所有仓内直管及新增的板级驱动、固件加载器与命令行/图形工具统一采用 `Erhai*` / `erhai-*` / `Ufs*` 命名。
 - **禁止残留旧前缀**：`drivers/`、`userland/` 与 `firmware/` 下禁止新增 `Piano*` / `piano-*` 文件或目录，也不得在已转正的直管模块引入 `Piano*` 类、命名空间或驱动描述。

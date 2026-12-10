@@ -1,390 +1,365 @@
 SPDX-License-Identifier: MIT
 
-Add 0012-scheduled-on-submit.patch to the metal2vulkan-macos patch stack
-and wire it into build-metal-bridge-macos.py. Applies to BUILDER
-(macOS-DroidVM 854aac22 after metal-runtime-worker-start.patch).
+Add CommandBuffer::set_scheduled_on_submit(bool) so presenting and
+scheduled-sensitive callers receive Scheduled only after the command
+buffer's last batch is actually submitted via vkQueueSubmit:
+- Skip Grouped batch holding (and flush earlier held batches) when set.
+- Skip scheduler early completion behind host steps (schedule_early).
+- Fail with GpuHang (without Scheduled) when committed on a hung/lost queue.
 
-diff --git a/patches/metal2vulkan-macos/0012-scheduled-on-submit.patch b/patches/metal2vulkan-macos/0012-scheduled-on-submit.patch
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/group.rs b/crates/metal2vulkan-runtime/src/command_buffer/group.rs
+index 262cd0a..7acf171 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/group.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/group.rs
+@@ -235,6 +235,24 @@ impl CommandBuffer {
+         };
+         Ok(())
+     }
++
++    /// Mark the command buffer so `Scheduled` is reached only once its last batch is submitted to
++    /// the driver: its batches never wait in a group, do not schedule early behind a host step, and
++    /// fail with `Error` on a GPU hang rather than reading `Scheduled`.
++    pub fn set_scheduled_on_submit(&self, on_submit: bool) -> Result<(), Error> {
++        let state = self.state();
++        if state.enqueued() || state.committing {
++            return Err(invalid(
++                "set_scheduled_on_submit",
++                Problem::AlreadyCommitted,
++            ));
++        }
++        match on_submit {
++            true => self.0.group_hold.fetch_or(SCHEDULED_ON_SUBMIT, Ordering::SeqCst),
++            false => self.0.group_hold.fetch_and(!SCHEDULED_ON_SUBMIT, Ordering::SeqCst),
++        };
++        Ok(())
++    }
+ }
+ 
+ impl CommandBufferShared {
+@@ -243,6 +261,9 @@ impl CommandBufferShared {
+     /// the next where they merge ([`merges`], [`CommandBuffer::set_completion_joins_next`]); never
+     /// an unshared queue's on a `VkQueue` other queues' work is held back from (the module docs).
+     pub(crate) fn groups(&self) -> bool {
++        if self.scheduled_on_submit() {
++            return false;
++        }
+         let queue = self.queue.vk_queue();
+         let may = match self.joins_next() {
+             true => merges(&self.device, queue),
+@@ -274,6 +295,11 @@ impl CommandBufferShared {
+         self.group_hold.load(Ordering::SeqCst) & JOINS_NEXT != 0
+     }
+ 
++    /// Whether `Scheduled` must wait until its last batch has been submitted to the driver.
++    pub(crate) fn scheduled_on_submit(&self) -> bool {
++        self.group_hold.load(Ordering::SeqCst) & SCHEDULED_ON_SUBMIT != 0
++    }
++
+     /// Whether a committing thread submits a batch of it that may wait in a group
+     /// ([`groups`]) alone, rather than leave it to the scheduler's thread
+     /// (`scheduler::plain`, `CommandBuffer::commit_and_submit`): where its `VkQueue` runs at most
+@@ -357,6 +383,9 @@ const WAITED_FOR: u8 = 2;
+ /// ([`CommandBuffer::set_completion_joins_next`]).
+ const JOINS_NEXT: u8 = 4;
+ 
++/// A command buffer's `group_hold` bit: `Scheduled` waits for kernel submission.
++const SCHEDULED_ON_SUBMIT: u8 = 8;
++
+ /// Whether a batch of expected run `run` (nanoseconds; `None` where its queue has none yet) may
+ /// join batches whose expected runs sum to `held`: its run is known and the sum stays within
+ /// [`GROUP_RUN`] (the module docs, "Bounded by its expected run").
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/hang.rs b/crates/metal2vulkan-runtime/src/command_buffer/hang.rs
+index a5cf30d..2b81873 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/hang.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/hang.rs
+@@ -438,7 +438,7 @@ impl Hang {
+             early.hang += 1;
+             early.hang
+         };
+-        if state.storage_form.is_none() {
++        if state.storage_form.is_none() && !buffer.scheduled_on_submit() {
+             state.hang_scheduling = Some(Scheduling::Hang {
+                 batch: self.batch,
+                 taken: false,
+@@ -635,7 +635,7 @@ pub(super) fn join(
+     state: &mut State,
+     waits: Vec<(Arc<EventShared>, u64)>,
+ ) {
+-    if state.storage_form.is_some() {
++    if state.storage_form.is_some() || buffer.scheduled_on_submit() {
+         return;
+     }
+     state.hang_scheduling = Some(Scheduling::Behind { made: false });
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+index e6289d6..0bebba9 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -4545,20 +4545,31 @@ impl CommandBuffer {
+             // recovery, runs nothing and completes with no error, as on Metal's hang's queue: its
+             // batches meet the lost device, which fails them, and its completion answers it
+             // (`complete_seen`).
+-            state.held_by_lost_hang = run != CommitRun::Refused
++            let scheduled_on_submit = self.0.scheduled_on_submit();
++            state.held_by_lost_hang = !scheduled_on_submit
++                && run != CommitRun::Refused
+                 && !revoked
+                 && device.is_lost()
+                 && device.line().holds_hang_queue(self.0.queue.common());
+             let event_waits = state.batches.events().0;
++            if scheduled_on_submit
++                && run != CommitRun::Refused
++                && !revoked
++                && failure.is_none()
++                && hang::in_flight(&self.0.queue)
++            {
++                state.step_failure = Some(CommandBufferError::GpuHang);
++            }
+             let discarded = match failure {
+-                None if run != CommitRun::Refused && !revoked => {
++                None if !scheduled_on_submit && run != CommitRun::Refused && !revoked => {
+                     hang::discarded(&self.0.queue, event_waits)
+                 }
+                 _ => None,
+             };
+             let joins = discarded.is_some();
+             let failure = failure.or(discarded);
+-            let behind = run != CommitRun::Refused
++            let behind = !scheduled_on_submit
++                && run != CommitRun::Refused
+                 && !revoked
+                 && failure.is_none()
+                 && event_waits > 0
+@@ -4575,7 +4586,8 @@ impl CommandBuffer {
+             };
+             // One committed while a fault's hold of the queue is in flight runs, and reads
+             // `Scheduled` early, from the fault's on, once its waits are met.
+-            let joins_hold = !joins
++            let joins_hold = !scheduled_on_submit
++                && !joins
+                 && !behind
+                 && run != CommitRun::Refused
+                 && !revoked
+@@ -6929,7 +6941,7 @@ impl CommandBufferShared {
+     /// (`hang.rs`), a switch of storage forms rides on it, which settles by its last batch's
+     /// submission, or it fails already. Counted: `WorkCounts::scheduled_behind_host_steps`.
+     pub(crate) fn schedule_early(self: &Arc<Self>) -> Option<bool> {
+-        if hang::in_flight(&self.queue) || hang::holding(&self.queue) {
++        if self.scheduled_on_submit() || hang::in_flight(&self.queue) || hang::holding(&self.queue) {
+             return None;
+         }
+         let handlers = {
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+index a852543..2d34b5a 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -398,7 +398,7 @@ impl Submission {
+     /// taken as it was held, so nothing committed later on its queue goes before it; only its
+     /// kernel submission and its queue waiter's watch wait for the group.
+     pub(super) fn schedule_held(&mut self) -> bool {
+-        if !self.schedules || self.forms || self.scheduled {
++        if !self.schedules || self.forms || self.scheduled || self.batch.buffer.scheduled_on_submit() {
+             return false;
+         }
+         self.scheduled = true;
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index e61a126..df3cfaf 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -761,6 +761,8 @@ mod sampler_sets;
+ mod sampler_table_binders;
+ mod scheduler;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod scheduled_on_submit;
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod scheduler_held_wakes;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod scheduler_wakes;
+diff --git a/crates/metal2vulkan-runtime/src/tests/scheduled_on_submit.rs b/crates/metal2vulkan-runtime/src/tests/scheduled_on_submit.rs
 new file mode 100644
-index 0000000..0d858c8
+index 0000000..f1b64df
 --- /dev/null
-+++ b/patches/metal2vulkan-macos/0012-scheduled-on-submit.patch
-@@ -0,0 +1,365 @@
-+SPDX-License-Identifier: MIT
++++ b/crates/metal2vulkan-runtime/src/tests/scheduled_on_submit.rs
+@@ -0,0 +1,171 @@
++//! `CommandBuffer::set_scheduled_on_submit`: `Scheduled` tracks real driver submission.
++use super::blit_holds::WAIT;
++use super::host_ram_copy_device::ram_of;
++use super::plan_room::device_with_room;
++use super::scheduler_wakes::asleep;
++use crate::command_buffer::completion::trace::{self, Point};
++use crate::error::{Invalid, Problem};
++use crate::{
++    Buffer, CommandBuffer, CommandBufferError, CommandBufferStatus, CommandQueue, Device,
++    DeviceKind, DeviceOptions, Error, HostMemory, LoadAction, RenderPassDescriptor,
++    ResourceOptions, StoreAction, TextureDescriptor, VkEventSignal,
++};
++use ash::vk;
++use metal2vulkan::bind::{RateMapDescriptor, RateMapLayerDescriptor};
++use metal2vulkan::device::QueueSharingPolicy;
++use metal2vulkan::metal::{Mutability, PixelFormat, TextureUsage};
++use std::ptr::NonNull;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
 +
-+Add CommandBuffer::set_scheduled_on_submit(bool) so presenting and
-+scheduled-sensitive callers receive Scheduled only after the command
-+buffer's last batch is actually submitted via vkQueueSubmit:
-+- Skip Grouped batch holding (and flush earlier held batches) when set.
-+- Skip scheduler early completion behind host steps (schedule_early).
-+- Fail with GpuHang (without Scheduled) when committed on a hung/lost queue.
++const BOUND: Duration = Duration::from_secs(10);
 +
-+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/group.rs b/crates/metal2vulkan-runtime/src/command_buffer/group.rs
-+index 262cd0a..7acf171 100644
-+--- a/crates/metal2vulkan-runtime/src/command_buffer/group.rs
-++++ b/crates/metal2vulkan-runtime/src/command_buffer/group.rs
-+@@ -235,6 +235,24 @@ impl CommandBuffer {
-+         };
-+         Ok(())
-+     }
-++
-++    /// Mark the command buffer so `Scheduled` is reached only once its last batch is submitted to
-++    /// the driver: its batches never wait in a group, do not schedule early behind a host step, and
-++    /// fail with `Error` on a GPU hang rather than reading `Scheduled`.
-++    pub fn set_scheduled_on_submit(&self, on_submit: bool) -> Result<(), Error> {
-++        let state = self.state();
-++        if state.enqueued() || state.committing {
-++            return Err(invalid(
-++                "set_scheduled_on_submit",
-++                Problem::AlreadyCommitted,
-++            ));
-++        }
-++        match on_submit {
-++            true => self.0.group_hold.fetch_or(SCHEDULED_ON_SUBMIT, Ordering::SeqCst),
-++            false => self.0.group_hold.fetch_and(!SCHEDULED_ON_SUBMIT, Ordering::SeqCst),
-++        };
-++        Ok(())
-++    }
-+ }
-+ 
-+ impl CommandBufferShared {
-+@@ -243,6 +261,9 @@ impl CommandBufferShared {
-+     /// the next where they merge ([`merges`], [`CommandBuffer::set_completion_joins_next`]); never
-+     /// an unshared queue's on a `VkQueue` other queues' work is held back from (the module docs).
-+     pub(crate) fn groups(&self) -> bool {
-++        if self.scheduled_on_submit() {
-++            return false;
-++        }
-+         let queue = self.queue.vk_queue();
-+         let may = match self.joins_next() {
-+             true => merges(&self.device, queue),
-+@@ -274,6 +295,11 @@ impl CommandBufferShared {
-+         self.group_hold.load(Ordering::SeqCst) & JOINS_NEXT != 0
-+     }
-+ 
-++    /// Whether `Scheduled` must wait until its last batch has been submitted to the driver.
-++    pub(crate) fn scheduled_on_submit(&self) -> bool {
-++        self.group_hold.load(Ordering::SeqCst) & SCHEDULED_ON_SUBMIT != 0
-++    }
-++
-+     /// Whether a committing thread submits a batch of it that may wait in a group
-+     /// ([`groups`]) alone, rather than leave it to the scheduler's thread
-+     /// (`scheduler::plain`, `CommandBuffer::commit_and_submit`): where its `VkQueue` runs at most
-+@@ -357,6 +383,9 @@ const WAITED_FOR: u8 = 2;
-+ /// ([`CommandBuffer::set_completion_joins_next`]).
-+ const JOINS_NEXT: u8 = 4;
-+ 
-++/// A command buffer's `group_hold` bit: `Scheduled` waits for kernel submission.
-++const SCHEDULED_ON_SUBMIT: u8 = 8;
-++
-+ /// Whether a batch of expected run `run` (nanoseconds; `None` where its queue has none yet) may
-+ /// join batches whose expected runs sum to `held`: its run is known and the sum stays within
-+ /// [`GROUP_RUN`] (the module docs, "Bounded by its expected run").
-+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/hang.rs b/crates/metal2vulkan-runtime/src/command_buffer/hang.rs
-+index a5cf30d..2b81873 100644
-+--- a/crates/metal2vulkan-runtime/src/command_buffer/hang.rs
-++++ b/crates/metal2vulkan-runtime/src/command_buffer/hang.rs
-+@@ -438,7 +438,7 @@ impl Hang {
-+             early.hang += 1;
-+             early.hang
-+         };
-+-        if state.storage_form.is_none() {
-++        if state.storage_form.is_none() && !buffer.scheduled_on_submit() {
-+             state.hang_scheduling = Some(Scheduling::Hang {
-+                 batch: self.batch,
-+                 taken: false,
-+@@ -635,7 +635,7 @@ pub(super) fn join(
-+     state: &mut State,
-+     waits: Vec<(Arc<EventShared>, u64)>,
-+ ) {
-+-    if state.storage_form.is_some() {
-++    if state.storage_form.is_some() || buffer.scheduled_on_submit() {
-+         return;
-+     }
-+     state.hang_scheduling = Some(Scheduling::Behind { made: false });
-+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
-+index e6289d6..0bebba9 100644
-+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
-++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
-+@@ -4545,20 +4545,31 @@ impl CommandBuffer {
-+             // recovery, runs nothing and completes with no error, as on Metal's hang's queue: its
-+             // batches meet the lost device, which fails them, and its completion answers it
-+             // (`complete_seen`).
-+-            state.held_by_lost_hang = run != CommitRun::Refused
-++            let scheduled_on_submit = self.0.scheduled_on_submit();
-++            state.held_by_lost_hang = !scheduled_on_submit
-++                && run != CommitRun::Refused
-+                 && !revoked
-+                 && device.is_lost()
-+                 && device.line().holds_hang_queue(self.0.queue.common());
-+             let event_waits = state.batches.events().0;
-++            if scheduled_on_submit
-++                && run != CommitRun::Refused
-++                && !revoked
-++                && failure.is_none()
-++                && hang::in_flight(&self.0.queue)
-++            {
-++                state.step_failure = Some(CommandBufferError::GpuHang);
-++            }
-+             let discarded = match failure {
-+-                None if run != CommitRun::Refused && !revoked => {
-++                None if !scheduled_on_submit && run != CommitRun::Refused && !revoked => {
-+                     hang::discarded(&self.0.queue, event_waits)
-+                 }
-+                 _ => None,
-+             };
-+             let joins = discarded.is_some();
-+             let failure = failure.or(discarded);
-+-            let behind = run != CommitRun::Refused
-++            let behind = !scheduled_on_submit
-++                && run != CommitRun::Refused
-+                 && !revoked
-+                 && failure.is_none()
-+                 && event_waits > 0
-+@@ -4575,7 +4586,8 @@ impl CommandBuffer {
-+             };
-+             // One committed while a fault's hold of the queue is in flight runs, and reads
-+             // `Scheduled` early, from the fault's on, once its waits are met.
-+-            let joins_hold = !joins
-++            let joins_hold = !scheduled_on_submit
-++                && !joins
-+                 && !behind
-+                 && run != CommitRun::Refused
-+                 && !revoked
-+@@ -6929,7 +6941,7 @@ impl CommandBufferShared {
-+     /// (`hang.rs`), a switch of storage forms rides on it, which settles by its last batch's
-+     /// submission, or it fails already. Counted: `WorkCounts::scheduled_behind_host_steps`.
-+     pub(crate) fn schedule_early(self: &Arc<Self>) -> Option<bool> {
-+-        if hang::in_flight(&self.queue) || hang::holding(&self.queue) {
-++        if self.scheduled_on_submit() || hang::in_flight(&self.queue) || hang::holding(&self.queue) {
-+             return None;
-+         }
-+         let handlers = {
-+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
-+index a852543..2d34b5a 100644
-+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
-++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
-+@@ -398,7 +398,7 @@ impl Submission {
-+     /// taken as it was held, so nothing committed later on its queue goes before it; only its
-+     /// kernel submission and its queue waiter's watch wait for the group.
-+     pub(super) fn schedule_held(&mut self) -> bool {
-+-        if !self.schedules || self.forms || self.scheduled {
-++        if !self.schedules || self.forms || self.scheduled || self.batch.buffer.scheduled_on_submit() {
-+             return false;
-+         }
-+         self.scheduled = true;
-+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
-+index e61a126..df3cfaf 100644
-+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
-++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
-+@@ -761,6 +761,8 @@ mod sampler_sets;
-+ mod sampler_table_binders;
-+ mod scheduler;
-+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-++mod scheduled_on_submit;
-++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
-+ mod scheduler_held_wakes;
-+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-+ mod scheduler_wakes;
-+diff --git a/crates/metal2vulkan-runtime/src/tests/scheduled_on_submit.rs b/crates/metal2vulkan-runtime/src/tests/scheduled_on_submit.rs
-+new file mode 100644
-+index 0000000..f1b64df
-+--- /dev/null
-++++ b/crates/metal2vulkan-runtime/src/tests/scheduled_on_submit.rs
-+@@ -0,0 +1,171 @@
-++//! `CommandBuffer::set_scheduled_on_submit`: `Scheduled` tracks real driver submission.
-++use super::blit_holds::WAIT;
-++use super::host_ram_copy_device::ram_of;
-++use super::plan_room::device_with_room;
-++use super::scheduler_wakes::asleep;
-++use crate::command_buffer::completion::trace::{self, Point};
-++use crate::error::{Invalid, Problem};
-++use crate::{
-++    Buffer, CommandBuffer, CommandBufferError, CommandBufferStatus, CommandQueue, Device,
-++    DeviceKind, DeviceOptions, Error, HostMemory, LoadAction, RenderPassDescriptor,
-++    ResourceOptions, StoreAction, TextureDescriptor, VkEventSignal,
-++};
-++use ash::vk;
-++use metal2vulkan::bind::{RateMapDescriptor, RateMapLayerDescriptor};
-++use metal2vulkan::device::QueueSharingPolicy;
-++use metal2vulkan::metal::{Mutability, PixelFormat, TextureUsage};
-++use std::ptr::NonNull;
-++use std::sync::atomic::{AtomicU64, Ordering};
-++use std::sync::Arc;
-++use std::time::{Duration, Instant};
-++
-++const BOUND: Duration = Duration::from_secs(10);
-++
-++fn test_device(merge: bool) -> Device {
-++    let mut opts = DeviceOptions {
-++        kinds: if cfg!(m2v_cpu_icd) { vec![DeviceKind::Cpu] } else { vec![DeviceKind::Discrete, DeviceKind::Integrated, DeviceKind::Virtual] },
-++        assume_submissions_merge: merge, queue_limits: None,
-++        pipeline_records: Some(Arc::new(|_: crate::PipelineRecord| ())), ..DeviceOptions::default()
-++    };
-++    opts.policy.queue_sharing = QueueSharingPolicy::PerQueue;
-++    let dev = device_with_room(&opts).unwrap();
-++    let _ = dev.settle_in_place_checks(Duration::from_secs(120));
-++    assert!(dev.settle_submit_checks(Duration::from_secs(120)));
-++    dev
-++}
-++
-++fn fill(queue: &CommandQueue, target: &Buffer, value: u8) -> CommandBuffer {
-++    let cb = queue.command_buffer().unwrap();
-++    let mut blit = cb.blit_command_encoder().unwrap();
-++    blit.fill_buffer(target, 0..target.length(), value).unwrap();
-++    blit.end_encoding().unwrap();
-++    cb
-++}
-++
-++fn strict_cb(q: &CommandQueue, target: &Buffer, val: u8, dev: &Device) -> (CommandBuffer, Arc<AtomicU64>) {
-++    let cb = fill(q, target, val);
-++    cb.set_scheduled_on_submit(true).unwrap();
-++    let at = Arc::new(AtomicU64::new(0));
-++    let (s, d) = (Arc::clone(&at), dev.clone());
-++    cb.add_scheduled_handler(Box::new(move |_| { s.store(d.work_counts().queue_submissions.max(1), Ordering::SeqCst); })).unwrap();
-++    (cb, at)
-++}
-++
-++#[test]
-++fn grouped_flushes_and_schedules_after_submit() {
-++    let dev = test_device(true);
-++    let q = dev.new_command_queue().unwrap();
-++    let buf = dev.new_buffer(1 << 16, ResourceOptions::private()).unwrap();
-++    for _ in 0..6 { let w = fill(&q, &buf, 0); w.commit().unwrap(); w.wait_until_completed_for(WAIT).unwrap(); }
-++    trace::hold_at(Point::Publish);
-++    let f1 = fill(&q, &buf, 1); f1.commit().unwrap(); f1.wait_until_scheduled().unwrap();
-++    let f2 = fill(&q, &buf, 2); f2.commit().unwrap(); f2.wait_until_scheduled().unwrap();
-++    let kept_before = dev.work_counts().groups_kept_pending;
-++    trace::hold_at(Point::KeptGate);
-++    let kept = fill(&q, &buf, 3); kept.commit().unwrap();
-++    assert!(trace::reached(Point::KeptGate, BOUND));
-++    assert!(dev.work_counts().groups_kept_pending > kept_before);
-++    trace::release(Point::KeptGate);
-++
-++    let base_submits = dev.work_counts().queue_submissions;
-++    let (urgent, at_handler) = strict_cb(&q, &buf, 4, &dev);
-++    urgent.commit().unwrap();
-++    urgent.wait_until_scheduled().unwrap();
-++    assert!(at_handler.load(Ordering::SeqCst) > base_submits);
-++    trace::release(Point::Publish);
-++    for cb in [&urgent, &kept, &f2, &f1] { cb.wait_until_completed_for(WAIT).unwrap(); }
-++    asleep(&dev, "grouped flush");
-++}
-++
-++#[test]
-++fn host_step_does_not_schedule_early() {
-++    let page = super::host_os::page();
-++    let (ram, start) = ram_of(page, None);
-++    let dev = test_device(false);
-++    let q = dev.new_command_queue().unwrap();
-++    let mem = unsafe { HostMemory::new(NonNull::new(start as *mut u8).unwrap()) };
-++    let _alias = unsafe { dev.new_buffer_with_bytes_no_copy(mem, page, ResourceOptions::shared(), None) }.unwrap();
-++    let _use = dev.use_host_ram(&ram).unwrap();
-++    let (src, small) = (dev.new_buffer(4096, ResourceOptions::shared()).unwrap(), dev.new_buffer(4096, ResourceOptions::private()).unwrap());
-++    let ev = dev.new_event().unwrap();
-++    let VkEventSignal::Counter { counter, .. } = unsafe { ev.reserve_vk_signal(1) }.unwrap() else { panic!("counter") };
-++
-++    let blocker = q.command_buffer().unwrap();
-++    blocker.encode_wait_for_event((&ev).into(), 1).unwrap();
-++    let mut b = blocker.blit_command_encoder().unwrap();
-++    b.fill_buffer(&small, 0..4096, 1).unwrap(); b.end_encoding().unwrap();
-++    blocker.commit().unwrap(); blocker.wait_until_scheduled().unwrap();
-++
-++    let prev = dev.work_counts().heads_waiting_at_their_gate;
-++    let step_cb = q.command_buffer().unwrap();
-++    let mut enc = step_cb.blit_command_encoder().unwrap();
-++    enc.copy_to_host_ram(&src, 0, &ram, &[start..start + 64]).unwrap(); enc.end_encoding().unwrap();
-++    step_cb.commit().unwrap();
-++    let t = Instant::now();
-++    while dev.work_counts().heads_waiting_at_their_gate == prev { assert!(t.elapsed() < BOUND); std::thread::sleep(Duration::from_millis(1)); }
-++
-++    let s0 = dev.work_counts().scheduled_behind_host_steps;
-++    let plain = fill(&q, &small, 2); plain.commit().unwrap(); plain.wait_until_scheduled().unwrap();
-++    assert!(dev.work_counts().scheduled_behind_host_steps > s0);
-++
-++    let (s1, base_submits) = (dev.work_counts().scheduled_behind_host_steps, dev.work_counts().queue_submissions);
-++    let (strict, at_handler) = strict_cb(&q, &small, 3, &dev);
-++    strict.commit().unwrap();
-++    std::thread::sleep(Duration::from_millis(20));
-++    assert_eq!((strict.status(), dev.work_counts().scheduled_behind_host_steps), (CommandBufferStatus::Committed, s1));
-++
-++    let sem = unsafe { ev.vk_semaphore() };
-++    unsafe { dev.shared().vk().signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(counter)) }.unwrap();
-++    for cb in [&strict, &plain, &step_cb, &blocker] { cb.wait_until_completed_for(WAIT).unwrap(); }
-++    assert!(at_handler.load(Ordering::SeqCst) > base_submits);
-++    assert_eq!(dev.work_counts().scheduled_behind_host_steps, s1);
-++}
-++
-++#[test]
-++fn hang_fails_without_scheduling() {
-++    let dev = test_device(false);
-++    let q = dev.new_command_queue().unwrap();
-++    let (big, small) = (dev.new_buffer(64 << 20, ResourceOptions::private()).unwrap(), dev.new_buffer(4096, ResourceOptions::private()).unwrap());
-++    let mut td = TextureDescriptor::texture_2d(PixelFormat::RGBA8Unorm, 64, 64, false);
-++    td.usage = TextureUsage::RENDER_TARGET;
-++    let mut rmd = RateMapDescriptor::new([64, 64]);
-++    rmd.layers = vec![RateMapLayerDescriptor::new(vec![1.0], vec![1.0])]; rmd.mutability = Mutability::Mutable;
-++    let hang_cb = q.command_buffer().unwrap();
-++    let mut pass = RenderPassDescriptor::new();
-++    pass.color_attachments[0].texture = Some(dev.new_texture(&td).unwrap());
-++    pass.color_attachments[0].load_action = LoadAction::Clear; pass.color_attachments[0].store_action = StoreAction::Store;
-++    pass.rasterization_rate_map = Some(dev.new_rasterization_rate_map(&rmd).unwrap());
-++    hang_cb.render_command_encoder(&pass).unwrap().end_encoding().unwrap();
-++    hang_cb.commit().unwrap();
-++
-++    let (strict, ran) = strict_cb(&q, &small, 7, &dev);
-++    strict.commit().unwrap();
-++    for cb in [&strict, &hang_cb] { cb.wait_until_completed_for(WAIT).unwrap(); }
-++    assert_eq!((strict.status(), strict.error(), ran.load(Ordering::SeqCst)), (CommandBufferStatus::Error, Some(CommandBufferError::GpuHang), 0));
-++
-++    let hung = dev.new_command_queue().unwrap();
-++    loop {
-++        let (normal, (strict_lost, ran2)) = (fill(&hung, &small, 1), strict_cb(&hung, &small, 2, &dev));
-++        let busy = hung.command_buffer().unwrap();
-++        let mut blit = busy.blit_command_encoder().unwrap();
-++        for i in 0..8u8 { blit.fill_buffer(&big, 0..big.length(), i).unwrap(); }
-++        blit.end_encoding().unwrap(); busy.commit().unwrap(); busy.wait_until_scheduled().unwrap();
-++        let lost = busy.device().clone(); lost.mark_lost(); lost.shared().completion.fail_in_flight();
-++        busy.wait_until_completed_for(WAIT).unwrap();
-++        if busy.error() != Some(CommandBufferError::GpuHang) { drop((normal, strict_lost, busy, lost)); drop(hung.command_buffer().unwrap()); continue; }
-++        normal.commit().unwrap(); strict_lost.commit().unwrap();
-++        normal.wait_until_completed_for(WAIT).unwrap(); strict_lost.wait_until_completed_for(WAIT).unwrap();
-++        assert_eq!((normal.status(), strict_lost.status(), ran2.load(Ordering::SeqCst)), (CommandBufferStatus::Completed, CommandBufferStatus::Error, 0));
-++        break;
-++    }
-++}
-++
-++#[test]
-++fn refused_after_commit() {
-++    let dev = test_device(false);
-++    let q = dev.new_command_queue().unwrap();
-++    let cb = fill(&q, &dev.new_buffer(4096, ResourceOptions::private()).unwrap(), 1);
-++    cb.commit().unwrap();
-++    assert!(matches!(cb.set_scheduled_on_submit(true), Err(Error::Invalid(Invalid { problem: Problem::AlreadyCommitted, .. }))));
-++    cb.wait_until_completed_for(WAIT).unwrap();
-++}
-+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-+index 29e3f49..ddbfa5d 100644
-+--- a/crates/metal2vulkan/tests/api_signatures.tsv
-++++ b/crates/metal2vulkan/tests/api_signatures.tsv
-+@@ -8777,6 +8777,7 @@ method	metal2vulkan-runtime::CommandBuffer::refusal	pub fn refusal(&self) -> Opt
-+ method	metal2vulkan-runtime::CommandBuffer::render_command_encoder	pub fn render_command_encoder(&self, descriptor: &RenderPassDescriptor) -> Result<RenderCommandEncoder, Error>
-+ method	metal2vulkan-runtime::CommandBuffer::resource_state_command_encoder	pub fn resource_state_command_encoder(&self) -> Result<ResourceStateCommandEncoder, Error>
-+ method	metal2vulkan-runtime::CommandBuffer::set_completion_joins_next	pub fn set_completion_joins_next(&self, joins: bool) -> Result<(), Error>
-++method	metal2vulkan-runtime::CommandBuffer::set_scheduled_on_submit	pub fn set_scheduled_on_submit(&self, on_submit: bool) -> Result<(), Error>
-+ method	metal2vulkan-runtime::CommandBuffer::set_label	pub fn set_label(&self, label: &str)
-+ method	metal2vulkan-runtime::CommandBuffer::set_protection_options	pub fn set_protection_options(&self, options: u64) -> Result<(), Error>
-+ method	metal2vulkan-runtime::CommandBuffer::set_submission_check	pub fn set_submission_check(&self, check: SubmissionCheck) -> Result<(), Error>
-diff --git a/scripts/build-metal-bridge-macos.py b/scripts/build-metal-bridge-macos.py
-index 0cf8e73..448aa6b 100644
---- a/scripts/build-metal-bridge-macos.py
-+++ b/scripts/build-metal-bridge-macos.py
-@@ -49,6 +49,8 @@ PATCHES = (_MAIN[-1:] or sorted((NATIVE / 'bridge/patches').glob('*.patch'))) +
-     ROOT / 'patches/metal2vulkan-macos/0010-iosurface-alignment-is-what-the-runtime-takes.patch',
-     # Compositor worker scheduling hook (DeviceOptions::worker_start) on metal2vulkan 46e7cc96
-     ROOT / 'patches/metal2vulkan-macos/0011-consumer-worker-start.patch',
-+    # Per-command-buffer Scheduled == submitted option on metal2vulkan 46e7cc96
-+    ROOT / 'patches/metal2vulkan-macos/0012-scheduled-on-submit.patch',
- ]
- pin = '46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71'
- if _MAIN and not PATCHES[0].stem.endswith(pin[:8]):
++fn test_device(merge: bool) -> Device {
++    let mut opts = DeviceOptions {
++        kinds: if cfg!(m2v_cpu_icd) { vec![DeviceKind::Cpu] } else { vec![DeviceKind::Discrete, DeviceKind::Integrated, DeviceKind::Virtual] },
++        assume_submissions_merge: merge, queue_limits: None,
++        pipeline_records: Some(Arc::new(|_: crate::PipelineRecord| ())), ..DeviceOptions::default()
++    };
++    opts.policy.queue_sharing = QueueSharingPolicy::PerQueue;
++    let dev = device_with_room(&opts).unwrap();
++    let _ = dev.settle_in_place_checks(Duration::from_secs(120));
++    assert!(dev.settle_submit_checks(Duration::from_secs(120)));
++    dev
++}
++
++fn fill(queue: &CommandQueue, target: &Buffer, value: u8) -> CommandBuffer {
++    let cb = queue.command_buffer().unwrap();
++    let mut blit = cb.blit_command_encoder().unwrap();
++    blit.fill_buffer(target, 0..target.length(), value).unwrap();
++    blit.end_encoding().unwrap();
++    cb
++}
++
++fn strict_cb(q: &CommandQueue, target: &Buffer, val: u8, dev: &Device) -> (CommandBuffer, Arc<AtomicU64>) {
++    let cb = fill(q, target, val);
++    cb.set_scheduled_on_submit(true).unwrap();
++    let at = Arc::new(AtomicU64::new(0));
++    let (s, d) = (Arc::clone(&at), dev.clone());
++    cb.add_scheduled_handler(Box::new(move |_| { s.store(d.work_counts().queue_submissions.max(1), Ordering::SeqCst); })).unwrap();
++    (cb, at)
++}
++
++#[test]
++fn grouped_flushes_and_schedules_after_submit() {
++    let dev = test_device(true);
++    let q = dev.new_command_queue().unwrap();
++    let buf = dev.new_buffer(1 << 16, ResourceOptions::private()).unwrap();
++    for _ in 0..6 { let w = fill(&q, &buf, 0); w.commit().unwrap(); w.wait_until_completed_for(WAIT).unwrap(); }
++    trace::hold_at(Point::Publish);
++    let f1 = fill(&q, &buf, 1); f1.commit().unwrap(); f1.wait_until_scheduled().unwrap();
++    let f2 = fill(&q, &buf, 2); f2.commit().unwrap(); f2.wait_until_scheduled().unwrap();
++    let kept_before = dev.work_counts().groups_kept_pending;
++    trace::hold_at(Point::KeptGate);
++    let kept = fill(&q, &buf, 3); kept.commit().unwrap();
++    assert!(trace::reached(Point::KeptGate, BOUND));
++    assert!(dev.work_counts().groups_kept_pending > kept_before);
++    trace::release(Point::KeptGate);
++
++    let base_submits = dev.work_counts().queue_submissions;
++    let (urgent, at_handler) = strict_cb(&q, &buf, 4, &dev);
++    urgent.commit().unwrap();
++    urgent.wait_until_scheduled().unwrap();
++    assert!(at_handler.load(Ordering::SeqCst) > base_submits);
++    trace::release(Point::Publish);
++    for cb in [&urgent, &kept, &f2, &f1] { cb.wait_until_completed_for(WAIT).unwrap(); }
++    asleep(&dev, "grouped flush");
++}
++
++#[test]
++fn host_step_does_not_schedule_early() {
++    let page = super::host_os::page();
++    let (ram, start) = ram_of(page, None);
++    let dev = test_device(false);
++    let q = dev.new_command_queue().unwrap();
++    let mem = unsafe { HostMemory::new(NonNull::new(start as *mut u8).unwrap()) };
++    let _alias = unsafe { dev.new_buffer_with_bytes_no_copy(mem, page, ResourceOptions::shared(), None) }.unwrap();
++    let _use = dev.use_host_ram(&ram).unwrap();
++    let (src, small) = (dev.new_buffer(4096, ResourceOptions::shared()).unwrap(), dev.new_buffer(4096, ResourceOptions::private()).unwrap());
++    let ev = dev.new_event().unwrap();
++    let VkEventSignal::Counter { counter, .. } = unsafe { ev.reserve_vk_signal(1) }.unwrap() else { panic!("counter") };
++
++    let blocker = q.command_buffer().unwrap();
++    blocker.encode_wait_for_event((&ev).into(), 1).unwrap();
++    let mut b = blocker.blit_command_encoder().unwrap();
++    b.fill_buffer(&small, 0..4096, 1).unwrap(); b.end_encoding().unwrap();
++    blocker.commit().unwrap(); blocker.wait_until_scheduled().unwrap();
++
++    let prev = dev.work_counts().heads_waiting_at_their_gate;
++    let step_cb = q.command_buffer().unwrap();
++    let mut enc = step_cb.blit_command_encoder().unwrap();
++    enc.copy_to_host_ram(&src, 0, &ram, &[start..start + 64]).unwrap(); enc.end_encoding().unwrap();
++    step_cb.commit().unwrap();
++    let t = Instant::now();
++    while dev.work_counts().heads_waiting_at_their_gate == prev { assert!(t.elapsed() < BOUND); std::thread::sleep(Duration::from_millis(1)); }
++
++    let s0 = dev.work_counts().scheduled_behind_host_steps;
++    let plain = fill(&q, &small, 2); plain.commit().unwrap(); plain.wait_until_scheduled().unwrap();
++    assert!(dev.work_counts().scheduled_behind_host_steps > s0);
++
++    let (s1, base_submits) = (dev.work_counts().scheduled_behind_host_steps, dev.work_counts().queue_submissions);
++    let (strict, at_handler) = strict_cb(&q, &small, 3, &dev);
++    strict.commit().unwrap();
++    std::thread::sleep(Duration::from_millis(20));
++    assert_eq!((strict.status(), dev.work_counts().scheduled_behind_host_steps), (CommandBufferStatus::Committed, s1));
++
++    let sem = unsafe { ev.vk_semaphore() };
++    unsafe { dev.shared().vk().signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(counter)) }.unwrap();
++    for cb in [&strict, &plain, &step_cb, &blocker] { cb.wait_until_completed_for(WAIT).unwrap(); }
++    assert!(at_handler.load(Ordering::SeqCst) > base_submits);
++    assert_eq!(dev.work_counts().scheduled_behind_host_steps, s1);
++}
++
++#[test]
++fn hang_fails_without_scheduling() {
++    let dev = test_device(false);
++    let q = dev.new_command_queue().unwrap();
++    let (big, small) = (dev.new_buffer(64 << 20, ResourceOptions::private()).unwrap(), dev.new_buffer(4096, ResourceOptions::private()).unwrap());
++    let mut td = TextureDescriptor::texture_2d(PixelFormat::RGBA8Unorm, 64, 64, false);
++    td.usage = TextureUsage::RENDER_TARGET;
++    let mut rmd = RateMapDescriptor::new([64, 64]);
++    rmd.layers = vec![RateMapLayerDescriptor::new(vec![1.0], vec![1.0])]; rmd.mutability = Mutability::Mutable;
++    let hang_cb = q.command_buffer().unwrap();
++    let mut pass = RenderPassDescriptor::new();
++    pass.color_attachments[0].texture = Some(dev.new_texture(&td).unwrap());
++    pass.color_attachments[0].load_action = LoadAction::Clear; pass.color_attachments[0].store_action = StoreAction::Store;
++    pass.rasterization_rate_map = Some(dev.new_rasterization_rate_map(&rmd).unwrap());
++    hang_cb.render_command_encoder(&pass).unwrap().end_encoding().unwrap();
++    hang_cb.commit().unwrap();
++
++    let (strict, ran) = strict_cb(&q, &small, 7, &dev);
++    strict.commit().unwrap();
++    for cb in [&strict, &hang_cb] { cb.wait_until_completed_for(WAIT).unwrap(); }
++    assert_eq!((strict.status(), strict.error(), ran.load(Ordering::SeqCst)), (CommandBufferStatus::Error, Some(CommandBufferError::GpuHang), 0));
++
++    let hung = dev.new_command_queue().unwrap();
++    loop {
++        let (normal, (strict_lost, ran2)) = (fill(&hung, &small, 1), strict_cb(&hung, &small, 2, &dev));
++        let busy = hung.command_buffer().unwrap();
++        let mut blit = busy.blit_command_encoder().unwrap();
++        for i in 0..8u8 { blit.fill_buffer(&big, 0..big.length(), i).unwrap(); }
++        blit.end_encoding().unwrap(); busy.commit().unwrap(); busy.wait_until_scheduled().unwrap();
++        let lost = busy.device().clone(); lost.mark_lost(); lost.shared().completion.fail_in_flight();
++        busy.wait_until_completed_for(WAIT).unwrap();
++        if busy.error() != Some(CommandBufferError::GpuHang) { drop((normal, strict_lost, busy, lost)); drop(hung.command_buffer().unwrap()); continue; }
++        normal.commit().unwrap(); strict_lost.commit().unwrap();
++        normal.wait_until_completed_for(WAIT).unwrap(); strict_lost.wait_until_completed_for(WAIT).unwrap();
++        assert_eq!((normal.status(), strict_lost.status(), ran2.load(Ordering::SeqCst)), (CommandBufferStatus::Completed, CommandBufferStatus::Error, 0));
++        break;
++    }
++}
++
++#[test]
++fn refused_after_commit() {
++    let dev = test_device(false);
++    let q = dev.new_command_queue().unwrap();
++    let cb = fill(&q, &dev.new_buffer(4096, ResourceOptions::private()).unwrap(), 1);
++    cb.commit().unwrap();
++    assert!(matches!(cb.set_scheduled_on_submit(true), Err(Error::Invalid(Invalid { problem: Problem::AlreadyCommitted, .. }))));
++    cb.wait_until_completed_for(WAIT).unwrap();
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 29e3f49..ddbfa5d 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -8777,6 +8777,7 @@ method	metal2vulkan-runtime::CommandBuffer::refusal	pub fn refusal(&self) -> Opt
+ method	metal2vulkan-runtime::CommandBuffer::render_command_encoder	pub fn render_command_encoder(&self, descriptor: &RenderPassDescriptor) -> Result<RenderCommandEncoder, Error>
+ method	metal2vulkan-runtime::CommandBuffer::resource_state_command_encoder	pub fn resource_state_command_encoder(&self) -> Result<ResourceStateCommandEncoder, Error>
+ method	metal2vulkan-runtime::CommandBuffer::set_completion_joins_next	pub fn set_completion_joins_next(&self, joins: bool) -> Result<(), Error>
++method	metal2vulkan-runtime::CommandBuffer::set_scheduled_on_submit	pub fn set_scheduled_on_submit(&self, on_submit: bool) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::set_label	pub fn set_label(&self, label: &str)
+ method	metal2vulkan-runtime::CommandBuffer::set_protection_options	pub fn set_protection_options(&self, options: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::set_submission_check	pub fn set_submission_check(&self, check: SubmissionCheck) -> Result<(), Error>

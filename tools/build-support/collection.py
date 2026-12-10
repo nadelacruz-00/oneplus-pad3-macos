@@ -133,9 +133,14 @@ def readback(path, expected, codeless):
 
 def load_copyrights(specs, driver_root):
     # Local descriptors own bundle attribution, including imported drivers whose
-    # code and link descriptors are staged separately from pinned sources.
+    # code and link descriptors come from upstream. The upstream paths of a tree
+    # imported with an ORIGIN.toml hold upstream's descriptors, not local ones.
+    upstream = [origin.parent / path.removeprefix('package/') for origin in driver_root.rglob('ORIGIN.toml')
+                for path in tomllib.loads(origin.read_text())['paths']]
     metadata = {}
     for path in driver_root.rglob('*.json'):
+        if any(path.is_relative_to(directory) for directory in upstream):
+            continue
         descriptor = json.loads(path.read_text())
         if 'bundle' in descriptor:
             metadata[descriptor['bundle']] = descriptor

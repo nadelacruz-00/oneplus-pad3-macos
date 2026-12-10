@@ -1,0 +1,152 @@
+PianoPower is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE) around the audio DSP transport of UniXNU-sheng and the SCM
+client of Adreno830. What it takes from other work, and from where:
+
+UniXNU-sheng (unixnu-research/UniXNU-sheng, main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af), BSD-2-Clause-Patent (LICENSE
+sha256 5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b; SM8550, the ADSP path hardware-verified there per its
+porting.toml), package/:
+  Taken unchanged (sha256 of the copies here = of the originals):
+    QcomSmem.c   4e9eb0ee22458dad30e1fcb7edb74a9d762222aff0623a6d5b85fb4a6e08bd03   QcomSmem.h   f2a25e807bfa0556f2ec19258d8b2f47782acdc5fe1d9bdab23ecbb9f948ae37
+    QcomSmp2p.c  f91c38e60fe86c5a55cbf9e822e0486997f7104d564ea90d6afe6ab40ac9d60b   QcomSmp2p.h  894f36fd14be184252ce64c4c8c908d161d31433185b190041f4bd18d47d68c6
+    QcomQmp.c    6d5dd2e0ebf1f425f7fc929555edb275b8d499cfaa1f9c887bfcb68f09785249   QcomQmp.h    dd6722ade248435930c5f242ef78728f58f7e3bc6a9765fe229b32c87f342503
+    QcomRpmh.c   679a55467e6ed4c7e75a8191f1d6da48637377088ef5e27879b1c99bc4a62314   QcomRpmh.h   47e299744ff83989449d262f74f5dfd2ba1cdbf921b2886643735f2febb6ee21
+    QcomMdt.c    706f4a86624d119282683287bf408ae679275368f9bcc28d6f4ba652d3ad377a   QcomMdt.h    22d8e567b285e254becf1af41f8ba0c9c1cfcc5295f6246b4b9d09e5fef88477
+    FatVolume.c  6e00c31149c4d52733bce0eea360e2db3647c32f01f14ae7c4550ac641f62779   FatVolume.h  a438bcc5519bacfbfa6b6c55646fe4a3f7787f37a50c52103d8094c6871b67e7
+  Taken and extended (sha256 of the originals; the additions are marked "UniXNU-piano" in the files):
+    QcomGlink.c  3d7e18c2cae2c6136b1b7bf43f8d69e49c99ed8e60d3ee7cd98c37891df9b1ba   QcomGlink.h  7e617c764e11ba7ca08e9976e39c35710515a16613ea66f3e845da538ad2df07
+      + the remote's opens of channels nobody registered yet are kept (4) and answered when the channel is registered later.
+      + 2026-11-17: receive-intent completions and a partially issued intent grant survive shared TX FIFO pressure; control
+        refusals request READ_NOTIF and keep bounded retry work. New synthetic host tests cover ownership, fragments and channel
+        turnover. Implemented here; Linux qcom_glink_native.c (third-party piano kernel 1c21cb9895d69c1c5e83ceae68952fedf522644a)
+        was read for its queued receive-completion and FIFO-wait behavior only; no Linux code or source text was copied.
+    QcomQrtr.c   d22ff8572b93424f1f03138204a44e10b444d0cb62b6be4f1c57b7d3b2ddbc74   QcomQrtr.h   3ead40f5f996497224ebef92e2e67820aa8372bab0a21646c15df954baba84f1
+      + client ports that are never announced (qcom_qrtr_add_client), their removal and DEL_CLIENT (qcom_qrtr_remove_port,
+        qcom_qrtr_del_client); 12 local ports, 64 remote services, data packets of up to 1024 bytes (was 480).
+      + 2026-11-12: the flow-control answer (resume_tx, qcom_qrtr_poll, the rx_confirms/resume_* fields): RESUME_TX from our port
+        to the sender's node:port naming our node and port, as net/qrtr has it (facts only), and an answer the link refused sent
+        again; the original answered from the control port naming the sender. The same change PianoWifi's WifiQrtr.c made (P21,
+        docs/drivers/wifi.md section 10.26), written into this file for the DSP's link.
+  Derived:
+    AdspProbe.cpp (eace137cc122c83551c971a0d6335d5c72fa7f1acc754d45221059be263f4e67) -> PianoAdsp.cpp. Kept: the bring-up order and
+      every step (survey, SMP2P item, doorbells, AOSS load_state, cmd-db + lcx/lmx votes through RSC TCS 1, DTB then DSP image
+      with init_image/mem_setup/segments/auth_and_reset, ready/fatal/handover on SMP2P, GLINK descriptor and FIFOs, the client queue).
+      Changed: SM8750 addresses (IPCC 0x406000, RSC drv-2 0x16520000, carveouts 0xb8200000 + 0x5780000 and 0x9ed80000 + 0x80000);
+      no interrupts (the IPCC doorbells and the RSC completion are polled from the DSP thread: the native KC has no
+      armcpu_spi_attach); the secure calls through Sm8750Scm instead of its own SMC loop; one firmware source (modem_a, or
+      piano-power-fw=DIR); numbered steps with a console line before and after each, every secure call and RSC/IPCC register write
+      traced, piano-power-delay/stop/qmp/rpmh/trace; a status struct instead of the native_adsp_stats arrays; the survey exported for
+      piano-power=1. The lcx/lmx vote is written fresh (vote() in PianoAdsp.cpp) after Linux rpmh-rsc's request sequence (idle TCS
+      by DRV_STATUS, trigger and mode cleared in that order, CMD_STATUS checked, a TCS in flight left alone); sheng's
+      qcom_rpmh_active_request/qcom_rpmh_finish are no longer called (QcomRpmh.c still provides the cmd-db lookup and the layout).
+      The segments are stored with aligned 8-byte stores (no memcpy/bzero) into a mapping limited to the image's span, after a
+      read/write-back probe of the carveout; piano-power-map and piano-power-load-first choose the mapping type and the order. The
+      rail votes hold PianoA830's DRV-2 owner word (sm8750_rpmh_drv2_owner, its documented protocol: compare-exchange 0 for our
+      tag, 10 us between tries, at most 2 s), imported by name because PianoA830 links before PianoPower. Every secure call and
+      each image's PAS sequence also hold PianoA830's secure-call lock word (sm8750_scm_owner, package/include/PianoScmLock.h,
+      docs/scm-lock.md), imported the same way.
+    AdspFirmware.c (ced26abf9e7ae3033dceaa1d39ccbf85e73abc636aac41aa7e3d3b2741e67a7c) -> PianoAdspFirmware.c: the headers from
+      NAME.mdt when there is no NAME.b00 (piano's modem_a), piece 0 read from that file; names piano_fw_*; strong imports of
+      NativeUfs's native_ufs_part_find/native_ufs_part_read (package/NativeUfs exports them).
+    ShengQrtr.c (d3cac365aa20c5a6dc02ab3f2635ccec2c332cfd1862ec805512935124d440cc) -> PianoQrtr.c: the same domain table and
+      locator; on PianoAdsp.h; counters and a console line per locator request instead of native_qrtr_stats; plus (new code) the
+      servreg listener, the router lock and the client ports of package/include/PianoAdspContract.h (QrtrPorts.c, written fresh;
+      the interface's shape is PaganiAdsp's as docs/drivers/sensors.md §10.1 describes it, no PaganiAdsp code is here).
+    ShengAdsp.h (d877fc12d123ab99c08f00a6e043daf46270da01a0b093673af1910ba08e0b7f) -> PianoAdsp.h and
+      package/include/PianoAdspContract.h: the client interface renamed (now in the contract header with the QRTR ports, the health
+      and the quiet calls), plus the survey and status interface.
+    QcomScm.h (ab03ab1291f043cb281f4d64b82b0d497d0e4f61a5b888512f0ec852ae1a3244): its IPCC register offsets and doorbell ids, as
+      constants in PianoAdsp.cpp.
+    TouchBoard.h: the TLMM layout (configuration at 0x1000 * gpio: function 5:2, drive 8:6, output enable 9; input/output at +4),
+      used in PianoPower.cpp.
+  Read, not used: ShengBattmgr.c (b1d2868033bc357b89f6d252c218ddfb42e1f576d812d5efc3ef2f64dea09174) and ShengBattery.cpp
+    (a2c5c6334c73066026aa95867cdae17ee00e5d9c9fa408be0966a80cac792f1e): the Qualcomm battery manager protocol, which piano's DSP
+    firmware does not speak. PianoMca.c keeps their design (a pure codec, one request in flight, the owner's timer, refresh
+    cycles, notifications start a cycle) for piano's own property protocol, written fresh.
+
+Adreno830 (unixnu-research/Adreno830, main 1a1321056ffc5428ae925f4680093718b46ca7c2), MIT (LICENSE sha256
+16fbc0170994a48f60938d9f0d992d3bad113383cf90882f75c206e079c2a2dc; the notice is in this package's LICENSE), platform/sm8750:
+    Sm8750Scm.c  6e2c36fc87b68e684223988973ad27ca0b591b3119838abf0d2553ed9c79cc2e   Sm8750Scm.h  0715cbd4e24162ab2b20dcc3c600d8a5d6a7a3f254814afc1983c2deaee1ac7b
+  Taken unchanged: SM8750 SCM calls from EL1 under Gunyah (INTERRUPTED, WAITQ_SLEEP with GET_WQ_CTX polled, EBUSY), verified on the
+  13T for the GPU's PAS.
+
+UniXNU-piano (this repository), BSD-2-Clause-Patent: package/PianoInput/SpmiObserver.h (the SPMI arbiter v7 observer reads),
+re-expressed in SpmiObserver.h with reads of up to 8 bytes and the owner table.
+
+Project-SunUEFI (unixnu-research/Project-SunUEFI, main 4ef87402e9d58465af871e4c4f4a5de87599d81c),
+uefi/components/usb-host/PianoUsbTypec.c (BSD-2-Clause-Patent; sha256 d3748b771c870fd4443013e4cbb5ee3b7fad0f36b78b670a7c70c9b96abc094b):
+  facts only, in ChargerPmic.h: the PMIH010x REVID check (TYPE 0x51, model 0x47/0x56), the charger block (lowest TYPE 0x02 with
+  SUBTYPE 0x7f/0xa8/0xba on SID 7), the 0x300 move for SUBTYPE 0xba..0xc4, DCDC +0x100, USBIN +0x300, Type-C +0x600, the Type-C
+  status bytes (+0x06 sink, +0x08 source, +0x0b attached/CC) and the port mode at +0x44. The code is written fresh.
+
+Specification only (GPL-2.0, read, never copied): the piano MCA property protocol, its property ids and the stock policy values,
+from Project-SunUEFI patches/linux/7.3/0001-platform.patch (drivers/power/supply/piano_mca.c, GPL-2.0-only) and its
+docs/devel/linux/kernel.md; Ubuntu's piano-charging.service (xiaomipad-8pro-mainline packaging) and the shipped xiaomi_mca.ko module
+descriptions. PianoMca.c describes and implements that behaviour in its own code. The bq27z561 standard commands come from TI's
+datasheet; the SM8750 addresses from piano's live DT (out/inputs/piano-boot.dtb). The K90 annibale drivers
+(unixnu-research/hackios-xnu-kernel-k90, annibale_adsp.c and annibale_adsp_fw.inc, APSL-2.0) were read for facts only (that the
+SM8750 DSP starts from XNU at EL1; its order, TCS choice and the no-overlapping-secure-calls rule; the charger property family it
+names, docs/drivers/charging.md §5a and §5c); no code is taken.
+
+Xiaomi's stock charger modules (the mca_*, qcom_subpmic_proxy and qcom_adsp_pd_protocol binaries in the stock vendor_boot ramdisk)
+are proprietary and are NOT a source for this package: no property id, register map or sequence here comes from disassembling them.
+The ids come from the GPL driver's text and the APSL K90 port's notes, read as descriptions, and are confirmed on the device. Not used at all: Linux's qcom_battmgr, qcom_q6v5_pas, bq27xxx and spmi-pmic-arb sources.
+
+Specification only (GPL-2.0, read for wire facts, never copied), 2026-11-11: the Ubuntu piano kernel (unixnu-research/ubuntu-ref/kernel,
+branch piano/dev) as digested in docs/ubuntu-history/device.md and kernel.md: the board configuration (0x201c, 0x201a, 0x201b and their
+values and order), the charger_pd gate and the per-generation re-send, the diag property ids, the PAN and UCSI message layouts
+(pmic_glink_altmode.c, ucsi_glink.c: the 24-byte PAN write, the header-only UCSI buffer read answered by the buffer and a return code)
+and the service registry messages (Linux's PDR message definitions: listener registration 0x20, state indication 0x22, ack 0x23 and
+their TLV ids). Servreg.h, the listener in PianoQrtr.c and the PianoMca.c additions are written fresh from those descriptions; the
+UCSI buffer offsets (VERSION 0, CCI 4) are the UCSI specification's. The Type-C sink status's Rp bit order in ChargerPmic.h (bit 3
+default, bit 2 1.5 A, bit 1 3.0 A) is the register fact of Linux's drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c (GPL, read for
+the fact only; docs/drivers/usb-host.md §facts).
+
+UsbcRelay.c/.h and PianoUsbcRelay.cpp (the USB-C relay, package/include/PianoUsbcContract.h: the DSP's UCSI owner 0x800b for one client
+kext, docs/drivers/usb-host.md §6.6; the port notifications stay PortEvents.c's) are new code (BSD-2-Clause-Patent): the message layout
+is the one named above (ucsi_glink.c as a description); the queue, the request check, the ready rule and the hooks are this
+repository's own. Nothing copied.
+ChargePolicy.c/.h (the charging policy, backlog B4) and ChargeLink.h (its wiring into the codec, piano-power-policy=1) are new code
+(BSD-2-Clause-Patent), written fresh: the behaviour and numbers from docs/ubuntu-history/device.md and kernel.md and the GPL
+xiaomi_mca driver read as a specification (docs/drivers/charging-policy.md §12), the board-thermistor rules from
+docs/drivers/thermal.md §12.7, the precedence of a sink's sources of current (PD, Type-C current, BC 1.2, default USB power) from
+the USB Type-C specification. Nothing copied.
+
+ChargerWdog.h (the charger watchdog, 2026-11-12, docs/drivers/charging-policy.md §18) is new code (BSD-2-Clause-Patent). Register facts
+only, read and never copied (GPL-2.0): the Ubuntu piano kernel tree (unixnu-research/ubuntu-ref/kernel, Linux 7.2.15)
+drivers/power/supply/qcom_smbx.c (sha256 228d32a70853a7488bc299f9ddb9e34f1d942c7834d9ec049ad3d8fc76efed3c; PMI8998): the MISC
+watchdog registers (+0x43 pet bit 0, +0x51 WD_CFG and its bits, +0x53 with bit 7 "a bite disables charging" and the bark/bite fields),
+MISC at the charger base + 0x600, the CHGR status 1 state field and its values, the charging enable command +0x42 and CHGR_CFG2 +0x51,
+and that the host driver disables the watchdog's charging stop; arch/arm64/boot/dts/qcom/pm8150b.dtsi (sha256
+bbca66e6618c1f6003c80753273059c17ba15be425787fece9a73b1e6108ab3a): the vbus regulator at the charger + 0x100 and Type-C at + 0x500.
+Their places on PMIH010x are this repository's inference from its own logs. The owner-channel write in PianoPower.cpp is the arbiter
+v7 write PianoDwc3 (setRestartReason) and PianoTorch (TorchCore.h) already make, re-expressed.
+
+ChargerEnable.h (the charging enable command, 2026-11-12, docs/drivers/charging-policy.md §19) is new code (BSD-2-Clause-Patent).
+Register facts only, from the same qcom_smbx.c (same sha256), read and never copied: CHGR +0x42 bit 0 the charging enable command;
+CHGR_CFG2 +0x51 bit 7 CHG_EN_SRC (0 the command register, 1 the pin), bit 6 the pin's polarity, bits 5..0 (pre-to-fast, BAT_OV ECC,
+I_TERM, AUTO_RECHG, analog drop, CHARGER_INHIBIT) and the host driver's value for it (software control, active high, inhibit on);
+the pulse of piano-power-chgen=2 is this repository's experiment (that an edge of the command restarts this charger is a hypothesis,
+not a fact of that source).
+The arbiter's duplicate APID mappings of one PPID (one per EE) are what this repository's dev14 log shows.
+
+ChargeContract.h's PPM initialization and event enable (2026-11-17) are new project code, copyright Leo Zhang,
+BSD-2-Clause-Patent. Behaviour only: UCSI 1.2 sections 4.3 and 4.5.1 (cold notifications-disabled state, RESET/ENABLE,
+RESET_COMPLETE polling); third-party yzddmr6/xiaomipad-8pro-mainline a43f79c27444faff59576b1309e125f037448abc pins
+Linux 1c21cb9895d69c1c5e83ceae68952fedf522644a: drivers/usb/typec/ucsi/{ucsi.c,ucsi_glink.c},
+drivers/soc/qcom/pmic_glink{,_altmode}.c and include/linux/soc/qcom/pmic_glink.h. No third-party source text incorporated.
+
+The capability/status completion changes (2026-11-17) use the same third-party
+pin for wire facts only: the packed 16-byte capability, seven-bit connector
+count, optional PDO-query support, status bit offsets, and command ACK before
+local capability validation. Implementation and synthetic fixtures are original
+project code, copyright Leo Zhang, BSD-2-Clause-Patent.
+
+GaugeAlerts.h (2026-11-17) is original project code, copyright Leo Zhang,
+BSD-2-Clause-Patent. Alert facts only from the same third-party Linux pin:
+xiaomi_mca_dtpt_poll tests ISC level equal to 3 and SOA nonzero. This project
+separates unrecognized ISC bytes from confirmed alarms and retains a confirmed
+vote until that field reads clear. No third-party implementation text copied.
+
+The same-poll all-ones reobservation (2026-11-17) and its GPIO-bus/charger
+replay tests are original project code, copyright Leo Zhang,
+BSD-2-Clause-Patent. The newer successful read supplies the current sample;
+persistent values and unsuccessful rereads keep the existing safety rules.

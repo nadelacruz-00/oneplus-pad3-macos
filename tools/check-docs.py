@@ -4,7 +4,8 @@
 
 For every X.md with an X.en.md, both must have the same heading levels, link targets, images and table row
 counts. Every relative link and image in every Markdown file must exist inside the repository, and every
-anchor must match a heading of the target file (GitHub's slug rules). CONTRIBUTING.md and CONTRIBUTING.en.md must
+anchor must match a heading of the target file (GitHub's slug rules). Markdown inside a tree imported from upstream,
+with an ORIGIN.toml at its root, is left as upstream wrote it. CONTRIBUTING.md and CONTRIBUTING.en.md must
 number the same count of questions and hard rules.
 
 Review markers (comments that start with "核对" or "Check:", or hold only an identifier) and image files that
@@ -90,7 +91,10 @@ class Doc:
 def markdown_files():
     listed = subprocess.run(['git', '-C', ROOT, 'ls-files', '-co', '--exclude-standard', '*.md'],
                             capture_output=True, text=True, check=True).stdout.split()
-    return sorted(ROOT / name for name in set(listed) if (ROOT / name).is_file())
+    # A tree imported from upstream (ORIGIN.toml at its root) keeps its Markdown as upstream wrote it.
+    imported = {path.parent for path in ROOT.glob('drivers/**/ORIGIN.toml')}
+    return sorted(ROOT / name for name in set(listed)
+                  if (ROOT / name).is_file() and imported.isdisjoint((ROOT / name).parents))
 
 
 def resolve(doc, target):

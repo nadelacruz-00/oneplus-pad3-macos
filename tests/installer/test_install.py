@@ -2171,13 +2171,20 @@ class Acceptance(unittest.TestCase):
                    dict(path='/image/OS/a', cpu=1, subtype=2, filetype=6, hash_type=2, cdhash='33')]
         st = root.stat()
         inventory = root.parent / 'root-inventory.json'
-        inventory.write_text(json.dumps(dict(root_stat=[st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns], records=records)))
+        inventory.write_text(json.dumps(dict(root_stat=[st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns],
+                                            root_platform=sys.platform,
+                                            root_sha256=hashlib.sha256(root.read_bytes()).hexdigest(), records=records)))
         expected = hashlib.sha256(json.dumps([records[2], records[1], records[0]], sort_keys=True,
                                              separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(pack['root_code'](root), expected)
         os.utime(root, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
         with self.assertRaisesRegex(ValueError, 'does not describe this root.img'):
             pack['root_code'](root)
+        if sys.platform == 'darwin':
+            root.write_bytes(b'APFS')
+            os.utime(root, ns=(st.st_atime_ns, st.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, 'does not describe this root.img'):
+                pack['root_code'](root)
 
     def test_restore_and_readonly_restore(self):
         app = self.app(apply=True)

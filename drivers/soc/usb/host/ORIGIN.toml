@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The upstream of this tree: the import commit holds these upstream paths unchanged at this commit,
+# each here without its leading package/; tools/upstream-diff compares and merges later commits.
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "3365412ecd7bfe63fd7a7c83e309a25c8bec6119"
+license = "BSD-2-Clause-Patent AND MIT"
+paths = [
+    "package/PianoUsbHost",
+    "package/PianoXhciHost",
+    "package/PianoDwc3",
+    "package/common",
+    "data/usb-xhci",
+    "tooling/k27/xhci-abi.py",
+    "tooling/k27/k27_tree.py",
+    "tooling/k27/kext/PianoUsbHostStackA2.json",
+]

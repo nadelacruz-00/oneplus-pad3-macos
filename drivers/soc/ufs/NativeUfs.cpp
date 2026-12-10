@@ -49,6 +49,7 @@ extern const uint8_t verified_root_key[];
 #include <pexpert/pexpert.h>
 #include <kern/debug.h>
 #include <stdarg.h>
+#include <LogLine.h>
 #include <PianoPowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Erhai.h"
 #include "UfsSleepClocks.h"
@@ -454,18 +455,16 @@ static uint64_t hostPowerMicros (uint64_t ticks)
 static void hostPowerLog (const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void hostPowerLog (const char *format, ...)
 {
-  char line[400];
   va_list ap;
   va_start (ap, format);
-  vsnprintf (line, sizeof (line), format, ap);
+  erhai_log::vlogf ("NativeUfs: ", format, ap);
   va_end (ap);
-  IOLog ("NativeUfs: %s\n", line);
 }
 // The root disk cannot come back: say so on the console first (the mailbox keeps it), then a panic rather than a system that hangs on
 // its next file access.
 static void hostPowerPanic (const char *text)
 {
-  IOLog ("NativeUfs: %s\n", text);
+  erhai_log::logLine ("NativeUfs: ", text);
   IOSleep (200);
   panic ("NativeUfs: %s", text);
 }
@@ -2539,15 +2538,16 @@ static void powerClockLine (const char *when)
 {
   if (!gPowerGcc) return;
   const auto r = [] (unsigned offset) { return read32 (gPowerGcc, offset - 0x77000); };
-  IOLog ("NativeUfs: %s: UFS clocks/GDSCs (gated %u, gdsc-sleep=%u): GDSC %08x/%08x, PHY GDSC %08x/%08x, AXI %08x, "
-         "AHB %08x, UniPro %08x, ICE %08x, TX symbol 0 %08x, RX symbol 0/1 %08x/%08x, PHY aux %08x, aggre AXI %08x\n", when,
-         ufs_sleep_clocks::gatedCount (gPowerClockState), gGdscSleepArg == 1 ? 1u : 0u,
-         r (GCC_UFS_PHY_GDSCR), r (GCC_UFS_PHY_GDSCR + 4),
-         gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 0) : 0, gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 4) : 0,
-         r (GCC_UFS_PHY_AXI_ENABLE), r (GCC_UFS_PHY_AHB_ENABLE),
-         r (GCC_UFS_PHY_UNIPRO_CORE_ENABLE), r (GCC_UFS_PHY_ICE_CORE_ENABLE), r (GCC_UFS_PHY_TX_SYMBOL0_ENABLE),
-         r (GCC_UFS_PHY_RX_SYMBOL0_ENABLE), r (GCC_UFS_PHY_RX_SYMBOL1_ENABLE), r (GCC_UFS_PHY_PHY_AUX_ENABLE),
-         r (GCC_AGGRE_UFS_PHY_AXI_ENABLE));
+  erhai_log::logf ("NativeUfs: ",
+                   "%s: UFS clocks/GDSCs (gated %u, gdsc-sleep=%u): GDSC %08x/%08x, PHY GDSC %08x/%08x, AXI %08x, "
+                   "AHB %08x, UniPro %08x, ICE %08x, TX symbol 0 %08x, RX symbol 0/1 %08x/%08x, PHY aux %08x, aggre AXI %08x", when,
+                   ufs_sleep_clocks::gatedCount (gPowerClockState), gGdscSleepArg == 1 ? 1u : 0u,
+                   r (GCC_UFS_PHY_GDSCR), r (GCC_UFS_PHY_GDSCR + 4),
+                   gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 0) : 0, gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 4) : 0,
+                   r (GCC_UFS_PHY_AXI_ENABLE), r (GCC_UFS_PHY_AHB_ENABLE),
+                   r (GCC_UFS_PHY_UNIPRO_CORE_ENABLE), r (GCC_UFS_PHY_ICE_CORE_ENABLE), r (GCC_UFS_PHY_TX_SYMBOL0_ENABLE),
+                   r (GCC_UFS_PHY_RX_SYMBOL0_ENABLE), r (GCC_UFS_PHY_RX_SYMBOL1_ENABLE), r (GCC_UFS_PHY_PHY_AUX_ENABLE),
+                   r (GCC_AGGRE_UFS_PHY_AXI_ENABLE));
 }
 
 void NativeUfs::joinPower (void)
@@ -2618,11 +2618,12 @@ void NativeUfs::cancelSleep (void)
     const IOReturn r = pianopower::cancelSystemSleep ("NativeUfs", why);
     if (r == kIOReturnSuccess) ++gCancels;
     else ++gCancelRefusals;
-    IOLog ("NativeUfs: power: suspend %u aborted (%s): asked the kernel to cancel this sleep (native-ufs-suspend-cancel=1): %s "
-           "(%u cancelled, %u refused)\n", gPower.suspends, why,
-           r == kIOReturnSuccess ? "cancelled, nothing is suspended" : r == kIOReturnUnsupported ?
-           "refused (piano-sleep-cancel=0, no piano-sleep, or a kernel before k27 0064): the sleep goes on with UFS up" :
-           r == kIOReturnNotReady ? "no system sleep in progress" : "too late", gCancels, gCancelRefusals);
+    erhai_log::logf ("NativeUfs: ",
+                     "power: suspend %u aborted (%s): asked the kernel to cancel this sleep (native-ufs-suspend-cancel=1): %s "
+                     "(%u cancelled, %u refused)", gPower.suspends, why,
+                     r == kIOReturnSuccess ? "cancelled, nothing is suspended" : r == kIOReturnUnsupported ?
+                     "refused (piano-sleep-cancel=0, no piano-sleep, or a kernel before k27 0064): the sleep goes on with UFS up" :
+                     r == kIOReturnNotReady ? "no system sleep in progress" : "too late", gCancels, gCancelRefusals);
   }
 }
 #endif

@@ -19,9 +19,9 @@
 
 | 用途 | 要求 |
 | --- | --- |
-| 构建安装包 | x86_64 Linux 电脑（至少 8 个 CPU 核），装有 Docker、Python 3.12 以上、Git、GNU patch、dpkg-deb；组装系统卷还要 QEMU 和可访问的 `/dev/kvm`，完整清单见[构建](BUILD.md)。在支持稀疏文件的 Linux 文件系统上留出约 70 GiB；构建时要能访问 Apple 和 GitHub |
+| 构建安装包 | 支持 KVM 的 x86_64 Linux 电脑，或装有 Docker Desktop 的 Apple Silicon Mac。工具、输入和磁盘空间见[构建要求](BUILD.md) |
 | Apple 开发者文件 | Xcode 26.5 的 iPhoneOS SDK、Xcode 26.1 的 macOS SDK 和 Kernel Debug Kit 26.5.2，从 Apple Developer 网站下载，需要登录，放法见[构建的输入](BUILD.md#输入) |
-| 安装 | Linux 或 macOS 电脑，Python 3.11 以上、fastboot，有权限访问 USB 串口。可以和构建用同一台 Linux 电脑 |
+| 安装 | Linux 或 macOS 电脑，Python 3.11 以上、fastboot，有权限访问 USB 串口。构建和安装可使用同一台电脑 |
 | 连接 | 一根 USB-C 数据线 |
 | 源码 | 本仓库[最新 Release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) 的版本标签（`git clone --branch <版本标签>`）；`dev` 分支是开发中的版本，不用于安装 |
 
@@ -122,6 +122,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 - `boot_a` 须带有统一 Stage 0；未启用统一启动管理器的旧版直启/原厂 `boot_a` 无法直接识别重挂，仍会拒绝升级并提示重装；当 `stage0` 或 `uefi-esp` 更新时，安装器会自动无损重挂并校验 `boot_a`，无需再重装。
 - 新安装包的系统卷和 Data 容量要和已装的一样。安装器核对系统卷的代码身份（全部程序的代码签名哈希）、构建输入（Apple 系统映像、系统卷里的文件和组装脚本）和 Data 长度，不要求镜像逐字节相同，所以重新克隆仓库、换目录重建之后照样能升级。换系统卷或者改 Data 容量要重新安装。
+- 升级包请在安装时所用的同一种主机（Linux 或 Mac）上构建。两种主机构建的安装包不保证能互相升级，换用另一种主机后请重新安装。
 - ESP 上没有可识别的 `VERSION` 时拒绝，不猜兼容性。
 
 按[准备](#准备)构建新版本的安装包，布局和已装的一致；平板进 fastboot，先预览、再执行：

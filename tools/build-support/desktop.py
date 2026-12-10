@@ -10,6 +10,7 @@ import re
 import runpy
 import struct
 import sys
+import tempfile
 import tomllib
 
 DEFAULT_USER = 'erhai'
@@ -233,38 +234,59 @@ def _inventory_tools_key():
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     files = ['image/macho_inventory.c', 'image/trust_gate.py', 'image/apfs_vm.py']
+    if sys.platform == 'darwin':
+        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
     files += ['image/' + p for p in tools['linux-apfs-rw'].get('patches', [])]
     for rel in files:
         state.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
     return state.hexdigest()
 
 
-def _write_root_inventory_from(records, stat, dest):
-    root_records = [r for r in records if not r['path'].startswith(('/image/Data/', '/image/Project/'))]
-    dest.write_text(json.dumps(dict(root_stat=stat, records=root_records), indent=2) + '\n')
+def _write_root_inventory_from(inventory, dest):
+    import trust_gate
+    root_records = [r for r in inventory['records'] if not r['path'].startswith(('/image/Data/', '/image/Project/'))]
+    trust_gate.write_inventory(dest, dict(root_stat=inventory['root_stat'], root_platform=inventory.get('root_platform', 'linux'),
+                                         root_sha256=inventory.get('root_sha256'), records=root_records))
 
 
 def final_trustcache(work, inputs):
+    if sys.platform == 'darwin':
+        with tempfile.TemporaryDirectory(dir=work, prefix='.cached-inventory-') as folder:
+            return _final_trustcache(work, inputs, Path(folder))
+    return _final_trustcache(work, inputs, work)
+
+
+def _final_trustcache(work, inputs, cache_stage):
     # Sign/stamp before volume assembly. Inventory the final APFS contents,
     # including recipe overlays, instead of guessing a list of staging binaries.
     # The system volume is most of the scan and rarely changes: an inventory of the same root image file
     # (device, inode, size, mtime) is reused, whole when the seeds are the same too.
     import trust_gate
     root, data, project = work / 'root.img', work / 'scratch-data.img', work / 'scratch-project.img'
-    stat = trust_gate.root_stat(root)
+    binding = trust_gate.root_binding(root)
     seed_sha = trust_gate.file_sha256(data)
     proj_sha = trust_gate.file_sha256(project)
     previous = json.loads((work / 'inventory.json').read_text()) if (work / 'inventory.json').is_file() else {}
-    if (previous.get('root_stat') == stat and previous.get('seed_sha256') == seed_sha
+    if (previous and trust_gate.root_matches(previous, root, binding=binding) and previous.get('seed_sha256') == seed_sha
             and previous.get('project_sha256') == proj_sha):
         inventory = previous
         system_path = work / 'root-inventory.json'
-        if not system_path.is_file() or json.loads(system_path.read_text()).get('root_stat') != stat:
-            _write_root_inventory_from(inventory['records'], stat, system_path)
+        if not system_path.is_file() or not trust_gate.root_matches(json.loads(system_path.read_text()), root, binding=binding):
+            _write_root_inventory_from(inventory, system_path)
     else:
         pc = runpy.run_path(str(SUPPORT / 'product_cache.py'))
         cache_root = pc['resolve'](inputs)
         root_sha = json.loads((work / 'root.json').read_text())['image_sha256'] if (work / 'root.json').is_file() else None
+        if sys.platform == 'darwin' and root_sha != binding['root_sha256']:
+            raise ValueError(f'{root} does not match root.json; rebuild the desktop volumes')
+
+        def bind_cached(cached, path):
+            if sys.platform == 'darwin' and cached.get('root_sha256') != root_sha:
+                return False
+            cached.update(binding)
+            trust_gate.write_inventory(path, cached)
+            return True
+
         tools_key = _inventory_tools_key() if root_sha else None
         desk_key = (hashlib.sha256(f'{root_sha}\0{seed_sha}\0{proj_sha}\0{tools_key}'.encode()).hexdigest()
                     if root_sha else None)
@@ -273,32 +295,35 @@ def final_trustcache(work, inputs):
         inventory = None
         if desk_key and pc['restore_tree'](
             cache_root, 'desktop-inventory', desk_key,
-            [('inventory.json', work / 'inventory.json'),
-             ('non-user-executable.json', work / 'non-user-executable.json')],
+            [('inventory.json', cache_stage / 'inventory.json'),
+             ('non-user-executable.json', cache_stage / 'non-user-executable.json')],
             private=True,
         ) is not None:
-            cached = json.loads((work / 'inventory.json').read_text())
-            if cached.get('seed_sha256') == seed_sha and cached.get('project_sha256') == proj_sha:
-                cached['root_stat'] = stat
-                (work / 'inventory.json').write_text(json.dumps(cached, indent=2) + '\n')
-                _write_root_inventory_from(cached['records'], stat, work / 'root-inventory.json')
+            cached = json.loads((cache_stage / 'inventory.json').read_text())
+            if (cached.get('seed_sha256') == seed_sha and cached.get('project_sha256') == proj_sha
+                    and bind_cached(cached, work / 'inventory.json')):
+                _write_root_inventory_from(cached, work / 'root-inventory.json')
+                if cache_stage != work:
+                    (cache_stage / 'non-user-executable.json').replace(work / 'non-user-executable.json')
                 inventory = cached
             else:
                 pc['evict'](cache_root, 'desktop-inventory', desk_key)
         if inventory is None:
             system_path = work / 'root-inventory.json'
-            system = system_path if system_path.is_file() and json.loads(system_path.read_text())['root_stat'] == stat else None
+            system = (system_path if system_path.is_file() and
+                      trust_gate.root_matches(json.loads(system_path.read_text()), root, binding=binding) else None)
             if system is None and root_inv_key and pc['restore_tree'](
                 cache_root, 'root-inventory', root_inv_key,
-                [('root-inventory.json', system_path)], private=True,
+                [('root-inventory.json', cache_stage / 'root-inventory.json')], private=True,
             ) is not None:
-                cached_root = json.loads(system_path.read_text())
-                cached_root['root_stat'] = stat
-                system_path.write_text(json.dumps(cached_root, indent=2) + '\n')
-                system = system_path
+                cached_root = json.loads((cache_stage / 'root-inventory.json').read_text())
+                if bind_cached(cached_root, system_path):
+                    system = system_path
+                else:
+                    pc['evict'](cache_root, 'root-inventory', root_inv_key)
             prev_env = dict(os.environ)
             try:
-                if inputs is not None:
+                if inputs is not None and sys.platform != 'darwin':
                     tools_lock = tomllib.loads((PROJECT / 'pins/image-tools.lock.toml').read_text())
                     volumes_mod = runpy.run_path(str(SUPPORT / 'volumes.py'))
                     os.environ['APFS_GUEST_ROOT'] = str(volumes_mod['prepare_guest'](work, inputs, tools_lock['guest']))
@@ -329,6 +354,9 @@ def _recipe_volume_digests(profile_path):
     hashes = {}
     for vol in ('Data', 'SystemOS', 'Project'):
         h = hashlib.sha256()
+        if sys.platform == 'darwin' and vol != 'SystemOS':
+            h.update((PROJECT / 'image/apfs_macos.py').read_bytes())
+            h.update((PROJECT / 'image/system-macos.toml').read_bytes())
         if vol == 'Project':
             h.update(json.dumps(cfg.get('project_mounts', [])).encode() + b'\0')
         if vol == 'Data':

@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Stage the Qualcomm audio processor and the board playback transport."""
+"""Build keys of the Qualcomm audio processor and the board playback transport."""
 import ast
 import hashlib
 import json
 import re
 import runpy
-import shutil
-import subprocess
 import sys
-import tempfile
 import tomllib
 from pathlib import Path
 
@@ -18,7 +15,6 @@ AUDIO = PROJECT / 'drivers/soc/audio'
 ADSP = PROJECT / 'drivers/soc/adsp'
 CAPTURE = PROJECT / 'drivers/soc/audio-input'
 LOCK = PROJECT / 'pins/audio.lock.toml'
-PATCHES = [ADSP/'erhai-adsp.patch', AUDIO/'erhai-audioreach.patch']
 KERNEL_BUILD_KEYS = ('builder', 'container', 'cltools', 'kdk', 'sdk', 'mac_sdk',
                      'display_reference', 'desktop_collection', 'mac17j_segments')
 DRIVER_GROUP_FUNCTIONS = {
@@ -46,27 +42,22 @@ ALL_SCOPED_FUNCTIONS = {fn for fns in DRIVER_GROUP_FUNCTIONS.values() for fn in 
 
 
 def drivers_py_digest(group=None, drivers_path=None):
-    """Hash tools/build-support/drivers.py with DRIVER_SPECS and per-group recipes scoped to group."""
+    """Hash tools/build-support/drivers.py with the per-group recipes scoped to group."""
     drivers_path = drivers_path or (PROJECT / 'tools/build-support/drivers.py')
     raw = drivers_path.read_text(encoding='utf-8')
     if group is None:
         return hashlib.sha256(raw.encode('utf-8')).digest()
     tree = ast.parse(raw)
-    specs = {}
     fn_sources = {}
     common_nodes = []
     for node in tree.body:
-        if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name) and node.targets[0].id == 'DRIVER_SPECS'):
-            specs = ast.literal_eval(node.value)
-        elif isinstance(node, ast.FunctionDef) and node.name in ALL_SCOPED_FUNCTIONS:
+        if isinstance(node, ast.FunctionDef) and node.name in ALL_SCOPED_FUNCTIONS:
             fn_sources[node.name] = ast.unparse(node)
         elif isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'":
             continue
         else:
             common_nodes.append(ast.unparse(node))
     state = hashlib.sha256('\n'.join(common_nodes).encode('utf-8') + b'\0')
-    state.update(json.dumps(specs.get(group), sort_keys=True).encode('utf-8') + b'\0')
     for fn in DRIVER_GROUP_FUNCTIONS.get(group, ()):
         state.update(fn.encode('utf-8') + b'\0' + fn_sources.get(fn, '').encode('utf-8') + b'\0')
     return state.digest()
@@ -123,6 +114,7 @@ def compiler_inputs(group=None):
         PROJECT / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
         PROJECT / 'tools/xnu-tree',
         *sorted((PROJECT / 'drivers/common/smmu').glob('*.h')),
+        *sorted((PROJECT / 'drivers/common/log').glob('*.h')),
         PROJECT / 'drivers/common/network/include',
     ]
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
@@ -137,33 +129,10 @@ def version():
     digest = hashlib.sha256(repr((board['audio'], board['adsp'])).encode())
     digest.update(compiler_inputs('audio'))
     files = [LOCK, Path(__file__), PROJECT/'firmware/vendor/erhai/audio/aw88261_acf.bin']
-    for folder in (AUDIO, ADSP, CAPTURE, PROJECT/'drivers/soc/audio-output'):
+    power = PROJECT/'drivers/soc/power'
+    for folder in (AUDIO, ADSP, CAPTURE, PROJECT/'drivers/soc/audio-output',
+                   power/'PianoPower', power/'include', power/'PianoWifi'):
         files.extend(sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml')))
     for path in files:
         digest.update(path.read_bytes())
     return digest.hexdigest()
-
-
-def stage(output, inputs, checkout):
-    pin = tomllib.loads(LOCK.read_text())['source']
-    wifi_pin = tomllib.loads((PROJECT/'pins/wifi.lock.toml').read_text())['source']
-    shared = pin == wifi_pin
-    tree = output / ('wifi-upstream' if shared else 'audio-upstream')
-    checkout('wifi' if shared else 'audio', pin, inputs, tree)
-    work = output / 'audio'
-    work.mkdir(exist_ok=True)
-    dest = work/'source'
-    with tempfile.TemporaryDirectory(dir=work) as temp:
-        root = Path(temp)/'source'
-        root.mkdir()
-        paths = ['package/PianoPower','package/PianoAudio','package/include',
-                 'package/PianoWifi/WifiSmmuWindow.h','package/PianoWifi/WifiHw.h']
-        with subprocess.Popen(['git','-C',tree,'archive',pin['commit'],*paths],stdout=subprocess.PIPE) as git:
-            subprocess.run(['tar','-xf','-','-C',root],stdin=git.stdout,check=True)
-            if git.wait():
-                raise RuntimeError('Cannot export pinned audio driver sources')
-        for patch in PATCHES:
-            subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',patch],cwd=root,check=True)
-        if dest.exists():
-            shutil.rmtree(dest)
-        root.rename(dest)

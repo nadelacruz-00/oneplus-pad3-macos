@@ -9,12 +9,12 @@ import sys
 PROJECT = Path('/project')
 ERHAI = PROJECT / 'drivers/soc/wifi'
 WORK = Path('/build/wifi')
-PACKAGE = WORK / 'kernel-source/package'
-WIFI = PACKAGE / 'PianoWifi'
+WIFI = ERHAI / 'PianoWifi'
 driver = runpy.run_path(str(PROJECT / 'tools/build-support/drivers.py'))
+WORK.mkdir(exist_ok=True)
 subprocess.run([sys.executable, ERHAI / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
                 WORK / 'ErhaiWifiBoard.h'], check=True)
-includes = [WORK, WIFI, PACKAGE / 'include', driver['INCLUDE']]
+includes = [WORK, WIFI, ERHAI / 'include', PROJECT / 'drivers/soc/power/include', driver['INCLUDE']]
 driver['compile_driver']('PianoWifi', [WIFI / 'PianoWifi.cpp', ERHAI / 'WifiFirmware.cpp', WIFI / 'WifiQrtr.c',
                         WIFI / 'WifiProfileFile.c'], includes, descriptor=ERHAI / 'PianoWifi.json')
 driver['compile_driver']('PianoWifiEthernet', [WIFI / 'PianoWifiEthernet.cpp'], includes,

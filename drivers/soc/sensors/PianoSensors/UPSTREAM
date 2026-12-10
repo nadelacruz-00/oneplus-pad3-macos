@@ -1,0 +1,85 @@
+PianoSensors is UniXNU-piano's sensor package (BSD-2-Clause-Patent, LICENSE) built on the portable protocol code of PaganiSensors, the
+UniXNU community's sensor driver for another SM8750 device (OnePlus 13T, iOS). What it takes from other work, and from where:
+
+UniXNU-Pagani-Drivers (github.com/Shad0w23333/UniXNU-Pagani-Drivers, 3d570b7653bf9831def8fe49b339b42990508d83, the revision the UniXNU
+board record for that device names), BSD-2-Clause-Patent (LICENSE sha256 5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b,
+the same text as UniXNU-sheng's). Host-tested there only ("nothing here has met the hardware yet"); its facts come from Qualcomm's BSD-3
+sources (qualcomm/sensinghub, qualcomm/fastrpc), Linux and hexagonrpc read for facts only. drivers/PaganiSensors/:
+  Taken unchanged (sha256 of the copies here = of the originals):
+    SensorsPb.c      fb20086114de8fb2c48399c2082f2f1f3d65cc5640d9129baff15146490f7dda   SensorsPb.h      a3b60ae40dc924efad16e0b461809b61fd96f3b2beb07488b6918b44e0231a8e
+    SensorsSsc.c     0e7e2e60532463fcdfa9b37fa194f8e4ad76ca3964c0c2e38d726f82b7c8fd47   SensorsSsc.h     7dc21d2824c2f0dcbb531133769dfe7d1b8d4301369a5ab9c5527b9c70abddef
+    SensorsPack.c    92359204eafd700e1110ccd6864bbecb389f153fa59b222e37ba29e278ab7964   SensorsPack.h    5bb9342cadb2b2873573ab9b15e34534f2a9e8fa8ee95d7a7f0cd4e949583553
+    SensorsFixed.c   dba273ef2b9bc3fb8e01089612e7800bedcf5a75bd77dd36353db748915b8d15   SensorsFixed.h   81d537c44e495d09aab63e01a949908de191f8ab2582591116137ad8cd7e2f2d
+    SensorsOrient.c  6f65dd1610942d138632388099aadfe59a0de5d46858dbc966530f18a02ca66f   SensorsOrient.h  bf9103d67dab911350cffbbb4be5f214357f546ec2e220173f013a977f72079c
+    SensorsText.h    f1ded8c9d12adb15f7368e95abfd9b3fcae94c0f1d282ba1229e139869c68ce4
+    Test/check.h     c38141454396cdd38796b45bf66dd2689c907014b3ac3a7b481a6ec2edff404d   -> tests/check.h
+    Test/fixed.c     7b249a076b911425ee4067868e19fb997a3dad1ef5dd714188bfd3915b5fa492   -> tests/fixed.c
+    Test/orient.c    7ff25d3f170e206c343958822e801399563ba995388fe819d2acb665776770df   -> tests/orient.c
+  Their comments still speak of the 13T and iOS (units, context bank 4, the RAM Data seed); piano's values are SensorsPolicy.h's and
+  sensors.md's, passed through SsrConfig / SnsConfig, not edited into these files.
+  Derived:
+    SensorsRpc.c (ea11dc684c4196c860a07f0d44a2af9d7f832682cc01d43e0ea4106ce95e1def) and SensorsRpc.h
+      (b8bf81c2a885182e9e73c815d35f00d4913bcd198dbd5720b04edaac79d5274d): one op added at the end of SsrOps, admit(), asked once for
+      each call of the DSP before it is served (0: answered at once with SSR_EUNSUPPORTED and no out buffers), and a declined counter at
+      the end of SsrStatus. PianoSensors' guard declines every call once it is off, so the DSP never waits. After the tablet's first
+      S2 (2026-11-14, docs/drivers/sensors.md 8.2): the framing of a session (SSR_FRAME_*: Linux's metadata page also with an invoke
+      without buffers, the default; Linux's ctx numbering; a thread id of its own) with SsrConfig's frame, no_ladder and deadline_ms at
+      its end, the init2 ladder over them; Linux's INIT_RELEASE (handle 1, method 1) before every stop after an answered attach, gated
+      by a tellable op at the end of SsrOps; a deadline between the attach and the listening; ssr_core_bringing_up, ssr_core_overdue,
+      ssr_core_abort, ssr_frame_name; frame, inits and release at the end of SsrStatus. The rest unchanged.
+    Test/rpc.c (dd1a71762a127d344fbc65248cc011f538ef9feff812c7a791175f73e1381edc) -> tests/rpc.c: its SsrOps initializer gains the
+      admit and tellable fields (0: every call served, always told) and its SsrConfig the three new ones (0: the defaults); the simulated
+      DSP takes Linux's metadata page with every invoke (it required addr 0 size 0 for an invoke without buffers, PAG's framing, not
+      Linux's), answers the release and counts it; the open-refused scenario runs with a 60 s deadline (PAG's 16 tries), one more runs
+      the default deadline; the attach-refused, open-refused and next2-failing scenarios check what was released. Otherwise unchanged.
+    Test/wire.c (56299949030a17abdddf0541c932e145c7ff4c779abaa3a9f9769c312be62fae) -> tests/wire.c: one include changed; vector 4 (the
+      QRTR data packet around an SNS request) is framed by PianoPower's QcomQrtr.c through tests/qrtr_frame.h (new) instead of
+      PaganiAdsp's qcom_qrtr_frame, so the vector checks the router piano really uses.
+    scripts/make-sensor-pack.py (b42dbf530f45403ed199f11d0c0ec9e17d96ec9e7e332d38cd78cdcf76e21e2b) -> tools/make-sensor-pack.py: the
+      pack format and archive handling unchanged; added piano's odm-etc-sensors.tar, the soc0 name allowlist (Ubuntu's sensors-prepare
+      list; a serial number is refused), two local sources (--registry-tar: a registry backup's outer directory under any prefix,
+      links refused, never printed; --rom-config: a stock configuration checked file by file against its source.json manifest),
+      --dump made optional, the output allowed only under this repository's out/ or private/, mode 0600, the persist-registry,
+      json.lst and soc0 notes; the Data-seed wording replaced.
+    Test/check-pagani-sensors-host.py (only its build lines and sample dump, re-written) -> tests/run-host-tests.py.
+  Not taken: SensorsCore.c/.h (the sensor manager: SUID lookups, attributes, streams, retries) and Test/core.c, Test/stack.c: they
+    depend on PaganiSensors.h's iOS kinds and PaganiAdsp's router ports. Levels 3 and 4 are written here instead (SensorsClient.c,
+    SensorsStream.c) with SensorsCore's shape as the template: one request at a time, lookups then attributes, streams by SUID.
+    SensorsHid.c, PaganiSensors*.cpp: iOS only.
+
+This repository's own packages, copied because their owners do not change them for this one:
+  package/PianoPower/FatVolume.c (sha256 a078920a1da5b073dad36817838cda66c7b1176399db48fb904776a5bd271932) and FatVolume.h
+    (sha256 7e4107f10c6a157ac167575a4ac7c02cfdfc678d8077717490e015fffa85bf45) -> FatVolume.c / FatVolume.h: byte for byte but for their
+    first lines (the SPDX line kept, a provenance comment added), as PianoWifi's copies; tooling/k27/build-native-piano-sensors.sh fails
+    when they drift.
+  package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3) -> SmmuStream.h: the namespace
+    pianousb -> pianosensors and a provenance comment, as PianoWifi's copy; the build checks it the same way.
+  The partition reader in PianoSensors.cpp is PianoWifi's WifiFirmware.c partitionRead (NativeUfs's 4096-byte block reads, one block
+  cached for the ends of a range), the wait/wake pattern PianoPower's PianoAdsp.cpp waitEvents.
+
+New here (UniXNU-piano): PianoSensors.cpp (the kext: levels 1-4 on PianoPower's client contract), SensorsGuard.c/.h (the safety
+governor), SensorsHealth.h (PianoPower's health report as the guard's observation), SensorsPolicy.c/.h (piano's facts, the arena check,
+the light curve, the rotation policy), SensorsClient.c/.h (level 3's SNS client: lookups and attributes), SensorsStream.c/.h (level 4's
+streams), SensorsLoad.c/.h (the pack from the ESP), SensorsAddon.c/.h and tools/sensor_addon.py (the pack carried by a RAM test
+image), tests/piano.c, tests/bringup.c, tests/streams.c, tests/load.c and tests/addon.c (their tests and the independent cross-checks),
+tests/qrtr_frame.h, tests/run-host-tests.py.
+
+UniXNU's boot addon, as a format only (no code taken): the container layout of UniXNU's scripts/make-gpu-addon.py ("NGPUADD2", the
+count, the total, per file its path, mode, size, compressed size, the path and the zlib stream padded to 8 bytes) and DarwinBoot's
+handling of Payloads/<kernel>.gpuaddon (DarwinBootPkg/Driver/DarwinBoot.c: the /chosen/memory-map GpuAddon slot, the header checked,
+the file copied into the kernel's memory); the kext inflates the entry with libkern's zlib (inflateInit_, inflate, inflateEnd).
+
+This repository's own code compiled in from its package (not copied): package/PianoAuto/AutoStream.c/.h (a stream's off/on rules) and
+AutoLight.c/.h (the light chain over SensorsPolicy's ps_als_step), linked into the kext for level 4; their tests run before the build.
+
+Specification only, no code or text taken (facts as in docs/drivers/sensors.md sections 3 and 5c): Linux drivers/misc/fastrpc.c and the
+SM8750 devicetree (GPL-2.0, the piano kernel tree v1.1.0); linux-msm/hexagonrpc 598b591a and the Ubuntu project's seven patches to it
+(LGPL-3.0 / GPL-3.0); libssc 54dd13e3 (GPL-3.0): its protos' message ids and fields, its enable (514 on change, 513 with a rate) and
+disable (10) requests, one QMI client per sensor; iio-sensor-proxy 3.9 (GPL-3.0); libqmi's SSC service description (LGPL-2.1); Android's
+sensor reporting modes (the light on change, the accelerometer continuous) and its sensors HAL's one client per sensor, as behaviour.
+qualcomm/fastrpc v1.0.7 (BSD-3-Clause) was read for its IDL's handle, method and argument numbers; no code was taken from it either.
+
+Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
+  package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded
+  prefix API is used by Bluetooth only; default strict mounts are unchanged.
+  Local copies retain the existing byte-for-byte owner integrity checks.

@@ -8,54 +8,21 @@ WARN="-Wall -Wextra -Werror"
 SAN="${SAN_FLAGS--fsanitize=address,undefined -fno-sanitize-recover=all}"
 FLAGS="$WARN $SAN"
 
-mkdir -p "$OUT/src/tooling/native/gop-shot"
-native_commit=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
-git -C "$BUILD/driver-inputs/native" archive "$native_commit" \
-  package/NativeGopDisplay package/PianoDpu package/common/PianoIrq.h package/PianoDp/DpFake.h \
-  package/include package/PianoBacklight/PianoBacklightClient.h package/PianoTouch/PianoTouchClient.h | tar -x -C "$OUT/src"
-
-patch -s --batch --forward --fuzz=0 -p1 -d "$OUT/src" -i "$PWD/drivers/soc/display/gop-brightness.patch"
-cp "$PWD/userland/gop-shot/GopShot.h" "$OUT/src/package/NativeGopDisplay/GopShot.h"
-cp "$PWD/userland/gop-shot/GopShot.h" "$OUT/src/tooling/native/gop-shot/GopShot.h"
-cp "$PWD/userland/gop-shot/Pixels.h" "$OUT/src/tooling/native/gop-shot/Pixels.h"
-
-cam_commit=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/camera.lock.toml | head -n1)
-git -C "$BUILD/camera-upstream" show "$cam_commit:package/include/PianoGpuQualificationDisplay.h" > "$OUT/src/package/include/PianoGpuQualificationDisplay.h"
-git -C "$BUILD/camera-upstream" show "$cam_commit:package/PianoTouch/PianoTouchClient.h" > "$OUT/src/package/PianoTouch/PianoTouchClient.h"
-
-for p in \
-  dpu/erhai-dpu.patch \
-  display-smoothness.patch \
-  gop-native-scaling.patch \
-  hidpi-board-limits.patch \
-  hidpi-cpu-fallback.patch \
-  hidpi-gop-shot.patch \
-  frame-trace.patch \
-  flip-no-black-flash.patch \
-  display-hold.patch \
-  dpu/sleep-scanout-status.patch \
-  dpu-sleep-scanout.patch
-do
-  if [ -f "drivers/soc/display/$p" ]; then
-    patch -s --batch --forward --fuzz=0 -p1 -d "$OUT/src" -i "$PWD/drivers/soc/display/$p"
-  fi
-done
-
 python3 drivers/soc/display/dpu/board-header.py boards/erhai/board.toml "$OUT/ErhaiDpuBoard.h"
 
 if [ -f "drivers/soc/display/tests/board-limits.py" ]; then
   python3 drivers/soc/display/tests/board-limits.py "$OUT/ErhaiDpuBoard.h"
 fi
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
   drivers/soc/display/tests/density.cpp -o "$OUT/density"
 "$OUT/density"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
   drivers/soc/display/tests/scaling.cpp -o "$OUT/scaling"
 "$OUT/scaling"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
   drivers/soc/display/tests/scanout-state.cpp -o "$OUT/scanout-state"
 "$OUT/scanout-state"
 
@@ -127,7 +94,7 @@ EOF
 for h in IOKit/IOService.h IOKit/IOPlatformExpert.h IOKit/pwr_mgt/RootDomain.h libkern/c++/OSString.h libkern/c++/OSBoolean.h pexpert/pexpert.h; do
   echo '#include "PianoHostFixture.h"' > "$OUT/host-contract/$h"
 done
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/host-contract" -I"$OUT" -I"$OUT/src/package/include" -I"$OUT/src/package/PianoDpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/host-contract" -I"$OUT" -I"drivers/soc/display/include" -I"drivers/soc/display/PianoDpu" \
   drivers/soc/display/tests/display-scanout.cpp -o "$OUT/display-scanout"
 "$OUT/display-scanout"
 
@@ -137,14 +104,22 @@ if [ -f "drivers/soc/display/tests/sleep-scanout.cpp" ]; then
   "$OUT/sleep-scanout"
 fi
 
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
+  drivers/soc/display/tests/cold-link.cpp -o "$OUT/cold-link"
+"$OUT/cold-link"
+
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
+  drivers/soc/display/tests/cold-path.cpp -o "$OUT/cold-path"
+"$OUT/cold-path"
+
 if [ -f "drivers/soc/display/tests/scale-policy.cpp" ]; then
-  $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \
+  $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
     drivers/soc/display/tests/scale-policy.cpp -o "$OUT/scale-policy"
   "$OUT/scale-policy"
 fi
 
 if [ -f "drivers/soc/display/tests/flip-boot-back.cpp" ]; then
-  $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \
+  $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
     drivers/soc/display/tests/flip-boot-back.cpp -o "$OUT/flip-boot-back"
   "$OUT/flip-boot-back"
 fi
@@ -153,18 +128,22 @@ $CXX_BIN -std=c++20 -O1 -pthread $FLAGS -Idrivers/soc/display \
   drivers/soc/display/tests/swap-timeline.cpp -o "$OUT/swap-timeline"
 "$OUT/swap-timeline"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"$OUT/src/package/NativeGopDisplay" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"drivers/soc/display/NativeGopDisplay" \
   drivers/soc/display/tests/display-hold.cpp -o "$OUT/display-hold"
 "$OUT/display-hold"
 
-$CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \
-  "$OUT/src/package/PianoDpu/tests/dpu_flip_host.cpp" -o "$OUT/dpu_flip_host"
+$CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
+  "drivers/soc/display/PianoDpu/tests/dpu_flip_host.cpp" -o "$OUT/dpu_flip_host"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/dpu_flip_host"
 
-$CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \
-  "$OUT/src/package/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
+$CXX_BIN -std=c++20 -O2 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
+  "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
 "$OUT/gop_host"
 
-$CC_BIN -std=c11 -O1 $FLAGS -I"$OUT/src/tooling/native/gop-shot" \
-  "$OUT/src/package/NativeGopDisplay/tests/gop_shot_host.c" -o "$OUT/gop_shot_host"
+# The test includes the capture tool where upstream keeps it, three levels above it at tooling/native/gop-shot.
+mkdir -p "$OUT/shot/package/NativeGopDisplay/tests" "$OUT/shot/tooling/native/gop-shot"
+cp drivers/soc/display/NativeGopDisplay/tests/gop_shot_host.c "$OUT/shot/package/NativeGopDisplay/tests/"
+cp userland/gop-shot/GopShot.h userland/gop-shot/Pixels.h "$OUT/shot/tooling/native/gop-shot/"
+$CC_BIN -std=c11 -O1 $FLAGS -I"$OUT/shot/tooling/native/gop-shot" \
+  "$OUT/shot/package/NativeGopDisplay/tests/gop_shot_host.c" -o "$OUT/gop_shot_host"
 "$OUT/gop_shot_host"

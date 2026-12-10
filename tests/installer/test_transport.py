@@ -46,7 +46,7 @@ class TransportTest(unittest.TestCase):
 
     def test_serial_roundtrip_and_exit_status(self):
         master, slave = pty.openpty()
-        with tempfile.TemporaryDirectory(dir=REPO / 'out') as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / 'input.bin'
             # Two and a half pieces: incompressible bytes, then a padded image's zeros and text.
@@ -55,7 +55,13 @@ class TransportTest(unittest.TestCase):
             output = root / 'output.bin'
             # The actual target server is POSIX shell; run it through bash so the
             # host checks framing, terminal echo and exit propagation unchanged.
-            process = subprocess.Popen(['bash', str(REPO / 'boot/installer/server')],
+            server = REPO / 'boot/installer/server'
+            command = ['bash', str(server)]
+            if sys.platform == 'darwin':
+                # The RAM image puts every BusyBox applet in /bin. macOS splits
+                # the same utilities between /bin and /usr/bin.
+                command = ['bash', '-c', server.read_text().replace('PATH=/bin ', 'PATH=/bin:/usr/bin ')]
+            process = subprocess.Popen(command,
                                        stdin=master, stdout=master, stderr=master,
                                        start_new_session=True)
             try:
@@ -159,7 +165,7 @@ class TransportTest(unittest.TestCase):
             open_port.assert_called_once_with(ram, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
 
     def test_fastboot_executable_records_exact_argv(self):
-        with tempfile.TemporaryDirectory(dir=REPO / 'out') as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fake = root / 'fake-fastboot'
             log = root / 'commands.jsonl'

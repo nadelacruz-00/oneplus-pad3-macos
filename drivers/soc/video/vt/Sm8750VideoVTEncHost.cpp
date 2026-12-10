@@ -4,6 +4,7 @@
 // Uniformly serves all macOS clients (OBS, FFmpeg, QuickTime, WebRTC/Safari)
 // without process whitelists or blacklists.
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -376,8 +377,9 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
 
   if (s->surfaceDiagLogs < 4) {
     ++s->surfaceDiagLogs;
-    IOLog("Sm8750VideoVTEnc: surface read failed id %u lookup %08x lock %08x kfound %u fmt %08x planes %u "
-          "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u %ub raw %u\n",
+    erhai_log::logf("Sm8750VideoVTEnc: ",
+          "surface read failed id %u lookup %08x lock %08x kfound %u fmt %08x planes %u "
+          "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u %ub raw %u",
           id, lookupRc, lockRc, unsigned(surf != nullptr), lastSurf.format, lastSurf.planes,
           (unsigned long long)lastSurf.plane[0].width, (unsigned long long)lastSurf.plane[0].height,
           (unsigned long long)lastSurf.plane[0].offset, (unsigned long long)lastSurf.plane[0].stride,

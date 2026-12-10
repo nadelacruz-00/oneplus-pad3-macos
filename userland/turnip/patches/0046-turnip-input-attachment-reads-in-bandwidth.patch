@@ -1,0 +1,35 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+A draw whose fragment shader reads the pass's colour attachments through input
+attachments (Metal framebuffer fetch, which metal2vulkan lowers to input
+attachments: Core Animation's glass, backdrop and vibrancy layers) reads every
+covered sample of its target back. In a sysmem pass that read goes to memory,
+the same as blending's destination read, but tu_autotune's bandwidth estimate
+only counted the write.
+
+Count the read in drawcall_bandwidth_per_sample_sum the way blending is
+counted, so the bandwidth algorithm (and the small-pass test of patch 0047)
+weighs fetching passes by what they move. The mode stays the autotuner's to
+pick: a sysmem pass is as correct as a GMEM one here, since patch 0029 makes
+each fetching draw wait for the colour and depth writes before it.
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index ca36121..9a0f558 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -8768,8 +8768,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+ 
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+ 
+-   if (!TU_DEBUG(NO_FB_FLUSH)) {
+-      if (const char *why = tu_draw_reads_own_attachments(cmd))
++   if (const char *why = tu_draw_reads_own_attachments(cmd)) {
++      /* The draw reads its colour attachments back (Metal framebuffer fetch): in sysmem that is a second access to memory per
++       * sample, as blending's destination read is, so the autotuner's bandwidth estimate counts it the same way.
++       */
++      rp->drawcall_bandwidth_per_sample_sum += cmd->state.bandwidth.color_bandwidth_per_sample;
++      if (!TU_DEBUG(NO_FB_FLUSH))
+          tu_sysmem_feedback_flush<CHIP>(cmd, cs, why);
+    }
+ 

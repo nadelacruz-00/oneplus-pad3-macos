@@ -33,6 +33,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -127,9 +128,7 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vnote(const char *fmt, va_list ap)
 {
-  char line[480];
-  vsnprintf(line, sizeof line, fmt, ap);
-  IOLog("Sm8750Video: %s\n", line);
+  erhai_log::vlogf("Sm8750Video: ", fmt, ap);
 }
 void note(const char *fmt, ...)
 {

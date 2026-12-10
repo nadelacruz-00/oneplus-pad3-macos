@@ -2,6 +2,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeRamBlock/NativeRamBlock.cpp
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
@@ -97,14 +98,14 @@ uint64_t gStoreTraceStart;
 __attribute__((format(printf, 1, 2))) void storeTrace(const char *format, ...)
 {
   if (!gStoreTrace) return;
-  char line[200];
-  va_list ap;
-  va_start(ap, format);
-  vsnprintf(line, sizeof line, format, ap);
-  va_end(ap);
+  char prefix[64];
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(mach_absolute_time() - gStoreTraceStart, &ns);
-  IOLog("NativeRamBlock: store +%llu ms: %s\n", ns / 1000000, line);
+  snprintf(prefix, sizeof prefix, "NativeRamBlock: store +%llu ms: ", ns / 1000000);
+  va_list ap;
+  va_start(ap, format);
+  erhai_log::vlogf(prefix, format, ap);
+  va_end(ap);
 }
 // One store call of the set-up, before (done false) or after it (done true, ok its result). The header block is described once read;
 // the bitmap gets a line at its first block, every 32nd and its last; the page area its first call; every failure its own line.
@@ -887,20 +888,22 @@ public:
             features->release();
           }
         }
-        IOLog("NativeRamBlock: volatile: budget %llu MiB (data-volatile-mib), %llu MiB reserved at start (data-volatile-reserve-mib), "
-              "chunks of 2 MiB down to a page; a write past the budget (no space) or after %u ms without pages (no memory) fails as an "
-              "I/O error; unmap %s\n",
-              pool.budgetPages / 256, pool.prefillPages / 256, kAdmitMs, unmapOn ? "on" : "off (data-volatile-unmap=0)");
+        erhai_log::logf("NativeRamBlock: ",
+                        "volatile: budget %llu MiB (data-volatile-mib), %llu MiB reserved at start (data-volatile-reserve-mib), "
+                        "chunks of 2 MiB down to a page; a write past the budget (no space) or after %u ms without pages (no memory) fails as an "
+                        "I/O error; unmap %s",
+                        pool.budgetPages / 256, pool.prefillPages / 256, kAdmitMs, unmapOn ? "on" : "off (data-volatile-unmap=0)");
       }
     }
     if (!direct)
       IOLog("NativeRamBlock: Data is volatile this boot (state %u, data-persist=%u): its changes stay in RAM and are gone at the next boot\n",
             native_data_persist_state, mode);
     // generation and present (the store's, as found or made): a boot after a kept one shows the same two numbers if nothing wrote.
-    IOLog("NativeRamBlock: Data store state %u (1 blank, 2 resumed, 3 fresh, 4 failed, 7 kept), header %u, first LBA %llu, %llu pages, "
-          "direct %d, seed %s, store seed %s, flags %u, generation %llu, present %llu\n",
-          native_data_persist_state, native_data_persist_header, native_data_persist_first_lba, native_data_persist_pages, direct,
-          ours, theirs, native_data_persist_flags, overlay.generation, overlay.present);
+    erhai_log::logf("NativeRamBlock: ",
+                    "Data store state %u (1 blank, 2 resumed, 3 fresh, 4 failed, 7 kept), header %u, first LBA %llu, %llu pages, "
+                    "direct %d, seed %s, store seed %s, flags %u, generation %llu, present %llu",
+                    native_data_persist_state, native_data_persist_header, native_data_persist_first_lba, native_data_persist_pages, direct,
+                    ours, theirs, native_data_persist_flags, overlay.generation, overlay.present);
     storeTrace("set-up done");
     IOLockUnlock(gate);
   }
@@ -1457,10 +1460,11 @@ void NativeRamBlock::volatileStatus(bool always)
   const uint64_t unmapped = pool.unmapped, fallbacks = pool.fallbackChunks, exhausted = pool.exhaustedRounds;
   const uint64_t ready = pool.available() / 256, reserve = pool.reservePages / 256;
   IOLockUnlock(gate);   // IOLog without the disk's lock
-  IOLog("NativeRamBlock: volatile: %llu pages, %llu MiB resident (%llu MiB held in chunks, peak %llu MiB, budget %llu MiB); "
-        "%llu pages unmapped; writes refused: %llu no space, %llu no memory; %llu waits, %llu chunk failures; %llu MiB ready "
-        "(reserve %llu MiB), %llu fallback chunks, %llu rounds with nothing to be had\n",
-        pages, pages / 256, held, peak, budget, unmapped, noSpace, noMemory, waits, failures, ready, reserve, fallbacks, exhausted);
+  erhai_log::logf("NativeRamBlock: ",
+                  "volatile: %llu pages, %llu MiB resident (%llu MiB held in chunks, peak %llu MiB, budget %llu MiB); "
+                  "%llu pages unmapped; writes refused: %llu no space, %llu no memory; %llu waits, %llu chunk failures; %llu MiB ready "
+                  "(reserve %llu MiB), %llu fallback chunks, %llu rounds with nothing to be had",
+                  pages, pages / 256, held, peak, budget, unmapped, noSpace, noMemory, waits, failures, ready, reserve, fallbacks, exhausted);
   IOLockLock(gate);
 }
 
@@ -1552,11 +1556,12 @@ void NativeRamBlock::storeUnmapStatus()
   const uint64_t irq2cbUs = ufsD[2] ? ticksToUs(ufsD[3]) / ufsD[2] : 0;
   const uint64_t cbUs = cbCntD ? ticksToUs(cbTicksD) / cbCntD : 0;
   const uint64_t qosMs = ticksToUs(ufsD[5]) / 1000;
-  IOLog("NativeRamBlock: Data unmap: %llu calls, %llu pages (%llu MiB) unmapped on UFS in %llu ms, %llu extents with no whole page "
-        "(or skipped), %llu failed; io fast %llu fb %llu sz %llu/%llu/%llu/%llu sub %llu dev %llu irq2cb %llu cb %llu us qos %llu/%llums\n",
-        native_data_persist_unmap_calls, pages, pages / 256, ms / 1000000,
-        native_data_persist_unmap_skipped, native_data_persist_unmap_failures,
-        fastD, fbD, szD[0], szD[1], szD[2], szD[3], subUs, devUs, irq2cbUs, cbUs, ufsD[4], qosMs);
+  erhai_log::logf("NativeRamBlock: ",
+                  "Data unmap: %llu calls, %llu pages (%llu MiB) unmapped on UFS in %llu ms, %llu extents with no whole page "
+                  "(or skipped), %llu failed; io fast %llu fb %llu sz %llu/%llu/%llu/%llu sub %llu dev %llu irq2cb %llu cb %llu us qos %llu/%llums",
+                  native_data_persist_unmap_calls, pages, pages / 256, ms / 1000000,
+                  native_data_persist_unmap_skipped, native_data_persist_unmap_failures,
+                  fastD, fbD, szD[0], szD[1], szD[2], szD[3], subUs, devUs, irq2cbUs, cbUs, ufsD[4], qosMs);
 }
 
 // UniXNU-piano: unmap (TRIM) of the volatile disk: the pages APFS freed go back to the pool. Never allocates.

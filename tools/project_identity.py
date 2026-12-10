@@ -79,6 +79,8 @@ def kext_entries(entries, descriptors):
 
 
 def stage(directory):
+    # directory holds only the identity: start empty, so a file removed from the repository leaves the image too.
+    shutil.rmtree(directory, ignore_errors=True)
     target = directory / 'Library/Application Support' / NAME
     target.mkdir(parents=True, exist_ok=True)
     date = datetime.fromtimestamp(int(os.environ['SOURCE_DATE_EPOCH']), timezone.utc) if 'SOURCE_DATE_EPOCH' in os.environ else datetime.now(timezone.utc)

@@ -4,6 +4,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <kern/thread.h>
+#include <LogLine.h>
 #include "Hardware.h"
 #include "HardwareJobs.h"
 #include "AudioPcm.h"
@@ -278,7 +279,8 @@ void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
         service->setProperty("PlaybackLastMaxReturnUs",snap.maxReturnUs,64);
         uint64_t irqNow=0, wakeNow=0, fallbackNow=0;
         erhai_adsp_irq_counters(&irqNow,&wakeNow,&fallbackNow);
-        IOLog("ErhaiAudio: playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu adsp-irqs %llu adsp-wakeups %llu adsp-fallbacks %llu\n",
+        erhai_log::logf("ErhaiAudio: ",
+              "playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu adsp-irqs %llu adsp-wakeups %llu adsp-fallbacks %llu",
               graphStarts,(unsigned long long)snap.periods,(unsigned long long)snap.zeroPadPeriods,
               (unsigned long long)snap.missingFrames,(unsigned long long)snap.droppedFrames,
               snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs,

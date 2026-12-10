@@ -825,4 +825,135 @@ inline int bringUp(Bringup &b, const Hw &hw, const Options &o, const FwIo &fw, u
   return rc;
 }
 
+// ================================================================================================ suspend / resume (UART park)
+// Linux drivers/bluetooth/hci_qca.c qca_suspend()/qca_resume() keeps BT_EN high and controller
+// firmware/HCI state alive across system sleep whenever the host stack is up; only the GENI UART
+// is parked and restored. Full power-down (safeOff) is used when bring-up was incomplete.
+enum class SleepMode : uint8_t { kQuiesce = 0, kParkUart = 1 };
+
+inline SleepMode sleepMode(bool transportReady, bool controllerUp, bool btEnHigh, bool railsHeld, uint32_t baud)
+{
+  return (transportReady && controllerUp && btEnHigh && railsHeld && baud != 0) ? SleepMode::kParkUart : SleepMode::kQuiesce;
+}
+
+namespace detail {
+inline void withdrawClockVotes(UartState &u, const Hw &hw)
+{
+  if (!u.added) { u.clocked = false; return; }
+  const int locked = hw.voteLock ? hw.voteLock(hw.ctx, 1) : 0;
+  hw.write(hw.ctx, kWinGcc, kGccQup2Vote, hw.read(hw.ctx, kWinGcc, kGccQup2Vote) & ~u.added,
+           "GCC QUP2 votes: withdraw this driver's");
+  if (hw.voteLock && !locked) hw.voteLock(hw.ctx, 0);
+  u.added = 0; u.clocked = false;
+}
+}  // namespace detail
+
+// Parks QUP2 SE6 for system sleep while keeping WCN7860 powered (BT_EN high, rails held, b.up and
+// p.raw/p.baud intact; Linux qcom_geni_serial_suspend/deactivate, sm8750-erhai.dts default pins).
+inline int uartSuspend(Bringup &b, const Hw &hw)
+{
+  if (!hwUsable(hw)) return kBtArgument;
+  UartState &u = b.uart;
+  if (!u.engineUp && !u.clocked) return kBtOk;
+  Port &p = b.port;
+  if (u.engineUp && u.clocked) {
+    p.hw = &hw;
+    detail::seWr(p, kUartManualRfr, kRfrManual | kRfrNotReady, "RFR held not ready");
+    (void)portDrain(p, 100);  // 100 ms TX drain matching portSetBaud/portSetFlow and Linux qcom_geni_serial.c
+    portStopTx(p); portStopRx(p);
+    hw.write(hw.ctx, kWinSe, kMIrqClear, hw.read(hw.ctx, kWinSe, kMIrqStatus), "clear the main sequencer's status");
+    hw.write(hw.ctx, kWinSe, kSIrqClear, hw.read(hw.ctx, kWinSe, kSIrqStatus), "clear the secondary sequencer's status");
+    hw.write(hw.ctx, kWinSe, kSeIrqEn, 0, "interrupt outputs off (polled)");
+    u.engineUp = false;
+  }
+  detail::withdrawClockVotes(u, hw);
+  return kBtOk;
+}
+
+// Restores QUP2 SE6 clocks, RCG/DFS rate, UART registers at b.port.baud (no loopback), and TLMM
+// default muxing after wake (Linux qcom_geni_serial_resume/port_setup) without touching BT_EN/rails.
+inline int uartResume(Bringup &b, const Hw &hw, const Options &o)
+{
+  if (!hwUsable(hw) || !b.power.high || !b.power.railsHeld || !b.port.baud) return kBtArgument;
+  UartState &u = b.uart;
+  Port &p = b.port;
+  p.hw = &hw; p.maxErrorPpm = o.maxClockErrorPpm;
+  auto fail = [&](int rc) {
+    if (u.engineUp && u.clocked) { portStopTx(p); portStopRx(p); u.engineUp = false; }
+    detail::withdrawClockVotes(u, hw);
+    return u.error = rc;
+  };
+  u.voteBefore = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
+  if ((u.voteBefore & kVoteBits) != kVoteBits) {
+    const int locked = hw.voteLock ? hw.voteLock(hw.ctx, 1) : 0;
+    const uint32_t v = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
+    u.added = kVoteBits & ~v;
+    hw.write(hw.ctx, kWinGcc, kGccQup2Vote, v | kVoteBits, "GCC QUP2 votes: core, s-ahb, m-ahb, core2x, s6");
+    if (hw.voteLock && !locked) hw.voteLock(hw.ctx, 0);
+  }
+  u.voteAfter = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
+  bool on = false;
+  for (u.branchPolls = 0; u.branchPolls < 200; ++u.branchPolls) {
+    on = true;
+    for (unsigned i = 0; i < kBranchCount; ++i)
+      on = on && branchRuns(kBranches[i], u.cbcr[i] = hw.read(hw.ctx, kWinGcc, kBranches[i].cbcr), u.voteAfter, true);
+    if (on) break;
+    hw.udelay(hw.ctx, 10);  // Linux drivers/clk/qcom/clk-branch.c clk_branch_wait(): 200 x 10 us
+  }
+  if (!on) return fail(kBtBranch);
+  u.clocked = true;
+  u.qupVersion = hw.read(hw.ctx, kWinQup, kQupHwVersion);
+  u.fwRevision = hw.read(hw.ctx, kWinSe, kFwRevision);
+  u.ifDisable = hw.read(hw.ctx, kWinSe, kIfDisable);
+  u.tx = decodeFifo(u.hwParam0 = hw.read(hw.ctx, kWinSe, kHwParam0), u.qupVersion);
+  u.rx = decodeFifo(u.hwParam1 = hw.read(hw.ctx, kWinSe, kHwParam1), u.qupVersion);
+  if (decodeFwRevision(u.fwRevision).protocol != kProtoUart) return fail(kBtProtocol);
+  if ((u.ifDisable & kFifoIfDisable) || u.tx.depth < 4 || u.rx.depth < 4 || u.tx.widthBits != 32 || u.rx.widthBits != 32)
+    return fail(kBtFifo);
+  p.qupVersion = u.qupVersion; p.txDepth = u.tx.depth; p.rxDepth = u.rx.depth;
+  const uint32_t r = kGccS6Rcg;
+  u.dfs = ((u.dfsCmd = hw.read(hw.ctx, kWinGcc, r + kRcgDfsCmd)) & 1u) != 0;
+  u.rcgHzBefore = rcgRate(u.rcgCfgBefore = hw.read(hw.ctx, kWinGcc, r + kRcgCfg),
+                          hw.read(hw.ctx, kWinGcc, r + kRcgM), hw.read(hw.ctx, kWinGcc, r + kRcgN));
+  p.dfs = u.dfs; p.levelCount = 0;
+  if (u.dfs) {
+    for (unsigned l = 0; l < kRcgDfsLevels; ++l)
+      p.levels[p.levelCount++] = rcgRate(hw.read(hw.ctx, kWinGcc, r + kRcgDfsPerf + 4 * l),
+                                         hw.read(hw.ctx, kWinGcc, r + kRcgDfsM + 4 * l), hw.read(hw.ctx, kWinGcc, r + kRcgDfsN + 4 * l));
+  } else {
+    for (unsigned i = 0; i < kS6RateCount; ++i) p.levels[p.levelCount++] = kS6Rates[i];
+  }
+  u.clock = planClock(p.baud, u.qupVersion, p.levels, p.levelCount);
+  if (!u.clock.ok || u.clock.errorPpm > o.maxClockErrorPpm || u.clock.errorPpm < -o.maxClockErrorPpm) return fail(kBtClock);
+  u.rcgProgrammed = !u.dfs && u.rcgHzBefore != u.clock.sourceHz;
+  if (u.rcgProgrammed) if (const int rc = rcgProgram(hw, u.clock.sourceHz, &u.rcgCfgAfter, &u.rcgPolls)) return fail(rc);
+  p.rcgHz = u.rcgHz = u.clock.sourceHz;
+  detail::seWr(p, kUartManualRfr, kRfrManual | kRfrNotReady, "RFR held not ready");
+  UartOptions uo; uo.baud = p.baud; uo.hwFlow = true; uo.loopback = false; uo.interrupts = false;
+  const UartPlan plan = planUart(uo, u.qupVersion, u.rx.depth, p.levels, p.levelCount);
+  if (!plan.ok) return fail(kBtClock);
+  for (unsigned i = 0; i < plan.count; ++i) {
+    const Write &w = plan.writes[i];
+    hw.write(hw.ctx, kWinSe, w.offset, planOrs(w.offset) ? hw.read(hw.ctx, kWinSe, w.offset) | w.value : w.value, w.what);
+  }
+  u.planWrites = plan.count;
+  detail::seWr(p, kUartManualRfr, kRfrManual | kRfrNotReady, "RFR held not ready");
+  for (unsigned i = kPinCts; i <= kPinRx; ++i) {
+    const Pin &pin = kPins[i];
+    const uint32_t off = pin.gpio * kTlmmStride;
+    uint32_t cfg = hw.read(hw.ctx, kWinTlmm, off), io = hw.read(hw.ctx, kWinTlmm, off + 4);
+    if (!pinAsDt(pin, decodePin(cfg, io))) {
+      hw.write(hw.ctx, kWinTlmm, off, pinConfig(pin.pull, pin.function, kUartDriveMa, false), "UART pin to qup2_se6");
+      cfg = hw.read(hw.ctx, kWinTlmm, off); io = hw.read(hw.ctx, kWinTlmm, off + 4);
+    }
+    u.pinsMuxed = true; u.pinCfg[i] = cfg; u.pinIo[i] = io;
+    if (!pinAsDt(pin, decodePin(cfg, io))) return fail(kBtArgument);
+  }
+  u.engineUp = true; p.baud = plan.clock.baud; p.flow = true;
+  portStartRx(p);
+  detail::seWr(p, kUartManualRfr, 0, "RFR by the engine");
+  u.ios = hw.read(hw.ctx, kWinSe, kGeniIos);
+  return u.error = kBtOk;
+}
+
 }  // namespace sm8750bt

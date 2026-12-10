@@ -662,6 +662,15 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
     (void)readSysctlStr("kern.osrelease", out.kernelRelease, sizeof(out.kernelRelease));
 
+    io_service_t usbHost = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoUsbHost"));
+    if (usbHost) {
+        int64_t step = 0;
+        if (regReadInt64(usbHost, CFSTR("piano-usbhost-last-step"), &step) && step > 0 && step < 256) {
+            out.lastResetUsbStep = (uint32_t)step;
+        }
+        IOObjectRelease(usbHost);
+    }
+
     return out;
 }
 

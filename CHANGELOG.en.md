@@ -3,6 +3,29 @@
 
 [中文](CHANGELOG.md)
 
+## 0.7.3
+
+2026-12-10
+
+A fix release: with a large window on screen, animations and window composition are back at about 120 fps, and the GPU's load and clock while compositing drop sharply. Upgrade from `0.6.x` or `0.7.x` with `tools/install update`; no reinstall is needed.
+
+- **Frame rate with large windows**: with a full-screen window behind it, an animation in front ran at about 77 fps, the GPU spending about 8.3 ms a frame at its top clock of 1100 MHz. Two Turnip patches decided WindowServer's composition passes as GMEM before the mode selection ran: one for memoryless attachments, which have no memory, and one for framebuffer fetch, which reads the pass's own attachments. Each composition pass draws only a few times, yet GMEM read the whole screen into tile memory and wrote it back. These passes are now left to Turnip's autotuner, which chooses by bandwidth, and the read-back of framebuffer fetch now counts in its bandwidth estimate (this changes the GMEM preferences from #57 and #127). In the same scene the animation reaches about 116 fps, with the GPU at about 2.9 ms a frame and 734 MHz; without a large window, composition drops from about 4.2 ms to 0.8 ms a frame.
+- **Composition telemetry**: with `NATIVE_METAL_TIMING=1`, the report counts each commit's screen-size passes and names their target surface, to help diagnose composition problems.
+
+## 0.7.2
+
+2026-12-10
+
+A fix release: fixes the kernel panic at the end of ordinary restarts, powers the display and its link off in system sleep, gives macOS and Ubuntu 123 MiB more usable memory each, fixes Bluetooth after waking from sleep, and adds building on Apple silicon Macs. Upgrade from `0.6.x` or `0.7.x` with `tools/install update`; no reinstall is needed.
+
+- **Kernel panic on restart**: the system and Data volumes were not marked as system mounts, so the first unmount pass of shutdown removed them, launchd then failed to read a shared library and exited, and most ordinary restarts ended in a kernel panic that also cut short the writes pending at shutdown. Both volumes are now unmounted only after init is suspended, as on macOS.
+- **Display off in sleep**: in system sleep the panel, the DSI link and the whole display subsystem (MDSS) are powered off, the DISPCC PLLs the display runs on are stopped and the display drops its MMCX sleep vote; on wake the power comes back and the display is rebuilt with the boot configuration.
+- **Memory map**: the UEFI memory map is now built from the memory stock ABL actually grants, with the whole ADSP region kept reserved, giving macOS and Ubuntu 123 MiB more each; the two stock no-map regions the mainline device tree lacked are now reserved.
+- **Bluetooth after sleep**: the WCN7860 stays powered during sleep and its GENI UART is suspended and resumed as on stock, so scanning and connecting work after wake.
+- **Boot menu watchdog**: the main menu, the Tools submenu and the confirmation dialog share one input wait that feeds the watchdog, so staying in the confirmation dialog for about half a minute no longer resets the tablet.
+- **Building on macOS hosts**: building on an Apple silicon macOS host is supported (#133, by `EnglandLobster`).
+- **Reset cause and panic record**: each boot records how the previous session ended (an ordinary restart, a kernel panic or a hardware reset), and a panic's message and the console before it survive the reset; driver log lines longer than the kernel's line buffer are split.
+
 ## 0.7.1
 
 2026-12-09

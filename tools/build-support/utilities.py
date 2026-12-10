@@ -81,6 +81,8 @@ def version():
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
     ]
+    if sys.platform == 'darwin':
+        paths.append(PROJECT / 'tools/build-support/darling_macos.py')
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](state, PROJECT, paths)
     return state.hexdigest()

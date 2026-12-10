@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile the board's PMIC GLINK battery and USB-C observer."""
-import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -9,12 +8,8 @@ import tomllib
 
 repo = Path('/project')
 work = Path('/build/audio')
-source = work / 'source/package'
+work.mkdir(exist_ok=True)
 here = Path(__file__).resolve().parent
-pin = tomllib.loads((repo/'pins/power.lock.toml').read_text())
-for name, digest in pin['publisher']['sha256'].items():
-    if hashlib.sha256((source/'PianoPower'/name).read_bytes()).hexdigest() != digest:
-        raise SystemExit(f'Power input mismatch: {name}')
 toml = tomllib.loads((repo/'boards/erhai/board.toml').read_text())
 board = toml['power']
 if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127:
@@ -42,6 +37,6 @@ if variant not in variants:
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiPower',
     [here/'ErhaiPower.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
-     source/'PianoPower/PortEvents.c'],
-    [here, here/'protocol', work, source/'include', source/'PianoPower'],
+     here/'PianoPower/PortEvents.c'],
+    [here, here/'protocol', work, here/'include', here/'PianoPower'],
     descriptor=here/'ErhaiPower.json')

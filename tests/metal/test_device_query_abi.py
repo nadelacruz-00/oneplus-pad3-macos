@@ -5,14 +5,12 @@ import re
 import subprocess
 import sys
 
-from submit_frontend import between, pinned_native_sources
+from submit_frontend import NATIVE_METAL, between, frontend_source
 
 
-build, out, sdk = map(Path, sys.argv[1:])
-file = 'NativeBridgeMetalFrontend.mm'
-pinned_native_sources(build, out, [file, 'bridge/NativeMetalObjects.h', 'bridge/NativeMetalObjects.rs'])
-frontend = (out / file).read_text()
-bridge = out / 'bridge'
+out, sdk = map(Path, sys.argv[1:])
+frontend = frontend_source()
+bridge = NATIVE_METAL / 'bridge'
 answers = between((bridge / 'NativeMetalObjects.rs').read_text(), 'const PUBLIC_ANSWERS', '\n];')
 selectors = re.findall(r'\("([^"]+)", (\d+)\)', answers)
 tested = {'supportsFamily:', 'supportsTextureWriteRoundingMode:', 'supportsTextureSampleCount:'}

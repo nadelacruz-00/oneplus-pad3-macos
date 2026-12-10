@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The upstream of this tree: the import commit holds these upstream paths unchanged at this commit;
+# tools/upstream-diff compares and merges later commits.
+url = "https://github.com/Droid-VM/macOS-DroidVM"
+commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
+license = "BSD-2-Clause-Patent"
+paths = [
+    "overlay/metal/NativeAdrenoMetalPlugin.mm",
+]

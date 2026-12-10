@@ -58,6 +58,8 @@
 "panel.hw.kv.ufs" = "Backlight / Data";
 "panel.hw.kv.sys" = "Uptime";
 "panel.hw.uptimeFmt" = "Up %@ · XNU %@";
+"panel.hw.usbResetFmt" = "last reset at USB step %u";
+"panel.hw.usbResetPanicFmt" = "last reset at USB step %u (panic)";
 
 "power.timeToFullMin" = "~%u min to full";
 "power.timeToFullHr" = "~%uh %um to full";
