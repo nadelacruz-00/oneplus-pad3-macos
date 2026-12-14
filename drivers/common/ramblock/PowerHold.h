@@ -2,8 +2,8 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeRamBlock/PowerHold.h
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 #pragma once
-// UniXNU-piano: the Data disk's part of a system sleep (native-ufs-suspend=1; NativeUfs is the disk's power parent, so IOPMrootDomain
-// takes the disk down before the UFS link and brings it up after: docs/power.md §4, docs/drivers/ufs.md §12).
+// The Data disk's part of a system sleep (native-ufs-suspend=1): NativeUfs is the disk's power parent, so IOPMrootDomain takes the
+// disk down before the UFS link and brings it up after.
 //
 // off() runs after the I/O barrier drains in-flight requests and under the disk's gate, so no request is half done.
 // store.sync() flushes write-back data and any dirty bitmap blocks in order (SYNCHRONIZE CACHE -> dirty bitmap -> SYNCHRONIZE CACHE)

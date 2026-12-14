@@ -4,6 +4,7 @@
 // tests +enc, esup, eset/emul/ecop, esta->Epba->esta, epfr, efrm->Efds->Eemt
 // (both single-chunk and >16 KiB fragmented), ecfr, einv, -enc, busy core (-12915),
 // and explicit rejection of multi-pass/tile messages (-12910).
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -17,19 +18,26 @@
 #include "EncHostFixture.h"
 #include "vt/Sm8750VideoVTEncHost.h"
 #include "vt/Sm8750VideoVTEncoder.h"
-#include "vt/Sm8750VideoVTSurface.h"
+#include "vt/Sm8750VideoVTCallerSurface.h"
 #include "VideoFixture.h"
 #include "HEVCFixture.h"
 
 // Minimal host runtime backing for IOKit/XNU shims (provided via -I test_stubs).
 namespace host_stub {
 
+// IOSurface admits only `owner` to the surface. Its memory starts with allocOffset guard bytes (0xee)
+// ahead of the pixels (0x55), so a read that ignores the allocation offset shows up in the RAW buffer.
 struct FakeSurface {
   uint32_t id = 0;
   uint32_t width = 320, height = 240;
   uint32_t format = vtwire::cc("420v");
+  void *owner = nullptr;
+  uint64_t allocOffset = 4096;
   std::vector<uint8_t> data;
 };
+static int gClientTag, gOtherTag;
+static void *const kClientTask = &gClientTag;  // the task that opened the user client
+static void *const kOtherTask = &gOtherTag;
 
 static std::mutex gNativeMtx;
 static std::condition_variable gNativeCv;
@@ -56,6 +64,9 @@ static std::vector<uint32_t> gSubmittedColorInfos;
 static unsigned gSubmittedFrames = 0;
 static unsigned gClosedCount = 0;
 static FakeSurface gFakeSurface;
+static unsigned gLookups = 0, gRefusals = 0, gHeld = 0, gLocks = 0, gUnlocks = 0, gForeignRaw = 0;
+static void *gLookupTask = nullptr;
+static uint32_t gLockOptions = ~0u;
 
 inline uint64_t hostNowUs()
 {
@@ -86,7 +97,12 @@ void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false,
   gFakeSurface.width = 320;
   gFakeSurface.height = 240;
   gFakeSurface.format = main10 ? vtwire::cc("x420") : vtwire::cc("420v");
-  gFakeSurface.data.assign((main10 ? 768 : 384) * 360, 0x55);
+  gFakeSurface.owner = kClientTask;
+  gFakeSurface.data.assign(gFakeSurface.allocOffset, 0xee);
+  gFakeSurface.data.resize(gFakeSurface.allocOffset + (main10 ? 768 : 384) * 360, 0x55);
+  gLookups = gRefusals = gLocks = gUnlocks = gForeignRaw = 0;
+  gLookupTask = nullptr;
+  gLockOptions = ~0u;
 }
 
 void completeNextHeldRaw()
@@ -103,46 +119,85 @@ void completeNextHeldRaw()
   gNativeCv.notify_all();
 }
 
-} // namespace host_stub
-
-extern "C" {
-IOReturn enc_host_stub_surface_call(uint32_t selector, const IOExternalMethodArguments *args, uint32_t *outBytes)
+// Every input read went through IOSurface with the client's task, inside a read-only device lock, from
+// the pixels at the allocation offset, and no surface is left held.
+void checkSurfaceUse()
 {
-  // Selector 4 (lookup) and WriteLock(2) fill the 0xc68 IOSurface result struct; WriteUnlock(3) writes 4-byte seed; 56/1 succeed.
-  if (selector == 4 || selector == sm8750video::vtsurface::WriteLock) {
-    if (!args->structureOutput || !outBytes || *outBytes < 0xc68) return -1;
-    uint8_t *b = static_cast<uint8_t *>(args->structureOutput);
-    memset(b, 0, 0xc68);
-    const auto &s = host_stub::gFakeSurface;
-    const uint64_t base = reinterpret_cast<uintptr_t>(s.data.data());
-    const uint64_t sz = s.data.size();
-    const uint32_t planes = 2;
-    memcpy(b + 0x00, &base, 8);
-    memcpy(b + 0x18, &s.id, 4);
-    memcpy(b + 0x20, &sz, 8);
-    memcpy(b + 0x48, &s.format, 4);
-    memcpy(b + 0x58, &planes, 4);
-    const uint64_t rowStr = (s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20")) ? 768 : 384;
-    const uint64_t p0w = s.width, p0h = s.height, p0off = 0, p0str = rowStr;
-    const uint64_t p1w = s.width / 2, p1h = s.height / 2, p1off = rowStr * 240, p1str = rowStr;
-    memcpy(b + 0x88 + 0x00, &p0w, 8); memcpy(b + 0x88 + 0x08, &p0h, 8);
-    memcpy(b + 0x88 + 0x18, &p0off, 8); memcpy(b + 0x88 + 0x20, &p0str, 8);
-    memcpy(b + 0x88 + 0x98 + 0x00, &p1w, 8); memcpy(b + 0x88 + 0x98 + 0x08, &p1h, 8);
-    memcpy(b + 0x88 + 0x98 + 0x18, &p1off, 8); memcpy(b + 0x88 + 0x98 + 0x20, &p1str, 8);
-    *outBytes = 0xc68;
-    return kIOReturnSuccess;
-  }
-  if (selector == sm8750video::vtsurface::WriteUnlock) {
-    if (args->structureOutput && outBytes && *outBytes >= 4) {
-      uint32_t seed = 1;
-      memcpy(args->structureOutput, &seed, 4);
-      *outBytes = 4;
-    }
-    return kIOReturnSuccess;
-  }
-  return kIOReturnSuccess;
+  std::lock_guard<std::mutex> lk(gNativeMtx);
+  assert(gLookups >= 1 && gRefusals == 0 && gLookupTask == kClientTask);
+  assert(gLocks == gLookups && gUnlocks == gLocks && gLockOptions == sm8750video::vtsurface::kLockReadOnly);
+  assert(gForeignRaw == 0 && gHeld == 0);
 }
 
+} // namespace host_stub
+
+namespace host_stub {
+struct FakeSurfaceObject : OSObject {
+  FakeSurface surface;
+  IOMemoryDescriptor memory;
+  explicit FakeSurfaceObject(const FakeSurface &s) : surface(s)
+  {
+    memory.addr = surface.data.data();
+    memory.len = surface.data.size();
+    ++gHeld;
+  }
+  ~FakeSurfaceObject() override { --gHeld; }
+  uint64_t rowBytes() const
+  {
+    return (surface.format == vtwire::cc("x420") || surface.format == vtwire::cc("xf20")) ? 768 : 384;
+  }
+};
+const FakeSurfaceObject &fake(const OSObject *o) { return *static_cast<const FakeSurfaceObject *>(o); }
+} // namespace host_stub
+
+namespace sm8750video {
+namespace vtsurface {
+OSObject *rootLookupSurface(OSObject *, uint32_t id, task_t task)
+{
+  std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+  ++host_stub::gLookups;
+  host_stub::gLookupTask = task;
+  if (id != host_stub::gFakeSurface.id || task != host_stub::gFakeSurface.owner) {
+    ++host_stub::gRefusals;
+    return nullptr;
+  }
+  return new host_stub::FakeSurfaceObject(host_stub::gFakeSurface);
+}
+IOMemoryDescriptor *surfaceMemory(const OSObject *o)
+{
+  return const_cast<IOMemoryDescriptor *>(&host_stub::fake(o).memory);
+}
+uint64_t surfaceAllocOffset(const OSObject *o) { return host_stub::fake(o).surface.allocOffset; }
+uint64_t surfaceAllocSize(const OSObject *o)
+{
+  return host_stub::fake(o).surface.data.size() - host_stub::fake(o).surface.allocOffset;
+}
+uint32_t surfacePixelFormat(const OSObject *o) { return host_stub::fake(o).surface.format; }
+uint32_t surfacePlaneCount(const OSObject *) { return 2; }
+uint64_t surfacePlaneWidth(const OSObject *o, uint32_t p) { return host_stub::fake(o).surface.width >> p; }
+uint64_t surfacePlaneHeight(const OSObject *o, uint32_t p) { return host_stub::fake(o).surface.height >> p; }
+uint64_t surfacePlaneOffset(const OSObject *o, uint32_t p)
+{
+  return p ? host_stub::fake(o).rowBytes() * host_stub::fake(o).surface.height : 0;
+}
+uint64_t surfacePlaneBytesPerRow(const OSObject *o, uint32_t) { return host_stub::fake(o).rowBytes(); }
+uint8_t surfacePlaneCompression(const OSObject *, uint32_t) { return 0; }
+IOReturn deviceLockSurface(OSObject *, uint32_t options)
+{
+  ++host_stub::gLocks;
+  host_stub::gLockOptions = options;
+  return kIOReturnSuccess;
+}
+IOReturn deviceUnlockSurface(OSObject *, uint32_t options)
+{
+  ++host_stub::gUnlocks;
+  assert(options == host_stub::gLockOptions);
+  return kIOReturnSuccess;
+}
+} // namespace vtsurface
+} // namespace sm8750video
+
+extern "C" {
 bool sm8750_video_native_ready(void) { return host_stub::gNativeReady; }
 
 uint32_t sm8750_video_native_event_seq(void)
@@ -243,6 +298,8 @@ int sm8750_video_native_enc_submit_input(uint32_t session, uint32_t index, uint6
   {
     std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
     if (session != host_stub::gActiveSid || index >= 4 || !host_stub::gRawBusy[index]) return -22;
+    const auto &raw = host_stub::gRawArena[index];
+    if (raw.empty() || raw[0] == 0xee || std::count(raw.begin(), raw.end(), 0x55) == 0) ++host_stub::gForeignRaw;
     ++host_stub::gSubmittedFrames;
     host_stub::gSubmittedColorInfos.push_back(dynamicColorInfo);
     if (host_stub::gHoldRawOnSubmit) {
@@ -414,7 +471,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
 {
   host_stub::reset(false, largeFragmented, false, main10);
   Transport t;
-  t.cb = HostCallbacks{&t, Transport::sendCb, nullptr, 1234};
+  t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 1234};
   const uint8_t uuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
   uint64_t req = 1;
   size_t cursor = 0;
@@ -683,13 +740,78 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     assert(t.sessionSlot == nullptr);
   }
+  host_stub::checkSurfaceUse();
+}
+
+// A surface IOSurface does not admit the client's task to is never read: the frame fails and the
+// session reports it, with no other way to the pixels.
+void testForeignSurfaceRefused()
+{
+  host_stub::reset();
+  host_stub::gFakeSurface.owner = host_stub::kOtherTask;
+  Transport t;
+  t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 2468};
+  const uint8_t uuid[16] = {7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7};
+  uint64_t req = 1;
+  size_t cursor = 0;
+  {
+    uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
+    w.header(cc("+enc"), FlagRequest, uuid, req++);
+    w.plist(cc(",cid"), p, p.string(kAvcEncoderId));
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("esta"), FlagRequest, uuid, req++);
+    uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
+    w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    t.pumpGuestReplies(cursor);
+    assert(t.gotEstaOk);
+  }
+  {
+    uint8_t buf[512]; Writer w(buf, sizeof buf);
+    w.header(cc("efrm"), FlagRequest, uuid, req++);
+    w.s64(cc(",frm"), 1000);
+    uint8_t pts[24] = {}, dur[24] = {};
+    put32(pts + 8, 90000); put32(pts + 12, 1);
+    put64(dur, 3000); put32(dur + 8, 90000); put32(dur + 12, 1);
+    w.raw(cc(",pts"), cc("=tim"), pts, 24);
+    w.raw(cc(",dur"), cc("=tim"), dur, 24);
+    const uint8_t inUuid[16] = {0xdd, 1};
+    w.uuid(cc(",uui"), inUuid);
+    const uint32_t sid = host_stub::gFakeSurface.id;
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
+  }
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("ecfr"), FlagRequest, uuid, req++);
+    uint8_t inv[24] = {};
+    w.raw(cc(",pts"), cc("=tim"), inv, 24);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  const auto lim = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  int err = 0;
+  while (!err && std::chrono::steady_clock::now() < lim) {
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      err = t.lastErr;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  assert(err == -12909);  // kBadData, the failed input read
+  sm8750_video_vtenc_destroy(&t.sessionSlot);
+  std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+  assert(host_stub::gLookups >= 1 && host_stub::gRefusals == host_stub::gLookups);
+  assert(host_stub::gLookupTask == host_stub::kClientTask);
+  assert(host_stub::gSubmittedFrames == 0 && host_stub::gLocks == 0 && host_stub::gHeld == 0);
 }
 
 void testHardwareBusyFallback()
 {
   host_stub::reset(true, false, false);
   Transport t;
-  t.cb = HostCallbacks{&t, Transport::sendCb, nullptr, 4321};
+  t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 4321};
   const uint8_t uuid[16] = {9,8,7,6,5,4,3,2,1};
   uint64_t req = 1;
   size_t cursor = 0;
@@ -727,7 +849,7 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
     host_stub::gHoldRawOnSubmit = true;
   }
   Transport t;
-  t.cb = HostCallbacks{&t, Transport::sendCb, nullptr, 5678};
+  t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 5678};
   const uint8_t uuid[16] = {2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,1};
   uint64_t req = 1;
   size_t cursor = 0;
@@ -866,6 +988,7 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
   }
   sm8750_video_vtenc_destroy(&t.sessionSlot);
   assert(t.sessionSlot == nullptr);
+  host_stub::checkSurfaceUse();
 }
 
 int main()
@@ -879,6 +1002,8 @@ int main()
   testPipelinedTwoSlotWaitAndMixedRange(false);
   testPipelinedTwoSlotWaitAndMixedRange(true);
   testHardwareBusyFallback();
-  std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback)\n");
+  testForeignSurfaceRefused();
+  std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback"
+              " + foreign surface refused)\n");
   return 0;
 }

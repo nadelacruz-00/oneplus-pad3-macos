@@ -445,14 +445,14 @@ inline bool layout(const native::Layout &l, uint64_t length) {
 }
 struct Plane { uint64_t width = 0, height = 0, offset = 0, stride = 0; uint32_t nonlinear = 0; };
 struct Surface {
-  uint64_t base = 0, size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[2];
+  uint64_t size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[2];
 };
 inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
   const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
   const uint32_t maxPlaneW=width+128u;
   const uint32_t maxPlaneH=(height+95u)&~31u;
   return (ten||format==vtwire::cc("420v")||format==vtwire::cc("420f")) && caps::dimensionsSupported(width, height) &&
-    s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size && s.format == format && s.planes == 2 &&
+    s.size && s.size <= kMaxSurfaceBytes && s.format == format && s.planes == 2 &&
     s.plane[0].width >= width && s.plane[0].width <= maxPlaneW && !(s.plane[0].width & 1u) &&
     s.plane[0].height >= height && s.plane[0].height <= maxPlaneH && !(s.plane[0].height & 1u) &&
     s.plane[1].width == s.plane[0].width/2 && s.plane[1].height == s.plane[0].height/2 &&
@@ -478,7 +478,7 @@ inline zerocopy::DirectPlan zeroCopyPlan(const native::Layout &l, const Surface 
     return p;
   }
   if (!l.bytes || (l.bytes & 4095u) || (maxSlotBytes && l.bytes > maxSlotBytes) || !layout(l, l.bytes) ||
-      !s.base || s.size > kMaxSurfaceBytes || s.base > UINT64_MAX - s.size) {
+      s.size > kMaxSurfaceBytes) {
     p.refused = "geometry";
     return p;
   }
@@ -518,20 +518,6 @@ inline zerocopy::DirectPlan zeroCopyPlan(const native::Layout &l, const Surface 
 }
 inline bool zeroCopyCompatible(const native::Layout &l, const Surface &s, uint64_t allocOffset = 0, uint32_t maxSlotBytes = 0) {
   return zeroCopyPlan(l, s, allocOffset, maxSlotBytes).ok();
-}
-// Native 27.3 IOSurface lookup lock result. Plane+0x6c is a byte:
-// IOSurfaceClientGetBytesPerRowOfPlane 0x1876b7978 uses ldrb, as does
-// GetBaseAddressOfPlane 0x1876b7c2c. Neighbouring bytes are not this flag.
-inline bool surfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
-  if (!b || n != 0xc68) return false;
-  auto u64 = [&](uint32_t at) { uint64_t x; memcpy(&x,b+at,8); return x; };
-  auto u32 = [&](uint32_t at) { uint32_t x; memcpy(&x,b+at,4); return x; };
-  v.base=u64(0); v.id=u32(0x18); v.size=u64(0x20); v.format=u32(0x48); v.planes=u32(0x58);
-  for (unsigned p=0;p<2;++p) {
-    const uint32_t at=0x88+p*0x98;
-    v.plane[p]={u64(at),u64(at+8),u64(at+0x18),u64(at+0x20),b[at+0x6c]};
-  }
-  return v.id==id && surface(v,width,height,format);
 }
 // All calls under the session lock. Invalid input does not consume the one-AU
 // budget. Cancellation suppresses success, settles an accepted frame once.

@@ -116,7 +116,7 @@ index fe18f31..6b6ea8a 100644
     VkResult collected = darwin_collect_retired(dev);
     if (collected != VK_SUCCESS)
        return collected;
-@@ -1809,6 +1833,8 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1806,6 +1830,8 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->heap.size = tu_get_system_heap_size(device);
     device->heap.used = 0u;
     device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;

@@ -8,7 +8,7 @@
 #include <cstring>
 #include <vector>
 
-using namespace pianowifi;
+using namespace sm8750wifi;
 
 namespace {
 

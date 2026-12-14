@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: discovery skeleton adapted from https://github.com/lenzhang/UniXNU-xiaomipad8pro
-// commit 2438556c77c90c22c7b76e57eb8b40c44b35f1af (tooling/native/piano-bluetooth/probe.m);
+// commit 2438556c77c90c22c7b76e57eb8b40c44b35f1af (tooling/native/sm8750-bluetooth/probe.m);
 // Classic SSP pairing, post-reboot link-key reconnect and CoreAudio A2DP tone output added for erhai.
 // Copyright (c) 2026 Leo Zhang and yzddmr6.
 #import <CoreAudio/CoreAudio.h>

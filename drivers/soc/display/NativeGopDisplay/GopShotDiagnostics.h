@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
-#include "../PianoDpu/PianoDpuFlipClient.h"
+#include "../Sm8750Dpu/Sm8750DpuFlipClient.h"
 
 namespace gopshot {
 
 enum class BusyReason : unsigned { oddEpoch, initialLock, finalLock, scanoutChanged, finalEpoch, dpuBusy, count };
 
-inline BusyReason dpuBusyReason(PianoDpuScanoutBusy busy)
+inline BusyReason dpuBusyReason(Sm8750DpuScanoutBusy busy)
 {
     switch (busy) {
-    case PianoDpuScanoutBusy::initialLock: return BusyReason::initialLock;
-    case PianoDpuScanoutBusy::finalLock: return BusyReason::finalLock;
-    case PianoDpuScanoutBusy::changed: return BusyReason::scanoutChanged;
-    case PianoDpuScanoutBusy::none: return BusyReason::dpuBusy;
+    case Sm8750DpuScanoutBusy::initialLock: return BusyReason::initialLock;
+    case Sm8750DpuScanoutBusy::finalLock: return BusyReason::finalLock;
+    case Sm8750DpuScanoutBusy::changed: return BusyReason::scanoutChanged;
+    case Sm8750DpuScanoutBusy::none: return BusyReason::dpuBusy;
     }
     return BusyReason::dpuBusy;
 }

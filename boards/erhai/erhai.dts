@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Derived from lenzhang/UniXNU-xiaomipad8pro, dts/piano.dts at
+// Derived from lenzhang/UniXNU-xiaomipad8pro, dts/erhai.dts at
 // 2438556c77c90c22c7b76e57eb8b40c44b35f1af. Board addresses from
 // linux-sm8750 erhai-v0.12.2 and the bootloader's HLOS memory map.
 /dts-v1/;

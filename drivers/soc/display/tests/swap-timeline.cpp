@@ -23,7 +23,7 @@ using namespace gopswap;
 
 constexpr uint64_t kVblank120HzNs = 8333333ULL;
 
-void testTripleBuffered120Hz()
+void testTripleBuffered()
 {
     SwapChainTimeline tl;
     uint32_t drawableSwap[3] = {0, 0, 0};
@@ -62,7 +62,10 @@ void testTripleBuffered120Hz()
 
             const auto blk = tl.evaluate(frame, baseMode, 0, tl.vblankCount, /*queueActive=*/true);
             CHECK(blk.verdict == WaitVerdict::BlockForRetirement);
-            CHECK(blk.waitBudgetNs == kMaxInFlightWaitNs);
+            CHECK(blk.waitBudgetNs == 0);   // timeout 0: no deadline, as the family
+            // The caller's deadline passing first is a timeout, never a completion of a swap that has not latched.
+            CHECK(tl.evaluate(frame, baseMode, 0, tl.vblankCount, /*queueActive=*/true, /*deadlinePassed=*/true).verdict ==
+                  WaitVerdict::TimedOut);
         }
 
         if (tl.hasCompleted) {
@@ -204,14 +207,23 @@ void testOptionsAndBudgetBounds()
         CHECK(tl.evaluate(10u, opt, 5000, 0, true).verdict == WaitVerdict::DelegatePowerState);
     }
 
+    // The caller's timeout in ms, never shortened; 0 is no deadline (IOMobileFramebufferLegacy::swap_wait_gated).
     const auto dDefault = tl.evaluate(10u, kSwapWaitCompleted, 0, 0, true);
-    CHECK(dDefault.verdict == WaitVerdict::BlockForRetirement && dDefault.waitBudgetNs == 25000000ULL);
+    CHECK(dDefault.verdict == WaitVerdict::BlockForRetirement && dDefault.waitBudgetNs == 0);
 
     const auto dLong = tl.evaluate(10u, kSwapWaitCompleted, 5000, 0, true);
-    CHECK(dLong.verdict == WaitVerdict::BlockForRetirement && dLong.waitBudgetNs == 25000000ULL);
+    CHECK(dLong.verdict == WaitVerdict::BlockForRetirement && dLong.waitBudgetNs == 5000000000ULL);
 
     const auto dShort = tl.evaluate(10u, kSwapWaitCompleted, 8, 0, true);
     CHECK(dShort.verdict == WaitVerdict::BlockForRetirement && dShort.waitBudgetNs == 8000000ULL);
+
+    // Past the deadline: a swap still in flight, all-completed with a busy queue and a VBlank wait with none since entry time out.
+    CHECK(tl.evaluate(10u, kSwapWaitCompleted, 8, 0, true, true).verdict == WaitVerdict::TimedOut);
+    CHECK(tl.evaluate(0u, kSwapWaitAllCompleted, 8, 0, true, true).verdict == WaitVerdict::TimedOut);
+    CHECK(tl.evaluate(0u, kSwapWaitForVblank, 8, tl.vblankCount, false, true).verdict == WaitVerdict::TimedOut);
+    // ...but what already retired completes even then, and a non-blocking poll stays busy.
+    CHECK(tl.evaluate(9u, kSwapWaitCompleted, 8, 0, true, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(10u, kSwapWaitNonBlocking | kSwapWaitCompleted, 8, 0, true, true).verdict == WaitVerdict::NonBlockingBusy);
 
     CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, true).verdict ==
           WaitVerdict::NonBlockingBusy);
@@ -256,7 +268,7 @@ void testConcurrentInFlightWakeup()
             }
             CHECK(decision.verdict == WaitVerdict::BlockForRetirement);
             if (!hasDeadline) {
-                deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(decision.waitBudgetNs);
+                deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);   // the test's own bound only
                 hasDeadline = true;
             }
             if (cv.wait_until(g, deadline) == std::cv_status::timeout)
@@ -290,7 +302,7 @@ void testConcurrentInFlightWakeup()
 
 int main()
 {
-    testTripleBuffered120Hz();
+    testTripleBuffered();
     testWraparoundAndRollback();
     testAbortSwapAndDrainedQueueReconciliation();
     testOptionsAndBudgetBounds();

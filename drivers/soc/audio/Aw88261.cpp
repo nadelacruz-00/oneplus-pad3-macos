@@ -6,12 +6,13 @@
 #include "Hardware.h"
 #include "ErhaiAudioBoard.h"
 #include "AwRegisters.h"
+#include "AwSysst.h"
 #include "AwProfile.h"
 #include "BitI2c.h"
 namespace erhai {
 namespace {
 struct Pin { Mmio reg; uint32_t ctl, io; };
-struct Bus { Pin sda,scl; pianoaudio::BitI2c io; };
+struct Bus { Pin sda,scl; sm8750audio::BitI2c io; };
 Bus buses[2];
 Pin tdm[4];
 bool force[6];
@@ -73,13 +74,13 @@ void finishBurst() {
 bool read(unsigned n, unsigned reg, unsigned &value) {
     ensureMuxed();
     uint8_t cmd=reg, bytes[2]={};
-    if(buses[n/3].io.writeRead(0x34+n%3,&cmd,1,bytes,2)!=pianoaudio::I2c::ok) return false;
+    if(buses[n/3].io.writeRead(0x34+n%3,&cmd,1,bytes,2)!=sm8750audio::I2c::ok) return false;
     value=(unsigned(bytes[0])<<8)|bytes[1]; return true;
 }
 bool write(unsigned n,unsigned reg,unsigned value) {
     ensureMuxed();
     uint8_t bytes[3]={uint8_t(reg),uint8_t(value>>8),uint8_t(value)};
-    return buses[n/3].io.write(0x34+n%3,bytes,3)==pianoaudio::I2c::ok;
+    return buses[n/3].io.write(0x34+n%3,bytes,3)==sm8750audio::I2c::ok;
 }
 bool update(unsigned n,unsigned reg,unsigned keep,unsigned value) {
     unsigned cur=0;
@@ -125,13 +126,13 @@ bool boost(unsigned n) {
         update(n,AW88261_BSTCTRL8_REG,AW88261_BURST_SSMODE_MASK,AW88261_BURST_SSMODE_FAST_VALUE) &&
         update(n,AW88261_BSTCTRL9_REG,AW88261_BST_BURST_MASK,AW88261_BST_BURST_30MA_VALUE);
 }
-bool status(unsigned n,bool settling) {
+// Checked only while starting, as Linux does.
+bool status(unsigned n) {
     unsigned value=0;
-    for(unsigned i=0; i<(settling?10u:1u); ++i) {
+    for(unsigned i=0; i<10; ++i) {
         if(!read(n,AW88261_SYSST_REG,value)) return false;
-        if(value & ((1u<<14)|(1u<<11)|(1u<<3)|(1u<<1))) break;
-        if((value&(AW88261_BIT_PLL_CHECK|(1u<<5)))==AW88261_BIT_PLL_CHECK) return true;
-        if(settling) IOSleep(2);
+        if(aw88261_sysst_ready(value)) return true;
+        IOSleep(2);   // aw88261_dev_check_sysst: 10 reads 2 ms apart
     }
     IOLog("ErhaiAudio: amp %u SYSST %#x\n",erhai_amp_channels[n],value);
     return false;
@@ -199,20 +200,14 @@ int ampsOn(void *) {
     for(unsigned n=0;n<identified;++n) {
         if(!update(n,AW88261_SYSCTRL_REG,~1u,0)) goto failure;
         IOSleep(2);
-        if(!configureTdm(n)||!status(n,true)||!update(n,AW88261_SYSCTRL_REG,~2u,0)) goto failure;
+        if(!configureTdm(n)||!status(n)||!update(n,AW88261_SYSCTRL_REG,~2u,0)) goto failure;
         IOSleep(1);
-        if(!status(n,true)||!boost(n)||!update(n,AW88261_I2SCTRL3_REG,AW88261_I2STXEN_MASK,AW88261_I2STXEN_ENABLE_VALUE)) goto failure;
+        if(!status(n)||!boost(n)||!update(n,AW88261_I2SCTRL3_REG,AW88261_I2STXEN_MASK,AW88261_I2STXEN_ENABLE_VALUE)) goto failure;
     }
     for(unsigned n=0;n<identified;++n) if(!update(n,AW88261_SYSCTRL_REG,~0x4100u,0)) goto failure;
     finishBurst();
     return 0;
 failure:
     ampsOff(nullptr); return -1;
-}
-bool ampsHealthy() {
-    bool ok = identified == 6;
-    for(unsigned n=0; ok && n<identified; ++n) if(!status(n,false)) ok = false;
-    finishBurst();
-    return ok;
 }
 }

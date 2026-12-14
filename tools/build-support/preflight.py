@@ -256,7 +256,7 @@ def check(output, inputs, memory_map, serial, pin, digest):
                                     f'SYS_PTRACE and seccomp=unconfined: {failure} (rootless Docker and Podman '
                                     'may refuse these; use the system Docker daemon)')
 
-    needed = BUNDLE_OUTPUT_GIB if (output / 'desktop/volumes/root.img').is_file() else FRESH_OUTPUT_GIB
+    needed = BUNDLE_OUTPUT_GIB if (output / 'desktop/volumes/disk.img').is_file() else FRESH_OUTPUT_GIB
     space, where = free_gib(output)
     if space < needed:
         problems.append(f'disk: {where} has {space:.0f} GiB free; this build needs about {needed} GiB')

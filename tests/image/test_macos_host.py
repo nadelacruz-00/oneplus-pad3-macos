@@ -10,7 +10,6 @@ import os
 import plistlib
 import runpy
 import shutil
-import stat
 from unittest import mock
 import struct
 import subprocess
@@ -192,118 +191,67 @@ class MacOSHostSupportTest(unittest.TestCase):
                 status, report = native.link(ld, output, REPO, cwd, native.expand_responses(args, cwd, roots))
                 self.assertNotEqual(status, 0, report)
 
-    def test_native_archive_flags_on_remounted_apfs(self):
-        import apfs_macos as apfs
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            disk = tmp / 'flags.img'
-            with disk.open('wb') as stream:
-                stream.truncate(64 << 20)
-            with apfs.attach_raw(disk, readonly=False) as (raw, _, _):
-                subprocess.run(['newfs_apfs', '-v', 'Flags', '-U', str(os.getuid()),
-                                '-G', str(os.getgid()), raw], check=True, stdout=subprocess.DEVNULL)
-            source = tmp / 'source'
-            source.mkdir()
-            required = stat.UF_HIDDEN | stat.UF_NODUMP
-            os.chflags(source, stat.UF_HIDDEN)
-            (source / 'file').write_bytes(b'flagged')
-            os.chflags(source / 'file', required)
-            subprocess.run(['xattr', '-w', 'org.erhai.test', 'ordinary xattr', source / 'file'], check=True)
-            (source / 'linked').symlink_to('file')
-            (source / 'exclude').touch()
-            with apfs.mount_apfs_image(disk, tmp / 'm', readonly=False) as mnt:
-                apfs._copy_tar(source, mnt / 'copy', '.', excludes=['exclude'])
-                apfs._copy_tar(source, mnt, 'file', rename_to='renamed')
-                self.assertFalse((mnt / 'copy/exclude').exists())
-                self.assertEqual(os.readlink(mnt / 'copy/linked'), 'file')
-                protected = Path('/sbin/mount')
-                policy = protected.stat().st_flags & apfs.ARCHIVE['flags_mask']
-                protected_copied = False
-                try:
-                    apfs._copy_tar(protected.parent, mnt, 'mount', rename_to='mount.real')
-                except RuntimeError as exc:
-                    # SIP may refuse SF_RESTRICTED even for root. The production call must report it.
-                    self.assertIsInstance(exc.__cause__, PermissionError)
-                    self.assertIn(f'cannot set required APFS flags {policy:#x}', str(exc))
-                    self.assertNotEqual((mnt / 'mount.real').stat().st_flags & apfs.ARCHIVE['flags_mask'], policy)
-                else:
-                    protected_copied = True
-            with apfs.mount_apfs_image(disk, tmp / 'm') as mnt:
-                if protected_copied:
-                    self.assertEqual((mnt / 'mount.real').stat().st_flags & apfs.ARCHIVE['flags_mask'], policy)
-                self.assertEqual((mnt / 'copy').stat().st_flags & stat.UF_HIDDEN, stat.UF_HIDDEN)
-                for rel in ('copy/file', 'renamed'):
-                    self.assertEqual((mnt / rel).stat().st_flags & apfs.ARCHIVE['flags_mask'], required)
-                    self.assertEqual(subprocess.check_output(['xattr', '-p', 'org.erhai.test', mnt / rel]),
-                                     b'ordinary xattr\n')
-
-    def test_apfs_format_check_and_section_scan(self):
+    def test_apfs_format_check_and_scan(self):
         import apfs_macos
         import trust_gate
         target_uuid = '8846FE78-2910-4297-AF97-D59BB6F8FC16'
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            vol = tmp / 'systemos.img'
+            vol = tmp / 'project.img'
             with vol.open('wb') as f:
                 f.truncate(64 << 20)
-            apfs_macos.format_volume(vol, 'SystemOS', target_uuid)
+            apfs_macos.format_volume(vol, 'Project', target_uuid)
             apfs_macos.check_volume(vol)
-            # Embed raw APFS container at 1 MiB offset (SHNGROOT window layout) and scan unprivileged.
-            root = tmp / 'root.img'
-            raw = vol.read_bytes()
-            with root.open('wb') as f:
-                f.truncate((1 << 20) + len(raw))
-                f.seek(1 << 20)
-                f.write(raw)
             # Exercise the same fixed scanner and mount path under the test user's privileges.
             with mock.patch.object(apfs_macos, '_helper_command', side_effect=lambda cmd, *args:
                                    [sys.executable, '-I', apfs_macos.__file__, cmd, *map(str, args)]):
-                inv_out = tmp / 'SystemOS.inventory'
-                apfs_macos.scan_images([(root, (1 << 20, len(raw)), 'SystemOS')],
-                                       [inv_out], tmp / 'scan.log')
+                inv_out = tmp / 'Project.inventory'
+                apfs_macos.scan_images([(vol, 'Project')], [inv_out], tmp / 'scan.log')
             records = trust_gate.inventory_records(inv_out)
             self.assertEqual(records, [])
 
 
 class BuildBoundariesTest(unittest.TestCase):
-    def test_original_settings_escalates_and_requires_group_plists(self):
-        import base64
-        from contextlib import contextmanager
-        import apfs_macos
+    def test_seed_joins_the_data_template_accounts_and_refuses_a_taken_one(self):
         import seed_settings as seed
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            # Missing admin/staff plists must fail loudly instead of silently producing a non-admin account.
-            empty_mnt = tmp / 'empty'
-            (empty_mnt / 'System/Library/Templates/Data').mkdir(parents=True)
+        originals = {seed.STAFF: plistlib.dumps(dict(name=['staff'], gid=['20'])),
+                     seed.ADMIN: plistlib.dumps(dict(name=['admin'], gid=['80'], users=['root']))}
+        seeded = {path: data for path, data, _, _, _ in seed.files({'user': 'alice', 'password': 'pw'}, originals)}
+        self.assertEqual(plistlib.loads(seeded[seed.USERS + '/alice.plist'])['uid'], ['501'])
+        self.assertEqual(plistlib.loads(seeded[seed.ADMIN])['users'], ['root', 'alice'])
+        self.assertEqual(plistlib.loads(seeded[seed.STAFF])['gid'], ['20'])
+        for name, uid in [('alice', '502'), ('someone', '501')]:
+            originals[seed.USERS + '/existing.plist'] = plistlib.dumps(dict(name=[name], uid=[uid]))
+            with self.assertRaisesRegex(ValueError, 'user name or UID already present'):
+                list(seed.files({'user': 'alice', 'password': 'pw'}, originals))
 
-            @contextmanager
-            def fake_mount(img, mountpoint, readonly=True, section=None):
-                yield empty_mnt
+    def test_macos_host_builds_and_scans_only_the_project_image(self):
+        import apfs_macos
+        import build_volumes
 
-            with mock.patch.object(apfs_macos, 'mount_apfs_image', side_effect=fake_mount):
-                with self.assertRaisesRegex(RuntimeError, 'missing required template group plists'):
-                    apfs_macos._read_original_settings(tmp / 'os.dmg')
-
-            template = empty_mnt / 'System/Library/Templates/Data'
-            for rel in (seed.STAFF, seed.ADMIN):
-                (template / rel).parent.mkdir(parents=True, exist_ok=True)
-                (template / rel).write_bytes(plistlib.dumps({}))
-            users = template / seed.USERS
-            users.mkdir()
-            with mock.patch.object(apfs_macos, 'mount_apfs_image', side_effect=fake_mount):
-                for name, uid in [('alice', '502'), ('someone', '501')]:
-                    (users / 'existing.plist').write_bytes(plistlib.dumps(dict(name=[name], uid=[uid])))
-                    originals = apfs_macos._read_original_settings(tmp / 'os.dmg')
-                    with self.assertRaisesRegex(ValueError, 'user name or UID already present'):
-                        list(seed.files({'user': 'alice', 'password': 'pw'}, originals))
-
-            payload = {seed.STAFF: base64.b64encode(b'staff').decode()}
-            with mock.patch.object(apfs_macos.os, 'geteuid', return_value=501), \
-                 mock.patch.object(apfs_macos, '_run', return_value=subprocess.CompletedProcess(
-                         [], 0, json.dumps(payload).encode())) as run:
-                self.assertEqual(apfs_macos.original_settings(tmp / 'os.dmg'), {seed.STAFF: b'staff'})
-            self.assertEqual(run.call_args.args[0][:5], ['sudo', sys.executable, '-I', apfs_macos.__file__, 'prefs'])
+        def helper(*args):
+            return subprocess.run([sys.executable, '-I', apfs_macos.__file__, *args], capture_output=True, text=True)
+        # The helper stages, checks and scans the project image ...
+        self.assertIn('the following arguments are required: disk, overlay_tar', helper('project').stderr)
+        self.assertIn('the following arguments are required: disk, overlay_tar, mounts_file', helper('verify-project').stderr)
+        self.assertIn('the following arguments are required: image, label', helper('scan').stderr)
+        # ... and nothing of the system disk, whose volumes a Linux host builds and scans.
+        for command in ('system', 'data', 'cryptex', 'verify-system', 'verify-data', 'prefs'):
+            with self.subTest(command=command):
+                result = helper(command)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"invalid choice: '{command}'", result.stderr)
+        for label in ('OS', 'SystemOS', 'Data'):
+            with self.subTest(label=label):
+                self.assertIn(f"invalid choice: '{label}'", helper('scan', 'root.img', label).stderr)
+        self.assertEqual(sorted(apfs_macos.LAYOUT), ['apfs', 'archive'])
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            with mock.patch.object(sys, 'platform', 'darwin'), \
+                 mock.patch.object(sys, 'argv', ['build_volumes.py', 'Disk', str(work / 'cache'), str(work)]), \
+                 self.assertRaisesRegex(SystemExit, 'macOS hosts do not support the single-container system disk yet'):
+                build_volumes.main()
+            self.assertEqual(list(work.iterdir()), [])
 
     def test_pack_boot_gates_before_replacing_esp_pair(self):
         import trust_gate
@@ -346,7 +294,7 @@ class BuildBoundariesTest(unittest.TestCase):
                 if fail_gate:
                     os.utime(root, ns=(root.stat().st_atime_ns, inv['root_stat'][3] + 1000000000))
 
-            with mock.patch.dict(pack.__globals__, ensure_native_checkout=mock.Mock(),
+            with mock.patch.dict(pack.__globals__,
                                  linux_release=lambda *_: {'dtb': b'dtb'}, build_jobs=lambda: '1',
                                  wifi_country=lambda *_: '00', run=finish_container), \
                  mock.patch.dict(os.environ, PROJECT_REVISION='test'), mock.patch.object(sys, 'platform', 'darwin'):
@@ -395,6 +343,8 @@ class BuildBoundariesTest(unittest.TestCase):
             latest = current.resolve(strict=True)
             self.assertEqual([(latest / name).read_bytes() for name in (filename, 'BOOT.BIN')], [b'new'] * 2)
 
+    @unittest.skip('macOS hosts do not build or scan the single-container system disk yet: a Mac scans only with a root inventory made there, '
+                   'which only the earlier separate volumes had')
     def test_darwin_scan_rejects_root_changed_during_scan(self):
         import apfs_macos
         import trust_gate
@@ -418,6 +368,19 @@ class BuildBoundariesTest(unittest.TestCase):
                  self.assertRaisesRegex(ValueError, 'image changed while building its trust inventory'):
                 trust_gate.scan(root, seed, work, None)
             self.assertFalse((work / 'inventory.json').exists())
+
+    def test_darwin_refuses_to_scan_the_system_disk(self):
+        import trust_gate
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            root, seed = work / 'disk.img', work / 'seed.img'
+            root.write_bytes(b'disk')
+            seed.write_bytes(b'seed')
+            with mock.patch.object(sys, 'platform', 'darwin'), \
+                 self.assertRaisesRegex(ValueError, 'macOS hosts do not support the single-container system disk yet'):
+                trust_gate.scan(root, seed, work, None)
+            self.assertFalse((work / 'inventory.json').exists())
+            self.assertFalse((work / 'root-inventory.json').exists())
 
     def test_failed_boot_rename_restores_published_payload(self):
         publish = runpy.run_path(str(REPO / 'tools/build'))['publish_boot']
@@ -444,7 +407,7 @@ class BuildBoundariesTest(unittest.TestCase):
         from contextlib import nullcontext
         with mock.patch.object(apfs_macos, '_run') as run, \
              mock.patch.object(apfs_macos, 'mount_apfs_image', return_value=nullcontext()):
-            apfs_macos._scan_volume(Path('root.img'), None, 'Data')
+            apfs_macos._scan_volume(Path('root.img'), 'Project')
         compiler, scan = run.call_args_list
         self.assertEqual(compiler.args[0][0:3], ['/usr/bin/cc', '-O2', REPO / 'image/macho_inventory.c'])
         self.assertEqual(scan.args[0][0], compiler.args[0][-1])

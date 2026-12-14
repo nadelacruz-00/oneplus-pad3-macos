@@ -1,6 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Data-only PHY selection for piano. The host runner generates DpQmpTables.h.
+// Data-only PHY selection. dp-phy-tables.py generates DpQmpTables.h.
 #pragma once
 #include "DpLinkTrain.h"
 #include "DpQmpTables.h"

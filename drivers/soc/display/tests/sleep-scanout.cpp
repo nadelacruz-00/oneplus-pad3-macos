@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
 // Host tests for SM8750 DPU s2idle scanout stop/resume (SleepScanout.h) and its
-// contract with PianoA830 suspend floor withdrawal.
+// contract with Sm8750Gpu suspend floor withdrawal.
 
 #include "SleepScanout.h"
 
@@ -9,7 +9,7 @@
 #include <cstdio>
 #include <cstring>
 
-using namespace pianodpu::sleep_scanout;
+using namespace sm8750dpu::sleep_scanout;
 
 static unsigned gChecks = 0;
 static unsigned gFailures = 0;
@@ -80,7 +80,7 @@ struct FakeIntf {
 
 static void testPolicyAndGate()
 {
-  // Priority ordering: PianoDpu PreSleep runs before PianoA830 (100000); PostResume runs after PianoA830.
+  // Priority ordering: Sm8750Dpu PreSleep runs before Sm8750Gpu (100000); PostResume runs after Sm8750Gpu.
   CHECK(kPlatformActionPriority < 100000u);
 
   // Display policy checks

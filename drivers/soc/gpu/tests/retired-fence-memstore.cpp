@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host verification of the shared read-only retired-fence page ABI (v2), Turnip lockless poll
 // contract, and hang-containment / recovery / per-context loss semantics.
-// Runs standalone without $BUILD; when compiled with -DGPU_TEST_WITH_A830FENCE against PianoA830,
+// Runs standalone without $BUILD; when compiled with -DGPU_TEST_WITH_A830FENCE against Sm8750Gpu,
 // also exercises A830Fence::setFencePage(), signal(), forceComplete(), markLost(), clearLost(),
 // and syncFencePage() with external lost/recovering gates.
 #include <assert.h>
@@ -200,7 +200,7 @@ void testValidationAndFlags()
 
 void testHangContainmentAndEpochResync()
 {
-    // Simulate two connections: culprit (hangs GPU) and innocent (replayed and stays alive).
+    // Two connections: one whose context the kernel loses (loseContext) and one that stays alive.
     NativeAdrenoAbiFencePage page{};
     page.version = NativeAdrenoFencePageVersion;
     page.retired = 100;
@@ -255,8 +255,8 @@ void testHangContainmentAndEpochResync()
     assert(waitWithFallback(&culpritConn, &culpritKernelLost, 101) == 0);
     assert(waitWithFallback(&innocentConn, &innocentKernelLost, 102) == 0);
 
-    // 2. Plan isolates culprit: loseContext() -> bumpEpoch(), then S6 restarts CP and retires
-    // culprit's CP_NOP fence 101 and replayed innocent fence 102 while Recovering is still set.
+    // 2. One context is lost: loseContext() -> bumpEpoch(), then S6 restarts CP and retires
+    // the lost connection's CP_NOP fence 101 and the replayed fence 102 while Recovering is still set.
     culpritKernelLost = true;
     bumpEpoch(&page);
     publishMonotonic(&page, 102, NativeAdrenoFenceFlagRecovering);

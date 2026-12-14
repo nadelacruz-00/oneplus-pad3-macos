@@ -126,10 +126,10 @@ int main()
 
     // 5. TLMM INTR_CFG wakeupEnable (bit 7 -> PDC, gated on hardware bit 6 wakeup_present).
     {
-        using pianoirq::tlmm::kCfgEnable;
-        using pianoirq::tlmm::kCfgWakeupEnable;
-        using pianoirq::tlmm::kCfgWakeupPresent;
-        using pianoirq::tlmm::Trigger;
+        using sm8750irq::tlmm::kCfgEnable;
+        using sm8750irq::tlmm::kCfgWakeupEnable;
+        using sm8750irq::tlmm::kCfgWakeupPresent;
+        using sm8750irq::tlmm::Trigger;
 
         const uint32_t withWake = kCfgWakeupPresent;
         const uint32_t maskedWake = sm8750tlmm::intrCfg(withWake, Trigger::falling, false, true);

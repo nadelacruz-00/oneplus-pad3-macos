@@ -18,8 +18,9 @@ constexpr uint32_t kSwapWaitPowerOn = 3u;
 constexpr uint32_t kSwapWaitPowerOff = 4u;
 constexpr uint32_t kSwapWaitForVblank = 1u << 3;
 
-// Linux drivers/gpu/drm/panel/panel-novatek-nt36536.c csot_xn242_modes: 120 Hz VBlank = 8.33 ms (3 VBlanks = 25 ms).
-constexpr uint64_t kMaxInFlightWaitNs = 25000000ULL;
+// The caller's timeout is in ms and 0 sets no deadline: IOMobileFramebufferLegacy::swap_wait_gated (27.3, 0xfffffe000ac27bb4),
+// clock_interval_to_deadline(timeout, kMillisecondScale).
+constexpr uint64_t kNsPerMs = 1000000ULL;
 
 constexpr bool isPowerWaitOption(uint32_t options)
 {
@@ -43,11 +44,12 @@ enum class WaitVerdict : uint8_t {
     NonBlockingBusy,
     BlockForRetirement,
     DelegatePowerState,
+    TimedOut,   // the caller's deadline passed before the swap retired or the VBlank came: kIOReturnTimeout
 };
 
 struct WaitDecision {
     WaitVerdict verdict = WaitVerdict::CompleteNow;
-    uint64_t waitBudgetNs = 0;
+    uint64_t waitBudgetNs = 0;   // BlockForRetirement: the caller's timeout; 0 waits without a deadline
     uint64_t vblankCount = 0;
     uint64_t vblankTimestampNs = 0;
 };
@@ -176,17 +178,20 @@ struct SwapChainTimeline {
             lastVblankTimestampNs = edgeTimestampNs;
     }
 
-    // Linux drivers/gpu/drm/panel/panel-novatek-nt36536.c csot_xn242_modes: cap in-flight wait to 25 ms (3 VBlanks at 120 Hz).
-    static constexpr uint64_t computeWaitBudgetNs(uint32_t timeoutMs)
-    {
-        if (timeoutMs == 0)
-            return kMaxInFlightWaitNs;
-        const uint64_t requestedNs = static_cast<uint64_t>(timeoutMs) * 1000000ULL;
-        return requestedNs < kMaxInFlightWaitNs ? requestedNs : kMaxInFlightWaitNs;
-    }
+    static constexpr uint64_t computeWaitBudgetNs(uint32_t timeoutMs) { return uint64_t(timeoutMs) * kNsPerMs; }
 
     constexpr WaitDecision evaluate(uint32_t targetSwapID, uint32_t options, uint32_t timeoutMs,
-                                    uint64_t entryVblankCount, bool queueActive) const
+                                    uint64_t entryVblankCount, bool queueActive, bool deadlinePassed = false) const
+    {
+        WaitDecision out = decide(targetSwapID, options, timeoutMs, entryVblankCount, queueActive);
+        if (out.verdict == WaitVerdict::BlockForRetirement && deadlinePassed)
+            out.verdict = WaitVerdict::TimedOut;
+        return out;
+    }
+
+private:
+    constexpr WaitDecision decide(uint32_t targetSwapID, uint32_t options, uint32_t timeoutMs,
+                                  uint64_t entryVblankCount, bool queueActive) const
     {
         WaitDecision out{};
         out.vblankCount = vblankCount;

@@ -15,101 +15,51 @@ import sys
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'tools/installer'))
 from main import digest, memory_identity
-from sparse import encode, logical_size, MAGIC
-from layout import DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, SECTOR, need, data_capacity_mib
+from layout import DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, MIB, SECTOR, need, disk_capacity_mib, macos_bytes
 sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config
 sys.path.insert(0, str(REPO / 'image'))
 from packed_ramdisk import split
-from root_inputs import STAMP, recorded
-sys.path.insert(0, str(REPO / 'tools/build-support'))
-import product_cache
+from root_inputs import STAMP, disk_stat, recorded
+import system_disk
 
 
-def sparse_cache_key(root_sha256, root_bytes):
-    """Content key for a cached root.sparse: raw root digest, logical length, and sparse encoder."""
-    state = hashlib.sha256(f'{root_sha256}\0{root_bytes}\0'.encode())
-    state.update((REPO / 'tools/installer/sparse.py').read_bytes())
-    return state.hexdigest()
-
-
-def reuse_root_sparse(cache_root, root_path, root_inputs_path, destination):
-    """Reuse a cached root.sparse matching root_path's content digest. Returns (root_sha256, sparse_sha256) or None."""
-    root_bytes = root_path.stat().st_size
-    record = recorded(root_inputs_path)
-    if not record or 'root_sha256' not in record:
-        return None
-    candidate_sha = record['root_sha256']
-    key = sparse_cache_key(candidate_sha, root_bytes)
-    if not (Path(cache_root) / 'root-sparse' / key / '.complete').is_file():
-        return None
-    if digest(root_path) != candidate_sha:
-        return None
-    meta = product_cache.restore_tree(
-        cache_root, 'root-sparse', key, [('root.sparse', destination)],
-        hardlink_items=('root.sparse',), private=True,
-    )
-    if not meta:
-        return None
-    sparse_sha = meta.get('sparse_sha256', '')
-    if (meta.get('root_sha256') != candidate_sha or meta.get('root_bytes') != root_bytes
-            or len(sparse_sha) != 64 or not destination.is_file()
-            or destination.stat().st_size != meta.get('sparse_bytes')
-            or logical_size(destination) != root_bytes):
-        destination.unlink(missing_ok=True)
-        product_cache.evict(cache_root, 'root-sparse', key)
-        return None
-    return candidate_sha, sparse_sha
-
-
-def store_root_sparse(cache_root, root_path, sparse_path, root_sha256, sparse_sha256):
-    """Publish a newly encoded root.sparse into the shared product cache."""
-    if not sparse_path.is_file():
-        return
-    root_bytes = root_path.stat().st_size
-    sparse_bytes = sparse_path.stat().st_size
-    product_cache.store_tree(
-        cache_root, 'root-sparse', sparse_cache_key(root_sha256, root_bytes),
-        [('root.sparse', sparse_path)],
-        metadata=dict(root_sha256=root_sha256, root_bytes=root_bytes,
-                      sparse_bytes=sparse_bytes, sparse_sha256=sparse_sha256),
-        hardlink_items=('root.sparse',), private=True,
-    )
-
-
-def project_identity(payload):
-    """SHA-256 of the project image BOOT.BIN carries behind its Data seed, or None for a bundle without one."""
+def payload_disks(payload):
+    """The RAM disks BOOT.BIN carries: the system disk's empty seed and, when it has one, the project image."""
     with payload.open('rb') as stream:
         kernel, tree, disks, _ = struct.unpack('<4I', stream.read(16))
         stream.seek(1040 + kernel + tree)
         images = split(stream.read(disks))
-    need(len(images) <= 2, 'BOOT.BIN carries more RAM disks than the Data seed and the project image')
-    return hashlib.sha256(images[1]).hexdigest() if len(images) == 2 else None
+    need(1 <= len(images) <= 2, 'BOOT.BIN must carry the system disk seed and at most the project image')
+    return images
 
 
-def root_code(root):
-    """Code identity of the system volume: the Mach-O records (path, architecture, code directory hash) the
-    build's trust cache covers, from the root-inventory.json beside root.img. A boot payload fits an installed
-    system volume when these match; the APFS image bytes differ between otherwise identical builds."""
-    inventory = json.loads((root.parent / 'root-inventory.json').read_text())
+def seed_bytes(seed):
+    """The size of the disk an empty seed stands for (the store holds every page): 0 when the seed is not empty."""
+    magic, version, page, logical, count = struct.unpack_from('<8sIIQQ', seed)
+    return logical if (magic, version, page, count) == (b'DBRDISK1', 1, 4096, 0) else 0
+
+
+def root_code(disk):
+    """Code identity of the system: the Mach-O records (path, architecture, code directory hash) the build's trust
+    cache covers, from the root-inventory.json beside disk.img. A boot payload fits an installed system when these
+    match; the APFS image bytes differ between otherwise identical builds."""
+    inventory = json.loads((disk.parent / 'root-inventory.json').read_text())
     if sys.platform == 'darwin':
-        sys.path.insert(0, str(REPO / 'image'))
         import trust_gate
-        matches = trust_gate.root_matches(inventory, root)
+        matches = trust_gate.root_matches(inventory, disk)
     else:
-        st = root.stat()
-        matches = inventory['root_stat'] == [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
-    need(matches,
-         f'{root.parent / "root-inventory.json"} does not describe this root.img; rebuild the volumes')
+        matches = inventory['root_stat'] == disk_stat(disk)
+    need(matches, f'{disk.parent / "root-inventory.json"} does not describe this disk.img; rebuild the volumes')
     records = sorted(inventory['records'], key=lambda r: (r['path'], r['cpu'], r['subtype']))
     return hashlib.sha256(json.dumps(records, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def recorded_inputs(stamp, root_sha256):
-    """The input identity the desktop build recorded for root.img, checked against the image's digest."""
+def recorded_inputs(stamp, disk):
+    """The input identity the desktop build recorded for disk.img, checked to be this file's."""
     record = recorded(stamp)
-    need(record, f'No {STAMP} beside root.img; rebuild the desktop volumes')
-    need(record['root_sha256'] == root_sha256, f'The {STAMP} beside root.img describes another image; rebuild the desktop volumes')
+    need(record, f'No {STAMP} beside disk.img; rebuild the desktop volumes')
+    need(record['disk_stat'] == disk_stat(disk), f'The {STAMP} beside disk.img describes another file; rebuild the desktop volumes')
     return record['root_inputs_sha256']
 
 
@@ -118,16 +68,13 @@ def main():
     p.add_argument('--inputs', type=Path, help='Pinned tool download cache')
     p.add_argument('--native', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--root-code-sha256', help=argparse.SUPPRESS)
-    p.add_argument('--root-sha256', help=argparse.SUPPRESS)
-    p.add_argument('--root-sparse-sha256', help=argparse.SUPPRESS)
-    p.add_argument('--root-inputs', type=Path, help=argparse.SUPPRESS)
+    p.add_argument('--root-inputs-sha256', help=argparse.SUPPRESS)
     p.add_argument('--installer-image', type=Path)
-    p.add_argument('--root', type=Path, help='Complete raw root.img, including manifest')
+    p.add_argument('--disk', type=Path, help='The system disk (disk.img) the desktop build made for this layout')
     p.add_argument('--payload', type=Path, help='Matching persistent-data BOOT.BIN')
     p.add_argument('--esp-files', type=Path, help="Additional ESP file tree shared by every tablet (EFI/UniXNU/UniXNU.efi and optional Ext4Dxe.efi)")
     p.add_argument('--stage0', type=Path, help='Stage 0 flat binary (stage0.bin)')
     p.add_argument('--uefi-esp', type=Path, help='ESP-loader v2 image carrying BootShim, erhai-esp.fd and splash DTB')
-    p.add_argument('--data-size-mib', type=int, help='Logical seed size used to build BOOT.BIN')
     p.add_argument('--memory-map', type=Path, help='The memory map BOOT.BIN and the boot images were built with')
     p.add_argument('--version')
     p.add_argument('--output', type=Path)
@@ -141,33 +88,28 @@ def main():
                    help='Android userdata allocation in GiB (default: board minimum)')
     p.add_argument('--linux-gib', type=int,
                    help='Total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
-    p.add_argument('--print-data-size-mib', action='store_true',
-                   help='Print the build capacity from --root and --layout, without packaging')
+    p.add_argument('--print-disk-size-mib', action='store_true',
+                   help='Print the system disk size for --layout, without packaging')
     args = p.parse_args()
-    if not args.root:
-        p.error('--root is required')
-    sectors = args.disk_sectors or DISK_PRESETS[args.disk_gib]
-    capacity = data_capacity_mib(
-        args.layout, args.root.stat().st_size,
-        disk_sectors=sectors, android_gib=args.android_gib, linux_gib=args.linux_gib,
-    )
-    if args.print_data_size_mib:
+    sizes = dict(disk_sectors=args.disk_sectors or DISK_PRESETS[args.disk_gib], android_gib=args.android_gib,
+                 linux_gib=args.linux_gib)
+    capacity = disk_capacity_mib(args.layout, **sizes)
+    if args.print_disk_size_mib:
         print(capacity)
         return
-    for key in ('inputs', 'installer_image', 'payload', 'stage0', 'uefi_esp', 'esp_files', 'data_size_mib', 'memory_map', 'version', 'output'):
+    for key in ('inputs', 'installer_image', 'disk', 'payload', 'stage0', 'uefi_esp', 'esp_files', 'memory_map', 'version', 'output'):
         if getattr(args, key) is None:
             p.error('--' + key.replace('_', '-') + ' is required for packaging')
     need((args.esp_files / 'EFI/UniXNU/UniXNU.efi').is_file(), 'Missing EFI/UniXNU/UniXNU.efi in --esp-files')
     if 'linux' in LAYOUT_SYSTEMS[args.layout]:
         need((args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi').is_file(),
              'Missing EFI/UniXNU/Ext4Dxe.efi in --esp-files for a Linux layout')
-    need(args.data_size_mib == capacity,
-         f'Build BOOT.BIN with --data-size-mib {capacity} for this root and layout')
+    disk_bytes = args.disk.stat().st_size
+    need(disk_bytes == capacity * MIB, f'Build the desktop with --layout {args.layout} for this allocation: '
+         f'its system disk must be {capacity} MiB, not {disk_bytes / MIB:g}')
+    need(seed_bytes(payload_disks(args.payload)[0]) == disk_bytes,
+         'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
     os.umask(0o077)
-    need(args.data_size_mib > 0, 'Data size must be positive')
-    need(args.root.is_file() and args.root.stat().st_size % SECTOR == 0, 'Invalid root.img')
-    with args.root.open('rb') as stream:
-        need(struct.unpack('<I', stream.read(4))[0] != MAGIC, 'Supply the complete raw root.img')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=args.native)
     if not args.native:
@@ -177,36 +119,20 @@ def main():
         command = ['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
                    '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1']
-        # The inventory names root.img by device, inode, size and mtime: check it here, outside the container.
-        # The input identity the volume build recorded beside root.img travels into the container with it.
-        args.root_inputs = args.root.resolve().parent / STAMP
-        need(args.root_inputs.is_file(), f'No {STAMP} beside {args.root}; rebuild the desktop volumes')
-        code_sha = root_code(args.root.resolve())
-        cache_root = product_cache.resolve(args.inputs)
-        try:
-            reused = reuse_root_sparse(cache_root, args.root.resolve(), args.root_inputs, out / 'root.sparse')
-            native_args = ['--root-code-sha256', code_sha,
-                           '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
-                           '--data-size-mib', str(args.data_size_mib), '--layout', args.layout]
-            native_args += ['--disk-sectors', str(args.disk_sectors)] if args.disk_sectors else ['--disk-gib', str(args.disk_gib)]
-            if args.android_gib is not None:
-                native_args += ['--android-gib', str(args.android_gib)]
-            if args.linux_gib is not None:
-                native_args += ['--linux-gib', str(args.linux_gib)]
-            if reused:
-                native_args += ['--root-sha256', reused[0], '--root-sparse-sha256', reused[1]]
-            for key in ('installer_image', 'root', 'payload', 'esp_files', 'stage0', 'uefi_esp', 'memory_map', 'root_inputs'):
-                path = getattr(args, key)
-                if path:
-                    command += ['-v', f'{path.resolve()}:/input/{key}:ro']
-                    native_args += ['--' + key.replace('_', '-'), '/input/' + key]
-            subprocess.run([*command, container, 'python3', '/project/tools/installer-pack', *native_args], check=True)
-            if not reused:
-                manifest = json.loads((out / 'install.json').read_text())
-                store_root_sparse(cache_root, args.root.resolve(), out / 'root.sparse',
-                                  manifest['root_sha256'], manifest['files']['root']['sha256'])
-        finally:
-            product_cache.prune(cache_root)
+        # The inventory and the recorded identity name disk.img by device, inode, size and mtime: check them here,
+        # outside the container, and hand their values in.
+        disk = args.disk.resolve()
+        native_args = ['--root-code-sha256', root_code(disk), '--root-inputs-sha256', recorded_inputs(disk.parent / STAMP, disk),
+                       '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
+                       '--layout', args.layout, '--disk-sectors', str(sizes['disk_sectors'])]
+        if args.android_gib is not None:
+            native_args += ['--android-gib', str(args.android_gib)]
+        if args.linux_gib is not None:
+            native_args += ['--linux-gib', str(args.linux_gib)]
+        for key in ('installer_image', 'disk', 'payload', 'esp_files', 'stage0', 'uefi_esp', 'memory_map'):
+            command += ['-v', f'{getattr(args, key).resolve()}:/input/{key}:ro']
+            native_args += ['--' + key.replace('_', '-'), '/input/' + key]
+        subprocess.run([*command, container, 'python3', '/project/tools/installer-pack', *native_args], check=True)
         print(out / 'install.json')
         return
     files = {}
@@ -232,25 +158,21 @@ def main():
     toml_text = menu_config.generate_unixnu_toml(LAYOUT_SYSTEMS[args.layout])
     (out / 'unixnu.toml').write_text(toml_text, encoding='utf-8')
     add('unixnu_toml', out / 'unixnu.toml', 'unixnu.toml')
-    sparse_target = out / 'root.sparse'
-    if args.root_sha256 and args.root_sparse_sha256:
-        need(sparse_target.is_file() and logical_size(sparse_target) == args.root.stat().st_size,
-             'Reused root.sparse does not match root.img')
-        root_hash = args.root_sha256
-        files['root'] = dict(name='root.sparse', bytes=sparse_target.stat().st_size, sha256=args.root_sparse_sha256)
-    else:
-        root_hash, sparse_hash = encode(args.root, sparse_target, return_sparse_sha256=True)
-        files['root'] = dict(name='root.sparse', bytes=sparse_target.stat().st_size, sha256=sparse_hash)
-    # Root identity is the raw disk's content digest, independent of sparse chunking.
-    # The installer refuses a tablet whose memory map differs, and an update over a system volume of other code or inputs.
-    version = dict(version=args.version, root_sha256=root_hash, data_bytes=args.data_size_mib * 1024 ** 2,
-                   root_code_sha256=args.root_code_sha256 or root_code(args.root),
-                   root_inputs_sha256=recorded_inputs(args.root_inputs or args.root.parent / STAMP, root_hash),
+    # The store of the system disk, written as the whole macos partition: the partition this layout gives the tablet.
+    # The header goes in a second image, flashed last: an installation that stops earlier leaves no valid store.
+    store_bytes = macos_bytes(args.layout, **sizes)
+    pages, present, _ = system_disk.store_image(args.disk, out / 'disk.sparse', store_bytes)
+    system_disk.store_header_image(out / 'disk-header.sparse', store_bytes, pages, present)
+    add('disk', out / 'disk.sparse', 'disk.sparse')
+    add('disk_header', out / 'disk-header.sparse', 'disk-header.sparse')
+    # The installer refuses a tablet whose memory map differs, and an update over a system of other code or inputs.
+    version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk),
+                   root_inputs_sha256=args.root_inputs_sha256 or recorded_inputs(args.disk.parent / STAMP, args.disk),
                    memory_sha256=memory_identity(json.loads(args.memory_map.read_text())))
     # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
-    project = project_identity(args.payload)
-    if project:
-        version['project_sha256'] = project
+    disks = payload_disks(args.payload)
+    if len(disks) == 2:
+        version['project_sha256'] = hashlib.sha256(disks[1]).hexdigest()
     (out / 'VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')
     add('version', out / 'VERSION', 'VERSION')
     image = out / 'esp.fat'
@@ -266,7 +188,7 @@ def main():
     for name in ('BOOT.BIN', 'VERSION'):
         subprocess.run(['mcopy', '-i', image, '-o', out / name, '::/EFI/DARWIN/' + name], check=True)
     add('esp', image, 'esp.fat')
-    manifest = dict(format=2, layout=args.layout, **version, root_bytes=args.root.stat().st_size, files=files)
+    manifest = dict(format=2, layout=args.layout, **version, store_bytes=store_bytes, files=files)
     (out / 'install.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(out / 'install.json')
     print('Private bundle: contains Apple and possibly per-device inputs. Do not publish it.')

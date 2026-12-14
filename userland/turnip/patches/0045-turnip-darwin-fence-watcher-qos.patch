@@ -7,7 +7,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 index d49629e..2bef446 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -1904,6 +1904,28 @@ darwin_cond_timedwait_mono(pthread_cond_t *cond, pthread_mutex_t *mutex, uint64_
+@@ -1901,6 +1901,28 @@ darwin_cond_timedwait_mono(pthread_cond_t *cond, pthread_mutex_t *mutex, uint64_
  #endif
  }
  
@@ -36,7 +36,7 @@ index d49629e..2bef446 100644
  static void *
  darwin_fence_watcher_main(void *arg)
  {
-@@ -2127,8 +2149,8 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2124,8 +2146,8 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
              continue;
           }
           if (!retire->fence_watcher_started && !retire->fence_watcher_stop) {

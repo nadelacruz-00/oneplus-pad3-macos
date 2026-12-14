@@ -6,4 +6,4 @@ import runpy
 here = Path(__file__).resolve().parent
 drivers = runpy.run_path('/project/tools/build-support/drivers.py')
 drivers['compile_driver']('Sm8750Dp', [here/'Sm8750Dp.cpp'],
-    [here, here.parent/'power/include'], descriptor=here/'Sm8750Dp.json')
+    [here], descriptor=here/'Sm8750Dp.json')

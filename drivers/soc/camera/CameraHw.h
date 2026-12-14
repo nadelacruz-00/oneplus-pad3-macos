@@ -18,7 +18,7 @@ constexpr uint64_t kQup2Se1 = 0x00884000;                           // DT i2c@88
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;       // apps SMMU (MMU-500), read only here
 constexpr uint16_t kCamStream = 0x1c00;                             // DT camss iommus = <&apps_smmu 0x1c00 0x0>
 constexpr uint16_t kCamStreamScanLast = 0x1c1f;                     // the survey lists every group covering 0x1c00..0x1c1f
-constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;      // as PianoWifi/PianoBluetooth (reserved memory, read only)
+constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;      // as Sm8750Wifi/Sm8750Bluetooth (reserved memory, read only)
 constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;  // apps RSC DRV-2 (the TCS block at +0xd00)
 constexpr uint32_t kRscTcsBlock = 0xd00;
 
@@ -266,7 +266,7 @@ constexpr unsigned kFrontSupplyToMclkUs = 6000, kFrontMclkToResetUs = 12000, kFr
 // table itself is data: data/camera/csiphy-v2.4.tbl), CSID980 = camss-csid-980.c (the lite CSID's registers), CSID680 =
 // camss-csid-680.c (the RDI interrupt bits, whose lite-980 register is at the same offset 0xec: the bits are *inferred* to match),
 // VFE4 = camss-vfe-gen4.c (the TFE-lite bus and its write masters), CAMSS = camss.c (sm8750's clocks and rates, the interconnect
-// paths), ICC = drivers/interconnect/qcom/sm8750.c (MM1's nodes), DTCAM = sm8750-xiaomi-piano-camera.dtsi (the camss node).
+// paths), ICC = drivers/interconnect/qcom/sm8750.c (MM1's nodes), DTCAM = sm8750-erhai.dts (&camss and its CSIPHY 4/5 ports).
 
 // --- CAMCC PLL0 (Taycan ELU; CAMCC, PLL): MODE +0 (31 LOCK_DET, 2 RESET_N, 1 BYPASSNL, 0 OUTCTRL), OPMODE +4 (1 run), L_VAL +0x10
 // (15:0 L, 31:16 CAL_L), ALPHA +0x14, USER_CTL +0x18 (2:0 the main/even/odd outputs, 13:10 the even divider, 17:14 the odd
@@ -321,12 +321,12 @@ inline uint32_t csiphyBranch(unsigned n) { return erhaicamera::phyBranch(n); }
 inline uint32_t csiTimerBranch(unsigned n) { return erhaicamera::phyTimerBranch(n); }
 inline uint32_t csiTimerRcg(unsigned n) { return erhaicamera::phyTimerRcg(n); }
 
-// --- the votes (package/include/PianoMmVotes.h): CAMCC's power domains MMCX and MXC at low_svs (DT camcc required-opps; its PLLs
+// --- the votes (package/include/Sm8750MmVotes.h): CAMCC's power domains MMCX and MXC at low_svs (DT camcc required-opps; its PLLs
 // run on MXC). MXC is voted (nothing else natively holds it). MMCX is not: the boot display's vote (DRV-2, NOM_L1, which the lit
 // panel's MDP needs) already holds it above low_svs, and any DRV-2 MMCX vote of ours would replace the boot's (need 0: the helper
-// sends nothing for a resource no client needs); the floor (sm8750-camera-mmcx-floor) is still declared, so another client's MMCX
+// sends nothing for a resource no client needs); the floor is still declared, so another client's MMCX
 // vote never goes below it. BCM MM1 on: the hf path qnm_camnoc_hf is one of MM1's nodes (ICC). The rest of the camera's interconnect paths (MM0 qns_mem_noc_hf, SH1, SH0/MC0/ACV for DDR, CN0 for the ahb
-// path) are not voted: the display (MM0, from the boot) and PianoA830 (DDR at its host level, CN0) hold them above what a bounded
+// path) are not voted: the display (MM0, from the boot) and Sm8750Gpu (DDR at its host level, CN0) hold them above what a bounded
 // RAW stream moves (4080 x 3072 RAW10 at 30 fps: 470 MB/s; Linux's hf_mnoc vote 472/926 MB/s).
 constexpr uint32_t kCamMxcNeed = 0x40, kCamMmcxNeed = 0, kCamMmcxFloor = 0x140;
 

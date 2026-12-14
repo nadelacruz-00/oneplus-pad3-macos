@@ -270,14 +270,6 @@ static inline int stage0_sdam_decode_request(const stage0_u8 pair[2], unsigned *
 	return 1;
 }
 
-static inline int stage0_sdam_encode_request(unsigned target, stage0_u8 pair[2])
-{
-	if (!pair || !stage0_id_is_request_target(target))
-		return -1;
-	stage0_pair_encode((stage0_u8)target, pair);
-	return 0;
-}
-
 static inline int stage0_sdam_decode_guard(
 	const stage0_u8 raw[STAGE0_SDAM_GUARD_BYTES],
 	struct stage0_guard *out)

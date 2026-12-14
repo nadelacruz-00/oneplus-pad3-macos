@@ -9,7 +9,7 @@
 
 一加平板 2 Pro 直接运行 macOS，支持触控、压感手写笔和磁吸键盘，骁龙 8 至尊版的 CPU 性能介于 Apple M2 与 M3 之间。
 
-[![release](https://img.shields.io/badge/release-v0.7.3_preview-orange)](CHANGELOG.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+[![release](https://img.shields.io/badge/release-v0.10.1_preview-orange)](CHANGELOG.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [亮点](#亮点) · [支持状态](#支持状态) · [安装](#安装) · [常见问题](#常见问题) · [工作原理](#工作原理) · [赞助](#赞助) · [English](README.en.md)
 
@@ -42,9 +42,9 @@
 | 状态 | 功能 | 说明 |
 | :---: | --- | --- |
 | ✅ | 系统 | macOS 27.3 开发者测试版，开机直接进入桌面；支持运行 arm64 应用，包括 ad-hoc 签名的应用 |
-| ✅ | 性能 | 八核 CPU 全部启用；16 GB 内存机型可用约 14.9 GiB |
+| ✅ | 性能 | 八核 CPU 全部启用；16 GB 内存机型可用约 14.8 GiB |
 | ✅ | 存储 | 安装于设备内置存储，数据在重启后保留 |
-| ✅ | 显示与图形 | Adreno 830 硬件加速，120 Hz 刷新率，支持[五档 HiDPI 缩放](docs/hidpi.md) |
+| ✅ | 显示与图形 | Adreno 830 硬件加速，120 Hz 刷新率，支持硬件光标与[五档 HiDPI 缩放](docs/hidpi.md) |
 | ✅ | 亮度与旋转 | 支持亮度调节、原生自动亮度与四个方向自动旋转，触控方向随之调整 |
 | ✅ | 触控屏 | 原生多点触控，支持手指直接操作、惯性滚动、双指缩放与多指手势；取下键盘盖且无外接键盘时自动显示屏幕键盘，接回时自动收起，锁屏和登录窗口也可用 |
 | ✅ | 手写笔 | 支持书写、压感与倾斜；暂不支持在 macOS 下为手写笔充电 |
@@ -53,23 +53,22 @@
 | ✅ | Wi‑Fi | 通过系统 Wi‑Fi 菜单连接 5 GHz WPA2 网络 |
 | ✅ | 音频 | 六扬声器播放；内置双麦克风录音，48 kHz 双声道 |
 | ✅ | 电池与充电 | 显示电量，低电量时提示并在电量耗尽前自动进入睡眠；原装 67 W SUPERVOOC 充电器与支持 PPS 的 USB PD 充电器经两颗电荷泵直充，其他 USB PD 与 QC 充电器以 9 V 充电；充满后自动停止，充电电压与电流随电芯温度调整。电脑 USB 口供电不足，连接时电量仍会下降 |
-| ✅ | 睡眠与唤醒 | 支持电源键、打开键盘盖或定时唤醒，睡眠时关闭屏幕和显示链路，唤醒后 Wi‑Fi 自动重连；合上键盘盖时熄屏 |
+| 🟡 | 睡眠与唤醒 | 支持深度睡眠，睡眠时芯片核心电源域断电，屏幕和显示链路关闭；唤醒后 Wi‑Fi 自动重连；合上键盘盖时熄屏。睡眠时只能用电源键唤醒，系统安排的定时唤醒暂不生效 |
 | ✅ | 温度保护 | 读取硬件温度，过热时自动降频 |
 | 🟡 | 相机 | 通过 ErhaiCamera 应用拍照，前后摄均可用（固定焦点）；暂不支持录像，其他应用无法调用 |
 | ✅ | 手电筒 | 在终端运行 `erhai-torch on` 开启，`erhai-torch off` 关闭 |
 | ✅ | 多系统 | 可与 Ubuntu、Android 共存；通过 UniXNU 中英双语触控图形启动菜单、状态栏或 `boot-switch` 切换 |
 | ✅ | 状态栏 | 图标化顶栏；展开面板显示 CPU、内存、充电协议与功率及全量硬件参数；一键重启到 Ubuntu 或 Android；检查更新 |
-| ✅ | USB-C 外设 | 支持外接 USB 设备与扩展坞（键盘、鼠标、U 盘等），支持 5 V OTG 供电与带独立供电的扩展坞 |
+| 🟡 | USB-C 外设 | 支持外接 USB 设备与扩展坞（键盘、鼠标、U 盘等），支持 5 V OTG 供电与带独立供电的扩展坞；接入部分扩展坞或有线键鼠可能触发硬件复位 |
 | ✅ | 蓝牙 | 支持经典蓝牙与低功耗蓝牙，可配对键盘、鼠标与耳机，配对信息在重启后保留 |
 | ✅ | 视频播放 | H.264、HEVC（8 位、10 位）、VP9 与 AV1 硬件解码，含 4K，经 VideoToolbox 提供给应用；Safari 默认使用，Chrome 159 及以上的 H.264 视频也走硬件解码；Chrome 158 及更早版本使用软件解码 |
 | ✅ | 视频编码 | H.264（avc1）、HEVC 8 位（hvc1）与 HEVC 10 位 Main 10（P010）硬件编码，支持 640×480 至 4K，经 VideoToolbox 提供给系统与应用 |
+| ✅ | Apple 账户与 iCloud | 可登录 Apple 账户、App Store 与基础 iCloud 服务（推送、日历、查找、iCloud 云盘等）；暂不支持依赖 Apple 安全芯片的高级数据保护 |
 | ❌ | 外接显示器 | 暂不支持画面输出 |
-| ❌ | 深度待机 | 开发中 |
-| ❌ | Apple 账户、iCloud、App Store | 开发中 |
 | ❌ | 系统在线更新、FileVault | 暂不支持 |
 | ❌ | x86 应用 | 仅支持 arm64 应用 |
 
-**后续计划**：深度待机；Apple 账户、iCloud 与 App Store；外接显示器、手写笔充电。
+**后续计划**：定时唤醒；外接显示器、手写笔充电。
 
 ## 安装
 
@@ -78,13 +77,13 @@
 如果你习惯使用 AI 编程助手，可以直接把下面这行发给它（详情见 [AI Agent 安装、升级与恢复契约](docs/AGENT-INSTALL.md)）：
 
 ```text
-请先完整阅读 https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.7.3/docs/AGENT-INSTALL.md，逐项向我确认机型容量（256/512 GB、12/16 GB）、安装还是无损升级、目标系统布局与自定义分区大小，确认后再帮我在当前主机构建并刷入一加平板 2 Pro 原生 macOS。
+请先完整阅读 https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.10.1/docs/AGENT-INSTALL.md，逐项向我确认机型容量（256/512 GB、12/16 GB）、安装还是无损升级、目标系统布局与自定义分区大小，确认后再帮我在当前主机构建并刷入一加平板 2 Pro 原生 macOS。
 ```
 
 **准备**
 
 - 一加平板 2 Pro（OPD2413）256 GB 或 512 GB 版本（内存 12 GB 或 16 GB），已解锁 Bootloader
-- x86_64 Linux 主机或 Apple Silicon Mac，已安装 Docker（至少分配 8 核 CPU），预留 75 GiB 构建空间，完整要求见[构建](docs/BUILD.md)
+- x86_64 Linux 主机（Apple Silicon Mac 暂不能构建系统盘），已安装 Docker（至少分配 8 核 CPU），预留 75 GiB 构建空间，完整要求见[构建](docs/BUILD.md)
 - Apple 账户（免费账户即可），用于从 Apple 开发者网站下载 Xcode SDK 与内核调试套件（KDK），存放位置见[构建](docs/BUILD.md)
 - USB-C 数据线
 - 本仓库[最新 Release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) 的源码（`git clone --branch <版本标签>`）；`dev` 分支是开发中的版本，不用于安装
@@ -115,7 +114,7 @@
 - [支持哪些机型](docs/FAQ.md#支持哪些机型)（支持 OPD2413 256 GB / 512 GB 与 12 GB / 16 GB 内存；支持自定义 Android / Linux 分区大小）
 - [会清空数据吗，能装回 Android 吗](docs/FAQ.md#会清空数据吗能装回-android-吗)（会清空全部用户数据，可用主机备份运行 `tools/install restore-android` 恢复）
 - [为什么要自己构建，不提供下载](docs/FAQ.md#为什么要自己构建不提供下载)（含 Apple 文件与 GPL/APSL 链接限制，构建产物不可分发）
-- [能用 App Store 和 iCloud 吗](docs/FAQ.md#能用-app-store-和-icloud-吗)（开发中；目前应用请从开发者官网下载 arm64 版本）
+- [能用 App Store 和 iCloud 吗](docs/FAQ.md#能用-app-store-和-icloud-吗)（App Store 与基础 iCloud 服务均已支持；不支持依赖安全芯片的高级数据保护）
 - [如何升级到新版本](docs/INSTALL.md#升级)（构建新安装包后运行 `tools/install update`，保留用户文件与设置；`stage0` 或 UEFI 有更新时会自动无损重挂 `boot_a`）
 - [装坏了怎么救](docs/FAQ.md#装坏了怎么救)（原厂引导程序不变，随时可进 fastboot，并有自动回退与续跑恢复）
 

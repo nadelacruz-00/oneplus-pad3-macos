@@ -8,8 +8,13 @@
 //   dual PPS sequence of TheMojoMan/oneplus-erhai-linux 110b27276c22);
 //   drivers/power/supply/erhai_pps.c (the PPS logic ported from the charger PPS handling of the same OnePlusOSS
 //   commit, Copyright (C) 2020-2022 Oplus, GPL-2.0-only; the pump window recovery after Oosl's analysis and draft):
-//   the pump side of the PPS engine (the cell table, the entry walk, the 2:1 servo, full, tail and the exits). The
-//   ADSP writes of the PPS engine belong to the charge model; the UFCS path is not ported.
+//   the pump side of the PPS engine (the cell table, the 2:1 servo, full, tail and the exits). The ADSP writes of
+//   the PPS engine belong to the charge model; the UFCS path is not ported.
+// Origin: OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750@cc463675855afb8702a263f415330a240f5cd919
+//   vendor/oplus/kernel/charger/v2/oplus_chg_pps.c (Copyright (C) 2018-2024 Oplus, GPL-2.0-only): the PPS start
+//   (oplus_pps_charge_start: the buck suspended, the walk to the pump's window, the enable and its check), the
+//   current ramp (oplus_pps_current_work) and the third-party hold's under-current exit
+//   (oplus_third_pps_current_check). "V1234" is a line there.
 // The threaded interrupt, the two delayed works and the battery manager's calls of the Linux driver become entry
 // points that the caller serialises:
 //   step()     the charge model's want (a new attachment detaches first, then the edges of sc8547a_serial_session,
@@ -36,7 +41,7 @@ using erhaipower::PumpWant;
 
 // Negative results, with the Linux errno values.
 enum : int {
-    kEPERM = -1, kEIO = -5, kEAGAIN = -11, kEBUSY = -16, kERANGE = -34, kENODATA = -61, kENOLINK = -67,
+    kEPERM = -1, kEIO = -5, kEAGAIN = -11, kEFAULT = -14, kEBUSY = -16, kERANGE = -34, kENODATA = -61, kENOLINK = -67,
     kETIMEDOUT = -110,
 };
 
@@ -89,7 +94,12 @@ public:
     static constexpr uint32_t kIdle = UINT32_MAX;
 
     // Telemetry.
-    const char *lastExit = nullptr, *lastRetry = nullptr;
+    const char *lastExit = nullptr;
+    // PPS: the last enable the primary did not start switching on, or the start or hold failure that ended a
+    // session, with VBUS - 2 VBAT and IBUS at the primary in that poll and the request then.
+    const char *lastRetry = nullptr;
+    int rearmDiffMv = 0, rearmIbusMa = 0;
+    unsigned rearmSetMv = 0;
     unsigned exits = 0, rehandshakes = 0, rxErrors = 0, txErrors = 0, missedAsks = 0;
     int model() const { return modelReceived_ ? modelVer_ : -1; }
     // The adapter's rated watts: a SUPERVOOC model's rating once its model id arrived, a PPS session's APDO maximum
@@ -239,6 +249,13 @@ public:
         return primary ? primary : secondary;
     }
 
+    // Current session status with the last observed want sequence, for publishing after suspend().
+    PumpStatus currentStatus() const {
+        PumpStatus s = status();
+        s.seen = seen_;
+        return s;
+    }
+
     // Set around a blocking gauge read of the caller while a session runs: frames then keep the pumps fed.
     void gaugeBusy(bool busy) { gaugeReading_ = busy; }
 
@@ -266,7 +283,8 @@ private:
     static constexpr unsigned kBtbRunMs = 800, kBtbTripMs = 10000, kBtbEntryMs = 10;
     static constexpr int kTempRangeHyst = 10, kTempRangeHigh = 20;
 
-    // The PPS profile: sc8547a.c (SC8547_PPS_WATCHDOG_REG, SC8547_PPS_WATCHDOG_MS) and the erhai_pps.c parameters.
+    // The PPS profile: sc8547a.c (SC8547_PPS_WATCHDOG_REG, SC8547_PPS_WATCHDOG_MS), the start, ramp and hold of the
+    // stock oplus_chg_pps.c, and the erhai_pps.c parameters.
     static constexpr uint8_t kPpsWatchdog = 0x14;      // REG09: 2:1, watchdog 5 s (L168)
     static constexpr uint64_t kPpsWatchdogMs = 5000;
     // VBUS_OVP is 6 V + 50 mV a step (0x50 is the 10 V of init_device). The PPS profile writes the vendor's 0x71,
@@ -274,24 +292,32 @@ private:
     // arm and a reset write 10 V again.
     static constexpr uint8_t kBaseVbusOvp = 0x50, kPpsVbusOvp = 0x71;
     static constexpr int kPpsVbusSoftMv = 11000;       // the vendor's software VBUS threshold (vbus_ov_thr), below it
-    // The request ceiling, min(APDO maximum, this): the vendor's pump PPS ceiling (pps_cp_max_volt_mv's note).
-    // Linux keeps 9900 under its 10 V VBUS_OVP.
+    // The request ceiling, min(APDO maximum, this): the stock third-party ceiling, oplus,target_vbus_mv (11 V in
+    // the stock device tree) less CP_MAX_VOLT_DELTA (V3757, V3777). Linux keeps 9900 under its 10 V VBUS_OVP.
     static constexpr int kPpsCeilingMv = 10500;
-    static constexpr uint64_t kPpsPollMs = 500;        // pps_poll_ms, pps_cp_feed_ms
-    static constexpr int kPpsStartMv = 5500;           // pps_start_volt_mv: VBUS has left 5 V
-    static constexpr int kPpsTargetMv = 8400;          // pps_target_volt_mv: the first request
-    static constexpr unsigned kPpsStartMa = 1000;      // pps_start_curr_ma
+    // PPS_START_CHECK_DELAY_MS and PPS_START_PDO_DELAY_MS (V2187-2188), PPS_MONITOR_TIME_MS (V48): a start step is
+    // judged this long after its request was acknowledged (stock: after the request went out), the enable this long
+    // after it; the ramp and the hold run at this period (PPS_CURR_CHANGE_UPDATE_DELAY, V4037).
+    static constexpr uint64_t kPpsPollMs = 500;
+    static constexpr int kPpsStartMv = 5500;           // PPS_START_DEF_VOL_MV (V47): a bus never above it never rose
+    // pps_target_volt_mv: the first request. The charger firmware takes the APDO's range from the first voltage
+    // written (erhai_pps.c), so it is not the stock's 5.5 V seed (V2132); the walk starts from it.
+    static constexpr int kPpsTargetMv = 8400;
+    static constexpr unsigned kPpsStartMa = 1000;      // PPS_START_DEF_CURR_MA_THIRD (V55, V1928-1934)
     static constexpr unsigned kPpsMaxMa = 5000;        // pps_target_curr_ma, pps_max_curr_ma
     static constexpr int kPpsVbatMinMv = 3300, kPpsCollapseMv = 3800;
-    static constexpr int kPpsEntryMarginMv = 450;      // pps_cp_entry_margin_mv
-    static constexpr uint64_t kPpsLiftMs = 2000;       // pps_cp_lift_ms, also the ramp limit
-    // Linux writes the buck off and the lift request synchronously and then gives the source pps_cp_lift_ms. Here
-    // the model writes them, each acknowledged after its next refresh, so the window runs from both
-    // acknowledgements; the model answers or refuses within its session close timeout, which bounds the wait.
-    static constexpr uint64_t kPpsAckMs = 7000;
-    static constexpr unsigned kPpsRearmMax = 3;        // pps_cp_rearm_max
-    static constexpr int kPpsStepMv = 40, kPpsStepOverMv = 100, kPpsBandMa = 100, kPpsDiffMaxMv = 650;
+    // The pump's start window: floor100(2 * vbat) + PPS_START_VOL_THR_2_TO_1_450MV (V2184, V2242) up to
+    // OPLUS_PPS_VOLT_UPDATE_200MV above it (V2251-2252).
+    static constexpr int kPpsEntryMarginMv = 450, kPpsEntryWindowMv = 200;
+    // PPS_START_RETAY_MAX (V2186): the enables after the first whose check found the primary not switching
+    // (V2302-2315), and the walk's requests clamped at the ceiling before the start fails (V2354-2361).
+    static constexpr unsigned kPpsStartRetries = 3;
+    // TARGET_VBUS_STEP, TARGET_VBUS_STEP_IOVER (V3750-3751), OPLUS_PPS_IBUS_OK_CURR_DEBOUNCE (V3679).
+    static constexpr int kPpsStepMv = 40, kPpsStepOverMv = 100, kPpsBandMa = 100;
+    // kPpsMinIbusMa: OPLUS_PPS_CP_DISCONNECT_CURR (V3682); under it kPpsLowPolls checks in a row end the session
+    // (CURR_ABNORMAL_CNT, V3754, V3820-3828).
     static constexpr int kPpsIbatMaxMa = 13600, kPpsMinIbusMa = 300;
+    static constexpr unsigned kPpsLowPolls = 4;
     static constexpr unsigned kPpsLegMa = 4000;        // vendor virtual_cp input_curr_max_ma per pump
     static constexpr int kPpsLegTripMa = 4500;         // the IBUS_OCP of the board
     static constexpr unsigned kPpsShareOpenMa = 1900, kPpsShareCloseMa = 1600;
@@ -318,9 +344,9 @@ private:
     static constexpr uint8_t kTx1Bit0 = 0x01, kTx1Bit1 = 0x02;
     static constexpr uint8_t kVooc2CircuitRL = 0x04, kSvoocCircuitRL = 0x06, kNoVooc3CircuitRL = 0x0c;
 
-    // The PPS session: PpsWait for the model's entry sequence, PpsRise for VBUS to leave 5 V (Linux PPS_RAMP),
-    // PpsCharge for the current ramp, the entry walk and the 2:1 delivery (Linux PPS_CHARGING and PPS_TAPER).
-    enum State : uint8_t { Off, Identify, Deliver, Declined, Done, PpsWait, PpsRise, PpsCharge };
+    // The PPS session: PpsWait for the model's entry sequence, PpsCharge for the walk to the pump's window, the
+    // enable and its check, the current ramp and the 2:1 delivery (Linux PPS_CHARGING and PPS_TAPER).
+    enum State : uint8_t { Off, Identify, Deliver, Declined, Done, PpsWait, PpsCharge };
     enum Adapter : uint8_t { AdapterUnknown, Vooc20, Vooc30, Svooc };
     enum Vbus : uint8_t { VbusLow, VbusNormal, VbusHigh };
 
@@ -345,10 +371,15 @@ private:
         unsigned sourceMa = 0, cellMa = 0, targetMa = 0, pumpLimitMa = 0;
         bool held = false;                             // adc_held, pps_adc_hold
         bool engaged = false, slaveEngaged = false;    // pps_cp_engaged, pps_slave_engaged
-        bool buckOff = false, buckAcked = false;       // buck_off; the model acknowledged ICL = 0
+        bool started = false;                          // pps_charging: the engaged primary was seen switching
+        bool carrying = false;                         // the pumps measured kPpsMinIbusMa since this engage
+        bool buckOff = false, buckAcked = false;       // the buck suspended from the open; the model acknowledged it
         bool ovpQuiet = false;                         // a leg was switched off since the last fault read
-        unsigned highBus = 0, lowCount = 0, rearms = 0, entryFailures = 0, slaveFailures = 0;
-        uint64_t rampSince = 0, liftSince = 0, windowSince = 0, fedAt = 0, ibatOverSince = 0, slaveRetryAt = 0;
+        bool rose = false;                             // VBUS was above kPpsStartMv in this session
+        unsigned highBus = 0, lowCount = 0, overCount = 0, startRetries = 0, slaveFailures = 0;
+        bool acked = false;                            // the request was seen acknowledged, first at ackedAt
+        uint64_t ackedAt = 0;
+        uint64_t fedAt = 0, ibatOverSince = 0, slaveRetryAt = 0;
         int vbat = 0, ibat = 0, soc = 0, temp = 0;     // the gauge of this poll
         const erhaipower::envelope::Curve *curve = nullptr;
         unsigned idx = 0, curveMa = 0, samples = 0;
@@ -450,7 +481,7 @@ private:
 
     // PPS.
     Pps pps_;
-    bool exhausted_ = false;                 // exhausted_apdo: three entry timeouts with the source below
+    bool exhausted_ = false;                 // exhausted_apdo: the walk could not bring a risen bus into the window
     uint16_t exhaustedSig_[3] = {};          // its ppsMinMv, ppsMaxMv, ppsLimitMa
 
     static int imin(int a, int b) { return a < b ? a : b; }
@@ -478,12 +509,15 @@ private:
         }
         s.ppsReady = primary_;
         s.exhausted = exhausted_;
-        // PPS: the buck stays suspended until the pumps are confirmed off; the request is there while it runs.
+        // PPS: the buck is suspended from the open, before the first request (V2129-2133), until the pumps are
+        // confirmed off; the request is there while it runs.
         if (started_ && kind_ == PumpWant::Pps) {
             s.needsBuckOff = pps_.buckOff;
             s.buckReady = pps_.buckAcked;
             if (ppsRunning()) {
-                s.delivering = state_ == PpsCharge;
+                // Delivering once the engaged pumps carry: a bus that only left 5 V is no delivery, and a
+                // session that never got there must not count as one for the model's retry slots.
+                s.delivering = pps_.engaged && pps_.carrying;
                 s.ppsWantMv = uint16_t(pps_.setMv);
                 s.ppsWantMa = uint16_t(pps_.setMa);
                 s.ppsCellMa = uint16_t(pps_.cellMa);
@@ -1681,17 +1715,14 @@ private:
     // ---- PPS (erhai_pps.c and the PPS functions of sc8547a.c) ----
     //
     // The charge model writes every request (USB properties 34 and 35, VOLT then CURR) and the buck suspension
-    // (ICL 0); the session publishes them in the status and reads the acknowledged values back from the want. A
-    // poll moves the request only from an acknowledged one; a lower current applies at once.
+    // (ICL 0, in its entry sequence before the first request); the session publishes them in the status and reads
+    // the acknowledged values back from the want. A poll moves the request only from an acknowledged one; a lower
+    // current applies at once. The model answers or refuses every write, so no wait here needs its own bound.
 
     bool ppsRunning() const {
-        return started_ && kind_ == PumpWant::Pps && (state_ == PpsWait || state_ == PpsRise || state_ == PpsCharge);
+        return started_ && kind_ == PumpWant::Pps && (state_ == PpsWait || state_ == PpsCharge);
     }
     uint8_t vbusOvp() const { return kind_ == PumpWant::Pps ? kPpsVbusOvp : kBaseVbusOvp; }
-    // The end of the entry window (kPpsLiftMs from both acknowledgements), or of the wait for them.
-    uint64_t liftDeadline() const {
-        return pps_.windowSince ? pps_.windowSince + kPpsLiftMs : pps_.liftSince + kPpsAckMs;
-    }
     static bool sameSource(const PumpWant &w, uint16_t minMv, uint16_t maxMv, uint16_t limitMa) {
         return w.ppsMinMv == minMv && w.ppsMaxMv == maxMv && w.ppsLimitMa == limitMa;
     }
@@ -1704,15 +1735,18 @@ private:
         pps_.temp = g.temp;
         return true;
     }
-    // pps_pdo_set: both values, inside the ceiling and 5 A.
+    // pps_pdo_set: both values, inside the APDO, the ceiling and 5 A.
     int request(int mv, unsigned ma) {
-        if (mv < 5000 || mv > pps_.capMv || !ma || ma > kPpsMaxMa) return kERANGE;
+        if (mv < 5000 || mv < pps_.minMv || mv > pps_.capMv || !ma || ma > kPpsMaxMa) return kERANGE;
+        if (unsigned(mv) != pps_.setMv || ma != pps_.setMa) pps_.acked = false;
         pps_.setMv = unsigned(mv);
         pps_.setMa = ma;
         return 0;
     }
 
-    // The IDLE and NEGOTIATE steps of pps_poll for the source the model chose; the model's entry sequence follows.
+    // The IDLE and NEGOTIATE steps of pps_poll for the source the model chose; the model's entry sequence follows,
+    // the buck suspended before its first request (V2129-2133) and so until the session ends (V3911-3912; released
+    // only on exit, V1884-1885, V1903-1904): the pumps are the only load the source sees in a PPS contract.
     PumpStatus::End openPps(const PumpWant &w, const Gauge &g) {
         lastVbusMv_ = -1;
         sourceLost_ = false;
@@ -1754,20 +1788,21 @@ private:
         pps_.targetMa = umin(umin(umin(pps_.sourceMa, cell), pps_.pumpLimitMa), pps_.gearMa);
         pps_.setMv = kPpsTargetMv;
         pps_.setMa = umin(kPpsStartMa, pps_.targetMa);
+        pps_.buckOff = true;
         state_ = PpsWait;
         started_ = true;
         return PumpStatus::Idle;
     }
 
-    // The model's side of the session on every step: the buck acknowledgement, a changed source (erhai_pps_update
-    // with caps_changed), a refused request, and the end of the entry sequence (PPS_RAMP).
+    // The model's side of the session on every step: a changed source (erhai_pps_update with caps_changed), a
+    // refused request, the end of the entry sequence (its ICL = 0 acknowledged before its first request), and when
+    // the current request was first seen acknowledged.
     void ppsWant(const PumpWant &w) {
         // erhai_pps_available: another APDO or grant clears the exhaustion.
         if (exhausted_ && w.ppsLimitMa &&
             !sameSource(w, exhaustedSig_[0], exhaustedSig_[1], exhaustedSig_[2]))
             exhausted_ = false;
         if (!ppsRunning()) return;
-        if (w.buckSampled && pps_.buckOff) pps_.buckAcked = true;
         // Another APDO ends the session (erhai_pps_update with caps_changed); a new grant on the same APDO
         // (property 36 is read once the firmware chose it, and may change) only moves the servo's target.
         if (w.ppsMinMv != pps_.minMv || w.ppsMaxMv != pps_.maxMv || !w.ppsLimitMa) {
@@ -1781,29 +1816,28 @@ private:
             return;
         }
         if (state_ == PpsWait && w.ppsEntered) {
-            state_ = PpsRise;
-            pps_.rampSince = now_;
+            state_ = PpsCharge;
+            pps_.buckAcked = true;
             attachScheduled_ = true;
             attachAt_ = now_ + kPpsPollMs;
         }
+        if (state_ == PpsCharge && !pps_.acked && w.ppsMv == pps_.setMv && w.ppsMa == pps_.setMa) {
+            pps_.acked = true;
+            pps_.ackedAt = now_;
+        }
     }
 
-    // erhai_pps_update and pps_cp_backstop.
+    // erhai_pps_update.
     void ppsUpdate(const Input &in) {
         if (pps_.engaged && now_ > pps_.fedAt + kPpsWatchdogMs) ppsExit("pump-watchdog-deadline", Done);
         else ppsPoll(in);
-        // A suspended buck needs a pump fed within its watchdog, or an entry inside its window.
-        if (ppsRunning() && pps_.buckOff &&
-            (pps_.engaged ? now_ > pps_.fedAt + kPpsWatchdogMs
-                          : !pps_.liftSince || now_ > liftDeadline()))
-            ppsExit("buck-off-without-pump", Done);
         if (ppsRunning()) {
             attachScheduled_ = true;
             attachAt_ = now_ + kPpsPollMs;
         }
     }
 
-    // pps_poll from PPS_RAMP on. VBUS is the primary pump's ADC.
+    // pps_poll after the entry sequence. VBUS is the primary pump's ADC.
     void ppsPoll(const Input &in) {
         const bool applied = in.want.ppsMv == pps_.setMv && in.want.ppsMa == pps_.setMa;
         if (!in.want.online || !ppsGauge(in.gauge)) {
@@ -1854,27 +1888,32 @@ private:
             ppsExit("request-range", Done);
             return;
         }
-        if (state_ == PpsRise) {
-            // Did VBUS leave 5 V in time?
-            if (now_ >= pps_.rampSince + kPpsLiftMs && vbus < kPpsStartMv) ppsExit("vbus-not-rising", Declined);
-            else if (vbus >= kPpsStartMv) state_ = PpsCharge;
-            return;
-        }
-        // The current ramp toward the target, then the pump step.
-        if (applied && pps_.setMa < pps_.targetMa &&
-            request(int(pps_.setMv), ppsNextCurrent(pps_.setMa, pps_.targetMa))) {
-            ppsExit("request-range", Done);
-            return;
-        }
         const int rc = ppsCpStep(applied);
-        if (rc == kENODATA) ppsExit("cell-taper-complete", Done, true);
-        else if (rc == kETIMEDOUT && exhausted_) ppsExit("entry-exhausted", Declined);
-        else if (rc == kETIMEDOUT) ppsExit("rearm-exhausted", Done);
-        else if (rc) ppsExit(rc == kERANGE ? "pump-range" : "pump-io", Done);
+        if (rc == kENODATA) {
+            ppsExit("cell-taper-complete", Done, true);
+        } else if (rc == kETIMEDOUT && !pps_.rose) {
+            ppsExit("vbus-not-rising", Declined);
+        } else if (rc == kETIMEDOUT) {
+            // erhai_pps.c exhausted_apdo: no session again with these capabilities in this attachment.
+            exhausted_ = true;
+            exhaustedSig_[0] = pps_.minMv;
+            exhaustedSig_[1] = pps_.maxMv;
+            exhaustedSig_[2] = pps_.limitMa;
+            ppsExit("entry-exhausted", Declined);
+        } else if (rc == kEFAULT) {
+            ppsExit("pump-not-switching", Done);
+        } else if (rc == kENOLINK) {
+            ppsExit("pump-low-ibus", Done);
+        } else if (rc) {
+            ppsExit(rc == kERANGE ? "pump-range" : "pump-io", Done);
+        }
     }
 
-    // pps_cp_step: engaged, feed, share and servo the request on the pumps' IBUS; not engaged, suspend the buck,
-    // request floor100(2 * vbat) + 450 mV and engage inside [that, that + 200 mV], walking the request toward it.
+    // The pump's side of oplus_pps_charge_start, oplus_pps_current_work and the third-party hold. Not engaged: walk
+    // the request at the start current until the bus sits in the pump's window, then enable (V2251-2398). Engaged:
+    // the check that the primary switches, kPpsPollMs after the enable (V2256-2315); then feed, share, ramp the
+    // current with the voltage held (V3767-3771, V4040-4094) and servo the voltage on the pumps' IBUS (V3783-3858).
+    // The stock start has no time limit; it fails on its counts, and its hold on the under-current count.
     int ppsCpStep(bool applied) {
         Chip &m = chip_[0];
         unsigned target = pps_.targetMa;
@@ -1885,10 +1924,23 @@ private:
         if (cvbat < kPpsVbatMinMv || cvbus < kPpsCollapseMv) return kERANGE;
         const int diff = cvbus - cvbat * 2;
 
+        if (pps_.engaged && !pps_.started) {
+            uint8_t status;
+            const int ret = read8(m, sc8547a::kConverterStatus, &status);
+            if (ret) return ret;
+            if (!(status & sc8547a::kSwitching)) {
+                // Not switching: enable again from the window (the buck stays suspended), or give up.
+                ppsNote("pump-not-switching", cvbus, cvbat, cibus);
+                if (pps_.startRetries >= kPpsStartRetries) return kEFAULT;
+                pps_.startRetries++;
+                return ppsDisengage() ? kEIO : 0;
+            }
+            pps_.started = true;
+        }
         if (pps_.engaged) {
             int slaveMa = 0;
             const int fed = ppsFeed();
-            if (fed) return fed == kEAGAIN ? ppsRelease(true) : fed;
+            if (fed) return fed;
             if (!pps_.slaveFailures || now_ >= pps_.slaveRetryAt) {
                 if (ppsShare(cibus, diff, umin(pps_.sourceMa, pps_.cellMa), &slaveMa)) {
                     // Remove any uncertain enable; retry on the next observation.
@@ -1907,72 +1959,69 @@ private:
             const int leg = imax(cibus, slaveMa);
             if (leg > int(kPpsLegMa)) target = umin(target, unsigned(imax(0, cibus + slaveMa - 500)));
             cibus += slaveMa;
-            // A working converter with measured input ends the failure episode.
-            if (cibus >= kPpsMinIbusMa) pps_.rearms = 0;
+            if (cibus >= kPpsMinIbusMa) pps_.carrying = true;
             pps_.fedAt = now_;
-            if (cibus < kPpsMinIbusMa) {
-                if (++pps_.lowCount >= 4) {
-                    if (pps_.curve->steps[pps_.idx].last) return kENODATA;
-                    return ppsRelease(true);
-                }
-            } else {
+            // The under-current count runs once the ramp is done (V3767-3771, V3795-3828).
+            const bool ramped = pps_.setMa >= target;
+            if (ramped && cibus >= kPpsMinIbusMa) {
                 pps_.lowCount = 0;
+            } else if (ramped && ++pps_.lowCount >= kPpsLowPolls) {
+                if (pps_.curve->steps[pps_.idx].last) return kENODATA;
+                ppsNote("pump-low-ibus", cvbus, cvbat, cibus);
+                return kENOLINK;
             }
             if (!applied) return 0;
             int nv = int(pps_.setMv);
+            unsigned ma = pps_.setMa;
             if (cibus > int(target) + 500 || cvbus > pps_.capMv || leg >= kPpsLegTripMa)
                 nv -= kPpsStepOverMv;
             else if (cibus > int(target) + kPpsBandMa || pps_.ibat > kPpsIbatMaxMa)
                 nv -= kPpsStepMv;
-            else if (cibus < int(target) - kPpsBandMa && diff < kPpsDiffMaxMv)
+            else if (!ramped)
+                ma = ppsNextCurrent(ma, target);
+            else if (cibus < int(target) - kPpsBandMa)
                 nv += kPpsStepMv;
+            // CP_MIN_VOLT_DELTA above 2 * vbat (V3756, V3778) up to the ceiling.
             nv = clampi(nv, cvbat * 2 + 100, pps_.capMv);
-            return nv != int(pps_.setMv) ? request(nv, pps_.setMa) : 0;
+            return nv != int(pps_.setMv) || ma != pps_.setMa ? request(nv, ma) : 0;
         }
 
-        if (pps_.rearms >= kPpsRearmMax) return kETIMEDOUT;
-        if (pps_.setMa < pps_.targetMa) return 0;
+        // A start step is judged kPpsPollMs after its request was acknowledged.
+        if (!pps_.acked || now_ < pps_.ackedAt + kPpsPollMs) return 0;
+        if (cvbus > kPpsStartMv) pps_.rose = true;
         const int entry = (cvbat * 2 / 100) * 100 + kPpsEntryMarginMv;
-        if (!pps_.liftSince) {
-            pps_.buckOff = true;
-            pps_.liftSince = now_ | 1;
-            return request(imin(entry, pps_.capMv), pps_.setMa);
-        }
-        // The window runs from, and is judged on, an acknowledged request with the buck acknowledged off.
-        if (applied && pps_.buckAcked) {
-            if (!pps_.windowSince) pps_.windowSince = now_ | 1;
-            const int rc = cvbus < entry || cvbus > entry + 200 ? kEAGAIN : ppsEngage();
+        if (cvbus >= entry && cvbus <= entry + kPpsEntryWindowMv) {
+            // EAGAIN: the connector gate asked for its entry checks again first (setChgEnable).
+            const int rc = ppsEngage();
             if (!rc) {
-                pps_.liftSince = pps_.windowSince = 0;
                 pps_.fedAt = now_;
                 pps_.lowCount = 0;
-                pps_.entryFailures = 0;
-                return 0;
             }
-            if (rc != kEAGAIN) return rc;
-            const int nv = ppsStartVoltage(int(pps_.setMv), cvbus, cvbat);
-            if (nv != int(pps_.setMv) && request(nv, pps_.setMa)) return kERANGE;
+            return rc == kEAGAIN ? 0 : rc;
         }
-        if (now_ >= liftDeadline()) {
-            if (++pps_.entryFailures >= kPpsRearmMax) {
-                exhausted_ = true;
-                exhaustedSig_[0] = pps_.minMv;
-                exhaustedSig_[1] = pps_.maxMv;
-                exhaustedSig_[2] = pps_.limitMa;
+        int nv = ppsWalk(int(pps_.setMv), cvbus, entry);
+        if (nv > pps_.capMv) {
+            nv = pps_.capMv;
+            if (++pps_.overCount > kPpsStartRetries) {
+                ppsNote("walk", cvbus, cvbat, cibus);
+                return kETIMEDOUT;
             }
-            return ppsRelease(true);
+        }
+        // Below the APDO the stock request fails, and so does the start (V2392-2395).
+        if (nv != int(pps_.setMv) && request(nv, pps_.setMa)) {
+            ppsNote("walk", cvbus, cvbat, cibus);
+            return kETIMEDOUT;
         }
         return 0;
     }
 
-    // pps_start_voltage: the largest stock step no greater than the error to the entry target.
-    int ppsStartVoltage(int mv, int vbus, int vbat) const {
-        const int target = (vbat * 2 / 100) * 100 + kPpsEntryMarginMv;
-        const int error = vbus > target ? vbus - target : target - vbus;
+    // The stock start step (V2335-2350): the largest of 2 V, 1 V, 500, 200 and 100 mV no greater than the error.
+    static int ppsWalk(int mv, int vbus, int entry) {
+        const int error = vbus > entry ? vbus - entry : entry - vbus;
         const int step = error >= 2000 ? 2000 : error >= 1000 ? 1000 : error >= 500 ? 500 : error >= 200 ? 200 : 100;
-        return clampi(vbus < target ? mv + step : mv - step, vbat * 2 + 100, pps_.capMv);
+        return vbus < entry ? mv + step : mv - step;
     }
-    // pps_next_current: 500/300/100/50 mA by the remaining error.
+    // pps_next_current: 500/300/100/50 mA by the remaining error (V4040-4055).
     static unsigned ppsNextCurrent(unsigned now, unsigned target) {
         const unsigned delta = now > target ? now - target : target - now;
         const unsigned step = delta >= 500 ? 500 : delta >= 300 ? 300 : delta >= 100 ? 100 : 50;
@@ -1980,16 +2029,13 @@ private:
         return now > target ? now - step : now + step;
     }
 
-    // pps_cp_release: the pumps off, the buck back. Nonzero when the pumps could not be stopped.
-    int ppsRelease(bool count) {
-        if (pps_.engaged && ppsDisengage()) return kEIO;
-        pps_.pumpLimitMa = kPpsLegMa;
-        pps_.liftSince = pps_.windowSince = 0;
-        if (count) pps_.rearms++;
-        pps_.buckOff = pps_.buckAcked = false;
-        return 0;
+    // What the primary measured in the poll of a start or hold failure (telemetry).
+    void ppsNote(const char *why, int vbus, int vbat, int ibus) {
+        lastRetry = why;
+        rearmDiffMv = vbus - 2 * vbat;
+        rearmIbusMa = ibus;
+        rearmSetMv = pps_.setMv;
     }
-
     // pps_exit for the pump side: the session ends with end; the pumps stop now or after the fence.
     void ppsExit(const char *why, State end, bool tail = false) {
         serialEnd(why);
@@ -2003,7 +2049,6 @@ private:
         const int ret = ppsDisengage();
         if (ret) return ret;
         pps_.buckOff = pps_.buckAcked = false;
-        pps_.liftSince = pps_.windowSince = 0;
         // ADC power is diagnostic: a failed disable does not hold the hand-over.
         if (pps_.held) setAdcEnable(chip_[0], false);
         pps_.held = false;
@@ -2042,45 +2087,35 @@ private:
         if (!ret) pps_.slaveEngaged = false;
         return ret;
     }
-    // sc8547a_pps_cp_engage: inside the 2:1 window, the shared pump profile, the 5 s watchdog, then CHG_EN.
+    // sc8547a_pps_cp_engage: the shared pump profile, the 5 s watchdog, then CHG_EN. The walk chose the moment: the
+    // bus inside the pump's start window (V2251-2252, V2317-2329).
     int ppsEngage() {
         Chip &m = chip_[0];
         if (slaveEnabled()) return kEBUSY;
-        const int vbus = getVbus(m), vbat = getVbat(m);
-        if (vbus < 0 || vbat < 0) return kEIO;
-        const int diff = vbus - vbat * 2;
-        if (diff < kRestartMarginMv || diff > kRestartMarginCeilMv) return kEAGAIN;
         int ret = svoocHwSetting();
         if (!ret) ret = write8(m, sc8547a::kModeWatchdog, kPpsWatchdog);
         if (!ret) {
             pps_.engaged = true;   // an enable with a lost acknowledgement may have switched
+            pps_.started = pps_.carrying = false;
             ret = setChgEnable(m, true);
         }
         if (ret) ppsDisengage();
         return ret;
     }
-    // sc8547a_pps_cp_feed: CHG_EN still set and inside the window, then the watchdog and CHG_EN again. Leaving the
-    // window is EAGAIN; any other drop EIO.
+    // sc8547a_pps_cp_feed: CHG_EN still set, then the watchdog and CHG_EN again; otherwise the pumps stop (EIO). A
+    // bus outside the start window does not stop them: the stock hold has no such exit. A converter that cannot run
+    // stops by itself: CHG_EN cleared ends the session here, a converter that stopped switching the under-current
+    // count.
     int ppsFeed() {
         Chip &m = chip_[0];
         uint8_t control = 0;
-        bool window = false;
         int ret = read8(m, sc8547a::kChgCtrl, &control);
-        if (!ret) {
-            const int vbus = getVbus(m), vbat = getVbat(m);
-            if (vbus < 0 || vbat < 0) {
-                ret = kEIO;
-            } else {
-                const int diff = vbus - vbat * 2;
-                window = diff < kRestartMarginMv || diff > kRestartMarginCeilMv;
-                if (window || !(control & sc8547a::kChgEn)) ret = kEIO;
-            }
-        }
+        if (!ret && !(control & sc8547a::kChgEn)) ret = kEIO;
         if (!ret) ret = write8(m, sc8547a::kModeWatchdog, kPpsWatchdog);
         if (!ret) ret = setChgEnable(m, true);
         if (!ret) return 0;
-        if (ppsDisengage()) return kEIO;
-        return window ? kEAGAIN : kEIO;
+        ppsDisengage();
+        return kEIO;
     }
     // sc8547a_pps_share: the secondary opens at 1900 mA of demand and master IBUS with 200 mV of margin, and
     // closes at 1600 mA; while it runs, it is fed and its IBUS read.

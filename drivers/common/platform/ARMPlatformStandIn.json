@@ -1,14 +1,44 @@
 {
   "name": "ARMPlatformStandIn",
-  "bundle": "com.unixnu.driver.ARMPlatformStandIn",
-  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 UniXNU-droidvm contributors; Copyright © 2026 NativeKeyStoreEvents contributors",
+  "bundle": "org.erhai.driver.ARMPlatformStandIn",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/ARMPlatformStandIn/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "stands_in_for": [
+    "com.apple.driver.AppleARMPlatform",
+    "com.apple.driver.AppleIISController",
+    "com.apple.driver.AppleAudioClockLibs",
+    "com.apple.driver.AppleSMC",
+    "com.apple.driver.RTBuddy",
+    "com.apple.driver.AppleA7IOP",
+    "com.apple.driver.AppleARMPMU",
+    "com.apple.driver.AppleEmbeddedTempSensor",
+    "com.apple.driver.AppleOnboardSerial",
+    "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+    "com.apple.driver.AppleSEPManager"
+  ],
+  "libraries": {
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.bsd": "18.0.0"
+  },
   "personalities": {
     "Erhai read-only SysCfg": {
-      "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
+      "CFBundleIdentifier": "org.erhai.driver.ARMPlatformStandIn",
       "IOClass": "AppleDiagnosticDataAccessReadOnly",
       "IOProviderClass": "IOPlatformDevice",
       "IONameMatch": "chosen",
       "IOMatchCategory": "AppleDiagnosticDataAccessReadOnly"
+    },
+    "AppleKeyStore": {
+      "CFBundleIdentifier": "org.erhai.driver.ARMPlatformStandIn",
+      "IOClass": "AppleKeyStore",
+      "IOMatchCategory": "AppleKeyStore",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOUserClientClass": "AppleKeyStoreUserClient"
     }
-  }
+  },
+  "copyright": "Copyright \u00a9 2026 Leo Zhang; Copyright \u00a9 2026 UniXNU-droidvm contributors; Copyright \u00a9 2026 NativeKeyStoreEvents contributors"
 }

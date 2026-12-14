@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include <algorithm>
+#include <condition_variable>
+#include <cstdarg>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <openssl/evp.h>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using UInt32 = uint32_t;
@@ -36,16 +42,109 @@ using task_t = MockTask *;
 inline uid_t gCurrentUid = 0;
 inline uid_t kauth_getuid() { return gCurrentUid; }
 
+// The tests run caller and service in one address space, so a user address is a host pointer.
+using user_addr_t = uint64_t;
+inline int copyin(user_addr_t uaddr, void *kaddr, size_t len)
+{
+    if (!uaddr)
+        return 14;  // EFAULT
+    std::memcpy(kaddr, reinterpret_cast<const void *>(static_cast<uintptr_t>(uaddr)), len);
+    return 0;
+}
+
 struct IOLock {
     std::mutex mu;
+    std::condition_variable_any cv;
 };
 inline IOLock *IOLockAlloc() { return new IOLock; }
 inline void IOLockFree(IOLock *l) { delete l; }
 inline void IOLockLock(IOLock *l) { l->mu.lock(); }
 inline void IOLockUnlock(IOLock *l) { l->mu.unlock(); }
+constexpr UInt32 THREAD_UNINT = 0;
+inline int IOLockSleep(IOLock *l, void *, UInt32) { l->cv.wait(l->mu); return 0; }
+inline void IOLockWakeup(IOLock *l, void *, bool) { l->cv.notify_all(); }
+
+// A thread call runs on a kernel thread; the tests run it on its own thread and mark that thread as the kernel task.
+inline thread_local bool gInKernelTask = false;
+using thread_call_param_t = void *;
+using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
+struct thread_call {
+    thread_call_func_t func;
+    thread_call_param_t param0;
+    bool delayed;
+    uint64_t deadline;
+};
+using thread_call_t = thread_call *;
+inline std::set<thread_call_t> gThreadCalls;
+inline thread_call_t thread_call_allocate(thread_call_func_t func, thread_call_param_t param0)
+{
+    return *gThreadCalls.insert(new thread_call{func, param0, false, 0}).first;
+}
+inline bool thread_call_enter(thread_call_t call)
+{
+    std::thread([call] {
+        gInKernelTask = true;
+        call->func(call->param0, nullptr);
+    }).join();
+    return false;
+}
+inline bool thread_call_cancel(thread_call_t call)
+{
+    const bool was = call->delayed;
+    call->delayed = false;
+    return was;
+}
+inline bool thread_call_free(thread_call_t call)
+{
+    gThreadCalls.erase(call);
+    delete call;
+    return true;
+}
+
+// Nanoseconds. The absolute clock stops in sleep, the continuous one runs on.
+constexpr uint64_t NSEC_PER_SEC = 1000000000ull;
+inline uint64_t gContinuousTime = 1, gAbsoluteTime = 1;
+inline uint64_t mach_continuous_time() { return gContinuousTime; }
+inline uint64_t mach_absolute_time() { return gAbsoluteTime; }
+inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns; }
+inline void advanceAwake(uint64_t ns)
+{
+    gContinuousTime += ns;
+    gAbsoluteTime += ns;
+}
+inline bool thread_call_enter1_delayed(thread_call_t call, thread_call_param_t, uint64_t deadline)
+{
+    const bool was = call->delayed;
+    call->delayed = true;
+    call->deadline = deadline;
+    return was;
+}
+// Runs the delayed thread calls whose absolute deadline has passed, as the timer would.
+inline void runDueThreadCalls()
+{
+    for (thread_call_t call : std::vector<thread_call_t>(gThreadCalls.begin(), gThreadCalls.end())) {
+        if (call->delayed && call->deadline <= gAbsoluteTime) {
+            call->delayed = false;
+            thread_call_enter(call);
+        }
+    }
+}
 
 inline void *IOMallocZero(size_t n) { return std::calloc(1, n); }
 inline void IOFree(void *p, size_t) { std::free(p); }
+inline void *IOMallocData(size_t n) { return std::malloc(n); }
+inline void IOFreeData(void *p, size_t) { std::free(p); }
+// Log lines, kept so a test can check that none carries a password.
+inline std::vector<std::string> gLog;
+inline void IOLog(const char *format, ...)
+{
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    gLog.emplace_back(line);
+}
 
 class OSObject {
 public:
@@ -67,6 +166,12 @@ public:
     std::vector<uint8_t> data;
     size_t getLength() const { return data.size(); }
     const void *getBytesNoCopy() const { return data.empty() ? nullptr : data.data(); }
+    static OSData *withBytes(const void *bytes, unsigned n)
+    {
+        auto *d = new OSData;
+        d->data.assign(static_cast<const uint8_t *>(bytes), static_cast<const uint8_t *>(bytes) + n);
+        return d;
+    }
 };
 
 #define OSDynamicCast(type, obj) dynamic_cast<type *>(obj)
@@ -77,20 +182,45 @@ inline const IORegistryPlane *gIODTPlane = &gDTPlane;
 
 inline OSData gChosenChipId;
 inline bool gHasChosen = true;
+// NVRAM variables. They outlive a service instance, as the image keeps them across a restart.
+inline std::map<std::string, std::vector<uint8_t>> gNvram;
 
 class IORegistryEntry : public OSObject {
+    bool fOptions = false;
+
 public:
     static IORegistryEntry *fromPath(const char *path, const IORegistryPlane *)
     {
-        if (!gHasChosen || std::strcmp(path, "/chosen") != 0)
-            return nullptr;
-        return new IORegistryEntry;
+        auto *entry = new IORegistryEntry;
+        entry->fOptions = std::strcmp(path, "/options") == 0;
+        if (entry->fOptions || (gHasChosen && std::strcmp(path, "/chosen") == 0))
+            return entry;
+        delete entry;
+        return nullptr;
     }
     OSObject *getProperty(const char *key)
     {
-        if (std::strcmp(key, "unique-chip-id") == 0 && !gChosenChipId.data.empty())
+        if (!fOptions && std::strcmp(key, "unique-chip-id") == 0 && !gChosenChipId.data.empty())
             return &gChosenChipId;
         return nullptr;
+    }
+    // IODTNVRAM lets the kernel task, not a user's task, read and write variables.
+    bool setProperty(const char *key, OSObject *value)
+    {
+        auto *data = dynamic_cast<OSData *>(value);
+        if (!fOptions || !gInKernelTask || !data)
+            return false;
+        gNvram[key] = data->data;
+        return true;
+    }
+    OSObject *copyProperty(const char *key) const
+    {
+        auto it = gNvram.find(key);
+        if (!fOptions || !gInKernelTask || it == gNvram.end())
+            return nullptr;
+        auto *data = new OSData;
+        data->data = it->second;
+        return data;
     }
 };
 
@@ -167,6 +297,16 @@ public:
 class IOService : public OSObject {
 public:
     unsigned publications = 0, stops = 0;
+    std::vector<std::pair<UInt32, int32_t>> messages;  // interest messages with a 4-byte argument
+    virtual IOReturn messageClients(UInt32 type, void *argument = nullptr, size_t argSize = 0)
+    {
+        int32_t value = 0;
+        if (argument && argSize == sizeof(value))
+            std::memcpy(&value, argument, sizeof(value));
+        messages.emplace_back(type, value);
+        return kIOReturnSuccess;
+    }
+    virtual bool init(OSDictionary * = nullptr) { return true; }
     virtual bool start(IOService *) { return true; }
     virtual void stop(IOService *) { ++stops; }
     virtual void free() {}
@@ -196,4 +336,171 @@ inline void SHA256_Final(void *digest, SHA256_CTX *ctx)
     EVP_DigestFinal_ex(ctx->md, static_cast<unsigned char *>(digest), &outLen);
     EVP_MD_CTX_free(ctx->md);
     ctx->md = nullptr;
+}
+
+constexpr size_t SHA512_DIGEST_LENGTH = 64, SHA512_BLOCK_LENGTH = 128;
+// Copyable, as libkern's is: the input is kept and hashed at Final.
+struct SHA512_CTX {
+    uint8_t data[2048];
+    size_t len;
+};
+inline void SHA512_Init(SHA512_CTX *ctx) { ctx->len = 0; }
+inline void SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
+{
+    if (len > sizeof(ctx->data) - ctx->len)
+        std::abort();
+    std::memcpy(ctx->data + ctx->len, data, len);
+    ctx->len += len;
+}
+inline void SHA512_Final(void *digest, SHA512_CTX *ctx)
+{
+    unsigned int outLen = 0;
+    EVP_Digest(ctx->data, ctx->len, static_cast<unsigned char *>(digest), &outLen, EVP_sha512(), nullptr);
+}
+
+struct MockFile {
+    std::vector<uint8_t> bytes;
+    uint32_t uid = 0, mode = 0600;
+    bool directory = false;
+};
+inline std::map<std::string, MockFile> gFiles;
+inline size_t gReaddirMaxEntries = 1000;  // entries one VNOP_READDIR returns at most
+inline uint32_t gSessionUid = 0;          // the audit session user of the calling task
+
+using off_t = int64_t;
+using caddr_t = char *;
+using proc_t = void *;
+using kauth_cred_t = void *;
+using user_size_t = uint64_t;
+struct vfs_context {
+    bool kernel;
+};
+using vfs_context_t = vfs_context *;
+struct vnode {
+    std::string path;
+};
+using vnode_t = vnode *;
+#define NULLVP nullptr
+constexpr int FREAD = 1, VNODE_LOOKUP_NOFOLLOW = 1, UIO_READ = 0, UIO_SYSSPACE = 2, IO_NOAUTH = 0x8000;
+#define CAST_USER_ADDR_T(p) static_cast<user_addr_t>(reinterpret_cast<uintptr_t>(p))
+
+inline vfs_context gKernelContext{true};
+inline vfs_context_t vfs_context_kernel() { return &gKernelContext; }
+inline vfs_context_t vfs_context_create(vfs_context_t) { return new vfs_context{false}; }
+inline int vfs_context_rele(vfs_context_t ctx)
+{
+    delete ctx;
+    return 0;
+}
+inline kauth_cred_t vfs_context_ucred(vfs_context_t) { return nullptr; }
+inline proc_t vfs_context_proc(vfs_context_t) { return nullptr; }
+inline bool gPlatformBinary = true;
+inline int gCallingProcess;
+inline proc_t current_proc() { return &gCallingProcess; }
+inline int csproc_get_platform_binary(proc_t process) { return process == &gCallingProcess && gPlatformBinary; }
+struct audit_token_t {
+    unsigned int val[8];
+};
+inline int vfs_context_copy_audit_token(vfs_context_t, audit_token_t *token)
+{
+    *token = audit_token_t{};
+    token->val[0] = gSessionUid;
+    return 0;
+}
+
+// Files are read only in the kernel's context, which no task's sandbox or permissions limit.
+inline int vnode_open(const char *path, int, int, int, vnode_t *vpp, vfs_context_t ctx)
+{
+    if (!ctx->kernel || !gFiles.count(path))
+        return 2;
+    *vpp = new vnode{path};
+    return 0;
+}
+inline int vnode_close(vnode_t vp, int, vfs_context_t)
+{
+    delete vp;
+    return 0;
+}
+inline bool vnode_isreg(vnode_t vp) { return !gFiles.at(vp->path).directory; }
+inline bool vnode_isdir(vnode_t vp) { return gFiles.at(vp->path).directory; }
+struct vnode_attr {
+    uint32_t va_uid, va_mode;
+    uint64_t va_data_size;
+};
+#define VATTR_INIT(va) (*(va) = vnode_attr{})
+#define VATTR_WANTED(va, field) ((void)(va))
+#define VATTR_IS_SUPPORTED(va, field) ((void)(va), true)
+inline int vnode_getattr(vnode_t vp, vnode_attr *va, vfs_context_t)
+{
+    const MockFile &file = gFiles.at(vp->path);
+    va->va_uid = file.uid;
+    va->va_mode = file.mode;
+    va->va_data_size = file.bytes.size();
+    return 0;
+}
+inline int vn_rdwr(int, vnode_t vp, caddr_t base, int len, off_t offset, int, int, kauth_cred_t, int *resid, proc_t)
+{
+    const std::vector<uint8_t> &bytes = gFiles.at(vp->path).bytes;
+    const size_t start = std::min(static_cast<size_t>(offset), bytes.size());
+    const size_t n = std::min(static_cast<size_t>(len), bytes.size() - start);
+    std::memcpy(base, bytes.data() + start, n);
+    *resid = len - static_cast<int>(n);
+    return 0;
+}
+
+struct uio {
+    off_t offset;
+    char *base;
+    size_t resid;
+};
+using uio_t = uio *;
+inline uio_t uio_create(int, off_t offset, int, int) { return new uio{offset, nullptr, 0}; }
+inline int uio_addiov(uio_t u, user_addr_t base, user_size_t len)
+{
+    u->base = reinterpret_cast<char *>(static_cast<uintptr_t>(base));
+    u->resid = len;
+    return 0;
+}
+inline off_t uio_offset(uio_t u) { return u->offset; }
+inline int64_t uio_resid(uio_t u) { return static_cast<int64_t>(u->resid); }
+inline void uio_free(uio_t u) { delete u; }
+
+// Darwin's struct dirent (32-bit inode).
+struct dirent {
+    uint32_t d_ino;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    uint8_t d_namlen;
+    char d_name[256];
+};
+// The offset counts entries.
+inline int VNOP_READDIR(vnode_t dir, uio_t u, int, int *eof, int *count, vfs_context_t)
+{
+    std::vector<std::string> names;
+    const std::string prefix = dir->path + "/";
+    for (const auto &[path, file] : gFiles) {
+        if (path.compare(0, prefix.size(), prefix) == 0 && path.find('/', prefix.size()) == std::string::npos)
+            names.push_back(path.substr(prefix.size()));
+    }
+    size_t index = static_cast<size_t>(u->offset), written = 0;
+    *count = 0;
+    while (index < names.size() && written < gReaddirMaxEntries) {
+        const std::string &name = names[index];
+        const size_t reclen = (offsetof(dirent, d_name) + name.size() + 1 + 3) & ~size_t(3);
+        if (reclen > u->resid)
+            break;
+        dirent entry{};
+        entry.d_reclen = static_cast<uint16_t>(reclen);
+        entry.d_namlen = static_cast<uint8_t>(name.size());
+        std::memcpy(entry.d_name, name.c_str(), name.size() + 1);
+        std::memcpy(u->base, &entry, reclen);
+        u->base += reclen;
+        u->resid -= reclen;
+        ++index;
+        ++written;
+        ++*count;
+    }
+    u->offset = static_cast<off_t>(index);
+    *eof = index >= names.size();
+    return 0;
 }

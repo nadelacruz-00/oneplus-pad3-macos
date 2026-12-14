@@ -2,10 +2,12 @@
 // Host ASan+UBSan tests for UfsAsyncQueue.h, UfsCpuQos.h, and RootTransportLayout.h:
 //   1. Slot allocation, atomic batch allocation, reclamation, and panic slot (slot 31) isolation
 //   2. Non-blocking 31-slot async submission, out-of-order IRQ completion, lazy one-shot watchdog, and timing counters
-//   3. Direct primary-IRQ wakeup (zero thread_call hop) and mixed direct/callback quarantine on timeout and fatal IRQ
+//   3. Direct primary-IRQ wakeup (zero thread_call hop); a timeout or fatal IRQ takes mixed direct/callback commands back for the
+//      error handler, which rings them again (recovered) or fails them (not recovered)
 //   4. Transient OCS=0x0F re-read after read barrier vs persistent OCS=0x0F I/O error
-//   5. Timeout quarantine: no UTRLCLR/tag reuse, live=true, all in-flight failed immediately
-//   6. Fatal controller interrupt handling (IE masked, fatal IS preserved, all in-flight failed)
+//   5. Timeout: no UTRLCLR, nothing completed or reused before the error handler's reset; the commands requeued after it and
+//      completed; the requeue bound; commands submitted during the recovery held, then rung
+//   6. Fatal controller interrupt handling (IE masked, fatal IS preserved, finished commands completed, the rest requeued)
 //   7. CPU exit-latency QoS hold/linger/quiesce/resume state machine
 #include "../UfsAsyncQueue.h"
 #include "../UfsCpuQos.h"
@@ -80,6 +82,10 @@ struct FakePort {
   std::function<void ()> onBeforeCancel;
   std::function<void ()> onAfterUnlockIrq;
   DirectWakeRecord directWakes[kUfsMaxSlots] = {};
+  unsigned recoveriesScheduled = 0;
+  unsigned prepared[kUfsMaxSlots] = {};
+  void scheduleRecovery () { assert (irqOwner.load (std::memory_order_acquire) != std::this_thread::get_id ()); ++recoveriesScheduled; }
+  void prepareRequeue (unsigned slot) { assert (irqOwner.load (std::memory_order_acquire) != std::this_thread::get_id ()); ++prepared[slot]; }
 
   void lockIrq ()
   {
@@ -191,14 +197,14 @@ static void testRead10RangeBounds ()
   assert (!ufsRangeFitsRead10 (0xfffffff1ULL, 16));
 }
 
-static void testSlotPoolAndPanicIsolation ()
+static void testSlotPoolAndRecoverySlot ()
 {
   UfsSlotPool pool;
   pool.init (32);
   assert (pool.count == 32);
   assert (pool.poolCount () == 31);
   assert (pool.freeCount () == 31);
-  assert (pool.allocPanic () == 31);
+  assert (pool.recoverySlot == 31);
   assert (pool.poolMask == 0x7fffffffU);
   assert (pool.isIdle ());
 
@@ -209,14 +215,14 @@ static void testSlotPoolAndPanicIsolation ()
     assert (!seen[s]);
     seen[s] = true;
   }
-  // Panic slot 31 must never be handed out by normal allocation.
+  // Recovery slot 31 must never be handed out by normal allocation.
   assert (!seen[31]);
   assert (pool.tryAlloc (false) == -1);
   assert (pool.freeCount () == 0);
   assert (pool.busy == 31 && pool.peak == 31);
   assert (!pool.isIdle ());
 
-  // Freeing panic slot 31 through normal pool must be refused.
+  // Freeing recovery slot 31 through normal pool must be refused.
   assert (!pool.free (31));
 
   // Free out of order and re-allocate.
@@ -230,7 +236,7 @@ static void testSlotPoolAndPanicIsolation ()
 
   for (unsigned i = 0; i < 31; ++i) assert (pool.free (i));
   assert (pool.isIdle ());
-  assert (pool.allocPanic () == 31);
+  assert (pool.recoverySlot == 31);
 
   // Atomic all-or-nothing batch allocation.
   unsigned batch[8] = {};
@@ -246,7 +252,7 @@ static void testSlotPoolAndPanicIsolation ()
   assert (pool.freeCount () == 27 && pool.busy == 4);
   assert (pool.tryAllocBatch (27, big, false));
   assert (pool.freeCount () == 0 && pool.busy == 31);
-  // Ensure panic slot 31 was never returned in any batch.
+  // Ensure recovery slot 31 was never returned in any batch.
   for (unsigned i = 0; i < 27; ++i) assert (big[i] < 31);
   for (unsigned i = 0; i < 4; ++i) assert (pool.free (batch[i]));
   for (unsigned i = 0; i < 27; ++i) assert (pool.free (big[i]));
@@ -324,7 +330,7 @@ static void testOutOfOrderAsyncCompletion ()
   // Hot completion path must NOT call cancelTimeout(); lazy timer disarms cleanly if it fires idle.
   assert (port.cancelCalls == 0);
   assert (engine.checkTimeouts (1000) == 0);
-  assert (!engine.isPoisoned ());
+  assert (!engine.isDown ());
   assert (engine.completions == 31);
   assert (engine.devTicks > 0 && engine.irq2cbCount == 31 && engine.irq2cbTicks > 0);
   for (unsigned i = 0; i < 31; ++i) assert (recs[i].called);
@@ -341,7 +347,7 @@ static void testOutOfOrderAsyncCompletion ()
   assert (port.armedDeadline == 0 && port.cancelCalls == 1);
 }
 
-static void testDirectWaitWakeAndQuarantine ()
+static void testDirectWaitWakeAndRecovery ()
 {
   // Case 1: Direct-wait slot wakes directly from handleInterrupt() with zero scheduleDelivery().
   {
@@ -365,7 +371,8 @@ static void testDirectWaitWakeAndQuarantine ()
     assert (engine.devTicks == 40 && engine.completions == 1 && engine.irq2cbCount == 0);
   }
 
-  // Case 2: Mixed direct-wait and callback slots on timeout quarantine -> both fail with live=true.
+  // Case 2: a timeout with mixed direct-wait and callback slots in flight: nothing completes, the error handler is scheduled; after
+  // its reset both are rung again (prepared first) and complete normally.
   {
     FakeMmio mmio;
     FakePort port { mmio };
@@ -375,15 +382,30 @@ static void testDirectWaitWakeAndQuarantine ()
     queue.enableInterrupts ();
 
     CompletionRecord cbRec { 1 };
+    port.clockTick = 100;
     assert (engine.submitDirect (0, 0, 200));
     assert (engine.submit (1, 1, 800, recordCb, &cbRec));
-    assert (engine.checkTimeouts (250) == 2);
-    assert (engine.isPoisoned () && mmio.ie == 0 && mmio.clearCalls == 0);
-    assert (port.directWakes[0].woken && port.directWakes[0].status == kUfsAsyncTimeout && port.directWakes[0].live);
-    assert (cbRec.called && cbRec.status == kUfsAsyncFatal && cbRec.live);
+    assert (engine.checkTimeouts (250) == 0);
+    assert (engine.isRecovering () && !engine.isDown () && mmio.ie == 0 && mmio.clearCalls == 0);
+    assert (port.recoveriesScheduled == 1 && engine.outstandingMask () == 0);
+    assert (!port.directWakes[0].woken && !cbRec.called);
+    mmio.db = 0;   // the host reset cleared the doorbells
+    port.clockTick = 300;
+    assert (engine.finishRecovery (true, true) == 2);
+    assert (!engine.isRecovering () && mmio.ie == kUfsIrqEnableMask && mmio.db == 0x3U);
+    assert (port.prepared[0] == 1 && port.prepared[1] == 1 && engine.requeued == 2);
+    assert (port.armedDeadline == 400);   // slot 0's own 100 ticks from the second ring
+    port.ocs[0] = port.ocs[1] = 0;
+    mmio.db = 0;
+    mmio.is |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == 2);
+    assert (engine.drainCompletions () == 1);
+    assert (port.directWakes[0].woken && port.directWakes[0].status == kUfsAsyncOk && !port.directWakes[0].live);
+    assert (cbRec.called && cbRec.status == kUfsAsyncOk && !cbRec.live);
   }
 
-  // Case 3: Mixed direct-wait and callback slots on fatal IRQ -> direct woken inline, callback via drain.
+  // Case 3: a fatal IRQ: the command the controller finished completes, the other is held; the recovery fails: it fails (not live:
+  // the reset stopped the controller) and the transport stays down.
   {
     FakeMmio mmio;
     FakePort port { mmio };
@@ -395,13 +417,18 @@ static void testDirectWaitWakeAndQuarantine ()
     CompletionRecord cbRec { 3 };
     assert (engine.submitDirect (2, 2, 1000));
     assert (engine.submit (3, 3, 1000, recordCb, &cbRec));
+    port.ocs[2] = 0;
+    mmio.db.fetch_and (~(1U << 2));
     mmio.is |= 0x10000U;
-    assert (engine.handleInterrupt () == 2);
-    assert (engine.isPoisoned () && mmio.ie == 0);
-    assert (port.directWakes[2].woken && port.directWakes[2].status == kUfsAsyncFatal && port.directWakes[2].live);
-    assert (!cbRec.called && port.deliveryScheduled == 1);
-    assert (engine.drainCompletions () == 1);
-    assert (cbRec.called && cbRec.status == kUfsAsyncFatal && cbRec.live);
+    assert (engine.handleInterrupt () == 0);
+    assert (engine.isRecovering () && mmio.ie == 0 && port.recoveriesScheduled == 1);
+    assert (port.directWakes[2].woken && port.directWakes[2].status == kUfsAsyncOk && !port.directWakes[2].live);
+    assert (!cbRec.called);
+    assert (engine.finishRecovery (false, true) == 0);
+    assert (engine.isDown () && !engine.isRecovering ());
+    assert (cbRec.called && cbRec.status == kUfsAsyncFatal && !cbRec.live);
+    CompletionRecord after { 4 };
+    assert (!engine.submit (4, 4, 2000, recordCb, &after));
   }
 }
 
@@ -433,12 +460,12 @@ static void testOcsInvalidReread ()
   assert (port.ocsReads[4] == 2 && port.ocsReads[5] == 2);
   assert (r4.called && r4.status == kUfsAsyncOk && r4.ocs == 0 && !r4.live);
   assert (r5.called && r5.status == kUfsAsyncIoError && r5.ocs == kUfsOcsInvalid && !r5.live);
-  assert (!engine.isPoisoned ());
+  assert (!engine.isDown ());
 }
 
-static void testTimeoutQuarantineAndNoTagReuse ()
+static void testTimeoutRecoveryAndRequeue ()
 {
-  // Case 1: Early watchdog firing after the earliest slot already completed must NOT poison
+  // Case 1: Early watchdog firing after the earliest slot already completed must not start a recovery
   // and must re-arm the timeout to the next active slot's deadline.
   {
     FakeMmio mmio;
@@ -462,7 +489,7 @@ static void testTimeoutQuarantineAndNoTagReuse ()
     assert (r0.called && r0.status == kUfsAsyncOk && !r0.live);
 
     assert (engine.checkTimeouts (100) == 0);
-    assert (!engine.isPoisoned ());
+    assert (!engine.isDown ());
     assert (mmio.ie == kUfsIrqEnableMask);
     assert (port.armedDeadline == 500);
     assert (!r1.called);
@@ -476,10 +503,9 @@ static void testTimeoutQuarantineAndNoTagReuse ()
     assert (r1.called && r1.status == kUfsAsyncOk && !r1.live);
   }
 
-  // Case 2: Real timeout on tag 0 while tags 1 and 2 are still in flight with later deadlines.
-  // Without device-side ABORT TASK, UTRLCLR must NOT be used to reopen tag 0: the transport
-  // is poisoned, tag 0 cannot be reused, and tags 1 and 2 fail immediately with live=true
-  // instead of waiting another 30 s each.
+  // Case 2: a real timeout on tag 0 while tags 1 and 2 are in flight. No UTRLCLR and no completion: the device may still hold the
+  // tasks until the error handler's reset. A stale completion meanwhile is ignored; a command submitted meanwhile is held, not rung.
+  // After the reset all four are rung (only the three taken back are prepared) and complete.
   {
     FakeMmio mmio;
     FakePort port { mmio };
@@ -488,38 +514,62 @@ static void testTimeoutQuarantineAndNoTagReuse ()
     engine.reset (32);
     queue.enableInterrupts ();
 
-    CompletionRecord r0 { 0 }, r1 { 1 }, r2 { 2 };
+    CompletionRecord r0 { 0 }, r1 { 1 }, r2 { 2 }, r3 { 3 };
     assert (engine.submit (0, 0, 100, recordCb, &r0));
     assert (engine.submit (1, 1, 500, recordCb, &r1));
     assert (engine.submit (2, 2, 900, recordCb, &r2));
     assert (port.armedDeadline == 100);
 
-    // At t=150, tag 0 expires; tags 1 and 2 have not reached their deadlines yet.
-    assert (engine.checkTimeouts (150) == 3);
-    assert (mmio.clearCalls == 0);
-    assert (engine.isPoisoned ());
-    assert (mmio.ie == 0);
-    assert (engine.outstandingMask () == 0);
-    assert (port.armedDeadline == 0);
-    assert (engine.timeouts == 1);
+    assert (engine.checkTimeouts (150) == 0);
+    assert (mmio.clearCalls == 0 && engine.isRecovering () && mmio.ie == 0 && engine.outstandingMask () == 0);
+    assert (port.armedDeadline == 0 && engine.timeouts == 1 && port.recoveriesScheduled == 1);
+    assert (!r0.called && !r1.called && !r2.called);
 
-    // Expired slot fails with kUfsAsyncTimeout + live=true; other in-flight slots fail immediately
-    // with kUfsAsyncFatal + live=true (do not wait for t=500 / t=900).
-    assert (r0.called && r0.status == kUfsAsyncTimeout && r0.ocs == kUfsOcsInvalid && r0.live);
-    assert (r1.called && r1.status == kUfsAsyncFatal && r1.ocs == kUfsOcsInvalid && r1.live);
-    assert (r2.called && r2.status == kUfsAsyncFatal && r2.ocs == kUfsOcsInvalid && r2.live);
-
-    // Tag 0 reuse and any new submission must be refused once poisoned.
-    CompletionRecord reuse0 { 10 }, fresh3 { 11 };
-    assert (!engine.submit (0, 0, 1000, recordCb, &reuse0));
-    assert (!engine.submit (3, 3, 1000, recordCb, &fresh3));
-    assert (!reuse0.called && !fresh3.called);
-
-    // A late stale completion from the still-live device task on tag 0 must be ignored.
     mmio.db.fetch_and (~(1U << 0));
     mmio.is |= kUfsIrqUtrcs;
-    assert (engine.handleInterrupt () == 0);
-    assert (engine.drainCompletions () == 0);
+    assert (engine.handleInterrupt () == 0 && engine.drainCompletions () == 0);
+    assert (engine.checkTimeouts (5000) == 0 && port.recoveriesScheduled == 1);
+
+    const uint32_t before = mmio.db;
+    assert (engine.submit (3, 3, 1000, recordCb, &r3));
+    assert (mmio.db == before && engine.heldSubmits == 1);
+
+    mmio.db = 0;
+    mmio.is = 0;
+    assert (engine.finishRecovery (true, true) == 4);
+    assert (mmio.db == 0xfU && engine.outstandingMask () == 0xfU && mmio.ie == kUfsIrqEnableMask);
+    assert (port.prepared[0] == 1 && port.prepared[1] == 1 && port.prepared[2] == 1 && port.prepared[3] == 0);
+    for (unsigned i = 0; i < 4; ++i) port.ocs[i] = 0;
+    mmio.db = 0;
+    mmio.is |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == 4 && engine.drainCompletions () == 4);
+    assert (r0.status == kUfsAsyncOk && r1.status == kUfsAsyncOk && r2.status == kUfsAsyncOk && r3.status == kUfsAsyncOk);
+    assert (engine.recoveries == 1 && engine.recovered == 1 && engine.requeued == 3);
+  }
+
+  // Case 3: a command that times out after every recovery is rung kUfsRequeueMax times more, then fails (not live: the last reset
+  // stopped the controller); the transport stays up.
+  {
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+
+    CompletionRecord r0 { 0 };
+    port.clockTick = 0;
+    assert (engine.submit (0, 0, 100, recordCb, &r0));
+    for (unsigned round = 0; round <= kUfsRequeueMax; ++round) {
+      port.clockTick += 1000;
+      assert (engine.checkTimeouts (port.clockTick) == 0 && engine.isRecovering ());
+      mmio.db = 0;
+      assert (engine.finishRecovery (true, true) == (round < kUfsRequeueMax ? 1U : 0U));
+    }
+    assert (r0.called && r0.status == kUfsAsyncTimeout && !r0.live);
+    assert (port.prepared[0] == kUfsRequeueMax && !engine.isDown ());
+    CompletionRecord again { 1 };
+    assert (engine.submit (0, 0, port.clockTick + 100, recordCb, &again) && mmio.db == 1U);
   }
 }
 
@@ -538,16 +588,36 @@ static void testFatalInterrupt ()
     assert (engine.submit (i, i, 1000, recordCb, &recs[i]));
   }
   mmio.is |= 0x10000U; // CONTROLLER_FATAL_ERROR
-  assert (engine.handleInterrupt () == 4);
+  assert (engine.handleInterrupt () == 0);
   assert (mmio.ie == 0);
-  assert ((mmio.is & 0x10000U) != 0); // fatal evidence preserved
-  assert (engine.isPoisoned ());
-  assert (engine.drainCompletions () == 4);
-  for (unsigned i = 0; i < 4; ++i) {
-    assert (recs[i].called && recs[i].status == kUfsAsyncFatal && recs[i].live);
-  }
-  CompletionRecord reuse { 99 };
-  assert (!engine.submit (0, 0, 2000, recordCb, &reuse));
+  assert ((mmio.is & 0x10000U) != 0); // fatal evidence preserved for the error handler
+  assert (engine.isRecovering () && !engine.isDown () && engine.fatalCount == 1);
+  assert (engine.drainCompletions () == 0);
+  // A second interrupt during the recovery changes nothing.
+  assert (engine.handleInterrupt () == 0 && port.recoveriesScheduled == 1);
+  mmio.db = 0;
+  mmio.is = 0;
+  assert (engine.finishRecovery (true, true) == 4 && mmio.db == 0xfU);
+  for (unsigned i = 0; i < 4; ++i) port.ocs[i] = 0;
+  mmio.db = 0;
+  mmio.is |= kUfsIrqUtrcs;
+  assert (engine.handleInterrupt () == 4 && engine.drainCompletions () == 4);
+  for (unsigned i = 0; i < 4; ++i) assert (recs[i].called && recs[i].status == kUfsAsyncOk && !recs[i].live);
+  // An externally started recovery (a register state before a command): the caller runs the handler itself.
+  assert (engine.startRecovery () && !engine.startRecovery ());
+  assert (port.recoveriesScheduled == 1 && engine.isRecovering ());
+  assert (engine.finishRecovery (true, true) == 0 && !engine.isRecovering ());
+}
+
+static void testRetryVerdict ()
+{
+  assert (ufsRetryVerdict (true, false, false, 0, 0) == UfsRetry::Busy);
+  assert (ufsRetryVerdict (true, false, false, 0, kUfsBusyWindowUs - 1) == UfsRetry::Busy);
+  assert (ufsRetryVerdict (true, false, false, 0, kUfsBusyWindowUs) == UfsRetry::Final);
+  assert (ufsRetryVerdict (false, true, false, 0, 0) == UfsRetry::Again);
+  assert (ufsRetryVerdict (false, true, false, kUfsRequeueMax, 0) == UfsRetry::Final);
+  assert (ufsRetryVerdict (false, true, true, 0, 0) == UfsRetry::Final);
+  assert (ufsRetryVerdict (false, false, false, 0, 0) == UfsRetry::Final);
 }
 
 struct FakeQosPort {
@@ -634,9 +704,10 @@ static void testDisarmSubmitRace ()
   // A subsequent later command must not leave the queue un-armed if slot 1's timer was lost.
   assert (engine.submit (2, 2, 600, recordCb, &r2));
   assert (port.armedDeadline.load () != 0 && port.armedDeadline.load () <= 500);
-  assert (engine.checkTimeouts (500) == 2);
+  assert (engine.checkTimeouts (500) == 0 && engine.isRecovering () && port.recoveriesScheduled == 1);
+  assert (engine.finishRecovery (false, false) == 0);
   assert (r1.called && r1.status == kUfsAsyncTimeout && r1.live);
-  assert (r2.called && r2.status == kUfsAsyncFatal && r2.live);
+  assert (r2.called && r2.status == kUfsAsyncTimeout && r2.live);
 }
 
 static void testMixedDeadlineNoLaterOverwrite ()
@@ -659,9 +730,10 @@ static void testMixedDeadlineNoLaterOverwrite ()
 
   assert (engine.submit (0, 0, 30000, recordCb, &r0));
   assert (port.armedDeadline.load () == 200);
-  assert (engine.checkTimeouts (200) == 2);
+  assert (engine.checkTimeouts (200) == 0 && engine.isRecovering ());
+  assert (engine.finishRecovery (false, false) == 0);
   assert (port.directWakes[1].woken && port.directWakes[1].status == kUfsAsyncTimeout && port.directWakes[1].live);
-  assert (r0.called && r0.status == kUfsAsyncFatal && r0.live);
+  assert (r0.called && r0.status == kUfsAsyncTimeout && r0.live);
 }
 
 static void testTimeoutStressConcurrency ()
@@ -686,8 +758,9 @@ static void testTimeoutStressConcurrency ()
 
     assert (engine.outstandingMask () == 0x7U);
     assert (port.armedDeadline.load () == 200);
-    assert (engine.checkTimeouts (200) == 3);
-    assert (r1.called && r1.status == kUfsAsyncTimeout);
+    assert (engine.checkTimeouts (200) == 0 && engine.isRecovering ());
+    assert (engine.finishRecovery (false, true) == 0);
+    assert (r1.called && r1.status == kUfsAsyncTimeout && !r1.live);
     assert (r0.called && r2.called);
   }
 }
@@ -757,15 +830,16 @@ int main ()
 {
   testTransportLayoutPrdCapacity ();
   testRead10RangeBounds ();
-  testSlotPoolAndPanicIsolation ();
+  testSlotPoolAndRecoverySlot ();
   testOutOfOrderAsyncCompletion ();
-  testDirectWaitWakeAndQuarantine ();
+  testDirectWaitWakeAndRecovery ();
   testOcsInvalidReread ();
-  testTimeoutQuarantineAndNoTagReuse ();
+  testTimeoutRecoveryAndRequeue ();
   testFatalInterrupt ();
   testDisarmSubmitRace ();
   testMixedDeadlineNoLaterOverwrite ();
   testTimeoutStressConcurrency ();
+  testRetryVerdict ();
   testCpuQosLifecycle ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;

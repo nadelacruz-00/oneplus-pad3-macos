@@ -1,7 +1,7 @@
 {
   "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 macOS-DroidVM contributors",
   "name": "ErhaiTouch",
-  "bundle": "com.unixnu.driver.ErhaiTouch",
+  "bundle": "org.erhai.driver.ErhaiTouch",
   "version": "1.0.0",
   "objects": "@OUT@/native-kexts/ErhaiTouch/objects.json",
   "start": "_native_kext_start",
@@ -13,11 +13,12 @@
     "com.apple.kpi.libkern": "18.0.0",
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
-    "com.apple.kpi.unsupported": "18.0.0"
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.erhai.driver.Sm8750Thermal": "1.0.0"
   },
   "personalities": {
     "ErhaiTouch": {
-      "CFBundleIdentifier": "com.unixnu.driver.ErhaiTouch",
+      "CFBundleIdentifier": "org.erhai.driver.ErhaiTouch",
       "IOClass": "ErhaiTouchHID",
       "IOProviderClass": "IOResources",
       "IOProbeScore": 100,

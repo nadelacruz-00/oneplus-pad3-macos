@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Adapted from UniXNU-xiaomipad8pro PianoBattery.cpp, commit 3365412e.
+// Adapted from UniXNU-xiaomipad8pro Sm8750Battery.cpp, commit 3365412e.
 // Copyright (c) 2026 Leo Zhang. The OPLUS fields report the complete pack.
 #include "PowerSource.h"
 #include "PowerSourceMap.h"
@@ -23,6 +23,8 @@ OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
 class AppleSmartBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(AppleSmartBattery)
     AppleSmartBatteryPack *pack = nullptr;
+    OSString *packSerial = nullptr;
+    erhaipower::PackCycles packCycles;
     erhaipower::Reserve reserveState;
     erhaipower::ReserveView reported = {true, false, false, 65535};
     void property(const char *name, OSObject *value) {
@@ -44,6 +46,15 @@ class AppleSmartBattery : public IOPMPowerSource {
         if (n) { dict->setObject(name, n); n->release(); }
     }
 public:
+    void free() override {
+        OSSafeReleaseNULL(pack);
+        OSSafeReleaseNULL(packSerial);
+        IOPMPowerSource::free();
+    }
+    void initPackSerial() { packSerial = OSString::withCString(erhaipower::kPackSerial); }
+    void registerPack() {
+        if (pack) pack->registerService(kIOServiceSynchronous);
+    }
     static uint32_t familyCode(erhaipower::AdapterKind k) {
         switch (k) {
         case erhaipower::AdapterKind::UsbHost: return kIOPSFamilyCodeUSBHost;
@@ -113,15 +124,11 @@ public:
         property("PowerTelemetryData", telemetry);
         telemetry->release();
     }
-    void apply(const PbmState &b, const PianoChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
-        uint32_t wantPack = 0;
-        if (!pack && PE_parse_boot_argn("erhai-battery-pack", &wantPack, sizeof(wantPack)) && wantPack == 1) {
-            pack = OSTypeAlloc(AppleSmartBatteryPack);
-            if (pack && pack->init() && pack->attach(this)) pack->registerService();
-            else OSSafeReleaseNULL(pack);
-        }
+    bool apply(const PbmState &b, const Sm8750ChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
+        bool newPack = false;
         const int32_t *v = b.value;
         auto p = erhaipower::mapPower(b, c, view, now);
+        packCycles.update(p.hasCycleCount, p.cycleCount);
         // Development only (never in the default boot-args): erhai-battery-percent=N reports N % in place of the
         // gauge, to test the low-battery path without draining the pack. Voltage, current and charge stay the gauge's.
         uint32_t testPercent = 0;
@@ -137,13 +144,14 @@ public:
         setExternalConnected(r.external);
         setExternalChargeCapable(online && ((pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
             || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
-            || charging || (piano_contract_status_fresh(&c, now) && c.connected && c.sink)));
+            || charging || (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink)));
         setIsCharging(charging);
         setAtWarnLevel(r.warn);
         setAtCriticalLevel(r.critical);
         OSString *device = OSString::withCString("oplus-battmgr");
         OSString *manufacturer = OSString::withCString("OnePlus");
         property("DeviceName", device); property("Manufacturer", manufacturer);
+        if (packSerial) property("Serial", packSerial);
         OSSafeReleaseNULL(device); OSSafeReleaseNULL(manufacturer);
         setCurrentCapacity((unsigned)p.percent);
         setMaxCapacity(100);
@@ -151,22 +159,38 @@ public:
         setAmperage((int)(net / 1000));
         number("InstantAmperage", net / 1000);
         number("Temperature", v[PbmTemperature]);
-        if (OSDictionary *batteryData = OSDictionary::withCapacity(11)) {
-            adapterNumber(batteryData, "Temperature", (uint32_t)v[PbmTemperature]);
-            adapterNumber(batteryData, "VirtualTemperature", (uint32_t)v[PbmTemperature]);
-            adapterNumber(batteryData, "Voltage", (uint32_t)(v[PbmVoltage] / 1000));
+        if (OSDictionary *batteryData = OSDictionary::withCapacity(17)) {
+            telemetryNumber(batteryData, "Temperature", (int64_t)v[PbmTemperature]);
+            telemetryNumber(batteryData, "VirtualTemperature", (int64_t)v[PbmTemperature]);
+            adapterNumber(batteryData, "Voltage", (uint32_t)p.voltageMv);
             adapterNumber(batteryData, "StateOfCharge", (uint32_t)p.percent);
-            adapterNumber(batteryData, "DesignCapacity", (uint32_t)(v[PbmDesign] / 1000));
-            adapterNumber(batteryData, "FullChargeCapacity", (uint32_t)(v[PbmFull] / 1000));
-            adapterNumber(batteryData, "RemainingCapacity", (uint32_t)(v[PbmChargeCounter] / 1000));
-            adapterNumber(batteryData, "NominalChargeCapacity", (uint32_t)(v[PbmFull] / 1000));
-            adapterNumber(batteryData, "AppleRawCurrentCapacity", (uint32_t)(v[PbmChargeCounter] / 1000));
-            adapterNumber(batteryData, "AppleRawMaxCapacity", (uint32_t)(v[PbmFull] / 1000));
+            adapterNumber(batteryData, "DesignCapacity", (uint32_t)p.designMah);
+            adapterNumber(batteryData, "FullChargeCapacity", (uint32_t)p.fullMah);
+            adapterNumber(batteryData, "MaxCapacity", (uint32_t)p.fullMah);
+            adapterNumber(batteryData, "RemainingCapacity", (uint32_t)p.rawMah);
+            adapterNumber(batteryData, "NominalChargeCapacity", (uint32_t)p.fullMah);
+            adapterNumber(batteryData, "AppleRawCurrentCapacity", (uint32_t)p.rawMah);
+            adapterNumber(batteryData, "AppleRawMaxCapacity", (uint32_t)p.fullMah);
             adapterNumber(batteryData, "AvgTimeToEmpty", p.toEmpty);
+            telemetryNumber(batteryData, "AverageCurrent", (int64_t)p.amperageMa);
+            telemetryNumber(batteryData, "InstantAmperage", (int64_t)p.amperageMa);
+            adapterNumber(batteryData, "FullyCharged", p.full ? 1u : 0u);
+            if (packCycles.known) adapterNumber(batteryData, "CycleCount", packCycles.count);
+            if (packSerial) batteryData->setObject("Serial", packSerial);
             property("BatteryData", batteryData);
             if (pack) {
                 pack->setProperty("BatteryData", batteryData);
-                pack->setProperty("Temperature", (uint64_t)v[PbmTemperature], 32);
+            } else if (packSerial && packCycles.known) {
+                AppleSmartBatteryPack *candidate = OSTypeAlloc(AppleSmartBatteryPack);
+                if (candidate && candidate->init() &&
+                    candidate->setProperty("ID", (uint64_t)0, 32) &&
+                    candidate->setProperty("BatteryData", batteryData) &&
+                    candidate->attach(this)) {
+                    pack = candidate;
+                    newPack = true;
+                } else {
+                    OSSafeReleaseNULL(candidate);
+                }
             }
             batteryData->release();
         }
@@ -174,7 +198,7 @@ public:
         number("AppleRawCurrentCapacity", v[PbmChargeCounter] / 1000);
         number("AppleRawMaxCapacity", v[PbmFull] / 1000);
         number("NominalChargeCapacity", v[PbmFull] / 1000);
-        if (pagani_bm_has(&b, PbmCycles) && v[PbmCycles] >= 0) setCycleCount(v[PbmCycles]);
+        if (packCycles.known) setCycleCount((int)packCycles.count);
         number("AvgTimeToFull", p.toFull);
         number("AvgTimeToEmpty", p.toEmpty);
         setTimeRemaining(r.remaining);
@@ -195,6 +219,7 @@ public:
         // As AppleSmartBattery does on every poll at the critical level: IOPMrootDomain drops the repeats.
         if (r.critical)
             if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);
+        return newPack;
     }
     void stale() {
         property("TelemetryValid", kOSBooleanFalse);
@@ -210,20 +235,23 @@ static AppleSmartBattery *published;
 
 void invalidate() { if (published) published->stale(); }
 
-bool publish(IOService *owner, const PbmState &b, const PianoChargeContract &c, const ChargeView &view, uint64_t now) {
+bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c, const ChargeView &view, uint64_t now) {
     const int fields[] = {PbmStatus, PbmPresent, PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature,
                           PbmChargeCounter, PbmDesign, PbmFull, PbmUsbOnline};
     for (int field : fields) if (!pagani_bm_has(&b, field)) return false;
     if (!mapPower(b, c, view, now).valid) return false;
     if (published) {
-        published->apply(b, c, view, now);
+        const bool newPack = published->apply(b, c, view, now);
+        if (newPack) published->registerPack();
         published->updateStatus();
         return true;
     }
     AppleSmartBattery *battery = OSTypeAlloc(AppleSmartBattery);
     if (!battery || !battery->init()) { OSSafeReleaseNULL(battery); return false; }
+    battery->initPackSerial();
     if (!battery->attach(owner)) { battery->release(); return false; }
-    battery->apply(b, c, view, now);
+    const bool newPack = battery->apply(b, c, view, now);
+    if (newPack) battery->registerPack();
     battery->updateStatus();
     published = battery;
     battery->registerService();

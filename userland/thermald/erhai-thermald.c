@@ -31,13 +31,16 @@ static io_iterator_t gMatchIter = 0;
 static io_service_t gService = 0;
 static io_object_t gInterest = 0;
 static int gNotifyToken = NOTIFY_TOKEN_INVALID;
-static uint64_t gLastPressure = UINT64_MAX;
+static uint64_t gLastPressure = ERHAI_THERMAL_PRESSURE_UNKNOWN;
 static bool gStderr = false;
 
 static void publish_pressure_level(int64_t rawState, uint64_t pressure)
 {
-    if (gNotifyToken == NOTIFY_TOKEN_INVALID || pressure == gLastPressure)
+    if (gNotifyToken == NOTIFY_TOKEN_INVALID || !erhai_thermal_pressure_should_post(gLastPressure, pressure)) {
+        if (pressure == ERHAI_THERMAL_PRESSURE_UNKNOWN)
+            gLastPressure = pressure;
         return;
+    }
     const char *key = kOSThermalNotificationPressureLevelName ? kOSThermalNotificationPressureLevelName
                                                               : ERHAI_THERMAL_NOTIFY_NAME;
     const uint32_t setRc = notify_set_state(gNotifyToken, pressure);
@@ -68,14 +71,13 @@ static void sync_from_service(io_service_t service)
         return;
     CFTypeRef prop = IORegistryEntryCreateCFProperty(service, keyStr, kCFAllocatorDefault, 0);
     CFRelease(keyStr);
-    if (!prop)
-        return;
-    int64_t state = 0;
-    if (CFGetTypeID(prop) == CFNumberGetTypeID() &&
-        CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &state)) {
-        publish_pressure_level(state, erhai_thermal_pressure_from_state(state));
-    }
-    CFRelease(prop);
+    int64_t state = -1;
+    if (prop && (CFGetTypeID(prop) != CFNumberGetTypeID() ||
+                 !CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &state)))
+        state = -1;
+    if (prop)
+        CFRelease(prop);
+    publish_pressure_level(state, erhai_thermal_pressure_from_state(state));
 }
 
 static void detach_service(void)
@@ -98,7 +100,7 @@ static void on_service_interest(void *refcon, io_service_t service, uint32_t mes
         sync_from_service(service);
     } else if (messageType == kIOMessageServiceIsTerminated) {
         detach_service();
-        publish_pressure_level(0, ERHAI_OSX_THERMAL_PRESSURE_NOMINAL);
+        publish_pressure_level(-1, ERHAI_THERMAL_PRESSURE_UNKNOWN);
     }
 }
 
@@ -150,14 +152,10 @@ int main(int argc, char **argv)
         if (svc) {
             sync_from_service(svc);
             IOObjectRelease(svc);
-        } else {
-            publish_pressure_level(0, ERHAI_OSX_THERMAL_PRESSURE_NOMINAL);
         }
         notify_cancel(gNotifyToken);
         return 0;
     }
-
-    publish_pressure_level(0, ERHAI_OSX_THERMAL_PRESSURE_NOMINAL);
 
     gPort = IONotificationPortCreate(kIOMainPortDefault);
     if (!gPort) {

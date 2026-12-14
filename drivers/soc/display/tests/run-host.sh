@@ -18,16 +18,16 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
   drivers/soc/display/tests/density.cpp -o "$OUT/density"
 "$OUT/density"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
   drivers/soc/display/tests/scaling.cpp -o "$OUT/scaling"
 "$OUT/scaling"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
   drivers/soc/display/tests/scanout-state.cpp -o "$OUT/scanout-state"
 "$OUT/scanout-state"
 
 mkdir -p "$OUT/host-contract/IOKit/pwr_mgt" "$OUT/host-contract/libkern/c++" "$OUT/host-contract/pexpert"
-cat > "$OUT/host-contract/PianoHostFixture.h" << 'EOF'
+cat > "$OUT/host-contract/Sm8750HostFixture.h" << 'EOF'
 #pragma once
 #include <cstdint>
 #include <cstring>
@@ -92,9 +92,9 @@ struct IOService : OSObject {
 inline bool PE_parse_boot_argn(const char *, void *, int) { return false; }
 EOF
 for h in IOKit/IOService.h IOKit/IOPlatformExpert.h IOKit/pwr_mgt/RootDomain.h libkern/c++/OSString.h libkern/c++/OSBoolean.h pexpert/pexpert.h; do
-  echo '#include "PianoHostFixture.h"' > "$OUT/host-contract/$h"
+  echo '#include "Sm8750HostFixture.h"' > "$OUT/host-contract/$h"
 done
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/host-contract" -I"$OUT" -I"drivers/soc/display/include" -I"drivers/soc/display/PianoDpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/host-contract" -I"$OUT" -I"drivers/common/include" -I"drivers/soc/display/Sm8750Dpu" \
   drivers/soc/display/tests/display-scanout.cpp -o "$OUT/display-scanout"
 "$OUT/display-scanout"
 
@@ -104,11 +104,11 @@ if [ -f "drivers/soc/display/tests/sleep-scanout.cpp" ]; then
   "$OUT/sleep-scanout"
 fi
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
   drivers/soc/display/tests/cold-link.cpp -o "$OUT/cold-link"
 "$OUT/cold-link"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
   drivers/soc/display/tests/cold-path.cpp -o "$OUT/cold-path"
 "$OUT/cold-path"
 
@@ -132,18 +132,14 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"drivers/soc/display/NativeGo
   drivers/soc/display/tests/display-hold.cpp -o "$OUT/display-hold"
 "$OUT/display-hold"
 
-$CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
-  "drivers/soc/display/PianoDpu/tests/dpu_flip_host.cpp" -o "$OUT/dpu_flip_host"
+$CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
+  "drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp" -o "$OUT/dpu_flip_host"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/dpu_flip_host"
+
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
+  "drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp" -o "$OUT/dpu_refresh_host"
+"$OUT/dpu_refresh_host"
 
 $CXX_BIN -std=c++20 -O2 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
   "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
 "$OUT/gop_host"
-
-# The test includes the capture tool where upstream keeps it, three levels above it at tooling/native/gop-shot.
-mkdir -p "$OUT/shot/package/NativeGopDisplay/tests" "$OUT/shot/tooling/native/gop-shot"
-cp drivers/soc/display/NativeGopDisplay/tests/gop_shot_host.c "$OUT/shot/package/NativeGopDisplay/tests/"
-cp userland/gop-shot/GopShot.h userland/gop-shot/Pixels.h "$OUT/shot/tooling/native/gop-shot/"
-$CC_BIN -std=c11 -O1 $FLAGS -I"$OUT/shot/tooling/native/gop-shot" \
-  "$OUT/shot/package/NativeGopDisplay/tests/gop_shot_host.c" -o "$OUT/gop_shot_host"
-"$OUT/gop_shot_host"

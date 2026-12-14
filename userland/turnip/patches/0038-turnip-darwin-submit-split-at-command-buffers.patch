@@ -11,7 +11,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 index 268caa6..aec6bd0 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -1681,6 +1681,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+@@ -1678,6 +1678,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
  
  struct tu_darwin_queue_submit {
     struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
@@ -19,7 +19,7 @@ index 268caa6..aec6bd0 100644
     unsigned bad;                  /* addresses TU_DARWIN_CHECK_IBS found no live BO for */
  };
  
-@@ -1696,14 +1697,30 @@ darwin_submit_finish(struct tu_device *device, void *_submit)
+@@ -1693,14 +1694,30 @@ darwin_submit_finish(struct tu_device *device, void *_submit)
  {
     struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
     util_dynarray_fini(&submit->commands);
@@ -50,7 +50,7 @@ index 268caa6..aec6bd0 100644
     NativeAdrenoAbiSubmitBuffer *cmds = (NativeAdrenoAbiSubmitBuffer *)
        util_dynarray_grow(&submit->commands, NativeAdrenoAbiSubmitBuffer, num_entries);
     for (unsigned i = 0; i < num_entries; i++) {
-@@ -1976,8 +1993,32 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -1973,8 +1990,32 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     if (total) {
        const NativeAdrenoAbiSubmitBuffer *all =
           util_dynarray_element(&submit->commands, NativeAdrenoAbiSubmitBuffer, 0);

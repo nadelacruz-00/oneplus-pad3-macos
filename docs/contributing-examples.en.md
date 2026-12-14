@@ -169,7 +169,7 @@ for (const auto &clk : kUfsSleepClocks)
 - **What was wrong:** the switch ships code that is off by default, and when switched on it assumes a retention the clock driver does not declare; a lost context is only logged while the root disk keeps running.
 - **What the reference does:** the clock driver says the domain has no retention state; either re-initialise the controller on resume as Linux does, or leave the domain on.
 
-### 8. Compatibility code for older installs (rule 5)
+### 8. Compatibility code for older versions (rule 5)
 
 ```objc
 NSString *path = @"/System/Library/Extensions/NativeAdrenoMetal.bundle";
@@ -183,15 +183,8 @@ if [ ! -f "$dir/apsd-migrated" ]; then
     /usr/bin/awk '... drop <string>com.apple.apsd</string> ...' "$dir/offline.xml" > ...
 ```
 
-```python
-# image/seed_settings.py, launchd_overrides(): the seed wrote the old value,
-# so the seed removes it when an existing Data volume reuses it.
-if disabled.get('com.apple.apsd') is True:
-    del disabled['com.apple.apsd']
-```
-
-- **What was wrong:** the tool and the bundle ship in the same image, so the old path cannot coexist with the new one; the boot script rewrites a property list with `awk` on every start, for state that only older installs have.
-- **What the reference does:** state is corrected where it is generated, following the precedent already in the seed for an earlier service; installed users get one command in the release notes.
+- **What was wrong:** the tool and the bundle ship in the same image, so the old path cannot coexist with the new one; the boot script rewrites a property list with `awk` on every start, for state that only older versions left.
+- **What the reference does:** state is corrected where it is generated, in the seed; installed users reinstall macOS as the release notes say.
 
 ### 9. A test that asserts the configuration it reads (rule 6)
 

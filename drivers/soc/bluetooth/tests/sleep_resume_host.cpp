@@ -183,7 +183,6 @@ struct SleepBoard {
       return g(off);
     }
     if (win == kWinTlmm) {
-      if (off == kPins[kPinSwCtrl].gpio * kTlmmStride + 4) return powered ? 1u : 0u;
       auto it = tlmm.find(off);
       return it == tlmm.end() ? 0 : it->second;
     }

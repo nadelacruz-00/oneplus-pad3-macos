@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SM8750 TLMM summary-SPI (SPI 208) GPIO interrupt helper building on PianoIrq.h:
+// SM8750 TLMM summary-SPI (SPI 208) GPIO interrupt helper building on Sm8750Irq.h:
 // adds optional INTR_CFG wakeup_enable (bit 7 -> PDC, gated on hardware bit 6
 // wakeup_present per Linux drivers/pinctrl/qcom/pinctrl-msm.c and pinctrl-sm8750.c)
-// and board-aware reserved-pin checks while keeping the PianoTlmmIrq Shared ABI.
+// and board-aware reserved-pin checks while keeping the Sm8750TlmmIrq Shared ABI.
 #pragma once
-#include <PianoIrq.h>
+#include <Sm8750Irq.h>
 #include <string.h>
 #ifdef KERNEL
 #include <IOKit/IODeviceTreeSupport.h>
@@ -13,7 +13,7 @@
 namespace sm8750tlmm {
 namespace {
 
-using pianoirq::tlmm::Trigger;
+using sm8750irq::tlmm::Trigger;
 
 // Linux drivers/pinctrl/qcom/pinctrl-msm.c (msm_gpio_irq_reqres) and
 // pinctrl-sm8750.c: INTR_CFG bit 7 (kCfgWakeupEnable) forwards edges to PDC
@@ -21,9 +21,9 @@ using pianoirq::tlmm::Trigger;
 // disabled/masked so a masked pin never wakes PDC.
 constexpr uint32_t intrCfg(uint32_t found, Trigger t, bool enable, bool wakeupEnable = false)
 {
-    const uint32_t base = pianoirq::tlmm::intrCfg(found, t, enable);
-    const bool wake = enable && wakeupEnable && (found & pianoirq::tlmm::kCfgWakeupPresent);
-    return wake ? (base | pianoirq::tlmm::kCfgWakeupEnable) : base;
+    const uint32_t base = sm8750irq::tlmm::intrCfg(found, t, enable);
+    const bool wake = enable && wakeupEnable && (found & sm8750irq::tlmm::kCfgWakeupPresent);
+    return wake ? (base | sm8750irq::tlmm::kCfgWakeupEnable) : base;
 }
 
 struct GpioRange {
@@ -52,11 +52,6 @@ struct ReservedRanges {
         return {{{36, 4}, {74, 1}, {}, {}, {}, {}, {}, {}}, 2};
     }
 
-    static constexpr ReservedRanges pianoDefault()
-    {
-        return {{{36, 4}, {48, 4}, {74, 1}, {}, {}, {}, {}, {}}, 3};
-    }
-
     static uint32_t readBe32(const uint8_t *p)
     {
         return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
@@ -77,7 +72,7 @@ struct ReservedRanges {
             const uint8_t *cell = bytes + size_t(i) * 8;
             const uint32_t start = bigEndian ? readBe32(cell) : readLe32(cell);
             const uint32_t span = bigEndian ? readBe32(cell + 4) : readLe32(cell + 4);
-            if (!span || start >= pianoirq::tlmm::kGpios || span > pianoirq::tlmm::kGpios - start) return false;
+            if (!span || start >= sm8750irq::tlmm::kGpios || span > sm8750irq::tlmm::kGpios - start) return false;
             parsed.ranges[parsed.count++] = {uint16_t(start), uint16_t(span)};
         }
         out = parsed;
@@ -88,30 +83,6 @@ struct ReservedRanges {
     static bool parseDtProperty(const uint8_t *bytes, size_t len, ReservedRanges &out)
     {
         return decodeCells(bytes, len, true, out) || decodeCells(bytes, len, false, out);
-    }
-
-    static bool compatibleHas(const char *compat, size_t len, const char *needle)
-    {
-        if (!compat || !len || !needle || !needle[0]) return false;
-        const size_t nlen = strlen(needle);
-        size_t pos = 0;
-        while (pos < len) {
-            size_t end = pos;
-            while (end < len && compat[end] != '\0') ++end;
-            if (end - pos == nlen && memcmp(compat + pos, needle, nlen) == 0) return true;
-            pos = end + 1;
-        }
-        return false;
-    }
-
-    static ReservedRanges resolve(const uint8_t *dtRanges, size_t dtRangesLen,
-                                  const char *compat = nullptr, size_t compatLen = 0)
-    {
-        ReservedRanges parsed = {{}, 0};
-        if (parseDtProperty(dtRanges, dtRangesLen, parsed)) return parsed;
-        if (compatibleHas(compat, compatLen, "oneplus,erhai")) return erhaiDefault();
-        if (compatibleHas(compat, compatLen, "xiaomi,piano")) return pianoDefault();
-        return erhaiDefault();
     }
 };
 
@@ -130,14 +101,7 @@ inline ReservedRanges loadDtReservedRanges()
         entry->release();
         if (ok) return parsed;
     }
-    ReservedRanges fallback = ReservedRanges::erhaiDefault();
-    if (IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane)) {
-        if (OSData *c = OSDynamicCast(OSData, root->getProperty("compatible")))
-            fallback = ReservedRanges::resolve(nullptr, 0, static_cast<const char *>(c->getBytesNoCopy()),
-                                               c->getLength());
-        root->release();
-    }
-    return fallback;
+    return ReservedRanges::erhaiDefault();
 }
 
 inline const ReservedRanges &activeReservedRanges()
@@ -166,10 +130,10 @@ inline bool isReservedGpio(unsigned gpio)
 }
 
 #ifdef KERNEL
-inline pianoirq::tlmm::Shared *shared(const char *who, char *why, size_t whySize)
+inline sm8750irq::tlmm::Shared *shared(const char *who, char *why, size_t whySize)
 {
-    using namespace pianoirq;
-    using namespace pianoirq::tlmm;
+    using namespace sm8750irq;
+    using namespace sm8750irq::tlmm;
     IOService *resources = IOService::getResourceService();
     if (!resources) {
         snprintf(why, whySize, "no IOResources");
@@ -191,7 +155,7 @@ inline pianoirq::tlmm::Shared *shared(const char *who, char *why, size_t whySize
                 snprintf(why, whySize, "INTID %u is taken but %s never appeared", intid(kSpiTlmmSummary), kResource);
                 return nullptr;
             }
-            // PianoIrq.h shared(): wait up to 300 * 10 ms for a concurrent SPI 208 owner to publish PianoTlmmIrq.
+            // Sm8750Irq.h shared(): wait up to 300 * 10 ms for a concurrent SPI 208 owner to publish Sm8750TlmmIrq.
             IOSleep(10);
             continue;
         }
@@ -237,35 +201,35 @@ inline pianoirq::tlmm::Shared *shared(const char *who, char *why, size_t whySize
 }
 
 struct Pin {
-    pianoirq::tlmm::Shared *s;
+    sm8750irq::tlmm::Shared *s;
     unsigned slot, gpio;
     uintptr_t page;
     uint32_t armed, masked;
     bool ok;
 
-    bool live() const { return ok && s->state == pianoirq::tlmm::kStateUp; }
-    uint32_t gen() const { return ok ? pianoirq::generation(&s->gen[slot]) : 0; }
-    bool latched() const { return pianoirq::rd32(page + pianoirq::tlmm::kIntrStatus) & 1; }
+    bool live() const { return ok && s->state == sm8750irq::tlmm::kStateUp; }
+    uint32_t gen() const { return ok ? sm8750irq::generation(&s->gen[slot]) : 0; }
+    bool latched() const { return sm8750irq::rd32(page + sm8750irq::tlmm::kIntrStatus) & 1; }
     void clear()
     {
-        pianoirq::wr32(page + pianoirq::tlmm::kIntrStatus, 0);
-        pianoirq::dsb();
+        sm8750irq::wr32(page + sm8750irq::tlmm::kIntrStatus, 0);
+        sm8750irq::dsb();
     }
     void arm()
     {
-        pianoirq::wr32(page + pianoirq::tlmm::kIntrCfg, armed);
-        pianoirq::dsb();
+        sm8750irq::wr32(page + sm8750irq::tlmm::kIntrCfg, armed);
+        sm8750irq::dsb();
     }
     void mask()
     {
-        pianoirq::wr32(page + pianoirq::tlmm::kIntrCfg, masked);
-        pianoirq::dsb();
+        sm8750irq::wr32(page + sm8750irq::tlmm::kIntrCfg, masked);
+        sm8750irq::dsb();
     }
-    bool wait(uint32_t seen, uint32_t ms) { return ok && pianoirq::waitFor(&s->gen[slot], seen, ms); }
+    bool wait(uint32_t seen, uint32_t ms) { return ok && sm8750irq::waitFor(&s->gen[slot], seen, ms); }
     void latchOnly(uintptr_t pageVa, Trigger t, bool wakeupEnable = false)
     {
         page = pageVa;
-        const uint32_t found = pianoirq::rd32(pageVa + pianoirq::tlmm::kIntrCfg);
+        const uint32_t found = sm8750irq::rd32(pageVa + sm8750irq::tlmm::kIntrCfg);
         masked = intrCfg(found, t, false, wakeupEnable);
         armed = intrCfg(found, t, true, wakeupEnable);
         mask();
@@ -274,7 +238,7 @@ struct Pin {
     bool open(const char *who, unsigned gpioValue, uintptr_t pageVa, Trigger t, char *why, size_t whySize,
               bool wakeupEnable = false)
     {
-        using namespace pianoirq::tlmm;
+        using namespace sm8750irq::tlmm;
         ok = false;
         gpio = gpioValue;
         if (whySize) why[0] = 0;

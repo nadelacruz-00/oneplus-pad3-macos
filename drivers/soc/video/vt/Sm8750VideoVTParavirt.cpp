@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
-// Native V5a bounded transport adapted from the approved UniXNU frontend (UPSTREAM).
-// Apple's 27.3 PV support opens this exact service/type0. Selectors:0 shared
-// send/queue buffers,1/2 UUID register/deregister,3 copied vtpv message plus up
-// to5 IOSurface IDs,4 queue-drained; notification type0. Replies are enqueued
-// asynchronously; no guest-dependent wait is allowed inside selector3.
+// The user client Apple's VideoToolbox paravirtualization support opens (type 0). Selectors: 0 buffers,
+// 1/2 UUID register/deregister, 3 a message with up to 5 IOSurface IDs, 4 queue drained.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -136,10 +133,11 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationUserClient, IOUserClient)
 
+// No entitlement at open, as in Apple's own driver: the sandbox's iokit-open rule for this class decides,
+// and each IOSurface is reached only with this task's own rights (Sm8750VideoVTCallerSurface.h).
 bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) {
     if (type != 0 || !super::initWithTask(task, token, type, properties)) return false;
     owner = task;
-    // start()/worker context need not be the process that opened the IOUC.
     ownerPid = -1;
     strlcpy(ownerName,"?",sizeof ownerName);
     proc_t process = task ? (proc_t)get_bsdtask_info(task) : nullptr;

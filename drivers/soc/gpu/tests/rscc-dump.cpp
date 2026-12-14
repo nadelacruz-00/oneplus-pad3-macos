@@ -9,10 +9,6 @@
 #include <string>
 #include <vector>
 
-extern "C" {
-void adreno830_qualification_trace(uint32_t, const char *, ...) {}
-}
-
 struct SyntheticCmdDb {
     uint8_t raw[Sm8750CmdDbBytes];
 };
@@ -153,7 +149,7 @@ static void testSlumberCaptureOrderingAndFormatting()
     power.start(2, 2);
 
     A830PowerState::SuspendInfo info{};
-    CHECK(power.suspend(100000, &info) == kIOReturnSuccess);
+    CHECK(power.suspend(&info) == kIOReturnSuccess);
     CHECK(hwAtRsccSleep != size_t(-1) && hwAtCxPowerOff != size_t(-1) && hwAtRsccSleep < hwAtCxPowerOff);
 
     bool sawPrepZero = false, sawPrepNonzero = false;
@@ -195,7 +191,7 @@ static void testSlumberCaptureOrderingAndFormatting()
     CHECK(lines.size() >= 6);
     bool sawCx = false, sawMc0 = false, sawVrm = false, sawDis = false, sawAmcDis = false;
     for (const auto &l : lines) {
-        // Every console line with "PianoA830: " prefix (11 bytes) must stay <= 254 bytes.
+        // Every console line with "Sm8750Gpu: " prefix (11 bytes) must stay <= 254 bytes.
         CHECK(11u + l.size() <= 254u);
         if (l.find("cx.lvl(0x30000)=0x3") != std::string::npos) sawCx = true;
         if (l.find("MC0(0x50000)=0x60004001") != std::string::npos) sawMc0 = true;

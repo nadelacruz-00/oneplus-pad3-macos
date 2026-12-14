@@ -3,7 +3,7 @@
 #include "PortRole.h"
 #include <cassert>
 #include <cstdio>
-using namespace pianousbhost;
+using namespace sm8750usbhost;
 
 static PortView view(bool connected, int vbus, Role role)
 {

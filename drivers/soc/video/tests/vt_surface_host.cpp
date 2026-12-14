@@ -1,34 +1,93 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
+#include "EncHostFixture.h"
 #include "Sm8750VideoVTSurface.h"
+#include "Sm8750VideoVTCallerSurface.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 using namespace sm8750video::vtsurface;
 
-// The independently decoded 27.3 contract: lookup installs two references;
-// invalidate removes the handle, release removes the buffer, stop revokes the
-// creator task. This models that contract, not hardware or IOKit qualification.
-struct Peer {
-  bool creator=true, handle=false, buffer=false;
-  uint32_t liveID=0, fail=0;
-  std::vector<uint32_t> calls;
-  bool lookup(uint32_t id) {
-    if (!creator || handle || buffer) return false;
-    liveID=id; handle=buffer=true; return true;
-  }
-  int call(uint32_t selector,uint32_t id) {
-    calls.push_back(selector);
-    assert(id==liveID);
-    if (selector==fail) return -1;
-    if (selector==Invalidate) { assert(handle); handle=false; }
-    else { assert(selector==Release && buffer); buffer=false; }
-    return 0;
-  }
-  void close() { creator=handle=buffer=false; }
+// IOSurface with one 320x240 '420v' surface (ID 7) that only ownerTask may see, its pixels 8 KiB into
+// its memory.
+namespace fakeiosurface {
+int ownerTag, otherTag;
+task_t const ownerTask = &ownerTag, otherTask = &otherTag;
+std::vector<uint8_t> backing(8192 + 115200);
+uint64_t allocSize = 115200;
+task_t lastTask = nullptr;
+unsigned live = 0, locks = 0, unlocks = 0;
+uint32_t lockOptions = ~0u, unlockOptions = ~0u;
+struct Object : OSObject {
+  IOMemoryDescriptor memory;
+  Object() { memory.addr = backing.data(); memory.len = backing.size(); ++live; }
+  ~Object() override { --live; }
 };
+}
+namespace sm8750video { namespace vtsurface {
+using namespace fakeiosurface;
+OSObject *rootLookupSurface(OSObject *, uint32_t id, task_t task) {
+  lastTask = task;
+  return id == 7 && task == ownerTask ? new Object() : nullptr;
+}
+IOMemoryDescriptor *surfaceMemory(const OSObject *o) { return &static_cast<Object *>(const_cast<OSObject *>(o))->memory; }
+uint64_t surfaceAllocOffset(const OSObject *) { return 8192; }
+uint64_t surfaceAllocSize(const OSObject *) { return allocSize; }
+uint32_t surfacePixelFormat(const OSObject *) { return vtwire::cc("420v"); }
+uint32_t surfacePlaneCount(const OSObject *) { return 2; }
+uint64_t surfacePlaneWidth(const OSObject *, uint32_t p) { return 320 >> p; }
+uint64_t surfacePlaneHeight(const OSObject *, uint32_t p) { return 240 >> p; }
+uint64_t surfacePlaneOffset(const OSObject *, uint32_t p) { return p ? 76800 : 0; }
+uint64_t surfacePlaneBytesPerRow(const OSObject *, uint32_t) { return 320; }
+uint8_t surfacePlaneCompression(const OSObject *, uint32_t) { return 0; }
+IOReturn deviceLockSurface(OSObject *, uint32_t options) { ++locks; lockOptions = options; return kIOReturnSuccess; }
+IOReturn deviceUnlockSurface(OSObject *, uint32_t options) { ++unlocks; unlockOptions = options; return kIOReturnSuccess; }
+} }
+
+// A surface is reached only with the caller's task, held until release(), and every device lock is
+// undone exactly once with the options it was taken with.
+static void callerTest() {
+  using namespace fakeiosurface;
+  Caller c;
+  assert(!resolve(otherTask, 7, c));
+  assert(lastTask == otherTask);
+  assert(!c.surface);
+  assert(!resolve(ownerTask, 0, c));
+  assert(!resolve(nullptr, 7, c));
+  assert(live == 0);
+  assert(resolve(ownerTask, 7, c));
+  assert(lastTask == ownerTask);
+  assert(live == 1);
+  assert(c.memory->getLength() == backing.size());
+  assert(c.offset == 8192);
+  assert(c.layout.id == 7 && c.layout.size == 115200);
+  assert(sm8750video::vtcontract::surface(c.layout));
+  lock(c, kLockWrite);
+  lock(c, kLockReadOnly);
+  assert(locks == 1);
+  assert(lockOptions == kLockWrite);
+  release(c);
+  assert(unlocks == 1);
+  assert(unlockOptions == kLockWrite);
+  assert(!c.surface && !c.locked);
+  assert(live == 0);
+  assert(resolve(ownerTask, 7, c));
+  lock(c, kLockReadOnly);
+  unlock(c);
+  unlock(c);
+  assert(locks == 2 && unlocks == 2);
+  assert(unlockOptions == kLockReadOnly);
+  release(c);
+  assert(unlocks == 2);
+  assert(live == 0);
+  allocSize = backing.size();
+  assert(!resolve(ownerTask, 7, c));
+  assert(!c.surface && live == 0);
+  allocSize = 115200;
+}
+
 static void copyTest(bool ten) {
   using namespace sm8750video;
   native::Layout l;
@@ -38,7 +97,7 @@ static void copyTest(bool ten) {
     l.uvOffset=l.stride*l.scanlines;l.bytes=l.uvOffset+l.stride*((l.scanlines/2+15)&~15u);
   }
   const unsigned rowBytes=l.width*(ten?2:1);
-  vtcontract::Surface s;s.base=0x1000;s.id=7;s.format=l.format;s.planes=2;
+  vtcontract::Surface s;s.id=7;s.format=l.format;s.planes=2;
   const uint64_t dstStride=ten?8000:352;
   s.plane[0]={l.width,l.height,256,dstStride,0};
   s.plane[1]={l.width/2,l.height/2,256+dstStride*l.height+512,dstStride,0};
@@ -174,7 +233,7 @@ static void copyTest(bool ten) {
     hd.width=hd.codedWidth=1920;hd.height=hd.codedHeight=1080;
     hd.stride=1920;hd.scanlines=1088;hd.uvOffset=1920*1088;
     hd.bytes=hd.uvOffset+1920*544;
-    vtcontract::Surface hs;hs.base=0x1000;hs.id=9;hs.format=hd.format;hs.planes=2;
+    vtcontract::Surface hs;hs.id=9;hs.format=hd.format;hs.planes=2;
     hs.plane[0]={1920,1080,256,1920,0};
     hs.plane[1]={960,540,256+1920ull*1080+256,1920,0};
     hs.size=hs.plane[1].offset+1920ull*540+256;
@@ -208,34 +267,6 @@ static void copyTest(bool ten) {
 }
 int main() {
   copyTest(false);copyTest(true);
-  Peer old;
-  assert(old.lookup(30)); old.close(); assert(!old.lookup(30));
-  Peer p; Lease lease;
-  assert(!lease.acquire(0));
-  for (unsigned frame=0;frame<120;++frame) {
-    // Repeated IDs and fresh IDs; the client never stops between pictures.
-    const uint32_t id=frame<60?30:frame;
-    assert(p.lookup(id) && lease.acquire(id));
-    assert(!lease.acquire(id+1)); // at most one output reference pair
-    // Identical disposal on success, invalid layout, copy failure or cancel.
-    assert(lease.dispose(p) && !lease.held() && !p.handle && !p.buffer);
-    assert(p.creator);
-    const auto calls=p.calls.size(); assert(lease.dispose(p));
-    assert(p.calls.size()==calls); // no duplicate decrement
-  }
-  assert(p.calls.size()==240);
-  for (unsigned i=0;i<240;i+=2)
-    assert(p.calls[i]==Invalidate && p.calls[i+1]==Release);
-  for (const uint32_t failure : {Invalidate,Release}) {
-    Peer bad; Lease pending; bad.fail=failure;
-    assert(bad.lookup(30) && pending.acquire(30));
-    assert(!pending.dispose(bad));
-    assert(bad.calls.size()==2); // second obligation survives first failure
-    assert(pending.held() && !pending.acquire(31));
-    assert(pending.handle==(failure==Invalidate));
-    assert(pending.buffer==(failure==Release));
-    bad.close(); pending.closed(); assert(!pending.held());
-  }
-  p.close(); lease.closed();
-  puts("Sm8750Video VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication repeated-ID/ref-pair/error/cancel pass");
+  callerTest();
+  puts("Sm8750Video VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication caller-task-only device-lock pass");
 }

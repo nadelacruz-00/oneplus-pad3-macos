@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Uses the pinned upstream A830PowerFakes.h register/scheduler model.
 #include "A830PowerFakes.h"
-#include "A830Profile.h"
 #include "erhai/ErhaiGpuInputs.h"
-#include "ErhaiGpuPolicy.h"
+#include "A830Idle.h"
+#include "A830Suspend.h"
 #include "Adreno830OppMax.h"
 #include "../../thermal/ThermalEnvelope.h"
 
-static const Adreno830Level bins[][16] = {PIANO_GPU_BIN0_LEVELS, PIANO_GPU_BIN1_LEVELS,
-    PIANO_GPU_BIN2_LEVELS, PIANO_GPU_BIN3_LEVELS, PIANO_GPU_BIN4_LEVELS, PIANO_GPU_BIN5_LEVELS};
-static const unsigned counts[] = {PIANO_GPU_BIN0_COUNT, PIANO_GPU_BIN1_COUNT, PIANO_GPU_BIN2_COUNT,
-    PIANO_GPU_BIN3_COUNT, PIANO_GPU_BIN4_COUNT, PIANO_GPU_BIN5_COUNT};
+static const Adreno830Level bins[][16] = {SM8750_GPU_BIN0_LEVELS, SM8750_GPU_BIN1_LEVELS,
+    SM8750_GPU_BIN2_LEVELS, SM8750_GPU_BIN3_LEVELS, SM8750_GPU_BIN4_LEVELS, SM8750_GPU_BIN5_LEVELS};
+static const unsigned counts[] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, SM8750_GPU_BIN2_COUNT,
+    SM8750_GPU_BIN3_COUNT, SM8750_GPU_BIN4_COUNT, SM8750_GPU_BIN5_COUNT};
 static uint32_t temperature = 450;
 static uint32_t tsens(void *, uint32_t) { return temperature | (1u << 21); }
 
 static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c)
 {
     resetAll();
-    adreno830_profile_value=A830ProfileAnnibale;
     gQueuePower=&power;
     CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
     CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
@@ -34,8 +33,6 @@ static void testDeadlineBoost()
     constexpr uint64_t Ms=1000000ull;
     A830DcvsConfig c;
     c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
-    c.annibaleHotDeci=ERHAI_GPU_PASSIVE_MC/100;
-    c.annibaleCoolDeci=(ERHAI_GPU_PASSIVE_MC-ERHAI_GPU_HYSTERESIS_MC)/100;
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     initBin2(power,recovery,dcvs,c);
     dcvs.serviceTick(gEnv.now);
@@ -119,7 +116,7 @@ static void testDeadlineBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.stats().deadlineBoosts==1);
 
-    // 7. Runtime toggle (machdep.piano_gpu_deadline_boost): 0 cancels active boost at once and blocks new deadlines.
+    // 7. Runtime toggle (machdep.sm8750_gpu_deadline_boost): 0 cancels active boost at once and blocks new deadlines.
     gOps.lastSubmitted=2;gOps.retired=1;
     dcvs.noteFenceDeadline(2,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);
@@ -136,8 +133,8 @@ static void testDeadlineBoost()
     adreno830_dcvs_set_deadline_boost(1);
     CHECK(adreno830_dcvs_deadline_boost_enabled()==1);
 
-    // 8. Thermal ceiling still caps deadline boost.
-    temperature=1050;
+    // 8. The external ceiling (the thermal control's) still caps the deadline boost.
+    adreno830_dcvs_set_ceiling(160000);
     gEnv.now+=16*Ms;
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.ceiling()==1 && dcvs.level()==1);
@@ -145,6 +142,7 @@ static void testDeadlineBoost()
     dcvs.noteFenceDeadline(3,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.level()==1);
+    adreno830_dcvs_set_ceiling(0);
 }
 
 static void testIdleExitWindow()
@@ -153,8 +151,6 @@ static void testIdleExitWindow()
     A830DcvsConfig c;
     c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;c.wakeBoostKhz=0;
     c.idleWindowMs=250;
-    c.annibaleHotDeci=ERHAI_GPU_PASSIVE_MC/100;
-    c.annibaleCoolDeci=(ERHAI_GPU_PASSIVE_MC-ERHAI_GPU_HYSTERESIS_MC)/100;
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     initBin2(power,recovery,dcvs,c);
     // Enter idle at the floor.
@@ -187,8 +183,6 @@ static void testHangcheckAlignment()
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     A830DcvsConfig c;
     c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
-    c.annibaleHotDeci=ERHAI_GPU_PASSIVE_MC/100;
-    c.annibaleCoolDeci=(ERHAI_GPU_PASSIVE_MC-ERHAI_GPU_HYSTERESIS_MC)/100;
     initBin2(power,recovery,dcvs,c);
     CHECK(recovery.config().watchdogPeriodMs==250);
     CHECK(recovery.config().watchdogLimitMs==500);
@@ -276,12 +270,13 @@ static void testOppMaxPublication()
     }
 }
 
-int main()
+/* The DCVS on erhai's fused bin 2 under a saturating load: the whole table (1100 MHz) with ACD, the fastest level without an ACD value
+ * (342 MHz) without it, said so in ceilingWhy; the sensors decide nothing here (105 C reported, the ceiling unchanged): only the external
+ * ceiling, the thermal control's, lowers it. */
+static void testFullTableAndAcd()
 {
-    testOppMaxPublication();
     for (unsigned bin=0; bin<6; ++bin) {
         resetAll();
-        adreno830_profile_value=A830ProfileAnnibale;
         A830PowerState power;
         A830Recovery recovery;
         A830Dcvs dcvs;
@@ -291,8 +286,6 @@ int main()
         power.start(1,2);
         A830DcvsConfig c;
         c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
-        c.annibaleHotDeci=ERHAI_GPU_PASSIVE_MC/100;
-        c.annibaleCoolDeci=(ERHAI_GPU_PASSIVE_MC-ERHAI_GPU_HYSTERESIS_MC)/100;
         const A830DcvsTable table={bins[bin],uint8_t(counts[bin]),kDdr,12};
         const Sm8750TsensIo sensors={nullptr,tsens};
         temperature=450;
@@ -305,19 +298,120 @@ int main()
             dcvs.serviceTick(gEnv.now);
         };
         for(unsigned i=0;i<20;++i)step();
-        CHECK(dcvs.khz(dcvs.ceiling())==bins[bin][counts[bin]-1].khz);
+        CHECK(dcvs.khz(dcvs.ceiling())==bins[bin][counts[bin]-1].khz && dcvs.stats().ceilingWhy==0);
         CHECK(dcvs.khz(dcvs.level())==bins[bin][counts[bin]-1].khz);
+        if(bin==2)CHECK(dcvs.khz(dcvs.ceiling())==1100000);
         dcvs.setAcd(false);
-        CHECK(dcvs.khz(dcvs.ceiling())==342000);
+        CHECK(dcvs.khz(dcvs.ceiling())==342000 && dcvs.stats().ceilingWhy==A830DcvsCeilingAcdOff);
         dcvs.setAcd(true);
-        temperature=1050;step();
-        CHECK(dcvs.ceiling()==1);
-        temperature=1010;step();CHECK(dcvs.ceiling()==1);
-        temperature=990;step();CHECK(dcvs.ceiling()==counts[bin]);
+        for(unsigned i=0;i<4;++i)step();
+        temperature=1100;step();step();
+        uint32_t flags=0;
+        CHECK(adreno830_thermal_state(&flags)==1100 && (flags&A830ThermalEmergency) && !(flags&A830ThermalLimiting));
+        CHECK(dcvs.ceiling()==counts[bin] && dcvs.khz(dcvs.level())==bins[bin][counts[bin]-1].khz);
+        adreno830_dcvs_set_ceiling(342000);step();
+        CHECK(dcvs.khz(dcvs.ceiling())==342000 && dcvs.khz(dcvs.level())==342000);
+        CHECK(adreno830_thermal_state(&flags)==1100 && (flags&A830ThermalLimiting));
+        adreno830_dcvs_set_ceiling(0);step();
+        CHECK(dcvs.ceiling()==counts[bin]);
+        temperature=450;
     }
+}
+
+/* A vote the GMU refuses keeps the level and goes again with the next window's decision (never ends the frequency changes); a vote
+ * with no answer is a GMU failure for the recovery. */
+static void testVoteFailures()
+{
+    resetAll();
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
+    initBin2(power,recovery,dcvs,c);
+    const auto step=[&] {
+        gEnv.now+=16000000;
+        gHw.busyTicks+=uint64_t(A830_XO_HZ)*16/1000;
+        dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+        dcvs.serviceTick(gEnv.now);
+    };
+    step();
+    const uint8_t before=dcvs.level();
+    gOps.fail["perfVote"]=kIOReturnIOError;
+    step();
+    CHECK(dcvs.stats().voteFailures==1 && dcvs.level()==before && !recovery.pending());
+    const unsigned votes=gOps.count("perfVote");
+    dcvs.serviceTick(gEnv.now);   /* the same decision: not sent again */
+    CHECK(gOps.count("perfVote")==votes);
+    for(unsigned i=0;i<20;++i)step();
+    CHECK(dcvs.level()==14 && dcvs.stats().voteFailures==1);
+    dcvs.setAcd(false);step();
+    gOps.fail["perfVote"]=A830ReturnNotResponding;
+    dcvs.setAcd(true);step();
+    CHECK(dcvs.stats().voteTimeouts==1 && recovery.pending());
+}
+
+/* The idle votes: a failed Down is tried again after the next activity's quiet time, never given up for the boot; the system
+ * suspend: a failed entry leaves the next sleep free to take part. */
+static void testIdleAndSuspendFailures()
+{
+    A830IdleVotes v;
+    uint64_t next=0;
+    const uint64_t s=1000000000ull;
+    CHECK(v.step(2*s,true,s/2,1000,&next)==A830IdleDown);
+    v.done(A830IdleDown,false,2*s,s/2);
+    CHECK(v.step(3*s,true,s/2,1000,&next)==A830IdleKeep && v.failures==1);
+    CHECK(v.step(5*s,true,3*s,1000,&next)==A830IdleDown);
+    v.done(A830IdleDown,true,5*s,3*s);
+    CHECK(v.down && v.downs==1);
+    CHECK(v.step(6*s,true,(11*s)/2,1000,&next)==A830IdleUp);
+    v.done(A830IdleUp,false,6*s,(11*s)/2);
+    CHECK(v.down && v.step(6*s,true,(11*s)/2,1000,&next)==A830IdleUp);
+    v.done(A830IdleUp,true,6*s,(11*s)/2);
+    CHECK(!v.down && v.ups==1);
+    A830SuspendMachine m;
+    CHECK(m.sleepWanted());
+    m.sleepDone(A830SuspendFailed);
+    CHECK(A830SuspendMachine::cancelWanted(A830SuspendFailed) && m.sleepWanted() && m.refusals==1);
+    m.sleepDone(A830SuspendOk);
+    CHECK(!m.sleepWanted() && m.wakeWanted());
+}
+
+/* A failed P1 slumber entry goes to the recovery; once the GPU is back, the next quiet period slumbers again. */
+static void testSlumberAfterFailure()
+{
+    resetAll();
+    A830PowerState power;A830Recovery recovery;
+    gQueuePower=&power;
+    A830PowerConfig pc;
+    pc.slumber=A830SlumberFull;pc.idleMs=50;
+    CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
+    power.start(1,2);
+    gOps.fail["rsccSleep"]=kIOReturnTimeout;
+    power.tick(gEnv.now);
+    gEnv.now+=100000000ull;
+    power.tick(gEnv.now);
+    CHECK(power.stats().failures==1 && recovery.pending());
+    CHECK(recovery.runPending()==kIOReturnSuccess && power.phase()==A830PowerActive);
+    const uint32_t entries=power.stats().entries;
+    gEnv.now+=100000000ull;
+    power.tick(gEnv.now);
+    gEnv.now+=100000000ull;
+    power.tick(gEnv.now);
+    CHECK(power.stats().entries==entries+1 && power.phase()==A830PowerSlumber);
+}
+
+int main()
+{
+    testOppMaxPublication();
+    testFullTableAndAcd();
+    testVoteFailures();
+    testIdleAndSuspendFailures();
+    testSlumberAfterFailure();
     testThermalVoteRounding();
     testDeadlineBoost();
     testIdleExitWindow();
     testHangcheckAlignment();
-    std::printf("PASS: all six board OPP maxima, ACD dependency fallback, 105/100 C protection, deadline boost, idle-exit window, hangcheck\n");
+    std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
+                "refused and unanswered votes, idle and suspend failures, slumber after a failure, deadline boost, idle-exit window, "
+                "hangcheck\n");
 }

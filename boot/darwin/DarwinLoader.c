@@ -134,8 +134,9 @@ DarwinLoaderBoot(
     UINTN allocatedPages = 0;
     DEVICE_IDENTITY identity;
     EFI_STATUS status = EFI_SUCCESS;
-    BOOLEAN embedded = mHandoff->bundle != NULL &&
-        (Request->Volume == NULL || (Request->KernelPath != NULL && StrCmp(Request->KernelPath, L"\\ram:bundle") == 0));
+    // A boot image that embeds a bundle boots it for every macOS entry: a development RAM image started from the
+    // installed menu reads only the tablet's identity from the entry's volume.
+    BOOLEAN embedded = mHandoff->bundle != NULL;
     BOOLEAN usedPrev = FALSE;
     struct stage0_sdam_io sdam;
     UINT16 sdamApid = 0;

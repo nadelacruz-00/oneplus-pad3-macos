@@ -272,7 +272,7 @@ static void test_stream_state_machine(void)
     deliver_response(&eng, gLastTxn, 1);
     assert(eng.light.stream.sessions == 3u);
 
-    /* Repeated hub refusals after disable latch light_fault and PAS_FAILED. */
+    /* Repeated hub refusals back off but never end the stream; it streams once the hub takes it again. */
     ss_sleep(&eng, 1);
     ss_tick(&eng);
     deliver_response(&eng, gLastTxn, 1);
@@ -282,8 +282,12 @@ static void test_stream_state_machine(void)
         ss_tick(&eng);
         deliver_response(&eng, gLastTxn, 0);
     }
-    assert(eng.light.stream.state == PAS_FAILED);
-    assert(gOut.light_fault == 1 && gOut.light_valid == 0);
+    assert(eng.light.stream.state == PAS_OFF && eng.light.stream.fails == 6);
+    assert(gOut.light_fault == 0 && gOut.light_valid == 0);
+    gNowMs += 32000;
+    ss_tick(&eng);
+    deliver_response(&eng, gLastTxn, 1);
+    assert(eng.light.stream.state == PAS_ON && eng.light.stream.fails == 0);
 }
 
 int main(void)

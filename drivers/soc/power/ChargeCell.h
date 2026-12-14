@@ -36,6 +36,11 @@ struct Cell {
     static constexpr uint64_t ffcWaitMs = 15000;
 
     bool ffc() const { return phase >= FfcWait; }
+    // A charge that ended full (oplus_comm_check_battery_status, oplus_comm_check_notify_code): a full in the cold,
+    // warm or hot region below 100 % only reached that region's lower float voltage (4130 mV when warm), and the
+    // vendor shows it as charging paused for the temperature (NOTIFY_BAT_FULL_PRE_LOW_TEMP, _PRE_HIGH_TEMP), not
+    // as a charged battery. Leaving the region, the recharge threshold of the new one restarts the charge.
+    bool charged(int soc) const { return phase == Full && ((tempRegion > 0 && tempRegion < 7) || soc >= 100); }
     // stalled()
     bool stallTiming = false, timeLimited = false;
     unsigned stallRetries = 0, rearms = 0;

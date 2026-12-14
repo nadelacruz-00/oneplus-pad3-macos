@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The 4K stage-1 geometry and bank programmer come from PianoWifi/WifiSmmuWindow.h.
+// The 4K stage-1 geometry and bank programmer come from Sm8750Wifi/WifiSmmuWindow.h.
 #pragma once
-#include "WifiSmmuWindow.h"
+#include "../../../soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"
 namespace erhaikbdma {
-using namespace pianowifi::iova;
+using namespace sm8750wifi::iova;
 struct Owner {
     Plan plan;
     unsigned oldSmr,oldS2cr,oldControl;

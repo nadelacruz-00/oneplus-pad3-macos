@@ -26,10 +26,7 @@
 extern kern_return_t thread_terminate(thread_t);
 #define BT_TTY_FIFO QBT_TTY_FIFO_BYTES
 #define BT_TTY_NAME "cu.BLTH"
-#define BT_LOG(fmt, ...) do { \
-    if(qbt_bt_trace_enabled)printf(fmt " [uptime_ms=%llu]\n", ##__VA_ARGS__, qbt_bt_uptime_ms()); \
-    else printf(fmt "\n", ##__VA_ARGS__); \
-} while(0)
+#define BT_LOG(fmt, ...) printf(fmt "\n", ##__VA_ARGS__)
 /* The ioctls of a 64-bit client (sys/ttycom.h, sys/filio.h, IOKit/serial/ioss.h). */
 #define BT_TIOCGETA   0x40487413u
 #define BT_TIOCSETA   0x80487414u
@@ -224,9 +221,8 @@ static int bt_tty_power_on(void)
 }
 
 /* The serial device. One client at a time, as the daemon asks with TIOCEXCL. */
-static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unused,struct proc *p)
+static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unused,struct proc *p __unused)
 {
-    if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] open begin pid=%d",proc_pid(p));
     lck_mtx_lock(&bt_tty_lock);
     /* Wait up to the same 30 s bring-up bound as btopen/btboot while the worker drains a closing client (qbt_tty.patch 53670d214535). */
     struct timespec handoff={30,0};
@@ -239,7 +235,6 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
     }
     if(bt_tty.open){
         lck_mtx_unlock(&bt_tty_lock);
-        if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] open end error=%d",EBUSY);
         return EBUSY;
     }
     bt_tty.open=true;
@@ -262,7 +257,6 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
         if(error==EWOULDBLOCK)error=EIO;
     }
     else bt_kick();
-    if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] open end error=%d",error);
     return error;
 }
 static int bt_tty_close(dev_t dev __unused,int flags __unused,int devtype __unused,struct proc *p __unused)
@@ -474,71 +468,13 @@ static int bt_tty_power_on_sysctl SYSCTL_HANDLER_ARGS
     if(req->newptr)return EPERM;
     if(!req->oldptr)return SYSCTL_OUT(req,&result,sizeof(result));
     bt_tty_count(0);
-    if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] BlueTool power request begin");
     result=bt_tty_power_on();
-    if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] BlueTool power request end error=%d",result);
     return SYSCTL_OUT(req,&result,sizeof(result));
 }
-static int bt_uptime_sysctl SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp,arg1,arg2)
-    if(req->newptr)return EPERM;
-    uint64_t uptime=qbt_bt_uptime_ms();
-    return SYSCTL_OUT(req,&uptime,sizeof(uptime));
-}
-
-static int bt_baseline_released;
-
-void qbt_transport_wait_for_baseline(void)
-{
-    lck_mtx_lock(&bt_tty_lock);
-    while (!bt_baseline_released)
-        (void)msleep(&bt_baseline_released, &bt_tty_lock, PZERO, "btbaseline", NULL);
-    lck_mtx_unlock(&bt_tty_lock);
-}
-
-static int bt_baseline_sysctl SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp,arg1,arg2)
-    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-    lck_mtx_lock(&bt_tty_lock);
-    const int released = bt_baseline_released;
-    lck_mtx_unlock(&bt_tty_lock);
-    int error = SYSCTL_OUT(req, &released, sizeof released);
-    if (error || !req->newptr) return error;
-    int requested = 0;
-    error = SYSCTL_IN(req, &requested, sizeof requested);
-    if (error) return error;
-    if (requested != 1) return EINVAL;
-    lck_mtx_lock(&bt_tty_lock);
-    bt_baseline_released = 1;
-    wakeup(&bt_baseline_released);
-    lck_mtx_unlock(&bt_tty_lock);
-    return 0;
-}
-
-/* sm8750-bt-lemask at run time: reads the current value; root writes 0 or 1. bluetoothd sends its LE event mask at HCI start, so a
- * change takes effect at the daemon's next start (or a radio off/on). */
-static int bt_lemask_sysctl SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp,arg1,arg2)
-    int value = (int)qbt_bt_lemask;
-    int error = SYSCTL_OUT(req, &value, sizeof value);
-    if (error || !req->newptr) return error;
-    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-    int requested = 0;
-    error = SYSCTL_IN(req, &requested, sizeof requested);
-    if (error) return error;
-    if (requested != 0 && requested != 1) return EINVAL;
-    qbt_bt_lemask = (uint32_t)requested;
-    BT_LOG("Sm8750Bluetooth: bt-lemask1: machdep.sm8750_bt_lemask=%d", requested);
-    return 0;
-}
-
 /* XNU's node macros make permanent OIDs for kernel startup. Kexts register
  * non-permanent, versioned OIDs at run time and unregister them on stop. */
 SYSCTL_DECL(_machdep);
-static struct sysctl_oid bt_boot_oid,bt_firmware_oid,bt_power_on_oid,bt_uptime_oid,bt_baseline_oid,bt_lemask_oid;
+static struct sysctl_oid bt_boot_oid,bt_firmware_oid,bt_power_on_oid;
 static bool bt_sysctls_registered;
 static void bt_tty_register_oid(struct sysctl_oid *oid,const char *name,int type,
                                sysctl_handler_t handler,const char *format,const char *description)
@@ -562,12 +498,9 @@ void qbt_transport_unregister_sysctls(void)
 {
     if(!bt_sysctls_registered)return;
     /* Unregistration waits for active handlers; do not hold bt_tty_lock. */
-    sysctl_unregister_oid(&bt_lemask_oid);
     sysctl_unregister_oid(&bt_power_on_oid);
     sysctl_unregister_oid(&bt_firmware_oid);
     sysctl_unregister_oid(&bt_boot_oid);
-    if(qbt_bt_trace_enabled)sysctl_unregister_oid(&bt_uptime_oid);
-    if(qbt_bt_wait_baseline)sysctl_unregister_oid(&bt_baseline_oid);
     bt_sysctls_registered=false;
 }
 
@@ -591,13 +524,6 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
     bt_tty_register_oid(&bt_boot_oid,"sm8750_bt_boot",CTLTYPE_INT,bt_tty_boot_sysctl,"I","WCN7860 kernel bring-up result");
     bt_tty_register_oid(&bt_firmware_oid,"sm8750_bt_firmware",CTLTYPE_STRING,sysctl_handle_string,"A","WCN7860 firmware build label");
     bt_tty_register_oid(&bt_power_on_oid,"sm8750_bt_power_on",CTLTYPE_INT,bt_tty_power_on_sysctl,"I","WCN7860 startup request");
-    bt_tty_register_oid(&bt_lemask_oid, "sm8750_bt_lemask", CTLTYPE_INT|CTLFLAG_WR, bt_lemask_sysctl, "I",
-                        "OR LE Data Length Change and PHY Update Complete into the host LE event mask (0 off, 1 on)");
-    if(qbt_bt_trace_enabled)
-        bt_tty_register_oid(&bt_uptime_oid,"sm8750_bt_uptime_ms",CTLTYPE_QUAD,bt_uptime_sysctl,"Q","BT observation monotonic milliseconds");
-    if(qbt_bt_wait_baseline)
-        bt_tty_register_oid(&bt_baseline_oid, "sm8750_bt_reset_baseline", CTLTYPE_INT|CTLFLAG_WR, bt_baseline_sysctl, "I",
-                            "Release the BT diagnostic startup gate after the host saves its baseline");
     bt_sysctls_registered=true;
     BT_LOG("Sm8750Bluetooth: bt-path2: runtime sysctls registered");
     if(start && !bt_tty_make_node()) {

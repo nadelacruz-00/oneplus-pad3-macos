@@ -3,7 +3,6 @@
 #include "ThermalEnvelope.h"
 
 #include <chrono>
-#include <cmath>
 #include <initializer_list>
 #include <cstdint>
 #include <cstdio>
@@ -46,297 +45,295 @@ scmi::Domain makeDomain(const uint32_t (&table)[16])
     return d;
 }
 
-void testUncappedBelow80C()
-{
-    const scmi::Domain perf = makeDomain(kPerfOpps);
-    const scmi::Domain prime = makeDomain(kPrimeOpps);
-    DomainEnvelope env;
+// What erhai_gpu_levels_khz returns for this board's bin 2, and with the top at 342 MHz (no ACD).
+constexpr uint32_t kBin2[14] = {160000, 222000, 342000, 389000, 443000, 525000, 607000,
+                                660000, 734000, 832000, 900000, 967000, 1050000, 1100000};
+constexpr unsigned kBin2NoAcd = 3;
 
-    for (int t = -200; t < 800; t += 5) {
-        env.update(t);
-        CHECK(env.stage == Stage::Nominal);
-        CHECK(!env.hardClamp);
-        CHECK(env.ceilingPermille == 1000u);
-        CHECK(env.ceilingLevel(perf) == 15u);
-        CHECK(env.ceilingLevel(prime) == 15u);
-        CHECK(perf.levels[env.ceilingLevel(perf)].khz == 3532800u);
-        CHECK(prime.levels[env.ceilingLevel(prime)].khz == 4320000u);
-        CHECK(iopmThermalWarningLevel(env.stage) == 0u);
-        CHECK(cpuSpeedLimitPercent(env.ceilingPermille, prime.levels[0].khz, prime.levels[15].khz) == 100u);
-    }
+// Zones with this board's level counts: 16 CPU levels per cluster, 14 GPU levels.
+Zones boardZones()
+{
+    Zones z;
+    z.setMaxState(kCpu0, 15);
+    z.setMaxState(kCpu1, 15);
+    z.setMaxState(kGpu, 13);
+    return z;
 }
 
-void testProportionalMonotonicityAndHysteresis()
+// Every passive zone of a CPU cluster at one temperature.
+void sampleCluster(Zones &z, unsigned cluster, int milliC, uint64_t ms)
 {
-    const scmi::Domain perf = makeDomain(kPerfOpps);
-    const scmi::Domain prime = makeDomain(kPrimeOpps);
-    DomainEnvelope env;
-
-    uint32_t prevPermille = 1000u;
-    unsigned prevPrimeLevel = 15u;
-    Stage prevStage = Stage::Nominal;
-
-    EnvelopeConfig staticCfg{};
-    staticCfg.coolDecayDiv = 1;
-    staticCfg.releaseHoldTicks = 0;
-    staticCfg.maxUpSlewPermille = 1000;
-
-    // Heating sweep from 25.0 C to 106.0 C: monotonic non-increasing ceiling, exact 4-stage thresholds.
-    for (int t = 250; t <= 1060; t += 5) {
-        env.update(t);
-        const unsigned primeLevel = env.ceilingLevel(prime);
-        CHECK(static_cast<uint8_t>(env.stage) >= static_cast<uint8_t>(prevStage));
-        CHECK(env.ceilingPermille <= prevPermille);
-        CHECK(primeLevel <= prevPrimeLevel);
-
-        if (t < 800) {
-            CHECK(env.stage == Stage::Nominal && env.ceilingPermille == 1000u);
-        } else if (t < 880) {
-            CHECK(env.stage == Stage::Fair);
-            CHECK(env.ceilingPermille >= 850u && env.ceilingPermille <= 880u);
-            // Steps down top 2 OPPs on Prime (<= 3.80 GHz).
-            CHECK(prime.levels[primeLevel].khz <= 3801600u && prime.levels[primeLevel].khz >= 3532800u);
-        } else if (t < 950) {
-            CHECK(env.stage == Stage::Serious);
-            CHECK(env.ceilingPermille >= 700u && env.ceilingPermille <= 750u);
-            CHECK(prime.levels[primeLevel].khz <= 3321600u && prime.levels[primeLevel].khz >= 2841600u);
-        } else if (t < 1020) {
-            CHECK(env.stage == Stage::Critical && !env.hardClamp);
-            CHECK(env.ceilingPermille >= 350u && env.ceilingPermille <= 500u);
-        } else {
-            CHECK(env.stage == Stage::Critical && env.hardClamp);
-            CHECK(env.ceilingPermille == 0u);
-            CHECK(primeLevel == 0u && env.ceilingLevel(perf) == 0u);
-        }
-
-        prevStage = env.stage;
-        prevPermille = env.ceilingPermille;
-        prevPrimeLevel = primeLevel;
-    }
-
-    // Static cooling sweep: verify hysteresis bands at 102->99 C, 95->91.5 C, 88->85 C, and 80->77 C.
-    env.update(995, staticCfg);
-    CHECK(env.stage == Stage::Critical && env.hardClamp && env.ceilingPermille == 0u);
-    env.update(989, staticCfg);
-    CHECK(env.stage == Stage::Critical && !env.hardClamp && env.ceilingPermille > 0u);
-
-    env.update(920, staticCfg);
-    CHECK(env.stage == Stage::Critical);
-    env.update(914, staticCfg);
-    CHECK(env.stage == Stage::Serious);
-
-    env.update(855, staticCfg);
-    CHECK(env.stage == Stage::Serious);
-    env.update(849, staticCfg);
-    CHECK(env.stage == Stage::Fair);
-
-    env.update(775, staticCfg);
-    CHECK(env.stage == Stage::Fair);
-    env.update(769, staticCfg);
-    CHECK(env.stage == Stage::Nominal && env.ceilingPermille == 1000u && env.ceilingLevel(prime) == 15u);
-
-    // Anti-chatter test: +/- 1.5 C (+/- 15 dC) ripple around EVERY center temperature 70.0..105.0 C
-    // must settle in 1 cycle and produce ZERO stage or OPP oscillation over 40 cycles.
-    for (int center = 700; center <= 1050; center += 5) {
-        for (int damped = 0; damped < 2; ++damped) {
-            const EnvelopeConfig &cfg = damped ? EnvelopeConfig{} : staticCfg;
-            DomainEnvelope rippleEnv;
-            rippleEnv.update(center - 15, cfg);
-            rippleEnv.update(center + 15, cfg);
-            rippleEnv.update(center - 15, cfg);
-            const Stage settledStage = rippleEnv.stage;
-            const uint32_t settledPermille = rippleEnv.ceilingPermille;
-            const unsigned settledLevel = rippleEnv.ceilingLevel(prime);
-
-            for (int cycle = 0; cycle < 40; ++cycle) {
-                rippleEnv.update(center + 15, cfg);
-                CHECK(rippleEnv.stage == settledStage);
-                CHECK(rippleEnv.ceilingPermille == settledPermille);
-                CHECK(rippleEnv.ceilingLevel(prime) == settledLevel);
-
-                rippleEnv.update(center - 15, cfg);
-                CHECK(rippleEnv.stage == settledStage);
-                CHECK(rippleEnv.ceilingPermille == settledPermille);
-                CHECK(rippleEnv.ceilingLevel(prime) == settledLevel);
-            }
-        }
-    }
+    for (unsigned s = 1; s <= erhai::tsens[cluster].passiveLast; ++s) z.sample(z.tsens[cluster][s], milliC, ms);
 }
 
-void testDynamicSiliconHotspotDampingAndRecovery()
+void testCpuFullSpeedBelowPassiveTrip()
 {
     const scmi::Domain prime = makeDomain(kPrimeOpps);
-    DomainEnvelope env;
-
-    // Calibrated from hardware telemetry on SM8750 Oryon under 8-thread compute load:
-    //   100% OPP (4.32 GHz) -> ~103.5 C within one 100 ms tick;
-    //   24-36% OPP (1.02-1.55 GHz) -> ~72.9 C within one 100 ms tick;
-    //   73% OPP (~3.07 GHz) -> ~91.0 C steady state.
-    auto junctionTempDeciC = [&](uint32_t permille) -> int {
-        const double eff = (permille == 0u) ? 0.236 : (static_cast<double>(permille) / 1000.0);
-        return 685 + static_cast<int>(std::lround(355.0 * std::pow(eff, 2.25)));
-    };
-
-    Stage prevStage = env.stage;
-    unsigned transitions = 0;
-    for (unsigned tick = 0; tick < 200; ++tick) {
-        const int tj = junctionTempDeciC(env.ceilingPermille);
-        env.update(tj);
-        if (env.stage != prevStage) {
-            // Must never bang-bang jump directly from Stage 3 Critical to Stage 0 Nominal!
-            CHECK(!(prevStage == Stage::Critical && env.stage == Stage::Nominal));
-            ++transitions;
-            prevStage = env.stage;
-        }
-        if (tick == 0) {
-            // Instant 1-tick protective clamp when bursting past 102 C at 4.32 GHz.
-            CHECK(env.stage == Stage::Critical && env.hardClamp && env.ceilingPermille == 0u);
-        }
-        if (tick >= 25) {
-            // Settled steady-state equilibrium: Stage 2 Serious (~71-75% OPP, < 93.0 C), zero oscillation!
-            CHECK(env.stage == Stage::Serious);
-            CHECK(env.ceilingPermille >= 700u && env.ceilingPermille <= 750u);
-            CHECK(tj < 935);
-        }
-    }
-    // Settles into steady-state equilibrium within < 2.0 s with <= 4 total damped transitions and zero steady-state chatter.
-    CHECK(transitions >= 2u && transitions <= 4u);
-
-    // Post-load cooldown to 45.0 C idle: monotonic single-stage step-down 2 -> 1 -> 0 back to 100% OPP.
-    unsigned recoverTicks = 0;
-    while (env.stage != Stage::Nominal || env.ceilingPermille < 1000u) {
-        const Stage before = env.stage;
-        env.update(450);
-        CHECK(static_cast<int>(before) - static_cast<int>(env.stage) <= 1);
-        CHECK(static_cast<int>(env.stage) <= static_cast<int>(before));
-        ++recoverTicks;
-        CHECK(recoverTicks <= 30u);
-    }
-    CHECK(env.stage == Stage::Nominal && env.ceilingPermille == 1000u && env.ceilingLevel(prime) == 15u);
+    Zones z = boardZones();
+    uint64_t ms = 0;
+    // Ten minutes from 25 C up to 117.9 C, then ten at 100 C, sampled every 100 ms as the driver does.
+    for (int t = 25000; t <= 117900; t += 10, ms += 100) sampleCluster(z, 1, t, ms);
+    for (unsigned i = 0; i < 6000; ++i, ms += 100) sampleCluster(z, 1, 100000, ms);
+    CHECK(z.cdev[kCpu1].state == 0 && z.cdev[kCpu0].state == 0);
+    CHECK(prime.levels[cpuCeilingLevel(prime, z.cdev[kCpu1].state)].khz == 4320000u);
+    CHECK(z.stage() == Stage::Nominal);
+    CHECK(iopmThermalWarningLevel(z.stage()) == 0u);
+    CHECK(cpuSpeedLimitPercent(prime.levels[15].khz, prime.levels[15].khz) == 100u);
 }
 
-void testSystemStageAndIopmBridgeMappings()
+void testCpuStepsAtPassiveTrip()
 {
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, Stage::Nominal, 0) == Stage::Nominal);
-    CHECK(combineSystemStage(Stage::Fair, Stage::Nominal, Stage::Nominal, 0) == Stage::Fair);
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Serious, Stage::Nominal, 0) == Stage::Serious);
-    CHECK(combineSystemStage(Stage::Critical, Stage::Fair, Stage::Nominal, 0) == Stage::Critical);
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, Stage::Serious, 0) == Stage::Serious);
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, Stage::Nominal, 1) == Stage::Fair);
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, Stage::Nominal, 2) == Stage::Serious);
-    CHECK(combineSystemStage(Stage::Critical, Stage::Nominal, Stage::Serious, 2) == Stage::Critical);
+    Zones z = boardZones();
+    Zone &zone = z.tsens[0][3];
+    uint64_t ms = 0;
+    for (; ms < 1000; ms += 100) z.sample(zone, 117000, ms);
+    CHECK(z.cdev[kCpu0].state == 0);
+    // Crossing 118 C is the sensor's threshold interrupt: one step at once.
+    int t = 118000;
+    CHECK(z.sample(zone, t, ms) && z.cdev[kCpu0].state == 1);
+    // Still rising: a step at every 250 ms of passive polling (sampled by the 100 ms poll), none in between.
+    const uint64_t start = ms;
+    unsigned steps = 1;
+    for (ms += 100; ms <= start + 2000; ms += 100) {
+        t += 50;
+        const bool evaluated = z.sample(zone, t, ms);
+        if (evaluated) ++steps;
+        CHECK(z.cdev[kCpu0].state == steps);
+    }
+    CHECK(steps == 1 + 8);   // 2 s of polling at 250 ms
+    CHECK(z.cdev[kCpu1].state == 0 && z.cdev[kGpu].state == 0);
+    CHECK(z.stage() == Stage::Fair);
+    // A steady temperature above the trip holds the state.
+    for (unsigned i = 0; i < 50; ++i, ms += 100) z.sample(zone, t, ms);
+    CHECK(z.cdev[kCpu0].state == steps);
+    // Cooling inside the hysteresis band (110-118 C): a step back up at every poll, never past the first state.
+    unsigned prev = steps;
+    for (t = 117000; t >= 110500; t -= 100, ms += 100) {
+        z.sample(zone, t, ms);
+        CHECK(z.cdev[kCpu0].state <= prev && prev - z.cdev[kCpu0].state <= 1 && z.cdev[kCpu0].state >= 1);
+        prev = z.cdev[kCpu0].state;
+    }
+    CHECK(prev == 1);
+    // Below 110 C and falling: the trip is left and the cluster runs at its fastest level.
+    z.sample(zone, 109900, ms);
+    CHECK(z.cdev[kCpu0].state == 0 && z.stage() == Stage::Nominal);
+    // Within the band again, below the trip: nothing happens until 118 C.
+    for (unsigned i = 0; i < 50; ++i, ms += 100) z.sample(zone, 115000 + int(i), ms);
+    CHECK(z.cdev[kCpu0].state == 0);
+}
+
+void testCpuZonesShareTheCluster()
+{
+    Zones z = boardZones();
+    uint64_t ms = 0;
+    z.sample(z.tsens[1][1], 119000, ms);
+    z.sample(z.tsens[1][2], 118000, ms);
+    // Each zone steps from the cluster's current state (step_wise reads the cooling device's state).
+    CHECK(z.cdev[kCpu1].state == 2);
+    ms += 300;
+    z.sample(z.tsens[1][1], 119500, ms);
+    CHECK(z.cdev[kCpu1].state == 3);
+    // One zone leaves its trip; the cluster keeps the deepest state another zone holds.
+    z.sample(z.tsens[1][2], 109000, ms);
+    CHECK(z.cdev[kCpu1].state == 3);
+    // The slowest level with a passive trip still reached is the end of the hardware's steps.
+    for (unsigned i = 0; i < 100; ++i) {
+        ms += 300;
+        z.sample(z.tsens[1][1], 120000 + int(i), ms);
+    }
+    CHECK(z.cdev[kCpu1].state == 15 && z.cdev[kCpu0].state == 0);
+    const scmi::Domain prime = makeDomain(kPrimeOpps);
+    CHECK(cpuCeilingLevel(prime, z.cdev[kCpu1].state) == 0u);
+    CHECK(cpuSpeedLimitPercent(prime.levels[0].khz, prime.levels[15].khz) == 24u);
+    CHECK(z.stage() == Stage::Serious);   // also the 120 C hot trip
+}
+
+void testGpuStepsAtPassiveTrip()
+{
+    Zones z = boardZones();
+    Zone &zone = z.tsens[2][4];
+    uint64_t ms = 0;
+    for (; ms < 600000; ms += 100) z.sample(zone, 104900, ms);
+    CHECK(z.cdev[kGpu].state == 0 && gpuCeilingKhz(kBin2, 14, 0) == 0);
+    // At 105 C and rising: a level at every TSENS read (the stock 4 ms period is shorter than the read).
+    int t = 105000;
+    for (unsigned i = 1; i <= 5; ++i, ms += 100, t += 100) {
+        z.sample(zone, t, ms);
+        CHECK(z.cdev[kGpu].state == i);
+    }
+    CHECK(gpuCeilingKhz(kBin2, 14, 1) == 1050000u && gpuCeilingKhz(kBin2, 14, 5) == 734000u && gpuCeilingKhz(kBin2, 14, 13) == 160000u);
+    CHECK(z.cdev[kCpu0].state == 0 && z.cdev[kCpu1].state == 0);
+    // A sensor without a reading leaves the zone as it is.
+    const unsigned held = z.cdev[kGpu].state;
+    CHECK(held == 5);
+    // Dropping inside the band (100-105 C): back up a level per read, not past the first.
+    for (t = 104000; t >= 100500; t -= 500, ms += 100) z.sample(zone, t, ms);
+    CHECK(z.cdev[kGpu].state == 1);
+    z.sample(zone, 99900, ms);
+    CHECK(z.cdev[kGpu].state == 0 && z.stage() == Stage::Nominal);
+    // The GPU zones carry no hot trip; the CPU's 105 C does nothing.
+    sampleCluster(z, 0, 110000, ms);
+    CHECK(z.cdev[kCpu0].state == 0);
+}
+
+void testGpuLevels()
+{
+    CHECK(gpuCeilingKhz(kBin2, kBin2NoAcd, 1) == 222000u && gpuCeilingKhz(kBin2, kBin2NoAcd, 2) == 160000u);
+    CHECK(gpuCeilingKhz(kBin2, kBin2NoAcd, 9) == 160000u && gpuCeilingKhz(kBin2, 0, 3) == 0);
+    Zones z = boardZones();
+    for (unsigned i = 0; i < 20; ++i) z.sample(z.tsens[2][1], 106000 + int(i), 100 * i);
+    CHECK(z.cdev[kGpu].state == 13);
+    z.setMaxState(kGpu, kBin2NoAcd - 1);
+    CHECK(z.cdev[kGpu].state == 2);
+}
+
+void testXoTrips()
+{
+    Zones z = boardZones();
+    uint64_t ms = 0;
+    // The XO thermistor is read every second.
+    for (; ms < 60000; ms += 1000) z.sample(z.xo, 87900, ms);
+    CHECK(z.cdev[kCpu0].state == 0 && z.cdev[kGpu].state == 0);
+    z.sample(z.xo, 88000, ms);
+    // 88 C: both clusters a level down, the GPU to at least cooling state 5 (734 MHz on this bin).
+    CHECK(z.cdev[kCpu0].state == 1 && z.cdev[kCpu1].state == 1 && z.cdev[kGpu].state == 5);
+    CHECK(gpuCeilingKhz(kBin2, 14, z.cdev[kGpu].state) == 734000u);
+    // Rising: the next step comes with the 5 s passive poll.
+    int t = 88000;
+    for (unsigned i = 0; i < 4; ++i) {
+        ms += 1000;
+        z.sample(z.xo, t += 100, ms);
+        CHECK(z.cdev[kCpu0].state == 1);
+    }
+    ms += 1000;
+    z.sample(z.xo, t += 100, ms);
+    CHECK(z.cdev[kCpu0].state == 2 && z.cdev[kCpu1].state == 2 && z.cdev[kGpu].state == 6);
+    // 90 C is a crossing: evaluated at once, both trips step from the same state.
+    ms += 1000;
+    z.sample(z.xo, 90000, ms);
+    CHECK(z.cdev[kCpu0].state == 3 && z.cdev[kGpu].state == 7);
+    CHECK(z.stage() == Stage::Fair);
+    ms += 1000;
+    z.sample(z.xo, 100000, ms);
+    CHECK(z.stage() == Stage::Serious);
+    // Below 80 C and falling: both trips are left (88 - 8, 90 - 10).
+    ms += 1000;
+    z.sample(z.xo, 80000, ms);
+    CHECK(z.cdev[kCpu0].state >= 1);
+    ms += 1000;
+    z.sample(z.xo, 79900, ms);
+    CHECK(z.cdev[kCpu0].state == 0 && z.cdev[kCpu1].state == 0 && z.cdev[kGpu].state == 0);
+    CHECK(z.stage() == Stage::Nominal);
+}
+
+void testHotTripsReport()
+{
+    Zones z = boardZones();
+    z.sample(z.tsens[3][2], 119900, 0);
+    CHECK(z.stage() == Stage::Nominal);
+    z.sample(z.tsens[3][2], 120000, 100);
+    CHECK(z.stage() == Stage::Serious && z.cdev[kCpu0].state == 0);
+    z.sample(z.tsens[3][2], 115100, 200);
+    CHECK(z.stage() == Stage::Serious);
+    z.sample(z.tsens[3][2], 114900, 300);
+    CHECK(z.stage() == Stage::Nominal);
 
     CHECK(iopmThermalWarningLevel(Stage::Nominal) == 0u);
-    CHECK(iopmThermalWarningLevel(Stage::Fair) == 5u);
-    CHECK(iopmThermalWarningLevel(Stage::Serious) == 5u);
+    CHECK(iopmThermalWarningLevel(Stage::Fair) == 5u && iopmThermalWarningLevel(Stage::Serious) == 5u);
     CHECK(iopmThermalWarningLevel(Stage::Critical) == 10u);
-    const Stage allStages[] = {Stage::Nominal, Stage::Fair, Stage::Serious, Stage::Critical};
-    for (Stage s : allStages) {
+    // Warning (100) and Trap (110) start ThermalTrap's sleep and screen trap: never sent.
+    for (Stage s : {Stage::Nominal, Stage::Fair, Stage::Serious, Stage::Critical})
         CHECK(iopmThermalWarningLevel(s) < 100u);
-    }
-
-    // Cross-cluster Stage 3 package coupling clamps peer cluster when either CPU cluster reaches Critical.
-    DomainEnvelope c0, c1;
-    c0.update(820);   // Stage 1 Fair (873 permille)
-    c1.update(960);   // Stage 3 Critical (< 500 permille)
-    CHECK(c0.stage == Stage::Fair && c1.stage == Stage::Critical);
-    CHECK(packageCoupledPermille(c0, c1) == c1.ceilingPermille);
-    CHECK(packageCoupledPermille(c1, c0) == c1.ceilingPermille);
-
-    CHECK(cpuSpeedLimitPercent(1000u, 1017600u, 4320000u) == 100u);
-    CHECK(cpuSpeedLimitPercent(880u, 1017600u, 4320000u) == 88u);
-    CHECK(cpuSpeedLimitPercent(750u, 1017600u, 4320000u) == 75u);
-    CHECK(cpuSpeedLimitPercent(500u, 1017600u, 4320000u) == 50u);
-    CHECK(cpuSpeedLimitPercent(0u, 1017600u, 4320000u) == 24u);
 }
 
-GpuScan scanGpu(int hot, bool valid = true)
+// Each branch of Linux's get_target_state (gov_step_wise.c), on a 16-level device.
+void testStepWiseRules()
 {
-    GpuScan scan;
-    for (unsigned s = 1; s <= erhai::tsens[2].passiveLast; ++s)
-        scan.sample(s == 1 ? hot : 250, s != 1 || valid);
-    return scan;
+    Instance fresh, lowered;
+    lowered.lower = 5;
+    CHECK(stepWiseTarget(fresh, 0, 15, Trend::raising, true) == 1);
+    CHECK(stepWiseTarget(fresh, 0, 15, Trend::stable, true) == 1);
+    CHECK(stepWiseTarget(lowered, 0, 15, Trend::raising, true) == 5);
+    CHECK(stepWiseTarget(fresh, 15, 15, Trend::raising, true) == 15);
+    CHECK(stepWiseTarget(fresh, 3, 15, Trend::raising, false) == kNoTarget);
+    Instance on;
+    on.initialized = true;
+    on.target = 4;
+    CHECK(stepWiseTarget(on, 4, 15, Trend::raising, true) == 5);
+    CHECK(stepWiseTarget(on, 15, 15, Trend::raising, true) == 15);
+    CHECK(stepWiseTarget(on, 4, 15, Trend::dropping, true) == 3);
+    CHECK(stepWiseTarget(on, 1, 15, Trend::dropping, true) == 1);
+    CHECK(stepWiseTarget(on, 0, 15, Trend::dropping, true) == 1);
+    CHECK(stepWiseTarget(on, 7, 15, Trend::stable, true) == 4);
+    CHECK(stepWiseTarget(on, 4, 15, Trend::dropping, false) == kNoTarget);
+    CHECK(stepWiseTarget(on, 4, 15, Trend::raising, false) == 4);
+    CHECK(stepWiseTarget(on, 4, 15, Trend::stable, false) == 4);
+    lowered.initialized = true;
+    CHECK(stepWiseTarget(lowered, 6, 15, Trend::dropping, true) == 6);
+    CHECK(stepWiseTarget(lowered, 9, 15, Trend::dropping, true) == 8);
+    // A lower bound past the device's levels is its last level.
+    CHECK(stepWiseTarget(lowered, 0, 2, Trend::raising, true) == 2);
+    CHECK(stepWiseTarget(fresh, 0, 0, Trend::raising, true) == 0);
 }
 
-void testGpuPowerBudget()
+// The zones and their bindings, as the trees describe them.
+void testZoneBindings()
 {
-    GpuEnvelope gpu;
-    const unsigned top = 1100;  // Sample selected bin, in MHz.
-    unsigned previous = top * 1000;
-    for (int t = 250; t <= erhai::gpuTrip; ++t) {
-        gpu.update(scanGpu(t));
-        const unsigned cap = gpu.ceilingKhz(top, 0);
-        CHECK((t < 800) == (cap == 0));
-        CHECK(cap <= previous);
-        if (cap) previous = cap;
-        if (t == 800) CHECK(cap == 968000);
-        if (t == 880) CHECK(cap == 825000);
-        if (t == 950) CHECK(cap == 550000);
-        if (t == 1049) CHECK(cap > erhai::lowestGpuKhz);
-        CHECK(gpu.cpuCeiling(1000) == (t >= 950 ? 700u : 1000u));
-    }
-    CHECK(gpu.passiveTrip && gpu.ceilingKhz(top, 0) == 160000);
-    CHECK(gpu.ceilingKhz(0, 1) == 160000 && gpu.pressure() == Stage::Serious);
-    for (const auto &cluster : {makeDomain(kPerfOpps), makeDomain(kPrimeOpps)}) {
-        DomainEnvelope own, peer;
-        own.update(700);
-        peer.update(700);
-        const unsigned coupled = gpu.cpuCeiling(packageCoupledPermille(own, peer));
-        CHECK(cluster.levels[ceilingLevelForPermille(cluster, coupled)].khz <=
-              cluster.levels[cluster.count - 1].khz * 7u / 10u);
-        CHECK(ceilingLevelForPermille(cluster, coupled, 2) == 0);
-        own.update(970);
-        CHECK(gpu.cpuCeiling(packageCoupledPermille(own, peer)) == own.ceilingPermille);
-        CHECK(gpu.cpuCeiling(packageCoupledPermille(peer, own)) == own.ceilingPermille);
-        own.update(1020);
-        CHECK(gpu.cpuCeiling(packageCoupledPermille(peer, own)) == 0);
-    }
-
-    for (int i = 0; i < 100; ++i) gpu.update(scanGpu(1000));
-    CHECK(gpu.passiveTrip && gpu.ceilingKhz(top, 0) == 160000);
-    for (int i = 0; i < 100; ++i) gpu.update(scanGpu(999));
-    CHECK(!gpu.passiveTrip && !gpu.domain.hardClamp && gpu.ceilingKhz(top, 0) > 160000);
-    for (const auto boundary : {915, 850, 770}) {
-        const auto held = gpu.domain.stage;
-        for (int i = 0; i < 100; ++i) gpu.update(scanGpu(boundary));
-        CHECK(gpu.domain.stage == held);
-        for (int i = 0; i < 100; ++i) gpu.update(scanGpu(boundary - 1));
-        CHECK(unsigned(gpu.domain.stage) + 1 == unsigned(held));
-    }
-    CHECK(gpu.cpuCeiling(1000) == 1000 && gpu.ceilingKhz(top, 0) == 0);
-    CHECK(gpu.ceilingKhz(top, 1) == erhai::xoGpuKhz);
-    gpu.update(scanGpu(880));
-    CHECK(gpu.ceilingKhz(top, 1) == erhai::xoGpuKhz);
-    CHECK(gpu.ceilingKhz(900, 1) == 675000);
+    const Zones z;
+    CHECK(z.tsens[0][0].hasHot && !z.tsens[0][0].passiveCount);        // aoss0
+    CHECK(z.tsens[0][1].passiveCount == 1 && z.tsens[0][1].instances[0][0].cdev == kCpu0);
+    CHECK(z.tsens[0][12].passiveCount == 1 && z.tsens[0][12].hasHot);
+    CHECK(z.tsens[0][12].instances[0][1].cdev == kCdevs);
+    CHECK(z.tsens[0][13].hasHot && !z.tsens[0][13].passiveCount);      // cpuss-0-0
+    CHECK(z.tsens[1][1].passiveCount == 1 && z.tsens[1][1].instances[0][0].cdev == kCpu1);
+    CHECK(z.tsens[1][4].passiveCount == 1 && z.tsens[1][5].passiveCount == 0);
+    CHECK(z.tsens[0][1].passive[0].milliC == 118000 && z.tsens[0][1].passive[0].hystMilliC == 8000);
+    CHECK(z.tsens[0][1].pollMs == 250 && z.tsens[1][4].pollMs == 250);
+    CHECK(!z.tsens[2][1].hasHot && !z.tsens[2][8].hasHot);              // gpuss0, gpuss7
+    CHECK(z.tsens[2][1].instances[0][0].cdev == kGpu && z.tsens[2][8].instances[0][0].cdev == kGpu);
+    CHECK(z.tsens[2][1].passive[0].milliC == 105000 && z.tsens[2][1].passive[0].hystMilliC == 5000);
+    CHECK(z.tsens[2][9].hasHot && !z.tsens[2][9].passiveCount);         // modem0
+    CHECK(z.tsens[3][8].hasHot && !z.tsens[3][8].passiveCount);
+    CHECK(z.tsens[0][1].hot.milliC == 120000 && z.tsens[0][1].hot.hystMilliC == 5000);
+    CHECK(z.xo.passiveCount == 2 && z.xo.pollMs == 5000);
+    CHECK(z.xo.instances[0][0].cdev == kCpu0 && z.xo.instances[0][1].cdev == kCpu1);
+    CHECK(z.xo.instances[0][2].cdev == kGpu && z.xo.instances[0][2].lower == 5);
+    CHECK(z.xo.instances[1][2].cdev == kCdevs);
+    CHECK(z.xo.hasHot && z.xo.hot.milliC == 100000 && z.xo.hot.hystMilliC == 0);
 }
 
-void testGpuUnconfirmedSamples()
+// Cooling state n is the n-th level below the top (devfreq and cpufreq cooling).
+void testCoolingStateLevels()
 {
-    GpuEnvelope held;
-    held.update(scanGpu(1050));
-    for (unsigned i = 0; i < gpuConfig().releaseHoldTicks; ++i) held.update(scanGpu(250));
-    CHECK(held.domain.hardClamp && !held.domain.holdTicks);
-    for (int t = 780; t <= 850; ++t) {
-        held.update(scanGpu(t, false));
-        CHECK(held.domain.hardClamp && held.ceilingKhz(1100, 0) == 160000);
-    }
+    const uint32_t bin[14] = {1100000, 1050000, 967000, 900000, 832000, 734000, 660000,
+                              607000, 525000, 443000, 389000, 342000, 222000, 160000};
+    CHECK(gpuCeilingKhz(kBin2, 14, 0) == 0);
+    for (unsigned s = 1; s < 14; ++s) CHECK(gpuCeilingKhz(kBin2, 14, s) == bin[s]);
+    CHECK(gpuCeilingKhz(kBin2, 14, 20) == 160000u);
+    CHECK(gpuCeilingKhz(kBin2 + 1, 13, 0) == 0 && gpuCeilingKhz(kBin2 + 1, 13, 12) == 222000u);
+    CHECK(gpuCeilingKhz(kBin2, 13, 1) == 967000u);
 
-    GpuEnvelope gpu;
-    gpu.update({});
-    CHECK(gpu.ceilingKhz(0, 0) == 160000 && !gpu.passiveTrip);
-    gpu.update(scanGpu(1050, false));  // Stable hot reading with VALID clear.
-    CHECK(gpu.passiveTrip);
-    for (int i = 0; i < 100; ++i) {
-        gpu.update(scanGpu(250, false));
-        gpu.update(scanGpu(-2048));  // Saturated negative reading on the missing hotspot.
-        CHECK(gpu.passiveTrip && gpu.ceilingKhz(1100, 0) == 160000);
-    }
-    for (int i = 0; i < 150; ++i) gpu.update(scanGpu(250));
-    CHECK(!gpu.passiveTrip && gpu.ceilingKhz(1100, 0) == 0);
-    gpu.update(scanGpu(960, false));
-    CHECK(gpu.domain.stage == Stage::Critical && gpu.ceilingKhz(0, 0) == 160000);
-    gpu.update({});
-    CHECK(gpu.ceilingKhz(1100, 0) == 160000 && !gpu.passiveTrip);
+    const scmi::Domain perf = makeDomain(kPerfOpps);
+    CHECK(cpuCeilingLevel(perf, 0) == 15u && cpuCeilingLevel(perf, 1) == 14u);
+    CHECK(cpuCeilingLevel(perf, 15) == 0u && cpuCeilingLevel(perf, 40) == 0u);
+    CHECK(cpuCeilingLevel(scmi::Domain{}, 3) == 0u);
+    CHECK(cpuSpeedLimitPercent(3532800u, 3532800u) == 100u);
+    CHECK(cpuSpeedLimitPercent(perf.levels[14].khz, perf.levels[15].khz) == 94u);
+    CHECK(cpuSpeedLimitPercent(384000u, 3532800u) == 11u);
+    CHECK(cpuSpeedLimitPercent(1u, 3532800u) == 1u && cpuSpeedLimitPercent(5u, 0u) == 100u);
+}
+
+// A zone that has not been read, or a sensor that stops reading, changes nothing.
+void testMissingReadings()
+{
+    Zones z = boardZones();
+    CHECK(z.stage() == Stage::Nominal && !z.tsens[0][1].seen);
+    z.sample(z.tsens[0][1], 119000, 0);
+    CHECK(z.cdev[kCpu0].state == 1);
+    for (uint64_t ms = 100; ms < 10000; ms += 100) z.sample(z.tsens[0][2], 60000, ms);
+    CHECK(z.cdev[kCpu0].state == 1 && z.tsens[0][1].passiveState[0].reached);
+    z.sample(z.tsens[0][1], 119500, 10000);
+    CHECK(z.cdev[kCpu0].state == 2);
 }
 
 void testGpuVoteFailures()
@@ -581,12 +578,17 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
 
 int main()
 {
-    testUncappedBelow80C();
-    testProportionalMonotonicityAndHysteresis();
-    testDynamicSiliconHotspotDampingAndRecovery();
-    testSystemStageAndIopmBridgeMappings();
-    testGpuPowerBudget();
-    testGpuUnconfirmedSamples();
+    testCpuFullSpeedBelowPassiveTrip();
+    testCpuStepsAtPassiveTrip();
+    testCpuZonesShareTheCluster();
+    testGpuStepsAtPassiveTrip();
+    testGpuLevels();
+    testXoTrips();
+    testHotTripsReport();
+    testStepWiseRules();
+    testZoneBindings();
+    testCoolingStateLevels();
+    testMissingReadings();
     testGpuVoteFailures();
     testMultiThreadContinuityAndSubordinateInteractiveFloor();
     testUninterruptedQuantumRise();
@@ -595,6 +597,7 @@ int main()
     registered_callbacks::testUnregister(true);
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
     registered_callbacks::testOldDispatchAfterRestart();
+    registered_callbacks::testInputBoost();
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     return 0;

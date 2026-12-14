@@ -120,7 +120,13 @@ class ReadSleepForensicsTest(unittest.TestCase):
         self.assertEqual(info1["wake_irq"], 0)
         self.assertEqual(info1["wake_reason_name"], "timer")
         self.assertTrue(info1["cxsd_inc"] and info1["ddr_inc"] and info1["exited"])
-        self.assertFalse(info1["aosd_inc"])
+        self.assertFalse(info1["aosd_inc"] or info1["came_back"])
+
+        # Bit 5: the loop came back from its first idle (a suspend that reset before it never did).
+        back = bytearray(0x80)
+        struct.pack_into("<HHHBB", back, 0x68, 20, 2, 0, 0, 0x10 | 0x20 | 0x01)
+        info_back = MOD.decode_sdam2(bytes(back), 0x68, 0x48)
+        self.assertEqual((info_back["format_version"], info_back["came_back"], info_back["cxsd_inc"]), (1, True, True))
 
         # The reset cause in the wake reason's high half leaves the forensics as they were.
         buf[0x6e] |= 0x70

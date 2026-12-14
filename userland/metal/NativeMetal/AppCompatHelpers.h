@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026, Leo Zhang.
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 223b22cc (tooling/metal/turnip-a830/frontend/{0016,0019})
-// Pure-C++ helpers for app image classification (MTLGPUFamilyMac2) and 0xCAFEBABE fat metallib AIR slice lookup.
+// 0xCAFEBABE fat metallib AIR slice lookup.
 #pragma once
 
 #include <stddef.h>
@@ -28,23 +28,6 @@ static inline uint32_t nbLe32(const uint8_t *p)
 static inline uint64_t nbLe64(const uint8_t *p)
 {
     return static_cast<uint64_t>(nbLe32(p)) | (static_cast<uint64_t>(nbLe32(p + 4)) << 32);
-}
-
-// App's own image: outside system paths (/System, /usr except /usr/local, /bin, /sbin, /Library/Apple) and plugin paths.
-static inline bool nbIsAppImagePath(const char *path)
-{
-    if (!path || path[0] != '/')
-        return false;
-    if (strncmp(path, "/usr/local/", 11) == 0)
-        return true;
-    static const char *const kSystemPrefixes[] = {
-        "/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/", "/private/var/ngpu/", "/var/ngpu/",
-    };
-    for (const char *prefix : kSystemPrefixes) {
-        if (strncmp(path, prefix, strlen(prefix)) == 0)
-            return false;
-    }
-    return true;
 }
 
 enum class NbFatStatus {

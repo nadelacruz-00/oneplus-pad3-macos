@@ -5,7 +5,7 @@
 #include <map>
 #include <utility>
 
-using namespace pianodpu::scale;
+using namespace sm8750dpu::scale;
 
 struct Hw {
     std::map<unsigned long long, unsigned> r;

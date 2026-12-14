@@ -10,13 +10,9 @@ static bool hostWaitRegister (unsigned offset, uint32_t mask, uint32_t value, un
   clock_interval_to_deadline (timeoutMs, kMillisecondScale, &deadline);
   do {
     if ((read32 (gHost.hc, offset) & mask) == value) return true;
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
     // Early boot has no scheduler wakeup guarantee for IODelay.
 #if defined(__aarch64__)
     __asm__ volatile ("yield");
-#endif
-#else
-    IODelay (10);
 #endif
   } while (mach_absolute_time () < deadline);
   return false;
@@ -59,7 +55,6 @@ static bool hostStopQueue (const char **why)
 // The request list's physical address: its own page when the port gave it one (RootTransportLayout.h), else region A's offset 0.
 static uint64_t gUtrlPhys = 0;
 
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
 // UniXNU-piano: DME_HIBERNATE_ENTER (0x17, RootPower.h's system sleep) completes as DME_HIBERNATE_EXIT (0x18) does, with UHES (IS
 // bit 6) where the exit has UHXS (bit 5), and the same HCS.UPMCRS = PWR_LOCAL check; 0x18 and DME_GET (0x01) are unchanged.
 static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **why, uint32_t *result = nullptr)
@@ -123,11 +118,9 @@ static bool hostWakeLink (const char **why)
   }
   return true;
 }
-#endif
 
 static bool hostStartQueue (const char **why)
 {
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
   if (!hostWakeLink (why)) return false;
   // Single-slot polling must not inherit firmware's completion aggregation policy.
   gRootDiagnostic.iacrBefore = read32 (gHost.hc, 0x4c);
@@ -138,7 +131,6 @@ static bool hostStartQueue (const char **why)
     *why = "interrupt aggregation disable";
     return false;
   }
-#endif
   const uint64_t list = gUtrlPhys ? gUtrlPhys : gHost.phys;
   hostWrite (0x50, static_cast<uint32_t> (list));
   hostWrite (0x54, static_cast<uint32_t> (list >> 32));

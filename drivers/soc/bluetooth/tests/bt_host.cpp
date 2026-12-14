@@ -5,7 +5,7 @@
 //               window; the SMMU stream scan), the decoders (RCG and DFS rates, FIFO geometry, serial clock), the clock plan for
 //               115200 and 3.2 Mbit/s on both QUP generations, the UART set-up plan, FIFO word packing and the RX status decode
 //   HciH4.h     the encoder and the byte-stream decoder (split packets, IBS bytes between packets, resynchronisation, oversized);
-//               the LE event mask patcher (bluetoothd's own command order, split at every offset, look-alike ACL payload, switch)
+//               the LE event mask patcher (bluetoothd's own command order, split at every offset, look-alike ACL payload)
 //   QcaCodec.h  the commands' bytes, the reply parsers, the file names, the NVM tag patcher and its bounds, the download plan, and
 //               the whole set-up sequence against a simulated controller, with faults (no answer at the new speed, a missing board
 //               NVM, no NVM at all, a hardware error during the download, a failing reset, a malformed version, a stop request)
@@ -98,7 +98,7 @@ static void testSurveyGates()
   CHECK(s.in(kSe6 + kTxFifo, kTxFifoStatus - kTxFifo) == 0);
   CHECK(s.in(kQup2, kQup2Bytes) == 1);
   for (uint32_t off : kSeSurveyOffsets) CHECK(!inFifoWindow(off));
-  // Not wanted (sm8750-bt-se=0): nothing of the SE.
+  // Not wanted: nothing of the SE.
   s.loads.clear();
   se = surveySe(c, false, loader(s));
   CHECK(!se.read && s.in(kSe6, kSe6Bytes) == 0);
@@ -192,6 +192,8 @@ static void testUartPlan()
   const Packing k = uartPacking();
   CHECK(k.cfg0 == 0x4380e && k.cfg1 == 0xc3e0e && k.byteGran == 0);
   UartOptions o;
+  o.baud = kInitBaud;
+  o.hwFlow = true;
   UartPlan p = planUart(o, 0x30090000, 16, kS6Rates, kS6RateCount);
   CHECK(p.ok && p.count > 20);
   auto value = [&](uint32_t off) -> long long {
@@ -303,41 +305,35 @@ static void testLeMask()
 {
   const std::vector<uint8_t> in = leMaskStream();
   // LE event mask normalization inside ErhaiBtHciShim: 0x101f -> 0x185f when bit 0 set, 0x61a7b/0x1002 untouched.
-  for (bool en : {false, true}) {
-    ErhaiBtHciShim shim;
-    shim.resetController();
-    shim.enableLeReadyEvents = en;
-    size_t off = 0;
-    std::vector<uint64_t> froms, tos;
-    while (off < in.size() || shim.txPending()) {
-      const int act = shim.pullFrame([&](uint8_t *dst, size_t max) -> size_t {
-        const size_t rem = in.size() - off;
-        const size_t n = rem < 1 ? rem : 1;
-        const size_t take = n < max ? n : max;
-        if (take) {
-          dst[0] = in[off++];
-        }
-        return take;
-      });
-      if (!act) {
-        if (off >= in.size()) break;
-        continue;
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  size_t off = 0;
+  std::vector<uint64_t> froms, tos;
+  while (off < in.size() || shim.txPending()) {
+    const int act = shim.pullFrame([&](uint8_t *dst, size_t max) -> size_t {
+      const size_t rem = in.size() - off;
+      const size_t n = rem < 1 ? rem : 1;
+      const size_t take = n < max ? n : max;
+      if (take) {
+        dst[0] = in[off++];
       }
-      if (act == 1) {
-        if (shim.sawLeMaskThisFrame) {
-          froms.push_back(shim.lastLeMaskFrom);
-          tos.push_back(shim.lastLeMaskTo);
-        }
-        shim.consumeForwarded();
-      }
+      return take;
+    });
+    if (!act) {
+      if (off >= in.size()) break;
+      continue;
     }
-    CHECK(shim.leMaskCount == 4);
-    if (!en) {
-      CHECK(shim.leMaskPatched == 0 && froms[0] == 0x101f && tos[0] == 0x101f && tos[1] == 0x061a7b);
-    } else {
-      CHECK(shim.leMaskPatched == 2 && tos[0] == 0x185f && tos[1] == 0x061a7b && tos[2] == 0x1002 && tos[3] == 0x185f);
+    if (act == 1) {
+      if (shim.sawLeMaskThisFrame) {
+        froms.push_back(shim.lastLeMaskFrom);
+        tos.push_back(shim.lastLeMaskTo);
+      }
+      shim.consumeForwarded();
     }
   }
+  CHECK(shim.leMaskCount == 4);
+  CHECK(shim.leMaskPatched == 2 && froms[0] == 0x101f && tos[0] == 0x185f);
+  CHECK(tos[1] == 0x061a7b && tos[2] == 0x1002 && tos[3] == 0x185f);
 }
 
 // ------------------------------------------------------------------------------------------------------------ QCA codec
@@ -552,14 +548,13 @@ static void testSetup()
     CHECK(qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm) == kSetupBadReply && r.step == -kStepVersion);
   }
   {
-    Sim s;   // stay at 115200 and stop after the rampatch
+    Sim s;   // stay at 115200: no peripheral frame, the whole rampatch and NVM all the same
     stock(s);
     SetupOptions o;
     o.operBaud = 115200;
-    o.stopAfter = kStepRampatch;
     SetupResult r;
-    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupStopped && r.baud == 115200 && s.periFrames == 0);
-    CHECK(s.segments[Sim::kPatch] == 957 && s.segments[Sim::kNvm] == 0);
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk && r.baud == 115200 && s.periFrames == 0);
+    CHECK(s.segments[Sim::kPatch] == 957 && s.segments[Sim::kNvm] != 0);
   }
   {
     Sim s;   // an NVM larger than the buffer
@@ -600,16 +595,11 @@ static void testSetup()
     CHECK(s.address[0] == 0x56 && s.address[5] == 0x02);
   }
   {
-    Sim s;   // stop after the first reset, and after the address
+    Sim s;   // every step runs: the first reset, and the two after the patch
     stock(s);
-    SetupOptions o;
-    o.stopAfter = kStepReset0;
     SetupResult r;
-    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupStopped && s.log.size() == 1);
-    Sim t;
-    stock(t);
-    o.stopAfter = kStepAddress;
-    CHECK(qcaSetup(simIo(t), o, r, nvm, sizeof nvm) == kSetupStopped && t.resets == 2);
+    CHECK(qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm) == kSetupOk && s.log[0] == "cmd 0c03");
+    CHECK(s.resets == 3 && r.step == kStepLocalVersion);
   }
 }
 

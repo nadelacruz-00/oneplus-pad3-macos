@@ -151,7 +151,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     (void)readSysctlU64("hw.memsize", &_totalMemBytes);
     _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
     _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
-    _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
+    _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Dpu"));
     _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"));
     [self resolveWifiInterfaceName];
 
@@ -185,7 +185,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
 
 - (void)resolveWifiInterfaceName {
     if (_wifiBsdName[0] != '\0') return;
-    static const char *const kWifiServices[2] = { "PianoWifiEthernet", "PianoWifi80211" };
+    static const char *const kWifiServices[2] = { "Sm8750WifiEthernet", "Sm8750Wifi80211" };
     for (size_t i = 0; i < 2 && _wifiBsdName[0] == '\0'; ++i) {
         io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kWifiServices[i]));
         if (!svc) continue;
@@ -577,15 +577,15 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     [self sampleIPv4AddressesInto:&out primaryInterface:primaryIf];
 
     int gpuAvail = 0, gpuUser = 0, gpuIrq = 0;
-    if (readSysctlInt("machdep.piano_gpu_max_available_mhz", &gpuAvail) && gpuAvail > 0) {
+    if (readSysctlInt("machdep.sm8750_gpu_max_available_mhz", &gpuAvail) && gpuAvail > 0) {
         out.gpuValid = YES;
         out.gpuMaxMhz = (uint32_t)gpuAvail;
-        if (readSysctlInt("machdep.piano_gpu_max_mhz", &gpuUser) && gpuUser > 0) {
+        if (readSysctlInt("machdep.sm8750_gpu_max_mhz", &gpuUser) && gpuUser > 0) {
             out.gpuCeilingMhz = (uint32_t)gpuUser;
         } else {
             out.gpuCeilingMhz = out.gpuMaxMhz;
         }
-        if (readSysctlInt("machdep.piano_gpu_irq_active", &gpuIrq)) {
+        if (readSysctlInt("machdep.sm8750_gpu_irq_active", &gpuIrq)) {
             out.gpuIrqActive = (gpuIrq != 0);
         }
     }
@@ -604,11 +604,11 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
         CGDisplayModeRelease(dmode);
     }
     if (!_dpu) {
-        _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
+        _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Dpu"));
     }
     if (_dpu) {
         int64_t dpuHz = 0;
-        if (regReadInt64(_dpu, CFSTR("piano-dpu-refresh-hz"), &dpuHz) && dpuHz > 0) {
+        if (regReadInt64(_dpu, CFSTR("sm8750-dpu-refresh-hz"), &dpuHz) && dpuHz > 0) {
             out.displayValid = YES;
             out.displayRefreshHz = (uint32_t)dpuHz;
         }
@@ -662,10 +662,10 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
     (void)readSysctlStr("kern.osrelease", out.kernelRelease, sizeof(out.kernelRelease));
 
-    io_service_t usbHost = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoUsbHost"));
+    io_service_t usbHost = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750UsbHost"));
     if (usbHost) {
         int64_t step = 0;
-        if (regReadInt64(usbHost, CFSTR("piano-usbhost-last-step"), &step) && step > 0 && step < 256) {
+        if (regReadInt64(usbHost, CFSTR("sm8750-usbhost-last-step"), &step) && step > 0 && step < 256) {
             out.lastResetUsbStep = (uint32_t)step;
         }
         IOObjectRelease(usbHost);

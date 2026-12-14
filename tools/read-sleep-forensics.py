@@ -100,17 +100,18 @@ def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
         raise ValueError(f"SDAM2 image too short ({len(data)} bytes) for offset {poll_offset:#x}")
     raw = data[poll_offset:poll_offset + 8]
     # The wake reason's byte also carries how the last macOS session ended in its high half (board.toml [reset]); the kernel
-    # reports that one, as machdep.piano_last_reset. The forensics are the rest.
+    # reports that one, as machdep.sm8750_last_reset. The forensics are the rest.
     raw_hex = raw.hex()
     reset_cause = raw[6] >> 4
     raw = raw[:6] + bytes([raw[6] & 0x0F]) + raw[7:]
     elapsed_s, poll_count, wake_irq, wake_reason, flags = struct.unpack_from("<HHHBB", raw, 0)
-    if (flags >> 4) == 1:
+    if (flags & 0xD0) == 0x10:  # v1 tag; bit 5: the loop came back from its first idle
         format_version = 1
         cxsd_inc = bool(flags & 0x01)
         ddr_inc = bool(flags & 0x02)
         aosd_inc = bool(flags & 0x04)
         exited = bool(flags & 0x08)
+        came_back = bool(flags & 0x20)
         wake_reason_name = WAKE_REASON_NAMES.get(wake_reason, f"unknown-{wake_reason}")
     else:
         format_version = 0
@@ -118,7 +119,7 @@ def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
         wake_irq = 0
         wake_reason = 0
         wake_reason_name = "none" if raw == b"\x00" * 8 else "legacy"
-        cxsd_inc = ddr_inc = aosd_inc = exited = False
+        cxsd_inc = ddr_inc = aosd_inc = exited = came_back = False
     reboot_reason = data[reboot_offset] if len(data) > reboot_offset else None
     return {
         "poll_offset": poll_offset,
@@ -133,6 +134,7 @@ def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
         "ddr_inc": ddr_inc,
         "aosd_inc": aosd_inc,
         "exited": exited,
+        "came_back": came_back,
         "flags": flags,
         "raw_hex": raw_hex,
         "reboot_reason_offset": reboot_offset,

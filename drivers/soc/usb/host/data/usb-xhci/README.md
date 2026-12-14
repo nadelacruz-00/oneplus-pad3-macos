@@ -1,11 +1,11 @@
 # The AppleUSBXHCI ABI of one kernel collection (data only)
 
-`abi-26C5035r-mac17j.json` is what `PianoXhciHost` (`package/PianoXhciHost`, path **A2** of `docs/drivers/usb-host.md` §5) needs in
+`abi-26C5035r-mac17j.json` is what `Sm8750XhciHost` (`package/Sm8750XhciHost`, path **A2** of `docs/drivers/usb-host.md` §5) needs in
 order to be a direct subclass of the generic Apple xHCI driver of **one** kernel collection: the class's 427 virtual slots with the
 PAC diversity and the symbol each slot must reach, the instance size `0xf88`, synthetic declarations for the private slots, and the
 three slots the subclass implements. It holds **numbers and names only**: no Apple code, no Apple bytes, no Apple field layout.
 Nothing generated from it is committed either — the declaration header `OriginalUsbXhciABI.h` is a build output under
-`out/native-kexts/PianoXhciHost/`.
+`out/native-kexts/Sm8750XhciHost/`.
 
 | Field | Value |
 |---|---|
@@ -31,7 +31,7 @@ constructor passes. The `slots` column with the symbol names is ours, from that 
 
 ## How it is used, and what refuses a change
 
-- `tooling/k27/xhci-abi.py header --out DIR` generates `OriginalUsbXhciABI.h` at build time (`build-native-piano-xhcihost.sh`).
+- `tooling/k27/xhci-abi.py header --out DIR` generates `OriginalUsbXhciABI.h` at build time (`build-native-sm8750-xhcihost.sh`).
 - `xhci-abi.py check-kc KC` refuses a collection whose SHA-256, vtable or instance size is not the recorded one. The build runs it
   against `KC_BASE` **before** compiling, so a new macOS seed stops the A2 build instead of producing a collection that links and
   then traps (the collection builder's own vtable check compares inherited targets only: not diversities, not the slot count, not

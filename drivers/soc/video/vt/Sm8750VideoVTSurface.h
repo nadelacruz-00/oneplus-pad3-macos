@@ -63,31 +63,4 @@ inline bool copyAndPublishSegments(const native::Layout &l,uint64_t length,const
   publisher.finish();
   return true;
 }
-// Native 27.3 external methods, not the similarly numbered trap ABI.
-constexpr uint32_t WriteLock=2, WriteUnlock=3;
-struct WriteRequest { uint32_t id,options,reserved; };
-static_assert(sizeof(WriteRequest)==12,"IOSurface writable request ABI");
-// The 27.3 lookup acquires a handle and a client-buffer reference. Its public
-// framework drops these with trap4 then trap5; method56 then method1 are the
-// equivalent external methods. Closing the user client also stops its task's
-// creator authorization, so it is never a per-picture release operation.
-constexpr uint32_t Invalidate = 56, Release = 1;
-struct Lease {
-  uint32_t id = 0;
-  bool handle = false, buffer = false;
-  bool held() const { return handle || buffer; }
-  bool acquire(uint32_t value) {
-    if (!value || held()) return false;
-    id = value; handle = buffer = true; return true;
-  }
-  template<class Methods> bool dispose(Methods &methods) {
-    // Attempt both even if invalidation fails. Keep failed obligations visible
-    // until the worker's final client close; never overwrite them with a new ID.
-    if (handle && methods.call(Invalidate, id) == 0) handle = false;
-    if (buffer && methods.call(Release, id) == 0) buffer = false;
-    if (!held()) id = 0;
-    return !held();
-  }
-  void closed() { id = 0; handle = buffer = false; }
-};
 } }

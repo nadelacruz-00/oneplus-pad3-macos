@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
-// Native V6 endpoint of the approved UniXNU VT frontend (vt/UPSTREAM).
-// Exclusive stream supporting H.264, HEVC, VP9, and AV1 up to SM8750 Iris hardware limits.
-// validates and enqueues. The worker pumps HFI during asynchronous guest waits;
-// output lookups/maps are scoped to a copy. Synchronous completion stays on the worker.
+// VideoToolbox paravirtual decoder host on the Iris VPU: H.264, HEVC, VP9 and AV1, one stream at a time.
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
-#include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #include <IOKit/IOService.h>
-#include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -19,6 +14,7 @@
 #include "Sm8750VideoHevcRandomAccess.h"
 #include "Sm8750VideoVTEncHost.h"
 #include "Sm8750VideoVTSurface.h"
+#include "Sm8750VideoVTCallerSurface.h"
 #include "../VideoOps.h"
 #include "../VideoSmmu.h"
 #include "../VideoStreamState.h"
@@ -60,12 +56,7 @@ struct Session {
   bool replyHasSurface=false;
   int replyError=0;
   uint8_t replyUuid[16]={};
-  IOUserClient *surfaces=nullptr;
-  OSObject *kernelSurface=nullptr;   // direct IOSurface object fallback when by-ID lookup is refused (no user-client lease)
-  unsigned surfaceOpens=0,surfaceCloses=0,maps=0;
-  sm8750video::vtsurface::Lease surfaceLease;
-  uint32_t writeSurfaceID=0;
-  unsigned surfaceLookups=0,surfaceInvalidates=0,surfaceReleases=0;
+  unsigned surfaceLookups=0,surfaceRefusals=0;
   uint64_t copyFrames=0,copyTotalUs=0,copyMaxUs=0,workerWakeups=0,irqMissed=0;
   Frame frame;
   bool zcReady = false, zcLoggedBound = false, zcDbufPending = false;
@@ -79,10 +70,7 @@ struct Session {
     int slot = -1;
     uint32_t surfaceID = 0;
     uint8_t uuid[16] = {};
-    contract::Surface surface;
-    sm8750video::vtsurface::Lease lease;
-    uint32_t writeSurfaceID = 0;
-    OSObject *kernelSurface = nullptr;
+    sm8750video::vtsurface::Caller surface;   // held from its Dbuf reply until the frame is emitted
   } zcRaw[sm8750video::stream::Raws];
   bool frameDbufSent[sm8750video::stream::Credits] = {};
   uint64_t currentToken=0;
@@ -118,104 +106,17 @@ bool status(Client *c, const Header &h, int error) {
     IOLog("Sm8750VideoVT V5a: reply %c%c%c%c request %llu status %d\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error);
   return send(c,w,b);
 }
-IOService *surfaceRoot() {
-  OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");
-  IOService *root=matching?IOService::waitForMatchingService(matching,1000000000ULL):nullptr;
-  OSSafeReleaseNULL(matching);return root;
-}
-IOReturn surfaceMethod(Session *s,uint32_t selector,uint32_t id,void *output=nullptr,uint32_t *bytes=nullptr) {
-  uint64_t scalar=id;
-  IOExternalMethodArguments a={};a.version=kIOExternalMethodArgumentsCurrentVersion;a.selector=selector;
-  a.scalarInput=&scalar;a.scalarInputCount=1;a.structureOutput=output;a.structureOutputSize=bytes?*bytes:0;
-  IOUserClient2022 *client=OSDynamicCast(IOUserClient2022,s->surfaces);
-  const IOReturn rc=client?client->externalMethod(selector,reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a)):
-    s->surfaces->callExternalMethod(selector,&a);
-  if(bytes)*bytes=uint32_t(a.structureOutputSize);return rc;
-}
-IOReturn surfaceWriteMethod(Session *s,uint32_t selector,uint32_t id,void *output,uint32_t &bytes){
-  const sm8750video::vtsurface::WriteRequest input={id,0,0}; // ordinary writable access
-  IOExternalMethodArguments a={};a.version=kIOExternalMethodArgumentsCurrentVersion;a.selector=selector;
-  a.structureInput=&input;a.structureInputSize=sizeof input;a.structureOutput=output;a.structureOutputSize=bytes;
-  IOUserClient2022 *client=OSDynamicCast(IOUserClient2022,s->surfaces);
-  const IOReturn rc=client?client->externalMethod(selector,reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a)):
-    s->surfaces->callExternalMethod(selector,&a);
-  bytes=uint32_t(a.structureOutputSize);return rc;
-}
-bool unlockSurfaceWriteId(Session *s,uint32_t &writeSurfaceID){
-  if(!writeSurfaceID)return true;
-  const uint32_t id=writeSurfaceID;uint32_t seed=0,bytes=sizeof seed;
-  const IOReturn rc=surfaceWriteMethod(s,sm8750video::vtsurface::WriteUnlock,id,&seed,bytes);
-  // A successful operation released the lock even if its output is malformed.
-  if(!rc)writeSurfaceID=0;
-  if(rc||bytes!=sizeof seed){failure(s,82,rc?int(rc):kBadData);return false;}
-  return true;
-}
-static bool sm8750VtKernelSurface(){
-  static int enabled=-1;
-  if(enabled<0){uint32_t v=3;PE_parse_boot_argn("sm8750-video-vt-borrow",&v,sizeof v);enabled=v!=0;}
-  return enabled!=0;
-}
-// When a sandboxed client's non-global IOSurface refuses by-ID lookup through a
-// separate IOSurfaceRoot client (kIOReturnNotPermitted), take the IOSurface
-// object directly from IOSurfaceRoot's table and validate its fields before
-// writing through its prepared IOMemoryDescriptor's physical segments.
-// Field offsets of the pinned 27.3 IOSurface.kext (kc273-mac17j):
-//   IOSurfaceRoot: +0xd0 IOSurface ** table, +0xd8 uint32 count, +0x140 IOLock *
-//   IOSurface: +0x10 id, +0x30 IOMemoryDescriptor *, +0x80 pixel format, +0x88 alloc offset, +0x90 alloc size, +0x98 plane count,
-//              +0x180 plane records (56 bytes: +0 width, +8 height, +0x18 offset, +0x20 bytes per row)
-static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
-  IOService *root=surfaceRoot();if(!root)return nullptr;
-  const uint8_t *r=reinterpret_cast<const uint8_t *>(root);OSObject *found=nullptr;
-  IOLock *lock=*reinterpret_cast<IOLock *const *>(r+0x140);
-  if(lock){IOLockLock(lock);
-    OSObject *const *table=*reinterpret_cast<OSObject *const *const *>(r+0xd0);const uint32_t count=*reinterpret_cast<const uint32_t *>(r+0xd8);
-    if(table&&id<count){OSObject *o=table[id];const uint8_t *b=reinterpret_cast<const uint8_t *>(o);
-      if(o&&*reinterpret_cast<const uint32_t *>(b+0x10)==id){o->retain();found=o;}}
-    IOLockUnlock(lock);}
-  OSSafeReleaseNULL(root);
-  if(!found)return nullptr;
-  const uint8_t *b=reinterpret_cast<const uint8_t *>(found);
-  v=contract::Surface();v.id=id;v.base=1;v.format=*reinterpret_cast<const uint32_t *>(b+0x80);v.size=*reinterpret_cast<const uint64_t *>(b+0x90);
-  v.planes=*reinterpret_cast<const uint32_t *>(b+0x98);
-  const uint8_t *pl=*reinterpret_cast<const uint8_t *const *>(b+0x180);
-  if(pl&&v.planes==2)for(unsigned i=0;i<2;++i){const uint8_t *q=pl+56*i;
-    v.plane[i]={*reinterpret_cast<const uint64_t *>(q),*reinterpret_cast<const uint64_t *>(q+8),*reinterpret_cast<const uint64_t *>(q+0x18),
-                *reinterpret_cast<const uint64_t *>(q+0x20),0};}
-  return found;
-}
-bool lookupSurfaceInto(Session *s,uint32_t id,contract::Surface &v,sm8750video::vtsurface::Lease &lease,OSObject *&kernelSurface) {
-  constexpr uint32_t bytes=0xc68;
-  if(!id || lease.held() || kernelSurface){failure(s,45,kBadState);return false;}
-  if (!s->surfaces) {
-    IOService *root=surfaceRoot();
-    const IOReturn rc=root?root->newUserClient(s->client->task,s->client->task,0,nullptr,&s->surfaces):kIOReturnNotFound;
-    OSSafeReleaseNULL(root);
-    if(s->surfaces)++s->surfaceOpens;
-    IOLog("Sm8750VideoVT V5a: IOSurfaceRoot type0 pid %d status %08x client %u\n",s->client->pid,rc,unsigned(s->surfaces!=nullptr));
-    if(rc || !s->surfaces){failure(s,40,int(rc));return false;}
+// The surface the client named in a Dbuf reply, as the client itself may see it.
+bool lookupSurface(Session *s,uint32_t id,sm8750video::vtsurface::Caller &c){
+  if(!sm8750video::vtsurface::resolve(s->client->task,id,c)){
+    if(!s->surfaceRefusals++)IOLog("Sm8750VideoVT: surface %u refused to pid %d session %u\n",id,s->client->pid,s->native);
+    failure(s,42,kBadData);return false;
   }
-  uint8_t *result=static_cast<uint8_t *>(IOMallocZero(bytes));if(!result){failure(s,41,kNoMemory);return false;}
-  uint32_t resultBytes=bytes;
-  IOReturn rc=surfaceMethod(s,4,id,result,&resultBytes);
-  if(rc==kIOReturnNotPermitted&&sm8750VtKernelSurface()){
-    contract::Surface k;OSObject *ks=kernelSurfaceFor(id,k);
-    const bool kok=ks&&contract::surface(k,s->config.s.width,s->config.s.height,s->config.pixelFormat());
-    if(!kok){OSSafeReleaseNULL(ks);}
-    if(kok){kernelSurface=ks;v=k;IOFree(result,bytes);return true;}
-  }
-  // A successful method owns both references, even if layout validation fails.
-  if(!rc){lease.acquire(id);++s->surfaceLookups;}
-  bool ok=!rc && resultBytes==bytes;
-  if(ok)ok=contract::surfaceResult(result,bytes,id,v,s->config.s.width,s->config.s.height,s->config.pixelFormat());
-  IOFree(result,bytes);if(!ok)failure(s,42,rc?int(rc):kBadData);return ok;
+  ++s->surfaceLookups;
+  if(contract::surface(c.layout,s->config.s.width,s->config.s.height,s->config.pixelFormat()))return true;
+  sm8750video::vtsurface::release(c);failure(s,42,kBadData);return false;
 }
-bool lookupSurface(Session *s,uint32_t id,contract::Surface &v) {
-  OSSafeReleaseNULL(s->kernelSurface);
-  return lookupSurfaceInto(s,id,v,s->surfaceLease,s->kernelSurface);
-}
-// Copy decoded active samples into a prepared destination descriptor via XNU's
-// cacheable physical aperture (no per-frame kernel VM mapping or page faults),
-// then clean and invalidate every written span to PoC for non-coherent readers.
+// Through the cacheable physical aperture, cleaning each written span to PoC for non-coherent readers.
 bool copyToDescriptor(const Frame &f,const contract::Surface &v,IOMemoryDescriptor *md,uint64_t baseOff){
   if(!f.cpu||!md||baseOff>md->getLength()||v.size>md->getLength()-baseOff)return false;
   struct PhysicalWindow {
@@ -252,94 +153,23 @@ bool copyToDescriptor(const Frame &f,const contract::Surface &v,IOMemoryDescript
   } publisher;
   return sm8750video::vtsurface::copyAndPublishSegments(f.layout,f.length,const_cast<const uint8_t *>(f.cpu),v,window,publisher);
 }
-// Reuse the pinned 27.3 IOSurface layout documented above kernelSurfaceFor() with
-// runtime MetaClass check (OSDynamicCast) and explicit ID + range bounds validation.
-bool extractKernelSurfaceMemory(OSObject *surf,const contract::Surface &v,IOMemoryDescriptor **outMd,uint64_t *outOff){
-  if(!surf||!outMd||!outOff)return false;
-  *outMd=nullptr;*outOff=0;
-  const uint8_t *b=reinterpret_cast<const uint8_t *>(surf);
-  if(*reinterpret_cast<const uint32_t *>(b+0x10)!=v.id)return false;
-  OSObject *rawMd=*reinterpret_cast<OSObject *const *>(b+0x30);
-  IOMemoryDescriptor *md=OSDynamicCast(IOMemoryDescriptor,rawMd);
-  const uint64_t off=*reinterpret_cast<const uint64_t *>(b+0x88);
-  if(!md||off>md->getLength()||v.size>md->getLength()-off)return false;
-  *outMd=md;*outOff=off;
-  return true;
-}
-bool lockSurfaceWrite(Session *s,uint32_t id,uint32_t &writeSurfaceID,contract::Surface &outV,uint32_t width,uint32_t height,uint32_t format,bool fatalOnError=true){
-  if(writeSurfaceID)return false;
-  constexpr uint32_t resultSize=0xc68;
-  uint8_t *result=static_cast<uint8_t *>(IOMallocZero(resultSize));
-  if(!result){if(fatalOnError)failure(s,80,kNoMemory);return false;}
-  uint32_t bytes=resultSize;
-  const IOReturn locked=surfaceWriteMethod(s,sm8750video::vtsurface::WriteLock,id,result,bytes);
-  if(!locked)writeSurfaceID=id;
-  const bool valid=!locked && bytes==resultSize && contract::surfaceResult(result,bytes,id,outV,width,height,format);
-  IOFree(result,resultSize);
-  if(!valid){if(fatalOnError)failure(s,81,locked?int(locked):kBadData);(void)unlockSurfaceWriteId(s,writeSurfaceID);return false;}
-  return true;
-}
-bool copyFrameWithSurface(Session *s,const Frame &f,const contract::Surface &lookup,uint32_t &writeSurfaceID,OSObject *&kernelSurface) {
-  if(kernelSurface){
-    OSObject *surf=kernelSurface;kernelSurface=nullptr;
-    const uint8_t *b=reinterpret_cast<const uint8_t *>(surf);
-    IOMemoryDescriptor *md=*reinterpret_cast<IOMemoryDescriptor *const *>(b+0x30);const uint64_t off=*reinterpret_cast<const uint64_t *>(b+0x88);
-    bool ok=false;
-    if(md&&off<=md->getLength()&&lookup.size<=md->getLength()-off&&!md->prepare()){
-      ok=copyToDescriptor(f,lookup,md,off);
-      if(md->complete())ok=false;
-    }
-    surf->release();
-    if(!ok)failure(s,91,kNoMemory);
-    return ok;
-  }
-  if(writeSurfaceID || !f.memory || f.memory->getLength()<f.length || !f.cpu || !contract::layout(f.layout,f.length) || !contract::surface(lookup,f.layout.width,f.layout.height,f.layout.format)){failure(s,60,kBadData);return false;}
-  contract::Surface v;
-  if(!lockSurfaceWrite(s,lookup.id,writeSurfaceID,v,f.layout.width,f.layout.height,f.layout.format))return false;
-  IOMemoryDescriptor *mem=IOMemoryDescriptor::withAddressRange(v.base,v.size,kIODirectionInOut,s->client->task);
-  const IOReturn prepared=mem?mem->prepare():kIOReturnNoMemory;
-  if(prepared){OSSafeReleaseNULL(mem);failure(s,61,int(prepared));unlockSurfaceWriteId(s,writeSurfaceID);return false;}
-  ++s->maps;
-  bool ok=copyToDescriptor(f,v,mem,0);
-  const IOReturn completed=mem->complete();mem->release();--s->maps;
+// The decoded picture into the client's surface, inside IOSurface's device lock.
+bool copyFrame(Session *s,const Frame &f,sm8750video::vtsurface::Caller &c) {
+  if(!f.memory || f.memory->getLength()<f.length || !f.cpu || !contract::layout(f.layout,f.length) || !contract::surface(c.layout,f.layout.width,f.layout.height,f.layout.format)){failure(s,60,kBadData);return false;}
+  const IOReturn prepared=c.memory->prepare();
+  if(prepared){failure(s,61,int(prepared));return false;}
+  sm8750video::vtsurface::lock(c,sm8750video::vtsurface::kLockWrite);
+  bool ok=copyToDescriptor(f,c.layout,c.memory,c.offset);
+  sm8750video::vtsurface::unlock(c);
+  const IOReturn completed=c.memory->complete();
   if(completed){failure(s,83,int(completed));ok=false;}
-  const bool unlocked=unlockSurfaceWriteId(s,writeSurfaceID);ok=ok&&unlocked;
   if(!ok)failure(s,62,kNoMemory);
   return ok;
 }
-bool copyFrame(Session *s,const Frame &f,const contract::Surface &lookup) {
-  return copyFrameWithSurface(s,f,lookup,s->writeSurfaceID,s->kernelSurface);
-}
 uint64_t nowUs(){uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nanoseconds(t,&ns);return ns/1000;}
 uint64_t nowMs(){uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nanoseconds(t,&ns);return ns/1000000;}
-bool releaseSurfaceLease(Session *s,sm8750video::vtsurface::Lease &lease,uint32_t writeSurfaceID){
-  // An unsuccessful unlock remains owned until session client close. Never
-  // invalidate a handle or advertise another picture while its write is live.
-  if(writeSurfaceID)return false;
-  struct Methods {
-    Session *s;
-    int call(uint32_t selector,uint32_t id){
-      const IOReturn rc=surfaceMethod(s,selector,id);
-      if(!rc){if(selector==sm8750video::vtsurface::Invalidate)++s->surfaceInvalidates;else ++s->surfaceReleases;}
-      if(rc)failure(s,selector==sm8750video::vtsurface::Invalidate?43:44,int(rc));
-      return int(rc);
-    }
-  } methods{s};
-  return lease.dispose(methods);
-}
-bool releaseSurface(Session *s){return releaseSurfaceLease(s,s->surfaceLease,s->writeSurfaceID);}
-bool releaseZcRawSurface(Session *s,Session::ZcRaw &zr){
-  bool ok=true;
-  if(zr.writeSurfaceID)ok=unlockSurfaceWriteId(s,zr.writeSurfaceID);
-  if(zr.lease.held())ok=releaseSurfaceLease(s,zr.lease,zr.writeSurfaceID)&&ok;
-  OSSafeReleaseNULL(zr.kernelSurface);
-  return ok;
-}
-void closeSurface(Session *s){
-  for(auto &zr:s->zcRaw){OSSafeReleaseNULL(zr.kernelSurface);zr.lease.closed();zr.writeSurfaceID=0;}
-  OSSafeReleaseNULL(s->kernelSurface);
-  if(s->surfaces){s->surfaces->clientClose();OSSafeReleaseNULL(s->surfaces);
-    ++s->surfaceCloses;s->surfaceLease.closed();s->writeSurfaceID=0;}
+void releaseSurfaces(Session *s){
+  for(auto &zr:s->zcRaw){sm8750video::vtsurface::release(zr.surface);zr={};}
 }
 bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
   // Queue transport while holding the cancellation fence. The send callback
@@ -385,11 +215,11 @@ bool sendDbuf(Session *s,uint64_t token){
   return request(s,w,b,id,cc("Dbuf"));
 }
 bool deliverStageA(Session *s,uint32_t surfaceID,const uint8_t uuid[16],bool hasSurface,int replyError){
-  contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
+  sm8750video::vtsurface::Caller c;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,c);
   IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
   if(ok&&!cancelled){
     const uint64_t copyStart=nowUs();
-    ok=copyFrame(s,s->frame,v);
+    ok=copyFrame(s,s->frame,c);
     if(ok){
       const uint64_t copyUs=nowUs()-copyStart;
       ++s->copyFrames;
@@ -397,17 +227,15 @@ bool deliverStageA(Session *s,uint32_t surfaceID,const uint8_t uuid[16],bool has
       if(copyUs>s->copyMaxUs)s->copyMaxUs=copyUs;
     }
   }else ok=false;
-  OSSafeReleaseNULL(s->kernelSurface);
-  const bool disposed=releaseSurface(s);ok=ok&&disposed;
+  sm8750video::vtsurface::release(c);
   const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
   if(released){failure(s,74,released);return false;}
   if(cancelled)return false;
   emitFrame(s,ok?0:kDecodeError,hasSurface?uuid:nullptr);
   return true;
 }
-// Caller holds the session lock. A deferred success becomes DMA-eligible only
-// after its actual reply is in the receive queue. Never wait inside selector3:
-// its caller holds the guest send mutex needed by Dbuf/Demt acknowledgement.
+// Caller holds the session lock. Never wait inside selector3: its caller holds the guest send mutex
+// that Dbuf/Demt acknowledgement needs.
 bool answerAdmission(Session *s,sm8750video::stream::Record &f,uint64_t id,bool deferred=false){
   // Cancellation may have happened between the worker's loop check and this
   // lock acquisition. Test it atomically with success enqueue/publication.
@@ -483,85 +311,46 @@ void worker(void *arg,wait_result_t){
             for(unsigned j=0;j<sm8750video::stream::Raws;++j)
               if(s->zcRaw[j].active&&s->zcRaw[j].surfaceID==surfaceID){dupActive=true;break;}
             if(dupActive){failure(s,86,kBadState);break;}
-            contract::Surface v;sm8750video::native::Layout l;
-            sm8750video::vtsurface::Lease tmpLease;OSObject *tmpKs=nullptr;uint32_t tmpWriteId=0;
-            const bool gotLayout=sm8750_video_native_layout(s->native,&l);
-            const bool gotSurf=gotLayout&&lookupSurfaceInto(s,surfaceID,v,tmpLease,tmpKs);
-            if(!gotSurf){
-              OSSafeReleaseNULL(tmpKs);
-              if(tmpLease.held())(void)releaseSurfaceLease(s,tmpLease,0);
-              failure(s,42,kBadData);break;
-            }
+            sm8750video::native::Layout l;sm8750video::vtsurface::Caller c;
+            const bool gotSurf=sm8750_video_native_layout(s->native,&l)&&lookupSurface(s,surfaceID,c);
+            if(!gotSurf){sm8750video::vtsurface::release(c);failure(s,42,kBadData);break;}
             const int freeIdx=sm8750_video_native_raw_free_index(s->native);
             if(freeIdx<0||freeIdx>=int(sm8750video::stream::Raws)||s->zcRaw[freeIdx].active){
-              OSSafeReleaseNULL(tmpKs);
-              if(tmpLease.held())(void)releaseSurfaceLease(s,tmpLease,0);
+              sm8750video::vtsurface::release(c);
               failure(s,75,kBadState);break;
             }
-            uint64_t allocOff=0,bindOffset=0;IOMemoryDescriptor *md=nullptr;OSObject *ks=nullptr;bool ownMd=false;
-            if(tmpKs){
-              if(extractKernelSurfaceMemory(tmpKs,v,&md,&allocOff))bindOffset=allocOff+v.plane[0].offset;
-            }else if(sm8750VtKernelSurface()){
-              contract::Surface kv;
-              ks=kernelSurfaceFor(surfaceID,kv);
-              if(ks&&kv.size==v.size&&kv.plane[0].offset==v.plane[0].offset&&kv.plane[0].stride==v.plane[0].stride&&
-                 kv.plane[1].offset==v.plane[1].offset&&kv.plane[1].stride==v.plane[1].stride&&
-                 contract::surface(kv,s->config.s.width,s->config.s.height,s->config.pixelFormat())){
-                if(extractKernelSurfaceMemory(ks,kv,&md,&allocOff))bindOffset=allocOff+v.plane[0].offset;
-              }
-            }
-            const auto plan=contract::zeroCopyPlan(l,v,allocOff,sm8750video::vsmmu::kZeroCopyBytes);
-            if(!md&&plan.ok()&&!tmpKs&&v.base){
-              md=IOMemoryDescriptor::withAddressRange(v.base+v.plane[0].offset,l.bytes,kIODirectionInOut,s->client->task);
-              ownMd=md!=nullptr;
-              bindOffset=0;
-            }
-            const char *refusal=plan.refused?plan.refused:(!md?"memory":nullptr);
-            if(!refusal&&tmpLease.held()){
-              contract::Surface lockedV;
-              if(!lockSurfaceWrite(s,surfaceID,tmpWriteId,lockedV,s->config.s.width,s->config.s.height,s->config.pixelFormat(),false)||
-                 lockedV.base!=v.base||lockedV.size!=v.size||lockedV.plane[0].offset!=v.plane[0].offset||
-                 lockedV.plane[0].stride!=v.plane[0].stride||lockedV.plane[1].offset!=v.plane[1].offset||
-                 lockedV.plane[1].stride!=v.plane[1].stride){
-                if(tmpWriteId)(void)unlockSurfaceWriteId(s,tmpWriteId);
-                refusal="lock";
-              }
-            }
+            const auto plan=contract::zeroCopyPlan(l,c.layout,c.offset,sm8750video::vsmmu::kZeroCopyBytes);
+            const char *refusal=plan.refused;
             uint32_t zcIova=0;int zcSlot=-1;int bindRc=0;
             if(!refusal){
-              bindRc=sm8750_video_native_zerocopy_bind(s->native,md,bindOffset,l.bytes,&zcIova,&zcSlot);
+              // The VPU writes the surface from here to the frame's FBD: hold IOSurface's device lock that long.
+              sm8750video::vtsurface::lock(c,sm8750video::vtsurface::kLockWrite);
+              bindRc=sm8750_video_native_zerocopy_bind(s->native,c.memory,plan.offset,l.bytes,&zcIova,&zcSlot);
               if(bindRc==sm8750video::kErrSmmu){
-                if(ownMd)md->release();
-                OSSafeReleaseNULL(ks);
-                if(tmpWriteId)(void)unlockSurfaceWriteId(s,tmpWriteId);
-                if(tmpLease.held())(void)releaseSurfaceLease(s,tmpLease,tmpWriteId);
-                OSSafeReleaseNULL(tmpKs);
+                sm8750video::vtsurface::release(c);
                 failure(s,70,bindRc);break;
               }
               if(bindRc==1)refusal="slot-busy";
               else if(bindRc==sm8750video::kErrNoMemory)refusal="slots-full";
               else if(bindRc!=0)refusal="memory";
-              if(refusal&&tmpWriteId)(void)unlockSurfaceWriteId(s,tmpWriteId);
+              if(refusal)sm8750video::vtsurface::unlock(c);
             }
-            if(ownMd)md->release();
-            OSSafeReleaseNULL(ks);
             if(!refusal){
               const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),zcIova,zcSlot);
               if(rrc){
                 sm8750_video_native_zerocopy_release_inflight(s->native,zcSlot);
-                if(tmpWriteId)(void)unlockSurfaceWriteId(s,tmpWriteId);
-                if(tmpLease.held())(void)releaseSurfaceLease(s,tmpLease,tmpWriteId);
-                OSSafeReleaseNULL(tmpKs);
+                sm8750video::vtsurface::release(c);
                 failure(s,74,rrc);break;
               }
               auto &zr=s->zcRaw[freeIdx];
               zr.active=true;zr.direct=true;zr.iova=zcIova;zr.slot=zcSlot;zr.surfaceID=surfaceID;
-              memcpy(zr.uuid,uuid,16);zr.surface=v;zr.lease=tmpLease;zr.writeSurfaceID=tmpWriteId;zr.kernelSurface=tmpKs;
+              memcpy(zr.uuid,uuid,16);zr.surface=c;
               if(!s->zcLoggedBound){
                 s->zcLoggedBound=true;
                 IOLog("Sm8750VideoVT: zerocopy bound session %u slot %d iova %08x bytes %u\n",s->native,zcSlot,zcIova,l.bytes);
               }
             }else{
+              const contract::Surface &v=c.layout;
               ++s->zcRefused;
               if(s->zcRefused==1||strcmp(s->zcLastRefusal,refusal))
                 erhai_log::logf("Sm8750VideoVT: ",
@@ -571,13 +360,12 @@ void worker(void *arg,wait_result_t){
               s->zcLastRefusal=refusal;
               const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),0,-1);
               if(rrc){
-                if(tmpLease.held())(void)releaseSurfaceLease(s,tmpLease,tmpWriteId);
-                OSSafeReleaseNULL(tmpKs);
+                sm8750video::vtsurface::release(c);
                 failure(s,74,rrc);break;
               }
               auto &zr=s->zcRaw[freeIdx];
               zr.active=true;zr.direct=false;zr.iova=0;zr.slot=-1;zr.surfaceID=surfaceID;
-              memcpy(zr.uuid,uuid,16);zr.surface=v;zr.lease=tmpLease;zr.writeSurfaceID=tmpWriteId;zr.kernelSurface=tmpKs;
+              memcpy(zr.uuid,uuid,16);zr.surface=c;
             }
           }
         }else{
@@ -626,19 +414,19 @@ void worker(void *arg,wait_result_t){
           uint8_t zcUuid[16];memcpy(zcUuid,zr.uuid,16);
           if(zr.direct){
             const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
-            if(released){(void)releaseZcRawSurface(s,zr);zr={};failure(s,74,released);break;}
-            const bool ok=releaseZcRawSurface(s,zr);
+            sm8750video::vtsurface::release(zr.surface);
             zr={};
-            if(ok)++s->zcFrames;
-            emitFrame(s,ok?0:kDecodeError,zcUuid);
+            if(released){failure(s,74,released);break;}
+            ++s->zcFrames;
+            emitFrame(s,0,zcUuid);
           }else{
             const uint64_t copyStart=nowUs();
-            bool ok=copyFrameWithSurface(s,s->frame,zr.surface,zr.writeSurfaceID,zr.kernelSurface);
+            const bool ok=copyFrame(s,s->frame,zr.surface);
             if(ok){
               const uint64_t copyUs=nowUs()-copyStart;
               ++s->copyFrames;s->copyTotalUs+=copyUs;if(copyUs>s->copyMaxUs)s->copyMaxUs=copyUs;
             }
-            const bool disposed=releaseZcRawSurface(s,zr);ok=ok&&disposed;
+            sm8750video::vtsurface::release(zr.surface);
             zr={};
             const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,0,-1,false);
             if(released){failure(s,74,released);break;}
@@ -698,9 +486,8 @@ void worker(void *arg,wait_result_t){
         }
       }
     }
-    // Submit the oldest accepted AU, or complete a dropped initial RASL frame
-    // directly with a null image without touching HFI or Dbuf. EBD releases
-    // DMA input, never frame credit.
+    // A dropped initial RASL frame completes with a null image without HFI or Dbuf; EBD frees DMA input,
+    // never frame credit.
     IOLockLock(s->lock);
     auto *queued=s->frames.nextQueued();int chosen=queued?int(queued-s->frames.frames):-1;
     const bool dropChosen=chosen>=0&&s->inputs[chosen].dropNoOutput;
@@ -745,10 +532,8 @@ void worker(void *arg,wait_result_t){
     }
     IOLockLock(s->lock);const bool finish=s->finishWanted;const bool rejectedPending=s->rejected.count!=0;IOLockUnlock(s->lock);
     if(finish&&chosen<0&&!s->current&&!s->zcDbufPending&&!s->frame.memory&&!s->frame.noOutput&&!rejectedPending){
-      // This endpoint requires decode-order output and one complete picture per
-      // AU. Keep pumping those pictures and their guest ACKs; Finish is a join,
-      // not EOS. Even preroll calls it with its ready first picture in flight.
-      // A stuck native picture still reaches the existing progress timeout.
+      // Finish is a join, not EOS: keep pumping pictures and guest ACKs (preroll calls it with its first
+      // picture in flight).
       IOLockLock(s->lock);const bool done=s->frames.pending==0;
       Header h;h.type=cc("dfin");h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
       const bool answered=done&&!s->stopping&&!s->invalidating&&!s->firstError;
@@ -806,9 +591,8 @@ void worker(void *arg,wait_result_t){
     w.s64(cc(",frm"),int64_t(s->currentToken));w.s32(cc(",err"),kDecodeError);w.u32(cc(",inf"),3);
     IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);
   }
-  // A synchronous original always has one reply owner, including cancel,
-  // native timeout, failed Dbuf/Demt send and failed guest ACK. Never emit a
-  // second frame after a Demt attempt or authorize a late successful reply.
+  // A synchronous original has exactly one reply owner on every path; never emit a second frame after a
+  // Demt attempt or allow a late successful reply.
   for(auto &f:s->frames.frames)if(f.phase!=sm8750video::stream::Phase::Free&&f.completion.synchronous){
     syncReply(s,f,kDecodeError);f.phase=sm8750video::stream::Phase::Emitted;
   }
@@ -834,16 +618,14 @@ void worker(void *arg,wait_result_t){
   sm8750_video_native_cancel(s->native);
   if(s->frame.memory||s->frame.noOutput)sm8750_video_native_frame_release(s->native,&s->frame);
   s->closeError=sm8750_video_native_close(s->native);
-  for(auto &zr:s->zcRaw){(void)releaseZcRawSurface(s,zr);zr={};}
-  closeSurface(s);
-  IOLog("Sm8750VideoVT V6p: surface final lookup %u invalidate %u release %u held %u maps %u open %u close %u\n",
-    s->surfaceLookups,s->surfaceInvalidates,s->surfaceReleases,unsigned(s->surfaceLease.held()),s->maps,s->surfaceOpens,s->surfaceCloses);
+  releaseSurfaces(s);
+  IOLog("Sm8750VideoVT: surface final lookups %u refused %u\n",s->surfaceLookups,s->surfaceRefusals);
   s->zcReady=false;s->zcDbufPending=false;s->zcDbufToken=0;s->zcDbufFrameIdx=-1;
   for(unsigned i=0;i<sm8750video::stream::Credits;++i)s->frameDbufSent[i]=false;
   for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,in.allocBytes);in={};}
   if(finish){Header h;h.type=cc("dfin");h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
-  IOLog("Sm8750VideoVT V6: worker close session %u status %d pending0 cancelled %u surface-open %u surface-close %u maps %u high-water %u worker-joined-next 1\n",
-        s->native,s->closeError,s->frames.cancelled,s->surfaceOpens,s->surfaceCloses,s->maps,s->frames.highWater);
+  IOLog("Sm8750VideoVT V6: worker close session %u status %d pending0 cancelled %u high-water %u worker-joined-next 1\n",
+        s->native,s->closeError,s->frames.cancelled,s->frames.highWater);
   const uint64_t sessionIrqs=sm8750_video_native_irq_count()-irqStart;
   erhai_log::logf("Sm8750VideoVT: ",
         "copy stats session %u frames %llu total-us %llu max-us %llu irqs %llu wakeups %llu zc-frames %llu zc-refused %llu last-refusal %s",
@@ -859,7 +641,7 @@ void teardown(Session *s) {
   while(s->workerRunning)IOLockSleep(s->lock,&s->workerRunning,THREAD_UNINT);
   IOLockUnlock(s->lock);
   if(s->native){s->closeError=sm8750_video_native_close(s->native);s->native=0;}
-  closeSurface(s);
+  releaseSurfaces(s);
   IOLog("Sm8750VideoVT V5a: invalidate safe worker-joined 1 surfaces-released 1 close-status %d\n",s->closeError);
 }
 void destroy(Session *s){if(!s)return;teardown(s);IOLockFree(s->lock);delete s;}
@@ -957,9 +739,8 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
   record->completion.begin(r.flags,request,nowMs());
   const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0,dropNoOutput};
   s->frameDbufSent[index]=false;
-  // Successful admission returns with the session lock held through reply
-  // enqueue/publication. Error paths unlock themselves. This also prevents an
-  // unrelated worker failure from settling an unpublished frame too early.
+  // Successful admission keeps the session lock through reply publication so a worker failure cannot
+  // settle an unpublished frame; error paths unlock themselves.
   droidvm_vthost_frames_in=droidvm_vthost_frames_in+1;return 0;
 }
 void inventory(Client *c,const Header &h) {

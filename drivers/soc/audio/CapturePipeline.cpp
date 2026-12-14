@@ -3,9 +3,10 @@
 #include <IOKit/IOService.h>
 #include "HardwareJobs.h"
 #include "CapturePipeline.h"
-#include "PianoGpr.h"
-#include "PianoPowerContract.h"
+#include "Sm8750Gpr.h"
+#include "Sm8750PowerContract.h"
 #include "Hardware.h"
+#include "AudioRecovery.h"
 #include "../audio-input/CaptureHardware.h"
 
 namespace erhaicapture {
@@ -14,10 +15,12 @@ namespace {
 constexpr unsigned channels=2, periodFrames=240, periodBytes=periodFrames*channels*sizeof(int16_t);
 constexpr unsigned slots=16, depth=4, fifoFrames=16384, dataPort=AR_PORT_DATA+1;
 static_assert(slots*periodBytes<=pcmDirectionBytes, "capture slots exceed the capture mapping");
-enum Phase { Idle, ClockUp, HardwareOn, Graph, HardwareOff, ClockDown };
+// Linux audioreach_send_cmd_sync waits 5 s for an answer.
+constexpr unsigned answerMs=5000;
+enum Phase { Idle, Cleanup, ClockUp, HardwareOn, Graph, HardwareOff, ClockDown };
 IOService *service;
 IOLock *lock;
-PianoAdspChannel *channel;
+Sm8750AdspChannel *channel;
 bool hardwareAvailable;
 Phase phase=Idle;
 ArMicPlan plan;
@@ -25,7 +28,8 @@ ArSeq clocks, graph;
 ArPump pump;
 uint64_t deadline, lastStats;
 uint32_t epoch, openedEpoch, tokenBase;
-bool want, attempted, dspLost, disabled, streaming, clocksHeld;
+bool want, attempted, dspLost, streaming, clocksHeld, cleaningGraph;
+GraphLeftovers graphLeft, clocksLeft;
 int16_t fifo[fifoFrames][channels];
 unsigned wr, rd, frames, level=100, starts, stops, dropped, prmReleased;
 bool mute;
@@ -43,8 +47,8 @@ void sendStep(ArSeq &s,uint64_t now,bool allow) {
     uint8_t message[GPR_MAX_PACKET];
     unsigned size=ar_seq_next(&s,message,sizeof(message));
     if(size) {
-        deadline=now+1000;
-        if(piano_adsp_send(channel,message,size)) ar_seq_timeout(&s);
+        deadline=now+answerMs;
+        if(sm8750_adsp_send(channel,message,size)) ar_seq_timeout(&s);
     }
 }
 void publishFailure(const ArSeq &s) {
@@ -54,14 +58,11 @@ void publishFailure(const ArSeq &s) {
     IOLog("ErhaiAudio: capture failed at %s, error %d, DSP status %#x, undo errors %u\n",
           ar_seq_step_name(&s,s.failed_step),s.error,s.error_status,s.undo_errors);
 }
-bool uncertain(const ArSeq &s) {
-    return s.undo_errors || s.dsp_down || s.timed_out_step>=0;
-}
 void idle() {
     IOLockLock(lock);
     frames=rd=wr=0;
     IOLockUnlock(lock);
-    state(Idle,disabled?"capture unavailable":"idle");
+    state(Idle,!hardwareAvailable?"capture unavailable":dspLost?"waiting for the DSP to come back":"idle");
 }
 void closeClocks() {
     if(dspLost) {
@@ -70,7 +71,7 @@ void closeClocks() {
         state(ClockDown,"releasing capture PRM votes");
         return;
     }
-    if(!pianopower::llccIslandReady()) {
+    if(!sm8750power::llccIslandReady()) {
         service->setProperty("CapturePRMHeldForIsland",kOSBooleanTrue);
         idle();
         return;
@@ -83,7 +84,33 @@ bool stillWanted() {
     IOLockLock(lock);
     bool keep=want && epoch==openedEpoch;
     IOLockUnlock(lock);
-    return keep && !disabled;
+    return keep && !dspLost;
+}
+void openClocks() {
+    if(clocksHeld) {
+        startJob(true);
+        return;
+    }
+    unsigned count;
+    const ArStep *steps=ar_capture_clock_steps(&count);
+    ar_seq_init(&clocks,steps,count,AR_PORT_APM,AR_PORT_PRM,tokenBase,&plan);
+    prmReleased=0;
+    service->setProperty("CapturePRMAccepted",static_cast<unsigned long long>(0),32);
+    service->setProperty("CapturePRMReleased",static_cast<unsigned long long>(0),32);
+    state(ClockUp,"requesting capture PRM votes");
+}
+// An unconfirmed last close: undo the whole graph plan, then the clock plan, before building again.
+void cleanup(bool graphFirst) {
+    unsigned count;
+    cleaningGraph=graphFirst;
+    if(graphFirst) {
+        const ArStep *steps=ar_capture_graph_steps(&count);
+        ar_seq_init_cleanup(&graph,steps,count,AR_PORT_APM,AR_PORT_PRM,tokenBase+0x200,&plan,graphLeft.handle);
+    } else {
+        const ArStep *steps=ar_capture_clock_steps(&count);
+        ar_seq_init_cleanup(&clocks,steps,count,AR_PORT_APM,AR_PORT_PRM,tokenBase,&plan,0);
+    }
+    state(Cleanup,"clearing the unconfirmed state of the last capture");
 }
 void begin() {
     IOLockLock(lock);
@@ -100,17 +127,8 @@ void begin() {
     plan.buffer_bytes=pcmDirectionBytes;
     // Each opening has its own control and data token bands, including all unwind steps.
     tokenBase=0x20000000u|((openedEpoch&0x1ffffu)<<10);
-    if(clocksHeld) {
-        startJob(true);
-        return;
-    }
-    unsigned count;
-    const ArStep *steps=ar_capture_clock_steps(&count);
-    ar_seq_init(&clocks,steps,count,AR_PORT_APM,AR_PORT_PRM,tokenBase,&plan);
-    prmReleased=0;
-    service->setProperty("CapturePRMAccepted",static_cast<unsigned long long>(0),32);
-    service->setProperty("CapturePRMReleased",static_cast<unsigned long long>(0),32);
-    state(ClockUp,"requesting capture PRM votes");
+    if(graphLeft.uncertain || clocksLeft.uncertain) cleanup(graphLeft.uncertain);
+    else openClocks();
 }
 void startGraph() {
     unsigned count;
@@ -168,7 +186,7 @@ void runGraph(uint64_t now,bool allowCommand) {
             // CPU never writes this half after preparing the mapping. Hand clean lines back to the DSP.
             dmaInvalidate(pcmAt(pcmDirectionBytes+unsigned(slot)*periodBytes),periodBytes);
             unsigned n=ar_pump_write(&pump,message,sizeof(message),uint32_t(now));
-            if(!n || piano_adsp_send(channel,message,n)) {
+            if(!n || sm8750_adsp_send(channel,message,n)) {
                 ar_seq_abort(&graph,ArSeqErrAnswer,0); streaming=false; break;
             }
         }
@@ -179,16 +197,16 @@ void runGraph(uint64_t now,bool allowCommand) {
     }
     if(graph.state==ArSeqDown || graph.state==ArSeqFailed) {
         if(graph.error && graph.error!=ArSeqErrAbort) publishFailure(graph);
-        if(uncertain(graph)) disabled=true;
+        graphLeft.closed(graph);
         if(graph.state==ArSeqDown) service->setProperty("CaptureGraphStops",++stops,32);
         stats(); streaming=false; startJob(false);
     }
 }
 }
-bool initialize(IOService *owner,IOLock *sharedLock,PianoAdspChannel *ch,void (*notify)()) {
+bool initialize(IOService *owner,IOLock *sharedLock,Sm8750AdspChannel *ch,void (*notify)()) {
     service=owner; lock=sharedLock; channel=ch;
     hardwareAvailable=initializeHardwareJobs(lock,notify);
-    if(!hardwareAvailable) { disabled=true; service->setProperty("CaptureStartupPhase","hardware work allocation failed"); }
+    if(!hardwareAvailable) service->setProperty("CaptureStartupPhase","hardware work allocation failed");
     return hardwareAvailable;
 }
 void requestLocked(bool input) {
@@ -215,15 +233,23 @@ bool needsStartLocked() { return want && (!attempted || openedEpoch!=epoch); }
 bool active() { return phase!=Idle; }
 bool commandPending() {
     return ((phase==ClockUp || phase==ClockDown) && clocks.state==ArSeqWaiting) ||
-           (phase==Graph && graph.state==ArSeqWaiting);
+           (phase==Graph && graph.state==ArSeqWaiting) ||
+           (phase==Cleanup && (cleaningGraph?graph:clocks).state==ArSeqWaiting);
 }
-bool usable() { return hardwareAvailable && !disabled && !dspLost; }
+bool usable() { return hardwareAvailable && !dspLost; }
 void disconnect(bool down) {
-    disabled=true;
     dspLost=down;
     clocksHeld=false;
-    if(phase==Graph) { ar_seq_abort(&graph,ArSeqErrDspDown,down); streaming=false; }
-    if(phase==ClockUp || phase==ClockDown) ar_seq_abort(&clocks,ArSeqErrDspDown,down);
+    if(phase==Graph || (phase==Cleanup && cleaningGraph)) { ar_seq_abort(&graph,ArSeqErrDspDown,down); streaming=false; }
+    if(phase==ClockUp || phase==ClockDown || (phase==Cleanup && !cleaningGraph)) ar_seq_abort(&clocks,ArSeqErrDspDown,down);
+}
+void reconnect() {
+    dspLost=false;
+    clocksHeld=false;
+    graphLeft.reset(); clocksLeft.reset();
+    IOLockLock(lock);
+    attempted=false;
+    IOLockUnlock(lock);
 }
 void packet(const uint8_t *bytes,unsigned size,const ArAnswer &a,int kind) {
     if(phase==Graph && streaming && a.opcode==AR_OP_READ_DONE) {
@@ -238,7 +264,8 @@ void packet(const uint8_t *bytes,unsigned size,const ArAnswer &a,int kind) {
         }
         copyPeriod(a); return;
     }
-    ArSeq *s=phase==Graph?&graph:(phase==ClockUp||phase==ClockDown?&clocks:nullptr);
+    ArSeq *s=phase==Graph?&graph:(phase==ClockUp||phase==ClockDown?&clocks:
+             phase==Cleanup?(cleaningGraph?&graph:&clocks):nullptr);
     if(s && s->state==ArSeqWaiting && a.dst_port==s->pending_port && a.token==s->pending_token) {
         bool undo=s->pending_undo;
         unsigned step=undo?s->undo_next:s->done;
@@ -258,6 +285,20 @@ void advance(uint64_t now,bool allowCommand) {
     case Idle:
         if(usable()) begin();
         return;
+    case Cleanup: {
+        ArSeq &s=cleaningGraph?graph:clocks;
+        sendStep(s,now,allowCommand);
+        if(s.state!=ArSeqDown && s.state!=ArSeqFailed) return;
+        GraphLeftovers &left=cleaningGraph?graphLeft:clocksLeft;
+        left.cleaned(s);
+        if(!cleaningGraph) clocksHeld=false;
+        IOLog("ErhaiAudio: capture %s cleanup %s, undo answers refused %u, unanswered %u\n",cleaningGraph?"graph":"clock",
+              left.uncertain?"unconfirmed":"done",s.undo_errors,s.timeouts);
+        if(left.uncertain || !stillWanted()) { idle(); return; }
+        if(cleaningGraph && clocksLeft.uncertain) cleanup(false);
+        else openClocks();
+        return;
+    }
     case ClockUp:
         if(!stillWanted() && clocks.state==ArSeqIdle) ar_seq_abort(&clocks,ArSeqErrAbort,0);
         sendStep(clocks,now,allowCommand);
@@ -266,7 +307,7 @@ void advance(uint64_t now,bool allowCommand) {
             if(stillWanted()) startJob(true); else closeClocks();
         } else if(clocks.state==ArSeqFailed) {
             if(clocks.error!=ArSeqErrAbort) publishFailure(clocks);
-            if(uncertain(clocks)) disabled=true;
+            clocksLeft.closed(clocks);
             idle();
         }
         return;
@@ -287,18 +328,17 @@ void advance(uint64_t now,bool allowCommand) {
         int result=runHardwareAction(captureHardwareOff,service);
         if(result!=ArLocalPending) {
             service->setProperty("CaptureHardwareOffResult",uint32_t(result),32);
-            if(result) {
-                disabled=true;
-                idle();
-                service->setProperty("CaptureStartupPhase","hardware stop unconfirmed; capture votes retained");
-            } else closeClocks();
+            // Holding the LPASS votes protects nothing here; the next open runs the codec bring-up from the start.
+            if(result) IOLog("ErhaiAudio: capture hardware stop returned %d; releasing the capture votes\n",result);
+            closeClocks();
         }
         return;
     }
     case ClockDown:
         sendStep(clocks,now,allowCommand);
         if(clocks.state==ArSeqDown || clocks.state==ArSeqFailed) {
-            if(uncertain(clocks)) { disabled=true; publishFailure(clocks); }
+            clocksLeft.closed(clocks);
+            if(clocksLeft.uncertain) publishFailure(clocks);
             idle();
         }
         return;

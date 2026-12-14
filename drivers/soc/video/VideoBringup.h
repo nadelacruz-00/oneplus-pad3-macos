@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Sm8750Video levels 2-4 (the ladder's V1-V3, docs/drivers/video.md sections 8 and 12) as one portable sequence over the owner's Hw:
+// Sm8750Video levels 2-4 (the ladder's V1-V3) as one portable sequence over the owner's Hw:
 //   sm8750-video=2  V1: N power cycles (sm8750-video-cycles, default 1; the test plan's 20): on (VideoPower.h), the level 1 readout
 //                  with the gate open and its verdict, hold (sm8750-video-hold-ms), off; every cycle must pass
 //   sm8750-video=3  V2: N cycles of on, the firmware (VideoFirmware.h: the pinned file, PAS 9, MP_VIDEO_VAR), hold, PAS
@@ -58,7 +58,7 @@ struct Dma {
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
 };
 
-// "Off 1.5 s after the last frame" (docs/drivers/video.md section 4.5): the collapse decision, from the last activity.
+// "Off 1.5 s after the last frame": the collapse decision, from the last activity.
 struct IdleClock {
   uint64_t lastUs = 0;
   uint32_t delayMs = kIdleCollapseMs;
@@ -941,11 +941,10 @@ class Bringup {
   {
     const vsmmu::Fault f = vsmmu::fault(plan, ops);
     rep.fsr |= f.fsr & vsmmu::kFsrFaults;
-    hw.note("V3 fault snapshot bank %u raw %08x fault-bits %08x format %u valid %u far %08x%08x fsynr0 %08x", plan.bank, f.fsr,
-            f.fsr & vsmmu::kFsrFaults, (f.fsr >> 9) & 3, unsigned((f.fsr & vsmmu::kFsrFaults) != 0), f.farHi, f.farLo, f.fsynr0);
-    hw.note("V3 fault syndrome %s CBFRSYNRA %08x SID %04x (FSYNR0 is not SID)", (f.fsr & vsmmu::kFsrFaults) ? "valid" : "stale",
-            f.cbfrsynra, f.cbfrsynra & 0xffffu);
     if (!(f.fsr & vsmmu::kFsrFaults)) return kOk;
+    hw.note("V3 fault snapshot bank %u raw %08x format %u far %08x%08x fsynr0 %08x", plan.bank, f.fsr, (f.fsr >> 9) & 3, f.farHi,
+            f.farLo, f.fsynr0);
+    hw.note("V3 fault syndrome CBFRSYNRA %08x SID %04x (FSYNR0 is not SID)", f.cbfrsynra, f.cbfrsynra & 0xffffu);
     hw.note("smmu: FAULT on the video bank: fsr %08x far %08x%08x fsynr0 %08x", f.fsr, f.farHi, f.farLo, f.fsynr0);
     return kErrFault;
   }

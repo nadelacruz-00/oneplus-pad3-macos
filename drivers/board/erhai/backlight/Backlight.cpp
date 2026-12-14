@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// CoreBrightness interface and software I2C adapted from Leo Zhang's PianoBacklight,
+// CoreBrightness interface and software I2C adapted from Leo Zhang's ErhaiBacklight,
 // lenzhang/UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
 // Hardware reference: linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2,
 // drivers/video/backlight/ktz8866.c (KTZ8868) and sm8750-erhai.dts.
@@ -15,13 +15,13 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
-#include "BitI2c.h"
+#include "Sm8750BitI2c.h"
 #include "BacklightLogic.h"
 #include "ErhaiBacklightBoard.h"
 
 namespace {
-using pianobacklight::BitI2c;
-using pianobacklight::I2c;
+using sm8750i2c::BitI2c;
+using sm8750i2c::I2c;
 
 void delayUs(void *, unsigned us) {
     uint64_t interval = 0;

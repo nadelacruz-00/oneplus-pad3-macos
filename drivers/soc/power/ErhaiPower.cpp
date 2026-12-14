@@ -3,13 +3,15 @@
 // The ADSP service owns the DSP, transport, and charger-domain discovery.
 #include "PowerSource.h"
 #include "ErhaiPowerBoard.h"
-#include "PianoAdspContract.h"
+#include "Sm8750AdspContract.h"
 #include "UsbcObservation.h"
 #include "PortEvents.h"
 #include "UsbcPan.h"
 #include "ChargeModel.h"
+#include "ChargeControls.h"
 #include "PumpLink.h"
 #include "UsbcWake.h"
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -24,11 +26,11 @@ constexpr uint32_t pdUp = 0x1fffffff;
 constexpr unsigned slots = 32;
 struct Frame {
     uint32_t epoch, pd, size;
-    uint8_t bytes[PIANO_CONTRACT_REQUEST_MAX];
+    uint8_t bytes[SM8750_CONTRACT_REQUEST_MAX];
 };
 struct Runtime {
     IOService *service;
-    PianoAdspChannel *channel;
+    Sm8750AdspChannel *channel;
     IOLock *lock;
     bool registered, up, wake;
     uint32_t epoch, head, count, dropped;
@@ -45,7 +47,7 @@ static IOPMDriverAssertionID awake; // held while the AP supervises a charge
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
 static uint32_t relinks;
 static IOLock *snapshotLock;
-static PianoUsbcObservation observation;
+static Sm8750UsbcObservation observation;
 static uint32_t observationGeneration;
 static uint32_t observationPD;
 // The charge pump driver's side (PumpLink.h). The wake-up is set without a lock, so the pump can attach before this
@@ -67,12 +69,12 @@ static erhaipower::UsbcWakeTracker usbcWakeTracker;
 // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
 constexpr uint64_t pumpPeriodMs = 250;
 
-extern "C" void piano_usbc_observation(PianoUsbcObservation *out) {
+extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     *out = {};
     if (!lock) return;
     uint32_t pd;
-    if (piano_qrtr_charger_pd(&pd) != pdUp) return;
+    if (sm8750_qrtr_charger_pd(&pd) != pdUp) return;
     IOLockLock(lock);
     if (runtime.up && pd == observationPD) *out = observation;
     IOLockUnlock(lock);
@@ -96,7 +98,7 @@ extern "C" void erhai_power_pump_detach(void) {
     __atomic_store_n(&pumpLink.wake, nullptr, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&pumpLink.calls, __ATOMIC_SEQ_CST)) IODelay(10);
 }
-extern "C" bool piano_usbc_wake_attach(void (*wake)(void *), void *ctx) {
+extern "C" bool sm8750_usbc_wake_attach(void (*wake)(void *), void *ctx) {
     return usbcWake.attach(wake, ctx);
 }
 
@@ -151,8 +153,8 @@ static void link(void *, int up) {
 static void receive(void *, const uint8_t *bytes, uint32_t size) {
     if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
     uint32_t owner = pbat_le32(bytes), generation;
-    if ((owner != PBM_OWNER && owner != PIANO_CONTRACT_OWNER && !(portEvents && owner == USBC_PAN_OWNER)) ||
-        piano_qrtr_charger_pd(&generation) != pdUp) return;
+    if ((owner != PBM_OWNER && owner != SM8750_CONTRACT_OWNER && !(portEvents && owner == USBC_PAN_OWNER)) ||
+        sm8750_qrtr_charger_pd(&generation) != pdUp) return;
     IOLockLock(runtime.lock);
     if (runtime.up && runtime.count < slots) {
         Frame &f = runtime.inbox[(runtime.head + runtime.count++) % slots];
@@ -172,7 +174,7 @@ struct Session {
     uint64_t deadline, refresh, slowRefresh, contractRefresh;
     uint64_t readAt[PbmFields];    // when each battery manager field was last answered
     PbmState battery;
-    PianoChargeContract contract;
+    Sm8750ChargeContract contract;
     UsbcPanState port;
     ChargeModel model;
 };
@@ -199,9 +201,9 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     relinkAt = 0;
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     erhai_battery_init(&session.battery);
-    piano_contract_init(&session.contract);
-    piano_contract_allow_firmware_pdos(&session.contract, 1);
-    piano_contract_link(&session.contract, ready);
+    sm8750_contract_init(&session.contract);
+    sm8750_contract_allow_firmware_pdos(&session.contract, 1);
+    sm8750_contract_link(&session.contract, ready);
     session.contract.connector = ERHAI_UCSI_CONNECTOR;
     session.port.enable = ready && portEvents;
     ++observationGeneration;
@@ -260,9 +262,9 @@ static void ppsStatus(const PbmState &b) {
     else runtime.service->removeProperty("PPSSourceMA");
 }
 static void connector(uint64_t now) {
-    PianoChargeContract &c = session.contract;
-    bool status = piano_contract_status_fresh(&c, now);
-    bool known = piano_contract_fresh(&c, now);
+    Sm8750ChargeContract &c = session.contract;
+    bool status = sm8750_contract_status_fresh(&c, now);
+    bool known = sm8750_contract_fresh(&c, now);
     flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
     number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
     number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
@@ -332,23 +334,23 @@ static void sample(uint64_t now) {
 
 static void dispatch(const Frame &f, uint64_t now) {
     if (f.epoch != session.epoch || f.pd != session.pd || !session.ready) return;
-    PianoChargeContract &c = session.contract;
+    Sm8750ChargeContract &c = session.contract;
     if (pbat_le32(f.bytes) == USBC_PAN_OWNER) {
         if (usbc_pan_receive(&session.port, f.bytes, f.size) == UsbcPanNotified) {
-            piano_contract_refresh(&c);
-            piano_port_publish(f.bytes, f.size);
+            sm8750_contract_refresh(&c);
+            sm8750_port_publish(f.bytes, f.size);
         }
         return;
     }
-    if (pbat_le32(f.bytes) == PIANO_CONTRACT_OWNER) {
-        int change = piano_contract_receive(&c, now, f.bytes, f.size);
+    if (pbat_le32(f.bytes) == SM8750_CONTRACT_OWNER) {
+        int change = sm8750_contract_receive(&c, now, f.bytes, f.size);
         if (change == 2 && c.valid && !(c.features & 16u) && c.pdos)
-            c.pdo_origin = PIANO_CONTRACT_PDO_FIRMWARE;
+            c.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE;
         if (change == 2 || change < 0) connector(now);
     } else if (pbat_le32(f.bytes+8) == ERHAI_READ_PDOS) {
         if (session.readingPdos) {
             session.readingPdos = false;
-            if (c.stage == PianoContractVerify && !c.wire)
+            if (c.stage == Sm8750ContractVerify && !c.wire)
                 c.stage_pdos = erhai_source_pdos(f.bytes, f.size, c.stage_pdo);
         }
     } else {
@@ -371,12 +373,12 @@ static void dispatch(const Frame &f, uint64_t now) {
 
 static Facts facts(uint64_t now) {
     const PbmState &b = session.battery;
-    const PianoChargeContract &c = session.contract;
+    const Sm8750ChargeContract &c = session.contract;
     const int32_t *v = b.value;
     auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
     Facts f;
     Session &s = session;
-    if (has(PbmCycles)) { s.cycles = v[PbmCycles]; s.cyclesKnown = true; }
+    if (has(PbmCycles) && v[PbmCycles] >= 0) { s.cycles = v[PbmCycles]; s.cyclesKnown = true; }
     if (has(PbmAuth) && has(PbmHmac)) { s.auth = v[PbmAuth]; s.hmac = v[PbmHmac]; s.authKnown = true; }
     // qcom_battmgr_buck_read: no voltage, an impossible capacity or the
     // firmware's invalid current is no sample.
@@ -407,7 +409,7 @@ static Facts facts(uint64_t now) {
     IOLockLock(runtime.lock);
     f.pump = pumpLink.status;
     IOLockUnlock(runtime.lock);
-    f.port.known = piano_contract_status_fresh(&c, now);
+    f.port.known = sm8750_contract_status_fresh(&c, now);
     if (f.port.known) {
         f.port.connected = c.connected; f.port.sink = c.sink; f.port.pd = c.pd;
         f.port.pdos = c.pdos < 7 ? c.pdos : 7;
@@ -514,8 +516,8 @@ static void charge(uint64_t now) {
 static void pump(uint64_t now) {
     Session &s = session;
     PbmState &b = s.battery;
-    PianoChargeContract &c = s.contract;
-    uint8_t bytes[PIANO_CONTRACT_REQUEST_MAX];
+    Sm8750ChargeContract &c = s.contract;
+    uint8_t bytes[SM8750_CONTRACT_REQUEST_MAX];
     IOLockLock(runtime.lock);
     const bool recheck = pumpLink.recheck || refreshNow;
     const bool pumping = s.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running;
@@ -527,7 +529,7 @@ static void pump(uint64_t now) {
         uint8_t pending = s.port.pending;
         uint8_t enable = s.port.enable;
         unsigned n = usbc_pan_next(&s.port, bytes);
-        if (n && piano_adsp_send(runtime.channel, bytes, n)) {
+        if (n && sm8750_adsp_send(runtime.channel, bytes, n)) {
             s.port.in_flight = 0;
             s.port.pending = pending;
             s.port.enable = enable;
@@ -535,7 +537,7 @@ static void pump(uint64_t now) {
     }
     if (s.subscribe) {
         unsigned size = pagani_bm_enable_request(bytes);
-        if (piano_adsp_send(runtime.channel, bytes, size)) return;
+        if (sm8750_adsp_send(runtime.channel, bytes, size)) return;
         s.subscribe = false; s.awaitingSubscription = true; s.deadline = now + 1000;
     }
     if (s.awaitingSubscription) {
@@ -543,7 +545,7 @@ static void pump(uint64_t now) {
         s.awaitingSubscription = false;
     }
     if (now >= s.refresh || !pagani_bm_has(&b, PbmDesign) || !pagani_bm_has(&b, PbmFull)) {
-        bool slow = now >= s.slowRefresh || !pagani_bm_has(&b, PbmDesign) || !pagani_bm_has(&b, PbmFull);
+        bool slow = now >= s.slowRefresh || !pagani_bm_has(&b, PbmDesign) || !pagani_bm_has(&b, PbmFull) || !s.cyclesKnown;
         pagani_bm_refresh(&b, slow);
         // Online, the cell supervisor counts in the vendor's COUNT_TIMELIMIT.
         const bool online = pagani_bm_has(&b, PbmUsbOnline) && b.value[PbmUsbOnline];
@@ -552,7 +554,7 @@ static void pump(uint64_t now) {
         if (slow) s.slowRefresh = now + 60000;
     }
     if (now >= s.contractRefresh) {
-        piano_contract_refresh(&c); s.contractRefresh = now + 5000;
+        sm8750_contract_refresh(&c); s.contractRefresh = now + 5000;
     }
     /* One UCSI transport timeout quarantines the contract until the link is
      * rebuilt. Rebuild it 30 s later, then at doubling intervals up to 8 min
@@ -563,11 +565,11 @@ static void pump(uint64_t now) {
             relinkAt = now + relinkMs;
         }
         if (now >= relinkAt) {
-            piano_contract_link(&c, true);
+            sm8750_contract_link(&c, true);
             c.connector = ERHAI_UCSI_CONNECTOR;
             ++relinks; relinkAt = 0;
         }
-    } else if (piano_contract_status_fresh(&c, now)) relinkMs = 0;
+    } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
     if (now >= s.deadline) {
         if (s.readingPdos) s.readingPdos = false;
         else if (pagani_bm_busy(&b)) pagani_bm_timeout(&b);
@@ -579,24 +581,24 @@ static void pump(uint64_t now) {
     if (completed) sample(now);
     /* If UCSI lacks GET_PDOS, read the board's source objects between two
      * agreeing connector-status replies. Keep the battery owner serialized. */
-    bool verify = c.stage == PianoContractVerify && !c.wire && !c.in_flight && !(c.features & 16u);
+    bool verify = c.stage == Sm8750ContractVerify && !c.wire && !c.in_flight && !(c.features & 16u);
     if (!verify) s.attemptedPdos = false;
     if (verify && !s.attemptedPdos && !pagani_bm_busy(&b)) {
         pbat_put32(bytes, PBM_OWNER); pbat_put32(bytes+4, PBM_TYPE_REQUEST);
         pbat_put32(bytes+8, ERHAI_READ_PDOS); pbat_put32(bytes+12, 512);
         s.attemptedPdos = true;
-        if (!piano_adsp_send(runtime.channel, bytes, 16)) {
+        if (!sm8750_adsp_send(runtime.channel, bytes, 16)) {
             s.readingPdos = true; s.deadline = now + 1000;
         }
     }
     if (!s.readingPdos && (!verify || s.attemptedPdos)) {
-        unsigned n = piano_contract_next(&c, now, bytes);
-        if (n && piano_adsp_send(runtime.channel, bytes, n)) piano_contract_timeout(&c, now);
+        unsigned n = sm8750_contract_next(&c, now, bytes);
+        if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
     }
     if (!s.readingPdos && (!verify || s.attemptedPdos)) {
         unsigned n = pagani_bm_next(&b, bytes);
         if (n) {
-            if (piano_adsp_send(runtime.channel, bytes, n)) pagani_bm_timeout(&b);
+            if (sm8750_adsp_send(runtime.channel, bytes, n)) pagani_bm_timeout(&b);
             else {
                 // The vendor kernel waits 2.5 s for the answer to a write.
                 s.deadline = now + (b.set_in_flight ? 2500 : 1000);
@@ -638,6 +640,22 @@ static void feedPump(uint64_t now) {
     if (changed) wakePump();
 }
 
+// The port for Sm8750Dwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
+// indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
+static void publishPresence() {
+    static uint32_t *word;
+    if (!word) {
+        const uint32_t unknown = 0;
+        OSData *d = OSData::withBytes(&unknown, sizeof unknown);
+        if (!d) return;
+        word = static_cast<uint32_t *>(const_cast<void *>(d->getBytesNoCopy()));
+        IOService::publishResource(UsbcPresence::kResource, d);
+        d->release();
+    }
+    const Sm8750ChargeContract &c = session.contract;
+    __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
+}
+
 static void worker(void *, wait_result_t) {
     IOLockLock(runtime.lock);
     while (!runtime.registered) IOLockSleep(runtime.lock, &runtime.registered, THREAD_UNINT);
@@ -656,7 +674,7 @@ static void worker(void *, wait_result_t) {
         uint32_t epoch = runtime.epoch, dropped = runtime.dropped;
         IOLockUnlock(runtime.lock);
         uint32_t pd;
-        bool ready = piano_qrtr_charger_pd(&pd) == pdUp && up;
+        bool ready = sm8750_qrtr_charger_pd(&pd) == pdUp && up;
         if (session.epoch != epoch || session.pd != pd || session.ready != ready) {
             reset(epoch, pd, ready); flag("PMICChannelUp", up);
         }
@@ -677,10 +695,11 @@ static void worker(void *, wait_result_t) {
         uint64_t now = uptimeMs();
         if (ready) pump(now);
         feedPump(now);
+        publishPresence();
         IOLockLock(runtime.lock);
         bool notifyUsbc = false;
         if (portEvents && runtime.epoch == session.epoch) {
-            observation = piano_usbc_observe(&session.contract, true, ready, now);
+            observation = sm8750_usbc_observe(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
             observationPD = session.pd;
             erhaipower::UsbcWakeKey key = {
@@ -703,7 +722,7 @@ static void worker(void *, wait_result_t) {
         }
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
-            unsigned delay = !ready ? 1000 : session.contract.stage != PianoContractIdle ? 100 : 1000;
+            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
             const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
             // A pump session's refresh comes on time, without DarkWake timer coalescing (timer_call.c).
             if (pumping && session.refresh > now && session.refresh - now < delay)
@@ -728,14 +747,14 @@ static void worker(void *, wait_result_t) {
                 if (session.deadline) session.deadline += slept;
                 asleep += slept;
                 session.model.wake(slept);
-                PianoChargeContract &c = session.contract;
+                Sm8750ChargeContract &c = session.contract;
                 if (c.sent_ms) c.sent_ms += slept;
                 if (c.command_ms) c.command_ms += slept;
                 if (c.poll_ms) c.poll_ms += slept;
                 if (c.notify_ms) c.notify_ms += slept;
                 if (c.reset_ms) c.reset_ms += slept;
                 if (ready && c.quarantined) {
-                    piano_contract_link(&c, true);
+                    sm8750_contract_link(&c, true);
                     c.connector = ERHAI_UCSI_CONNECTOR;
                 }
                 session.refresh = 0;
@@ -776,8 +795,8 @@ static bool start(IOService *service) {
         IOLockFree(runtime.lock); bzero(&runtime, sizeof(runtime)); return false;
     }
     thread_deallocate(th);
-    static const PianoAdspClient client = {link, receive};
-    PianoAdspChannel *ch = piano_adsp_channel(ERHAI_PMIC_CHANNEL, 1024, 8, 0, &client, nullptr);
+    static const Sm8750AdspClient client = {link, receive};
+    Sm8750AdspChannel *ch = sm8750_adsp_channel(ERHAI_PMIC_CHANNEL, 1024, 8, 0, &client, nullptr);
     if (ch) service->retain();
     IOLockLock(runtime.lock);
     runtime.channel = ch; runtime.registered = true;
@@ -805,20 +824,17 @@ public:
         if (!dict) return kIOReturnBadArgument;
         OSObject *limitObj = dict->getObject("erhai-charge-limit");
         OSObject *suspendObj = dict->getObject("erhai-input-suspend");
-        if (!limitObj && !suspendObj) return kIOReturnBadArgument;
-        if (limitObj) {
-            OSNumber *n = OSDynamicCast(OSNumber, limitObj);
-            if (!n || n->unsigned64BitValue() > erhaipower::ChargeModel::kLimitMax ||
-                !erhaipower::ChargeModel::validLimit(n->unsigned32BitValue()))
-                return kIOReturnBadArgument;
-            __atomic_store_n(&erhaipower::chargeLimit, n->unsigned32BitValue(), __ATOMIC_RELAXED);
+        OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
+        erhaipower::ControlRequest r;
+        r.limit = limitObj; r.limitNumber = limit; r.limitValue = limit ? limit->unsigned64BitValue() : 0;
+        r.suspend = suspendObj; r.suspendNumber = suspend; r.suspendValue = suspend ? suspend->unsigned64BitValue() : 0;
+        switch (erhaipower::judgeControls(r, callerPrivilege(current_task()))) {
+        case erhaipower::ControlAnswer::NotPrivileged: return kIOReturnNotPrivileged;
+        case erhaipower::ControlAnswer::BadArgument: return kIOReturnBadArgument;
+        case erhaipower::ControlAnswer::Apply: break;
         }
-        if (suspendObj) {
-            OSNumber *n = OSDynamicCast(OSNumber, suspendObj);
-            if (!n || n->unsigned64BitValue() > 1)
-                return kIOReturnBadArgument;
-            __atomic_store_n(&erhaipower::inputSuspend, n->unsigned32BitValue() != 0, __ATOMIC_RELAXED);
-        }
+        if (r.limit) __atomic_store_n(&erhaipower::chargeLimit, unsigned(r.limitValue), __ATOMIC_RELAXED);
+        if (r.suspend) __atomic_store_n(&erhaipower::inputSuspend, r.suspendValue != 0, __ATOMIC_RELAXED);
         erhaipower::wakeWorker();
         return kIOReturnSuccess;
     }

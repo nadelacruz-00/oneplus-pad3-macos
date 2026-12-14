@@ -2,8 +2,8 @@
 /* Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 */
 /* Sm8750Bluetooth level 4: the controller's rampatch and NVM read in place from the tablet's own firmware partition, never from this
  * repository. `bluetooth_a` (else `bluetooth_b`) is a populated FAT prefix read through NativeUfs, read only; the files are under `image/`
- * (gngbtfw20.mbn, gngbtnv20.bXX by board id, gngbtnv20.bin). The firmware is proprietary and must not be redistributed
- * (docs/drivers/bluetooth.md section 11); nothing of it is logged but names and sizes. */
+ * (gngbtfw20.mbn, gngbtnv20.bXX by board id, gngbtnv20.bin). The firmware is proprietary and must not be redistributed;
+ * nothing of it is logged but names and sizes. */
 #ifndef SM8750_BT_FIRMWARE_H
 #define SM8750_BT_FIRMWARE_H
 #include <stddef.h>

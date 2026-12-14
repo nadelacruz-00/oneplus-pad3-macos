@@ -1,39 +1,17 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Disk order: writable Data, read-only OS, read-only overlay tar.
-set -eu
-set -o pipefail
-mkdir /os
-mount -t apfs -o readwrite /dev/vda /m
-mount -t apfs -o ro /dev/vdb /os
-template=/os/System/Library/Templates/Data
+# Runs in the Data volume of the system disk, mounted read-write as the working directory (apfs_vm.volume_job), with Apple's
+# OS image at /in/os and the overlay archive at $overlay. SEED_USER and SEED_TEMPLATES are exported.
+template=/in/os/System/Library/Templates/Data
 test -d "$template/private/var"
-cd /m
-for path in private/var private/etc Library Users Applications Volumes cores opt pkg usr/local System/Library/Caches System/Volumes/Hardware; do
-    if test -d "$template/$path"; then
-        /usr/bin/tar -C "$template" --exclude='Library/Apple' --exclude='Library/Application Support/Apple' \
-            --exclude='Library/Documentation' --exclude='Library/WebServer' -cpf - "$path" |
-            /usr/bin/tar -xpf -
-    else
-        mkdir -p "$path"
-    fi
-done
-for path in Library/Apple 'Library/Application Support/Apple' Library/Documentation Library/WebServer; do
-    if test -e "$template/$path"; then
-        mkdir -p "$(dirname "$path")"
-        ln -s "/System/Library/DroidVMData/$path" "$path"
-    fi
-done
+/usr/bin/tar -C "$template" -cpf - . | /usr/bin/tar -xpf -
+# Every firmlink of the System volume (its /usr/share/firmlinks: source path, tab, path in the Data volume) has its target.
+tab=$(printf '\t')
+while IFS="$tab" read -r source target; do
+    if test -e "/in/os$source"; then mkdir -p "$target"; fi
+done < /in/os/usr/share/firmlinks
 for path in tmp log run vm folders db/dslocal/nodes/Default; do mkdir -p "private/var/$path"; done
 mkdir -p private/tmp
 chmod 1777 private/var/tmp private/tmp Volumes
-ln -s /System/Cryptexes System/Cryptexes
-# XNU has already mounted these two read-only volumes when Disk Arbitration starts.
-if test -n "${PREMOUNTED_UUIDS:-}" && ! test -e private/etc/fstab; then
-    for uuid in $PREMOUNTED_UUIDS; do
-        printf 'UUID=%s none apfs ro,noauto 0 0\n' "$uuid"
-    done > private/etc/fstab
-    chmod 644 private/etc/fstab
-fi
 if test -n "$SEED_USER"; then
     home="Users/$SEED_USER"
     mkdir -p "$home/Library/Preferences"
@@ -49,11 +27,8 @@ if test -n "$SEED_USER"; then
         fi
     done
 fi
-/usr/bin/tar -xpf /dev/vdc
+/usr/bin/tar -xpf "$overlay"
 if test -n "$SEED_USER"; then
     chown -R 501:20 "$home"
     chmod 750 "$home"
 fi
-cd /
-umount /os
-umount /m

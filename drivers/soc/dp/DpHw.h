@@ -54,7 +54,7 @@ constexpr uint32_t kRcgRootOff = 1u << 31;
 // DP_PHY +0x3c00. DP_PHY (phy-qcom-qmp-dp-phy.h): REVISION_ID0..3 +0x00..+0x0c, CFG +0x10, CFG_1 +0x14, PD_CTL +0x18, MODE +0x1c,
 // AUX_CFG0..9 +0x20..+0x44; the v6 words sm8750's layout names (qmp_v8_usb3phy_regs_layout: QSERDES_V6_DP_PHY_*): VCO_DIV +0x70,
 // AUX_INTERRUPT_STATUS +0xe0, STATUS +0xe4. The DP serdes' status words (QSERDES_V8_COM_*): CMN_STATUS +0x2c8, C_READY_STATUS +0x2f0.
-// Register access needs the PHY's power domain and its aux and com_aux clocks (PianoUsbHost's rule, UsbHostSurvey.h phyOn).
+// Register access needs the PHY's power domain and its aux and com_aux clocks.
 constexpr uint32_t kQmpDpSerdes = 0x3000, kQmpDpTxA = 0x3400, kQmpDpTxB = 0x3800, kQmpDpPhy = 0x3c00;
 constexpr uint32_t kDpPhyRevision0 = 0x00, kDpPhyCfg = 0x10, kDpPhyCfg1 = 0x14, kDpPhyPdCtl = 0x18, kDpPhyMode = 0x1c,
                    kDpPhyAuxCfg0 = 0x20, kDpPhyVcoDiv = 0x70, kDpPhyAuxIntStatus = 0xe0, kDpPhyStatus = 0xe4;
@@ -75,7 +75,7 @@ constexpr uint32_t kOvrdDpReset = 1u << 0, kOvrdDpResetMux = 1u << 1, kOvrdUsbRe
 // INTF0 (+0x34000) is DP controller 0's stream interface, INTF3 (+0x37000) its MST pair; TOP0 interrupt bits 24/25 (INTF0 underrun /
 // vsync), 30/31 (INTF3). PINGPONG blocks have no registers on DPU 12 (catalog len 0): not read. msm's own snapshot
 // (dpu_kms_mdp_snapshot) reads every CTL, DSPP, INTF and LM with only the MDSS clocks on: the INTF0/INTF3 words are read under
-// PianoDpu's MDSS gate. TOP DP_PHY_INTF_SEL +0x460: which INTF feeds which DP PHY (dpu_hw_dp_phy_intf_sel).
+// Sm8750Dpu's MDSS gate. TOP DP_PHY_INTF_SEL +0x460: which INTF feeds which DP PHY (dpu_hw_dp_phy_intf_sel).
 constexpr unsigned kIntfDp = 0, kIntfDpMst = 3;
 
 // ------------------------------------------------------------------------------------------ the port notification (glink)
@@ -83,12 +83,11 @@ constexpr unsigned kIntfDp = 0, kIntfDpMst = 3;
 // then port_idx @12, orientation @13 (0 normal, 1 reverse, else none), mux_ctrl @14 (0 no connection, 1 USB3 only, 2 DP 4 lanes, 3 USB3
 // + DP, 4 tunnelling), res @15, vid @16 (le16), svid @18 (le16), the extended data @20 (DP: 5:0 pin assignment 0 HPD_OUT, 1 A .. 6 F,
 // bit 6 HPD state, bit 7 IRQ_HPD; tunnelling: 2:0 USB speed, 5:3 cable type, 6 rounded, 7 power limited), reserved @28: 32 bytes,
-// and Linux takes only exactly 32. Three ports (PMIC_GLINK_MAX_PORTS); piano's connector is port 0, the other two are acknowledged
-// only (pan_ack). Linux's worker: orientation to the switch; SVID DP with mux "no connection" = the safe state (an HPD-low report),
+// and Linux takes only exactly 32. Three ports (PMIC_GLINK_MAX_PORTS); the tablet's one connector is port 0. Linux's worker: orientation to the switch; SVID DP with mux "no connection" = the safe state (an HPD-low report),
 // else the pin assignment (mode = pin - 1, at most F) to the mux and the HPD state to the DRM bridge; other SVIDs by mux: tunnelling
-// TBT/USB4, USB3 only, none = safe; then the acknowledgement (PianoPower sends it).
+// TBT/USB4, USB3 only, none = safe; then the acknowledgement.
 constexpr uint32_t kPanOwner = 0x800c, kPanNotify = 0x16, kNotifyBytes = 32, kPorts = 3;
-constexpr uint16_t kSvidDp = 0xff01, kSvidTbt = 0x8087;
+constexpr uint16_t kSvidDp = 0xff01;
 enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kMuxTunnel = 4 };
 
 // Board DP endpoint permits RBR, HBR, HBR2 and HBR3 (sm8750-erhai.dts).

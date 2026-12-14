@@ -4,17 +4,16 @@
 // the polled GENI UART that carries level 4's H4 traffic. Every hardware access goes through the Hw callbacks (a window and an offset,
 // the shared rails, BT_EN's PMIC registers), so the host tests (tests/bt_bringup_host.cpp) run the whole ladder against register
 // models wired to a simulated controller and can make any step fail. Nothing here maps memory, sleeps by itself or reaches an address
-// outside the windows the owner mapped. docs/drivers/bluetooth.md section 8 is the reference.
+// outside the windows the owner mapped.
 //
-// Level 2 (power), steps 201..205: the PMU lock; the shared rails (PianoWcnRails.h get, PIANO_WCN_BT); BT_EN's APID and owner (EE 0,
+// Level 2 (power), steps 201..205: the PMU lock; the shared rails (Sm8750WcnRails.h get, SM8750_WCN_BT); BT_EN's APID and owner (EE 0,
 // else stop: the apps processor cannot write it), its kind (an LV/MV PMIC GPIO) and registers; the DT's configuration when it is not
 // already there (BtHw.h: VIN, pull, mode, enable, level low first); low for 100 ms when it was found high; high, read back; the lock
-// given back; the PMU's 50 ms; SW_CTRL read.
-// Level 3 (UART), steps 301..306: the QUP2 votes (the five bits of 0x52010 under PianoA830's GCC vote lock, only ever added) and the
+// given back; the PMU's 50 ms.
+// Level 3 (UART), steps 301..306: the QUP2 votes (the five bits of 0x52010 under Sm8750Gpu's GCC vote lock, only ever added) and the
 // five branches running; SE6's protocol (UART), FIFO interface and FIFO depths; the SE6 clock source (a DFS level when the boot chain
 // enabled DFS, else the RCG programmed to its table entry for 115200 x 16); the engine's set-up at 115200 8N1 with hardware flow
-// control (GeniUart.h planUart), polled, FIFO mode, and its receiver started; with the pins still not the engine's, the internal
-// loopback (TX to RX, RFR to CTS) echoing a pattern; loopback off; then the four pins to qup2_se6 with the DT's pulls and 2 mA; the
+// control (GeniUart.h planUart), polled, FIFO mode, and its receiver started; then the four pins to qup2_se6 with the DT's pulls and 2 mA; the
 // line state (IOS) read; whatever the controller sent meanwhile drained.
 // Level 4 (controller), steps 400..412: QcaCodec.h's qcaSetup over this UART (send, drain, events, speed, flow control) and the
 // firmware reader the owner gives.
@@ -44,18 +43,17 @@ constexpr uint64_t kWinBytes[kWinCount] = {kGccBytes, kTlmmBytes, kSe6Bytes, kQu
 
 enum BringupStep : int {
   kStepRails = 201, kStepBtEnCheck = 202, kStepBtEnConfig = 203, kStepBtEnHigh = 204, kStepPowered = 205,
-  kStepClocks = 301, kStepSeCheck = 302, kStepSource = 303, kStepSeInit = 304, kStepLoopback = 305, kStepPins = 306,
+  kStepClocks = 301, kStepSeCheck = 302, kStepSource = 303, kStepSeInit = 304, kStepPins = 306,
 };
 enum BringupError : int {
-  kBtOk = 0, kBtStopped = -1, kBtArgument = -2, kBtRails = -3, kBtNoBtEn = -4, kBtBtEnOwner = -5, kBtBtEnKind = -6,
-  kBtBtEnWrite = -7, kBtBranch = -8, kBtProtocol = -9, kBtFifo = -10, kBtRcg = -11, kBtClock = -12, kBtLoopback = -13,
+  kBtOk = 0, kBtArgument = -2, kBtRails = -3, kBtNoBtEn = -4, kBtBtEnOwner = -5, kBtBtEnKind = -6,
+  kBtBtEnWrite = -7, kBtBranch = -8, kBtProtocol = -9, kBtFifo = -10, kBtRcg = -11, kBtClock = -12,
   kBtCancelled = -14, kBtTx = -15, kBtSetup = -16, kBtPmuLock = -17,
 };
 inline const char *bringupErrorName(int e)
 {
   switch (e) {
   case kBtOk: return "none";
-  case kBtStopped: return "stopped here on request";
   case kBtArgument: return "bad arguments";
   case kBtRails: return "the shared rails did not come up";
   case kBtNoBtEn: return "BT_EN's PMIC peripheral was not found or not read";
@@ -67,7 +65,6 @@ inline const char *bringupErrorName(int e)
   case kBtFifo: return "SE6's FIFO interface is off or its FIFOs are implausible";
   case kBtRcg: return "the SE6 clock source did not take its configuration";
   case kBtClock: return "no serial clock for the baud rate";
-  case kBtLoopback: return "the loopback self test did not echo";
   case kBtCancelled: return "a system sleep or stop is pending";
   case kBtTx: return "the UART did not send (CTS never asserted?)";
   case kBtSetup: return "the controller set-up failed";
@@ -90,10 +87,10 @@ struct Hw {
   void (*udelay)(void *ctx, unsigned us) = nullptr;
   void (*msleep)(void *ctx, unsigned ms) = nullptr;
   uint64_t (*nowUs)(void *ctx) = nullptr;
-  int (*voteLock)(void *ctx, int take) = nullptr;     // PianoA830's sm8750_gcc_vote_owner around 0x52010. 0: taken (or given)
-  int (*pmuLock)(void *ctx, int take) = nullptr;      // PianoWcnRails.h piano_wcn_pmu_lock. 0, or negative (busy)
-  int (*railsGet)(void *ctx) = nullptr;               // piano_wcn_rails_get(PIANO_WCN_BT). 0, or negative
-  unsigned (*railsPut)(void *ctx, bool release) = nullptr;   // piano_wcn_rails_put(PIANO_WCN_BT [| PIANO_WCN_RELEASE]): owners left
+  int (*voteLock)(void *ctx, int take) = nullptr;     // Sm8750Gpu's sm8750_gcc_vote_owner around 0x52010. 0: taken (or given)
+  int (*pmuLock)(void *ctx, int take) = nullptr;      // Sm8750WcnRails.h sm8750_wcn_pmu_lock. 0, or negative (busy)
+  int (*railsGet)(void *ctx) = nullptr;               // sm8750_wcn_rails_get(SM8750_WCN_BT). 0, or negative
+  unsigned (*railsPut)(void *ctx, bool release) = nullptr;   // sm8750_wcn_rails_put(SM8750_WCN_BT [| SM8750_WCN_RELEASE]): owners left
   int (*btEnInfo)(void *ctx, BtEnInfo *out) = nullptr;       // BT_EN's APID, owner, TYPE/SUBTYPE. 0, or negative
   int (*pmicRead)(void *ctx, uint8_t reg, uint8_t *value, unsigned bytes) = nullptr;   // observer channel. 0, or negative
   int (*pmicWrite)(void *ctx, uint8_t reg, uint8_t value) = nullptr;   // the owner channel (EE 0 only). 0, or negative
@@ -110,10 +107,8 @@ struct FwIo {
 
 struct Options {
   unsigned level = 0;                  // sm8750-bt: 2 power, 3 + UART, 4 + controller
-  bool loopback = true;                // sm8750-bt-loop=0: no self test
-  bool release = true;                 // the rails put with PIANO_WCN_RELEASE when this driver gives them up
+  bool release = true;                 // the rails put with SM8750_WCN_RELEASE when this driver gives them up
   unsigned btEnLowMs = kBtEnLowMs, pmuMs = kPmuPowerUpMs;
-  int stopAfter = 0;                   // sm8750-bt-stop=N: return after step N (2xx/3xx here, 4xx in setup)
   int32_t maxClockErrorPpm = 25000;    // a serial clock further than 2.5 % from the baud rate is refused
   SetupOptions setup;                  // level 4
 };
@@ -126,7 +121,7 @@ struct PowerState {
   bool configured = false, wasHigh = false, touched = false, high = false;
   unsigned pmicWrites = 0;
   uint8_t failedReg = 0, failedWant = 0, failedRead = 0;
-  uint32_t swCtrlIo = 0, wlanEnIo = 0;
+  uint32_t wlanEnIo = 0;
   int step = 0, error = 0;
 };
 
@@ -142,7 +137,7 @@ struct UartState {
   unsigned rcgPolls = 0;
   bool rcgProgrammed = false;
   ClockPlan clock{};
-  unsigned planWrites = 0, loopBytes = 0, loopEchoed = 0, loopMismatch = 0;
+  unsigned planWrites = 0;
   uint32_t ios = 0;
   uint32_t pinCfg[4] = {}, pinIo[4] = {};
   unsigned drained = 0;
@@ -150,7 +145,7 @@ struct UartState {
 };
 
 // ------------------------------------------------------------------------------------------------------------ small helpers
-// The TLMM control word of a pin state: pull (-1 down, 0 none, 1 up), function, drive in mA (2..16), output enable (PianoWifi's).
+// The TLMM control word of a pin state: pull (-1 down, 0 none, 1 up), function, drive in mA (2..16), output enable (Sm8750Wifi's).
 inline uint32_t pinConfig(int pull, unsigned function, unsigned driveMa, bool output)
 {
   const uint32_t pullBits = pull < 0 ? 1u : pull > 0 ? 3u : 0u;
@@ -187,7 +182,7 @@ struct Port {
   uint8_t ev[kQueue][2 + 255] = {};
   uint16_t evLen[kQueue] = {};
   unsigned evHead = 0, evCount = 0;
-  uint8_t *raw = nullptr;              // the loopback test's capture: raw bytes instead of the decoder
+  uint8_t *raw = nullptr;              // the owner's capture: raw bytes instead of the decoder
   size_t rawCap = 0, rawHave = 0;
   uint64_t backpressurePolls = 0;
 };
@@ -561,13 +556,12 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
   if (!hwUsable(hw) || !hw.pmuLock || !hw.railsGet || !hw.railsPut || !hw.btEnInfo || !hw.pmicRead || !hw.pmicWrite)
     return s.step = -kStepRails, s.error = kBtArgument;
 
-  announce(hw, kStepRails, "the PMU lock and the shared rails (PianoWcnRails.h)");
+  announce(hw, kStepRails, "the PMU lock and the shared rails (Sm8750WcnRails.h)");
   if (hw.pmuLock(hw.ctx, 1)) return s.step = -kStepRails, s.error = kBtPmuLock;
   s.railsRc = hw.railsGet(hw.ctx);
   if (s.railsRc) return failed(kStepRails, kBtRails, true);
   s.railsHeld = true;
   s.step = kStepRails;
-  if (o.stopAfter == kStepRails) return hw.pmuLock(hw.ctx, 0), s.error = kBtStopped;
 
   announce(hw, kStepBtEnCheck, "BT_EN (pm8550ve-f gpio3): its APID's owner, its kind, its registers");
   if (hw.btEnInfo(hw.ctx, &s.bten) || s.bten.apid < 0) return failed(kStepBtEnCheck, kBtNoBtEn, true);
@@ -578,7 +572,6 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
                  (s.regs[6] & kPgEnabled) && (s.regs[4] & 0xfu) == 0;
   s.wasHigh = s.configured && (s.regs[4] & kPgOutLevel);
   s.step = kStepBtEnCheck;
-  if (o.stopAfter == kStepBtEnCheck) return hw.pmuLock(hw.ctx, 0), s.error = kBtStopped;
 
   // One register, written and read back; the failed one is kept for the report.
   auto put = [&](uint8_t reg, uint8_t value, uint8_t mask) {
@@ -604,7 +597,6 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
       return failed(kStepBtEnConfig, kBtBtEnWrite, true);
   }
   s.step = kStepBtEnConfig;
-  if (o.stopAfter == kStepBtEnConfig) return hw.pmuLock(hw.ctx, 0), s.error = kBtStopped;
 
   announce(hw, kStepBtEnHigh, "BT_EN high (rails up, the PMU lock held), read back");
   if (!put(kPgOutSrc, kPgOutLevel, 0x8fu)) return failed(kStepBtEnHigh, kBtBtEnWrite, true);
@@ -612,14 +604,11 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
   hw.pmicRead(hw.ctx, kPgMode, s.after, 7);
   hw.pmuLock(hw.ctx, 0);
   s.step = kStepBtEnHigh;
-  if (o.stopAfter == kStepBtEnHigh) return s.error = kBtStopped;
 
-  announce(hw, kStepPowered, "the PMU's power-up time; SW_CTRL read");
+  announce(hw, kStepPowered, "the PMU's power-up time");
   hw.msleep(hw.ctx, o.pmuMs + 10);
-  s.swCtrlIo = hw.read(hw.ctx, kWinTlmm, kPins[kPinSwCtrl].gpio * kTlmmStride + 4);
   s.wlanEnIo = hw.read(hw.ctx, kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4);
   s.step = kStepPowered;
-  if (o.stopAfter == kStepPowered) return s.error = kBtStopped;
   return kBtOk;
 }
 
@@ -636,12 +625,6 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
     u.error = error;
     safeOff(b, hw, o);
     return error;
-  };
-  auto stop = [&](int step) {
-    u.step = step;
-    if (o.stopAfter != step) return false;
-    u.error = kBtStopped;
-    return true;
   };
   if (!hwUsable(hw)) return u.step = -kStepClocks, u.error = kBtArgument;
 
@@ -668,7 +651,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   }
   if (!on) return failed(kStepClocks, kBtBranch);
   u.clocked = true;
-  if (stop(kStepClocks)) return u.error;
+  u.step = kStepClocks;
 
   announce(hw, kStepSeCheck, "SE6: the UART protocol, the FIFO interface, the FIFO depths; the QUP2 version");
   u.qupVersion = hw.read(hw.ctx, kWinQup, kQupHwVersion);
@@ -684,7 +667,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   p.qupVersion = u.qupVersion;
   p.txDepth = u.tx.depth;
   p.rxDepth = u.rx.depth;
-  if (stop(kStepSeCheck)) return u.error;
+  u.step = kStepSeCheck;
 
   // The source: a DFS level the clock select picks, or (DFS off) the RCG's table entry.
   announce(hw, kStepSource, "the SE6 clock source for 115200 x 16 (a DFS level, else the RCG's table entry)");
@@ -715,15 +698,13 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
     p.rcgHz = u.clock.sourceHz;
   }
   u.rcgHz = u.dfs ? u.clock.sourceHz : p.rcgHz;
-  if (stop(kStepSource)) return u.error;
+  u.step = kStepSource;
 
-  // The engine: Linux's port set-up and line settings (planUart), polled; the receiver started. With loopback when the self test
-  // runs (the pins are not the engine's yet, so nothing reaches the controller).
+  // The engine: Linux's port set-up and line settings (planUart), polled; the receiver started.
   announce(hw, kStepSeInit, "SE6: FIFO mode, packing, 115200 8N1, hardware flow control, polled; the receiver started");
   UartOptions uo;
   uo.baud = kInitBaud;
   uo.hwFlow = true;
-  uo.loopback = o.loopback;
   uo.interrupts = false;
   const UartPlan plan = planUart(uo, u.qupVersion, u.rx.depth, p.levels, p.levelCount);
   if (!plan.ok) return failed(kStepSeInit, kBtClock);
@@ -740,32 +721,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   p.evHead = p.evCount = 0;
   p.dec.reset();
   portStartRx(p);
-  if (stop(kStepSeInit)) return u.error;
-
-  if (o.loopback) {
-    announce(hw, kStepLoopback, "the internal loopback: TX to RX, RFR to CTS (the pins are not the engine's yet)");
-    uint8_t pattern[48], echo[48] = {};
-    for (unsigned i = 0; i < sizeof pattern; ++i) pattern[i] = uint8_t(0x5a ^ (i * 29));
-    p.raw = echo;
-    p.rawCap = sizeof echo;
-    p.rawHave = 0;
-    int rc = portSend(p, pattern, sizeof pattern, 500);
-    const uint64_t deadline = hw.nowUs(hw.ctx) + 100000;
-    while (!rc && p.rawHave < sizeof echo && hw.nowUs(hw.ctx) < deadline) {
-      if (!portPoll(p)) hw.udelay(hw.ctx, 20);
-      if (cancelled(hw)) rc = kBtCancelled;
-    }
-    u.loopBytes = sizeof pattern;
-    u.loopEchoed = unsigned(p.rawHave);
-    for (unsigned i = 0; i < sizeof pattern; ++i) u.loopMismatch += i >= p.rawHave || echo[i] != pattern[i];
-    p.raw = nullptr;
-    if (rc) return failed(kStepLoopback, rc);
-    if (u.loopMismatch) return failed(kStepLoopback, kBtLoopback);
-    portStopRx(p);
-    hw.write(hw.ctx, kWinSe, kUartLoopback, 0, "no loopback");
-    portStartRx(p);
-    if (stop(kStepLoopback)) return u.error;
-  }
+  u.step = kStepSeInit;
 
   // The pins to the engine: CTS/RTS pull-down, TX/RX pull-up, 2 mA, function 1 (qup2_se6). Then the line as the engine sees it.
   announce(hw, kStepPins, "gpio24..27 to qup2_se6 (the DT's pulls, 2 mA); the line state; what the controller sent drained");
@@ -785,7 +741,6 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   p.evHead = p.evCount = 0;
   p.dec.reset();
   u.step = kStepPins;
-  if (o.stopAfter == kStepPins) return u.error = kBtStopped;
   return kBtOk;
 }
 
@@ -797,7 +752,6 @@ inline int controllerUp(Bringup &b, const Hw &hw, const Options &o, const FwIo &
   PortSetup ps{&b.port, &fw};
   const SetupIo io = portSetupIo(ps);
   const int rc = qcaSetup(io, o.setup, b.setup, nvm, nvmCap);
-  if (rc == kSetupStopped) return kBtStopped;
   if (rc) {
     safeOff(b, hw, o);
     return kBtSetup;

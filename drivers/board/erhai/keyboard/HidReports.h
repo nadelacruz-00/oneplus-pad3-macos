@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Keyboard descriptor from UniXNU-xiaomipad8pro package/PianoKeyboard/HidDescriptors.h,
+// Keyboard descriptor from UniXNU-xiaomipad8pro package/ErhaiKeyboard/HidDescriptors.h,
 // 3365412ecd7bfe63fd7a7c83e309a25c8bec6119. The cover sends two simultaneous consumer usages.
 #pragma once
 #include <stdint.h>

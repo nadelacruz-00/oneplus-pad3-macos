@@ -9,42 +9,42 @@ Based on lenzhang/UniXNU-xiaomipad8pro e6b67916.
 
 Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
 
-diff --git a/osfmk/arm64/piano_rtc.h b/osfmk/arm64/piano_rtc.h
+diff --git a/osfmk/arm64/sm8750_rtc.h b/osfmk/arm64/sm8750_rtc.h
 index 52b2db2..806319c 100644
---- a/osfmk/arm64/piano_rtc.h
-+++ b/osfmk/arm64/piano_rtc.h
+--- a/osfmk/arm64/sm8750_rtc.h
++++ b/osfmk/arm64/sm8750_rtc.h
 @@ -8,7 +8,7 @@
  //   RTC_RW (PPID 0x061)  +0x46 EN_CTL, bit 7 = the counter runs; +0x48..+0x4b RDATA, the count, little endian
  //   SDAM   (PPID 0x071)  +0x72..+0x75 the offset (UTC - count), little endian (+0x48 is the restart reason of k27 0057)
  // The count is read as Linux's rtc-pm8xxx does (specification only): the four bytes, then the low byte again; a low byte smaller
 -// than the first one means a carry ran through the bytes during the read, and the four are read once more.
 +// than the first one means a carry may have torn the sample. Validate every attempt before publishing the count.
- #ifndef PIANO_PMIC_RTC_H
- #define PIANO_PMIC_RTC_H
+ #ifndef SM8750_PMIC_RTC_H
+ #define SM8750_PMIC_RTC_H
  #include <stdint.h>
-@@ -35,15 +35,21 @@ static inline uint32_t piano_rtc_le32(const uint8_t b[4])
+@@ -35,15 +35,21 @@ static inline uint32_t sm8750_rtc_le32(const uint8_t b[4])
  /* The count, consistent across a carry during the read. 0 on success. */
- static inline int piano_rtc_read_count(piano_rtc_read_fn rd, void *ctx, uint32_t *count)
+ static inline int sm8750_rtc_read_count(sm8750_rtc_read_fn rd, void *ctx, uint32_t *count)
  {
 -	uint8_t v[4], low = 0;
--	if (rd(ctx, PIANO_RTC_RDATA, v, 4) != 0 || rd(ctx, PIANO_RTC_RDATA, &low, 1) != 0) {
+-	if (rd(ctx, SM8750_RTC_RDATA, v, 4) != 0 || rd(ctx, SM8750_RTC_RDATA, &low, 1) != 0) {
 +	if (!rd || !count) {
  		return -1;
  	}
--	if (low < v[0] && rd(ctx, PIANO_RTC_RDATA, v, 4) != 0) {
+-	if (low < v[0] && rd(ctx, SM8750_RTC_RDATA, v, 4) != 0) {
 -		return -1;
 +	/* A 1 Hz RTC counter can tear at most one sample across a second edge; 3 attempts bound a faulty SPMI reader. */
 +	for (unsigned attempt = 0; attempt < 3; ++attempt) {
 +		uint8_t v[4], low;
-+		if (rd(ctx, PIANO_RTC_RDATA, v, 4) != 0 || rd(ctx, PIANO_RTC_RDATA, &low, 1) != 0) {
++		if (rd(ctx, SM8750_RTC_RDATA, v, 4) != 0 || rd(ctx, SM8750_RTC_RDATA, &low, 1) != 0) {
 +			return -1;
 +		}
 +		if (low >= v[0]) {
-+			*count = piano_rtc_le32(v);
++			*count = sm8750_rtc_le32(v);
 +			return 0;
 +		}
  	}
--	*count = piano_rtc_le32(v);
+-	*count = sm8750_rtc_le32(v);
 -	return 0;
 +	return -1;
  }

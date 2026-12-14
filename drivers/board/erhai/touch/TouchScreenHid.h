@@ -19,7 +19,7 @@
 #include <stdint.h>
 #include "TouchBoard.h"
 
-namespace pianotouch {
+namespace erhaitouch {
 
 // Vendor 0x1af4 matches ErhaiTouchHID; product 'TS', location 'ETS\0'.
 // Never use Apple's vendor ID or "Apple" manufacturer string, or AppleMultitouchHIDService would claim the service.
@@ -134,5 +134,5 @@ inline unsigned screenReport(const ScreenSlot slots[kScreenSlots], uint8_t out[k
   return kScreenReportBytes;
 }
 
-}  // namespace pianotouch
+}  // namespace erhaitouch
 #endif

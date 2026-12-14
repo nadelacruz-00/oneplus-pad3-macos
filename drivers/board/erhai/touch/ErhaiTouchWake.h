@@ -30,11 +30,11 @@ static constexpr unsigned kMaxDrainFrames = 8;
 
 // Linux drivers/input/touchscreen/nt36536/nt36536.h NVT_TOUCH_ESD_CHECK_PERIOD (1500 ms).
 static constexpr uint32_t kAwakeCheckMs = 1500;
-// Bounded idle wait in healthy Active state when GPIO162 IRQ is live and UUID is bound (PianoIrq.h wakeLogMs 60 s).
+// Bounded idle wait in healthy Active state when GPIO162 IRQ is live and UUID is bound (Sm8750Irq.h wakeLogMs 60 s).
 static constexpr uint32_t kActiveIdleWaitMs = 60000;
-// PianoIrq.h wakeLogMs 60 s idle window; zero SPI or GPIO polling while display is asleep.
+// Sm8750Irq.h wakeLogMs 60 s idle window; zero SPI or GPIO polling while display is asleep.
 static constexpr uint32_t kAsleepWaitMs = 60000;
-// PianoIrq.h waitFor 20 ms fallback poll when the TLMM summary SPI is unavailable.
+// Sm8750Irq.h waitFor 20 ms fallback poll when the TLMM summary SPI is unavailable.
 static constexpr uint32_t kFallbackPollMs = 20;
 // Nt36536.cpp nativeDeferred 500 ms displayUUID lookup cadence before NativeGopDisplay publishes.
 static constexpr uint32_t kDeferredUuidMs = 500;
@@ -104,7 +104,7 @@ struct TouchWakeMachine {
         if (phase == WakePhase::Asleep) {
             phase = WakePhase::Wake;
             // Match Linux drivers/input/touchscreen/nt36536/nt36536.c nvt_ts_resume: L12B stays up across
-            // display sleep so passive SRAM bytes remain stale at T=0 ms while PianoDpu runs DCS 0x11
+            // display sleep so passive SRAM bytes remain stale at T=0 ms while Sm8750Dpu runs DCS 0x11
             // Sleep-Out (~135 ms); always wait the 500 ms TDDI settle and reload cascade SRAM on wake.
             forceReload = true;
             ++wakes;

@@ -20,7 +20,7 @@ index 80edd55..8b226ac 100644
     return 0;
  }
  
-@@ -1592,7 +1595,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1589,7 +1592,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->is_perf_cntr_selectable = false;
     device->has_cached_coherent_memory = !!(info->flags & NativeAdrenoDeviceCachedCoherent);
     device->has_host_import = !!(dw.params.flags & NativeAdrenoParamsHostImport);

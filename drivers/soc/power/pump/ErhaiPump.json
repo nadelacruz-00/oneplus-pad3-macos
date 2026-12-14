@@ -23,7 +23,7 @@
       "IOProviderClass": "IOResources",
       "IOProbeScore": 100,
       "IOMatchCategory": "ErhaiPump",
-      "IOResourceMatch": "PianoTlmmIrq"
+      "IOResourceMatch": "Sm8750TlmmIrq"
     }
   }
 }

@@ -97,7 +97,7 @@ typedef struct {
 
     BOOL uptimeValid;
     uint64_t uptimeSeconds;
-    uint32_t lastResetUsbStep;   // PianoUsbHost piano-usbhost-last-step: the previous boot reset during a USB host loan (0: none)
+    uint32_t lastResetUsbStep;   // Sm8750UsbHost sm8750-usbhost-last-step: the previous boot reset during a USB host loan (0: none)
     char kernelRelease[32];
 } ErhaiMenuDetails;
 

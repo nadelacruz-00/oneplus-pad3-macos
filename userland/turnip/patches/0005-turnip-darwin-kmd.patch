@@ -280,7 +280,7 @@ new file mode 100644
 index 0000000..5d629cc
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -0,0 +1,1570 @@
+@@ -0,0 +1,1567 @@
 +/*
 + * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
 + * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
@@ -1213,10 +1213,7 @@ index 0000000..5d629cc
 +   /* IOUserClient::mapClientMemory64 takes the cache mode from THESE flags, not from the descriptor the driver returns, so a plain
 +    * kIOMapAnywhere would give a cached mapping of memory the GPU reads non-cacheable. Write combine is Normal non-cacheable: the
 +    * GPU sees CPU writes after a barrier, and memcpy/unaligned stores stay legal (device-memory mappings fault on those). */
-+   /* With IO-coherent BOs (the kernel reports NativeAdrenoParamsOwnedCoherent) the GPU maps the pages write-back inner-shareable, so the CPU
-+    * view is a write-back one too: a write-combined view of a page the GPU snoops and the kernel's cacheable alias would disagree. */
-+   uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) |
-+                      ((dw.params.flags & NativeAdrenoParamsOwnedCoherent) ? kIOMapCopybackCache : kIOMapWriteCombineCache);
++   uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) | kIOMapWriteCombineCache;
 +   kr = IOConnectMapMemory64(dw.conn, reply.token, mach_task_self(), &address, &length, options);
 +   if (kr != KERN_SUCCESS || !address || length < bo->size) {
 +      NativeAdrenoAbiBoCpuUnmap undo = {.handle = bo->darwin_handle, .token = reply.token};
@@ -1722,7 +1719,7 @@ index 0000000..5d629cc
 +      return vk_device_set_lost(&device->vk, "error getting GPU status: 0x%x", kr);
 +   if (reply.faults != device->fault_count) {
 +      device->fault_count = reply.faults;
-+      return vk_device_set_lost(&device->vk, "GPU faulted or hung");
++      return vk_device_set_lost(&device->vk, "the GPU lost this connection's context");
 +   }
 +   return VK_SUCCESS;
 +}

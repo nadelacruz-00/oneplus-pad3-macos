@@ -4,7 +4,7 @@
 // "Protocol Characteristics" and "Medium Type" = "Solid State" in "Device Characteristics". Without the location, Finder shows the
 // volumes as external drives with eject buttons; without the medium type, APFS logs "isssd is (0)" and treats the disk as rotational
 // (no SSD allocation policy, rotational I/O throttling). Every disk here is flash (UFS) or RAM, so all are solid state.
-// The same properties as lenzhang/UniXNU-xiaomipad8pro package/include/PianoDiskIdentity.h (5866934), without its vendor.
+// The same properties as lenzhang/UniXNU-xiaomipad8pro package/include/Sm8750DiskIdentity.h (5866934), without its vendor.
 #pragma once
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSDictionary.h>

@@ -594,13 +594,13 @@ static void testTrainSuccess()
     CHECK(sink.reads == 3 && sink.writes == 5 && sink.disableWrites == 1);
   }
   {
-    StatusBytes requestSwing2{0x11, 0x01, 0, 0, 0xfe}; // lane 3 lacks CR, lane 0 requests (2,3)
+    StatusBytes requestSwing3{0x11, 0x01, 0, 0, 0x0e, 0x03}; // lane 3 lacks CR, lane 0 asks (2,3), lane 2 swing 3
     StatusBytes requestEq{0x77, 0x77, 0, 0, 0x0d};     // EQ bits set but alignment pending
     Sink sink{{{kDpHbr2Khz, 4},
-               {kCrPending, kCrPending, kCrPending, requestSwing2, kCrOk},
+               {kCrPending, kCrPending, kCrPending, requestSwing3, kCrOk},
                {requestEq, kEqOk}}};
     CHECK(trainDpLink(sink, 4).status == Train::Trained);
-    CHECK((sink.drives == std::vector<DpDrive>{{0, 0}, {2, 1}, {1, 2}}));
+    CHECK((sink.drives == std::vector<DpDrive>{{0, 0}, {3, 0}, {1, 2}}));
     CHECK(sink.delays.size() == 7);
   }
   {
@@ -944,8 +944,9 @@ static void testExternalModes()
   CHECK(edidModeFits(t, narrow) && !buildDpExternalModes(edid, narrow, rgb8).count);
   t = k4k60Cta;
   ++t.pixelKhz;
-  DpMsaTu stream;
-  CHECK(computeDpMsaTu(t, wide, stream) && !buildDpExternalModes(edid, wide, rgb8).count);
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
+  t = {1045229, 3840, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 3840x2160 at 120 Hz, CVT-RB2
+  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8).count == 1);
 
   t = k1080p60;
   t.pixelKhz = 0;
@@ -966,15 +967,17 @@ static void testExternalModes()
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
   t = k1080p60;
   ++t.hActive;
-  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
+  t = {556750, 4096, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 4096x2160 at 60 Hz, CVT-RB2
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
 
   t = {9600, 640, 160, 16, 96, 480, 20, 2, 2}; // 800 * 500 pixels per frame
   CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (24u << 16));
-  --t.pixelKhz;
-  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
-  t.pixelKhz = 48000;
-  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (120u << 16));
-  ++t.pixelKhz;
+  t.pixelKhz = 8000;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (20u << 16));
+  t.pixelKhz = 96000;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (240u << 16));
+  t = {300000, 1, 1, 0, 1, 1, 1, 0, 1}; // four pixels a frame: no 16.16 refresh
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
 
   edid.modeCount = EdidInfo::kMaxModes;

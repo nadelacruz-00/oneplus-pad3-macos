@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 */
-/* The firmware partition as PianoWifi's WifiFirmware.c and PianoPower's PianoAdspFirmware.c read theirs (same repository, UPSTREAM;
+/* The firmware partition as Sm8750Wifi's WifiFirmware.c and Sm8750Power's Sm8750AdspFirmware.c read theirs (same repository, UPSTREAM;
  * neither is modified): the GPT partition from NativeUfs, 4096-byte block reads with one block cached for the ends of a range, and
- * package/PianoPower/FatVolume.c (compiled into this kext, not copied) over them. Only the ranges the caller asks for are read. */
+ * package/Sm8750Power/FatVolume.c (compiled into this kext, not copied) over them. Only the ranges the caller asks for are read. */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <IOKit/IOLib.h>

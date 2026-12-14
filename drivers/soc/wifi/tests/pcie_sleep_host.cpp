@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of PianoWifi PCIe0 suspend power-down (WifiBringup.h pciePowerDown):
+// Host test of Sm8750Wifi PCIe0 suspend power-down (WifiBringup.h pciePowerDown):
 // verifies PARF_PHY_CTRL.PHY_TEST_PWR_DOWN, GCC vote clearing under sm8750_gcc_vote_owner,
 // pcie0/pcie0-phy GDSC collapse via gcc+0x5214c, TCSR clkref clearing, strict preservation of
 // unrelated GCC vote bits including GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (0x52010 PCIE_RSCC),
-// safe behaviour when PARF is unpowered, and failure paths (busy vote lock, stuck GDSC).
+// safe behaviour when PARF is unpowered, and failure paths (busy vote lock, stuck GDSC); and the whole suspend in Linux's order
+// (pcieSuspend): PME_Turn_Off and the L2 poll, PERST# 1 ms before WLAN_EN, the endpoint's rails, the PHY and the controller,
+// the NoC vote between the clocks and the power domain, on every path.
 #include "WifiBringup.h"
+#include <cstdint>
 #include <cstdio>
 #include <map>
 #include <vector>
 
-using namespace pianowifi;
+using namespace sm8750wifi;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
@@ -26,8 +29,14 @@ struct PcieSleepModel {
   bool lockBusy = false;
   bool gdscStuckOn = false;
   bool allBranchesStayClkOffZero = false;   // simulates BRANCH_HALT_VOTED/SKIP never asserting CLK_OFF on disable
-  unsigned lockAcquires = 0, badParfAccess = 0, vote2Writes = 0, unlockedVoteWrites = 0;
+  bool linkUp = true;                       // DBI PORT_DEBUG1 link-up
+  unsigned l2AfterPolls = 2;                // LTSSM reads after PME_Turn_Off until L2.Idle (0: never)
+  bool pmeSent = false;
+  unsigned ltssmReadsAfterPme = 0;
+  unsigned lockAcquires = 0, badParfAccess = 0, vote2Writes = 0, unlockedVoteWrites = 0, busReleases = 0;
   uint64_t us = 0;
+  size_t busAt = SIZE_MAX, endpointAt = SIZE_MAX;   // writes.size() when the NoC vote went / the endpoint's rails went
+  bool busUnderLock = false;
 
   static uint64_t key(unsigned win, uint32_t off) { return (uint64_t(win) << 32) | off; }
 
@@ -60,8 +69,15 @@ struct PcieSleepModel {
 
   uint32_t read(unsigned win, uint32_t off)
   {
-    if (win == kWinParf && (!pcie0Powered() || !(stored(kWinGcc, kGccVote8) & (1u << kBranches[kCfgAhb].bit))))
+    if ((win == kWinParf || win == kWinDbi) &&
+        (!pcie0Powered() || !(stored(kWinGcc, kGccVote8) & (1u << kBranches[kCfgAhb].bit))))
       ++badParfAccess;
+    if (win == kWinDbi && off == kPortDebug1) return linkUp ? kPortDebug1LinkUp : 0u;
+    if (win == kWinParf && off == kParfLtssm) {
+      if (!pmeSent) return kParfLtssmEnable | kLtssmL0;
+      ++ltssmReadsAfterPme;
+      return kParfLtssmEnable | (l2AfterPolls && ltssmReadsAfterPme >= l2AfterPolls ? kLtssmL2Idle : kLtssmL0);
+    }
     if (win == kWinGcc) {
       if (off == kGccPcie0Gdsc)
         return pcie0Powered() ? 0xfa22f801u : 0x7222f801u;
@@ -83,8 +99,10 @@ struct PcieSleepModel {
 
   void write(unsigned win, uint32_t off, uint32_t val)
   {
-    if (win == kWinParf && (!pcie0Powered() || !(stored(kWinGcc, kGccVote8) & (1u << kBranches[kCfgAhb].bit))))
+    if ((win == kWinParf || win == kWinDbi) &&
+        (!pcie0Powered() || !(stored(kWinGcc, kGccVote8) & (1u << kBranches[kCfgAhb].bit))))
       ++badParfAccess;
+    if (win == kWinDbi && off == kElbiSysCtrl && (val & kElbiPmeTurnOff)) pmeSent = true;
     if (win == kWinGcc && off == kGccVote2) ++vote2Writes;
     if (win == kWinGcc && (off == kGccVote8 || off == kGccVote0 || off == kGccCollapse) && !lockHeld)
       ++unlockedVoteWrites;
@@ -101,6 +119,12 @@ struct PcieSleepModel {
     h.udelay = [](void *c, unsigned d) { static_cast<PcieSleepModel *>(c)->us += d; };
     h.msleep = [](void *c, unsigned d) { static_cast<PcieSleepModel *>(c)->us += uint64_t(d) * 1000u; };
     h.now_ms = [](void *c) { return static_cast<PcieSleepModel *>(c)->us / 1000u; };
+    h.bus_release = [](void *c) {
+      auto *m = static_cast<PcieSleepModel *>(c);
+      ++m->busReleases;
+      m->busAt = m->writes.size();
+      m->busUnderLock = m->lockHeld;
+    };
     h.vote_lock = [](void *c, int acquire) {
       auto *m = static_cast<PcieSleepModel *>(c);
       if (acquire) {
@@ -208,8 +232,96 @@ static void testFailurePaths()
   }
 }
 
+// Index of the first write matching (win, off) at or after `from`; writes.size() when there is none.
+static size_t findWrite(const PcieSleepModel &m, unsigned win, uint32_t off, size_t from = 0)
+{
+  for (size_t i = from; i < m.writes.size(); ++i)
+    if (m.writes[i].win == win && m.writes[i].off == off) return i;
+  return m.writes.size();
+}
+
+static PcieSuspend runSuspend(PcieSleepModel &m, unsigned *endpointCalls)
+{
+  PowerState power;
+  Options opt;
+  return pcieSuspend(m.hw(), power, opt, [&m, endpointCalls] {
+    ++*endpointCalls;
+    m.endpointAt = m.writes.size();
+  });
+}
+
+static void testSuspendOrder()
+{
+  PcieSleepModel m;
+  unsigned endpoint = 0;
+  const PcieSuspend s = runSuspend(m, &endpoint);
+  CHECK(s.l2.accessible && s.l2.linkUp && s.l2.sent && s.l2.reached && s.l2.polls == 2);
+  CHECK((s.l2.ltssmAfter & kLtssmMask) == kLtssmL2Idle);
+  CHECK(s.down.ok() && s.down.busReleased && m.busReleases == 1 && endpoint == 1 && m.badParfAccess == 0);
+
+  const uint32_t perst = kPins[kPinPerst].gpio * kTlmmStride, wlanEn = kPins[kPinWlanEn].gpio * kTlmmStride;
+  const size_t pme = findWrite(m, kWinDbi, kElbiSysCtrl);
+  const size_t perstAt = findWrite(m, kWinTlmm, perst + 4), wlanAt = findWrite(m, kWinTlmm, wlanEn + 4);
+  const size_t phy = findWrite(m, kWinParf, kParfPhyCtrl);
+  const size_t v8 = findWrite(m, kWinGcc, kGccVote8), v0 = findWrite(m, kWinGcc, kGccVote0);
+  const size_t collapse = findWrite(m, kWinGcc, kGccCollapse);
+  const size_t clkref = findWrite(m, kWinTcsr, uint32_t(kTcsrPcie0ClkRef & 0xfff));
+  CHECK(pme == 0 && m.writes[pme].val == kElbiPmeTurnOff);
+  // Linux's order: PME_Turn_Off -> PERST# -> WLAN_EN -> the endpoint's rails -> PHY -> clocks -> NoC path -> power domain -> ref.
+  // (a callback "at" n ran after writes[0..n-1] and before writes[n])
+  CHECK(pme < perstAt && perstAt < wlanAt && wlanAt < m.endpointAt && m.endpointAt <= phy && phy < v8 && v8 < v0 &&
+        v0 < m.busAt && m.busAt <= collapse && collapse < clkref && clkref < m.writes.size());
+  CHECK(!m.busUnderLock);   // the NoC vote is sent without the GCC lock held
+  CHECK((m.stored(kWinTlmm, perst + 4) & 2u) == 0u && (m.stored(kWinTlmm, wlanEn + 4) & 2u) == 0u);
+  // 2 polls 1 ms apart, 1 us after L2, PERST# held 1 ms before WLAN_EN, 10 us of branch settling.
+  CHECK(m.us == 1000u + 1u + 1000u + 10u);
+}
+
+static void testSuspendWithoutL2()
+{
+  {   // The endpoint never answers PME_Turn_Off: 11 polls over 10 ms, then the sequence goes on (not a failure).
+    PcieSleepModel m;
+    m.l2AfterPolls = 0;
+    unsigned endpoint = 0;
+    const PcieSuspend s = runSuspend(m, &endpoint);
+    CHECK(s.l2.sent && !s.l2.reached && s.l2.polls == kPmeToL2Polls + 1);
+    CHECK(s.down.ok() && s.down.busReleased && endpoint == 1 && m.badParfAccess == 0);
+    CHECK(m.us == kPmeToL2Polls * kPmeToL2PollUs + 1u + 1000u + 10u);
+  }
+  {   // A link that is not up: no PME_Turn_Off, no poll; the rest as usual.
+    PcieSleepModel m;
+    m.linkUp = false;
+    unsigned endpoint = 0;
+    const PcieSuspend s = runSuspend(m, &endpoint);
+    CHECK(s.l2.accessible && !s.l2.linkUp && !s.l2.sent && s.l2.polls == 0);
+    CHECK(findWrite(m, kWinDbi, kElbiSysCtrl) == m.writes.size());
+    CHECK(s.down.ok() && s.down.busReleased && endpoint == 1);
+  }
+  {   // The controller already down (collapsed, clocks unvoted): neither PARF nor DBI is touched; pins and the NoC vote still go.
+    PcieSleepModel m;
+    m.regs[PcieSleepModel::key(kWinGcc, kGccCollapse)] = kCollapsePcie0 | kCollapsePcie0Phy;
+    m.regs[PcieSleepModel::key(kWinGcc, kGccVote8)] = kVote8Baseline;
+    m.regs[PcieSleepModel::key(kWinGcc, kGccVote0)] = kVote0Baseline;
+    unsigned endpoint = 0;
+    const PcieSuspend s = runSuspend(m, &endpoint);
+    CHECK(!s.l2.accessible && !s.l2.sent && m.badParfAccess == 0 && endpoint == 1);
+    CHECK(s.down.busReleased && m.busReleases == 1);
+    CHECK(findWrite(m, kWinTlmm, kPins[kPinPerst].gpio * kTlmmStride + 4) < m.writes.size());
+  }
+  {   // A busy GCC lock: no register of PCIe0 changes, but the NoC vote is withdrawn all the same (Linux disables the path).
+    PcieSleepModel m;
+    m.lockBusy = true;
+    unsigned endpoint = 0;
+    const PcieSuspend s = runSuspend(m, &endpoint);
+    CHECK(!s.down.ok() && s.down.voteLock != 0 && s.down.busReleased && m.busReleases == 1);
+    CHECK(findWrite(m, kWinParf, kParfPhyCtrl) == m.writes.size() && findWrite(m, kWinGcc, kGccCollapse) == m.writes.size());
+  }
+}
+
 int main()
 {
+  testSuspendOrder();
+  testSuspendWithoutL2();
   testNominalPowerDown();
   testParkWakeSecondParkCycle();
   testFailurePaths();

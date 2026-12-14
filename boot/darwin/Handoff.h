@@ -38,6 +38,23 @@ struct boot_bundle {
     diag_u8 data[];
 };
 
+// A development RAM image (tools/boot-hook.py --bundle) may follow its bundle, at the next 8-byte boundary, with
+// "UniXNUBM", the byte count and the boot manager that boots it, so it starts whole from RAM and never reads the
+// installed boot manager or bundle from the ESP. Images written to boot_a embed no bundle.
+#define EMBEDDED_MANAGER_MAGIC 0x4d42554e58696e55ULL
+
+static inline const diag_u8 *embedded_manager(const struct boot_bundle *bundle, diag_u64 *bytes)
+{
+    diag_u64 end = sizeof(*bundle) + (diag_u64)bundle->kernel_bytes + bundle->tree_bytes + bundle->seed_bytes +
+                   bundle->trust_bytes;
+    const diag_u64 *trailer = (const diag_u64 *)((const diag_u8 *)bundle + ((end + 7) & ~7ULL));
+    if (trailer[0] != EMBEDDED_MANAGER_MAGIC || trailer[1] == 0) {
+        return 0;
+    }
+    *bytes = trailer[1];
+    return (const diag_u8 *)(trailer + 2);
+}
+
 // TLMM CFG and IN_OUT are adjacent 32-bit registers. Bit 0 of IN_OUT is
 // the sampled input, bit 1 the output latch; GPIO output enable is CFG[9].
 static inline void panel_reset_checkpoint(struct handoff *handoff)

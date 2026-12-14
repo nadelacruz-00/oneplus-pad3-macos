@@ -20,7 +20,7 @@ five minutes. Nineteen GPU processes held GPU memory then, and none of them was 
   render server's (2 GiB or more, or the VM's virtio GPU) 96 and 16 MiB as before, a large client's (512 MiB or more) 32 and 8, a
   small one's 16 and 4.
 - A BoAlloc that finds no memory (kIOReturnNoMemory) after this process's own cache went back posts the Darwin notification
-  `org.unixnu.piano.gpu-reclaim` (at most every 50 ms per process): every GPU process registered for it (with the memory-pressure
+  `org.erhai.sm8750.gpu-reclaim` (at most every 50 ms per process): every GPU process registered for it (with the memory-pressure
   source) gives its whole cache back now, through its timer. The BoAlloc is tried again after 4, 8, 16, 32 and 64 ms, reaping this
   process's own freed BOs before each; once a whole series failed, none waits again for a second. On stderr, the first time and then
   every 10th, 100th, ...: "TU: error: NativeAdreno: a BoAlloc found no memory; every GPU process was asked for its cached BOs; made
@@ -53,7 +53,7 @@ index 6ddb161..93122f8 100644
 + * fence passed while the process did nothing else. When a BoAlloc finds no memory even after this process's cache went back, every
 + * GPU process is asked to give its cache back now (the Darwin notification below, posted at most every 50 ms) and the allocation is
 + * tried again a few times over about 120 ms. */
-+#define DARWIN_RECLAIM_NOTIFICATION "org.unixnu.piano.gpu-reclaim"
++#define DARWIN_RECLAIM_NOTIFICATION "org.erhai.sm8750.gpu-reclaim"
  struct darwin_cached_bo {
     uint64_t handle, iova, size, stamp;
     void *mapping;
@@ -354,14 +354,14 @@ index 6ddb161..93122f8 100644
  
        NativeAdrenoAbiBoMap map = {
           .handle = reply.handle,
-@@ -1725,15 +1917,57 @@ darwin_device_init(struct tu_device *dev)
+@@ -1722,15 +1914,57 @@ darwin_device_init(struct tu_device *dev)
     darwin_stats_state = retire;
     darwin_watch_memory_pressure();
     retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);
 +   /* 0009: the idle trim's timer, never armed until something is cached or waits for its fence (darwin_trim_arm). Without it (no
 +    * queue or source) the cache only ages at allocations, as before plus the age. */
 +   retire->dev = dev;
-+   retire->trim_queue = dispatch_queue_create("org.unixnu.piano.gpu-trim", DISPATCH_QUEUE_SERIAL);
++   retire->trim_queue = dispatch_queue_create("org.erhai.sm8750.gpu-trim", DISPATCH_QUEUE_SERIAL);
 +   if (retire->trim_queue)
 +      retire->trim_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, retire->trim_queue);
 +   if (retire->trim_timer) {

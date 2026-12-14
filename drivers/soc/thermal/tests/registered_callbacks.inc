@@ -117,6 +117,7 @@ struct Sm8750Thermal : IOService {
         schedState.maxKhz[0] = kPerfOpps[15];
         schedState.sched[0].rateLimitAbs = governor::rateLimitUs(domain);
         schedState.sched[0].maxLevel = 15;
+        schedState.inputBoostDurationAbs = 100000;
         tracker.halfLife = 32000;
         tracker.base = mach_absolute_time();
         return true;
@@ -228,6 +229,38 @@ void testOldDispatchAfterRestart()
     installed.state_update(QUANTUM_EXPIRY, 0, ++clockNow, 0, &worker, nullptr);
     CHECK(hw.mmio == schedState.domains[0].levels[15].key && schedState.levelChanges[0] == 1);
     remoteCpu = nullptr;
+}
+
+void testInputBoost()
+{
+    TestDomain hw;
+    const auto &domain = schedState.domains[0];
+    const unsigned wantLevel = scmi::slowestAtLeast(domain, governor::kInputBoostFloorKhz);
+    CHECK(wantLevel > 0 && domain.levels[wantLevel].khz >= governor::kInputBoostFloorKhz);
+
+    // Idle domain immediately jumps to the input boost floor on touch/keyboard event.
+    clockNow = 500000;
+    boostInputNow();
+    CHECK(hw.mmio == domain.levels[wantLevel].key);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.inputBoosts == 1);
+    CHECK(tracker.inputBoostFloorKhz(clockNow) == governor::kInputBoostFloorKhz);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15]) == governor::kInputBoostFloorKhz);
+
+    // Continuous drag extends the deadline without issuing redundant MMIO writes.
+    clockNow += 50000;
+    boostInputNow();
+    CHECK(schedState.levelChanges[0] == 1 && schedState.inputBoosts == 2);
+    CHECK(tracker.inputBoostFloorKhz(clockNow + 99999) == governor::kInputBoostFloorKhz);
+    CHECK(tracker.inputBoostFloorKhz(clockNow + 100000) == 0u);
+
+    // Thermal ceiling strictly caps input boost.
+    schedState.sched[0].maxLevel = 3;
+    schedState.sched[0].nextLevel = 0;
+    hw.mmio = 0;
+    clockNow += 200000;
+    boostInputNow();
+    CHECK(hw.mmio == domain.levels[3].key);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], domain.levels[3].khz) == domain.levels[3].khz);
 }
 
 }  // namespace registered_callbacks

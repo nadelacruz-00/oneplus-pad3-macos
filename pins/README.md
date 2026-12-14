@@ -7,22 +7,19 @@ Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK setting
 
 - [apple.lock.toml](apple.lock.toml)
 - [audio.lock.toml](audio.lock.toml)
-- [camera.lock.toml](camera.lock.toml)
 - [firmware.lock.toml](firmware.lock.toml)
-- [gpu.lock.toml](gpu.lock.toml)
 - [image-tools.lock.toml](image-tools.lock.toml)
 - [installer.lock.toml](installer.lock.toml)
 - [kernel-build.lock.toml](kernel-build.lock.toml)
 - [kernel.lock.toml](kernel.lock.toml)
 - [keyboard.lock.toml](keyboard.lock.toml)
-- [keystore.lock.toml](keystore.lock.toml)
+- [metal2vulkan.lock.toml](metal2vulkan.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
 - [sensors.lock.toml](sensors.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
-- [wifi.lock.toml](wifi.lock.toml)
 
-kernel-build.lock.toml 固定的 builder 通过自身锁文件固定 metal2vulkan、Rust 及构建依赖；沿用该提交的传递锁，不重复维护第二份。
+kernel-build.lock.toml 固定的 builder 通过自身锁文件固定 XNU 宿主机工具链与相关构建依赖；metal2vulkan 与 Rust nightly 版本独立固定在 metal2vulkan.lock.toml。
 
 stock-license-status.lock.toml 逐个列出随仓的原厂成员（包括屏幕亮度配置）及其再分发状态。许可未知不等于获得授权。
 

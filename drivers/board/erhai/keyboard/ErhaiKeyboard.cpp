@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Pogo attach, echo/reply, version, LEDs and report formats follow the Erhai
 // Linux keyboard driver at 658c139dd9f3f51acd019545febb65f7a7956be2.
-// The standard IOHIDDevice publication/report pattern follows PianoKeyboard
+// The standard IOHIDDevice publication/report pattern follows ErhaiKeyboard
 // (UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119).
 #include "KeyState.h"
 #include "CoverAttach.h"
@@ -21,6 +21,8 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+
+extern "C" void sm8750_cpu_input_boost(void);
 
 namespace {
 using erhaiwire::little16;
@@ -286,8 +288,8 @@ void phase(const char *name) {
 }
 void publishCoverAttached(bool attached) {
     session.owner->setProperty("CoverConnected",attached?kOSBooleanTrue:kOSBooleanFalse);
-    session.owner->setProperty("piano-keyboard-attached",attached?kOSBooleanTrue:kOSBooleanFalse);
-    session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("piano-keyboard-attached"));
+    session.owner->setProperty("erhai-keyboard-attached",attached?kOSBooleanTrue:kOSBooleanFalse);
+    session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("erhai-keyboard-attached"));
 }
 void setCoverAttached(bool attached) {
     if(session.attach.setHardware(attached)) publishCoverAttached(session.attach.published);
@@ -366,6 +368,7 @@ void counts() {
 }
 void deliverKey(const uint8_t *data,unsigned length) {
     if(!devices[0]) return;
+    sm8750_cpu_input_boost();
     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
     if(r && devices[0]->handleReport(r)==kIOReturnSuccess) ++session.reports;
     else ++session.failedReports;
@@ -377,6 +380,7 @@ void deliverKey(const uint8_t *data,unsigned length) {
 bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &now) {
     auto *h = devices[1];
     if (!h) return false;
+    if (now.occupied()) sm8750_cpu_input_boost();
     const uint64_t nowMs = erhaiuart::milliseconds();
     const uint64_t elapsed = session.touchClock.next(nowMs >= session.touchEpoch ? nowMs - session.touchEpoch : 0);
     erhaimt::InputReport r;
@@ -827,9 +831,9 @@ void worker(void *,wait_result_t) {
     clearControls("disconnected");
     session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
     int lastHall=-1;
-    unsigned lows=0,highs=0;
+    erhaiwire::AttachSense sense;
     uint64_t seenLeds=0;
-    bool recheck=false,lastSense=false,senseKnown=false;
+    bool lastSense=false,senseKnown=false;
     bool powered=false,handshakeAttempted=false;
     uint64_t poweredAt=0,lastStats=0,lastLed=0,rxBefore=0,nextSample=0;
     phase("waiting for unpowered attach sense");
@@ -839,8 +843,8 @@ void worker(void *,wait_result_t) {
             if(powered){
                 releaseInput();
                 erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
-                erhaiuart::stop();
-                powered=false;recheck=false;senseKnown=false;highs=lows=0;
+                if(!erhaiuart::stop())phase("DMA quiescence unconfirmed; reset at the next attach");
+                powered=false;senseKnown=false;sense.reset();
             }
             __atomic_store_n(&sleepDone,1u,__ATOMIC_RELEASE);
             erhaiuart::wait(seen,200);continue;
@@ -850,10 +854,11 @@ void worker(void *,wait_result_t) {
         int hall=erhaiuart::hallOpen();
         if(hall>=0 && hall!=lastHall){
             lastHall=hall;
+            sense.evidence();
             session.hallClosed = !hall;
             if (!hall) releaseInput();
-            count("piano-keyboard-hall",unsigned(hall));
-            session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("piano-keyboard-hall"));
+            count("erhai-keyboard-hall",unsigned(hall));
+            session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("erhai-keyboard-hall"));
             IOLog("ErhaiKeyboard: hall %s\n",hall?"open":"closed");
         }
         if(erhaicharger::refresh(session.charger)){
@@ -870,23 +875,21 @@ void worker(void *,wait_result_t) {
                 session.owner->setProperty("UnpoweredDetectLow",low?kOSBooleanTrue:kOSBooleanFalse);
                 lastSense=low;senseKnown=true;
             }
-            nextSample=now+(recheck?50:20);
-            if(low){highs=0;if(lows<12)++lows;}
-            else {
-                lows=0;if(highs<20)++highs;
-                if(highs>=(recheck?20u:3u)){
-                    recheck=false;
-                    if(session.online){
-                        removeHids();
-                        setCoverAttached(false);
-                        session.touchpadPolicy.onDisconnect();
-                        clearControls("disconnected");
-                    }
-                }
+            nextSample=now+sense.periodMs();
+            const auto event=sense.sample(low);
+            if(event==erhaiwire::AttachSense::detach && session.online){
+                removeHids();
+                setCoverAttached(false);
+                session.touchpadPolicy.onDisconnect();
+                clearControls("disconnected");
             }
-            if(lows>=(recheck?12u:6u)){
+            if(event==erhaiwire::AttachSense::attach){
                 ++session.powerCycles;phase("configuring SE0");
-                if(!erhaiuart::start(session.owner)){erhaiuart::stop();phase("UART setup failed");counts();return;}
+                if(!erhaiuart::start(session.owner)){
+                    erhaiuart::stop();sense.failed();
+                    phase("UART setup failed; tried again when the cover is reattached or the hall sensor changes");
+                    counts();continue;
+                }
                 session.parser.reset();session.synced=session.heartbeat=session.restarted=false;
                 session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
                 session.powerOn=poweredAt;session.lastCommand=0;
@@ -922,12 +925,16 @@ void worker(void *,wait_result_t) {
             }
         }
         now=erhaiuart::milliseconds();
+        // POGO_KB_GRACE_MS and POGO_KB_SILENCE_MS of the Linux driver (oneplus-pogo-keyboard.c, after the vendor's pogo_keyboard).
         if(now-poweredAt>=2000 && now-session.lastRx>=500){
             if(session.online)removeHids();
             setCoverAttached(false);session.touchpadPolicy.onDisconnect();clearControls("disconnected");
             erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
-            if(!erhaiuart::stop()){phase("DMA quiescence unconfirmed");counts();return;}
-            powered=false;recheck=true;senseKnown=false;highs=lows=0;
+            powered=false;senseKnown=false;
+            if(!erhaiuart::stop()){
+                sense.failed();phase("DMA quiescence unconfirmed; reset at the next attach");counts();continue;
+            }
+            sense.poweredOff();
             count("RXBytesLastPowerCycle",session.rxBytes-rxBefore);counts();
             phase("waiting for unpowered attach sense");continue;
         }

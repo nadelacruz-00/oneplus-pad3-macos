@@ -23,7 +23,7 @@ static_assert(kSm8750CameraLiveStart==2 && kSm8750CameraLiveStop==3 && kSm8750Ca
               kSm8750CameraLiveWait==5 && kSm8750CameraLiveRelease==6, "UserClient method ABI");
 static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveReleaseArgs)==16, "Request ABI");
 static_assert(sizeof(Sm8750CameraLiveFrame)==72 && offsetof(Sm8750CameraLiveFrame,sequence)==48, "Frame ABI");
-static_assert(sizeof(Sm8750CameraLiveStatus)==56 && sizeof(Sm8750CameraFrameInfo)==192, "Status ABI");
+static_assert(sizeof(Sm8750CameraLiveStatus)==56, "Status ABI");
 }
 
 namespace sm8750camera {

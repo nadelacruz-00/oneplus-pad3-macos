@@ -41,7 +41,7 @@ index 1e6ebc0..6e7f540 100644
   * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
   * SPDX-License-Identifier: MIT
   */
-@@ -1425,6 +1426,12 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+@@ -1422,6 +1423,12 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
     for (unsigned i = 0; i < count; i++)
        req.buffers[i] = entries[i];
  
@@ -54,7 +54,7 @@ index 1e6ebc0..6e7f540 100644
     for (;;) {
        NativeAdrenoAbiSubmitReply reply = {};
        kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
-@@ -1687,6 +1694,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1684,6 +1691,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
      * chip id (0x43050a01) alone. */
     if (info->chip_id == 0x43050a01)
        device->dev_id.gpu_id = 740;

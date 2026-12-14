@@ -1,5 +1,38 @@
 {
   "name": "NativeRamBlock",
-  "bundle": "com.unixnu.driver.NativeRamBlock",
-  "copyright": "Copyright © 2026 UniXNU contributors; Copyright © 2026 Leo Zhang"
+  "bundle": "org.erhai.driver.NativeRamBlock",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/NativeRamBlock/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOStorageFamily": "1.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.erhai.driver.NativeUfs": "1.0.0"
+  },
+  "personalities": {
+    "NativeRamBlock": {
+      "CFBundleIdentifier": "org.erhai.driver.NativeRamBlock",
+      "IOClass": "NativeRamBlock",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOBSD",
+      "IOProbeScore": 1000,
+      "IOMatchCategory": "NativeRamBlock"
+    }
+  },
+  "vtable": {
+    "class": "NativeRamBlock",
+    "base": "IOBlockStorageDevice",
+    "base_kext": "com.apple.iokit.IOStorageFamily",
+    "slots": 326,
+    "ignore_slots": [
+      16
+    ]
+  },
+  "copyright": "Copyright \u00a9 2026 UniXNU contributors; Copyright \u00a9 2026 Leo Zhang"
 }

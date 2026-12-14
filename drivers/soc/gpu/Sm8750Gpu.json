@@ -1,0 +1,44 @@
+{
+  "name": "Sm8750Gpu",
+  "bundle": "org.erhai.driver.Sm8750Gpu",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/Sm8750Gpu/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOGraphicsFamily": "1.0.0b1",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "Sm8750Gpu": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Gpu",
+      "IOClass": "Sm8750Gpu",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Sm8750Gpu"
+    },
+    "AGXAccelerator": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Gpu",
+      "IOClass": "AGXAccelerator",
+      "IOProviderClass": "NativeAdrenoGpuPublished",
+      "IOMatchCategory": "IOAccelerator",
+      "MetalPluginName": "NativeAdrenoMetal",
+      "MetalPluginClassName": "NativeAdrenoMetalDevice"
+    }
+  },
+  "vtable": {
+    "class": "AGXAccelerator",
+    "base": "IOAccelerator",
+    "base_kext": "com.apple.iokit.IOGraphicsFamily",
+    "slots": 272,
+    "ignore_slots": [
+      16
+    ]
+  },
+  "copyright": "Copyright \u00a9 2026 UniXNU contributors; Copyright \u00a9 2026 Leo Zhang; Copyright \u00a9 2026 NativeAdreno contributors; Copyright \u00a9 2026 AdrenoPM4 contributors"
+}

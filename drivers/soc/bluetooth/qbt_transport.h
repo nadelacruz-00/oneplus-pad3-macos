@@ -15,14 +15,7 @@ struct qbt_transport_ops {
 };
 #define QBT_TTY_FIFO_BYTES 32768u
 extern volatile uint32_t qbt_transport_activity[4];
-extern bool qbt_bt_trace_enabled;
-extern bool qbt_bt_wait_baseline;
-/* sm8750-bt-lemask (docs/drivers/bluetooth.md, "LE link ready"): OR LE Data Length Change and LE PHY Update Complete into the host LE event mask; 0 off, 1 on.
- * The boot argument sets it; root may change it through machdep.sm8750_bt_lemask (applies to the next LE Set Event Mask). */
-extern volatile uint32_t qbt_bt_lemask;
 extern volatile uint32_t qbt_transport_drain_waiters;
-uint64_t qbt_bt_uptime_ms(void);
-void qbt_transport_wait_for_baseline(void);
 int qbt_transport_init(const struct qbt_transport_ops *);
 void qbt_transport_unregister_sysctls(void);
 void qbt_transport_boot_pending(void);

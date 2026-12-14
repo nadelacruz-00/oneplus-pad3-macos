@@ -11,12 +11,11 @@
 //     step (a missing sensor, a wrong ID, a rail at another voltage, a failed vote, a GDSC that stays off, a stuck bus, a stop step),
 //     each powered down cleanly; the refusals (nothing stored); the allowlist; the CCI's packing, errors and recovery;
 //   - the sensor tables' header (generated from data/camera by the build) against data/camera/MANIFEST's counts.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../PianoKeyboard -I<gen> camera_host.cpp -o /tmp/camera_host && /tmp/camera_host
+//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../ErhaiKeyboard -I<gen> camera_host.cpp -o /tmp/camera_host && /tmp/camera_host
 #include "CameraPower.h"
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
 #include "CameraStream.h"
-#include "CameraPlan.h"
 #include "CameraIsp.h"
 #include "Sm8750CameraABI.h"
 #include "CameraTables.h"
@@ -208,7 +207,7 @@ struct Board {
   std::function<void(uint32_t addr)> aupHook;                   // on every AUP with the latched WM image address (>> 8)
   bool mm1On = false;
   // The tablet's rules (tabletC1/tabletC3): an MCLK RCG on the XO has a root and its branch runs only while GCC's camera XO branch
-  // is enabled (inferred from c2r/c2f, 2026-11-12); a BUF_DONE set at once at stream-on, before any frame (a stale bit).
+  // is enabled; a BUF_DONE set at once at stream-on, before any frame (a stale bit).
   bool mclkNeedsCameraXo = false, mclkNeedsTitan = false, staleBufDoneAtStart = false, staleSeen = false, bufDoneAtRdiStart = false;
   unsigned smmuStores = 0;
   // The order of the power-down's events (the teardown check): "wm off", "rdi stop", "smmu sync", "camnoc off", "hf axi off",
@@ -294,7 +293,7 @@ struct Board {
     r[kCci0 + kCciHwVersion] = 0x20000000;
     // SMMU: 64 groups (stage 1 supported), 83 banks, NUMPAGENDXB 6 (128 global pages, then the banks); 40-bit output, 4 KiB tables
     r[kSmmu + 0x20] = 64 | 1u << 30;
-    r[kSmmu + 0x24] = 6u << 28 | 83;   // the tablet's (PianoVideo's survey: 128 pages, 83 banks)
+    r[kSmmu + 0x24] = 6u << 28 | 83;   // the tablet's (Sm8750Video's survey: 128 pages, 83 banks)
     r[kSmmu + 0x28] = 2u << 4 | 1u << 12;
     r[kSmmu] = 0x002d0406;             // c1's SCR0 (USFCFG set: an unmatched stream faults)
     // Level 3's other CAMCC branches, PLL0 off
@@ -649,8 +648,7 @@ struct Board {
     default: return 0;
     }
   }
-  // An MCLK runs from the XO only with GCC's camera XO (mclkNeedsCameraXo: c2f) and TITAN_TOP up (mclkNeedsTitan: c2fx of
-  // 2026-11-13, the minimal path with the camera XO on, did not run MCLK4; c3f's path with TITAN_TOP and CAMCC's domains did).
+  // An MCLK runs from the XO only with GCC's camera XO (mclkNeedsCameraXo) and TITAN_TOP up (mclkNeedsTitan).
   bool mclkXo() const
   {
     return (!mclkNeedsCameraXo || (v(kGcc + kGccCameraXo) & kCbcrEnable)) && (!mclkNeedsTitan || titan());
@@ -1017,7 +1015,7 @@ struct Board {
     std::map<uint64_t, uint32_t> s;
     for (auto &[pa, val] : r)
       if (!inRange(pa, kCci0, kCci0Bytes)) s[pa] = val;
-    // The rails' enables (a withdrawn vote leaves the mode and set point votes, as PianoWcnRails.h does: compared apart).
+    // The rails' enables (a withdrawn vote leaves the mode and set point votes, as Sm8750WcnRails.h does: compared apart).
     for (unsigned i = 0; i < ldo.size(); ++i) s[0xf000000000ull + i] = uint32_t(ldo[i].en) << 8;
     return s;
   }

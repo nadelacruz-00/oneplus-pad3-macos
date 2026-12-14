@@ -6,6 +6,7 @@
 #          drivers build from, at the commits pinned in pins/ (the tests read the commit from the pin).
 #   ERHAI_MIGRATE_REF  the OPD2415 erhai-migrate kit's reference root (./etc, ./boot and ./usr of your own Ubuntu
 #          rootfs backup; tools/opd2415/ubuntu-migrate/README.md, Tests). It is personal data and stays outside the repo.
+#   MESA_SOURCE  a Mesa git object store containing the commit pinned in pins/kernel-build.lock.toml.
 # C and C++ tests build with -Wall -Wextra -Werror and AddressSanitizer/UndefinedBehaviorSanitizer unless noted.
 
 [[test]]
@@ -75,11 +76,19 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "touch-irq"
-paths = ["drivers/board/erhai/touch/", "drivers/common/tlmm/", "boards/erhai/board.toml"]
-needs = ["BUILD"]
+paths = ["drivers/board/erhai/touch/", "drivers/common/tlmm/", "drivers/common/irq/", "boards/erhai/board.toml"]
 run = '''
 python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -Idrivers/common/tlmm -I"$OUT" -I"$BUILD/driver-inputs/native/package/common" drivers/board/erhai/touch/tests/irq.cpp -o "$OUT/t"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -Idrivers/common/tlmm -Idrivers/common/irq -I"$OUT" drivers/board/erhai/touch/tests/irq.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "input-buttons"
+paths = ["drivers/board/erhai/input/", "drivers/common/include/", "boards/erhai/board.toml"]
+run = '''
+python3 -c 'import tomllib, sys; print("#pragma once"); [print(f"#define ERHAI_INPUT_{k.upper()} {v:#x}u") for k, v in tomllib.load(open(sys.argv[1], "rb"))["input"].items()]' boards/erhai/board.toml > "$OUT/ErhaiInputBoard.h"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/input/ErhaiButtons -Idrivers/common/include -Idrivers/common/irq -I"$OUT" drivers/board/erhai/input/ErhaiButtons/tests/buttons_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -100,10 +109,10 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "platform-keystore"
-paths = ["drivers/common/platform/", "pins/keystore.lock.toml"]
+paths = ["drivers/common/platform/"]
 run = '''
-mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++" "$OUT/host/libkern/crypto" "$OUT/host/sys"
-for h in IOKit/IODeviceTreeSupport.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMemoryDescriptor.h IOKit/IOService.h IOKit/IOUserClient.h libkern/c++/OSBoolean.h libkern/c++/OSData.h libkern/crypto/sha2.h sys/kauth.h; do
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/host/libkern/c++" "$OUT/host/libkern/crypto" "$OUT/host/mach" "$OUT/host/sys"
+for h in IOKit/IODeviceTreeSupport.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMemoryDescriptor.h IOKit/IOService.h IOKit/IOUserClient.h kern/clock.h kern/thread_call.h libkern/c++/OSBoolean.h libkern/c++/OSData.h libkern/copyio.h libkern/crypto/sha2.h mach/mach_time.h sys/codesign.h sys/dirent.h sys/fcntl.h sys/kauth.h sys/uio.h sys/vnode.h; do
   echo '#include "KeyStoreHostFixture.h"' > "$OUT/host/$h"
 done
 c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/platform/tests drivers/common/platform/tests/keystore.cpp -lcrypto -o "$OUT/t"
@@ -111,15 +120,11 @@ c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-
 '''
 
 [[test]]
-name = "piano-policy"
-paths = ["drivers/common/policy/", "pins/kernel.lock.toml"]
-needs = ["BUILD"]
+name = "sm8750-policy"
+paths = ["drivers/common/policy/"]
 run = '''
-c=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
-git -C "$BUILD/driver-inputs/native" archive "$c" package/PianoThermal | tar -x -C "$OUT"
-cp -R drivers/common/policy/PianoPolicy "$OUT/package/"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$OUT/package/PianoPolicy" "$OUT/package/PianoPolicy/tests/policy_host.cpp" -o "$OUT/t"
+  -Idrivers/common/policy/Sm8750Policy drivers/common/policy/Sm8750Policy/tests/policy_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -150,7 +155,7 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "bluetooth-host"
-paths = ["drivers/soc/bluetooth/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "boards/erhai/board.toml"]
 run = '''
 python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -161,7 +166,7 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "bluetooth-sleep-resume"
-paths = ["drivers/soc/bluetooth/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "boards/erhai/board.toml"]
 run = '''
 python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -172,24 +177,21 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "bluetooth-bringup"
-paths = ["drivers/soc/bluetooth/", "boards/erhai/board.toml", "pins/kernel.lock.toml"]
-needs = ["BUILD"]
+paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "drivers/common/rpmh/", "drivers/common/fat/", "drivers/common/include/", "boards/erhai/board.toml"]
 run = '''
-c=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
-git -C "$BUILD/driver-inputs/native" archive "$c" package/PianoPower package/PianoKeyboard package/include | tar -x -C "$OUT"
 python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests \
-  -I"$OUT/package/PianoKeyboard" -I"$OUT/package/include" \
+  -Idrivers/common/rpmh -Idrivers/common/include \
   drivers/soc/bluetooth/tests/bt_bringup_host.cpp -o "$OUT/bt_bringup_host"
 "$OUT/bt_bringup_host"
 mkdir -p "$OUT/inc/IOKit" "$OUT/inc/sys"
 printf '#include <string.h>\n#include <errno.h>\n' > "$OUT/inc/sys/systm.h"
 printf '#include <stddef.h>\nextern void *bt_fw_alloc(size_t);\nextern void bt_fw_free(void *);\n#define IOMallocType(t) ((t *)bt_fw_alloc(sizeof(t)))\n#define IOFreeType(p,t) bt_fw_free(p)\n#define IOLog(...) ((void)0)\n' > "$OUT/inc/IOKit/IOLib.h"
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$OUT/inc" -Idrivers/soc/bluetooth -I"$OUT/package/PianoPower" \
+  -I"$OUT/inc" -Idrivers/soc/bluetooth -Idrivers/common/fat \
   drivers/soc/bluetooth/tests/firmware_host.c drivers/soc/bluetooth/BtFirmware.c \
-  "$OUT/package/PianoPower/FatVolume.c" -o "$OUT/fw_host"
+  drivers/common/fat/FatVolume.c -o "$OUT/fw_host"
 "$OUT/fw_host"
 '''
 
@@ -198,7 +200,7 @@ name = "wifi-datapath"
 paths = ["drivers/soc/wifi/"]
 run = '''
 python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
-wifi=drivers/soc/wifi/PianoWifi
+wifi=drivers/soc/wifi/Sm8750Wifi
 for test in drivers/soc/wifi/tests/datapath.cpp drivers/soc/wifi/tests/he.cpp \
             drivers/soc/wifi/tests/he_assoc.cpp "$wifi/tests/net_host.cpp" "$wifi/tests/dp_host.cpp" \
             "$wifi/tests/wmi_host.cpp" "$wifi/tests/phy_host.cpp" \
@@ -211,23 +213,104 @@ done
 '''
 
 [[test]]
+name = "wifi-en0"
+paths = ["drivers/soc/wifi/Sm8750WifiEthernet.json", "tests/collection/test_wifi_en0.py"]
+run = "python3 -m unittest discover -s tests/collection -p test_wifi_en0.py"
+
+[[test]]
 name = "camera"
-paths = ["drivers/soc/camera/", "boards/erhai/board.toml", "pins/camera.lock.toml"]
-needs = ["BUILD"]
+paths = ["drivers/soc/camera/", "drivers/common/rpmh/CmdDb.h", "boards/erhai/board.toml"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/camera.lock.toml | head -n1)
-git -C "$BUILD/camera-upstream" archive "$c" package/PianoKeyboard | tar -x -C "$OUT"
-make -s -C drivers/soc/camera test OUT="$OUT" PACKAGE="$OUT/package" CXX="c++ -fsanitize=address,undefined -fno-sanitize-recover=all"
+make -s -C drivers/soc/camera test OUT="$OUT" CXX="c++ -fsanitize=address,undefined -fno-sanitize-recover=all"
+'''
+
+[[test]]
+name = "audio-data-source"
+paths = ["drivers/soc/audio/Sm8750Audio/AudioDataSource.h", "drivers/soc/audio/Sm8750Audio/AudioControl.h", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/soc/audio/tests/data_source.cpp"]
+run = '''
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/data_source.cpp -o "$OUT/t"
+"$OUT/t"
 '''
 
 [[test]]
 name = "audio-output-volume"
-paths = ["drivers/soc/audio/OutputVolume.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/", "drivers/soc/audio/PianoAudio/PianoAudioDevice.cpp", "drivers/soc/audio-output/compile.py"]
+paths = ["drivers/soc/audio/OutputVolume.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/soc/audio-output/compile.py"]
 run = '''
 ! grep -q 'int(vol)/100' drivers/soc/audio/ErhaiAudio.cpp || exit 1
 grep -q 'erhai_output_volume_q15' drivers/soc/audio/ErhaiAudio.cpp
-grep -q 'erhai_output_level_dictionary' drivers/soc/audio/PianoAudio/PianoAudioDevice.cpp
+grep -q 'erhai_output_level_dictionary' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/output_volume.cpp -lm -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "audio-driver-host"
+paths = ["drivers/soc/audio/AudioDriverHost.h", "drivers/soc/audio/tests/", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp"]
+run = '''
+grep -q 'audioDriverHost(owningTask)' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/soc/audio/tests/host drivers/soc/audio/tests/driver_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "audio-device-controls"
+paths = ["drivers/soc/audio/AudioDeviceControls.h", "drivers/soc/audio/tests/device_controls.cpp", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/common/privilege/"]
+run = '''
+grep -q 'audioDeviceControlsAllowed(levelOrMute, callerPrivilege(current_task()))' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/common/privilege/tests/host drivers/soc/audio/tests/device_controls.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "audio-gpr"
+paths = ["drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/Sm8750Audio/tests/gpr_host.c"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/audio/Sm8750Audio/tests/gpr_host.c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "audio-audioreach"
+paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/erhai/board.toml", "drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c"]
+run = '''
+python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "audio-sequence"
+paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/erhai/board.toml", "drivers/soc/audio/Sm8750Audio/AudioSequence.", "drivers/soc/audio/Sm8750Audio/tests/sequence_host.c"]
+run = '''
+python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/soc/audio/Sm8750Audio/tests/sequence_host.c drivers/soc/audio/Sm8750Audio/AudioSequence.c drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "audio-control-wire"
+paths = ["drivers/soc/audio/Sm8750Audio/AudioControl.h", "drivers/soc/audio/Sm8750Audio/AudioControlNotification.h", "drivers/soc/audio/Sm8750Audio/tests/control_host.c", "drivers/soc/audio/tests/host/mach/"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio/tests/host drivers/soc/audio/Sm8750Audio/tests/control_host.c -lm -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "audio-device-timing"
+paths = ["drivers/soc/audio/Sm8750Audio/AudioTiming.h", "drivers/soc/audio/Sm8750Audio/tests/timing_host.c"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/audio/Sm8750Audio/tests/timing_host.c -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "audio-aw88261-sysst"
+paths = ["drivers/soc/audio/AwSysst.h", "drivers/soc/audio/AwRegisters.h", "drivers/soc/audio/Aw88261.cpp", "drivers/soc/audio/tests/aw88261_sysst.cpp"]
+run = '''
+grep -q 'aw88261_sysst_ready(value)' drivers/soc/audio/Aw88261.cpp
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/aw88261_sysst.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "audio-recovery"
+paths = ["drivers/soc/audio/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+F="-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/soc/audio/Sm8750Audio -I$OUT"
+for f in AudioSequence Sm8750AudioReach Sm8750Gpr; do cc -std=c11 $F -c "drivers/soc/audio/Sm8750Audio/$f.c" -o "$OUT/$f.o"; done
+c++ -std=c++17 $F drivers/soc/audio/tests/recovery.cpp "$OUT/AudioSequence.o" "$OUT/Sm8750AudioReach.o" "$OUT/Sm8750Gpr.o" -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -254,19 +337,19 @@ run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 name = "gpu-retired-fence-memstore-a830"
 paths = ["drivers/soc/gpu/"]
 run = '''
-a=drivers/soc/gpu/PianoA830/adreno830
-k=drivers/soc/gpu/PianoA830/kits
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
 for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
   echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
 done
 echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
 c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DGPU_TEST_WITH_A830FENCE \
-  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/soc/gpu/include -isystem "$a/platform/sm8750" \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
   -c drivers/soc/gpu/tests/retired-fence-memstore.cpp -o "$OUT/obj/retired-fence-memstore.o"
 for s in A830Fence A830Irq Adreno830Status tests/A830HostSched; do
   c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
-    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
     -c "$a/$s.cpp" -o "$OUT/obj/$(basename "$s").o"
 done
 c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
@@ -274,11 +357,21 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
 [[test]]
+name = "gpu-sm8750-power"
+paths = ["drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750GpuPower.", "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_sm8750_power.c"]
+run = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_sm8750_power.c drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750GpuPower.c -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "gpu-sm8750-rpmh"
+paths = ["drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.", "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_sm8750_rpmh.c"]
+run = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_sm8750_rpmh.c drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "gpu-bin-selection"
 paths = ["drivers/soc/gpu/"]
 run = '''
-a=drivers/soc/gpu/PianoA830/adreno830
-cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/soc/gpu -Idrivers/soc/gpu/include drivers/soc/gpu/tests/bin-selection.c "$a/platform/sm8750/Sm8750SocInfo.c" -o "$OUT/t"
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/soc/gpu -Idrivers/common/include drivers/soc/gpu/tests/bin-selection.c "$a/platform/sm8750/Sm8750SocInfo.c" -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -287,15 +380,14 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 name = "gpu-opp-policy"
 paths = ["drivers/soc/gpu/", "drivers/soc/thermal/ThermalEnvelope.h", "boards/erhai/board.toml"]
 run = '''
-a=drivers/soc/gpu/PianoA830/adreno830
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern"
 for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
   echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
 done
 echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
-python3 -c 'import sys, tomllib; g = tomllib.load(open("boards/erhai/board.toml", "rb"))["gpu"]; print("#pragma once\n#define ERHAI_GPU_PASSIVE_MC %d\n#define ERHAI_GPU_HYSTERESIS_MC %d" % (g["thermal_passive_mc"], g["thermal_hysteresis_mc"]))' > "$OUT/ErhaiGpuPolicy.h"
-cc -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/soc/gpu/include -c "$a/platform/sm8750/Sm8750Tsens.c" -o "$OUT/tsens.o"
-c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" -Idrivers/soc/gpu -I"$OUT" drivers/soc/gpu/tests/opp-policy.cpp "$a/A830Dcvs.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/tsens.o" -o "$OUT/t"
+cc -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/common/include -c "$a/platform/sm8750/Sm8750Tsens.c" -o "$OUT/tsens.o"
+c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" -Idrivers/soc/gpu -I"$OUT" drivers/soc/gpu/tests/opp-policy.cpp "$a/A830Dcvs.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/tsens.o" -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -303,8 +395,8 @@ c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=
 name = "gpu-hang-recovery"
 paths = ["drivers/soc/gpu/"]
 run = '''
-a=drivers/soc/gpu/PianoA830/adreno830
-k=drivers/soc/gpu/PianoA830/kits
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
 for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
   echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
@@ -316,11 +408,11 @@ for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
   cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
 done
 c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
-  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/soc/gpu/include -isystem "$a/platform/sm8750" \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
   -c drivers/soc/gpu/tests/hang-recovery.cpp -o "$OUT/obj/hang-recovery.o"
 for s in A830Fence A830Irq A830PowerState A830Recovery Adreno830Status NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoRing NativeAdrenoSubmit NativeAdrenoUserClient NativeAdrenoTimer tests/A830HostSched; do
   c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
-    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
     -c "$a/$s.cpp" -o "$OUT/obj/$(basename "$s").o"
 done
 c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
@@ -331,8 +423,8 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 name = "gpu-paged-alias-index"
 paths = ["drivers/soc/gpu/"]
 run = '''
-a=drivers/soc/gpu/PianoA830/adreno830
-k=drivers/soc/gpu/PianoA830/kits
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
 for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
   echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
@@ -346,16 +438,16 @@ cp "$a/NativeAdrenoMemory.cpp" "$OUT/NativeAdrenoMemory.cpp"
 python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__asm__ volatile(\"dsb sy\":::\"memory\");", "__atomic_thread_fence(__ATOMIC_SEQ_CST);"))' "$OUT/NativeAdrenoMemory.cpp"
 for s in "$OUT/NativeAdrenoMemory" "$a/NativeAdrenoSmmuMemory" "$a/NativeAdrenoVm" "$a/NativeAdrenoSmmuContext"; do
   c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
-    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/ArmSmmu4K" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
     -c "$s.cpp" -o "$OUT/obj/$(basename "$s").o"
 done
 c++ -std=c++23 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
-  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/ArmSmmu4K" -isystem drivers/soc/gpu/include -isystem "$a/platform/sm8750" \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
   -c drivers/soc/gpu/tests/paged-alias-index.cpp -o "$OUT/obj/paged-alias-index.o"
 c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
 "$OUT/t"
 c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
-  -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/ArmSmmu4K" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" \
+  -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
   -c "$a/tests/test_p1vm.cpp" -o "$OUT/obj/test_p1vm.o"
 c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
   "$OUT/obj/ArmSmmu4K"*.o "$OUT/obj/NativeAdrenoMemory.o" "$OUT/obj/NativeAdrenoSmmuMemory.o" \
@@ -367,23 +459,23 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/p1vm"
 name = "gpu-cold-recovery"
 paths = ["drivers/soc/gpu/"]
 run = '''
-a=drivers/soc/gpu/PianoA830/adreno830
-k=drivers/soc/gpu/PianoA830/kits
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
 for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
   echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
 done
 echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
 cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
-  -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" \
+  -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
   -c "$a/platform/sm8750/Sm8750GpuPower.c" -o "$OUT/obj/Sm8750GpuPower.o"
 for s in A830Gmu A830PowerState A830Recovery Adreno830Status; do
   c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
-    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
     -c "$a/$s.cpp" -o "$OUT/obj/$s.o"
 done
 c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
-  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/soc/gpu/include -isystem "$a/platform/sm8750" \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
   -c drivers/soc/gpu/tests/gmu-cold-recovery.cpp -o "$OUT/obj/gmu-cold-recovery.o"
 c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
 "$OUT/t"
@@ -393,14 +485,14 @@ c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/
 name = "gpu-rscc-dump"
 paths = ["drivers/soc/gpu/"]
 run = '''
-a=drivers/soc/gpu/PianoA830/adreno830
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern"
 for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
   echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
 done
 echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -c "$a/platform/sm8750/Sm8750Rpmh.c" -o "$OUT/rpmh.o"
-c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" -Idrivers/soc/gpu drivers/soc/gpu/tests/rscc-dump.cpp "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/rpmh.o" -o "$OUT/t"
+c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" -Idrivers/soc/gpu drivers/soc/gpu/tests/rscc-dump.cpp "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/rpmh.o" -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -408,8 +500,8 @@ c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=
 name = "gpu-error-contract"
 paths = ["drivers/soc/gpu/"]
 run = '''
-a=drivers/soc/gpu/PianoA830/adreno830
-k=drivers/soc/gpu/PianoA830/kits
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
 for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
   echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
@@ -421,11 +513,11 @@ for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
   cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
 done
 c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
-  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/soc/gpu/include -isystem "$a/platform/sm8750" \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" \
   -c drivers/soc/gpu/tests/error-contract.cpp -o "$OUT/obj/error-contract.o"
 for s in A830Cp NativeAdrenoPwrup NativeAdrenoMemory A830Fence A830Irq A830PowerState A830Recovery Adreno830Status NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoRing NativeAdrenoSubmit NativeAdrenoUserClient NativeAdrenoTimer tests/A830HostSched; do
   c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST \
-    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
     -c "$a/$s.cpp" -o "$OUT/obj/$(basename "$s").o"
 done
 c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
@@ -453,6 +545,11 @@ paths = ["drivers/soc/power/ChargeLimits.h", "drivers/soc/power/tests/limits.cpp
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/limits.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-controls"
+paths = ["drivers/soc/power/", "drivers/common/privilege/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/common/privilege/tests/host drivers/soc/power/tests/controls.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "power-reserve"
 paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/tests/reserve.cpp"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp -o $OUT/t && $OUT/t"
@@ -460,13 +557,57 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 [[test]]
 name = "power-telemetry"
 paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/PowerSourceMap.h", "drivers/soc/power/tests/telemetry.cpp"]
-needs = ["BUILD"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -I\"$BUILD/driver-inputs/native/package/PianoPower\" drivers/soc/power/tests/telemetry.cpp -o $OUT/t && $OUT/t"
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/telemetry.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "power-seam"
 paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/pump -Idrivers/soc/power/protocol drivers/soc/power/tests/seam.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "power-ucsi-contract"
+paths = ["drivers/soc/power/Sm8750Power/ChargeContract.h", "drivers/soc/power/Sm8750Power/tests/contract_host.cpp"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power drivers/soc/power/Sm8750Power/tests/contract_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "power-ucsi-init"
+paths = ["drivers/soc/power/Sm8750Power/ChargeContract.h", "drivers/soc/power/Sm8750Power/UsbcObservation.h", "drivers/common/include/Sm8750UsbcContract.h", "drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "adsp-trace"
+paths = ["drivers/soc/power/Sm8750Power/AdspTrace.h", "drivers/soc/power/Sm8750Power/tests/trace_host.cpp"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power drivers/soc/power/Sm8750Power/tests/trace_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "adsp-observe"
+paths = ["drivers/soc/power/Sm8750Power/AdspObserve.h", "drivers/soc/power/Sm8750Power/AdspTrace.h", "drivers/soc/power/Sm8750Power/QcomGlink.h", "drivers/soc/power/Sm8750Power/tests/observe_host.cpp", "drivers/common/include/Sm8750Observe.h",
+         "drivers/soc/sensors/Sm8750Sensors/SensorsFaultObserve.h"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/observe_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "adsp-glink-return"
+paths = ["drivers/soc/power/Sm8750Power/QcomGlink.c", "drivers/soc/power/Sm8750Power/QcomGlink.h", "drivers/soc/power/Sm8750Power/tests/glink_return_host.c"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power drivers/soc/power/Sm8750Power/tests/glink_return_host.c drivers/soc/power/Sm8750Power/QcomGlink.c -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "adsp-port-events"
+paths = ["drivers/soc/power/Sm8750Power/PortEvents.c", "drivers/soc/power/Sm8750Power/PortEvents.h", "drivers/soc/power/Sm8750Power/tests/port_events_host.cpp", "drivers/common/include/Sm8750AdspContract.h"]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power -Idrivers/common/include -DSM8750_PORT_EVENTS_TEST -c drivers/soc/power/Sm8750Power/PortEvents.c -o "$OUT/PortEvents.o"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/port_events_host.cpp "$OUT/PortEvents.o" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "adsp-ports"
+paths = ["drivers/soc/power/Sm8750Power/QcomGlink.c", "drivers/soc/power/Sm8750Power/QcomGlink.h", "drivers/soc/power/Sm8750Power/QcomQrtr.c", "drivers/soc/power/Sm8750Power/QcomQrtr.h", "drivers/soc/power/Sm8750Power/QrtrPorts.c", "drivers/soc/power/Sm8750Power/QrtrPorts.h", "drivers/soc/power/Sm8750Power/AdspHealth.h",
+         "drivers/soc/power/Sm8750Power/tests/ports_host.cpp", "drivers/common/include/Sm8750AdspContract.h"]
+run = '''
+for f in QcomGlink QcomQrtr QrtrPorts; do cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power -Idrivers/common/include -c drivers/soc/power/Sm8750Power/$f.c -o "$OUT/$f.o"; done
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/ports_host.cpp "$OUT/QcomGlink.o" "$OUT/QcomQrtr.o" "$OUT/QrtrPorts.o" -o "$OUT/t"
+"$OUT/t"
+'''
 
 [[test]]
 name = "pump-i2c"
@@ -480,9 +621,8 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "pump-cpu-hold"
-paths = ["drivers/soc/power/pump/", "drivers/common/tlmm/"]
-needs = ["BUILD"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/power -Idrivers/common/tlmm -I\"$BUILD/driver-inputs/native/package/common\" drivers/soc/power/pump/tests/cpu_hold.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/soc/power/pump/", "drivers/common/tlmm/", "drivers/common/irq/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/power -Idrivers/common/tlmm -Idrivers/common/irq drivers/soc/power/pump/tests/cpu_hold.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "pump-usbss"
@@ -491,30 +631,29 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "sensors-lifecycle"
-paths = ["drivers/soc/sensors/", "drivers/soc/power/include/"]
+paths = ["drivers/soc/sensors/", "drivers/common/include/"]
 run = '''
-s=drivers/soc/sensors/PianoSensors
-cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -Idrivers/soc/power/include drivers/soc/sensors/tests/lifecycle.c "$s/SensorsRpc.c" "$s/SensorsArena.c" "$s/SensorsPack.c" "$s/SensorsGuard.c" -o "$OUT/t"
+s=drivers/soc/sensors/Sm8750Sensors
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -Idrivers/common/include drivers/soc/sensors/tests/lifecycle.c "$s/SensorsRpc.c" "$s/SensorsArena.c" "$s/SensorsPack.c" "$s/SensorsGuard.c" -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "sensors-als-stream"
-paths = ["drivers/soc/sensors/", "drivers/soc/power/include/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/sensors/", "drivers/common/include/", "boards/erhai/board.toml"]
 run = '''
-s=drivers/soc/sensors/PianoSensors
+s=drivers/soc/sensors/Sm8750Sensors
 python3 drivers/soc/sensors/board-header.py boards/erhai/board.toml "$OUT/ErhaiSensorsBoard.h"
-cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -Idrivers/soc/sensors/PianoAuto -Idrivers/soc/power/include -I"$OUT" drivers/soc/sensors/tests/als_stream.c "$s/SensorsStream.c" "$s/SensorsFixed.c" "$s/SensorsPolicy.c" "$s/SensorsOrient.c" "$s/SensorsSsc.c" "$s/SensorsPb.c" "$s/SensorsClient.c" drivers/soc/sensors/PianoAuto/AutoStream.c -o "$OUT/t"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -Idrivers/soc/sensors/Sm8750Rotate -Idrivers/common/include -I"$OUT" drivers/soc/sensors/tests/als_stream.c "$s/SensorsStream.c" "$s/SensorsFixed.c" "$s/SensorsPolicy.c" "$s/SensorsOrient.c" "$s/SensorsSsc.c" "$s/SensorsPb.c" "$s/SensorsClient.c" drivers/soc/sensors/Sm8750Rotate/AutoStream.c -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "thermal-channels"
-paths = ["drivers/soc/thermal/", "boards/erhai/board.toml"]
-needs = ["BUILD"]
+paths = ["drivers/soc/thermal/", "drivers/common/include/", "boards/erhai/board.toml"]
 run = '''
 python3 drivers/soc/thermal/board-header.py boards/erhai/board.toml "$OUT/ErhaiThermalConnectors.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal -I"$OUT" -I"$BUILD/driver-inputs/native/package/include" drivers/soc/thermal/tests/channels.cpp -o "$OUT/t"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal -I"$OUT" -Idrivers/common/include drivers/soc/thermal/tests/channels.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -530,15 +669,15 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "torch-core"
-paths = ["drivers/soc/torch/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/torch drivers/soc/torch/tests/torch_host.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/soc/torch/", "drivers/common/include/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/torch -Idrivers/common/include drivers/soc/torch/tests/torch_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "wifi-pcie-sleep"
-paths = ["drivers/soc/wifi/", "drivers/soc/power/include/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/wifi/", "drivers/common/include/", "boards/erhai/board.toml"]
 run = '''
 python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -isystem drivers/soc/wifi/PianoWifi -Idrivers/soc/wifi/include -Idrivers/soc/power/include drivers/soc/wifi/tests/pcie_sleep_host.cpp -o "$OUT/t"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -isystem drivers/soc/wifi/Sm8750Wifi -Idrivers/common/include drivers/soc/wifi/tests/pcie_sleep_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -554,51 +693,65 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "usb-acm-rx"
-paths = ["drivers/soc/usb/PianoDwc3/"]
-run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-sleep"
-paths = ["drivers/soc/usb/PianoDwc3/", "drivers/soc/usb/PianoUsbHost/", "drivers/soc/usb/common/", "drivers/soc/usb/tests/"]
+paths = ["drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/usb/Sm8750UsbHost/", "drivers/soc/usb/common/", "drivers/soc/usb/tests/", "boards/erhai/board.toml"]
 run = '''
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_sleep_host.cpp -o "$OUT/t_sleep"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_sleep_host.cpp -o "$OUT/t_sleep"
 "$OUT/t_sleep"
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp -o "$OUT/t_gadget"
+python3 -c 'import tomllib; t=tomllib.load(open("boards/erhai/board.toml","rb")); print(*(f"{{{reg:#x},{val:#x}}}," for reg,val in t["usb"]["repeater"]["tuning"]), sep="\n")' > "$OUT/ErhaiUsbRepeater.inc"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_cold_host.cpp -o "$OUT/t_cold"
+"$OUT/t_cold"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp -o "$OUT/t_gadget"
 "$OUT/t_gadget"
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/tests/sleep_clocks_gdsc.cpp -o "$OUT/t_clocks"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/tests/sleep_clocks_gdsc.cpp -o "$OUT/t_clocks"
 "$OUT/t_clocks"
 '''
 
 [[test]]
 name = "usb-host-lifecycle"
 paths = ["drivers/soc/usb/host/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/PianoUsbHost drivers/soc/usb/host/tests/lifecycle.cpp -o $OUT/t && $OUT/t"
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/Sm8750UsbHost drivers/soc/usb/host/tests/lifecycle.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-host-trace"
 paths = ["drivers/soc/usb/host/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/PianoUsbHost drivers/soc/usb/host/tests/host_trace.cpp -o $OUT/t && $OUT/t"
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/Sm8750UsbHost drivers/soc/usb/host/tests/host_trace.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-host-nub-interrupt"
 paths = ["drivers/soc/usb/host/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/PianoUsbHost drivers/soc/usb/host/tests/nub_interrupt.cpp -o $OUT/t && $OUT/t"
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/Sm8750UsbHost drivers/soc/usb/host/tests/nub_interrupt.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-host-dock-power"
-paths = ["drivers/soc/usb/", "drivers/soc/power/PianoPower/", "drivers/soc/power/include/", "drivers/common/smmu/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/usb/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/Sm8750Power/", "drivers/common/include/", "drivers/common/smmu/", "boards/erhai/board.toml"]
 run = '''
 python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/soc/power/include \
-  -Idrivers/soc/usb/host/PianoUsbHost -Idrivers/soc/usb/host/PianoDwc3 -Idrivers/soc/power/PianoPower -Idrivers/common/smmu \
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/include \
+  -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu \
   drivers/soc/usb/host/tests/dock_power.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
+name = "usb-host-session"
+paths = ["drivers/soc/usb/host/", "drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/Sm8750Power/", "drivers/common/include/", "drivers/common/smmu/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/include \
+  -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu \
+  drivers/soc/usb/host/tests/host_session.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "usb-host-lpm-ucsi"
-paths = ["drivers/soc/usb/host/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/ErhaiPower.cpp"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/usb/host/tests/lpm_ucsi.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/soc/usb/host/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/ErhaiPower.cpp", "drivers/soc/power/Sm8750Power/ChargeContract.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/Sm8750Power drivers/soc/usb/host/tests/lpm_ucsi.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "smmu-dram-stage1"
@@ -609,6 +762,11 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 name = "common-log-line"
 paths = ["drivers/common/log/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/log drivers/common/log/tests/log_line.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "common-contracts"
+paths = ["drivers/common/include/", "boards/erhai/board.toml"]
+run = "bash drivers/common/include/tests/run.sh --sanitize"
 
 [[test]]
 name = "torch-cli-args"
@@ -637,13 +795,9 @@ run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "usb-shell-relay"
-paths = ["userland/usb-shell/", "pins/kernel.lock.toml"]
-needs = ["BUILD"]
+paths = ["userland/usb-shell/"]
 run = '''
-c=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
-git -C "$BUILD/driver-inputs/native" archive "$c" tooling/native/pianousb-shell/pianousb-shell.c | tar -x -C "$OUT"
-patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/userland/usb-shell/nonblocking-relay.patch"
-python3 userland/usb-shell/test_relay.py --sanitize "$OUT/tooling/native/pianousb-shell/pianousb-shell.c"
+python3 userland/usb-shell/test_relay.py --sanitize userland/usb-shell/sm8750-usb-shell.c
 '''
 
 [[test]]
@@ -665,6 +819,11 @@ run = "python3 tests/image/test_seed_settings.py"
 name = "image-persist-name"
 paths = ["tests/image/test_persist_name.py", "image/erhai-persist.sh"]
 run = "python3 tests/image/test_persist_name.py"
+
+[[test]]
+name = "image-state-reporter"
+paths = ["tests/image/test_state_reporter.py", "image/bringup/erhai-state.sh"]
+run = "python3 tests/image/test_state_reporter.py"
 
 [[test]]
 name = "installer"
@@ -751,6 +910,11 @@ fi
 '''
 
 [[test]]
+name = "caller-privilege"
+paths = ["drivers/common/privilege/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/privilege/tests/host drivers/common/privilege/tests/caller.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "boot-mailbox-inventory"
 paths = ["drivers/common/boot-mailbox/", "boot/stage0/handoff.h"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/boot-mailbox/tests/inventory.cpp -o $OUT/t && $OUT/t"
@@ -824,12 +988,12 @@ paths = [
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pm_blockers.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_pm_blockers.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-observe-s2idle-sleep-blockers-and-reserve-LLCC-ISLAND1.patch" \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch"
-! grep -qE '0x0C320000|PIANO_SYSPM_VX' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-observe-s2idle-sleep-blockers-and-reserve-LLCC-ISLAND1.patch" || exit 1
+! grep -qE '0x0C320000|SM8750_SYSPM_VX' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-observe-s2idle-sleep-blockers-and-reserve-LLCC-ISLAND1.patch" || exit 1
 ! grep -qE '^\+.*(and_attr0|rb_and0|and_trp)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch" || exit 1
-grep -q 'PIANO_LLCC_BCAST_AND_PA + (PIANO_LLCC_ISLAND1_STAT' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch"
+grep -q 'SM8750_LLCC_BCAST_AND_PA + (SM8750_LLCC_ISLAND1_STAT' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_llcc_island.c -o "$OUT/t"
 "$OUT/t"
@@ -843,26 +1007,38 @@ paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-dump-DISP-RSC-status-and-TCSes-on-sleep-entry.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-withdraw-boot-chain-and-unused-HLOS-BCMs-in-the-sleep-.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-hold-the-SoCCP-s-bus-path-asleep-until-it-parks-in-D3.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-vote-xo.lvl-on-at-every-wake-as-Linux-s-clk-rpmh-does.patch",
   "tests/kernel/test_rpmh_cache.c",
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-dump-DISP-RSC-status-and-TCSes-on-sleep-entry.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch"
-! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|"mxa\.lvl")' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch" || exit 1
-! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|PIANO_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch" || exit 1
-! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/piano_rpmh.h" || exit 1
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-withdraw-boot-chain-and-unused-HLOS-BCMs-in-the-sleep-.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-hold-the-SoCCP-s-bus-path-asleep-until-it-parks-in-D3.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-vote-xo.lvl-on-at-every-wake-as-Linux-s-clk-rpmh-does.patch"
+! grep -qE '^\+.*(SM8750_RSC_TCS_CMD_WAIT|0x20u.*wr32|"mxa\.lvl")' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch" || exit 1
+! grep -qE '^\+.*(SM8750_RSC_TCS_CMD_WAIT|0x20u.*wr32|SM8750_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch" || exit 1
+! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/sm8750_rpmh.h" || exit 1
 grep -q 'VM_WIMG_WCOMB' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch"
-grep -q '"xo\.lvl"' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"
-grep -q '"nsp2\.lvl"' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"
+grep -q '"xo\.lvl"' "$OUT/xnu/osfmk/arm64/sm8750_rpmh.h"
+grep -q '"nsp2\.lvl"' "$OUT/xnu/osfmk/arm64/sm8750_rpmh.h"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rpmh_cache.c -o "$OUT/t"
 "$OUT/t"
@@ -873,16 +1049,16 @@ name = "kernel-ipcc-s2idle"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch",
   "drivers/soc/adsp/ErhaiAdsp.cpp",
-  "drivers/soc/power/PianoPower/PianoAdsp.cpp",
+  "drivers/soc/power/Sm8750Power/Sm8750Adsp.cpp",
   "tests/kernel/test_ipcc_s2idle.c",
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_ipcc.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_ipcc.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch"
 grep -q 'IOPlatformWakeAction' drivers/soc/adsp/ErhaiAdsp.cpp
-grep -q 'piano_adsp_wake_drain' drivers/soc/adsp/ErhaiAdsp.cpp
-grep -q 'piano_adsp_wake_drain' drivers/soc/power/PianoPower/PianoAdsp.cpp
+grep -q 'sm8750_adsp_wake_drain' drivers/soc/adsp/ErhaiAdsp.cpp
+grep -q 'sm8750_adsp_wake_drain' drivers/soc/power/Sm8750Power/Sm8750Adsp.cpp
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_ipcc_s2idle.c -o "$OUT/t"
 "$OUT/t"
@@ -896,9 +1072,9 @@ paths = [
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pdc.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_pdc.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"
-! grep -qiE '^\+.*(0x16000000|GICD|piano-rtc-wake)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch" || exit 1
+! grep -qiE '^\+.*(0x16000000|GICD|sm8750-rtc-wake)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch" || exit 1
 grep -q 'armcpu_spi_attach' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"
 grep -q 'armcpu_spi_set_enabled' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -907,23 +1083,44 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-cpuidle-level"
+paths = [
+  "kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch",
+  "tests/kernel/test_cpuidle_level.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_pm_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_pm_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch"
+grep -q '^-.*++pc->quick\[level\] >= 64' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_cpuidle_level.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-pm-wake-cancel"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch",
   "tests/kernel/test_pm_wake_and_cancel.c",
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pm_policy.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-piano-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_s2idle_policy.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0064-k27-piano-llcc-island-live-1-and-piano-sleep-cancel-1.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pm_policy.h --include=osfmk/arm64/piano_s2idle_policy.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_pm_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_s2idle_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0064-k27-sm8750-llcc-island-live-1-and-sm8750-sleep-cancel-1.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_pm_policy.h --include=osfmk/arm64/sm8750_s2idle_policy.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"
-grep -q 'piano_kbd_status\[3\] = 0u' \
+grep -q 'sm8750_kbd_status\[3\] = 0u' \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"
 grep -q 'cover reopened before lid sleep' \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_s2idle_policy.h "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_pm_wake_and_cancel.c -o "$OUT/t"
 "$OUT/t"
@@ -939,9 +1136,9 @@ paths = [
   "tests/tools/test_read_sleep_forensics.py",
 ]
 run = '''
-! grep -qE 'piano_sdam2_probe|piano_sdam2_write\(' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch" || exit 1
-grep -q 'piano_sdam_read8' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"
-grep -q 'piano_sdam_write8' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"
+! grep -qE 'sm8750_sdam2_probe|sm8750_sdam2_write\(' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch" || exit 1
+grep -q 'sm8750_sdam_read8' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"
+grep -q 'sm8750_sdam_write8' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"
 python3 tests/tools/test_read_sleep_forensics.py
 '''
 
@@ -968,9 +1165,9 @@ typedef uint32_t CC_LONG;
 static inline void CC_SHA256(const void *d, CC_LONG n, unsigned char *md) { SHA256((const unsigned char *)d, n, md); }
 EOF
 cc -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -c drivers/soc/video/QcomMdt.c -o "$OUT/QcomMdt.o"
+  -Idrivers/common/mdt -c drivers/common/mdt/QcomMdt.c -o "$OUT/QcomMdt.o"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$OUT/shim" -I"$OUT" -Idrivers/soc/video \
+  -I"$OUT/shim" -I"$OUT" -Idrivers/soc/video -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include \
   drivers/soc/video/tests/bringup_host.cpp "$OUT/QcomMdt.o" -lcrypto -o "$OUT/t"
 "$OUT/t"
 '''
@@ -996,9 +1193,8 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "metal-app-compat"
-paths = ["userland/metal/NativeMetal/AppCompatHelpers.h", "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_app_compat.cpp"]
+paths = ["userland/metal/NativeMetal/AppCompatHelpers.h", "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs", "userland/metal/patches/series", "tests/metal/test_app_compat.cpp"]
 run = '''
-! grep -qE 'NMB_APP_MAC2|no-app-mac2|NMB_SYSTEM_IMAGE_ROOT' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm userland/metal/NativeMetal/AppCompatHelpers.h || exit 1
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_app_compat.cpp -o "$OUT/t"
 "$OUT/t"
 '''
@@ -1063,6 +1259,41 @@ grep -q "pub trait Kind: Sized + Send + Sync" "$PURGE"
 rustc --edition 2021 --test tests/metal/test_purgeable_placement_arc.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-heap-allocated-size"
+paths = [
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "userland/metal/NativeMetal/bridge/NativeMetalPurge.rs",
+  "tests/metal/test_heap_allocated_size",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_heap_allocated_size.py "$OUT"
+'''
+
+[[test]]
+name = "turnip-builtin-shader-pack"
+paths = [
+  "tools/build-support/turnip.py",
+  "tools/build",
+  "userland/turnip/patches/0007-turnip-builtin-shader-pack.patch",
+  "tests/turnip/test_builtin_shader_pack.py",
+  "tools/erhai-turnip-export",
+  "tests/turnip/test_export_tool.py",
+  "tests/turnip/mock_export_icd.c",
+]
+run = "python3 -m unittest tests/turnip/test_builtin_shader_pack.py tests/turnip/test_export_tool.py"
+
+[[test]]
+name = "turnip-builtin-variant-round-trip"
+paths = [
+  "userland/turnip/patches/",
+  "tools/build-support/turnip.py",
+  "tests/turnip/",
+  "pins/kernel-build.lock.toml",
+]
+needs = ["MESA_SOURCE"]
+run = "python3 tests/turnip/run_builtin_variant_test.py"
 
 [[test]]
 name = "turnip-error-contract"
@@ -1236,6 +1467,8 @@ paths = [
   "pins/vendor-firmware.lock.toml",
 ]
 run = '''
+# The VT hosts reach a client's IOSurface only through IOSurfaceRoot::lookupSurface with the client's task.
+! grep -nE 'newUserClient|callExternalMethod|IOSurfaceRoot.*0x|vt-borrow' drivers/soc/video/vt/*.cpp drivers/soc/video/vt/*.h || exit 1
 python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
 mkdir -p "$OUT/host/CommonCrypto"
 cat > "$OUT/host/CommonCrypto/CommonDigest.h" << 'EOF'
@@ -1264,14 +1497,22 @@ static inline unsigned char *CC_SHA256(const void *data, CC_LONG len, unsigned c
   return md;
 }
 EOF
-for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host video_host vt_host; do
+mkdir -p "$OUT/enc_stubs/IOKit" "$OUT/enc_stubs/kern"
+for h in IOKit/IOService.h IOKit/IOMemoryDescriptor.h; do
+  echo '#include "EncHostFixture.h"' > "$OUT/enc_stubs/$h"
+done
+c++ -std=c++17 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/enc_stubs" -Idrivers/soc/video/tests -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
+  drivers/soc/video/tests/vt_surface_host.cpp -o "$OUT/vt_surface_host"
+"$OUT/vt_surface_host"
+for t in direct_host vt_contract_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host video_host vt_host; do
   extra=""
   case "$t" in
     session_host|stream_host) extra="-lcrypto" ;;
   esac
   c++ -std=c++17 -O1 -Wall -Wextra \
     -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
+    -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include \
     "drivers/soc/video/tests/$t.cpp" $extra -o "$OUT/$t"
   "$OUT/$t"
 done
@@ -1321,7 +1562,7 @@ done
 for t in enc_host vt_enc_host; do
   c++ -std=c++17 -O1 -Wall -Wextra \
     -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
+    -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include \
     "drivers/soc/video/tests/$t.cpp" -o "$OUT/$t"
   "$OUT/$t"
 done
@@ -1345,6 +1586,26 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -
 '''
 
 [[test]]
+name = "ufs-fault-test-gate"
+paths = ["drivers/soc/ufs/NativeUfs.cpp"]
+run = '''
+# machdep.native_ufs_fault_test is registered at one place only, behind native-ufs-fault-test=1.
+test "$(grep -c 'registerFaultTest ();' drivers/soc/ufs/NativeUfs.cpp)" = 1
+grep -q 'if (started && PE_parse_boot_argn ("native-ufs-fault-test", &faultTest, sizeof (faultTest)) && faultTest == 1) registerFaultTest ();' drivers/soc/ufs/NativeUfs.cpp
+test "$(grep -c 'sysctl_register_oid' drivers/soc/ufs/NativeUfs.cpp)" = 1
+'''
+
+[[test]]
+name = "ufs-reset"
+paths = ["drivers/soc/ufs/"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/reset.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "video-irq"
+paths = ["drivers/soc/video/VideoIrq.h", "drivers/soc/video/tests/irq_host.cpp"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/video/tests/irq_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "block-barrier"
 paths = ["drivers/common/block-io/", "drivers/common/ramblock/"]
 run = '''
@@ -1361,6 +1622,26 @@ run = '''
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/common/ramblock drivers/common/ramblock/tests/persist_writeback.cpp -o "$OUT/t"
 "$OUT/t"
+'''
+
+[[test]]
+name = "ramblock-persist-system"
+paths = ["drivers/common/ramblock/", "image/system_disk.py", "image/packed_ramdisk.py"]
+run = '''
+python3 -c 'import sys; sys.path.insert(0, "image"); import system_disk as s, packed_ramdisk as p
+pages = 70144
+open(sys.argv[1], "wb").write(s.store_header(pages, pages)); open(sys.argv[2], "w").write(p.logical_hash(pages * 4096, []))
+with open(sys.argv[3], "wb") as disk:
+    disk.truncate(pages * 4096)
+    for i in (0, 1, 1000, pages - 1):
+        disk.seek(i * 4096); disk.write(bytes([0x80 | i & 0x3f]) * 4096)
+window = (1 + -(-pages // 32768) + pages) * 4096
+count, present, _ = s.store_image(sys.argv[3], sys.argv[4], window)
+s.store_header_image(sys.argv[5], window, count, present)' \
+  "$OUT/header" "$OUT/digest" "$OUT/disk.img" "$OUT/disk.sparse" "$OUT/disk-header.sparse"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Idrivers/common/ramblock drivers/common/ramblock/tests/persist_system.cpp -o "$OUT/t"
+"$OUT/t" "$OUT/header" "$OUT/digest" "$OUT/disk.img" "$OUT/disk.sparse" "$OUT/disk-header.sparse"
 '''
 
 [[test]]
@@ -1385,14 +1666,14 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 [[test]]
 name = "kernel-rtc-read"
 paths = [
-  "kernel/patches/xnu-12377.121.6/sm8750/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch",
+  "kernel/patches/xnu-12377.121.6/sm8750/k27/0060-k27-sm8750-rtc-1-the-calendar-from-the-PMIC-RTC.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch",
   "tests/kernel/test_rtc_read.c",
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rtc.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch" \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rtc.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0060-k27-sm8750-rtc-1-the-calendar-from-the-PMIC-RTC.patch" \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rtc_read.c -o "$OUT/t"
@@ -1407,7 +1688,7 @@ paths = [
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_reset_cause.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/erhai_reset_cause.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-how-the-last-session-ended-in-a-PMIC-SDAM-byte.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_reset_cause.c -o "$OUT/t"
@@ -1422,7 +1703,7 @@ paths = [
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_panic_record.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/erhai_panic_record.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-the-panic-string-and-the-console-before-it-across.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_panic_record.c -o "$OUT/t"
@@ -1432,17 +1713,17 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 [[test]]
 name = "kernel-orderly-reboot"
 paths = [
-  "kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch",
+  "kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-erhai-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch",
   "tests/kernel/test_orderly_reboot.c",
 ]
 run = '''
 git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_halt_policy.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_orderly_policy.h \
+git -C "$OUT/xnu" apply --include=osfmk/arm64/erhai_halt_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-erhai-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_orderly_policy.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"
-! grep -q 'piano-boot-guard-orderly' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch" || exit 1
+! grep -q 'erhai-boot-guard-orderly' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch" || exit 1
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_orderly_reboot.c -o "$OUT/t"
 "$OUT/t"
@@ -1455,6 +1736,27 @@ needs = ["ERHAI_MIGRATE_REF"]
 run = '''
 sh tools/opd2415/ubuntu-migrate/tools/snapshot-port.sh "$PWD" HEAD
 ERHAI_MIGRATE_TESTDIR="$OUT" sh tools/opd2415/ubuntu-migrate/tests/run-tests.sh
+'''
+
+[[test]]
+name = "turnip-cs-reset"
+paths = ["userland/turnip/patches/", "tests/turnip/test_cs_reset.cpp"]
+needs = ["MESA_SOURCE"]
+run = '''
+cs=src/freedreno/vulkan/tu_cs
+git init -q "$OUT"
+mkdir -p "$OUT/$(dirname "$cs")"
+for file in "$cs.cc" "$cs.h"; do
+  git -C "$MESA_SOURCE" show "6faf5977d56fb4d7b859a6047590e30b2573f811:$file" > "$OUT/$file"
+done
+for patch in userland/turnip/patches/00*.patch; do
+  git -C "$OUT" apply --include="$cs.cc" --include="$cs.h" "$PWD/$patch"
+done
+sed -n '/^#define TU_BREADCRUMBS_ENABLED/,/^tu_cs_emit_wfi(/{ /^tu_cs_emit_wfi(/!p; }' "$OUT/$cs.h" | sed '$d' > "$OUT/cs.inc"
+sed -n '/^uint32_t tu_cs_fail_sink/,/^tu_cs_emit_data_nop(/{ /^tu_cs_emit_data_nop(/!p; }' "$OUT/$cs.cc" | sed '$d' >> "$OUT/cs.inc"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -isystem "$OUT" tests/turnip/test_cs_reset.cpp -o "$OUT/t"
+"$OUT/t"
 '''
 
 [[test]]
@@ -1587,6 +1889,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_query_abi.py "$OUT" "$
 '''
 
 [[test]]
+name = "metal-pipeline-facts"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "userland/metal/NativeMetal/bridge/NativeMetalObjects.h", "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs", "tests/metal/test_pipeline_facts"]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_pipeline_facts.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
 name = "metal-function-attribute-classes"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_function_attribute_classes.py"]
 needs = ["METAL_SDK"]
@@ -1603,6 +1913,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_hazard_mode.py "$OUT"
 '''
 
 [[test]]
+name = "metal-texture-view-descriptor"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "userland/metal/NativeMetal/bridge/NativeMetalObjects.h", "tests/metal/test_texture_view_descriptor"]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_view_descriptor.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
 name = "metal-texture-layout-protocol"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_texture_layout_protocol.py"]
 needs = ["METAL_SDK"]
@@ -1616,4 +1934,81 @@ paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal
 needs = ["METAL_SDK"]
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_resource_group_membership.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-command-queue-descriptor-frontend"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_command_queue_descriptor.py"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_command_queue_descriptor.py --verify-frontend
+'''
+
+[[test]]
+name = "metal-command-queue-descriptor"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_command_queue_descriptor.py"]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_command_queue_descriptor.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-indirect-argument-layout-bridge"
+paths = [
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "tests/metal/test_indirect_argument_layout.rs",
+  "tests/metal/test_indirect_argument_layout_bridge.py",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_indirect_argument_layout_bridge.py "$OUT"
+'''
+
+[[test]]
+name = "metal-indirect-argument-layout"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "tests/metal/test_indirect_argument_layout.py",
+]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_indirect_argument_layout.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-coreml-mps-spi"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_coreml_mps_spi.py"]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_coreml_mps_spi.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "metal-simdgroup-matrix-shuffle-xor"
+paths = [
+  "userland/metal/patches/simdgroup-matrix-shuffle-xor.patch",
+  "userland/metal/patches/series",
+  "tests/metal/simdgroup_matrix_expressions.py",
+  "tests/metal/test_simdgroup_matrix_shuffle_xor.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/simdgroup_matrix_expressions.py userland/metal/patches/simdgroup-matrix-shuffle-xor.patch > "$OUT/expressions.rs"
+MATRIX_EXPRESSIONS="$OUT/expressions.rs" rustc --edition 2021 -D warnings --test tests/metal/test_simdgroup_matrix_shuffle_xor.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-host-in-place-tile-store-bounds"
+paths = [
+  "userland/metal/patches/host-in-place-tile-store-bounds.patch",
+  "userland/metal/patches/series",
+  "tests/metal/host_tile_store_bounds.py",
+  "tests/metal/test_host_tile_store_bounds.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/host_tile_store_bounds.py \
+  userland/metal/patches/host-in-place-tile-store-bounds.patch > "$OUT/host_tile_store_bounds.rs"
+HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --test \
+  tests/metal/test_host_tile_store_bounds.rs -o "$OUT/t"
+"$OUT/t"
 '''

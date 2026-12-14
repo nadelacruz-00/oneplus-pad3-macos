@@ -1,0 +1,72 @@
+SPDX-License-Identifier: MIT
+
+Tighten VkRenderPassBeginInfo.render_area to drawn.bounds() for single-instance
+non-inline Load-only render passes whose draws are scissored inside the
+framebuffer so Adreno GMEM skips untouched tiles without breaking inline
+primary command buffer batching.
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 3de037c..9ade578 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -6149,10 +6149,59 @@ impl RenderLowering {
+             }
+         }
+         let [width, height] = layout.extent;
+-        let render_area = vk::Rect2D {
++        let mut render_area = vk::Rect2D {
+             offset: vk::Offset2D { x: 0, y: 0 },
+             extent: vk::Extent2D { width, height },
+         };
++        let no_stored_clear = layout
++            .colors
++            .iter()
++            .flatten()
++            .all(|c| c.load != LoadAction::Clear || !clear_reach::stores(c.store))
++            && layout.depth_stencil.as_ref().is_none_or(|ds| {
++                [ds.depth, ds.stencil]
++                    .into_iter()
++                    .flatten()
++                    .all(|a| a.load != LoadAction::Clear || !clear_reach::stores(a.store))
++            });
++        if reach == clear_reach::PassReach::Draws
++            && layout.layers == 1
++            && no_stored_clear
++            && !inline
++            && !dont_care.any()
++            && dispatches.is_empty()
++            && executions.is_empty()
++            && pending.is_empty()
++            && !copying
++            && !resolve_after
++            && later_resolves.is_empty()
++            && !subpass_resolves
++            && merged.is_empty()
++            && shadow_copies.is_none()
++            && stand_in_copies.is_none()
++            && instances.len() == 1
++            && instances[0].leading.is_none()
++            && instances[0].routes.probes.is_none()
++        {
++            if let Some([x0, y0, x1, y1]) = drawn.bounds() {
++                let x0 = x0.min(width);
++                let y0 = y0.min(height);
++                let x1 = x1.min(width);
++                let y1 = y1.min(height);
++                if x0 < x1 && y0 < y1 {
++                    render_area = vk::Rect2D {
++                        offset: vk::Offset2D {
++                            x: x0 as i32,
++                            y: y0 as i32,
++                        },
++                        extent: vk::Extent2D {
++                            width: x1 - x0,
++                            height: y1 - y0,
++                        },
++                    };
++                }
++            }
++        }
+         if let Some(first) = &first_texel_copies {
+             core.shadow_copies(first);
+         }

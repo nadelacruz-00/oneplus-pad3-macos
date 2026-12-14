@@ -1,26 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// piano (Xiaomi Pad 8 Pro, SM8750) facts for the WCN7860 Bluetooth path, as Sm8750Bluetooth reads them. Facts only; no code, comment or
-// table is copied from any source. Sources:
-//   DT    = out/inputs/piano-boot.dtb (the running Ubuntu DT, dtc -I dtb -O dts): geniqup@8c0000 (the QUP2 wrapper: clocks m-ahb
-//           gcc 129 / s-ahb gcc 130, iommus <apps_smmu 0x423 0>), serial@898000 (qcom,geni-uart: interrupts <0 461 4>, clock "se"
-//           gcc 121 = GCC_QUPV3_WRAP2_S6_CLK, pinctrl qup-uart14-default + qup-uart14-cts-rts, no dmas property) and its child
-//           bluetooth (qcom,wcn7860-bt: six outputs of the PMU as supplies, max-speed 3200000), wcn7860-pmu (bt-enable-gpios
-//           <pm8550ve-f gpio 3>, wlan-enable-gpios <tlmm 16>, swctrl-gpios <tlmm 18>), pmic@5 gpio@8800 bt-en-default-state
-//   KDTS  = the Ubuntu piano kernel's sm8750.dtsi / sm8750-xiaomi-piano.dts (piano/dev 7f8d6bed): the pin roles ("TX, RX" gpio26/27,
-//           "CTS, RTS" gpio24/25), "Stock bt_uwb_en: VIN1, no bias, output", "Baud index 0x11 (3.2 Mbaud) in every stock
-//           gngbtnv20 NVM", the PMU's supply map
-//   GCC   = drivers/clk/qcom/gcc-sm8750.c and dt-bindings qcom,sm8750-gcc.h of that kernel: the wrapper/SE6 branch offsets, vote
-//           bits, the SE6 RCG and its frequency table (rates, sources, dividers, M/N), parent map 5, its DFS registration
-//   RCG   = drivers/clk/qcom/clk-rcg2.c: the CMD/CFG/M/N layout and the DFS registers of a QUP RCG
-//   PINS  = drivers/pinctrl/qcom/pinctrl-sm8750.c: gpio24..27 function 1 = qup2_se6; gpio18 function 1 = wcn_sw_ctrl
-//   PGPIO = drivers/pinctrl/qcom/pinctrl-spmi-gpio.c: the register layout of a PMIC GPIO (LV/MV subtypes), the order of its
-//           configuration writes
-//   ARB   = drivers/spmi/spmi-pmic-arb.c (v7) and this repository's k27 0057 / PianoTorch: the owner channel of an APID
-//   FW    = xiaomipad-8pro-mainline firmware/piano-bluetooth-rom20.json: "OS3.0.303.0.WPYCNXM bluetooth_a FAT image, image directory"
-//   SHENG = UniXNU-sheng porting.toml and reports (BSD-2-Clause-Patent; SM8550 + WCN7850, hardware-verified): the same QUP2 SE6 at
-//           0x898000 with INTID 493 and stream 0x423 on SM8550; GENI firmware revision 0x204 (protocol 2) and QUP 0x30090000 read there
-// docs/drivers/bluetooth.md section 2 has the same facts with their state (verified / inferred / needs-boot).
+// WCN7860 Bluetooth path facts, as Sm8750Bluetooth reads them. Sources:
+//   DT    = Linux sm8750.dtsi and sm8750-erhai.dts: serial@898000 (uart14, qcom,geni-uart, SPI 461, GCC_QUPV3_WRAP2_S6_CLK, pins
+//           gpio24..27, max-speed 3200000), the wrapper geniqup@8c0000 (iommus <apps_smmu 0x423 0>), wcn7860-pmu (bt-enable-gpios
+//           <pm8550ve_f_gpios 3>, wlan-enable-gpios <tlmm 16>)
+//   GCC   = drivers/clk/qcom/gcc-sm8750.c, clk-rcg2.c: the wrapper/SE6 branches, vote bits, the SE6 RCG and its DFS table
+//   PINS  = drivers/pinctrl/qcom/pinctrl-sm8750.c, pinctrl-spmi-gpio.c: gpio24..27 function 1 = qup2_se6; the PMIC GPIO layout
+//   ARB   = drivers/spmi/spmi-pmic-arb.c (v7): the owner channel of an APID
 #pragma once
 #include <stdint.h>
 #include "ErhaiWifiBoard.h"
@@ -86,12 +72,12 @@ constexpr RcgEntry kS6Table[] = {
 static_assert(sizeof kS6Table / sizeof kS6Table[0] == kS6RateCount, "one table entry per rate");
 constexpr uint32_t kRcgCmdUpdate = 1u << 0, kRcgCmdRootOff = 1u << 31, kRcgUpdatePolls = 500;
 constexpr uint32_t kRcgCfgMask = 0x1fu | 7u << 8 | 3u << 12 | 1u << 20;   // half divider, source, M/N mode, hardware control
-// The GCC window levels 2 and up map: the vote word, the five CBCRs and the RCG (0x100000 + 0x60000, PianoTouch's window).
+// The GCC window levels 2 and up map: the vote word, the five CBCRs and the RCG (0x100000 + 0x60000, ErhaiTouch's window).
 constexpr uint64_t kGccBytes = 0x60000;
 
 // ---- TLMM (pinctrl@f100000): the UART's pins and the PMU's two TLMM lines ----
 // Pin n: configuration at n * 0x1000 (pull 1:0 (0 none, 1 down, 2 keeper, 3 up), function 5:2, drive 8:6 ((v + 1) * 2 mA),
-// output enable 9), input (bit 0) and output (bit 1) at +4. Same layout as PianoWifi/PianoPower/PianoDwc3.
+// output enable 9), input (bit 0) and output (bit 1) at +4. Same layout as Sm8750Wifi/Sm8750Power/Sm8750Dwc3.
 constexpr uint64_t kTlmm = 0x0f100000;
 constexpr uint32_t kTlmmStride = 0x1000;
 struct Pin {
@@ -101,23 +87,22 @@ struct Pin {
   int8_t pull;        // -1 down, 0 none, 1 up (the DT's state)
   bool output;        // a GPIO the PMU's driver drives (WLAN_EN)
 };
-// DT: qup-uart14-default gpio26/27 qup2_se6 2 mA pull-up (KDTS: TX, RX); qup-uart14-cts-rts gpio24/25 qup2_se6 2 mA pull-down
-// (KDTS: CTS, RTS); wlan-en-state gpio16 GPIO pull-down output low; SW_CTRL gpio18 (an input from the chip; PINS function 1 is
-// wcn_sw_ctrl, the DT uses it as a GPIO). Which pad carries which signal is the DT's comment (verified as a source fact; the pads'
-// levels at hand-over are needs-boot). The SE itself reports the RX line (SE_GENI_IOS bit 0) and CTS (bit 1, low = asserted).
+// DT: qup-uart14-default gpio26/27 qup2_se6 2 mA pull-up (TX, RX); qup-uart14-cts-rts gpio24/25 qup2_se6 2 mA pull-down
+// (CTS, RTS); wlan-en-state gpio16 GPIO pull-down output low. The SE itself reports the RX line (SE_GENI_IOS bit 0) and CTS
+// (bit 1, low = asserted).
 constexpr Pin kPins[] = {{"CTS", 24, 1, -1, false}, {"RTS", 25, 1, -1, false}, {"TX", 26, 1, 1, false},
-                         {"RX", 27, 1, 1, false},   {"WLAN_EN", ERHAI_WIFI_WLAN_EN, 0, -1, true}, {"SW_CTRL", ERHAI_WIFI_SW_CTRL, 0, 0, false}};
+                         {"RX", 27, 1, 1, false},   {"WLAN_EN", ERHAI_WIFI_WLAN_EN, 0, -1, true}};
 constexpr unsigned kPinCount = sizeof kPins / sizeof kPins[0];
-enum : unsigned { kPinCts = 0, kPinRts, kPinTx, kPinRx, kPinWlanEn, kPinSwCtrl };
+enum : unsigned { kPinCts = 0, kPinRts, kPinTx, kPinRx, kPinWlanEn };
 constexpr uint64_t tlmmCfg(unsigned gpio) { return kTlmm + uint64_t(gpio) * kTlmmStride; }
 constexpr uint64_t tlmmIo(unsigned gpio) { return tlmmCfg(gpio) + 4; }
-// Level 3's window: gpio0 .. gpio28 (WLAN_EN 16, SW_CTRL 18, the UART 24..27), never written but for the four UART pins.
+// Level 3's window: gpio0 .. gpio28 (WLAN_EN 16, the UART 24..27), never written but for the four UART pins.
 constexpr uint64_t kTlmmBytes = 0x1d000;
 constexpr unsigned kUartDriveMa = 2;   // the DT's drive-strength for all four
 
 // ---- BT_EN: pm8550ve "f" (SPMI SID 5) GPIO 3 ----
 // A PMIC GPIO n is peripheral 0x88 + n - 1 (gpio@8800, DT gpio numbers are 1-based: PGPIO's PMIC_GPIO_PHYSICAL_OFFSET), so
-// PPID 0x58a. The stock state (KDTS "bt_uwb_en", DT bt-en-default-state): function normal, VIN1, no bias, output low.
+// PPID 0x58a. The stock state (DT bt-en-default-state): function normal, VIN1, no bias, output low.
 constexpr uint8_t kBtEnSid = ERHAI_WIFI_BT_SID, kBtEnPage = ERHAI_WIFI_BT_PAGE;
 constexpr uint16_t kBtEnPpid = uint16_t(kBtEnSid << 8 | kBtEnPage);
 // PGPIO registers: TYPE 0x04 (0x10 = GPIO), SUBTYPE 0x05 (0x10..0x15 the LV/MV kinds), STATUS1 0x08, RT_STS 0x10 (bit 0 the pin's
@@ -138,18 +123,18 @@ constexpr uint8_t kPgModeOutput = 1, kPgVin1 = 1;
 // The SPMI arbiter v7's owner channels (DT spmi@c400000 chnls 0xc500000): 0x1000 per APID, command +0x00 (opcode 0 = extended
 // write, register << 4, bytes - 1), status +0x08 (bit 0 done, bits 1..3 failure, denied, dropped), write data +0x10. The arbiter
 // takes a write only from the APID's owner EE (the cnfg table, SpmiObserver.h), so level 2 maps the channel only for an APID that
-// level 1 found owned by EE 0; PianoTorch's TorchCore.h and PianoDwc3's restart-reason write are the same channel.
+// level 1 found owned by EE 0; Sm8750Torch's TorchCore.h and Sm8750Dwc3's restart-reason write are the same channel.
 constexpr uint64_t kSpmiChnls = 0x0c500000;
 constexpr uint32_t kChnlStride = 0x1000, kChnlCmd = 0x00, kChnlStatus = 0x08, kChnlWdata0 = 0x10, kChnlBytes = 0x20;
 constexpr uint32_t kOpExtWrite = 0;
-// BT_EN low before it rises when it was found high (an earlier start stopped first; PianoWifi holds WLAN_EN low 150 ms for the same).
+// BT_EN low before it rises when it was found high (an earlier start stopped first; Sm8750Wifi holds WLAN_EN low 150 ms for the same).
 constexpr unsigned kBtEnLowMs = 100;
 
 // ---- apps SMMU (iommu@15000000, ARM SMMUv2 / MMU-500): read only here ----
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;
 
 // ---- the link and the controller ----
-// DT max-speed 3200000; the controller starts at 115200 (Linux's init speed for every QCA UART part); KDTS: the stock NVMs carry
+// DT max-speed 3200000; the controller starts at 115200 (Linux's init speed for every QCA UART part); the stock NVMs carry
 // baud index 0x11 (3.2 Mbit/s). Hardware flow control (CTS/RTS) on both sides.
 constexpr uint32_t kInitBaud = 115200, kOperBaud = 3200000;
 // pwrseq-qcom-wcn's wcn7860 entry: the six rails (shared with Wi-Fi), then the enable pin high, then 50 ms before the chip
@@ -176,7 +161,7 @@ constexpr uint32_t kFirmwareMaxBytes = 512 * 1024, kNvmMaxBytes = 16 * 1024;
 constexpr const char *kAddressNode = "/arm-io/sm8750-bt";
 constexpr const char *kAddressProperty = "bt-address";
 
-// ---- RPMh for the rails (PianoWcnRails.h): the AOP command database and apps DRV-2, as PianoWifi's WifiHw.h has them ----
+// ---- RPMh for the rails (Sm8750WcnRails.h): the AOP command database and apps DRV-2, as Sm8750Wifi's WifiHw.h has them ----
 constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
 constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
 constexpr uint32_t kRscTcsBlock = 0xd00;

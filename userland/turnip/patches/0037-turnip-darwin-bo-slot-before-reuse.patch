@@ -11,7 +11,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 index aa5159f..268caa6 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -1632,6 +1632,15 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+@@ -1629,6 +1629,15 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
        TU_RMV(bo_unmap, dev, bo);
     TU_RMV(bo_destroy, dev, bo);
  
@@ -27,7 +27,7 @@ index aa5159f..268caa6 100644
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     pthread_mutex_lock(&retire->lock);
     darwin_reap_locked(dev, retire);
-@@ -1653,8 +1662,8 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+@@ -1650,8 +1659,8 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
        uint32_t fence = dw.last_fence;
        pthread_mutex_unlock(&dw.lock);
        unsigned slot = (retire->head + retire->count) % retire->capacity;
@@ -38,7 +38,7 @@ index aa5159f..268caa6 100644
        ++retire->count;
        ++retire->enqueued;
        darwin_reap_locked(dev, retire);
-@@ -1665,9 +1674,6 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+@@ -1662,9 +1671,6 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
     }
     pthread_mutex_unlock(&retire->lock);
  

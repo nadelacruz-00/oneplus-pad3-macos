@@ -30,5 +30,5 @@
 
 ## 回退路径与截图诊断
 
-- **可见的 CPU 回退**：当 `PianoDpu` 拒绝某一帧或因硬件故障停用零拷贝翻页时，`NativeGopDisplay` 计数 `hardware-scale-refusals`，立即用多线程整数双线性插值将缩放帧（及独立光标层）合成到启动帧缓冲并切回扫描输出，同时清除 `fUnfinished`，保持桌面可见且不在后续 VBL 上空转重试失败的 `dpuFlip`。GPU 栅栏超时未就绪的帧在栅栏退休后仍恢复到 QSEED 硬件直扫。
+- **可见的 CPU 回退**：当 `Sm8750Dpu` 拒绝某一帧或因硬件故障停用零拷贝翻页时，`NativeGopDisplay` 计数 `hardware-scale-refusals`，立即用多线程整数双线性插值将缩放帧（及独立光标层）合成到启动帧缓冲并切回扫描输出，同时清除 `fUnfinished`，保持桌面可见且不在后续 VBL 上空转重试失败的 `dpuFlip`。GPU 栅栏超时未就绪的帧在栅栏退休后仍恢复到 QSEED 硬件直扫。
 - **状态计数与截图**：硬件直扫的缩放帧累加 IORegistry 属性 `frames-dpu-scaled`。`gop-shot`（`machdep.native_gop_display_shot`）在所有 HiDPI 档位下均可使用：零拷贝直扫时返回 QSEED 缩放前的完整源帧并在 `GopShotHeader` 中填入源帧宽高（例如 150% 下为 `4522×3200`），翻页并发时保留 `GOP_SHOT_FLAG_FLIPPED` 标记。

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Thermal zones and cooling devices as Linux runs them (linux-sm8750 e87020348141, erhai-v1.0.2): trip lists
+// (thermal_core.c thermal_zone_handle_trips), passive polling (monitor_thermal_zone), step_wise (gov_step_wise.c),
+// deepest instance wins (thermal_helpers.c __thermal_cdev_update). Cooling state n is n levels below the fastest.
 #pragma once
 
 #include <stdint.h>
@@ -7,325 +10,219 @@
 
 namespace sm8750thermal::envelope {
 
-// 4-stage thermal pressure levels matching NSProcessInfoThermalState (0..3):
-//   0 Nominal (< 80.0 C): 100% uncapped hardware OPP
-//   1 Fair    (>= 80.0 C, release < 77.0 C): 85-88% max OPP
-//   2 Serious (>= 88.0 C, release < 85.0 C): 70-75% max OPP
-//   3 Critical(>= 95.0 C, release < 91.5 C; hard clamp >= 102.0 C, release < 99.0 C): 35-50% -> min active OPP
-enum class Stage : uint8_t {
-    Nominal = 0,
-    Fair = 1,
-    Serious = 2,
-    Critical = 3,
+// NSProcessInfoThermalState order. Fair: a cooling device is below its fastest level. Serious: a hot trip is reached,
+// or a device is at its slowest level with a passive trip still reached. Critical: a critical trip, halting.
+enum class Stage : uint8_t { Nominal = 0, Fair = 1, Serious = 2, Critical = 3 };
+
+enum Cdev : uint8_t { kCpu0, kCpu1, kGpu, kCdevs };
+constexpr int kNoTarget = -1;   // THERMAL_NO_TARGET
+enum class Trend : uint8_t { stable, raising, dropping };
+
+struct TripState {
+    bool reached = false;
+    int threshold(const erhai::Trip &t) const { return reached ? t.milliC - t.hystMilliC : t.milliC; }
+    bool crosses(const erhai::Trip &t, int milliC) const { return reached ? milliC < threshold(t) : milliC >= t.milliC; }
 };
 
-struct EnvelopeConfig {
-    int fairEnter = erhai::cpuFairEnter;
-    int fairRelease = erhai::cpuFairRelease;
-    int seriousEnter = erhai::cpuSeriousEnter;
-    int seriousRelease = erhai::cpuSeriousRelease;
-    int criticalEnter = erhai::cpuCriticalEnter;
-    int criticalRelease = erhai::cpuCriticalRelease;
-    int clampEnter = erhai::cpuClampEnter;
-    int clampRelease = erhai::cpuClampRelease;
-    // Require > 3.0 C cooling within an active stage before relaxing the proportional ceiling upward,
-    // preventing OPP chatter under +/- 1.5 C (3.0 C peak-to-peak) sensor ripple.
-    int relaxDeadbandDeciC = 31;
-    // Asymmetric cooling filter divisor (100 ms ticks): heating tracks raw TSENS immediately (0 lag);
-    // cooling decays controlDeciC by ceil((controlDeciC - tempDeciC) / coolDecayDiv) per tick (~1.0 s tau).
-    uint32_t coolDecayDiv = 10;
-    // Minimum 100 ms ticks to hold after any downward ceiling clamp before relaxing upward (400 ms).
-    uint32_t releaseHoldTicks = 4;
-    // Maximum upward ceiling relaxation per 100 ms tick (40 permille/tick = 40%/s smooth ramp), preventing
-    // bang-bang overshoot across Oryon's steep junction self-heating curve while keeping downward clamps instant.
-    uint32_t maxUpSlewPermille = 40;
-    uint32_t fairHiPermille = 880;
-    uint32_t fairLoPermille = 850;
-    uint32_t seriousHiPermille = 750;
-    uint32_t seriousLoPermille = 700;
-    uint32_t criticalHiPermille = 500;
-    uint32_t criticalLoPermille = 350;
-};
-
-constexpr uint32_t lerpDownPermille(int tempDeciC, int tStart, int tEnd, uint32_t hiPermille, uint32_t loPermille)
-{
-    if (tempDeciC <= tStart)
-        return hiPermille;
-    if (tempDeciC >= tEnd || tEnd <= tStart)
-        return loPermille;
-    const uint64_t span = static_cast<uint64_t>(tEnd - tStart);
-    const uint64_t pos = static_cast<uint64_t>(tempDeciC - tStart);
-    return hiPermille - static_cast<uint32_t>((static_cast<uint64_t>(hiPermille - loPermille) * pos) / span);
-}
-
-constexpr uint32_t rawStagePermille(Stage stage, bool hardClamp, int tempDeciC, const EnvelopeConfig &cfg)
-{
-    switch (stage) {
-    case Stage::Nominal:
-        return 1000u;
-    case Stage::Fair:
-        return lerpDownPermille(tempDeciC, cfg.fairEnter, cfg.seriousEnter, cfg.fairHiPermille, cfg.fairLoPermille);
-    case Stage::Serious:
-        return lerpDownPermille(tempDeciC, cfg.seriousEnter, cfg.criticalEnter,
-                                cfg.seriousHiPermille, cfg.seriousLoPermille);
-    case Stage::Critical:
-        if (hardClamp)
-            return 0u;
-        return lerpDownPermille(tempDeciC, cfg.criticalEnter, cfg.clampEnter,
-                                cfg.criticalHiPermille, cfg.criticalLoPermille);
-    }
-    return 1000u;
-}
-
-constexpr uint32_t stageLoPermille(Stage stage, bool hardClamp, const EnvelopeConfig &cfg)
-{
-    switch (stage) {
-    case Stage::Nominal:
-        return 1000u;
-    case Stage::Fair:
-        return cfg.fairLoPermille;
-    case Stage::Serious:
-        return cfg.seriousLoPermille;
-    case Stage::Critical:
-        return hardClamp ? 0u : cfg.criticalLoPermille;
-    }
-    return 1000u;
-}
-
-constexpr bool belowStageRelease(Stage stage, int controlDeciC, const EnvelopeConfig &cfg)
-{
-    switch (stage) {
-    case Stage::Nominal:
-        return true;
-    case Stage::Fair:
-        return controlDeciC < cfg.fairRelease;
-    case Stage::Serious:
-        return controlDeciC < cfg.seriousRelease;
-    case Stage::Critical:
-        return controlDeciC < cfg.criticalRelease;
-    }
-    return false;
-}
-
-struct DomainEnvelope {
-    Stage stage = Stage::Nominal;
-    bool hardClamp = false;
+// struct thermal_instance; THERMAL_NO_LIMIT bounds are 0 and the device's maximum state.
+struct Instance {
+    uint8_t cdev = kCdevs;
+    uint8_t lower = 0;
+    int target = kNoTarget;
     bool initialized = false;
-    uint32_t ceilingPermille = 1000u;
-    uint32_t holdTicks = 0u;
-    int controlDeciC = 0;
-    int anchorDeciC = 0;
-    int lastTempDeciC = 0;
-
-    constexpr void reset()
-    {
-        *this = DomainEnvelope{};
-    }
-
-    constexpr void update(int tempDeciC, const EnvelopeConfig &cfg = {}, bool allowRelax = true)
-    {
-        lastTempDeciC = tempDeciC;
-        if (!initialized) {
-            initialized = true;
-            controlDeciC = tempDeciC;
-            if (controlDeciC >= cfg.criticalEnter)
-                stage = Stage::Critical;
-            else if (controlDeciC >= cfg.seriousEnter)
-                stage = Stage::Serious;
-            else if (controlDeciC >= cfg.fairEnter)
-                stage = Stage::Fair;
-            else
-                stage = Stage::Nominal;
-            hardClamp = (controlDeciC >= cfg.clampEnter);
-            ceilingPermille = rawStagePermille(stage, hardClamp, controlDeciC, cfg);
-            anchorDeciC = controlDeciC;
-            holdTicks = (stage > Stage::Nominal) ? cfg.releaseHoldTicks : 0u;
-            return;
-        }
-
-        // Instant attack on heating; damped exponential decay on cooling (~1.0 s tau at 100 ms ticks).
-        if (tempDeciC >= controlDeciC || cfg.coolDecayDiv <= 1u) {
-            controlDeciC = tempDeciC;
-        } else {
-            const int delta = controlDeciC - tempDeciC;
-            const int step = (delta + static_cast<int>(cfg.coolDecayDiv) - 1) / static_cast<int>(cfg.coolDecayDiv);
-            controlDeciC -= (step > 0 ? step : 1);
-        }
-
-        Stage next = stage;
-        if (controlDeciC >= cfg.criticalEnter)
-            next = Stage::Critical;
-        else if (controlDeciC >= cfg.seriousEnter && next < Stage::Serious)
-            next = Stage::Serious;
-        else if (controlDeciC >= cfg.fairEnter && next < Stage::Fair)
-            next = Stage::Fair;
-
-        bool nextClamp = hardClamp;
-        if (controlDeciC >= cfg.clampEnter)
-            nextClamp = true;
-
-        const bool escalated = (next > stage) || (nextClamp && !hardClamp);
-        const uint32_t curRaw = rawStagePermille(next, nextClamp, controlDeciC, cfg);
-
-        // Immediate downward clamp: zero latency and zero downward slew restriction.
-        if (escalated || curRaw < ceilingPermille) {
-            stage = next;
-            hardClamp = nextClamp;
-            if (allowRelax || curRaw < ceilingPermille) ceilingPermille = curRaw;
-            anchorDeciC = controlDeciC;
-            holdTicks = cfg.releaseHoldTicks;
-            return;
-        }
-        if (!allowRelax) return;
-        if (curRaw == ceilingPermille && !hardClamp && !belowStageRelease(stage, controlDeciC, cfg)) {
-            if (controlDeciC > anchorDeciC)
-                anchorDeciC = controlDeciC;
-            return;
-        }
-
-        // Hold protective ceiling after any downward clamp before relaxing upward.
-        if (holdTicks > 0u) {
-            --holdTicks;
-            return;
-        }
-
-        uint32_t slewBudget = cfg.maxUpSlewPermille ? cfg.maxUpSlewPermille : 1000u;
-
-        if (hardClamp && controlDeciC < cfg.clampRelease) {
-            hardClamp = false;
-            if (ceilingPermille < cfg.criticalLoPermille) {
-                const uint32_t jump = cfg.criticalLoPermille - ceilingPermille;
-                ceilingPermille = cfg.criticalLoPermille;
-                slewBudget = (slewBudget > jump) ? (slewBudget - jump) : 0u;
-            }
-        }
-        if (hardClamp)
-            return;
-
-        const uint32_t stageRaw = rawStagePermille(stage, false, controlDeciC, cfg);
-        const bool canRelaxInStage =
-            (anchorDeciC - controlDeciC) >= cfg.relaxDeadbandDeciC ||
-            belowStageRelease(stage, controlDeciC, cfg) ||
-            ceilingPermille < stageLoPermille(stage, false, cfg);
-        if (canRelaxInStage && stageRaw > ceilingPermille && slewBudget > 0u) {
-            const uint32_t gap = stageRaw - ceilingPermille;
-            const uint32_t step = gap < slewBudget ? gap : slewBudget;
-            ceilingPermille += step;
-            slewBudget -= step;
-            if (ceilingPermille >= stageRaw && !belowStageRelease(stage, controlDeciC, cfg))
-                anchorDeciC = controlDeciC;
-        } else if (!canRelaxInStage && controlDeciC > anchorDeciC) {
-            anchorDeciC = controlDeciC;
-        }
-
-        // Single-stage step-down once controlDeciC crosses release AND ceiling reached current stage top.
-        Stage down = stage;
-        if (stage == Stage::Critical && controlDeciC < cfg.criticalRelease &&
-            ceilingPermille >= cfg.criticalHiPermille) {
-            down = Stage::Serious;
-        } else if (stage == Stage::Serious && controlDeciC < cfg.seriousRelease &&
-                   ceilingPermille >= cfg.seriousHiPermille) {
-            down = Stage::Fair;
-        } else if (stage == Stage::Fair && controlDeciC < cfg.fairRelease &&
-                   ceilingPermille >= cfg.fairHiPermille) {
-            down = Stage::Nominal;
-        }
-
-        if (down != stage) {
-            stage = down;
-            const uint32_t downRaw = rawStagePermille(stage, false, controlDeciC, cfg);
-            if (downRaw > ceilingPermille && slewBudget > 0u) {
-                const uint32_t gap = downRaw - ceilingPermille;
-                const uint32_t step = gap < slewBudget ? gap : slewBudget;
-                ceilingPermille += step;
-            }
-            if (ceilingPermille >= downRaw)
-                anchorDeciC = controlDeciC;
-        }
-    }
-
-    constexpr uint32_t ceilingKhz(uint32_t minKhz, uint32_t maxKhz) const
-    {
-        if (ceilingPermille >= 1000u)
-            return maxKhz;
-        if (hardClamp || ceilingPermille == 0u)
-            return minKhz;
-        const uint32_t scaled = static_cast<uint32_t>((static_cast<uint64_t>(maxKhz) * ceilingPermille) / 1000u);
-        return scaled < minKhz ? minKhz : scaled;
-    }
-
-    unsigned ceilingLevel(const scmi::Domain &dom) const
-    {
-        if (!dom.count)
-            return 0u;
-        if (ceilingPermille >= 1000u)
-            return dom.count - 1u;
-        if (hardClamp || ceilingPermille == 0u)
-            return 0u;
-        const uint32_t capKhz = ceilingKhz(dom.levels[0].khz, dom.levels[dom.count - 1u].khz);
-        return scmi::fastestAtMost(dom, capKhz);
-    }
 };
 
-// sm8750.dtsi gpuss0..7 on TSENS2: passive at 105 C with 5 C hysteresis.
-// The GPUSS cooling maps target only the GPU. Earlier mitigation uses the board envelope.
-constexpr EnvelopeConfig gpuConfig()
+constexpr int clampState(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// gov_step_wise.c get_target_state.
+inline int stepWiseTarget(const Instance &in, unsigned cur, unsigned maxState, Trend trend, bool throttle)
 {
-    EnvelopeConfig cfg{};
-    cfg.clampEnter = erhai::gpuTrip;
-    cfg.clampRelease = erhai::gpuTrip - erhai::gpuHyst;
-    return cfg;
+    const int upper = int(maxState), lower = in.lower < maxState ? int(in.lower) : upper;
+    if (!in.initialized) return throttle ? clampState(int(cur) + 1, lower, upper) : kNoTarget;
+    if (throttle) {
+        if (trend == Trend::raising) return clampState(int(cur) + 1, lower, upper);
+        if (trend == Trend::dropping) return clampState(int(cur) - 1, lower + 1 < upper ? lower + 1 : upper, upper);
+    } else if (trend == Trend::dropping) {
+        return kNoTarget;
+    }
+    return in.target;
 }
 
-struct GpuScan {
-    int peak = -2049;  // Below the signed 12-bit TSENS range.
-    unsigned confirmed = 0;
+struct Zone {
+    static constexpr unsigned kMaxPassive = 2, kMaxInstances = 3;
+    erhai::Trip passive[kMaxPassive]{};
+    Instance instances[kMaxPassive][kMaxInstances]{};
+    unsigned passiveCount = 0;
+    erhai::Trip hot{};
+    bool hasHot = false;
+    uint32_t pollMs = 0;   // polling-delay-passive
 
-    void sample(int temp, bool valid)
+    TripState passiveState[kMaxPassive]{}, hotState{};
+    bool seen = false;
+    int temperature = 0, lastTemperature = 0;
+    uint64_t nextPollMs = 0;
+
+    bool anyPassiveReached() const
     {
-        if (temp > peak) peak = temp;
-        // A repeated reading with VALID clear can tighten protection. It cannot
-        // prove cooling. Treat the saturated negative endpoint the same way.
-        if (valid && temp != -2048) ++confirmed;
+        for (unsigned i = 0; i < passiveCount; ++i)
+            if (passiveState[i].reached) return true;
+        return false;
+    }
+    bool crossing(int milliC) const
+    {
+        for (unsigned i = 0; i < passiveCount; ++i)
+            if (passiveState[i].crosses(passive[i], milliC)) return true;
+        return hasHot && hotState.crosses(hot, milliC);
     }
 };
 
-struct GpuEnvelope {
-    DomainEnvelope domain{};
-    bool passiveTrip = false;
+struct CoolingDevice {
+    unsigned maxState = 0, state = 0;
+};
 
-    void update(const GpuScan &scan)
+class Zones {
+public:
+    static constexpr unsigned kTsensSensors = 16;
+    Zone tsens[4][kTsensSensors]{};
+    Zone xo{};
+    CoolingDevice cdev[kCdevs]{};
+
+    Zones()
     {
-        const bool complete = scan.confirmed == erhai::tsens[2].passiveLast;
-        if (scan.peak >= erhai::gpuTrip) passiveTrip = true;
-        else if (complete && scan.peak < gpuConfig().clampRelease) passiveTrip = false;
-
-        int peak = scan.peak;
-        if (!scan.confirmed || (!domain.initialized && !complete)) {
-            if (peak < erhai::gpuTrip) peak = erhai::gpuTrip;
+        for (unsigned c = 0; c < 4; ++c) {
+            for (unsigned s = 0; s < erhai::tsens[c].count && s < kTsensSensors; ++s) {
+                Zone &z = tsens[c][s];
+                const bool passive = s >= 1 && s <= erhai::tsens[c].passiveLast;
+                if (passive && c < 2) {
+                    bindPassive(z, erhai::cpuPassive, c == 0 ? kCpu0 : kCpu1);
+                    z.pollMs = erhai::cpuPollMs;
+                } else if (passive && c == 2) {
+                    bindPassive(z, erhai::gpuPassive, kGpu);
+                    z.pollMs = erhai::gpuPollMs;
+                }
+                // gpuss0-7 have no hot trip.
+                if (!(passive && c == 2)) {
+                    z.hot = erhai::tsensHot;
+                    z.hasHot = true;
+                }
+            }
         }
-        // A missing probe might have supplied the previous hottest reading.
-        if (complete || !domain.initialized || peak > domain.controlDeciC)
-            domain.update(peak, gpuConfig(), complete);
+        bindPassive(xo, erhai::xoPassive0, kCpu0, kCpu1, kGpu);
+        xo.instances[0][2].lower = erhai::xoGpuLowerState;
+        bindPassive(xo, erhai::xoPassive1, kCpu0, kCpu1);
+        xo.hot = erhai::xoHot;
+        xo.hasHot = true;
+        xo.pollMs = erhai::xoPollMs;
     }
 
-    unsigned ceilingKhz(unsigned maxMhz, unsigned xoStage) const
+    // Evaluates the zone on a trip crossing (the threshold interrupt) or when its passive poll is due. A sensor without
+    // a reading is not sampled and keeps its state, as thermal_zone_recheck does.
+    bool sample(Zone &zone, int milliC, uint64_t nowMs)
     {
-        unsigned cap = domain.ceilingPermille < 1000u
-                     ? domain.ceilingKhz(erhai::lowestGpuKhz, maxMhz * 1000u) : 0u;
-        if (xoStage && (!cap || cap > erhai::xoGpuKhz)) cap = erhai::xoGpuKhz;
-        return cap;
+        const bool polled = zone.anyPassiveReached() && nowMs >= zone.nextPollMs;
+        if (zone.seen && !polled && !zone.crossing(milliC)) return false;
+        zone.lastTemperature = zone.seen ? zone.temperature : INT32_MIN;   // THERMAL_TEMP_INIT
+        zone.temperature = milliC;
+        zone.seen = true;
+        for (unsigned i = 0; i < zone.passiveCount; ++i) cross(zone.passiveState[i], zone.passive[i], milliC);
+        if (zone.hasHot) cross(zone.hotState, zone.hot, milliC);
+        const Trend trend = milliC > zone.lastTemperature ? Trend::raising
+                          : milliC < zone.lastTemperature ? Trend::dropping : Trend::stable;
+        for (unsigned i = 0; i < zone.passiveCount; ++i) {
+            const bool throttle = milliC >= zone.passiveState[i].threshold(zone.passive[i]);
+            for (Instance &in : zone.instances[i]) {
+                if (in.cdev >= kCdevs) continue;
+                const CoolingDevice &d = cdev[in.cdev];
+                in.target = stepWiseTarget(in, d.state, d.maxState, trend, throttle);
+                in.initialized = true;
+            }
+        }
+        for (unsigned d = 0; d < kCdevs; ++d) update(d);
+        if (zone.anyPassiveReached())
+            zone.nextPollMs = polled && zone.nextPollMs + zone.pollMs > nowMs ? zone.nextPollMs + zone.pollMs
+                                                                              : nowMs + zone.pollMs;
+        return true;
     }
 
-    unsigned cpuCeiling(unsigned cpuPermille) const
+    void setMaxState(unsigned d, unsigned maxState)
     {
-        // Board policy shares the 95 C Critical entry and the 70% Serious lower bound with both CPU clusters.
-        const unsigned shared = gpuConfig().seriousLoPermille;
-        return domain.stage == Stage::Critical && shared < cpuPermille ? shared : cpuPermille;
+        if (cdev[d].maxState == maxState) return;
+        cdev[d].maxState = maxState;
+        update(d);
     }
 
-    Stage pressure() const { return domain.stage == Stage::Critical ? Stage::Serious : domain.stage; }
+    Stage stage() const
+    {
+        bool limited = false;
+        for (unsigned d = 0; d < kCdevs; ++d) {
+            if (!cdev[d].state) continue;
+            limited = true;
+            if (cdev[d].state >= cdev[d].maxState && passiveReached(d)) return Stage::Serious;
+        }
+        for (const auto &controller : tsens)
+            for (const Zone &z : controller)
+                if (z.hotState.reached) return Stage::Serious;
+        if (xo.hotState.reached) return Stage::Serious;
+        return limited ? Stage::Fair : Stage::Nominal;
+    }
+
+private:
+    static void bindPassive(Zone &z, const erhai::Trip &trip, Cdev a, Cdev b = kCdevs, Cdev c = kCdevs)
+    {
+        const unsigned i = z.passiveCount++;
+        z.passive[i] = trip;
+        z.instances[i][0].cdev = a;
+        z.instances[i][1].cdev = b;
+        z.instances[i][2].cdev = c;
+    }
+
+    static void cross(TripState &st, const erhai::Trip &t, int milliC)
+    {
+        if (st.crosses(t, milliC)) st.reached = !st.reached;
+    }
+
+    template <typename F> void forEachZone(F f) const
+    {
+        for (const auto &controller : tsens)
+            for (const Zone &z : controller) f(z);
+        f(xo);
+    }
+
+    void update(unsigned d)
+    {
+        int target = 0;
+        forEachZone([&](const Zone &z) {
+            for (unsigned i = 0; i < z.passiveCount; ++i)
+                for (const Instance &in : z.instances[i])
+                    if (in.cdev == d && in.target > target) target = in.target;
+        });
+        cdev[d].state = unsigned(target) > cdev[d].maxState ? cdev[d].maxState : unsigned(target);
+    }
+
+    bool passiveReached(unsigned d) const
+    {
+        bool reached = false;
+        forEachZone([&](const Zone &z) {
+            for (unsigned i = 0; i < z.passiveCount; ++i)
+                for (const Instance &in : z.instances[i])
+                    if (in.cdev == d && z.passiveState[i].reached) reached = true;
+        });
+        return reached;
+    }
 };
+
+inline unsigned cpuCeilingLevel(const scmi::Domain &dom, unsigned state)
+{
+    if (!dom.count) return 0;
+    return state >= dom.count ? 0 : dom.count - 1 - state;
+}
+
+// levels: the GPU driver's levels for the fused bin, lowest first (erhai_gpu_levels_khz). 0 clears the thermal slot.
+inline uint32_t gpuCeilingKhz(const uint32_t *levels, unsigned n, unsigned state)
+{
+    if (!state || !n) return 0;
+    return levels[state >= n ? 0 : n - 1 - state];
+}
 
 struct GpuVote {
     unsigned acceptedKhz = 0;  // Last accepted thermal slot request, before OPP rounding.
@@ -341,55 +238,9 @@ struct GpuVote {
     }
 };
 
-// When either CPU cluster enters Stage 3 Critical (>= 95.0 C), share its protective permille ceiling across
-// both Oryon domains so sustained 8-core die power converges below 100 C instead of cross-heating.
-constexpr uint32_t packageCoupledPermille(const DomainEnvelope &own, const DomainEnvelope &peer)
-{
-    if (peer.stage == Stage::Critical && peer.ceilingPermille < own.ceilingPermille)
-        return peer.ceilingPermille;
-    return own.ceilingPermille;
-}
-
-inline unsigned ceilingLevelForPermille(const scmi::Domain &dom, uint32_t permille, unsigned xoStage = 0)
-{
-    if (!dom.count)
-        return 0u;
-    unsigned level = dom.count - 1u;
-    if (permille == 0u) {
-        level = 0u;
-    } else if (permille < 1000u) {
-        const uint32_t minKhz = dom.levels[0].khz;
-        const uint32_t maxKhz = dom.levels[dom.count - 1u].khz;
-        uint32_t capKhz = static_cast<uint32_t>((static_cast<uint64_t>(maxKhz) * permille) / 1000u);
-        if (capKhz < minKhz)
-            capKhz = minKhz;
-        level = scmi::fastestAtMost(dom, capKhz);
-    }
-    if (xoStage >= 2u)
-        level = 0u;
-    else if (xoStage == 1u && level > 0u && permille >= 1000u)
-        --level;
-    return level;
-}
-
-constexpr Stage combineSystemStage(Stage cpu0, Stage cpu1, Stage gpu, unsigned xoStage)
-{
-    Stage s = cpu0 > cpu1 ? cpu0 : cpu1;
-    if (gpu > s) s = gpu;
-    if (xoStage >= 2u && s < Stage::Serious)
-        s = Stage::Serious;
-    else if (xoStage == 1u && s < Stage::Fair)
-        s = Stage::Fair;
-    return s;
-}
-
-// XNU iokit/IOKit/pwr_mgt/IOPM.h & iokit/Kernel/IOPMrootDomain.cpp:8827-8830:
-// Levels >= 100 (Warning/Trap) set IOPMrootDomain::thermalWarningState = 1, causing
-// checkSystemCanSustainFullWake() to refuse display wake and force idle sleep.
-// Keep IOPM thermal levels strictly in the non-sleep-trapping tiers (< 100):
-//   Nominal        -> kIOPMThermalLevelNormal   (0)
-//   Fair / Serious -> kIOPMThermalLevelDanger   (5; differentiated via CPU_Speed_Limit)
-//   Critical       -> kIOPMThermalLevelCritical (10)
+// Thermal_Level_Warning. Only Warning (100) and Trap (110) act: IOPMrootDomain sets thermalWarningState, powerd creates
+// /private/var/run/thermal/.thermalpressure, ThermalTrap shows its warning and sleeps the system or traps the screen.
+// Linux takes no action before the critical trip, which halts here, so neither is sent.
 constexpr uint32_t iopmThermalWarningLevel(Stage s)
 {
     switch (s) {
@@ -404,20 +255,12 @@ constexpr uint32_t iopmThermalWarningLevel(Stage s)
     return 0u;
 }
 
-constexpr uint32_t cpuSpeedLimitPercent(uint32_t effectivePermille, uint32_t minKhz = 0, uint32_t maxKhz = 0)
+// kIOPMCPUPowerLimitProcessorSpeedKey, percent of the fastest level.
+constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
 {
-    if (effectivePermille >= 1000u)
-        return 100u;
-    uint32_t floorPct = 15u;
-    if (minKhz && maxKhz && minKhz <= maxKhz) {
-        floorPct = static_cast<uint32_t>((static_cast<uint64_t>(minKhz) * 100ULL + maxKhz / 2ULL) / maxKhz);
-        if (floorPct < 1u)
-            floorPct = 1u;
-    }
-    if (effectivePermille == 0u)
-        return floorPct;
-    const uint32_t pct = (effectivePermille + 5u) / 10u;
-    return pct < floorPct ? floorPct : (pct > 100u ? 100u : pct);
+    if (!maxKhz || ceilingKhz >= maxKhz) return 100u;
+    const uint32_t pct = uint32_t((uint64_t(ceilingKhz) * 100u + maxKhz / 2u) / maxKhz);
+    return pct ? pct : 1u;
 }
 
 }  // namespace sm8750thermal::envelope

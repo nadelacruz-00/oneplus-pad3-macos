@@ -13,7 +13,7 @@ in the kmem range, or a size vm_map_is_map_size_valid() refuses: above vm_map_ke
 less a page, REJECT by default) the error path hands them to vm_page_free_list(..., FALSE), which keeps vmp_gobbled and
 leaves them in vm_page_wire_count and vm_page_gobble_count. vm_page_grab() hands such a page out as it is;
 vm_object_iopl_wire_empty() and iopl_valid_data() wire it without vm_page_wire() (the only other place that clears the
-flag), and its later vm_page_unwire() asserts. On piano the trigger was PianoA830's 2048 MiB BO pool request (every boot
+flag), and its later vm_page_unwire() asserts. On piano the trigger was Sm8750Gpu's 2048 MiB BO pool request (every boot
 since 2026-11-12; with 13 GiB the contiguous pages could be found, then the map refused the mapping); with the 13 GiB
 window the kmem ranges are 2611 MiB each instead of about 4.5 GiB, so a range that fills is the other way in.
 

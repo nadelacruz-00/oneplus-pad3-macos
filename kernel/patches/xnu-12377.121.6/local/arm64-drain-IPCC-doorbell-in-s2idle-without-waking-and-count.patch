@@ -5,19 +5,19 @@ Subject: [PATCH] arm64: drain IPCC doorbell in s2idle without waking and count
  it
 
 SPI 229 (INTID 261, SM8750 APPS IPCC mailbox@406000) is an ADSP/AOP
-doorbell, not a system wakeup source. In piano_s2idle_loop, acknowledge
+doorbell, not a system wakeup source. In sm8750_s2idle_loop, acknowledge
 INTID 261, clear pending signals via RECV_ID -> RECV_SIGNAL_CLEAR
 (Linux drivers/mailbox/qcom-ipcc.c qcom_ipcc_irq_fn), EOI the level
-line, increment piano_sleep_last_ipcc, and remain in s2idle. Report
+line, increment sm8750_sleep_last_ipcc, and remain in s2idle. Report
 the IPCC count on the sleep-end log line.
 
 Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
 
-diff --git a/osfmk/arm64/piano_ipcc.h b/osfmk/arm64/piano_ipcc.h
+diff --git a/osfmk/arm64/sm8750_ipcc.h b/osfmk/arm64/sm8750_ipcc.h
 new file mode 100644
 index 0000000..8fc80ef
 --- /dev/null
-+++ b/osfmk/arm64/piano_ipcc.h
++++ b/osfmk/arm64/sm8750_ipcc.h
 @@ -0,0 +1,58 @@
 +/*
 + * SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -26,31 +26,31 @@ index 0000000..8fc80ef
 + * Hardware spec: Linux arch/arm64/boot/dts/qcom/sm8750.dtsi (ipcc: mailbox@406000,
 + * interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH>) and drivers/mailbox/qcom-ipcc.c.
 + */
-+#ifndef _ARM64_PIANO_IPCC_H_
-+#define _ARM64_PIANO_IPCC_H_
++#ifndef _ARM64_SM8750_IPCC_H_
++#define _ARM64_SM8750_IPCC_H_
 +
 +#include <stdint.h>
 +
 +/* Linux arch/arm64/boot/dts/qcom/sm8750.dtsi (ipcc: mailbox@406000) */
-+#define PIANO_IPCC_PHYS                 0x00406000ULL
-+#define PIANO_IPCC_SIZE                 0x1000u
-+#define PIANO_IPCC_INTID                (32u + 229u)    /* GIC_SPI 229 */
++#define SM8750_IPCC_PHYS                 0x00406000ULL
++#define SM8750_IPCC_SIZE                 0x1000u
++#define SM8750_IPCC_INTID                (32u + 229u)    /* GIC_SPI 229 */
 +
 +/* Linux drivers/mailbox/qcom-ipcc.c */
-+#define PIANO_IPCC_RECV_ID              0x10u
-+#define PIANO_IPCC_RECV_SIGNAL_CLEAR    0x1cu
-+#define PIANO_IPCC_NO_PENDING_IRQ       (~0u)
-+#define PIANO_IPCC_DRAIN_MAX            64u
++#define SM8750_IPCC_RECV_ID              0x10u
++#define SM8750_IPCC_RECV_SIGNAL_CLEAR    0x1cu
++#define SM8750_IPCC_NO_PENDING_IRQ       (~0u)
++#define SM8750_IPCC_DRAIN_MAX            64u
 +
 +#if defined(__aarch64__) && defined(KERNEL)
 +static inline void
-+piano_ipcc_dsb(void)
++sm8750_ipcc_dsb(void)
 +{
 +	__builtin_arm_dsb(DSB_SY);
 +}
 +#else
 +static inline void
-+piano_ipcc_dsb(void)
++sm8750_ipcc_dsb(void)
 +{
 +}
 +#endif
@@ -58,97 +58,97 @@ index 0000000..8fc80ef
 +/*
 + * Drain pending APPS IPCC signals using the read-ID, clear-signal sequence from
 + * Linux drivers/mailbox/qcom-ipcc.c (qcom_ipcc_irq_fn). Returns the number of
-+ * signals cleared (bounded by PIANO_IPCC_DRAIN_MAX).
++ * signals cleared (bounded by SM8750_IPCC_DRAIN_MAX).
 + */
 +static inline uint32_t
-+piano_ipcc_drain_signals(uint32_t (*rd)(void *, uint32_t), void (*wr)(void *, uint32_t, uint32_t), void *ctx)
++sm8750_ipcc_drain_signals(uint32_t (*rd)(void *, uint32_t), void (*wr)(void *, uint32_t, uint32_t), void *ctx)
 +{
 +	uint32_t cleared = 0u;
-+	for (uint32_t i = 0u; i < PIANO_IPCC_DRAIN_MAX; i++) {
-+		uint32_t hwirq = rd(ctx, PIANO_IPCC_RECV_ID);
-+		if (hwirq == PIANO_IPCC_NO_PENDING_IRQ) {
++	for (uint32_t i = 0u; i < SM8750_IPCC_DRAIN_MAX; i++) {
++		uint32_t hwirq = rd(ctx, SM8750_IPCC_RECV_ID);
++		if (hwirq == SM8750_IPCC_NO_PENDING_IRQ) {
 +			break;
 +		}
-+		wr(ctx, PIANO_IPCC_RECV_SIGNAL_CLEAR, hwirq);
-+		piano_ipcc_dsb();
++		wr(ctx, SM8750_IPCC_RECV_SIGNAL_CLEAR, hwirq);
++		sm8750_ipcc_dsb();
 +		cleared++;
 +	}
 +	return cleared;
 +}
 +
-+#endif /* _ARM64_PIANO_IPCC_H_ */
-diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
++#endif /* _ARM64_SM8750_IPCC_H_ */
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
 index d7352d1..541ee5d 100644
---- a/osfmk/arm64/piano_pm.c
-+++ b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
 @@ -64,6 +64,7 @@
  #include <console/serial_protos.h>
- #include <arm64/piano_rpmh.h>
- #include <arm64/piano_pdc.h>
-+#include <arm64/piano_ipcc.h>
+ #include <arm64/sm8750_rpmh.h>
+ #include <arm64/sm8750_pdc.h>
++#include <arm64/sm8750_ipcc.h>
  
- _Static_assert(PIANO_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
+ _Static_assert(SM8750_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
      "printf line limit must match XNU SERIAL_CONS_BUF_SIZE");
-@@ -1460,7 +1461,7 @@ static uint32_t piano_sleep_test_s, piano_sleep_test_count = 1;
- static uint32_t piano_gpio_hall = PIANO_GPIO_HALL, piano_gpio_kbd_status = PIANO_GPIO_KBD_STATUS;
+@@ -1460,7 +1461,7 @@ static uint32_t sm8750_sleep_test_s, sm8750_sleep_test_count = 1;
+ static uint32_t sm8750_gpio_hall = SM8750_GPIO_HALL, sm8750_gpio_kbd_status = SM8750_GPIO_KBD_STATUS;
  
- static volatile uint32_t *piano_spmi_core, *piano_spmi_cnfg, *piano_spmi_obsv;
--static volatile uint32_t *piano_spmi_intr, *piano_pon_chnl, *piano_rtc_alarm_chnl;
-+static volatile uint32_t *piano_spmi_intr, *piano_pon_chnl, *piano_rtc_alarm_chnl, *piano_ipcc;
- static volatile uint8_t *piano_pdc_base;
- static volatile uint32_t *piano_pdc_spicfg;
- static uint32_t piano_spmi_count;
-@@ -1509,7 +1510,7 @@ static uint64_t piano_park_windows[MAX_CPUS], piano_park_swallowed[MAX_CPUS];
- static uint32_t piano_sleep_count, piano_sleep_aborts, piano_sleep_last_irq = 1023;
- static int piano_sleep_last_reason;
- static uint64_t piano_sleep_last_ms, piano_sleep_total_ms, piano_sleep_last_polls, piano_sleep_last_spurious,
--    piano_sleep_last_ipis;
-+    piano_sleep_last_ipis, piano_sleep_last_ipcc;
- static uint64_t piano_sleep_reasons[10];
- static uint64_t piano_slept_abs;                  /* for the calendar at wake */
- static bool piano_slept_pending;
-@@ -1788,6 +1789,7 @@ piano_sleep_hw_setup(void)
- 	piano_pdc_base = (volatile uint8_t *)ml_io_map(PIANO_PDC_BASE_PA, PIANO_PDC_SIZE);
- 	piano_pdc_spicfg = (volatile uint32_t *)ml_io_map(PIANO_PDC_SPI_CFG_PAGE_PA, 0x1000);
- 	piano_spmi_intr = (volatile uint32_t *)ml_io_map(PIANO_SPMI_INTR_PA, 0x1000);
-+	piano_ipcc = (volatile uint32_t *)ml_io_map(PIANO_IPCC_PHYS, PIANO_IPCC_SIZE);
- 	if (piano_pdc_base != NULL) {
- 		piano_pdc_version = piano_pdc_rd32(PIANO_PDC_VERSION_REG);
- 		piano_pdc_ok = piano_pdc_version != 0xffffffffu && piano_pdc_version >= PIANO_PDC_MIN_VERSION &&
-@@ -2193,7 +2195,8 @@ piano_take_pending(bool *ipi)
+ static volatile uint32_t *sm8750_spmi_core, *sm8750_spmi_cnfg, *sm8750_spmi_obsv;
+-static volatile uint32_t *sm8750_spmi_intr, *sm8750_pon_chnl, *sm8750_rtc_alarm_chnl;
++static volatile uint32_t *sm8750_spmi_intr, *sm8750_pon_chnl, *sm8750_rtc_alarm_chnl, *sm8750_ipcc;
+ static volatile uint8_t *sm8750_pdc_base;
+ static volatile uint32_t *sm8750_pdc_spicfg;
+ static uint32_t sm8750_spmi_count;
+@@ -1509,7 +1510,7 @@ static uint64_t sm8750_park_windows[MAX_CPUS], sm8750_park_swallowed[MAX_CPUS];
+ static uint32_t sm8750_sleep_count, sm8750_sleep_aborts, sm8750_sleep_last_irq = 1023;
+ static int sm8750_sleep_last_reason;
+ static uint64_t sm8750_sleep_last_ms, sm8750_sleep_total_ms, sm8750_sleep_last_polls, sm8750_sleep_last_spurious,
+-    sm8750_sleep_last_ipis;
++    sm8750_sleep_last_ipis, sm8750_sleep_last_ipcc;
+ static uint64_t sm8750_sleep_reasons[10];
+ static uint64_t sm8750_slept_abs;                  /* for the calendar at wake */
+ static bool sm8750_slept_pending;
+@@ -1788,6 +1789,7 @@ sm8750_sleep_hw_setup(void)
+ 	sm8750_pdc_base = (volatile uint8_t *)ml_io_map(SM8750_PDC_BASE_PA, SM8750_PDC_SIZE);
+ 	sm8750_pdc_spicfg = (volatile uint32_t *)ml_io_map(SM8750_PDC_SPI_CFG_PAGE_PA, 0x1000);
+ 	sm8750_spmi_intr = (volatile uint32_t *)ml_io_map(SM8750_SPMI_INTR_PA, 0x1000);
++	sm8750_ipcc = (volatile uint32_t *)ml_io_map(SM8750_IPCC_PHYS, SM8750_IPCC_SIZE);
+ 	if (sm8750_pdc_base != NULL) {
+ 		sm8750_pdc_version = sm8750_pdc_rd32(SM8750_PDC_VERSION_REG);
+ 		sm8750_pdc_ok = sm8750_pdc_version != 0xffffffffu && sm8750_pdc_version >= SM8750_PDC_MIN_VERSION &&
+@@ -2193,7 +2195,8 @@ sm8750_take_pending(bool *ipi)
  {
  	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_HPPIR1_EL1) & 0xffffff);
- 	const bool pdc_spi = (id == PIANO_PDC_HALL_INTID && piano_pdc_hall_armed) ||
--	    (id == PIANO_PDC_SPMI_INTID && (piano_pdc_pon_armed || piano_pdc_rtc_armed));
-+	    (id == PIANO_PDC_SPMI_INTID && (piano_pdc_pon_armed || piano_pdc_rtc_armed)) ||
-+	    (id == PIANO_IPCC_INTID && piano_ipcc != NULL);
- 	if (id >= 1020 || (id != PIANO_INTID_VTIMER && !piano_intid_ipi(id) && !pdc_spi)) {
+ 	const bool pdc_spi = (id == SM8750_PDC_HALL_INTID && sm8750_pdc_hall_armed) ||
+-	    (id == SM8750_PDC_SPMI_INTID && (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed));
++	    (id == SM8750_PDC_SPMI_INTID && (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed)) ||
++	    (id == SM8750_IPCC_INTID && sm8750_ipcc != NULL);
+ 	if (id >= 1020 || (id != SM8750_INTID_VTIMER && !sm8750_intid_ipi(id) && !pdc_spi)) {
  		return id;
  	}
-@@ -2205,8 +2208,8 @@ piano_take_pending(bool *ipi)
+@@ -2205,8 +2208,8 @@ sm8750_take_pending(bool *ipi)
  		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
  		__builtin_arm_isb(ISB_SY);
  	}
--	if (id != PIANO_PDC_SPMI_INTID) {
+-	if (id != SM8750_PDC_SPMI_INTID) {
 -		/* SPMI (level) is EOI'd only after owned latches clear or the line is disabled. */
-+	if (id != PIANO_PDC_SPMI_INTID && !(id == PIANO_IPCC_INTID && piano_ipcc != NULL)) {
++	if (id != SM8750_PDC_SPMI_INTID && !(id == SM8750_IPCC_INTID && sm8750_ipcc != NULL)) {
 +		/* Level-triggered SPMI and IPCC SPIs are EOI'd only after their latches clear. */
  		__builtin_arm_wsr64(ICC_EOIR1_EL1, id);
  		__builtin_arm_isb(ISB_SY);
  	}
-@@ -2217,6 +2220,35 @@ piano_take_pending(bool *ipi)
+@@ -2217,6 +2220,35 @@ sm8750_take_pending(bool *ipi)
  	return id;
  }
  
 +static uint32_t
-+piano_ipcc_mmio_rd(void *ctx, uint32_t off)
++sm8750_ipcc_mmio_rd(void *ctx, uint32_t off)
 +{
 +	volatile uint32_t *base = (volatile uint32_t *)ctx;
 +	return base[off >> 2];
 +}
 +
 +static void
-+piano_ipcc_mmio_wr(void *ctx, uint32_t off, uint32_t val)
++sm8750_ipcc_mmio_wr(void *ctx, uint32_t off, uint32_t val)
 +{
 +	volatile uint32_t *base = (volatile uint32_t *)ctx;
 +	base[off >> 2] = val;
@@ -161,52 +161,52 @@ index d7352d1..541ee5d 100644
 + * on wake so no messages are lost.
 + */
 +static void
-+piano_handle_ipcc_irq(void)
++sm8750_handle_ipcc_irq(void)
 +{
-+	uint32_t cleared = piano_ipcc_drain_signals(piano_ipcc_mmio_rd, piano_ipcc_mmio_wr, (void *)(uintptr_t)piano_ipcc);
-+	piano_sleep_last_ipcc += cleared ? cleared : 1u;
-+	__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_IPCC_INTID);
++	uint32_t cleared = sm8750_ipcc_drain_signals(sm8750_ipcc_mmio_rd, sm8750_ipcc_mmio_wr, (void *)(uintptr_t)sm8750_ipcc);
++	sm8750_sleep_last_ipcc += cleared ? cleared : 1u;
++	__builtin_arm_wsr64(ICC_EOIR1_EL1, SM8750_IPCC_INTID);
 +	__builtin_arm_isb(ISB_SY);
 +}
 +
  static int
- piano_handle_hall_irq(void)
+ sm8750_handle_hall_irq(void)
  {
-@@ -2372,7 +2404,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
- 	piano_rpmh_read_counts(rpmh0);
+@@ -2372,7 +2404,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
+ 	sm8750_rpmh_read_counts(rpmh0);
  	uint64_t pinged = start;
  	int reason = 0;
--	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = 0;
-+	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = piano_sleep_last_ipcc = 0;
- 	piano_sdam2_write_forensics(0u, 0u, 0u, 0, piano_sdam2_collapse_flags(rpmh0, false));
+-	sm8750_sleep_last_polls = sm8750_sleep_last_spurious = sm8750_sleep_last_ipis = 0;
++	sm8750_sleep_last_polls = sm8750_sleep_last_spurious = sm8750_sleep_last_ipis = sm8750_sleep_last_ipcc = 0;
+ 	sm8750_sdam2_write_forensics(0u, 0u, 0u, 0, sm8750_sdam2_collapse_flags(rpmh0, false));
  	for (;;) {
- 		int r = piano_wake_poll(b);
-@@ -2424,6 +2456,8 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 		int r = sm8750_wake_poll(b);
+@@ -2424,6 +2456,8 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
  			}
  			reason = wr;
  			break;
-+		} else if (id == PIANO_IPCC_INTID && piano_ipcc != NULL) {
-+			piano_handle_ipcc_irq();
++		} else if (id == SM8750_IPCC_INTID && sm8750_ipcc != NULL) {
++			sm8750_handle_ipcc_irq();
  		} else {
- 			piano_sleep_last_irq = id;
- 			reason = PIANO_WAKE_IRQ;
-@@ -2805,15 +2839,15 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
- 	piano_sleep_last_reason = reason;
- 	piano_sleep_reasons[reason]++;
- 	if (reason == PIANO_WAKE_IRQ) {
--		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious; "
-+		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
- 		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000, piano_sleep_last_irq,
--		    piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious,
-+		    piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious, piano_sleep_last_ipcc,
- 		    piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
+ 			sm8750_sleep_last_irq = id;
+ 			reason = SM8750_WAKE_IRQ;
+@@ -2805,15 +2839,15 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	sm8750_sleep_last_reason = reason;
+ 	sm8750_sleep_reasons[reason]++;
+ 	if (reason == SM8750_WAKE_IRQ) {
+-		printf("sm8750-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious; "
++		printf("sm8750-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
+ 		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000, sm8750_sleep_last_irq,
+-		    sm8750_sleep_last_polls, sm8750_sleep_last_ipis, sm8750_sleep_last_spurious,
++		    sm8750_sleep_last_polls, sm8750_sleep_last_ipis, sm8750_sleep_last_spurious, sm8750_sleep_last_ipcc,
+ 		    sm8750_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
  	} else {
--		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious; "
-+		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
+-		printf("sm8750-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious; "
++		printf("sm8750-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
  		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000,
- 		    piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis,
--		    piano_sleep_last_spurious, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
-+		    piano_sleep_last_spurious, piano_sleep_last_ipcc, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
+ 		    sm8750_s2idle_reason_name(reason), sm8750_sleep_last_polls, sm8750_sleep_last_ipis,
+-		    sm8750_sleep_last_spurious, sm8750_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
++		    sm8750_sleep_last_spurious, sm8750_sleep_last_ipcc, sm8750_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
  	}
- 	piano_rpmh_log("wake", n);
- 	piano_rpmh_log_tcs_snap(n);
+ 	sm8750_rpmh_log("wake", n);
+ 	sm8750_rpmh_log_tcs_snap(n);

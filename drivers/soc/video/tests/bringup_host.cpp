@@ -290,7 +290,7 @@ struct Model {
     if (!drv2Held) violation("the DRV-2 lock given without a hold");
     drv2Held = false;
   }
-  // The shared multimedia votes' words (PianoA830's piano_mm_votes / piano_mm_votes_owner in the kernel): Sm8750Video the only client
+  // The shared multimedia votes' words (Sm8750Gpu's sm8750_mm_votes / sm8750_mm_votes_owner in the kernel): Sm8750Video the only client
   // unless a test adds the camera's needs.
   volatile uint32_t mmWords_[SM8750_MM_WORDS] = {};
   volatile uint32_t mmLock_ = 0;

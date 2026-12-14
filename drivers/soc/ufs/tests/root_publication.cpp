@@ -1,225 +1,319 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host ASan+UBSan tests for RootLayout.h: where NativeUfs publishes the root from. The root is the system disk whose store fills
+// the one Apple APFS partition named "macos" on LUN 0; that partition is also the only range NativeUfs writes. The GPT fixtures
+// use the tablet's LUN 0 geometry and an independent CRC32 and GUID encoder.
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <map>
+#include <strings.h>
 #include <vector>
 
-// IOBSD.h publishes these string keys.
-constexpr const char *kIOBSDNameKey = "BSD Name";
-constexpr const char *kIOBSDMajorKey = "BSD Major";
-constexpr const char *kIOBSDMinorKey = "BSD Minor";
-#include "RootPublication.h"
+#include "Erhai.h"
+#include "RootDiagnostics.h"
 
 namespace {
-constexpr uint64_t ms = 1000000;
+// The kernel types and services RootLayout.h uses (RootCommands.h and NativeUfs.cpp provide them in the driver).
+using IOReturn = int;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnIOError = 1;
+struct PartitionRange { uint64_t first, last; };
+UfsRootDiagnostics gRootDiagnostic;
+unsigned gLogLines;
+void IOLog (const char *, ...) { ++gLogLines; }
+void rootStage (const char *stage) { gRootDiagnostic.stage = stage; }
 
-struct Volume {
-  uint64_t matchedMs;
-  uint64_t bsdMs;
-  unsigned uuid, parent;
-  bool alias = false;
-  bool inactive = false;
-  unsigned releases = 0;
-  void release () { ++releases; }
-};
+struct Read { uint8_t lun; uint64_t lba; uint32_t blocks; };
+std::map<uint64_t, std::vector<uint8_t>> gBlocks;
+std::vector<Read> gReads;
+uint64_t gFailLba = UINT64_MAX;
 
-struct Wait {
-  std::vector<Volume> volumes;
-  uint64_t time = 0;
-  unsigned query = 1;
-  uint64_t errorAt = UINT64_MAX;
-  unsigned checks = 0;
-  uint64_t wakeDelayMs = 0, deliveryDelayMs = 0;
+IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+{
+  gReads.push_back ({lun, lba, blocks});
+  if (lba <= gFailLba && gFailLba < lba + blocks) return kIOReturnIOError;
+  for (uint32_t i = 0; i < blocks; ++i) {
+    auto block = gBlocks.find (lba + i);
+    uint8_t *at = static_cast<uint8_t *> (dst) + i * 4096;
+    if (block == gBlocks.end ()) memset (at, 0, 4096);
+    else memcpy (at, block->second.data (), 4096);
+  }
+  return kIOReturnSuccess;
+}
 
-  uint64_t now () { return time; }
-  void sleep (uint64_t nanoseconds) { assert (nanoseconds); time += nanoseconds + wakeDelayMs * ms; }
-  Volume *wait (uint64_t budget) {
-    const uint64_t end = time + budget;
-    // XNU filters UUID and parent in the notification itself. IOParentMatch
-    // also finds legacy aliases; readiness must check the actual ancestors.
-    for (auto &v : volumes) {
-      if (v.uuid != query || (v.parent != query && !v.alias)) continue;
-      if (v.matchedMs * ms > end || v.matchedMs * ms > errorAt) break;
-      if (time < v.matchedMs * ms) time = v.matchedMs * ms;
-      time += deliveryDelayMs * ms;
-      return &v;
+#include "RootLayout.h"
+
+uint32_t crc32 (const uint8_t *data, size_t bytes)
+{
+  static uint32_t table[256];
+  if (!table[1])
+    for (uint32_t n = 0; n < 256; ++n) {
+      uint32_t c = n;
+      for (int k = 0; k < 8; ++k) c = c & 1 ? 0xedb88320U ^ (c >> 1) : c >> 1;
+      table[n] = c;
     }
-    time = errorAt < end ? errorAt : end;
-    return nullptr;
-  }
-  bool ready (Volume *v) {
-    return v->matchedMs * ms <= time && v->bsdMs * ms <= time && v->parent == query &&
-      v->uuid == query && !v->inactive;
-  }
-  bool findReady () {
-    ++checks;
-    for (auto &v : volumes) if (ready (&v)) return true;
-    return false;
-  }
-};
-
-struct Properties {
-  const char *uuid = "system", *name = "disk2s1";
-  bool major = true, minor = true;
-  const char *string (const char *key) const {
-    return !strcmp (key, "UUID") ? uuid : !strcmp (key, "BSD Name") ? name : nullptr;
-  }
-  bool number (const char *key) const {
-    return (!strcmp (key, "BSD Major") && major) || (!strcmp (key, "BSD Minor") && minor);
-  }
-};
-
-void testBsdProperties ()
-{
-  Properties props;
-  assert (ufsHasBsdVolume (props, "system"));
-  assert (!ufsHasBsdVolume (props, "os"));
-  for (const char *name : {static_cast<const char *> (nullptr), ""}) {
-    props.name = name;
-    assert (!ufsHasBsdVolume (props, "system"));
-  }
-  props = {};
-  props.major = false;
-  assert (!ufsHasBsdVolume (props, "system"));
-  props = {};
-  props.minor = false;
-  assert (!ufsHasBsdVolume (props, "system"));
-  props = {};
-  props.uuid = nullptr;
-  assert (!ufsHasBsdVolume (props, "system"));
+  uint32_t crc = 0xffffffffU;
+  for (size_t i = 0; i < bytes; ++i) crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+  return ~crc;
 }
 
-void testVolumeWait ()
+void put32 (uint8_t *at, uint32_t v) { for (int i = 0; i < 4; ++i) at[i] = uint8_t (v >> (8 * i)); }
+void put64 (uint8_t *at, uint64_t v) { for (int i = 0; i < 8; ++i) at[i] = uint8_t (v >> (8 * i)); }
+
+// A GUID string in GPT's mixed-endian byte order.
+void putGuid (uint8_t *at, const char *text)
 {
-  Wait early {{{0, 0, 2, 2}, {10, 10, 1, 2}, {20, 20, 1, 1}}};
-  assert (ufsWaitForVolume (early) == UfsMediaWait::Ready && early.time == 20 * ms);
-  assert (early.checks == 0 && early.volumes[2].releases == 1);
-  early.time = 80 * ms;
-  assert (ufsWaitForVolume (early) == UfsMediaWait::Ready && early.time == 80 * ms);
-
-  Wait lateBsd {{{20, 70, 1, 1}}};
-  assert (ufsWaitForVolume (lateBsd) == UfsMediaWait::Ready && lateBsd.time == 120 * ms);
-  Wait stale {{{20, 20, 1, 1, false, true}, {60, 60, 1, 1}}};
-  assert (ufsWaitForVolume (stale) == UfsMediaWait::Ready && stale.time == 120 * ms);
-  Wait alias {{{20, 20, 1, 2, true}, {60, 60, 1, 1}}};
-  assert (ufsWaitForVolume (alias) == UfsMediaWait::Ready && alias.time == 120 * ms);
-
-  Wait missing {{{0, 0, 2, 2}}};
-  assert (ufsWaitForVolume (missing) == UfsMediaWait::Timeout && missing.time == 30000 * ms);
-  assert (!missing.checks);
-  Wait partial {{{29980, 30001, 1, 1}}};
-  assert (ufsWaitForVolume (partial) == UfsMediaWait::Timeout && partial.time == 30000 * ms);
-
-  Wait overslept {{{29980, 30001, 1, 1}}};
-  overslept.wakeDelayMs = 2;
-  assert (ufsWaitForVolume (overslept) == UfsMediaWait::Timeout && overslept.time == 30002 * ms);
-
-  Wait delayedDelivery {{{29980, 29980, 1, 1}}};
-  delayedDelivery.deliveryDelayMs = 21;
-  assert (ufsWaitForVolume (delayedDelivery) == UfsMediaWait::Timeout && delayedDelivery.volumes[0].releases == 1);
-
-  Wait cancelled {};
-  cancelled.errorAt = 20 * ms;
-  assert (ufsWaitForVolume (cancelled) == UfsMediaWait::Error && cancelled.time == 20 * ms);
-  Wait registrationError {};
-  registrationError.errorAt = 0;
-  assert (ufsWaitForVolume (registrationError) == UfsMediaWait::Error && !registrationError.time);
+  unsigned v[16];
+  sscanf (text, "%2x%2x%2x%2x-%2x%2x-%2x%2x-%2x%2x-%2x%2x%2x%2x%2x%2x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6],
+          &v[7], &v[8], &v[9], &v[10], &v[11], &v[12], &v[13], &v[14], &v[15]);
+  static const int order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+  for (int i = 0; i < 16; ++i) at[i] = uint8_t (v[order[i]]);
 }
 
-struct Publisher {
-  Wait media;
-  std::vector<unsigned> started, discarded;
-  std::vector<uint64_t> startTimes;
-  uint64_t bsdAtMs = 0;
-  bool bsdPresent = true, registrationOK = true, bsdTimeout = false;
-  bool bsdErrorLogged = false, mediaDictionaryOK = true;
-  uint64_t busyUntil = 0;
-  uint64_t now () { return media.now (); }
-  bool getBusyState () { return now () < busyUntil; }
-  void sleep (uint64_t ns) { media.sleep (ns); }
-  void bsdWaitFailed (bool valid) {
-    assert (valid == registrationOK && started.empty ());
-    bsdErrorLogged = true;
+constexpr const char *kApfs = "7C3457EF-0000-11AA-AA11-00306543ECAC";
+constexpr const char *kLinux = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+constexpr const char *kEsp = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+constexpr const char *kUnused = "00000000-0000-0000-0000-000000000000";
+
+struct Part { const char *type; uint64_t first, last; const char *name; };
+
+// The tablet's LUN 0 (boards/erhai/board.toml): 124196864 sectors of 4096 bytes, entries at LBA 2..5, last usable LBA 124196858.
+struct Gpt {
+  uint64_t backup = 124196863, firstUsable = 6, lastUsable = 124196858, entriesLba = 2;
+  uint32_t count = 128, revision = 0x00010000;
+  std::vector<Part> parts = {{kLinux, 6, 3617585, "android"},
+                             {kLinux, 3617586, 56046385, "userdata"},
+                             {kLinux, 56047616, 71776255, "linux_rootfs"},
+                             {kLinux, 71776256, 97990655, "linux_data"},
+                             {kEsp, 97990656, 98252799, "macos_esp"},
+                             {kApfs, 98252800, 98254847, "macos_nvram"},
+                             {kApfs, 98254848, 124196858, "macos"}};
+  size_t lastSlot = 0;  // when set, the last partition's entry index
+  bool breakHeaderCrc = false, breakEntriesCrc = false;
+
+  void write () const
+  {
+    gBlocks.clear ();
+    gReads.clear ();
+    // At least the largest table the parser accepts; the CRC covers the declared count.
+    std::vector<uint8_t> entries (size_t (count > 128 ? count + 31 : 128) / 32 * 32 * 128);
+    for (size_t i = 0; i < parts.size (); ++i) {
+      uint8_t *e = entries.data () + (lastSlot && i + 1 == parts.size () ? lastSlot : i) * 128;
+      putGuid (e, parts[i].type);
+      put64 (e + 16, 0x1000 + i);
+      put64 (e + 32, parts[i].first);
+      put64 (e + 40, parts[i].last);
+      for (size_t c = 0; parts[i].name[c]; ++c) e[56 + 2 * c] = uint8_t (parts[i].name[c]);
+    }
+    std::vector<uint8_t> header (4096);
+    memcpy (header.data (), "EFI PART", 8);
+    put32 (&header[8], revision);
+    put32 (&header[12], 92);
+    put64 (&header[24], 1);
+    put64 (&header[32], backup);
+    put64 (&header[40], firstUsable);
+    put64 (&header[48], lastUsable);
+    put64 (&header[72], entriesLba);
+    put32 (&header[80], count);
+    put32 (&header[84], 128);
+    put32 (&header[88], crc32 (entries.data (), size_t (count) * 128) ^ breakEntriesCrc);
+    put32 (&header[16], crc32 (header.data (), 92) ^ breakHeaderCrc);
+    gBlocks[1] = header;
+    for (size_t b = 0; b < entries.size () / 4096; ++b)
+      gBlocks[entriesLba + b].assign (entries.begin () + b * 4096, entries.begin () + (b + 1) * 4096);
   }
-  bool waitForBsd (uint64_t ns, bool &matched) {
-    assert (ns == 60000 * ms);
-    media.time += bsdAtMs * ms;
-    matched = bsdPresent;
-    return registrationOK;
-  }
-  void bsdTimedOut () { bsdTimeout = true; }
-  bool start (unsigned i) {
-    started.push_back (i);
-    startTimes.push_back (media.time);
-    return true;
-  }
-  bool wait (unsigned index) {
-    media.query = index + 1;
-    auto result = mediaDictionaryOK || index == 0 ? ufsWaitForVolume (media) : UfsMediaWait::Error;
-    ufsSettleUnverifiedWindow (result, *this, [this] (unsigned ticksMs) { sleep (ticksMs * ms); });
-    return true;
-  }
-  void discard (unsigned i) { discarded.push_back (i); }
 };
 
-void testWindowOrder ()
+struct Found { bool ok; const char *why; StoreLayout layout; };
+
+Found find (const Gpt &gpt)
 {
-  const char *labels[] = {"OS", "SystemOS"};
-  UfsRootPlan plan;
-  assert (ufsBuildRootPlan (labels, 2, plan));
-  Publisher published {{{{0, 0, 1, 1}, {20, 20, 2, 2}}}, {}, {}, {}};
-  assert (ufsPublishAfterBsd (published, plan).phase == UfsRootPhase::Complete);
-  assert ((published.started == std::vector<unsigned> {1, 0}));
-  assert ((published.startTimes == std::vector<uint64_t> {0, 20 * ms}));
-  Publisher lateBsd {{{{0, 0, 1, 1}, {5, 5, 2, 2}}}, {}, {}, {}};
-  lateBsd.bsdAtMs = 20;
-  assert (ufsPublishAfterBsd (lateBsd, plan).phase == UfsRootPhase::Complete);
-  assert ((lateBsd.startTimes == std::vector<uint64_t> {20 * ms, 20 * ms}));
-  for (bool valid : {false, true}) {
-    Publisher failed {{{{0, 0, 1, 1}, {0, 0, 2, 2}}}, {}, {}, {}};
-    failed.media.time = 10 * ms;
-    failed.registrationOK = valid;
-    failed.bsdAtMs = valid ? 20 : 0;
-    failed.bsdPresent = false;
-    assert (ufsPublishAfterBsd (failed, plan).phase == UfsRootPhase::Complete);
-    assert (failed.bsdErrorLogged && failed.bsdTimeout && failed.discarded.empty ());
-    assert ((failed.started == std::vector<unsigned> {1, 0}));
-    assert ((failed.startTimes == std::vector<uint64_t> {60010 * ms, 60010 * ms}));
-  }
-  Publisher bsdTimeout {{{{0, 0, 1, 1}, {0, 0, 2, 2}}}, {}, {}, {}};
-  bsdTimeout.bsdAtMs = 60000;
-  bsdTimeout.bsdPresent = false;
-  assert (ufsPublishAfterBsd (bsdTimeout, plan).phase == UfsRootPhase::Complete && bsdTimeout.bsdTimeout);
-  assert (!bsdTimeout.bsdErrorLogged);
-  assert ((bsdTimeout.startTimes == std::vector<uint64_t> {60000 * ms, 60000 * ms}));
-  Publisher timeout {{{{0, 0, 1, 1}}}, {}, {}, {}};
-  assert (ufsPublishAfterBsd (timeout, plan).phase == UfsRootPhase::Complete);
-  assert ((timeout.startTimes == std::vector<uint64_t> {0, 30000 * ms}));
-  for (uint64_t busyMs : {0U, 720U, 60000U}) {
-    Publisher earlyNull {{{{0, 0, 1, 1}}}, {}, {}, {}};
-    earlyNull.media.errorAt = 20 * ms;
-    earlyNull.busyUntil = busyMs * ms;
-    assert (ufsPublishAfterBsd (earlyNull, plan).phase == UfsRootPhase::Complete);
-    assert ((earlyNull.started == std::vector<unsigned> {1, 0}) && earlyNull.discarded.empty ());
-    const uint64_t nextMs = busyMs == 0 ? 520 : busyMs == 720 ? 720 : 30020;
-    assert (earlyNull.startTimes[1] == nextMs * ms);
-  }
-  Publisher badDictionary {{{{0, 0, 1, 1}}}, {}, {}, {}};
-  badDictionary.mediaDictionaryOK = false;
-  assert (ufsPublishAfterBsd (badDictionary, plan).phase == UfsRootPhase::Complete);
-  assert ((badDictionary.started == std::vector<unsigned> {1, 0}) && badDictionary.discarded.empty ());
-  assert (badDictionary.startTimes[1] == 500 * ms);
+  gpt.write ();
+  gRootDiagnostic = {};
+  Found found {false, "", {}};
+  found.ok = findStoreLayout (&found.layout, &found.why);
+  return found;
+}
+
+bool refused (const Gpt &gpt, const char *why)
+{
+  Found found = find (gpt);
+  return !found.ok && !strcmp (found.why, why) && !gRootDiagnostic.first;
+}
+
+void testTabletLayout ()
+{
+  Gpt gpt;
+  const unsigned lines = gLogLines;
+  Found found = find (gpt);
+  assert (found.ok);
+  assert (gLogLines - lines == gpt.parts.size ());  // one console line per used entry
+  assert (found.layout.macos.first == 98254848 && found.layout.macos.last == 124196858);
+  assert (gRootDiagnostic.first == 98254848 && gRootDiagnostic.last == 124196858);
+  // The persistent store compares these GPT facts before and after it writes.
+  assert (found.layout.gptEntriesLba == 2 && found.layout.gptEntryCount == 128);
+  assert (found.layout.gptHeaderCrc == le32 (gBlocks[1].data () + 16));
+  assert (found.layout.gptEntriesCrc == le32 (gBlocks[1].data () + 88));
+  // One header read and one read of the four entry blocks, all on LUN 0: the parser fits the driver's scratch.
+  assert (gReads.size () == 2);
+  assert (gReads[0].lun == 0 && gReads[0].lba == 1 && gReads[0].blocks == 1);
+  assert (gReads[1].lun == 0 && gReads[1].lba == 2 && gReads[1].blocks == 4);
+  assert (!strcmp (gRootDiagnostic.stage, "GPT entries"));
+  // An Android and macOS layout: the partition may start anywhere in the usable range.
+  gpt.parts = {{kLinux, 6, 3617585, "android"}, {kApfs, 66269184, 124196858, "macos"}};
+  found = find (gpt);
+  assert (found.ok && found.layout.macos.first == 66269184 && found.layout.macos.last == 124196858);
+}
+
+void testNoSystemDisk ()
+{
+  Gpt gpt;
+  // Earlier versions kept the system volume and the Data overlay in two partitions: neither is the system disk.
+  gpt.parts.back () = {kApfs, 98254848, 110835711, "macos_root"};
+  gpt.parts.push_back ({kApfs, 110835712, 124196858, "macos_data"});
+  assert (refused (gpt, "no macos partition"));
+  // Only the Apple APFS type with the exact name counts.
+  gpt = {};
+  gpt.parts.back ().type = kLinux;
+  assert (refused (gpt, "no macos partition"));
+  gpt = {};
+  gpt.parts.back ().name = "macos1";
+  assert (refused (gpt, "no macos partition"));
+  gpt = {};
+  gpt.parts.back ().name = "maco";
+  assert (refused (gpt, "no macos partition"));
+  gpt = {};
+  gpt.parts.back ().name = "MACOS";
+  assert (refused (gpt, "no macos partition"));
+  gpt = {};
+  gpt.parts.pop_back ();
+  assert (refused (gpt, "no macos partition"));
+}
+
+void testEntryCount ()
+{
+  // Every entry of the declared count is searched, in each of the four entry blocks.
+  Gpt gpt;
+  gpt.lastSlot = 127;
+  Found found = find (gpt);
+  assert (found.ok && found.layout.macos.first == 98254848);
+  // A table of eight entries is one block; entries past the declared count are not part of the table.
+  gpt = {};
+  gpt.count = 8;
+  found = find (gpt);
+  assert (found.ok && gReads.size () == 2 && gReads[1].blocks == 1);
+  gpt.count = 4;
+  assert (refused (gpt, "no macos partition"));
+  assert (gReads.size () == 2 && gReads[1].blocks == 1);
+  // An entry with no type GUID is unused, whatever its name.
+  gpt = {};
+  gpt.parts.back ().type = kUnused;
+  found = find (gpt);
+  assert (!found.ok && !strcmp (found.why, "no macos partition"));
+}
+
+void testDuplicate ()
+{
+  Gpt gpt;
+  gpt.parts.back () = {kApfs, 98254848, 110835711, "macos"};
+  gpt.parts.push_back ({kApfs, 110835712, 124196858, "macos"});
+  Found found = find (gpt);
+  assert (!found.ok && !strcmp (found.why, "duplicate macos partition"));
+  assert (!gRootDiagnostic.first);
+}
+
+void testPartitionChecks ()
+{
+  Gpt gpt;
+  gpt.parts.back ().last = 124196859;
+  assert (refused (gpt, "GPT partition bounds"));
+  gpt = {};
+  gpt.parts.back ().first = 124196858 + 1;
+  gpt.parts.back ().last = 124196858;
+  assert (refused (gpt, "GPT partition bounds"));
+  gpt = {};
+  gpt.parts[0].first = 5;
+  assert (refused (gpt, "GPT partition bounds"));
+  // A write range that overlaps another partition is refused whichever entry comes first.
+  gpt = {};
+  gpt.parts.back ().first = 98254847;
+  assert (refused (gpt, "GPT partition overlap"));
+  gpt = {};
+  gpt.parts.insert (gpt.parts.begin (), gpt.parts.back ());
+  gpt.parts.back () = {kLinux, 124196000, 124196858, "linux_tail"};
+  assert (refused (gpt, "GPT partition overlap"));
+}
+
+void testHeaderChecks ()
+{
+  Gpt gpt;
+  gpt.breakHeaderCrc = true;
+  assert (refused (gpt, "GPT header CRC/revision"));
+  gpt = {};
+  gpt.revision = 0x00020000;
+  assert (refused (gpt, "GPT header CRC/revision"));
+  gpt = {};
+  gpt.breakEntriesCrc = true;
+  assert (refused (gpt, "GPT entries CRC"));
+  gpt = {};
+  gpt.write ();
+  gBlocks[1][0] = 'X';
+  Found found {false, "", {}};
+  gRootDiagnostic = {};
+  found.ok = findStoreLayout (&found.layout, &found.why);
+  assert (!found.ok && !strcmp (found.why, "GPT header") && gReads.size () == 1);
+  gpt = {};
+  gpt.entriesLba = 65;
+  assert (refused (gpt, "GPT geometry"));
+  gpt = {};
+  gpt.count = 129;
+  assert (refused (gpt, "GPT geometry"));
+  gpt = {};
+  gpt.count = 0;
+  assert (refused (gpt, "GPT geometry"));
+  // The path reads with READ(10): a backup header past its 32-bit LBA range is refused, as is a usable range that
+  // runs into the entries or the backup entries.
+  gpt = {};
+  gpt.backup = uint64_t (UINT32_MAX) + 1;
+  assert (refused (gpt, "GPT usable range"));
+  gpt = {};
+  gpt.firstUsable = 5;
+  assert (refused (gpt, "GPT usable range"));
+  gpt = {};
+  gpt.lastUsable = 124196859;
+  gpt.parts.back ().last = 124196859;
+  assert (refused (gpt, "GPT usable range"));
+}
+
+void testReadFailures ()
+{
+  Gpt gpt;
+  gFailLba = 1;
+  assert (refused (gpt, "GPT header read"));
+  assert (gReads.size () == 1);
+  gFailLba = 4;
+  assert (refused (gpt, "GPT entries read"));
+  assert (gReads.size () == 2);
+  gFailLba = UINT64_MAX;
 }
 }
 
 int main ()
 {
-  assert (ufsIsBootVolumeSelector (2, "IOMedia", 1));
-  assert (!ufsIsBootVolumeSelector (3, "IOMedia", 1));
-  assert (!ufsIsBootVolumeSelector (2, "IOMedia", 2));
-  assert (!ufsIsBootVolumeSelector (2, nullptr, 1));
-  assert (!ufsIsBootVolumeSelector (2, "IOResources", 1));
-  testBsdProperties ();
-  testVolumeWait ();
-  testWindowOrder ();
+  assert (rootCrc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
+  assert (crc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
+  assert (!strcmp (kMacosName, "macos"));
+  // The scratch the driver allocates; the parser reads at most four blocks (128 entries) into it.
+  std::vector<uint8_t> scratch (4 * 4096);
+  gScratch = scratch.data ();
+  testTabletLayout ();
+  testNoSystemDisk ();
+  testEntryCount ();
+  testDuplicate ();
+  testPartitionChecks ();
+  testHeaderChecks ();
+  testReadFailures ();
+  assert (gLogLines);
+  puts ("root publication: ok");
 }

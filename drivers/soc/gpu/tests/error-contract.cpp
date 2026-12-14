@@ -4,7 +4,6 @@
 #include "A830Fence.h"
 #include "A830HostSched.h"
 #include "A830HwInit.h"
-#include "A830Profile.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
 #include "AdrenoPM4.h"
@@ -475,7 +474,6 @@ void cpSmmuSticky(void *) {}
 
 void resetCpModel()
 {
-    adreno830_profile_value = A830ProfileDesign;
     gCp = CpModel{};
     for (uint32_t i = 0; i < A830_HWINIT_NONCTXT_COUNT; ++i) {
         if (A830HwInitNonctxt[i].pipes & ~1u)

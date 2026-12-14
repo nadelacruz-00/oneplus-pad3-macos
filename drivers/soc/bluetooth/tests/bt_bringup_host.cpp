@@ -2,9 +2,9 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Host tests of Sm8750Bluetooth levels 2..4 (BtBringup.h) and the RSC transaction (BtRpmh.h), the whole ladder against models:
 //   - the board: GCC (the QUP2 vote word, five branches that run only when voted, the SE6 RCG with its update bit and DFS registers),
-//     TLMM (the four UART pins, SW_CTRL), the QUP2 wrapper and SE6 as a GENI UART (TX command and FIFO, RX sequencer and FIFO with its
+//     TLMM (the four UART pins), the QUP2 wrapper and SE6 as a GENI UART (TX command and FIFO, RX sequencer and FIFO with its
 //     status, cancel/abort, internal loopback, manual RFR, CTS masking, the serial clock from the source and the divider), BT_EN's
-//     PMIC GPIO over SPMI (owner, kind, five registers), the PMU's rails through the real shared helper (PianoWcnRails.h) on a PMIC
+//     PMIC GPIO over SPMI (owner, kind, five registers), the PMU's rails through the real shared helper (Sm8750WcnRails.h) on a PMIC
 //     model, and a clock;
 //   - the wire: the engine's TX pad reaches the simulated controller (tests/QcaSim.h) only when gpio26 is the engine's, at the speed
 //     the registers give, and only once the controller is powered (rails up, BT_EN high) for 50 ms; the controller's events come back
@@ -16,11 +16,11 @@
 //     one deaf at the new speed, a missing rampatch, a pending sleep in the middle of the download;
 //   - and the invariants: no SE6/QUP2 access while unclocked, no byte to the controller before the pins are the engine's, only BT_EN's
 //     five registers written, only this driver's vote bits withdrawn, the rails put on every failure.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../PianoKeyboard -I../../include bt_bringup_host.cpp -o /tmp/bt_bringup_host
+//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../ErhaiKeyboard -I../../include bt_bringup_host.cpp -o /tmp/bt_bringup_host
 #include "BtBringup.h"
 #include "Address.h"
 #include "BtRpmh.h"
-#include "PianoWcnRails.h"
+#include "Sm8750WcnRails.h"
 #include "QcaSim.h"
 #include <cstdio>
 #include <cstring>
@@ -44,15 +44,15 @@ struct Rails {
   unsigned txs = 0;
   Rails()
   {
-    for (const PianoWcnRail &t : piano_wcn_rail_table) {
+    for (const Sm8750WcnRail &t : sm8750_wcn_rail_table) {
       enabled[t.cmd_db] = !t.order;   // the PHY LDOs on, the six PMU rails off
       mv[t.cmd_db] = t.min_mv;
-      byPpid[uint16_t(t.sid << 8 | (t.smps ? piano_wcn_smps_page(t.smps) : piano_wcn_ldo_page(t.ldo)))] = t.cmd_db;
+      byPpid[uint16_t(t.sid << 8 | (t.smps ? sm8750_wcn_smps_page(t.smps) : sm8750_wcn_ldo_page(t.ldo)))] = t.cmd_db;
     }
   }
   bool allOn() const
   {
-    for (const PianoWcnRail &t : piano_wcn_rail_table)
+    for (const Sm8750WcnRail &t : sm8750_wcn_rail_table)
       if (t.order && !enabled.at(t.cmd_db)) return false;
     return true;
   }
@@ -89,8 +89,8 @@ struct Board {
   // the rails and the two radios
   Rails rails;
   volatile uint32_t railState = 0, pmuOwner = 0;
-  PianoWcnRailsOps railOps{};
-  PianoWcnRails bt{}, wifi{};
+  Sm8750WcnRailsOps railOps{};
+  Sm8750WcnRails bt{}, wifi{};
   // the rest
   uint64_t cancelAtToChip = 0;
   std::vector<int> steps;
@@ -111,13 +111,13 @@ struct Board {
     // The RCG as the boot chain might leave it: 19.2 MHz from TCXO, DFS off.
     gcc[kGccS6Rcg + kRcgCfg] = 1;
     railOps.context = this;
-    railOps.vrm = [](void *c, const char *res, const PianoWcnVrmCmd *cmds, unsigned n) {
+    railOps.vrm = [](void *c, const char *res, const Sm8750WcnVrmCmd *cmds, unsigned n) {
       Board *b = static_cast<Board *>(c);
       ++b->rails.txs;
       if (b->rails.refuse || !b->rails.enabled.count(res)) return -5;
       for (unsigned i = 0; i < n; ++i) {
-        if (cmds[i].reg == PianoWcnVrmEnable) b->rails.enabled[res] = cmds[i].value != 0;
-        if (cmds[i].reg == PianoWcnVrmVoltage) b->rails.mv[res] = uint16_t(cmds[i].value);
+        if (cmds[i].reg == Sm8750WcnVrmEnable) b->rails.enabled[res] = cmds[i].value != 0;
+        if (cmds[i].reg == Sm8750WcnVrmVoltage) b->rails.mv[res] = uint16_t(cmds[i].value);
       }
       b->tick();
       return 0;
@@ -141,13 +141,13 @@ struct Board {
     railOps.sleep_ms = [](void *c, uint32_t ms) { static_cast<Board *>(c)->us += uint64_t(ms) * 1000; };
     railOps.mutex_lock = [](void *) {};
     railOps.mutex_unlock = [](void *) {};
-    for (PianoWcnRails *r : {&bt, &wifi}) {
+    for (Sm8750WcnRails *r : {&bt, &wifi}) {
       r->state = &railState;
       r->lock = &pmuOwner;
       r->ops = &railOps;
     }
-    bt.tag = PianoWcnTagBt;
-    wifi.tag = PianoWcnTagWifi;
+    bt.tag = Sm8750WcnTagBt;
+    wifi.tag = Sm8750WcnTagWifi;
   }
 
   // ---- derived state
@@ -281,7 +281,6 @@ struct Board {
       return g(off);
     }
     if (win == kWinTlmm) {
-      if (off == kPins[kPinSwCtrl].gpio * kTlmmStride + 4) return powered ? 1u : 0u;
       auto it = tlmm.find(off);
       return it == tlmm.end() ? 0 : it->second;
     }
@@ -391,11 +390,11 @@ static Hw hwFor(Board &b)
   };
   hw.nowUs = [](void *c) { return static_cast<Board *>(c)->us; };
   hw.voteLock = [](void *, int) { return 0; };
-  hw.pmuLock = [](void *c, int take) { return piano_wcn_pmu_lock(&static_cast<Board *>(c)->bt, take); };
-  hw.railsGet = [](void *c) { return piano_wcn_rails_get(&static_cast<Board *>(c)->bt, PIANO_WCN_BT); };
+  hw.pmuLock = [](void *c, int take) { return sm8750_wcn_pmu_lock(&static_cast<Board *>(c)->bt, take); };
+  hw.railsGet = [](void *c) { return sm8750_wcn_rails_get(&static_cast<Board *>(c)->bt, SM8750_WCN_BT); };
   hw.railsPut = [](void *c, bool release) {
     Board *b = static_cast<Board *>(c);
-    const unsigned left = piano_wcn_rails_put(&b->bt, PIANO_WCN_BT | (release ? unsigned(PIANO_WCN_RELEASE) : 0u));
+    const unsigned left = sm8750_wcn_rails_put(&b->bt, SM8750_WCN_BT | (release ? unsigned(SM8750_WCN_RELEASE) : 0u));
     b->tick();
     return left;
   };
@@ -466,7 +465,7 @@ static void checkSafe(Board &b, uint32_t votesBefore = 0)
   CHECK(b.g(kGccQup2Vote) == votesBefore);
   for (unsigned i = kPinCts; i <= kPinRx; ++i)
     if (b.tlmm.count(kPins[i].gpio * kTlmmStride)) CHECK(b.tlmm[kPins[i].gpio * kTlmmStride] == pinConfig(-1, 0, kUartDriveMa, false));
-  CHECK(!(b.railState & PIANO_WCN_BT) && b.pmuOwner == 0);
+  CHECK(!(b.railState & SM8750_WCN_BT) && b.pmuOwner == 0);
   CHECK(!gB.up);
 }
 
@@ -489,12 +488,12 @@ static void testSuccess(bool dfs)
   Options o = options(4);
   CHECK(bringUp(gB, hw, o, fw, gNvm, sizeof gNvm) == kBtOk && gB.up && gB.error == 0 && gB.step == kStepLocalVersion);
   // Level 2: the rails voted by the helper, BT_EN high (only its level written: the stock configuration was there).
-  CHECK(b.rails.allOn() && b.railState == (PIANO_WCN_BT | PIANO_WCN_UP | (0x3fu << PIANO_WCN_ADDED_SHIFT)) && b.pmuOwner == 0);
+  CHECK(b.rails.allOn() && b.railState == (SM8750_WCN_BT | SM8750_WCN_UP | (0x3fu << SM8750_WCN_ADDED_SHIFT)) && b.pmuOwner == 0);
   CHECK(b.pmicWrites.size() == 1 && b.pmicWrites[0].first == kPgOutSrc && b.pmicWrites[0].second == kPgOutLevel && !b.pmicBadRegs);
-  CHECK(gB.power.configured && !gB.power.wasHigh && gB.power.high && (gB.power.swCtrlIo & 1));
-  // Level 3: the five votes, the engine at 115200 first, the loopback, the pins after it.
+  CHECK(gB.power.configured && !gB.power.wasHigh && gB.power.high);
+  // Level 3: the five votes, the engine at 115200 first, the pins after it; never an internal loopback.
   CHECK(b.g(kGccQup2Vote) == kVoteBits && gB.uart.added == kVoteBits && b.unclocked == 0);
-  CHECK(gB.uart.loopEchoed == 48 && gB.uart.loopMismatch == 0 && b.loopBytes == 48);
+  CHECK(b.loopBytes == 0 && !b.loopback());
   CHECK(gB.uart.clock.sourceHz == 7372800 && gB.uart.clock.divider == 4 && gB.uart.dfs == dfs);
   CHECK(dfs ? b.rcgWrites == 0 : gB.uart.rcgProgrammed);
   CHECK(!b.chip.junk && b.garbage == 0 && b.lostBeforeReady == 0);   // nothing reached the controller unframed or too early
@@ -512,7 +511,7 @@ static void testSuccess(bool dfs)
   CHECK(b.chip.periFrames == 1 && b.chip.wakeInds == 1 && b.chip.junk == 0);
   CHECK(gB.port.txTimeouts == 0 && gB.port.rxBytes > 0);
   // The steps in order.
-  const std::vector<int> want = {201, 202, 203, 204, 205, 301, 302, 303, 304, 305, 306, 400, 401, 402, 403, 404, 405, 406,
+  const std::vector<int> want = {201, 202, 203, 204, 205, 301, 302, 303, 304, 306, 400, 401, 402, 403, 404, 405, 406,
                                  407, 408, 409, 410, 411, 412};
   CHECK(b.steps == want);
 
@@ -541,11 +540,9 @@ static void testLevels()
     CHECK(bringUp(gB, hw, options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.up && b.toChip == 0 && b.chip.log.empty());
     CHECK(gB.uart.step == kStepPins && b.sActive && !b.loopback());
   }
-  {   // level 3 without the self test
+  {   // level 3 echoes nothing to itself
     Board b;
-    Options o = options(3);
-    o.loopback = false;
-    CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.loopBytes == 0);
+    CHECK(bringUp(gB, hwFor(b), options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.loopBytes == 0);
   }
   {   // 115200 only: the RCG stays at 7.3728 MHz, no peripheral frame
     Board b;
@@ -554,18 +551,14 @@ static void testLevels()
     CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.hostBaud() == 115200 && b.chip.periFrames == 0);
     CHECK(b.sourceHz() == 7372800);
   }
-  {   // a stop request after the speed change: the state of that step stays
+  {   // the full set-up at 3.2 Mbit/s: the rampatch sent over it
     Board b;
-    Options o = options(4);
-    o.setup.stopAfter = kStepBaud;
-    CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtStopped && b.powered && b.hostBaud() == 3200000);
-    CHECK(b.chip.segments[Sim::kPatch] == 0);
+    CHECK(bringUp(gB, hwFor(b), options(4), fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.powered && b.hostBaud() == 3200000);
+    CHECK(b.chip.segments[Sim::kPatch] != 0);
   }
-  {   // a stop at 204: BT_EN high, the PMU lock given back
+  {   // power alone: BT_EN high, the PMU lock given back
     Board b;
-    Options o = options(4);
-    o.stopAfter = kStepBtEnHigh;
-    CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtStopped && b.powered && b.pmuOwner == 0);
+    CHECK(bringUp(gB, hwFor(b), options(2), fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.powered && b.pmuOwner == 0);
   }
   {   // BT_EN found high: low for 100 ms first
     Board b;
@@ -588,25 +581,25 @@ static void testLevels()
 static void testWifiFirst()
 {
   Board b;
-  CHECK(piano_wcn_rails_get(&b.wifi, PIANO_WCN_WLAN) == PianoWcnOk && b.rails.txs == 6);
+  CHECK(sm8750_wcn_rails_get(&b.wifi, SM8750_WCN_WLAN) == Sm8750WcnOk && b.rails.txs == 6);
   const Hw hw = hwFor(b);
   const Options o = options(4);
   CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.rails.txs == 6);   // a read-back, no vote
-  CHECK(b.railState == (PIANO_WCN_WLAN | PIANO_WCN_BT | PIANO_WCN_UP | (0x3fu << PIANO_WCN_ADDED_SHIFT)));
+  CHECK(b.railState == (SM8750_WCN_WLAN | SM8750_WCN_BT | SM8750_WCN_UP | (0x3fu << SM8750_WCN_ADDED_SHIFT)));
   safeOff(gB, hw, o);   // Bluetooth sleeps: Wi-Fi still owns the rails, nothing withdrawn
-  CHECK(b.rails.allOn() && b.railState == (PIANO_WCN_WLAN | PIANO_WCN_UP | (0x3fu << PIANO_WCN_ADDED_SHIFT)) && !b.powered);
+  CHECK(b.rails.allOn() && b.railState == (SM8750_WCN_WLAN | SM8750_WCN_UP | (0x3fu << SM8750_WCN_ADDED_SHIFT)) && !b.powered);
   // Wi-Fi holding the PMU lock past the bound: level 2 stops before anything, nothing written.
   Board c;
-  c.pmuOwner = PianoWcnTagWifi;
+  c.pmuOwner = Sm8750WcnTagWifi;
   c.bt.bound_ms = 20;
   CHECK(bringUp(gB, hwFor(c), options(4), fwFor(c), gNvm, sizeof gNvm) == kBtPmuLock && gB.power.step == -kStepRails);
-  CHECK(c.rails.txs == 0 && c.pmicWrites.empty() && c.pmuOwner == PianoWcnTagWifi);
+  CHECK(c.rails.txs == 0 && c.pmicWrites.empty() && c.pmuOwner == Sm8750WcnTagWifi);
 }
 
 static void testUartSuspendResume()
 {
   Board b;
-  CHECK(piano_wcn_rails_get(&b.wifi, PIANO_WCN_WLAN) == PianoWcnOk && b.rails.txs == 6);
+  CHECK(sm8750_wcn_rails_get(&b.wifi, SM8750_WCN_WLAN) == Sm8750WcnOk && b.rails.txs == 6);
   const Hw hw = hwFor(b);
   const Options o = options(4);
   CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
@@ -615,12 +608,12 @@ static void testUartSuspendResume()
   const unsigned resetsBefore = b.chip.resets;
 
   // Wi-Fi drops its rail owner bit for sleep; Bluetooth parks only the UART and keeps rails + BT_EN alive.
-  CHECK(piano_wcn_rails_put(&b.wifi, PIANO_WCN_WLAN) == PIANO_WCN_BT);
+  CHECK(sm8750_wcn_rails_put(&b.wifi, SM8750_WCN_WLAN) == SM8750_WCN_BT);
   CHECK(uartSuspend(gB, hw) == kBtOk);
   CHECK(b.rails.allOn() && b.powered && b.pmicWrites.size() == pmicBefore && b.rails.txs == railsTxsBefore);
 
   // Wake: Wi-Fi verifies rails, Bluetooth restores UART at 3.2 Mbps with 0 rail txs and 0 PMIC writes.
-  CHECK(piano_wcn_rails_get(&b.wifi, PIANO_WCN_WLAN) == PianoWcnOk);
+  CHECK(sm8750_wcn_rails_get(&b.wifi, SM8750_WCN_WLAN) == Sm8750WcnOk);
   b.se.clear();
   CHECK(uartResume(gB, hw, o) == kBtOk);
   CHECK(b.unclocked == 0 && b.hostBaud() == 3200000 && b.pmicWrites.size() == pmicBefore);
@@ -650,7 +643,6 @@ static void testFaults()
     {"a branch never runs", [](Board &b) { b.stuckBranch = true; }, kBtBranch, -kStepClocks, true},
     {"SE6 without UART firmware", [](Board &b) { b.fwRevision = 0xff00; }, kBtProtocol, -kStepSeCheck, true},
     {"the RCG never updates", [](Board &b) { b.rcgStuck = true; }, kBtRcg, -kStepSource, true},
-    {"the loopback corrupts", [](Board &b) { b.loopCorrupt = true; }, kBtLoopback, -kStepLoopback, true},
     {"FIFO interface off", [](Board &b) { b.se[kIfDisable] = kFifoIfDisable; }, kBtFifo, -kStepSeCheck, true},
   };
   for (const Case &c : cases) {
@@ -758,7 +750,7 @@ static void testAddress()
 // a TCS that never completes is left and skipped next time.
 struct RscModel {
   std::map<uint32_t, uint32_t> regs;
-  RscLayout l = pianokeyboard::rscLayout(0x00030000);
+  RscLayout l = sm8750_rpmh::rscLayout(0x00030000);
   bool complete = true;
   unsigned triggers = 0, sleeps = 0, delays = 0, delayedUs = 0;
   uint32_t lastAddr = 0, lastData = 0, lastWait = 0;
@@ -792,13 +784,13 @@ static void testRsc()
   io.sleepMs = [](void *c, unsigned) { ++static_cast<RscModel *>(c)->sleeps; };
   Rsc rsc;
   rsc.layout = m.l;
-  const PianoWcnVrmCmd cmds[3] = {{PianoWcnVrmMode, 7}, {PianoWcnVrmVoltage, 1800}, {PianoWcnVrmEnable, 1}};
+  const Sm8750WcnVrmCmd cmds[3] = {{Sm8750WcnVrmMode, 7}, {Sm8750WcnVrmVoltage, 1800}, {Sm8750WcnVrmEnable, 1}};
   VrmResult res;
   CHECK(vrmSend(rsc, io, 0x30100, cmds, 3, res) == 0 && res.tcs == 2 && res.done && m.triggers == 1);
   const uint32_t at = m.l.tcsStride * 2;
   CHECK(m.regs[at + m.l.cmdAddr] == 0x30108 && m.regs[at + m.l.cmdStride * 2 + m.l.cmdAddr] == 0x30104);
   CHECK(m.regs[at + m.l.cmdStride + m.l.cmdData] == 1800 && m.lastWait == 0 && m.regs[at + m.l.control] == 0);
-  // the reclaim leaves CMD_ENABLE, WAIT_FOR_CMPL and CONTROL at 0: what PianoA830's idle test reads
+  // the reclaim leaves CMD_ENABLE, WAIT_FOR_CMPL and CONTROL at 0: what Sm8750Gpu's idle test reads
   CHECK(m.regs[at + m.l.cmdEnable] == 0 && m.regs[at + m.l.waitForCmpl] == 0 && !(m.regs[m.l.irqStatus] & 4u));
   m.complete = false;
   CHECK(vrmSend(rsc, io, 0x30100, cmds, 1, res) == -60 && res.tcs == 2 && rsc.stuck[2] && res.waited == kTcsPollMs);

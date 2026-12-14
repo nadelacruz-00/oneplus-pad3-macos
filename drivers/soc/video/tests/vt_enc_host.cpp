@@ -685,7 +685,6 @@ void testSurfaceCopy()
   assert(g.configure(320, 240));
   for (uint32_t fmt : {cc("420v"), cc("420f")}) {
     vtcontract::Surface s;
-    s.base = 0x100000;
     s.id = 7;
     s.format = fmt;
     s.planes = 2;
@@ -726,7 +725,7 @@ void testSurfaceCopy()
   for (uint32_t fmt : {cc("x420"), cc("xf20")}) {
     const uint32_t srcStride = 704; // padded > 640 (320 * 2)
     vtcontract::Surface s;
-    s.base = 0x200000; s.id = 8; s.format = fmt; s.planes = 2;
+    s.id = 8; s.format = fmt; s.planes = 2;
     s.plane[0] = {320, 240, 0, srcStride, 0};
     s.plane[1] = {160, 120, uint64_t(srcStride) * 240, srcStride, 0};
     s.size = uint64_t(srcStride) * 360;

@@ -1,25 +1,29 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Link the board's native objects in provider order and verify the resulting fileset."""
+import importlib.util
 import json
 import os
 from pathlib import Path
 import plistlib
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
 
 WORK = Path.cwd()
+SUPPORT = Path(__file__).resolve().parent
+KC_DIR = SUPPORT / 'kc'
 INPUTS = Path('/build/driver-inputs')
 OBJECTS = Path('/build/native-kexts')
 KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
-MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDisplay', 'PianoNullEthernet',
-           'SoftwareAES', 'ErhaiBootMailbox', 'ErhaiTouch', 'PianoA830', 'Sm8750Video', 'PianoDpu', 'PianoInput',
-           'Sm8750Thermal', 'PianoPolicy', 'PianoDwc3', 'PianoWifi', 'PianoWifiEthernet', 'Sm8750Bluetooth',
+MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDisplay',
+           'SoftwareAES', 'ErhaiBootMailbox', 'Sm8750Gpu', 'Sm8750Video', 'Sm8750Dpu', 'ErhaiButtons',
+           'Sm8750Thermal', 'ErhaiTouch', 'Sm8750Policy', 'Sm8750Dwc3', 'Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750Bluetooth',
            'ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPower', 'ErhaiPump', 'ErhaiBacklight',
-           'ErhaiKeyboard', 'PianoSensors', 'PianoUsbHost', 'PianoUsbHostStackA2', 'PianoXhciHost', 'Sm8750Torch',
+           'ErhaiKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
            'Sm8750Dp', 'Sm8750Camera')
 
 
@@ -30,6 +34,11 @@ COVER_RULE = 'Erhai cover multitouch'
 
 SANDBOX = 'com.apple.security.sandbox'
 SANDBOX_SYSCTLBYNAME = '_k27_sandbox_sysctlbyname'
+
+CODE = '__TEXT_EXEC'
+# A moved code segment keeps its offset in the collection's 16 KiB page, so the low 12 bits that
+# ADD and LDR add to an ADRP page stay valid.
+PAGE = 0x4000
 
 
 def _defined_kernel_symbols(kc, names):
@@ -108,7 +117,7 @@ def check_trackpad(bundles, executables):
 
 
 def readback(path, expected, codeless):
-    sys.path.insert(0, str(WORK / 'scripts'))
+    sys.path.insert(0, str(KC_DIR))
     from fileset_kc import Kernelcache
     collection = Kernelcache(path.read_bytes())
     info = next(s for s in collection.segments if s['name'] == '__PRELINK_INFO')['sections'][0]
@@ -159,7 +168,7 @@ def load_copyrights(specs, driver_root):
 
 def verify_bluetooth_stack(path, bluetooth, standin):
     """Verify the linked Bluetooth family, singleton gating, and inert hardware personalities."""
-    sys.path.insert(0, str(WORK / 'scripts'))
+    sys.path.insert(0, str(KC_DIR))
     from fileset_kc import Kernelcache
     collection = Kernelcache(path.read_bytes())
     info = next(s for s in collection.segments if s['name'] == '__PRELINK_INFO')['sections'][0]
@@ -171,7 +180,7 @@ def verify_bluetooth_stack(path, bluetooth, standin):
         absent = sorted(set(entry.get('OSBundleLibraries', {})) - set(entries))
         if absent:
             problems.append(f'{bundle_id}: unresolved library metadata {", ".join(absent)}')
-    usb_profile = any(b in entries for b in ('com.unixnu.driver.PianoUsbHostStack', 'com.unixnu.driver.PianoUsbHostStackA2'))
+    usb_profile = any(b in entries for b in ('org.erhai.driver.Sm8750UsbHostStack', 'org.erhai.driver.Sm8750UsbHostStackA2'))
     if standin['bundle'] not in executables:
         problems.append('native platform stand-in executable absent')
     for bundle_id in standin.get('stands_in_for', ()):
@@ -200,8 +209,194 @@ def verify_bluetooth_stack(path, bluetooth, standin):
     print('Bluetooth stack: real Family retained, singleton gated, imported hardware personalities inert')
 
 
+def _signed(value, bits):
+    return value - (1 << bits) if value >> (bits - 1) else value
+
+
+def pc_relative(word, pc):
+    """(target, is_page) of an A64 instruction's PC-relative operand; an ADRP's target is its 4 KiB page."""
+    if word & 0x7c000000 == 0x14000000:                                       # B, BL
+        return pc + 4 * _signed(word & 0x3ffffff, 26), False
+    if word & 0xff000000 == 0x54000000 or word & 0x7e000000 == 0x34000000 or word & 0x3b000000 == 0x18000000:
+        return pc + 4 * _signed(word >> 5 & 0x7ffff, 19), False               # B.cond, CBZ/CBNZ, LDR (literal)
+    if word & 0x7e000000 == 0x36000000:                                       # TBZ, TBNZ
+        return pc + 4 * _signed(word >> 5 & 0x3fff, 14), False
+    if word & 0x1f000000 == 0x10000000:                                       # ADR, ADRP
+        offset = _signed((word >> 5 & 0x7ffff) << 2 | word >> 29 & 3, 21)
+        return ((pc & ~0xfff) + (offset << 12), True) if word >> 31 else (pc + offset, False)
+    return None
+
+
+def move_code(words, old, new, own):
+    """The instruction WORDS of a kext's code at OLD, rewritten for NEW (a whole number of 4 KiB pages away).
+
+    A kext of the collection reaches everything outside its own segments through chained pointers (its stubs
+    load its GOT) and its other segments OWN ((start, end) pairs) through ADRP: those ADRPs follow the move.
+    Any other operand that leaves the code means the kext cannot be moved this way."""
+    end = old + 4 * len(words)
+    out = list(words)
+    for index, word in enumerate(words):
+        pc = old + 4 * index
+        found = pc_relative(word, pc)
+        if found is None:
+            continue
+        target, page = found
+        if (old & ~0xfff if page else old) <= target < end:
+            continue
+        if not page or not any(start & ~0xfff <= target < stop for start, stop in own):
+            raise ValueError(f'the instruction at {pc:#x} reaches {target:#x}, outside its kext')
+        offset = (target - ((new + 4 * index) & ~0xfff)) >> 12
+        out[index] = word & 0x9f00001f | (offset & 3) << 29 | (offset >> 2 & 0x7ffff) << 5
+    return out
+
+
+def choose_places(moves, region, taken):
+    """New starts for MOVES ({name: (start, size)}) inside REGION ((start, end)) and outside TAKEN ((start, end)
+    pairs), largest first, each in the smallest gap that holds it at its offset in the page (as kc-build places
+    the native kexts)."""
+    taken = sorted(taken)
+    places = {}
+    for name, (start, size) in sorted(moves.items(), key=lambda item: (-item[1][1], item[0])):
+        best, cursor = None, region[0]
+        for low, high in taken + [(region[1], region[1])]:
+            at, end = cursor + (start - cursor) % PAGE, min(low, region[1])
+            if at + size <= end and (best is None or end - at < best[0]):
+                best = (end - at, at)
+            cursor = max(cursor, high)
+        if best is None:
+            raise ValueError(f'{name}: no gap of {size:#x} bytes for its code')
+        places[name] = best[1]
+        taken = sorted(taken + [(best[1], best[1] + size)])
+    return places
+
+
+def shift_function_starts(blob, delta):
+    """LC_FUNCTION_STARTS data (ULEB128 offsets, the first from the __TEXT segment) with every function DELTA
+    bytes away: a kext's functions all lie in its one code segment."""
+    values, value, shift = [], 0, 0
+    for byte in blob:
+        value |= (byte & 0x7f) << shift
+        shift += 7
+        if not byte & 0x80:
+            if not value:
+                break
+            values.append(value)
+            value = shift = 0
+    values[0] += delta
+    out = bytearray()
+    for value in values:
+        while value >> 7:
+            out.append(value & 0x7f | 0x80)
+            value >>= 7
+        out.append(value)
+    if len(out) >= len(blob):
+        raise ValueError('function starts outgrow their space')
+    return bytes(out) + bytes(len(blob) - len(out))
+
+
+def kc_build_module():
+    """Load the in-tree kc-build.py module without running main()."""
+    sys.path.insert(0, str(KC_DIR))
+    spec = importlib.util.spec_from_file_location('kc_build', KC_DIR / 'kc-build.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.__dict__
+
+
+def evict(path, kernel_path, keep, descriptors):
+    """Move the code of the kept kexts that the kernel's segments overlap into space this collection drops.
+
+    kc-build keeps each kept kext at the donor's addresses and copies the kernel over Apple's, where ours is
+    larger (its __TEXT_EXEC reaches down into the code of the kexts before Apple's). Those kexts move in the
+    donor itself, so that kc27-layout and kc-build see them at their new place: their code is rewritten by
+    move_code, and their chained pointers' targets, load command, symbols and function starts follow."""
+    build = kc_build_module()
+    data = bytearray(path.read_bytes())
+    kc = build['fileset_kc'].Kernelcache(bytes(data))
+    section = next(s for s in kc.segments if s['name'] == '__PRELINK_INFO')['sections'][0]
+    info = plistlib.loads(kc.data[section['fileoff']:section['fileoff'] + section['size']].split(b'\0')[0])
+    info = info['_PrelinkInfoDictionary']
+    libraries = {e['CFBundleIdentifier']: e.get('OSBundleLibraries', {}) for e in info}
+    # The kexts kc-build keeps, by its own rule.
+    stand_ins = {name for spec in descriptors if 'objects' in spec for name in spec.get('stands_in_for', [])}
+    roots = list(keep) + [library for spec in descriptors for library in spec['libraries']]
+    kept = build['dependency_closure'](info, roots, stand_ins) & set(kc.entries)
+    held = kept | (stand_ins & set(kc.entries)) | {'com.apple.kernel'}
+    kernel = build['Macho'](kernel_path.read_bytes())
+    span = [(kc.base + s['va'] - build['NEW_BASE'], kc.base + s['va'] - build['NEW_BASE'] + s['size'], s['name'])
+            for s in kernel.segments if s['size'] and s['name'] != '__LINKEDIT']
+    segments = {name: [s for s in kc.macho(name)['segments'] if s['size'] and s['name'] != '__LINKEDIT']
+                for name in kc.entries}
+    moves = {}
+    for name in sorted(kept):
+        for segment in segments[name]:
+            hits = [n for low, high, n in span if low < segment['va'] + segment['size'] and segment['va'] < high]
+            if hits and segment['name'] != CODE:
+                raise ValueError(f'{name}: the kernel\'s {hits[0]} overlaps its {segment["name"]}, which cannot move')
+            if hits:
+                moves[name] = segment
+    if not moves:
+        return
+
+    def words(segment):
+        return struct.unpack_from(f'<{segment["size"] // 4}I', kc.data, segment['va'] - kc.base)
+
+    def own(name, code):
+        return [(s['va'], s['va'] + s['size']) for s in segments[name] if s is not code]
+
+    region = next(s for s in kc.segments if s['name'] == CODE)
+    taken = [(low, high) for low, high, _ in span] + [(s['va'], s['va'] + s['size']) for name in held for s in segments[name]]
+    places = choose_places({name: (s['va'], s['size']) for name, s in moves.items()},
+                           (region['va'], region['va'] + region['size']), taken)
+    moved = {}
+    for name, code in moves.items():
+        moved[name] = move_code(words(code), code['va'], places[name], own(name, code))
+        # Only the kexts that list it as a library can reference it; they must do so through chained pointers.
+        for user in sorted(n for n in kept if name in libraries[n]):
+            user_code = next(s for s in segments[user] if s['name'] == CODE)
+            move_code(words(user_code), user_code['va'], user_code['va'], own(user, user_code))
+    # Dropped kexts give up the code they had where the moved code goes, so that kc-build does not clear it.
+    for other in sorted(set(kc.entries) - held):
+        for s in segments[other]:
+            if s['name'] == CODE and any(new < s['va'] + s['size'] and s['va'] < new + moves[name]['size']
+                                         for name, new in places.items()):
+                data[s['va'] - kc.base:s['va'] - kc.base + s['size']] = bytes(s['size'])
+                struct.pack_into('<Q', data, s['command_offset'] + 32, 0)
+                struct.pack_into('<Q', data, s['command_offset'] + 48, 0)
+    for code in moves.values():
+        data[code['va'] - kc.base:code['va'] - kc.base + code['size']] = bytes(code['size'])
+    sites = list(kc.chained_sites())
+    for name, code in sorted(moves.items()):
+        old, size, new = code['va'], code['size'], places[name]
+        struct.pack_into(f'<{size // 4}I', data, new - kc.base, *moved[name])
+        for site, value, target, *_ in sites:
+            if old <= site < old + size:
+                raise ValueError(f'{name}: chained pointer at {site:#x} in its code')
+            if old <= target < old + size:
+                struct.pack_into('<Q', data, site - kc.base, value & ~0x3fffffff | target - old + new - kc.base)
+        struct.pack_into('<QQQ', data, code['command_offset'] + 24, new, size, new - kc.base)
+        for sect in code['sections']:
+            struct.pack_into('<QQI', data, sect['command_offset'] + 32, sect['va'] - old + new, sect['size'],
+                             sect['va'] - old + new - kc.base)
+        symoff, count, _, _ = kc.macho(name)['symtab']
+        for entry in range(symoff, symoff + 16 * count, 16):
+            kind, value = data[entry + 4], struct.unpack_from('<Q', data, entry + 8)[0]
+            if kind & 0x0e == 0x0e and not kind & 0xe0 and old <= value < old + size:
+                struct.pack_into('<Q', data, entry + 8, value - old + new)
+        at = kc.entries[name]['fileoff']
+        command = at + 32
+        for _ in range(struct.unpack_from('<I', data, at + 16)[0]):
+            kind, length = struct.unpack_from('<II', data, command)
+            if kind == 0x26:  # LC_FUNCTION_STARTS
+                offset, length_ = struct.unpack_from('<II', data, command + 8)
+                data[offset:offset + length_] = shift_function_starts(bytes(data[offset:offset + length_]), new - old)
+            command += length
+        print(f'{name}: code {old:#x}-{old + size:#x} moved to {new:#x}, out of the kernel\'s')
+    path.write_bytes(data)
+
+
 def main():
-    native = INPUTS / 'native'
+    support = Path('/project/tools/build-support')
     persistent = sys.argv[1:] == ['--persistent-data']
     suffix = '-persistent' if persistent else ''
     target = Path('/build') / f'kernelcollection{suffix}.bin'
@@ -213,15 +408,8 @@ def main():
     base = INPUTS / 'desktop_collection.bin'
     with tempfile.TemporaryDirectory(dir='/build') as temp:
         staging = Path(temp)
-        # Each call gets a clean copy of the pinned builder sources.
-        subprocess.run(['git', 'clone', '-q', '--local', WORK, staging / 'builder'], check=True)
-        builder = staging / 'builder'
-        for group in ('k27-kc', 'k273-kc'):
-            for patch in sorted((native / 'patches' / group).glob('*.patch')):
-                subprocess.run(['git', '-C', builder, 'apply', patch], check=True)
-        (builder / 'configs/kc-keep.txt').write_text(KEEP.read_text())
         normalized = staging / 'desktop_collection.normalized.bin'
-        subprocess.run(['python3', native / 'tooling/k27/normalize-bluetooth-codeless.py', base, normalized], check=True)
+        subprocess.run(['python3', support / 'normalize-bluetooth-codeless.py', base, normalized], check=True)
         # The USB profile gates these two IOResources personalities itself.
         index = MODULES.index('Sm8750Bluetooth')
         bluetooth = json.loads(specs[index].read_text())
@@ -240,50 +428,27 @@ def main():
                     spec['libraries'][dependency] = identity['version']()
             specs[index] = staging / (spec['name'] + '.json')
             specs[index].write_text(json.dumps(spec))
-        # Add attribution before the linker sizes and serializes __PRELINK_INFO.
-        linker = builder / 'scripts/kc-build.py'
-        source = linker.read_text()
-        marker = "    plist['_PrelinkInfoDictionary'] = entries"
-        if source.count(marker) != 1:
-            raise ValueError('Unsupported KC metadata serializer')
-        source = source.replace(marker,
-            "    import runpy\n    runpy.run_path('/project/tools/project_identity.py')['kext_entries'](entries, "
-            + repr(copyrights) + ")\n"
-            "    runpy.run_path('/project/tools/build-support/collection.py')['cover_personality'](entries)\n" + marker)
-        linker.write_text(source)
-        # Rebind Sandbox's sole _sysctlbyname GOT slot to k27_sandbox_sysctlbyname so
-        # Seatbelt evaluates (system-attribute virtual-device) as true without exposing
-        # VM state to AMFI, IOCryptoAcceleratorFamily, or userland sysctl.
-        driver = builder / 'k27/kc-build273-piano.py'
-        driver_source = driver.read_text()
-        rebind_marker = ("module.KEPT_POINTER_REBINDS = [(amfi_page_shift_slot("
-                         "[a for a in sys.argv[1:] if not a.startswith('-')][0]), '_k27_amfi_page_shift')]")
-        if driver_source.count(rebind_marker) != 1:
-            raise ValueError('Unsupported KC pointer rebind table')
-        driver_source = driver_source.replace(
-            rebind_marker,
-            rebind_marker + "\nimport runpy as _erhai_runpy\n"
-            "module.KEPT_POINTER_REBINDS += _erhai_runpy.run_path('/project/tools/build-support/collection.py')"
-            "['extra_rebinds']([a for a in sys.argv[1:] if not a.startswith('-')][0], module.fileset_kc)")
-        driver.write_text(driver_source)
+        evict(normalized, kernel, keep, descriptors)
+        copyrights_file = staging / 'copyrights.json'
+        copyrights_file.write_text(json.dumps(copyrights))
         layout = staging / 'segments.json'
-        subprocess.run(['python3', builder / 'k27/kc27-layout.py', normalized, kernel,
-                        '--natives', OBJECTS], check=True)
+        subprocess.run(['python3', KC_DIR / 'kc27-layout.py', normalized, kernel,
+                        '--keep-file', KEEP, '--natives', OBJECTS], check=True)
         # The layout checker estimates headroom using the current kernel's size.
         # Link the collection at the addresses actually used to link the Mach-O.
         segments = tomllib.loads(Path('/project/pins/kernel-build.lock.toml').read_text())['mac17j_segments']
         layout.write_text(json.dumps(dict(DATA_CONST_START=segments['__DATA_CONST'], DATA_START=segments['__KLDDATA'])))
         candidate = staging / 'collection.bin'
         env = dict(os.environ, KC_NATIVE_PLACEMENT='best-fit', KC_SEGADDRS_JSON=str(layout))
-        command = ['python3', builder / 'k27/kc-build273-piano.py', normalized, kernel, candidate, '--keep', *keep,
-                   '--native', *specs]
+        command = ['python3', KC_DIR / 'kc-build273.py', normalized, kernel, candidate,
+                   '--copyrights', copyrights_file, '--keep', *keep, '--native', *specs]
         with (Path('/build') / f'collection{suffix}.log').open('w') as report:
             subprocess.run(command, env=env, check=True, stdout=report, stderr=subprocess.STDOUT)
         for line in (Path('/build') / f'collection{suffix}.log').read_text().splitlines():
             if 'problem slots' in line and not line.endswith(': 0 problem slots'):
                 raise ValueError(line)
         compacted = staging / 'collection.compact.bin'
-        subprocess.run(['python3', native / 'tooling/k273/compact-kc-linkedit.py', candidate, compacted], check=True)
+        subprocess.run(['python3', support / 'compact-kc-linkedit.py', candidate, compacted], check=True)
         compacted.replace(candidate)
         verify_bluetooth_stack(candidate, bluetooth, json.loads((OBJECT_STANDIN := specs[MODULES.index('ARMPlatformStandIn')]).read_text()))
         descriptors = [json.loads(path.read_text()) for path in specs]

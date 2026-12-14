@@ -40,6 +40,6 @@
 #define UFS_SMMU_SIZE 0x100000U
 constexpr unsigned kUfsStream = 0x60;
 constexpr unsigned kUfsSpi = 265;
-constexpr char kRootName[] = "macos_root";
-constexpr char kDataName[] = "macos_data";
+// The partition that holds the system disk (Apple APFS type). Nothing else on the device is written.
+constexpr char kMacosName[] = "macos";
 #endif

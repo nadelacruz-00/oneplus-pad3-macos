@@ -157,6 +157,21 @@ void nmb_buffer_binding_release(NmbBufferBinding *);
 typedef struct {
     uint32_t data_type, index, array_length, access, texture_type, constant_block_alignment;   /* raw Metal values */
 } NmbArgumentDescriptor;
+typedef struct NmbArgumentLayout NmbArgumentLayout;
+enum { NMB_STRUCT_MEMBER_IS_ARG_BUFFER = 1u << 0, NMB_STRUCT_MEMBER_ARRAY_OF_ARRAYS = 1u << 1, NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT = 1u << 2 };
+typedef struct NmbStructMember {
+    uint64_t offset, stride, pointer_alignment; const struct NmbStructMember *nested_members; size_t nested_count;
+    uint32_t data_type, argument_index, element_type, array_length, argument_index_stride, flags;
+} NmbStructMember;
+uint64_t nmb_argument_layout_max_nesting(void);
+NmbArgumentLayout *nmb_argument_layout_new(const NmbStructMember *members, size_t count);
+void nmb_argument_layout_release(NmbArgumentLayout *);
+uint64_t nmb_argument_layout_encoded_length(const NmbArgumentLayout *);
+uint64_t nmb_argument_layout_alignment(const NmbArgumentLayout *);
+uint64_t nmb_argument_layout_constant_offset(const NmbArgumentLayout *, uint32_t index); /* UINT64_MAX if absent */
+NmbArgumentLayout *nmb_argument_layout_nested(const NmbArgumentLayout *, uint32_t index);
+uint64_t nmb_argument_layout_read_word(const NmbArgumentLayout *, uint32_t index, uint32_t expected_data_type, const NmbBuffer *buffer, uint64_t offset);
+NmbArgumentEncoder *nmb_layout_argument_encoder(const NmbDevice *, const NmbArgumentLayout *);
 NmbArgumentEncoder *nmb_argument_encoder_new(const NmbDevice *, const NmbArgumentDescriptor *arguments, size_t count);
 NmbArgumentEncoder *nmb_function_argument_encoder(const NmbFunction *, uint32_t index);
 NmbArgumentEncoder *nmb_argument_encoder_nested(const NmbArgumentEncoder *, uint32_t index);
@@ -205,6 +220,7 @@ struct NmbTextureDescriptor {
     uint64_t rotation, framebuffer_only, is_drawable;
     uint64_t swizzle; /* RGBA bytes, bit 32 marks an explicit value; zero means identity */
     uint64_t allow_gpu_optimized_contents;
+    uint64_t parent_relative_level, parent_relative_slice; /* describe only */
 };
 /* Heaps: type 0 automatic / 1 placement; offset UINT64_MAX asks an automatic heap to place the resource. */
 NmbHeap *nmb_heap_new(NmbDevice *, uint64_t type, uint64_t size, uint64_t options);
@@ -295,6 +311,8 @@ NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *);
 void nmb_compute_pipeline_release(NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_max_threads(const NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_execution_width(const NmbComputePipeline *);
+uint64_t nmb_compute_pipeline_static_memory_length(const NmbComputePipeline *);
+bool nmb_compute_pipeline_required_threads(const NmbComputePipeline *, uint64_t out[3]);
 
 struct NmbColorAttachment {
     uint64_t format, write_mask, blending, source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha, alpha_operation;
@@ -337,6 +355,7 @@ struct NmbComputePipelineDescriptor {
     NmbFunction *const *private_linked; uint64_t private_linked_count;
     /* preloadedLibraries: the kernel's dynamic libraries, searched first, in order. */
     NmbDynamicLibrary *const *preloaded; uint64_t preloaded_count;
+    uint32_t required_threads[3]; /* all zero leaves the threadgroup shape unset */
 };
 NmbComputePipeline *nmb_compute_pipeline_new_with_options(NmbDevice *, NmbFunction *, const struct NmbPipelineOptions *);
 NmbComputePipeline *nmb_compute_pipeline_new_with_descriptor(NmbDevice *, const struct NmbComputePipelineDescriptor *, const struct NmbPipelineOptions *);
@@ -346,6 +365,8 @@ bool nmb_binary_archive_add_render(NmbBinaryArchive *, const struct NmbRenderPip
 bool nmb_binary_archive_add_compute(NmbBinaryArchive *, NmbFunction *);
 bool nmb_binary_archive_add_compute_descriptor(NmbBinaryArchive *, const struct NmbComputePipelineDescriptor *);
 void nmb_render_pipeline_release(NmbRenderPipeline *);
+uint64_t nmb_render_pipeline_imageblock_sample_length(const NmbRenderPipeline *);
+uint64_t nmb_render_pipeline_imageblock_memory_length(const NmbRenderPipeline *, const uint64_t dimensions[3]);
 // A pipeline's reflection, as its creation's `reflection:` answers it, in JSON: {"vertex":[...],"fragment":[...]} for a render pipeline,
 // {"bindings":[...]} for a compute pipeline; each binding has Metal's raw values and a buffer's nested struct/array/pointer types. Null: refused.
 typedef struct NmbReflection NmbReflection;

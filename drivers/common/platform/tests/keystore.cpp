@@ -5,6 +5,7 @@
 #include <thread>
 #include <vector>
 #include "../KeyStoreStandIn.cpp"
+#include "ShadowHashSamples.h"
 
 namespace {
 constexpr const char *kExpectedBlob =
@@ -73,18 +74,225 @@ void destroyService(AppleKeyStore *service)
     service->free();
     service->release();
 }
+
+// The DER aks_set_configuration sends: SET { SEQUENCE { UTF8String key, value } ... }.
+struct ConfigItem {
+    std::string key;
+    uint8_t tag;
+    std::vector<uint8_t> value;
+};
+
+void derTlv(std::vector<uint8_t> &out, uint8_t tag, const std::vector<uint8_t> &content)
+{
+    out.push_back(tag);
+    if (content.size() >= 0x100) {
+        out.push_back(0x82);
+        out.push_back(static_cast<uint8_t>(content.size() >> 8));
+    } else if (content.size() >= 0x80) {
+        out.push_back(0x81);
+    }
+    out.push_back(static_cast<uint8_t>(content.size()));
+    out.insert(out.end(), content.begin(), content.end());
+}
+
+std::vector<uint8_t> configDer(const std::vector<ConfigItem> &items)
+{
+    std::vector<uint8_t> body;
+    for (const ConfigItem &item : items) {
+        std::vector<uint8_t> seq;
+        derTlv(seq, 0x0c, std::vector<uint8_t>(item.key.begin(), item.key.end()));
+        derTlv(seq, item.tag, item.value);
+        derTlv(body, 0x30, seq);
+    }
+    std::vector<uint8_t> der;
+    derTlv(der, 0x31, body);
+    return der;
+}
+
+const ConfigItem kGpOff{"gp", 0x02, {0x7f, 0xff, 0xff, 0xff}};
+const ConfigItem kPasscode{"p", 0x04, {'s', 'e', 'c', 'r', 'e', 't'}};
+
+IOReturn setConfig(IOUserClient *client, int64_t bag, const std::vector<uint8_t> &der)
+{
+    uint64_t in[3] = {static_cast<uint64_t>(bag), reinterpret_cast<uintptr_t>(der.data()), der.size()};
+    IOExternalMethodArguments args{in, 3};
+    return client->externalMethod(30, &args);
+}
+
+// Returns the grace period and the configuration flags, or -1 for one the dictionary lacks.
+IOReturn getGracePeriod(IOUserClient *client, int64_t bag, int64_t &gp, int64_t *flags = nullptr)
+{
+    uint64_t in = static_cast<uint64_t>(bag);
+    uint8_t buf[64]{};
+    IOExternalMethodArguments args{&in, 1, nullptr, 0, buf, sizeof(buf)};
+    IOReturn rc = client->externalMethod(31, &args);
+    std::map<std::string, int64_t> decoded;
+    gp = -1;
+    if (flags)
+        *flags = -1;
+    if (rc == kIOReturnSuccess && decodeDerState(buf, args.structureOutputSize, decoded)) {
+        if (decoded.count("gp"))
+            gp = decoded["gp"];
+        if (flags && decoded.count("cf"))
+            *flags = decoded["cf"];
+    }
+    return rc;
+}
+
+std::string nvramGracePeriod()
+{
+    const std::vector<uint8_t> &v = gNvram["sm8750-keystore-grace-period"];
+    return std::string(v.begin(), v.end());
+}
+
+// MKBLockDevice (8) and MKBLockDeviceNow (32): scalar bag.
+IOReturn lockDevice(IOUserClient *client, int64_t bag, bool now)
+{
+    uint64_t in = static_cast<uint64_t>(bag);
+    IOExternalMethodArguments args{&in, 1};
+    return client->externalMethod(now ? 32 : 8, &args);
+}
+
+// MKBUnlockDevice (9): scalars bag, password address and length, and whether the secret is an ACM context.
+IOReturn unlockDevice(IOUserClient *client, int64_t bag, const char *password, uint64_t acm = 0)
+{
+    uint64_t in[4] = {static_cast<uint64_t>(bag), reinterpret_cast<uintptr_t>(password),
+                      password ? std::strlen(password) : 0, acm};
+    IOExternalMethodArguments args{in, 4};
+    return client->externalMethod(9, &args);
+}
+
+// aks_change_secret (15): bag, generation, flags byte, old and new password, KEK, further secret, option flags.
+IOReturn changeSecret(IOUserClient *client, int64_t bag, const char *oldPassword, const char *newPassword,
+                      uint32_t count = 12)
+{
+    uint64_t in[12] = {static_cast<uint64_t>(bag), 0, 0xff, reinterpret_cast<uintptr_t>(oldPassword),
+                       std::strlen(oldPassword), reinterpret_cast<uintptr_t>(newPassword), std::strlen(newPassword),
+                       0, 0, 0, 0, 0};
+    uint64_t out = 7;
+    IOExternalMethodArguments args{in, count, &out, 1};
+    const IOReturn rc = client->externalMethod(15, &args);
+    assert(rc != kIOReturnSuccess || out == 0);
+    return rc;
+}
+
+using Messages = std::vector<std::pair<UInt32, int32_t>>;
+const std::pair<UInt32, int32_t> kChanged{kLockStateChangedMessage, -3}, kFirstUnlock{kFirstUnlockMessage, -3};
+
+Messages takeMessages(IOService *service)
+{
+    Messages taken;
+    taken.swap(service->messages);
+    return taken;
+}
+
+// make-shadowhash-samples.py's output.
+const std::map<std::string, std::string> kSamplePins = {
+    {"Seed", "5dbb9e8e151c9426c5df5168ae527867275ccec635bc4f8f909fa050bd603399"},
+    {"User", "78a34c1a527d8424dea93aae9972040b3fc8a66861a1a1a04da82644268523ab"},
+    {"Reset", "69696c725d41576666f0a433a554ef166602d70151f2d2cfe4209b086d27b273"},
+    {"Other", "7d0258007b1de22e1792e209c5c293c3ebda5693078a9b2322228ddd2b0fdd75"},
+    {"Root", "8c425043cc4200a60cc525c5d2908a699a9cd312600f1e1c4c5ed938527233fc"},
+    {"NoShadow", "047bca812ce46c362ef53af9ec5f0d7cc8f75c05f060e35322b1e2f3501e0465"},
+    {"Truncated", "e49ea3a6aab51ddbcf20f000dca2cd10de98853023620c7946407eef238ab576"},
+    {"Magic", "5eb5c0d154f2ff98e8fa3814f5e65dbc36b2c943dcea64105b771e9f1501842e"},
+    {"OffsetWidth", "69238b612e0a54ef23c41a60ace7baa9b653a95e9391eb3eac78166bc9f00839"},
+    {"RefWidth", "1571c933b9b1e46681cfba6bb48b1364165b429602fb7b4c34379a1bc015fdd4"},
+    {"Top", "ed01af19d28e63df9bbd11017802e77f2bffb8ee619738bb3841c935c9156b13"},
+    {"Count", "721a5d65d1e13b94e415d160edcdf4fb8c1e93ed28912e7b592ff7a01f61f574"},
+    {"Table", "c8c8c9ee59f278bf23afafce34840f37220ad8eace2e804ef146671a61e7f6e1"},
+    {"ObjectPastTable", "48a6b00469e8b83c5e83f3f9afc1e1523872f01ebefa00572bf6cd736e9a2a23"},
+    {"DataLength", "1d71353e0031196e95d9baa3b06633ceb77bcc8d5c16ed1c2e069756aa63d98e"},
+    {"ShadowNotArray", "1c00c03399d06172560fe2c55ec781c3e68ab5ce17cafd7cb9f8c32bf512ef68"},
+    {"ShadowTwo", "fe1a88b7e09ee398ac8fccffb87156c8da15dc0b096f57d16e865b41abf14ad5"},
+    {"ShadowString", "802a4f3be11819b1dbe2179885d64c20b56547cc568b6f49dd36e003b292ec53"},
+    {"InnerTruncated", "b45d56e3226b79c809b0b587fd9bfa499b1d99bf0b5ef7a2a537f25958abf2f3"},
+    {"InnerTooLarge", "2500d65dfb5be29abf447e91be4bacc336dd0994970b95bbd7890c8e52edb1f2"},
+    {"EntryArray", "377410e394354c1c9d38eaf8f5b03f9cda168dab7a1bf760027250a8bf92dcd0"},
+    {"NoEntry", "20522b92ce382a55f5bebca95330fbfcabfe55a2f36c5b23472fc0eb119f1971"},
+    {"Entropy127", "143a4e00e3f32347ae58a5cc4d3a35f3456d813e2b3fba951e5db7c762d959a2"},
+    {"Entropy129", "5024a5cc54b224a6c74a107e55a40c693a0e9410fcf9b5d54e7b781d3769e82d"},
+    {"Salt31", "df3c4ac56347372e9fd47f2f9f7f82ac8a6fab0d1cf2db4a843952b5adef134c"},
+    {"Iterations0", "8f7aa876c1005a316a59b8d1f172cb72bfbf8d6a0537157a852c24e39aebfafa"},
+    {"IterationsHigh", "71fbec42efaa4f93cb86a9f8ee3683385da94f3b8f3d9ba242423efd92577253"},
+    {"IterationsWide", "09ed179661e1e3fe0f8516933025914de1c053a77975ade7d77b80fd896415da"},
+    {"IterationsString", "3875c0eb427d67ed008dd547d66e3d516e6a80386a624fd75f5da664816b5097"},
+    {"UidArray", "57e7a41a1f16f75f528ad05f7a83a90a295885c6aaa596440120f079f0f400d7"},
+};
+
+std::vector<uint8_t> sample(const std::string &name)
+{
+    for (const shadowhash_samples::Sample &s : shadowhash_samples::kSamples) {
+        if (name != s.name)
+            continue;
+        std::vector<uint8_t> bytes;
+        for (const char *h = s.hex; h[0] && h[1]; h += 2)
+            bytes.push_back(static_cast<uint8_t>(std::stoi(std::string(h, 2), nullptr, 16)));
+        uint8_t digest[32];
+        unsigned int len = 0;
+        EVP_Digest(bytes.data(), bytes.size(), digest, &len, EVP_sha256(), nullptr);
+        assert(hex(digest, sizeof(digest)) == kSamplePins.at(name));
+        return bytes;
+    }
+    assert(false);
+    return {};
+}
+
+const std::string kUsers = "/private/var/db/dslocal/nodes/Default/users";
+
+// The service account also carries uid 501: underscore names are not user records.
+void installUsers(const std::vector<uint8_t> &record)
+{
+    gFiles.clear();
+    gFiles[kUsers] = MockFile{{}, 0, 0755, true};
+    gFiles[kUsers + "/root.plist"] = MockFile{sample("Root")};
+    gFiles[kUsers + "/_www.plist"] = MockFile{sample("User")};
+    gFiles[kUsers + "/other.plist"] = MockFile{sample("Other")};
+    gFiles[kUsers + "/erhai.plist"] = MockFile{record};
+}
+
+// Lock state from selector 7 and from the DER of 17 and 35, which must agree.
+struct LockState {
+    uint64_t bits;
+    int64_t ss, sls;
+    bool operator==(const LockState &o) const { return bits == o.bits && ss == o.ss && sls == o.sls; }
+};
+constexpr LockState kUnlocked{4, 4, 0}, kNeverUnlocked{1, 0, 1}, kLocked{5, 4, 1}, kLocking{4, 4, 2};
+
+LockState lockState(IOUserClient *client, int64_t bag)
+{
+    uint64_t raw = static_cast<uint64_t>(bag), bits = 0;
+    IOExternalMethodArguments ls{&raw, 1, &bits, 1};
+    assert(client->externalMethod(7, &ls) == kIOReturnSuccess);
+    LockState state{bits, -1, -1};
+    for (uint32_t sel : {17u, 35u}) {
+        uint8_t buf[256]{};
+        IOExternalMethodArguments ds{&raw, 1, nullptr, 0, buf, sizeof(buf)};
+        assert(client->externalMethod(sel, &ds) == kIOReturnSuccess);
+        std::map<std::string, int64_t> decoded;
+        assert(decodeDerState(buf, ds.structureOutputSize, decoded) && decoded["bh"] == 0);
+        assert(state.ss == -1 || (state.ss == decoded["ss"] && state.sls == decoded["sls"]));
+        state.ss = decoded["ss"];
+        state.sls = decoded["sls"];
+    }
+    return state;
+}
 }  // namespace
 
 int main()
 {
     auto *service = new AppleKeyStore;
-    assert(service->start(nullptr) && service->publications == 1);
+    assert(service->init());
 
     // Real macOS 27.3 caller profiles (verified from 26C5035r OS volume).
-    MockTask loginwindow{true, {"com.apple.keystore.console", "com.apple.keystore.domain.console",
-                                "com.apple.keystore.config.set", "com.apple.keystore.stash.access"}};
+    MockTask loginwindow{true, {"com.apple.keystore.config.set", "com.apple.keystore.console",
+                                "com.apple.keystore.device", "com.apple.keystore.device.smart-card",
+                                "com.apple.keystore.domain.console", "com.apple.keystore.stash.access"}};
     MockTask keybagd{true, {"com.apple.keystore.config.bind_kek_to_kb", "com.apple.keystore.config.set.user_uuid",
-                            "com.apple.keystore.stash.access", "com.apple.keystore.filevault"}};
+                            "com.apple.keystore.device", "com.apple.keystore.device.verify",
+                            "com.apple.keystore.escrow.create", "com.apple.keystore.filevault",
+                            "com.apple.keystore.stash.access"}};
+    MockTask userauthd{false, {"com.apple.keystore.device", "com.apple.keystore.device.verify"}};
     MockTask opendirectoryd{true, {"com.apple.keystore.domain.select", "com.apple.keystore.filevault"}};
     MockTask apfs{true, {"com.apple.keystore.filevault"}};
     MockTask laRemote{false, {"com.apple.keystore.console", "com.apple.keystore.device",
@@ -103,17 +311,336 @@ int main()
     MockTask applekeystored{true, {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid",
                                    "com.apple.keystore.config.bind_kek_to_kb", "com.apple.keystore.device",
                                    "com.apple.keystore.filevault", "com.apple.keystore.stash.access"}};
+    MockTask chronod{false, {"com.apple.chrono.event-service-publisher", "com.apple.private.chrono-extension-host"}};
+    MockTask notificationCenter{false, {"com.apple.chrono.event-service-publisher",
+                                        "com.apple.private.chrono-extension-host", "com.apple.chrono.widgetRenderer"}};
+    MockTask sysadminctl{false, {"com.apple.private.admin.writeconfig"}};
+    MockTask lockScreen{false, {"com.apple.private.admin.writeconfig", "com.apple.private.CoreAuthentication.SPI"}};
+    MockTask syspolicyd{true, {"com.apple.keystore.filevault", "com.apple.private.CoreAuthentication.SPI"}};
 
-    // Closed whitelist boundary: every unlisted caller (including non-root without entitlement and LA UI/daemons)
-    // receives kIOReturnNotReady on open().
-    for (MockTask *caller : {&loginwindow, &keybagd, &opendirectoryd, &apfs, &laRemote, &authd,
-                             &securityAgent, &plainNonRoot, &userBt, &nonRootAksd}) {
-        IOUserClient *out = reinterpret_cast<IOUserClient *>(1);
-        assert(service->newUserClient(caller, caller, 0, nullptr, &out) == kIOReturnNotReady && !out);
-        out = reinterpret_cast<IOUserClient *>(1);
-        assert(service->newUserClient(caller, caller, 0, &out) == kIOReturnNotReady && !out);
+    for (MockTask *caller : {&loginwindow, &keybagd, &opendirectoryd, &laRemote, &authd, &securityAgent,
+                             &userauthd, &nonRootAksd}) {
+        IOUserClient *viaDict = nullptr, *viaType = nullptr;
+        gCurrentUid = caller->admin ? 0 : 501;
+        assert(service->newUserClient(caller, caller, 0, nullptr, &viaDict) == kIOReturnSuccess && viaDict);
+        assert(service->newUserClient(caller, caller, 0, &viaType) == kIOReturnSuccess && viaType);
+        viaDict->release();
+        viaType->release();
+    }
+
+    gChosenChipId.data = {1, 2, 3, 4, 5, 6, 7, 8};
+    gSessionUid = 501;
+    installUsers(sample("User"));
+    // Opened by path before start().
+    IOUserClient *lw = openAs(service, loginwindow, 501);
+    IOUserClient *widgets = openAs(service, chronod, 501);
+    IOUserClient *btState = openAs(service, bluetoothd, 0);
+    assert(lockState(widgets, -3) == kNeverUnlocked);
+    assert(lockState(widgets, 0) == kUnlocked && lockState(btState, -3) == kUnlocked);
+    assert(takeMessages(service).empty());
+    assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+    assert(lockState(widgets, -3) == kUnlocked);
+    assert((takeMessages(service) == Messages{kChanged, kFirstUnlock}));
+    assert(service->start(nullptr) && service->publications == 1);
+
+    // Every other caller opens, as on macOS. Without a policy row it reads the device keybag's lock state, a
+    // -uid state query answers as for bluetoothd, and key wrapping, the keybag lifecycle and the system bag's
+    // handle, UUID, generation and cache flow return NotPermitted.
+    for (MockTask *caller : {&apfs, &plainNonRoot, &userBt, &chronod, &notificationCenter, &sysadminctl,
+                             &lockScreen, &syspolicyd}) {
+        IOUserClient *viaDict = nullptr, *viaType = nullptr;
+        gCurrentUid = caller->admin ? 0 : 501;
+        assert(service->newUserClient(caller, caller, 0, nullptr, &viaDict) == kIOReturnSuccess && viaDict);
+        assert(service->newUserClient(caller, caller, 0, &viaType) == kIOReturnSuccess && viaType);
+        viaType->release();
+        IOUserClient *c = viaDict;
+        IOExternalMethodArguments open0{};
+        assert(c->externalMethod(0, &open0) == kIOReturnSuccess);
+        for (int64_t bag : {int64_t(0), int64_t(-3)}) {
+            uint64_t raw = static_cast<uint64_t>(bag), lock = 0;
+            IOExternalMethodArguments ls{&raw, 1, &lock, 1};
+            assert(c->externalMethod(7, &ls) == kIOReturnSuccess && lock == 4);
+            for (uint32_t sel : {17u, 35u}) {
+                uint8_t buf[256]{};
+                IOExternalMethodArguments ds{&raw, 1, nullptr, 0, buf, sizeof(buf)};
+                assert(c->externalMethod(sel, &ds) == kIOReturnSuccess);
+                std::map<std::string, int64_t> decoded;
+                assert(decodeDerState(buf, ds.structureOutputSize, decoded));
+                assert(decoded["sls"] == 0 && decoded["ss"] == 4 && decoded["bh"] == 0);
+            }
+            // The configuration too.
+            int64_t gp = 0;
+            int64_t flags = -1;
+            assert(getGracePeriod(c, bag, gp, &flags) == kIOReturnSuccess && gp == 0 && flags == 1);
+        }
+        uint64_t user = static_cast<uint64_t>(static_cast<int64_t>(-501)), lock = 0;
+        IOExternalMethodArguments userLock{&user, 1, &lock, 1};
+        assert(c->externalMethod(7, &userLock) == kAksError);
+        uint8_t buf[256]{};
+        for (uint32_t sel : {17u, 35u}) {
+            IOExternalMethodArguments ds{&user, 1, nullptr, 0, buf, sizeof(buf)};
+            assert(c->externalMethod(sel, &ds) == kIOReturnNotFound);
+        }
+        int64_t gp = 0;
+        assert(getGracePeriod(c, -501, gp) == kIOReturnNotFound);
+        uint64_t in[2] = {0, 7}, out = 0;
+        uint8_t key[16]{1}, blob[32]{};
+        IOExternalMethodArguments w{in, 2, &out, 1, blob, sizeof(blob), nullptr, 0, key, sizeof(key)};
+        assert(c->externalMethod(10, &w) == kIOReturnNotPermitted);
+        IOExternalMethodArguments u{in, 2, nullptr, 0, key, sizeof(key), nullptr, 0, blob, 24};
+        assert(c->externalMethod(11, &u) == kIOReturnNotPermitted);
+        for (uint32_t sel : {2u, 3u, 4u, 5u, 6u, 8u, 9u, 12u, 13u, 14u, 32u, 40u, 160u}) {
+            IOExternalMethodArguments b{in, 1, &out, 1};
+            assert(c->externalMethod(sel, &b) == kIOReturnNotPermitted);
+        }
+        IOExternalMethodArguments id{in, 1, nullptr, 0, buf, 16};
+        assert(c->externalMethod(23, &id) == kIOReturnNotPermitted);
+        c->release();
     }
     assert(service->newUserClient(nullptr, &systemSecd, 0, nullptr, nullptr) == kIOReturnNotReady);
+
+    {
+        IOUserClient *admin = openAs(service, sysadminctl, 501);
+        IOUserClient *pane = openAs(service, lockScreen, 501);
+        IOUserClient *reader = openAs(service, chronod, 501);
+        int64_t gp = -1;
+        assert(setConfig(admin, -3, configDer({kGpOff})) == kIOReturnNotPermitted);
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x3c}}, {"p", 0x04, {}}})) == kIOReturnNotPermitted);
+        assert(!gNvram.count("sm8750-keystore-grace-period"));
+        int64_t flags = -1;
+        assert(setConfig(admin, -3, configDer({kGpOff, kPasscode})) == kIOReturnSuccess);
+        assert(getGracePeriod(reader, -3, gp, &flags) == kIOReturnSuccess && gp == 0x7fffffff && flags == 1);
+        assert(getGracePeriod(pane, 0, gp) == kIOReturnSuccess && gp == 0x7fffffff);
+        assert(setConfig(pane, 0, configDer({{"acmh", 0x04, {1, 2, 3, 4}}, {"gp", 0x02, {0x01, 0x2c}}})) ==
+               kIOReturnSuccess);
+        assert(getGracePeriod(reader, 0, gp, &flags) == kIOReturnSuccess && gp == 300 && flags == 1);
+
+        ConfigItem wrong{"p", 0x04, {'w', 'r', 'o', 'n', 'g'}};
+        gLog.clear();
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x05}}, wrong})) == kIOReturnNotPermitted);
+        assert(gLog.size() == 1 && gLog[0].find("wrong") == std::string::npos);
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x05}}, wrong, {"acmh", 0x04, {1}}})) ==
+               kIOReturnNotPermitted);
+        gSessionUid = 0xffffffff;
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x05}}, kPasscode})) == kIOReturnNotPermitted);
+        gSessionUid = 501;
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x05}}, kPasscode, kPasscode})) == kIOReturnBadArgument);
+        assert(getGracePeriod(reader, 0, gp) == kIOReturnSuccess && gp == 300);
+
+        gPlatformBinary = false;
+        assert(setConfig(pane, 0, configDer({{"acmh", 0x04, {1, 2, 3, 4}}, {"gp", 0x02, {0x05}}})) ==
+               kIOReturnNotPermitted);
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x05}}, kPasscode})) == kIOReturnSuccess);
+        assert(setConfig(lw, -3, configDer({{"gp", 0x02, {0x06}}})) == kIOReturnSuccess);
+        gPlatformBinary = true;
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x01, 0x2c}}, kPasscode})) == kIOReturnSuccess);
+
+        // ACM handles of 200 and 300 bytes take the one- and two-byte DER length forms.
+        for (size_t n : {size_t(200), size_t(300)}) {
+            ConfigItem longHandle{"acmh", 0x04, std::vector<uint8_t>(n, 'x')};
+            assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x05}}, longHandle})) == kIOReturnSuccess);
+        }
+
+        // Other configuration keys need the Secure Enclave; out-of-range periods and bad DER are refused.
+        assert(setConfig(admin, -3, configDer({kGpOff, kPasscode, {"bd", 0x02, {0x01}}})) == kIOReturnNotPermitted);
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0xff}}, kPasscode})) == kIOReturnBadArgument);
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x00, 0x80, 0x00, 0x00, 0x00}}, kPasscode})) ==
+               kIOReturnBadArgument);
+        assert(setConfig(admin, -3, configDer({kPasscode})) == kIOReturnBadArgument);
+        std::vector<uint8_t> truncated = configDer({kGpOff, kPasscode});
+        truncated.pop_back();
+        truncated[1] = static_cast<uint8_t>(truncated.size() - 2);
+        assert(setConfig(admin, -3, truncated) == kIOReturnBadArgument);
+        assert(setConfig(admin, -3, std::vector<uint8_t>(kMaxConfigBytes + 1, 0x31)) == kIOReturnBadArgument);
+        uint64_t nullIn[3] = {static_cast<uint64_t>(-3), 0, 8};
+        IOExternalMethodArguments nullArgs{nullIn, 3};
+        assert(admin->externalMethod(30, &nullArgs) == kIOReturnBadArgument);
+        assert(setConfig(admin, -501, configDer({kGpOff, kPasscode})) == kIOReturnNotFound);
+        assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 5);
+
+        assert(setConfig(lw, -3, configDer({kGpOff})) == kIOReturnSuccess);
+        assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 0x7fffffff);
+
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x01, 0x2c}}, kPasscode})) == kIOReturnSuccess);
+        assert(nvramGracePeriod() == "300");
+        for (const char *bad : {"", "12a", "2147483648", "99999999999"}) {
+            gNvram["sm8750-keystore-grace-period"].assign(bad, bad + std::strlen(bad));
+            assert(getGracePeriod(reader, -3, gp, &flags) == kIOReturnSuccess && gp == 0 && flags == 1);
+        }
+        admin->release();
+        pane->release();
+        reader->release();
+    }
+
+    {
+        IOUserClient *admin = openAs(service, sysadminctl, 501);
+        IOUserClient *agent = openAs(service, securityAgent, 501);
+        auto setGp = [&](std::vector<uint8_t> value) {
+            assert(setConfig(admin, -3, configDer({{"gp", 0x02, value}, kPasscode})) == kIOReturnSuccess);
+        };
+        for (IOUserClient *c : {widgets, admin, agent}) {
+            assert(lockDevice(c, -3, false) == kIOReturnNotPermitted);
+            assert(lockDevice(c, -3, true) == kIOReturnNotPermitted);
+            assert(unlockDevice(c, -3, "secret") == kIOReturnNotPermitted);
+        }
+
+        setGp({0x00});
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess);
+        assert(lockState(widgets, -3) == kLocked);
+        assert(lockState(widgets, 0) == kUnlocked && lockState(btState, -3) == kUnlocked);
+        assert(unlockDevice(lw, -3, nullptr) == kIOReturnNotPermitted);
+        assert(unlockDevice(lw, -3, "") == kIOReturnNotPermitted);
+        assert(unlockDevice(lw, -3, "wrong") == kIOReturnNotPermitted);
+        assert(unlockDevice(lw, -3, "secret", 1) == kIOReturnNotPermitted);
+        assert(lockState(widgets, -3) == kLocked);
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+
+        setGp({0x01, 0x2c});
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess && lockState(widgets, -3) == kLocking);
+        gContinuousTime += 299 * NSEC_PER_SEC;
+        assert(lockState(widgets, -3) == kLocking);
+        assert(unlockDevice(lw, -3, nullptr) == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+        gContinuousTime += 1000 * NSEC_PER_SEC;
+        assert(lockState(widgets, -3) == kUnlocked);
+
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess);
+        gContinuousTime += 200 * NSEC_PER_SEC;
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess);
+        setGp({0x0a});
+        gContinuousTime += 99 * NSEC_PER_SEC;
+        assert(lockState(widgets, -3) == kLocking);
+        gContinuousTime += NSEC_PER_SEC;
+        assert(lockState(widgets, -3) == kLocked && unlockDevice(lw, -3, nullptr) == kIOReturnNotPermitted);
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess && lockState(widgets, -3) == kLocked);
+        assert(unlockDevice(lw, -501, "secret") == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+
+        assert(lockDevice(lw, -501, true) == kIOReturnSuccess && lockState(widgets, -3) == kLocked);
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+
+        setGp({0x7f, 0xff, 0xff, 0xff});
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess);
+        gContinuousTime += 100000 * NSEC_PER_SEC;
+        assert(lockState(widgets, -3) == kUnlocked && unlockDevice(lw, -3, nullptr) == kIOReturnSuccess);
+
+        for (int64_t bag : {int64_t(0), int64_t(-2), int64_t(1), int64_t(-499)}) {
+            assert(lockDevice(lw, bag, false) == kAksError && unlockDevice(lw, bag, "secret") == kAksError);
+        }
+        uint64_t shortIn[2] = {static_cast<uint64_t>(-3), 0};
+        IOExternalMethodArguments shortArgs{shortIn, 2};
+        assert(lw->externalMethod(9, &shortArgs) == kIOReturnBadArgument);
+        std::string longPassword(kMaxSecretBytes + 1, 'x');
+        assert(unlockDevice(lw, -3, longPassword.c_str()) == kIOReturnBadArgument);
+        uint64_t nullIn[3] = {static_cast<uint64_t>(-3), 0, 6};
+        IOExternalMethodArguments nullArgs{nullIn, 3};
+        assert(lw->externalMethod(9, &nullArgs) == kIOReturnBadArgument);
+        assert(lockState(widgets, -3) == kUnlocked);
+        setGp({0x01, 0x2c});
+        admin->release();
+        agent->release();
+    }
+
+    {
+        takeMessages(service);
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess && (takeMessages(service) == Messages{kChanged}));
+        advanceAwake(299 * NSEC_PER_SEC);
+        runDueThreadCalls();
+        assert(takeMessages(service).empty() && lockState(widgets, -3) == kLocking);
+        advanceAwake(NSEC_PER_SEC);
+        runDueThreadCalls();
+        assert((takeMessages(service) == Messages{kChanged}));
+        assert(lockState(widgets, -3) == kLocked && takeMessages(service).empty());
+        assert(unlockDevice(lw, -3, nullptr) == kIOReturnNotPermitted && takeMessages(service).empty());
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess && (takeMessages(service) == Messages{kChanged}));
+
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess && (takeMessages(service) == Messages{kChanged}));
+        gContinuousTime += 400 * NSEC_PER_SEC;
+        runDueThreadCalls();
+        assert(takeMessages(service).empty());
+        assert(lockState(widgets, -3) == kLocked && (takeMessages(service) == Messages{kChanged}));
+        advanceAwake(300 * NSEC_PER_SEC);
+        runDueThreadCalls();
+        assert(takeMessages(service).empty());
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess && (takeMessages(service) == Messages{kChanged}));
+
+        assert(lockDevice(lw, -3, false) == kIOReturnSuccess && (takeMessages(service) == Messages{kChanged}));
+        assert(unlockDevice(lw, -3, nullptr) == kIOReturnSuccess && (takeMessages(service) == Messages{kChanged}));
+        advanceAwake(300 * NSEC_PER_SEC);
+        runDueThreadCalls();
+        assert(takeMessages(service).empty() && lockState(widgets, -3) == kUnlocked);
+
+        assert(lockDevice(lw, -3, true) == kIOReturnSuccess && (takeMessages(service) == Messages{kChanged}));
+        assert(lockDevice(lw, -3, true) == kIOReturnSuccess && takeMessages(service).empty());
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess && (takeMessages(service) == Messages{kChanged}));
+    }
+
+    {
+        IOUserClient *agent = openAs(service, securityAgent, 501);
+        auto relock = [&] { assert(lockDevice(lw, -3, true) == kIOReturnSuccess); };
+        // The image's seed account (100000 rounds).
+        installUsers(sample("Seed"));
+        relock();
+        gLog.clear();
+        assert(unlockDevice(lw, -3, "wrong") == kIOReturnNotPermitted && lockState(widgets, -3) == kLocked);
+        assert(gLog.size() == 1 && gLog[0].find("wrong") == std::string::npos &&
+               gLog[0].find("does not match") != std::string::npos);
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+
+        // An administrator reset rewrites the record.
+        installUsers(sample("Reset"));
+        relock();
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        assert(unlockDevice(lw, -501, "changed") == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+
+        assert(changeSecret(lw, -3, "secret", "changed") == kIOReturnSuccess);
+        installUsers(sample("User"));
+        assert(changeSecret(lw, -3, "secret", "changed") == kIOReturnSuccess);
+        assert(changeSecret(lw, -3, "wrong", "changed") == kIOReturnNotPermitted);
+        assert(changeSecret(agent, -3, "secret", "changed") == kIOReturnNotPermitted);
+        assert(changeSecret(lw, 0, "secret", "changed") == kAksError);
+        assert(changeSecret(lw, -3, "secret", "") == kIOReturnBadArgument);
+        assert(changeSecret(lw, -3, "secret", "changed", 10) == kIOReturnBadArgument);
+        assert(changeSecret(lw, -3, "changed", "secret", 11) == kIOReturnSuccess);
+
+        relock();
+        assert(unlockDevice(lw, -502, "secret") == kIOReturnNotPermitted);
+        assert(unlockDevice(lw, -503, "secret") == kIOReturnNotPermitted);
+        gSessionUid = 0xffffffff;
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        gSessionUid = 501;
+
+        for (const char *name : shadowhash_samples::kMalformed) {
+            installUsers(sample(name));
+            gLog.clear();
+            assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+            assert(gLog.size() == 1 && gLog[0].find("no usable password record") != std::string::npos);
+        }
+        installUsers(sample("NoShadow"));
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        installUsers(sample("User"));
+        gFiles[kUsers + "/erhai.plist"].uid = 501;
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        installUsers(sample("User"));
+        gFiles[kUsers + "/erhai.plist"].mode = 0620;
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        installUsers(sample("User"));
+        gFiles[kUsers + "/erhai.plist"].bytes.resize(kMaxRecordBytes + 1);
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        installUsers(sample("User"));
+        gFiles[kUsers + "/twin.plist"] = MockFile{sample("User")};
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        installUsers(sample("User"));
+        gFiles.erase(kUsers);
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        assert(lockState(widgets, -3) == kLocked);
+
+        // The directory read across several VNOP_READDIR calls.
+        installUsers(sample("User"));
+        gReaddirMaxEntries = 1;
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+        gReaddirMaxEntries = 1000;
+        takeMessages(service);
+        agent->release();
+    }
 
     // 1. bluetoothd (root + BluetoothServices -> kCapState): system state only; -501 state returns NotFound;
     //    key wrap/unwrap and keybag management return NotPermitted.
@@ -171,7 +698,7 @@ int main()
     IOUserClient *secd = openAs(service, systemSecd, 0);
     assert(secd->externalMethod(7, nullptr) == kAksError);
 
-    for (uint32_t sel : {0u, 9u, 26u, 27u, 55u, 101u, 102u, 160u}) {
+    for (uint32_t sel : {0u, 26u, 27u, 55u, 101u, 102u, 160u}) {
         IOExternalMethodArguments h{};
         assert(secd->externalMethod(sel, &h) == kIOReturnSuccess);
     }
@@ -274,7 +801,7 @@ int main()
         IOExternalMethodArguments genArgs{userWrap, 2, &genOut, 1};
         assert(secd->externalMethod(40, &genArgs) == kAksError);
     }
-    for (uint32_t sel : {1u, 8u, 15u, 16u, 18u, 31u, 36u, 43u, 73u, 74u, 78u, 142u, 1000u}) {
+    for (uint32_t sel : {1u, 16u, 18u, 36u, 43u, 73u, 74u, 78u, 142u, 1000u}) {
         IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &x) == kAksError);
     }
@@ -430,14 +957,34 @@ int main()
     secd501->release();
     secd502->release();
     aksd->release();
+    lw->release();
+    widgets->release();
+    btState->release();
     destroyService(service);
 
     // 6. Simulated reboot: fresh AppleKeyStore instance; applekeystored loads saved user.kb blob (via descriptor),
     //    calls set_system + unlock, and secd501 unwraps the pre-reboot blob bit-for-bit.
     auto *rebooted = new AppleKeyStore;
-    assert(rebooted->start(nullptr));
+    assert(rebooted->init() && rebooted->start(nullptr));
     IOUserClient *aksd2 = openAs(rebooted, applekeystored, 0);
     IOUserClient *secd501r = openAs(rebooted, userSecd, 501);
+    {
+        // At boot the image restores the variable after the service starts; until then nothing writes it.
+        IOUserClient *reader = openAs(rebooted, chronod, 501);
+        IOUserClient *lw2 = openAs(rebooted, loginwindow, 501);
+        const std::vector<uint8_t> saved = gNvram["sm8750-keystore-grace-period"];
+        gNvram.erase("sm8750-keystore-grace-period");
+        int64_t gp = -1, flags = -1;
+        assert(getGracePeriod(reader, -3, gp, &flags) == kIOReturnSuccess && gp == 0 && flags == 1);
+        assert(lockDevice(lw2, -3, false) == kIOReturnSuccess && !gNvram.count("sm8750-keystore-grace-period"));
+        gNvram["sm8750-keystore-grace-period"] = saved;
+        assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 300);
+        assert(lockState(reader, -3) == kNeverUnlocked && unlockDevice(lw2, -3, nullptr) == kIOReturnNotPermitted);
+        assert(unlockDevice(lw2, -3, "renewed") == kIOReturnNotPermitted && lockState(reader, -3) == kNeverUnlocked);
+        assert(unlockDevice(lw2, -3, "secret") == kIOReturnSuccess && lockState(reader, -3) == kUnlocked);
+        reader->release();
+        lw2->release();
+    }
     {
         // Reject tampered user.kb blob and wrong-device user.kb blob.
         userKbBlob[userKbLen - 1] ^= 1;

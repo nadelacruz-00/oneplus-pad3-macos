@@ -49,7 +49,7 @@ struct PagedVmHarness {
     void up(uint64_t cap = 4ULL * GiB) {
         gModel.boot(91);
         gTableIo = gModel.io;
-        gProg = {nullptr, &gTableIo, 0x4C017E18, 0x40000015, 0x5511, pUnused, pUnusedProg, pUnused, pVerify, pFault, pUnusedDis, false};
+        gProg = {nullptr, &gTableIo, 0x4C017E18, 0x40000015, 0x5511, pUnused, pUnusedProg, pUnused, pVerify, pFault, pUnusedDis};
         NativeAdrenoVmPagedConfig c;
         c.input_bits = 36;
         c.output_bits = 36;

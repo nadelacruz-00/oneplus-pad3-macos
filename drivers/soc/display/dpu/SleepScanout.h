@@ -10,10 +10,10 @@
 #include <stdio.h>
 #endif
 
-namespace pianodpu {
+namespace sm8750dpu {
 namespace sleep_scanout {
 
-// Software priority (XNU iokit/Kernel/IOPlatformExpert.cpp; below package/PianoA830/board/PianoA830.cpp kActionPriority 100000).
+// Software priority (XNU iokit/Kernel/IOPlatformExpert.cpp; below package/Sm8750Gpu/board/Sm8750Gpu.cpp kActionPriority 100000).
 constexpr uint32_t kPlatformActionPriority = 50000u;
 constexpr uint64_t kGccDispPage = 0x00127000ull, kDispccPage = 0x0af08000ull, kIntfPage = 0x0ae36000ull;
 constexpr uint32_t kGccDispPageSize = 0x1000u, kDispccPageSize = 0x2000u, kIntfPageSize = 0x2000u;
@@ -227,4 +227,4 @@ inline void formatRate(char *buf, size_t sz, const RateMeasurement &m)
 }
 
 }  // namespace sleep_scanout
-}  // namespace pianodpu
+}  // namespace sm8750dpu

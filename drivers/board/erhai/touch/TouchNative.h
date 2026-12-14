@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include "TouchScreenHid.h"
 
-namespace pianotouch {
+namespace erhaitouch {
 
 struct NativeContact {
   uint8_t id;
@@ -173,5 +173,5 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
   if (send) detail::nativeEmit(r, o, out);
 }
 
-}  // namespace pianotouch
+}  // namespace erhaitouch
 #endif

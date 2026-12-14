@@ -1,0 +1,29 @@
+{
+  "copyright": "Copyright © 2026 Leo Zhang",
+  "name": "Sm8750Dpu",
+  "bundle": "org.erhai.driver.Sm8750Dpu",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/Sm8750Dpu/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.erhai.driver.ARMPlatformStandIn": "1.0.0",
+    "org.erhai.driver.Sm8750Gpu": "1.0.0",
+    "com.apple.iokit.IOSurface": "1.0"
+  },
+  "personalities": {
+    "Sm8750Dpu": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Dpu",
+      "IOClass": "Sm8750Dpu",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Sm8750Dpu"
+    }
+  }
+}

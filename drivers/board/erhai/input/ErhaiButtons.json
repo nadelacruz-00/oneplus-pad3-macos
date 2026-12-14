@@ -1,0 +1,45 @@
+{
+  "name": "ErhaiButtons",
+  "bundle": "org.erhai.driver.ErhaiButtons",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/ErhaiButtons/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.erhai.driver.Sm8750Gpu": "1.0.0"
+  },
+  "personalities": {
+    "ErhaiButtons": {
+      "CFBundleIdentifier": "org.erhai.driver.ErhaiButtons",
+      "IOClass": "ErhaiButtons",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "ErhaiButtons"
+    },
+    "ErhaiButtonsHIDEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 20546,
+      "IOProbeScore": 3000
+    }
+  },
+  "vtable": {
+    "class": "ErhaiButtonsHID",
+    "base": "IOHIDDevice",
+    "base_kext": "com.apple.iokit.IOHIDFamily",
+    "slots": 334,
+    "ignore_slots": [
+      16
+    ]
+  },
+  "copyright": "Copyright \u00a9 2026 macOS-DroidVM contributors; Copyright \u00a9 2026 Leo Zhang"
+}

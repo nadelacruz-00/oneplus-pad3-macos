@@ -21,13 +21,11 @@ SUPPORT = PROJECT / 'tools/build-support'
 sys.path.insert(0, str(PROJECT / 'image'))
 import root_inputs
 BUNDLE = 'NativeAdrenoMetal.bundle'
-# The project's own components live in the project image, which the boot bundle carries together with the kernel collection and
-# the trust cache that names their code: a new bundle brings all three, and nothing of an earlier one is left in use. At boot each
-# of these directories of the image is shown read-only over the directory of the same path (System/... of the system, every other
-# of the Data volume). Such a view makes the whole directory read-only, so only directories that are the project's own or the
-# sealed system's are listed. The Data volume itself holds the user's data and settings only.
+# Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
+# volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
 PROJECT_MOUNTS = (
     'Library/Application Support/onepluspad-2pro-macos',
+    'Library/Firmware/Adreno830',
     'Library/Firmware/Sm8750Video',
     'Library/Firmware/WCN7860',
     'Library/Firmware/novatek',
@@ -36,16 +34,12 @@ PROJECT_MOUNTS = (
     'System/Library/LaunchDaemons',
     'opt/erhai',
 )
-# Directories that the user and other software install into stay writable directories of the Data volume. A component staged for
-# one of them goes to the image's own tree instead, and text files that name its path are rewritten. The third field says whether
-# the old path stays as a symbolic link to the new one: programs a person runs by name or sees in the Finder, the script an
-# installed Data volume's rc.server names, and the display override WindowServer reads. The Data seed holds these links, so they
-# are there before WindowServer and the Finder start on the first boot; image/project-links.sh keeps them at every boot.
+# Shared Data directories stay writable: a component staged in one goes to the image's tree, and the paths text files name are
+# rewritten. The third field keeps a link at the old path, for programs run by name or seen in the Finder and the display override.
 RELOCATED = (
     ('usr/local/bin/', 'opt/erhai/bin/', True),
     ('usr/local/libexec/', 'opt/erhai/libexec/', False),
     ('Library/PrivilegedHelperTools/', 'opt/erhai/libexec/', False),
-    ('Library/Scripts/', 'opt/erhai/libexec/', True),
     ('Applications/', 'opt/erhai/Applications/', True),
     ('Library/LaunchDaemons/', 'System/Library/LaunchDaemons/', False),
     ('Library/LaunchAgents/', 'System/Library/LaunchAgents/', False),
@@ -55,9 +49,9 @@ RELOCATED_LIST = 'opt/erhai/share/relocated'
 
 
 def relocate(files, work):
-    """Move Project files out of shared directories; returns the list image/project-links.sh reads."""
+    """Move Project files out of shared directories; returns the list of links image/project-links.sh keeps."""
     moved = {}
-    entries = {}
+    links = {}
     for item in files:
         if item['volume'] != 'Project':
             continue
@@ -65,13 +59,14 @@ def relocate(files, work):
             if item['path'].startswith(old):
                 target = new + item['path'][len(old):]
                 moved['/' + item['path']] = '/' + target
-                # An application bundle is one entry: the bundle directory.
-                parts = 2 if old == 'Applications/' else None
-                head = '/'.join(item['path'].split('/')[:parts])
-                entries[head] = ('link' if link else 'move', new + head[len(old):])
+                if link:
+                    # An application bundle is one entry: the bundle directory.
+                    parts = 2 if old == 'Applications/' else None
+                    head = '/'.join(item['path'].split('/')[:parts])
+                    links[head] = new + head[len(old):]
                 item['path'] = target
                 break
-    if any(any(c in path for c in ' \t\n') for path in entries):
+    if any(any(c in path for c in ' \t\n') for path in links):
         raise ValueError('relocated paths must not contain white space')
     staging = work / 'relocated'
     for index, item in enumerate(files):
@@ -92,8 +87,8 @@ def relocate(files, work):
         item['source'] = str(copy)
     listing = staging / 'list'
     listing.parent.mkdir(parents=True, exist_ok=True)
-    listing.write_text(''.join(f'{kind}\t{old}\t{new}\n' for old, (kind, new) in sorted(entries.items())))
-    files.extend(dict(path=old, link='/' + new, volume='Data') for old, (kind, new) in sorted(entries.items()) if kind == 'link')
+    listing.write_text(''.join(f'{old}\t{new}\n' for old, new in sorted(links.items())))
+    files.extend(dict(path=old, link='/' + new, volume='Data') for old, new in sorted(links.items()))
     return listing
 
 
@@ -112,7 +107,7 @@ def firmware_entries():
         digest = bytes(int(v, 0) for v in values.split(','))
         if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
             raise ValueError(f'GPU firmware differs from the board pin: {src}')
-        yield src, 'System/Library/Firmware/Adreno830/' + name
+        yield src, 'Library/Firmware/Adreno830/' + name
 
 
 def touch_firmware():
@@ -187,7 +182,7 @@ def desktop_recipe(output, recipe, work, development=False):
     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
         add(file, str(file.relative_to(utilities)), mode=mode)
     for src, target in firmware_entries():
-        add(src, target, 'SystemOS')
+        add(src, target)
     add(*touch_firmware())
     add(*video_firmware())
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
@@ -204,7 +199,7 @@ def desktop_recipe(output, recipe, work, development=False):
     add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
-    add(PROJECT / 'image/bringup/erhai-state.sh', 'Library/Scripts/erhai-state.sh', mode=0o755)
+    add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
     add(*display_override(work))
 
     for item in options.get('file', []):
@@ -244,7 +239,7 @@ def _inventory_tools_key():
 
 def _write_root_inventory_from(inventory, dest):
     import trust_gate
-    root_records = [r for r in inventory['records'] if not r['path'].startswith(('/image/Data/', '/image/Project/'))]
+    root_records = [r for r in inventory['records'] if not r['path'].startswith('/image/Project/')]
     trust_gate.write_inventory(dest, dict(root_stat=inventory['root_stat'], root_platform=inventory.get('root_platform', 'linux'),
                                          root_sha256=inventory.get('root_sha256'), records=root_records))
 
@@ -259,10 +254,10 @@ def final_trustcache(work, inputs):
 def _final_trustcache(work, inputs, cache_stage):
     # Sign/stamp before volume assembly. Inventory the final APFS contents,
     # including recipe overlays, instead of guessing a list of staging binaries.
-    # The system volume is most of the scan and rarely changes: an inventory of the same root image file
-    # (device, inode, size, mtime) is reused, whole when the seeds are the same too.
+    # The system disk is most of the scan: an inventory of the same disk file (device, inode, size, mtime) is reused,
+    # whole when the seed and the project image are the same too.
     import trust_gate
-    root, data, project = work / 'root.img', work / 'scratch-data.img', work / 'scratch-project.img'
+    root, data, project = work / 'disk.img', work / 'scratch-disk.img', work / 'scratch-project.img'
     binding = trust_gate.root_binding(root)
     seed_sha = trust_gate.file_sha256(data)
     proj_sha = trust_gate.file_sha256(project)
@@ -276,13 +271,11 @@ def _final_trustcache(work, inputs, cache_stage):
     else:
         pc = runpy.run_path(str(SUPPORT / 'product_cache.py'))
         cache_root = pc['resolve'](inputs)
-        root_sha = json.loads((work / 'root.json').read_text())['image_sha256'] if (work / 'root.json').is_file() else None
-        if sys.platform == 'darwin' and root_sha != binding['root_sha256']:
-            raise ValueError(f'{root} does not match root.json; rebuild the desktop volumes')
+        recorded = root_inputs.recorded(work / root_inputs.STAMP)
+        root_sha = (hashlib.sha256(json.dumps([recorded, (work / 'disk.json').read_text()]).encode()).hexdigest()
+                    if recorded and recorded.get('disk_stat') == root_inputs.disk_stat(root) else None)
 
         def bind_cached(cached, path):
-            if sys.platform == 'darwin' and cached.get('root_sha256') != root_sha:
-                return False
             cached.update(binding)
             trust_gate.write_inventory(path, cached)
             return True
@@ -352,9 +345,9 @@ def _final_trustcache(work, inputs, cache_stage):
 def _recipe_volume_digests(profile_path):
     cfg = tomllib.loads(profile_path.read_text())
     hashes = {}
-    for vol in ('Data', 'SystemOS', 'Project'):
+    for vol in ('Data', 'Project'):
         h = hashlib.sha256()
-        if sys.platform == 'darwin' and vol != 'SystemOS':
+        if sys.platform == 'darwin':
             h.update((PROJECT / 'image/apfs_macos.py').read_bytes())
             h.update((PROJECT / 'image/system-macos.toml').read_bytes())
         if vol == 'Project':
@@ -379,34 +372,36 @@ def _recipe_volume_digests(profile_path):
 
 
 def drop_stale(directory, digests, root_identity):
-    """Remove the volumes whose inputs changed since they were built; the volume build makes them again. The
-    system volume follows root_inputs, the same identity the install bundle carries."""
+    """Remove the volumes whose inputs changed since they were built; the volume build makes them again. The system disk
+    follows root_inputs (the same identity the install bundle carries) and what fills its Data volume."""
     work = directory / 'volumes'
     if not work.is_dir():
         return
-    for volume, names in (('Data', ('data.img', 'scratch-data.img')), ('Project', ('project.img', 'scratch-project.img'))):
+    disk = ('disk.img', 'disk.json', 'scratch-disk.img', root_inputs.STAMP)
+    for volume, names in (('Data', disk), ('Project', ('project.img', 'scratch-project.img'))):
         stamp = directory / f'{volume.lower()}-recipe.sha256'
         if not stamp.is_file() or stamp.read_text() != digests[volume]:
             for stale in names:
                 (work / stale).unlink(missing_ok=True)
     if (root_inputs.recorded(work / root_inputs.STAMP) or {}).get('root_inputs_sha256') != root_identity:
-        for stale in ('systemos.img', 'root.img', 'root.json', root_inputs.STAMP):
+        for stale in disk:
             (work / stale).unlink(missing_ok=True)
 
 
-def build(output, inputs, recipe, size, development=False):
+def build(output, inputs, recipe, size, development=False, cryptex_in_system=False):
     directory = output / 'desktop'
     directory.mkdir(exist_ok=True)
     profile = desktop_recipe(output, recipe, directory, development=development)
     digests = _recipe_volume_digests(profile)
-    root_identity = root_inputs.identity(digests['SystemOS'])
+    root_identity = root_inputs.identity(cryptex_in_system)
     drop_stale(directory, digests, root_identity)
     work = directory / 'volumes'
     volumes = runpy.run_path(str(SUPPORT / 'volumes.py'))
-    volumes['build'](directory, inputs, profile, size, digests=digests, root_identity=root_identity)
+    volumes['build'](directory, inputs, profile, size, digests=digests, root_identity=root_identity,
+                     cryptex_in_system=cryptex_in_system)
     (directory / 'data-recipe.sha256').write_text(digests['Data'])
     (directory / 'project-recipe.sha256').write_text(digests['Project'])
-    # root.img now holds what these inputs make: kept only when they had not changed, built from them otherwise.
+    # disk.img now holds what these inputs make: kept only when they had not changed, built from them otherwise.
     root_inputs.record(work, root_identity)
     final_trustcache(work, inputs)
     return work

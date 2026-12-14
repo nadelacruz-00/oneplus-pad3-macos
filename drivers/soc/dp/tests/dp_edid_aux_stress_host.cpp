@@ -1,6 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../../PianoDpu -I../../PianoUsbHost -I../../PianoDwc3 -I"${dp_stress_tables:=$(mktemp -d)}$(python3 ../../../tooling/dp/dp-phy-tables.py header ../../../data/dp "${dp_stress_tables:?}/DpQmpTables.h")" dp_edid_aux_stress_host.cpp -o /tmp/dp_edid_aux_stress_host && /tmp/dp_edid_aux_stress_host ; dp_stress_rc=$?; rm -f "${dp_stress_tables:?}/DpQmpTables.h"; rmdir "$dp_stress_tables"; exit "$dp_stress_rc"
+// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../../Sm8750Dpu -I../../Sm8750UsbHost -I../../Sm8750Dwc3 -I"${dp_stress_tables:=$(mktemp -d)}$(python3 ../../../tooling/dp/dp-phy-tables.py header ../../../data/dp "${dp_stress_tables:?}/DpQmpTables.h")" dp_edid_aux_stress_host.cpp -o /tmp/dp_edid_aux_stress_host && /tmp/dp_edid_aux_stress_host ; dp_stress_rc=$?; rm -f "${dp_stress_tables:?}/DpQmpTables.h"; rmdir "$dp_stress_tables"; exit "$dp_stress_rc"
 #include "DpHandoffModel.h"
 #include "DpQmpPhy.h"
 

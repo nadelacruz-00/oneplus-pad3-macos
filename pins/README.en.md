@@ -7,22 +7,19 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 
 - [apple.lock.toml](apple.lock.toml)
 - [audio.lock.toml](audio.lock.toml)
-- [camera.lock.toml](camera.lock.toml)
 - [firmware.lock.toml](firmware.lock.toml)
-- [gpu.lock.toml](gpu.lock.toml)
 - [image-tools.lock.toml](image-tools.lock.toml)
 - [installer.lock.toml](installer.lock.toml)
 - [kernel-build.lock.toml](kernel-build.lock.toml)
 - [kernel.lock.toml](kernel.lock.toml)
 - [keyboard.lock.toml](keyboard.lock.toml)
-- [keystore.lock.toml](keystore.lock.toml)
+- [metal2vulkan.lock.toml](metal2vulkan.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
 - [sensors.lock.toml](sensors.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
-- [wifi.lock.toml](wifi.lock.toml)
 
-The builder pinned in kernel-build.lock.toml supplies its own locks for metal2vulkan, Rust and build dependencies. Follow that fixed builder and its lockfiles; do not maintain a second copy of those pins.
+The builder pinned in kernel-build.lock.toml supplies its own locks for the XNU host toolchain and related build dependencies; metal2vulkan and the Rust nightly toolchain are pinned independently in metal2vulkan.lock.toml.
 
 stock-license-status.lock.toml lists every bundled stock member, including the panel brightness XML, with its redistribution status. Unknown permission is not a license grant.
 

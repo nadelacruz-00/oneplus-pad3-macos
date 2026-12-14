@@ -30,6 +30,34 @@ struct AttachState {
     }
 };
 
+// Supply-off attach sensing on the line the cover pulls low, with the sample counts and periods of the Linux driver
+// (oneplus-pogo-keyboard.c POGO_KB_DETECT_*, POGO_KB_RECHECK_*, after the vendor's pogo_keyboard).
+// A connection that failed on our side waits for new evidence: the cover taken off, or a hall change.
+struct AttachSense {
+    enum Event { none, attach, detach };
+    bool recheck = false, blocked = false;
+    unsigned lows = 0, highs = 0;
+    unsigned periodMs() const { return recheck ? 50 : 20; }
+    Event sample(bool low) {
+        if (low) {
+            highs = 0;
+            if (lows < 12) ++lows;
+        } else {
+            lows = 0;
+            if (highs < 20) ++highs;
+            if (highs >= (recheck ? 20u : 3u)) {
+                recheck = blocked = false;
+                return detach;
+            }
+        }
+        return !blocked && lows >= (recheck ? 12u : 6u) ? attach : none;
+    }
+    void reset() { recheck = false; lows = highs = 0; }
+    void poweredOff() { recheck = true; lows = highs = 0; }
+    void failed() { poweredOff(); blocked = true; }
+    void evidence() { blocked = false; }
+};
+
 // Remembers an explicit user touchpad toggle-off (0x3b/0x0c) across cover sleep/wake cycles;
 // cleared on physical disconnect so a newly attached cover defaults to enabled.
 struct TouchpadPolicy {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SM8750 apps SMMU stage-1 bank programming follows PianoWifi/WifiSmmuWindow.h.
+// SM8750 apps SMMU stage-1 bank programming follows Sm8750Wifi/WifiSmmuWindow.h.
 // Stream identity comes from the audio IOMMU groups in the board device tree.
 #include "Hardware.h"
 #include "ErhaiAudioBoard.h"
@@ -7,7 +7,7 @@
 #include <Sm8750SmmuLock.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 namespace erhai {
-using namespace pianowifi::iova;
+using namespace sm8750wifi::iova;
 namespace {
 Mmio mmu;
 IOBufferMemoryDescriptor *pcm, *tables;

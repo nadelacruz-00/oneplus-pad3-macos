@@ -2,12 +2,12 @@
 // Port-state adapter for the SM8750 DisplayPort models; no MMIO or mux writes.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
-#include <PianoAdspContract.h>
+#include <Sm8750AdspContract.h>
 #include "DpPort.h"
 class Sm8750Dp : public IOService {
     OSDeclareDefaultStructors(Sm8750Dp)
     sm8750dp::PortState ports[sm8750dp::kPorts];
-    static void event(void *ctx, const PianoPortEvent *raw) {
+    static void event(void *ctx, const Sm8750PortEvent *raw) {
         auto *self = static_cast<Sm8750Dp *>(ctx);
         auto e = sm8750dp::decodePortEvent(raw->data, raw->length);
         if (!e.valid) return;
@@ -24,8 +24,8 @@ class Sm8750Dp : public IOService {
 public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
-        static const PianoPortClient client = {event};
-        if (piano_port_events(&client, this) < 0) return false;
+        static const Sm8750PortClient client = {event};
+        if (sm8750_port_events(&client, this) < 0) return false;
         retain(); // PortEvents has no unregister API; callback owner is resident.
         registerService();
         return true;

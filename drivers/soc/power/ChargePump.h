@@ -12,8 +12,8 @@ namespace erhaipower {
 struct PumpStatus {
     bool ready = false;            // both pumps, the interrupt and the D+/D- switch are there
     bool responded = false;        // the adapter answered SVOOC during this attachment
-    bool delivering = false;       // handshake done, the pump delivers or is about to
-    bool needsBuckOff = false;     // the curve went out: the buck must be suspended (ICL 0)
+    bool delivering = false;       // SUPERVOOC: handshake done, the pump delivers or is about to; PPS: the engaged pumps carry
+    bool needsBuckOff = false;     // the buck must be suspended (ICL 0): SUPERVOOC from the curve, PPS from the open
     bool buckReady = false;        // a qualifying buck sample was received
     bool blocked = false;          // the connector is too hot: no pump
     bool faulted = false;          // a protection ended the pump path for this attachment
@@ -33,7 +33,7 @@ struct PumpStatus {
     // neither the interrupt nor the D+/D- switch.
     bool ppsReady = false;         // the primary pump is there; without the secondary the session keeps IBUS at 4 A
     uint16_t ppsWantMv = 0, ppsWantMa = 0;   // the request the servo wants written, 0 before it has one
-    bool exhausted = false;        // entering timed out three times with these source capabilities
+    bool exhausted = false;        // with these source capabilities the walk could not reach the pump's window
     uint16_t ppsCellMa = 0;        // the cell row's current; the model limits FCC to twice it
     uint16_t ppsTargetMa = 0;      // the bus current the session aims at; the entry input limit
     uint8_t warm = 0;              // limits::WarmLowered once the session saw the shell proxy above the warm gate in this attachment

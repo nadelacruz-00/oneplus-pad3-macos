@@ -1,5 +1,26 @@
 {
   "name": "NativeUfs",
-  "bundle": "com.unixnu.driver.NativeUfs",
-  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 blu-sharky"
+  "bundle": "org.erhai.driver.NativeUfs",
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 blu-sharky",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/NativeUfs/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "NativeUfsRoot": {
+      "CFBundleIdentifier": "org.erhai.driver.NativeUfs",
+      "IOClass": "NativeUfs",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 1000,
+      "IOMatchCategory": "NativeUfsRoot"
+    }
+  }
 }

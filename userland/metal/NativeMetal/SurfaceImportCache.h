@@ -13,7 +13,7 @@
 // entries (retainCount <= 1) record the timestamp they were first observed orphaned and are
 // reclaimed on command-buffer completion or watchIdleMemory()'s existing 2 s utility timer
 // once orphaned for kSurfaceImportGraceUs (or immediately while memory pressure is raised,
-// on org.unixnu.piano.gpu-reclaim, or when graceUs == 0), bounded by kSurfaceImportMaxOrphanBytes
+// on org.erhai.sm8750.gpu-reclaim, or when graceUs == 0), bounded by kSurfaceImportMaxOrphanBytes
 // and kSurfaceImportMaxOrphanEntries so rapid window-resize churn cannot pin unbounded wired RAM.
 #pragma once
 

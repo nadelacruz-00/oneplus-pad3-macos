@@ -1,0 +1,1209 @@
+From 1b7524922ce2373a5ae9887912dd917872823c40 Mon Sep 17 00:00:00 2001
+From: leozhang <zwj8727@gmail.com>
+Date: Wed, 11 Nov 2026 15:10:01 +0800
+Subject: [PATCH 62/62] k27: sm8750-sleep=1: macOS's system sleep as
+ suspend-to-idle (CPUs parked in PSCI states, wake sources polled)
+
+The stock arm64 sleep cannot run on this platform: ArmCpu's haltCPU spins in WFI on the calling CPU, its initCPU(false)
+panics, this board's arm64_prepare_for_sleep is a WFI loop, and Gunyah's SYSTEM_SUSPEND needs every other vCPU in CPU_OFF,
+which ArmCpu cannot undo. So, as Linux's s2idle on this tablet: IOPMrootDomain takes the drivers down as usual, then
+IOCPUSleepKernel (piano branch) runs the platform actions and sm8750_s2idle_enter():
+
+- parks the other CPUs (a bound kernel thread each: preemption and interrupts off, the virtual timer masked, the sleep
+  state's PSCI vote via k27 0061's chooser), freezes them with a handshake IPI after which they take no interrupt (so
+  nothing runs or stamps a time), and loops on the boot CPU in the deepest state allowed (sm8750-sleep-state, default ret;
+  ss3 only with the LLCC island reserved), its virtual timer the poll clock (sm8750-sleep-poll, 100 ms), reading the wake
+  sources between polls without any driver code: the power key and volume-down (PON INT_RT_STS, SPMI observer), the cover
+  opening (TLMM gpio80), the keyboard's status line (gpio95, latched by its owner), a USB-C attach change (Type-C block),
+  sm8750-sleep-max seconds, or a peripheral SPI (sm8750-sleep-wake selects; default the power key);
+- on wake: waits for the power key's release (ErhaiButtons sees no press), moves mach_absolute_time() back by the time
+  asleep (no sleep in absolute time, as on a Mac) and has clock_wakeup_calendar() add it to the calendar, releases and
+  resyncs the parked CPUs; IOPMrootDomain then wakes the drivers and makes it a full wake (requestUserActive, wake reason
+  "piano.<source>" claimed); an aborted suspend (a CPU that does not park) returns at once.
+- The Gunyah watchdog is armed from entry, pinged by the loop every 5 s and for 240 s after wake (IOPMrootDomain's 180 s
+  wake watchdog panics into it), so a hang resets the tablet (sm8750-sleep-wdt=0 off; erhai-reset-after keeps it).
+- sm8750-sleep=1 overrides the ADT's /defaults sleep-disabled (1 in every native image) at boot completion; without it
+  nothing changes. sm8750-sleep-test=S[,sm8750-sleep-test-count=N]: kIOPMSleepNow S s after boot and after each wake, with
+  sm8750-sleep-max 30 unless given (unattended tests). machdep.sm8750_sleep: counts, last duration and reason, RPMh line;
+  CTLFLAG_KERN, so a kext reads it with kernel_sysctlbyname (sysctl_root answers an in-kernel read of an OID without the
+  flag with EPERM: Sm8750Policy's read before 2026-11-12).
+- RPMh sleep counters logged at entry and wake: whether CX and DDR got anywhere (they need the drivers' votes gone: the
+  contract in UniXNU-piano package/include/Sm8750PowerContract.h).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/2438556c77c90c22c7b76e57eb8b40c44b35f1af/patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch
+
+---
+ bsd/dev/arm64/sysctl.c          |  17 +
+ iokit/Kernel/IOCPU.cpp          |  58 ++
+ iokit/Kernel/IOPMrootDomain.cpp |  48 ++
+ osfmk/arm64/sm8750_pm.c          | 904 ++++++++++++++++++++++++++++++++
+ osfmk/arm64/sm8750_pm.h          |  28 +-
+ osfmk/kern/clock.c              |   9 +
+ 6 files changed, 1061 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 1b1acc3..0069c26 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -152,6 +152,23 @@ SYSCTL_PROC(_machdep, OID_AUTO, sm8750_cpuidle_level,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_sm8750_cpuidle_level, "I",
+     "sm8750-cpuidle: the deepest level in force (0 WFI .. the boot argument's level)");
++
++/* piano (k27 0062): suspend-to-idle, its count, last duration and wake reasons */
++extern size_t sm8750_sleep_format(char *buf, size_t len);
++
++static int
++sysctl_sm8750_sleep SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[512];
++	size_t n = sm8750_sleep_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, sm8750_sleep,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_sm8750_sleep, "A",
++    "sm8750-sleep: suspend-to-idle state and counters");
+ #endif /* defined(XNU_VM_GUEST) */
+ 
+ #if defined(HAS_IPI)
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 278be13..59b30b8 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -253,6 +253,58 @@ OSMetaClassDefineReservedUnused(IOCPU, 7);
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ #if !USE_APPLEARMSMP
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++/*
++ * piano (k27 0062): sm8750-sleep=1. ArmCpu cannot take a CPU down and bring it back (its haltCPU spins in WFI on the calling CPU,
++ * its initCPU(false) panics) and this board's arm64_prepare_for_sleep never returns, so the stock sequence below would hang the
++ * tablet at the first haltCPU. Instead the system sleeps here as suspend-to-idle (osfmk/arm64/sm8750_pm.c): the drivers are down
++ * already (IOPMrootDomain's power tree), the other CPUs are parked in a PSCI idle state, the boot CPU idles until a wake source,
++ * and the same platform actions, trace points and the sleep/wake watchdog bracket it as on a Mac.
++ */
++#include <IOKit/IOPlatformActions.h>
++extern "C" bool sm8750_sleep_enabled(void);
++extern "C" int sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void));
++extern "C" const char *sm8750_s2idle_reason_name(int reason);
++
++static void
++sm8750_quiesce_actions(void)
++{
++	IOCPURunPlatformQuiesceActions();
++}
++
++static void
++sm8750_active_actions(void)
++{
++	IOCPURunPlatformActiveActions();
++}
++
++static void
++sm8750_sleep_kernel(IOPMrootDomain *rootDomain)
++{
++	printf("IOCPUSleepKernel enter (piano: suspend-to-idle)\n");
++	rootDomain->tracePoint( kIOPMTracePointSleepPlatformActions );
++	IOPlatformActionsPreSleep();
++	rootDomain->tracePoint( kIOPMTracePointSleepCPUs );
++
++	thread_t self = current_thread();
++	integer_t old_pri = thread_kern_get_pri(self);
++	thread_kern_set_pri(self, thread_kern_get_kernel_maxpri());
++
++	rootDomain->tracePoint( kIOPMTracePointSleepPlatformDriver );
++	rootDomain->stop_watchdog_timer();
++
++	int reason = sm8750_s2idle_enter(&sm8750_quiesce_actions, &sm8750_active_actions);
++
++	rootDomain->start_watchdog_timer();
++	rootDomain->tracePoint( kIOPMTracePointWakeCPUs );
++	rootDomain->tracePoint( kIOPMTracePointWakePlatformActions );
++	IOPlatformActionsPostResume();
++
++	thread_kern_set_pri(self, old_pri);
++	printf("IOCPUSleepKernel exit (piano: %s)\n", sm8750_s2idle_reason_name(reason));
++}
++#endif /* defined(XNU_VM_GUEST) && defined(__arm64__) */
++
+ void
+ IOCPUSleepKernel(void)
+ {
+@@ -264,6 +316,12 @@ IOCPUSleepKernel(void)
+ 	IOCPU *bootCPU = NULL;
+ 	IOPMrootDomain  *rootDomain = IOService::getPMRootDomain();
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	if (sm8750_sleep_enabled()) {
++		sm8750_sleep_kernel(rootDomain);
++		return;
++	}
++#endif
+ 	printf("IOCPUSleepKernel enter\n");
+ 	sched_override_available_cores_for_sleep();
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b42199..94dd5e8 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -529,6 +529,24 @@ enum {
+ };
+ 
+ static IOPMrootDomain * gRootDomain;
++
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++/* piano (k27 0062): suspend-to-idle (osfmk/arm64/sm8750_pm.c, UniXNU-piano docs/power.md) */
++extern "C" bool sm8750_sleep_enabled(void);
++extern "C" int sm8750_s2idle_last_reason(void);
++extern "C" const char *sm8750_s2idle_reason_name(int reason);
++extern "C" void sm8750_sleep_system_up(void (*request_sleep)(void));
++
++/* sm8750-sleep-test: the timed sleep request, as a "Sleep Now" from a power controller would be */
++static void
++sm8750_request_sleep(void)
++{
++	if (gRootDomain != NULL) {
++		gRootDomain->receivePowerNotification(kIOPMSleepNow);
++	}
++}
++#endif
++
+ static IORootParent *   gPatriarch;
+ static IONotifier *     gSysPowerDownNotifier = NULL;
+ static UInt32           gSleepOrShutdownPending = 0;
+@@ -3393,6 +3411,26 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 		timeSinceReset = ml_get_time_since_reset();
+ 		kdebugTrace(kPMLogSystemWake, 0, (uintptr_t)(timeSinceReset >> 32), (uintptr_t) timeSinceReset);
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		/*
++		 * piano (k27 0062): a suspend-to-idle wake. Every wake source it has is the user's (power key, cover, keyboard, USB-C,
++		 * volume-down) or a test's (sm8750-sleep-max, an interrupt): a full wake, as the dark wake promotion boot-arg does;
++		 * the reason in the wake reason key and claimed as the wake event. An aborted suspend (a CPU did not park) wakes so too.
++		 */
++		bool sm8750_wake = sm8750_sleep_enabled();
++		if (sm8750_wake) {
++			const char *sm8750_reason = sm8750_s2idle_reason_name(sm8750_s2idle_last_reason());
++			char sm8750_name[48];
++			snprintf(sm8750_name, sizeof(sm8750_name), "piano.%s", sm8750_reason);
++			setProperty(kIOPMRootDomainWakeReasonKey, sm8750_name);
++			setProperty("sm8750-wake-reason", sm8750_reason);
++			claimSystemWakeEvent(this, kIOPMWakeEventSource, sm8750_name, NULL);
++			wranglerTickled = true;
++			fullWakeReason = kFullWakeReasonLocalUser;
++			requestUserActive(this, sm8750_name);
++			sm8750_sleep_system_up(&sm8750_request_sleep);
++		} else
++#endif
+ 		if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
+ 			wranglerTickled = true;
+ 			fullWakeReason = kFullWakeReasonLocalUser;
+@@ -8505,7 +8543,17 @@ IOPMrootDomain::dispatchPowerEvent(
+ 					DLOG("Clearing gSleepDisabledFlag due to test_sleep_in_vm boot-arg\n");
+ 					gSleepDisabledFlag = 0;
+ 				}
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++				/* piano (k27 0062): every native ADT says sleep-disabled 1; sm8750-sleep=1 alone makes system sleep possible */
++				if (gSleepDisabledFlag && sm8750_sleep_enabled()) {
++					IOLog("sm8750-sleep: the ADT's sleep-disabled is overridden (sm8750-sleep=1): system sleep is suspend-to-idle\n");
++					gSleepDisabledFlag = 0;
++				}
++#endif
+ 			}
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++			sm8750_sleep_system_up(&sm8750_request_sleep);
++#endif
+ 
+ 			if (lowBatteryCondition || thermalEmergencyState) {
+ 				if (lowBatteryCondition) {
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index c0abfe0..66b34c3 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -650,6 +650,867 @@ sm8750_cpuidle_init(void)
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, sm8750_cpuidle_init);
+ 
++/* ==== k27 0062 begin ==== */
++/*
++ * k27 0062: sm8750-sleep=1, macOS's system sleep as suspend-to-idle (UniXNU-piano docs/power.md §3).
++ *
++ * The platform cannot do the sleep XNU's arm64 path expects (IOCPUSleepKernel: ArmCpu's haltCPU spins in WFI on the caller,
++ * initCPU(false) panics, and this board's arm64_prepare_for_sleep is a WFI loop that only a SoC power cycle would leave), and
++ * Gunyah offers SYSTEM_SUSPEND only with every other vCPU in CPU_OFF, which ArmCpu cannot undo. So, as Linux's s2idle on this
++ * tablet does: after IOPMrootDomain has taken every driver down (setPowerState through the power tree) and IOCPUSleepKernel's
++ * platform actions ran, sm8750_s2idle_enter()
++ *   1. parks the other CPUs: a kernel thread bound to each, preemption off and interrupts masked, its virtual timer masked,
++ *      in the sleep state's PSCI CPU_SUSPEND vote (or WFI) until released; it takes pending IPIs while the others park;
++ *   2. freezes: every parked CPU acknowledges that it takes no more interrupts (a handshake IPI), so nothing else runs and
++ *      nothing stamps a time any more; every polling thread stops (all piano drivers poll; nothing can wake them);
++ *   3. loops on the boot CPU in the same state (the last CPU of all: the deepest domain state allowed), its virtual timer the
++ *      poll clock (sm8750-sleep-poll ms), and reads the wake sources between polls (no driver code runs): the power key and
++ *      volume-down (PMK8550 PON INT_RT_STS through the SPMI observer channel), the cover opening (TLMM gpio80 level), the
++ *      keyboard's status line (TLMM gpio95, latched by its owner), a USB-C attach change (the charger PMIC's Type-C block),
++ *      sm8750-sleep-max seconds, or a peripheral interrupt;
++ *   4. on wake: the power key's release, mach_absolute_time() moved back by the time asleep (it does not count sleep, as on a
++ *      Mac; the calendar is advanced by clock_wakeup_calendar through sm8750_s2idle_take_wake_utc), the others released and
++ *      their timers resynced, and IOPMrootDomain's normal wake (drivers up, a full wake for a user wake source).
++ * The Gunyah watchdog (32 s bite) is armed from entry, pinged by the loop every 5 s, and kept for 240 s after wake: a hang
++ * anywhere in that path resets the tablet instead of leaving it dark (sm8750-sleep-wdt=0 turns this off).
++ *
++ * What this does not do: the RPMh sleep votes. CX collapse and DDR self-refresh need every APPS vote dropped by its driver
++ * before the system state (the RSC replays its sleep set only when the CPU subsystem goes down), and the LLCC island slice
++ * reserved (else the SoC resets); the drivers' side is UniXNU-piano package/include/Sm8750PowerContract.h. The RPMh counters
++ * before and after each suspend say whether CX and DDR got there.
++ */
++#include <kern/sched_prim.h>
++#include <kern/processor.h>
++#include <kern/thread.h>
++#include <kern/timer_queue.h>
++#include <arm/cpu_internal.h>
++#include <arm/commpage/commpage.h>
++
++#define GH_WDT_CONTROL          0x86000005ULL
++#define GH_WDT_PING             0x86000007ULL
++#define GH_WDT_SET_TIME         0x86000008ULL
++
++
++#define ICC_IAR1_EL1            "S3_0_C12_C12_0"
++#define ICC_EOIR1_EL1           "S3_0_C12_C12_1"
++#define ICC_HPPIR1_EL1          "S3_0_C12_C12_2"
++#define SM8750_INTID_VTIMER      27
++#define SM8750_INTID_SPI_IPI     1008       /* ArmCpu's armcpu-spi-ipi: SPI 1008 + core */
++
++#define SPMI_ARB_CORE           0x0C400000ULL
++#define SPMI_ARB_CNFG           0x0C42D000ULL
++#define SPMI_ARB_OBSV           0x0C440000ULL
++#define SM8750_PON_PPID          0x013u
++#define SM8750_PON_RT_STS        0x10
++#define SM8750_TLMM              0x0F100000ULL
++#define SM8750_GPIO_HALL         80
++#define SM8750_GPIO_KBD_STATUS   95
++
++static bool sm8750_sleep_on;
++static uint32_t sm8750_sleep_state = 1;            /* sm8750-sleep-state: the deepest level while suspended (0 WFI .. 3 ss3) */
++static uint32_t sm8750_sleep_poll_ms = 100;        /* sm8750-sleep-poll */
++static uint32_t sm8750_sleep_wake = SM8750_SRC_POWER; /* sm8750-sleep-wake */
++static uint32_t sm8750_sleep_max_s;                /* sm8750-sleep-max: wake after S s (0 never) */
++static uint32_t sm8750_sleep_wdt = 1;              /* sm8750-sleep-wdt */
++static uint32_t sm8750_sleep_test_s, sm8750_sleep_test_count = 1;
++static bool sm8750_sleep_reset_after;              /* erhai-reset-after (k27 0056) owns the watchdog */
++
++static volatile uint32_t *sm8750_spmi_core, *sm8750_spmi_cnfg, *sm8750_spmi_obsv;
++static uint32_t sm8750_spmi_count;
++static int sm8750_pon_apid = -1, sm8750_typec_apid = -1;
++static volatile uint32_t *erhai_hall, *sm8750_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
++static bool sm8750_sleep_hw_ready;
++
++static thread_t sm8750_park_thread[MAX_CPUS];
++static uint32_t sm8750_park_want;                  /* the CPUs that park for this suspend */
++static _Atomic uint32_t sm8750_parked;             /* the CPUs parked now */
++static _Atomic uint32_t sm8750_frozen_ack;         /* the parked CPUs that take no more interrupts */
++static _Atomic uint32_t sm8750_park_gen;
++static volatile uint32_t sm8750_park_release;
++static volatile uint32_t sm8750_park_frozen;
++static int sm8750_park_level;
++static uint64_t sm8750_park_windows[MAX_CPUS], sm8750_park_swallowed[MAX_CPUS];
++
++static uint32_t sm8750_sleep_count, sm8750_sleep_aborts, sm8750_sleep_last_irq = 1023;
++static int sm8750_sleep_last_reason;
++static uint64_t sm8750_sleep_last_ms, sm8750_sleep_total_ms, sm8750_sleep_last_polls, sm8750_sleep_last_spurious,
++    sm8750_sleep_last_ipis;
++static uint64_t sm8750_sleep_reasons[10];
++static uint64_t sm8750_slept_abs;                  /* for the calendar at wake */
++static bool sm8750_slept_pending;
++static bool sm8750_wdt_on;
++static uint64_t sm8750_wdt_until;
++static thread_call_t sm8750_wdt_call, sm8750_test_call;
++static void (*sm8750_sleep_request)(void);
++static uint32_t sm8750_sleep_tests;
++
++_Static_assert(SM8750_WAKE_POWER_KEY == SM8750_PM_WAKE_POWER_KEY && SM8750_WAKE_LID == SM8750_PM_WAKE_LID &&
++    SM8750_WAKE_USB == SM8750_PM_WAKE_USB && SM8750_WAKE_VOLUME_DOWN == SM8750_PM_WAKE_VOLUME_DOWN &&
++    SM8750_WAKE_KEYBOARD == SM8750_PM_WAKE_KEYBOARD, "sm8750_pm.h and sm8750_pm_policy.h name the wake reasons alike");
++
++static const char *const sm8750_wake_names[] = {
++	"none", "aborted", "power-key", "lid", "usb", "volume-down", "timer", "irq", "keyboard",
++};
++
++const char *
++sm8750_s2idle_reason_name(int reason)
++{
++	if (reason < 0 || reason >= (int)(sizeof(sm8750_wake_names) / sizeof(sm8750_wake_names[0]))) {
++		return "unknown";
++	}
++	return sm8750_wake_names[reason];
++}
++
++bool
++sm8750_sleep_enabled(void)
++{
++	return sm8750_sleep_on;
++}
++
++int
++sm8750_s2idle_last_reason(void)
++{
++	return sm8750_sleep_last_reason;
++}
++
++/* ---- the wake sources: SPMI observer reads (as k27 0057/0060) and TLMM levels; read only ---- */
++
++static bool
++sm8750_spmi_done(volatile uint32_t *status, int spins)
++{
++	for (int i = 0; i < spins; i++) {
++		uint32_t st = status[0];
++		if (st & 1) {
++			return (st & 0xe) == 0;
++		}
++	}
++	return false;
++}
++
++static int
++sm8750_spmi_read(int apid, uint8_t reg, uint8_t *value, unsigned n)
++{
++	if (apid < 0 || sm8750_spmi_obsv == NULL || n == 0 || n > 8) {
++		return -1;
++	}
++	volatile uint32_t *ch = sm8750_spmi_obsv + (0x20 >> 2) * (uint32_t)apid;
++	/* A command another reader (ErhaiButtons, Sm8750Power) had in flight when its thread stopped finishes first. */
++	(void)sm8750_spmi_done(&ch[2], 2000);
++	ch[0] = (1u << 27) | ((uint32_t)reg << 4) | (n - 1);
++	if (!sm8750_spmi_done(&ch[2], 100000)) {
++		return -1;
++	}
++	uint32_t lo = ch[6], hi = n > 4 ? ch[7] : 0;
++	for (unsigned b = 0; b < n; b++) {
++		value[b] = (uint8_t)((b < 4 ? lo : hi) >> (8 * (b & 3)));
++	}
++	return 0;
++}
++
++/* The APID of a PPID; one owned by EE 0 wins (observer reads need no ownership). */
++static int
++sm8750_spmi_apid(uint32_t ppid)
++{
++	int found = -1;
++	uint32_t owner = 8;
++	for (uint32_t i = 0; i < sm8750_spmi_count; i++) {
++		uint32_t map = sm8750_spmi_core[(0x2000 >> 2) + i];
++		if (map == 0 || ((map >> 8) & 0xfff) != ppid) {
++			continue;
++		}
++		uint32_t o = sm8750_spmi_cnfg[i] & 7;
++		if (found < 0 || (o == 0 && owner != 0)) {
++			found = (int)i;
++			owner = o;
++		}
++	}
++	return found;
++}
++
++/* The charger PMIC's Type-C block (UniXNU-piano package/Sm8750Power/ChargerPmic.h): SID 7, the lowest TYPE 0x02 block with
++ * SUBTYPE 0x7f, 0xa8 or 0xba is the charger, Type-C is 0x600 above it (0x900 for SUBTYPE 0xba..0xc4); +0x0b bit 0 attached. */
++static int
++sm8750_typec_find(void)
++{
++	bool have = false;
++	uint16_t best = 0;
++	uint8_t subtype = 0;
++	for (uint32_t i = 0; i < sm8750_spmi_count; i++) {
++		uint32_t map = sm8750_spmi_core[(0x2000 >> 2) + i];
++		uint32_t ppid = (map >> 8) & 0xfff;
++		if (map == 0 || (ppid >> 8) != 7) {
++			continue;
++		}
++		uint16_t address = (uint16_t)((ppid & 0xff) << 8);
++		if (have && address >= best) {
++			continue;
++		}
++		uint8_t kind[2] = { 0, 0 };
++		if (sm8750_spmi_read((int)i, 4, kind, 2) != 0 || !sm8750_pm_charger_kind(kind[0], kind[1])) {
++			continue;
++		}
++		best = address;
++		subtype = kind[1];
++		have = true;
++	}
++	if (!have) {
++		return -1;
++	}
++	uint16_t typec = sm8750_pm_typec_address(best, subtype);
++	return sm8750_spmi_apid((7u << 8) | (typec >> 8));
++}
++
++static void
++sm8750_sleep_hw_setup(void)
++{
++	if (sm8750_sleep_hw_ready) {
++		return;
++	}
++	sm8750_sleep_hw_ready = true;
++	sm8750_spmi_core = (volatile uint32_t *)ml_io_map(SPMI_ARB_CORE, 0x3000);
++	sm8750_spmi_cnfg = (volatile uint32_t *)ml_io_map(SPMI_ARB_CNFG, 0x1000);
++	sm8750_spmi_obsv = (volatile uint32_t *)ml_io_map(SPMI_ARB_OBSV, 0x20 * 1024);
++	if (sm8750_spmi_core != NULL && sm8750_spmi_cnfg != NULL && sm8750_spmi_obsv != NULL) {
++		uint32_t version = sm8750_spmi_core[0], count = sm8750_spmi_core[1] & 0x7ff;
++		if ((version >> 28) == 7 && count != 0 && count <= 1024) {
++			sm8750_spmi_count = count;
++			sm8750_pon_apid = sm8750_spmi_apid(SM8750_PON_PPID);
++			if (sm8750_sleep_wake & SM8750_SRC_USB) {
++				sm8750_typec_apid = sm8750_typec_find();
++			}
++		} else {
++			printf("sm8750-sleep: SPMI arbiter version %#x, %u APIDs: not v7, no power key wake\n", version, count);
++		}
++	}
++	erhai_hall = (volatile uint32_t *)ml_io_map(SM8750_TLMM + SM8750_GPIO_HALL * 0x1000ULL, 0x1000);
++	sm8750_kbd_status = (volatile uint32_t *)ml_io_map(SM8750_TLMM + SM8750_GPIO_KBD_STATUS * 0x1000ULL, 0x1000);
++	printf("sm8750-sleep: wake sources: power key and volume-down PON APID %d, cover gpio80 IO %#x, keyboard gpio95 INTR_CFG %#x, "
++	    "Type-C APID %d\n", sm8750_pon_apid, erhai_hall ? erhai_hall[1] : 0, sm8750_kbd_status ? sm8750_kbd_status[2] : 0,
++	    sm8750_typec_apid);
++}
++
++/* What the sources read before the suspend (thread context, interrupts on): an edge from there wakes. */
++static void
++sm8750_wake_baseline(struct sm8750_pm_wake *b)
++{
++	uint8_t pon = 0, misc = 0;
++	bool pon_ok = sm8750_pon_apid >= 0 && sm8750_spmi_read(sm8750_pon_apid, SM8750_PON_RT_STS, &pon, 1) == 0;
++	bool usb_ok = sm8750_typec_apid >= 0 && sm8750_spmi_read(sm8750_typec_apid, 0x0b, &misc, 1) == 0;
++	sm8750_pm_wake_arm(b, sm8750_sleep_wake, pon_ok, pon, erhai_hall != NULL, erhai_hall ? erhai_hall[1] : 0,
++	    sm8750_kbd_status != NULL, sm8750_kbd_status ? sm8750_kbd_status[2] : 0, sm8750_kbd_status ? sm8750_kbd_status[3] : 0,
++	    usb_ok, misc);
++}
++
++/* One look at the armed sources, interrupts masked (only those are read): a SM8750_WAKE_* reason, or 0. */
++static int
++sm8750_wake_poll(struct sm8750_pm_wake *b)
++{
++	uint8_t pon = 0, misc = 0;
++	bool pon_ok = (b->src & (SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN)) &&
++	    sm8750_spmi_read(sm8750_pon_apid, SM8750_PON_RT_STS, &pon, 1) == 0;
++	bool usb_ok = (b->src & SM8750_SRC_USB) && sm8750_spmi_read(sm8750_typec_apid, 0x0b, &misc, 1) == 0;
++	return sm8750_pm_wake_check(b, pon_ok, pon, (b->src & SM8750_SRC_LID) ? erhai_hall[1] : 0,
++	    (b->src & SM8750_SRC_KEYBOARD) ? sm8750_kbd_status[3] : 0, usb_ok, misc);
++}
++
++/* ---- the Gunyah watchdog across the suspend (SMCCC vendor-hypervisor calls, as k27 0056) ---- */
++
++static void
++sm8750_wdt_arm(void)
++{
++	if (sm8750_wdt_on) {
++		return;
++	}
++	if (sm8750_sleep_reset_after) {
++		sm8750_wdt_on = true;   /* k27 0056 armed it at boot and pings it from a thread call, which does not run while frozen */
++		return;
++	}
++	if (!sm8750_sleep_wdt) {
++		return;
++	}
++	if ((int64_t)sm8750_pm_call(GH_WDT_SET_TIME, 30000, 32000, 0) == 0 && (int64_t)sm8750_pm_call(GH_WDT_CONTROL, 3, 0, 0) == 0) {
++		sm8750_wdt_on = true;
++	}
++}
++
++static inline void
++sm8750_wdt_ping(void)
++{
++	if (sm8750_wdt_on) {
++		(void)sm8750_pm_call(GH_WDT_PING, 0, 0, 0);
++	}
++}
++
++/* After a wake: pinged every 10 s for 240 s, then off again unless erhai-reset-after keeps it (and pings it itself). */
++static void
++sm8750_wdt_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	sm8750_wdt_ping();
++	if (mach_absolute_time() < sm8750_wdt_until) {
++		uint64_t deadline;
++		clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(sm8750_wdt_call, deadline);
++		return;
++	}
++	if (sm8750_wdt_on && !sm8750_sleep_reset_after) {
++		(void)sm8750_pm_call(GH_WDT_CONTROL, 2, 0, 0);
++		sm8750_wdt_on = false;
++		printf("sm8750-sleep: the wake went through: the Gunyah watchdog is off again\n");
++	}
++}
++
++static void
++sm8750_wdt_window(void)
++{
++	if (!sm8750_wdt_on) {
++		return;
++	}
++	clock_interval_to_deadline(240, NSEC_PER_SEC, &sm8750_wdt_until);   /* past IOPMrootDomain's 180 s wake watchdog panic */
++	sm8750_wdt_tick(NULL, NULL);
++}
++
++/* ---- the park ---- */
++
++/* A long masked or non-preemptible stretch is the point here: no scheduler-hygiene timeout for it (DEVELOPMENT kernels). */
++static inline void
++sm8750_masked_forget(void)
++{
++#if SCHED_HYGIENE_DEBUG
++	ml_spin_debug_clear_self();
++#endif
++}
++
++/* An interrupt taken by hand while frozen (an IPI sent before the freeze): acknowledged and ended, XNU's signal bits stay set
++ * and are handled after the release. Returns the INTID, 1023 when nothing was pending. */
++static uint32_t
++sm8750_swallow_pending(void)
++{
++	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_IAR1_EL1) & 0xffffff);
++	if (id < 1020) {
++		__builtin_arm_wsr64(ICC_EOIR1_EL1, id);
++		__builtin_arm_isb(ISB_SY);
++	}
++	return id;
++}
++
++static void
++sm8750_park_here(int cpu)
++{
++	if (sm8750_park_release) {
++		return;
++	}
++	cpu_data_t *cdp = getCpuDatap();
++	struct sm8750_idle_cpu *pc = &sm8750_idle[cpu];
++	if (!pc->ready) {
++		sm8750_idle_cpu_setup(cdp, pc);
++	}
++	bool swallowed = false;
++	disable_preemption();
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | CNTV_CTL_EL0_IMASKED);   /* this CPU's timer cannot wake it */
++	__builtin_arm_isb(ISB_SY);
++	os_atomic_or(&sm8750_parked, 1u << cpu, release);
++	for (;;) {
++		if (sm8750_park_release) {
++			break;
++		}
++		const bool frozen = sm8750_park_frozen != 0;
++		if (frozen) {
++			os_atomic_or(&sm8750_frozen_ack, 1u << cpu, release);   /* from here on no XNU code runs on this CPU */
++		}
++		uint32_t param = 0;
++		int level = sm8750_idle_pick(pc, cpu, sm8750_park_level, mach_absolute_time(), UINT64_MAX, &param);
++		(void)sm8750_idle_do(cdp, pc, level, param, sm8750_counter(), false);
++		if (sm8750_park_release) {
++			break;
++		}
++		if (__builtin_arm_rsr64("ISR_EL1") != 0) {
++			if (!frozen) {
++				/* An IPI (the peripherals' SPIs go to the boot CPU) from a CPU that is not parked yet: taken here, with the
++				 * timer still masked and preemption off, so a sender waiting for it is not held up. */
++				sm8750_park_windows[cpu]++;
++				sm8750_masked_forget();
++				ml_set_interrupts_enabled(TRUE);
++				ml_set_interrupts_enabled(FALSE);
++			} else if (sm8750_swallow_pending() < 1020) {
++				sm8750_park_swallowed[cpu]++;
++				swallowed = true;
++			}
++		}
++	}
++	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
++	__builtin_arm_isb(ISB_SY);
++	timer_resync_deadlines();
++	ClearIdlePop(FALSE);                       /* the decrementer from this CPU's deadlines, after the timebase moved */
++	os_atomic_andnot(&sm8750_parked, 1u << cpu, release);
++	sm8750_masked_forget();
++	abandon_preemption_disable_measurement();
++	ml_set_interrupts_enabled(istate);
++	enable_preemption();
++	if (swallowed) {
++		(void)cpu_signal(cdp, SIGPnop, NULL, NULL);   /* the signals of the IPIs taken by hand */
++	}
++}
++
++__attribute__((noreturn))
++static void
++sm8750_park_main(void *arg, wait_result_t wr __unused)
++{
++	int cpu = (int)(uintptr_t)arg;
++	uint32_t seen = 0;
++	thread_bind(cpu_to_processor(cpu));
++	thread_block(THREAD_CONTINUE_NULL);
++	for (;;) {
++		assert_wait((event_t)&sm8750_park_gen, THREAD_UNINT);
++		if (os_atomic_load(&sm8750_park_gen, acquire) != seen) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		} else {
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++		uint32_t gen = os_atomic_load(&sm8750_park_gen, acquire);
++		if (gen == seen) {
++			continue;
++		}
++		seen = gen;
++		if ((sm8750_park_want & (1u << cpu)) != 0 && cpu_number() == cpu) {
++			sm8750_park_here(cpu);
++		}
++	}
++}
++
++static void
++sm8750_park_setup(void)
++{
++	int boot = ml_get_boot_cpu_number();
++	int max = ml_get_max_cpu_number();
++	for (int cpu = 0; cpu <= max && cpu < MAX_CPUS; cpu++) {
++		if (cpu == boot || sm8750_park_thread[cpu] != THREAD_NULL || cpu_datap(cpu) == NULL) {
++			continue;
++		}
++		thread_t t = THREAD_NULL;
++		if (kernel_thread_start_priority(sm8750_park_main, (void *)(uintptr_t)cpu, MAXPRI_KERNEL, &t) == KERN_SUCCESS) {
++			thread_set_thread_name(t, "sm8750-sleep-park");
++			sm8750_park_thread[cpu] = t;
++		}
++	}
++}
++
++static void
++sm8750_park_signal(uint32_t mask)
++{
++	__builtin_arm_dsb(DSB_ISH);
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		if (mask & (1u << cpu)) {
++			(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);
++		}
++	}
++}
++
++/* ---- the boot CPU's loop ---- */
++
++static uint32_t
++sm8750_sleep_level(void)
++{
++	uint32_t level = sm8750_sleep_state < SM8750_IDLE_LEVELS ? sm8750_sleep_state : SM8750_IDLE_LEVELS - 1;
++	if (level == 3 && !sm8750_llcc_island_ok()) {
++		level = 2;
++	}
++	if (level > 0 && sm8750_psci_suspend_features < 0) {
++		level = 0;
++	}
++	return level;
++}
++
++/* Arm the virtual timer TICKS from now (counter ticks), unmasked: CPU_SUSPEND or WFI returns when it fires. */
++static inline void
++sm8750_timer_in(uint64_t ticks)
++{
++	__builtin_arm_wsr64("CNTV_TVAL_EL0", ticks);
++	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE);
++	__builtin_arm_isb(ISB_SY);
++}
++
++static inline bool
++sm8750_intid_ipi(uint32_t id)
++{
++	return id < 16 || (id >= SM8750_INTID_SPI_IPI && id < SM8750_INTID_SPI_IPI + 8);
++}
++
++/* The pending interrupt after a wake from the state (the highest one, ICC_HPPIR1): the poll timer is acknowledged and quietened
++ * here (XNU never sees it) and an IPI acknowledged (its signal bits wait for the release); a peripheral's SPI (every SPI goes
++ * to the boot CPU) is left pending, so its driver's handler takes it after the wake. 1023: none. */
++static uint32_t
++sm8750_take_pending(bool *ipi)
++{
++	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_HPPIR1_EL1) & 0xffffff);
++	if (id >= 1020 || (id != SM8750_INTID_VTIMER && !sm8750_intid_ipi(id))) {
++		return id;
++	}
++	id = (uint32_t)(__builtin_arm_rsr64(ICC_IAR1_EL1) & 0xffffff);
++	if (id >= 1020) {
++		return id;
++	}
++	if (id == SM8750_INTID_VTIMER) {
++		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
++		__builtin_arm_isb(ISB_SY);
++	}
++	__builtin_arm_wsr64(ICC_EOIR1_EL1, id);
++	__builtin_arm_isb(ISB_SY);
++	if (sm8750_intid_ipi(id)) {
++		*ipi = true;
++	}
++	/* (an SPI that overtook the timer between the two reads is acknowledged here: a level line asserts again) */
++	return id;
++}
++
++static int
++sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cpu *pc, int level, uint64_t start, bool *ipi)
++{
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	const uint64_t poll = frq / 1000 * sm8750_sleep_poll_ms;
++	const uint64_t limit = (uint64_t)sm8750_sleep_max_s * frq;
++	uint64_t poll_abs = 0;
++	nanoseconds_to_absolutetime((uint64_t)sm8750_sleep_poll_ms * NSEC_PER_MSEC, &poll_abs);
++	uint64_t pinged = start;
++	sm8750_sleep_last_polls = sm8750_sleep_last_spurious = sm8750_sleep_last_ipis = 0;
++	for (;;) {
++		int r = sm8750_wake_poll(b);
++		if (r != 0) {
++			return r;
++		}
++		uint64_t now = sm8750_counter();
++		if (limit != 0 && now - start >= limit) {
++			return SM8750_WAKE_TIMER;
++		}
++		if (now - pinged >= 5 * frq) {
++			sm8750_wdt_ping();
++			pinged = now;
++		}
++		sm8750_timer_in(poll);
++		uint32_t param = 0;
++		uint64_t abs = mach_absolute_time();
++		int l = sm8750_idle_pick(pc, cdp->cpu_number, level, abs, abs + poll_abs, &param);
++		(void)sm8750_idle_do(cdp, pc, l, param, sm8750_counter(), false);
++		uint32_t id = sm8750_take_pending(ipi);
++		if (id == SM8750_INTID_VTIMER) {
++			sm8750_sleep_last_polls++;
++		} else if (id >= 1020) {
++			sm8750_sleep_last_spurious++;
++		} else if (sm8750_intid_ipi(id)) {
++			sm8750_sleep_last_ipis++;
++		} else {
++			sm8750_sleep_last_irq = id;
++			return SM8750_WAKE_IRQ;
++		}
++	}
++}
++
++/* After a power key wake: until the key is up (at most 3 s), so that ErhaiButtons sees no press and macOS no sleep request. */
++static void
++sm8750_wait_power_release(bool *ipi)
++{
++	const uint64_t step = __builtin_arm_rsr64("CNTFRQ_EL0") / 50;   /* 20 ms */
++	for (int i = 0; i < 150; i++) {
++		uint8_t pon = 0;
++		if (sm8750_spmi_read(sm8750_pon_apid, SM8750_PON_RT_STS, &pon, 1) != 0 || (pon & SM8750_PON_KPDPWR) == 0) {
++			return;
++		}
++		sm8750_timer_in(step);
++		__builtin_arm_dsb(DSB_SY);
++		__builtin_arm_wfi();
++		(void)sm8750_take_pending(ipi);
++	}
++}
++
++static void
++sm8750_rpmh_log(const char *when, uint32_t n)
++{
++	char line[200];
++	sm8750_rpmh_line(line, sizeof(line));
++	printf("sm8750-sleep: suspend %u %s: RPMh sleep %s\n", n, when, line);
++}
++
++int
++sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
++{
++	if (!sm8750_sleep_on) {
++		return SM8750_WAKE_ABORTED;
++	}
++	sm8750_sleep_hw_setup();
++	sm8750_park_setup();
++	processor_t prev = thread_bind(master_processor);
++	thread_block(THREAD_CONTINUE_NULL);
++	const int boot = cpu_number();
++	const uint32_t n = ++sm8750_sleep_count;
++	const int level = (int)sm8750_sleep_level();
++	struct sm8750_pm_wake base;
++	sm8750_wake_baseline(&base);
++	printf("sm8750-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
++	    sm8750_idle_e[level].name, base.src & SM8750_SRC_POWER ? " power-key" : "", base.src & SM8750_SRC_LID ? " cover-open" : "",
++	    base.src & SM8750_SRC_KEYBOARD ? " keyboard" : "", base.src & SM8750_SRC_USB ? " usb" : "",
++	    base.src & SM8750_SRC_VOLUME_DOWN ? " volume-down" : "", sm8750_sleep_max_s ? " timer" : "", sm8750_sleep_poll_ms,
++	    sm8750_sleep_wdt ? "armed (32 s bite)" : "off");
++	if (sm8750_sleep_max_s) {
++		printf("sm8750-sleep: automatic wake after %u s (sm8750-sleep-max)\n", sm8750_sleep_max_s);
++	}
++	sm8750_rpmh_log("entry", n);
++	sm8750_wdt_arm();
++
++	/* 1. park the others */
++	uint32_t want = 0;
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		if (cpu != boot && sm8750_park_thread[cpu] != THREAD_NULL && cpu_to_processor(cpu) != PROCESSOR_NULL &&
++		    cpu_to_processor(cpu)->state != PROCESSOR_OFF_LINE) {
++			want |= 1u << cpu;
++		}
++	}
++	sm8750_park_release = 0;
++	sm8750_park_frozen = 0;
++	sm8750_park_level = level;
++	sm8750_park_want = want;
++	os_atomic_store(&sm8750_parked, 0, relaxed);
++	os_atomic_store(&sm8750_frozen_ack, 0, relaxed);
++	os_atomic_inc(&sm8750_park_gen, release);
++	thread_wakeup((event_t)&sm8750_park_gen);
++	const char *abort_why = NULL;
++	uint32_t missing = 0;
++	uint64_t deadline;
++	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
++	while ((os_atomic_load(&sm8750_parked, acquire) & want) != want) {
++		if (mach_absolute_time() > deadline) {
++			missing = want & ~os_atomic_load(&sm8750_parked, acquire);
++			abort_why = "did not park within 1 s";
++			break;
++		}
++		delay(50);
++	}
++
++	/* 2. freeze: interrupts off here, and every parked CPU acknowledges that it takes none either */
++	disable_preemption();
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	if (abort_why == NULL) {
++		sm8750_park_frozen = 1;
++		sm8750_park_signal(want);
++		for (uint64_t until = sm8750_counter() + frq / 10; (os_atomic_load(&sm8750_frozen_ack, acquire) & want) != want;) {
++			if (sm8750_counter() > until) {
++				missing = want & ~os_atomic_load(&sm8750_frozen_ack, acquire);
++				abort_why = "did not stop taking interrupts within 100 ms";
++				break;
++			}
++		}
++	}
++	if (abort_why != NULL) {
++		sm8750_park_frozen = 0;
++		sm8750_park_release = 1;
++		sm8750_park_signal(want);
++		sm8750_masked_forget();
++		abandon_preemption_disable_measurement();
++		ml_set_interrupts_enabled(istate);
++		enable_preemption();
++		for (int i = 0; i < 10000 && os_atomic_load(&sm8750_parked, acquire) != 0; i++) {
++			delay(100);
++		}
++		sm8750_sleep_aborts++;
++		sm8750_sleep_last_reason = SM8750_WAKE_ABORTED;
++		sm8750_sleep_reasons[SM8750_WAKE_ABORTED]++;
++		printf("sm8750-sleep: suspend %u aborted: CPUs %#x %s\n", n, missing, abort_why);
++		thread_bind(prev);
++		thread_block(THREAD_CONTINUE_NULL);
++		sm8750_wdt_window();
++		return SM8750_WAKE_ABORTED;
++	}
++	if (quiesce != NULL) {
++		quiesce();
++	}
++	cpu_data_t *cdp = getCpuDatap();
++	struct sm8750_idle_cpu *pc = &sm8750_idle[boot];
++	if (!pc->ready) {
++		sm8750_idle_cpu_setup(cdp, pc);
++	}
++	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	const uint64_t abs0 = mach_absolute_time();
++	const uint64_t cnt0 = sm8750_counter();
++
++	/* 3. the loop */
++	bool ipi = false;
++	int reason = sm8750_s2idle_loop(&base, cdp, pc, level, cnt0, &ipi);
++	const uint64_t cnt1 = sm8750_counter();
++	if (reason == SM8750_WAKE_POWER_KEY) {
++		sm8750_wait_power_release(&ipi);
++	}
++
++	/* 4. back */
++	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
++	__builtin_arm_isb(ISB_SY);
++	sm8750_slept_abs = mach_absolute_time() - abs0;
++	rtclock_base_abstime = abs0 - ml_get_hwclock();             /* mach_absolute_time() resumes where it stopped */
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *c = cpu_datap(cpu);
++		if (c != NULL) {
++			c->cpu_base_timebase = rtclock_base_abstime;
++		}
++	}
++	commpage_update_timebase();
++	sm8750_slept_pending = true;
++	if (active != NULL) {
++		active();
++	}
++	sm8750_park_frozen = 0;
++	sm8750_park_release = 1;
++	sm8750_park_signal(want);
++	uint32_t stuck = 0;
++	for (uint64_t until = sm8750_counter() + frq / 2; os_atomic_load(&sm8750_parked, acquire) != 0;) {
++		if (sm8750_counter() > until) {
++			stuck = os_atomic_load(&sm8750_parked, acquire);
++			break;
++		}
++	}
++	timer_resync_deadlines();
++	ClearIdlePop(FALSE);
++	sm8750_masked_forget();
++	abandon_preemption_disable_measurement();
++	ml_set_interrupts_enabled(istate);
++	enable_preemption();
++	if (ipi) {
++		(void)cpu_signal(cdp, SIGPnop, NULL, NULL);   /* the signals of the IPIs the loop took by hand */
++	}
++	thread_bind(prev);
++	thread_block(THREAD_CONTINUE_NULL);
++
++	const uint64_t ms = (cnt1 - cnt0) * 1000 / frq;
++	sm8750_sleep_last_ms = ms;
++	sm8750_sleep_total_ms += ms;
++	sm8750_sleep_last_reason = reason;
++	sm8750_sleep_reasons[reason]++;
++	if (reason == SM8750_WAKE_IRQ) {
++		printf("sm8750-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious\n", n,
++		    ms / 1000, ms % 1000, sm8750_sleep_last_irq, sm8750_sleep_last_polls, sm8750_sleep_last_ipis, sm8750_sleep_last_spurious);
++	} else {
++		printf("sm8750-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious\n", n, ms / 1000,
++		    ms % 1000, sm8750_s2idle_reason_name(reason), sm8750_sleep_last_polls, sm8750_sleep_last_ipis, sm8750_sleep_last_spurious);
++	}
++	sm8750_rpmh_log("wake", n);
++	if (stuck != 0) {
++		panic("sm8750-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
++	}
++	sm8750_wdt_window();
++	return reason;
++}
++
++bool
++sm8750_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs)
++{
++	if (!sm8750_slept_pending) {
++		return false;
++	}
++	sm8750_slept_pending = false;
++	clock_sec_t s = 0;
++	clock_usec_t us = 0;
++	clock_get_calendar_microtime(&s, &us);      /* the calendar as mach_absolute_time() has it, sleep not counted */
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(sm8750_slept_abs, &ns);
++	sm8750_pm_add_slept(s, us, ns, secs, usecs);
++	return true;
++}
++
++static void
++sm8750_test_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	sm8750_sleep_tests++;
++	printf("sm8750-sleep: test sleep %u of %u (sm8750-sleep-test): asking IOPMrootDomain to sleep now\n", sm8750_sleep_tests,
++	    sm8750_sleep_test_count);
++	if (sm8750_sleep_request != NULL) {
++		sm8750_sleep_request();
++	}
++}
++
++void
++sm8750_sleep_system_up(void (*request_sleep)(void))
++{
++	if (!sm8750_sleep_on) {
++		return;
++	}
++	sm8750_sleep_request = request_sleep;
++	sm8750_park_setup();
++	if (sm8750_sleep_test_s == 0 || sm8750_sleep_tests >= sm8750_sleep_test_count) {
++		return;
++	}
++	if (sm8750_test_call == NULL) {
++		sm8750_test_call = thread_call_allocate_with_options(sm8750_test_tick, NULL, THREAD_CALL_PRIORITY_KERNEL,
++		    THREAD_CALL_OPTIONS_ONCE);
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(sm8750_sleep_test_s, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(sm8750_test_call, deadline);
++	printf("sm8750-sleep: test sleep %u of %u in %u s\n", sm8750_sleep_tests + 1, sm8750_sleep_test_count, sm8750_sleep_test_s);
++}
++
++size_t
++sm8750_sleep_format(char *buf, size_t len)
++{
++	size_t n = (size_t)snprintf(buf, len, "%s; state %u, poll %u ms, wake mask %#x, max %u s; suspends %u (aborted %u), "
++	    "last %llu ms by %s, total %llu ms; wakes:", sm8750_sleep_on ? "on" : "off", sm8750_sleep_state, sm8750_sleep_poll_ms,
++	    sm8750_sleep_wake, sm8750_sleep_max_s, sm8750_sleep_count, sm8750_sleep_aborts, sm8750_sleep_last_ms,
++	    sm8750_s2idle_reason_name(sm8750_sleep_last_reason), sm8750_sleep_total_ms);
++	for (int r = 2; r < (int)(sizeof(sm8750_wake_names) / sizeof(sm8750_wake_names[0])) && n < len; r++) {
++		n += (size_t)snprintf(buf + n, len - n, " %s %llu", sm8750_wake_names[r], sm8750_sleep_reasons[r]);
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "; LLCC island %s; rpmh ", sm8750_llcc_island < 0 ? "not read" :
++		    sm8750_llcc_island ? "reserved" : "not reserved");
++	}
++	if (n < len) {
++		n += sm8750_rpmh_line(buf + n, len - n);
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "\n");
++	}
++	return n < len ? n : len - 1;
++}
++
++static void
++sm8750_sleep_init(void)
++{
++	uint32_t on = 0, reset_after = 0;
++	if (!PE_parse_boot_argn("sm8750-sleep", &on, sizeof(on)) || on != 1) {
++		return;
++	}
++	if (ml_psci_conduit != SM8750_CONDUIT_SMC) {
++		printf("sm8750-sleep: PSCI is not through SMC (ADT /psci): native only, system sleep stays off\n");
++		return;
++	}
++	PE_parse_boot_argn("sm8750-sleep-state", &sm8750_sleep_state, sizeof(sm8750_sleep_state));
++	PE_parse_boot_argn("sm8750-sleep-poll", &sm8750_sleep_poll_ms, sizeof(sm8750_sleep_poll_ms));
++	PE_parse_boot_argn("sm8750-sleep-wake", &sm8750_sleep_wake, sizeof(sm8750_sleep_wake));
++	PE_parse_boot_argn("sm8750-sleep-max", &sm8750_sleep_max_s, sizeof(sm8750_sleep_max_s));
++	PE_parse_boot_argn("sm8750-sleep-wdt", &sm8750_sleep_wdt, sizeof(sm8750_sleep_wdt));
++	PE_parse_boot_argn("sm8750-sleep-test", &sm8750_sleep_test_s, sizeof(sm8750_sleep_test_s));
++	PE_parse_boot_argn("sm8750-sleep-test-count", &sm8750_sleep_test_count, sizeof(sm8750_sleep_test_count));
++	sm8750_sleep_reset_after = PE_parse_boot_argn("erhai-reset-after", &reset_after, sizeof(reset_after)) && reset_after != 0;
++	if (sm8750_sleep_poll_ms < 20) {
++		sm8750_sleep_poll_ms = 20;
++	} else if (sm8750_sleep_poll_ms > 1000) {
++		sm8750_sleep_poll_ms = 1000;
++	}
++	if (sm8750_sleep_test_s != 0 && sm8750_sleep_max_s == 0) {
++		sm8750_sleep_max_s = 30;                   /* an unattended test always comes back */
++	}
++	sm8750_pm_probe();
++	const uint32_t level = sm8750_sleep_level();
++	sm8750_pm_domains_setup((int)level);
++	sm8750_wdt_call = thread_call_allocate_with_options(sm8750_wdt_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
++	    THREAD_CALL_OPTIONS_ONCE);
++	sm8750_sleep_on = true;
++	printf("sm8750-sleep: system sleep is suspend-to-idle: CPUs down to %s while suspended (%s), wake mask %#x (1 power key, "
++	    "2 cover open, 4 usb, 8 volume-down, 16 keyboard), poll %u ms%s\n", sm8750_idle_e[level].name,
++	    sm8750_osi ? "OS-initiated" : "platform-coordinated", sm8750_sleep_wake, sm8750_sleep_poll_ms,
++	    sm8750_sleep_test_s ? ", test sleeps (sm8750-sleep-test)" : "");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, sm8750_sleep_init);
++/* ==== k27 0062 end ==== */
++
+ #else /* !defined(XNU_VM_GUEST) */
+ 
+ size_t
+@@ -681,4 +1542,47 @@ sm8750_cpuidle_latency_release(int handle __unused)
+ {
+ }
+ 
++/* ==== k27 0062 stubs begin ==== */
++size_t
++sm8750_sleep_format(char *buf, size_t len)
++{
++	return (size_t)snprintf(buf, len, "not built\n");
++}
++
++bool
++sm8750_sleep_enabled(void)
++{
++	return false;
++}
++
++int
++sm8750_s2idle_enter(void (*quiesce)(void) __unused, void (*active)(void) __unused)
++{
++	return SM8750_WAKE_ABORTED;
++}
++
++const char *
++sm8750_s2idle_reason_name(int reason __unused)
++{
++	return "none";
++}
++
++int
++sm8750_s2idle_last_reason(void)
++{
++	return SM8750_WAKE_NONE;
++}
++
++bool
++sm8750_s2idle_take_wake_utc(unsigned long *secs __unused, unsigned int *usecs __unused)
++{
++	return false;
++}
++
++void
++sm8750_sleep_system_up(void (*request_sleep)(void) __unused)
++{
++}
++/* ==== k27 0062 stubs end ==== */
++
+ #endif /* defined(XNU_VM_GUEST) */
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index 0e7f830..dd64d13 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -1,7 +1,7 @@
+ /*
+- * piano (k27 0061): CPU idle through PSCI CPU_SUSPEND, for the native k27 on the Xiaomi Pad 8 Pro (SM8750, EL1 under Gunyah).
+- * UniXNU-piano docs/power.md has the design, the facts it rests on and the test plan; nothing here runs unless sm8750-cpuidle
+- * (or sm8750-pm-probe) is set.
++ * piano (k27 0061, 0062): CPU idle through PSCI CPU_SUSPEND, and system sleep as suspend-to-idle, for the native k27 on the
++ * Xiaomi Pad 8 Pro (SM8750, EL1 under Gunyah). UniXNU-piano docs/power.md has the design, the facts it rests on and the test
++ * plan; nothing here runs unless sm8750-cpuidle, sm8750-sleep (or sm8750-pm-probe) is set.
+  */
+ #ifndef _ARM64_SM8750_PM_H_
+ #define _ARM64_SM8750_PM_H_
+@@ -33,6 +33,28 @@ int sm8750_cpuidle_set_level(int level);
+  */
+ int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
+ void sm8750_cpuidle_latency_release(int handle);
++
++/* k27 0062: sm8750-sleep=1. machdep.sm8750_sleep (string). */
++size_t sm8750_sleep_format(char *buf, size_t len);
++bool sm8750_sleep_enabled(void);
++/* IOCPUSleepKernel's suspend-to-idle; QUIESCE/ACTIVE are the kQueueQuiesce/kQueueActive platform actions. A SM8750_WAKE_*. */
++int sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void));
++const char *sm8750_s2idle_reason_name(int reason);
++int sm8750_s2idle_last_reason(void);
++/* clock_wakeup_calendar: the wall time at wake (the calendar plus the time suspended), once after each suspend. */
++bool sm8750_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs);
++/* IOPMrootDomain, once boot completed and after every wake: the park threads, sm8750-sleep-test's next request. */
++void sm8750_sleep_system_up(void (*request_sleep)(void));
+ __END_DECLS
+ 
++#define SM8750_WAKE_NONE         0
++#define SM8750_WAKE_ABORTED      1   /* a CPU did not park within 1 s: nothing was suspended */
++#define SM8750_WAKE_POWER_KEY    2
++#define SM8750_WAKE_LID          3   /* the cover opened (hall gpio80 high) */
++#define SM8750_WAKE_USB          4   /* a USB-C attach or detach */
++#define SM8750_WAKE_VOLUME_DOWN  5
++#define SM8750_WAKE_TIMER        6   /* sm8750-sleep-max */
++#define SM8750_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
++#define SM8750_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by ErhaiKeyboard) */
++
+ #endif /* _ARM64_SM8750_PM_H_ */
+diff --git a/osfmk/kern/clock.c b/osfmk/kern/clock.c
+index 119f8ba..e25f108 100644
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -1294,6 +1294,15 @@ clock_wakeup_calendar_legacy(void)
+ 		/*
+ 		 * Get UTC time and corresponding sys time
+ 		 */
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		/*
++		 * piano (k27 0062): after a suspend-to-idle the time asleep is known exactly (the architected counter runs through it,
++		 * mach_absolute_time() was moved back by it): the calendar plus that, rather than the platform's RTC, which answers 0
++		 * without sm8750-rtc (k27 0060) and has a 1 s resolution with it.
++		 */
++		extern bool sm8750_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs);
++		if (!sm8750_s2idle_take_wake_utc(&wake_sec, &wake_usec))
++#endif
+ 		PEGetUTCTimeOfDay(&wake_sec, &wake_usec);
+ 		wake_abs = mach_absolute_time();
+ 		absolutetime_to_microtime(wake_abs, &wake_sys_sec, &wake_sys_usec);
+-- 
+2.55.0
+

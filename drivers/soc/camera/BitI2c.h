@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// package/PianoKeyboard/BitI2c.h of this repository (UPSTREAM has its sha256) with the namespace, the include guard and this comment
-// changed, the code unchanged: PianoKeyboard is not modified, so Sm8750Camera carries its own copy (as ErhaiBacklight and ErhaiAudio
-// do), for the front sensor's bus (gpio4/gpio5) and the rear sensor's when sm8750-camera-rear-bus=1 (gpio115/gpio116).
+// package/ErhaiKeyboard/BitI2c.h of this repository (UPSTREAM has its sha256) with the namespace, the include guard and this comment
+// changed, the code unchanged: ErhaiKeyboard is not modified, so Sm8750Camera carries its own copy (as ErhaiBacklight and ErhaiAudio
+// do), for the front sensor's bus (gpio4/gpio5) and the rear sensor's when its bus is the software one (gpio115/gpio116).
 // I2C master in software on two TLMM pins, open drain: a line is driven low or released to its pull-up, never driven high. Register
 // writes and register reads (write the register, repeated START, read N bytes), clock stretching honoured. Generalised from
-// package/PianoPower/Gauge.h's I2cBus (same repository, BSD-2-Clause-Patent; run on piano at ~80 kHz) with a configurable half-bit
+// package/Sm8750Power/Gauge.h's I2cBus (same repository, BSD-2-Clause-Patent; run on piano at ~80 kHz) with a configurable half-bit
 // time. No QUP serial engine is used: its clocks, firmware and DFS tables are not ours to set up.
 #ifndef SM8750_CAMERA_BIT_I2C_H
 #define SM8750_CAMERA_BIT_I2C_H

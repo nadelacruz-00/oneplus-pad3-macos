@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 06:15:40 +0800
+Subject: [PATCH] arm64: withdraw boot-chain and unused HLOS BCMs in the sleep
+ set
+
+RPMh keeps a DRV's last vote. The boot chain's last transfers on APPS
+DRV-2 leave bus votes standing (the AMC clears CMD_ENABLE when a transfer
+completes and keeps ADDR/DATA), and the sleep/wake cache only knew the
+BCMs this kernel had written, so those votes stayed in force with the
+CPUs down and kept the NoCs, and with them CX and DDR, awake. Linux
+never carries such a vote into sleep: icc_sync_state re-aggregates every
+HLOS BCM and bcm-voter keeps the SLEEP bucket at 0.
+
+Read every command of the ACTIVE TCSes once before the first transfer
+and take each non-keepalive BCM word as that BCM's awake value with 0
+asleep, so the SLEEP set drops it and the WAKE set puts it back. Seed
+the remaining HLOS BCMs of Linux sm8750.c as 0 asleep before anyone
+names their awake value, as an unused BCM is in Linux. The boot chain's
+SLEEP TCS words are no longer adopted for BCMs and SM8750 ARCs (Linux
+rpmh_flush writes only its own cache). Two boot lines name what was
+taken over.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index d8bb95c..fc3c1a8 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -295,6 +295,8 @@ sm8750_tcs_wr32_sync(uint32_t off, uint32_t val)
+ 	}
+ }
+ 
++static void sm8750_rpmh_emit_printf(void *ctx, const char *line);
++
+ static void
+ sm8750_rpmh_ensure_init(void)
+ {
+@@ -330,6 +332,16 @@ sm8750_rpmh_ensure_init(void)
+ 	if (sm8750_rsc_drv2 != NULL) {
+ 		for (uint32_t t = 0; t < SM8750_RPMH_TOTAL_TCS; t++) {
+ 			uint32_t en = sm8750_rsc_rd32(sm8750_tcs_off(t, SM8750_RSC_TCS_CMD_ENABLE));
++			if (t < SM8750_RPMH_ACTIVE_TCS_CNT) {
++				/* The boot chain's completed transfers: CMD_ENABLE is cleared, its bus votes stand. */
++				for (uint32_t c = 0; c < sm8750_rpmh_ncpt; c++) {
++					uint32_t a = sm8750_rsc_rd32(sm8750_tcs_cmd_off(t, c, SM8750_RSC_TCS_CMD_ADDR));
++					uint32_t d = sm8750_rsc_rd32(sm8750_tcs_cmd_off(t, c, SM8750_RSC_TCS_CMD_DATA));
++					if (sm8750_rpmh_seed_boot_word(&sm8750_rpmh_cache, a, d)) {
++						en &= ~(1u << c);
++					}
++				}
++			}
+ 			if (en == 0u) {
+ 				continue;
+ 			}
+@@ -356,6 +368,7 @@ sm8750_rpmh_ensure_init(void)
+ 	 */
+ 	sm8750_rpmh_preserve_mmcx_sleep(&sm8750_rpmh_cache);
+ 	printf("sm8750-rpmh: mmcx.lvl preserved across sleep (display pipeline state)\n");
++	sm8750_rpmh_emit_boot_votes(&sm8750_rpmh_cache, sm8750_rpmh_emit_printf, NULL);
+ 	os_atomic_store(&sm8750_rpmh_init_state, 2u, release);
+ }
+ 
+diff --git a/osfmk/arm64/sm8750_rpmh.h b/osfmk/arm64/sm8750_rpmh.h
+index a168830..2ee24dc 100644
+--- a/osfmk/arm64/sm8750_rpmh.h
++++ b/osfmk/arm64/sm8750_rpmh.h
+@@ -179,6 +179,8 @@ struct sm8750_rpmh_cache_entry {
+ 	bool     keepalive;
+ 	bool     is_adsp_proxy;
+ 	bool     arc_withdraw; /* true for SM8750 SLV_ARC entries */
++	bool     bcm_withdraw; /* an HLOS BCM of Linux sm8750.c: 0 asleep, awake value possibly unknown */
++	bool     boot_word;    /* the awake value is the boot chain's word left in an ACTIVE TCS */
+ };
+ 
+ struct sm8750_rpmh_name {
+@@ -247,6 +249,26 @@ sm8750_rpmh_is_keepalive_bcm_name(const uint8_t id[8])
+ 	return false;
+ }
+ 
++/*
++ * The BCMs the HLOS DRV votes on SM8750 (Linux drivers/interconnect/qcom/sm8750.c, every qcom_icc_bcm).
++ * Linux's icc_sync_state leaves each at what its consumers ask, 0 without one, and its SLEEP bucket at 0
++ * unless a path is tagged ALWAYS; so none of them keeps a vote the boot chain left once the CPUs are down.
++ */
++static inline bool
++sm8750_rpmh_is_hlos_bcm_name(const uint8_t id[8])
++{
++	static const char *const bcms[] = {
++		"ACV", "CE0", "CN0", "CN1", "CO0", "LP0", "MC0", "MM0", "MM1", "QUP0",
++		"QUP1", "QUP2", "SH0", "SH1", "SN0", "SN2", "SN3", "SN4", "UBW0",
++	};
++	for (uint32_t i = 0; i < (uint32_t)(sizeof(bcms) / sizeof(bcms[0])); i++) {
++		if (sm8750_rpmh_name_eq8(id, bcms[i])) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static inline bool
+ sm8750_rpmh_is_sm8750_arc_name(const uint8_t id[8], bool *is_adsp_proxy)
+ {
+@@ -763,6 +785,8 @@ sm8750_rpmh_cache_get_or_add(struct sm8750_rpmh_cache *c, uint32_t addr, uint8_t s
+ 	}
+ 	e->is_adsp_proxy = false;
+ 	e->arc_withdraw = false;
++	e->bcm_withdraw = false;
++	e->boot_word = false;
+ 	return e;
+ }
+ 
+@@ -875,6 +899,15 @@ sm8750_rpmh_seed_from_cmddb(struct sm8750_rpmh_cache *c, const void *blob, size_t
+ 						e->sleep_val = SM8750_BCM_TCS_CMD(0u, 0u, 0u, 0u);
+ 						c->dirty = true;
+ 					}
++				} else if (sm8750_rpmh_is_hlos_bcm_name(ent_id)) {
++					/* 0 in the SLEEP set even before a driver or the boot chain's word names its awake value. */
++					struct sm8750_rpmh_cache_entry *e =
++					    sm8750_rpmh_cache_get_or_add(c, ent_addr, SM8750_CMD_DB_SLV_BCM);
++					if (e != NULL) {
++						e->bcm_withdraw = true;
++						e->sleep_val = SM8750_BCM_TCS_CMD(0u, 0u, 0u, 0u);
++						c->dirty = true;
++					}
+ 				}
+ 			} else if (slv_id == SM8750_CMD_DB_SLV_ARC) {
+ 				if (sm8750_rpmh_name_eq8(ent_id, "mmcx.lvl")) {
+@@ -897,6 +930,31 @@ sm8750_rpmh_seed_from_cmddb(struct sm8750_rpmh_cache *c, const void *blob, size_t
+ 	return true;
+ }
+ 
++/*
++ * A word the boot chain left in an ACTIVE TCS, read before this kernel's first transfer. The AMC clears
++ * CMD_ENABLE when a transfer completes but keeps ADDR/DATA, and RPMh keeps the DRV's last vote, so a bus
++ * vote seen here is still in force. Read in TCS then command order, a later word replaces an earlier one.
++ * A non-keepalive BCM's word becomes its awake value and its SLEEP value is 0 (Linux's icc_sync_state
++ * leaves no boot vote in the SLEEP bucket); ARC and VRM words are left to sm8750_rpmh_seed_tcs_slot.
++ * Returns true when the word was taken.
++ */
++static inline bool
++sm8750_rpmh_seed_boot_word(struct sm8750_rpmh_cache *c, uint32_t addr, uint32_t data)
++{
++	if (addr == 0u || sm8750_rpmh_find_bcm_meta(c, addr) == NULL) {
++		return false;
++	}
++	struct sm8750_rpmh_cache_entry *e = sm8750_rpmh_cache_get_or_add(c, addr, SM8750_CMD_DB_SLV_BCM);
++	if (e == NULL || e->keepalive) {
++		return false; /* Keepalives stay WAKE=1, SLEEP=0 per sm8750.c / bcm-voter.c */
++	}
++	e->wake_val = data & ~SM8750_BCM_COMMIT_BIT;
++	e->sleep_val = SM8750_BCM_TCS_CMD(0u, 0u, 0u, 0u);
++	e->boot_word = true;
++	c->dirty = true;
++	return true;
++}
++
+ /* Record an existing TCS slot vote discovered at UEFI boot handoff. */
+ static inline void
+ sm8750_rpmh_seed_tcs_slot(struct sm8750_rpmh_cache *c, uint32_t state, uint32_t addr, uint32_t data)
+@@ -911,6 +969,9 @@ sm8750_rpmh_seed_tcs_slot(struct sm8750_rpmh_cache *c, uint32_t state, uint32_t ad
+ 	if (e->keepalive) {
+ 		return; /* Keepalives stay WAKE=1, SLEEP=0 per sm8750.c / bcm-voter.c */
+ 	}
++	if (state == SM8750_RPMH_STATE_SLEEP && (e->slv_id == SM8750_CMD_DB_SLV_BCM || e->arc_withdraw)) {
++		return; /* The boot chain's SLEEP set is not carried over: BCMs and SM8750 ARCs sleep at 0 (Linux rpmh_flush). */
++	}
+ 	if (e->slv_id == SM8750_CMD_DB_SLV_BCM && !e->keepalive && state != SM8750_RPMH_STATE_SLEEP) {
+ 		e->wake_val = data & ~SM8750_BCM_COMMIT_BIT;
+ 		if (e->sleep_val == UINT32_MAX) {
+@@ -955,7 +1016,7 @@ sm8750_rpmh_cache_update(struct sm8750_rpmh_cache *c, uint32_t state, uint32_t add
+ 		}
+ 	}
+ 	if (e->sleep_val != old_s || e->wake_val != old_w) {
+-		if (e->sleep_val != UINT32_MAX && (e->wake_val != UINT32_MAX || e->arc_withdraw)) {
++		if (e->sleep_val != UINT32_MAX && (e->wake_val != UINT32_MAX || e->arc_withdraw || e->bcm_withdraw)) {
+ 			c->dirty = true;
+ 		}
+ 	}
+@@ -988,7 +1049,7 @@ sm8750_rpmh_entry_emit_sleep(const struct sm8750_rpmh_cache *c, const struct piano
+ 		*emit_wake = true;
+ 		return true;
+ 	}
+-	if (e->arc_withdraw) {
++	if (e->arc_withdraw || e->bcm_withdraw) {
+ 		*emit_wake = false;
+ 		return true;
+ 	}
+@@ -1521,6 +1582,55 @@ sm8750_disp_rsc_format_snap(const struct sm8750_rpmh_cache *c, const struct piano_
+ 	sm8750_rpmh_emit_tcs_group(c, n, "disp-rsc-slots", snap->slots, snap->slot_count, emit, ctx);
+ }
+ 
++/*
++ * Two boot lines naming what the SLEEP set takes over from the boot chain: the bus votes it left in DRV-2
++ * (0 asleep, its word again after the wake) and the HLOS BCMs nobody named an awake value for (0 asleep and,
++ * until a driver votes, still 0 after the wake, as Linux's icc_sync_state leaves an unused BCM).
++ */
++static inline void
++sm8750_rpmh_emit_boot_votes(const struct sm8750_rpmh_cache *c, sm8750_rpmh_line_emit_fn emit, void *ctx)
++{
++	if (c == NULL || emit == NULL) {
++		return;
++	}
++	for (uint32_t pass = 0u; pass < 2u; pass++) {
++		uint32_t total = 0u;
++		for (uint32_t i = 0u; i < c->count; i++) {
++			const struct sm8750_rpmh_cache_entry *e = &c->entries[i];
++			total += pass == 0u ? (e->boot_word ? 1u : 0u) : (e->bcm_withdraw && e->wake_val == UINT32_MAX ? 1u : 0u);
++		}
++		char head[96];
++		size_t p = sm8750_rpmh_append_str(head, sizeof(head), 0u,
++		    pass == 0u ? "sm8750-rpmh: boot bus votes in DRV-2 (" : "sm8750-rpmh: HLOS BCMs with no vote yet (");
++		p = sm8750_rpmh_append_u32(head, sizeof(head), p, total);
++		(void)sm8750_rpmh_append_str(head, sizeof(head), p,
++		    pass == 0u ? ", 0 asleep, back at the wake): " : ", 0 asleep and after the wake): ");
++		struct sm8750_line_packer packer;
++		sm8750_line_packer_init_fixed(&packer, head, emit, ctx);
++		if (total == 0u) {
++			sm8750_line_packer_add(&packer, "none", NULL);
++		}
++		for (uint32_t i = 0u; i < c->count; i++) {
++			const struct sm8750_rpmh_cache_entry *e = &c->entries[i];
++			char item[56];
++			if (pass == 0u && e->boot_word) {
++				sm8750_rpmh_format_cmd(c, e->addr, e->wake_val, item, sizeof(item));
++			} else if (pass == 1u && e->bcm_withdraw && e->wake_val == UINT32_MAX) {
++				char name[24];
++				sm8750_rpmh_decode_addr(c, e->addr, name, sizeof(name));
++				size_t q = sm8750_rpmh_append_str(item, sizeof(item), 0u, name);
++				q = sm8750_rpmh_append_str(item, sizeof(item), q, "(");
++				q = sm8750_rpmh_append_hex(item, sizeof(item), q, e->addr);
++				(void)sm8750_rpmh_append_str(item, sizeof(item), q, ")");
++			} else {
++				continue;
++			}
++			sm8750_line_packer_add(&packer, item, ", ");
++		}
++		sm8750_line_packer_finish(&packer);
++	}
++}
++
+ static inline void
+ sm8750_rpmh_preserve_mmcx_sleep(struct sm8750_rpmh_cache *c)
+ {

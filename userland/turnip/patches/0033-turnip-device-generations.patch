@@ -167,7 +167,7 @@ index 2f693d4..e7402b9 100644
     fprintf(stderr, "NativeAdreno BO cache: of BOs up to 1 MiB %llu allocations, %llu reused, %llu KiB cached now, %llu evicted\n",
             (unsigned long long)st->small_lookups, (unsigned long long)st->small_hits, (unsigned long long)(retire->small_bytes >> 10),
             (unsigned long long)st->small_evictions);
-@@ -1792,12 +1840,16 @@ static VkResult
+@@ -1789,12 +1837,16 @@ static VkResult
  darwin_device_init(struct tu_device *dev)
  {
     dev->fd = -1;
@@ -182,15 +182,15 @@ index 2f693d4..e7402b9 100644
 +   VkResult taken = dw_take_connection(dev->physical_device->instance);
 +   if (taken != VK_SUCCESS)
 +      return taken;
-+   /* The faults the connection counted before this device: only a later one loses it, as msm_device_init reads MSM_PARAM_FAULTS
-+    * for its own context. A device that started from zero on a connection that had faulted was lost at its first status check. */
++   /* The context losses the connection counted before this device (the kernel counts nothing else there, page faults and recovered
++    * hangs included): only a later one loses it, as msm_device_init reads MSM_PARAM_FAULTS for its own context. */
 +   NativeAdrenoAbiStatus status = {};
 +   if (dw_call(NativeAdrenoMethodGetStatus, NULL, 0, &status, sizeof(status)) == KERN_SUCCESS)
 +      dev->fault_count = status.faults;
     /* This connection may sit in another slot than the probe's, with another GPU window (the probe's slot still going away, another
      * process opening in between): the kernel refuses every BoMap outside the window GetDeviceInfo just gave this connection
      * (BadArgument), so the device's addresses come from that window, not the probe's. The VA heap is seeded at the first allocation. */
-@@ -1822,12 +1874,12 @@ darwin_device_init(struct tu_device *dev)
+@@ -1819,12 +1871,12 @@ darwin_device_init(struct tu_device *dev)
     struct darwin_retire_state *retire = (struct darwin_retire_state *)
        vk_zalloc(&dev->vk.alloc, sizeof(*retire), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
     if (!retire) {
@@ -205,7 +205,7 @@ index 2f693d4..e7402b9 100644
        return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
     }
     dev->darwin_retire = retire;
-@@ -1873,6 +1925,27 @@ darwin_trim_stop(struct darwin_retire_state *retire)
+@@ -1870,6 +1922,27 @@ darwin_trim_stop(struct darwin_retire_state *retire)
     retire->trim_timer = NULL;
  }
  
@@ -233,7 +233,7 @@ index 2f693d4..e7402b9 100644
  static void
  darwin_device_finish(struct tu_device *dev)
  {
-@@ -1883,8 +1956,14 @@ darwin_device_finish(struct tu_device *dev)
+@@ -1880,8 +1953,14 @@ darwin_device_finish(struct tu_device *dev)
           dispatch_release(retire->trim_queue);
        retire->trim_queue = NULL;
     }
@@ -250,7 +250,7 @@ index 2f693d4..e7402b9 100644
     if (retire) {
        /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
         * Never return ranges here: they are either gone or about to be destroyed. */
-@@ -1894,9 +1973,8 @@ darwin_device_finish(struct tu_device *dev)
+@@ -1891,9 +1970,8 @@ darwin_device_finish(struct tu_device *dev)
                     retire->count, (unsigned long long)retire->pressure_waits);
        if (retire->cache_stats.lookups)
           darwin_cache_log(retire);
@@ -262,7 +262,7 @@ index 2f693d4..e7402b9 100644
        pthread_mutex_destroy(&retire->lock);
        free(retire->entries);
        free(retire->cache);
-@@ -2007,7 +2085,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2004,7 +2082,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
        return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "I can't KHR_display");
     }
  
@@ -273,7 +273,7 @@ index 2f693d4..e7402b9 100644
     if (result != VK_SUCCESS) {
        if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
           mesa_loge("NativeAdreno: could not open the kernel client (%d)", result);
-@@ -2017,7 +2097,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2014,7 +2094,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
     struct tu_physical_device *device = (struct tu_physical_device *)
        vk_zalloc(&instance->vk.alloc, sizeof(*device), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
     if (!device) {
@@ -282,7 +282,7 @@ index 2f693d4..e7402b9 100644
        return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
     }
  
-@@ -2079,7 +2159,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2076,7 +2156,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
  
     result = tu_physical_device_init(device, instance);
     /* The enumeration probe only needed the facts; the device takes the slot again in device_init. */

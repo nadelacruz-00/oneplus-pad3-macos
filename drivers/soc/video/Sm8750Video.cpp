@@ -11,13 +11,13 @@
 //                  stream-match groups and the banks in use. Nothing is written: every MMIO access is a load (VideoSurvey.h has no
 //                  store), and the two registers whose access acts (A2HSOFTINTCLR, IC_SOFTINT) are never loaded.
 //   sm8750-video=2  V1: the survey, then the core powered on and off at its lowest operating point (VideoPower.h, VideoRpmh.h):
-//                  MXC/MMCX and BCM MM1 by RPMh under PianoA830's DRV-2 lock, GCC's video branches, VIDEO_CC's PLL0 at 720 MHz,
+//                  MXC/MMCX and BCM MM1 by RPMh under Sm8750Gpu's DRV-2 lock, GCC's video branches, VIDEO_CC's PLL0 at 720 MHz,
 //                  the controller then the codec GDSC and clocks at 240 MHz, the readout with the gate open, off in Linux's order;
 //                  sm8750-video-cycles=N times (default 1; the test plan's 20), sm8750-video-hold-ms=MS powered (default 50)
 //   sm8750-video=3  V2: + the firmware (VideoFirmware.h): vpu35_4v.mbn read from the mounted project image via kernel VFS
 //                  (/Library/Firmware/Sm8750Video/vpu35_4v.mbn, checked against the pinned size and SHA-256), PAS 9
 //                  init_image / mem_setup / segments / auth_and_reset and MP_VIDEO_VAR under one hold of the kernel-wide
-//                  secure-call lock (package/include/PianoScmLock.h), then PAS shutdown before the power-off
+//                  secure-call lock (package/include/Sm8750ScmLock.h), then PAS shutdown before the power-off
 //   sm8750-video=4  V3: + the streams' own SMMU bank and the UC region (VideoSmmu.h), the boot words and the HFI handshake
 //                  (VideoHfi.h: SYS_INIT, IMAGE_VERSION, the version string), the collapse sm8750-video-idle-ms (1500) after the
 //                  last activity with the firmware kept, sm8750-video-resumes=N collapse/resume cycles, sm8750-video-unload=1 to end
@@ -46,24 +46,25 @@
 #include <sys/errno.h>
 #include <sys/vnode.h>
 #include <stdarg.h>
-#define PIANO_SCM_LOCK_KERNEL 1
-#include <PianoPowerContract.h>
-#include <PianoScmLock.h>
+#define SM8750_SCM_LOCK_KERNEL 1
+#include <Sm8750PowerContract.h>
+#include <Sm8750ScmLock.h>
 #include <Sm8750SmmuLock.h>
 extern "C" {
 #include "Sm8750Scm.h"
-// PianoA830's DRV-2 owner word (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h, "DRV-2 lock"): one 32-bit word, 0 =
-// free, else the holder's tag. PianoA830 is listed before Sm8750Video in configs/k27-native-kexts.txt and named as a library in
-// Sm8750Video.json, so the KC linker resolves it (and sm8750_scm_owner, PianoScmLock.h) to A830's single copy.
+// Sm8750Gpu's DRV-2 owner word (package/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.h, "DRV-2 lock"): one 32-bit word, 0 =
+// free, else the holder's tag. Sm8750Gpu is listed before Sm8750Video in configs/k27-native-kexts.txt and named as a library in
+// Sm8750Video.json, so the KC linker resolves it (and sm8750_scm_owner, Sm8750ScmLock.h) to A830's single copy.
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // The shared multimedia votes (package/include/Sm8750MmVotes.h): MXC, MMCX and MM1 reference-counted with Sm8750Camera; the words are
-// PianoA830's too (board/PianoA830.cpp).
-extern volatile uint32_t piano_mm_votes_owner;
-extern volatile uint32_t piano_mm_votes[32];
+// Sm8750Gpu's too (board/Sm8750Gpu.cpp).
+extern volatile uint32_t sm8750_mm_votes_owner;
+extern volatile uint32_t sm8750_mm_votes[32];
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_video_stage = 0;
 }
 #include "VideoBringup.h"
+#include "VideoIrq.h"
 #include "VideoEncSession.h"
 #include "VideoNativeState.h"
 #include "vt/Sm8750VideoNative.h"
@@ -72,7 +73,7 @@ volatile int32_t sm8750_video_stage = 0;
 extern "C" boolean_t pmap_valid_address(uint64_t);
 extern "C" unsigned long gPhysBase, gPhysSize;
 extern "C" proc_t kernproc;
-// Resolve ArmCpu SPI exports as direct kernel imports (same pattern as PianoA830 irq-platform.patch).
+// Resolve ArmCpu SPI exports as direct kernel imports (same pattern as Sm8750Gpu irq-platform.patch).
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router);
 extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
@@ -144,7 +145,7 @@ void stage(int32_t value, const char *what)
   note("%s %d: %s", value < 0 ? "FAILED at stage" : "stage", value < 0 ? -value : value, what);
 }
 
-// Explicit ldr/str, as PianoDpu, PianoAudio and PianoWifi do: every store comes from a general register, never wzr (Qualcomm's
+// Explicit ldr/str, as Sm8750Dpu, Sm8750Audio and Sm8750Wifi do: every store comes from a general register, never wzr (Qualcomm's
 // trapped SMMU registers need that). Level 1 calls only load(); store() is reached only from VideoBringup.h (levels 2-4).
 inline uint32_t rd32(uintptr_t a)
 {
@@ -163,7 +164,7 @@ uint64_t nowUs()
 }
 
 // ------------------------------------------------------------------------------------------------ MMIO pages, mapped on demand
-// PianoDpu's scheme: a page is mapped (device memory, uncached) the first time one of its words is accessed. The survey touches at
+// Sm8750Dpu's scheme: a page is mapped (device memory, uncached) the first time one of its words is accessed. The survey touches at
 // most 20 pages; levels 2-4 add VIDEO_CC's 0x9000 page, the core's AON page, DRV-2's two TCS pages and, while V3's plan looks for a
 // free bank from the top, one page per bank it reads (a page that cannot be mapped reads as all ones: "in use", never taken).
 struct Page {
@@ -311,7 +312,7 @@ void summarize(const Clocks &c, const Core &r, const SmmuSurvey &m, char *out, s
 }
 
 // ------------------------------------------------------------------------------------------------------ the secure world (V2, V3)
-// Sm8750Scm (MIT, a copy of PianoPower's): its own request mutex, and the kernel-wide secure-call lock around every yielding request
+// Sm8750Scm (MIT, a copy of Sm8750Power's): its own request mutex, and the kernel-wide secure-call lock around every yielding request
 // (after the mutex: lock order SCM mutex -> hold mutex, docs/scm-lock.md) and once around the PAS sequence (scmHold).
 Sm8750Scm gScm;
 IOLock *gScmLock;
@@ -322,15 +323,15 @@ void scmSleepUs(void *, uint32_t us)
   if (us >= 1000) IOSleep(us / 1000);
   else IODelay(us);
 }
-PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagVideo, "Sm8750Video");
+SM8750_SCM_KERNEL_LOCK(gScmShared, Sm8750ScmTagVideo, "Sm8750Video");
 void scmLock(void *)
 {
   IOLockLock(gScmLock);
-  piano_scm_kernel_take(&gScmShared);
+  sm8750_scm_kernel_take(&gScmShared);
 }
 void scmUnlock(void *)
 {
-  piano_scm_kernel_give(&gScmShared);
+  sm8750_scm_kernel_give(&gScmShared);
   IOLockUnlock(gScmLock);
 }
 const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, scmNowUs, scmSleepUs, scmLock, scmUnlock, nullptr, nullptr};
@@ -339,7 +340,7 @@ bool scmReady()
   if (gScmReady) return true;
   if (!gScmLock && !(gScmLock = IOLockAlloc())) return false;
   Sm8750ScmInit(&gScm, &gScmOps);
-  gScm.budget_us = 30u * 1000u * 1000u;   // as PianoPower: an image's authentication can take longer than the default second
+  gScm.budget_us = 30u * 1000u * 1000u;   // as Sm8750Power: an image's authentication can take longer than the default second
   gScmReady = true;
   return true;
 }
@@ -390,7 +391,7 @@ struct KernelHw {
   void barrier() { dsb(); }
   void cleanToPoc(const void *p, uint64_t bytes) { ::cleanToPoc(p, bytes); }
 
-  // PianoA830's DRV-2 owner word: compare-exchange 0 for our tag, 10 us between tries, at most 2 s (its documented protocol).
+  // Sm8750Gpu's DRV-2 owner word: compare-exchange 0 for our tag, 10 us between tries, at most 2 s (its documented protocol).
   bool drv2Take(uint32_t *waits)
   {
     const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
@@ -415,8 +416,8 @@ struct KernelHw {
     uint32_t expected = kDrv2Tag;
     __atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
   }
-  volatile uint32_t *mmWords() { return piano_mm_votes; }
-  volatile uint32_t *mmLock() { return &piano_mm_votes_owner; }
+  volatile uint32_t *mmWords() { return sm8750_mm_votes; }
+  volatile uint32_t *mmLock() { return &sm8750_mm_votes_owner; }
 
   // The AOP command database: copied once with aligned loads (no-map reserved memory, a device mapping).
   uint8_t *db = nullptr;
@@ -572,11 +573,11 @@ struct KernelHw {
   void scmHold(bool take)
   {
     if (take) {
-      const int result = piano_scm_kernel_take(&gScmShared);
-      if (result == PianoScmLockTakenOver)
+      const int result = sm8750_scm_kernel_take(&gScmShared);
+      if (result == Sm8750ScmLockTakenOver)
         ::note("secure-call lock: TAKEN OVER before the PAS 9 sequence (the previous holder exceeded its bound)");
     } else {
-      piano_scm_kernel_give(&gScmShared);
+      sm8750_scm_kernel_give(&gScmShared);
     }
   }
   int scmPasInit(uint64_t metaPhys)
@@ -798,7 +799,9 @@ struct IrisIrq {
   volatile uint32_t eventGen = 0;
   volatile uint64_t count = 0;
   volatile uint64_t spurious = 0;
-  uint32_t stalls = 0;
+  video_irq::Storm storm;      // primary handler only (one CPU at a time for a level SPI)
+  uint64_t ticks100ms = 0;
+  uint32_t stormStatus = 0;    // WRAPPER_INTR_STATUS the stuck line showed
 };
 IrisIrq gIrisIrq;
 
@@ -839,26 +842,23 @@ void irisPrimaryIrq(void *)
   }
   wr32(q.clearVa, kClearXtensa2HostIntr);
   dsb();
-  const uint32_t reread = rd32(q.statusVa);
-  if ((status & kWrapperIntrA2hCpu) && !(reread & kWrapperIntrA2hCpu)) {
-    q.stalls = 0;
+  // A message raised again right after the clear asserts the line anew: handled, not spurious.
+  const bool handled = status & kWrapperIntrA2hCpu;
+  if (handled) {
     __atomic_fetch_add(&q.count, 1u, __ATOMIC_RELAXED);
     irisWake();
   } else {
     __atomic_fetch_add(&q.spurious, 1u, __ATOMIC_RELAXED);
-    if (status & kWrapperIntrA2hCpu) {
-      __atomic_fetch_add(&q.count, 1u, __ATOMIC_RELAXED);
-      irisWake();
-    }
-    if (++q.stalls >= 64) {
-      __atomic_store_n(&q.stormed, 1u, __ATOMIC_RELEASE);
-      __atomic_store_n(&q.active, 0u, __ATOMIC_SEQ_CST);
-      wr32(q.maskVa, rd32(q.maskVa) | kWrapperIntrA2hCpu | kWrapperIntrA2hWd);
-      dsb();
-      armcpu_spi_set_enabled(kIrisIntid, false);
-      dsb();
-      irisWake();
-    }
+  }
+  if (q.storm.note(handled, mach_absolute_time(), q.ticks100ms)) {
+    q.stormStatus = status;
+    __atomic_store_n(&q.stormed, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&q.active, 0u, __ATOMIC_SEQ_CST);
+    wr32(q.maskVa, rd32(q.maskVa) | kWrapperIntrA2hCpu | kWrapperIntrA2hWd);
+    dsb();
+    armcpu_spi_set_enabled(kIrisIntid, false);
+    dsb();
+    irisWake();
   }
   __atomic_sub_fetch(&q.inFlight, 1u, __ATOMIC_SEQ_CST);
 }
@@ -872,7 +872,9 @@ void irisIrqEnable()
   if (q.tried) {
     if (q.attached && q.maskVa && q.clearVa && !__atomic_load_n(&q.active, __ATOMIC_ACQUIRE)) {
       wr32(q.clearVa, kClearXtensa2HostIntr);
-      q.stalls = 0;
+      q.storm = {};
+      __atomic_store_n(&q.stormed, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&q.stormLogged, 0u, __ATOMIC_RELEASE);
       __atomic_store_n(&q.active, 1u, __ATOMIC_SEQ_CST);
       wr32(q.maskVa, rd32(q.maskVa) & ~(kWrapperIntrA2hCpu | kWrapperIntrA2hWd));
       dsb();
@@ -905,7 +907,8 @@ void irisIrqEnable()
     return;
   }
   q.attached = true;
-  q.stalls = 0;
+  q.storm = {};
+  nanoseconds_to_absolutetime(100000000ull, &q.ticks100ms);
   __atomic_store_n(&q.active, 1u, __ATOMIC_SEQ_CST);
   wr32(q.maskVa, maskBefore & ~(kWrapperIntrA2hCpu | kWrapperIntrA2hWd));
   dsb();
@@ -926,7 +929,7 @@ void irisIrqDisable(const Bringup<KernelHw> &core)
     wr32(q.maskVa, rd32(q.maskVa) | kWrapperIntrA2hCpu | kWrapperIntrA2hWd);
     dsb();
   }
-  for (unsigned i = 0; i < 10 && __atomic_load_n(&q.inFlight, __ATOMIC_SEQ_CST); ++i) IOSleep(1);
+  video_irq::quiesce(q.inFlight, [] { __asm__ volatile("yield"); });
 }
 
 // Level 6 uses the boot-lifetime core and backing. The serialized worker
@@ -1146,8 +1149,8 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
   if (wd) o.core.watchdogSeen |= wd;
   if (__atomic_load_n(&gIrisIrq.stormed, __ATOMIC_ACQUIRE) &&
       !__atomic_exchange_n(&gIrisIrq.stormLogged, 1u, __ATOMIC_ACQ_REL)) {
-    note("irq: SPI %u storm guard tripped (count %llu spurious %llu); line disabled, progress-timeout fallback only",
-         kIrisSpi, (unsigned long long)__atomic_load_n(&gIrisIrq.count, __ATOMIC_RELAXED),
+    note("irq: SPI %u stuck (status %08x, count %llu spurious %llu): line disabled until the next session or power-up",
+         kIrisSpi, gIrisIrq.stormStatus, (unsigned long long)__atomic_load_n(&gIrisIrq.count, __ATOMIC_RELAXED),
          (unsigned long long)__atomic_load_n(&gIrisIrq.spurious, __ATOMIC_RELAXED));
   }
   // Caller may already hold one output loan during a guest request. Pumping
@@ -1780,7 +1783,7 @@ bool Sm8750Video::start(IOService *provider)
   if (gArgs.level != 6) note("level 1: loads only, nothing written");
   setProperty("sm8750-video", gArgs.level, 32);
   if (gArgs.level == 6) {
-    gPmJoined = (pianopower::join(this) == kIOReturnSuccess);
+    gPmJoined = (sm8750power::join(this) == kIOReturnSuccess);
     note("sleep: PM tree %s", gPmJoined ? "joined" : "failed");
   }
   if (!gArgs.level || gArgs.level == 6) return true;
@@ -1804,9 +1807,9 @@ void Sm8750Video::stop(IOService *provider)
 
 IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
 {
-  if (gArgs.level != 6 || !gCoreLock) return pianopower::kAckNow;
+  if (gArgs.level != 6 || !gCoreLock) return sm8750power::kAckNow;
   IOLockLock(gCoreLock);
-  if (state == pianopower::kOff) {
+  if (state == sm8750power::kOff) {
     gSystemSleeping = true;
     int rc = kOk;
     if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.quarantineReason) {
@@ -1828,7 +1831,7 @@ IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
     }
   }
   IOLockUnlock(gCoreLock);
-  return pianopower::kAckNow;
+  return sm8750power::kAckNow;
 }
 
 void Sm8750Video::thread(void *self, wait_result_t)

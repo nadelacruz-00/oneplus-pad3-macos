@@ -33,7 +33,7 @@ IOReturn erhai_wifi_accept_firmware(OSData *&upload, OSDictionary *input, uint64
     for (size_t i = 1; last && i < count; ++i) {
         auto *data = OSDynamicCast(OSData, input->getObject(files[i].name));
         if (!data || data->getLength() != files[i].size) {
-            IOLog("PianoWifi: firmware member %s requires %u bytes, received %u\n",
+            IOLog("Sm8750Wifi: firmware member %s requires %u bytes, received %u\n",
                   files[i].name, files[i].size, data ? data->getLength() : 0u);
             return kIOReturnBadArgument;
         }
@@ -72,11 +72,11 @@ IOReturn erhai_wifi_accept_firmware(OSData *&upload, OSDictionary *input, uint64
     if (!installed) { assembled->release(); return kIOReturnNoMemory; }
     for (const auto &f : files) {
         auto *data = OSDynamicCast(OSData, assembled->getObject(f.name));
-        pianowifi::Sha256 hash{};
+        sm8750wifi::Sha256 hash{};
         uint8_t result[32];
-        pianowifi::sha256Update(hash, data->getBytesNoCopy(), f.size);
-        pianowifi::sha256Final(hash, result);
-        if (!pianowifi::sha256Same(result, f.digest)) {
+        sm8750wifi::sha256Update(hash, data->getBytesNoCopy(), f.size);
+        sm8750wifi::sha256Final(hash, result);
+        if (!sm8750wifi::sha256Same(result, f.digest)) {
             assembled->release();
             return kIOReturnBadMedia;
         }
@@ -93,11 +93,11 @@ void erhai_wifi_release_firmware()
     if (input) input->release();
 }
 
-int piano_wifi_firmware_open(const char **partition)
+int sm8750_wifi_firmware_open(const char **partition)
 {
-    if (!__atomic_load_n(&images, __ATOMIC_ACQUIRE)) return PianoWifiFwNotReady;
+    if (!__atomic_load_n(&images, __ATOMIC_ACQUIRE)) return Sm8750WifiFwNotReady;
     if (partition) *partition = "System";
-    return PianoWifiFwOk;
+    return Sm8750WifiFwOk;
 }
 
 static const OSData *fileData(const char *name)
@@ -106,23 +106,23 @@ static const OSData *fileData(const char *name)
     return input && name ? OSDynamicCast(OSData, input->getObject(name)) : nullptr;
 }
 
-int piano_wifi_firmware_stat(const char *name, uint32_t *size, const char **directory)
+int sm8750_wifi_firmware_stat(const char *name, uint32_t *size, const char **directory)
 {
     const auto *data = fileData(name);
-    if (!data) return PianoWifiFwNotFound;
+    if (!data) return Sm8750WifiFwNotFound;
     if (size) *size = data->getLength();
     if (directory) *directory = "WCN7860";
-    return PianoWifiFwOk;
+    return Sm8750WifiFwOk;
 }
 
-int piano_wifi_firmware_read(const char *name, uint64_t offset, void *output, size_t length)
+int sm8750_wifi_firmware_read(const char *name, uint64_t offset, void *output, size_t length)
 {
     const auto *data = fileData(name);
-    if (!data) return PianoWifiFwNotFound;
+    if (!data) return Sm8750WifiFwNotFound;
     if (offset > data->getLength() || length > data->getLength() - offset || (length && !output))
-        return PianoWifiFwRange;
+        return Sm8750WifiFwRange;
     if (length) memcpy(output, static_cast<const uint8_t *>(data->getBytesNoCopy()) + offset, length);
-    return PianoWifiFwOk;
+    return Sm8750WifiFwOk;
 }
 
-void piano_wifi_firmware_close() {}
+void sm8750_wifi_firmware_close() {}

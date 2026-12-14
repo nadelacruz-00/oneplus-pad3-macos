@@ -286,6 +286,54 @@ class Stage0AndBootHookTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn('expected Android boot image header v4', bad.stderr)
 
+    def test_ram_image_carries_bundle_and_boot_manager(self):
+        shim = make_bootshim()
+        uefi_v2 = self.work / 'esp-loader.img'
+        uefi_v2.write_bytes(HOOK['write_v2_boot'](shim, b'', make_fdt(), b'', 0x1E0001A7, (0x8000, 0, 0x100, 0x1F00000)))
+        fields = [b'K' * 4099, b'T' * 13, b'', b'R' * 7]  # sizes that leave the bundle's end off an 8-byte boundary
+        bundle = struct.pack('<4I1024s', *map(len, fields), b'erhai-reset-after=900') + b''.join(fields)
+        manager = b'MZ' + bytes(range(256)) * 9
+        (self.work / 'BOOT.BIN').write_bytes(bundle)
+        (self.work / 'UniXNU.efi').write_bytes(manager)
+        ram = self.work / 'ram.img'
+        res = self.run_cli('--no-android', '--uefi', str(uefi_v2), '--bundle', str(self.work / 'BOOT.BIN'),
+                           '--boot-manager', str(self.work / 'UniXNU.efi'), '-o', str(ram))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = ram.read_bytes()
+        self.assertIsNone(HOOK['parse_avb_footer'](data), 'a RAM image is not sealed for boot_a')
+        _, _, embedded = HOOK['unhook_kernel'](HOOK['read_v2_boot'](data)['kernel'])
+        self.assertEqual(struct.unpack_from('<Q', embedded, 16)[0], len(embedded), 'image_size covers the bundle')
+        self.assertEqual(embedded[24:len(shim)], shim[24:])
+        self.assertEqual(embedded[len(shim):len(shim) + len(bundle)], bundle)
+
+        # The firmware's reader (boot/darwin/Handoff.h) finds this boot manager behind the bundle.
+        reader = self.work / 'reader.c'
+        reader.write_text(
+            '#include <stdio.h>\n#include <stdlib.h>\n#include "Handoff.h"\n'
+            'int main(int argc, char **argv) {\n'
+            '    FILE *f = fopen(argv[1], "rb"); long at = atol(argv[2]);\n'
+            '    static diag_u64 words[1 << 16]; if (!f || fseek(f, at, SEEK_SET) || !fread(words, 1, sizeof(words), f)) return 2;\n'
+            '    diag_u64 bytes = 0; const diag_u8 *m = embedded_manager((const struct boot_bundle *)words, &bytes);\n'
+            '    if (!m) return 1;\n    fwrite(m, 1, bytes, stdout);\n    return 0;\n}\n')
+        (self.work / 'kernel.bin').write_bytes(embedded)
+        exe = self.work / 'reader'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-I', str(REPO / 'boot/darwin'), '-I',
+                        str(REPO / 'firmware/diagnostic'), str(reader), '-o', str(exe)], check=True)
+        found = subprocess.run([str(exe), str(self.work / 'kernel.bin'), str(len(shim))], capture_output=True)
+        self.assertEqual(found.returncode, 0)
+        self.assertEqual(found.stdout, manager)
+        (self.work / 'plain.bin').write_bytes(bundle + bytes(64))
+        plain = subprocess.run([str(exe), str(self.work / 'plain.bin'), '0'], capture_output=True)
+        self.assertEqual(plain.returncode, 1, 'no boot manager where nothing follows a bundle')
+
+        bad = self.run_cli('--no-android', '--uefi', str(uefi_v2), '--bundle', str(self.work / 'BOOT.BIN'),
+                           '-o', str(self.work / 'x.img'))
+        self.assertIn('go together', bad.stderr)
+        (self.work / 'short.bin').write_bytes(bundle[:-1])
+        bad = self.run_cli('--no-android', '--uefi', str(uefi_v2), '--bundle', str(self.work / 'short.bin'),
+                           '--boot-manager', str(self.work / 'UniXNU.efi'), '-o', str(self.work / 'x.img'))
+        self.assertIn('not a Darwin bundle', bad.stderr)
+
     def test_refusals(self):
         shim = make_bootshim()
         uefi_v2 = self.work / 'esp-loader.img'

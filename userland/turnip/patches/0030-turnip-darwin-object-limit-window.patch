@@ -131,7 +131,7 @@ index 0451abf..6ddb161 100644
        break;
     }
  
-@@ -1634,6 +1700,13 @@ darwin_device_init(struct tu_device *dev)
+@@ -1631,6 +1697,13 @@ darwin_device_init(struct tu_device *dev)
        dev->physical_device->va_start = dw.info.va_start;
        dev->physical_device->va_size = dw.info.va_size;
     }
@@ -145,7 +145,7 @@ index 0451abf..6ddb161 100644
     /* tu_CreateDevice copied the probe's window into the device before this call (its own VMA heap is made after it, from these). */
     dev->va_start = dev->physical_device->va_start;
     dev->va_size = dev->physical_device->va_size;
-@@ -1847,8 +1920,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1844,8 +1917,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->heap.size = tu_get_system_heap_size(device);
     device->heap.used = 0u;
     device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
@@ -157,7 +157,7 @@ index 0451abf..6ddb161 100644
  
     instance->knl = &darwin_knl_funcs;
  
-@@ -1862,5 +1936,6 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1859,5 +1933,6 @@ tu_knl_darwin_load(struct tu_instance *instance)
     }
  
     list_addtail(&device->vk.link, &instance->vk.physical_devices.list);

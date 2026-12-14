@@ -21,9 +21,9 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 This command generates images and installation files on the host. The camera stages are listed below; `output` is the directory outside the repository selected by `--output`:
 
-1. `tools/build:extra_drivers()` obtains the common headers, SPMI/CmdDb headers and `NativeKextGlue.cpp` at the commit pinned in `pins/camera.lock.toml`, extracting them into `output/camera/`.
+1. `tools/build:extra_drivers()` compiles directly against the in-tree common headers, SPMI/CmdDb headers, and `drivers/common/kext/NativeKextGlue.cpp`.
 2. `tools/build-support/drivers.py:extra_driver('camera')` generates `ErhaiCameraBoard.h` from the board TOML, invokes `build-kext.py`, writes `output/native-kexts/Sm8750Camera/` and publishes the descriptor.
-3. `tools/build-support/collection.py` already includes `Sm8750Camera` in `MODULES`. Bundle `org.erhai.driver.Sm8750Camera` depends on `ARMPlatformStandIn` and `PianoA830` and uses the existing collection readback dependency checks.
+3. `tools/build-support/collection.py` already includes `Sm8750Camera` in `MODULES`. Bundle `org.erhai.driver.Sm8750Camera` depends on `ARMPlatformStandIn` and `Sm8750Gpu` and uses the existing collection readback dependency checks.
 4. `tools/build-support/utilities.py` invokes `userland/camera/build.py` to compile and sign the app and CLI, producing `output/utilities/install/` and `output/utilities/install.tar`.
 5. `tools/build-support/desktop.py` automatically adds the installation entries to the Data volume and merges the final signed executable CDHashes into the desktop TrustCache through `utilities.py:trust()`.
 
@@ -35,15 +35,15 @@ Compilation uses the current XNU C++ recipe, arm64e, and `-Wframe-larger-than=61
 
 DMA uses managed, physically contiguous memory, checking every page with `pmap_valid_address`. Memory can be reserved at startup without camera MMIO. This implementation does not map the `camera`/`camera-2` reserved ranges directly and needs no new reserved-memory entry. ISP runs in userspace; the kernel performs no floating-point processing.
 
-Production needs no `sm8750-camera` argument: the published service waits for client requests. Explicit `sm8750-camera=1` runs a read-only survey, `=2` powers sensors to read IDs, `=3` performs bounded RAW capture, and `=5` surveys before serving clients. Output is native BGGR with black level 64; the userspace ISP rotates it 180 degrees. `sm8750-camera-full=1` selects full readout, otherwise binning is used. Test patterns are unimplemented and explicit requests fail rather than returning scene frames as patterns.
+The service needs no boot argument: once published it waits for client requests. Output is native BGGR with black level 64; the userspace ISP rotates it 180 degrees. Both sensors run 2x2 binning (rear 2104x1560, front 1632x1224, about 30 fps). Test patterns are unimplemented and explicit requests fail rather than returning scene frames as patterns.
 
-Live streaming (ABI 2) publishes every sensor frame (~30 fps in binning mode) using two alternating DMA targets inside the 16 MiB early reserve: once a `BUF_DONE` completes, the driver arms the other target immediately while the CPU consumes the completed one, and drains any in-flight target before disabling the write master. Full readout (`sm8750-camera-full=1`) does not fit two targets in the 16 MiB reserve and uses one target; bounded capture (`sm8750-camera=3`) always uses one target. The stop line `abi2 live stopped …` appends `sof`, `bufdone`, `missed` (frames the hardware did not write), `slotfull` (frames dropped with all three slots occupied), `drained` (the in-flight target waited for before stopping, not published), and `targets`.
+Live streaming (ABI 2) publishes every sensor frame (~30 fps in binning mode) using two alternating DMA targets inside the 16 MiB early reserve: once a `BUF_DONE` completes, the driver arms the other target immediately while the CPU consumes the completed one, and drains any in-flight target before disabling the write master. The stop line `abi2 live stopped …` appends `sof`, `bufdone`, `missed` (frames the hardware did not write), `slotfull` (frames dropped with all three slots occupied), `drained` (the in-flight target waited for before stopping, not published), and `targets`.
 
 ## Dedicated app and CLI
 
 The installation files are `output/utilities/install/Applications/ErhaiCamera.app` and `output/utilities/install/usr/local/bin/erhai-camera`. The full desktop recipe places them on the Data volume at `/Applications/ErhaiCamera.app` and `/usr/local/bin/erhai-camera`, without a camera LaunchDaemon. Compilation and linking target arm64e through the existing container compiler and Apple linker socket. Both clients carry the `org.erhai.camera.client` entitlement and access the driver through ABI 2.
 
-The app provides front/rear selection, continuous frame preview and PNG saving. The CLI supports `--status`, `--rear PNG`, `--front PNG` and `--frames N`; the last option captures N frames and saves only the final frame, without producing a video.
+The app provides front/rear selection, continuous frame preview and PNG saving. The CLI supports `--probe`, `--rear PNG`, `--front PNG` and `--frames N`; the last option captures N frames and saves only the final frame, without producing a video.
 
 CLI `--probe` starts both sensors and takes frames; it is not the L1 survey. Closing the window cancels reception and waits for worker cleanup. Kernel clientClose also waits for power-down and returns an error on timeout instead of claiming completion. Actual DMA faults retain quarantined resources so memory cannot be freed while hardware may still access it.
 
@@ -51,4 +51,4 @@ CLI `--probe` starts both sensors and takes frames; it is not the L1 survey. Clo
 
 The current path provides fixed-focus capture from both sensors with a userspace ISP. Autofocus, video encoding and an AVFoundation/CoreMediaIO camera plugin are not implemented. Capture through the dedicated app or CLI does not establish compatibility with third-party video-call applications.
 
-Provenance and licenses are recorded in the top-level [NOTICE](../../../NOTICE), [pins/camera.lock.toml](../../../pins/camera.lock.toml) and individual source files. Component details are in this directory's `NOTICE.md`.
+Provenance and licenses are recorded in the top-level [NOTICE](../../../NOTICE) and individual source files. Component details are in this directory's `NOTICE.md`.

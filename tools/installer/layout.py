@@ -26,10 +26,11 @@ NVRAM = '7E0056A9-C6BC-4A77-BDBA-D5535F1C827B'
 ESP_NAME = 'macos_esp'
 NVRAM_NAME = 'macos_nvram'
 LINUX_ROOTFS_NAME = 'linux_rootfs'
+MACOS_NAME = 'macos'
 LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
 TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
-         ESP_NAME: EFI, NVRAM_NAME: NVRAM, 'macos_root': APFS, 'macos_data': APFS}
+         ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS}
 
 
 def need(condition, message):
@@ -121,11 +122,8 @@ def validate(table):
     if not tail:
         need(data.last == table.last, 'Unrecognized stock userdata length')
         return 'stock'
-    need(names in (['linux_rootfs', 'linux_data'],
-                   ['macos_esp', 'macos_root', 'macos_data'],
-                   ['macos_esp', NVRAM_NAME, 'macos_root', 'macos_data'],
-                   ['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data'],
-                   ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, 'macos_root', 'macos_data']),
+    macos = [ESP_NAME, NVRAM_NAME, MACOS_NAME]
+    need(names in [['linux_rootfs', 'linux_data'], macos, ['linux_rootfs', 'linux_data', *macos]],
          'Unrecognized partition layout')
     need(data.size % GIB == 0 and CFG['android_gib'] * GIB <= data.size,
          'Unrecognized Android allocation')
@@ -140,82 +138,20 @@ def validate(table):
         need(tail[0].size == CFG['linux_root_gib'] * GIB, 'Unexpected Linux root size')
     if 'macos_esp' in names:
         need(table.part('macos_esp').size == GIB, 'Unexpected ESP size')
-        if NVRAM_NAME in names:
-            need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
-        need(table.part('macos_root').size % (ALIGN * SECTOR) == 0, 'Unexpected macOS root size')
+        need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
+        need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
     if names == ['linux_rootfs', 'linux_data']:
         return 'linux'
-    if names in (['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data'],
-                 ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, 'macos_root', 'macos_data']):
-        legacy = (NVRAM_NAME not in names and data.size == 200 * GIB and
-                  table.part('linux_data').size == 100 * GIB and table.part('macos_root').size == 48 * GIB)
-        current = (tail[0].size == CFG['linux_root_gib'] * GIB and
-                   table.part('linux_data').size >= ALIGN * SECTOR)
-        need(legacy or current, 'Unrecognized three-system allocation')
+    if names[0] == 'linux_rootfs':
+        need(table.part('linux_data').size >= ALIGN * SECTOR, 'Unrecognized three-system allocation')
         return 'linux-macos'
     return 'macos'
 
 
-# LAB ONLY (lab/opd2415): the one third-party GPT --lab-replace-foreign-gpt may replace, as read from the OPD2415
-# (serial <SN>) by the read-only Gate C session: ~/opd2415/gate-c-gpt15.log (sgdisk -i 15..18 and the disk
-# identifier from sgdisk -p) and gate-c-2.log. Any other table, including this one repartitioned, is refused.
-LAB_FOREIGN_GPT = {
-    'disk_guid': '0CD87600-B273-2A38-8DAE-761E65F64B53',
-    'parts': (
-        (15, 3228634, 36783064, 'userdata', LINUX, '69D6B7F1-5625-41AF-93A5-FA5C5FC28DEE', '0000000000000000'),
-        (16, 36783072, 36859871, 'esp', EFI, '691CDE25-8B26-4814-BD86-B6ECCAA9BEA1', '0000000000000000'),
-        (17, 36859872, 53637087, 'linux', LINUX, '33872802-5C96-44F0-99D7-69548C9157ED', '0000000000000000'),
-        (18, 53637088, 124196858, 'data', LINUX, '987F3AE6-7BFA-455D-B5CC-3AB13ECB5943', '0000000000000000'),
-    ),
-}
-
-
-def foreign(table):
-    """LAB ONLY (lab/opd2415): accept exactly one third-party GPT, the OPD2415's recorded Ubuntu table
-    (LAB_FOREIGN_GPT: a shrunk, Linux-typed userdata, then esp/linux/data), and return
-    (stock view, partitions the install deletes).
-
-    #1-14 match the protected table exactly, and the disk GUID and every field of #15-18 (LBAs, name, type GUID,
-    unique GUID, flags) match the recorded table exactly. A table that already validates is refused (the flag is
-    unnecessary). The earlier generic checks only give clearer messages for tables that are far off."""
-    need(table.sectors == CFG['disk_sectors'] and table.last == CFG['last_usable_lba'],
-         'Only the documented 512 GB disk geometry is supported')
-    try:
-        validate(table)
-    except ValueError:
-        pass
-    else:
-        raise ValueError('This GPT is already a supported layout; omit --lab-replace-foreign-gpt')
-    need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
-    need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
-    need(len(table.parts) >= 15 and len(CFG['protected']) == 14, 'Missing userdata')
-    for part, fixed in zip(table.parts, CFG['protected']):
-        need((part.number, part.first, part.last, part.name, part.kind) ==
-             (fixed['number'], fixed['first'], fixed['last'], fixed['name'], fixed['type']),
-             f'Protected partition {part.number} differs from the supported layout')
-    data = table.parts[14]
-    need(data.number == 15 and data.name == 'userdata' and data.first == CFG['userdata_first_lba'],
-         'userdata identity or start differs')
-    for a, b in zip(table.parts[13:], table.parts[14:]):
-        need(a.first <= a.last < b.first and b.first <= b.last, 'Overlapping or out-of-order partitions')
-    need(table.parts[-1].last <= table.last, 'Partition exceeds the disk')
-    for p in table.parts[15:]:
-        need(p.name not in TYPES, f'Partition {p.number} ({p.name}) is an installer partition, not a foreign GPT')
-    need(table.guid.upper() == LAB_FOREIGN_GPT['disk_guid'] and
-         tuple((p.number, p.first, p.last, p.name, p.kind.upper(), p.guid.upper(), p.flags.upper())
-               for p in table.parts[14:]) == LAB_FOREIGN_GPT['parts'],
-         'This third-party GPT is not the recorded OPD2415 Ubuntu table (layout.LAB_FOREIGN_GPT: disk GUID and '
-         '#15-18 LBAs, names, types, unique GUIDs and flags); refusing')
-    stock = Table(table.sectors, table.last, table.guid,
-                  table.parts[:14] + [replace(data, kind=ANDROID, last=table.last)])
-    need(validate(stock) == 'stock', 'Unrecognized stock view')
-    return stock, table.parts[14:]
-
-
-def plan(table, layout, root_bytes, data_bytes, *, android_gib=None, linux_gib=None):
+def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
+    """DISK_BYTES: the system disk the macos partition stores (0 to size the partition only)."""
     validate(table)
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
-    need(root_bytes > 0 and root_bytes % SECTOR == 0, 'Invalid root logical length')
     nvram_bytes = CFG['macos_nvram_mib'] * MIB
     need(nvram_bytes > 0 and nvram_bytes % (ALIGN * SECTOR) == 0, 'Invalid NVRAM size')
     android_gib = CFG['android_gib'] if android_gib is None else android_gib
@@ -245,19 +181,40 @@ def plan(table, layout, root_bytes, data_bytes, *, android_gib=None, linux_gib=N
         need(linux_gib is None, '--linux-gib applies only to layouts with Linux')
     add('macos_esp', GIB // SECTOR)
     add(NVRAM_NAME, nvram_bytes // SECTOR)
-    add('macos_root', max(align(root_bytes // SECTOR), CFG['macos_root_gib'] * GIB // SECTOR))
-    add('macos_data', table.last + 1 - cursor)
-    blocks = (data_bytes + SECTOR - 1) // SECTOR
+    add(MACOS_NAME, table.last + 1 - cursor)
+    need(parts[-1].size >= CFG['macos_gib'] * GIB, f'The macos partition needs at least {CFG["macos_gib"]} GiB')
+    blocks = (disk_bytes + SECTOR - 1) // SECTOR
     required = SECTOR * (1 + (blocks + 32767) // 32768 + blocks)
-    need(parts[-1].size >= required, f'Data overlay needs {required} bytes; partition has {parts[-1].size}')
+    need(parts[-1].size >= required, f'The system disk store needs {required} bytes; partition has {parts[-1].size}')
     return Table(table.sectors, table.last, table.guid, parts)
 
 
+def keep_partitions(old, new):
+    """NEW for an installation that keeps Android and Linux: OLD as it is, unique GUIDs and attributes included; refused
+    when NEW would move or change any partition."""
+    where = lambda p: (p.number, p.first, p.last, p.name, p.kind)
+    parts = []
+    for p in new.parts:
+        o = old.parts[p.number - 1] if p.number <= len(old.parts) else None
+        need(o and where(o) == where(p),
+             f'Keeping Android and Linux needs partition {p.number} ({p.name}) at {p.first}-{p.last}, where this tablet '
+             f'has {f"{o.name} at {o.first}-{o.last}" if o else "none"}; pass the --android-gib and --linux-gib of its '
+             'installation with a bundle built for them, or install without --keep-android-linux')
+        parts.append(o)
+    return replace(new, parts=parts)
+
+
 def commands(old, new):
-    """Use the distribution GPT writer; preserve userdata identity and flags."""
+    """Use the distribution GPT writer; rewrite the entries from the first one after the protected fourteen that
+    changes, and preserve userdata identity and flags. None when the table stays as it is."""
+    same = 14
+    while same < min(len(old.parts), len(new.parts)) and old.parts[same] == new.parts[same]:
+        same += 1
+    if same == len(old.parts) == len(new.parts):
+        return None
     cmd = ['sgdisk', '--set-alignment=1']
-    cmd += [f'--delete={p.number}' for p in old.parts[14:]]
-    for p in new.parts[14:]:
+    cmd += [f'--delete={p.number}' for p in old.parts[same:]]
+    for p in new.parts[same:]:
         cmd += [f'--new={p.number}:{p.first}:{p.last}', f'--typecode={p.number}:{p.kind}',
                 f'--change-name={p.number}:{p.name}']
         if p.guid:
@@ -273,21 +230,17 @@ def show(table):
         print(f'{p.number:6}  {p.first:13}  {p.last:13}  {p.size:14}  {p.name}')
 
 
-def data_capacity_mib(layout, root_bytes, *, disk_sectors=None, last_usable_lba=None,
-                      android_gib=None, linux_gib=None):
-    """Largest whole-MiB logical Data volume after overlay metadata."""
+def macos_bytes(layout, *, disk_sectors=None, last_usable_lba=None, android_gib=None, linux_gib=None):
+    """The size of the macos partition an install layout gives a disk of DISK_SECTORS, in bytes."""
     sectors = CFG['disk_sectors'] if disk_sectors is None else disk_sectors
     last = (CFG['last_usable_lba'] if disk_sectors is None else sectors - 6) if last_usable_lba is None else last_usable_lba
     parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '')
              for p in CFG['protected']]
     parts.append(Partition(15, CFG['userdata_first_lba'], last, 'userdata', ANDROID, ''))
     table = Table(sectors, last, '', parts)
-    capacity = plan(table, layout, root_bytes, 0, android_gib=android_gib, linux_gib=linux_gib).part('macos_data').size // SECTOR
-    low, high = 0, capacity
-    while low < high:
-        n = (low + high + 1) // 2
-        if 1 + (n + 32767) // 32768 + n <= capacity:
-            low = n
-        else:
-            high = n - 1
-    return low * SECTOR // (1024 ** 2)
+    return plan(table, layout, 0, android_gib=android_gib, linux_gib=linux_gib).part(MACOS_NAME).size
+
+
+def disk_capacity_mib(layout, **sizes):
+    """The size of the system disk whose store fills the macos partition of an install layout, in MiB."""
+    return runpy.run_path(str(REPO / 'image/system_disk.py'))['store_pages'](macos_bytes(layout, **sizes)) * SECTOR // MIB

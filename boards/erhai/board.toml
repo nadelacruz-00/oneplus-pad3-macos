@@ -15,7 +15,12 @@ compatible = "K114cAP"
 [adt.chosen.string]
 osenvironment = "main"
 crypto-hash-method = "sha2-384"
-owner-systemos-uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16"
+# The Preboot volume of the system disk, which the kernel mounts before launchd starts (image/build_volumes.py).
+owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
+# The volume group of the System and Data volumes, as iBoot gives it: kern.bootuuid, which launchd's dyld (libignition) reads
+# to find the group's boot directory in Preboot. Also image/build_volumes.py UUID['Data'] and the kernel's
+# XNU_OWNER_DATA_VOLUME_UUID (droidvm/0008); tests/build/test_build_cache.py keeps the three equal.
+boot-uuid = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
 
 [adt.chosen.u32]
 board-id = 4
@@ -63,7 +68,7 @@ tuning = [[0x51, 0x0b], [0x53, 0x07], [0x54, 0x04], [0x57, 0x03]]
 sbu_mux = "qcom,wcd9395-usbss"
 sbu_i2c_bus = 3
 sbu_i2c_address = 0x0e
-# PMIC SDAM2 ([boot.stage0] sdam_ppid): the host hand-off's 4-byte trace across a reset (PianoUsbHost HostTrace.h).
+# PMIC SDAM2 ([boot.stage0] sdam_ppid): the host hand-off's 4-byte trace across a reset (Sm8750UsbHost HostTrace.h).
 # 0x72..0x75: inside Linux's nvmem window 0x40..0x7f, after the boot-stage marker and before the stock alarm_log at 0x76.
 trace_sdam_offset = 0x72
 # pmk8550 SDAM5 and SDAM6 (0x7400, 0x7500): the PMIC's PON log FIFO, read only (OnePlus sun-pmic-overlay.dtsi and
@@ -265,6 +270,9 @@ rsc_drv = 0x16520000
 rsc_tcs_offset = 0xd00
 cmd_db = 0x81c60000
 cmd_db_size = 0x20000
+# The SoCCP's carveout (sm8750.dtsi soccp_mem); its D-state register is the kernel's (sm8750_soccp_dstate).
+soccp_base = 0x9ec00000
+soccp_size = 0x180000
 
 [audio]
 tlmm = 0x0f100000
@@ -445,14 +453,14 @@ gpio_vol_up_bit = 0x00
 sdam_offset = 0xbc
 
 [reset]
-# How the last macOS session ended (piano-reset-cause-sdam, osfmk/arm64/piano_reset_cause.h): the high half of the sleep
+# How the last macOS session ended (erhai-reset-cause-sdam, osfmk/arm64/erhai_reset_cause.h): the high half of the sleep
 # forensics' wake-reason byte, [sleep] sdam_poll_offset + 6 (tools/build passes it), whose low half is the wake reason (0..9).
 # SDAM2 keeps the forensics across every reset. A byte of its own would first need a write, a restart and a read back: 0x7d,
 # zero in every reading, read 00 after a restart that followed a write of 0xa5. On the device (2026-12-10) the boot after a
 # plain restart read 0x10, after a deliberate panic 0x70, after a panic during a restart 0xf0, and Ubuntu read the byte as
 # 0xf6 after the last of those.
 cause_record = true
-# The panic string and the console before it, kept across the reset (piano-panic-record, osfmk/arm64/piano_panic_record.h): 0x1f800
+# The panic string and the console before it, kept across the reset (erhai-panic-record, osfmk/arm64/erhai_panic_record.h): 0x1f800
 # bytes from this offset of pins/firmware.lock.toml's ramoops_base, Linux's ramoops dmesg zone 1 (record-size 0x20000) past
 # the 12-byte header Linux rewrites. Linux writes zone 1's data only on a second oops in one boot; the boot chain's own writes
 # stay in the console zone.
@@ -566,19 +574,14 @@ rails = [["ldoi1", 8, 1, 1200], ["ldob4", 1, 4, 1800], ["ldob16", 1, 16, 2800],
          ["ldog3", 6, 3, 1200], ["ldof1", 5, 1, 880], ["ldoi3", 8, 3, 880]]
 
 [gpu]
-# linux-sm8750 erhai-v0.12.2, sm8750.dtsi gpuss0..7 trips: passive 105 C, hysteresis 5 C.
-# Sm8750Thermal owns the 125 C critical shutdown for all SoC zones.
-thermal_passive_mc = 105000
-thermal_hysteresis_mc = 5000
-# GPU memory model (piano-gpu-mem): "paged" maps each buffer with one record and builds the
+# GPU memory model (sm8750-gpu-mem): "paged" maps each buffer with one record and builds the
 # page tables on demand, so neither a fixed buffer pool nor a range table bounds the desktop.
 memory = "paged"
-# Paged mode's two budgets (piano-gpu-mem-cap-mib, piano-gpu-mem-ws-reserve-mib): the GPU-mapped bytes of all clients
-# together, and the part of it only the render server may use. The upstream driver's daily values on a 13 GiB system;
-# about half of this board's 15144 MiB, and the first figure to revisit with measured desktop peaks.
-mapped_cap_mib = 7168
+# Paged mode's two budgets (sm8750-gpu-mem-cap-mib, sm8750-gpu-mem-ws-reserve-mib): 0 auto-scales the total cap
+# to 75% of physical RAM (leaving >= 2 GiB for XNU) across 8/12/16 GB SKUs; render_reserve_mib reserves memory for WindowServer.
+mapped_cap_mib = 0
 render_reserve_mib = 1536
-# GPU idle power management (piano-gpu-idle, piano-gpu-idle-ddr): mode 2 enables GMU slumber and drops
+# GPU idle power management (sm8750-gpu-idle, sm8750-gpu-idle-ddr): mode 2 enables GMU slumber and drops
 # host DDR/CX/MX votes when idle. The 3392x2400@120 Hz dual-DSI panel needs a minimum DDR floor of level 8
 # while lit to avoid DPU scanout underruns; the driver's default slumber and rail floor (0x140) apply.
 idle_mode = 2
@@ -600,10 +603,12 @@ linux_root_gib = 60
 # Dedicated macOS NVRAM partition after macos_esp; sized to alignment_bytes (8 MiB),
 # the minimum aligned GPT allocation on this layout.
 macos_nvram_mib = 8
-# macos_root is at least this large, so a later, larger system volume can be flashed in place
-# without repartitioning and erasing Data.
-macos_root_gib = 48
-project_id = "24976"
+# The macos partition holds the whole system disk (Apple's system and the Data volume in one container) and is at
+# least this large: the system with its cryptexes takes about 30 GiB.
+macos_gib = 64
+project_id = "24976"  # the lab tablet; selects the OPD2415 charge limits (ChargeLimits.h)
+# Domestic OPD2413 (24926) and global OPD2415 / OnePlus Pad 3 (24976) share the same hardware platform.
+project_ids = ["24926", "24976"]
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"
 

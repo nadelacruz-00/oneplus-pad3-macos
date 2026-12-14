@@ -148,21 +148,3 @@ static inline int sm8750Isp(const uint8_t *raw, size_t rawBytes, uint32_t width,
   st->height = oh;
   return 0;
 }
-
-// A box-averaged thumbnail of an RGB image (tw x th, RGB bytes).
-static inline void sm8750Thumb(const uint8_t *rgb, uint32_t w, uint32_t h, uint32_t tw, uint32_t th, uint8_t *out)
-{
-  const uint64_t pixels = (uint64_t)w * h;
-  if (!rgb || !out || !pixels || pixels > SIZE_MAX / 3 || pixels > UINT64_MAX / 255 ||
-      (uint64_t)tw * th > SIZE_MAX / 3) return;
-  for (uint32_t ty = 0; ty < th; ++ty)
-    for (uint32_t tx = 0; tx < tw; ++tx) {
-      const uint32_t x0 = (uint64_t)tx * w / tw, x1 = (uint64_t)(tx + 1) * w / tw,
-                     y0 = (uint64_t)ty * h / th, y1 = (uint64_t)(ty + 1) * h / th;
-      uint64_t s[3] = {0, 0, 0}, c = 0;
-      for (uint32_t y = y0; y < y1; ++y)
-        for (uint32_t x = x0; x < x1; ++x, ++c)
-          for (int ch = 0; ch < 3; ++ch) s[ch] += rgb[((uint64_t)y * w + x) * 3 + ch];
-      for (int ch = 0; ch < 3; ++ch) out[((uint64_t)ty * tw + tx) * 3 + ch] = (uint8_t)(c ? s[ch] / c : 0);
-    }
-}

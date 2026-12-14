@@ -47,6 +47,7 @@ constexpr uint8_t kReg3a = 0x3a;
 constexpr uint8_t kOtgEn = 0x3b;
 constexpr uint8_t kSecondaryVoocCtrl = 0x3c;
 constexpr uint8_t kChgEn = 0x80, kRegReset = 0x40;   // in kChgCtrl; bit 0 marks the secondary
+constexpr uint8_t kSwitching = 0x04;                 // in kConverterStatus (CP_SWITCHING_STAT)
 constexpr uint8_t kWatchdogMask = 0x07;              // in kModeWatchdog
 constexpr uint8_t kSvoocWatchdog = 0x13;             // 2:1, IBUS_UCP_RISE masked (bit 4), watchdog 1 s
 }  // namespace erhaipump::sc8547a

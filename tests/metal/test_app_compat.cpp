@@ -4,6 +4,11 @@
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
+#include <fstream>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <string>
 #include <vector>
 
 static void putBe32(std::vector<uint8_t> &buf, size_t off, uint32_t v)
@@ -26,22 +31,6 @@ static void putLe64(std::vector<uint8_t> &buf, size_t off, uint64_t v)
 {
     putLe32(buf, off, static_cast<uint32_t>(v & 0xffffffffu));
     putLe32(buf, off + 4, static_cast<uint32_t>(v >> 32));
-}
-
-static void testAppImagePath(void)
-{
-    assert(nbIsAppImagePath("/Applications/Blender.app/Contents/MacOS/Blender"));
-    assert(nbIsAppImagePath("/usr/local/bin/gfxbench"));
-    assert(nbIsAppImagePath("/opt/homebrew/lib/libfoo.dylib"));
-    assert(!nbIsAppImagePath("/System/Library/Frameworks/Metal.framework/Metal"));
-    assert(!nbIsAppImagePath("/usr/lib/libSystem.B.dylib"));
-    assert(!nbIsAppImagePath("/bin/sh"));
-    assert(!nbIsAppImagePath("/sbin/launchd"));
-    assert(!nbIsAppImagePath("/Library/Apple/System/Library/PrivateFrameworks/Foo.framework/Foo"));
-    assert(!nbIsAppImagePath("/private/var/ngpu/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"));
-    assert(!nbIsAppImagePath("/var/ngpu/foo"));
-    assert(!nbIsAppImagePath("relative/path.dylib"));
-    assert(!nbIsAppImagePath(nullptr));
 }
 
 static void testNonFatAndRawAirSlice(void)
@@ -134,11 +123,50 @@ static void testFatFailures(void)
     assert(nbFindAirSlice(gpuOnly.data(), gpuOnly.size(), &out, &outLen) == NbFatStatus::NoAirSlice);
 }
 
+// Every caller gets the bridge's one answer to supportsFamily:: the families it claims without the runtime's audit are the bridge's
+// TARGET_FAMILIES, and the frontend installs that answer without a wrapper that looks at the caller.
+static std::string readSource(const char *path)
+{
+    std::ifstream in(path);
+    assert(in);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+static void testFamiliesForEveryCaller(void)
+{
+    const std::string bridge = readSource("userland/metal/NativeMetal/bridge/NativeMetalObjects.rs");
+    const size_t start = bridge.find("const TARGET_FAMILIES");
+    assert(start != std::string::npos);
+    const std::string list = bridge.substr(start, bridge.find("];", start) - start);
+    std::set<std::string> claimed;
+    const std::regex family("GpuFamily::(\\w+)");
+    for (std::sregex_iterator i(list.begin(), list.end(), family), end; i != end; ++i)
+        claimed.insert((*i)[1]);
+    // The OS's clients gate on these: Core Image (Apple2), QuartzCore (Apple3), ANGLE, Dawn and WebKit's WebGPU (Mac2).
+    assert(claimed.count("Apple1") && claimed.count("Apple2") && claimed.count("Apple3"));
+    assert(claimed.count("Common1") && claimed.count("Common2"));
+    assert(claimed.count("Mac1") && claimed.count("Mac2"));
+    // Apple4 and later rest on tile memory and the pixel interlock: the runtime's audit answers them.
+    for (const char *audited : {"Apple4", "Apple5", "Apple6", "Apple7", "Apple8", "Apple9", "Apple10", "Metal3", "Metal4", "Common3"})
+        assert(!claimed.count(audited));
+    assert(claimed.size() == 7);
+
+    const std::string frontend = readSource("userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm");
+    assert(frontend.find("method_setImplementation(family") == std::string::npos);
+    assert(frontend.find("familyForCaller") == std::string::npos);
+    assert(bridge.find("NATIVE_METAL_TILE") == std::string::npos);
+    // textureBarrier is the render-target barrier the SDK names as its replacement.
+    assert(frontend.find("- (void)textureBarrier {\n [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets") != std::string::npos);
+    assert(readSource("userland/metal/patches/series").find("texture-barrier-is-a-render-target-barrier.patch") != std::string::npos);
+}
+
 int main(void)
 {
-    testAppImagePath();
     testNonFatAndRawAirSlice();
     testMachOAirSliceUnwrap();
     testFatFailures();
+    testFamiliesForEveryCaller();
     return 0;
 }

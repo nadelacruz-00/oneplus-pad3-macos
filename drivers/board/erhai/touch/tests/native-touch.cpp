@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-using namespace pianotouch;
+using namespace erhaitouch;
 
 static constexpr int32_t kPanelW = int32_t(erhaitouchboard::panel_width);
 static constexpr int32_t kPanelH = int32_t(erhaitouchboard::panel_height);

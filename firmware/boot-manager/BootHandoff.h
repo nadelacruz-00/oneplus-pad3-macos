@@ -336,11 +336,6 @@ static inline unsigned boot_entry_os_id(const char *entry_id)
     return STAGE0_ID_NONE;
 }
 
-static inline int boot_entry_is_system(const char *entry_id)
-{
-    return boot_entry_os_id(entry_id) != STAGE0_ID_NONE;
-}
-
 static inline int boot_entry_is_installed(const char *entry_id, stage0_u32 installed_os)
 {
     unsigned os_id = boot_entry_os_id(entry_id);

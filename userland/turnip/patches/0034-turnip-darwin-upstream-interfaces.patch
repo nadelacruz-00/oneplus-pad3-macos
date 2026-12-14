@@ -7,23 +7,8 @@ bo_init, bo_init_dmabuf and sparse_vma_init take a GPU address alignment (923625
 has_iova_align stays false, so VALVE_buffer_device_address_allocation_alignment is not offered.
 tu_device has no copy of the GPU address window any more; the device makes its VMA heap from the physical
 device's window after device_init, which the darwin backend has already set. tu_memory_heap has no used
-count (the budget is a vk_memory_budget shared by instances, a5b7ecdf7). The builtin pack export writes a
-variant with ir3_blob_write (9ac80d5c4).
+count (the budget is a vk_memory_budget shared by instances, a5b7ecdf7).
 
-diff --git a/src/freedreno/vulkan/tu_builtin_cache.cc b/src/freedreno/vulkan/tu_builtin_cache.cc
-index 1251f35..a94ea24 100644
---- a/src/freedreno/vulkan/tu_builtin_cache.cc
-+++ b/src/freedreno/vulkan/tu_builtin_cache.cc
-@@ -209,7 +209,8 @@ tu_export_builtin_shader_pack(VkDevice handle, size_t *size, void *data)
-       }
-       struct blob entry;
-       blob_init(&entry);
--      ir3_store_variant(&entry, v);
-+      ir3_blob_write writer{&entry};
-+      writer.variant(v);
-       blob_write_uint32(&out, i);
-       blob_write_uint32(&out, entry.size);
-       blob_write_bytes(&out, entry.data, entry.size);
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 index e7402b9..2d63b76 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
@@ -52,7 +37,7 @@ index e7402b9..2d63b76 100644
  {
     /* Darwin has no dmabuf; the later equivalent is an IOSurface import. */
     return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
-@@ -1868,9 +1870,7 @@ darwin_device_init(struct tu_device *dev)
+@@ -1865,9 +1867,7 @@ darwin_device_init(struct tu_device *dev)
        dev->physical_device->max_bo_size = darwin_object_limit();
     }
     darwin_limits_device = dev->physical_device;
@@ -63,7 +48,7 @@ index e7402b9..2d63b76 100644
     struct darwin_retire_state *retire = (struct darwin_retire_state *)
        vk_zalloc(&dev->vk.alloc, sizeof(*retire), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
     if (!retire) {
-@@ -2027,7 +2027,7 @@ darwin_device_check_status(struct tu_device *device)
+@@ -2024,7 +2024,7 @@ darwin_device_check_status(struct tu_device *device)
  static VkResult
  darwin_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
                         struct tu_sparse_vma *out_vma, uint64_t *out_iova,
@@ -72,7 +57,7 @@ index e7402b9..2d63b76 100644
  {
     if (flags & TU_SPARSE_VMA_MAP_ZERO)
        return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
-@@ -2149,7 +2149,6 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2146,7 +2146,6 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->sync_types[2] = NULL;
  
     device->heap.size = tu_get_system_heap_size(device);

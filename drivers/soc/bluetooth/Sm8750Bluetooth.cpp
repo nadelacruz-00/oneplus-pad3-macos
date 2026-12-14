@@ -1,37 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Sm8750Bluetooth: the WCN7860's Bluetooth side on piano (SM8750: QUP2 SE6 "UART14" at 0x898000 as a 4-wire UART to the chip, BT_EN
-// on GPIO 3 of the pm8550ve "f" PMIC at SPMI SID 5, the PMU's six rails shared with PianoWifi) for macOS 27, native at EL1. Design,
-// the macOS-side verdict, the ladder and the test plan: docs/drivers/bluetooth.md. Facts and their sources: BtHw.h.
-//   sm8750-bt=1  a read-only survey, logged as "Sm8750Bluetooth: ..." lines: the QUP2 vote word, the five branch clocks of the wrapper
-//               and SE6, the SE6 clock source (RCG and its DFS levels), the UART's four pins and the PMU's WLAN_EN / SW_CTRL, the
-//               wrapper's version and SE6's registers (only when all five branches run; never its FIFO windows), the SMMU entries
-//               of the wrapper's stream 0x423, BT_EN's PMIC registers and its SPMI owner over the SPMI observer channel; then a
-//               summary and a verdict. A codec self check (no hardware) shows the protocol code is in the kext. Nothing is written:
-//               every MMIO access is a load (GeniUart.h has no store); the only store is the observer channel's read command.
-//   sm8750-bt=2  power (BtBringup.h powerOn): the PMU lock, the six PMU rails through the helper shared with PianoWifi
-//               (package/include/PianoWcnRails.h: voted over RPMh by whichever radio comes first, reference-counted), BT_EN to the
-//               DT's state and high over the SPMI owner channel (only when its APID's owner is EE 0, the apps processor; else a
-//               clear line and nothing written), the PMU's 50 ms, SW_CTRL.
-//   sm8750-bt=3  the UART (uartUp): the QUP2 votes under PianoA830's GCC vote lock, SE6's protocol and FIFOs, its clock source (a DFS
-//               level, or the RCG at 0x1e77c programmed for 115200 x 16), the engine at 115200 8N1 with RTS/CTS, polled FIFO, the
-//               internal loopback self test, then gpio24..27 to qup2_se6.
-//   sm8750-bt=4  the controller (controllerUp, QcaCodec.h): HCI_Reset, the QCA version, the WCN7860 frame and 3.2 Mbit/s, the rampatch
-//               gngbtfw20.mbn and the NVM gngbtnv20.bXX by board id read at run time from the tablet's own bluetooth_a (never
-//               from this repository), SoC logging off, HCI_Reset, the build label, the unit's address from the locally built ADT
-//               (private, never logged), HCI_Reset again, Read Local Version. The controller then idles; no host stack yet.
-// Levels are cumulative; the first failure leaves everything safe (BtBringup.h safeOff: the engine stopped, the pins inputs with
-// pull-downs, BT_EN low, this driver's clock votes withdrawn, the rails put). Below sm8750-bt=2 the radio is never powered. From level
-// 2 the driver joins the power tree (package/include/PianoPowerContract.h): system sleep takes the radio down the same way and the
-// wake brings it back to the same level.
-// Other arguments: sm8750-bt-delay=S (wait first; 30 by default at level 2 and up when piano-wifi runs in the same boot, whose SPMI
-// reads must not overlap ours), sm8750-bt-se=0, sm8750-bt-smmu=0, sm8750-bt-hwcg=1, sm8750-bt-spmi=0|1 (the survey's; levels 2 and up
-// read BT_EN regardless), sm8750-bt-baud=B (the operating speed, default 3200000; 115200 stays at the initial one), sm8750-bt-peri=0
-// (no WCN7860 peripheral baud frame), sm8750-bt-ibs=1 (keep the NVM's in-band sleep bit), sm8750-bt-reset0=0 (no HCI_Reset before
-// the version), sm8750-bt-loop=0 (no loopback self test), sm8750-bt-release=0 (never withdraw a rail enable), sm8750-bt-blind=1 (vote a
-// rail whose PMIC state could not be read), sm8750-bt-addr=0 (keep the NVM's default address), sm8750-bt-stop=N (return after step N).
-// Level 5: sm8750-bt-lemask=1 ORs LE Data Length Change and LE PHY Update Complete into the host's LE Set Event Mask (bluetoothd's
-// type-zero mask lacks both, and its LE link-ready state machine waits for them: docs/drivers/bluetooth.md, "LE link ready"); machdep.sm8750_bt_lemask changes it at run time.
+// Sm8750Bluetooth: the WCN7860's Bluetooth side (QUP2 SE6 "UART14" at 0x898000 as a 4-wire UART to the chip, BT_EN on GPIO 3 of
+// the pm8550ve "f" PMIC at SPMI SID 5, the PMU's six rails shared with the Wi-Fi driver). Facts and their sources: BtHw.h.
+// sm8750-bt=N (nonzero) runs it: a read-only survey of the clocks, pins, SE6, SMMU stream and BT_EN; then power (the PMU lock,
+// the shared rails, BT_EN high), the UART (QUP2 votes, SE6 at 115200 8N1 with RTS/CTS, the pins to qup2_se6) and the controller
+// (QcaCodec.h: the rampatch and NVM from the tablet's own bluetooth_a, 3.2 Mbit/s, the unit's address), and publishes the POSIX H4
+// endpoint that the unmodified BlueTool and bluetoothd use. The first failure leaves everything safe (BtBringup.h safeOff); system
+// sleep takes the radio down the same way and the wake brings it back.
+// The host's LE Set Event Mask gets LE Data Length Change and LE PHY Update Complete ORed in: bluetoothd's type-zero mask lacks
+// both, and its LE link-ready state machine waits for them.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -44,9 +21,15 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <PianoPowerContract.h>
-#define PIANO_WCN_RAILS_KERNEL
-#include <PianoWcnRails.h>
+#if __has_include(<new>)
+#include <new>
+#else
+// The kernel has no <new>: XNU's own forward declaration (libkern/c++/safe_allocation.h).
+void *operator new(size_t, void *) noexcept;
+#endif
+#include <Sm8750PowerContract.h>
+#define SM8750_WCN_RAILS_KERNEL
+#include <Sm8750WcnRails.h>
 #include "BtBringup.h"
 #include "Address.h"
 #include "qbt_transport.h"
@@ -61,29 +44,18 @@
 #include "SpmiObserver.h"
 
 using namespace sm8750bt;
-using pianopower::Window;
+using sm8750power::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_bt_stage = 0;
-bool qbt_bt_trace_enabled = false;
-bool qbt_bt_wait_baseline = false;
-volatile uint32_t qbt_bt_lemask = 1;
-
-uint64_t qbt_bt_uptime_ms(void)
-{
-  uint64_t ns = 0;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-  return ns / 1000000;
-}
 }
 
 namespace {
 
 struct Args {
-  uint32_t level, delay, se, smmu, hwcg, spmi;
-  uint32_t baud, peri, ibs, reset0, loop, release, blind, addr, stop;
-  bool spmiDefaulted, delayDefaulted;
+  bool enabled;
+  uint32_t delay;
 };
 Args gArgs;
 
@@ -96,36 +68,9 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
-  gArgs.level = bootArg("sm8750-bt", 0);
-  uint32_t v = 0;
-  gArgs.delayDefaulted = !PE_parse_boot_argn("sm8750-bt-delay", &v, sizeof v);
-  // PianoWifi's level 1 PMIC survey and level 2 read the same peripherals over the observer channel and take no PMU lock yet
-  // (docs/drivers/bluetooth.md section 7.2): at level 2 and up, by default, start after it.
-  gArgs.delay = gArgs.delayDefaulted ? (gArgs.level >= 2 && bootArg("piano-wifi", 0) >= 1 ? 2 : 0) : v;
-  if (gArgs.delay > 600) gArgs.delay = 600;
-  gArgs.se = bootArg("sm8750-bt-se", 1);
-  gArgs.smmu = bootArg("sm8750-bt-smmu", 1);
-  gArgs.hwcg = bootArg("sm8750-bt-hwcg", 0);
-  const bool wifiReadsBtEn = bootArg("piano-wifi-spmi", 0) != 0 || bootArg("piano-wifi", 0) >= 2;
-  gArgs.spmiDefaulted = !PE_parse_boot_argn("sm8750-bt-spmi", &v, sizeof v);
-  gArgs.spmi = gArgs.spmiDefaulted ? (wifiReadsBtEn && gArgs.level < 2 ? 0 : 1) : v;
-  gArgs.baud = bootArg("sm8750-bt-baud", kOperBaud);
-  if (baudCode(gArgs.baud) < 0 || baudCode(gArgs.baud) > kBaudCodeMax) gArgs.baud = kOperBaud;
-  gArgs.peri = bootArg("sm8750-bt-peri", 1);
-  gArgs.ibs = bootArg("sm8750-bt-ibs", 0);
-  gArgs.reset0 = bootArg("sm8750-bt-reset0", 1);
-  gArgs.loop = bootArg("sm8750-bt-loop", 1);
-  gArgs.release = 0; // APPS DRV-2 shares rail votes with consumers outside WCN PMU.
-  gArgs.blind = 0;   // Shared rail changes require a valid PMIC reading.
-  gArgs.addr = bootArg("sm8750-bt-addr", 1);
-  gArgs.stop = bootArg("sm8750-bt-stop", 0);
-  if (gArgs.level == 5) {
-    // This endpoint is a fixed, already initialized H4 line; in-band sleep is not
-    // a byte protocol the Apple POSIX client understands.
-    gArgs.baud = kOperBaud;
-    gArgs.ibs = 0;
-    gArgs.addr = 1;
-  }
+  gArgs.enabled = bootArg("sm8750-bt", 0) != 0;
+  // The Wi-Fi driver reads the same PMIC peripherals over the observer channel without the PMU lock: start after it.
+  gArgs.delay = bootArg("sm8750-wifi", 0) >= 1 ? 2 : 0;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -137,11 +82,6 @@ void note(const char *fmt, ...)
   const int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
   if (n < 0) line[0] = '\0';
-  if (qbt_bt_trace_enabled) {
-    const size_t used = strlen(line);
-    if (used + 1 < sizeof line)
-      snprintf(line + used, sizeof line - used, " [uptime_ms=%llu]", qbt_bt_uptime_ms());
-  }
   erhai_log::logLine("Sm8750Bluetooth: ", line);
 }
 
@@ -166,31 +106,6 @@ uint64_t nowUs()
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   return ns / 1000;
-}
-
-void watchdogTrace(void *, wait_result_t)
-{
-  // Same fixed read-only SMCCC STATUS as the kernel's watchdog setup.
-  // Firmware returns elapsed milliseconds since its last pet in a2 on success.
-  for (unsigned seq = 1; seq <= 900; ++seq) {
-    const uint64_t start = qbt_bt_uptime_ms();
-    register uint64_t a0 __asm__("x0") = 0x86000006;
-    register uint64_t a1 __asm__("x1") = 0;
-    register uint64_t a2 __asm__("x2") = 0;
-    register uint64_t a3 __asm__("x3") = 0;
-    __asm__ volatile("smc #0" : "+r"(a0), "+r"(a1), "+r"(a2), "+r"(a3) : :
-                     "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-    const uint64_t r0 = a0, r1 = a1, r2 = a2, r3 = a3;
-    const uint64_t end = qbt_bt_uptime_ms();
-    if (!r0 && r2 <= end) {
-      note("bt-reset-watchdog-v1: seq=%u sampled_ms=%llu call_ms=%llu a0=%llx a1=%llx a2=%llx a3=%llx age_ms=%llu last_pet_est_ms=%llu",
-           seq, end, end - start, r0, r1, r2, r3, r2, end - r2);
-    } else {
-      note("bt-reset-watchdog-v1: seq=%u sampled_ms=%llu call_ms=%llu a0=%llx a1=%llx a2=%llx a3=%llx age_ms=unknown last_pet_est_ms=unknown",
-           seq, end, end - start, r0, r1, r2, r3);
-    }
-    IOSleep(1000);
-  }
 }
 
 // ------------------------------------------------------------------------------------------------ MMIO pages, mapped on demand
@@ -256,12 +171,6 @@ bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
   r.va = r.map ? uintptr_t(r.map->getVirtualAddress()) + uintptr_t(pa - base) : 0;
   return r.va != 0;
 }
-void unmapRegion(Region &r)
-{
-  if (r.map) r.map->release();
-  r = {};
-}
-
 uintptr_t windowBase(Window w) { return w == Window::core ? gCore.va : w == Window::cnfg ? gCnfg.va : gObsv.va; }
 uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + offset); }
 // The observer channel's command word: the read request itself (SpmiObserver.h). No PMIC register is written this way.
@@ -271,12 +180,12 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
   wr32(windowBase(w) + offset, value);
 }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-pianopower::Arbiter gArbiter;
+const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+sm8750power::Arbiter gArbiter;
 
 bool mapSpmi()
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes))
     return false;
@@ -296,7 +205,7 @@ BtEn gBtEn;
 
 BtEn readBtEn()
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   BtEn b;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
@@ -367,7 +276,7 @@ void reportPins(const Pins &p)
 void reportSe(const Se &s, const Clocks &c)
 {
   if (!s.read) {
-    note("SE6: not read (%s)", !gArgs.se ? "sm8750-bt-se=0" : c.seOn ? "?" : "its clocks are off: level 3 votes them first");
+    note("SE6: not read (%s)", c.seOn ? "?" : "its clocks are off: level 3 votes them first");
     return;
   }
   const FwRevision fw = decodeFwRevision(s.fwRevision);
@@ -551,15 +460,15 @@ void hwStep(void *, int step, const char *what)
   note("step %d: %s", step, what);
 }
 
-// ---- PianoA830's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c; PianoA830 is listed before this kext and named as a library in
-// Sm8750Bluetooth.json, so the KC linker resolves both to A830's single copy, as for PianoWifi, PianoTouch, PianoKeyboard).
+// ---- Sm8750Gpu's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c; Sm8750Gpu is listed before this kext and named as a library in
+// Sm8750Bluetooth.json, so the KC linker resolves both to A830's single copy, as for Sm8750Wifi, ErhaiTouch, ErhaiKeyboard).
 extern "C" {
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
-struct piano_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 }
-constexpr uint32_t kTag = PianoWcnTagBt;   // "BTH1" in every lock word
+constexpr uint32_t kTag = Sm8750WcnTagBt;   // "BTH1" in every lock word
 constexpr unsigned kLockStepUs = 10;
 
 bool lockAcquire(volatile uint32_t *word, uint32_t *waits, unsigned steps)
@@ -583,7 +492,7 @@ void lockRelease(volatile uint32_t *word)
   __atomic_compare_exchange_n(word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
-// The QUP2 vote word is read-modify-written under A830's lock word (PianoTouch's protocol: 10 us steps, at most 50 ms; a holder that
+// The QUP2 vote word is read-modify-written under A830's lock word (ErhaiTouch's protocol: 10 us steps, at most 50 ms; a holder that
 // keeps it longer is reported and the update goes ahead, as bits are only ever set by it, and withdrawn only when they were ours).
 bool gVoteLocked;
 int hwVoteLock(void *, int take)
@@ -603,8 +512,8 @@ int hwVoteLock(void *, int take)
 }
 
 // ---- the rails: cmd-db for the six resources, one VRM transaction on apps DRV-2 under the DRV-2 lock (BtRpmh.h), the regulators over
-// the observer channel. Wrapped by the shared helper (PianoWcnRails.h), whose words are PianoA830's.
-uint32_t gRailAddress[PIANO_WCN_VOTED_RAILS];
+// the observer channel. Wrapped by the shared helper (Sm8750WcnRails.h), whose words are Sm8750Gpu's.
+uint32_t gRailAddress[SM8750_WCN_VOTED_RAILS];
 bool gCmdDbRead;
 
 bool readCmdDb()
@@ -628,9 +537,9 @@ bool readCmdDb()
   char line[300];
   size_t n = 0;
   bool all = true;
-  for (unsigned i = 0; i < PIANO_WCN_VOTED_RAILS && n < sizeof line; ++i) {
-    const char *name = piano_wcn_rail_table[i].cmd_db;
-    const int rc = pianokeyboard::cmdDbFind(copy, kCmdDbBytes, name, &gRailAddress[i]);
+  for (unsigned i = 0; i < SM8750_WCN_VOTED_RAILS && n < sizeof line; ++i) {
+    const char *name = sm8750_wcn_rail_table[i].cmd_db;
+    const int rc = sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, name, &gRailAddress[i]);
     if (rc) gRailAddress[i] = 0;
     all = all && !rc;
     n += size_t(rc ? snprintf(line + n, sizeof line - n, "%s%s none (%d)", i ? ", " : "", name, rc)
@@ -642,34 +551,34 @@ bool readCmdDb()
   return all;
 }
 
-int wcnVrm(void *, const char *resource, const PianoWcnVrmCmd *cmds, unsigned count)
+int wcnVrm(void *, const char *resource, const Sm8750WcnVrmCmd *cmds, unsigned count)
 {
   for (unsigned i = 0; i < count; ++i) {
-    if (cmds[i].reg != PianoWcnVrmVoltage && cmds[i].reg != PianoWcnVrmEnable && cmds[i].reg != PianoWcnVrmMode) return -22;
-    if (cmds[i].reg == PianoWcnVrmEnable && cmds[i].value != 1) {
+    if (cmds[i].reg != Sm8750WcnVrmVoltage && cmds[i].reg != Sm8750WcnVrmEnable && cmds[i].reg != Sm8750WcnVrmMode) return -22;
+    if (cmds[i].reg == Sm8750WcnVrmEnable && cmds[i].value != 1) {
       note("VRM %s: cannot withdraw a shared DRV enable vote", resource);
       return -45;
     }
   }
   uint32_t base = 0;
-  for (unsigned i = 0; i < PIANO_WCN_VOTED_RAILS; ++i)
-    if (!strncmp(piano_wcn_rail_table[i].cmd_db, resource, 8)) base = gRailAddress[i];
+  for (unsigned i = 0; i < SM8750_WCN_VOTED_RAILS; ++i)
+    if (!strncmp(sm8750_wcn_rail_table[i].cmd_db, resource, 8)) base = gRailAddress[i];
   if (!base || !count || count > 3) {
     note("rsc: %s: no RPMh resource of that name (or invalid count %u), nothing sent", resource, count);
     return -19;
   }
-  struct piano_rpmh_cmd batch[3];
+  struct sm8750_rpmh_cmd batch[3];
   for (unsigned i = 0; i < count; ++i) batch[i] = {base + cmds[i].reg, cmds[i].value, 1u};
-  const int kr = piano_rpmh_write_batch(0u, batch, count);
+  const int kr = sm8750_rpmh_write_batch(0u, batch, count);
   const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
-  note("rsc: %s (%#x): %u commands via piano_rpmh_write_batch %s (kr %d)", resource, base, count,
+  note("rsc: %s (%#x): %u commands via sm8750_rpmh_write_batch %s (kr %d)", resource, base, count,
        rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", kr);
   return rc;
 }
 
 int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts)
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!mapSpmi()) return -19;
   const Apid found = spmiFindApid(gIo, gArbiter, ppid);
   if (found.apid < 0) return -19;
@@ -684,28 +593,28 @@ int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mo
 
 int wcnPmicType(void *, uint16_t ppid, uint8_t *type)
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!mapSpmi()) return -19;
   const Apid found = spmiFindApid(gIo, gArbiter, ppid);
   if (found.apid < 0) return -19;
   return spmiRead(gIo, found.apid, 0x04, type, 1) == ReadResult::ok ? 0 : -5;
 }
 
-PIANO_WCN_KERNEL_RAILS(gWcn, PianoWcnTagBt, "Sm8750Bluetooth", wcnVrm, wcnPmic, wcnPmicType);
+SM8750_WCN_KERNEL_RAILS(gWcn, Sm8750WcnTagBt, "Sm8750Bluetooth", wcnVrm, wcnPmic, wcnPmicType);
 
-int hwPmuLock(void *, int take) { return piano_wcn_pmu_lock(&gWcn.rails, take); }
+int hwPmuLock(void *, int take) { return sm8750_wcn_pmu_lock(&gWcn.rails, take); }
 int hwRailsGet(void *)
 {
-  gWcn.rails.blind = int(gArgs.blind);
+  gWcn.rails.blind = 0;   // shared rail changes require a valid PMIC reading
   if (!readCmdDb()) note("rails: not every resource is known; the helper refuses what it cannot vote");
-  return piano_wcn_rails_get(&gWcn.rails, PIANO_WCN_BT);
+  return sm8750_wcn_rails_get(&gWcn.rails, SM8750_WCN_BT);
 }
-// An unpatched PianoWifi (docs/drivers/bluetooth.md section 7.2) votes the rails without the helper and is no owner in its word: while
-// piano-wifi>=2 runs in this boot, nothing is withdrawn.
+// An unpatched Sm8750Wifi votes the rails without the helper and is no owner in its word: while
+// sm8750-wifi>=2 runs in this boot, nothing is withdrawn.
 unsigned hwRailsPut(void *, bool release)
 {
-  const bool wifiAlone = bootArg("piano-wifi", 0) >= 2 && !(piano_wcn_rails_owners(&gWcn.rails) & PIANO_WCN_WLAN);
-  return piano_wcn_rails_put(&gWcn.rails, PIANO_WCN_BT | (release && !wifiAlone ? unsigned(PIANO_WCN_RELEASE) : 0u));
+  const bool wifiAlone = bootArg("sm8750-wifi", 0) >= 2 && !(sm8750_wcn_rails_owners(&gWcn.rails) & SM8750_WCN_WLAN);
+  return sm8750_wcn_rails_put(&gWcn.rails, SM8750_WCN_BT | (release && !wifiAlone ? unsigned(SM8750_WCN_RELEASE) : 0u));
 }
 
 // ---- BT_EN over SPMI: the observer channel for reads, its owner channel (EE 0 only) for the five registers of BtHw.h.
@@ -722,7 +631,7 @@ int hwBtEnInfo(void *, BtEnInfo *out)
 
 int hwPmicRead(void *, uint8_t reg, uint8_t *value, unsigned bytes)
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!gBtEn.found || !mapSpmi()) return -19;
   return spmiRead(gIo, gBtEn.apid, reg, value, bytes) == ReadResult::ok ? 0 : -5;
 }
@@ -736,17 +645,17 @@ int hwPmicWrite(void *, uint8_t reg, uint8_t value)
     return -13;
   }
   if (!mapRegion(gChnl, kSpmiChnls + uint64_t(kChnlStride) * uint32_t(gBtEn.apid), kChnlBytes)) return -14;
-  // The transaction is PianoSpmi.h's, under the SPMI lock every kext shares (mapped above: nothing inside the hold maps or logs).
+  // The transaction is Sm8750Spmi.h's, under the SPMI lock every kext shares (mapped above: nothing inside the hold maps or logs).
   const uintptr_t va = gChnl.va;
   uint32_t st = 0;
-  const pianospmi::Result r = pianospmi::write([va](uint32_t off) { return rd32(va + off); },
+  const sm8750spmi::Result r = sm8750spmi::write([va](uint32_t off) { return rd32(va + off); },
                                                [va](uint32_t off, uint32_t v) {
                                                  wr32(va + off, v);
-                                                 if (off == pianospmi::kCmd) dsb();
+                                                 if (off == sm8750spmi::kCmd) dsb();
                                                },
                                                [](unsigned us) { IODelay(us); }, reg, &value, 1, &st);
   ++gPmicWrites;
-  const bool ok = r == pianospmi::Result::ok;
+  const bool ok = r == sm8750spmi::Result::ok;
   note("pmic write BT_EN %#04x = %02x: status %08x (%s)", reg, value, st, ok ? "done" : (st & 1u) ? "FAILED/denied" : "timed out");
   return ok ? 0 : -5;
 }
@@ -811,7 +720,6 @@ bool readAddress()
   if (copied) memcpy(gAddress, d->getBytesNoCopy(), 6);
   if (e) e->release();
   if (copied && addressValid(gAddress)) return true;
-  if (gArgs.level != 5) return false;  // levels 1..4 retain their private-input-only contract
   e = IORegistryEntry::fromPath("/chosen", gIODTPlane);
   d = e ? OSDynamicCast(OSData, e->getProperty("unique-chip-id")) : nullptr;
   const bool ok = d && deriveAddress(static_cast<const uint8_t *>(d->getBytesNoCopy()), d->getLength(), gAddress);
@@ -826,15 +734,12 @@ Options bringupOptions(unsigned level, bool haveAddress)
 {
   Options o;
   o.level = level;
-  o.loopback = gArgs.loop != 0;
-  o.release = gArgs.release != 0;
-  o.stopAfter = int(gArgs.stop);
-  o.setup.operBaud = gArgs.baud;
-  o.setup.peri = gArgs.peri != 0;
-  o.setup.resetFirst = gArgs.reset0 != 0;
-  o.setup.ibs = gArgs.ibs ? -1 : 0;
+  o.release = false;   // APPS DRV-2 shares rail votes with consumers outside the WCN PMU
+  o.setup.operBaud = kOperBaud;
+  o.setup.peri = true;
+  o.setup.resetFirst = true;
+  o.setup.ibs = 0;     // in-band sleep is no byte protocol the Apple H4 client speaks
   o.setup.deepSleep = 0;
-  o.setup.stopAfter = int(gArgs.stop);
   o.setup.address = haveAddress ? gAddress : nullptr;
   return o;
 }
@@ -842,13 +747,13 @@ Options bringupOptions(unsigned level, bool haveAddress)
 // ------------------------------------------------------------------------------------------------------ the levels' reports
 void reportPower(const PowerState &s)
 {
-  const PianoWcnRails &w = gWcn.rails;
-  if (w.step == PianoWcnStepVerify && !w.error) {
-    note("rails: up already (state %#x): every rail read back enabled, nothing sent", piano_wcn_rails_owners(&w));
+  const Sm8750WcnRails &w = gWcn.rails;
+  if (w.step == Sm8750WcnStepVerify && !w.error) {
+    note("rails: up already (state %#x): every rail read back enabled, nothing sent", sm8750_wcn_rails_owners(&w));
   } else {
-    for (unsigned i = 0; i < PIANO_WCN_RAIL_COUNT; ++i) {
-      const PianoWcnRail &t = piano_wcn_rail_table[i];
-      const PianoWcnRailRecord &r = w.rail[i];
+    for (unsigned i = 0; i < SM8750_WCN_RAIL_COUNT; ++i) {
+      const Sm8750WcnRail &t = sm8750_wcn_rail_table[i];
+      const Sm8750WcnRailRecord &r = w.rail[i];
       if (!t.order) {
         note("rail %s %s (%s) ppid %03x: %u mV en %02x -> %u mV en %02x; never voted", t.supply, t.regulator, t.cmd_db, r.ppid,
              r.millivolts, r.enable, r.millivolts_after, r.enable_after);
@@ -861,9 +766,9 @@ void reportPower(const PowerState &s)
     }
   }
   note("rails: step %d error %d (%s); state %#x, PMU lock %#x; %u lock waits, max %u ms", w.step, w.error,
-       w.error == PianoWcnRailRead ? "a rail could not be read" : w.error == PianoWcnRailVote ? "a vote was refused"
-       : w.error == PianoWcnRailDropped ? "a rail came back lower" : w.error == PianoWcnBusy ? "the PMU lock stayed held" : "ok",
-       piano_wcn_load(&piano_wcn_rails_state), piano_wcn_load(&piano_wcn_pmu_owner), w.contended, w.max_wait_ms);
+       w.error == Sm8750WcnRailRead ? "a rail could not be read" : w.error == Sm8750WcnRailVote ? "a vote was refused"
+       : w.error == Sm8750WcnRailDropped ? "a rail came back lower" : w.error == Sm8750WcnBusy ? "the PMU lock stayed held" : "ok",
+       sm8750_wcn_load(&sm8750_wcn_rails_state), sm8750_wcn_load(&sm8750_wcn_pmu_owner), w.contended, w.max_wait_ms);
   if (s.bten.apid >= 0)
     note("BT_EN APID %d owner EE %u type %02x subtype %02x: before mode %02x vin %02x pull %02x out_src %02x en %02x (%s%s) -> "
          "out_src %02x en %02x; %u PMIC writes%s",
@@ -871,10 +776,9 @@ void reportPower(const PowerState &s)
          s.configured ? "the DT's state" : "not the DT's state", s.wasHigh ? ", found high: low 100 ms first" : "", s.after[4],
          s.after[6], s.pmicWrites, s.failedReg ? ", one did not read back" : "");
   if (s.failedReg) note("BT_EN: register %#04x written %02x, read %02x", s.failedReg, s.failedWant, s.failedRead);
-  if (!s.error || s.error == kBtStopped)
-    note("level 2: %s: rails up (state %#x), BT_EN %s, SW_CTRL in %u, WLAN_EN out %u (not ours)",
-         s.error ? "stopped" : "done", piano_wcn_load(&piano_wcn_rails_state), s.high ? "high" : "low", s.swCtrlIo & 1u,
-         (s.wlanEnIo >> 1) & 1u);
+  if (!s.error)
+    note("level 2: done: rails up (state %#x), BT_EN %s, WLAN_EN out %u (not ours)", sm8750_wcn_load(&sm8750_wcn_rails_state),
+         s.high ? "high" : "low", (s.wlanEnIo >> 1) & 1u);
 }
 
 void reportUart(const UartState &u, const Port &p)
@@ -896,7 +800,6 @@ void reportUart(const UartState &u, const Port &p)
          u.rcgCfgBefore, u.rcgCfgAfter, u.rcgPolls);
   note("level 3: serial clock %u Hz / %u / %u = %u baud (%d ppm); %u set-up writes", u.clock.sourceHz, u.clock.divider,
        u.clock.sampling, u.clock.baud, u.clock.errorPpm, u.planWrites);
-  if (u.loopBytes) note("level 3: loopback: %u of %u bytes echoed, %u wrong", u.loopEchoed, u.loopBytes, u.loopMismatch);
   if (u.pinsMuxed || u.step == kStepPins)
     note("level 3: pins gpio24 %08x gpio25 %08x gpio26 %08x gpio27 %08x; IOS %08x (rx line %u, cts %s); %u bytes drained", u.pinCfg[0],
          u.pinCfg[1], u.pinCfg[2], u.pinCfg[3], u.ios, (u.ios & kIosRx) != 0, (u.ios & kIosCts) ? "high: the controller is not ready"
@@ -909,7 +812,7 @@ void reportSetup(const SetupResult &r, const Port &p, bool haveAddress)
 {
   note("level 4: version product %08x patch %04x rom %04x soc %08x (rom code 0x%02x); first reset %s", r.version.product,
        r.version.patch, r.version.rom, r.version.soc, r.version.romCode,
-       !gArgs.reset0 ? "not sent" : r.reset0 == kSetupOk ? (r.reset0Status ? "answered with an error status" : "answered")
+       r.reset0 == kSetupOk ? (r.reset0Status ? "answered with an error status" : "answered")
                                                          : setupErrorName(r.reset0));
   if (r.step < 0 && -r.step <= kStepVersion) return;
   note("level 4: %u bit/s%s; rampatch %s (%u bytes, %u segments, %s mode %u); board id %04x%s; NVM %s (%u bytes, %u segments, %u tags, "
@@ -931,11 +834,11 @@ void reportSetup(const SetupResult &r, const Port &p, bool haveAddress)
          r.local.lmpSubversion, r.local.manufacturer, r.local.manufacturer == kManufacturerQualcomm ? "Qualcomm" : "NOT Qualcomm");
   note("uart: %llu bytes sent, %llu received, %u TX timeouts, %u cancels, %u aborts, %u IBS bytes, %u packets dropped", p.txBytes,
        p.rxBytes, p.txTimeouts, p.cancels, p.aborts, p.ibs, p.droppedPackets);
-  if (r.error && r.error != kSetupStopped)
+  if (r.error)
     note("level 4: FAILED at step %d (%s; last opcode %04x status %02x hardware error %02x)", -r.step, setupErrorName(r.error),
          r.lastOpcode, r.lastStatus, r.hardwareError);
   else if (!r.error)
-    note("level 4: done: the controller is set up at %u bit/s and idle (no host stack yet: docs/drivers/bluetooth.md levels 5..7)",
+    note("level 4: done: the controller is set up at %u bit/s and idle (no host stack yet)",
          r.baud);
 }
 
@@ -965,7 +868,6 @@ class Sm8750Bluetooth : public IOService {
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
   // Disconnection Complete; the first few are logged with status/handle/reason only (never an address).
   uint64_t fLeConnections = 0, fLeLengthChanges = 0, fLePhyUpdates = 0, fDisconnections = 0, fLinkEventsLogged = 0;
-  bool fFirstTx = false, fFirstRx = false;
   H4Decoder fRxDecoder;
   ErhaiBtHciShim *fShim = nullptr;
   ErhaiBtUartIrq fUartIrq;
@@ -987,47 +889,27 @@ OSDefineMetaClassAndStructors(Sm8750Bluetooth, IOService)
 IOService *Sm8750Bluetooth::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
-  if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  if (!gArgs.enabled || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
 bool Sm8750Bluetooth::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  qbt_bt_trace_enabled = bootArg("sm8750-bt-reset-trace", 0) == 1;
-  qbt_bt_wait_baseline = gArgs.level == 5 && qbt_bt_trace_enabled &&
-                        bootArg("sm8750-bt-wait-baseline", 0) == 1;
-  qbt_bt_lemask = bootArg("sm8750-bt-lemask", 1) == 1 ? 1 : 0;
-  if (gArgs.level == 5) note("bt-lemask1: sm8750-bt-lemask=%u (machdep.sm8750_bt_lemask changes it for the next LE Set Event Mask)", qbt_bt_lemask);
-  if (qbt_bt_trace_enabled) {
-    thread_t sampler = nullptr;
-    const kern_return_t rc = kernel_thread_start(watchdogTrace, nullptr, &sampler);
-    note("bt-reset-watchdog-v1: sampler rc=%d interval_ms=1000", rc);
-    if (rc == KERN_SUCCESS) thread_deallocate(sampler);
-  }
-  note("start: sm8750-bt=%u delay=%u%s se=%u smmu=%u hwcg=%u spmi=%u%s (WCN7860 Bluetooth on QUP2 SE6 %#llx \"UART14\", SPI %u, BT_EN "
-       "PPID 0x%03x)",
-       gArgs.level, gArgs.delay, gArgs.delayDefaulted && gArgs.delay ? " (piano-wifi runs in this boot)" : "", gArgs.se, gArgs.smmu,
-       gArgs.hwcg, gArgs.spmi, gArgs.spmiDefaulted && !gArgs.spmi ? " (PianoWifi reads BT_EN in this boot)" : "",
+  note("start: delay=%u (WCN7860 Bluetooth on QUP2 SE6 %#llx \"UART14\", SPI %u, BT_EN PPID 0x%03x)", gArgs.delay,
        (unsigned long long)kSe6, kSpiUart14, kBtEnPpid);
-  if (gArgs.level >= 2)
-    note("levels: 1 survey, 2 power%s%s (baud %u, peri %u, ibs %u, reset0 %u, loop %u, release %u, blind %u, addr %u, stop %u)",
-         gArgs.level >= 3 ? ", 3 UART" : "", gArgs.level >= 4 ? ", 4 controller" : "", gArgs.baud, gArgs.peri, gArgs.ibs, gArgs.reset0,
-         gArgs.loop, gArgs.release, gArgs.blind, gArgs.addr, gArgs.stop);
-  if (gArgs.level > 5) note("sm8750-bt=%u: levels above 5 are not implemented; running up to level 4", gArgs.level);
-  note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
-  setProperty("sm8750-bt", gArgs.level, 32);
   fLock = IOLockAlloc();
   if (!fLock || !fUartIrq.init(fLock, &fWant)) {
     stage(-1, "no lock");
     return true;
   }
-  if (gArgs.level == 5) {
-    fShim = static_cast<ErhaiBtHciShim *>(IOMallocZeroData(sizeof(ErhaiBtHciShim)));
-    if (!fShim) {
+  {
+    void *shimMem = IOMallocZeroData(sizeof(ErhaiBtHciShim));
+    if (!shimMem) {
       stage(-1, "no HCI shim buffer");
       return true;
     }
+    fShim = ::new (shimMem) ErhaiBtHciShim();
     fShim->resetController();
     if (!publishRadio()) {
       stage(-500, "bt-path1: no valid address or bluetooth service; the H4 endpoint stays absent");
@@ -1043,7 +925,7 @@ bool Sm8750Bluetooth::start(IOService *provider)
     publishResource("Sm8750BluetoothStack", this);
     note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
   }
-  if (gArgs.level >= 2) fJoined = pianopower::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
+  fJoined = sm8750power::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
   thread_t t = nullptr;
   if (kernel_thread_start(&Sm8750Bluetooth::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread");
@@ -1060,6 +942,7 @@ void Sm8750Bluetooth::stop(IOService *provider)
   fUartIrq.destroy();
   if (fTransport) qbt_transport_unregister_sysctls();
   if (fShim) {
+    fShim->~ErhaiBtHciShim();
     IOFreeData(fShim, sizeof(ErhaiBtHciShim));
     fShim = nullptr;
   }
@@ -1202,13 +1085,6 @@ void Sm8750Bluetooth::pump()
     if (!attached) fShim->resetSession();
     fSessionActive = attached;
   }
-  const uint64_t rxBefore = p.rxBytes;
-  auto traceRx = [&]() {
-    if (qbt_bt_trace_enabled && !fFirstRx && p.rxBytes > rxBefore) {
-      fFirstRx = true;
-      note("bt-reset-phase: runtime UART first RX bytes=%llu", p.rxBytes - rxBefore);
-    }
-  };
   auto drainShimRx = [&]() {
     if (fShim->rxFramer.pos != 0 || !fShim->rxAvailable()) return;
     (void)fShim->drainRx([](const uint8_t *buf, size_t len) -> size_t {
@@ -1223,11 +1099,8 @@ void Sm8750Bluetooth::pump()
         ++fRxPackets;
         if (type == kH4Event && bytes >= 5 && packet[0] == kEvCommandComplete) {
           ++fCompletions;
-          if (fCompletions <= 24) {
+          if (fCompletions <= 24)
             note("bt-path1: command complete opcode=%04x status=%02x", le16(packet + 3), bytes > 5 ? packet[5] : 255);
-            if (qbt_bt_trace_enabled)
-              note("bt-reset-phase: HCI RX complete opcode=%04x bytes=%zu", le16(packet + 3), bytes);
-          }
         }
         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
         if (type == kH4Event) linkEvent(packet, bytes);
@@ -1245,11 +1118,8 @@ void Sm8750Bluetooth::pump()
       drainShimRx();
     }
   };
-  const bool lemask = qbt_bt_lemask == 1;
-  fShim->enableLeReadyEvents = lemask;
   flush();
   (void)portPoll(p);
-  traceRx();
   flush();
   if (!attached) {
     qbt_transport_finish_close();
@@ -1271,20 +1141,12 @@ void Sm8750Bluetooth::pump()
       }
       const uint32_t n = uint32_t(fShim->txHave);
       if (fShim->sawLeMaskThisFrame && fShim->leMaskCount <= 16)
-        note("bt-lemask1: LE event mask %016llx -> %016llx (sm8750-bt-lemask=%u)",
-             (unsigned long long)fShim->lastLeMaskFrom,
-             (unsigned long long)fShim->lastLeMaskTo, lemask ? 1u : 0u);
+        note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
+             (unsigned long long)fShim->lastLeMaskTo);
       ++fTxPackets;
-      if (qbt_bt_trace_enabled && fTxPackets <= 24 && fShim->txBuf[0] == kH4Command && n >= 4)
-        note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%u", le16(fShim->txBuf + 1), n - 1);
       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
       const int rc = portSend(p, fShim->txBuf, n, 1000);
       fShim->consumeForwarded();
-      if (qbt_bt_trace_enabled && !fFirstTx && !rc) {
-        fFirstTx = true;
-        note("bt-reset-phase: runtime UART first TX bytes=%u", n);
-      }
-      traceRx();
       if (rc && rc != kBtCancelled) {
         fBootError = EIO;
         note("bt-path1: H4 TX failed (%d); endpoint unavailable", rc);
@@ -1302,7 +1164,6 @@ void Sm8750Bluetooth::pump()
         return;
       }
       (void)portPoll(p);
-      traceRx();
       flush();
     }
     if (__atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE)) {
@@ -1324,7 +1185,6 @@ void Sm8750Bluetooth::pump()
     setProperty("sm8750-bt-h4-disconnections", fDisconnections, 64);
     setProperty("sm8750-bt-h4-le-masks", fShim->leMaskCount, 64);
     setProperty("sm8750-bt-h4-le-masks-patched", fShim->leMaskPatched, 64);
-    setProperty("sm8750-bt-lemask", (unsigned long long)qbt_bt_lemask, 32);
     setProperty("sm8750-bt-vsc-count", fShim->vscCount, 64);
     setProperty("sm8750-bt-h4-le-pb-fixed", fShim->leAclPbFixed, 64);
     fUartIrq.publish(this);
@@ -1346,50 +1206,41 @@ void Sm8750Bluetooth::survey()
   note("codec self check: %s", line);
 
   stage(1, "GCC: the QUP2 wrapper's and SE6's clocks, the SE6 clock source (read only)");
-  const Clocks c = surveyClocks(load, gArgs.hwcg != 0);
+  const Clocks c = surveyClocks(load, false);
   reportClocks(c);
 
-  stage(2, "TLMM: the UART's pins, the PMU's WLAN_EN and SW_CTRL (read only)");
+  stage(2, "TLMM: the UART's pins and the PMU's WLAN_EN (read only)");
   const Pins p = surveyPins(load);
   reportPins(p);
 
   stage(3, "QUP2 wrapper and SE6 (read only, only when clocked; never the FIFO windows)");
-  const Se s = surveySe(c, gArgs.se != 0, load);
+  const Se s = surveySe(c, true, load);
   reportSe(s, c);
 
-  SmmuStream m;
-  if (gArgs.smmu) {
-    stage(4, "SMMU: the entries of the wrapper's stream 0x423 (read only)");
-    m = surveySmmu(kStreamQup2, [](uint32_t off) { return load(kSmmu + off); });
-    reportSmmu(m);
-  } else {
-    note("stage 4: SMMU skipped (sm8750-bt-smmu=0)");
-  }
+  stage(4, "SMMU: the entries of the wrapper's stream 0x423 (read only)");
+  const SmmuStream m = surveySmmu(kStreamQup2, [](uint32_t off) { return load(kSmmu + off); });
+  reportSmmu(m);
 
-  if (gArgs.spmi) {
-    stage(5, "BT_EN over the SPMI observer channel (observer reads)");
-    // The PMU lock keeps a PianoWifi that takes it (docs/drivers/bluetooth.md section 7.2) off the same peripheral meanwhile.
-    gWcn.rails.bound_ms = 5000;
-    const bool held = !piano_wcn_pmu_lock(&gWcn.rails, 1);
-    gBtEn = readBtEn();
-    if (held) piano_wcn_pmu_lock(&gWcn.rails, 0);
-    gWcn.rails.bound_ms = 0;
-    reportBtEn(gBtEn);
-  } else {
-    note("stage 5: BT_EN not read (%s)", gArgs.spmiDefaulted ? "PianoWifi reads it in this boot; sm8750-bt-spmi=1 overrides" : "sm8750-bt-spmi=0");
-  }
+  stage(5, "BT_EN over the SPMI observer channel (observer reads)");
+  // The PMU lock keeps the Wi-Fi driver off the same peripheral meanwhile.
+  gWcn.rails.bound_ms = 5000;
+  const bool held = !sm8750_wcn_pmu_lock(&gWcn.rails, 1);
+  gBtEn = readBtEn();
+  if (held) sm8750_wcn_pmu_lock(&gWcn.rails, 0);
+  gWcn.rails.bound_ms = 0;
+  reportBtEn(gBtEn);
 
   // The summary (one line, also the sm8750-bt-survey property) and what it means for the next levels.
   bool pinsAsDt = true;
   for (unsigned i = kPinCts; i <= kPinRx; ++i) pinsAsDt = pinsAsDt && pinAsDt(kPins[i], decodePin(p.pin[i].cfg, p.pin[i].io));
   const int level = btEnLevel(gBtEn);
   const FwRevision fw = decodeFwRevision(s.fwRevision);
-  const PinDecode wlan = decodePin(p.pin[kPinWlanEn].cfg, p.pin[kPinWlanEn].io), sw = decodePin(p.pin[kPinSwCtrl].cfg, p.pin[kPinSwCtrl].io);
+  const PinDecode wlan = decodePin(p.pin[kPinWlanEn].cfg, p.pin[kPinWlanEn].io);
   char summary[240];
-  snprintf(summary, sizeof summary, "bt_en %s owner %s | wlan_en %u sw_ctrl %u | se6 %s%s | uart pins %s | smmu 0x423 %s | codec %s",
-           level < 0 ? "?" : level ? "high" : "low", gBtEn.read ? (gBtEn.owner == 0 ? "apps" : "other") : "?", wlan.out, sw.in,
+  snprintf(summary, sizeof summary, "bt_en %s owner %s | wlan_en %u | se6 %s%s | uart pins %s | smmu 0x423 %s | codec %s",
+           level < 0 ? "?" : level ? "high" : "low", gBtEn.read ? (gBtEn.owner == 0 ? "apps" : "other") : "?", wlan.out,
            c.seOn ? "clocked" : "unclocked", s.read ? (fw.protocol == kProtoUart ? " uart" : " NOT-uart") : "", pinsAsDt ? "as dt" : "not as dt",
-           !gArgs.smmu ? "skipped" : m.error ? "?" : !m.count ? "none" : ((m.found[0].s2cr >> 16) & 3u) == 1 ? "bypass" : "translate",
+           m.error ? "?" : !m.count ? "none" : ((m.found[0].s2cr >> 16) & 3u) == 1 ? "bypass" : "translate",
            codecOk ? "ok" : "FAILED");
   setProperty("sm8750-bt-survey", summary);
   note("summary: %s", summary);
@@ -1397,16 +1248,16 @@ void Sm8750Bluetooth::survey()
     note("verdict: SE6 does not carry the UART protocol (protocol %u): stop; the boot chain configures SE6 differently than "
          "for Ubuntu", fw.protocol);
   else if (gBtEn.read && gBtEn.owner != 0)
-    note("verdict: BT_EN's SPMI peripheral is owned by EE %u, not the apps processor: level 2 cannot drive it from here", gBtEn.owner);
+    note("verdict: BT_EN's SPMI peripheral is owned by EE %u, not the apps processor: power-up cannot drive it from here", gBtEn.owner);
   else
-    note("verdict: level 3 %s; level 2 %s", c.seOn ? "finds SE6 clocked already" : "votes SE6's clocks first",
+    note("verdict: the UART %s; power-up %s", c.seOn ? "finds SE6 clocked already" : "votes SE6's clocks first",
          level == 1 ? "finds BT_EN already high (something powered the Bluetooth side)" : "raises BT_EN after the shared rails");
   stage(6, "the survey is done");
-  note("level 1: %llu MMIO loads, 0 MMIO stores; %u SPMI observer reads; %u pages mapped, %u map failures", (unsigned long long)gLoads,
+  note("survey: %llu MMIO loads, 0 MMIO stores; %u SPMI observer reads; %u pages mapped, %u map failures", (unsigned long long)gLoads,
        gSpmiReads, gPageCount, gMapFailures);
-  {   // the SPMI lock every kext shares (PianoSpmi.h): this kext's transactions and waits, and every kext's
+  {   // the SPMI lock every kext shares (Sm8750Spmi.h): this kext's transactions and waits, and every kext's
     char lockLine[360];
-    pianospmi::format(lockLine, sizeof lockLine);
+    sm8750spmi::format(lockLine, sizeof lockLine);
     note("%s", lockLine);
   }
   unmapAll();
@@ -1415,91 +1266,78 @@ void Sm8750Bluetooth::survey()
 // One climb of the ladder (at start, and after every wake), under fLock; a pending sleep ends it at once (gAbort).
 void Sm8750Bluetooth::levels()
 {
-  unsigned level = gArgs.level > 4 ? 4 : gArgs.level;
   gB.port.raw = nullptr;
   gB.port.rawHave = 0;
   fObserved = 0;
   fRxDecoder.reset();
   fBootError = EIO;
   ++fRuns;
-  note("levels 2..%u: climb %u%s", level, fRuns, fRuns > 1 ? " (after a wake)" : "");
+  note("bring-up %u%s", fRuns, fRuns > 1 ? " (after a wake)" : "");
+  if (!fTransport) return;
   if (!mapWindows()) {
-    stage(-200, "levels 2+: the windows could not be mapped; nothing was written");
-    if (fTransport) transportResult();
+    stage(-200, "the windows could not be mapped; nothing was written");
+    transportResult();
     return;
   }
-  if (level >= 4) {
-    const char *partition = nullptr;
-    int rc = Sm8750BtFwNotReady;
-    for (unsigned i = 0; i < 30 && rc == Sm8750BtFwNotReady && !hwCancelled(nullptr); ++i) {
-      rc = sm8750_bt_firmware_open(&partition);
-      if (rc == Sm8750BtFwNotReady) IOSleep(1000);
-    }
-    if (rc) {
-      note("level 4 not run: no firmware partition (%d: %s); %s", rc, sm8750_bt_firmware_error(rc),
-           fTransport ? "level 5 refused before power/UART" : "continuing only to level 3");
-      if (fTransport) {
-        stage(-500, "bt-path3: firmware unavailable; no power/UART/controller attempted");
-        transportResult();
-        return;
-      }
-      level = 3;
-    }
+  const char *partition = nullptr;
+  int rc = Sm8750BtFwNotReady;
+  for (unsigned i = 0; i < 30 && rc == Sm8750BtFwNotReady && !hwCancelled(nullptr); ++i) {
+    rc = sm8750_bt_firmware_open(&partition);
+    if (rc == Sm8750BtFwNotReady) IOSleep(1000);
   }
-  const bool haveAddress = level >= 4 && gArgs.addr && readAddress();
-  if (level >= 4) note("level 4: %s", haveAddress ? "a private address is in this ADT: it will be set (never logged)"
-                                                  : gArgs.addr ? "no usable private address in this ADT: the NVM's default stays"
-                                                               : "sm8750-bt-addr=0: the NVM's default stays");
-  if (fTransport && !haveAddress) {
+  if (rc) {
+    note("no firmware partition (%d: %s)", rc, sm8750_bt_firmware_error(rc));
+    stage(-500, "bt-path3: firmware unavailable; no power/UART/controller attempted");
+    transportResult();
+    return;
+  }
+  if (!readAddress()) {
+    sm8750_bt_firmware_close();
     stage(-500, "bt-path1: controller identity unavailable; bring-up refused");
     transportResult();
     return;
   }
-  const Options o = bringupOptions(level, haveAddress);
+  note("level 4: a private address is in this ADT: it will be set (never logged)");
+  const Options o = bringupOptions(4, true);
   stage(200, "level 2: the shared rails and BT_EN");
-  int rc = powerOn(gB, gHw, o);
+  rc = powerOn(gB, gHw, o);
   reportPower(gB.power);
   writeSummary("level 2");
   if (rc) {
-    stage(gB.power.step, rc == kBtStopped ? "level 2 stopped here on request" : "level 2 stopped here");
-    if (rc != kBtStopped)
-      note("level 2: FAILED at step %d (%s): BT_EN low, the rails put; nothing above this level ran", -gB.power.step,
-           bringupErrorName(rc));
+    stage(gB.power.step, "level 2 stopped here");
+    note("level 2: FAILED at step %d (%s): BT_EN low, the rails put; nothing above this level ran", -gB.power.step,
+         bringupErrorName(rc));
   }
-  if (!rc && level >= 3) {
-    stage(300, "level 3: the UART (clocks, source, engine, loopback, pins)");
+  if (!rc) {
+    stage(300, "level 3: the UART (clocks, source, engine, pins)");
     rc = uartUp(gB, gHw, o);
     reportUart(gB.uart, gB.port);
     writeSummary("level 3");
     if (rc) {
-      stage(gB.uart.step, rc == kBtStopped ? "level 3 stopped here on request" : "level 3 stopped here");
-      if (rc != kBtStopped)
-        note("level 3: FAILED at step %d (%s): the UART stopped, BT_EN low, clocks and rails back", -gB.uart.step, bringupErrorName(rc));
+      stage(gB.uart.step, "level 3 stopped here");
+      note("level 3: FAILED at step %d (%s): the UART stopped, BT_EN low, clocks and rails back", -gB.uart.step, bringupErrorName(rc));
     }
   }
-  if (!rc && level >= 4) {
+  if (!rc) {
     stage(400, "level 4: the controller (HCI over the UART)");
     rc = controllerUp(gB, gHw, o, gFwIo, gNvm, sizeof gNvm);
-    reportSetup(gB.setup, gB.port, haveAddress);
+    reportSetup(gB.setup, gB.port, true);
     writeSummary("level 4");
-    fwDrop();
-    sm8750_bt_firmware_close();
-    if (rc && rc != kBtStopped) stage(-401, "level 4 stopped before the controller was set up");
+    if (rc) stage(-401, "level 4 stopped before the controller was set up");
   }
+  fwDrop();
+  sm8750_bt_firmware_close();
   memset(gAddress, 0, sizeof gAddress);
   gB.up = !rc;
   char state[160];
-  snprintf(state, sizeof state, "level %u %s step %d%s%s", level, !rc ? "up" : rc == kBtStopped ? "stopped" : "FAILED",
-           !rc ? (level >= 4 ? gB.setup.step : level >= 3 ? gB.uart.step : gB.power.step) : sm8750_bt_stage, rc ? " " : "",
+  snprintf(state, sizeof state, "%s step %d%s%s", !rc ? "up" : "FAILED", !rc ? gB.setup.step : sm8750_bt_stage, rc ? " " : "",
            rc ? bringupErrorName(rc) : "");
   setProperty("sm8750-bt-state", state);
-  note("state: %s; rails %#x", state, piano_wcn_load(&piano_wcn_rails_state));
-  if (!rc) stage(int32_t(level * 100 + 99), "the ladder reached its level");
-  fBootError = !rc && level == 4 && gB.setup.step == kStepLocalVersion ? 0 : EIO;
-  if (fTransport) {
-    if (fBootError) safeOff(gB, gHw, bringupOptions(4, false));
-    transportResult();
-  }
+  note("state: %s; rails %#x", state, sm8750_wcn_load(&sm8750_wcn_rails_state));
+  if (!rc) stage(499, "the controller is up");
+  fBootError = !rc && gB.setup.step == kStepLocalVersion ? 0 : EIO;
+  if (fBootError) safeOff(gB, gHw, bringupOptions(4, false));
+  transportResult();
 }
 
 void Sm8750Bluetooth::run()
@@ -1508,19 +1346,7 @@ void Sm8750Bluetooth::run()
     note("waiting %u s", gArgs.delay);
     IOSleep(gArgs.delay * 1000);
   }
-  if (qbt_bt_wait_baseline) {
-    note("bt-reset-baseline-v1: waiting for saved baseline");
-    qbt_transport_wait_for_baseline();
-    note("bt-reset-baseline-v1: released");
-  }
-  if (qbt_bt_trace_enabled) note("bt-reset-phase: delayed hardware survey begin");
   survey();
-  if (gArgs.level < 2) {
-    unmapRegion(gCore);
-    unmapRegion(gCnfg);
-    unmapRegion(gObsv);
-    return;
-  }
   IOLockLock(fLock);
   fWant = !fSuspended;
   for (;;) {
@@ -1537,9 +1363,7 @@ void Sm8750Bluetooth::run()
     if (fWant) {
       fWant = false;
       fPowerRequest = false;
-      if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up begin");
       levels();
-      if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up end error=%d", fBootError);
     }
     // A BlueTool request on an initialized controller only acknowledges the
     // current result. It never races or repeats firmware download.
@@ -1576,7 +1400,7 @@ void Sm8750Bluetooth::run()
 void Sm8750Bluetooth::tearDownRadio(int err)
 {
   fUartIrq.mask(true);
-  safeOff(gB, gHw, bringupOptions(gArgs.level, false));
+  safeOff(gB, gHw, bringupOptions(4, false));
   gB.port.raw = nullptr;
   gB.port.rawHave = 0;
   fObserved = 0;
@@ -1604,19 +1428,19 @@ void Sm8750Bluetooth::quiesce(const char *why)
   __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
   IOLockUnlock(fLock);
   note("%s: the radio is off (%s; BT_EN low, the UART stopped, the clock votes and the rails let go; rails state %#x)", why,
-       wasUp ? "it was up" : "it was not up", piano_wcn_load(&piano_wcn_rails_state));
+       wasUp ? "it was up" : "it was not up", sm8750_wcn_load(&sm8750_wcn_rails_state));
 }
 
 IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
 {
-  if (!fLock || gArgs.level < 2) return pianopower::kAckNow;
-  if (state == pianopower::kOff) {
+  if (!fLock) return sm8750power::kAckNow;
+  if (state == sm8750power::kOff) {
     __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
     IOLockLock(fLock);
     if (fSuspended) {
       __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
       IOLockUnlock(fLock);
-      return pianopower::kAckNow;
+      return sm8750power::kAckNow;
     }
     if (sleepMode(fTransport && !fBootError, gB.up, gB.power.high, gB.power.railsHeld, gB.port.baud) == SleepMode::kParkUart) {
       fUartIrq.mask(true);
@@ -1628,13 +1452,13 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
         const size_t buffered = gB.port.rawHave;
         IOLockUnlock(fLock);
         note("system sleep: UART parked at %u baud (BT_EN high, rails %#x kept, %zu RX bytes buffered)", gB.port.baud,
-             piano_wcn_load(&piano_wcn_rails_state), buffered);
-        return pianopower::kAckNow;
+             sm8750_wcn_load(&sm8750_wcn_rails_state), buffered);
+        return sm8750power::kAckNow;
       }
     }
     IOLockUnlock(fLock);
     quiesce("system sleep");
-    return pianopower::kAckNow;
+    return sm8750power::kAckNow;
   }
   IOLockLock(fLock);
   if (fSuspended) {
@@ -1650,26 +1474,26 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
         const uint32_t baud = gB.port.baud;
         IOLockUnlock(fLock);
         note("system wake: UART restored at %u baud (IOS %08x, BT_EN high, rails %#x)", baud, ios,
-             piano_wcn_load(&piano_wcn_rails_state));
-        return pianopower::kAckNow;
+             sm8750_wcn_load(&sm8750_wcn_rails_state));
+        return sm8750power::kAckNow;
       }
       tearDownRadio(EIO);
       IOLockUnlock(fLock);
       note("system wake: UART resume FAILED (%d: %s); radio off", rc, bringupErrorName(rc));
-      return pianopower::kAckNow;
+      return sm8750power::kAckNow;
     }
     fWant = true;
     fBootError = EAGAIN;
     if (fTransport) qbt_transport_boot_pending();
     fUartIrq.kick();
-    note("wake: the ladder climbs again to level %u", gArgs.level > 4 ? 4 : gArgs.level);
+    note("wake: the bring-up runs again");
   }
   IOLockUnlock(fLock);
-  return pianopower::kAckNow;
+  return sm8750power::kAckNow;
 }
 
 void Sm8750Bluetooth::systemWillShutdown(IOOptionBits specifier)
 {
-  if (fLock && gArgs.level >= 2) quiesce("shutdown or restart");
+  if (fLock) quiesce("shutdown or restart");
   IOService::systemWillShutdown(specifier);
 }

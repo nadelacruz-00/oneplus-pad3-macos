@@ -3,7 +3,7 @@
 
 Invariant: changing ECID invalidates all Apple-side state tied to this tablet
 (IOPlatformUUID, Bluetooth link keys, Data Protection Keychain, FairPlay/ADI
-state), so update must never regenerate ECID when an identity file exists.
+state), so update and a reinstall of macOS keep the file the ESP holds.
 
 The build carries placeholders, so one bundle installs on any number of tablets.
 XNU derives IOPlatformUUID and the Bluetooth address from /chosen/unique-chip-id;
@@ -32,9 +32,7 @@ import zlib
 FILE = 'EFI/DARWIN/IDENTITY.BIN'
 MAGIC = b'DRID'
 VERSION = 2
-VERSION_V1 = 1
 BYTES = 64
-BYTES_V1 = 32
 SERIAL_LEN = 10
 MLB_LEN = 17
 ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
@@ -85,39 +83,11 @@ def unpack(data):
     return ecid, mac, serial, mlb
 
 
-def _unpack_v1(data):
-    if len(data) != BYTES_V1 or data[:4] != MAGIC:
-        raise ValueError('Not a version 1 identity file')
-    ver, res = struct.unpack_from('<HH', data, 4)
-    if ver != VERSION_V1 or res or any(data[22:28]):
-        raise ValueError('Not a version 1 identity file')
-    if struct.unpack_from('<I', data, 28)[0] != zlib.crc32(data[:28]):
-        raise ValueError('Identity file checksum differs')
-    ecid, mac = bytes(data[8:16]), bytes(data[16:22])
-    _check_ecid_mac(ecid, mac)
-    return ecid, mac
-
-
-def ensure(existing=None):
-    """Return a valid 64-byte v2 identity, keeping every existing field and filling missing ones.
-
-    - None: generate random ECID, locally administered unicast MAC, serial and MLB.
-    - Valid v2: return unchanged.
-    - Valid v1: preserve ECID and MAC, generate random serial and MLB, return v2.
-    - Anything else: raise ValueError (never silently regenerate ECID).
-    """
-    if existing is None:
-        ecid = bytes(8)
-        while not any(ecid):
-            ecid = secrets.token_bytes(8)
-        mac = bytearray(secrets.token_bytes(6))
-        mac[0] = (mac[0] | 0x02) & ~0x01
-        return pack(ecid, bytes(mac), _random_token(SERIAL_LEN), _random_token(MLB_LEN))
-    raw = bytes(existing)
-    if len(raw) == BYTES:
-        unpack(raw)
-        return raw
-    if len(raw) == BYTES_V1:
-        ecid, mac = _unpack_v1(raw)
-        return pack(ecid, mac, _random_token(SERIAL_LEN), _random_token(MLB_LEN))
-    raise ValueError('Existing identity file has an unrecognized size or format')
+def generate():
+    """A new identity: random ECID, locally administered unicast Wi-Fi MAC, serial number and MLB."""
+    ecid = bytes(8)
+    while not any(ecid):
+        ecid = secrets.token_bytes(8)
+    mac = bytearray(secrets.token_bytes(6))
+    mac[0] = (mac[0] | 0x02) & ~0x01
+    return pack(ecid, bytes(mac), _random_token(SERIAL_LEN), _random_token(MLB_LEN))

@@ -1,0 +1,58 @@
+{
+  "name": "Sm8750Dwc3",
+  "bundle": "org.erhai.driver.Sm8750Dwc3",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/Sm8750Dwc3/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.iokit.IONetworkingFamily": "1.0.0b1",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.erhai.driver.Sm8750Gpu": "1.0.0",
+    "org.erhai.driver.ARMPlatformStandIn": "1.0.0"
+  },
+  "personalities": {
+    "Sm8750Dwc3": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Dwc3",
+      "IOClass": "Sm8750Dwc3",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Sm8750Dwc3"
+    },
+    "Sm8750UsbHIDEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 20565,
+      "IOProbeScore": 3000
+    }
+  },
+  "vtable": {
+    "class": "Sm8750UsbHID",
+    "base": "IOHIDDevice",
+    "base_kext": "com.apple.iokit.IOHIDFamily",
+    "slots": 334,
+    "ignore_slots": [
+      16
+    ]
+  },
+  "extra_vtables": [
+    {
+      "class": "Sm8750UsbNet",
+      "base": "IOEthernetController",
+      "base_kext": "com.apple.iokit.IONetworkingFamily",
+      "slots": 400,
+      "ignore_slots": [
+        16
+      ]
+    }
+  ],
+  "copyright": "Copyright \u00a9 2026 Leo Zhang"
+}

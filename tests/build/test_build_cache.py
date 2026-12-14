@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host tests for the shared product cache, scoped board keys, userland stamps and root.sparse reuse."""
+"""Host tests for the shared product cache, scoped board keys, userland stamps and the system disk's store image."""
+import ast
 import fcntl
 import hashlib
 import io
@@ -25,7 +26,7 @@ sys.path.insert(0, str(REPO / 'tools/build-support'))
 sys.path.insert(0, str(REPO / 'image'))
 import product_cache
 import root_inputs
-import sparse
+import system_disk
 
 
 def cloned_repo(base, copy_dirs):
@@ -180,63 +181,130 @@ class ProductCacheTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (cache / 'drivers/thermal').iterdir()), [k2, k3])
 
 
-class RootSparseReuseTest(unittest.TestCase):
+class SystemDiskStoreTest(unittest.TestCase):
+    """The Android sparse image a bundle installs on the macos partition: the system disk's store, written in one pass."""
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.pack = runpy.run_path(str(REPO / 'tools/installer-pack'))
 
-    def test_single_pass_sparse_digest_matches_file_digest(self):
-        raw = self.root / 'root.img'
-        with raw.open('wb') as stream:
-            stream.write(b'\xaa' * 4096 + bytes(4 * 1024 * 1024 - 4096))  # non-zero 4 MiB chunk
-            stream.write(bytes(4 * 1024 * 1024))                         # all-zero 4 MiB FILL chunk
-            stream.write(b'\x55' * 8192)                                 # partial tail chunk
-        out1 = self.root / 'a.sparse'
-        out2 = self.root / 'b.sparse'
-        root_sha_1 = sparse.encode(raw, out1)
-        root_sha_2, sparse_sha_2 = sparse.encode(raw, out2, return_sparse_sha256=True)
-        self.assertEqual(root_sha_1, root_sha_2)
-        self.assertEqual(out1.read_bytes(), out2.read_bytes())
-        self.assertEqual(sparse_sha_2, hashlib.sha256(out2.read_bytes()).hexdigest())
-        self.assertEqual(sparse.logical_size(out2), raw.stat().st_size)
+    def decode(self, image):
+        """(total blocks, {block: bytes} of the RAW chunks, chunk types) of an Android sparse image."""
+        data = image.read_bytes()
+        magic, _, _, _, _, page, total, chunks, _ = struct.unpack_from('<IHHHHIIII', data)
+        self.assertEqual((magic, page), (system_disk.SPARSE_MAGIC, 4096))
+        blocks, kinds, at, block = {}, [], 28, 0
+        for _ in range(chunks):
+            kind, _, count, size = struct.unpack_from('<HHII', data, at)
+            kinds.append(kind)
+            if kind == system_disk.RAW:
+                for i in range(count):
+                    blocks[block + i] = data[at + 12 + i * 4096:at + 12 + (i + 1) * 4096]
+            at += size
+            block += count
+        self.assertEqual((at, block), (len(data), total))
+        return total, blocks, kinds
 
-    def test_root_sparse_reused_by_content_verifies_digest_and_evicts_corrupt(self):
-        cache = self.root / 'products'
-        vol = self.root / 'volumes'
-        vol.mkdir()
-        raw = vol / 'root.img'
-        raw.write_bytes(b'\x11' * 4096 + bytes(4096))
-        root_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
-        stamp = vol / 'root-inputs.json'
-        stamp.write_text(json.dumps({'root_inputs_sha256': '1' * 64, 'root_sha256': root_sha}) + '\n')
+    def test_store_holds_the_header_bitmap_and_the_pages_with_data(self):
+        disk = self.root / 'disk.img'
+        pages = {0: b'\x11' * 4096, 2: b'\x22' * 4096, 700: b'\x33' * 4096}
+        with disk.open('wb') as stream:
+            stream.truncate(3 << 20)
+            for page, data in pages.items():
+                stream.seek(page * 4096)
+                stream.write(data)
+            stream.write(bytes(4096))   # a written page of zeros: read as zeros, so not stored
+        partition = 4 << 20
+        count, present, digest = system_disk.store_image(disk, self.root / 'disk.sparse', partition)
+        self.assertEqual((count, present), (768, 3))
+        total, blocks, kinds = self.decode(self.root / 'disk.sparse')
+        self.assertEqual(total, partition // 4096)
+        # The header block is cleared; the second image writes the header once the rest is on the partition.
+        self.assertEqual(blocks[0], bytes(4096))
+        bitmap = blocks[1]
+        self.assertEqual([i for i in range(768) if bitmap[i >> 3] >> (i & 7) & 1], sorted(pages))
+        self.assertEqual(digest, hashlib.sha256(system_disk.store_header(768, 3) + bitmap).hexdigest())
+        system_disk.store_header_image(self.root / 'disk-header.sparse', partition, count, present)
+        total, header, kinds = self.decode(self.root / 'disk-header.sparse')
+        self.assertEqual((total, header, kinds), (partition // 4096, {0: system_disk.store_header(768, 3)},
+                                                  [system_disk.RAW, system_disk.DONT_CARE]))
+        # Page i at block 1 + bitmap blocks + i; nothing else is written, and no chunk fills zeros over the partition.
+        self.assertEqual({b - 2: data for b, data in blocks.items() if b >= 2}, pages)
+        self.assertEqual(set(kinds), {system_disk.RAW, system_disk.DONT_CARE})
+        with self.assertRaises(FileExistsError):
+            system_disk.store_image(disk, self.root / 'disk.sparse', partition)
 
-        first = self.root / 'bundle1/root.sparse'
-        first.parent.mkdir()
-        self.assertIsNone(self.pack['reuse_root_sparse'](cache, raw, stamp, first))
-        enc_root_sha, enc_sparse_sha = sparse.encode(raw, first, return_sparse_sha256=True)
-        self.assertEqual(enc_root_sha, root_sha)
-        self.pack['store_root_sparse'](cache, raw, first, enc_root_sha, enc_sparse_sha)
-        # No .verified sidecar is written beside root.img.
-        self.assertFalse(raw.with_name('root.img.verified').exists())
+    def test_store_refuses_a_disk_that_does_not_fit(self):
+        disk = self.root / 'disk.img'
+        with disk.open('wb') as stream:
+            stream.truncate(3 << 20)
+        # 768 pages need the header, a bitmap block and 768 blocks.
+        system_disk.store_image(disk, self.root / 'fits.sparse', 770 * 4096)
+        with self.assertRaisesRegex(ValueError, 'does not fit a store'):
+            system_disk.store_image(disk, self.root / 'short.sparse', 769 * 4096)
+        with disk.open('r+b') as stream:
+            stream.truncate((3 << 20) + 4096)
+        with self.assertRaisesRegex(ValueError, 'does not fit a store'):
+            system_disk.store_image(disk, self.root / 'partial.sparse', 4 << 20)
+        self.assertFalse((self.root / 'short.sparse').exists() or (self.root / 'partial.sparse').exists())
 
-        second = self.root / 'bundle2/root.sparse'
-        second.parent.mkdir()
-        reused = self.pack['reuse_root_sparse'](cache, raw, stamp, second)
-        self.assertEqual(reused, (root_sha, enc_sparse_sha))
-        self.assertEqual(second.stat().st_ino, first.stat().st_ino)
-        self.assertEqual(hashlib.sha256(second.read_bytes()).hexdigest(), enc_sparse_sha)
+    def test_data_in_a_page_already_written_is_refused(self):
+        disk = self.root / 'disk.img'
+        with disk.open('wb') as stream:
+            stream.write(b'\x11' * 8192)
+            stream.truncate(1 << 20)
+        # Two data ranges in one page (a filesystem with blocks under 4 KiB): the second would land on a page already written.
+        with patch.object(system_disk, 'data_ranges', return_value=iter([(0, 100), (200, 8192)])), \
+             self.assertRaisesRegex(ValueError, 'shares a page with the data before it'):
+            system_disk.store_image(disk, self.root / 'shared.sparse', 2 << 20)
+        with patch.object(system_disk, 'data_ranges', return_value=iter([(0, 4096), (4096, 8192)])):
+            self.assertEqual(system_disk.store_image(disk, self.root / 'adjacent.sparse', 2 << 20)[:2], (256, 2))
 
-        # Replacing root.img content is ALWAYS caught even if root-inputs.json still claims the old digest.
-        raw.write_bytes(b'\x22' * 4096 + bytes(4096))
-        new_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
-        third = self.root / 'bundle3/root.sparse'
-        third.parent.mkdir()
-        self.assertIsNone(self.pack['reuse_root_sparse'](cache, raw, stamp, third))
-        # Updated root-inputs.json for new content -> miss (new content key not cached yet).
-        stamp.write_text(json.dumps({'root_inputs_sha256': '2' * 64, 'root_sha256': new_sha}) + '\n')
-        self.assertIsNone(self.pack['reuse_root_sparse'](cache, raw, stamp, third))
+    def test_data_ranges_end_only_when_no_data_follows(self):
+        import errno
+        import packed_ramdisk
+        disk = self.root / 'disk.img'
+        with disk.open('wb') as stream:
+            stream.truncate(1 << 20)
+            stream.seek(4096)
+            stream.write(b'\x11' * 4096)
+        with disk.open('rb') as stream:
+            ranges = list(packed_ramdisk.data_ranges(stream, 1 << 20))   # holes as the filesystem reports them
+            self.assertTrue(ranges and any(start <= 4096 and 8192 <= end for start, end in ranges))
+            # Any other error (an I/O error, an unsupported seek) is the caller's, not the end of the data.
+            with patch('os.lseek', side_effect=OSError(errno.EIO, 'I/O error')), self.assertRaises(OSError):
+                list(packed_ramdisk.data_ranges(stream, 1 << 20))
+
+    def test_store_holds_each_page_where_the_disk_has_it_whatever_the_read_buffer(self):
+        # The probes for data and holes run on the descriptor under the reader's buffer. With a buffer larger than the hole before a
+        # range (Python 3.14 opens files with 128 KiB), seeking to the range lands inside what the buffer read ahead and moves no
+        # descriptor; the rest of the range must still come from the range, not from where the probe for its end left the descriptor.
+        import builtins
+        import functools
+        import packed_ramdisk
+        disk = self.root / 'disk.img'
+        pages = {0: b'\x11' * 4096, **{i: bytes([i]) * 4096 for i in range(4, 68)}}
+        with disk.open('wb') as stream:
+            stream.truncate(2 << 20)
+            for page, data in pages.items():
+                stream.seek(page * 4096)
+                stream.write(data)
+        with disk.open('rb') as stream:
+            if len(list(packed_ramdisk.data_ranges(stream, 2 << 20))) < 2:
+                self.skipTest('the filesystem of the test directory reports no holes')
+        with patch('builtins.open', functools.partial(builtins.open, buffering=128 << 10)):
+            count, present, _ = system_disk.store_image(disk, self.root / 'disk.sparse', 4 << 20)
+        _, blocks, _ = self.decode(self.root / 'disk.sparse')
+        self.assertEqual((count, present), (512, len(pages)))
+        self.assertEqual({b - 2: data for b, data in blocks.items() if b >= 2}, pages)
+
+    def test_store_pages_is_the_largest_whole_mib_disk_that_fits(self):
+        for partition in (237271756800, 106255253504, 70 << 30):
+            with self.subTest(partition=partition):
+                blocks, pages = partition // 4096, system_disk.store_pages(partition)
+                self.assertEqual(pages % 256, 0)
+                self.assertLessEqual(1 + -(-pages // 32768) + pages, blocks)
+                self.assertGreater(1 + -(-(pages + 256) // 32768) + pages + 256, blocks)
 
 
 class ScopedKeysAndInputVerificationTest(unittest.TestCase):
@@ -253,24 +321,28 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         artifact = out / 'linked'
         artifact.write_bytes(b'linked')
         items = [('linked', artifact)]
-        cache = self.root / 'cache'
+        image = 'sha256:' + '1' * 64
         with patch.object(sys, 'platform', 'linux'):
-            linux = build['graphics_versions']()
+            linux = build['graphics_versions'](image=image)
         with patch.object(sys, 'platform', 'darwin'):
-            initial = build['graphics_versions']()
+            initial = build['graphics_versions'](image=image)
             with patch.dict(build['PIN']['cltools'], sha256='a' * 64):
-                upgraded = build['graphics_versions']()
+                upgraded = build['graphics_versions'](image=image)
             bridge = repo / 'tools/build-support/darling_macos.py'
             bridge.write_text(bridge.read_text() + '\n')
-            changed = build['graphics_versions']()
+            changed = build['graphics_versions'](image=image)
             for name in ('turnip', 'graphics'):
                 self.assertEqual(len({keys[name] for keys in (linux, initial, upgraded, changed)}), 4)
                 stamp = out / f'{name}.inputs.sha256'
-                for stale in (linux[name], initial[name], upgraded[name]):
-                    stamp.write_text(stale)
-                    product_cache.store_tree(cache, name, stale, items)
-                    self.assertFalse(build['graphics_current'](out, name))
-                    self.assertIsNone(product_cache.restore_tree(cache, name, changed[name], items))
+                for i, stale in enumerate((linux[name], initial[name], upgraded[name])):
+                    # Neither the local stamp nor the shared cache of a stale key makes the product current.
+                    inputs = self.root / f'inputs-{name}-{i}'
+                    stamp.write_text(f'{stale}\n{image}')
+                    product_cache.store_tree(product_cache.resolve(inputs), name, stale, items)
+                    rebuilt = []
+                    build['graphics_product'](out, inputs, name, items, None, image, rebuilt.append)
+                    self.assertEqual(rebuilt, [image])
+                    self.assertEqual(stamp.read_text(), f'{changed[name]}\n{image}')
 
     def test_desktop_linker_changes_invalidate_only_darwin(self):
         repo = cloned_repo(self.root, ['tools'])
@@ -393,54 +465,83 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
 
-    def test_root_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
-        repo = cloned_repo(self.root, ['image', 'tools', 'pins'])
+    def test_metal2vulkan_pin_invalidates_metal_and_graphics_only(self):
+        repo = cloned_repo(self.root, ['pins', 'tools', 'userland'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        base = build_mod['graphics_versions']()
+        pin = repo / 'pins/metal2vulkan.lock.toml'
+        pin.write_text(pin.read_text() + '\n# bump\n')
+        after_pin = build_mod['graphics_versions']()
+        self.assertNotEqual(after_pin['metal'], base['metal'])
+        self.assertNotEqual(after_pin['graphics'], base['graphics'])
+        self.assertEqual(after_pin['turnip'], base['turnip'])
+        lock = repo / 'userland/metal/Cargo.lock'
+        lock.write_text(lock.read_text() + '\n# bump\n')
+        after_lock = build_mod['graphics_versions']()
+        self.assertNotEqual(after_lock['metal'], after_pin['metal'])
+        self.assertNotEqual(after_lock['graphics'], after_pin['graphics'])
+        self.assertEqual(after_lock['turnip'], base['turnip'])
+
+    def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
+        repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])
         vol_mod = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
         tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
         with patch.object(root_inputs, 'REPO', repo):
-            id0 = root_inputs.identity('s' * 64)
-            key0 = vol_mod['root_cache_key'](id0, tools)
+            id0 = root_inputs.identity(False)
+            key0 = vol_mod['disk_cache_key'](id0, 'd' * 64, 102400, tools)
             bv = repo / 'image/build_volumes.py'
-            bv.write_text(bv.read_text().replace('default_mib = 16384', 'default_mib = 17408'))
-            id1 = root_inputs.identity('s' * 64)
-            key1 = vol_mod['root_cache_key'](id1, tools)
-        # root_identity stays untouched (upgrade compatibility), while root_cache_key changes!
+            bv.write_text(bv.read_text().replace('return max(64, (content * 4 // 3 >> 20) + 32)',
+                                                 'return max(64, (content * 4 // 3 >> 20) + 33)'))
+            id1 = root_inputs.identity(False)
+            key1 = vol_mod['disk_cache_key'](id1, 'd' * 64, 102400, tools)
+        # root_identity stays untouched (upgrade compatibility), while the disk's cache key changes.
         self.assertEqual(id0, id1)
         self.assertNotEqual(key0, key1)
+        self.assertNotEqual(key0, vol_mod['disk_cache_key'](id0, 'd' * 64, 204800, tools))
 
-    def test_native_data_helper_does_not_change_root_inputs(self):
+    def test_volume_group_uuid_is_the_same_on_board_disk_and_kernel(self):
+        # The System and Data volume group's UUID is written three times: the board's /chosen/boot-uuid (kern.bootuuid for
+        # launchd's libignition), image/build_volumes.py UUID['Data'] (the Data volume, whose UUID the group takes) and the
+        # kernel's XNU_OWNER_DATA_VOLUME_UUID (imported patch droidvm/0008, the Data volume the kernel mounts). The two
+        # outside the board carry no cross-reference: build_volumes.py's bytes key the Data seed, so an edit there rebuilds
+        # the system disk, and the imported patch is not edited.
+        board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['adt']['chosen']['string']['boot-uuid']
+        uuid = next(node.value for node in ast.parse((REPO / 'image/build_volumes.py').read_text()).body
+                    if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'UUID')
+        disk = next(v.value for k, v in zip(uuid.keys, uuid.values) if getattr(k, 'value', None) == 'Data')
+        version = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())['xnu']['version']
+        kernel = [line.split('"')[1] for patch_file in sorted((REPO / 'kernel/patches' / version).rglob('*.patch'))
+                  for line in patch_file.read_text(errors='replace').splitlines()
+                  if line.startswith('+#define XNU_OWNER_DATA_VOLUME_UUID ')]
+        self.assertEqual({board, disk, *kernel}, {board}, (board, disk, kernel))
+
+    def test_macos_helper_keys_only_the_project_image_of_a_mac_build(self):
+        # A Mac host builds only the project image (image/build_volumes.py refuses the system disk there): its helper and
+        # recipe are inputs of a Mac build's project image, never of the system disk on any host.
         repo = cloned_repo(self.root, ['image', 'tools'])
         desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        volumes = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
+        tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
         profile = self.root / 'profile.toml'
         profile.write_text('')
-        with patch.object(root_inputs, 'REPO', repo), patch.object(sys, 'platform', 'darwin'):
-            before = desktop['_recipe_volume_digests'](profile)
-            identity = root_inputs.identity(before['SystemOS'])
-            helper = repo / 'image/apfs_macos.py'
-            helper.write_text(helper.read_text().replace("localized = 'English.lproj'", "localized = 'French.lproj'"))
-            after = desktop['_recipe_volume_digests'](profile)
-            self.assertNotEqual(before['Data'], after['Data'])
-            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
-            # Documentation and the inactive Linux recipe have no effect on the native layout.
-            root_key = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))['root_cache_key']
-            tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
-            cache_before = root_key(identity, tools)
-            original = helper.read_text()
-            self.assertIn('"""Copy file contents and metadata', original)
-            helper.write_text(original.replace('"""Copy file contents and metadata', '"""Copy archive members'))
-            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
-            self.assertNotEqual(cache_before, root_key(identity, tools))
-            script = repo / 'image/system-template.sh'
-            script.write_text(script.read_text() + '# another Linux recipe comment\n')
-            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
-            recipe = repo / 'image/system-macos.toml'
-            original = recipe.read_text()
-            for old, new in [('nobrowse,owners', 'nobrowse,noowners'), ('.Trashes', '.Changed'),
-                             ('"--xattrs"', '"--no-xattrs"'), ('"-p", ', ''),
-                             ('0x00188081', '0x00008000'), ('sbin/mount.real', 'sbin/mount.saved')]:
-                with self.subTest(old=old):
-                    recipe.write_text(original.replace(old, new))
-                    self.assertNotEqual(identity, root_inputs.identity(after['SystemOS']))
+        helper, recipe = repo / 'image/apfs_macos.py', repo / 'image/system-macos.toml'
+
+        def keys(platform):
+            with patch.object(root_inputs, 'REPO', repo), patch.object(sys, 'platform', platform):
+                identity = root_inputs.identity(False)
+                return dict(identity=identity, disk=volumes['disk_cache_key'](identity, 'd' * 64, 204800, tools),
+                            project=volumes['project_cache_key'](desktop['_recipe_volume_digests'](profile)['Project'], tools))
+        before = {platform: keys(platform) for platform in ('linux', 'darwin')}
+        helper.write_text(helper.read_text() + '# another helper comment\n')
+        recipe.write_text(recipe.read_text() + '# another recipe comment\n')
+        after = {platform: keys(platform) for platform in ('linux', 'darwin')}
+        self.assertEqual(before['linux']['identity'], after['linux']['identity'])
+        self.assertEqual(before['darwin']['identity'], after['darwin']['identity'])
+        self.assertEqual(before['linux']['identity'], before['darwin']['identity'])
+        self.assertEqual(before['linux']['disk'], after['linux']['disk'])
+        self.assertEqual(before['linux']['project'], after['linux']['project'])
+        self.assertNotEqual(before['darwin']['project'], after['darwin']['project'])
+        self.assertNotEqual(before['linux']['project'], before['darwin']['project'])
 
     def test_kernel_toolchain_change_disallows_incremental_build(self):
         repo = cloned_repo(self.root, ['tools', 'pins', 'kernel'])
@@ -532,24 +633,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         build_mod = runpy.run_path(str(REPO / 'tools/build'))
         merge, valid = build_mod['merge_boot_args'], build_mod['BOOT_ARG'].fullmatch
         with patch('sys.stdout', io.StringIO()):
-            self.assertEqual(merge('-v piano-reset-after=900 a=1', ['piano-reset-after=600', 'piano-panic-test=1', '-v']),
-                             '-v piano-reset-after=600 a=1 piano-panic-test=1')
-        self.assertTrue(valid('piano-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
+            self.assertEqual(merge('-v erhai-reset-after=900 a=1', ['erhai-reset-after=600', 'erhai-panic-test=1', '-v']),
+                             '-v erhai-reset-after=600 a=1 erhai-panic-test=1')
+        self.assertTrue(valid('erhai-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
         self.assertFalse(valid('a b') or valid('a="b"') or valid("a='b'") or valid('') or valid('a='))
-
-    def test_ensure_native_checkout_checks_head_when_git_exists(self):
-        build_mod = runpy.run_path(str(REPO / 'tools/build'))
-        out = self.root / 'out'
-        native = out / 'driver-inputs/native'
-        native.mkdir(parents=True)
-        subprocess.run(['git', 'init', '-q', native], check=True)
-        (native / 'a.txt').write_text('wrong-commit')
-        subprocess.run(['git', '-C', native, 'add', 'a.txt'], check=True)
-        subprocess.run(['git', '-C', native, '-c', 'user.name=t', '-c', 'user.email=t@t',
-                        'commit', '-q', '-m', 'wrong'], check=True)
-        with self.assertRaises(SystemExit) as ctx:
-            build_mod['ensure_native_checkout'](out, self.root / 'inputs')
-        self.assertIn('expected', str(ctx.exception))
 
     def test_drivers_py_drops_removed_legacy_cli_and_groups(self):
         source = (REPO / 'tools/build-support/drivers.py').read_text()
@@ -562,17 +649,18 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         u0 = build_mod['usb_version']()
         for rel in (
-            'drivers/soc/usb/PianoDwc3/PianoDwc3.cpp',
-            'drivers/soc/usb/common/PianoIrq.h',
-            'drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp',
+            'drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp',
+            'drivers/common/irq/Sm8750Irq.h',
+            'drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp',
             'drivers/soc/usb/host/tooling/k27/xhci-abi.py',
+            'drivers/soc/power/UsbcWake.h',
         ):
             p = repo / rel
             orig = p.read_text()
             p.write_text(orig + '\n')
             self.assertNotEqual(build_mod['usb_version'](), u0, f'{rel} did not invalidate usb_version()')
             p.write_text(orig)
-        test_file = repo / 'drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp'
+        test_file = repo / 'drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp'
         test_file.write_text(test_file.read_text() + '\n')
         self.assertEqual(build_mod['usb_version'](), u0)
 
@@ -588,7 +676,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         s0 = build_mod['sensors_version']()
-        p = repo / 'drivers/soc/sensors/PianoSensors/PianoSensors.cpp'
+        p = repo / 'drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp'
         p.write_text(p.read_text() + '\n')
         self.assertNotEqual(build_mod['sensors_version'](), s0)
 
@@ -667,7 +755,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
         self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
-        self.assertNotIn('usr/local/bin/piano-torch', util['BINARIES'])
+        self.assertNotIn('usr/local/bin/sm8750-torch', util['BINARIES'])
         self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
@@ -679,7 +767,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, and VERSION.
         for rel in (
             'userland/torch/erhai-torch.c',
-            'userland/usb-shell/nonblocking-relay.patch',
+            'userland/usb-shell/sm8750-usb-shell.c',
             'userland/osk/erhai-osk.m',
             'userland/thermald/erhai-thermald.c',
             'userland/thermald/build.py',
@@ -707,9 +795,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             (repo / 'userland/wifi-services/firmware.c').read_text() + '\n/* test */\n')
         self.assertNotEqual(wifi['artifacts_version'](), w0)
 
-        # Rotate tracks erhai-rotated.patch.
-        patch_file = repo / 'drivers/soc/sensors/erhai-rotated.patch'
-        patch_file.write_text(patch_file.read_text() + '\n')
+        # Rotate tracks its in-tree sources.
+        source = repo / 'drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m'
+        source.write_text(source.read_text() + '\n')
         self.assertNotEqual(rot['version'](), r0)
 
     def test_project_identity_version_is_date_stable(self):
@@ -738,7 +826,6 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'drivers/common/platform/KeyStoreStandIn.cpp',
             'drivers/common/platform/ARMPlatformStandIn.json',
             'drivers/common/crypto/SoftwareAES.json',
-            'pins/keystore.lock.toml',
             'drivers/common/crypto/NativeAES.cpp',
         ):
             p = repo / rel
@@ -903,6 +990,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             prof0 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w0')
         self.assertIn('System/Library/LaunchAgents/org.erhai.boot-healthy.plist', prof0.read_text())
+        staged = {f['path']: f for f in tomllib.loads(prof0.read_text())['file']}
+        self.assertNotIn('System/Library/LaunchDaemons/org.erhai.offline-services.plist', staged)
+        self.assertNotIn('opt/erhai/libexec/erhai-offline-services', staged)
+        self.assertNotIn('erhai-offline-services', prof0.read_text())
+        self.assertNotIn('com.apple.security.cryptexd', prof0.read_text())
         pk0 = vol_mod['project_cache_key'](desk_mod['_recipe_volume_digests'](prof0)['Project'], tools_lock)
         plist.write_text(orig_plist + '<!-- changed -->\n')
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
@@ -986,8 +1078,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         base_display_abi = build_mod['display_abi_version']()
         base_kernel = build_mod['kernel_version']()
 
-        # (a) Changes in the nested in-tree display sources (drivers/soc/display/PianoDpu) MUST invalidate backlight_version() only.
-        nested_source = repo / 'drivers/soc/display/PianoDpu/DpuSlices.cpp'
+        # (a) Changes in the nested in-tree display sources (drivers/soc/display/Sm8750Dpu) MUST invalidate backlight_version() only.
+        nested_source = repo / 'drivers/soc/display/Sm8750Dpu/DpuSlices.cpp'
         orig_nested = nested_source.read_text()
         nested_source.write_text(orig_nested + '\n')
         after_nested = build_mod['driver_versions']()
@@ -1001,8 +1093,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # (b) Editing one driver's recipe in drivers.py ONLY changes that driver group's version.
         drivers_py = repo / 'tools/build-support/drivers.py'
         orig_drivers_py = drivers_py.read_text()
-        self.assertIn("'common/policy/PianoPolicy'", orig_drivers_py)
-        drivers_py.write_text(orig_drivers_py.replace("'common/policy/PianoPolicy'", "'common/policy/PianoPolicyTest'"))
+        self.assertIn("'common/policy/Sm8750Policy'", orig_drivers_py)
+        drivers_py.write_text(orig_drivers_py.replace("'common/policy/Sm8750Policy'", "'common/policy/Sm8750PolicyTest'"))
         after_policy_spec = build_mod['driver_versions']()
         self.assertNotEqual(after_policy_spec['policy'], base_versions['policy'])
         self.assertEqual(build_mod['display_abi_version'](), base_display_abi)
@@ -1011,7 +1103,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                 self.assertEqual(after_policy_spec[grp], ver, f'{grp} changed when only policy spec in drivers.py changed')
 
         # Changing shared compile_driver() in drivers.py still invalidates all driver groups deterministically.
-        drivers_py.write_text(orig_drivers_py.replace('PIANO_KEXT_NAME=', 'PIANO_KEXT_TAG='))
+        drivers_py.write_text(orig_drivers_py.replace('SM8750_KEXT_NAME=', 'SM8750_KEXT_TAG='))
         after_shared = build_mod['driver_versions']()
         for grp, ver in base_versions.items():
             self.assertNotEqual(after_shared[grp], ver, f'{grp} missed shared drivers.py change')
@@ -1038,7 +1130,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # (d) Incremental kernel-update classification allows bsd/ and iokit/ .h edits while gating KDK headers and build configs.
         classify = build_mod['classify_kernel_update']
         self.assertEqual(classify(['bsd/kern/kern_descrip.c']), 'incremental')
-        self.assertEqual(classify(['bsd/kern/kern_descrip.c', 'osfmk/arm64/piano_rpmh.h']), 'refresh-headers')
+        self.assertEqual(classify(['bsd/kern/kern_descrip.c', 'osfmk/arm64/sm8750_rpmh.h']), 'refresh-headers')
         self.assertEqual(classify(['bsd/kern/kern_descrip.c', 'bsd/sys/k27_fd_clofork.h']), 'refresh-headers')
         self.assertEqual(classify(['iokit/IOKit/IOService.h']), 'refresh-headers')
         self.assertEqual(classify(['EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h']), 'full')

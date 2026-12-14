@@ -1,45 +1,53 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // One ADSP client services both directions and dispatches their independent graph and data replies.
-// Portable AudioReach encoders, sequencing and completion tracking are from PianoAudio.
+// Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <kern/thread.h>
 #include <LogLine.h>
 #include "Hardware.h"
 #include "HardwareJobs.h"
+#include "AudioRecovery.h"
 #include "AudioPcm.h"
 #include "CapturePipeline.h"
 #include "OutputVolume.h"
 #include "AudioSequence.h"
-#include "PianoGpr.h"
-#include "PianoAdspContract.h"
-#include "PianoPowerContract.h"
+#include "Sm8750Gpr.h"
+#include "Sm8750AdspContract.h"
+#include "Sm8750PowerContract.h"
 extern "C" void erhai_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64_t *fallbacks);
 namespace {
 using namespace erhai;
 // Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).
 constexpr unsigned periodFrames=480, periodBytes=periodFrames*4*sizeof(int16_t), depth=4;
 constexpr unsigned queueSize=40, slots=16;
+// Linux audioreach_send_cmd_sync and q6apm_send_cmd_sync wait 5 s for an answer.
+constexpr unsigned answerMs=5000, spfPauseMs=500;
 static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
 IOService *service;
 IOLock *lock;
-PianoAdspChannel *channel;
+Sm8750AdspChannel *channel;
 struct Message { uint8_t bytes[GPR_MAX_PACKET]; unsigned size; uint64_t rxTime; };
-Message queue[queueSize];
-unsigned producer, consumer, queued, volume=100;
-bool up, lost, wakeup, requested, mute, available, inputAvailable, servicePublished;
+RxRing<Message,queueSize> rx;
+uint64_t rxOversize;
+DspLink link;
+unsigned volume=100;
+bool wakeup, requested, mute, available, inputAvailable, servicePublished;
 // This predicate is shared with a free worker function, not IOService's PM state.
 bool gChannelRegistrationComplete;
 ArSpeakerPlan plan;
 ArSeq seq;
 ArPump pump;
 GprSpfProbe probe;
-uint64_t commandDeadline, probeDeadline, healthDeadline;
+uint64_t commandDeadline, probeDeadline, probeSentAt;
 unsigned generation, graphStarts, graphStops;
-bool started, streaming, speakerFailed, dspFailed, tdmClockHeld, acquiringHeldClock;
-PianoOutputSink outputSink;
-uint32_t playbackEpoch, openedEpoch, failedEpoch;
-bool priming, primeHaveBase, readyNotified, healthPending;
+bool started, cleaning, streaming, tdmClockHeld, acquiringHeldClock, releasingHeldClock;
+DspSession dsp;
+GraphLeftovers leftovers;
+Amplifiers amps;
+Sm8750OutputSink outputSink;
+uint32_t playbackEpoch, openedEpoch, attemptedEpoch=~0u, failedEpoch;
+bool priming, primeHaveBase, readyNotified;
 uint64_t primeBaseHost, lastWriteDoneTime, periodTicks;
 struct PlaybackStats {
     uint64_t periods, zeroPadPeriods, missingFrames, droppedFrames, maxReturnUs, lastReturnUs;
@@ -53,9 +61,9 @@ void setStreaming(bool on) {
     streaming=on;
     IOLockUnlock(lock);
 }
-PianoOutputSink snapshotSink() {
+Sm8750OutputSink snapshotSink() {
     IOLockLock(lock);
-    PianoOutputSink s=outputSink;
+    Sm8750OutputSink s=outputSink;
     IOLockUnlock(lock);
     return s;
 }
@@ -66,19 +74,16 @@ void wake() {
 }
 void linkState(void *,int state) {
     IOLockLock(lock);
-    bool changed=up!=bool(state);
-    if(up && !state) lost=true;
-    up=state; wake(); IOLockUnlock(lock);
+    const bool changed=link.state(state);
+    wake(); IOLockUnlock(lock);
     if(changed) IOLog("ErhaiAudio: adsp_apps link callback up=%d\n",state);
 }
 void receive(void *,const uint8_t *data,uint32_t size) {
     const uint64_t rxTime=mach_absolute_time();
     IOLockLock(lock);
-    if(size>GPR_MAX_PACKET || queued==queueSize) lost=true;
-    else {
-        auto &m=queue[producer]; m.size=size; m.rxTime=rxTime; memcpy(m.bytes,data,size);
-        producer=(producer+1)%queueSize; ++queued;
-    }
+    Message *m=size>GPR_MAX_PACKET?nullptr:rx.reserve();
+    if(size>GPR_MAX_PACKET) ++rxOversize;
+    if(m) { m->size=size; m->rxTime=rxTime; memcpy(m->bytes,data,size); rx.commit(); }
     wake(); IOLockUnlock(lock);
 }
 void running(void *,int out,int input) {
@@ -95,9 +100,9 @@ unsigned play(void *,const int16_t *,unsigned count) {
     IOLockUnlock(lock);
     return 0;
 }
-void bindOutput(void *,const PianoOutputSink *sink) {
+void bindOutput(void *,const Sm8750OutputSink *sink) {
     IOLockLock(lock);
-    outputSink=sink?*sink:PianoOutputSink{};
+    outputSink=sink?*sink:Sm8750OutputSink{};
     IOLockUnlock(lock);
 }
 void control(void *,int level,int muted) {
@@ -119,7 +124,7 @@ void inputControl(void *,int level,int muted) {
     erhaicapture::controlLocked(level,muted);
     IOLockUnlock(lock);
 }
-const PianoPcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
+const Sm8750PcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
                                     running,play,capture,control,inputControl,bindOutput};
 
 void publishReady(bool out,bool input) {
@@ -141,7 +146,7 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
         return;
     }
     int16_t stereo[periodFrames*2];
-    const PianoOutputSink sink=snapshotSink();
+    const Sm8750OutputSink sink=snapshotSink();
     unsigned n=sink.pull?sink.pull(sink.context,stereo,periodFrames,hostTime):0;
     if(n>periodFrames) n=periodFrames;
     IOLockLock(lock);
@@ -169,50 +174,128 @@ void abortGraph(int error, bool disconnected) {
 }
 int ampsOnJob(void *context) { return runHardwareAction(ampsOn,context); }
 int ampsOffJob(void *context) { return runHardwareAction(ampsOff,context); }
-int ampsHealthyAction(void *) { return ampsHealthy()?0:-1; }
-void beginGraph(uint32_t epoch) {
-    if(!preparePlaybackHardware()) {
-        speakerFailed=true;
-        IOLog("ErhaiAudio: playback hardware preparation failed\n");
-        return;
-    }
+void notifyStopped() {
+    const Sm8750OutputSink sink=snapshotSink();
+    if(sink.stopped) sink.stopped(sink.context,1);
+}
+void speakerPlan() {
     pump = {};
     ar_speaker_defaults(&plan);
     plan.buffer_phys=pcmIova;
     plan.buffer_bytes=pcmDirectionBytes;
     plan.amps_on=ampsOnJob; plan.amps_off=ampsOffJob;
-    const bool holdClock=!pianopower::llccIslandReady();
-    acquiringHeldClock=!tdmClockHeld && holdClock;
-    unsigned n; auto *steps=ar_speaker_steps_held(tdmClockHeld?1:0,holdClock?1:0,&n);
-    ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan);
+}
+// One build per open; a failed one is tried again at the next open.
+bool beginGraph(uint32_t epoch) {
+    attemptedEpoch=openedEpoch=epoch;
+    if(!preparePlaybackHardware()) {
+        IOLog("ErhaiAudio: playback hardware preparation failed\n");
+        service->setProperty("PlaybackStartupPhase","hardware preparation failed; tried again at the next open");
+        return false;
+    }
+    if(amps.probeAtOpen()) {
+        amps.probed(ampsProbe());
+        service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
+        if(!amps.ready) return false;
+    }
+    speakerPlan();
+    unsigned n;
+    if(leftovers.uncertain) {
+        auto *steps=ar_speaker_steps(&n);
+        ar_seq_init_cleanup(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan,leftovers.handle);
+        cleaning=true;
+        IOLog("ErhaiAudio: clearing the unconfirmed state of the last speaker graph before this open\n");
+    } else {
+        const bool holdClock=!sm8750power::llccIslandReady();
+        acquiringHeldClock=!tdmClockHeld && holdClock;
+        releasingHeldClock=tdmClockHeld && !holdClock;
+        auto *steps=ar_speaker_steps_held(tdmClockHeld?1:0,holdClock?1:0,&n);
+        ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan);
+        cleaning=false;
+    }
     erhai_adsp_irq_counters(&sessionIrqStart,&sessionWakeStart,&sessionFallbackStart);
-    openedEpoch=epoch;
     priming=false; primeHaveBase=false; readyNotified=false;
     started=true; setStreaming(false);
+    return true;
+}
+void closeGraph(uint32_t currentEpoch) {
+    if(cleaning) {
+        leftovers.cleaned(seq);
+        tdmClockHeld=false; cleaning=false; started=false;
+        IOLog("ErhaiAudio: speaker cleanup %s, undo answers refused %u, unanswered %u\n",
+              leftovers.uncertain?"unconfirmed":"done",seq.undo_errors,seq.timeouts);
+        IOLockLock(lock);
+        const bool wanted=requested && playbackEpoch==openedEpoch;
+        IOLockUnlock(lock);
+        if(!leftovers.uncertain && wanted && beginGraph(openedEpoch)) return;
+        releasePlaybackHardware();
+        if(wanted) notifyStopped();
+        return;
+    }
+    if(acquiringHeldClock && seq.done>=1 && !seq.dsp_down) {
+        tdmClockHeld=true;
+        service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
+        IOLog("ErhaiAudio: holding TDM PRM clock across closes (LLCC ISLAND1 not reserved)\n");
+    }
+    if(releasingHeldClock && !seq.undo_errors && !seq.dsp_down) {
+        tdmClockHeld=false;
+        service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanFalse);
+    }
+    acquiringHeldClock=releasingHeldClock=false;
+    leftovers.closed(seq);
+    amps.closed(seq);
+    if(leftovers.uncertain) tdmClockHeld=false;   // the cleanup at the next open releases it
+    if(!tdmClockHeld) releasePlaybackHardware();
+    if(seq.state==ArSeqDown) {
+        ++graphStops;
+        service->setProperty("PlaybackGraphStops",graphStops,32);
+        service->setProperty("PlaybackLastReturnedPeriods",pump.returned,32);
+    }
+    PlaybackStats snap;
+    IOLockLock(lock);
+    snap=stats;
+    stats={};
+    streaming=false;
+    IOLockUnlock(lock);
+    service->setProperty("PlaybackLastPeriods",snap.periods,64);
+    service->setProperty("PlaybackLastZeroPadPeriods",snap.zeroPadPeriods,64);
+    service->setProperty("PlaybackLastMissingFrames",snap.missingFrames,64);
+    service->setProperty("PlaybackLastDroppedFrames",snap.droppedFrames,64);
+    service->setProperty("PlaybackLastFifoMinFrames",snap.fifoMin,32);
+    service->setProperty("PlaybackLastFifoMaxFrames",snap.fifoMax,32);
+    service->setProperty("PlaybackLastMaxReturnUs",snap.maxReturnUs,64);
+    service->setProperty("PlaybackUnconfirmedClose",leftovers.uncertain?kOSBooleanTrue:kOSBooleanFalse);
+    uint64_t irqNow=0, wakeNow=0, fallbackNow=0;
+    erhai_adsp_irq_counters(&irqNow,&wakeNow,&fallbackNow);
+    erhai_log::logf("ErhaiAudio: ",
+          "playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu adsp-irqs %llu adsp-wakeups %llu adsp-fallbacks %llu",
+          graphStarts,(unsigned long long)snap.periods,(unsigned long long)snap.zeroPadPeriods,
+          (unsigned long long)snap.missingFrames,(unsigned long long)snap.droppedFrames,
+          snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs,
+          (unsigned long long)(irqNow-sessionIrqStart),
+          (unsigned long long)(wakeNow-sessionWakeStart),
+          (unsigned long long)(fallbackNow-sessionFallbackStart));
+    IOLog("ErhaiAudio: graph closed error %d step %s status %#x undo errors %u, returned periods %u, starts %u stops %u\n",
+          seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status,seq.undo_errors,pump.returned,
+          graphStarts,graphStops);
+    // A stream that ran and then failed is rebuilt for the same open.
+    if(readyNotified && seq.error) attemptedEpoch=~0u;
+    const bool wakeStart=!readyNotified && openedEpoch==currentEpoch;
+    started=false; priming=false; readyNotified=false;
+    if(wakeStart) notifyStopped();
 }
 void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
     uint8_t packet[GPR_MAX_PACKET];
-    if(healthPending) {
-        if(!streaming && !hasHardwareAction(ampsHealthyAction)) {
-            healthPending=false;
-        } else {
-            int rc=runHardwareAction(ampsHealthyAction,nullptr);
-            if(rc!=ArLocalPending) {
-                healthPending=false;
-                if(rc && streaming) { abortGraph(ArSeqErrLocal,false); return; }
-            }
-        }
-    }
     if(seq.state==ArSeqWaiting && now>=commandDeadline) ar_seq_timeout(&seq);
-    if(seq.state==ArSeqUp && !output && (!streaming||!pump.in_flight) && !healthPending) {
+    if(!cleaning && seq.state==ArSeqUp && !output && (!streaming||!pump.in_flight)) {
         ar_seq_stop(&seq); setStreaming(false);
     }
     uint32_t n=allowCommand?ar_seq_next(&seq,packet,sizeof(packet)):0;
     if(n) {
-        if(piano_adsp_send(channel,packet,n)) ar_seq_timeout(&seq);
-        commandDeadline=now+1000;
+        if(sm8750_adsp_send(channel,packet,n)) ar_seq_timeout(&seq);
+        commandDeadline=now+answerMs;
     }
-    if(seq.state==ArSeqUp && !streaming && output) {
+    if(!cleaning && seq.state==ArSeqUp && !streaming && output) {
         uint64_t address;
         if(ar_dsp_address(pcmIova,plan.stream_id,&address) ||
            ar_pump_init(&pump,address,seq.handle,AR_PORT_DATA,slots,periodBytes,depth,500)) {
@@ -220,7 +303,7 @@ void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
         }
         pump.token_base=0x4000u+((generation-1)&0xffu)*slots;
         priming=true; primeHaveBase=false; readyNotified=false;
-        setStreaming(true); healthDeadline=now+2000;
+        setStreaming(true);
         ++graphStarts;
         service->setProperty("PlaybackGraphStarts",graphStarts,32);
         IOLog("ErhaiAudio: speaker graph running, handle %#x, period %u frames, starts %u\n",
@@ -233,75 +316,17 @@ void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
             const bool pullNow=!priming && readyNotified && pump.returned>depth;
             fill(slot,pullNow,lastWriteDoneTime);
             n=ar_pump_write(&pump,packet,sizeof(packet),uint32_t(now));
-            if(!n || piano_adsp_send(channel,packet,n)) { abortGraph(ArSeqErrAnswer,false); return; }
+            if(!n || sm8750_adsp_send(channel,packet,n)) { abortGraph(ArSeqErrAnswer,false); return; }
         }
         if(ar_pump_check(&pump,uint32_t(now))) { abortGraph(ArSeqErrTimeout,false); return; }
-        if(now>=healthDeadline && !healthPending) {
-            healthDeadline=now+2000;
-            int rc=runHardwareAction(ampsHealthyAction,nullptr);
-            if(rc==ArLocalPending) healthPending=true;
-            else if(rc) { abortGraph(ArSeqErrLocal,false); return; }
-        }
     }
-    if(seq.state==ArSeqDown || seq.state==ArSeqFailed) {
-        if(acquiringHeldClock && seq.done>=1 && !seq.dsp_down) {
-            tdmClockHeld=true;
-            service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
-            IOLog("ErhaiAudio: holding TDM PRM clock across closes (LLCC ISLAND1 not reserved)\n");
-        }
-        acquiringHeldClock=false;
-        // An uncertain DSP completion on MEM_MAP/UNMAP keeps both the mapping and its backing pinned.
-        // A pre-map failure whose unwind completed cleanly leaves the SID domain reusable.
-        const bool mapUncertain=seq.dsp_down || seq.undo_errors ||
-            (seq.timed_out_step>=0 && (seq.handle!=0 || !strcmp(ar_seq_step_name(&seq,seq.timed_out_step),"map buffer")));
-        if(mapUncertain) {
-            speakerFailed=true;
-        } else {
-            if(!tdmClockHeld) releasePlaybackHardware();
-            if(seq.state==ArSeqDown) {
-                ++graphStops;
-                service->setProperty("PlaybackGraphStops",graphStops,32);
-                service->setProperty("PlaybackLastReturnedPeriods",pump.returned,32);
-            }
-        }
-        PlaybackStats snap;
-        IOLockLock(lock);
-        snap=stats;
-        stats={};
-        streaming=false;
-        IOLockUnlock(lock);
-        service->setProperty("PlaybackLastPeriods",snap.periods,64);
-        service->setProperty("PlaybackLastZeroPadPeriods",snap.zeroPadPeriods,64);
-        service->setProperty("PlaybackLastMissingFrames",snap.missingFrames,64);
-        service->setProperty("PlaybackLastDroppedFrames",snap.droppedFrames,64);
-        service->setProperty("PlaybackLastFifoMinFrames",snap.fifoMin,32);
-        service->setProperty("PlaybackLastFifoMaxFrames",snap.fifoMax,32);
-        service->setProperty("PlaybackLastMaxReturnUs",snap.maxReturnUs,64);
-        uint64_t irqNow=0, wakeNow=0, fallbackNow=0;
-        erhai_adsp_irq_counters(&irqNow,&wakeNow,&fallbackNow);
-        erhai_log::logf("ErhaiAudio: ",
-              "playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu adsp-irqs %llu adsp-wakeups %llu adsp-fallbacks %llu",
-              graphStarts,(unsigned long long)snap.periods,(unsigned long long)snap.zeroPadPeriods,
-              (unsigned long long)snap.missingFrames,(unsigned long long)snap.droppedFrames,
-              snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs,
-              (unsigned long long)(irqNow-sessionIrqStart),
-              (unsigned long long)(wakeNow-sessionWakeStart),
-              (unsigned long long)(fallbackNow-sessionFallbackStart));
-        IOLog("ErhaiAudio: graph closed error %d step %s status %#x undo errors %u, returned periods %u, starts %u stops %u\n",
-              seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status,seq.undo_errors,pump.returned,
-              graphStarts,graphStops);
-        const bool wakeStart=!readyNotified && (openedEpoch==currentEpoch || speakerFailed || dspFailed);
-        started=false; priming=false; readyNotified=false;
-        if(wakeStart) {
-            const PianoOutputSink sink=snapshotSink();
-            if(sink.stopped) sink.stopped(sink.context,1);
-        }
-    }
+    if(seq.state==ArSeqDown || seq.state==ArSeqFailed) closeGraph(currentEpoch);
 }
 void packet(const Message &m) {
     if(probe.state!=SpfReady) {
         const unsigned replies=probe.answers+probe.errors+probe.ignored;
         const int result=gpr_spf_receive(&probe,m.bytes,m.size);
+        if(probe.state==SpfIdle) probeDeadline=probeSentAt+spfPauseMs;
         if(!replies || result==SpfIsReady) {
             GprPacket packet={};
             const int decoded=gpr_decode(m.bytes,m.size,&packet);
@@ -336,7 +361,7 @@ void packet(const Message &m) {
                     const uint64_t anchor=primeBaseHost+uint64_t(depth)*periodTicks;
                     IOLockLock(lock);
                     const bool active=requested && openedEpoch==playbackEpoch;
-                    const PianoOutputSink sink=outputSink;
+                    const Sm8750OutputSink sink=outputSink;
                     IOLockUnlock(lock);
                     if(active && sink.ready) {
                         readyNotified=true;
@@ -364,93 +389,90 @@ void worker(void *,wait_result_t) {
     }
     nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
     service->setProperty("PlaybackStartupPhase","waiting for channel up");
-    gpr_spf_init(&probe,GPR_PORT_APM,32);
-    bool captureResources=erhaicapture::initialize(service,lock,channel,wake);
-    bool speakerChecked=false, speakerReady=false;
-    uint64_t dspCheck=0;
+    const bool captureResources=erhaicapture::initialize(service,lock,channel,wake);
+    bool spfAnnounced=false;
+    uint64_t dspCheck=0, droppedSeen=0;
+    Sm8750AdspHealth health={};
     for(;;) {
         Message m;
-        bool has,link,error,output;
+        bool has,output;
+        DspLink seen;
         uint32_t epoch;
+        uint64_t dropped;
         IOLockLock(lock);
-        has=queued; link=up; error=lost; output=requested; epoch=playbackEpoch;
-        if(has) { m=queue[consumer]; consumer=(consumer+1)%queueSize; --queued; }
+        has=rx.pop(m); seen=link; output=requested; epoch=playbackEpoch; dropped=rx.dropped+rxOversize;
         IOLockUnlock(lock);
-        if(error && !dspFailed) {
-            tdmClockHeld=false; acquiringHeldClock=false;
-            if(started) abortGraph(ArSeqErrDspDown,!link);
-            erhaicapture::disconnect(!link);
-            dspFailed=true;
+        if(dropped!=droppedSeen) {
+            droppedSeen=dropped;
+            service->setProperty("AdspReceiveDropped",dropped,64);
+        }
+        const uint64_t now=nowMs();
+        if(now>=dspCheck) { sm8750_adsp_health(&health); dspCheck=now+100; }
+        const unsigned events=dsp.observe(seen,health.fatal_reports,health.fatal!=0);
+        if(events&DspSession::Lost) {
+            IOLog("ErhaiAudio: DSP state lost (channel %s, fatal reports %u%s): graphs unwound, rebuilt on the next link\n",
+                  seen.up?"up":"down",health.fatal_reports,health.fatal?", fatal now":"");
+            tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
+            if(started) abortGraph(ArSeqErrDspDown,true);
+            erhaicapture::disconnect(true);
+            service->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
+            service->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
+        }
+        if(events&DspSession::Back) {
+            IOLog("ErhaiAudio: adsp_apps link up: probing SPF\n");
+            gpr_spf_init(&probe,GPR_PORT_APM,0);
+            probeDeadline=0; spfAnnounced=false;
+            leftovers.reset();
+            erhaicapture::reconnect();
+            service->setProperty("PlaybackStartupPhase","probing SPF");
         }
         if(has) packet(m);
-        const uint64_t now=nowMs();
-        if(!dspFailed && link && now>=dspCheck) {
-            PianoAdspHealth health={};
-            if(!dspCheck) {
-                service->setProperty("PlaybackStartupPhase","checking ADSP health");
-                IOLog("ErhaiAudio: worker observed channel up\n");
-            }
-            piano_adsp_health(&health);
-            dspCheck=now+100;
-            if(health.fatal || health.fatal_reports) {
-                IOLog("ErhaiAudio: stopping on ADSP fatal report %u\n",health.fatal_reports);
-                dspFailed=true;
-                if(started) abortGraph(ArSeqErrDspDown,true);
-                erhaicapture::disconnect(true);
-            }
-        }
-        if(!dspFailed && link && probe.state!=SpfReady && now>=probeDeadline) {
+        if(!dsp.down && probe.state!=SpfReady && now>=probeDeadline) {
             if(probe.state==SpfWaiting) gpr_spf_timeout(&probe);
             uint8_t message[GPR_HEADER_BYTES];
-            unsigned bytes=gpr_spf_next(&probe,message);
+            const unsigned bytes=gpr_spf_next(&probe,message);
             if(bytes) {
-                if(probe.queries==1)
-                    service->setProperty("PlaybackStartupPhase","queuing first SPF query");
-                const int result=piano_adsp_send(channel,message,bytes);
+                const int result=sm8750_adsp_send(channel,message,bytes);
                 if(probe.queries==1) {
                     IOLog("ErhaiAudio: first SPF enqueue rc %d token %u port %#x bytes %u\n",result,probe.token,probe.port,bytes);
                     service->setProperty("PlaybackFirstSpfEnqueueResult",uint64_t(uint32_t(result)),32);
-                    service->setProperty("PlaybackStartupPhase",result?"SPF enqueue refused":"waiting for SPF reply");
                 }
+                service->setProperty("PlaybackSpfQueries",probe.queries,32);
                 if(result) gpr_spf_timeout(&probe);
-                probeDeadline=now+500;
-            } else if(probe.state==SpfGaveUp) {
-                dspFailed=true;
-                erhaicapture::disconnect(true);
-                service->setProperty("CaptureStartupPhase","SPF unavailable");
-                service->setProperty("PlaybackStartupPhase","SPF unavailable");
-                IOLog("ErhaiAudio: SPF unavailable, queries %u replies %u errors %u timeouts %u ignored %u last %#x\n",
-                      probe.queries,probe.answers,probe.errors,probe.timeouts,probe.ignored,probe.last_status);
+                probeSentAt=now;
+                probeDeadline=now+(result?spfPauseMs:answerMs);
             }
         }
-        if(!dspFailed && !speakerChecked && probe.state==SpfReady) {
+        if(!dsp.down && !spfAnnounced && probe.state==SpfReady) {
+            spfAnnounced=true;
             if(captureResources) service->setProperty("CaptureStartupPhase","idle");
-            publishReady(false,captureResources);
-            service->setProperty("PlaybackStartupPhase","probing amplifiers");
-            speakerChecked=true;
-            speakerReady=ampsProbe();
-            service->setProperty("PlaybackStartupPhase",speakerReady?"ready":"amplifier probe failed");
-            publishReady(speakerReady,captureResources);
-            if(speakerReady) IOLog("ErhaiAudio: AudioReach playback transport ready\n");
+            if(amps.probeAtOpen()) {
+                amps.probed(ampsProbe());
+                service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
+            }
+            service->setProperty("PlaybackStartupPhase","ready");
+            IOLog("ErhaiAudio: AudioReach transports ready (amplifiers %s)\n",amps.ready?"ready":"probed again at the next open");
         }
-        if(speakerReady && !speakerFailed && !dspFailed && output && !started) beginGraph(epoch);
-        if(started) advance(now,output && openedEpoch==epoch && !speakerFailed && !dspFailed,!erhaicapture::commandPending(),epoch);
-        if(output && !started && (!speakerReady || speakerFailed || dspFailed) && failedEpoch!=epoch) {
+        const bool ready=!dsp.down && spfAnnounced;
+        if(ready && output && !started && attemptedEpoch!=epoch && !beginGraph(epoch)) {
+            releasePlaybackHardware();
             failedEpoch=epoch;
-            const PianoOutputSink sink=snapshotSink();
-            if(sink.stopped) sink.stopped(sink.context,1);
+            notifyStopped();
         }
-        if(probe.state==SpfReady && (erhaicapture::active() || (!dspFailed && captureResources)))
+        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!erhaicapture::commandPending(),epoch);
+        if(output && !started && !ready && failedEpoch!=epoch) {
+            failedEpoch=epoch;
+            notifyStopped();
+        }
+        if(probe.state==SpfReady || erhaicapture::active())
             erhaicapture::advance(now,!started || seq.state!=ArSeqWaiting);
-        if(speakerChecked || dspFailed) publishReady(speakerReady && !speakerFailed && !dspFailed,
-                                                     captureResources && erhaicapture::usable() && !dspFailed);
-        if(dspFailed && !started && !erhaicapture::active()) return;
+        publishReady(ready,ready && erhaicapture::usable());
         IOLockLock(lock);
         // Run a pending new open after its previous graph has finished unwinding.
-        bool needStart=(available && requested && !started) ||
+        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch) ||
                        (inputAvailable && !erhaicapture::active() && erhaicapture::needsStartLocked());
-        if(!wakeup && !queued && !needStart) {
-            if(started || erhaicapture::active() || (link && !speakerChecked)) {
+        if(!wakeup && !rx.count && !needStart) {
+            if(started || erhaicapture::active() || (link.up && !dsp.down && probe.state!=SpfReady)) {
                 const unsigned waitMs=(started||erhaicapture::active())?10:100;
                 const uint64_t sleepStart=nowMs();
                 uint64_t deadline;
@@ -461,7 +483,6 @@ void worker(void *,wait_result_t) {
                     const uint64_t slept=wokeAt-sleepStart;
                     if(commandDeadline) commandDeadline+=slept;
                     if(probeDeadline) probeDeadline+=slept;
-                    if(healthDeadline) healthDeadline+=slept;
                     for(unsigned s=0;s<AR_PUMP_MAX_SLOTS;++s)
                         if(pump.busy[s]) pump.sent_ms[s]+=uint32_t(slept);
                 }
@@ -471,7 +492,7 @@ void worker(void *,wait_result_t) {
     }
 }
 }
-extern "C" const PianoPcmTransport *piano_pcm_dsp() {
+extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
     if(!lock) return nullptr;
     IOLockLock(lock); bool ready=available||inputAvailable; IOLockUnlock(lock);
     return ready?&transport:nullptr;
@@ -482,7 +503,7 @@ public:
     bool start(IOService *provider) override {
         if(!IOService::start(provider)||service) return false;
         lock=IOLockAlloc(); if(!lock) return false;
-        static const PianoAdspClient client={linkState,receive};
+        static const Sm8750AdspClient client={linkState,receive};
         service=this;
         setProperty("PlaybackStartupPhase","starting worker");
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
@@ -495,7 +516,7 @@ public:
         }
         thread_deallocate(th);
         // The contract may notify synchronously and retains registered clients for the boot.
-        PianoAdspChannel *registered=piano_adsp_channel("adsp_apps",GPR_MAX_PACKET,16,0,&client,nullptr);
+        Sm8750AdspChannel *registered=sm8750_adsp_channel("adsp_apps",GPR_MAX_PACKET,16,0,&client,nullptr);
         if(registered) retain();
         IOLockLock(lock);
         channel=registered; gChannelRegistrationComplete=true;

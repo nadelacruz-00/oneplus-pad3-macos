@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build SystemOS, the packed Data seed or the packed project image from the pinned raw IPSW members.
+"""Build the system disk or the packed project image from the pinned raw IPSW members.
+
+The system disk (image/system_disk.py) is Apple's OS container with the Data, Preboot and VM volumes added and the Data volume
+in a group with Apple's System volume. Apple's System volume is left as Apple made it: the OS cryptex (the dyld shared cache)
+and the App cryptex go to the Preboot volume, at Cryptexes/OS and Cryptexes/App, where the System volume's
+/System/Cryptexes links point. --cryptex-in-system instead lays the OS cryptex over the System volume's root and makes
+Preboot's Cryptexes/OS a link to it, as macOS-DroidVM does; it changes Apple's System volume and is off by default.
 
 Use a separate work directory for each concurrent invocation. An optional TOML recipe
 has a [settings] table (user, password, auto_login, accessibility_keyboard,
-disable_fskitd, skip_setup, language, locale), plus [[file]] entries with volume ("Data",
-"SystemOS" or "Project"), source (regular file, relative to the recipe), path (volume-relative), optional uid,
-gid and mode (integer). FSKit uses the system default unless disable_fskitd is
-explicitly true. With Setup Assistant skipped, language (default "zh-Hans") and locale
+skip_setup, language, locale), plus [[file]] entries with volume ("Data"
+or "Project"), source (regular file, relative to the recipe), path (volume-relative), optional uid,
+gid and mode (integer). With Setup Assistant skipped, language (default "zh-Hans") and locale
 (default "zh_CN" for it, "en_US" for "en"; required for other languages) set the system's and the
 account's language and region. Keep recipes containing credentials private.
 
@@ -18,18 +23,27 @@ below one of those directories; the image records them in /.project-mounts for t
 """
 import argparse
 import io
+import json
 from pathlib import Path, PurePosixPath
+import re
 import sys
 import tarfile
 import tempfile
 import tomllib
 
-from apfs_vm import HERE, Tools, job, q, run
+from apfs_vm import HERE, Tools, job, q, run, volume_job
 from packed_ramdisk import pack
 import seed_settings as seed
+import system_disk
 
-UUID = {'SystemOS': '8846FE78-2910-4297-AF97-D59BB6F8FC16', 'Data': '8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6',
-        'Project': '5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3'}
+BOARD = tomllib.loads((HERE.parent / 'boards/erhai/board.toml').read_text())
+# The kernel mounts Data and Preboot by these UUIDs (Data: kern_exec.c XNU_OWNER_DATA_VOLUME_UUID; Preboot: the board's
+# /chosen/owner-preboot-uuid) and the project image by its own.
+UUID = {'Data': '8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6', 'Preboot': BOARD['adt']['chosen']['string']['owner-preboot-uuid'],
+        'VM': '94D9A681-30FD-4E05-A25B-CCC880E223F4', 'xART': 'BEAD0774-B5B1-4340-AA3E-281CFF2E0EF1',
+        'Hardware': '309C890D-A9BD-4465-9741-9826BB6C3C70', 'Project': '5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3'}
+VOLUME = {'System': 0, 'Data': 1, 'Preboot': 2, 'VM': 3}   # the main container's volumes, by the Linux driver's vol=
+RECIPE_VOLUMES = ('Data', 'Project')
 MOUNTS = '.project-mounts'
 
 
@@ -73,7 +87,7 @@ def overlay(path, volume, recipe, settings, originals):
             entry.mode, entry.size = 0o644, len(listing)
             tar.addfile(entry, io.BytesIO(listing))
         for item in recipe.get('file', []):
-            if item['volume'] not in UUID:
+            if item['volume'] not in RECIPE_VOLUMES:
                 raise ValueError('invalid overlay volume')
             if item['volume'] != volume:
                 continue
@@ -117,87 +131,86 @@ def original_settings(tools, os_image, tmp):
     archive = tmp / 'originals.tar'
     empty(archive, 16 << 20)
     sources = ' '.join(map(q, (seed.USERS, seed.STAFF, seed.ADMIN, seed.LOGIN, seed.DISABLED, seed.SETUP)))
-    script = f'''mount -t apfs -o ro /dev/vda /m
-cd /m/System/Library/Templates/Data
+    script = f'''cd System/Library/Templates/Data
 set --
 for path in {sources} {q(seed.TEMPLATE)}/*/{q(seed.GLOBAL)}; do
     if test -e "$path"; then set -- "$@" "$path"; fi
 done
 test "$#" -gt 0
-/usr/bin/tar -cf /dev/vdb "$@"
-cd /
-umount /m
+/usr/bin/tar -cf "$out" "$@"
 '''
-    job(tools, 'preferences', script, [(os_image, False), (archive, True)], tmp.parent/'preferences.log')
+    volume_job(tools, 'preferences', os_image, 0, script, tmp.parent/'preferences.log', inputs={'out': (archive, 'output')},
+               writable=False)
     with tarfile.open(archive) as tar:
         return {e.name: tar.extractfile(e).read() for e in tar if e.isfile()}
 
 
-def stage(tools, volume, disk, os_image, tmp, recipe):
+def stage_data(tools, container, os_image, tmp, recipe):
+    """Apple's Data template, the account and the recipe's Data files into the Data volume."""
     work = tmp.parent
     archive = tmp / 'overlay.tar'
     settings = recipe.get('settings', {})
-    originals = original_settings(tools, os_image, tmp) if volume == 'Data' else {}
-    overlay(archive, volume, recipe, settings, originals)
-    scriptfile = 'system-template.sh' if volume == 'SystemOS' else 'data-template.sh'
-    script = (HERE / scriptfile).read_text()
-    if volume == 'Data':
-        script = ('SEED_USER=' + q(settings.get('user', '')) + '\nSEED_TEMPLATES='
-                  + q(' '.join(seed.user_templates(settings))) + '\n' + script)
-        if settings.get('auto_login'):
-            board = tomllib.loads((HERE.parent / 'boards/erhai/board.toml').read_text())
-            root_uuid = board['payload']['adt']['root_match_volume_uuid']
-            systemos_uuid = board['adt']['chosen']['string']['owner-systemos-uuid']
-            script = 'PREMOUNTED_UUIDS=' + q(root_uuid + ' ' + systemos_uuid) + '\n' + script
-    disks = [(disk, True), (os_image, False), (archive, False)]
-    job(tools, volume, ARCHIVE_OPTIONS + script, disks, work/f'{volume}.log')
-    run([tools.apfsck(), disk])
-    verify = '''mount -t apfs -o ro /dev/vda /m
-cd /m
-ls -ld *
-/usr/bin/tar -df /dev/vdc
+    overlay(archive, 'Data', recipe, settings, original_settings(tools, os_image, tmp))
+    env = {'SEED_USER': settings.get('user', ''), 'SEED_TEMPLATES': ' '.join(seed.user_templates(settings))}
+    inputs = {'os': (os_image, 'apfs'), 'overlay': (archive, 'file')}
+    volume_job(tools, 'Data', container, VOLUME['Data'], ARCHIVE_OPTIONS + (HERE / 'data-template.sh').read_text(),
+               work/'Data.log', inputs=inputs, env=env)
+    verify = '''ls -ld *
+/usr/bin/tar -df "$overlay"
+test -d private/var/db/dslocal/nodes/Default/users
+ls -ld Library/Apple Users Volumes private/var
 '''
-    if volume == 'SystemOS':
-        verify += '''mount -t apfs -o ro /dev/vdb /tmp
-cmp sbin/mount.real /tmp/sbin/mount
-test -x sbin/mount
-test -x sbin/fsck
-for name in var etc tmp; do test "$(readlink "$name")" = "private/$name"; done
-test "$(readlink System/Volumes/Preboot/Cryptexes/OS)" = /
-ls -l sbin/fsck sbin/mount sbin/mount.real var etc tmp
-ls System/Volumes/Preboot/Cryptexes/App/System/Applications/
-ls -l System/Library/dyld/dyld_shared_cache_arm64e
-umount /tmp
-'''
-    else:
-        verify += '''test -d private/var/db/dslocal/nodes/Default/users
-ls -l Library/Apple System/Cryptexes
-'''
-    verify += 'cd /\numount /m\n'
-    job(tools, volume+'-verify', verify, [(p, False) for p, _ in disks], work/f'{volume}-verify.log')
+    volume_job(tools, 'Data-verify', container, VOLUME['Data'], verify, work/'Data-verify.log',
+               inputs={'overlay': (archive, 'file')}, writable=False)
+
+
+def cryptexes(tools, container, system_cryptex, app_cryptex, in_system):
+    """The OS and App cryptexes into the Preboot volume (or the OS cryptex over the System volume: --cryptex-in-system)."""
+    work = tools.work.parent
+    script = ARCHIVE_OPTIONS + (HERE / 'system-cryptex.sh').read_text()
+    env = {'PART': 'preboot', 'IN_SYSTEM': int(in_system)}
+    inputs = {'app': (app_cryptex, 'apfs'), 'os': (system_cryptex, 'apfs')}
+    volume_job(tools, 'cryptex', container, VOLUME['Preboot'], script, work/'cryptex.log', inputs=inputs, env=env)
+    if in_system:
+        volume_job(tools, 'cryptex-system', container, VOLUME['System'], script, work/'cryptex-system.log',
+                   inputs={'os': (system_cryptex, 'apfs')}, env={'PART': 'system', 'IN_SYSTEM': 1})
+
+
+def check(tools, disk, layout):
+    """The pinned apfsck over both containers of the disk, in the guest (each container is a window of the disk)."""
+    work = tools.work.parent
+    apfsck = tools.apfsck()
+    script = 'for disk in /dev/vda /dev/vdb; do status=0; /apfsck "$disk" || status=$?; echo "apfsck $disk: $status"; done\n'
+    windows = {i: (layout[name]['offset'], layout[name]['size']) for i, name in enumerate(('isc', 'main'))}
+    text = job(tools, 'apfsck', script, [(disk, False), (disk, False)], work/'apfsck.log', ranges=windows, binaries={'/apfsck': apfsck})
+    if re.findall(r'apfsck (/dev/vd[ab]): (\d+)', text) != [('/dev/vda', '0'), ('/dev/vdb', '0')]:
+        raise RuntimeError(f'apfsck found errors in the system disk (log {work / "apfsck.log"})')
+
+
+def system(tools, disk, size, image, recipe, in_system):
+    tmp = disk.parent
+    layout = system_disk.assemble(image('OS'), disk, size, UUID, tools.mkapfs())
+    container = (disk, layout['main']['offset'], layout['main']['size'])
+    cryptexes(tools, container, image('Cryptex1,SystemOS'), image('Cryptex1,AppOS'), in_system)
+    stage_data(tools, container, image('OS'), tmp, recipe)
+    check(tools, disk, layout)
+    layout = system_disk.volumes(disk, tools.mkapfs())
+    for name, container in layout.items():
+        for v in container['volumes']:
+            print(f"{name} volume {v['index']} {v['name']!r} role {v['role']:#x} uuid {v['uuid']} group {v['group']} "
+                  f"features {v['features']:#x}")
+    return layout
 
 
 def project(tools, disk, tmp, recipe):
     work = tmp.parent
     archive = tmp / 'overlay.tar'
     overlay(archive, 'Project', recipe, {}, {})
-    script = '''mount -t apfs -o readwrite /dev/vda /m
-cd /m
-/usr/bin/tar -xpf /dev/vdb
-cd /
-umount /m
-'''
-    disks = [(disk, True), (archive, False)]
-    job(tools, 'Project', ARCHIVE_OPTIONS + script, disks, work/'Project.log')
+    inputs = {'overlay': (archive, 'file')}
+    volume_job(tools, 'Project', disk, 0, ARCHIVE_OPTIONS + '/usr/bin/tar -xpf "$overlay"\n', work/'Project.log', inputs=inputs)
     run([tools.apfsck(), disk])
-    verify = f'''mount -t apfs -o ro /dev/vda /m
-cd /m
-/usr/bin/tar -df /dev/vdb
-cat {MOUNTS}
-cd /
-umount /m
-'''
-    job(tools, 'Project-verify', verify, [(p, False) for p, _ in disks], work/'Project-verify.log')
+    verify = f'/usr/bin/tar -df "$overlay"\ncat {MOUNTS}\n'
+    volume_job(tools, 'Project-verify', disk, 0, verify, work/'Project-verify.log', inputs=inputs, writable=False)
 
 
 def project_size_mib(recipe):
@@ -208,63 +221,55 @@ def project_size_mib(recipe):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('volume', choices=UUID)
+    parser.add_argument('volume', choices=('Disk', 'Project'))
     parser.add_argument('cache', type=Path, help='IPSW cache directory named for the build')
     parser.add_argument('work', type=Path)
     parser.add_argument('--recipe', type=Path)
     parser.add_argument('--release', help='installed guest kernel release with matching headers')
     parser.add_argument('--kernel', type=Path, help='readable kernel image for that release')
-    parser.add_argument('--size-mib', type=int)
+    parser.add_argument('--size-mib', type=int, help='Disk: the system disk\'s size')
+    parser.add_argument('--cryptex-in-system', action='store_true',
+                        help='Disk: lay the OS cryptex over Apple\'s System volume instead of into Preboot (changes that volume)')
     args = parser.parse_args()
     work = args.work.resolve()
-    vol = args.volume
     members = tomllib.loads((HERE.parent/'pins/apple.lock.toml').read_text())['member']
     def image(name):
         member, = (m for m in members if m['component'] == name and m['source'] == args.cache.name)
         file = args.cache / member.get('plain', member['file'])
         return file
-    os_image = None if vol == 'Project' else image('OS')
     recipe = tomllib.loads(args.recipe.read_text()) if args.recipe else {}
     if args.recipe:
         recipe['base'] = args.recipe.parent
     macos = sys.platform == 'darwin'
+    if macos and args.volume == 'Disk':
+        raise SystemExit('macOS hosts do not support the single-container system disk yet; build the desktop on Linux')
     tools = None if macos else Tools(work, args.release, args.kernel)
     with tempfile.TemporaryDirectory(dir=work) as tmpdir:
         tmp = Path(tmpdir)
-        disk = tmp / {'SystemOS': 'systemos.img', 'Data': 'data.img', 'Project': 'project.img'}[vol]
-        default_mib = 16384 if vol == 'SystemOS' else project_size_mib(recipe) if vol == 'Project' else 2048
-        empty(disk, (args.size_mib or default_mib) << 20)
+        if args.volume == 'Disk':
+            disk = tmp / 'disk.img'
+            layout = system(tools, disk, args.size_mib << 20, image, recipe, args.cryptex_in_system)
+            (tmp / 'disk.json').write_text(json.dumps(layout, indent=2) + '\n')
+            system_disk.empty_seed(tmp / 'scratch-disk.img', args.size_mib << 20)
+            for name in ('disk.img', 'scratch-disk.img', 'disk.json'):
+                (tmp / name).chmod(0o600)
+                (tmp / name).replace(work / name)
+            return
+        disk = tmp / 'project.img'
+        empty(disk, (args.size_mib or project_size_mib(recipe)) << 20)
         if macos:
             import apfs_macos
-            apfs_macos.format_volume(disk, vol, UUID[vol])
-            if vol == 'SystemOS':
-                apfs_macos.stage_cryptex(disk, image('Cryptex1,SystemOS'), image('Cryptex1,AppOS'), work / 'cryptex.log')
+            apfs_macos.format_volume(disk, 'Project', UUID['Project'])
             archive = tmp / 'overlay.tar'
-            if vol == 'Project':
-                overlay(archive, 'Project', recipe, {}, {})
-                apfs_macos.stage_project(disk, archive, MOUNTS, work / 'Project.log')
-            else:
-                settings = recipe.get('settings', {})
-                originals = apfs_macos.original_settings(os_image) if vol == 'Data' else {}
-                overlay(archive, vol, recipe, settings, originals)
-                if vol == 'SystemOS':
-                    apfs_macos.stage_system(disk, os_image, archive, work / 'SystemOS.log')
-                else:
-                    apfs_macos.stage_data(disk, os_image, archive, settings, work / 'Data.log')
+            overlay(archive, 'Project', recipe, {}, {})
+            apfs_macos.stage_project(disk, archive, MOUNTS, work / 'Project.log')
         else:
-            run([tools.mkapfs(), '-L', vol, '-u', UUID[vol], disk])
-            if vol == 'SystemOS':
-                disks = [(disk, True), (image('Cryptex1,SystemOS'), False), (image('Cryptex1,AppOS'), False)]
-                job(tools, 'cryptex', ARCHIVE_OPTIONS + (HERE/'system-cryptex.sh').read_text(), disks, work/'cryptex.log')
-            if vol == 'Project':
-                project(tools, disk, tmp, recipe)
-            else:
-                stage(tools, vol, disk, os_image, tmp, recipe)
-        if vol != 'SystemOS':
-            packed = tmp / ('scratch-data.img' if vol == 'Data' else 'scratch-project.img')
-            print(pack(disk, packed))
-            packed.chmod(0o600)
-            packed.replace(work / packed.name)
+            run([tools.mkapfs(), '-L', 'Project', '-u', UUID['Project'], disk])
+            project(tools, disk, tmp, recipe)
+        packed = tmp / 'scratch-project.img'
+        print(pack(disk, packed))
+        packed.chmod(0o600)
+        packed.replace(work / packed.name)
         disk.chmod(0o600)
         disk.replace(work / disk.name)
 

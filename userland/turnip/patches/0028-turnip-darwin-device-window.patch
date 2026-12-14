@@ -18,7 +18,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 index 6b6ea8a..0451abf 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -1623,6 +1623,20 @@ darwin_device_init(struct tu_device *dev)
+@@ -1620,6 +1620,20 @@ darwin_device_init(struct tu_device *dev)
        if (result != VK_SUCCESS)
           return result;
     }

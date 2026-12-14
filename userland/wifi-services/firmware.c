@@ -99,7 +99,7 @@ int main(void)
     if (!port) return 1;
     CFRunLoopAddSource(CFRunLoopGetCurrent(), IONotificationPortGetRunLoopSource(port), kCFRunLoopDefaultMode);
     io_iterator_t iterator = 0;
-    kern_return_t kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, IOServiceMatching("PianoWifi"),
+    kern_return_t kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, IOServiceMatching("Sm8750Wifi"),
                                                          matched, NULL, &iterator);
     if (kr == KERN_SUCCESS) {
         matched(NULL, iterator);

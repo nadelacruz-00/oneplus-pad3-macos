@@ -1,9 +1,8 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// erhai-torch: the rear torch from the tablet's macOS (docs/drivers/torch.md section 5). Talks to the Sm8750Torch kext (kernel boot
-// argument sm8750-torch=2) through its IORegistry properties; the kext checks the caller is an administrator (run with sudo, or
-// from the root shell of pianousb-shell) and does every hardware check itself (limits, read-back, time limit, temperatures).
-//   erhai-torch on [MA [SECONDS]]   on at MA mA (default: the kext's sm8750-torch-ma) for SECONDS s (default: sm8750-torch-timeout)
+// erhai-torch: the rear torch from the tablet's macOS. Talks to the Sm8750Torch kext through its IORegistry properties; the kext
+// checks the caller is an administrator and does every hardware check itself (limits, read-back, time limit, the module's faults).
+//   erhai-torch on [MA [SECONDS]]   on at MA mA (default: the 1000 mA rating) for SECONDS s (default: until turned off)
 //   erhai-torch off
 //   erhai-torch toggle
 //   erhai-torch status              (also without arguments)

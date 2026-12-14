@@ -3,7 +3,7 @@
 #ifndef SM8750_THERMAL_PMIC_ADC_H
 #define SM8750_THERMAL_PMIC_ADC_H
 #include <stdint.h>
-#include <PianoSpmi.h>   // the SPMI lock and the transactions every kext shares
+#include <Sm8750Spmi.h>   // the SPMI lock and the transactions every kext shares
 #include "ErhaiThermalBoard.h"
 #include "Thermistor.h"
 
@@ -154,10 +154,10 @@ struct Bus {
   uint32_t reads = 0, writeCount = 0;
 
   // A transaction's end as this file's error: denied, failed (failure or dropped), timed out.
-  static Err errOf(pianospmi::Result r, uint32_t st)
+  static Err errOf(sm8750spmi::Result r, uint32_t st)
   {
-    return r == pianospmi::Result::ok        ? Err::none
-           : r == pianospmi::Result::timeout ? Err::spmiTimeout
+    return r == sm8750spmi::Result::ok        ? Err::none
+           : r == sm8750spmi::Result::timeout ? Err::spmiTimeout
            : (st & kChDenied)                ? Err::spmiDenied
                                              : Err::spmiFailed;
   }
@@ -167,7 +167,7 @@ struct Bus {
     if (a < 0 || uint32_t(a) >= kMaxApids || !bytes || bytes > 8 || reg + bytes > 0x100) return Err::refused;
     const uint32_t ch = kObsvStride * uint32_t(a);
     uint32_t st = 0;
-    const pianospmi::Result r = pianospmi::read([&](uint32_t off) { return io.rd(io.ctx, Win::obsv, ch + off); },
+    const sm8750spmi::Result r = sm8750spmi::read([&](uint32_t off) { return io.rd(io.ctx, Win::obsv, ch + off); },
                                                 [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Win::obsv, ch + off, v); },
                                                 [&](unsigned us) { io.delayUs(io.ctx, us); }, uint8_t(reg), buf, bytes, &st);
     lastStatus = st;
@@ -181,7 +181,7 @@ struct Bus {
   {
     if (!writes || apid < 0 || !writable(reg, bytes)) return Err::refused;
     uint32_t st = 0;
-    const pianospmi::Result r = pianospmi::write([&](uint32_t off) { return io.rd(io.ctx, Win::chnl, off); },
+    const sm8750spmi::Result r = sm8750spmi::write([&](uint32_t off) { return io.rd(io.ctx, Win::chnl, off); },
                                                  [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Win::chnl, off, v); },
                                                  [&](unsigned us) { io.delayUs(io.ctx, us); }, uint8_t(reg), buf, bytes, &st);
     ++writeCount;

@@ -1,14 +1,4 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# The SMMU and Wi-Fi hardware headers the keyboard driver reads from the native
-# driver checkout (pins/kernel.lock.toml, origin "native").
-[native]
-url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro.git"
-commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
-license = "BSD-2-Clause-Patent"
-[native.sha256]
-"package/PianoWifi/WifiSmmuWindow.h" = "0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5"
-"package/PianoWifi/WifiHw.h" = "b86a369d2df15bdd1eebb71fc15012ee01afca9e878a6064da07f00414320530"
-
 # Source of the MT2 feature tables, HID collection layout and finger identities.
 [voodooinput]
 url = "https://github.com/acidanthera/VoodooInput.git"

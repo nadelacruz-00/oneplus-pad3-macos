@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the OS/SystemOS root container, the packed APFS Data and the packed project image on Linux."""
+"""Build the system disk (Apple's system and the Data volume in one APFS container) and the packed project image on Linux."""
 import errno
 import hashlib
 import json
@@ -37,28 +37,14 @@ def _image_tools_digest(tools):
     return state.hexdigest()
 
 
-def root_cache_key(root_identity, tools):
-    state = hashlib.sha256(root_identity.encode() + b'\0' + _image_tools_digest(tools).encode() + b'\0')
-    if sys.platform == 'darwin':
-        state.update((IMAGE / 'assemble_root.py').read_bytes() + b'\0')
-    state.update((IMAGE / 'build_volumes.py').read_bytes() + b'\0')
-    state.update((REPO / 'tools/build-support/volumes.py').read_bytes())
-    return state.hexdigest()
-
-
-def data_cache_key(data_digest, size_mib, os_sha256, tools):
+def disk_cache_key(root_identity, data_digest, size_mib, tools):
+    """The system disk: its system part (root_inputs), what fills its Data volume, its size and the tools that write it."""
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
-    meta = {
-        'data_digest': data_digest,
-        'size_mib': size_mib,
-        'os_sha256': os_sha256,
-        'keyboard_types': board['desktop']['keyboard_types'],
-        'root_uuid': board['payload']['adt']['root_match_volume_uuid'],
-        'systemos_uuid': board['adt']['chosen']['string']['owner-systemos-uuid'],
-        'tools': _image_tools_digest(tools),
-    }
+    meta = {'root_identity': root_identity, 'data_digest': data_digest, 'size_mib': size_mib,
+            'keyboard_types': board['desktop']['keyboard_types'], 'tools': _image_tools_digest(tools)}
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-    state.update((IMAGE / 'bringup/offline-services.sh').read_bytes())
+    for name in ('image/build_volumes.py', 'image/data-template.sh', 'image/seed_settings.py', 'tools/build-support/volumes.py'):
+        state.update(name.encode() + b'\0' + (REPO / name).read_bytes() + b'\0')
     return state.hexdigest()
 
 
@@ -144,8 +130,8 @@ def prepare_guest(work, inputs, guest):
     return root
 
 
-def build(output, inputs, recipe, size, *, digests=None, root_identity=None):
-    """size: the Data capacity in MiB, or a function of the assembled root.img that returns it."""
+def build(output, inputs, recipe, size, *, digests=None, root_identity=None, cryptex_in_system=False):
+    """size: the system disk's size in MiB. digests and root_identity key the product cache (desktop.py)."""
     source_lock = REPO / 'pins/apple.lock.toml'
     lock = tomllib.loads(source_lock.read_text())
     build_pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
@@ -159,7 +145,6 @@ def build(output, inputs, recipe, size, *, digests=None, root_identity=None):
     members = {m['component']: m for m in lock['member']
                if m['source'] == version and m['component'] in COMPONENTS}
     apple_digests = [m.get('plain_sha256', m['sha256']) for m in members.values()]
-    os_sha256 = members['OS'].get('plain_sha256', members['OS']['sha256'])
     images = {}
     fetch_lock = work / 'apple.lock.toml'
 
@@ -204,45 +189,23 @@ def build(output, inputs, recipe, size, *, digests=None, root_identity=None):
         command += list(extra_args)
         subprocess.run(command, check=True, env=env)
 
-    # 1. System root image (root.img + root.json)
-    if not all((work / name).is_file() for name in ('root.img', 'root.json')):
-        restored_root = False
-        if root_identity:
-            rkey = root_cache_key(root_identity, tools)
-            if pc['restore_tree'](cache_root, 'root', rkey,
-                                  [('root.img', work / 'root.img'), ('root.json', work / 'root.json')],
-                                  hardlink_items=('root.img',), sparse_items=('root.img',), private=True) is not None:
-                restored_root = True
-        if not restored_root:
-            ensure_apple({'OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS'})
-            if not (work / 'systemos.img').is_file():
-                run_volume('SystemOS')
-            subprocess.run([sys.executable, IMAGE / 'assemble_root.py', images['OS'], work / 'systemos.img', work],
-                           check=True, env=env)
-            if root_identity:
-                pc['store_tree'](cache_root, 'root', root_cache_key(root_identity, tools),
-                                 [('root.img', work / 'root.img'), ('root.json', work / 'root.json')],
-                                 hardlink_items=('root.img',), sparse_items=('root.img',), private=True)
-
-    # 2. Data volume (data.img + scratch-data.img)
-    mib = size(work / 'root.img') if callable(size) else size
-    if (work / 'data.img').is_file() and (work / 'data.img').stat().st_size != mib << 20:
-        for stale in ('data.img', 'scratch-data.img'):
+    # 1. The system disk (disk.img, its layout disk.json and the empty seed scratch-disk.img the boot bundle carries)
+    names = ('disk.img', 'disk.json', 'scratch-disk.img')
+    if (work / 'disk.img').is_file() and (work / 'disk.img').stat().st_size != size << 20:
+        for stale in names:
             (work / stale).unlink(missing_ok=True)
-    if not all((work / name).is_file() for name in ('data.img', 'scratch-data.img')):
-        dkey = data_cache_key(digests['Data'], mib, os_sha256, tools) if digests and 'Data' in digests else None
-        restored_data = (dkey is not None and pc['restore_tree'](
-            cache_root, 'data', dkey,
-            [('data.img', work / 'data.img'), ('scratch-data.img', work / 'scratch-data.img')],
-            hardlink_items=('data.img', 'scratch-data.img'), sparse_items=('data.img',), private=True) is not None)
-        if not restored_data:
-            ensure_apple({'OS'})
-            run_volume('Data', ['--size-mib', str(mib)])
-            if dkey is not None:
-                pc['store_tree'](
-                    cache_root, 'data', dkey,
-                    [('data.img', work / 'data.img'), ('scratch-data.img', work / 'scratch-data.img')],
-                    hardlink_items=('data.img', 'scratch-data.img'), sparse_items=('data.img',), private=True)
+    if not all((work / name).is_file() for name in names):
+        key = (disk_cache_key(root_identity, digests['Data'], size, tools)
+               if root_identity and digests and 'Data' in digests else None)
+        items = [(name, work / name) for name in names]
+        restored = key is not None and pc['restore_tree'](cache_root, 'disk', key, items, hardlink_items=('disk.img',),
+                                                           sparse_items=('disk.img',), private=True) is not None
+        if not restored:
+            ensure_apple({'OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS'})
+            run_volume('Disk', ['--size-mib', str(size), *(['--cryptex-in-system'] if cryptex_in_system else [])])
+            if key is not None:
+                pc['store_tree'](cache_root, 'disk', key, items, hardlink_items=('disk.img',), sparse_items=('disk.img',),
+                                 private=True)
 
     # 3. Project volume (project.img + scratch-project.img)
     if recipe and not all((work / name).is_file() for name in ('project.img', 'scratch-project.img')):
@@ -274,6 +237,6 @@ def build(output, inputs, recipe, size, *, digests=None, root_identity=None):
             stamp.write_text(tkey + '\n')
             pc['store_tree'](cache_root, 'apple-trustcache', tkey,
                              [('apple.trustcache', work / 'apple.trustcache')], private=True)
-    print(f'{work / "root.img"}\n{work / "scratch-data.img"}\n{work / "apple.trustcache"}')
+    print(f'{work / "disk.img"}\n{work / "scratch-disk.img"}\n{work / "apple.trustcache"}')
     if (work / 'scratch-project.img').is_file():
         print(work / 'scratch-project.img')

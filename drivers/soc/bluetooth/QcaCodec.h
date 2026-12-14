@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // The Qualcomm vendor side of HCI for the WCN7860 ("GANGES", ROM 0x20 on piano): the vendor commands and their replies, the firmware
-// file names, the NVM file's tags, the download plan, and the controller set-up sequence (level 4 of docs/drivers/bluetooth.md) as one
+// file names, the NVM file's tags, the download plan, and the controller set-up sequence (level 4) as one
 // blocking function over callbacks, so the host tests run it against a simulated controller and can make any step fail. Portable:
 // no allocation (the caller lends the NVM buffer), no formatting library, nothing logged that identifies a unit (the Bluetooth
 // address is compared and written, never reported).
@@ -367,7 +367,6 @@ struct SetupOptions {
   int ibs = 0, deepSleep = 0;           // NVM bits: 1 set (Linux), 0 clear (the first bring-up: no in-band sleep to serve), -1 keep
   const uint8_t *address = nullptr;     // the unit's public address, display order, from a private source; never logged
   unsigned commandMs = 3000, finalSegmentMs = 10000;
-  int stopAfter = 0;                    // return after this step (debugging)
 };
 enum SetupStep : int {
   kStepReset0 = 400, kStepVersion = 401, kStepPeriBaud = 402, kStepBaud = 403, kStepRampatch = 404, kStepBoardId = 405,
@@ -375,14 +374,13 @@ enum SetupStep : int {
   kStepLocalVersion = 412,
 };
 enum SetupError : int {
-  kSetupOk = 0, kSetupStopped = -1, kSetupArgument = -2, kSetupTransport = -3, kSetupTimeout = -4, kSetupBadReply = -5,
+  kSetupOk = 0, kSetupArgument = -2, kSetupTransport = -3, kSetupTimeout = -4, kSetupBadReply = -5,
   kSetupStatus = -6, kSetupHardwareError = -7, kSetupNoFile = -8, kSetupBadFile = -9, kSetupBaud = -10,
 };
 inline const char *setupErrorName(int e)
 {
   switch (e) {
   case kSetupOk: return "none";
-  case kSetupStopped: return "stopped here on request";
   case kSetupArgument: return "bad arguments";
   case kSetupTransport: return "the UART failed";
   case kSetupTimeout: return "no reply within the timeout";
@@ -459,7 +457,6 @@ struct Setup {
     r.step = step;
     if (io.step) io.step(io.ctx, step, what);
   }
-  bool stopHere(int step) const { return o.stopAfter == step; }
   int fail(int step, int error)
   {
     r.step = -step;
@@ -505,14 +502,12 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
     if (e == kSetupTransport || e == kSetupArgument) return s.fail(kStepReset0, e);
     r.reset0 = e;
     if (!e) r.reset0Status = cc.retLen ? cc.ret[0] : 0xff;
-    if (s.stopHere(kStepReset0)) return r.error = kSetupStopped;
   }
 
   s.announce(kStepVersion, "the controller's version at 115200");
   e = s.command(cmdEdl(s.frame, sizeof s.frame, kEdlVersion), kOpEdl, cc, o.commandMs);
   if (e) return s.fail(kStepVersion, e);
   if (!parseVersion(cc, r.version)) return s.fail(kStepVersion, kSetupBadReply);
-  if (s.stopHere(kStepVersion)) return r.error = kSetupStopped;
 
   const uint32_t target = o.operBaud ? o.operBaud : 115200u;
   const int code = baudCode(target);
@@ -525,7 +520,6 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
       io.sleepMs(io.ctx, 10);
       if (s.sendFrame(periBaudFrame(s.frame, sizeof s.frame, uint8_t(code)))) return s.fail(kStepPeriBaud, kSetupTransport);
       io.sleepMs(io.ctx, 100);
-      if (s.stopHere(kStepPeriBaud)) return r.error = kSetupStopped;
     }
     s.announce(kStepBaud, "flow control off, the vendor baud command, the host to the new speed, flow control on");
     if (io.hostFlow(io.ctx, false)) return s.fail(kStepBaud, kSetupTransport);
@@ -544,7 +538,6 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
       if (e) return s.fail(kStepBaud, e);
       if (!parseVersion(cc, r.versionAtSpeed)) return s.fail(kStepBaud, kSetupBadReply);
     }
-    if (s.stopHere(kStepBaud)) return r.error = kSetupStopped;
   }
 
   s.announce(kStepRampatch, "the rampatch, read from the firmware partition");
@@ -560,14 +553,12 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   if (r.rampatchPlan.kind == FwKind::unknown) return s.fail(kStepRampatch, kSetupBadFile);
   e = s.download(r.rampatch, bytes, r.rampatchPlan, nullptr);
   if (e) return s.fail(kStepRampatch, e);
-  if (s.stopHere(kStepRampatch)) return r.error = kSetupStopped;
   io.sleepMs(io.ctx, 10);
 
   s.announce(kStepBoardId, "the board id");
   e = s.command(cmdEdl(s.frame, sizeof s.frame, kEdlBoardId), kOpEdl, cc, o.commandMs);
   r.boardIdRead = !e && parseBoardId(cc, r.boardId);
   if (!r.boardIdRead) r.boardId = 0;
-  if (s.stopHere(kStepBoardId)) return r.error = kSetupStopped;
 
   s.announce(kStepNvm, "the NVM, read from the firmware partition and patched");
   if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId)) return s.fail(kStepNvm, kSetupArgument);
@@ -583,7 +574,6 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   r.nvmPlan = planDownload(nvmBuffer, bytes, bytes, true);
   e = s.download(r.nvm, bytes, r.nvmPlan, nvmBuffer);
   if (e) return s.fail(kStepNvm, e);
-  if (s.stopHere(kStepNvm)) return r.error = kSetupStopped;
 
   s.announce(kStepLogging, "SoC logging off");
   e = s.command(cmdDisableLogging(s.frame, sizeof s.frame), kOpLogging, cc, o.commandMs);
@@ -597,7 +587,6 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
     r.lastStatus = cc.retLen ? cc.ret[0] : 0xff;
     return s.fail(kStepReset, kSetupStatus);
   }
-  if (s.stopHere(kStepReset)) return r.error = kSetupStopped;
 
   s.announce(kStepBuildInfo, "the firmware's build information");
   e = s.command(cmdEdl(s.frame, sizeof s.frame, kEdlBuildInfo), kOpEdl, cc, o.commandMs);
@@ -643,7 +632,6 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
     if (e) return s.fail(kStepAddress, e);
     r.addressSet = true;
   }
-  if (s.stopHere(kStepAddress)) return r.error = kSetupStopped;
 
   s.announce(kStepReset2, "HCI_Reset again (the host's initialisation)");
   e = s.command(cmdPlain(s.frame, sizeof s.frame, kOpReset), kOpReset, cc, o.commandMs);

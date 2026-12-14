@@ -49,11 +49,17 @@ Each entry names the upstream, the pinned revision, its licence, the files
 taken and what was changed here. Entries are added in the same commit that
 imports the code.
 
-The Piano* driver names, piano-* boot arguments and kern.piano_* sysctls are
-kept from UniXNU-xiaomipad8pro, where piano is the Xiaomi Pad 8 Pro codename
-(the same SM8750 SoC). They are built from pinned upstream sources with this
-project's patches and keep upstream names to stay mergeable; drivers written
-here use the Erhai prefix.
+SoC-common drivers, boot arguments and sysctls use the Sm8750* / sm8750-*
+prefix, and OnePlus Pad 2 Pro board-specific drivers and userland helpers use
+the Erhai* / erhai-* prefix. Historical upstream provenance entries below
+retain the original upstream filenames for attribution.
+
+Kernel collection linker (tools/build-support/kc/):
+  fileset_kc.py, ptrauth_disc.py, kc_reloc.py, kc_native.py, kc-build.py,
+  kc-vtable.py, gen-iomfb-abi.py, kc27-layout.py and kc-build273.py are
+  maintained in-tree (originally adapted from Droid-VM/macOS-DroidVM and
+  lenzhang/UniXNU-xiaomipad8pro, with best-fit native placement, read-only
+  constant packing, 27.3 mac17j layout support and prelink hooks integrated).
 
 GunyahVM (yzddMr6), revision 5ba760ec, GPL-2.0-only
   tools/apple_aea.py from src/gunyahvm/macos_aea.py, unchanged in substance.
@@ -135,6 +141,8 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   lenzhang/UniXNU-xiaomipad8pro e6b679160c2bb81d7886ca931bb0d906323fd80b.
   The orderly reboot restart-reason policy adapts patches/k27/0080 from
   the same revision.
+  The DEVELOPMENT sanitizer/debug-tracking strip and 4 KiB macOS free-page
+  reserve scaling follow UniXNU/UniXNU 4e9ef649 and 4a4dbb03 (APSL-2.0).
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
@@ -192,18 +200,14 @@ Native build inputs
   include, unchanged: the Apple network class declarations (APSL-1.1,
   Copyright (c) 1998-2008, 2021 Apple Inc.; section 7 of that licence also
   permits use under APSL-2.0).
-  drivers/common/network holds package/PianoNullEthernet of
-  UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af
-  (BSD-2-Clause-Patent, credits in its UPSTREAM) unchanged without the
-  package/ prefix (drivers/common/network/ORIGIN.toml).
 
   The Metal patch metal-render-state-dedup ports UniXNU/AdrenoMetal (MIT)
   1ec39241a3648ed18024d6434dc8797c32e93d82.
 
   The host builds the Metal frontend and bridge using Droid-VM/NativeMetal
   7e5c5210c5b17d9f41bf0063b7ec5f4cb71d42f5 and steelbrain/metal2vulkan
-  46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71, the revisions pinned in the
-  builder's configs/env.lock.json. The translator's patch series,
+  46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71 (pinned in
+  pins/metal2vulkan.lock.toml). The translator's patch series,
   userland/metal/patches (MIT), begins with AdrenoMetal's translator from
   that NativeMetal revision (bridge/patches/0063; NativeMetal contributors)
   and the eight metal2vulkan patches of Droid-VM/macOS-DroidVM
@@ -261,7 +265,7 @@ Native build inputs
   Desktop trust cache assembly inventories the final APFS files using
   image/macho_inventory.c and image/trust_gate.py.
   The Metal patches metal-encode-thread-handshake, metal-compiler-arguments,
-  metal-function-reflection (with AirSignature.h) and metal-browser-gpu-family
+  and metal-function-reflection (with AirSignature.h)
   port frontend patches 0008-0011 of lenzhang/UniXNU-xiaomipad8pro
   5ba8df86d8957842d5f6e7a26b22b492b1e2746e (tooling/metal/turnip-a830/frontend;
   MIT, Copyright (c) 2026, Leo Zhang) to this frontend.
@@ -274,7 +278,7 @@ Native build inputs
   frontend patches 0013, 0016 and 0019 of lenzhang/UniXNU-xiaomipad8pro
   223b22cc92e5acff648c715b906cb41df5c450a1 (tooling/metal/turnip-a830/frontend,
   commits a3cd6e5a, f5c5de0f and 1175c1ee; MIT, Copyright (c) 2026, Leo Zhang)
-  for SPI device answers, app MTLGPUFamilyMac2/barycentric queries,
+  for SPI device answers,
   MTLTargetDeviceArchitecture and 0xCAFEBABE fat AIR slice loading.
   The Metal patches metal-failed-cb-runtime and metal-failed-cb-frontend
   (with CommandBufferContract.h) port drawable presentation completion gating
@@ -298,6 +302,9 @@ Native storage, input and thermal adaptations
   original terms are in drivers/soc/ufs/LICENSE. Per-file origin headers
   distinguish this inherited implementation from BSD-2-Clause-Patent helpers
   and adaptations; the latter do not replace the original BSD-2-Clause terms.
+  drivers/soc/ufs/UfsReset.h rewrites the host reset sequence of
+  package/NativeUfs/RootRecover.h at UniXNU-xiaomipad8pro (Leo Zhang)
+  db63836a (BSD-2-Clause-Patent).
   GPU input tables follow this revision's generator; stock firmware is bundled.
   UniXNU-xiaomipad8pro (Leo Zhang), ba3f4c833e93e47a319d8a6668f6b2baf06d4311,
   BSD-2-Clause-Patent: drivers/board/erhai/touch/TouchScreenHid.h,
@@ -443,10 +450,10 @@ UniXNU-xiaomipad8pro (Leo Zhang), revision 3365412ecd7bfe63fd7a7c83e309a25c8bec6
   The six-amp graph follows packaging/audio/OnePlus-Pad-2-Pro.m4 from
   yzddmr6/onepluspad-2pro-mainline 7b862f9066dbc53f8646e7513188c7adb4400280
   (BSD-3-Clause).
-  drivers/soc/power holds package/PianoPower, package/include and
-  package/PianoWifi/WifiSmmuWindow.h and WifiHw.h of that revision unchanged
-  without the package/ prefix (drivers/soc/power/ORIGIN.toml);
-  include/PianoGpuQualificationDisplay.h and PianoPower/Sm8750Scm.{c,h} are MIT.
+  drivers/soc/power holds the package/PianoPower files these drivers build and
+  package/include of that revision without the package/ prefix
+  (drivers/soc/power/ORIGIN.toml);
+  PianoPower/Sm8750Scm.{c,h} are MIT.
   drivers/soc/audio holds package/PianoAudio of that revision unchanged
   without the package/ prefix (drivers/soc/audio/ORIGIN.toml).
 
@@ -477,7 +484,11 @@ Linux SM8750, revision 658c139dd9f3f51acd019545febb65f7a7956be2, GPL-2.0-only
   the charger PPS handling of the same OnePlusOSS commit, Copyright (C)
   2020-2022 Oplus, GPL-2.0-only; its pump window recovery is based on
   Oosl's analysis and draft): the cell table, the entry walk, the 2:1
-  servo, full, tail and the exits.
+  servo, full, tail and the exits; and the PPS start, current ramp and
+  third-party hold of vendor/oplus/kernel/charger/v2/oplus_chg_pps.c in
+  OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
+  cc463675855afb8702a263f415330a240f5cd919 (Copyright (C) 2018-2024 Oplus,
+  GPL-2.0-only).
   drivers/soc/power/pump/PumpRegisters.h takes the SC8547A registers, device
   id and ADC scales from drivers/power/supply/sc8547a.c (Oplus) and the
   D+/D- switch registers from drivers/usb/typec/mux/wcd939x-usbss.c
@@ -498,8 +509,9 @@ Native battery and USB-C contract reporting
   under drivers/soc/power/protocol. The codec credits UniXNU-sheng.
   lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent,
   3365412ecd7bfe63fd7a7c83e309a25c8bec6119, provides the IOPMPowerSource
-  publication pattern (PianoBattery.cpp) and the ChargeContract.h UCSI codec.
-  Both files are in drivers/soc/power/PianoPower, imported from that revision.
+  publication pattern of its PianoBattery.cpp, adapted in
+  drivers/soc/power/PowerSource.cpp, and the ChargeContract.h UCSI codec in
+  drivers/soc/power/PianoPower, imported from that revision.
 
 Erhai panel backlight
   The software I2C transport, the NativeGopDisplay brightness notification and
@@ -546,9 +558,8 @@ Erhai keyboard cover
   setup, stage-1 context programmer and HID interface reuse Leo Zhang's
   PianoBluetooth (GeniUart.h, BtBringup.h) and PianoKeyboard (HidDescriptors.h,
   PianoKeyboard.cpp) at UniXNU-xiaomipad8pro
-  3365412ecd7bfe63fd7a7c83e309a25c8bec6119 (BSD-2-Clause-Patent); the build
-  reads PianoWifi's WifiSmmuWindow.h and WifiHw.h from the native driver
-  revision, with their digests in pins/keyboard.lock.toml. The touchpad switch
+  3365412ecd7bfe63fd7a7c83e309a25c8bec6119 (BSD-2-Clause-Patent); the stage-1
+  window is PianoWifi's WifiSmmuWindow.h in drivers/soc/wifi. The touchpad switch
   (the sync and heartbeat state byte, general report 0x0c, command 0x11)
   follows vendor/oplus/kernel/device_info/pogo_keyboard/pogo_keyboard_core.c
   and owb.h in OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
@@ -630,11 +641,12 @@ USB host controller and Type-C observations
   at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
   drivers/soc/usb/host holds the files the build takes at this revision,
   imported unchanged without the package/ prefix: PianoUsbHost, PianoXhciHost,
-  PianoDwc3, common, data/usb-xhci and the ABI tooling
-  (drivers/soc/usb/host/ORIGIN.toml); the PianoPower and include headers it
-  uses are those of drivers/soc/power, the same files. Local changes select the
-  SBU switch, serialize SMMU setup, borrow the gadget's domain and keep the
-  nub's interrupt deliverable when Apple's driver registers it again;
+  common, data/usb-xhci and the ABI tooling (drivers/soc/usb/host/ORIGIN.toml);
+  the PianoDwc3 headers it uses are those of drivers/soc/usb/PianoDwc3, and the
+  PianoPower and include headers those of drivers/soc/power, the same files.
+  Local changes select the SBU switch, serialize SMMU setup, borrow the
+  gadget's domain and keep the nub's interrupt deliverable when Apple's driver
+  registers it again;
   tooling/k27/kext/PianoUsbHostStackA2.json carries the storage and HID
   matching rules of the later revision
   8fa8179666fd38049727f390d1f693808b3cbe77. See the
@@ -659,10 +671,11 @@ Sensor driver, FastRPC file pack and orientation and light policies
   Sources: package/PianoSensors, package/PianoAuto, package/include/PianoAdspContract.h,
   package/include/PianoPowerContract.h, package/include/PianoDspMemory.h and tooling/k27/kext/PianoSensors.json.
   Copyright (c) 2026, UniXNU contributors and Leo Zhang. BSD-2-Clause-Patent.
-  See the pinned package LICENSE and UPSTREAM files for individual credits.
+  See the LICENSE and UPSTREAM files in drivers/soc/sensors for individual credits.
   drivers/soc/sensors holds package/PianoSensors and package/PianoAuto of
-  that commit unchanged without the package/ prefix
-  (drivers/soc/sensors/ORIGIN.toml); package/include is the one in
+  that commit without the package/ prefix, with this project's changes
+  (drivers/soc/sensors/ORIGIN.toml); the sensor driver and the rotation
+  agent are built from them. package/include is the one in
   drivers/soc/power, the same files.
 
 Native peripheral and display integration:
@@ -779,7 +792,15 @@ Disk image tools
   with the patches in image/patches. image/apfs_vm.py runs them in a
   throwaway KVM guest that boots the pinned Ubuntu
   linux-image-6.14.0-29-generic and its headers packages; the packages keep
-  their copyright files. tools/installer-build and tools/boot-hook.py
+  their copyright files. image/apfs-tools holds, at their upstream
+  paths, scripts/apfs-add-volumes.py, scripts/grow-data-store.py and
+  scripts/data_store.py (the offline container growth, volume addition
+  and volume group of the system disk) and
+  patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch of
+  Droid-VM/macOS-DroidVM 524d27bf57ae92375aa39e3a81e11727c08973ff
+  (lateautumn233; GPL-2.0-or-later as yzddmr6/GunyahVM distributes them,
+  that revision having no top-level licence file), named in its ORIGIN.toml.
+  tools/installer-build and tools/boot-hook.py
   use tools/build-support/avbtool.py,
   avbtool.py of AOSP platform/external/avb
   c92ce4cb9a1b6d20a1bc11b7e5864af9f78615bb, unchanged (MIT, The Android

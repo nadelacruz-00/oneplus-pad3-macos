@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Kernel VideoToolbox paravirtualized H.264/HEVC encoder host.
-// Uniformly serves all macOS clients (OBS, FFmpeg, QuickTime, WebRTC/Safari)
-// without process whitelists or blacklists.
+// VideoToolbox paravirtual H.264/HEVC encoder host, the same for every client.
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
 #include <IOKit/IOService.h>
-#include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
-#include <pexpert/pexpert.h>
 #include <string.h>
 #include "Sm8750VideoVTEncHost.h"
 #include "Sm8750VideoVTEncoder.h"
-#include "Sm8750VideoVTSurface.h"
+#include "Sm8750VideoVTCallerSurface.h"
 #include "Sm8750VideoNative.h"
 #include "../VideoStreamState.h"
 
@@ -112,12 +108,7 @@ struct EncHostSession {
   bool completeWanted = false;
   uint64_t completeRequest = 0;
 
-  // IOSurface lookup client (opened lazily for the owning task).
-  IOUserClient *surfaces = nullptr;
-  bool surfacesBorrowed = false;
-  sm8750video::vtsurface::Lease surfaceLease;
   unsigned surfaceDiagLogs = 0;
-  bool kernelSurfaceLogged = false;
 
   // Worker scratch buffers (heap-allocated once per session).
   uint8_t *avccScratch = nullptr;
@@ -160,234 +151,40 @@ void noteFailure(EncHostSession *s, uint32_t stage, int err)
 }
 
 // -----------------------------------------------------------------------------
-// IOSurface read-only access (standard IOSurfaceRoot lookup + kernel fallback).
+// The client's input IOSurface, read inside IOSurface's read-only device lock.
 // -----------------------------------------------------------------------------
-IOService *findSurfaceRoot()
-{
-  OSDictionary *m = IOService::nameMatching("IOSurfaceRoot");
-  // 1 s bounded lookup matching Sm8750VideoVTHost.cpp surfaceRoot().
-  IOService *root = m ? IOService::waitForMatchingService(m, 1000000000ULL) : nullptr;
-  OSSafeReleaseNULL(m);
-  return root;
-}
-
-IOReturn surfaceScalarMethod(IOUserClient *client, uint32_t selector, uint32_t id,
-                             void *out = nullptr, uint32_t *bytes = nullptr)
-{
-  uint64_t scalar = id;
-  IOExternalMethodArguments a = {};
-  a.version = kIOExternalMethodArgumentsCurrentVersion;
-  a.selector = selector;
-  a.scalarInput = &scalar;
-  a.scalarInputCount = 1;
-  a.structureOutput = out;
-  a.structureOutputSize = bytes ? *bytes : 0;
-  IOUserClient2022 *c22 = OSDynamicCast(IOUserClient2022, client);
-  const IOReturn rc = c22 ? c22->externalMethod(selector, reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a))
-                          : client->callExternalMethod(selector, &a);
-  if (bytes) *bytes = uint32_t(a.structureOutputSize);
-  return rc;
-}
-
-IOReturn surfaceLockMethod(IOUserClient *client, uint32_t selector, uint32_t id,
-                           uint32_t options, void *out, uint32_t &bytes)
-{
-  const sm8750video::vtsurface::WriteRequest req = {id, options, 0};
-  IOExternalMethodArguments a = {};
-  a.version = kIOExternalMethodArgumentsCurrentVersion;
-  a.selector = selector;
-  a.structureInput = &req;
-  a.structureInputSize = sizeof req;
-  a.structureOutput = out;
-  a.structureOutputSize = bytes;
-  IOUserClient2022 *c22 = OSDynamicCast(IOUserClient2022, client);
-  const IOReturn rc = c22 ? c22->externalMethod(selector, reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a))
-                          : client->callExternalMethod(selector, &a);
-  bytes = uint32_t(a.structureOutputSize);
-  return rc;
-}
-
-void closeSurfaceClient(EncHostSession *s)
-{
-  if (s->surfaces) {
-    if (!s->surfacesBorrowed) s->surfaces->clientClose();
-    OSSafeReleaseNULL(s->surfaces);
-    s->surfacesBorrowed = false;
-    s->surfaceLease.closed();
-  }
-}
-
-// Direct IOSurface table lookup fallback for sandboxed clients (same verified macOS 27.3
-// IOSurface.kext offsets as Sm8750VideoVTHost.cpp kernelSurfaceFor, controlled by sm8750-video-vt-borrow).
-OSObject *kernelSurfaceRead(uint32_t id, contract::Surface &v)
-{
-  uint32_t borrow = 3;
-  PE_parse_boot_argn("sm8750-video-vt-borrow", &borrow, sizeof borrow);
-  if (borrow == 0) return nullptr;
-  IOService *root = findSurfaceRoot();
-  if (!root) return nullptr;
-  const uint8_t *r = reinterpret_cast<const uint8_t *>(root);
-  OSObject *found = nullptr;
-  IOLock *lock = *reinterpret_cast<IOLock *const *>(r + 0x140);
-  if (lock) {
-    IOLockLock(lock);
-    OSObject *const *table = *reinterpret_cast<OSObject *const *const *>(r + 0xd0);
-    const uint32_t count = *reinterpret_cast<const uint32_t *>(r + 0xd8);
-    if (table && id < count) {
-      OSObject *o = table[id];
-      const uint8_t *b = reinterpret_cast<const uint8_t *>(o);
-      if (o && *reinterpret_cast<const uint32_t *>(b + 0x10) == id) {
-        o->retain();
-        found = o;
-      }
-    }
-    IOLockUnlock(lock);
-  }
-  OSSafeReleaseNULL(root);
-  if (!found) return nullptr;
-  const uint8_t *b = reinterpret_cast<const uint8_t *>(found);
-  v = contract::Surface{};
-  v.id = id;
-  v.base = 1;
-  v.format = *reinterpret_cast<const uint32_t *>(b + 0x80);
-  v.size = *reinterpret_cast<const uint64_t *>(b + 0x90);
-  v.planes = *reinterpret_cast<const uint32_t *>(b + 0x98);
-  const uint8_t *pl = *reinterpret_cast<const uint8_t *const *>(b + 0x180);
-  if (pl && v.planes == 2) {
-    for (unsigned i = 0; i < 2; ++i) {
-      const uint8_t *q = pl + 56 * i;
-      v.plane[i] = {
-        *reinterpret_cast<const uint64_t *>(q),
-        *reinterpret_cast<const uint64_t *>(q + 8),
-        *reinterpret_cast<const uint64_t *>(q + 0x18),
-        *reinterpret_cast<const uint64_t *>(q + 0x20),
-        0,
-      };
-    }
-  }
-  return found;
-}
-
 bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_t rawCap, bool &surfFullRange)
 {
   surfFullRange = false;
-  if (!id || !rawDst) return false;
-  if (!s->surfaces) {
-    IOService *root = findSurfaceRoot();
-    const IOReturn rc = root ? root->newUserClient(s->cb.task, s->cb.task, 0, nullptr, &s->surfaces) : kIOReturnNotFound;
-    OSSafeReleaseNULL(root);
-    if (rc || !s->surfaces) s->surfaces = nullptr;
-  }
-
-  constexpr uint32_t kLookupBytes = 0xc68;
-  IOReturn lookupRc = kIOReturnNotPermitted, lockRc = kIOReturnNotPermitted;
+  if (!rawDst) return false;
+  sm8750video::vtsurface::Caller c;
+  const bool found = sm8750video::vtsurface::resolve(s->cb.task, id, c);
+  const contract::Surface &v = c.layout;
   bool ok = false;
-  contract::Surface lastSurf;
-
-  auto parseRawSurface = [&](const uint8_t *b, uint32_t n, contract::Surface &v) -> bool {
-    if (!b || n != kLookupBytes) return false;
-    auto u64 = [&](uint32_t at) { uint64_t x; memcpy(&x, b + at, 8); return x; };
-    auto u32 = [&](uint32_t at) { uint32_t x; memcpy(&x, b + at, 4); return x; };
-    v.base = u64(0); v.id = u32(0x18); v.size = u64(0x20); v.format = u32(0x48); v.planes = u32(0x58);
-    for (unsigned p = 0; p < 2; ++p) {
-      const uint32_t at = 0x88 + p * 0x98;
-      v.plane[p] = {u64(at), u64(at + 8), u64(at + 0x18), u64(at + 0x20), b[at + 0x6c]};
-    }
-    return v.id == id && enc::validEncodeSurface(v, s->geom.width, s->geom.height, s->geom.bitDepth);
-  };
-
-  if (s->surfaces) {
-    uint8_t *res = static_cast<uint8_t *>(IOMallocZero(kLookupBytes));
-    if (res) {
-      uint32_t outBytes = kLookupBytes;
-      lookupRc = surfaceScalarMethod(s->surfaces, 4, id, res, &outBytes);
-      if (!lookupRc) {
-        s->surfaceLease.acquire(id);
-        contract::Surface lookup;
-        const bool parsed = (outBytes == kLookupBytes) && parseRawSurface(res, outBytes, lookup);
-        lastSurf = lookup;
-        bool locked = false;
-        if (parsed) {
-          memset(res, 0, kLookupBytes);
-          outBytes = kLookupBytes;
-          // kIOSurfaceLockReadOnly = 1 (IOKit/IOSurface/IOSurfaceTypes.h).
-          lockRc = surfaceLockMethod(s->surfaces, sm8750video::vtsurface::WriteLock, id, 1u, res, outBytes);
-          locked = (lockRc == kIOReturnSuccess);
-          contract::Surface v;
-          if (locked && outBytes == kLookupBytes && parseRawSurface(res, outBytes, v)) {
-            lastSurf = v;
-            // Match Sm8750VideoVTHost.cpp copyFrame(): kIODirectionInOut + default prepare()/complete().
-            IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(v.base, v.size, kIODirectionInOut, s->cb.task);
-            if (mem && !mem->prepare()) {
-              IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
-              const uint8_t *src = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-              ok = src && map->getLength() >= v.size && enc::copySurfaceToRaw(v, src, s->geom, rawDst, rawCap);
-              if (ok) surfFullRange = (v.format == cc("420f") || v.format == cc("xf20"));
-              OSSafeReleaseNULL(map);
-              mem->complete();
-            }
-            OSSafeReleaseNULL(mem);
-          }
-        }
-        if (locked) {
-          uint32_t seed = 0, sbytes = sizeof seed;
-          (void)surfaceLockMethod(s->surfaces, sm8750video::vtsurface::WriteUnlock, id, 1u, &seed, sbytes);
-        }
-        struct Disposer {
-          EncHostSession *s;
-          int call(uint32_t selector, uint32_t sid) { return int(surfaceScalarMethod(s->surfaces, selector, sid)); }
-        } disposer{s};
-        (void)s->surfaceLease.dispose(disposer);
-      }
-      IOFree(res, kLookupBytes);
-    }
+  if (found && enc::validEncodeSurface(v, s->geom.width, s->geom.height, s->geom.bitDepth) && !c.memory->prepare()) {
+    sm8750video::vtsurface::lock(c, sm8750video::vtsurface::kLockReadOnly);
+    IOMemoryMap *map = c.memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere, c.offset, v.size);
+    const uint8_t *src = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
+    ok = src && map->getLength() >= v.size && enc::copySurfaceToRaw(v, src, s->geom, rawDst, rawCap);
+    if (ok) surfFullRange = (v.format == cc("420f") || v.format == cc("xf20"));
+    OSSafeReleaseNULL(map);
+    sm8750video::vtsurface::unlock(c);
+    c.memory->complete();
   }
-  if (ok) return true;
-
-  // Fallback for sandboxed/cross-task surfaces (e.g. VTEncoderXPCService): read straight from
-  // the IOSurfaceRoot kernel table using the same verified path as Sm8750VideoVTHost.cpp copyFrameKernel().
-  contract::Surface k;
-  OSObject *surf = kernelSurfaceRead(id, k);
-  if (surf) {
-    lastSurf = k;
-    if (enc::validEncodeSurface(k, s->geom.width, s->geom.height, s->geom.bitDepth)) {
-      const uint8_t *b = reinterpret_cast<const uint8_t *>(surf);
-      OSObject *rawMd = *reinterpret_cast<OSObject *const *>(b + 0x30);
-      IOMemoryDescriptor *md = OSDynamicCast(IOMemoryDescriptor, rawMd);
-      const uint64_t off = *reinterpret_cast<const uint64_t *>(b + 0x88);
-      if (md && off <= md->getLength() && k.size <= md->getLength() - off && !md->prepare()) {
-        IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere, off, k.size);
-        const uint8_t *src = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-        ok = src && map->getLength() >= k.size && enc::copySurfaceToRaw(k, src, s->geom, rawDst, rawCap);
-        if (ok) surfFullRange = (k.format == cc("420f") || k.format == cc("xf20"));
-        OSSafeReleaseNULL(map);
-        md->complete();
-      }
-    }
-    surf->release();
-  }
-  if (ok) {
-    if (!s->kernelSurfaceLogged) {
-      s->kernelSurfaceLogged = true;
-      IOLog("Sm8750VideoVTEnc: B3 kernel surface read id %u fmt %08x %ux%u OK (lookup %08x lock %08x)\n",
-            id, k.format, s->geom.width, s->geom.height, lookupRc, lockRc);
-    }
-    return true;
-  }
-
-  if (s->surfaceDiagLogs < 4) {
+  if (!ok && s->surfaceDiagLogs < 4) {
     ++s->surfaceDiagLogs;
     erhai_log::logf("Sm8750VideoVTEnc: ",
-          "surface read failed id %u lookup %08x lock %08x kfound %u fmt %08x planes %u "
+          "surface read failed id %u pid %d %s fmt %08x planes %u "
           "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u %ub raw %u",
-          id, lookupRc, lockRc, unsigned(surf != nullptr), lastSurf.format, lastSurf.planes,
-          (unsigned long long)lastSurf.plane[0].width, (unsigned long long)lastSurf.plane[0].height,
-          (unsigned long long)lastSurf.plane[0].offset, (unsigned long long)lastSurf.plane[0].stride,
-          (unsigned long long)lastSurf.plane[1].width, (unsigned long long)lastSurf.plane[1].height,
-          (unsigned long long)lastSurf.plane[1].offset, (unsigned long long)lastSurf.plane[1].stride,
-          (unsigned long long)lastSurf.size, s->geom.width, s->geom.height, s->geom.bitDepth, s->geom.raw);
+          id, s->cb.pid, found ? "layout" : "refused", v.format, v.planes,
+          (unsigned long long)v.plane[0].width, (unsigned long long)v.plane[0].height,
+          (unsigned long long)v.plane[0].offset, (unsigned long long)v.plane[0].stride,
+          (unsigned long long)v.plane[1].width, (unsigned long long)v.plane[1].height,
+          (unsigned long long)v.plane[1].offset, (unsigned long long)v.plane[1].stride,
+          (unsigned long long)v.size, s->geom.width, s->geom.height, s->geom.bitDepth, s->geom.raw);
   }
-  return false;
+  sm8750video::vtsurface::release(c);
+  return ok;
 }
 
 // -----------------------------------------------------------------------------
@@ -787,7 +584,6 @@ void encWorker(void *arg, wait_result_t)
     s->native = 0;
     s->nativePrepared = false;
   }
-  closeSurfaceClient(s);
   if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
   if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
 
@@ -813,7 +609,6 @@ void teardownEncSession(EncHostSession *s)
     s->native = 0;
     s->nativePrepared = false;
   }
-  closeSurfaceClient(s);
   if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
   if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
 }

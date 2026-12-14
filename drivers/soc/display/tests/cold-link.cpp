@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for DpuColdLink.h: the link image computed from the panel's 120 Hz mode equals the words the boot chain programs on
-// this tablet (PianoDpu's level-1 survey of a v0.3.0 boot: intf1/intf2 raw, dsi0/dsi1 raw, dsc0/dsc1 encoders; both links
+// this tablet (Sm8750Dpu's level-1 survey of a v0.3.0 boot: intf1/intf2 raw, dsi0/dsi1 raw, dsc0/dsc1 encoders; both links
 // read the same), and the PLL words give back the bit clock that refreshes the panel at its mode's rate.
 #include "DpuColdLink.h"
 
 #include <cstdio>
 
-using namespace pianodpu;
-using namespace pianodpu::cold;
+using namespace sm8750dpu;
+using namespace sm8750dpu::cold;
 
 static unsigned gChecks, gFailures;
 #define CHECK(cond)                                                                                              \
@@ -69,6 +69,8 @@ static void rates120()
 
 static void allModes()
 {
+  // The driver scans out and publishes kModes[0] (Linux's preferred mode): it is the panel's highest rate.
+  for (const Mode &m : kModes) CHECK(m.hz <= kModes[0].hz);
   for (const Mode &m : kModes) {
     Image im{};
     const bool built = image(m, &im);

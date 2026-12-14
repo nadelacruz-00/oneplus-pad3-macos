@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The stage-1 audio window uses the same 36-bit physical allocator, three
-// 4K walk levels and PianoWifi bank programmer. Only one data page is mapped.
+// 4K walk levels and Sm8750Wifi bank programmer. Only one data page is mapped.
 #include "QupDma.h"
 #include "KeyboardBoard.h"
 #include "KeyboardUart.h"

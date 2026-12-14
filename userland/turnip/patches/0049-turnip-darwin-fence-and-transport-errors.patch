@@ -323,8 +323,8 @@ index ccc0737..c44cf19 100644
  
     mach_vm_address_t address = (mach_vm_address_t)(uintptr_t)placed_addr;
     mach_vm_size_t length = 0;
-@@ -1807,8 +1947,17 @@ darwin_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
-                       ((dw.params.flags & NativeAdrenoParamsOwnedCoherent) ? kIOMapCopybackCache : kIOMapWriteCombineCache);
+@@ -1804,8 +1944,17 @@ darwin_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+    uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) | kIOMapWriteCombineCache;
     kr = IOConnectMapMemory64(dw.conn, reply.token, mach_task_self(), &address, &length, options);
     if (kr != KERN_SUCCESS || !address || length < bo->size) {
 +      if (kr == KERN_SUCCESS && address) {
@@ -342,7 +342,7 @@ index ccc0737..c44cf19 100644
        return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "IOConnectMapMemory64 failed: 0x%x", kr);
     }
  
-@@ -1855,7 +2004,7 @@ static VkResult
+@@ -1852,7 +2001,7 @@ static VkResult
  darwin_wait_idle(struct tu_device *dev)
  {
     pthread_mutex_lock(&dw.lock);
@@ -351,7 +351,7 @@ index ccc0737..c44cf19 100644
     pthread_mutex_unlock(&dw.lock);
     if (last)
        return dw_wait_fence_locked_free(dev, last, UINT64_MAX);   /* the kernel's hangcheck ends a hang */
-@@ -1909,7 +2058,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+@@ -1906,7 +2055,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
     }
     if (retire->count < retire->capacity) {
        pthread_mutex_lock(&dw.lock);
@@ -360,7 +360,7 @@ index ccc0737..c44cf19 100644
        pthread_mutex_unlock(&dw.lock);
        unsigned slot = (retire->head + retire->count) % retire->capacity;
        retire->entries[slot] = record;
-@@ -2007,24 +2156,62 @@ darwin_submit_add_bind(struct tu_device *device, void *_submit,
+@@ -2004,24 +2153,62 @@ darwin_submit_add_bind(struct tu_device *device, void *_submit,
  
  /* ---- synchronization: a sync is either signaled, unsignaled, or pending on one kernel fence ---- */
  
@@ -432,7 +432,7 @@ index ccc0737..c44cf19 100644
     return VK_SUCCESS;
  }
  
-@@ -2037,8 +2224,7 @@ static VkResult
+@@ -2034,8 +2221,7 @@ static VkResult
  vk_darwin_sync_reset(struct vk_device *device, struct vk_sync *sync)
  {
     struct vk_darwin_sync *s = container_of(sync, struct vk_darwin_sync, vk);
@@ -442,7 +442,7 @@ index ccc0737..c44cf19 100644
     return VK_SUCCESS;
  }
  
-@@ -2047,55 +2233,40 @@ vk_darwin_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_syn
+@@ -2044,55 +2230,40 @@ vk_darwin_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_syn
  {
     struct vk_darwin_sync *d = container_of(dst, struct vk_darwin_sync, vk);
     struct vk_darwin_sync *s = container_of(src, struct vk_darwin_sync, vk);
@@ -514,7 +514,7 @@ index ccc0737..c44cf19 100644
  }
  
  static VkResult
-@@ -2111,31 +2282,6 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
+@@ -2108,31 +2279,6 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
     return darwin_sync_wait(device, s, abs_timeout_ns);
  }
  
@@ -546,7 +546,7 @@ index ccc0737..c44cf19 100644
  /* The watcher releases completion waiters. Preserve the requesting thread's
   * host QoS rather than silently putting this dependency at default priority. */
  static int
-@@ -2167,6 +2313,7 @@ darwin_fence_watcher_main(void *arg)
+@@ -2164,6 +2310,7 @@ darwin_fence_watcher_main(void *arg)
     while (!retire->fence_watcher_stop) {
        uint32_t target = retire->fence_watcher_target;
        if (!target || (retire->fence_watcher_has_done &&
@@ -554,7 +554,7 @@ index ccc0737..c44cf19 100644
                        (int32_t)(retire->fence_watcher_done - target) >= 0)) {
           pthread_cond_wait(&retire->fence_watcher_cond, &dev->submit_mutex);
           continue;
-@@ -2174,11 +2321,15 @@ darwin_fence_watcher_main(void *arg)
+@@ -2171,11 +2318,15 @@ darwin_fence_watcher_main(void *arg)
        pthread_mutex_unlock(&dev->submit_mutex);
        /* Sleep in kernel on GPU fence interrupt with a 50 ms slice so device teardown joins promptly. */
        uint64_t slice_deadline = os_time_get_nano() + 50000000ull;
@@ -573,7 +573,7 @@ index ccc0737..c44cf19 100644
              retire->fence_watcher_done = target;
              retire->fence_watcher_has_done = true;
           }
-@@ -2243,6 +2394,8 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2240,6 +2391,8 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
        return VK_SUCCESS;
     }
  
@@ -582,7 +582,7 @@ index ccc0737..c44cf19 100644
     for (;;) {
        if (vk_device_is_lost(_device))
           return VK_ERROR_DEVICE_LOST;
-@@ -2251,7 +2404,11 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2248,7 +2401,11 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
        uint64_t seq = retire->timeline_seq;
        bool has_done = retire->fence_watcher_has_done;
        uint32_t done_fence = retire->fence_watcher_done;
@@ -594,7 +594,7 @@ index ccc0737..c44cf19 100644
  
        bool has_fence = false;
        bool has_unsubmitted = false;
-@@ -2286,15 +2443,20 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2283,15 +2440,20 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
              bool matched = false;
              bool blocked_unsubmitted = false;
              bool need_fence = false;
@@ -620,7 +620,7 @@ index ccc0737..c44cf19 100644
                       need_fence = true;
                    }
                 }
-@@ -2310,7 +2472,10 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2307,7 +2469,10 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
              } else {
                 found_fence = true;
                 found_fence_val = max_fence;
@@ -632,7 +632,7 @@ index ccc0737..c44cf19 100644
                    check_fence_now = true;
              }
           }
-@@ -2318,13 +2483,36 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2315,13 +2480,36 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
  
           if (ready_now)
              return VK_SUCCESS;
@@ -670,7 +670,7 @@ index ccc0737..c44cf19 100644
              has_fence = true;
              min_fence = found_fence_val;
              fence_wait_index = i;
-@@ -2346,15 +2534,23 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2343,15 +2531,23 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
           return VK_TIMEOUT;
  
        if (has_fence && !has_unsubmitted) {
@@ -697,7 +697,7 @@ index ccc0737..c44cf19 100644
              continue;
           }
           return r;
-@@ -2375,10 +2571,24 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2372,10 +2568,24 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
                                                     (enum vk_sync_wait_flags)(wait_flags & ~VK_SYNC_WAIT_ANY), 0);
              return r != VK_TIMEOUT ? r : watcher_err;
           }
@@ -725,7 +725,7 @@ index ccc0737..c44cf19 100644
           }
           if (!retire->fence_watcher_started && !retire->fence_watcher_stop) {
              if (darwin_start_fence_watcher(&retire->fence_watcher_thread,
-@@ -2387,6 +2597,7 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2384,6 +2594,7 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
           }
           if (retire->fence_watcher_started) {
              if (!retire->fence_watcher_target ||
@@ -733,7 +733,7 @@ index ccc0737..c44cf19 100644
                  (int32_t)(min_fence - retire->fence_watcher_target) < 0) {
                 retire->fence_watcher_target = min_fence;
                 pthread_cond_signal(&retire->fence_watcher_cond);
-@@ -2403,24 +2614,21 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2400,24 +2611,21 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
              continue;
           }
        }
@@ -771,7 +771,7 @@ index ccc0737..c44cf19 100644
     }
  }
  
-@@ -2435,28 +2643,68 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2432,28 +2640,68 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
        return VK_SUCCESS;
  
     if ((wait_flags & VK_SYNC_WAIT_ANY) && wait_count > 1) {
@@ -849,7 +849,7 @@ index ccc0737..c44cf19 100644
           if (abs_timeout_ns == 0 ||
               (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns))
              return VK_TIMEOUT;
-@@ -2494,12 +2742,28 @@ const struct vk_sync_type vk_darwin_sync_type = {
+@@ -2491,12 +2739,28 @@ const struct vk_sync_type vk_darwin_sync_type = {
  static void
  darwin_note_fence(uint32_t fence)
  {
@@ -880,7 +880,7 @@ index ccc0737..c44cf19 100644
  }
  
  /* One kernel submission of up to NativeAdrenoAbiMaxBuffers indirect buffers; while the kernel's ring has no room (kIOReturnBusy, as msm
-@@ -2525,6 +2789,8 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+@@ -2522,6 +2786,8 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
        NativeAdrenoAbiSubmitReply reply = {};
        kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
        if (kr == KERN_SUCCESS) {
@@ -889,7 +889,7 @@ index ccc0737..c44cf19 100644
           *fence = (uint32_t)reply.fence;
           return VK_SUCCESS;
        }
-@@ -2561,8 +2827,11 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -2558,8 +2824,11 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     for (uint32_t i = 0; i < wait_count; i++) {
        struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
        /* tu_queue_submit() holds submit_mutex here (tu_queue.cc), which the wait releases while it sleeps. */
@@ -903,7 +903,7 @@ index ccc0737..c44cf19 100644
     }
  
     uint32_t fence = 0;
-@@ -2608,13 +2877,12 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -2605,13 +2874,12 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
        p_atomic_set(&queue->fence, fence);
     } else {
        /* Nothing to run: the signals resolve with the last earlier submission. */
@@ -919,7 +919,7 @@ index ccc0737..c44cf19 100644
     }
     if (dev->darwin_retire)
        ((struct darwin_retire_state *)dev->darwin_retire)->timeline_seq++;
-@@ -2729,7 +2997,7 @@ static void
+@@ -2726,7 +2994,7 @@ static void
  darwin_release_all(struct tu_device *dev, struct darwin_retire_state *retire)
  {
     pthread_mutex_lock(&dw.lock);
@@ -928,7 +928,7 @@ index ccc0737..c44cf19 100644
     pthread_mutex_unlock(&dw.lock);
     if (last && retire->count)
        dw_wait_fence_raw(dev, last, os_time_get_nano() + 5000000000ull);
-@@ -2811,16 +3079,16 @@ darwin_device_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
+@@ -2808,16 +3076,16 @@ darwin_device_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
  static VkResult
  darwin_device_check_status(struct tu_device *device)
  {
@@ -943,7 +943,7 @@ index ccc0737..c44cf19 100644
 -   if (reply.faults != device->fault_count) {
 -      device->fault_count = reply.faults;
 +   if (reply.faults != device->fault_count)
-       return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+       return vk_device_set_lost(&device->vk, "the GPU lost this connection's context");
 -   }
     return VK_SUCCESS;
  }

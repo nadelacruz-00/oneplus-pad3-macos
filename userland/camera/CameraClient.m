@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "CameraClient.h"
 #include "CameraPreview.h"
-_Static_assert(sizeof(Sm8750CameraLiveFrame)==72 && sizeof(Sm8750CameraFrameInfo)==192, "Camera response ABI");
+_Static_assert(sizeof(Sm8750CameraLiveFrame)==72, "Camera response ABI");
 _Static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveReleaseArgs)==16, "Camera request ABI");
 @implementation CameraClient {
     io_connect_t _connection;
@@ -17,11 +17,6 @@ _Static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveRe
     _lastError = IOServiceOpen(service, mach_task_self(), 0, &_connection);
     IOObjectRelease(service);
     return !_lastError;
-}
-- (BOOL)status:(Sm8750CameraFrameInfo *)info {
-    size_t size = sizeof *info;
-    _lastError = IOConnectCallStructMethod(_connection, kSm8750CameraInfo, NULL, 0, info, &size);
-    return !_lastError && size == sizeof *info;
 }
 - (BOOL)start:(unsigned)sensor {
     Sm8750CameraLiveStartArgs args = {kSm8750CameraLiveVersion, sensor};

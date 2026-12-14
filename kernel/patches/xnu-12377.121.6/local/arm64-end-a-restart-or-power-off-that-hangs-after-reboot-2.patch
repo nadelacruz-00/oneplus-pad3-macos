@@ -11,7 +11,7 @@ debug console's reset brought the tablet back. Without that console it
 waits for a long press of the power key.
 
 reboot_kernel now tells the guard when reboot(2) begins. If it has not
-ended piano-reboot-grace seconds later (default 120), the guard does
+ended sm8750-reboot-grace seconds later (default 120), the guard does
 what was asked itself, PSCI SYSTEM_RESET or SYSTEM_OFF for a
 power-off, and stops pinging, so the watchdog bites within 32 s if the
 firmware refuses. The restart reason is left as it is.
@@ -27,7 +27,7 @@ index 433e88a..ceafab4 100644
  
  #include <sys/kdebug.h>
 +#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+extern void piano_reboot_begin(int halt);
++extern void sm8750_reboot_begin(int halt);
 +#endif
  
  uint32_t system_inshutdown = 0;
@@ -38,7 +38,7 @@ index 433e88a..ceafab4 100644
  	}
 +#if defined(__arm64__) && defined(XNU_VM_GUEST)
 +	/* The boot guard ends a restart or power-off that never reaches the firmware (osfmk/arm64/machine_routines.c) */
-+	piano_reboot_begin((howto & RB_HALT) != 0);
++	sm8750_reboot_begin((howto & RB_HALT) != 0);
 +#endif
  
  	lck_mtx_lock(&vm_swap_data_lock);
@@ -47,63 +47,63 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index 614cd8d..f87eb1e 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1226,6 +1226,9 @@ static uint32_t piano_guard_secs, piano_guard_reset_after, piano_guard_hang_at;
- static bool piano_guard_ping = true, piano_guard_cpus = true, piano_guard_keep_reason;
- static bool piano_guard_need_exec;          /* the exec hook looks for the milestone */
- static volatile bool piano_guard_silent;    /* no more pings from here: a stuck CPU, a failed decision, a test hang */
-+static uint64_t piano_reboot_ns;            /* reboot(2) began (piano_reboot_begin); 0: not in this boot */
-+static bool piano_reboot_halt;              /* it asked for power-off (RB_HALT), not a restart */
-+static uint32_t piano_reboot_grace_s = 120; /* piano-reboot-grace: how long it may take before the guard ends it itself */
- static char piano_guard_exec_name[PIANO_GUARD_COMLEN + 1] = "launchd";
- static uint64_t piano_guard_milestone_ns;   /* the uptime of the milestone's exec, 0 not seen */
- static int piano_guard_reason = -1, piano_guard_reason_err, piano_guard_stuck = -1;
-@@ -1459,6 +1462,26 @@ piano_guard_healthy(uint64_t now)
- 	piano_guard_log();
+@@ -1226,6 +1226,9 @@ static uint32_t sm8750_guard_secs, sm8750_guard_reset_after, sm8750_guard_hang_at;
+ static bool sm8750_guard_ping = true, sm8750_guard_cpus = true, sm8750_guard_keep_reason;
+ static bool sm8750_guard_need_exec;          /* the exec hook looks for the milestone */
+ static volatile bool sm8750_guard_silent;    /* no more pings from here: a stuck CPU, a failed decision, a test hang */
++static uint64_t sm8750_reboot_ns;            /* reboot(2) began (sm8750_reboot_begin); 0: not in this boot */
++static bool sm8750_reboot_halt;              /* it asked for power-off (RB_HALT), not a restart */
++static uint32_t sm8750_reboot_grace_s = 120; /* sm8750-reboot-grace: how long it may take before the guard ends it itself */
+ static char sm8750_guard_exec_name[SM8750_GUARD_COMLEN + 1] = "launchd";
+ static uint64_t sm8750_guard_milestone_ns;   /* the uptime of the milestone's exec, 0 not seen */
+ static int sm8750_guard_reason = -1, sm8750_guard_reason_err, sm8750_guard_stuck = -1;
+@@ -1459,6 +1462,26 @@ sm8750_guard_healthy(uint64_t now)
+ 	sm8750_guard_log();
  }
  
 +/*
 + * reboot(2) has begun (bsd/kern/kern_shutdown.c reboot_kernel, once system_inshutdown is set): userland is torn down and nobody is
 + * left to finish it but the kernel. On 2026-12-01 one hung after launchd's reboot(2) (after four WindowServer restarts): the kernel
 + * ran on, the guard kept pinging the watchdog, and only the debug console's reset brought the tablet back; without that it waits for
-+ * a long press of the power key. The guard now gives it piano-reboot-grace seconds (default 120) and then does what was asked
++ * a long press of the power key. The guard now gives it sm8750-reboot-grace seconds (default 120) and then does what was asked
 + * itself: PSCI SYSTEM_RESET, or SYSTEM_OFF for a power-off, and stops pinging, so the watchdog bites within 32 s if the firmware
-+ * refuses. The restart reason is left as it is (piano_restart_begin).
++ * refuses. The restart reason is left as it is (sm8750_restart_begin).
 + */
-+void piano_reboot_begin(int halt);
++void sm8750_reboot_begin(int halt);
 +
 +void
-+piano_reboot_begin(int halt)
++sm8750_reboot_begin(int halt)
 +{
-+	piano_reboot_halt = halt != 0;
-+	piano_reboot_ns = piano_guard_uptime_ns();
-+	piano_restart_begin("reboot(2)", 0);
-+	printf("piano-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
-+	    piano_reboot_ns / NSEC_PER_MSEC, piano_reboot_halt ? "power-off" : "restart", piano_reboot_grace_s);
++	sm8750_reboot_halt = halt != 0;
++	sm8750_reboot_ns = sm8750_guard_uptime_ns();
++	sm8750_restart_begin("reboot(2)", 0);
++	printf("erhai-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
++	    sm8750_reboot_ns / NSEC_PER_MSEC, sm8750_reboot_halt ? "power-off" : "restart", sm8750_reboot_grace_s);
 +}
 +
  static void
- piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
  {
-@@ -1468,6 +1491,14 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
- 		piano_guard_max_gap_ns = now - piano_guard_last_ns;
+@@ -1468,6 +1491,14 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		sm8750_guard_max_gap_ns = now - sm8750_guard_last_ns;
  	}
- 	piano_guard_last_ns = now;
-+	if (piano_reboot_ns != 0 && !piano_guard_silent && now - piano_reboot_ns > (uint64_t)piano_reboot_grace_s * NSEC_PER_SEC) {
-+		piano_guard_silent = true;
-+		printf("piano-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
-+		    (now - piano_reboot_ns) / NSEC_PER_SEC, piano_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
+ 	sm8750_guard_last_ns = now;
++	if (sm8750_reboot_ns != 0 && !sm8750_guard_silent && now - sm8750_reboot_ns > (uint64_t)sm8750_reboot_grace_s * NSEC_PER_SEC) {
++		sm8750_guard_silent = true;
++		printf("erhai-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
++		    (now - sm8750_reboot_ns) / NSEC_PER_SEC, sm8750_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
 +		delay(200000);
-+		(void)piano_psci_call(piano_reboot_halt ? PIANO_PSCI_SYSTEM_OFF : PIANO_PSCI_SYSTEM_RESET);
++		(void)sm8750_psci_call(sm8750_reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
 +		return;   /* still here: the watchdog bites within 32 s */
 +	}
- 	if (piano_guard_cpus && !piano_guard_silent) {
- 		int stuck = piano_guard_check_cpus();
+ 	if (sm8750_guard_cpus && !sm8750_guard_silent) {
+ 		int stuck = sm8750_guard_check_cpus();
  		if (stuck >= 0) {
 @@ -1537,6 +1568,7 @@ static void
- piano_boot_guard_init(void)
+ erhai_boot_guard_init(void)
  {
  	uint32_t secs = 0, ping = 1, cpus = 1, reset_after = 0;
-+	PE_parse_boot_argn("piano-reboot-grace", &piano_reboot_grace_s, sizeof(piano_reboot_grace_s));
- 	if (!PE_parse_boot_argn("piano-boot-guard", &secs, sizeof(secs)) || secs == 0) {
++	PE_parse_boot_argn("sm8750-reboot-grace", &sm8750_reboot_grace_s, sizeof(sm8750_reboot_grace_s));
+ 	if (!PE_parse_boot_argn("erhai-boot-guard", &secs, sizeof(secs)) || secs == 0) {
  		return;
  	}

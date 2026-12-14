@@ -22,17 +22,17 @@ import time
 import uuid
 
 from layout import (
-    ANDROID,
     CFG,
     GIB,
     LAYOUT_SYSTEMS,
     LAYOUTS,
+    MACOS_NAME,
     SECTOR,
     TYPES,
     Partition,
     Table,
     commands,
-    foreign,
+    keep_partitions,
     need,
     parse,
     plan,
@@ -41,7 +41,7 @@ from layout import (
 )
 import identity
 import sensors
-from sparse import empty_overlay, encode, logical_size, zero_image
+from sparse import encode, logical_size, zero_image
 from transport import Fastboot, Serial, preflight, quote
 
 REPO = Path(__file__).resolve().parents[2]
@@ -49,6 +49,7 @@ sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config  # noqa: E402
 
 TRIPLET = ('boot_a', 'init_boot_a', 'vendor_boot_a')
+MENU = 'EFI/UniXNU/unixnu.toml'
 MEMORY_RULES = REPO / 'tools/erhai-memory.py'
 HOOK_TOOL = REPO / 'tools/boot-hook.py'
 AVBTOOL = REPO / 'tools/build-support/avbtool.py'
@@ -60,17 +61,10 @@ STAGE0_SDAM_BYTES = 8
 # 26,879 Data seed pages): WindowServer exec at 41 s, loginwindow at 51-53 s, full desktop at 96-99 s
 # (resumed boots reach desktop in 31-39 s). 180 s leaves ~80 s idle desktop headroom after boot-healthy.
 TRIAL_RESET_SECONDS = 180
-TRIAL_BOOT_ARGS = f'piano-reset-after={TRIAL_RESET_SECONDS}'
+TRIAL_BOOT_ARGS = f'erhai-reset-after={TRIAL_RESET_SECONDS}'
 # Derived from TRIAL_RESET_SECONDS plus the 120 s RAM-session reconnect ceiling: measured pre-XNU boot
 # (ABL + UEFI + 3 s multi-OS menu + DarwinBoot) is ~20 s and warm reset into the RAM installer is <25 s.
 TRIAL_RECONNECT_SECONDS = TRIAL_RESET_SECONDS + 120
-# LAB ONLY (lab/opd2415): written to the backup directory just before restore-android loads a saved third-party
-# GPT, removed when that restore completes. Without it, a live third-party GPT means no restore is in progress.
-LAB_RESTORE_MARKER = 'lab-foreign-restore-in-progress'
-FOREIGN_TRIPLET = ('LAB: a third-party GPT does not prove that boot_a, init_boot_a and vendor_boot_a are stock Android; '
-                   'nothing was written. Supply the original full triplet with --android-backup (for example boot.img, '
-                   'init_boot.img and vendor_boot.img of the installed OTA, named boot_a.img, init_boot_a.img and '
-                   'vendor_boot_a.img)')
 
 
 def decode_sdam_pair(val, inv):
@@ -123,13 +117,10 @@ class Installer:
         self.work = args.work.resolve()
         self.bundle = args.bundle.resolve() if args.bundle else None
         self.manifest = json.loads((self.bundle / 'install.json').read_text()) if self.bundle else None
-        # update writes only the ESP: --execute; --erase-android remains its alias.
         self.apply = args.erase_android or args.execute
         self.verified = set()
         self.board_toml = Path(board_toml)
         self.gop_toml = Path(gop_toml)
-        # LAB ONLY: the real (third-party) GPT when self.table holds a stock-userdata view of it.
-        self.lab_real_table = None
 
     def file(self, role):
         entry = self.manifest['files'][role]
@@ -145,22 +136,7 @@ class Installer:
                 self.verified.add(role)
 
     def connect(self, timeout=120):
-        slot = self.fb.variable('current-slot')
-        lab_inspect = getattr(self.args, 'lab_inspect_slot_b', False)
-        lab_preview = getattr(self.args, 'lab_preview_slot_b', False)
-        if lab_inspect or lab_preview:
-            # LAB ONLY (lab/opd2415): this OPD2415 runs from slot B while slot A is not yet aligned. Booting the RAM
-            # installer from RAM does not change the slot; cli() allows these flags with the read-only inspect
-            # (--lab-inspect-slot-b) or the read-only install plan without --erase-android (--lab-preview-slot-b).
-            need(not self.apply, 'Lab slot-B bypass is read-only')
-            need((lab_inspect and self.args.action == 'inspect') or (lab_preview and self.args.action == 'install'),
-                 'Lab slot-B bypass is for read-only inspect or the read-only install plan')
-            need(slot in ('a', 'b'), 'Unknown active slot')
-            if slot != 'a':
-                print(f'LAB: {self.args.action} from active slot {slot.upper()} (read-only, no writes)', flush=True)
-        else:
-            need(slot == 'a', 'Only active slot A is supported')
-        self.boot_slot = slot
+        need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
         need(self.fb.variable('is-userspace') == 'no', 'Use bootloader fastboot, not fastbootd')
         need(self.fb.variable('unlocked').lower() in ('yes', 'true'), 'Unlock the tablet before installation')
         if not self.args.installer_image:
@@ -190,7 +166,8 @@ class Installer:
         need(model and (model[1] == 'OnePlus Pad 2 Pro' or ',erhai-' in model[1]), 'Wrong tablet model')
         need(cmdline is not None, 'Missing bootloader identity')
         words = cmdline[1].split()
-        need('oplusboot.prjname=' + CFG['project_id'] in words, 'Wrong board project ID')
+        project_ids = CFG.get('project_ids') or [CFG['project_id']]
+        need(any('oplusboot.prjname=' + pid in words for pid in project_ids), 'Wrong board project ID')
         need(any(s in words for s in ('oplusboot.serialno=' + self.args.serial, 'androidboot.serialno=' + self.args.serial)),
              'Serial port belongs to a different tablet')
         need('rdinit=/init' in words and 'erhai.installer=1' in words, 'Not running the RAM installer')
@@ -198,48 +175,8 @@ class Installer:
         need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
         self.raw = raw
         self.table = parse(raw)
-        self.lab_real_table = None
-        if getattr(self.args, 'lab_inspect_current_gpt', False):
-            # LAB ONLY (lab/opd2415): read the identity and memory map from a GPT that is not yet in the
-            # install layout. cli() allows this flag with the read-only inspect action only.
-            need(self.args.action == 'inspect' and not self.apply, 'Lab GPT bypass is for read-only inspect')
-            print('LAB: skipping GPT layout validation (inspect only, no writes)', flush=True)
-            self.existing = None
-        else:
-            try:
-                self.existing = validate(self.table)
-            except ValueError:
-                if not (getattr(self.args, 'lab_replace_foreign_gpt', False) and
-                        self.args.action in ('install', 'restore-android')):
-                    raise
-                self.replace_foreign_view()
-        show(self.lab_real_table or self.table)
-
-    def replace_foreign_view(self):
-        """LAB ONLY (lab/opd2415), --lab-replace-foreign-gpt: plan (and, with --erase-android, execute) the install
-        over the OPD2415's third-party Ubuntu GPT. layout.foreign() accepts that one shape only; the install plans
-        from a stock-userdata view, deletes every real partition after #14 and keeps #15's unique GUID and flags.
-        Only sessions whose live GPT fails upstream validation get here: after the GPT write, reconnects validate
-        normally. Every active-slot check stays in force. For restore-android, restore_android() decides: it re-runs
-        only a restore of this same saved table that stopped after its GPT load (LAB_RESTORE_MARKER present)."""
-        real = self.table
-        stock, removed = foreign(real)
-        self.existing = 'foreign'
-        self.lab_real_table = real
-        self.table = stock
-        if self.args.action == 'restore-android':
-            print('LAB: the live GPT is the recorded third-party table; restore-android re-runs only a stopped '
-                  'restore of this same saved table', flush=True)
-            return
-        print('LAB: --lab-replace-foreign-gpt: this GPT is not an installer layout. The installation DELETES these '
-              'partitions and everything on them:', flush=True)
-        print('LAB:   #   First LBA     Last LBA            Bytes        GiB  Type GUID                             '
-              'Unique GUID                           Name', flush=True)
-        for p in removed:
-            print(f'LAB: {p.number:3} {p.first:11} {p.last:12} {p.size:16} {p.size / GIB:10.2f}  {p.kind}  '
-                  f'{p.guid}  {p.name}', flush=True)
-        print(f'LAB: {len(removed)} partitions, {sum(p.size for p in removed)} bytes. #1-14 are unchanged; #15 '
-              'is recreated as Android-typed userdata with the same unique GUID.', flush=True)
+        self.existing = validate(self.table)
+        show(self.table)
 
     def inspect(self):
         if self.args.memory_output:
@@ -318,8 +255,6 @@ class Installer:
             source = 'current-stock-layout'
             for name in TRIPLET:
                 os.link(current / (name + '.img'), android / (name + '.img'))
-        elif self.existing == 'foreign':
-            raise ValueError(FOREIGN_TRIPLET)
         elif any(p.name == 'linux_rootfs' for p in self.table.parts):
             source = 'erhai-switch-android-archive'
             self.channel.run('installer-device android-archive')
@@ -338,20 +273,17 @@ class Installer:
         for name in TRIPLET:
             path = android / (name + '.img')
             android_info[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)}
-        record = dict(serial=self.args.serial, disk_guid=self.table.guid,
-                      table_sha256=digest(backup / 'table.txt'), gpt_sha256=digest(backup / 'gpt.bin'),
-                      current=info, android=android_info, android_source=source)
-        if self.existing == 'foreign':
-            # LAB ONLY: table.txt and gpt.bin hold the third-party GPT; restore-android needs the lab flag for it.
-            record['lab_foreign_gpt'] = True
-        save_json(backup / 'backup.json', record)
+        save_json(backup / 'backup.json', dict(serial=self.args.serial, disk_guid=self.table.guid,
+                  table_sha256=digest(backup / 'table.txt'), gpt_sha256=digest(backup / 'gpt.bin'),
+                  current=info, android=android_info, android_source=source))
         return backup
 
     def validate_bundle(self):
         need(self.manifest and self.manifest.get('format') == 2, 'Expected installer bundle format 2')
         need(self.manifest.get('layout') in LAYOUTS, 'Bundle layout is missing or unsupported')
-        need(self.manifest['data_bytes'] > 0, 'Invalid logical Data size')
-        need(logical_size(self.file('root')) == self.manifest['root_bytes'], 'Root logical size differs')
+        need(self.manifest['disk_bytes'] > 0, 'Invalid system disk size')
+        for role in ('disk', 'disk_header'):
+            need(logical_size(self.file(role)) == self.manifest['store_bytes'], 'System disk store size differs')
         need(self.file('esp').stat().st_size == GIB, 'Expected a 1 GiB ESP')
         for role in ('stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'):
             need(role in self.manifest['files'], f'Bundle is missing {role}')
@@ -386,19 +318,55 @@ class Installer:
              f'Hooked boot_a image ({target.stat().st_size} B) differs from boot_a ({expected_bytes} B)')
         return target
 
+    def keeps_boot(self, boot):
+        """An installation that keeps Android and Linux leaves boot_a (BOOT, a copy) as it is when it carries this
+        bundle's Stage 0 and board UEFI, as update decides. It never adds or drops the Android kernel a hooked boot_a
+        holds: a layout that would is refused."""
+        hook = runpy.run_path(str(HOOK_TOOL))
+        data = Path(boot).read_bytes()
+        hooked = hook['inspect_hooked_boot'](data)
+        android = 'android' in LAYOUT_SYSTEMS[self.args.layout]
+        need(hooked is None or bool(hooked['have_android']) == android,
+             f'boot_a {"holds the" if not android else "has no"} Android kernel, and --layout {self.args.layout} would '
+             f'{"drop" if not android else "add"} it; an installation that keeps Android and Linux keeps the systems '
+             'boot_a starts, so nothing was written: give the installed layout')
+        return hook['matches_stage0_and_uefi'](data, stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'),
+                                               board_path=self.board_toml, gop_path=self.gop_toml)[0]
+
+    def resume_command(self):
+        return shlex.join([
+            'python3', 'tools/install', 'resume', '--serial', self.args.serial, '--bundle', str(self.bundle),
+            '--work', str(self.work), '--execute' if self.state.get('keep_android_linux') else '--erase-android',
+            *(('--next-boot', self.args.next_boot) if self.args.next_boot else ()),
+        ])
+
     def install(self):
+        # Keeping Android and Linux: no partition moves or changes and userdata and metadata are not erased; boot_a is
+        # written only when it lacks this bundle's Stage 0 and UEFI, as update does.
+        keep = getattr(self.args, 'keep_android_linux', False)
         self.validate_bundle()
         self.check_memory()
         need(self.manifest.get('layout') == self.args.layout, 'Bundle was built for a different layout')
         self.validate_next_boot()
-        new = plan(self.table, self.args.layout, self.manifest['root_bytes'], self.manifest['data_bytes'],
+        new = plan(self.table, self.args.layout, self.manifest['disk_bytes'],
                    android_gib=getattr(self.args, 'android_gib', None),
                    linux_gib=getattr(self.args, 'linux_gib', None))
+        if keep:
+            new = keep_partitions(self.table, new)
+        # The store holds the system disk for one partition size, the one BOOT.BIN's disk is sized for.
+        need(new.part(MACOS_NAME).size == self.manifest['store_bytes'],
+             f'This bundle is for a {self.manifest["store_bytes"]}-byte macos partition; the plan gives '
+             f'{new.part(MACOS_NAME).size} (build the bundle for this tablet\'s layout and allocation)')
         systems = LAYOUT_SYSTEMS[self.args.layout]
-        print('Proposed layout (all Android, Linux and macOS user data will be lost):')
+        print('Proposed layout (Android and Linux are kept; macOS user data will be lost):' if keep else
+              'Proposed layout (all Android, Linux and macOS user data will be lost):')
         show(new)
         new.parts = [replace(p, guid=str(uuid.uuid4()).upper()) if not p.guid else p for p in new.parts]
-        cmd = commands(self.lab_real_table or self.table, new)
+        cmd = commands(self.table, new)
+        if keep:
+            # In the read-only plan too: a tablet without its identity is refused, and the kept files are shown.
+            with tempfile.TemporaryDirectory() as temporary:
+                self.keep_installed_files(self.work / 'kept' if self.apply else Path(temporary))
         self.preview('installer-device boot-info')
         self.preview_sensor_read()
         self.preview('sgdisk --backup=/run/gpt.bin ' + CFG['disk'])
@@ -411,9 +379,6 @@ class Installer:
             self.preview('copy original host Android triplet -> ' + str(self.work / 'backup/android'))
         elif self.existing == 'stock':
             self.preview('retain current stock triplet -> ' + str(self.work / 'backup/android'))
-        elif self.existing == 'foreign':
-            self.preview('REFUSE before any write: a third-party GPT does not prove a stock triplet; '
-                         'supply --android-backup')
         elif any(p.name == 'linux_rootfs' for p in self.table.parts):
             self.preview('installer-device android-archive')
             for name in TRIPLET:
@@ -421,46 +386,51 @@ class Installer:
                 self.preview('download ' + remote + ' -> ' + str(self.work / 'backup/android' / (name + '.img')))
                 self.preview('sha256sum ' + remote)
             self.preview('umount /run/linux')
+        when = 'when boot_a lacks this bundle\'s Stage 0 and UEFI: ' if keep else ''
         hook_mode = ('--android ' + str(self.work / 'backup/android/boot_a.img')) if 'android' in systems else '--no-android'
-        self.preview(f'tools/boot-hook.py {hook_mode} --stage0 stage0.bin --uefi uefi-esp.img -o ' +
+        self.preview(f'{when}tools/boot-hook.py {hook_mode} --stage0 stage0.bin --uefi uefi-esp.img -o ' +
                      str(self.work / 'boot-target.img'))
-        self.preview('sync; reboot-bootloader; fastboot flash boot_a installer.img; fastboot boot installer.img; '
+        self.preview(f'{when}sync; reboot-bootloader; fastboot flash boot_a installer.img; fastboot boot installer.img; '
                      'sha256sum /dev/disk/by-partlabel/boot_a')
         self.preview('installer-device inspect')
-        self.preview('blockdev --setrw ' + CFG['disk'])
-        self.preview(shlex.join(cmd))
-        self.preview('sgdisk --verify ' + CFG['disk'])
+        if cmd:
+            self.preview('blockdev --setrw ' + CFG['disk'])
+            self.preview(shlex.join(cmd))
+            self.preview('sgdisk --verify ' + CFG['disk'])
+        else:
+            self.preview('GPT unchanged')
         self.preview('installer-device inspect')
         self.preview('sync; reboot-bootloader')
         for part in new.parts[14:]:
             self.preview(shlex.join([*self.fb.base, 'getvar', 'partition-size:' + part.name]))
-        for name in ('userdata', 'metadata'):
-            self.preview(shlex.join([*self.fb.base, 'erase', name]))
+        if not keep:
+            for name in ('userdata', 'metadata'):
+                self.preview(shlex.join([*self.fb.base, 'erase', name]))
+        # The store's header last (system_disk.py): an installation stopped before it leaves no valid store.
         for name, file in [('macos_esp', self.work / 'esp.sparse'),
                            ('macos_nvram', self.work / 'nvram-init.sparse'),
-                           ('macos_root', self.file('root')),
-                           ('macos_data', self.work / 'data-init.sparse')]:
+                           (MACOS_NAME, self.file('disk')),
+                           (MACOS_NAME, self.file('disk_header'))]:
             self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', name, str(file)]))
         self.preview_device_files(new)
-        self.preview(shlex.join([*self.fb.base, 'boot', str(self.work / 'boot-target.img')]) +
+        self.preview(when + shlex.join([*self.fb.base, 'boot', str(self.work / 'boot-target.img')]) +
                      ' (verify default system boot clears PMIC SDAM2 guard counters before flashing boot_a)')
-        self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', 'boot_a', str(self.work / 'boot-target.img')]) +
+        self.preview(when + shlex.join([*self.fb.base, '-S', '256M', 'flash', 'boot_a', str(self.work / 'boot-target.img')]) +
                      '; fastboot boot installer.img; sha256sum /dev/disk/by-partlabel/boot_a')
         if self.args.next_boot:
             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
-        if 'linux' in systems:
+        if 'linux' in systems and not keep:
             self.linux_next()
         if not self.apply:
-            print('Read-only plan. Add --erase-android to execute this destructive installation.')
+            print('Read-only plan. Add --execute to run this installation, which keeps Android and Linux.' if keep else
+                  'Read-only plan. Add --erase-android to execute this destructive installation.')
             return
-        need(self.existing != 'foreign' or self.args.android_backup, FOREIGN_TRIPLET)
-        self.verify_files(['root', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
+        self.verify_files(['disk', 'disk_header', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         live_sizes = self.boot_info()
         self.work.mkdir(parents=True, exist_ok=True)
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
-        empty_overlay(self.work / 'data-init.sparse', new.part('macos_data').size, self.manifest['data_bytes'])
         self.sensor_pack()
         self.identity_file()
         backup_dir = self.backup(live_sizes)
@@ -474,7 +444,9 @@ class Installer:
                  f'Live {", ".join(modified_aux)} differ from stock Android; this installer does not write those '
                  'partitions. Restore stock Android first (e.g. tools/install restore-android or erhai-switch) before '
                  f'installing --layout {self.args.layout}')
-        self.compose_boot_target(live_sizes['boot_a']['bytes'])
+        rehook = not (keep and self.keeps_boot(backup_dir / 'current/boot_a.img'))
+        if rehook:
+            self.compose_boot_target(live_sizes['boot_a']['bytes'])
         self.state = dict(
             serial=self.args.serial,
             layout=self.args.layout,
@@ -483,17 +455,21 @@ class Installer:
             verified_boot_sha256=None,
             table=asdict(new),
             completed=[],
+            keep_android_linux=keep,
+            rehook_boot=rehook,
         )
         self.save_state()
-        self.channel.reboot_bootloader()
-        need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-        original = self.lab_real_table or self.table
-        self.park_boot()
+        original = self.table
+        if rehook:
+            self.channel.reboot_bootloader()
+            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+            self.park_boot()
         need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
-        self.channel.run('blockdev --setrw ' + CFG['disk'])
-        self.channel.run(shlex.join(cmd))
-        checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
-        need('No problems found' in checked, 'GPT verification failed; keep backup and stop')
+        if cmd:
+            self.channel.run('blockdev --setrw ' + CFG['disk'])
+            self.channel.run(shlex.join(cmd))
+            checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
+            need('No problems found' in checked, 'GPT verification failed; keep backup and stop')
         actual = parse(self.channel.run('installer-device inspect'))
         need(actual == new, 'Written GPT differs from plan')
         self.finish_install(new)
@@ -547,6 +523,8 @@ class Installer:
              self.state['manifest_sha256'] == digest(self.bundle / 'install.json'),
              'Resume requires the original tablet and bundle')
         self.args.layout = self.state['layout']
+        keep = self.state.get('keep_android_linux', False)
+        need(keep or not self.args.execute, 'This installation erases userdata and metadata; resume it with --erase-android')
         self.validate_next_boot()
         saved = self.state['table']
         new = Table(saved['sectors'], saved['last'], saved['guid'],
@@ -558,14 +536,14 @@ class Installer:
         if self.args.next_boot:
             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
         if not self.apply:
-            print('Read-only resume plan. Add --erase-android to finish installation.')
+            print('Read-only resume plan. Add ' + ('--execute' if keep else '--erase-android') + ' to finish installation.')
             return
-        self.verify_files(['root', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
+        self.verify_files(['disk', 'disk_header', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
-        empty_overlay(self.work / 'data-init.sparse', new.part('macos_data').size, self.manifest['data_bytes'])
-        self.compose_boot_target(self.state['boot_bytes'])
+        if self.state.get('rehook_boot', True):
+            self.compose_boot_target(self.state['boot_bytes'])
         if 'device-files:macos_esp' not in self.state['completed'] and not (self.work / 'sensors/erhai-sensors.pack').is_file():
             self.sensor_pack()
         self.finish_install(new)
@@ -600,13 +578,12 @@ class Installer:
             return None
 
     def identity_file(self):
-        """The v2 identity this installation writes to the ESP (tools/installer/identity.py), prepared through
-        identity.ensure() and kept in --work/identity."""
+        """The identity this installation writes to the ESP (tools/installer/identity.py), kept in --work/identity."""
         path = self.work / 'identity/IDENTITY.BIN'
         if path.is_file():
             identity.unpack(path.read_bytes())
         else:
-            data = identity.ensure(None)
+            data = identity.generate()
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open('xb') as stream:
                 stream.write(data)
@@ -614,10 +591,63 @@ class Installer:
                 os.fsync(stream.fileno())
         return path
 
+    def esp_has(self, rel):
+        """The ESP mounted at /run/esp has the file REL."""
+        return self.channel.run(f'if [ -f /run/esp/{rel} ]; then echo present; fi') == 'present'
+
+    def fetch_esp(self, rel, local):
+        """Copy REL from the ESP mounted at /run/esp to LOCAL, checked against its SHA-256 on the tablet."""
+        sha = self.channel.run(f'sha256sum /run/esp/{rel}').split()[0]
+        self.channel.download('/run/esp/' + rel, local)
+        need(digest(local) == sha, f'{rel} backup transfer mismatch')
+        return Path(local)
+
+    def keep_installed_files(self, kept):
+        """Before an installation that keeps Android and Linux rewrites the ESP, keep what update keeps there, the
+        tablet's identity and the user's menu configuration, copied into KEPT. Every installation writes an identity, so
+        an ESP without a readable one is an installation stopped before it wrote the identity back: refused."""
+        kept.mkdir(parents=True, exist_ok=True)
+        self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o ro {CFG["disk"]}{self.table.part("macos_esp").number} /run/esp')
+        try:
+            existing = (self.fetch_esp(identity.FILE, kept / 'IDENTITY.BIN.prev').read_bytes()
+                        if self.esp_has(identity.FILE) else None)
+            menu = self.fetch_esp(MENU, kept / 'unixnu.toml') if self.esp_has(MENU) else None
+        finally:
+            self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
+        refusal = ('The ESP {}; an installation that keeps Android and Linux keeps the tablet\'s identity, so nothing was '
+                   'written. If an earlier installation stopped after rewriting the ESP, finish it with tools/install '
+                   'resume, its --bundle and --work, and --execute')
+        need(existing is not None, refusal.format('has no ' + identity.FILE))
+        try:
+            identity.unpack(existing)
+            data = existing
+        except ValueError as error:
+            raise ValueError(refusal.format(f'holds an unreadable {identity.FILE} ({error})')) from error
+        whose = "the user's" if menu else "no menu of the user's (the bundle's stays):"
+        self.preview(f'keep the identity on the ESP and {whose} {MENU}; write them back after flashing macos_esp')
+        if self.apply:
+            path = self.work / 'identity/IDENTITY.BIN'
+            need(not path.is_file() or path.read_bytes() == data,
+                 f'{path} holds another identity than this tablet\'s ESP; choose a new --work directory')
+            if not path.is_file():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open('xb') as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+
+    def kept_menu(self):
+        """The user's unixnu.toml that an installation keeping Android and Linux carries over, or None."""
+        menu = self.work / 'kept/unixnu.toml'
+        return menu if self.state.get('keep_android_linux') and menu.is_file() else None
+
     def device_files(self):
-        """This tablet's own ESP files, as (host file, ESP path): its identity, and its sensor pack when one was built."""
+        """This tablet's own ESP files, as (host file, ESP path): its identity, its sensor pack when one was built, and
+        the user's menu configuration when the installation keeps it."""
         pack = self.work / 'sensors/erhai-sensors.pack'
-        return [(self.identity_file(), identity.FILE)] + ([(pack, sensors.PACK)] if pack.is_file() else [])
+        menu = self.kept_menu()
+        return ([(self.identity_file(), identity.FILE)] + ([(pack, sensors.PACK)] if pack.is_file() else []) +
+                ([(menu, MENU)] if menu else []))
 
     def preview_device_files(self, table):
         esp = CFG['disk'] + str(table.part('macos_esp').number)
@@ -634,10 +664,13 @@ class Installer:
                          f'sha256sum {path}')
         self.preview('umount /run/esp; sync; reboot-bootloader')
 
-    def write_device_files(self, table):
-        """Add this tablet's files to the freshly written ESP from the RAM installer, which boot_a still holds."""
+    def write_device_files(self, table, next_boot=None):
+        """Add this tablet's files to the freshly written ESP from the RAM installer, and request NEXT_BOOT when no
+        boot_a write follows to do it."""
         self.reconnect()
         self.install_files(self.device_files(), CFG['disk'] + str(table.part('macos_esp').number))
+        if next_boot:
+            self.channel.run('installer-device set-next-boot ' + next_boot)
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
@@ -682,11 +715,7 @@ class Installer:
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
-        resume_cmd = shlex.join([
-            'python3', 'tools/install', 'resume', '--serial', self.args.serial,
-            '--bundle', str(self.bundle), '--work', str(self.work), '--erase-android',
-            *(('--next-boot', self.args.next_boot) if self.args.next_boot else ()),
-        ])
+        resume_cmd = self.resume_command()
         self.fb.run('boot', boot_target)
         # Timed reset in XNU (or Gunyah watchdog on a hang) returns into boot_a, which still holds installer.img.
         try:
@@ -707,7 +736,7 @@ class Installer:
             sdam = b''
         healthy = len(sdam) == STAGE0_SDAM_BYTES and decode_sdam_guard(sdam) == (0, 0, 0, 0)
         try:
-            self.install_files([(self.file('unixnu_toml'), 'EFI/UniXNU/unixnu.toml')], esp)
+            self.install_files([(self.kept_menu() or self.file('unixnu_toml'), MENU)], esp)
             if not healthy:
                 self.channel.run('installer-device clear-sdam-guard')
         finally:
@@ -728,11 +757,7 @@ class Installer:
         self.reconnect()
         got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
         if got != [want_sha]:
-            resume_cmd = shlex.join([
-                'python3', 'tools/install', 'resume', '--serial', self.args.serial,
-                '--bundle', str(self.bundle), '--work', str(self.work), '--erase-android',
-                *(('--next-boot', self.args.next_boot) if self.args.next_boot else ()),
-            ])
+            resume_cmd = self.resume_command()
             restore_cmd = shlex.join([
                 'python3', 'tools/install', 'restore-android', '--serial', self.args.serial,
                 '--bundle', str(self.bundle), '--backup', str(self.work / 'backup'), '--erase-android',
@@ -760,6 +785,8 @@ class Installer:
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
     def finish_install(self, new):
+        keep = self.state.get('keep_android_linux', False)
+        rehook = self.state.get('rehook_boot', True)
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
         for part in new.parts[14:]:
@@ -771,14 +798,17 @@ class Installer:
                 self.state['completed'] = [k for k in self.state['completed'] if k != 'verify-boot:boot_a']
                 self.state['verified_boot_sha256'] = None
                 self.save_state()
-        actions = [('erase', name, None) for name in ('userdata', 'metadata')]
+        actions = [] if keep else [('erase', name, None) for name in ('userdata', 'metadata')]
         actions += [('flash', name, file) for name, file in [
             ('macos_esp', self.work / 'esp.sparse'), ('macos_nvram', self.work / 'nvram-init.sparse'),
-            ('macos_root', self.file('root')), ('macos_data', self.work / 'data-init.sparse')]]
+            (MACOS_NAME, self.file('disk'))]]
+        # The store's header last, after the rest of the store is written (system_disk.py).
+        actions.append(('flash-header', MACOS_NAME, self.file('disk_header')))
         # The identity always, the sensor pack when it was built: one RAM session for both.
         actions.append(('device-files', 'macos_esp', None))
-        actions.append(('verify-boot', 'boot_a', boot_target))
-        actions.append(('flash-boot', 'boot_a', boot_target))
+        if rehook:
+            actions.append(('verify-boot', 'boot_a', boot_target))
+            actions.append(('flash-boot', 'boot_a', boot_target))
         for operation, name, file in actions:
             key = operation + ':' + name
             if key in self.state['completed']:
@@ -786,7 +816,7 @@ class Installer:
             if operation == 'erase':
                 self.fb.run('erase', name)
             elif operation == 'device-files':
-                self.write_device_files(new)
+                self.write_device_files(new, next_boot=None if rehook else self.args.next_boot)
             elif operation == 'verify-boot':
                 self.state['verified_boot_sha256'] = self.verify_boot_target(new, file)
             elif operation == 'flash-boot':
@@ -795,8 +825,10 @@ class Installer:
                 self.fb.flash(name, file)
             self.state['completed'].append(key)
             self.save_state()
-        print('Installation written and boot_a verified by temporary boot + full readback. Keep the host backup.')
-        if 'linux' in LAYOUT_SYSTEMS[self.args.layout]:
+        print('Installation written and boot_a verified by temporary boot + full readback. Keep the host backup.' if rehook
+              else 'Installation written; boot_a already carries this bundle\'s Stage 0 and UEFI and was not written. '
+                   'Keep the host backup.')
+        if 'linux' in LAYOUT_SYSTEMS[self.args.layout] and not keep:
             self.linux_next()
         self.fb.run('reboot')
 
@@ -810,7 +842,7 @@ class Installer:
 
     def installed_version(self):
         need(all(any(p.name == name and p.kind == TYPES[name] for p in self.table.parts)
-                 for name in ('macos_esp', 'macos_root', 'macos_data')), 'Missing typed macOS partitions')
+                 for name in ('macos_esp', MACOS_NAME)), 'Missing typed macOS partitions')
         text = self.channel.run('installer-device version')
         print('Installed VERSION: ' + text)
         print('Candidate VERSION: ' + self.manifest['version'])
@@ -820,7 +852,7 @@ class Installer:
             return None
         if self.manifest.get('project_sha256'):
             before = installed.get('project_sha256') if isinstance(installed, dict) else None
-            print('Project image: ' + (before or 'none (components in the Data volume; the image takes their place)') +
+            print('Project image: ' + (before or 'none') +
                   ' -> ' + self.manifest['project_sha256'])
         return installed
 
@@ -846,12 +878,9 @@ class Installer:
         for _, rel, _ in managed:
             self.preview(f'if [ -f /run/esp/{rel} ]; then sha256sum /run/esp/{rel}; fi')
         self.preview(f'test -f /run/esp/{sensors.PACK}')
-        self.preview(f'test -f /run/esp/{identity.FILE}')
         self.preview('umount /run/esp')
         self.preview('when the ESP has no sensor pack:')
         self.preview_sensor_read()
-        self.preview('when the ESP identity is absent or v1: ensure v2 ' + str(backup / 'IDENTITY.BIN') +
-                     ' (preserving existing ECID/MAC) and write it before boot components')
         for role, rel, prev_rel in managed:
             name = PurePosixPath(rel).name
             self.preview(f'upload {self.file(role)} -> /run/{name}.NEW; sha256sum /run/{name}.NEW')
@@ -863,23 +892,17 @@ class Installer:
                      f'trial-boot with "{TRIAL_BOOT_ARGS}", verify PMIC SDAM2 guard counters clear, '
                      'then flash boot_a and readback; otherwise reboot via fastboot (boot_a untouched)')
         if not self.apply:
-            print('Read-only update plan. Add --execute to apply updates; Android and macOS Data/Root partitions are untouched.')
+            print('Read-only update plan. Add --execute to apply updates; the Android and macos partitions are untouched.')
             return
 
         need(isinstance(installed, dict), 'The ESP has no readable VERSION; a boot-only update cannot check compatibility')
-        if 'root_code_sha256' in installed and 'root_code_sha256' in self.manifest:
-            need(installed['root_code_sha256'] == self.manifest['root_code_sha256'],
-                 'The programs on the installed system volume differ from this bundle\'s (root_code_sha256); '
-                 'reinstall the system volume')
-            if 'root_inputs_sha256' in installed and 'root_inputs_sha256' in self.manifest:
-                need(installed['root_inputs_sha256'] == self.manifest['root_inputs_sha256'],
-                     'The installed system volume was built from other inputs than this bundle\'s (root_inputs_sha256: '
-                     'the Apple images, its files or the scripts that assemble it); reinstall the system volume')
-        else:
-            need(installed.get('root_sha256') == self.manifest['root_sha256'],
-                 'The installed system volume image differs from this bundle\'s (root_sha256; installed before code '
-                 'identities were recorded); reinstall the system volume')
-        need(installed['data_bytes'] == self.manifest['data_bytes'], 'The logical Data size differs from this bundle\'s')
+        need(installed.get('disk_bytes') == self.manifest['disk_bytes'],
+             'The installed system disk has another size than this bundle\'s; install anew')
+        need(installed['root_code_sha256'] == self.manifest['root_code_sha256'],
+             'The programs on the installed system volume differ from this bundle\'s (root_code_sha256); install anew')
+        need(installed['root_inputs_sha256'] == self.manifest['root_inputs_sha256'],
+             'The installed system was built from other inputs than this bundle\'s (root_inputs_sha256: the Apple '
+             'images, where the OS cryptex goes or the scripts that lay out the disk); install anew')
         self.verify_files([role for role, _, _ in managed] + ['stage0', 'uefi_esp'])
 
         hook_mod = runpy.run_path(str(HOOK_TOOL))
@@ -922,24 +945,13 @@ class Installer:
         backup.mkdir(parents=True, exist_ok=True)
         self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o ro {esp_device} /run/esp')
         try:
-            present = lambda rel: self.channel.run(f'if [ -f /run/esp/{rel} ]; then echo present; fi') == 'present'
             live = {}
             for role, rel, _ in managed:
-                if present(rel):
+                if self.esp_has(rel):
                     live[role] = self.channel.run(f'sha256sum /run/esp/{rel}').split()[0]
             changed = [(role, rel, prev_rel) for role, rel, prev_rel in managed
                        if live.get(role) != self.manifest['files'][role]['sha256']]
-            has_pack, has_identity = present(sensors.PACK), present(identity.FILE)
-            has_toml = present('EFI/UniXNU/unixnu.toml')
-            existing_identity = None
-            if has_identity:
-                id_sha = self.channel.run(f'sha256sum /run/esp/{identity.FILE}').split()[0]
-                prev_id = backup / 'IDENTITY.BIN.prev'
-                self.channel.download('/run/esp/' + identity.FILE, prev_id)
-                need(digest(prev_id) == id_sha, f'{identity.FILE} backup transfer mismatch')
-                existing_identity = prev_id.read_bytes()
-            ensured_identity = identity.ensure(existing_identity)
-            identity_changed = ensured_identity != existing_identity
+            has_pack, has_toml = self.esp_has(sensors.PACK), self.esp_has(MENU)
             backed_up = []
             for role, rel, _ in changed:
                 if role in live:
@@ -948,21 +960,10 @@ class Installer:
                     need(digest(dst) == live[role], f'{rel} backup transfer mismatch')
                     backed_up.append((dst, rel))
             if boot_target is not None and has_toml:
-                toml_sha = self.channel.run('sha256sum /run/esp/EFI/UniXNU/unixnu.toml').split()[0]
-                toml_bak = backup / 'unixnu.toml'
-                self.channel.download('/run/esp/EFI/UniXNU/unixnu.toml', toml_bak)
-                need(digest(toml_bak) == toml_sha, 'unixnu.toml backup transfer mismatch')
+                self.fetch_esp(MENU, backup / 'unixnu.toml')
             self.channel.run('umount /run/esp')
 
             pack = None if has_pack else self.sensor_pack()
-            # Write the v2 identity before updating the loader and kernel collection, which only accept v2.
-            if identity_changed:
-                id_path = backup / 'IDENTITY.BIN'
-                with id_path.open('xb') as stream:
-                    stream.write(ensured_identity)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                self.install_files([(id_path, identity.FILE)], esp_device)
             if changed:
                 for role, rel, _ in changed:
                     staged = '/run/' + PurePosixPath(rel).name + '.NEW'
@@ -1063,13 +1064,10 @@ class Installer:
                 need(False, 'Updated boot_a readback mismatch; restored original boot_a and ESP files')
 
         self.channel.reboot_bootloader()
-        identity_note = ('; identity added' if existing_identity is None
-                         else ('; identity upgraded to v2' if identity_changed else ''))
         boot_note = ('boot_a (Stage 0/UEFI) and ESP' if boot_target is not None
                      else ('ESP boot components' if changed else 'ESP'))
         print(boot_note + (' updated' if (changed or boot_target is not None) else ' unchanged') +
               ('; sensor pack added' if pack else '') +
-              identity_note +
               ('. Root and Data were not written.' if boot_target is not None
                else '. boot_a, Root and Data were not written.'))
         self.fb.run('reboot')
@@ -1082,35 +1080,7 @@ class Installer:
         need(digest(backup / 'table.txt') == record['table_sha256'] and
              digest(backup / 'gpt.bin') == record['gpt_sha256'], 'GPT backup differs from saved record')
         original = parse((backup / 'table.txt').read_text())
-        if record.get('lab_foreign_gpt'):
-            # LAB ONLY: the saved GPT is the third-party table the installation replaced; restore it byte for byte.
-            need(getattr(self.args, 'lab_replace_foreign_gpt', False),
-                 'This backup holds a third-party GPT (lab_foreign_gpt); add --lab-replace-foreign-gpt to restore it')
-            foreign(original)
-        else:
-            validate(original)
-        marker = backup / LAB_RESTORE_MARKER
-        if self.existing == 'foreign':
-            # LAB ONLY: the live GPT is still (or again) the third-party table. Re-run only a stopped restore of
-            # exactly this saved table; anything else would erase #15 userdata of an intact third-party install.
-            need(record.get('lab_foreign_gpt'),
-                 'LAB: the live GPT is a third-party table but this backup was not taken over one; refusing, '
-                 'nothing was written')
-            need(original == self.lab_real_table,
-                 'LAB: the live third-party GPT differs from the table saved in this backup; refusing, nothing was written')
-            need(marker.is_file() and marker.read_text().strip() == record['gpt_sha256'],
-                 f'LAB: the live GPT is the saved third-party table and no restore-android of this backup is in '
-                 f'progress ({marker} is missing). Either an installation stopped before its GPT write (nothing '
-                 f'after #14 was deleted; to undo it, flash {backup}/current/boot_a.img to boot_a) or a restore '
-                 f'already finished. Refusing: restore-android would erase #15 userdata. Nothing was written')
-            data = original.parts[14]
-            print(f'LAB: re-running a stopped restore of the saved third-party GPT. fastboot erase userdata ERASES '
-                  f'#15 userdata (LBA {data.first}-{data.last}, {data.size} bytes, {data.size / GIB:.2f} GiB); the '
-                  'entries of #16-18 are left as they are.', flush=True)
-        if record.get('lab_foreign_gpt'):
-            print('LAB: restoring the saved third-party GPT. Partitions after #15 come back as entries only: the '
-                  'installation may have overwritten their old filesystems; restore them from a host backup.',
-                  flush=True)
+        validate(original)
         need(original.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
         for name in TRIPLET:
             path = backup / 'android' / (name + '.img')
@@ -1132,8 +1102,6 @@ class Installer:
         self.park_boot()
         self.channel.upload(backup / 'gpt.bin', '/run/restore-gpt.bin')
         need(self.channel.run('sha256sum /run/restore-gpt.bin').split()[0] == record['gpt_sha256'], 'GPT transfer mismatch')
-        if record.get('lab_foreign_gpt'):
-            marker.write_text(record['gpt_sha256'] + '\n')
         self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.channel.run('sgdisk --load-backup=/run/restore-gpt.bin ' + CFG['disk'])
         need('No problems found' in self.channel.run('sgdisk --verify ' + CFG['disk']), 'Restored GPT is invalid')
@@ -1144,7 +1112,6 @@ class Installer:
             self.fb.run('erase', name)
         for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
             self.fb.flash(name, backup / 'android' / (name + '.img'))
-        marker.unlink(missing_ok=True)
         self.fb.run('reboot')
         print('Original Android boot and saved GPT restored. Complete Android setup again.')
         print('This does not recover erased files or old Linux/macOS filesystems. Keep the bootloader unlocked.')
@@ -1158,6 +1125,9 @@ def cli(argv=None):
     p.add_argument('--layout', choices=LAYOUTS, default='macos')
     p.add_argument('--android-gib', type=int, help='install: Android userdata size in GiB (default: board minimum)')
     p.add_argument('--linux-gib', type=int, help='install: total Linux (rootfs + data) size in GiB (default: 50/50 split)')
+    p.add_argument('--keep-android-linux', action='store_true',
+                   help='install: keep every partition before macOS (Android userdata, Linux) and its data; replace '
+                        'only the macOS partitions and their contents. Executes with --execute')
     p.add_argument('--next-boot', choices=menu_config.SYSTEM_ORDER,
                    help='One-shot OS to boot once after install/resume (menu default unchanged)')
     p.add_argument('--work', type=Path, default=Path('erhai-install'), help='Private host backup and scratch directory')
@@ -1168,17 +1138,8 @@ def cli(argv=None):
     p.add_argument('--port', help='Override the USB ACM path selected by the tablet serial number')
     p.add_argument('--fastboot', default='fastboot', help='Fastboot executable')
     p.add_argument('--erase-android', action='store_true', help='Execute the printed transaction (install/restore destroy data)')
-    p.add_argument('--execute', action='store_true', help='update: write the printed ESP changes')
-    p.add_argument('--lab-inspect-current-gpt', action='store_true',
-                   help='LAB ONLY: inspect without validating the GPT layout (read-only inspect only)')
-    p.add_argument('--lab-inspect-slot-b', action='store_true',
-                   help='LAB ONLY: allow read-only inspect while slot B is active (read-only inspect only)')
-    p.add_argument('--lab-preview-slot-b', action='store_true',
-                   help='LAB ONLY: allow the read-only install plan (no --erase-android) while slot B is active')
-    p.add_argument('--lab-replace-foreign-gpt', action='store_true',
-                   help='LAB ONLY: install over the recorded OPD2415 Ubuntu GPT (layout.LAB_FOREIGN_GPT, exact match), '
-                        'deleting every partition after #14; without --erase-android it prints the read-only plan; '
-                        'restore-android: accept a backup of that GPT. Needs --android-backup with --erase-android')
+    p.add_argument('--execute', action='store_true',
+                   help='update, install --keep-android-linux and its resume: write the printed changes')
     args = p.parse_args(argv)
     if args.action in ('install', 'resume', 'update') and not args.bundle:
         p.error('--bundle is required')
@@ -1186,18 +1147,13 @@ def cli(argv=None):
         p.error('inspect needs --installer-image or --bundle')
     if args.action == 'inspect' and (args.erase_android or args.execute):
         p.error('inspect is always read-only; omit --erase-android and --execute')
-    if args.lab_inspect_current_gpt and args.action != 'inspect':
-        p.error('--lab-inspect-current-gpt applies to inspect only')
-    if args.lab_inspect_slot_b and args.action != 'inspect':
-        p.error('--lab-inspect-slot-b applies to inspect only')
-    if args.lab_replace_foreign_gpt and args.action not in ('install', 'restore-android'):
-        p.error('--lab-replace-foreign-gpt applies to install and restore-android only')
-    if args.lab_replace_foreign_gpt and args.lab_inspect_current_gpt:
-        p.error('--lab-replace-foreign-gpt excludes --lab-inspect-current-gpt')
-    if args.lab_preview_slot_b and (args.action != 'install' or args.erase_android or args.execute):
-        p.error('--lab-preview-slot-b applies to the read-only install plan only (install without --erase-android)')
-    if args.execute and args.action != 'update':
-        p.error('--execute applies to update; install, resume and restore-android need --erase-android')
+    if args.keep_android_linux and (args.action != 'install' or args.erase_android):
+        p.error('--keep-android-linux applies to install, which then erases no Android data and executes with --execute')
+    if args.erase_android and args.action == 'update':
+        p.error('update erases nothing and executes with --execute')
+    if args.execute and args.action not in ('update', 'resume') and not args.keep_android_linux:
+        p.error('--execute applies to update and install --keep-android-linux; install, resume and restore-android '
+                'need --erase-android')
     if args.action == 'restore-android' and (not args.backup or not (args.bundle or args.installer_image)):
         p.error('restore-android needs --backup and --bundle or --installer-image')
     if args.next_boot and args.action not in ('install', 'resume'):
@@ -1214,8 +1170,8 @@ def cli(argv=None):
     os.umask(0o077)
     app = Installer(args)
     if app.apply and app.manifest and args.action in ('install', 'resume', 'update'):
-        # Hash the bundle (the root image alone is tens of GB) before the RAM installer's session timer starts.
-        app.verify_files([role for role in ('root', 'esp', 'payload', 'version', 'stage0', 'uefi_esp',
+        # Hash the bundle (the system disk store alone is tens of GB) before the RAM installer's session timer starts.
+        app.verify_files([role for role in ('disk', 'esp', 'payload', 'version', 'stage0', 'uefi_esp',
                                             'uni_xnu_efi', 'ext4_dxe', 'unixnu_toml')
                           if role in app.manifest['files']])
     try:
@@ -1223,8 +1179,7 @@ def cli(argv=None):
         getattr(app, args.action.replace('-', '_'))()
         if not app.apply:
             app.channel.reboot_bootloader()
-            slot = app.boot_slot if (args.lab_inspect_slot_b or args.lab_preview_slot_b) else 'a'
-            need(app.fb.variable('current-slot') == slot, f'RAM session did not return to slot-{slot.upper()} fastboot')
+            need(app.fb.variable('current-slot') == 'a', 'RAM session did not return to slot-A fastboot')
             print('Returned to fastboot without issuing storage write commands.')
     finally:
         if app.channel:

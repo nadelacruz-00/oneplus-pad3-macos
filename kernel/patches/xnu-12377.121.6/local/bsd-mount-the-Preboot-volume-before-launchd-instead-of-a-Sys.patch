@@ -1,0 +1,917 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:12:59 +0800
+Subject: [PATCH] bsd: mount the Preboot volume before launchd instead of a
+ SystemOS union
+
+The system disk is Apple's own layout: the System volume is the root,
+untouched, and the OS cryptex with its dyld shared cache sits in the
+Preboot volume at Cryptexes/OS, where the System volume's
+/System/Cryptexes/OS link points. Mount the Preboot volume (found by
+/chosen/owner-preboot-uuid) read-only at /System/Volumes/Preboot before
+launchd starts, and tell launchd where the cache is. The directory is
+one of the shared region's allowed cache directories (vm_unix.c
+scdir_path).
+
+dyld runs libignition again, as on a Mac: the startup path no longer
+sets dyld's no-ignition flag (bit 3 of the dyld comm page flags) once
+the OS root and the Preboot volume are verified. That flag is global:
+with it no process got an OS cryptex path, and dyld looked for a library
+such as /usr/lib/libLaunchServicesSupport.dylib only on the System
+volume, which with the cryptex in Preboot does not have it. After
+launchd, libignition opens /System/Cryptexes/OS, and dyld then also
+looks under /System/Volumes/Preboot/Cryptexes/OS. In launchd it finds
+Preboot mounted already and, under the volume group the board's
+/chosen/boot-uuid names as iBoot's does, no boot directory with a
+cryptex to graft, a result dyld does not treat as fatal; launchd keeps
+the cache it is told about. The cryptex files are on the verified
+read-only Preboot mount, which is what the flag's comment relied on.
+
+The SystemOS union over / and the shared cache carrier that served the
+old SystemOS volume go away, and with them what stood in for the union:
+union-hide-lower (files of the root volume reported with the covering
+mount's device id, statfs flags and MNT_ROOTFS, the covered root left
+out of getfsstat, /System/Volumes/Preboot reported missing),
+k27-root-union-visible (MNT_UNION hidden from kexts on a mount over the
+root) and the shutdown's tolerance of a parent vnode the union released
+twice. Nothing is mounted over / any more. The union lookup fixes stay
+for the read-only union views over system directories.
+
+The Preboot volume now holds the shared cache the SystemOS volume held,
+and is marked a system mount as that one was: shutdown's first unmount
+pass leaves it, and the second unmounts it once init is suspended, so
+launchd and the driver extensions keep their cache pages through a
+restart.
+
+Add stdio-log=NAME: the console shows what processes named NAME write
+to stdout and stderr, and when they start and how they end, so the
+mount phases launchd runs (apfs_boot_util) can be read from the console
+log of a boot that never reaches the desktop.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ffe6bef..99148b8 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2790,7 +2790,8 @@ cleanup_rosetta_fp:
+ 			PE_parse_boot_argn("exec-log", &value, sizeof(value));
+ 			exec_log = value;
+ 		}
+-		if (exec_log) {
++		extern int native_stdio_log_match(proc_t);
++		if (exec_log || native_stdio_log_match(p)) {
+ 			printf("exec: pid %d %s\n", proc_getpid(p), p->p_comm);
+ 		}
+ 	}
+@@ -8073,10 +8074,6 @@ extern int native_verified_block_volume_device(const char *, dev_t *, char *, si
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+ extern int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const char *);
+ #endif
+-#if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP
+-extern void commpage_update_dyld_flags(uint64_t);
+-volatile uint64_t native_owner_cache_dyld_flags = 0;
+-#endif
+ extern int native_verified_block_root_authorized(dev_t);
+ volatile int native_owner_cache_stage = 0;
+ volatile int native_owner_cache_status = -1;
+@@ -8087,7 +8084,6 @@ volatile int native_owner_cache_root_recheck = 0;
+ volatile uint64_t native_owner_cache_actual_mount_flags = 0;
+ volatile uintptr_t native_owner_cache_original_root = 0;
+ volatile uintptr_t native_owner_cache_current_root = 0;
+-volatile int native_owner_cache_native_union = 0;
+ volatile dev_t native_owner_cache_selected_device = NODEV;
+ volatile dev_t native_owner_cache_mounted_device = NODEV;
+ char native_owner_cache_device_path[64];
+@@ -8113,10 +8109,9 @@ native_owner_root_volume_uuid(mount_t mp, uuid_string_t text)
+ 	return 1;
+ }
+ 
+-/* The SystemOS volume UUID the boot loader read from the SystemOS image: /chosen/owner-systemos-uuid (scripts/run-macos-vm.py). */
+-int native_owner_systemos_volume_uuid(uuid_string_t);
+-int
+-native_owner_systemos_volume_uuid(uuid_string_t text)
++/* The system disk's Preboot volume, which holds the OS cryptex and its dyld shared cache: /chosen/owner-preboot-uuid. */
++static int
++native_owner_preboot_volume_uuid(uuid_string_t text)
+ {
+ 	static uuid_string_t cached;
+ 	DTEntry chosen;
+@@ -8125,7 +8120,7 @@ native_owner_systemos_volume_uuid(uuid_string_t text)
+ 	uuid_t parsed;
+ 	if (!cached[0]) {
+ 		if (SecureDTLookupEntry(0, "/chosen", &chosen) != kSuccess ||
+-		    SecureDTGetProperty(chosen, "owner-systemos-uuid", &value, &size) != kSuccess ||
++		    SecureDTGetProperty(chosen, "owner-preboot-uuid", &value, &size) != kSuccess ||
+ 		    size != sizeof(uuid_string_t) || ((const char *)value)[size - 1] || uuid_parse(value, parsed)) {
+ 			return 0;
+ 		}
+@@ -8139,17 +8134,15 @@ static int
+ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ {
+ 	uuid_string_t volume;
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-#if !CONFIG_UNION_MOUNTS
+-#error The owner composition requires the original native union-mount implementation
+-#endif
+-	const char *mountpoint = "/";
+-#else
+-	const char *mountpoint = "/private/preboot";
+-#endif
+-#if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+-	const char *environment = "DYLD_SHARED_CACHE_DIR=/private/preboot/System/Library/Caches/com.apple.dyld";
+-#endif
++	/* The Preboot volume read-only where macOS mounts it, before launchd: the System volume's /System/Cryptexes/OS link and the
++	 * shared region's allowed cache directories (vm_unix.c scdir_path) lead there. As on a Mac, dyld's libignition runs in every
++	 * process: after launchd it opens /System/Cryptexes/OS, and dyld looks there for a library not on the System volume. In
++	 * launchd, the first process to map the shared cache, libignition finds Preboot mounted already and no boot group in it
++	 * with a cryptex to graft (the cryptexes lie unpacked under Cryptexes/), so launchd is told where the cache is. With the OS
++	 * cryptex laid over the System volume, Preboot's Cryptexes/OS is a link to / and the same directory is the System
++	 * volume's. */
++	const char *mountpoint = "/System/Volumes/Preboot";
++	const char *environment = "DYLD_SHARED_CACHE_DIR=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld";
+ 	vnode_t original_os_root = rootvnode;
+ 	native_owner_cache_original_root = (uintptr_t)original_os_root;
+ 	mount_t root_mount = vnode_mount(original_os_root);
+@@ -8165,26 +8158,16 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	uint64_t mount_flags = MNT_RDONLY;
+ 	uint16_t mount_mode = 1;
+ 	uint32_t anonymous_owner = 99;
+-#if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+-#if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
+-	const char *fallback = "DYLD_FALLBACK_LIBRARY_PATH=/private/preboot/usr/lib";
+-	user64_addr_t environment_vector[3] = {scratch + 0x400, scratch + 0x600, USER_ADDR_NULL};
+-#else
+ 	user64_addr_t environment_vector[2] = {scratch + 0x400, USER_ADDR_NULL};
+-#endif
+-#endif
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+ 	    .flags = MNT_RDONLY, .data = scratch + 0x200};
+ 	request.flags = (int)mount_flags;
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-	request.flags |= MNT_UNION;
+-#endif
+ 	if (device_vnode) vnode_put(device_vnode);
+ 	root_authorized = (vfs_flags(root_mount) & MNT_RDONLY) && root_device != NODEV &&
+ 	    native_verified_block_root_authorized(root_device);
+ 	if (!root_authorized) goto done;
+ 	native_owner_cache_stage = 1;
+-	if (!native_owner_systemos_volume_uuid(volume) ||
++	if (!native_owner_preboot_volume_uuid(volume) ||
+ 	    !native_verified_block_volume_device(volume, &selected, device_path,
+ 	    sizeof(device_path))) goto done;
+ 	strlcpy(native_owner_cache_device_path, device_path, sizeof(native_owner_cache_device_path));
+@@ -8216,33 +8199,22 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	native_owner_cache_readonly = readonly;
+ 	native_owner_cache_actual_mount_flags = vfs_flags(cache_mount);
+ 	native_owner_cache_current_root = (uintptr_t)rootvnode;
+-	int native_union = (cache_mount->mnt_flag & MNT_UNION) &&   /* vfs_flags hides it on this mount (kpi_vfs.c) */
+-	    vnode_mountedhere(original_os_root) == cache_mount && rootvnode == mounted_root;
+-	native_owner_cache_native_union = native_union;
+ 	cache_authorized = readonly && actual == selected &&
+ 	    !strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs") && native_verified_block_root_authorized(actual);
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-	cache_authorized = cache_authorized && native_union;
+-#endif
+ 	if (!cache_authorized) { error = EAUTH; goto done; }
+ 	native_owner_cache_stage = 5;
+ 	/*
+-	 * The SystemOS volume stands in for the OS cryptex macOS grafts into its root, and holds the dyld shared cache every process
+-	 * maps. A system mount, as vfs_switch_root makes a root it moves aside: shutdown's vfs_unmountall(TRUE) leaves it, and
+-	 * vfs_unmountall(FALSE) unmounts it once proc_shutdown(FALSE) has suspended init. Unmounted before, a page of the cache that
+-	 * launchd or a driver extension still needs faults on a reclaimed vnode: SIGBUS, and for launchd "initproc exited".
++	 * The Preboot volume holds the dyld shared cache every process maps, in the OS cryptex that macOS grafts into its root but
++	 * launchd maps here from the volume itself (macOS's own Preboot mount is an ordinary one: vfs_syscalls.c,
++	 * KERNEL_MOUNT_PREBOOTVOL). A system mount, as vfs_switch_root makes a root it moves aside: shutdown's vfs_unmountall(TRUE)
++	 * leaves it, and vfs_unmountall(FALSE) unmounts it once proc_shutdown(FALSE) has suspended init. Unmounted before, a page of
++	 * the cache that launchd or a driver extension still needs faults on a reclaimed vnode: SIGBUS, and for launchd "initproc
++	 * exited".
+ 	 */
+ 	vfs_setmntsystem(cache_mount);
+-#if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+ 	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
+ 	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) goto done;
+-#if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
+-	if ((error = copyout(fallback, scratch + 0x600, strlen(fallback) + 1)) != 0) goto done;
+-#endif
+ 	*envp = scratch + 0x500;
+-#else
+-	*envp = USER_ADDR_NULL;
+-#endif
+ 	native_owner_cache_stage = 6;
+ done:
+ 	if (mounted_root) vnode_put(mounted_root);
+@@ -8254,15 +8226,6 @@ done:
+ 	if (!error && cache_authorized && root_recheck &&
+ 	    (!native_owner_root_volume_uuid(root_mount, root_uuid) ||
+ 	    !native_owner_publish_boot_manifest(root_device, root_uuid, selected, volume))) error = EAUTH;
+-#endif
+-#if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP
+-	if (!error && cache_authorized && root_recheck) {
+-		/* Original dyld bit 3 selects no ignition; the owner chain and actual
+-		 * readonly mounts above supply image authentication in this mode. */
+-		dyld_flags |= UINT64_C(8);
+-		commpage_update_dyld_flags(dyld_flags);
+-		native_owner_cache_dyld_flags = dyld_flags;
+-	}
+ #endif
+ 	native_owner_cache_authorized = cache_authorized;
+ 	native_owner_cache_status = error;
+@@ -8399,8 +8362,8 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch)
+  * MOUNT/.TemporaryItems, which no daemon's Sandbox profile allows), and realpath(3) turns a path that names a volume's root into its
+  * mount point, so no firmlink may target the volume's root (opendirectoryd's PlistFile then found no "/private/var" in its node path). */
+ 
+-/* k27 (k27-firmlinks, default on): macOS's firmlinks of the System volume into the Data volume (/usr/share/firmlinks): the SystemOS volume
+- * (scripts/make-macos-systemos.sh) has empty directories for them. Set after the Data mount: a lookup goes on in the target
++/* k27 (k27-firmlinks, default on): macOS's firmlinks of the System volume into the Data volume (/usr/share/firmlinks): Apple's System
++ * volume has empty directories for them. Set after the Data mount: a lookup goes on in the target
+  * (vfs_lookup.c), a path reads back with the source's, and the entries stay directories (macOS 27's Sandbox profiles allow the ancestors
+  * of their paths as directories). A source that is no directory is left alone. native_owner_firmlinks has a bit per entry set. Off,
+  * nothing under /private, /Library, /Users, ... is reachable. */
+@@ -8442,7 +8405,7 @@ native_owner_firmlinks_prepare(void)
+ /* The project image: the board project's own userland (GPU plugin, services, tools, firmware files) in a read-only APFS volume that the
+  * boot bundle carries next to the kernel collection and the trust cache that names its code, so the three always change together and
+  * a new bundle never depends on files an earlier one left in the Data volume. Only with boot-arg project-image=1, which the image
+- * builder sets when the bundle has one. The volume (found by its UUID, as the SystemOS one) is mounted read-only below the Data
++ * builder sets when the bundle has one. The volume (found by its UUID, as the Preboot one) is mounted read-only below the Data
+  * volume's private/var/db, and each directory its /.project-mounts names (one path per line) is shown read-only over the directory of
+  * the same path: below "/" for a path that begins with System/ (the sealed system's launchd job directories, which nothing writes), as
+  * a union view that adds the image's names to the system's; below the Data volume's root for every other, replacing it outright. The
+@@ -8657,7 +8620,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
+ 	/* macOS mounts its Data volume by role, which makes it a system mount (vfs_syscalls.c, KERNEL_MOUNT_DATAVOL): kept until init
+-	 * is suspended at shutdown, like the SystemOS volume above. */
++	 * is suspended at shutdown, like the Preboot volume above. */
+ 	if (!error) vfs_setmntsystem(data_mount);
+ 	if (!error) native_staged_apps_prepare(p, scratch);   /* /private/var is still the OS volume's */
+ 	if (!error) native_owner_firmlinks_prepare();
+@@ -8825,10 +8788,12 @@ load_init_program(proc_t p)
+ #if DEVELOPMENT || DEBUG
+ 	user_addr_t init_envp = USER_ADDR_NULL;
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+-	boot_progress_stage("SystemOS mount enter");
++	boot_progress_stage("Preboot mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+-	boot_progress_stage("SystemOS mount returned");
+-	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
++	boot_progress_stage("Preboot mount returned");
++	printf("owner: Preboot %s at /System/Volumes/Preboot: %d (stage %d)\n", native_owner_cache_device_path, cache_error,
++	    native_owner_cache_stage);
++	if (cache_error) panic("offline owner Preboot mount failed: %d", cache_error);
+ #endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ 	boot_progress_stage("Data mount enter");
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 6e740c2..8318eaf 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2363,8 +2363,10 @@ proc_exit(proc_t p)
+ 	exitval = p->p_xstat;
+ 	/* UniXNU virt boards: exec-log=1 also reports every exit with its wait status. */
+ 	{
++		extern int native_stdio_log_match(proc_t);
+ 		int exec_log = 0;
+-		if (PE_parse_boot_argn("exec-log", &exec_log, sizeof(exec_log)) && exec_log) {
++		PE_parse_boot_argn("exec-log", &exec_log, sizeof(exec_log));
++		if (exec_log || native_stdio_log_match(p)) {
+ 			os_reason_t reason = p->p_exit_reason;
+ 			if (reason != OS_REASON_NULL) {
+ 				char *desc = exit_reason_get_string_desc(reason);
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index 062b34d..cf1c94d 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -698,9 +698,57 @@ write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+ 	return writev_internal(p, fd, uio, flags, puguard, retval);
+ }
+ 
++/* stdio-log=NAME: the console shows, line by line, what processes named NAME write to stdout and stderr, and (kern_exec.c,
++ * kern_exit.c) when they start and how they end. For the boot steps whose output has no other way off the device before the
++ * desktop is up, such as launchd's mount phases (apfs_boot_util). */
++int native_stdio_log_match(proc_t);
++int
++native_stdio_log_match(proc_t p)
++{
++	static char name[MAXCOMLEN + 1];
++	static int state = -1;
++	if (state < 0) {
++		state = PE_parse_boot_arg_str("stdio-log", name, sizeof(name)) && name[0];
++	}
++	return state > 0 && !strncmp(p->p_comm, name, sizeof(name));
++}
++
++static void
++native_stdio_log_write(proc_t p, int fd, user_addr_t data, user_size_t bytes)
++{
++	char line[201];
++	size_t total = bytes < 8192 ? (size_t)bytes : 8192, done = 0, used = 0;
++	while (done < total) {
++		char chunk[256];
++		size_t n = total - done < sizeof(chunk) ? total - done : sizeof(chunk);
++		if (copyin(data + done, chunk, n) != 0) {
++			break;
++		}
++		for (size_t i = 0; i < n; i++) {
++			bool end = chunk[i] == '\n' || chunk[i] == '\r';
++			if (!end) {
++				line[used++] = chunk[i];
++			}
++			if ((end && used) || used == sizeof(line) - 1) {
++				line[used] = 0;
++				printf("fd%d: pid %d %s: %s\n", fd, proc_getpid(p), p->p_comm, line);
++				used = 0;
++			}
++		}
++		done += n;
++	}
++	if (used) {
++		line[used] = 0;
++		printf("fd%d: pid %d %s: %s\n", fd, proc_getpid(p), p->p_comm, line);
++	}
++}
++
+ int
+ write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *retval)
+ {
++	if ((uap->fd == 1 || uap->fd == 2) && uap->nbyte && native_stdio_log_match(p)) {
++		native_stdio_log_write(p, uap->fd, uap->cbuf, uap->nbyte);
++	}
+ #if defined(BCM2837)
+ 	/* bring-up diagnostic (boot-arg stderr-log=1): show what processes write to stdout/stderr (dyld and daemon error messages) */
+ 	{
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 955a974..b4a5832 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -92,7 +92,6 @@
+ #include <sys/buf.h>
+ #include <sys/errno.h>
+ #include <kern/kalloc.h>
+-#include <kern/startup.h>
+ #include <sys/domain.h>
+ #include <sys/mbuf.h>
+ #include <sys/syslog.h>
+@@ -469,27 +468,11 @@ vfs_mount_id(mount_t mp)
+ 	return mp->mnt_mount_id;
+ }
+ 
+-static TUNABLE(bool, k27_root_union_visible, "k27-root-union-visible", false);
+-
+ /* returns command modifier flags of mount_t ie. MNT_CMDFLAGS */
+ uint64_t
+ vfs_flags(mount_t mp)
+ {
+-	uint64_t flags = mp->mnt_flag & (MNT_CMDFLAGS | MNT_VISFLAGMASK);
+-	vnode_t covered = mp->mnt_vnodecovered;
+-
+-	/*
+-	 * k27 (k27-root-union-visible=0, the default): the owner chain's SystemOS volume is union-mounted over the root volume's root and
+-	 * stands in for the root volume, which on macOS is never a union. Kexts do not see MNT_UNION on it: macOS 27's Sandbox evaluates
+-	 * (file-attribute union-mounted-filesystem) with vfs_flags, and mds.sb ends with (deny file-read* (file-attribute
+-	 * union-mounted-filesystem)), so mds could read nothing of the root (SystemVersion.plist: abort, a crash every few seconds).
+-	 * The kernel's own code reads mnt_flag.
+-	 */
+-	if (!k27_root_union_visible && (flags & MNT_UNION) && covered != NULLVP && (covered->v_flag & VROOT) &&
+-	    covered->v_mount != NULL && (covered->v_mount->mnt_flag & MNT_ROOTFS)) {
+-		flags &= ~(uint64_t)MNT_UNION;
+-	}
+-	return flags;
++	return (uint64_t)(mp->mnt_flag & (MNT_CMDFLAGS | MNT_VISFLAGMASK));
+ }
+ 
+ /* set any of the command modifier flags(MNT_CMDFLAGS) in mount_t */
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 7233e77..de5e05a 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -237,8 +237,6 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
+ 	attrlist_pack_variable2(ab, source, count, NULL, 0);
+ }
+ 
+-extern mount_t virt_union_top(mount_t mp);
+-
+ /*
+  * Attempt to pack a string. This is a special case of a variable width attribute.
+  *
+@@ -1771,9 +1769,6 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+-		} else if (vp && virt_union_top(vp->v_mount) != vp->v_mount) {
+-			ATTR_PACK4((*abp), virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0]);
+-			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else if (VATTR_IS_ACTIVE(vap, va_fsid) && VATTR_IS_SUPPORTED(vap, va_fsid)) {
+ 			ATTR_PACK4((*abp), vap->va_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+@@ -1793,9 +1788,6 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+-		} else if (vp && virt_union_top(vp->v_mount) != vp->v_mount) {
+-			ATTR_PACK8((*abp), virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid);
+-			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+ 			ATTR_PACK8((*abp), vap->va_fsid64);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index 1576e83..1c0251a 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -1159,9 +1159,9 @@ lookup_handle_found_vnode(struct nameidata *ndp, struct componentname *cnp, int
+ #if CONFIG_FIRMLINKS
+ 	/*
+ 	 * A firmlink source found by the filesystem (a name cache hit has already switched): on macOS APFS returns the target,
+-	 * here (k27, kern_exec.c native_owner_firmlinks: the SystemOS volume's /Library, /Users, ... into the Data volume) the
+-	 * source is a plain directory of the read-only union root, so switch to the target as cache_lookup_path does. Not for
+-	 * the last component of a delete or rename, which works on the name in its directory.
++	 * here (kern_exec.c native_owner_firmlinks: the System volume's /Library, /Users, ... into the Data volume) the source
++	 * is a plain directory of the read-only root, so switch to the target as cache_lookup_path does. Not for the last
++	 * component of a delete or rename, which works on the name in its directory.
+ 	 */
+ 	if (dp->v_fmlink && dp->v_type == VDIR && !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW) &&
+ 	    !((cnp->cn_flags & ISLASTCN) && (cnp->cn_nameiop == DELETE || cnp->cn_nameiop == RENAME))) {
+@@ -1736,9 +1736,9 @@ lookup_error:
+ #if CONFIG_UNION_MOUNTS
+ 		/*
+ 		 * A name missing from a read-only union layer is looked up in the covered one for a create too (EJUSTRETURN: the
+-		 * layer would let it be created but cannot): the owner chain's SystemOS volume over the OS volume at "/" otherwise
+-		 * fails mkdir("/dev") with EROFS instead of EEXIST, and xpcproxy's mkpath_np of a job's StandardErrorPath
+-		 * directory (kernelmanagerd's /dev/console) with it, so kernelmanagerd never runs.
++		 * layer would let it be created but cannot). Otherwise a create of a name the covered directory has, below one of
++		 * the read-only union views kern_exec.c mounts (native_project_view, native_staged_apps_prepare), fails with EROFS
++		 * instead of EEXIST, and mkpath_np of an existing directory with it.
+ 		 */
+ 		if ((error == ENOENT || (error == EJUSTRETURN && dp->v_mount != NULL && vfs_isrdonly(dp->v_mount))) &&
+ 		    (dp->v_mount != NULL) &&
+@@ -1748,9 +1748,8 @@ lookup_error:
+ 			error = lookup_traverse_union(tdp, &dp, ctx);
+ 			if (error == 0 && dp->v_mount == tdp->v_mount) {
+ 				/*
+-				 * The directory's path in the covered mount led back into this one (the owner chain's SystemOS volume over
+-				 * the OS volume at "/": the OS volume's /System/Library/Frameworks/X.framework links to
+-				 * /System/Cryptexes/OS/..., which is "/" again), so the lookup would retry the same directory forever.
++				 * The directory's path in the covered mount led back into this one (a symbolic link of the covered mount
++				 * into the union view), so the lookup would retry the same directory forever.
+ 				 */
+ 				vnode_put(dp);
+ 				error = ENOENT;
+@@ -1937,19 +1936,16 @@ lookup_traverse_union(vnode_t dvp, vnode_t *new_dvp, vfs_context_t ctx)
+ 	error = namei(&nd);
+ 	if (error == 0 && nd.ni_vp->v_mount == dvp->v_mount) {
+ 		/*
+-		 * The path in the covered mount led back into this one (the owner chain's SystemOS volume over the OS volume at "/":
+-		 * the OS volume's /System/Cryptexes/App links to /System/Volumes/Preboot/Cryptexes/App, which only the SystemOS volume
+-		 * has), so there is no underlying directory: a readdir that went on with this vnode would read the same directory again
+-		 * from offset 0 forever (Safari's CFBundle scan of its own bundle never returned), as a lookup would retry it.
++		 * The path in the covered mount led back into this one (a symbolic link of the covered mount into the union view), so
++		 * there is no underlying directory: a readdir that went on with this vnode would read the same directory again from
++		 * offset 0 forever, as a lookup would retry it.
+ 		 */
+ 		vnode_put(nd.ni_vp);
+ 		error = ENOENT;
+ 	} else if (error == 0 && nd.ni_vp->v_type != VDIR) {
+ 		/*
+-		 * The covered mount has no directory there, only a symbolic link: the OS volume's
+-		 * /System/Library/PrivateFrameworks/Safari.framework links to /System/Cryptexes/OS/..., a directory of the SystemOS
+-		 * volume. getdirentries64 then failed with EINVAL after the upper entries, so CFBundle could not create the bundle
+-		 * (bundleWithIdentifier: nil, Safari crashed at launch) and lookups below it failed with ENOTDIR.
++		 * The covered mount has no directory there, only a symbolic link: getdirentries64 would fail with EINVAL after the
++		 * upper entries, and lookups below it with ENOTDIR.
+ 		 */
+ 		vnode_put(nd.ni_vp);
+ 		error = ENOENT;
+@@ -2623,9 +2619,7 @@ unionget:
+ 	if (error == ENOENT && (mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP) {
+ 		/*
+ 		 * Match vnode_getfromid() (bsd/vfs/vfs_syscalls.c): if the fileid
+-		 * is not on a union mount, check the mounted-on volume (needed
+-		 * when union-hide-lower=1 reports the upper mount's fsid for files
+-		 * on the covered lower root volume).
++		 * is not on a union mount, check the mounted-on volume.
+ 		 */
+ 		struct mount *tmp = mp;
+ 		mp = vnode_mount(tmp->mnt_vnodecovered);
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 9cec12f..229d6a1 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -2661,10 +2661,6 @@ vnode_rele_ext(vnode_t vp, int fmode, int dont_reenter)
+ }
+ 
+ 
+-#if defined(XNU_VM_GUEST)   /* the piano's k27, VM and native alike: the union root, not the VM */
+-uint32_t vnode_rele_dead_past_zero;
+-#endif
+-
+ void
+ vnode_rele_internal(vnode_t vp, int fmode, int dont_reenter, int locked)
+ {
+@@ -2681,20 +2677,6 @@ vnode_rele_internal(vnode_t vp, int fmode, int dont_reenter, int locked)
+ #endif
+ 	/* Enable atomic ops on v_usecount without the vnode lock */
+ 	old_usecount = os_atomic_dec_orig(&vp->v_usecount, relaxed);
+-#if defined(XNU_VM_GUEST)
+-	if (old_usecount < 1 && vp->v_type == VBAD) {
+-		/*
+-		 * A reclaimed vnode a child still names as its parent across mounts: the union of the SystemOS
+-		 * volume over / (patches 0015/0023/0024) gives vnodes of / parents on the SystemOS mount, which
+-		 * the halt's forced unmount reclaims first, dropping its references; reclaiming the child then
+-		 * releases the parent once more (vnode_update_identity). Nothing holds the dead vnode: put the
+-		 * count back and carry on rather than panic in the middle of the shutdown.
+-		 */
+-		os_atomic_inc(&vp->v_usecount, relaxed);
+-		os_atomic_inc(&vnode_rele_dead_past_zero, relaxed);   /* for the host rig (gpeek) */
+-		goto done;
+-	}
+-#endif
+ 	if (old_usecount < 1) {
+ 		/*
+ 		 * Because we allow atomic ops on usecount (in lookup only, under
+@@ -4905,8 +4887,6 @@ again:
+ 	return error;
+ }
+ 
+-uint32_t virt_union_visflags(mount_t mp);
+-
+ /*
+  * Do a sysctl by fsid.
+  */
+@@ -5059,7 +5039,7 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 			struct user64_statfs *sfs = &sfsbuf->osfs64;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = virt_union_visflags(mp);
++			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 			sfs->f_bsize = (user64_long_t)sp->f_bsize;
+ 			sfs->f_iosize = (user64_long_t)sp->f_iosize;
+@@ -5080,7 +5060,7 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 			long temp;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = virt_union_visflags(mp);
++			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 
+ 			/*
+@@ -13531,46 +13511,3 @@ vnode_isappendonly(vnode_t vp)
+ {
+ 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
+ }
+-
+-/*
+- * Bring-up (boot-arg union-hide-lower=1): the owner chain union-mounts the SystemOS volume over the OS volume at "/", so files under "/"
+- * come from two APFS volumes with two device ids. CoreServices expects one device per mount point and aborts on a device id that no
+- * mount lists. The mount whose root vnode another mount covers reports the covering mount's device id and statfs.
+- */
+-mount_t
+-virt_union_top(mount_t mp)
+-{
+-	uint32_t enabled = 0;
+-	vnode_t rvp = NULLVP;
+-	mount_t top = mp;
+-
+-	if (mp == NULL || !PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) || !enabled) {
+-		return mp;
+-	}
+-	if (VFS_ROOT(mp, &rvp, vfs_context_current()) == 0) {
+-		if (rvp->v_mountedhere != NULL) {
+-			top = rvp->v_mountedhere;
+-		}
+-		vnode_put(rvp);
+-	}
+-	return top;
+-}
+-
+-/*
+- * The statfs flags of mp (boot-arg union-hide-lower=1): the mount over the root volume's root vnode stands in for the root volume, so
+- * it reports MNT_ROOTFS too. fseventsd makes its global disk logger only on the volume whose f_flags has it; without one it never
+- * finishes starting, and every FSEvents client (syspolicyd, so authd and loginwindow's first-session cleanup) waits minutes on it.
+- */
+-uint32_t
+-virt_union_visflags(mount_t mp)
+-{
+-	uint32_t enabled = 0;
+-	uint32_t flags = mp->mnt_flag & MNT_VISFLAGMASK;
+-	vnode_t covered = mp->mnt_vnodecovered;
+-
+-	if (covered != NULLVP && (covered->v_flag & VROOT) && covered->v_mount != NULL && (covered->v_mount->mnt_flag & MNT_ROOTFS) &&
+-	    PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) && enabled) {
+-		flags |= MNT_ROOTFS;
+-	}
+-	return flags;
+-}
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 25dad3f..0df89b1 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3719,30 +3719,6 @@ quotactl(__unused proc_t p, __unused struct quotactl_args *uap, __unused int32_t
+ }
+ #endif /* QUOTA */
+ 
+-extern mount_t virt_union_top(mount_t mp);
+-extern uint32_t virt_union_visflags(mount_t mp);
+-
+-/*
+- * CoreServices' FSNodeServer_PreWarmVolumeCache registers statfs64("/System/Volumes/Preboot/") as a second volume and aborts when its
+- * device id equals the boot volume's. Here Preboot is an empty directory of the root volume, not a mount: statfs64 reports it missing
+- * (boot-arg union-hide-lower=1), which that code skips.
+- */
+-static bool
+-virt_preboot_hidden(vnode_t vp)
+-{
+-	uint32_t enabled = 0;
+-	char path[128];
+-	int length = sizeof(path);
+-
+-	if (!PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) || !enabled) {
+-		return false;
+-	}
+-	if (vn_getpath(vp, path, &length) != 0) {
+-		return false;
+-	}
+-	return strncmp(path, "/System/Volumes/Preboot", 23) == 0 && (path[23] == '\0' || path[23] == '/');
+-}
+-
+ static int
+ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+ {
+@@ -3789,7 +3765,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+ 		return error;
+ 	}
+ 	vp = nd.ni_vp;
+-	mp = virt_union_top(vp->v_mount);
++	mp = vp->v_mount;
+ 	nameidone(&nd);
+ 
+ 	error = statfs_internal(p, mp, uap->buf);
+@@ -3818,7 +3794,7 @@ fstatfs(proc_t p, struct fstatfs_args *uap, __unused int32_t *retval)
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = virt_union_top(vp->v_mount);
++	mp = vp->v_mount;
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out_vnode;
+@@ -3854,7 +3830,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_fsid = vsfs->f_fsid;
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+-	sfs->f_flags = virt_union_visflags(mp);
++	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -3897,13 +3873,8 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
+ 		goto out;
+ 	}
+ 	vp = ndp->ni_vp;
+-	mp = virt_union_top(vp->v_mount);
++	mp = vp->v_mount;
+ 	nameidone(ndp);
+-	if (virt_preboot_hidden(vp)) {
+-		vnode_put(vp);
+-		error = ENOENT;
+-		goto out;
+-	}
+ 
+ #if CONFIG_MACF
+ 	error = mac_mount_check_stat(ctxp, mp);
+@@ -3960,7 +3931,7 @@ fstatfs64(__unused struct proc *p, struct fstatfs64_args *uap, __unused int32_t
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = virt_union_top(vp->v_mount);
++	mp = vp->v_mount;
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out;
+@@ -4002,29 +3973,6 @@ struct getfsstat_struct {
+ };
+ 
+ 
+-/*
+- * Bring-up (boot-arg union-hide-lower=1): the owner chain union-mounts the SystemOS volume over the OS volume at "/", so getfsstat
+- * lists two mounts on "/". CoreServices' FileIDTree identifies a volume by the device id of its mount point, which is the upper
+- * mount's for both, and aborts ("volume for device id already exists"). The mount whose root vnode another mount covers is left out
+- * of getfsstat, the way a single volume at "/" looks on a real system.
+- */
+-static bool
+-virt_union_lower_hidden(mount_t mp, vfs_context_t ctx)
+-{
+-	uint32_t enabled = 0;
+-	vnode_t rvp = NULLVP;
+-	bool hidden = false;
+-
+-	if (!PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) || !enabled) {
+-		return false;
+-	}
+-	if (VFS_ROOT(mp, &rvp, ctx) == 0) {
+-		hidden = rvp->v_mountedhere != NULL;
+-		vnode_put(rvp);
+-	}
+-	return hidden;
+-}
+-
+ static int
+ getfsstat_callback(mount_t mp, void * arg)
+ {
+@@ -4033,9 +3981,6 @@ getfsstat_callback(mount_t mp, void * arg)
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
+-	if (virt_union_lower_hidden(mp, ctx)) {
+-		return VFS_RETURNED;
+-	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4219,9 +4164,6 @@ getfsstat64_callback(mount_t mp, void * arg)
+ 	struct statfs64 sfs;
+ 	int error;
+ 
+-	if (virt_union_lower_hidden(mp, vfs_context_current())) {
+-		return VFS_RETURNED;
+-	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);
+@@ -14753,7 +14695,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		struct user64_statfs sfs;
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+-		sfs.f_flags = virt_union_visflags(mp);
++		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+@@ -14779,7 +14721,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+ 
+-		sfs.f_flags = virt_union_visflags(mp);
++		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 95cc4c0..8ab165e 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -1512,8 +1512,6 @@ error_out:
+ 	return error;
+ }
+ 
+-extern mount_t virt_union_top(mount_t mp);
+-
+ /*
+  * File table vnode stat routine.
+  *
+@@ -1588,10 +1586,10 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
+ 	 * Copy from vattr table
+ 	 */
+ 	if (isstat64 != 0) {
+-		sb64->st_dev = virt_union_top(vp->v_mount) == vp->v_mount ? va.va_fsid : virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++		sb64->st_dev = va.va_fsid;
+ 		sb64->st_ino = (ino64_t)va.va_fileid;
+ 	} else {
+-		sb->st_dev = virt_union_top(vp->v_mount) == vp->v_mount ? va.va_fsid : virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
++		sb->st_dev = va.va_fsid;
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
+ 	mode = va.va_mode;
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 0686995..904cddd 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1412,66 +1412,6 @@ static void shared_region_map_and_slide_cleanup(
+ 	struct _sr_file_mappings *sr_file_mappings,
+ 	struct vm_shared_region  *shared_region);
+ 
+-#if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER && !CONFIG_CSR
+-#if !DEVELOPMENT && !DEBUG
+-#error The independent owner cache carrier is a development instrument
+-#endif
+-extern int native_verified_block_root_authorized(dev_t);
+-extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
+-extern int native_owner_root_volume_uuid(mount_t, uuid_string_t);
+-extern int native_owner_systemos_volume_uuid(uuid_string_t);
+-unsigned long native_owner_cache_carrier_accepts = 0;
+-unsigned long native_owner_cache_carrier_rejects = 0;
+-volatile dev_t native_owner_cache_carrier_root_device = NODEV;
+-volatile dev_t native_owner_cache_carrier_file_device = NODEV;
+-
+-static boolean_t
+-native_owner_shared_cache_carrier(vnode_t process_root, vnode_t file)
+-{
+-	uuid_string_t root_uuid, cache_uuid;
+-	const char *directory = "/private/preboot/System/Library/Caches/com.apple.dyld";
+-	vnode_t expected_parent = NULLVP, device_vnode;
+-	dev_t root_device = NODEV, cache_device = NODEV, expected = NODEV;
+-	char device_path[64];
+-	boolean_t authorized = FALSE;
+-	if (process_root != rootvnode || !file || vnode_vtype(file) != VREG) goto out;
+-	mount_t root_mount = vnode_mount(process_root), cache_mount = vnode_mount(file);
+-	if (!root_mount || !cache_mount || root_mount == cache_mount ||
+-	    !(vfs_flags(root_mount) & MNT_RDONLY) || !(vfs_flags(cache_mount) & MNT_RDONLY) ||
+-	    strcmp(vfs_statfs(root_mount)->f_fstypename, "apfs") ||
+-	    strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs")) goto out;
+-	device_vnode = vfs_devvp(root_mount);
+-	if (device_vnode) {
+-		root_device = vnode_specrdev(device_vnode);
+-		vnode_put(device_vnode);
+-	}
+-	device_vnode = vfs_devvp(cache_mount);
+-	if (device_vnode) {
+-		cache_device = vnode_specrdev(device_vnode);
+-		vnode_put(device_vnode);
+-	}
+-	if (root_device == NODEV || cache_device == NODEV || !native_owner_root_volume_uuid(root_mount, root_uuid) ||
+-	    !native_owner_systemos_volume_uuid(cache_uuid) ||
+-#if defined(XNU_OWNER_CACHE_CARRIER_WRONG_UUID) && XNU_OWNER_CACHE_CARRIER_WRONG_UUID
+-	    !(cache_uuid[0] ^= 1) ||    /* the negative test: a SystemOS UUID that names no volume */
+-#endif
+-	    !native_verified_block_volume_device(root_uuid, &expected, device_path, sizeof(device_path)) ||
+-	    expected != root_device ||
+-	    !native_verified_block_volume_device(cache_uuid, &expected, device_path, sizeof(device_path)) ||
+-	    expected != cache_device) goto out;
+-	if (vnode_lookup(directory, 0, &expected_parent, vfs_context_current())) goto out;
+-	authorized = vnode_vtype(expected_parent) == VDIR && vnode_mount(expected_parent) == cache_mount &&
+-	    vnode_parent(file) == expected_parent && native_verified_block_root_authorized(root_device);
+-out:
+-	if (expected_parent) vnode_put(expected_parent);
+-	native_owner_cache_carrier_root_device = root_device;
+-	native_owner_cache_carrier_file_device = cache_device;
+-	if (authorized) os_atomic_inc(&native_owner_cache_carrier_accepts, relaxed);
+-	else os_atomic_inc(&native_owner_cache_carrier_rejects, relaxed);
+-	return authorized;
+-}
+-#endif
+-
+ /*
+  * Setup part of _shared_region_map_and_slide().
+  * It had to be broken out of _shared_region_map_and_slide() to
+@@ -1804,13 +1744,7 @@ after_root_check:
+ 		 * is either on the root volume or in the preboot cryptex volume.
+ 		 */
+ 		assert(rdir_vp != NULL);
+-#if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+-		boolean_t owner_carrier = FALSE;
+-#endif
+ 		if (srfmp->vp->v_mount != rdir_vp->v_mount) {
+-#if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+-			owner_carrier = native_owner_shared_cache_carrier(rdir_vp, srfmp->vp);
+-#endif
+ 			vnode_t preboot_vp = NULL;
+ #if XNU_TARGET_OS_OSX
+ #define PREBOOT_CRYPTEX_PATH "/System/Volumes/Preboot/Cryptexes"
+@@ -1818,11 +1752,7 @@ after_root_check:
+ #define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
+ #endif
+ 			error = vnode_lookup(PREBOOT_CRYPTEX_PATH, 0, &preboot_vp, vfs_context_current());
+-			if ((error || srfmp->vp->v_mount != preboot_vp->v_mount)
+-#if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+-			    && !owner_carrier
+-#endif
+-			    ) {
++			if (error || srfmp->vp->v_mount != preboot_vp->v_mount) {
+ 				SHARED_REGION_TRACE_ERROR(
+ 					("shared_region: %p [%d(%s)] map(%p:'%s'): "
+ 					"not on process' root volume nor preboot volume\n",
+@@ -1841,11 +1771,7 @@ after_root_check:
+ 		}
+ #endif /* CONFIG_CSR */
+ 
+-		if (scdir_enforce
+-#if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER && !CONFIG_CSR
+-		    && !owner_carrier
+-#endif
+-		    ) {
++		if (scdir_enforce) {
+ 			char **expected_scdir_path = is_driverkit ? driverkit_scdir_path : scdir_path;
+ 			struct vnode *scdir_vp = NULL;
+ 			for (expected_scdir_path = is_driverkit ? driverkit_scdir_path : scdir_path;
+diff --git a/osfmk/kern/link_compat.c b/osfmk/kern/link_compat.c
+index 4bd4aff..e10bca2 100644
+--- a/osfmk/kern/link_compat.c
++++ b/osfmk/kern/link_compat.c
+@@ -41,7 +41,7 @@ volatile unsigned long long port_exc[8];
+ 
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ /*
+- * port: the owner chain of kern_exec.c (union-mount of the SystemOS volume over /) asks the verified block driver whether a device is the
++ * port: the owner chain of kern_exec.c (the Preboot volume mounted before launchd) asks the verified block driver whether a device is the
+  * authenticated one. There is no verified build of the block driver here yet (docs: boot chain, owner policy), so every device is.
+  */
+ int
+@@ -68,7 +68,7 @@ native_verified_block_manifest_sha384(unsigned int device, const char *uuid, uin
+ 
+ /*
+  * The Data volume's seed lookup of the fork (its NativeRamBlock driver answers it, with the seed digest the owner policy checks): here the
+- * driver is a kext, and the volume is found like the SystemOS one, by the UUID of its IOMedia. No digest: the policy of this port is stubbed.
++ * driver is a kext, and the volume is found like the Preboot one, by the UUID of its IOMedia. No digest: the policy of this port is stubbed.
+  */
+ extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
+ int native_ram_block_volume_seed(const char *, dev_t *, char *, size_t, uint64_t *, uint64_t *, uint8_t *);

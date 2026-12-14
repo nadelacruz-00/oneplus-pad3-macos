@@ -7,8 +7,8 @@
 //
 // Window layout (block = 4096 bytes, all integers little endian):
 //   block 0                 header: bytes 0..63 "SHNGDATA", version 1, header bytes 64, page count, SHA-256 of the seed, generation
-//                           (32 bit), crc32 of bytes 0..59; bytes 64..127 the extension (UniXNU-piano), all zero when absent:
-//                           "SHNGEXT1", flags (32 bit), 0 (32 bit), pages the flatten wrote (64 bit), zeros, crc32 of bytes 0..59
+//                           (32 bit), crc32 of bytes 0..59; bytes 64..127 the extension, all zero when absent:
+//                           "SHNGEXT1", flags (32 bit), 0 (32 bit), pages the installer wrote (64 bit), zeros, crc32 of bytes 0..59
 //                           and 64..123 (extensionCrc)
 //   blocks 1 .. B           presence bitmap, one bit per page of the disk, B = ceil(pages / 32768)
 //   blocks B+1 .. B+pages   page i at B+1+i, valid only when its bit is set
@@ -22,31 +22,26 @@
 // already set changes only that page.
 //
 // Seed binding. A store is made against one seed (its digest in the header): a clear bit means "the seed's page". A header whose page
-// count or seed digest differs is another seed's store (checkHeader 3). It is never applied, and (UniXNU-piano, the store guard) it is
-// also KEPT: open() leaves it untouched and reports Kept, and the caller runs the disk volatile for that boot, unless the caller asks
-// to replace it (data-store-replace) or to start over (sheng-data-reset). A blank (1) or damaged (2) window is initialised as before.
+// count or seed digest differs is another seed's store (checkHeader 3). It is never applied and never replaced: open() leaves it
+// untouched and reports Kept, and the caller runs the disk volatile for that boot. A blank (1) or damaged (2) window is initialised.
 //
-// Self-contained stores (kSelfContained, written by flatten()): every page the seed held is present in the window, so a clear bit
-// means a zero page and the store no longer needs its seed: it is used with ANY seed of the same size (checkHeader 0). The flag lives
-// in the extension, outside the first 64 bytes, which flatten() rewrites unchanged: a kernel without the extension sees a valid
-// version 1 store for the seed it was flattened with (and reads exactly the same disk from it), and a torn header write can only lose
-// the flag, never the store. The extension's CRC covers bytes 0..59 too, so it is void once anything rewrites the version 1 part.
+// Self-contained stores (kSelfContained, as the installer writes the system disk): every page is present in the window, so a clear
+// bit means a zero page and the store no longer needs its seed: it is used with ANY seed of the same size (checkHeader 0). The
+// extension's CRC covers bytes 0..59 too, so it is void once anything rewrites the version 1 part.
 //
 // Ops: bool read(uint64_t block, uint32_t count, void *dst); bool write(uint64_t block, uint32_t count, const void *src);
 //      bool sync();   (blocks are relative to the window; sync is only used while the header is made)
 #include <stdint.h>
 #include <string.h>
 
-// Window binding (UniXNU-piano, 2026-11-13: the 27.3 line's second store, docs/k273-line.md): a store made with a binding (kBound,
-// the window's absolute first LBA at bytes 88..95 of the extension) is resumed only by a kernel that opens it at that LBA and asks
-// for it (data-store-lba=N); a kernel asking for a binding keeps every valid store that is not bound to its LBA (Kept, as another
-// seed's), and makes its new stores bound. Without the request nothing changes: old stores, old kernels, byte for byte. A kernel
-// without the binding reads a bound store as an ordinary one of its seed (it ignores the flag).
 namespace persist {
 constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kHeaderBytes = 64;
 constexpr uint32_t kSelfContained = 1;   // extension flag: every seed page is in the window; a clear bit reads as zero
-constexpr uint32_t kBound = 2;           // extension flag: the store belongs to the window at bytes 88..95's LBA
+// extension flag: the store is the whole system disk (the installer writes it, self-contained, against the empty seed of its size).
+// It is used only with that empty seed; any other seed keeps it untouched. An empty seed is used only with such a store: it never
+// makes a new one.
+constexpr uint32_t kSystem = 4;
 
 // zlib's crc32: crc32(b, n, crc32(a, m)) is the CRC of a followed by b.
 inline uint32_t crc32 (const uint8_t *data, size_t bytes, uint32_t prior = 0)
@@ -65,7 +60,7 @@ inline void put32 (uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = 
 inline void put64 (uint8_t *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = uint8_t (v >> (8 * i)); }
 inline uint32_t get32 (const uint8_t *p) { uint32_t v = 0; for (int i = 3; i >= 0; --i) v = (v << 8) | p[i]; return v; }
 inline uint64_t get64 (const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return v; }
-// The first 4 bytes of a seed digest as one number: what the console prints as 8 hex digits and data-store-replace=0x... names.
+// The first 4 bytes of a seed digest as one number: what the console prints as 8 hex digits.
 inline uint32_t seedTag (const uint8_t seed[32]) { return uint32_t (seed[0]) << 24 | uint32_t (seed[1]) << 16 | uint32_t (seed[2]) << 8 | seed[3]; }
 
 inline uint64_t bitmapBlocks (uint64_t pages) { return (pages + 8ULL * kBlock - 1) / (8ULL * kBlock); }
@@ -75,9 +70,8 @@ inline uint64_t pageBlock (uint64_t pages, uint64_t index) { return 1 + bitmapBl
 
 // flags 0: a plain version 1 header (bytes 64.. zero), byte for byte what every earlier kernel wrote.
 inline void encodeHeader (uint8_t block[kBlock], uint64_t pages, const uint8_t seed[32], uint64_t generation, uint32_t flags = 0,
-                          uint64_t flattened = 0, uint64_t boundLba = 0)
+                          uint64_t flattened = 0)
 {
-  if (boundLba) flags |= kBound;
   memset (block, 0, kBlock);
   memcpy (block, "SHNGDATA", 8);
   put32 (block + 8, 1);
@@ -91,12 +85,11 @@ inline void encodeHeader (uint8_t block[kBlock], uint64_t pages, const uint8_t s
   memcpy (block + 64, "SHNGEXT1", 8);
   put32 (block + 72, flags);
   put64 (block + 80, flattened);
-  if (flags & kBound) put64 (block + 88, boundLba);
   put32 (block + 124, extensionCrc (block));
 }
 
 struct HeaderInfo {
-  uint64_t pages = 0, generation = 0, flattened = 0, boundLba = 0;   // boundLba: 0 unless flags has kBound
+  uint64_t pages = 0, generation = 0, flattened = 0;
   uint32_t flags = 0;              // 0 unless the extension is present and intact
   uint8_t seed[32] = {};
 };
@@ -110,11 +103,9 @@ inline int parseHeader (const uint8_t block[kBlock], HeaderInfo *info)
   memcpy (info->seed, block + 24, 32);
   info->flags = 0;
   info->flattened = 0;
-  info->boundLba = 0;
   if (!memcmp (block + 64, "SHNGEXT1", 8) && get32 (block + 124) == extensionCrc (block)) {
     info->flags = get32 (block + 72);
     info->flattened = get64 (block + 80);
-    if (info->flags & kBound) info->boundLba = get64 (block + 88);
   }
   return 0;
 }
@@ -132,9 +123,10 @@ inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8
   return 0;
 }
 
-// Resumed: a valid store (this seed's, or self-contained). Fresh: initialised now (blank, damaged, or replaced on request).
+// Resumed: a valid store (this seed's, or self-contained). Fresh: initialised now (blank or damaged).
 // Blank: read-only open of a window that is not a valid store. Kept: another seed's store, left untouched (the caller runs volatile).
-enum class Open { Resumed, Fresh, Blank, Failed, Kept };
+// Missing: the seed is a system disk's empty seed and the window holds no system store for it; nothing was written.
+enum class Open { Resumed, Fresh, Blank, Failed, Kept, Missing };
 
 struct Overlay {
   uint64_t pages = 0, generation = 0, present = 0, flattened = 0;
@@ -145,10 +137,8 @@ struct Overlay {
   uint32_t flags = 0;              // the header's extension flags
   bool selfContained = false;      // a clear bit reads as zero, not as the seed's page
   bool sameSeed = false;           // the header names this seed (and size)
-  bool replaced = false;           // Fresh because a valid store of another seed (or this one) was replaced on request
   uint8_t storeSeed[32] = {};      // the seed digest in the header (zero when there is no valid header)
-  uint64_t boundLba = 0;           // the window LBA the store is bound to (kBound), 0 when unbound
-  bool boundElsewhere = false;     // open(bindLba): a valid store not bound to bindLba, kept as another seed's
+  bool system = false;             // the header names a system disk (kSystem)
 
   bool has (uint64_t i) const { return (__atomic_load_n (&bitmap[i >> 3], __ATOMIC_ACQUIRE) >> (i & 7)) & 1; }
 
@@ -194,17 +184,15 @@ struct Overlay {
   }
 
   // `ro`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise a blank or damaged window is
-  // initialised: bitmap first, header last, so a tear leaves no valid header. Another seed's valid store is Kept unless `discard`
-  // (start over whatever the store holds: sheng-data-reset) or `replace` asks for it: 1 replaces any other seed's store, any other
-  // nonzero value only the store whose seedTag it is (data-store-replace=0x<8 hex>).
-  // `bindLba` (data-store-lba): this window's LBA; a valid store bound elsewhere or not bound is Kept (as header 3), a new store is
-  // bound to it. 0: no binding asked for, every store as before.
-  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false,
-                                  uint32_t replace = 0, uint64_t bindLba = 0)
+  // initialised: bitmap first, header last, so a tear leaves no valid header. Another seed's valid store is Kept.
+  // `systemSeed`: the seed is the empty seed of a system disk. Then only a self-contained system store (kSystem) made for this seed is
+  // Resumed; another valid store is Kept and a blank or damaged window is Missing, nothing written. A system store opened with any
+  // other seed is Kept.
+  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool systemSeed = false)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
     if (dirtyBitmap && pageCount) memset (dirtyBitmap, 0, dirtyBitmapBytes (pageCount));
-    flags = 0; flattened = 0; selfContained = sameSeed = replaced = boundElsewhere = false; generation = 0; boundLba = 0;
+    flags = 0; flattened = 0; selfContained = sameSeed = system = false; generation = 0;
     memset (storeSeed, 0, sizeof storeSeed);
     uint64_t bb = bitmapBlocks (pages);
     uint8_t block[kBlock];
@@ -218,16 +206,16 @@ struct Overlay {
       memcpy (storeSeed, info.seed, 32);
       sameSeed = info.pages == pages && !memcmp (info.seed, seed, 32);
       header = checkHeader (block, pages, seed, nullptr);
-      boundLba = info.boundLba;
-      if (bindLba && boundLba != bindLba) {   // another window's store (or one made without a binding): never used here
-        boundElsewhere = true;
-        header = 3;
-      }
+      system = flags & kSystem;
+      if (system && !(systemSeed && sameSeed && (flags & kSelfContained))) header = 3;
+      else if (!system && systemSeed) header = 3;
       selfContained = header == 0 && (flags & kSelfContained);
     }
-    const bool replaceIt = replace == 1 || (replace && replace == seedTag (storeSeed));
-    const bool startOver = !ro && header != 1 && header != 2 && (discard || (header == 3 && replaceIt));
-    if (header == 0 && !startOver) {
+    if (systemSeed && (header == 1 || header == 2)) {
+      memset (bitmap, 0, bb * kBlock);
+      return Open::Missing;
+    }
+    if (header == 0) {
       for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
       // Bits past the last page must be clear, or the loader would read blocks outside the window.
       for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
@@ -235,7 +223,7 @@ struct Overlay {
       active = true;
       return Open::Resumed;
     }
-    if (header == 3 && !startOver) {
+    if (header == 3) {
       // Another seed's store: never applied, nothing written. Its bitmap is only read to report how many pages it holds (present),
       // so a later boot can show that the store is unchanged; then it is cleared again.
       bool counted = info.pages == pages;
@@ -249,11 +237,10 @@ struct Overlay {
     uint8_t zero[kBlock] = {};
     for (uint64_t b = 0; b < bb; ++b) if (!ops.write (1 + b, 1, zero)) return Open::Failed;
     if (!ops.sync ()) return Open::Failed;
-    generation = (header == 3 || header == 0) ? generation + 1 : 1;
-    replaced = startOver;
-    encodeHeader (block, pages, seed, generation, 0, 0, bindLba);
+    generation = 1;
+    encodeHeader (block, pages, seed, generation);
     if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
-    flags = bindLba ? kBound : 0; flattened = 0; selfContained = false; sameSeed = true; boundLba = bindLba; boundElsewhere = false;
+    flags = 0; flattened = 0; selfContained = false; sameSeed = true;
     memcpy (storeSeed, seed, 32);
     active = true;
     return Open::Fresh;
@@ -353,45 +340,6 @@ struct Overlay {
     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
     if (!ops.write (pageBlock (pages, index), count, data)) return false;
     return publishRange (ops, index, count);
-  }
-  template <class Ops> bool writePage (Ops &ops, uint64_t index, const void *page) { return writeRun (ops, index, 1, page); }
-
-  // data-store-flatten: makes this seed's store self-contained. Every page the seed holds (seed.find(i) non-null: its nonzero pages)
-  // whose bit is clear is written into the window with its bit, in runs of up to stagePages through writeRun (pages, then the bitmap
-  // blocks that gained bits, each run durable before the next), so the disk reads the same at every point of the pass. When every
-  // seed page is present the header is rewritten with kSelfContained, last; its first 64 bytes are the ones already on the medium.
-  // A cut anywhere leaves a valid store of this seed with more pages present; the next flatten skips them and finishes.
-  // `stage`: stagePages (at least 2) * kBlock bytes, also used for the header blocks.
-  // Returns 1 done (the store is self-contained, *written pages written now), 0 nothing to do (not this seed's store, read-only, or
-  // already self-contained: *written 0), -1 a store error (stop writing; the store stays valid for this seed).
-  template <class Ops, class Seed> int flatten (Ops &ops, const Seed &seed, uint8_t *stage, uint32_t stagePages, uint64_t *written)
-  {
-    *written = 0;
-    if (readOnly || !active || !sameSeed || selfContained || stagePages < 2) return 0;
-    for (uint64_t i = 0; i < pages;) {
-      if (has (i) || !seed.find (i)) { ++i; continue; }
-      uint32_t n = 0;
-      while (n < stagePages && i + n < pages && !has (i + n)) {
-        const uint8_t *page = seed.find (i + n);
-        if (!page) break;
-        memcpy (stage + (uint64_t) n * kBlock, page, kBlock);
-        ++n;
-      }
-      if (!writeRun (ops, i, n, stage)) return -1;
-      *written += n;
-      i += n;
-    }
-    for (uint64_t i = 0; i < pages; ++i) if (!has (i) && seed.find (i)) return -1;   // never claim what is not there
-    uint8_t *now = stage, *block = stage + kBlock;           // the run buffer (no 8 KiB on the kernel stack)
-    if (!ops.read (0, 1, now)) return -1;
-    encodeHeader (block, pages, storeSeed, generation);
-    if (memcmp (now, block, kHeaderBytes)) return -1;        // the header on the medium is not the one this store was opened with
-    encodeHeader (block, pages, storeSeed, generation, flags | kSelfContained, flattened + *written, boundLba);
-    if (!ops.write (0, 1, block) || !ops.sync ()) return -1;
-    flags |= kSelfContained;
-    flattened += *written;
-    selfContained = true;
-    return 1;
   }
 };
 }  // namespace persist

@@ -32,7 +32,6 @@ constexpr uint8_t kRegStatus1 = 0x06;     // per channel two bits from 2 * chann
 constexpr uint8_t kRegStatus2 = 0x07;     // module faults, bits below
 constexpr uint8_t kRegStatus3 = 0x09;     // per channel: bit 2 * channel = the safety timer expired
 constexpr uint8_t kRegIntRtSts = 0x10;    // real-time interrupt status (read only): fault, ramps
-constexpr uint8_t kRtFault = 0x01;        // LED fault: open / short / vreg not ready (the factory's words)
 constexpr uint8_t kRtRampDownDone = 0x08, kRtRampUpDone = 0x10;
 constexpr uint8_t kRegMitigation = 0x65;  // LMH mitigation (bit 0); the factory sets it only for a flash >= 1 A
 constexpr uint8_t kRegTimer0 = 0x3e;      // + channel: bit 7 enable, bits 6:0 time in 10 ms steps

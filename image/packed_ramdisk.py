@@ -104,16 +104,24 @@ def inspect(path):
 
 
 def data_ranges(stream, logical):
-    """(start, end) of the regions of the file that hold data, skipping holes (a sparse raw image of a large disk is mostly holes)."""
+    """(start, end) of the regions of the file that hold data, skipping holes (a sparse raw image of a large disk is mostly holes).
+    The probes move the stream's descriptor, so each puts its offset back before anything else runs: a buffered reader over the
+    descriptor assumes it is where its last read left it, and a seek into what it read ahead issues no lseek of its own."""
+    import errno
     import os
     fd = stream.fileno()
     position = 0
     while position < logical:
+        here = os.lseek(fd, 0, os.SEEK_CUR)
         try:
             start = os.lseek(fd, position, os.SEEK_DATA)
-        except OSError:
-            return
-        end = min(os.lseek(fd, start, os.SEEK_HOLE), logical)
+            end = min(os.lseek(fd, start, os.SEEK_HOLE), logical)
+        except OSError as error:
+            if error.errno == errno.ENXIO:   # lseek(2): no data at or after the position
+                return
+            raise
+        finally:
+            os.lseek(fd, here, os.SEEK_SET)
         yield start, end
         position = end
 

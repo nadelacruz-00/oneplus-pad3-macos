@@ -202,7 +202,7 @@ index 93122f8..2f693d4 100644
     NativeAdrenoAbiBoCpuMap req = {.handle = bo->darwin_handle};
     NativeAdrenoAbiBoCpuMapReply reply = {};
     kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuMap, &req, sizeof(req), &reply, sizeof(reply));
-@@ -1884,7 +1801,7 @@ darwin_device_init(struct tu_device *dev)
+@@ -1881,7 +1798,7 @@ darwin_device_init(struct tu_device *dev)
     /* This connection may sit in another slot than the probe's, with another GPU window (the probe's slot still going away, another
      * process opening in between): the kernel refuses every BoMap outside the window GetDeviceInfo just gave this connection
      * (BadArgument), so the device's addresses come from that window, not the probe's. The VA heap is seeded at the first allocation. */
@@ -211,7 +211,7 @@ index 93122f8..2f693d4 100644
         (dw.info.va_start != dev->physical_device->va_start || dw.info.va_size != dev->physical_device->va_size)) {
        mesa_loge("NativeAdreno: this device's GPU window is %#llx + %#llx, the enumeration probe's was %#llx + %#llx (another slot); "
                  "the device takes its own", (unsigned long long)dw.info.va_start, (unsigned long long)dw.info.va_size,
-@@ -1893,7 +1810,7 @@ darwin_device_init(struct tu_device *dev)
+@@ -1890,7 +1807,7 @@ darwin_device_init(struct tu_device *dev)
        dev->physical_device->va_size = dw.info.va_size;
     }
     /* The per-object limit follows the window (darwin_object_limit): the device's own connection's, as above. */
@@ -220,7 +220,7 @@ index 93122f8..2f693d4 100644
        mesa_loge("NativeAdreno: this device's per-object limit is %llu MiB, the enumeration probe's was %llu MiB; the device takes its own",
                  (unsigned long long)(darwin_object_limit() >> 20), (unsigned long long)(dev->physical_device->max_bo_size >> 20));
        dev->physical_device->max_bo_size = darwin_object_limit();
-@@ -2139,7 +2056,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2136,7 +2053,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->is_perf_cntr_selectable = false;
     device->has_cached_coherent_memory = !!(info->flags & NativeAdrenoDeviceCachedCoherent);
     device->has_host_import = !!(dw.params.flags & NativeAdrenoParamsHostImport);
@@ -229,7 +229,7 @@ index 93122f8..2f693d4 100644
  
     device->ubwc_config.highest_bank_bit = info->highest_bank_bit;
     device->ubwc_config.bank_swizzle_levels = info->ubwc_swizzle;
-@@ -2156,7 +2073,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2153,7 +2070,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     /* The kernel's largest BO (Query's max_bo_bytes) within this connection's window (darwin_object_limit): maxMemoryAllocationSize,
      * maxBufferSize and the images' maxResourceSize. */

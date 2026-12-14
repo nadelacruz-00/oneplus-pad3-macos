@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# The metal2vulkan translator at the commit the builder's configs/env.lock.json pins takes these patches in this
+# The metal2vulkan translator pinned in pins/metal2vulkan.lock.toml takes these patches in this
 # order (tools/build-support/metal.py); each names its origin.
 main-optimizations-on-development-46e7cc96.patch
 rate-map-buffer-reflection.patch
@@ -14,3 +14,8 @@ metal-runtime-worker-start.patch
 metal-scheduled-on-submit.patch
 metal-failed-cb-runtime.patch
 metal-submit-batch-bookkeeping.patch
+texture-barrier-is-a-render-target-barrier.patch
+indirect-argument-buffer-layout.patch
+tighten-partial-pass-render-area.patch
+simdgroup-matrix-shuffle-xor.patch
+host-in-place-tile-store-bounds.patch

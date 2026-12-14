@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Sm8750Video: the hardware facts of SM8750's video core (SM8750 Iris, VPU 3.5, "qcom,sm8750-iris"), each with its source. Every
-// number here is a fact read from a source, never code: the piano boot DT (out/inputs/piano-boot.dtb, "DT"), the Linux iris driver,
+// number here is a fact read from a source, never code: the piano boot DT (out/inputs/sm8750-boot.dtb, "DT"), the Linux iris driver,
 // SM8750 clock controllers and SCM driver in the Ubuntu piano kernel (unixnu-research/ubuntu-ref/kernel, GPL-2.0, read as the
 // specification only: "iris", "videocc", "gcc", "scm"), the Venus driver of the same tree for the wrapper's version word ("venus",
 // marked inferred), and xiaomipad-8pro-mainline's firmware pin ("pin"). docs/drivers/video.md has the same facts with their state
@@ -101,11 +101,11 @@ constexpr uint32_t kAonVideoCtlNocLpiCtl = 0xe002c, kAonVideoCtlNocLpiStatus = 0
 // entry (iris_platform_vpu3x.c, one for VPU 3.x) the SCM call MP_VIDEO_VAR (service 0x0c, command 0x08: SMC 0x42000c08, the SiP
 // owner and the SMC64 yielding convention of Sm8750Scm's other calls) with the content-protection ranges below; suspend/resume is
 // SET_REMOTE_STATE (service 1, command 0x0a) with (0|1, 0); unload is PAS shutdown(9).
-// Every one of these calls (from level 3; level 1 makes none) holds the kernel-wide secure-call lock (package/include/PianoScmLock.h,
-// docs/scm-lock.md, tag PianoScmTagVideo): around each request through the Sm8750Scm ops, and once from init_image through
-// auth_and_reset and MP_VIDEO_VAR. Sm8750Video.json names PianoA830 (the word's owner) as a library from then on.
+// Every one of these calls (from level 3; level 1 makes none) holds the kernel-wide secure-call lock (package/include/Sm8750ScmLock.h,
+// docs/scm-lock.md, tag Sm8750ScmTagVideo): around each request through the Sm8750Scm ops, and once from init_image through
+// auth_and_reset and MP_VIDEO_VAR. Sm8750Video.json names Sm8750Gpu (the word's owner) as a library from then on.
 constexpr uint32_t kPasId = 9;
-// PAS 1/36 are PianoPower's ADSP images and PAS 13 is PianoA830's GPU ZAP.
+// PAS 1/36 are Sm8750Power's ADSP images and PAS 13 is Sm8750Gpu's GPU ZAP.
 // Keep this guard next to the only video PAS constant so a copy/paste cannot
 // silently start or stop another subsystem.
 static_assert(kPasId == 9 && kPasId != 1 && kPasId != 13 && kPasId != 36, "Sm8750Video must use PAS 9 only");
@@ -124,7 +124,7 @@ constexpr uint32_t kHfiQueueBytes = 1024u * 64u * 16u;
 constexpr uint32_t kHfiCmdInit = 0x01000001, kHfiPropImageVersion = 0x03000001;
 
 // ============================================================================================================================
-// Levels 2-4 of sm8750-video (the ladder's V1-V3, docs/drivers/video.md section 8). The facts the writes take, each with its source.
+// Levels 2-4 of sm8750-video (the ladder's V1-V3). The facts the writes take, each with its source.
 // ============================================================================================================================
 
 // ------------------------------------------------------------------------------------------------- GCC: the video branches (V1)
@@ -197,7 +197,7 @@ constexpr uint32_t kIdleCollapseMs = 1500;                          // AUTOSUSPE
 
 // ------------------------------------------------------------------------------------------------------------- RPMh (V1)
 // The AOP command database (DT aop-cmd-db@81c60000, 0x20000, no-map) and the apps RSC's DRV-2 (DT rsc@16500000 "drv-2" at 0x16520000,
-// tcs-offset 0xd00, tcs-distance 0x2a0, three ACTIVE TCSes first): the same constants as PianoA830's Sm8750Rpmh.h and PianoWifi.
+// tcs-offset 0xd00, tcs-distance 0x2a0, three ACTIVE TCSes first): the same constants as Sm8750Gpu's Sm8750Rpmh.h and Sm8750Wifi.
 constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
 constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
 constexpr uint32_t kRscTcsBlock = 0xd00, kRscTcsStride = 0x2a0;
@@ -214,8 +214,8 @@ constexpr uint32_t kMxcNeed = kVlvlSvs, kMmcxNeed = kVlvlLowSvs;
 constexpr uint32_t kMmcxDisplayFloor = kVlvlNomL1;
 // BCM MM1 (qnm_video_mvp, qns_mem_noc_sf; bcm-voter.c bcm_aggregate_mask: x 0, y enable_mask when any of its nodes has bandwidth):
 // on = commit | valid | y 1, off = commit only (valid 0). The display rides MM0; the path's SH1 (qnm_mnoc_sf, also chm_apps: the
-// CPUs' own traffic, so necessarily on), SH0/MC0/ACV (DDR: PianoA830's host vote or the boot's, both above anything V1-V3 move) and
-// CN0 (cpu-cfg: keepalive) are not voted here (docs/drivers/video.md section 12.1).
+// CPUs' own traffic, so necessarily on), SH0/MC0/ACV (DDR: Sm8750Gpu's host vote or the boot's, both above anything V1-V3 move) and
+// CN0 (cpu-cfg: keepalive) are not voted here.
 constexpr uint32_t kBcmMm1On = 0x60000001, kBcmMm1Off = 0x40000000;
 constexpr uint32_t kDrv2Tag = 0x56494445;                           // "VIDE": Sm8750Video in sm8750_rpmh_drv2_owner
 

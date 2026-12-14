@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // D6 timings for a future IOAV/WindowServer publisher. No allocation or I/O.
 #pragma once
-#include "DpFake.h"
 #include "DpLinkTrain.h"
 
 namespace sm8750dp {
@@ -30,7 +29,9 @@ struct DpExternalModes {
   constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
 };
 
-constexpr uint32_t kDpExternalMaxPixelKhz = 594000;  // CTA UHD at 60 Hz
+// Linux's pixel clock bound (DP_MAX_PIXEL_CLK_KHZ 675000 per clock, two pixels a clock on the SM8750 wide bus) lies
+// above anything 8 bpc RGB fits on HBR3 x4, so the link budget alone admits a mode.
+static_assert(uint64_t(kDpHbr3Khz) * 4 * 8 * kDpTuMaxValidSymbols / (kDpRgb8BitsPerPixel * kDpTuSize) <= 2 * 675000);
 
 // Keep detailed timings (including the base preferred timing) before VICs, in EDID
 // order within each group. Identical rasters, clocks and syncs share an ID.
@@ -44,21 +45,18 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     for (size_t i = 0; i < edid.modeCount; ++i) {
       const EdidMode &mode = edid.modes[i];
       const DpTiming &t = mode.timing;
-      if (unsigned(mode.vic != 0) != source || !mode.rgb || !validFakeRaster(t.hActive, t.vActive) ||
-          t.pixelKhz > kDpExternalMaxPixelKhz)
-        continue;
+      if (unsigned(mode.vic != 0) != source || !mode.rgb) continue;
       DpMsaTu stream;
       if (!computeDpMsaTu(t, link, stream)) continue;
 
       const uint32_t pixelHz = t.pixelKhz * 1000;
       const uint32_t framePixels = uint32_t(stream.hTotal) * stream.vTotal;
-      if (pixelHz < uint64_t(framePixels) * kFakeMinRefreshHz || pixelHz > uint64_t(framePixels) * kFakeMaxRefreshHz)
-        continue;
-      const uint32_t refresh = uint32_t(((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels);
+      const uint64_t refresh = ((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels;
+      if (refresh > UINT32_MAX) continue;  // not representable in 16.16
       const DpExternalTiming timing{
         {stream.hTotal, t.hActive, t.hSyncWidth, uint16_t(stream.hStart - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
         {stream.vTotal, t.vActive, t.vSyncWidth, uint16_t(stream.vStart - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
-        pixelHz, refresh,
+        pixelHz, uint32_t(refresh),
       };
       size_t index = 0;
       while (index < table.count && table.modes[index] != timing) ++index;

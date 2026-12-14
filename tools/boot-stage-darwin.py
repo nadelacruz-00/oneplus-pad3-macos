@@ -126,6 +126,7 @@ def main():
                  "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
         shutil.copyfile(bm_src / name, bm_dir / name)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", bm_dir / "Checkpoint.h")
+    shutil.copyfile(repo / "boot/darwin/Handoff.h", bm_dir / "Handoff.h")
     (bm_dir / "BoardPartition.h").write_text(
         '/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n#define UFS_ESP_NAME L"' + args.esp_name + '"\n')
     # The launcher's error page uses the EDK II text console font of the pinned tree, without its console driver.

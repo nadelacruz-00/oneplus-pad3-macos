@@ -3,7 +3,7 @@
 #include "HostTrace.h"
 #include <cassert>
 #include <cstring>
-using namespace pianousbhost::trace;
+using namespace sm8750usbhost::trace;
 
 namespace {
 uint8_t gSdam[kBytes];
@@ -140,7 +140,7 @@ int main()
     assert(!strcmp(loan, "loan 2: 1 loan begun +0.0 s"));
   }
   {   // Every report line fits the log's 255 characters with the driver's prefix: all steps, both bits, the widest fields.
-    static_assert(sizeof "PianoUsbHost: " - 1 + kLineMax == 254, "the log's line (LogLine.h kMaxLine)");
+    static_assert(sizeof "Sm8750UsbHost: " - 1 + kLineMax == 254, "the log's line (LogLine.h kMaxLine)");
     uint8_t records[kPonReportBytes];
     memset(records, 0xab, sizeof records);
     const uint8_t times[] = {0, 99, 255}, flagBytes[] = {0, 0xff, 0xfb};

@@ -31,7 +31,7 @@ def main():
     template = GFX / 'template/NativeAdrenoMetal.bundle/Contents'
     (template / 'MacOS').mkdir(parents=True, exist_ok=True)
     # Matches the bundle metadata of the pinned macOS-DroidVM build-metal-plugin.sh.
-    info = dict(CFBundleIdentifier='org.droidvm.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal',
+    info = dict(CFBundleIdentifier='org.erhai.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal',
                 CFBundlePackageType='BNDL', CFBundleVersion='1', CFBundleShortVersionString='1',
                 NSPrincipalClass='NativeAdrenoMetalDevice', CFBundleSupportedPlatforms=['MacOSX'],
                 LSMinimumSystemVersion='14.0')

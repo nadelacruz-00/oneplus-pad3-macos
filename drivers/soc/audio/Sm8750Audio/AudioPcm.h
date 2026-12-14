@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* The PCM transport under the macOS devices (Sm8750AudioDevice.cpp): one period at a time, interleaved S16 at 48 kHz.
+ * running() is called with the engine thread stopped; play() and capture() from that thread only. */
+#ifndef SM8750_AUDIO_PCM_H
+#define SM8750_AUDIO_PCM_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct Sm8750OutputSink {
+    void *context;
+    void (*ready)(void *context, uint64_t anchor_host_time);
+    void (*stopped)(void *context, int failed);
+    uint32_t (*pull)(void *context, int16_t *stereo, uint32_t frames, uint64_t host_time);
+} Sm8750OutputSink;
+
+typedef struct Sm8750PcmTransport {
+    const char *name;
+    void *context;
+    uint32_t output_latency;     /* frames past the transport (the DSP's queue, the TDM), added to the published output latency */
+    uint32_t input_latency;
+    void (*running)(void *context, int output, int input);
+    /* Takes up to frames stereo frames; returns how many it took. */
+    uint32_t (*play)(void *context, const int16_t *stereo, uint32_t frames);
+    /* Gives up to frames mono frames; returns how many it gave (the engine fills the rest with silence). */
+    uint32_t (*capture)(void *context, int16_t *mono, uint32_t frames);
+    /* The kernel's master volume (0..100 percent, -1: unchanged) and mute (0, 1; -1: unchanged); may be null (no such control). */
+    void (*control)(void *context, int volume_percent, int mute);
+    /* Independent digital input level/mute, applied after FIFO read and before
+     * delivery to the mapped HAL ring. Does not change VA gain or clocks. */
+    void (*input_control)(void *context, int level_percent, int mute);
+    /* Optional single-clock output consumer driven by hardware/DSP period completions; null keeps the host timer loop. */
+    void (*bind_output)(void *context, const Sm8750OutputSink *sink);
+} Sm8750PcmTransport;
+
+/* ErhaiAudio.cpp: the DSP transport. */
+const Sm8750PcmTransport *sm8750_pcm_dsp(void);
+/* 0 not tried, 1 transport set, 2 family loaded, 3 classes linked, 4 published; negative: failed there. */
+int sm8750_audio_devices_stage(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

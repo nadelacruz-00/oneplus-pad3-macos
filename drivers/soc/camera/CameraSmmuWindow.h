@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// package/PianoWifi/WifiSmmuWindow.h of this repository (sha256 0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5),
+// package/Sm8750Wifi/WifiSmmuWindow.h of this repository (sha256 0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5),
 // with the namespace changed to sm8750camera, WifiHw.h replaced by CameraHw.h (and the window's two constants it took from there,
-// below), and these lines added: PianoWifi is not modified. Sm8750Camera level 3 maps its frame buffer with it for stream 0x1c00 when
+// below), and these lines added: Sm8750Wifi is not modified. Sm8750Camera level 3 maps its frame buffer with it for stream 0x1c00 when
 // the boot chain left the stream no route (CameraSmmu.h decides). The original's comment follows; "level 4/5", "the chip" and "the
-// firmware's regions" are PianoWifi's.
+// firmware's regions" are Sm8750Wifi's.
 // Translating context bank with a bounded 32-bit DMA window and 2 MiB blocks.
 #pragma once
 #include <stdint.h>
@@ -27,8 +27,8 @@ constexpr uint32_t kCbSctlr = 0x000, kCbTcr2 = 0x010, kCbTtbr0Lo = 0x020, kCbTtb
                    kCbContextIdr = 0x034, kCbMair0 = 0x038, kCbMair1 = 0x03c, kCbFsr = 0x058, kCbTlbiAll = 0x618,
                    kCbTlbSync = 0x7f0, kCbTlbStatus = 0x7f4;
 // SCTLR: M translation on, TRE, AFE, CFRE to record context faults, CFCFG clear to terminate them. With faults polled, keep CFIE
-// and HUPCF clear. piano's SMMU keeps
-// ASIDPNE at 0 (wifi-l5ib, 2026-11-12: wrote 0x1027, read 0x27): the ASID namespace is then shared between banks, so the window's
+// and HUPCF clear. The SMMU keeps
+// ASIDPNE at 0 (0x1027 written reads back 0x27): the ASID namespace is then shared between banks, so the window's
 // ASID is its own bank number (as Linux's arm-smmu gives each stage-1 bank), and ASIDPNE is optional on readback.
 constexpr uint32_t kSctlrM = 1u << 0;
 constexpr uint32_t kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7, kSctlrHupcf = 1u << 8;

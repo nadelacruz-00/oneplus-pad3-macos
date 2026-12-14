@@ -4,14 +4,14 @@
 #include <map>
 #include <vector>
 
-using namespace pianodpu;
+using namespace sm8750dpu;
 
-namespace pianodpu {
+namespace sm8750dpu {
 namespace smmu {
 bool managedPage(uint64_t) { return true; }
 uint64_t dramEnd() { return 0xc00000000ull; }
 } // namespace smmu
-} // namespace pianodpu
+} // namespace sm8750dpu
 
 struct Hw {
     std::map<uint64_t, uint32_t> registers;
@@ -39,17 +39,17 @@ static unsigned failures;
 
 int main()
 {
-    PianoDpuFlipRequest request{};
+    Sm8750DpuFlipRequest request{};
     request.size = sizeof request;
-    request.version = kPianoDpuFlipVersion;
+    request.version = kSm8750DpuFlipVersion;
     request.format = flip::kFourccBgra;
     request.width = uint64_t(1) << 62;  // width * 4 must not wrap and validate a short row
     request.height = request.sourceWidth = request.sourceHeight = 1;
     request.rowBytes = 64;
-    CHECK(flip::checkSurface(request).result == kPianoDpuFlipStride);
-    CHECK(!pianoDpuFlipResultFits(16));
-    CHECK(!pianoDpuFlipResultFits(offsetof(PianoDpuFlipRequest, result)));
-    CHECK(pianoDpuFlipResultFits(offsetof(PianoDpuFlipRequest, result) + sizeof(uint32_t)));
+    CHECK(flip::checkSurface(request).result == kSm8750DpuFlipStride);
+    CHECK(!sm8750DpuFlipResultFits(16));
+    CHECK(!sm8750DpuFlipResultFits(offsetof(Sm8750DpuFlipRequest, result)));
+    CHECK(sm8750DpuFlipResultFits(offsetof(Sm8750DpuFlipRequest, result) + sizeof(uint32_t)));
 
     Hw hw;
     flip::Flipper<Hw> flipper(hw);

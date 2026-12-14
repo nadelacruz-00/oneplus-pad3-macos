@@ -3,7 +3,7 @@
 //   python3 drivers/soc/thermal/board-header.py boards/erhai/board.toml OUT/ErhaiThermalConnectors.h
 //   c++ -std=c++17 -Wall -Wextra -Werror -I drivers/soc/thermal -I OUT -I NATIVE/package/include drivers/soc/thermal/tests/channels.cpp -o OUT/channels
 //   OUT/channels
-// NATIVE is the pinned native source (pins/kernel.lock.toml, origin "native"), for PianoSpmi.h.
+// NATIVE is the pinned native source (pins/kernel.lock.toml, origin "native"), for Sm8750Spmi.h.
 // The command bytes are those of adc5_gen3_configure() and the temperatures those of
 // qcom_adc5_gen4_scale_hw_calib_therm() and qcom_vadc_map_voltage_temp() (linux-sm8750
 // 923afcd8b90b809a1a2925408b03434fe92df3ce, drivers/iio/adc/qcom-spmi-adc5-gen3.c, qcom-vadc-common.c).
@@ -49,6 +49,7 @@ int main()
   const uint8_t found[kConfigBytes] = {0, 0, 0, 0xc3, 0, 0, 0};
   struct { const ChannelDesc &c; uint8_t bytes[kConfigBytes]; } expect[] = {
     {xo, {0x00, 0x80, 0x01, 0xdb, 0x80, 0x44, 0x02}},             // PMK8550 xo-therm, decimation 1360, settle 200 us
+    {skin, {0x01, 0x80, 0x01, 0xdb, 0x80, 0x44, 0x02}},           // PM8550 (SID 1) skin-therm, as xo-therm
     {connectors[0], {0x07, 0x80, 0x01, 0xd7, 0x80, 0x47, 0x02}},  // PMIH0108 (SID 7) channel 0x47, decimation 340
     {connectors[1], {0x07, 0x80, 0x01, 0xd7, 0x80, 0x4c, 0x02}},  // PMIH0108 (SID 7) channel 0x4c, decimation 340
   };

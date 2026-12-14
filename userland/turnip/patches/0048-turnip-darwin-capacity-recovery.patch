@@ -669,7 +669,7 @@ index 2bef446..ccc0737 100644
     }
  
     uint32_t gem_handle = (uint32_t)reply.handle;
-@@ -2608,10 +2840,19 @@ darwin_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
+@@ -2605,10 +2837,19 @@ darwin_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
     out_vma->flags = flags;
     out_vma->msm.size = size;
     out_vma->msm.backs_lazy_bo = false;

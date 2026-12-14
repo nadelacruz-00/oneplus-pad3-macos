@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:37:00 +0800
+Subject: [PATCH] arm64: keep the SoCCP gate open once its image has parked
+
+After a CX collapse the SoCCP's D-state register reads 0x1, which is
+neither D0, D1 nor D3, and the gate read it as "not parked": every
+suspend after the first held the SoCCP's path vote and the boot
+chain's bus votes, and CX never collapsed again in that boot.
+
+Those votes are held for the early image the bootloader leaves
+running, which has no bus vote of its own. The image Sm8750Power loads
+replaces it; once that image has read D3 at a suspend's entry, the
+early image is gone for this boot, whatever the register reads after
+a collapse. Linux drops its boot vote once, the same way
+(qcom_pas_boot_vote_release returns at once when no vote is left), and
+keeps collapsing CX on every later suspend. Latch the gate open. The
+suspend line names the suspend at which the image parked, and a line
+after each wake gives the register's reading then.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 32c58b8..498e5b8 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -218,6 +218,7 @@ static volatile uint8_t *sm8750_gcc_disp_ahb;
+ static volatile uint8_t *sm8750_dispcc_gate;
+ static volatile uint8_t *sm8750_disp_rsc;
+ static volatile uint32_t *sm8750_soccp_dstate_reg;   /* TCSR SoCCP D-state (SM8750_SOCCP_DSTATE_PA) */
++static uint32_t sm8750_soccp_parked_at;              /* the suspend whose entry first read D3, 0 before */
+ static uint32_t sm8750_rpmh_ncpt = SM8750_RPMH_MAX_NCPT;
+ static struct sm8750_rpmh_cache sm8750_rpmh_cache;
+ static uint32_t sm8750_rpmh_init_state; /* 0: uninit, 1: initing, 2: ready */
+@@ -577,12 +578,19 @@ sm8750_soccp_gate_entry(uint32_t n)
+ 		    sm8750_soccp_dstate_name(dstate), dstate, sm8750_rpmh_cache.soccp_parked ? "votes withdrawn" : "votes held");
+ 		return;
+ 	}
+-	(void)sm8750_rpmh_soccp_gate(&sm8750_rpmh_cache, dstate);
++	if (sm8750_rpmh_soccp_gate(&sm8750_rpmh_cache, dstate)) {
++		sm8750_soccp_parked_at = n;
++	}
+ 	const bool parked = sm8750_rpmh_cache.soccp_parked;
+ 	sm8750_rpmh_lock_release(istate);
+-	printf("sm8750-sleep: suspend %u: SoCCP %s (TCSR %#x): %s\n", n, sm8750_soccp_dstate_name(dstate), dstate, parked ?
+-	    "votes withdrawn: the boot chain's bus votes are 0 asleep (back at the wake), no SoCCP path vote" :
+-	    "votes held: the SoCCP's path vote and the boot chain's bus votes stand asleep, so CX stays up this sleep");
++	if (parked) {
++		printf("sm8750-sleep: suspend %u: SoCCP %s (TCSR %#x): votes withdrawn (its image parked in D3 at suspend %u): the boot "
++		    "chain's bus votes are 0 asleep (back at the wake), no SoCCP path vote\n", n, sm8750_soccp_dstate_name(dstate), dstate,
++		    sm8750_soccp_parked_at);
++	} else {
++		printf("sm8750-sleep: suspend %u: SoCCP %s (TCSR %#x): votes held: the SoCCP's path vote and the boot chain's bus votes "
++		    "stand asleep, so CX stays up this sleep\n", n, sm8750_soccp_dstate_name(dstate), dstate);
++	}
+ }
+ 
+ void
+@@ -3018,6 +3026,8 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		    sm8750_sleep_last_spurious, sm8750_sleep_last_ipcc, sm8750_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
+ 	}
+ 	sm8750_rpmh_log("wake", n);
++	const uint32_t soccp = sm8750_soccp_dstate();
++	printf("sm8750-sleep: suspend %u wake: SoCCP %s (TCSR %#x)\n", n, sm8750_soccp_dstate_name(soccp), soccp);
+ 	sm8750_rpmh_log_tcs_snap(n);
+ 	if (stuck != 0) {
+ 		panic("sm8750-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
+diff --git a/osfmk/arm64/sm8750_rpmh.h b/osfmk/arm64/sm8750_rpmh.h
+index 1b6b8d6..e812a37 100644
+--- a/osfmk/arm64/sm8750_rpmh.h
++++ b/osfmk/arm64/sm8750_rpmh.h
+@@ -202,8 +202,8 @@ struct sm8750_rpmh_cache {
+ 	uint32_t                      name_count;
+ 	bool                          dirty;
+ 	bool                          adsp_handover_done;
+-	/* The SoCCP read D3 at this suspend's entry (sm8750_rpmh_soccp_gate). Until it does, the sleep set holds the SoCCP's
+-	 * path vote and leaves the boot chain's bus votes standing (sm8750_rpmh_entry_sleep_val). */
++	/* The SoCCP has read D3 at a suspend's entry (sm8750_rpmh_soccp_gate); it stays set. Until then, the sleep set holds the
++	 * SoCCP's path vote and leaves the boot chain's bus votes standing (sm8750_rpmh_entry_sleep_val). */
+ 	bool                          soccp_parked;
+ };
+ 
+@@ -1801,18 +1801,20 @@ sm8750_rpmh_proxy_word(const struct sm8750_rpmh_cache *c, uint32_t addr, uint32_t
+ }
+ 
+ /*
+- * The gate, read at every suspend's entry as Linux's pm prepare reads it before each flush: with the SoCCP in D3 the boot
+- * chain's bus votes leave the sleep set (0 asleep, the word again at the wake) and the SoCCP's path vote goes; otherwise
+- * both hold through this sleep, which keeps its path to DDR (and CX) up. Returns true when the sets change.
++ * The gate, read at every suspend's entry as Linux's pm prepare reads it before each flush (qcom_pas_boot_vote_release):
++ * until the SoCCP reads D3, its path vote and the boot chain's bus votes hold through the sleep. They hold for the early
++ * image the bootloader left running, which has no bus vote of its own; the image Sm8750Power loads replaces it, and once
++ * that image has parked in D3 the early one is gone for this boot. So the gate opens once and stays open, as Linux drops
++ * its boot vote once: after a CX collapse the register reads 0x1, which no longer says anything about the early image.
++ * Returns true when the sets change.
+  */
+ static inline bool
+ sm8750_rpmh_soccp_gate(struct sm8750_rpmh_cache *c, uint32_t dstate)
+ {
+-	const bool parked = sm8750_soccp_parked(dstate);
+-	if (c->soccp_parked == parked) {
++	if (c->soccp_parked || !sm8750_soccp_parked(dstate)) {
+ 		return false;
+ 	}
+-	c->soccp_parked = parked;
++	c->soccp_parked = true;
+ 	c->dirty = true;
+ 	return true;
+ }

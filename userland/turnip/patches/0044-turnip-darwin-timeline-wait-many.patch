@@ -26,7 +26,7 @@ index 5208715..d49629e 100644
  };
  static struct darwin_retire_state *darwin_stats_state;   /* for tu_darwin_bo_cache_stats */
  
-@@ -1867,6 +1879,297 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
+@@ -1864,6 +1876,297 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
     return darwin_sync_wait(device, s, abs_timeout_ns);
  }
  
@@ -324,7 +324,7 @@ index 5208715..d49629e 100644
  static VkResult
  vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
                           const struct vk_sync_wait *waits,
-@@ -1877,17 +2180,31 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -1874,17 +2177,31 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
     if (wait_flags & VK_SYNC_WAIT_PENDING)
        return VK_SUCCESS;
  
@@ -362,7 +362,7 @@ index 5208715..d49629e 100644
              return VK_TIMEOUT;
           usleep(200);
        }
-@@ -2043,8 +2360,11 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -2040,8 +2357,11 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     for (uint32_t i = 0; i < signal_count; i++) {
        struct vk_darwin_sync *s = container_of(signals[i].sync, struct vk_darwin_sync, vk);
        s->fence = fence;
@@ -375,7 +375,7 @@ index 5208715..d49629e 100644
  
     if (u_trace_submission_data)
        u_trace_submission_data->gpu_ts_offset = 0;
-@@ -2097,6 +2417,13 @@ darwin_device_init(struct tu_device *dev)
+@@ -2094,6 +2414,13 @@ darwin_device_init(struct tu_device *dev)
        dw_put_connection();
        return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
     }
@@ -389,7 +389,7 @@ index 5208715..d49629e 100644
     dev->darwin_retire = retire;
     darwin_stats_state = retire;
     darwin_watch_memory_pressure();
-@@ -2166,6 +2493,14 @@ darwin_device_finish(struct tu_device *dev)
+@@ -2163,6 +2490,14 @@ darwin_device_finish(struct tu_device *dev)
  {
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     if (retire) {   /* 0009: before the connection closes (the handler calls the kernel) */
@@ -404,7 +404,7 @@ index 5208715..d49629e 100644
        darwin_trim_stop(retire);
        if (retire->trim_queue)
           dispatch_release(retire->trim_queue);
-@@ -2359,6 +2694,11 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2356,6 +2691,11 @@ tu_knl_darwin_load(struct tu_instance *instance)
        info->macrotile_mode ? FDL_MACROTILE_8_CHANNEL : FDL_MACROTILE_4_CHANNEL;
  
     device->timeline_type = vk_sync_timeline_get_type(&vk_darwin_sync_type);

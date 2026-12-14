@@ -13,7 +13,7 @@
 | 12 GB + 512 GB / 256 GB | 支持 |
 | 8 GB + 256 GB | 暂不支持 |
 
-内存与存储容量处理：构建安装包时读取这台平板自己的内存布局，安装器写盘前再核对一次。存储支持 256 GB 与 512 GB UFS（构建与安装可使用 `--disk-gib 256|512`、`--disk-sectors` 及 `--android-gib` / `--linux-gib` 自定义分区大小）；12 GB 与 16 GB 内存已支持，8 GB 内存版本暂不支持。海外版 OnePlus Pad 3 型号不同，暂不支持。
+内存与存储容量处理：构建安装包时读取这台平板自己的内存布局，安装器写盘前再核对一次。存储支持 256 GB 与 512 GB UFS（构建与安装可使用 `--disk-gib 256|512`、`--disk-sectors` 及 `--android-gib` / `--linux-gib` 自定义分区大小）；12 GB 与 16 GB 内存已支持，8 GB 内存版本暂不支持。刷了海外版 OxygenOS 的 OPD2413（项目号 24976）也能装；海外版 OnePlus Pad 3 原机没有实测。
 
 Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都会被拒绝。请不要在别的设备上运行它。
 
@@ -27,7 +27,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 ## 为什么要自己构建，不提供下载
 
-构建产物（`BOOT.BIN`、内核集合、系统卷、安装包）不能分发：
+构建产物（`BOOT.BIN`、内核集合、系统盘、安装包）不能分发：
 
 - 它们含 Apple 的文件。macOS 的系统文件、SDK 和内核调试套件都由你在本地从 Apple 获取，受 Apple 的软件许可协议约束；本仓库不包含、也不分发 Apple 的文件，是否符合 Apple 的许可由你自己确认。
 - 它们把许可互不兼容的代码链在了一起。几个取自 Linux 的驱动是 GPL-2.0-only，编进内核集合后和 APSL-2.0 的 XNU、Apple 自己的内核扩展链接在一起，这样的组合不能再分发；具体文件列在 [NOTICE](../NOTICE)。
@@ -37,7 +37,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 ## 能用 App Store 和 iCloud 吗
 
-目前还不能。Apple 账户、iCloud 和 App Store 正在开发；在那之前，应用请从开发者官网下载 Apple 芯片（arm64）版本安装。FileVault 暂不支持。
+可以。Apple 账户、App Store 与基础 iCloud 服务（系统推送、日历、查找、iCloud 云盘等）自 0.9.1 起均已可用。由于平板没有 Apple 安全芯片，依赖安全芯片的 iCloud 高级数据保护与 FileVault 磁盘加密暂不支持。
 
 系统在线更新也用不了：系统是在你的电脑上按固定的 macOS 版本组装的。本项目适配新的 macOS 版本后，需要重新安装才能换版本；[升级](INSTALL.md#升级)只更新本项目自己的组件。
 
@@ -65,16 +65,18 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 不能用：
 
-- Apple 账户、iCloud、App Store（开发中，见[上文](#能用-app-store-和-icloud-吗)）；
+- 依赖 Apple 安全芯片的 iCloud 高级数据保护（基础 iCloud 服务可用，见[上文](#能用-app-store-和-icloud-吗)）；
 - 系统在线更新；
 - FileVault 磁盘加密；
 - x86 应用。
 
 已知限制：
 
+- 睡眠时只能用电源键唤醒，系统安排的定时唤醒暂不生效。
+- 接入部分 USB-C 扩展坞或有线键鼠可能触发硬件复位（#13）。
 - 暂不支持 8 GB 内存版本（12 GB / 16 GB 内存搭配 256 GB 或 512 GB 存储均可使用 `--disk-gib` 与 `--android-gib` / `--linux-gib` 规划分区）。
 
-计划中的，按大致先后排列，不承诺具体版本：深度待机；外接显示器、给手写笔充电。
+计划中的，按大致先后排列，不承诺具体版本：定时唤醒；外接显示器、给手写笔充电。
 
 ## 装完和原生 macOS 有哪些设置不同
 
@@ -87,7 +89,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 | 自动登录 `erhai`，管理员 | 开 | 同上 |
 | 账户的 SecureToken | 不启用 | 平板没有 Apple 的安全芯片，启用后改不了密码 |
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
-| 后台服务 watchdogd、PerfPowerServices、AppSSODaemon、cryptexd、msrpc.* | 关闭 | 这台平板上没有它们要用的硬件或服务，开着只会反复报错 |
+| 后台服务 watchdogd、PerfPowerServices、AppSSODaemon、msrpc.* | 关闭 | 这台平板上没有它们要用的硬件或服务，开着只会反复报错 |
 
 壁纸、屏幕保护程序、唤醒时要不要密码和 Spotlight 都和原生一样。安全方面的不同见[安全说明](../SECURITY.md)。
 

@@ -239,7 +239,7 @@ inline const char *coreVerdict(CoreState s)
 // ARM SMMUv2 (MMU-500): SMR valid 31, mask 30:16, id 14:0; S2CR type 17:16 (0 translate through bank 7:0, 1 bypass, 2 fault);
 // CBAR (GR1 +4b) type 17:16; CBA2R (GR1 0x800 +4b) bit 0 VA64; a bank's page: SCTLR +0 (M bit 0), TCR2 +0x10, TTBR0 +0x20,
 // TCR +0x30, MAIR0 +0x38, FSR +0x58. IDR0 bit 14 CTTW (coherent table walks), 7:0 groups; IDR1 7:0 banks, 30:28 pages - 1 (log2).
-// Read as PianoDpu's survey reads the same SMMU (DpuSurvey.h), for the video streams.
+// Read as Sm8750Dpu's survey reads the same SMMU (DpuSurvey.h), for the video streams.
 struct SmmuBank {
   uint32_t cbar = 0, cba2r = 0, sctlr = 0, tcr2 = 0, ttbr0lo = 0, ttbr0hi = 0, tcr = 0, mair0 = 0, fsr = 0;
   bool read = false;

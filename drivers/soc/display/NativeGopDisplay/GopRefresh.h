@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The fixed refresh contract of NativeGopDisplay (boot-arg native-gop-display-120=1; docs/drivers/native-gop-display.md "120 Hz"):
-// the numbers the driver gives macOS 27.3 for one rate, so that every interface WindowServer reads tells the same rate.
+// The fixed refresh contract of NativeGopDisplay: the numbers the driver gives macOS 27.3 for the panel's one rate, so that every
+// interface WindowServer reads tells the same rate.
 //   - the timing element (TimingElements, raw +56 = Hz << 16): QuartzCore's mode refresh, CGDisplayModeGetRefreshRate;
 //   - IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 vtable slot 423): the family's own one returns 1/60 s whatever the
 //     mode (min interval 0x04444444 in 32.32 seconds, max the same or 1/24 s); its setDisplayRefreshProperties() publishes what the
@@ -64,19 +64,14 @@ struct VblDecision {
     bool darkStopped = false;
 };
 
-// Decide whether VBL ticks come from PianoDpu's INTF1 vsync interrupt or fall back to the software timer.
-// When hwIrqLive is true on the internal panel, the software timer never runs; otherwise
+// Decide whether VBL ticks come from Sm8750Dpu's INTF1 vsync interrupt or fall back to the software timer.
+// When hwIrqLive is true, the software timer never runs; otherwise
 // the existing idle/dark software timer rules apply while preserving active VSync clients or held timed swaps.
-constexpr VblDecision chooseVblSource(bool hwIrqLive, bool panelOff, bool external, bool plugged,
-                                      bool idleStop, bool darkStop, unsigned refreshLeft, bool unfinished,
+constexpr VblDecision chooseVblSource(bool hwIrqLive, bool panelOff, bool idleStop, bool darkStop, unsigned refreshLeft, bool unfinished,
                                       bool waiting, bool queued, bool recentActivity,
                                       bool vsyncClients = false, bool timedHeld = false)
 {
     VblDecision d;
-    if (external && !plugged && !queued) {
-        d.source = VblSource::Stopped;
-        return d;
-    }
     if (panelOff) {
         if (darkStop && !refreshLeft && !unfinished && !waiting && !queued) {
             d.source = VblSource::Stopped;
@@ -84,7 +79,7 @@ constexpr VblDecision chooseVblSource(bool hwIrqLive, bool panelOff, bool extern
             return d;
         }
     }
-    if (hwIrqLive && !external && !panelOff) {
+    if (hwIrqLive && !panelOff) {
         d.keepHwVsync = queued || waiting || refreshLeft != 0 || unfinished || recentActivity || vsyncClients || timedHeld;
         d.source = d.keepHwVsync ? VblSource::HardwareVsync : VblSource::Stopped;
         d.idleStopped = !d.keepHwVsync;

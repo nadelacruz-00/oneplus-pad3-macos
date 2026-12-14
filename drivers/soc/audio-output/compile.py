@@ -8,7 +8,7 @@ import tomllib
 repo = Path('/project')
 local = repo / 'drivers/soc/audio-output'
 work = Path('/build/audio')
-source = repo / 'drivers/soc/audio/PianoAudio'
+source = repo / 'drivers/soc/audio/Sm8750Audio'
 stage = work / 'output-frontend'
 stage.mkdir(exist_ok=True)
 channels = tomllib.loads((repo/'boards/erhai/board.toml').read_text())['audio']['capture']['channels']
@@ -19,5 +19,5 @@ if channels != 2:
     + str(channels) + '; }\n')
 drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiAudioOutput',
-    [local / 'ErhaiAudioOutput.cpp', source / 'PianoAudioDevice.cpp'],
+    [local / 'ErhaiAudioOutput.cpp', source / 'Sm8750AudioDevice.cpp'],
     [stage, repo / 'drivers/soc/audio', source, drivers['INCLUDE']], descriptor=local / 'ErhaiAudioOutput.json')

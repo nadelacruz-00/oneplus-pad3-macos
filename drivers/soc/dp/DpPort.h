@@ -1,11 +1,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Dp D2: the DSP's USB-C port notifications (PMIC GLINK owner 0x800c, opcode 0x16) as ErhaiPower hands them over
-// (PianoAdspContract.h, piano_port_events): the decoder, the pin-assignment table, the link budget and the per-port HPD state machine
-// whose transitions the kext logs (attach, detach, DisplayPort entry and exit, pin assignment, orientation, HPD up/down, IRQ_HPD).
-// Portable, no I/O and no allocation (host tests in tests/dp_host.cpp). Nothing here sends anything: the acknowledgement after every
-// notification is PianoPower's (PianoMca.c), and the switch, PHY and controller writes a plug would need are levels >= 2 (docs
-// section 6); the "plan" below only names them for the log. Facts: DpHw.h (glink, fsa, qmp, DT).
+// The DSP's USB-C port notifications (PMIC GLINK owner 0x800c, opcode 0x16): decoder, pin assignments, link budget and the
+// per-port HPD state. No I/O; the power driver acknowledges each notification. Register facts: DpHw.h.
 #pragma once
 #include <stdint.h>
 #include "DpHw.h"
@@ -72,7 +68,6 @@ inline const char *muxName(uint8_t m)
     default: return "unknown";
   }
 }
-inline const char *svidName(uint16_t s) { return s == kSvidDp ? "DisplayPort" : s == kSvidTbt ? "Thunderbolt" : s == 0 ? "none" : "other"; }
 
 // ------------------------------------------------------------------------------------------------- the pin assignments
 // Lanes and USB per pin (VESA DP Alt Mode; what msm and fsa4480 do with each): C and E carry DP on all four lanes (no USB 3: USB 2
@@ -116,7 +111,7 @@ struct StdMode {
 // The modes the log names (4K60 CVT-RB 533.25 MHz as displayport.md section 4.3; 4K30 and 1080p60 CTA-861; 1440p60 CVT-RB).
 constexpr StdMode kStdModes[] = {{"3840x2160@60", 533250}, {"2560x1440@60", 241500}, {"3840x2160@30", 297000}, {"1920x1080@60", 148500}};
 constexpr unsigned kStdModeCount = sizeof kStdModes / sizeof kStdModes[0];
-// The standard modes that fit at 8 bpc RGB (24 bpp) on LANES at RATE (default piano's HBR2 cap): bit i = kStdModes[i].
+// The standard modes that fit at 8 bpc RGB (24 bpp) on LANES at RATE (default the board's HBR3): bit i = kStdModes[i].
 inline unsigned fittingModes(unsigned lanes, unsigned rateMbps = kRateMaxMbps)
 {
   unsigned bits = 0;
@@ -196,12 +191,12 @@ inline PortStep portStep(PortState &s, const PortEvent &e)
 }
 
 // ------------------------------------------------------------------------------------------- what a plug would program
-// For the log only (nothing is written at level 1): the WCD9390-USBSS words, the QMP mode, the lanes and what they carry at HBR2.
+// Published only, nothing is written: the WCD9390-USBSS words, the QMP mode, the lanes and what they carry.
 struct PlugPlan {
   bool drive = false;          // a supported pin in DP mode
   uint8_t switchEnable = kWcdUsbEnable, switchSelect = kWcdUsbSelect, qmpMode = 1, lanes = 0;
   bool usb3 = true;
-  unsigned modes = 0;          // fittingModes(lanes): the standard modes these lanes carry at HBR2, 8 bpc
+  unsigned modes = 0;          // fittingModes(lanes): the standard modes these lanes carry, 8 bpc
 };
 inline PlugPlan plugPlan(const PortState &s)
 {

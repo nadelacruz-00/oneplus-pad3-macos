@@ -4,7 +4,8 @@
 //! checked conversions; a value it does not know fails the call (never a substitute). Failures leave their reason in a per-thread
 //! string, and no call unwinds into C.
 
-use metal2vulkan::bind::{ArgumentDescriptor, SamplerDescriptor};
+use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentDescriptor, ArgumentType, SamplerDescriptor};
+use metal2vulkan::reflection::{ArrayType, PointerType, StructMember, StructType, TypeDetail};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
@@ -1415,6 +1416,8 @@ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("supportsYCBCRFormats12", 1),
     ("supportsYCBCRPackedFormats12", 1),
     ("supportsSIMDGroup", 1),
+    ("supportsShaderBarycentricCoordinates", 1),
+    ("areBarycentricCoordsSupported", 1),
     ("minimumLinearTextureAlignmentForPixelFormat:", 2),
     ("supportsTextureSampleCount:", 3),
     ("supportsVertexAmplificationCount:", 3),
@@ -1452,24 +1455,20 @@ pub unsafe extern "C" fn nmb_device_answer_selector(index: usize, kind: *mut u32
     selector.as_ptr()
 }
 
-/// The GPU families of the target hardware (iPad7,1, A10X: MTLGPUFamilyApple3 and the families below it), which the target OS was built
-/// against and which `supportsFamily:` answers true even where rows of Apple's tables are not exact here. The OS takes its only working path
-/// through them: Core Image's Metal context needs Apple2 (`CIMetalDeviceIsSupported`), and without it falls back to an OpenGL ES context
-/// this device has none of (iconservicesagent crashed in `CI::GLContext::init`, int-155); QuartzCore splits a frame into command buffers of
-/// 128 draws where Apple3 is false (`MetalContext::flush`). Each waived row stays the runtime's own refusal where it is used, and
-/// `nmb_device_family_waivers` names them for the journal.
-/// True where `NATIVE_METAL_TILE=1` (the boot argument `metal-tile=1`): the private flag `supportsTileShaders` answers yes and
-/// `supportsFamily:` also answers Apple4, the family whose rows are imageblocks and tile shaders, so a client that has a tile
-/// path takes it. Off by default: the runtime runs a tile dispatch as a compute dispatch between two instances of the pass, with
-/// the attachments copied to a scratch image and back, where the GPU's own tile memory cannot be reached; a client's path without
-/// tile shaders draws the same at reduced sizes. What the path costs here is not measured.
-fn tile_shaders_offered() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIVE_METAL_TILE").is_some_and(|value| value == "1"))
-}
-
-const TARGET_FAMILIES: [GpuFamily; 5] =
-    [GpuFamily::Apple1, GpuFamily::Apple2, GpuFamily::Apple3, GpuFamily::Common1, GpuFamily::Common2];
+/// The families `supportsFamily:` answers true for every caller although rows of Apple's tables are not exact here; each such row stays
+/// the runtime's refusal where it is used, and `nmb_device_family_waivers` names them. Core Image's Metal context needs Apple2
+/// (`CIMetalDeviceIsSupported`) and QuartzCore batches 128 draws per command buffer without Apple3 (`MetalContext::flush`). Every
+/// macOS 27 GPU is Mac2, and ANGLE's Metal display (`IsMetalRendererAvailable`) and ES 3.0 and WebKit's WebGPU adapter gate on it; Mac2's
+/// rows past Apple3's share the gaps Apple3 waives but device notifications, which Metal.framework serves for a plugin device.
+const TARGET_FAMILIES: [GpuFamily; 7] = [
+    GpuFamily::Apple1,
+    GpuFamily::Apple2,
+    GpuFamily::Apple3,
+    GpuFamily::Common1,
+    GpuFamily::Common2,
+    GpuFamily::Mac1,
+    GpuFamily::Mac2,
+];
 
 /// The rows of Apple's tables the device does not meet in the target families `supportsFamily:` answers true (`TARGET_FAMILIES`), one
 /// family per line ("Apple2 4: <row> ..."), into `out` (NUL-terminated); the length the whole text needs.
@@ -1543,11 +1542,6 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
         return device.private().count(c).value().ok_or_else(none);
     }
     if let Some(f) = PrivateFlag::ALL.into_iter().find(|f| f.selector() == selector) {
-        // QuartzCore's render context reads `supportsTileShaders` once (its tile downsample and blur paths); the runtime answers no
-        // because it refuses part of Metal's tile shading. `metal-tile=1` answers yes, to measure what the path costs here.
-        if f == PrivateFlag::SupportsTileShaders && tile_shaders_offered() {
-            return Ok(1);
-        }
         return device.private().flag(f).value().map(u64::from).ok_or_else(none);
     }
     let gap = |r: Result<bool, metal2vulkan_runtime::RuntimeGap>| r.map(u64::from).map_err(|g| format!("{selector}: {g:?}"));
@@ -1588,6 +1582,11 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
             let exact = |r: FeatureRow| rows.iter().any(|a| a.row == FamilyRow::Feature(r) && a.state == RowState::Exact);
             (exact(FeatureRow::SimdBarrier) && exact(FeatureRow::SimdPermute)) as u64
         }
+        "supportsShaderBarycentricCoordinates" | "areBarycentricCoordsSupported" => {
+            let rows = d.family_rows(GpuFamily::Apple7);
+            let row = FamilyRow::Feature(FeatureRow::BarycentricCoordinates);
+            rows.iter().any(|a| a.row == row && a.state == RowState::Exact) as u64
+        }
         "supportsYCBCRFormats12" => format_supported(PixelFormat::YCBCR124202P) as u64,
         "supportsYCBCRPackedFormats12" => format_supported(PixelFormat::YCBCR124202PPACKED) as u64,
         "minimumLinearTextureAlignmentForPixelFormat:" => d
@@ -1597,9 +1596,7 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
         "supportsVertexAmplificationCount:" => gap(p.supports_vertex_amplification_count(arg))?,
         "supportsRasterizationRateMapWithLayerCount:" => gap(p.supports_rasterization_rate_map_with_layer_count(arg))?,
         "supportsFamily:" => {
-            (d.supports_family(arg as i64)
-                || TARGET_FAMILIES.iter().any(|f| f.raw() == arg as i64)
-                || (tile_shaders_offered() && GpuFamily::Apple4.raw() == arg as i64)) as u64
+            (d.supports_family(arg as i64) || TARGET_FAMILIES.iter().any(|f| f.raw() == arg as i64)) as u64
         }
         "supportsPrimitiveType:" => p.supports_primitive_type(arg) as u64,
         "supportsTextureWriteRoundingMode:" => p.supports_texture_write_rounding_mode(arg) as u64,
@@ -1938,7 +1935,7 @@ pub extern "C" fn nmb_heap_used_size(heap: *const NmbHeap) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_allocated_size(heap: *const NmbHeap) -> u64 {
-    guard(0, || Ok(get(heap)?.0.bytes()))
+    guard(0, || Ok(get(heap)?.0.peek().map_or(0, |heap| heap.current_allocated_size())))
 }
 
 #[unsafe(no_mangle)]
@@ -2032,6 +2029,8 @@ pub struct NmbTextureDescriptor {
     pub is_drawable: u64,
     pub swizzle: u64,
     pub allow_gpu_optimized_contents: u64,
+    pub parent_relative_level: u64,
+    pub parent_relative_slice: u64,
 }
 
 // Bit 32 distinguishes an explicit all-zero swizzle from an omitted descriptor field.
@@ -2080,6 +2079,7 @@ mod texture_descriptor_tests {
             options: ResourceOptions::private().raw(),
             rotation: 0, framebuffer_only: 0, is_drawable: 0, swizzle: 0,
             allow_gpu_optimized_contents: 0,
+            parent_relative_level: 0, parent_relative_slice: 0,
         };
         assert!(!texture_descriptor(&descriptor).unwrap().allow_gpu_optimized_contents);
         descriptor.allow_gpu_optimized_contents = 1;
@@ -2259,6 +2259,8 @@ pub extern "C" fn nmb_texture_describe(texture: *const NmbTexture, out: *mut Nmb
             is_drawable: u64::from(t.is_drawable()),
             swizzle: swizzle_packed(t.swizzle()),
             allow_gpu_optimized_contents: u64::from(t.allow_gpu_optimized_contents()),
+            parent_relative_level: t.parent_relative_level(),
+            parent_relative_slice: t.parent_relative_slice(),
         };
         Ok(())
     })
@@ -2584,6 +2586,7 @@ pub struct NmbComputePipelineDescriptor {
     pub private_linked_count: u64,
     pub preloaded: *const *mut NmbDynamicLibrary,
     pub preloaded_count: u64,
+    pub required_threads: [u32; 3],
 }
 
 /// A Metal dynamic library (`MTLDynamicLibrary`).
@@ -2677,6 +2680,14 @@ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result
     let kernel = get(d.function)?.0.function_descriptor().with_linked(linked).with_libraries(preloaded_list(d.preloaded, d.preloaded_count)?);
     let mut out = ComputePipelineDescriptor::new(StageSource::Function(kernel));
     out.max_total_threads_per_threadgroup = if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("compute max threads"))?) };
+    if d.required_threads != [0; 3] {
+        // The runtime validates the shape against its limits using a u64 volume.
+        let [width, height, depth] = d.required_threads.map(u64::from);
+        if (width * height).checked_mul(depth).is_none() {
+            return Err("required compute threadgroup volume exceeds the runtime's range".into());
+        }
+        out.required_threads_per_threadgroup = Some(d.required_threads);
+    }
     out.threadgroup_size_is_multiple_of_execution_width = d.multiple_of_execution_width != 0;
     out.support_indirect_command_buffers = d.indirect != 0;
     out.max_call_stack_depth = u32::try_from(d.max_call_stack_depth).map_err(e("compute stack depth"))?;
@@ -2714,6 +2725,24 @@ pub extern "C" fn nmb_compute_pipeline_max_threads(pipeline: *const NmbComputePi
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_compute_pipeline_execution_width(pipeline: *const NmbComputePipeline) -> u64 {
     guard(0, || Ok(get(pipeline)?.0.thread_execution_width() as u64))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_pipeline_static_memory_length(pipeline: *const NmbComputePipeline) -> u64 {
+    guard(0, || Ok(u64::from(get(pipeline)?.0.static_threadgroup_memory_length())))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_pipeline_required_threads(pipeline: *const NmbComputePipeline, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null threadgroup size".into());
+        }
+        let shape = get(pipeline)?.0.required_threads_per_threadgroup();
+        // SAFETY: the header's three writable words.
+        unsafe { std::slice::from_raw_parts_mut(out, 3) }.copy_from_slice(&[shape.width, shape.height, shape.depth]);
+        Ok(true)
+    })
 }
 
 #[repr(C)]
@@ -3012,6 +3041,16 @@ pub extern "C" fn nmb_render_set_threadgroup_memory_length(encoder: *mut NmbEnco
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_pipeline_release(pipeline: *mut NmbRenderPipeline) {
     release(pipeline)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_pipeline_imageblock_sample_length(pipeline: *const NmbRenderPipeline) -> u64 {
+    guard(0, || get(pipeline)?.0.imageblock_sample_length().map_err(e("imageblock sample length")))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_pipeline_imageblock_memory_length(pipeline: *const NmbRenderPipeline, dimensions: *const u64) -> u64 {
+    guard(0, || get(pipeline)?.0.imageblock_memory_length_for_dimensions(size(dimensions)?).map_err(e("imageblock memory length")))
 }
 
 // ---- pipeline reflection ----
@@ -3714,6 +3753,96 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
 /// `MTLArgumentEncoder`: the runtime's encoder, which writes each argument's 8 bytes (a buffer's address plus its offset, any other
 /// object's resource ID) through the argument buffer's mapping at once.
 pub struct NmbArgumentEncoder(ArgumentEncoder);
+
+/// `_MTLIndirectArgumentBufferLayout`: backed directly by `metal2vulkan::bind::ArgumentBufferLayout`.
+pub struct NmbArgumentLayout(std::sync::Arc<ArgumentBufferLayout>);
+const NMB_STRUCT_MEMBER_IS_ARG_BUFFER: u32 = 1 << 0;
+const NMB_STRUCT_MEMBER_ARRAY_OF_ARRAYS: u32 = 1 << 1;
+const NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT: u32 = 1 << 2;
+
+#[repr(C)]
+pub struct NmbStructMember {
+    pub offset: u64, pub stride: u64, pub pointer_alignment: u64,
+    pub nested_members: *const NmbStructMember, pub nested_count: usize,
+    pub data_type: u32, pub argument_index: u32, pub element_type: u32,
+    pub array_length: u32, pub argument_index_stride: u32, pub flags: u32,
+}
+
+unsafe fn build_struct_type(members: *const NmbStructMember, count: usize, depth: u64) -> Result<StructType, String> {
+    if depth >= ArgumentBufferLayout::MAX_NESTING { return Err("struct nesting exceeds layout limit".to_string()); }
+    let slice = if count == 0 { &[][..] } else if members.is_null() { return Err("null struct members with nonzero count".to_string()); }
+        else { unsafe { std::slice::from_raw_parts(members, count) } }; // SAFETY: caller guarantees `count` initialized nodes.
+    let mut out = Vec::with_capacity(slice.len());
+    for m in slice {
+        let dt = raw::<DataType>(m.data_type as u64, "struct member data type")?;
+        let (has_nested, is_arg_buf) = ((m.flags & NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT) != 0, (m.flags & NMB_STRUCT_MEMBER_IS_ARG_BUFFER) != 0);
+        let nested_struct = || -> Result<StructType, String> {
+            if !has_nested { return Err("missing nested struct".to_string()); }
+            unsafe { build_struct_type(m.nested_members, m.nested_count, depth + 1) } // SAFETY: valid when HAS_NESTED_STRUCT is set.
+        };
+        let make_pointer = || -> Result<TypeDetail, String> {
+            let detail = if is_arg_buf && has_nested { TypeDetail::Struct(nested_struct()?) } else { TypeDetail::Plain };
+            Ok(TypeDetail::Pointer(Box::new(PointerType::new(if is_arg_buf { DataType::Struct } else { DataType::None }, BindingAccess::ReadOnly, m.pointer_alignment, 0, is_arg_buf, detail))))
+        };
+        let detail = match dt {
+            DataType::Struct => TypeDetail::Struct(nested_struct()?),
+            DataType::Array => {
+                if (m.flags & NMB_STRUCT_MEMBER_ARRAY_OF_ARRAYS) != 0 { return Err("array of arrays in layout".to_string()); }
+                let elem_dt = raw::<DataType>(m.element_type as u64, "array element data type")?;
+                let elem_detail = match elem_dt { DataType::Struct => TypeDetail::Struct(nested_struct()?), DataType::Pointer => make_pointer()?, _ => TypeDetail::Plain };
+                TypeDetail::Array(Box::new(ArrayType::new(elem_dt, m.array_length, m.stride, m.argument_index_stride, elem_detail)))
+            }
+            DataType::Pointer => make_pointer()?,
+            _ => TypeDetail::Plain,
+        };
+        out.push(StructMember::new(String::new(), m.offset, dt, m.argument_index, detail));
+    }
+    Ok(StructType::new(out))
+}
+
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_max_nesting() -> u64 { ArgumentBufferLayout::MAX_NESTING }
+/// # Safety
+/// `members` holds `count` valid `NmbStructMember` nodes (and any referenced nested arrays).
+#[unsafe(no_mangle)] pub unsafe extern "C" fn nmb_argument_layout_new(members: *const NmbStructMember, count: usize) -> *mut NmbArgumentLayout {
+    guard(std::ptr::null_mut(), || {
+        let st = unsafe { build_struct_type(members, count, 0)? }; // SAFETY: caller contract.
+        Ok(boxed(NmbArgumentLayout(std::sync::Arc::new(ArgumentBufferLayout::from_struct_type(&st).map_err(e("indirect argument buffer layout"))?))))
+    })
+}
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_release(layout: *mut NmbArgumentLayout) { release(layout) }
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_encoded_length(layout: *const NmbArgumentLayout) -> u64 { guard(0, || Ok(get(layout)?.0.encoded_length)) }
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_alignment(layout: *const NmbArgumentLayout) -> u64 { guard(1, || Ok(get(layout)?.0.alignment)) }
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_constant_offset(layout: *const NmbArgumentLayout, index: u32) -> u64 {
+    guard(u64::MAX, || Ok(get(layout)?.0.argument(index).filter(|p| p.ty == ArgumentType::Constant).map_or(u64::MAX, |p| p.offset)))
+}
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_nested(layout: *const NmbArgumentLayout, index: u32) -> *mut NmbArgumentLayout {
+    guard(std::ptr::null_mut(), || Ok(get(layout)?.0.argument(index).filter(|p| p.ty == ArgumentType::Buffer).and_then(|p| p.nested).map_or(std::ptr::null_mut(), |l| boxed(NmbArgumentLayout(l)))))
+}
+fn expected_argument_type(dt: DataType) -> Result<ArgumentType, String> {
+    match dt {
+        DataType::Pointer => Ok(ArgumentType::Buffer), DataType::Texture => Ok(ArgumentType::Texture), DataType::Sampler => Ok(ArgumentType::Sampler),
+        DataType::RenderPipeline => Ok(ArgumentType::RenderPipelineState), DataType::ComputePipeline => Ok(ArgumentType::ComputePipelineState),
+        DataType::IndirectCommandBuffer => Ok(ArgumentType::IndirectCommandBuffer), DataType::DepthStencilState => Ok(ArgumentType::DepthStencilState),
+        DataType::VisibleFunctionTable => Ok(ArgumentType::VisibleFunctionTable), DataType::IntersectionFunctionTable => Ok(ArgumentType::IntersectionFunctionTable),
+        DataType::PrimitiveAccelerationStructure | DataType::InstanceAccelerationStructure => Ok(ArgumentType::AccelerationStructure),
+        _ => Err(format!("not a handle data type: {dt:?}")),
+    }
+}
+/// Read an 8-byte handle word at `index` from `buffer` at `offset` via `.live()` + `read_mapped` without pinning `buffer`.
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_read_word(
+    layout: *const NmbArgumentLayout, index: u32, expected_data_type: u32, buffer: *const NmbBuffer, offset: u64,
+) -> u64 {
+    guard(0, || {
+        let expected = expected_argument_type(raw::<DataType>(expected_data_type as u64, "layout read data type")?)?;
+        let place = get(layout)?.0.argument(index).filter(|p| p.ty == expected).ok_or_else(|| "no matching handle argument".to_string())?;
+        let at = offset.checked_add(place.offset).ok_or_else(|| "offset overflow".to_string())?;
+        let bytes = get(buffer)?.0.live()?.read_mapped::<8>(at).ok_or_else(|| "buffer not mapped or range out of bounds".to_string())?;
+        Ok(u64::from_le_bytes(bytes))
+    })
+}
+#[unsafe(no_mangle)] pub extern "C" fn nmb_layout_argument_encoder(device: *const NmbDevice, layout: *const NmbArgumentLayout) -> *mut NmbArgumentEncoder {
+    guard(std::ptr::null_mut(), || Ok(boxed(NmbArgumentEncoder(get(device)?.0.new_argument_encoder_with_layout(get(layout)?.0.clone()).map_err(e("layout argument encoder"))?))))
+}
 
 /// `newArgumentEncoderWithBufferBinding:` uses the reflected layout, not descriptor repacking.
 #[unsafe(no_mangle)]

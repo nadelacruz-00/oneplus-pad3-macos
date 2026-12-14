@@ -124,8 +124,6 @@ public:
     return count;
   }
 
-  thread_t threadAt(unsigned i) const { return threads[i]; }
-
   IOReturn submit(Device *device, IOMemoryDescriptor *buffer, UInt64 block, UInt64 blocks,
                   const IOStorageCompletion &completion, UInt64 start) {
     if (!lock) return kIOReturnNotReady;

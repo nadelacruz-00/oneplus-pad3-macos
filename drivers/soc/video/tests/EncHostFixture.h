@@ -23,7 +23,6 @@ using thread_continue_t = void (*)(void *, wait_result_t);
 
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnNotFound = -536870160;
-constexpr IOReturn kIOReturnNotPermitted = -536870174;
 constexpr kern_return_t KERN_SUCCESS = 0;
 constexpr int THREAD_UNINT = 0;
 constexpr IOOptionBits kIODirectionOut = 2;
@@ -98,13 +97,6 @@ class IOMemoryDescriptor : public OSObject {
 public:
   void *addr = nullptr;
   uint64_t len = 0;
-  static IOMemoryDescriptor *withAddressRange(uint64_t address, uint64_t length, IOOptionBits, task_t)
-  {
-    auto *d = new IOMemoryDescriptor();
-    d->addr = reinterpret_cast<void *>(uintptr_t(address));
-    d->len = length;
-    return d;
-  }
   uint64_t getLength() const { return len; }
   IOReturn prepare(IOOptionBits = 0) { return kIOReturnSuccess; }
   IOReturn complete(IOOptionBits = 0) { return kIOReturnSuccess; }
@@ -117,44 +109,10 @@ public:
   }
 };
 
-struct IOExternalMethodArguments {
-  uint32_t version = 0, selector = 0;
-  const uint64_t *scalarInput = nullptr;
-  uint32_t scalarInputCount = 0;
-  const void *structureInput = nullptr;
-  uint32_t structureInputSize = 0;
-  void *structureOutput = nullptr;
-  uint32_t structureOutputSize = 0;
-};
-constexpr uint32_t kIOExternalMethodArgumentsCurrentVersion = 2;
-struct IOExternalMethodArgumentsOpaque {};
-
-extern "C" IOReturn enc_host_stub_surface_call(uint32_t selector, const IOExternalMethodArguments *args, uint32_t *outBytes);
-
-struct IOUserClient : OSObject {
-  IOReturn clientClose() { return kIOReturnSuccess; }
-  IOReturn callExternalMethod(uint32_t selector, IOExternalMethodArguments *a)
-  {
-    uint32_t out = a->structureOutputSize;
-    const IOReturn rc = enc_host_stub_surface_call(selector, a, &out);
-    a->structureOutputSize = out;
-    return rc;
-  }
-};
-
-struct IOUserClient2022 : IOUserClient {
-  IOReturn externalMethod(uint32_t selector, IOExternalMethodArgumentsOpaque *opaque)
-  {
-    return callExternalMethod(selector, reinterpret_cast<IOExternalMethodArguments *>(opaque));
-  }
-};
-
+// IOService's matching, as Sm8750VideoVTCallerSurface.h uses it to find IOSurfaceRoot; the test defines
+// IOSurface's members it calls (rootLookupSurface and the accessors).
 struct IOService : OSObject {
   static OSDictionary *nameMatching(const char *) { return new OSDictionary(); }
-  static IOService *waitForMatchingService(OSDictionary *, uint64_t) { return new IOService(); }
-  IOReturn newUserClient(task_t, task_t, uint32_t, OSDictionary *, IOUserClient **out)
-  {
-    *out = new IOUserClient();
-    return kIOReturnSuccess;
-  }
+  static IOService *copyMatchingService(OSDictionary *) { return new IOService(); }
+  const void *metaCast(const char *name) const { return std::strcmp(name, "IOSurfaceRoot") ? nullptr : this; }
 };

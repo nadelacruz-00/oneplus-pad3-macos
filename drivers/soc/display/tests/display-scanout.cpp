@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "PianoPowerContract.h"
+#include "Sm8750PowerContract.h"
 #include "DpuPanel.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <map>
 
-using namespace pianodpu;
+using namespace sm8750dpu;
 
 static unsigned gTestFailures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++gTestFailures; } } while (0)
 
 int main()
 {
-  // 1. PianoPowerContract::displayScanout before and after PianoDpu publication.
-  CHECK(pianopower::displayScanout(nullptr) == pianopower::Scanout::unknown);
+  // 1. Sm8750PowerContract::displayScanout before and after Sm8750Dpu publication.
+  CHECK(sm8750power::displayScanout(nullptr) == sm8750power::Scanout::unknown);
 
   IOService dpu;
-  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::unknown);
+  CHECK(sm8750power::displayScanout(&dpu) == sm8750power::Scanout::unknown);
 
   auto setBool = [&](const char *key, bool val) {
     dpu.setProperty(key, val ? kOSBooleanTrue : kOSBooleanFalse);
@@ -28,36 +28,36 @@ int main()
     s->release();
   };
 
-  // Case A: panel slice disabled (piano-dpu-panel=0), awake scanout -> published true -> running (not unknown).
-  setBool("piano-display-scanout", panel::scanoutActive(false, false, false));
-  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::running);
+  // Case A: panel slice disabled (sm8750-dpu-panel=0), awake scanout -> published true -> running (not unknown).
+  setBool("sm8750-display-scanout", panel::scanoutActive(false, false, false));
+  CHECK(sm8750power::displayScanout(&dpu) == sm8750power::Scanout::running);
 
   // Case B: panel awake with panel slice enabled.
-  setStr("piano-dpu-panel", "awake");
-  setBool("piano-display-scanout", panel::scanoutActive(false, false, false));
-  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::running);
+  setStr("sm8750-dpu-panel", "awake");
+  setBool("sm8750-display-scanout", panel::scanoutActive(false, false, false));
+  CHECK(sm8750power::displayScanout(&dpu) == sm8750power::Scanout::running);
 
   // Case C: display off -> panel asleep and timing engines stopped -> GPU must read Scanout::stopped.
-  setStr("piano-dpu-panel", "asleep");
-  setBool("piano-display-scanout", panel::scanoutActive(true, true, false));
-  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::stopped);
+  setStr("sm8750-dpu-panel", "asleep");
+  setBool("sm8750-display-scanout", panel::scanoutActive(true, true, false));
+  CHECK(sm8750power::displayScanout(&dpu) == sm8750power::Scanout::stopped);
 
-  // Case D: panel in DCS sleep while timing engines remain running (piano-dpu-panel-engines=0) -> running.
-  setBool("piano-display-scanout", panel::scanoutActive(true, false, false));
-  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::running);
+  // Case D: panel in DCS sleep while timing engines remain running (sm8750-dpu-panel-engines=0) -> running.
+  setBool("sm8750-display-scanout", panel::scanoutActive(true, false, false));
+  CHECK(sm8750power::displayScanout(&dpu) == sm8750power::Scanout::running);
 
   // Case E: panel wake/sleep fault (unsafe) -> treated as running.
-  setStr("piano-dpu-panel", "fault");
-  setBool("piano-display-scanout", panel::scanoutActive(true, true, true));
-  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::running);
+  setStr("sm8750-dpu-panel", "fault");
+  setBool("sm8750-display-scanout", panel::scanoutActive(true, true, true));
+  CHECK(sm8750power::displayScanout(&dpu) == sm8750power::Scanout::running);
 
   // Case F: s2idle scanout stop with panel slice disabled -> Scanout::stopped.
-  setBool("piano-display-scanout", panel::scanoutActive(false, false, false, true, false));
-  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::stopped);
+  setBool("sm8750-display-scanout", panel::scanoutActive(false, false, false, true, false));
+  CHECK(sm8750power::displayScanout(&dpu) == sm8750power::Scanout::stopped);
 
   // Case G: external display active overrides internal panel/s2idle stop -> Scanout::running.
-  setBool("piano-display-scanout", panel::scanoutActive(true, true, false, true, true));
-  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::running);
+  setBool("sm8750-display-scanout", panel::scanoutActive(true, true, false, true, true));
+  CHECK(sm8750power::displayScanout(&dpu) == sm8750power::Scanout::running);
 
   // 2. Gated MMIO reads in panel::readSleepStatus and bounded log formatting.
   struct Hw {

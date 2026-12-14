@@ -6,8 +6,8 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread_call.h>
-#include "PianoAdsp.h"
-extern "C" void piano_adsp_wake_drain(void);
+#include "Sm8750Adsp.h"
+extern "C" void sm8750_adsp_wake_drain(void);
 
 namespace {
 constexpr char property[]="ErhaiChargerServiceState";
@@ -26,7 +26,7 @@ bool publish(){
     OSDictionary *d=OSDictionary::withCapacity(5);
     bool ok=d && d->setObject("Ready",domainState==0x1fffffffu?kOSBooleanTrue:kOSBooleanFalse) &&
         number(d,"DomainState",domainState,32) && number(d,"StateSequence",sequence,32) &&
-        number(d,"ChargerGeneration",domainGeneration,32) && number(d,"UptimeMS",piano_adsp_now_ms(),64) &&
+        number(d,"ChargerGeneration",domainGeneration,32) && number(d,"UptimeMS",sm8750_adsp_now_ms(),64) &&
         owner->setProperty(property,d);
     if(d)d->release();
     if(!ok)owner->removeProperty(property);
@@ -63,13 +63,13 @@ public:
         if(!publish()){owner=nullptr;thread_call_free(notify);notify=nullptr;return false;}
         retain();
         setProperty("IOPlatformWakeAction", 80000u, 32);
-        piano_adsp_start();
+        sm8750_adsp_start();
         registerService();
         return true;
     }
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override {
         if (name && name->isEqualTo("IOPlatformWakeAction")) {
-            piano_adsp_wake_drain();
+            sm8750_adsp_wake_drain();
             return kIOReturnSuccess;
         }
         return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);

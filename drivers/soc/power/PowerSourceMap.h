@@ -8,15 +8,15 @@ inline int64_t divRoundSigned(int64_t num, int64_t den) {
     return num >= 0 ? (num + den / 2) / den : (num - den / 2) / den;
 }
 
-inline AdapterKind classifyAdapter(const PbmState &b, const PianoChargeContract &c,
+inline AdapterKind classifyAdapter(const PbmState &b, const Sm8750ChargeContract &c,
                                    const ChargeView &view, uint64_t now, bool contractKnown) {
     if (view.path == PathPump) return AdapterKind::Supervooc;
     if (view.path == PathPps) return AdapterKind::UsbPdPps;
     if (view.path == PathFixed9) return AdapterKind::UsbPd;
     if (view.path == PathQc9) return AdapterKind::QuickCharge;
     if (view.svooc) return AdapterKind::Supervooc;
-    if (contractKnown) return c.protocol == PIANO_CONTRACT_PPS ? AdapterKind::UsbPdPps : AdapterKind::UsbPd;
-    if (piano_contract_status_fresh(&c, now) && c.connected && c.sink && c.pd) return AdapterKind::UsbPd;
+    if (contractKnown) return c.protocol == SM8750_CONTRACT_PPS ? AdapterKind::UsbPdPps : AdapterKind::UsbPd;
+    if (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink && c.pd) return AdapterKind::UsbPd;
     // USB property 7 (USB_ADAP_TYPE) is authoritative on this firmware (ChargeFacts.h);
     // USB property 11 (USB_REAL_TYPE) also reports HVDCP 0x80..0x82; property 6 is fallback.
     const uint32_t adap = pagani_bm_has(&b, PbmUsbAdapter) ? uint32_t(b.value[PbmUsbAdapter]) : 0;
@@ -48,7 +48,7 @@ inline const char *adapterDescription(AdapterKind k) {
     }
 }
 
-inline PowerValues mapPower(const PbmState &b, const PianoChargeContract &c, const ChargeView &view, uint64_t now) {
+inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, const ChargeView &view, uint64_t now) {
     const int32_t *v = b.value;
     PowerValues p = {};
     p.percent = (int64_t(v[PbmCapacity]) + 50) / 100;
@@ -64,7 +64,9 @@ inline PowerValues mapPower(const PbmState &b, const PianoChargeContract &c, con
         (-int64_t(v[PbmCurrent]) > 0 && (view.supervised || view.pump || v[PbmStatus] == 1)));
     p.toEmpty = p.amperageMa < 0 ? firmwareMinutes(pagani_bm_has(&b, PbmTimeToEmpty), v[PbmTimeToEmpty]) : 65535;
     p.toFull = p.charging ? firmwareMinutes(pagani_bm_has(&b, PbmTimeToFull), v[PbmTimeToFull]) : 65535;
-    p.contractKnown = p.online && piano_contract_fresh(&c, now);
+    p.hasCycleCount = pagani_bm_has(&b, PbmCycles) && v[PbmCycles] >= 0;
+    p.cycleCount = p.hasCycleCount ? uint32_t(v[PbmCycles]) : 0;
+    p.contractKnown = p.online && sm8750_contract_fresh(&c, now);
     if (p.online) {
         p.adapterKind = classifyAdapter(b, c, view, now, p.contractKnown);
         p.description = adapterDescription(p.adapterKind);

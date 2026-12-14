@@ -65,7 +65,6 @@ static native::Layout makeLinearLayout(uint32_t w, uint32_t h, uint32_t codedW, 
 static vt::Surface makeMatchingSurface(const native::Layout &l, uint64_t p0Off = 0, uint64_t size = 0)
 {
   vt::Surface s;
-  s.base = 0x100000000ull;
   s.id = 0x1234;
   s.format = l.format;
   s.planes = 2;

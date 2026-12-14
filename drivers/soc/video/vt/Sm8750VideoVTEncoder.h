@@ -1373,8 +1373,7 @@ inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uin
   const uint64_t srcRowBytes = uint64_t(width) * (surf10 ? 2u : 1u);
   return fmtOk && width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
          width <= session::EncGeometry::kMaxWidth && height <= session::EncGeometry::kMaxHeight &&
-         !((width | height) & 1) && s.base && s.size && s.size <= vtcontract::kMaxSurfaceBytes &&
-         s.base <= UINT64_MAX - s.size && s.planes == 2 &&
+         !((width | height) & 1) && s.size && s.size <= vtcontract::kMaxSurfaceBytes && s.planes == 2 &&
          s.plane[0].width == width && s.plane[0].height == height &&
          s.plane[1].width == width / 2 && s.plane[1].height == height / 2 &&
          !s.plane[0].nonlinear && !s.plane[1].nonlinear &&

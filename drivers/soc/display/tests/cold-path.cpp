@@ -16,8 +16,8 @@
 #include <string>
 #include <vector>
 
-using namespace pianodpu;
-using namespace pianodpu::cold;
+using namespace sm8750dpu;
+using namespace sm8750dpu::cold;
 
 static unsigned gChecks, gFailures;
 #define CHECK(cond)                                                                                              \
@@ -44,6 +44,7 @@ struct Model {
   uint64_t now = 0;
   bool mmcx = true, vddioOn = true;
   bool failDsiPll = false, failVbif = false, failDcs = false;
+  uint32_t slaveAtStart[4] = {};   // the slave's OUTDIV_RATE, CLK_CFG0, CLK_CFG1 DSICLK_SEL, PERF_OPTIMIZE as the master PLL starts
   std::vector<std::string> violations;
   std::vector<Bytes> dcs[2];
   std::vector<uint32_t> fifo[2];
@@ -140,6 +141,11 @@ struct Model {
       const uint64_t p = kDsiPhy[l];
       if (pa == p + kPhyRefgen) reg[p + kPhyStatus] = v & 1u;
       if (pa == p + kPhyPllCntrl && !l) {
+        if (v & 1u) {
+          const uint32_t at[4] = {get(kDsiPll[1] + 0x154), get(kDsiPhy[1] + kPhyClkCfg0), get(kDsiPhy[1] + kPhyClkCfg1) & 3u,
+                                  get(kDsiPll[1] + 0x260)};
+          std::copy(at, at + 4, slaveAtStart);
+        }
         const bool lock = (v & 1u) && !failDsiPll && get(kDsiPll[0] + kPllSystemMuxes) == kPllBiasOn && (get(p + kPhyCtrl0) & 0x20u);
         reg[kDsiPll[0] + kPllStatusOne] = (get(kDsiPll[0] + kPllStatusOne) & ~1u) | (lock ? 1u : 0u);
       }
@@ -242,6 +248,7 @@ struct Model {
   }
   void powerOnHosts()
   {
+    for (uint64_t pll : kDsiPll) reg[pll + 0x260] = 0x23;   // PERF_OPTIMIZE as the tablet reads it back
     for (unsigned l = 0; l < 2; ++l) {
       reg[kDsi[l] + slices::kDsiTpgCtrl] = kTpgPowerOn;
       for (const BootWord &w : kBootWords)
@@ -383,6 +390,15 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
   return b;
 }
 
+// What a link rebuild gives the slave instead of the boot chain's words: dsi_pll_v7_2_program_slave's, from the master's.
+static void slaveAsLinux(Boot &b)
+{
+  b.words[kDsiPll[1] + 0x154] = kPll0.at(0x154);
+  b.words[kDsiPll[1] + 0x260] = kPll0.at(0x260);
+  b.words[kDsiPhy[1] + kPhyClkCfg0] = (kPhy0.at(kPhyClkCfg0) & 0xf0u) | 1u;
+  b.words[kDsiPhy[1] + kPhyClkCfg1] = (b.words[kDsiPhy[1] + kPhyClkCfg1] & ~3u) | (kPhy0.at(kPhyClkCfg1) & 3u);
+}
+
 static unsigned differences(const Model &m, const Boot &b, bool print)
 {
   unsigned n = 0;
@@ -441,7 +457,8 @@ static void guard()
 static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
 {
   Model m;
-  const Boot b = boot(m, ahbCfg);
+  Boot b = boot(m, ahbCfg);
+  if (depth >= kLink) slaveAsLinux(b);
   const bool pll1 = ahbCfg != kAhbOnXo;
   Snapshot s;
   const char *why = "";
@@ -504,6 +521,31 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   noViolations(m);
 }
 
+// dsi_pll_vco_prepare with a bonded slave: both biases, then dsi_pll_v7_2_program_slave (the slave's OUTDIV_RATE from the master's,
+// CLK_CFG0 the master's pixel divider with bit divider 1, CLK_CFG1's DSICLK_SEL from the master's, PERF_OPTIMIZE as the master's),
+// then the master PLL started. The slave's own words, kept or lost with the GDSC, are not what it gets back.
+static void slavePll()
+{
+  for (unsigned depth : {kLink, kMdssDepth}) {
+    Model m;
+    boot(m);
+    m.reg[kDsiPll[0] + 0x154] = 0x01;
+    m.reg[kDsiPhy[1] + kPhyClkCfg0] = 0x52;
+    m.reg[kDsiPll[1] + 0x260] = 0x24;
+    Snapshot s;
+    const char *why = "";
+    CHECK(capture(m, depth, s, &why));
+    CHECK(powerOff(m, s).ok);
+    if (depth >= kMdssDepth) m.collapseMmcx();
+    CHECK(powerOn(m, s, depth).ok);
+    const uint32_t want[4] = {0x01, 0x31, 0x01, 0x22};
+    for (unsigned k = 0; k < 4; ++k) CHECK(m.slaveAtStart[k] == want[k]);
+    CHECK(m.get(kDsiPll[1] + 0x154) == 0x01 && m.get(kDsiPhy[1] + kPhyClkCfg0) == 0x31 && m.get(kDsiPhy[1] + kPhyClkCfg1) == 0x35 &&
+          m.get(kDsiPll[1] + 0x260) == 0x22);
+    noViolations(m);
+  }
+}
+
 // A DSI PLL that does not lock: the rebuild stops there, with no access to the hosts behind their never-started clocks.
 static void pllFails()
 {
@@ -525,7 +567,8 @@ static void pllFails()
 static void offFailsUndo()
 {
   Model m;
-  const Boot b = boot(m);
+  Boot b = boot(m);
+  slaveAsLinux(b);
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, kMdssDepth, s, &why));
@@ -623,6 +666,7 @@ int main()
   guard();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kMdssDepth, kAhbOnPll1);
+  slavePll();
   pllFails();
   offFailsUndo();
   dcsFailsUndo();

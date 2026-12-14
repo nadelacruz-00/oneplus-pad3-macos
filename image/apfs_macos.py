@@ -2,18 +2,14 @@
 """Native macOS APFS volume assembly and Mach-O inventory without QEMU/KVM.
 
 Uses macOS's own raw disk image attachment (hdiutil), APFS formatter (newfs_apfs),
-native kernel APFS mount (mount_apfs) and checker (fsck_apfs). Operations that
-create root-owned APFS trees or read 0700 root:wheel template/dslocal paths
-escalate only this helper via sudo so root:wheel ownership, user uid/gid (501:20)
-and permissions are preserved on the target APFS volumes.
+native kernel APFS mount (mount_apfs) and checker (fsck_apfs). A Mac host builds
+and scans only the project image; the system disk is built and scanned on Linux.
+Writing the project image's root-owned tree and scanning a mounted volume escalate
+only this helper via sudo, so ownership and permissions are preserved.
 """
 import argparse
-import base64
 from contextlib import contextmanager
 import errno
-import filecmp
-import fnmatch
-import json
 import os
 from pathlib import Path
 import plistlib
@@ -33,21 +29,6 @@ APFS_VOLUME_HINT = '41504653-0000-11AA-AA11-00306543ECAC'
 LAYOUT = tomllib.loads((HERE / 'system-macos.toml').read_text())
 APFS = LAYOUT['apfs']
 ARCHIVE = LAYOUT['archive']
-SYSTEM = LAYOUT['system']
-DATA_TEMPLATE_PATHS = (
-    'private/var',
-    'private/etc',
-    'Library',
-    'Users',
-    'Applications',
-    'Volumes',
-    'cores',
-    'opt',
-    'pkg',
-    'usr/local',
-    'System/Library/Caches',
-    'System/Volumes/Hardware',
-)
 
 
 def _run(command, **options):
@@ -131,17 +112,12 @@ def _mount_workspace(prefix):
 
 
 @contextmanager
-def attach_raw(image, *, readonly=True, section=None):
-    """Attach a raw APFS image (or byte window) without auto-mounting; yield (raw_dev, container_dev, vol_dev)."""
+def attach_raw(image, *, readonly=True):
+    """Attach a raw APFS image without auto-mounting; yield (raw_dev, container_dev, vol_dev)."""
     cmd = ['hdiutil', 'attach', '-plist', '-imagekey', 'diskimage-class=CRawDiskImage',
            '-nomount', '-noverify']
     if readonly:
         cmd.append('-readonly')
-    if section is not None:
-        offset, size = section
-        if offset % 512 or size % 512:
-            raise ValueError(f'Section must be 512-byte aligned: offset={offset}, size={size}')
-        cmd += ['-section', f'{offset // 512},{size // 512}']
     cmd.append(str(image))
     info = plistlib.loads(subprocess.check_output(cmd))
     entities = info.get('system-entities', [])
@@ -157,7 +133,7 @@ def attach_raw(image, *, readonly=True, section=None):
 
 
 @contextmanager
-def mount_apfs_image(image, mountpoint, *, readonly=True, section=None):
+def mount_apfs_image(image, mountpoint, *, readonly=True):
     """Attach and mount a raw APFS image at mountpoint, detaching cleanly on exit."""
     mountpoint = Path(mountpoint)
     mountpoint.mkdir()
@@ -167,7 +143,7 @@ def mount_apfs_image(image, mountpoint, *, readonly=True, section=None):
             raise RuntimeError(f'{mountpoint}: volume is still mounted')
         mountpoint.rmdir()
 
-    with _cleanup(remove_mountpoint), attach_raw(image, readonly=readonly, section=section) as (_, _, vol_dev):
+    with _cleanup(remove_mountpoint), attach_raw(image, readonly=readonly) as (_, _, vol_dev):
         if not vol_dev:
             raise RuntimeError(f'{image}: no APFS volume synthesized by hdiutil')
         opts = APFS['read_mount'] if readonly else APFS['write_mount']
@@ -211,57 +187,6 @@ def check_volume(disk):
         _run(['fsck_apfs', '-n', '-l', cont_dev])
 
 
-def _copy_members(source, rel, excludes, recursive):
-    """Select the same members for bsdtar and for native flag restoration."""
-    if any(fnmatch.fnmatchcase(rel.as_posix(), pattern) for pattern in excludes):
-        return
-    info = (source / rel).lstat()
-    yield rel, info.st_flags & ARCHIVE['flags_mask']
-    if recursive and stat.S_ISDIR(info.st_mode):
-        for child in (source / rel).iterdir():
-            yield from _copy_members(source, rel / child.name, excludes, recursive)
-
-
-def _restore_flags(path, required):
-    mask = ARCHIVE['flags_mask']
-    actual = path.lstat().st_flags
-    if actual & mask == required:
-        return
-    try:
-        os.chflags(path, (actual & ~mask) | required, follow_symlinks=False)
-    except OSError as exc:
-        raise RuntimeError(f'{path}: cannot set required APFS flags {required:#x}: {exc}') from exc
-    actual = path.lstat().st_flags & mask
-    if actual != required:
-        raise RuntimeError(f'{path}: APFS flags {actual:#x}, expected {required:#x}')
-
-
-def _copy_tar(src_root, dst_root, target, *, excludes=(), rename_to=None, recursive=True):
-    """Copy file contents and metadata, then apply and verify the APFS archive mask."""
-    dst_root.mkdir(parents=True, exist_ok=True)
-    members = list(_copy_members(src_root, Path(target), excludes, recursive))
-    src_cmd = ['tar', '-C', src_root, *ARCHIVE['metadata'], '--no-recursion']
-    if rename_to:
-        # Only the stock mount executable is renamed, before its protection bits are restored.
-        src_cmd += ['-s', f',^{target}$,{rename_to},']
-    dst_cmd = ['tar', '-C', dst_root, *ARCHIVE['metadata'], '-xf', '-']
-    with tempfile.TemporaryFile() as names:
-        for rel, _ in members:
-            names.write(os.fsencode(rel) + b'\0')
-        names.seek(0)
-        with subprocess.Popen([*src_cmd, '-cf', '-', '--null', '-T', '-'], stdin=names,
-                              stdout=subprocess.PIPE) as archive:
-            try:
-                _run(dst_cmd, stdin=archive.stdout)
-            finally:
-                archive.stdout.close()
-            if archive.wait():
-                raise RuntimeError(f'tar copy failed: {src_root} -> {dst_root}')
-    # Apply children before parents, including the directory entry of a non-recursive copy.
-    for rel, flags in reversed(members):
-        _restore_flags(dst_root / (rename_to or rel), flags)
-
-
 def _extract_overlay(overlay_tar, dst_root):
     # build_volumes.overlay emits recipe modes and owners, with no source inode flags.
     _run(['tar', '-C', dst_root, *ARCHIVE['metadata'], '-xf', overlay_tar])
@@ -294,138 +219,6 @@ def _verify_overlay(overlay_tar, mounted_root):
                     raise RuntimeError(f'verify: owner mismatch at {rel}: {st.st_uid}:{st.st_gid} != {member.uid}:{member.gid}')
 
 
-def _read_original_settings(os_image):
-    """Read stock macOS template preference files from the pinned OS image (must run as root for 0700 dslocal)."""
-    sys.path.insert(0, str(HERE))
-    import seed_settings as seed
-    sources = (seed.STAFF, seed.ADMIN, seed.LOGIN, seed.DISABLED, seed.SETUP)
-    result = {}
-    with _mount_workspace(prefix='erhai-prefs-') as tmp:
-        with mount_apfs_image(os_image, Path(tmp) / 'os', readonly=True) as mnt:
-            template = mnt / 'System/Library/Templates/Data'
-            for rel in sources:
-                p = template / rel
-                if p.is_file():
-                    result[rel] = p.read_bytes()
-            for account in (template / seed.USERS).rglob('*.plist'):
-                if account.is_file() and not account.is_symlink():
-                    result[str(account.relative_to(template))] = account.read_bytes()
-            tpl_dir = template / seed.TEMPLATE
-            if tpl_dir.is_dir():
-                for child in sorted(tpl_dir.iterdir()):
-                    global_plist = child / seed.GLOBAL
-                    if global_plist.is_file():
-                        result[str(global_plist.relative_to(template))] = global_plist.read_bytes()
-    missing = [rel for rel in (seed.ADMIN, seed.STAFF) if rel not in result]
-    if missing:
-        raise RuntimeError(f'{os_image}: missing required template group plists: {", ".join(missing)}')
-    return result
-
-
-def original_settings(os_image):
-    """Read stock macOS template preference files from the pinned OS image (escalating via sudo for 0700 dslocal)."""
-    if os.geteuid() != 0:
-        proc = _run(_helper_command('prefs', os_image), stdout=subprocess.PIPE)
-        return {k: base64.b64decode(v) for k, v in json.loads(proc.stdout).items()}
-    return _read_original_settings(os_image)
-
-
-def _stage_cryptex_root(disk, sys_cryptex, app_cryptex):
-    with _mount_workspace(prefix='erhai-cryptex-') as tmp:
-        tmp = Path(tmp)
-        with mount_apfs_image(disk, tmp / 'm', readonly=False) as mnt:
-            with mount_apfs_image(sys_cryptex, tmp / 'sys', readonly=True) as src:
-                _copy_tar(src, mnt, '.', excludes=LAYOUT['cryptex']['exclude'])
-            with mount_apfs_image(app_cryptex, tmp / 'app', readonly=True) as src:
-                app = mnt / LAYOUT['cryptex']['app']
-                app.mkdir(parents=True, exist_ok=True)
-                os_link = mnt / LAYOUT['cryptex']['os_link']
-                if not os_link.is_symlink():
-                    os.symlink(LAYOUT['cryptex']['os_target'], os_link)
-                _copy_tar(src, app, '.')
-
-
-def _stage_system_root(disk, os_image, overlay_tar):
-    with _mount_workspace(prefix='erhai-sys-') as tmp:
-        tmp = Path(tmp)
-        with mount_apfs_image(disk, tmp / 'm', readonly=False) as mnt, \
-                mount_apfs_image(os_image, tmp / 'os', readonly=True) as os_mnt:
-            template = os_mnt / SYSTEM['template']
-            if not (template / 'private/var').is_dir():
-                raise RuntimeError(f'{os_image}: missing {template}/private/var')
-            for paths, destination in ((SYSTEM['copy'], mnt), (SYSTEM['data_copy'], mnt / SYSTEM['data_root'])):
-                for rel in paths:
-                    if (template / rel).exists() or (template / rel).is_symlink():
-                        _copy_tar(template, destination, rel)
-            for rel in SYSTEM['directories']:
-                (mnt / rel).mkdir(parents=True, exist_ok=True)
-            _copy_tar(os_mnt, mnt, Path(SYSTEM['mount']).parent, recursive=False)
-            _copy_tar(os_mnt, mnt, SYSTEM['mount'], rename_to=SYSTEM['stock_mount'])
-            for rel, content in SYSTEM['wrappers'].items():
-                (mnt / rel).write_text(content, encoding='ascii')
-                os.chmod(mnt / rel, SYSTEM['wrapper_mode'])
-            for name, target in SYSTEM['private_links'].items():
-                (mnt / target).mkdir(parents=True, exist_ok=True)
-                if not (mnt / name).is_symlink():
-                    os.symlink(target, mnt / name)
-            _extract_overlay(overlay_tar, mnt)
-
-
-def _stage_data_root(disk, os_image, overlay_tar, seed_user, seed_templates, premounted_uuids):
-    with _mount_workspace(prefix='erhai-data-') as tmp:
-        tmp = Path(tmp)
-        with mount_apfs_image(disk, tmp / 'm', readonly=False) as mnt, \
-                mount_apfs_image(os_image, tmp / 'os', readonly=True) as os_mnt:
-            template = os_mnt / 'System/Library/Templates/Data'
-            if not (template / 'private/var').is_dir():
-                raise RuntimeError(f'{os_image}: missing {template}/private/var')
-            for rel in DATA_TEMPLATE_PATHS:
-                if (template / rel).is_dir():
-                    _copy_tar(template, mnt, rel, excludes=SYSTEM['data_copy'])
-                else:
-                    (mnt / rel).mkdir(parents=True, exist_ok=True)
-            for rel in SYSTEM['data_copy']:
-                if (template / rel).exists() or (template / rel).is_symlink():
-                    dest = mnt / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    if not dest.is_symlink():
-                        os.symlink(f'/{SYSTEM["data_root"]}/{rel}', dest)
-            for sub in ('tmp', 'log', 'run', 'vm', 'folders', 'db/dslocal/nodes/Default'):
-                (mnt / 'private/var' / sub).mkdir(parents=True, exist_ok=True)
-            (mnt / 'private/tmp').mkdir(parents=True, exist_ok=True)
-            for sticky in ('private/var/tmp', 'private/tmp', 'Volumes'):
-                os.chmod(mnt / sticky, 0o1777)
-            cryptex_link = mnt / 'System/Cryptexes'
-            cryptex_link.parent.mkdir(parents=True, exist_ok=True)
-            if not cryptex_link.is_symlink():
-                os.symlink('/System/Cryptexes', cryptex_link)
-            fstab = mnt / 'private/etc/fstab'
-            if premounted_uuids and not fstab.exists():
-                fstab.parent.mkdir(parents=True, exist_ok=True)
-                fstab.write_text(
-                    ''.join(f'UUID={u} none apfs ro,noauto 0 0\n' for u in premounted_uuids),
-                    encoding='ascii',
-                )
-                os.chmod(fstab, 0o644)
-            if seed_user:
-                home = mnt / 'Users' / seed_user
-                (home / 'Library/Preferences').mkdir(parents=True, exist_ok=True)
-                localized = 'English.lproj'
-                for part in seed_templates:
-                    if (template / 'Library/User Template' / part).is_dir():
-                        localized = part
-                        break
-                for part in ('Non_localized', localized):
-                    src = template / 'Library/User Template' / part
-                    if src.is_dir():
-                        _copy_tar(src, home, '.')
-            _extract_overlay(overlay_tar, mnt)
-            if seed_user:
-                home = mnt / 'Users' / seed_user
-                _run(['chown', '-R', '501:20', str(home)])
-                os.chmod(home, 0o750)
-
-
 def _stage_project_root(disk, overlay_tar):
     with _mount_workspace(prefix='erhai-proj-') as tmp:
         with mount_apfs_image(disk, Path(tmp) / 'm', readonly=False) as mnt:
@@ -449,76 +242,12 @@ def _run_privileged(subcommand, *args, log_path=None):
         _run(cmd)
 
 
-def stage_cryptex(disk, sys_cryptex, app_cryptex, log_path):
-    _run_privileged('cryptex', disk, sys_cryptex, app_cryptex, log_path=log_path)
-
-
-def _verify_system_root(disk, os_image, overlay_tar):
-    with _mount_workspace(prefix='erhai-sys-verify-') as tmp:
-        tmp = Path(tmp)
-        with mount_apfs_image(disk, tmp / 'm', readonly=True) as mnt, \
-                mount_apfs_image(os_image, tmp / 'os', readonly=True) as os_mnt:
-            _verify_overlay(overlay_tar, mnt)
-            copied = mnt / SYSTEM['stock_mount']
-            original = os_mnt / SYSTEM['mount']
-            if not filecmp.cmp(copied, original, shallow=False):
-                raise RuntimeError('verify: sbin/mount.real differs from OS sbin/mount')
-            if (copied.lstat().st_flags ^ original.lstat().st_flags) & ARCHIVE['flags_mask']:
-                raise RuntimeError(f'verify: {copied} has different APFS protection or visibility flags than {original}')
-            for exe in SYSTEM['wrappers']:
-                if not os.access(mnt / exe, os.X_OK):
-                    raise RuntimeError(f'verify: {exe} is not executable')
-            for name, target in SYSTEM['private_links'].items():
-                if os.readlink(mnt / name) != target:
-                    raise RuntimeError(f'verify: {name} symlink differs')
-            if os.readlink(mnt / LAYOUT['cryptex']['os_link']) != LAYOUT['cryptex']['os_target']:
-                raise RuntimeError('verify: System/Volumes/Preboot/Cryptexes/OS symlink differs')
-            if not (mnt / 'System/Library/dyld/dyld_shared_cache_arm64e').is_file():
-                raise RuntimeError('verify: missing dyld_shared_cache_arm64e')
-
-
-def _verify_data_root(disk, overlay_tar):
-    with _mount_workspace(prefix='erhai-data-verify-') as tmp:
-        with mount_apfs_image(disk, Path(tmp) / 'm', readonly=True) as mnt:
-            _verify_overlay(overlay_tar, mnt)
-            if not (mnt / 'private/var/db/dslocal/nodes/Default/users').is_dir():
-                raise RuntimeError('verify: missing dslocal users directory')
-
-
 def _verify_project_root(disk, overlay_tar, mounts_file):
     with _mount_workspace(prefix='erhai-proj-verify-') as tmp:
         with mount_apfs_image(disk, Path(tmp) / 'm', readonly=True) as mnt:
             _verify_overlay(overlay_tar, mnt)
             if not (mnt / mounts_file).is_file():
                 raise RuntimeError(f'verify: missing {mounts_file}')
-
-
-def stage_system(disk, os_image, overlay_tar, log_path):
-    _run_privileged('system', disk, os_image, overlay_tar, log_path=log_path)
-    check_volume(disk)
-    _run_privileged('verify-system', disk, os_image, overlay_tar,
-                    log_path=Path(log_path).with_name('SystemOS-verify.log'))
-
-
-def stage_data(disk, os_image, overlay_tar, settings, log_path):
-    sys.path.insert(0, str(HERE))
-    import seed_settings as seed
-    premounted = []
-    if settings.get('auto_login'):
-        board = tomllib.loads((HERE.parent / 'boards/erhai/board.toml').read_text())
-        premounted = [
-            board['payload']['adt']['root_match_volume_uuid'],
-            board['adt']['chosen']['string']['owner-systemos-uuid'],
-        ]
-    meta = json.dumps({
-        'seed_user': settings.get('user', ''),
-        'seed_templates': seed.user_templates(settings),
-        'premounted_uuids': premounted,
-    })
-    _run_privileged('data', disk, os_image, overlay_tar, meta, log_path=log_path)
-    check_volume(disk)
-    _run_privileged('verify-data', disk, overlay_tar,
-                    log_path=Path(log_path).with_name('Data-verify.log'))
 
 
 def stage_project(disk, overlay_tar, mounts_file, log_path):
@@ -555,7 +284,7 @@ def _rewrite_inventory_prefix(raw_path, dest_path, strip_prefix):
             dst.write(blob)
 
 
-def _scan_volume(image, section, label):
+def _scan_volume(image, label):
     # Only the repository scanner runs here. Its executable stays in the helper's
     # private directory; stdout and stderr were opened by the invoking user.
     with _mount_workspace(prefix='erhai-scan-') as work:
@@ -565,15 +294,15 @@ def _scan_volume(image, section, label):
                  cwd=work, env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(work)})
             parent = work / 'image'
             parent.mkdir()
-            with _cleanup(parent.rmdir), mount_apfs_image(image, parent / label, section=section):
+            with _cleanup(parent.rmdir), mount_apfs_image(image, parent / label):
                 _run([scanner, './image/' + label], cwd=work, stdout=sys.stdout)
 
 
 def scan_images(targets, outputs, log_path):
     with Path(log_path).open('wb') as log, tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / 'inventory'
-        for (image, section, label), destination in zip(targets, outputs, strict=True):
-            command = _helper_command('scan', image, label, *(section or ()))
+        for (image, label), destination in zip(targets, outputs, strict=True):
+            command = _helper_command('scan', image, label)
             with raw.open('wb') as out:
                 _run(command, stdout=out, stderr=log)
             _rewrite_inventory_prefix(raw, destination, '.')
@@ -585,34 +314,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='cmd', required=True)
 
-    p_cryptex = sub.add_parser('cryptex')
-    p_cryptex.add_argument('disk', type=Path)
-    p_cryptex.add_argument('sys_cryptex', type=Path)
-    p_cryptex.add_argument('app_cryptex', type=Path)
-
-    p_sys = sub.add_parser('system')
-    p_sys.add_argument('disk', type=Path)
-    p_sys.add_argument('os_image', type=Path)
-    p_sys.add_argument('overlay_tar', type=Path)
-
-    p_data = sub.add_parser('data')
-    p_data.add_argument('disk', type=Path)
-    p_data.add_argument('os_image', type=Path)
-    p_data.add_argument('overlay_tar', type=Path)
-    p_data.add_argument('meta_json')
-
     p_proj = sub.add_parser('project')
     p_proj.add_argument('disk', type=Path)
     p_proj.add_argument('overlay_tar', type=Path)
-
-    p_vsys = sub.add_parser('verify-system')
-    p_vsys.add_argument('disk', type=Path)
-    p_vsys.add_argument('os_image', type=Path)
-    p_vsys.add_argument('overlay_tar', type=Path)
-
-    p_vdata = sub.add_parser('verify-data')
-    p_vdata.add_argument('disk', type=Path)
-    p_vdata.add_argument('overlay_tar', type=Path)
 
     p_vproj = sub.add_parser('verify-project')
     p_vproj.add_argument('disk', type=Path)
@@ -621,34 +325,15 @@ def main():
 
     p_scan = sub.add_parser('scan')
     p_scan.add_argument('image', type=Path)
-    p_scan.add_argument('label', choices=('OS', 'SystemOS', 'Data', 'Project'))
-    p_scan.add_argument('section', type=int, nargs='*')
+    p_scan.add_argument('label', choices=('Project',))
 
-    p_prefs = sub.add_parser('prefs')
-    p_prefs.add_argument('os_image', type=Path)
     args = parser.parse_args()
-    if args.cmd == 'cryptex':
-        _stage_cryptex_root(args.disk, args.sys_cryptex, args.app_cryptex)
-    elif args.cmd == 'system':
-        _stage_system_root(args.disk, args.os_image, args.overlay_tar)
-    elif args.cmd == 'data':
-        meta = json.loads(args.meta_json)
-        _stage_data_root(args.disk, args.os_image, args.overlay_tar,
-                         meta['seed_user'], meta['seed_templates'], meta['premounted_uuids'])
-    elif args.cmd == 'project':
+    if args.cmd == 'project':
         _stage_project_root(args.disk, args.overlay_tar)
-    elif args.cmd == 'verify-system':
-        _verify_system_root(args.disk, args.os_image, args.overlay_tar)
-    elif args.cmd == 'verify-data':
-        _verify_data_root(args.disk, args.overlay_tar)
     elif args.cmd == 'verify-project':
         _verify_project_root(args.disk, args.overlay_tar, args.mounts_file)
     elif args.cmd == 'scan':
-        _scan_volume(args.image, args.section or None, args.label)
-    elif args.cmd == 'prefs':
-        raw = _read_original_settings(args.os_image)
-        encoded = {k: base64.b64encode(v).decode('ascii') for k, v in raw.items()}
-        print(json.dumps(encoded))
+        _scan_volume(args.image, args.label)
 
 
 if __name__ == '__main__':

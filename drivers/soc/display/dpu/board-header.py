@@ -42,7 +42,7 @@ def generate(board):
 
     lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once',
              '#include <stdint.h>', f'#define ERHAI_DPU_PANEL_NAME {json.dumps(panel["model"])}',
-             'namespace pianodpu {']
+             'namespace sm8750dpu {']
     for name, field in [('kPanelWidth', 'width'), ('kPanelHeight', 'height'), ('kSplashStride', 'stride')]:
         lines.append(f'constexpr uint32_t {name} = {geometry["framebuffer-" + field]};')
     for name, field in [('kSplash', 'base'), ('kSplashBytes', 'size')]:
@@ -81,7 +81,7 @@ def generate(board):
         hfp, hsync, hbp = mode['horizontal_per_link']
         row = (mode['hz'], 2 * hfp, 2 * hsync, 2 * hbp, *mode['vertical'])
         lines.append('  {' + ', '.join(map(str, row)) + '},')
-    return '\n'.join([*lines, '};', '} // namespace pianodpu', ''])
+    return '\n'.join([*lines, '};', '} // namespace sm8750dpu', ''])
 
 
 if __name__ == '__main__':

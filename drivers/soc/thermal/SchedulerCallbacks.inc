@@ -13,6 +13,8 @@ struct SchedState {
     IOSimpleLock *fcLock[2]{};
     uint64_t levelChanges[2]{};
     uint64_t cswUpdates[2]{};
+    uint64_t inputBoostDurationAbs = 0;
+    uint64_t inputBoosts = 0;
     uint32_t callbackState = 0;  // bit 0 admits callbacks, the upper bits count users
     uint32_t fastSwitchReady = 0;
 } schedState;
@@ -110,6 +112,36 @@ void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint
     if (!scope.accepts(timestamp)) return;
     if (event == QUANTUM_EXPIRY && threadLoad(thread))
         updateFrequency(event, cpu, timestamp, nullptr, nullptr);
+}
+void boostInputNow() {
+    CallbackScope scope;
+    if (!scope.admitted ||
+        !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
+    const uint64_t duration = __atomic_load_n(&schedState.inputBoostDurationAbs, __ATOMIC_RELAXED);
+    if (!duration) return;
+    const uint64_t now = mach_absolute_time();
+    tracker.boostInput(now, duration);
+    __atomic_fetch_add(&schedState.inputBoosts, 1u, __ATOMIC_RELAXED);
+    for (unsigned d = 0; d < 2; ++d) {
+        const auto &dom = schedState.domains[d];
+        if (!dom.count || !schedState.fcSet[d].ready() || !schedState.fcLock[d]) continue;
+        auto &ds = schedState.sched[d];
+        const unsigned target = ds.clampLevel(scmi::slowestAtLeast(dom, governor::kInputBoostFloorKhz));
+        if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) continue;
+        if (!ds.shouldUpdate(now)) continue;
+        FcGuard guard(schedState.fcLock[d]);
+        if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
+            !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
+            !schedState.fcSet[d].ready()) return;
+        const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
+                                                mach_absolute_time, governor::FastRequest::RiseOnly);
+        if (appliedTarget >= 0) {
+            __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+        }
+    }
 }
 struct sched_perfcontrol_callbacks callbacks;
 

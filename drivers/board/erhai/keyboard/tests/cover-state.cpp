@@ -102,5 +102,22 @@ int main() {
     policy.onDisconnect();
     assert(!policy.userDisabled && policy.shouldAutoEnable(true, false));
 
+    // Attach: six low samples 20 ms apart. A UART start that fails waits for new evidence, not for a reboot.
+    using Sense = erhaiwire::AttachSense;
+    Sense sense;
+    auto feedSense = [&](bool low, unsigned n) { Sense::Event e = Sense::none; for (unsigned i = 0; i < n; ++i) e = sense.sample(low); return e; };
+    assert(sense.periodMs() == 20 && feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);
+    sense.failed();
+    assert(sense.periodMs() == 50 && feedSense(true, 100) == Sense::none);   // still attached: nothing new
+    assert(feedSense(false, 19) == Sense::none && sense.sample(false) == Sense::detach);   // taken off
+    assert(feedSense(true, 5) == Sense::none && sense.sample(true) == Sense::attach);     // put back: tried again
+    sense.failed();
+    assert(feedSense(true, 30) == Sense::none);
+    sense.evidence();                                                                     // the hall sensor changed
+    assert(sense.sample(true) == Sense::attach);
+    // A powered cover that went silent is sensed again at the recheck rate.
+    sense.poweredOff();
+    assert(sense.periodMs() == 50 && feedSense(true, 11) == Sense::none && sense.sample(true) == Sense::attach);
+
     puts("cover state PASS");
 }

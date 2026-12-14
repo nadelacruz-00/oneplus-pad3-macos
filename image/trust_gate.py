@@ -96,19 +96,14 @@ def root_matches(inventory, root_image, *, binding=None):
                 and digest == (binding['root_sha256'] if binding else stable_digest(root_image)[1]))
 
 
-def root_windows(path):
-    with Path(path).open('rb') as f:
-        h = f.read(4096)
-    magic, version, count, total = struct.unpack_from('<8sIIQ', h)
-    if magic != b'SHNGROOT' or version != 1 or count != 2 or total != Path(path).stat().st_size:
-        raise ValueError('Expected the assembled OS/SystemOS root image')
-    result = []
-    for i in range(count):
-        name, offset, size = struct.unpack_from('<32sQQ', h, 24 + 128*i)
-        if offset + size > total:
-            raise ValueError('Root window outside image')
-        result.append((name.rstrip(b'\0').decode(), offset, size))
-    return result
+def disk_volumes(path):
+    """(label, vol=, window) of each volume of the system disk the inventory covers: Apple's System volume as OS, Preboot (the
+    cryptexes) and Data, all in the main container (disk.json beside the disk)."""
+    layout = json.loads((Path(path).parent / 'disk.json').read_text())['main']
+    if Path(path).stat().st_size < layout['offset'] + layout['size']:
+        raise ValueError('Expected the system disk that disk.json describes')
+    roles = {v['role']: v['index'] for v in layout['volumes']}
+    return [(label, roles[role], (layout['offset'], layout['size'])) for label, role in (('OS', 0x1), ('Preboot', 0x10), ('Data', 0x40))]
 
 
 def file_sha256(path):
@@ -165,17 +160,19 @@ def scan(root_image, data_seed, work, scanner, root_inventory=None, project_imag
 
 
 def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, scratch):
-    packed = [('Data', data_seed)] + ([('Project', project_image)] if project_image else [])
+    """ROOT_IMAGE is the system disk; DATA_SEED the empty seed the boot bundle carries for it (bound, never scanned)."""
+    packed = [('Project', project_image)] if project_image else []
     root = None
     if sys.platform == 'darwin':
+        if not root_inventory:
+            raise ValueError('macOS hosts do not support the single-container system disk yet; scan it on Linux')
         root_stamp, root_hash = stable_digest(root_image)
         binding = dict(root_stat=list(root_stamp[:4]), root_platform='darwin', root_sha256=root_hash)
         stamps = {root_image: root_stamp}
         packed_hashes = {}
-        if root_inventory:
-            root = json.loads(Path(root_inventory).read_text())
-            if not root_matches(root, root_image, binding=binding):
-                raise ValueError('Root image changed since the supplied inventory')
+        root = json.loads(Path(root_inventory).read_text())
+        if not root_matches(root, root_image, binding=binding):
+            raise ValueError('Root image changed since the supplied inventory')
     unpacked = []
     for name, source in packed:
         target = scratch / f'scan-{name.lower()}.img'
@@ -191,20 +188,19 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
             for offset, block in extents:
                 f.seek(offset); f.write(block)
         unpacked.append(target)
-    windows = [] if root_inventory else root_windows(root_image)
-    labels = [name for name, _, _ in windows] + [name for name, _ in packed]
+    volumes = [] if root_inventory else disk_volumes(root_image)
+    labels = [name for name, _, _ in volumes] + [name for name, _ in packed]
     outputs = [scratch / (name + '.inventory') for name in labels]
     if sys.platform == 'darwin':
         import apfs_macos
-        targets = ([(root_image, (off, size), name) for name, off, size in windows]
-                   + [(p, None, name) for p, (name, _) in zip(unpacked, packed)])
         try:
-            apfs_macos.scan_images(targets, outputs, work / 'inventory.log')
+            apfs_macos.scan_images([(p, name) for p, (name, _) in zip(unpacked, packed)], outputs, work / 'inventory.log')
         finally:
             for target in unpacked:
                 target.unlink(missing_ok=True)
     else:
-        disks = [(root_image, False) for _ in windows] + [(p, False) for p in unpacked]
+        disks = [(root_image, False) for _ in volumes] + [(p, False) for p in unpacked]
+        options = [f'ro,vol={index}' for _, index, _ in volumes] + ['ro' for _ in packed]
         for p in outputs:
             with p.open('wb') as f:
                 f.truncate(1024 << 20)
@@ -213,7 +209,7 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
         script = ''
         for i, name in enumerate(labels):
             mount = '/image/' + name
-            script += f'mkdir -p {mount}\nmount -t apfs -o ro /dev/vd{chr(97+i)} {mount}\n'
+            script += f'mkdir -p {mount}\nmount -t apfs -o {options[i]} /dev/vd{chr(97+i)} {mount}\n'
             script += f'{apfs_vm.q(scanner)} {mount} > /dev/vd{chr(97+count+i)}\numount {mount}\n'
         original = apfs_vm._binaries
         apfs_vm._binaries = lambda: [*original(), Path(scanner)]
@@ -223,7 +219,7 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
             if guest.is_dir():
                 tools.kernel_image = guest / 'boot' / ('vmlinuz-' + tools.release)
             apfs_vm.job(tools, 'macho-inventory', script, disks, work / 'inventory.log',
-                        timeout=1800, ranges={i: (off, size) for i, (_, off, size) in enumerate(windows)})
+                        timeout=1800, ranges={i: window for i, (_, _, window) in enumerate(volumes)})
         finally:
             apfs_vm._binaries = original
             for target in unpacked:
@@ -231,12 +227,11 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
     if sys.platform == 'darwin':
         for path, stamp in stamps.items():
             require_stamp(path, stamp)
-        seed_hash = packed_hashes['Data']
         project_hash = packed_hashes.get('Project')
     else:
         binding = root_binding(root_image)
-        seed_hash = file_sha256(data_seed)
         project_hash = file_sha256(project_image)
+    seed_hash = file_sha256(data_seed)
     records = [r for p in outputs for r in inventory_records(p)]
     if root_inventory:
         if root is None:
@@ -246,7 +241,7 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
         records = root['records'] + records
     else:
         write_inventory(work / 'root-inventory.json', dict(**binding,
-            records=[r for r in records if not r['path'].startswith(('/image/Data/', '/image/Project/'))]))
+            records=[r for r in records if not r['path'].startswith('/image/Project/')]))
     inventory = dict(**binding, seed_sha256=seed_hash, project_sha256=project_hash, records=records)
     _, excluded = signable_records(records)
     write_inventory(work / 'non-user-executable.json', excluded)
@@ -345,7 +340,7 @@ def gate(inventory, root_image, data_seed, images, project_image=None):
     seed = Path(data_seed).read_bytes()
     project = Path(project_image).read_bytes() if project_image else b''
     if inventory['seed_sha256'] != hashlib.sha256(seed).hexdigest():
-        raise ValueError('Data seed changed after signing inventory')
+        raise ValueError('Disk seed changed after signing inventory')
     if inventory.get('project_sha256') != (hashlib.sha256(project).hexdigest() if project_image else None):
         raise ValueError('Project image changed after signing inventory')
     embedded = seed + project

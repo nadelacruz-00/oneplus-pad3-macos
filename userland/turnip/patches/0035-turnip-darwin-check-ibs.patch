@@ -173,7 +173,7 @@ index 2d63b76..17dac6e 100644
     TU_RMV(bo_allocate, dev, bo);
     *out_bo = bo;
     return VK_SUCCESS;
-@@ -1482,6 +1623,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+@@ -1479,6 +1620,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
        return;
     }
  
@@ -181,7 +181,7 @@ index 2d63b76..17dac6e 100644
     tu_debug_bos_del(dev, bo);
     tu_dump_bo_del(dev, bo);
  
-@@ -1532,6 +1674,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+@@ -1529,6 +1671,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
  
  struct tu_darwin_queue_submit {
     struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
@@ -189,7 +189,7 @@ index 2d63b76..17dac6e 100644
  };
  
  static void *
-@@ -1563,6 +1706,21 @@ darwin_submit_add_entries(struct tu_device *device, void *_submit,
+@@ -1560,6 +1703,21 @@ darwin_submit_add_entries(struct tu_device *device, void *_submit,
           .bytes = entries[i].size,
        };
     }
@@ -211,7 +211,7 @@ index 2d63b76..17dac6e 100644
  }
  
  static void
-@@ -1791,6 +1949,9 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -1788,6 +1946,9 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
     struct tu_device *dev = queue->device;
  

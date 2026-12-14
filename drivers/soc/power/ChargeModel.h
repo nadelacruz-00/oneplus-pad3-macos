@@ -71,7 +71,7 @@ struct ChargeModel {
     // with 5 % hysteresis; 0 or 100 means unlimited (charge to full).
     static constexpr unsigned kLimitMin = 55, kLimitMax = 100, kLimitDelta = 5;
     static bool validLimit(unsigned n) { return n == 0 || (n >= kLimitMin && n <= kLimitMax); }
-    bool full() const { return online && cell.phase == Cell::Full; }
+    bool full() const { return online && cell.charged(sample.soc); }
     bool raised(const Facts &f) const { return online && supply.raisedPath() && supply.risen(f); }
     // The input is changing: a 9 V request taken while VBUS is not there
     // yet, a pump session open or closing, a retry waiting for 5 V, a PPS
@@ -209,8 +209,9 @@ struct ChargeModel {
             // The buck input is suspended when the session asks. A SUPERVOOC
             // session keeps it so until it is closed and, after a normal end,
             // the buck output is off: only qcom_battmgr_serial_stop releases
-            // it. A PPS session asks until its pumps are off and releases it
-            // on its own (pps_buck_set).
+            // it. A PPS session asks from its open, before its first request
+            // (stock oplus_chg_pps.c:2129-2133), until its pumps are off; its
+            // revert releases it.
             const bool svooc = r.kind == PumpWant::Svooc;
             const bool buckOff = f.inputSuspend ||
                 (online && (r.open || (r.closing && !svooc)) && f.pump.needsBuckOff) ||
@@ -610,7 +611,9 @@ private:
     // The PPS writes of an open session (erhai_pps.c NEGOTIATE, pps_pdo_set),
     // once it answered its open: the entry sequence, then each request the
     // session wants. Never a request outside the chosen APDO or above the
-    // source's limit; the buck input's suspension or release goes first.
+    // source's limit. The entry suspends the buck input before its first
+    // request, as the stock start does (oplus_chg_pps.c:2129-2133): with the
+    // buck drawing, the source would carry more than the requested current.
     void ppsWrites(const Facts &f, const Plan &p, uint64_t now) {
         PumpRoute &r = supply.pump;
         const PumpStatus &st = f.pump;
@@ -628,11 +631,9 @@ private:
                 if (!f.battery.fccKnown) return;
                 fccSaved = f.battery.fccUA; fccTouched = true;
             }
-            const uint32_t icl = uint32_t(st.ppsTargetMa) * 1000;
             ppsFccUA = ppsFcc(f);
             sc = {};
-            sc.add(PpsEn, 1); sc.add(PpsMv, mv); sc.add(PpsMa, ma);
-            sc.add(Icl, icl < maxInputUA ? icl : maxInputUA);
+            sc.add(PpsEn, 1); sc.add(Icl, Supply::suspendUA); sc.add(PpsMv, mv); sc.add(PpsMa, ma);
             sc.add(FastAllow, 1); sc.add(ChgEn, chargeEnable(f)); sc.add(Fcc, ppsFccUA);
             sc.add(CpInit, 1); sc.add(Mos, 1);
             ppsScript = PpsScript::Entry;
@@ -695,7 +696,7 @@ private:
             r.pps.fellBack = true;
             if (sc.steps[sc.failed].lever == PpsMv || sc.steps[sc.failed].lever == PpsMa) {
                 r.pps.refused = true;
-                r.pps.refusedMv = uint16_t(sc.steps[1].value); r.pps.refusedMa = uint16_t(sc.steps[2].value);
+                r.pps.refusedMv = uint16_t(sc.steps[2].value); r.pps.refusedMa = uint16_t(sc.steps[3].value);
                 r.pps.refusedAt = now;
             } else {
                 withdraw(now);

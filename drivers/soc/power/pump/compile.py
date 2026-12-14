@@ -49,7 +49,6 @@ work.mkdir(exist_ok=True)
     f'constexpr const char *kConnectors[2] = {{{", ".join(json.dumps(n) for n in pump["connectors"])}}};',
     '}', '']))
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
-package = drivers['PACKAGE']
 drivers['compile_driver']('ErhaiPump', [here/'ErhaiPump.cpp'],
-                          [here, here.parent, work, repo/'drivers/common/tlmm', package/'common'],
+                          [here, here.parent, work, repo/'drivers/common/tlmm'],
                           descriptor=here/'ErhaiPump.json')

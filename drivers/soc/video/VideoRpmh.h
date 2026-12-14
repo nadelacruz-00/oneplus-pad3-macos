@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Sm8750Video V1: the rails (MXC, MMCX) and the video bus (BCM MM1) by RPMh, from apps DRV-2, under PianoA830's DRV-2 owner word.
+// Sm8750Video V1: the rails (MXC, MMCX) and the video bus (BCM MM1) by RPMh, from apps DRV-2, under Sm8750Gpu's DRV-2 owner word.
 // Portable (host tests in tests/bringup_host.cpp against a cmd-db image and a DRV-2 model).
 //
 // - cmd-db: the resources by name in a snapshot of the AOP command database (the layout of Linux drivers/soc/qcom/cmd-db.c as
-//   PianoA830's Sm8750Rpmh.c and PianoWifi's WifiSurvey.h read it: a 144-byte header with eight 16-byte slave records, 24-byte
+//   Sm8750Gpu's Sm8750Rpmh.c and Sm8750Wifi's WifiSurvey.h read it: a 144-byte header with eight 16-byte slave records, 24-byte
 //   entries, aux data from the data area): an ARC's level table (u16 vlvl per hlvl, zero padded) and a BCM's address.
-// - corners: the first hlvl whose vlvl reaches the request (Linux rpmhpd_set_performance_state, PianoA830's Sm8750RpmhArcLevel).
-// - one transaction: PianoA830's Sm8750RpmhWriteActive protocol (Sm8750Rpmh.h, MIT; re-expressed here, nothing linked): the DRV-2
+// - corners: the first hlvl whose vlvl reaches the request (Linux rpmhpd_set_performance_state, Sm8750Gpu's Sm8750RpmhArcLevel).
+// - one transaction: Sm8750Gpu's Sm8750RpmhWriteActive protocol (Sm8750Rpmh.h, MIT; re-expressed here, nothing linked): the DRV-2
 //   lock word taken first (10 us steps, at most 2 s: the owner's drv2Take), DRV-2's version (layout v2 or v3) and TCS/command counts
 //   checked, the first idle ACTIVE TCS (CONTROL, CMD_ENABLE and WAIT_FOR_CMPL 0, its IRQ_STATUS bit clear, STATUS 1; one that never
 //   completed earlier is never used again), its IRQ_ENABLE bit masked, MSGID/ADDR/DATA per command, WAIT_FOR_CMPL, CMD_ENABLE, AMC
 //   mode, every write read back (100 x 1 us); the trigger; completion polled every 1 ms for at most 100 ms (STATUS 1 and every
 //   CMD_STATUS issued + completed); the TCS put back (CONTROL, CMD_ENABLE, WAIT_FOR_CMPL 0, IRQ_CLEAR, IRQ_ENABLE as it was). A TCS
 //   that does not complete is left triggered with its interrupt masked, as evidence, and marked stuck.
-// - the votes this driver holds (docs/drivers/video.md section 12.1): MXC at svs and MMCX at max(low_svs, the display's floor)
+// - the votes this driver holds: MXC at svs and MMCX at max(low_svs, the display's floor)
 //   while the core is powered; MXC back to 0 at power-off, MMCX never below the floor (the boot framebuffer's display needs NOM_L1
-//   and a DRV-2 vote replaces the DRV's earlier one); MM1 on while powered, off after. Only what changes is sent. Since 2026-11-12
-//   these needs go through the shared multimedia-vote helper (package/include/Sm8750MmVotes.h): the vote is the maximum of every
+//   and a DRV-2 vote replaces the DRV's earlier one); MM1 on while powered, off after. Only what changes is sent. These
+//   needs go through the shared multimedia-vote helper (Sm8750MmVotes.h): the vote is the maximum of every
 //   client's need (Sm8750Camera's level 3 is the other client) with the highest floor any client declares; alone, the same commands.
 // The Hw adds to VideoOps.h's: bool drv2Take(uint32_t *waits) (the owner word; false after 2 s), void drv2Give(), and the shared
 // votes' words: volatile uint32_t *mmWords(), volatile uint32_t *mmLock().
@@ -27,8 +27,8 @@
 #include "VideoOps.h"
 
 #ifdef KERNEL
-struct piano_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-extern "C" int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 #endif
 
 namespace sm8750video {
@@ -249,10 +249,10 @@ int send(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRsc
 #ifdef KERNEL
   (void)ops;
   (void)stuck;
-  piano_rpmh_cmd batch[kMaxCommands];
+  sm8750_rpmh_cmd batch[kMaxCommands];
   for (unsigned i = 0; i < n; ++i) batch[i] = {cmds[i].addr, cmds[i].data, (waitMask >> i) & 1u};
   r->step = kTcsProgram;
-  const int kr = piano_rpmh_write_batch(0u, batch, n);
+  const int kr = sm8750_rpmh_write_batch(0u, batch, n);
   if (kr == 0) {
     r->tcs = 0;
     r->step = kTcsDone;
@@ -290,12 +290,12 @@ inline Resources resources(const uint8_t *db, uint32_t bytes)
   return r;
 }
 
-// The votes go through the shared multimedia-vote helper (package/include/Sm8750MmVotes.h, PianoA830's words): the video core is
+// The votes go through the shared multimedia-vote helper (package/include/Sm8750MmVotes.h, Sm8750Gpu's words): the video core is
 // one client; Sm8750Camera's level 3 is another; the display's floor is the highest MMCX floor any client declares. With Sm8750Video
 // alone the commands are exactly those this file sent before the helper (railsUp: MXC svs and MMCX max(low_svs, floor) in one TCS,
 // only what changes; railsDown: MXC 0, MMCX to the floor, only what changes and only for what was sent; bus: MM1 on/off when it
 // changes); with another client the maximum of the needs is voted, so the video core's release never drops the camera's need.
-// The Hw adds: volatile uint32_t *mmWords() (piano_mm_votes), volatile uint32_t *mmLock() (piano_mm_votes_owner).
+// The Hw adds: volatile uint32_t *mmWords() (sm8750_mm_votes), volatile uint32_t *mmLock() (sm8750_mm_votes_owner).
 struct Votes {
   uint32_t floorVlvl = kMmcxDisplayFloor;   // MMCX is never voted or lowered below this (sm8750-video-mmcx-floor)
   bool mm1On = false;                       // the video core's own MM1 need

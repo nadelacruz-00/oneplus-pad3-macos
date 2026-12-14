@@ -15,24 +15,21 @@ struct VrmCmd {
 };
 
 struct PowerOptions {
-  bool rearCci = true;       // sm8750-camera-rear-bus=0 (default): CCI0; 1: software I2C on gpio115/116
+  bool rearCci = true;       // CCI0; false: software I2C on gpio115/116
   bool mclk24 = true;        // retained diagnostic field; both SmartSens parts require 24 MHz
   unsigned cciKhz = 400;     // 100 or 400 (CCI clock from the XO)
   unsigned bitHalfUs = 5;    // the software I2C's half bit (5: about 80-100 kHz)
-  bool busPullUp = true;     // sm8750-camera-pull=1 (default on erhai): SM8750 TLMM bias-pull-up on software I2C lines
+  bool busPullUp = true;     // SM8750 TLMM bias-pull-up on the software I2C lines
   bool blind = false;        // vote a rail whose PMIC state could not be read
-  unsigned holdMs = 0;       // keep the sensor powered this long after the ID (sm8750-camera-hold)
-  int stopAt = 0;            // sm8750-camera-stop: power down after this step
+  unsigned holdMs = 0;       // keep the sensor powered this long after the ID
+  int stopAt = 0;            // power down after this step (0: none)
   // Before the first CAMCC access (the rear on CCI0, or `camss`): CAMCC's power domains voted through the shared multimedia-vote
-  // helper (ops.mmRails: MXC and MMCX at low_svs, MMCX with the display's floor), as Linux has them up before it touches CAMCC (c1,
-  // 2026-11-12: GCC's camera AHB was off, so CAMCC's first access is this level's); withdrawn after the power-down.
-  // sm8750-camera-votes=0 leaves them out.
+  // helper (ops.mmRails: MXC and MMCX at low_svs, MMCX with the display's floor), as Linux has them up before it touches CAMCC (GCC's
+  // camera AHB is off at boot, so CAMCC's first access is this level's); withdrawn after the power-down.
   bool votes = true;
-  // TITAN_TOP (with CAMCC's domains, GCC's camera AHB and the camera top AHB) for either sensor and bus: both sensor nodes of the
-  // KDTS name TITAN_TOP as their power domain, so Linux has it on whenever a sensor is powered, its MCLK enabled (c2f, 2026-11-12:
-  // the front's MCLK4 never ran with it and GCC's camera XO both off; c2fx, 2026-11-13: nor with the camera XO on and TITAN_TOP and
-  // CAMCC's domains off, while c3f's path ran it); level 3 needs it for CSIPHY, CSID and TFE. The kernel always sets it (the boot
-  // argument sm8750-camera-camss is gone); false, the minimal path of before, stays for the host model's tests only.
+  // TITAN_TOP (with CAMCC's domains, GCC's camera AHB and the camera top AHB) for either sensor and bus: both sensor nodes name it
+  // as their power domain, so Linux has it on whenever a sensor is powered, and CSIPHY, CSID and TFE need it. False stays for the
+  // host model's tests only.
   bool camss = true;
 };
 
@@ -61,7 +58,7 @@ inline const char *failureName(Failure f)
   case Failure::bus: return "the bus is held low";
   case Failure::idMismatch: return "the chip ID is not the expected one";
   case Failure::idRead: return "the chip ID read failed";
-  case Failure::stopped: return "stopped (sm8750-camera-stop)";
+  case Failure::stopped: return "stopped on request";
   case Failure::votes: return "the shared multimedia votes (MXC/MMCX) were not sent";
   }
   return "?";
@@ -277,7 +274,7 @@ class Session {
     if (!poll(cbcr, kCbcrClkOff, kCbcrClkOff, kBranchPollUs)) ++r_.offWarnings;   // a branch another vote keeps running
   }
   // GCC's camera branches: CLK_ENABLE set where clear; then, by Linux's rule, a hardware-gated branch (HW_CTL: the tablet's camera
-  // and MCLK-controller AHB, c1 2026-11-12) counts as on without a CLK_OFF wait (it reads CLK_OFF set while idle); any other must
+  // and MCLK-controller AHB) counts as on without a CLK_OFF wait (it reads CLK_OFF set while idle); any other must
   // show CLK_OFF clear within 500 us.
   bool gccBranchOn(unsigned i, uint32_t off, const char *what)
   {
@@ -397,7 +394,6 @@ class Session {
     if (!ops.pmic(i, now)) r_.rails[i].off = now;
     if (now.read && now.enabled()) ++r_.offWarnings;   // another voter keeps it on
   }
-  unsigned railFirst() const { return rear_ ? kRailRearVddd : kRailFrontVddio; }
 
   // ------------------------------------------------------------------------------------------------------------- MCLK
   // The MCLK PLL (Rivian ELU): configured only when it is not running (CONFIG_CTL words, L 0x32, standby, RESET_N | BYPASSNL), then

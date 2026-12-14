@@ -104,11 +104,19 @@ def macos_serial_ports(serial):
     return ports
 
 
+UDEV = Path('/run/udev/control')  # present while udevd runs: ports are offered once udev is done with them
+
+
 def installer_ports(serial=None):
     """Ports the RAM installer of tablet `serial` may be on. Its gadget reports the tablet serial number
     (boot/installer/init), which leaves out other ACM devices, such as the macOS debug gadget that
     the trial boot brings up on the same tablet."""
     linux = [p for p in glob.glob('/dev/ttyACM*') if serial is None or usb_serial(Path(p).name) == serial]
+    if linux and UDEV.exists():
+        # udev makes a node's /dev/serial/by-id link after its rules have set the node's group and mode
+        # (70-onepluspad-2pro-macos-installer.rules); before that the node is root's alone and opening it fails.
+        done = {os.path.realpath(link) for link in glob.glob('/dev/serial/by-id/*')}
+        linux = [p for p in linux if p in done]
     macos = glob.glob('/dev/cu.usbmodem*')
     if macos and serial is not None:
         matches = macos_serial_ports(serial)

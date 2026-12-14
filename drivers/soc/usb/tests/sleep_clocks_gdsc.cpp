@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of PianoDwc3 suspend/wake:
+// Host test of Sm8750Dwc3 suspend/wake:
 //  1) Dwc3Gadget::sleepDisconnect() / halt() against a strict Synopsys DWC3 model that refuses
 //     DSTS.DEVCTRLHLT while any non-EP0 transfer is active or while GEVNTCOUNT > 0 (matching
 //     Linux drivers/usb/dwc3/gadget.c dwc3_gadget_soft_disconnect / dwc3_gadget_run_stop).
@@ -7,7 +7,7 @@
 //     both PWRSTS_RET_ON GDSCs (0x39004, 0x50018), and TCSR USB2/USB3 clkref gates.
 #include "Dwc3Gadget.h"
 #include "UsbSleep.h"
-#include "PianoUsbHw.h"
+#include "Sm8750UsbHw.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-using namespace pianousb;
+using namespace sm8750usb;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
@@ -259,7 +259,7 @@ struct SleepPowerModel {
 
   SleepPowerModel()
   {
-    using namespace pianohw;
+    using namespace sm8750hw;
     regs[kGccUsb30Gdsc] = kGdscPwrOn | kGdscWaits | kGdscRetainFf;
     regs[kGccUsb30Gdsc + kGdscCfgOff] = kGdscPowerUpComplete;
     regs[kGccUsb3PhyGdsc] = kGdscPwrOn | kPhyGdscFields | kGdscRetainFf;
@@ -269,7 +269,7 @@ struct SleepPowerModel {
   uint32_t gcc(uint32_t off) const { return regs.at(off); }
   void gccWrite(uint32_t off, uint32_t v)
   {
-    using namespace pianohw;
+    using namespace sm8750hw;
     if (off == kGccUsb30Gdsc || off == kGccUsb3PhyGdsc) {
       const bool collapse = (v & kGdscSwCollapse) != 0;
       ops.push_back({collapse ? OpKind::gdscCollapse : OpKind::gdscEnable, off});
@@ -292,7 +292,7 @@ struct SleepPowerModel {
 
 static void testSleepClocksGdsc()
 {
-  using namespace pianohw;
+  using namespace sm8750hw;
   using OpKind = SleepPowerModel::OpKind;
   const uint32_t expectedDown[8] = {
     kGccUsb30Master, kGccUsb30MockUtmi, kGccUsb30Sleep, kGccUsb3PhyPipe,

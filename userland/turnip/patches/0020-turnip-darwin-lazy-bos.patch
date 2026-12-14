@@ -80,7 +80,7 @@ index feab4f4..1e6ebc0 100644
        break;
     }
  
-@@ -1585,17 +1592,33 @@ darwin_device_check_status(struct tu_device *device)
+@@ -1582,17 +1589,33 @@ darwin_device_check_status(struct tu_device *device)
     return VK_SUCCESS;
  }
  
@@ -115,7 +115,7 @@ index feab4f4..1e6ebc0 100644
  }
  
  static const struct tu_knl darwin_knl_funcs = {
-@@ -1671,7 +1694,8 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1668,7 +1691,8 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->has_set_iova = !!(info->flags & NativeAdrenoDeviceClientIova);
     device->va_start = info->va_start;
     device->va_size = info->va_size;

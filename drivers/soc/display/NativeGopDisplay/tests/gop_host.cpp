@@ -19,9 +19,9 @@
 //   - the panel before the first frame (startPlan): the rule's table, XNU's console choice, and a model of the text console's painting
 //     rules over twenty screens of log: the framebuffer kept under -v is exactly the console's text; the old fill (#203050) stays
 //     behind the text with black stroke lines through it (the bluish background of 2026-11-12, reproduced).
-//   - the copy's prepare of a surface PianoDpu's window also holds (pianoPrepareSurface against XNU's read-only rule): never refused,
+//   - the copy's prepare of a surface Sm8750Dpu's window also holds (sm8750PrepareSurface against XNU's read-only rule): never refused,
 //     whichever came first and however the other prepared it (the black copies after the first flips of 2026-11-15, reproduced).
-//   - the fixed refresh contract (GopRefresh.h, native-gop-display-120=1): the 32.32 periods against the family's own constants (60 Hz
+//   - the fixed refresh contract (GopRefresh.h): the 32.32 periods against the family's own constants (60 Hz
 //     0x04444444, 24 Hz 0x0aaaaaaa), 120 Hz min = max = 0x02222222 and 8333333 ns, the accepted range, and the VBL tick's absolute
 //     deadlines (phase kept across mid-period re-arms, missed ticks skipped without a burst, a fresh grid after a long stall).
 //   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_host.cpp -o /tmp/gop_host && /tmp/gop_host
@@ -39,8 +39,8 @@
 #include "GopFence.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
-#include "../PianoDpu/PianoDpuFlipClient.h"           // pianoPrepareSurface: how the copy's kept maps prepare a surface
-#include "../../PianoDpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
+#include "../Sm8750Dpu/Sm8750DpuFlipClient.h"           // sm8750PrepareSurface: how the copy's kept maps prepare a surface
+#include "../../Sm8750Dpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
 
 using namespace gopcompose;
 static int failures, checks;
@@ -154,7 +154,7 @@ static void testPixels()
   CHECK(bytesPerPixel(kFormatRGhA) == 8 && bytesPerPixel(kFormatBGRA) == 4 && bytesPerPixel(kFormatB3A8) == 4);
 }
 
-// native-gop-display-flip-lossless: which layout a flip offers PianoDpu (flip4 2026-11-15: '&BGA' frames, top-level row 3392)
+// native-gop-display-flip-lossless: which layout a flip offers Sm8750Dpu (flip4 2026-11-15: '&BGA' frames, top-level row 3392)
 static void testFlipLayout()
 {
   // enabled, '&BGA' with one plane of 4-byte elements: plane 0's offset and rows, as 'BGRA'
@@ -162,7 +162,7 @@ static void testFlipLayout()
   CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
   l = flipLayout(kFormatBGRALossless, 1, 64, 3392, 4096, 13632, 4, true);
   CHECK(l.format == kFormatBGRA && l.offset == 4096 && l.rowBytes == 13632);
-  // disabled: the original layout and format (PianoDpu refuses it by format, the frame is copied)
+  // disabled: the original layout and format (Sm8750Dpu refuses it by format, the frame is copied)
   l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, false);
   CHECK(l.format == kFormatBGRALossless && l.offset == 0 && l.rowBytes == 3392);
   // no plane, two planes, other element sizes: unchanged
@@ -672,6 +672,31 @@ static void testPanel()
   Job hidden = cj;
   hidden.overlay = nullptr;
   CHECK(planJob(f, hidden, Rect{}, whole).count == 0);   // still no cursor over the flipped frame
+
+  // flip mode with hardware cursor (hwCursor = true): desktop + cursor flip atomically, cursor-only updates keep base
+  PanelState hc;
+  fj.overlay = K;
+  plan = planJob(hc, fj, cursorA, whole, false, true);
+  CHECK(plan.tryFlip && !plan.cursorOnlyFlip && !plan.cursorForced && plan.bootBack && plan.full);
+  commitJob(hc, plan, true, cursorA);
+  CHECK(hc.flipped && !hc.current && (hc.cursor == cursorA));
+  // Cursor moves over flipped desktop: cursor-only DPU flip.
+  plan = planJob(hc, cj, cursorB, whole, false, true);
+  CHECK(plan.tryFlip && plan.cursorOnlyFlip && !plan.cursorForced && plan.bootBack && plan.full);
+  commitJob(hc, plan, true, cursorB);
+  CHECK(hc.flipped && (hc.cursor == cursorB));
+  // Cursor hides over flipped desktop: cursor-only DPU hide, then second hide is a no-op.
+  plan = planJob(hc, hidden, Rect{}, whole, false, true);
+  CHECK(plan.tryFlip && plan.cursorOnlyFlip && !plan.cursorForced);
+  commitJob(hc, plan, true, Rect{});
+  CHECK(hc.flipped && hc.cursor.empty());
+  plan = planJob(hc, hidden, Rect{}, whole, false, true);
+  CHECK(!plan.tryFlip && plan.count == 0);
+  // If DPU refuses cursor-only flip, fallback composes into boot framebuffer and clears flipped.
+  plan = planJob(hc, cj, cursorA, whole, false, true);
+  CHECK(plan.tryFlip && plan.cursorOnlyFlip && plan.full && plan.bootBack);
+  commitJob(hc, plan, false, cursorA);
+  CHECK(!hc.flipped && hc.current && (hc.cursor == cursorA));
 }
 
 // --------------------------------------------------------------------------------------------------------------------- refresh
@@ -708,7 +733,7 @@ static void testRefresh()
   frame.fenced = true;
   CHECK(verdict(frame, true, kRefreshUncovered, true, true) == Verdict::Draw);
   CHECK(verdict(frame, false, kRefreshUncovered, false, false) == Verdict::Unfinished);
-  frame.fenced = false;   // no GPU fences (no PianoA830): drawn at once, as before
+  frame.fenced = false;   // no GPU fences (no Sm8750Gpu): drawn at once, as before
   CHECK(verdict(frame, false, kRefreshUncovered, false, true) == Verdict::Draw);
   Job again;
   again.kind = Job::kFull;
@@ -1878,38 +1903,38 @@ static void testStartFill()
 }
 
 // 2026-11-15 (zcflip1, zcflip-nc1): after the first flips every copied frame was black, with one "IOMemoryDescriptor ... prepared read
-// only" report per frame from this driver and "cannot map a 3392x2400 surface": PianoDpu's windows had prepared WindowServer's three
+// only" report per frame from this driver and "cannot map a 3392x2400 surface": Sm8750Dpu's windows had prepared WindowServer's three
 // frames read-only first and kept them; the copy's prepare (the memory's own direction) was refused for as long. The copy now prepares
-// by pianoPrepareSurface: its own direction first, read-only when that is refused.
+// by sm8750PrepareSurface: its own direction first, read-only when that is refused.
 static void testSharedPrepare()
 {
   // the tablet's sequence with the old window (read-only first): the old copy's prepare was refused, the rule reads read-only
   for (int frame = 0; frame < 3; ++frame) {
     PrepareModel md;
-    CHECK(md.prepare(true));                                   // the window (old PianoDpu)
+    CHECK(md.prepare(true));                                   // the window (old Sm8750Dpu)
     CHECK(!md.prepare(false) && md.refusals == 1);             // the old copy: refused, black
-    CHECK(md.prepareShared() == pianoPrepareReadOnly);         // the copy now: read through a read-only prepare
+    CHECK(md.prepareShared() == sm8750PrepareReadOnly);         // the copy now: read through a read-only prepare
     md.complete();                                             // the copy's map dropped (evicted from its 8 slots)
     CHECK(md.wired == 1 && md.readOnly);                       // the window still holds it read-only
-    CHECK(md.prepareShared() == pianoPrepareReadOnly && md.refusals == 3);   // mapped again: read (one refused try per map)
+    CHECK(md.prepareShared() == sm8750PrepareReadOnly && md.refusals == 3);   // mapped again: read (one refused try per map)
     md.complete();
     md.complete();                                             // the window let go
     CHECK(md.wired == 0 && !md.readOnly);
   }
   // the fixed window (shared) and the copy, in either order: never refused, never read-only
   PrepareModel flippedFirst, copiedFirst;
-  CHECK(flippedFirst.prepareShared() == pianoPrepareShared && copiedFirst.prepareShared() == pianoPrepareShared);
-  CHECK(flippedFirst.prepareShared() == pianoPrepareShared && copiedFirst.prepareShared() == pianoPrepareShared);
+  CHECK(flippedFirst.prepareShared() == sm8750PrepareShared && copiedFirst.prepareShared() == sm8750PrepareShared);
+  CHECK(flippedFirst.prepareShared() == sm8750PrepareShared && copiedFirst.prepareShared() == sm8750PrepareShared);
   CHECK(!flippedFirst.readOnly && !copiedFirst.readOnly && flippedFirst.refusals + copiedFirst.refusals == 0);
   // a copy first, then (with the old window) the read-only prepare: allowed and no mark (the copy held it): why copies were right on
   // boots whose first frames were copied (zcflip-off1, zcflip-key1)
   PrepareModel offBoot;
-  CHECK(offBoot.prepareShared() == pianoPrepareShared && offBoot.prepare(true) && !offBoot.readOnly);
-  CHECK(offBoot.prepareShared() == pianoPrepareShared && offBoot.refusals == 0);
+  CHECK(offBoot.prepareShared() == sm8750PrepareShared && offBoot.prepare(true) && !offBoot.readOnly);
+  CHECK(offBoot.prepareShared() == sm8750PrepareShared && offBoot.refusals == 0);
   // memory that cannot be prepared at all: none (the copy draws black, counted as a map failure)
   PrepareModel broken;
   broken.broken = true;
-  CHECK(broken.prepareShared() == pianoPrepareNone && broken.wired == 0);
+  CHECK(broken.prepareShared() == sm8750PrepareNone && broken.wired == 0);
 }
 
 static void testRefreshContract()
@@ -1961,49 +1986,37 @@ static void testRefreshContract()
 static void testFencePoll()
 {
     using namespace gopfence;
-    CHECK(deadlineControlAvailable(120, 120, true, true));
-    CHECK(!deadlineControlAvailable(120, 60, true, true));   // mode switch rolled back
-    CHECK(!deadlineControlAvailable(60, 120, true, true));
-    CHECK(!deadlineControlAvailable(0, 120, true, true));    // standalone refresh advertisement
-    CHECK(!deadlineControlAvailable(120, 120, false, true));
-    CHECK(!deadlineControlAvailable(120, 120, true, false));
-
-    for (bool deadline : {false, true}) {
-        uint64_t now = 0;
-        std::vector<uint32_t> sleeps;
-        auto elapsed = [&] { return now; };
-        auto sleep = [&](uint32_t ns) {
-            sleeps.push_back(ns);
-            now += ns;
-        };
-        auto read = [&](uint32_t *retired) {
-            *retired = now >= 2 * kPollNs ? 0 : UINT32_MAX;
-            return true;
-        };
-        auto r = wait(0, 3 * kPollNs, deadline, read, elapsed, sleep);
-        CHECK(r.answered && r.retired && !r.timedOut);
-        CHECK(sleeps == (std::vector<uint32_t>{kPollNs, kPollNs})); // UINT32_MAX precedes 0
-        sleeps.clear();
-        r = wait(UINT32_MAX, 3 * kPollNs, deadline, read, elapsed, sleep);
-        CHECK(r.answered && r.retired && !r.timedOut && sleeps.empty()); // 0 follows UINT32_MAX
-
-        now = 0;
-        r = wait(1, kPollNs + kPollNs / 2, deadline, read, elapsed, sleep);
-        CHECK(r.answered && !r.retired && r.timedOut);
-        CHECK(sleeps == (std::vector<uint32_t>{kPollNs, deadline ? kPollNs / 2 : kPollNs}));
-
-        now = 0;
-        sleeps.clear();
-        auto lost = [](uint32_t *) { return false; };
-        r = wait(1, 3 * kPollNs, deadline, lost, elapsed, sleep);
-        CHECK(!r.answered && !r.retired && !r.timedOut && sleeps.empty());
-        auto stopsAnswering = [&](uint32_t *retired) {
-            *retired = 0;
-            return now == 0;
-        };
-        r = wait(1, 3 * kPollNs, deadline, stopsAnswering, elapsed, sleep);
-        CHECK(r.answered && !r.retired && !r.timedOut && sleeps.size() == 1);
-    }
+    // A fake sm8750-gpu-fence-wait: what it was asked, and the status it answers.
+    uint32_t askedFence = 0;
+    uint64_t askedDeadline = 1;
+    int32_t answer = kSuccess, callResult = kSuccess;
+    auto call = [&](uint32_t fence, uint64_t deadline, int32_t *status) {
+        askedFence = fence;
+        askedDeadline = deadline;
+        *status = answer;
+        return callResult;
+    };
+    CHECK(wait(7, 0, call) == Outcome::Retired && askedFence == 7 && askedDeadline == 0);   // no deadline: the GPU decides
+    answer = kNotResponding;
+    CHECK(wait(8, 0, call) == Outcome::Lost && askedFence == 8);
+    answer = kTimeout;
+    CHECK(wait(9, 123, call) == Outcome::Timeout && askedDeadline == 123);
+    answer = kNotReady;
+    CHECK(wait(10, 0, call) == Outcome::NotReady);
+    answer = int32_t(0xe00002bc);   // any other status
+    CHECK(wait(10, 0, call) == Outcome::NotReady);
+    answer = kSuccess;
+    callResult = int32_t(0xe00002c7);   // a GPU driver without the function (kIOReturnUnsupported): no answer, never "retired"
+    CHECK(wait(11, 0, call) == Outcome::NotReady);
+    callResult = kSuccess;
+    CHECK(wait(UINT32_MAX, 0, call) == Outcome::Retired && askedFence == UINT32_MAX);
+    // Only a retired fence draws its frame: a lost GPU, a timeout or no GPU leave the previous frame.
+    CHECK(drawable(Outcome::Retired));
+    CHECK(!drawable(Outcome::Lost));
+    CHECK(!drawable(Outcome::Timeout));
+    CHECK(!drawable(Outcome::NotReady));
+    CHECK(!std::strcmp(name(Outcome::Lost), "the GPU is lost") && !std::strcmp(name(Outcome::Retired), "retired"));
+    CHECK(!std::strcmp(name(Outcome::Timeout), "timed out") && !std::strcmp(name(Outcome::NotReady), "no GPU"));
 }
 
 // The Night Shift observer's helpers (GopColorLog.h): two's-complement S31.32 as QuartzCore sends set_matrix's words, 16.16 corrections.
@@ -2011,8 +2024,8 @@ static void testFencePoll()
 static void testColorLog()
 {
     using namespace gopcolor;
-    CHECK(!nightShiftEnabled(0, false) && !nightShiftEnabled(1, true) && !nightShiftEnabled(2, false));
-    CHECK(nightShiftEnabled(1, false) && kNightShiftLocation == 9);
+    CHECK(!nightShiftEnabled(0) && !nightShiftEnabled(2) && !nightShiftEnabled(UINT32_MAX));
+    CHECK(nightShiftEnabled(1) && kNightShiftLocation == 9);
     CHECK(s3132ToMilli(0x0000000100000000ull) == 1000);          // 1.0
     CHECK(s3132ToMilli(0xffffffff00000000ull) == -1000);         // -1.0 (two's complement, not sign-magnitude)
     CHECK(s3132ToMilli(0x0000000080000000ull) == 500);           // 0.5
@@ -2030,15 +2043,76 @@ static void testColorLog()
     CHECK(shape(blank) == Shape::zero && shape(I) == Shape::identity && shape(warm) == Shape::diagonal && shape(gen) == Shape::general);
     CHECK(matrixHash(9, I) == matrixHash(9, I) && matrixHash(9, I) != matrixHash(8, I) && matrixHash(9, I) != matrixHash(9, warm));
     CHECK(logged(1) && logged(16) && !logged(17) && logged(100) && !logged(101));
+
+    // swap_set_color_matrix planning: ABI-2 (120-byte struct with pre/post offsets) and ABI-1 (72-byte struct),
+    // both without a PCC owner (default and Night Shift configurations) and with PCC enabled.
+    uint64_t raw[9];
+    auto plan = [&](const void *m, bool hasOffsets, bool hasPcc, uint32_t fn = 2u, unsigned int arg = 0u) {
+        std::memset(raw, 0xaa, sizeof(raw));
+        return planSwapColorMatrix(m, hasOffsets, hasPcc, fn, arg, raw);
+    };
+    CHECK(plan(nullptr, true, false) == SwapColorMatrixAction::noopIdentity && shape(raw) == Shape::identity);
+    CHECK(plan(nullptr, false, false) == SwapColorMatrixAction::noopIdentity && shape(raw) == Shape::identity);
+    CHECK(plan(nullptr, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::identity);
+
+    uint64_t abi2[15] = {};
+    std::memcpy(abi2 + 3, I, sizeof(I));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::noopIdentity && shape(raw) == Shape::identity);
+    CHECK(plan(abi2, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::identity);
+
+    // Out-of-range function or non-zero arg is rejected on the no-PCC no-op path.
+    CHECK(plan(abi2, true, false, kSwapColorFunctions - 1, 0u) == SwapColorMatrixAction::noopIdentity);
+    CHECK(plan(abi2, true, false, kSwapColorFunctions, 0u) == SwapColorMatrixAction::unsupported);
+    CHECK(plan(abi2, true, false, UINT32_MAX, 0u) == SwapColorMatrixAction::unsupported);
+    CHECK(plan(abi2, true, false, 2u, 1u) == SwapColorMatrixAction::unsupported);
+
+    // Non-zero pre-offset or post-offset (both LSB and high-word S31.32 -1.0) is rejected even for identity 3x3.
+    for (uint64_t offVal : {1ull, 0xffffffff00000000ull}) {
+        for (unsigned idx : {0u, 1u, 2u, 12u, 13u, 14u}) {
+            abi2[idx] = offVal;
+            CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported);
+            CHECK(plan(abi2, true, true) == SwapColorMatrixAction::unsupported);
+            abi2[idx] = 0;
+        }
+    }
+
+    // Non-identity 3x3 matrices (zero, diagonal, general, inverted diagonal, 1-ULP perturbations) are rejected without PCC.
+    std::memcpy(abi2 + 3, blank, sizeof(blank));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::zero);
+    CHECK(plan(abi2, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::zero);
+    std::memcpy(abi2 + 3, warm, sizeof(warm));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::diagonal);
+    CHECK(plan(abi2, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::diagonal);
+    std::memcpy(abi2 + 3, gen, sizeof(gen));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::general);
+    CHECK(plan(abi2, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::general);
+    uint64_t nearId[9];
+    std::memcpy(nearId, I, sizeof(I));
+    nearId[0] = 0xffffffff00000000ull;   // -1.0 in S31.32
+    std::memcpy(abi2 + 3, nearId, sizeof(nearId));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::diagonal);
+    std::memcpy(nearId, I, sizeof(I));
+    nearId[4] = (1ull << 32) + 1ull;     // 1-ULP diagonal perturbation
+    std::memcpy(abi2 + 3, nearId, sizeof(nearId));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::diagonal);
+    std::memcpy(nearId, I, sizeof(I));
+    nearId[1] = 1ull;                    // 1-ULP off-diagonal perturbation
+    std::memcpy(abi2 + 3, nearId, sizeof(nearId));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::general);
+
+    // ABI-1 72-byte payload unpacks directly without offset words.
+    CHECK(plan(I, false, false) == SwapColorMatrixAction::noopIdentity && shape(raw) == Shape::identity);
+    CHECK(plan(warm, false, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::diagonal);
+    CHECK(plan(warm, false, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::diagonal);
 }
 
 static void testShotBusyDiagnostics()
 {
     using namespace gopshot;
-    CHECK(dpuBusyReason(PianoDpuScanoutBusy::initialLock) == BusyReason::initialLock);
-    CHECK(dpuBusyReason(PianoDpuScanoutBusy::finalLock) == BusyReason::finalLock);
-    CHECK(dpuBusyReason(PianoDpuScanoutBusy::changed) == BusyReason::scanoutChanged);
-    CHECK(dpuBusyReason(PianoDpuScanoutBusy::none) == BusyReason::dpuBusy);
+    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::initialLock) == BusyReason::initialLock);
+    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::finalLock) == BusyReason::finalLock);
+    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::changed) == BusyReason::scanoutChanged);
+    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::none) == BusyReason::dpuBusy);
     CHECK(!std::strcmp(busyReasonName(BusyReason::oddEpoch), "odd-epoch"));
     CHECK(!std::strcmp(busyReasonName(BusyReason::finalEpoch), "final-epoch"));
 
@@ -2072,34 +2146,34 @@ static void testVsyncPacing()
 {
     using namespace goprefresh;
     // Hardware vsync suppresses software timer when hwIrqLive is active and work or vsync clients are present.
-    auto d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, true, false, false);
+    auto d = chooseVblSource(true, false, true, true, 0, false, false, false, true, false, false);
     CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
 
     // Active VSync clients or timed-held swap keep hardware vsync alive even without queued/waiting swap.
-    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, true, false);
+    d = chooseVblSource(true, false, true, true, 0, false, false, false, false, true, false);
     CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
-    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, false, true);
+    d = chooseVblSource(true, false, true, true, 0, false, false, false, false, false, true);
     CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
 
     // Idle with no activity, no vsync clients, and no timed hold stops hardware vsync cleanly without arming software timer.
-    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, false, false);
+    d = chooseVblSource(true, false, true, true, 0, false, false, false, false, false, false);
     CHECK(d.source == VblSource::Stopped && !d.armSoftTimer && !d.keepHwVsync && d.idleStopped);
 
     // Fallback to software timer when hardware IRQ is unavailable (keeps running for queued swap, vsync clients, or timed hold).
-    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, true, true, false, false);
+    d = chooseVblSource(false, false, true, true, 0, false, false, true, true, false, false);
     CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
-    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, false, true, false);
+    d = chooseVblSource(false, false, true, true, 0, false, false, false, false, true, false);
     CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
-    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, false, false, true);
+    d = chooseVblSource(false, false, true, true, 0, false, false, false, false, false, true);
     CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
 
     // Panel off with nothing pending stops both.
-    d = chooseVblSource(true, true, false, true, true, true, 0, false, false, false, false, true, false);
+    d = chooseVblSource(true, true, true, true, 0, false, false, false, false, true, false);
     CHECK(d.source == VblSource::Stopped && !d.armSoftTimer && d.darkStopped);
 
-    // External D6 display keeps software timer (fVblIdleStop is false on external).
-    d = chooseVblSource(true, false, true, true, false, true, 0, false, false, false, false, false, false);
-    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
+    // A live interrupt stops when idle even without the idle-stop policy (no software timer as a fallback).
+    d = chooseVblSource(true, false, false, true, 0, false, false, false, false, false, false);
+    CHECK(d.source == VblSource::Stopped && !d.armSoftTimer && d.idleStopped);
 
     // GPU fence deadline projection onto hardware vsync grid (24 MHz ticks: 200000 = 8.333 ms, margin 12000 = 500 us).
     const uint64_t P = 200000, M = 12000;

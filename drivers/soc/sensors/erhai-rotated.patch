@@ -1,7 +1,0 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
-# Origin: lenzhang/UniXNU-xiaomipad8pro@3365412ecd7bfe63fd7a7c83e309a25c8bec6119
---- a/package/PianoAuto/daemon/piano-rotated.m
-+++ b/package/PianoAuto/daemon/piano-rotated.m
-@@ -274 +274 @@
--static Watched gSensors = {"PianoSensors", 0, 0, 0}, gKeyboard = {"PianoKeyboard", 0, 0, 0}, gTouch = {"PianoTouch", 0, 0, 0};
-+static Watched gSensors = {"PianoSensors", 0, 0, 0}, gKeyboard = {"ErhaiKeyboard", 0, 0, 0}, gTouch = {"ErhaiTouchHID", 0, 0, 0};

@@ -149,7 +149,8 @@ poweroff -f
 """
 
 
-def initramfs(tools, script, path):
+def initramfs(tools, script, path, binaries=None):
+    """BINARIES: {guest path: host program} to add; they may use only the C library tar's own libraries bring."""
     root = path.with_suffix('.d')
     if root.exists():
         shutil.rmtree(root)
@@ -163,6 +164,8 @@ def initramfs(tools, script, path):
         target = root / str(binary).lstrip('/')
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, target)
+    for guest, program in (binaries or {}).items():
+        shutil.copy2(program, root / guest.lstrip('/'))
     shutil.copy2(tools.module(), root / 'apfs.ko')
     (root / 'init').write_text(INIT)
     (root / 'job.sh').write_text(script)
@@ -175,13 +178,13 @@ def initramfs(tools, script, path):
     return path
 
 
-def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, ranges=None):
+def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, ranges=None, binaries=None):
     """Run SCRIPT with DISKS [(path, writable)] as /dev/vda...; console goes to LOG.
 
-    RANGES optionally maps a disk index to an (offset, size) byte window.
+    RANGES optionally maps a disk index to an (offset, size) byte window. BINARIES as for initramfs.
     """
     work = tools.work.parent
-    image = initramfs(tools, script, work / f'{name}.initramfs')
+    image = initramfs(tools, script, work / f'{name}.initramfs', binaries)
     command = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', str(memory_mib), '-smp', str(cpus),
                '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyS0 panic=-1 loglevel=3',
                '-nographic', '-no-reboot', '-nodefaults', '-serial', 'stdio']
@@ -205,6 +208,34 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, 
         tail = '\n'.join(text.splitlines()[-25:])
         raise Failed(f'helper {name} failed (log {log}):\n{tail}')
     return text
+
+
+def volume_job(tools, name, container, volume, script, log, inputs=None, env=None, writable=True, **options):
+    """The one way the build puts files into a volume, or reads them out: mount volume VOLUME (its index in the container) of
+    CONTAINER (an image path, or (path, offset, size): a container inside a disk image) at /m, read-write when WRITABLE, and run
+    SCRIPT there (the working directory) with ENV {name: value} exported.
+
+    INPUTS {name: (path, kind)}: kind 'apfs' mounts the first volume of that image read-only at /in/NAME; 'file' exports $NAME,
+    a path the file's bytes are read from; 'output' as 'file' but written. Laying out a container (its size, its volumes, their
+    roles and groups) is not done here but on the image file itself (system_disk.py)."""
+    path, window = (container, None) if isinstance(container, (str, Path)) else (container[0], container[1:])
+    disks, lines = [(path, writable)], ['set -eu', 'set -o pipefail']
+    for key, value in (env or {}).items():
+        lines.append(f'export {key}={q(value)}')
+    mounts = []
+    for index, (key, (file, kind)) in enumerate((inputs or {}).items(), 1):
+        if not key.isidentifier() or kind not in ('apfs', 'file', 'output'):
+            raise ValueError(f'invalid input {key}: {kind}')
+        device = f'/dev/vd{chr(ord("a") + index)}'
+        disks.append((file, kind == 'output'))
+        if kind == 'apfs':
+            lines += [f'mkdir -p /in/{key}', f'mount -t apfs -o ro {device} /in/{key}']
+            mounts.append(f'/in/{key}')
+        else:
+            lines.append(f'export {key}={device}')
+    lines += [f'mount -t apfs -o {"readwrite" if writable else "ro"},vol={int(volume)} /dev/vda /m', 'cd /m', '(', script, ')',
+              'cd /', 'umount /m', *(f'umount {m}' for m in mounts)]
+    return job(tools, name, '\n'.join(lines) + '\n', disks, log, ranges={0: window} if window else None, **options)
 
 
 def q(value):

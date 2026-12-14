@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 14 Nov 2026 22:30:00 +0800
+Subject: [PATCH] k27: erhai-psci-halt: restart and power-off through PSCI; the
+ guard keeps a started restart's reason
+
+The platform expert (ArmDTPlatform, an IODTPlatformExpert) has no haltRestart and nothing sets
+PE_halt_restart (AppleARMPlatform's expert, which does, is not in the KC), so
+IOPlatformExpert::haltRestart answered -1 for every type. Sm8750Dwc3's console reset
+(PEHaltRestart(kPERestartCPU) from its thread) returned -1 and the 30 s halt timer panicked
+("Halt/Restart Timed Out"); during that hang the boot guard's health decision at 180 s set the
+restart reason back to normal, so a "reset fastboot" sent near 170 s booted the installed system.
+
+- erhai-psci-halt (default 1; 0: off, as before): at EARLY_BOOT, natively (the SMC conduit) and
+  only when PE_halt_restart is unset, it becomes a handler: kPERestartCPU is PSCI SYSTEM_RESET,
+  kPEHaltCPU PSCI SYSTEM_OFF, through the conduit sm8750_psci_reset uses; the PMIC restart reason
+  is not touched. Every other type answers -1 as before (the panic restart still ends in
+  halt_all_cpus' PSCI SYSTEM_RESET). machdep.erhai_psci_halt switches it at run time.
+- The restart word (osfmk/arm64/erhai_halt_policy.h, host-tested): PEHaltRestart's entry for the
+  halt/restart types and machdep.sm8750_restart_started=1 (Sm8750Dwc3's reset, before it writes its
+  reason) mark a restart begun; from then on the guard's health decision does not write the
+  restart reason. A writer that marks waits for a guard write already in flight.
+Origin: https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/2438556c77c90c22c7b76e57eb8b40c44b35f1af/patches/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch
+
+---
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -186,6 +186,50 @@
+     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sysctl_erhai_boot_guard, "A",
+     "erhai-boot-guard: armed/healthy, the restart reason, the watchdog and its pings");
++
++/* piano (k27 0069): a restart has begun (the boot guard no longer writes the restart reason); PE_halt_restart through PSCI */
++extern void sm8750_restart_begin(const char *who, int wait);
++extern int sm8750_restart_started(void);
++extern int erhai_psci_halt_get(void);
++extern int erhai_psci_halt_set(int on);
++
++static int
++sysctl_erhai_restart_started SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, sm8750_restart_started(), sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		if (new_value != 1) {
++			return EINVAL;
++		}
++		sm8750_restart_begin("machdep.sm8750_restart_started", 1);
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, sm8750_restart_started,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_erhai_restart_started, "I",
++    "piano: 1 once a restart or power-off has begun (write 1 before a restart reason of your own): the boot guard leaves it alone");
++
++static int
++sysctl_erhai_psci_halt SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, erhai_psci_halt_get(), sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		int err = erhai_psci_halt_set(new_value);
++		error = err == 0 ? 0 : err == -1 ? EINVAL : err == -2 ? ENOTSUP : EBUSY;
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, erhai_psci_halt,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_erhai_psci_halt, "I",
++    "erhai-psci-halt: 1 a restart is PSCI SYSTEM_RESET, a power-off PSCI SYSTEM_OFF (PE_halt_restart); 0 off");
+ #endif /* defined(XNU_VM_GUEST) */
+ 
+ #if defined(HAS_IPI)
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -879,6 +879,11 @@
+ 	return ns / 1000000;
+ }
+ 
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++/* k27 0069 (osfmk/arm64/machine_routines.c): once a restart or power-off has begun the boot guard never writes the restart reason */
++extern "C" void sm8750_restart_begin(const char *who, int wait);
++#endif
++
+ /* IOShutdownNotificationsTimedOut
+  * - Called from a timer installed by PEHaltRestart
+  */
+@@ -1025,6 +1030,10 @@
+ 	static boolean_t  panic_begin_called = FALSE;
+ 
+ 	if (type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU) {
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		/* k27 0069: an explicit restart or power-off begins here, before the 30 s timer: the boot guard leaves the reason alone */
++		sm8750_restart_begin("PEHaltRestart", 0);
++#endif
+ 		/* If we're in the panic path, the locks and memory allocations required below
+ 		 *  could fail. So just try to reboot instead of risking a nested panic.
+ 		 */
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -974,6 +974,7 @@
+ #include <kern/processor.h>
+ #include <arm64/sm8750_pm.h>
+ #include "sm8750_guard_policy.h"
++#include "erhai_halt_policy.h"
+ #define GH_WDT_CONTROL  0x86000005ULL
+ #define GH_WDT_STATUS   0x86000006ULL
+ #define GH_WDT_PING     0x86000007ULL
+@@ -1227,8 +1228,134 @@
+ 	uint64_t ns;
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+ 	return ns;
++}
++
++/*
++ * k27 0069: an explicit restart or power-off has begun: PEHaltRestart(kPERestartCPU / kPEHaltCPU) (IOPlatformExpert.cpp marks it at
++ * its entry, before its 30 s timer) or Sm8750Dwc3's console reset (machdep.sm8750_restart_started=1, before it writes its own restart
++ * reason). From then on the boot guard never writes the restart reason again: on 2026-11-14 a "reset fastboot" at 170 s of an
++ * installed boot set bootloader, the restart hung for its 30 s, the guard's health decision at 180 s set normal during the hang and
++ * the panic restart booted the installed system instead of ABL fastboot. The word and its order are erhai_halt_policy.h's
++ * (host-tested, tooling/k27/test-erhai-halt.sh); STARTED is never cleared in a boot.
++ */
++static uint32_t sm8750_restart_word;
++static uint64_t sm8750_restart_ns;
++static const char *sm8750_restart_who = "";
++
++void
++sm8750_restart_begin(const char *who, int wait)
++{
++	const uint32_t old = sm8750_restart_mark(&sm8750_restart_word);
++	if ((old & SM8750_RESTART_STARTED) == 0) {
++		sm8750_restart_ns = sm8750_guard_uptime_ns();
++		sm8750_restart_who = who;
++		if (sm8750_guard_state == SM8750_GUARD_ARMED) {
++			printf("erhai-boot-guard: a restart began at %llu ms (%s): the health decision will leave the restart reason alone\n",
++			    sm8750_restart_ns / NSEC_PER_MSEC, who);
++		}
++	}
++	/* WAIT: the caller writes a restart reason of its own next, after a guard write already in flight (200 ms at most) */
++	for (int i = 0; wait && i < 2000 && sm8750_restart_guard_busy(&sm8750_restart_word); i++) {
++		delay(100);
++	}
++}
++
++int
++sm8750_restart_started(void)
++{
++	return sm8750_restart_is_started(&sm8750_restart_word) ? 1 : 0;
++}
++
++/*
++ * k27 0069: erhai-psci-halt (default 1; 0: off, the course before). ArmDTPlatform, the platform expert here, has no haltRestart of
++ * its own and nothing sets PE_halt_restart (AppleARMPlatform's expert, which does, is not in the KC), so IOPlatformExpert::haltRestart
++ * answered -1 for every type: Sm8750Dwc3's console reset (PEHaltRestart(kPERestartCPU) from its thread) returned and the 30 s halt
++ * timer panicked ("Halt/Restart Timed Out"): 30 s and a panic report per reset; shutdown -r / -h reached halt_all_cpus' own PSCI call
++ * only once PEHaltRestart had returned. With it PE_halt_restart is set at EARLY_BOOT, natively (the SMC conduit) and only when
++ * nothing set it: kPERestartCPU is PSCI SYSTEM_RESET, kPEHaltCPU PSCI SYSTEM_OFF, through the conduit of sm8750_psci_reset (the
++ * resets of erhai-reset-after and of the guard). The PMIC restart reason is not touched: the one in place (the guard's,
++ * erhai-reset-to's, Sm8750Dwc3's) decides where ABL goes. Every other type answers -1 as before (erhai_halt_policy.h); a panic
++ * restart's halt_all_cpus(TRUE) gets the same SYSTEM_RESET here. machdep.erhai_psci_halt switches it at run time (0 off, 1 on).
++ */
++TUNABLE(uint32_t, erhai_psci_halt_arg, "erhai-psci-halt", 1);
++static uint32_t erhai_psci_halt_on;
++
++static int32_t
++sm8750_psci_call(uint32_t fn)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	if (ml_psci_conduit == ML_PSCI_CONDUIT_SMC) {
++		__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
++	} else {
++		__asm__ volatile ("hvc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
++	}
++	return (int32_t)x0;
++}
++
++static int
++sm8750_pe_halt_restart(unsigned int type)
++{
++	const uint32_t fn = erhai_halt_psci_function(type, os_atomic_load(&erhai_psci_halt_on, relaxed) != 0);
++	if (fn == 0) {
++		return -1;
++	}
++	const char *name = fn == SM8750_PSCI_SYSTEM_RESET ? "SYSTEM_RESET" : "SYSTEM_OFF";
++	sm8750_restart_begin("PE_halt_restart", 0);
++	printf("erhai-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
++	    sm8750_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
++	__builtin_arm_dsb(0xf);
++	const int32_t ret = sm8750_psci_call(fn);
++	printf("erhai-psci-halt: PSCI %s returned %d\n", name, ret);
++	return ret != 0 ? ret : -1;
+ }
+ 
++static void
++erhai_psci_halt_init(void)
++{
++	if (ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
++		return;   /* a VM: halt_all_cpus' hvc ends it, as before */
++	}
++	if (erhai_psci_halt_arg == 0) {
++		printf("erhai-psci-halt=0: off: PE_halt_restart stays unset, a restart takes the 30 s halt timeout as before\n");
++		return;
++	}
++	if (PE_halt_restart != NULL) {
++		printf("erhai-psci-halt: PE_halt_restart is set already: left alone\n");
++		return;
++	}
++	os_atomic_store(&erhai_psci_halt_on, 1u, relaxed);
++	PE_halt_restart = sm8750_pe_halt_restart;
++	printf("erhai-psci-halt: on: a restart is PSCI SYSTEM_RESET, a power-off PSCI SYSTEM_OFF, through smc (erhai-psci-halt=0: off)\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, erhai_psci_halt_init);
++
++int
++erhai_psci_halt_get(void)
++{
++	return PE_halt_restart == sm8750_pe_halt_restart && os_atomic_load(&erhai_psci_halt_on, relaxed) != 0 ? 1 : 0;
++}
++
++/* machdep.erhai_psci_halt=ON: 0 done, -1 not 0/1, -2 not native, -3 PE_halt_restart is someone else's */
++int
++erhai_psci_halt_set(int on)
++{
++	if (on != 0 && on != 1) {
++		return -1;
++	}
++	if (ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
++		return -2;
++	}
++	if (PE_halt_restart != NULL && PE_halt_restart != sm8750_pe_halt_restart) {
++		return -3;
++	}
++	os_atomic_store(&erhai_psci_halt_on, on ? 1u : 0u, relaxed);
++	if (on && PE_halt_restart == NULL) {
++		PE_halt_restart = sm8750_pe_halt_restart;
++	}
++	printf("erhai-psci-halt: machdep.erhai_psci_halt=%d: %s\n", on, on ? "on" : "off, a restart takes the 30 s halt timeout as before");
++	return 0;
++}
++
+ /* kern_exec, every image activation: the milestone is the first exec whose p_comm is its name. */
+ void
+ erhai_boot_guard_exec(const char *comm)
+@@ -1299,8 +1426,13 @@
+ 	sm8750_guard_state = SM8750_GUARD_HEALTHY;
+ 	if (sm8750_guard_keep_reason) {
+ 		printf("erhai-boot-guard: healthy after %u s, restart reason stays bootloader (erhai-reset-to)\n", sm8750_guard_secs);
++	} else if (!sm8750_restart_guard_enter(&sm8750_restart_word)) {
++		/* k27 0069: a restart has begun; its reason (bootloader for "reset fastboot") must survive until the reset */
++		printf("erhai-boot-guard: healthy after %u s, but a restart began at %llu ms (%s): the restart reason is left as it is\n",
++		    sm8750_guard_secs, sm8750_restart_ns / NSEC_PER_MSEC, sm8750_restart_who);
+ 	} else {
+ 		int err = sm8750_set_restart_reason(0, "erhai-boot-guard");
++		sm8750_restart_guard_leave(&sm8750_restart_word);
+ 		sm8750_guard_reason_err = err;
+ 		if (err == 0) {
+ 			sm8750_guard_reason = 0;
+diff --git a/osfmk/arm64/erhai_halt_policy.h b/osfmk/arm64/erhai_halt_policy.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/erhai_halt_policy.h
+@@ -0,0 +1,90 @@
++/*
++ * piano (k27 0069): the restart/power-off decisions that touch no hardware (osfmk/arm64/machine_routines.c), as plain inline C so
++ * that they are host-tested (UniXNU-piano tooling/k27/erhai-halt: this file byte for byte, and test_erhai_halt_policy.c).
++ * No kernel headers: the compiler's __atomic builtins, which the kernel's os_atomic is made of as well.
++ */
++#ifndef ERHAI_HALT_POLICY_H
++#define ERHAI_HALT_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* PEHaltRestart's types (IOKit/IOPlatformExpert.h's enum, in its order) that PE_halt_restart sees. IOPlatformExpert::haltRestart
++ * answers kPEPanicSync and kPEHangCPU itself and turns kPEUPSDelayHaltCPU into kPEHaltCPU before it calls PE_halt_restart. */
++#define SM8750_PE_HALT_CPU               0u
++#define SM8750_PE_RESTART_CPU            1u
++#define SM8750_PE_UPS_DELAY_HALT_CPU     3u
++
++#define SM8750_PSCI_SYSTEM_OFF           0x84000008u
++#define SM8750_PSCI_SYSTEM_RESET         0x84000009u
++
++/* erhai-psci-halt's PE_halt_restart(TYPE) with the switch ON: the PSCI function to call, 0 for none (then it answers -1, what no
++ * PE_halt_restart answered: kPEPanicRestartCPU, kPEPagingOff and the rest keep their course; a panic restart then calls
++ * halt_all_cpus(TRUE), whose PEHaltRestart(kPERestartCPU) gets SYSTEM_RESET here, the call halt_all_cpus would make next). */
++static inline uint32_t
++erhai_halt_psci_function(unsigned int type, bool on)
++{
++	if (!on) {
++		return 0;
++	}
++	if (type == SM8750_PE_RESTART_CPU) {
++		return SM8750_PSCI_SYSTEM_RESET;
++	}
++	if (type == SM8750_PE_HALT_CPU || type == SM8750_PE_UPS_DELAY_HALT_CPU) {
++		return SM8750_PSCI_SYSTEM_OFF;
++	}
++	return 0;
++}
++
++/* PEHaltRestart's types that begin an explicit restart or power-off (the ones its 30 s timer covers). */
++static inline bool
++erhai_halt_type_begins(unsigned int type)
++{
++	return type == SM8750_PE_HALT_CPU || type == SM8750_PE_RESTART_CPU || type == SM8750_PE_UPS_DELAY_HALT_CPU;
++}
++
++/*
++ * The restart word: STARTED once an explicit restart or power-off has begun (PEHaltRestart, Sm8750Dwc3's console reset through
++ * machdep.sm8750_restart_started), never cleared in a boot; WRITING while the boot guard writes the restart reason. The guard writes
++ * only from 0 (sm8750_restart_guard_enter), so after STARTED it never writes again; a restarter that writes a reason of its own marks
++ * first and waits while WRITING is set (sm8750_restart_guard_busy), so its write comes after any guard write already in flight and
++ * no guard write comes after it.
++ */
++#define SM8750_RESTART_STARTED           0x1u
++#define SM8750_RESTART_WRITING           0x2u
++
++/* The guard, about to write the restart reason: true (WRITING now set) when no restart has begun, false: leave the reason alone. */
++static inline bool
++sm8750_restart_guard_enter(uint32_t *word)
++{
++	uint32_t expected = 0;
++	return __atomic_compare_exchange_n(word, &expected, SM8750_RESTART_WRITING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++}
++
++/* The guard's write is done. */
++static inline void
++sm8750_restart_guard_leave(uint32_t *word)
++{
++	(void)__atomic_fetch_and(word, ~SM8750_RESTART_WRITING, __ATOMIC_RELEASE);
++}
++
++/* A restart or power-off begins: the word before (STARTED in it: not the first; WRITING: the guard's write is in flight). */
++static inline uint32_t
++sm8750_restart_mark(uint32_t *word)
++{
++	return __atomic_fetch_or(word, SM8750_RESTART_STARTED, __ATOMIC_ACQ_REL);
++}
++
++static inline bool
++sm8750_restart_guard_busy(const uint32_t *word)
++{
++	return (__atomic_load_n(word, __ATOMIC_ACQUIRE) & SM8750_RESTART_WRITING) != 0;
++}
++
++static inline bool
++sm8750_restart_is_started(const uint32_t *word)
++{
++	return (__atomic_load_n(word, __ATOMIC_ACQUIRE) & SM8750_RESTART_STARTED) != 0;
++}
++
++#endif /* ERHAI_HALT_POLICY_H */
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -73,6 +73,16 @@
+ /* k27 0063: erhai-boot-guard. kern_exec's hook for its milestone (every exec's p_comm); machdep.erhai_boot_guard (string). */
+ void erhai_boot_guard_exec(const char *comm);
+ size_t erhai_boot_guard_format(char *buf, size_t len);
++/*
++ * k27 0069: an explicit restart or power-off has begun (WHO for the log; WAIT: the caller writes a restart reason of its own next):
++ * the boot guard never writes the restart reason again. PEHaltRestart's entry (IOPlatformExpert.cpp) and
++ * machdep.sm8750_restart_started=1 (Sm8750Dwc3's console reset) call it; sm8750_restart_started() answers whether one has.
++ */
++void sm8750_restart_begin(const char *who, int wait);
++int sm8750_restart_started(void);
++/* k27 0069: erhai-psci-halt, PE_halt_restart through PSCI; machdep.erhai_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
++int erhai_psci_halt_get(void);
++int erhai_psci_halt_set(int on);
+ __END_DECLS
+ 
+ #define SM8750_WAKE_NONE         0
+-- 
+2.39.0
+

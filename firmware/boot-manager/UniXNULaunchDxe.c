@@ -5,7 +5,8 @@
 // manager (UniXNU.efi, with the DarwinBoot loader linked in) changes with
 // macOS, so it lives on the macOS ESP beside the previous version, which an
 // update keeps as UniXNU.prev.efi. A firmware built without the UFS driver,
-// for a temporary RAM boot, carries the boot manager in its own volume.
+// for a temporary RAM boot, carries the boot manager in its own volume; a
+// development RAM image may carry it after its embedded bundle (Handoff.h).
 //
 // Consecutive unconfirmed starts are counted in PMIC SDAM2: if UniXNU.efi fails
 // twice in a row (including hangs caught by the Gunyah watchdog), the launcher
@@ -35,6 +36,7 @@
 #include "BoardPartition.h"
 #include "Checkpoint.h"
 #include "ErhaiBootBoard.h"
+#include "Handoff.h"
 
 #if defined(__has_include) && __has_include("BootHandoff.h")
 #  include "BootHandoff.h"
@@ -307,6 +309,18 @@ EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
         (VOID)stage0_sdam_guard_read(&Sdam, &Guard);
     }
     struct boot_launcher_plan Plan = boot_launcher_plan_for(Guard.launcher);
+
+    // A development RAM image that carries its boot manager boots only with it: falling back to the ESP's would start
+    // the installed system in its place.
+    struct handoff *Handoff = (struct handoff *)mBox;
+    UINT64 ManagerBytes = 0;
+    CONST diag_u8 *Manager = (HANDOFF_HAS(Handoff, bundle) && Handoff->bundle != NULL) ?
+        embedded_manager(Handoff->bundle, &ManagerBytes) : NULL;
+    if (Manager != NULL) {
+        Launch(ImageHandle, L"Embedded UniXNU.efi", NULL, (VOID *)Manager, (UINTN)ManagerBytes, FALSE);
+        Stop(FALSE);
+        return EFI_DEVICE_ERROR;
+    }
 
     EFI_HANDLE Esp = FindEsp();
     for (UINTN i = 0; Esp != NULL && i < ARRAY_SIZE(mEspPaths); ++i) {

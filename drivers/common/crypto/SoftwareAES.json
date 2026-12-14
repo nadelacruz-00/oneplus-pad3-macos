@@ -1,6 +1,6 @@
 {
   "name": "SoftwareAES",
-  "bundle": "com.unixnu.driver.SoftwareAES",
+  "bundle": "org.erhai.driver.SoftwareAES",
   "copyright": "Copyright © 2026 ArmVirtPlatform contributors",
   "version": "1.0.0",
   "objects": "@OUT@/native-kexts/SoftwareAES/objects.json",
@@ -17,7 +17,7 @@
   },
   "personalities": {
     "NativeAES": {
-      "CFBundleIdentifier": "com.unixnu.driver.SoftwareAES",
+      "CFBundleIdentifier": "org.erhai.driver.SoftwareAES",
       "IOClass": "NativeAES",
       "IOProviderClass": "IOResources",
       "IOResourceMatch": "IOBSD",

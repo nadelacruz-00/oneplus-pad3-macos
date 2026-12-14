@@ -34,8 +34,8 @@ static PbmState makeBattery(int32_t vbatUv, int32_t dischargeUa, bool online,
     return b;
 }
 
-static PianoChargeContract makeContract(uint64_t now, bool pd, uint8_t proto, uint32_t mv, uint32_t ma) {
-    PianoChargeContract c = {};
+static Sm8750ChargeContract makeContract(uint64_t now, bool pd, uint8_t proto, uint32_t mv, uint32_t ma) {
+    Sm8750ChargeContract c = {};
     c.status_valid = 1;
     c.connected = 1;
     c.sink = 1;
@@ -52,7 +52,7 @@ static void testOffline() {
     const uint64_t now = 10000;
     // Discharging at 1500 mA, pack 3900 mV -> BatteryPower = -5850 mW, SystemLoad = 5850 mW.
     PbmState b = makeBattery(3900000, 1500000, false);
-    PianoChargeContract c = {};
+    Sm8750ChargeContract c = {};
     ChargeView view;
     view.modelKnown = true;
     view.online = false;
@@ -71,7 +71,7 @@ static void testSupervoocPump() {
     // Pack charging at 9190 mA, 4200 mV -> +38598 mW; pumps draw 10.9 V * 4.12 A = 44908 mW.
     // Buck VBUS/IBUS reads low/zero while pumps hold input; telemetry must take pump draw.
     PbmState b = makeBattery(4200000, -9190000, true, 5000000, 0, 2);
-    PianoChargeContract c = {};
+    Sm8750ChargeContract c = {};
     ChargeView view;
     view.modelKnown = true;
     view.online = true;
@@ -96,7 +96,7 @@ static void testSupervoocPump() {
 static void testPpsPump() {
     const uint64_t now = 10000;
     PbmState b = makeBattery(4100000, -7500000, true, 8800000, 100000, 17);
-    PianoChargeContract c = makeContract(now, true, PIANO_CONTRACT_PPS, 8800, 4000);
+    Sm8750ChargeContract c = makeContract(now, true, SM8750_CONTRACT_PPS, 8800, 4000);
     ChargeView view;
     view.modelKnown = true;
     view.online = true;
@@ -121,7 +121,7 @@ static void testFixed9Pd() {
     const uint64_t now = 10000;
     // Raised 9 V PD: contract/rated is 9 V 3 A (27 W), live VBUS/IBUS is 8.95 V * 2.40 A = 21480 mW.
     PbmState b = makeBattery(4000000, -4000000, true, 8950000, 2400000, 17);
-    PianoChargeContract c = makeContract(now, true, PIANO_CONTRACT_FIXED, 9000, 3000);
+    Sm8750ChargeContract c = makeContract(now, true, SM8750_CONTRACT_FIXED, 9000, 3000);
     ChargeView view;
     view.modelKnown = true;
     view.online = true;
@@ -144,7 +144,7 @@ static void testFixed9Pd() {
 static void testQc9() {
     const uint64_t now = 10000;
     PbmState b = makeBattery(4000000, -3200000, true, 9020000, 1950000, 0x81);
-    PianoChargeContract c = {};
+    Sm8750ChargeContract c = {};
     ChargeView view;
     view.modelKnown = true;
     view.online = true;
@@ -173,7 +173,7 @@ static void testBasePaths() {
     // 5 V PD fixed contract
     {
         PbmState b = makeBattery(4000000, -1500000, true, 5050000, 2000000, 17);
-        PianoChargeContract c = makeContract(now, true, PIANO_CONTRACT_FIXED, 5000, 3000);
+        Sm8750ChargeContract c = makeContract(now, true, SM8750_CONTRACT_FIXED, 5000, 3000);
         PowerValues p = mapPower(b, c, view, now);
         assert(p.description && strcmp(p.description, "PD") == 0);
         assert(p.systemPowerInMw == 10100);
@@ -181,7 +181,7 @@ static void testBasePaths() {
     // 5 V PD PPS contract
     {
         PbmState b = makeBattery(4000000, -1500000, true, 5000000, 2000000, 17);
-        PianoChargeContract c = makeContract(now, true, PIANO_CONTRACT_PPS, 5000, 3000);
+        Sm8750ChargeContract c = makeContract(now, true, SM8750_CONTRACT_PPS, 5000, 3000);
         PowerValues p = mapPower(b, c, view, now);
         assert(p.description && strcmp(p.description, "PD PPS") == 0);
     }
@@ -190,7 +190,7 @@ static void testBasePaths() {
         ChargeView tail = view;
         tail.svooc = true;
         PbmState b = makeBattery(4350000, -1000000, true, 5000000, 1500000, 1);
-        PianoChargeContract c = {};
+        Sm8750ChargeContract c = {};
         PowerValues p = mapPower(b, c, tail, now);
         assert(p.description && strcmp(p.description, "SUPERVOOC") == 0);
         assert(p.systemVoltageInMv == 5000 && p.systemCurrentInMa == 1500 && p.systemPowerInMw == 7500);
@@ -198,7 +198,7 @@ static void testBasePaths() {
     // HVDCP at 5 V (base path)
     {
         PbmState b = makeBattery(4000000, -1200000, true, 5000000, 1500000, 0x80);
-        PianoChargeContract c = {};
+        Sm8750ChargeContract c = {};
         PowerValues p = mapPower(b, c, view, now);
         assert(p.description && strcmp(p.description, "QC") == 0);
     }
@@ -206,7 +206,7 @@ static void testBasePaths() {
     const uint32_t dcps[] = {2u, 9u};
     for (uint32_t adap : dcps) {
         PbmState b = makeBattery(4000000, -1200000, true, 5000000, 1800000, adap);
-        PianoChargeContract c = {};
+        Sm8750ChargeContract c = {};
         PowerValues p = mapPower(b, c, view, now);
         assert(p.description && strcmp(p.description, "USB DCP") == 0);
         assert(p.systemPowerInMw == 9000);
@@ -214,21 +214,21 @@ static void testBasePaths() {
     // USB CDP (3)
     {
         PbmState b = makeBattery(4000000, -800000, true, 5000000, 1400000, 3);
-        PianoChargeContract c = {};
+        Sm8750ChargeContract c = {};
         PowerValues p = mapPower(b, c, view, now);
         assert(p.description && strcmp(p.description, "USB CDP") == 0);
     }
     // USB-C non-PD (5)
     {
         PbmState b = makeBattery(4000000, -1000000, true, 5000000, 1500000, 5);
-        PianoChargeContract c = {};
+        Sm8750ChargeContract c = {};
         PowerValues p = mapPower(b, c, view, now);
         assert(p.description && strcmp(p.description, "USB-C") == 0);
     }
     // Computer USB port (SDP = 1), weak source: input 2.5 W, battery discharging -4.0 W -> load 6.5 W
     {
         PbmState b = makeBattery(4000000, 1000000, true, 5000000, 500000, 1);
-        PianoChargeContract c = {};
+        Sm8750ChargeContract c = {};
         PowerValues p = mapPower(b, c, view, now);
         assert(p.description && strcmp(p.description, "USB") == 0);
         assert(p.systemPowerInMw == 2500);
@@ -238,13 +238,53 @@ static void testBasePaths() {
     // Negative IBUS and transient BatteryPower > SystemPowerIn clamp safely to 0
     {
         PbmState b = makeBattery(4000000, -2000000, true, 5000000, -100000, 2);
-        PianoChargeContract c = {};
+        Sm8750ChargeContract c = {};
         PowerValues p = mapPower(b, c, view, now);
         assert(p.systemCurrentInMa == 0 && p.systemPowerInMw == 0);
         assert(p.batteryPowerMw == 8000);
         assert(p.systemLoadMw == 0);
     }
     puts("base paths: PD, PD PPS, SUPERVOOC tail, QC, USB DCP, USB CDP, USB-C, USB, weak port, clamping");
+}
+
+static void testCycleCount() {
+    const uint64_t now = 10000;
+    Sm8750ChargeContract c = {};
+    ChargeView view;
+    view.modelKnown = true;
+    view.online = false;
+
+    // PbmCycles not yet valid.
+    {
+        PbmState b = makeBattery(3900000, 1500000, false);
+        PowerValues p = mapPower(b, c, view, now);
+        assert(p.valid && !p.hasCycleCount && p.cycleCount == 0);
+    }
+    // PbmCycles valid and zero (new pack).
+    {
+        PbmState b = makeBattery(3900000, 1500000, false);
+        b.value[PbmCycles] = 0;
+        b.valid |= pagani_bm_bit(PbmCycles);
+        PowerValues p = mapPower(b, c, view, now);
+        assert(p.valid && p.hasCycleCount && p.cycleCount == 0);
+    }
+    // PbmCycles valid positive.
+    {
+        PbmState b = makeBattery(3900000, 1500000, false);
+        b.value[PbmCycles] = 3;
+        b.valid |= pagani_bm_bit(PbmCycles);
+        PowerValues p = mapPower(b, c, view, now);
+        assert(p.valid && p.hasCycleCount && p.cycleCount == 3);
+    }
+    // Negative sentinel rejected.
+    {
+        PbmState b = makeBattery(3900000, 1500000, false);
+        b.value[PbmCycles] = -1;
+        b.valid |= pagani_bm_bit(PbmCycles);
+        PowerValues p = mapPower(b, c, view, now);
+        assert(p.valid && !p.hasCycleCount && p.cycleCount == 0);
+    }
+    puts("cycle count mapping: absent, zero, positive, negative sentinel rejected");
 }
 
 int main() {
@@ -254,5 +294,6 @@ int main() {
     testFixed9Pd();
     testQc9();
     testBasePaths();
+    testCycleCount();
     return 0;
 }

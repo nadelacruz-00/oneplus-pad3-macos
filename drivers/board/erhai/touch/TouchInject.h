@@ -11,7 +11,7 @@
 #define ERHAI_TOUCH_INJECT_H
 #include <stdint.h>
 
-namespace pianotouch {
+namespace erhaitouch {
 
 constexpr unsigned kInjectMaxSegments = 64;
 constexpr unsigned kInjectMaxContacts = 8;
@@ -119,5 +119,5 @@ inline unsigned injectAt(const InjectScript &sc, uint32_t t, InjectPoint *pts)
   return 0;
 }
 
-}  // namespace pianotouch
+}  // namespace erhaitouch
 #endif

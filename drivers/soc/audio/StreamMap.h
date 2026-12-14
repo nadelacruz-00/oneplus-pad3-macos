@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "ErhaiAudioBoard.h"
-#include "WifiSmmuWindow.h"
+#include "../wifi/Sm8750Wifi/WifiSmmuWindow.h"
 namespace erhai {
-using namespace pianowifi::iova;
+using namespace sm8750wifi::iova;
 constexpr unsigned count = sizeof(erhai_audio_sids) / sizeof(*erhai_audio_sids);
 struct Match { unsigned slot; uint32_t oldSmr, oldS2cr, desired; };
 template<class Registers>
@@ -40,7 +40,7 @@ bool findAudioBank(Registers &mmu, Match (&matches)[count], unsigned &nMatches, 
         unsigned slot = freeSlots[--nFree];
         matches[nMatches++] = {slot, mmu.read(smrOffset(slot)), mmu.read(s2crOffset(slot)), 0x80000000u | erhai_audio_sids[i]};
     }
-    // Stage-2-only banks precede the stage-1 banks. Allocate from the high end like PianoWifi and PianoSensors.
+    // Stage-2-only banks precede the stage-1 banks. Allocate from the high end like Sm8750Wifi and Sm8750Sensors.
     const unsigned firstS1 = (id1 >> 16) & 255;
     for (unsigned b = banks - 1; b-- > firstS1;) {
         if (used[b] || (mmu.read((pages+b)*4096) & kSctlrM)) continue;

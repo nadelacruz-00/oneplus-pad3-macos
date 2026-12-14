@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: lenzhang/UniXNU-xiaomipad8pro@2438556c77c90c22c7b76e57eb8b40c44b35f1af
-//   package/PianoBacklight/BitI2c.h (copyright 2026 Leo Zhang, BSD-2-Clause-Patent): the software I2C master on two
+//   package/ErhaiBacklight/BitI2c.h (copyright 2026 Leo Zhang, BSD-2-Clause-Patent): the software I2C master on two
 //   TLMM pins, open drain (a line is driven low or released to its pull-up, never driven high), register writes and
 //   register reads with a repeated START, clock stretching honoured, the nine-clock bus recovery.
 // Changed here: the bus timing is kept by the counter instead of whole-microsecond delays. Each phase waits until its

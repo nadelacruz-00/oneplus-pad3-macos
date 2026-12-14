@@ -3,11 +3,11 @@
 // One VRM transaction on the application processor's RSC (apps DRV-2) for a camera rail: an idle ACTIVE TCS (2, 1, then 0), its
 // commands (message id "write, response required", address, data), WAIT_FOR_CMPL and CMD_ENABLE for them, its IRQ enable bit, the
 // trigger, completion polled every 1 ms for at most 100 ms (the TCS's IRQ status bit, or every command's CMD_STATUS completed), then
-// the TCS reclaimed. A TCS that did not complete is left as it is and never used again. The caller holds the DRV-2 lock (PianoA830's
+// the TCS reclaimed. A TCS that did not complete is left as it is and never used again. The caller holds the DRV-2 lock (Sm8750Gpu's
 // sm8750_rpmh_drv2_owner) around it, as every other user does.
-// package/PianoBluetooth/BtRpmh.h of this repository (UPSTREAM has its sha256) with the namespace and the command type changed
-// (CameraPower.h's VrmCmd for PianoWcnRails.h's PianoWcnVrmCmd); the sequence is unchanged (PianoWifi's vrmLocked and PianoKeyboard's
-// voteLocked are the same). The register layout is package/PianoKeyboard/CmdDb.h's (included, not copied). Level 3 split it in two:
+// package/Sm8750Bluetooth/BtRpmh.h of this repository (UPSTREAM has its sha256) with the namespace and the command type changed
+// (CameraPower.h's VrmCmd for Sm8750WcnRails.h's Sm8750WcnVrmCmd); the sequence is unchanged (Sm8750Wifi's vrmLocked and ErhaiKeyboard's
+// voteLocked are the same). The register layout is package/ErhaiKeyboard/CmdDb.h's (included, not copied). Level 3 split it in two:
 // rpmhSend takes each command with its full address (the shared multimedia votes: an ARC's and a BCM's in one TCS), vrmSend adds a
 // VRM resource's base to its registers and calls it; the register sequence is the same.
 #pragma once
@@ -15,18 +15,18 @@
 #include "CmdDb.h"
 #include "CameraPower.h"
 
-struct piano_rpmh_cmd {
+struct sm8750_rpmh_cmd {
   uint32_t addr;
   uint32_t data;
   uint32_t wait;
 };
 #ifdef KERNEL
-extern "C" int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
+extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 #endif
 
 namespace sm8750camera {
 
-using pianokeyboard::RscLayout;
+using sm8750_rpmh::RscLayout;
 
 constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteResp = 8u | 1u << 8 | 1u << 16, kCmdCompleted = 1u << 16;
 constexpr unsigned kTcsPollMs = 100;
@@ -51,7 +51,7 @@ struct VrmResult {
   uint32_t status[3] = {0, 0, 0};
 };
 
-// One command at its full RPMh address (an ARC's or a BCM's: level 3's shared multimedia votes, PianoMmVotes.h).
+// One command at its full RPMh address (an ARC's or a BCM's: level 3's shared multimedia votes, Sm8750MmVotes.h).
 struct RpmhCmd {
   uint32_t addr, data;
 };
@@ -76,12 +76,12 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
   (void)rsc;
   (void)io;
   if (!cmds || !count || count > 3) return -22;
-  piano_rpmh_cmd batch[3];
+  sm8750_rpmh_cmd batch[3];
   for (unsigned c = 0; c < count; ++c) {
     if (!cmds[c].addr) return -22;
     batch[c] = {cmds[c].addr, cmds[c].data, 1u};
   }
-  const int kr = piano_rpmh_write_batch(0u, batch, count);
+  const int kr = sm8750_rpmh_write_batch(0u, batch, count);
   res.tcs = 0;
   res.done = (kr == 0);
   return kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;

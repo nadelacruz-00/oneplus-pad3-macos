@@ -5,7 +5,7 @@
 
 static inline CFStringRef copyWifiBSDName(void)
 {
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoWifi80211"));
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Wifi80211"));
     if (!service)
         return NULL;
     CFTypeRef name = IORegistryEntrySearchCFProperty(service, kIOServicePlane, CFSTR("BSD Name"),

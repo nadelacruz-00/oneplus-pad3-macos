@@ -5,12 +5,17 @@
 Usage:
   boot-hook.py --android ANDROID_V4.img --stage0 STAGE0.bin --uefi UEFI_IMAGE -o OUT.img
   boot-hook.py --no-android --stage0 STAGE0.bin --uefi UEFI_IMAGE [--dtb DTB] -o OUT.img
+  boot-hook.py --no-android --stage0 STAGE0.bin --uefi ESP_LOADER.img --bundle BOOT.BIN --boot-manager UniXNU.efi -o RAM.img
 
 Both modes fill Stage 0's metadata block from boards/<board>/board.toml, align BootShim
 to 2 MiB, and seal the output to the board's boot partition capacity with a deterministic
 AVB SHA-256 hash footer (carrying over stock AVB properties and rollback metadata when
 hooking an Android boot.img). Running boot-hook.py again on an already-hooked image
 cleanly unhooks and produces byte-for-byte identical output for identical inputs.
+
+With --bundle, the no-Android image is a development RAM image for `fastboot boot` only: the ESP loader's BootShim is
+followed by the Darwin bundle and the boot manager that boots it (boot/darwin/Handoff.h), unsealed and at most
+240 MiB, so a temporary boot reads nothing but the tablet's identity and menu from the ESP.
 """
 import argparse
 import hashlib
@@ -38,6 +43,9 @@ STAGE0_META_MAGIC = b'STAGE0-META-V1\0\0'
 STAGE0_META_BYTES = 272
 STAGE0_BOOTARG_CAP = 64
 STAGE0_STACK_BYTES = 8192
+RAM_IMAGE_BYTES = 240 << 20  # above it the image overwrites the DTB ABL keeps at the end of its 0xA8000000 window
+BUNDLE_HEADER = 16 + 1024  # struct boot_bundle: four sizes and the command line (boot/darwin/Handoff.h)
+EMBEDDED_MANAGER_MAGIC = 0x4d42554e58696e55  # "UniXNUBM"
 SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
 SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
 
@@ -729,6 +737,29 @@ def compose_standalone(stage0, meta_pos, shim, board):
     return bytes(out)
 
 
+def embed_bundle(shim, bundle, manager):
+    """BootShim followed by BOOT.BIN and, at the next 8-byte boundary, the boot manager behind its marker and byte count.
+    The shim hands the bytes after its FD to UEFI as the embedded bundle when its image_size covers them."""
+    need(len(bundle) >= BUNDLE_HEADER and len(bundle) == BUNDLE_HEADER + sum(struct.unpack_from('<4I', bundle)),
+         '--bundle: not a Darwin bundle (BOOT.BIN)')
+    need(manager[:2] == b'MZ', '--boot-manager: not a PE image')
+    out = bytearray(shim) + bundle + bytes(-len(bundle) % 8) + struct.pack('<QQ', EMBEDDED_MANAGER_MAGIC, len(manager))
+    out += manager
+    struct.pack_into('<Q', out, 16, len(out))
+    return bytes(out)
+
+
+def write_file(payload, output_path):
+    output_path = Path(output_path)
+    if os.path.lexists(output_path):
+        need(stat.S_ISREG(os.lstat(output_path).st_mode), f'{output_path}: refusing to overwrite a symlink or non-regular file')
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.boot-hook.', dir=output_path.parent)
+    with os.fdopen(fd, 'wb') as handle:
+        handle.write(payload)
+    os.replace(tmp_name, output_path)
+
+
 def seal_boot_image(payload, capacity, avb_meta, avbtool, output_path):
     need(len(payload) + (1 << 20) <= capacity,
          f'boot payload ({len(payload)} bytes) leaves insufficient room in boot_a ({capacity} bytes)')
@@ -776,8 +807,11 @@ def seal_boot_image(payload, capacity, avb_meta, avbtool, output_path):
 
 
 def hook_boot_image(*, android_path=None, no_android=False, stage0_path, uefi_path, output_path,
-                    dtb_path=None, board_path=DEFAULT_BOARD, gop_path=None, avbtool_path=DEFAULT_AVBTOOL):
+                    dtb_path=None, board_path=DEFAULT_BOARD, gop_path=None, avbtool_path=DEFAULT_AVBTOOL,
+                    bundle_path=None, manager_path=None):
     need(bool(android_path) != bool(no_android), 'specify exactly one of --android or --no-android')
+    need(bool(bundle_path) == bool(manager_path), '--bundle and --boot-manager go together')
+    need(not (bundle_path and android_path), '--bundle builds a --no-android RAM image')
     board = load_board_config(board_path, gop_path)
     capacity = board['boot_bytes']
 
@@ -804,8 +838,14 @@ def hook_boot_image(*, android_path=None, no_android=False, stage0_path, uefi_pa
     need(bool(raw_dtb), '--no-android requires a DTB in --uefi (Android v2 ESP loader) or via --dtb')
     dtb = ensure_splash_dtb(raw_dtb, board['splash_base'], board['splash_size'])
     need(len(dtb) <= board['dtb_window'], f'DTB ({len(dtb)} bytes) exceeds dtb_window ({board["dtb_window"]})')
+    if bundle_path:
+        shim = embed_bundle(shim, read_regular(bundle_path, RAM_IMAGE_BYTES), read_regular(manager_path, 16 << 20))
     standalone_kernel = compose_standalone(stage0, meta_pos, shim, board)
     payload = write_v2_boot(standalone_kernel, b'', dtb, b'', uefi['version'], uefi['addresses'])
+    if bundle_path:
+        need(len(payload) <= RAM_IMAGE_BYTES, f'RAM image ({len(payload)} bytes) exceeds {RAM_IMAGE_BYTES} bytes')
+        write_file(payload, output_path)
+        return output_path
     seal_boot_image(payload, capacity, None, avbtool_path, output_path)
     return output_path
 
@@ -821,7 +861,9 @@ def main(argv=None):
     parser.add_argument('--board', type=Path, default=DEFAULT_BOARD, help='board TOML (default: %(default)s)')
     parser.add_argument('--gop', type=Path, help='GOP TOML override (default: gop.toml beside --board)')
     parser.add_argument('--avbtool', type=Path, default=DEFAULT_AVBTOOL, help='avbtool.py (default: %(default)s)')
-    parser.add_argument('-o', '--output', type=Path, required=True, help='sealed boot.img path to write')
+    parser.add_argument('--bundle', type=Path, help='--no-android: embed this BOOT.BIN for a development RAM image')
+    parser.add_argument('--boot-manager', type=Path, help='with --bundle: the UniXNU.efi that boots it')
+    parser.add_argument('-o', '--output', type=Path, required=True, help='boot.img path to write')
     args = parser.parse_args(argv)
 
     try:
@@ -835,6 +877,8 @@ def main(argv=None):
             board_path=args.board,
             gop_path=args.gop,
             avbtool_path=args.avbtool,
+            bundle_path=args.bundle,
+            manager_path=args.boot_manager,
         )
         digest = sha256_hex(Path(out).read_bytes())
         print(f'{digest}  {out}')

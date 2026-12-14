@@ -31,3 +31,6 @@ com.apple.driver.usb.realtek8153patcher
 com.apple.driver.AppleActuatorDriver
 com.apple.driver.AppleCredentialManager
 com.apple.driver.FairPlayIOKit
+com.apple.filesystems.smbfs
+com.apple.filesystems.nfs
+com.apple.filesystems.autofs

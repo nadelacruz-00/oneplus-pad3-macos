@@ -9,13 +9,13 @@ import sys
 PROJECT = Path('/project')
 ERHAI = PROJECT / 'drivers/soc/wifi'
 WORK = Path('/build/wifi')
-WIFI = ERHAI / 'PianoWifi'
+WIFI = ERHAI / 'Sm8750Wifi'
 driver = runpy.run_path(str(PROJECT / 'tools/build-support/drivers.py'))
 WORK.mkdir(exist_ok=True)
 subprocess.run([sys.executable, ERHAI / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
                 WORK / 'ErhaiWifiBoard.h'], check=True)
-includes = [WORK, WIFI, ERHAI / 'include', PROJECT / 'drivers/soc/power/include', driver['INCLUDE']]
-driver['compile_driver']('PianoWifi', [WIFI / 'PianoWifi.cpp', ERHAI / 'WifiFirmware.cpp', WIFI / 'WifiQrtr.c',
-                        WIFI / 'WifiProfileFile.c'], includes, descriptor=ERHAI / 'PianoWifi.json')
-driver['compile_driver']('PianoWifiEthernet', [WIFI / 'PianoWifiEthernet.cpp'], includes,
-                         descriptor=ERHAI / 'PianoWifiEthernet.json')
+includes = [WORK, WIFI, driver['INCLUDE']]
+driver['compile_driver']('Sm8750Wifi', [WIFI / 'Sm8750Wifi.cpp', ERHAI / 'WifiFirmware.cpp', WIFI / 'WifiQrtr.c',
+                        WIFI / 'WifiProfileFile.c'], includes, descriptor=ERHAI / 'Sm8750Wifi.json')
+driver['compile_driver']('Sm8750WifiEthernet', [WIFI / 'Sm8750WifiEthernet.cpp'], includes,
+                         descriptor=ERHAI / 'Sm8750WifiEthernet.json')

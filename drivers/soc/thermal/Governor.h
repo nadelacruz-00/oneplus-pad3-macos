@@ -34,6 +34,10 @@ constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
+// Explicit touch/keyboard/trackpad input boost (~2.23 GHz Perf / 2.25 GHz Prime, 100 ms),
+// strictly subordinate to thermalCapKhz via effectiveTargetKhz.
+constexpr uint32_t kInputBoostFloorKhz = 2246400;
+constexpr uint32_t kInputBoostDurationMs = 100;
 
 constexpr uint32_t effectiveTargetKhz(uint32_t thermalCapKhz, uint32_t utilFreqKhz, uint32_t interactiveFloorKhz)
 {
@@ -131,7 +135,24 @@ class Tracker {
   static constexpr unsigned kCores = 64;
   uint64_t halfLife = 0;   // timestamp units
   uint64_t base = 0;       // a timestamp before the first switch
+  uint64_t inputBoostUntilAbs = 0;
   CoreLoad cores[kCores]{};
+
+  void boostInput(uint64_t now, uint64_t durationAbs)
+  {
+    if (!durationAbs) return;
+    const uint64_t until = now + durationAbs;
+    uint64_t prev = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_RELAXED);
+    while (until > prev &&
+           !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+  }
+
+  uint32_t inputBoostFloorKhz(uint64_t now) const
+  {
+    const uint64_t until = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_ACQUIRE);
+    return (until && now < until) ? kInputBoostFloorKhz : 0u;
+  }
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
@@ -324,7 +345,9 @@ class Tracker {
       const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
       if (req > peak) peak = req;
     }
-    const uint32_t floorKhz = domainInteractiveFloorKhz(coreMask, now);
+    const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
+    const uint32_t inputFloor = inputBoostFloorKhz(now);
+    const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     return effectiveTargetKhz(cap, peak, floorKhz);
   }

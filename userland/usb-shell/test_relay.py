@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host tests for pianousb-shell PTY relay backpressure, deadlock freedom, and respawn."""
+"""Host tests for sm8750-usb-shell PTY relay backpressure, deadlock freedom, and respawn."""
 import argparse
 import os
 from pathlib import Path
@@ -52,7 +52,7 @@ if mode == 'deadlock':
     # Emit >64 KiB of output and run tcsetattr(TCSADRAIN) before reading stdin:
     # on XNU even 1 byte in t_outq blocks TCSADRAIN (TSA_OCOMPLETE); on Linux
     # >64 KiB fills the PTY master read buffer and blocks write(stdout). Both
-    # deadlock if pianousb-shell is stuck in a blocking write(master).
+    # deadlock if sm8750-usb-shell is stuck in a blocking write(master).
     sys.stdout.write('JOB_DONE\n')
     for i in range(1536):
         sys.stdout.write(f'OUT_{i:04d}_' + ('X' * 55) + '\n')
@@ -87,7 +87,7 @@ def process_cpu_seconds(pid):
     return int(minutes) * 60 + float(seconds)
 
 
-class PianoUsbShellRelayTest(unittest.TestCase):
+class Sm8750UsbShellRelayTest(unittest.TestCase):
     source_path = None
     sanitize = False
 
@@ -95,7 +95,7 @@ class PianoUsbShellRelayTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix='usb-shell-relay-')
         root = Path(cls.tmp.name)
-        cls.helper = root / 'pianousb-shell'
+        cls.helper = root / 'sm8750-usb-shell'
         cls.fake_shell = root / 'fake-shell.py'
         cls.fake_shell.write_text(FAKE_SHELL)
         cls.fake_shell.chmod(0o755)
@@ -219,12 +219,12 @@ class PianoUsbShellRelayTest(unittest.TestCase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('source', type=Path, help='Path to pianousb-shell.c')
+    parser.add_argument('source', type=Path, help='Path to sm8750-usb-shell.c')
     parser.add_argument('--sanitize', action='store_true', help='Build helper with ASan/UBSan')
     args, remaining = parser.parse_known_args()
-    PianoUsbShellRelayTest.source_path = args.source.resolve()
-    PianoUsbShellRelayTest.sanitize = args.sanitize
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(PianoUsbShellRelayTest)
+    Sm8750UsbShellRelayTest.source_path = args.source.resolve()
+    Sm8750UsbShellRelayTest.sanitize = args.sanitize
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Sm8750UsbShellRelayTest)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
 

@@ -8,7 +8,7 @@
 #include <kern/thread_call.h>
 #include "AudioPcm.h"
 
-extern "C" int erhai_audio_devices_attach_mask(const PianoPcmTransport *, unsigned);
+extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *, unsigned);
 class ErhaiAudioOutput : public IOService {
     OSDeclareDefaultStructors(ErhaiAudioOutput)
     IOLock *publishLock;
@@ -30,11 +30,11 @@ class ErhaiAudioOutput : public IOService {
             if (provider->getProperty("PlaybackTransportReady") == kOSBooleanTrue) mask |= 1;
             if (provider->getProperty("CaptureTransportReady") == kOSBooleanTrue) mask |= 2;
         }
-        const PianoPcmTransport *transport = mask ? piano_pcm_dsp() : nullptr;
+        const Sm8750PcmTransport *transport = mask ? sm8750_pcm_dsp() : nullptr;
         if (transport) {
             const int devices = erhai_audio_devices_attach_mask(transport, mask);
             setProperty("PublishedDirections", devices >= 0 ? unsigned(devices) : 0, 32);
-            setProperty("FrontendStage", piano_audio_devices_stage(), 32);
+            setProperty("FrontendStage", sm8750_audio_devices_stage(), 32);
         }
         IOLockUnlock(publishLock);
     }

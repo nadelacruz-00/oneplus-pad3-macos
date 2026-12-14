@@ -5,7 +5,6 @@
 @interface CameraClient : NSObject
 @property(nonatomic, readonly) kern_return_t lastError;
 - (BOOL)open;
-- (BOOL)status:(Sm8750CameraFrameInfo *)info;
 - (BOOL)start:(unsigned)sensor;
 - (NSBitmapImageRep *)frame;
 - (void)close;

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The upstream of this tree: the import commit holds these upstream paths unchanged at this commit;
+# tools/upstream-diff compares and merges later commits.
+url = "https://github.com/Droid-VM/macOS-DroidVM"
+commit = "524d27bf57ae92375aa39e3a81e11727c08973ff"
+license = "GPL-2.0-or-later"
+paths = [
+    "patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch",
+    "scripts/apfs-add-volumes.py",
+    "scripts/data_store.py",
+    "scripts/grow-data-store.py",
+]

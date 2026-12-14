@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 namespace erhaipower {
 // Active charging path reported from Supply::Path (values match Supply::Path).
@@ -66,7 +67,8 @@ inline unsigned decodeUsbHvcMenu(const uint32_t *pdos, unsigned count,
 struct PowerValues {
     int64_t percent, fullMah, designMah, rawMah, voltageMv;
     int amperageMa;
-    bool valid, online, charging, full, contractKnown;
+    bool valid, online, charging, full, contractKnown, hasCycleCount;
+    uint32_t cycleCount;
     unsigned toEmpty, toFull;
     uint32_t mv, ma, watts;
     AdapterKind adapterKind;
@@ -133,4 +135,21 @@ inline ReserveView reserve(Reserve &r, const PowerValues &p, uint64_t now) {
     v.remaining = p.charging ? p.toFull : v.external ? 65535 : p.toEmpty;
     return v;
 }
+
+// SM8750/OPLUS charger firmware (linux-sm8750 qcom_battmgr.c:3198-3220, 3805-3888) does not expose a battery
+// serial number. powerd keeps one health history per serial and the tablet has one internal pack, so the serial is a
+// constant: it is not derived from /chosen/unique-chip-id, the device's identity, which would then appear in every
+// battery report a user pastes. 22 characters, so powerd's Apple manufacture-date decoder (17 or 18) returns nil.
+constexpr char kPackSerial[] = "ERHAI-BATTERY-INTERNAL";
+static_assert(sizeof(kPackSerial) - 1 == 22, "pack serial length");
+
+// Retains the last valid cycle count across transient F_SLOW timeouts/errors and ADSP transport resets.
+struct PackCycles {
+    bool known = false;
+    uint32_t count = 0;
+    bool update(bool has, uint32_t value) {
+        if (has) { count = value; known = true; }
+        return known;
+    }
+};
 }

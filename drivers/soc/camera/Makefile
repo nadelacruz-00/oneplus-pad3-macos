@@ -3,8 +3,7 @@
 CXX ?= c++
 OUT ?= build
 BOARD ?= ../../../boards/erhai/board.toml
-PACKAGE ?= package
-CPPFLAGS += -I. -I$(OUT) -I$(PACKAGE)/PianoKeyboard
+CPPFLAGS += -I. -I$(OUT) -I../../common/rpmh -I../../common/include
 CXXFLAGS += -std=c++20 -O2 -Wall -Wextra -Werror
 HEADERS := $(wildcard *.h)
 .PHONY: test

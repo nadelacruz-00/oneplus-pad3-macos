@@ -4,7 +4,7 @@
 // of its own.
 #include "NubInterrupt.h"
 #include <cassert>
-using namespace pianousbhost;
+using namespace sm8750usbhost;
 
 struct Target {};
 struct Nub {};

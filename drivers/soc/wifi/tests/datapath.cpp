@@ -7,9 +7,9 @@
 #include <mutex>
 #include <thread>
 
-using namespace pianowifi;
+using namespace sm8750wifi;
 
-static_assert(kNetQueueSlots == PIANO_WIFI_NET_QUEUE_SLOTS, "TX queue size must match PianoWifiNet.h");
+static_assert(kNetQueueSlots == SM8750_WIFI_NET_QUEUE_SLOTS, "TX queue size must match Sm8750WifiNet.h");
 
 namespace {
 struct Queue {

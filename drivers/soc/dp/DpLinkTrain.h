@@ -149,6 +149,18 @@ inline bool linkEqualized(const uint8_t *status, unsigned lanes)
   return (status[2] & kAlignDone) && allLanesHaveStatus(status, lanes, kEqDone);
 }
 
+// One drive for every lane: the highest swing and pre-emphasis any active lane asks for (msm_dp_link_adjust_levels).
+inline DpDrive requestedDrive(const uint8_t *status, unsigned lanes)
+{
+  unsigned swing = 0, preemphasis = 0;
+  for (unsigned lane = 0; lane < lanes; ++lane) {
+    const unsigned request = status[4 + lane / 2] >> (4 * (lane % 2));
+    if ((request & 3) > swing) swing = request & 3;
+    if (((request >> 2) & 3) > preemphasis) preemphasis = (request >> 2) & 3;
+  }
+  return clampDpDrive(swing, preemphasis);
+}
+
 template <typename Io>
 struct TrainAttempt {
   Io &io;
@@ -199,8 +211,7 @@ struct TrainAttempt {
       if (!cr && !crDone) return DpTrainStatus::ClockRecoveryFailed;
       if (!cr && linkEqualized(status, result.link.lanes)) return DpTrainStatus::Trained;
 
-      // As on piano's reference path, apply lane 0's drive request to every active lane.
-      const DpDrive next = clampDpDrive(status[4] & 3, (status[4] >> 2) & 3);
+      const DpDrive next = requestedDrive(status, result.link.lanes);
       if (cr) {
         if (drive.swing == 3) break;
         if (next.swing != drive.swing) sameSwingTries = 0;
@@ -265,7 +276,7 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
 // Io supplies auxRead/auxWrite(addr, buf, len) returning DpAuxStatus (Ack means
 // the full length), setPhy(rateKhz, lanes, swing, preemphasis) returning bool,
 // setPattern(DpTrainingPattern) and delayUs(us). The adapter owns power and timing
-// prerequisites. The model trains one upstream link within piano's HBR2 cap.
+// prerequisites. The model trains one upstream link up to the board's HBR3.
 template <typename Io>
 DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
 {

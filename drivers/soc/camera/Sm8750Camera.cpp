@@ -13,12 +13,11 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <PianoPowerContract.h>
+#include <Sm8750PowerContract.h>
 #include "CameraPower.h"
 #include "CameraStream.h"
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
-#include "CameraPlan.h"
 #include "Sm8750CameraABI.h"
 #include "SpmiObserver.h"
 #include "CameraReset.h"
@@ -27,53 +26,32 @@
 extern "C" boolean_t pmap_valid_address(uint64_t);
 
 using namespace sm8750camera;
-using pianopower::Window;
+using sm8750power::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
 volatile int32_t sm8750_camera_stage = 0;
-// PianoA830's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): PianoA830 is listed before this kext and named as a library in
-// Sm8750Camera.json, so the KC link resolves both to its one copy (as for PianoWifi, PianoTouch, PianoBluetooth).
+// Sm8750Gpu's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): Sm8750Gpu is listed before this kext and named as a library in
+// Sm8750Camera.json, so the KC link resolves both to its one copy (as for Sm8750Wifi, ErhaiTouch, Sm8750Bluetooth).
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
-// The shared multimedia votes (package/include/PianoMmVotes.h: MXC, MMCX, MM1 with PianoVideo), PianoA830's words too.
-extern volatile uint32_t piano_mm_votes_owner;
-extern volatile uint32_t piano_mm_votes[32];
+// The shared multimedia votes (package/include/Sm8750MmVotes.h: MXC, MMCX, MM1 with Sm8750Video), Sm8750Gpu's words too.
+extern volatile uint32_t sm8750_mm_votes_owner;
+extern volatile uint32_t sm8750_mm_votes[32];
 // XNU's (osfmk/arm64): the bytes left on the current thread's kernel stack (or the interrupt stack it is on).
 vm_offset_t ml_stack_remaining(void);
 }
-#include <PianoMmVotes.h>
+#include <Sm8750MmVotes.h>
 
 namespace {
 
 constexpr uint32_t kTag = 0x43414d31u;   // camera lock owner tag
 
-struct Args {
-  uint32_t level, sensor, rearBus, mclk24, cciKhz, halfUs, pull, blind, hold, stop, cycles, delay;
-  uint32_t cc, mclkcc, blocks, qup, spmi, smmu;
-  uint32_t votes, mmcxFloor;
-  uint32_t frames, pattern, timeoutMs, gain, full;
-  uint32_t ae, aeTarget, aeSteps, liveDiagnostics;
-};
-Args gArgs;
-bool gBootDiagnostic;
-char gPlanText[160];   // sm8750-camera-plan as given
-Plan gPlan;
 
-// Level 5 (the user client, first version: one capture per call; Sm8750CameraABI.h): the request words under gServeLock, the last
-// capture's description, and memory type 0 (the last capture's RAW10 frame, kRawCap bytes: the rear's 16 MiB frame buffer's worth).
-constexpr uint64_t kRawCap = 16ull << 20;
-static_assert(kLiveArenaCap == kRawCap, "two live targets must fit the early DMA reserve");
+// The early DMA reserve: the live stream's two targets (CameraStream.h pairLayout) in binning mode.
+constexpr uint64_t kDmaReserveBytes = kLiveArenaCap;
 IOLock *gServeLock;
-bool gRequestPending, gRequestDone, gRequestAbandoned, gServing;
-IOReturn gRequestResult;
-Sm8750CameraCaptureArgs gRequest;
-Sm8750CameraFrameInfo gInfo;
-IOBufferMemoryDescriptor *gRawMem;
-uint8_t *gRawBytes;
-bool gKeepFrame;      // the next level-3 frameReady copies the frame into gRawMem
-uint64_t gKept;       // the bytes it copied
-uint32_t gCaptures;
+bool gServing;
 
 // gServeLock protects leases, the worker's reference, and PM/start arbitration.
 // The DMA target is never mapped to userspace. Each connection gets different
@@ -88,7 +66,6 @@ uint64_t gLiveMissed, gLiveSlotFull;
 IOBufferMemoryDescriptor *gLiveMemory;
 uint64_t gLiveToken;
 bool gLiveActive, gLiveStop, gSuspended, gHardwareUnsafe;
-bool gFrontProbePassed;   // camera worker, under gSequenceLock
 uint32_t gLiveSensor;
 
 void cancelLiveLocked()
@@ -97,77 +74,9 @@ void cancelLiveLocked()
   IOLockWakeup(gServeLock, &gLiveStatus, false);
 }
 
-bool suspended()
-{
-  IOLockLock(gServeLock);
-  const bool off = gSuspended;
-  IOLockUnlock(gServeLock);
-  return off;
-}
-
-uint32_t bootArg(const char *name, uint32_t fallback)
-{
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
-}
-uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
-
-void readArgs()
-{
-  gArgs.level = bootArg("sm8750-camera", 0);
-  gArgs.sensor = clampArg(bootArg("sm8750-camera-sensor", 3), 1, 3);
-  gArgs.rearBus = bootArg("sm8750-camera-rear-bus", 0) ? 1 : 0;
-  gArgs.mclk24 = 1; // Both sensor register tables require 24 MHz.
-  gArgs.cciKhz = bootArg("sm8750-camera-cci-khz", 400) == 100 ? 100 : 400;
-  gArgs.halfUs = clampArg(bootArg("sm8750-camera-i2c-half-us", 5), 2, 50);
-  gArgs.pull = bootArg("sm8750-camera-pull", 1) ? 1 : 0;
-  gArgs.blind = bootArg("sm8750-camera-blind", 0) ? 1 : 0;
-  gArgs.hold = clampArg(bootArg("sm8750-camera-hold", 0), 0, 10000);
-  gArgs.stop = bootArg("sm8750-camera-stop", 0);
-  gArgs.cycles = clampArg(bootArg("sm8750-camera-cycles", 1), 1, 20);
-  gArgs.delay = clampArg(bootArg("sm8750-camera-delay", 0), 0, 600);
-  gArgs.cc = bootArg("sm8750-camera-cc", 1);
-  gArgs.mclkcc = bootArg("sm8750-camera-mclkcc", 1);
-  gArgs.blocks = bootArg("sm8750-camera-blocks", 1);
-  gArgs.qup = bootArg("sm8750-camera-qup", 1);
-  gArgs.spmi = bootArg("sm8750-camera-spmi", 1);
-  gArgs.smmu = bootArg("sm8750-camera-smmu", 1);
-  gArgs.votes = bootArg("sm8750-camera-votes", 1) ? 1 : 0;
-  gArgs.mmcxFloor = clampArg(bootArg("sm8750-camera-mmcx-floor", kCamMmcxFloor), 0, 0x1000);
-  gArgs.frames = clampArg(bootArg("sm8750-camera-frames", 2), 1, 8);
-  gArgs.pattern = bootArg("sm8750-camera-pattern", 0) ? 1 : 0;
-  gArgs.timeoutMs = clampArg(bootArg("sm8750-camera-timeout-ms", 3000), 500, 10000);
-  gArgs.gain = clampArg(bootArg("sm8750-camera-gain", 1024), 1024, 16384);
-  gArgs.full = bootArg("sm8750-camera-full", 0) != 0;
-  gArgs.ae = bootArg("sm8750-camera-ae", 1) ? 1 : 0;   // level 3: the exposure loop for the scene (CameraStream.h)
-  gArgs.aeTarget = clampArg(bootArg("sm8750-camera-ae-target", 160), 16, 800);
-  gArgs.aeSteps = clampArg(bootArg("sm8750-camera-ae-steps", 8), 1, 8);
-  gArgs.liveDiagnostics = bootArg("sm8750-camera-live-diagnostics", 0) != 0;
-  // sm8750-camera-plan (CameraPlan.h): its level for probe and the power tree; a plan that does not parse leaves level 1 (the survey
-  // and the plan's error line, nothing written).
-  gPlanText[0] = 0;
-  if (PE_parse_boot_arg_str("sm8750-camera-plan", gPlanText, sizeof gPlanText) && gPlanText[0]) {
-    gPlan = parsePlan(gPlanText);
-    gArgs.level = gPlan.error ? 1 : gPlan.level > gArgs.level ? gPlan.level : gArgs.level;
-  }
-}
-// One plan item's arguments in place of the image's (CameraPlan.h kPlanItems).
-void applyPlanItem(const PlanItem &p)
-{
-  gArgs.level = p.level;
-  gArgs.sensor = p.sensor;
-  gArgs.rearBus = p.rearBus;
-  gArgs.mclk24 = p.mclk24;
-  gArgs.pattern = p.pattern;
-  gArgs.frames = p.frames;
-  gArgs.stop = p.stop;
-}
-
 // ------------------------------------------------------------------------------------------------ the camera thread's stack
 // XNU's kernel threads have 16 KiB of stack (KERNEL_STACK_SIZE; the exception vector's check is SP within kstackptr - 0x4000).
-// c3rp of 2026-11-13 overflowed it (`Invalid kernel stack pointer (probable overflow)`, then `MACH Reboot`) entering DRV-2's
-// 64 KiB mapping at step 201: the sequence's objects were on it. They live in static slots now (gWork below); the least free stack
+// The sequence's objects overflow it, so they live in static slots (gWork below); the least free stack
 // seen at a log line or before an IOKit mapping is logged at the end of every run, and a mapping with less than kStackWarn left
 // says so first (the line a further overflow would leave in the mailbox).
 constexpr vm_offset_t kStackBytes = 16384, kStackWarn = 6144;
@@ -271,11 +180,6 @@ void store(uint64_t pa, uint32_t v)
   wr32(va + uintptr_t(pa & 0xfff), v);
   dsb();
 }
-void unmapAll()
-{
-  for (unsigned i = 0; i < gPageCount; ++i) gPages[i].map->release();
-  gPageCount = 0;
-}
 uint32_t loaderRd(void *, uint64_t pa) { return load(pa); }
 const Loader gLoader = {nullptr, loaderRd};
 
@@ -312,13 +216,13 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
   wr32(windowBase(w) + offset, value);
 }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-pianopower::Arbiter gArbiter;
+const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+sm8750power::Arbiter gArbiter;
 bool gSpmiTried, gSpmiOk;
 
 bool mapSpmi()
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (gSpmiTried) return gSpmiOk;
   gSpmiTried = true;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
@@ -334,7 +238,7 @@ bool mapSpmi()
 int pmicApid(void *, uint16_t ppid, int *apid, uint32_t *owner)
 {
   if (!mapSpmi()) return -19;
-  const pianopower::Apid a = pianopower::spmiFindApid(gIo, gArbiter, ppid);
+  const sm8750power::Apid a = sm8750power::spmiFindApid(gIo, gArbiter, ppid);
   *apid = a.apid;
   *owner = a.owner;
   return a.apid < 0 ? -19 : 0;
@@ -342,7 +246,7 @@ int pmicApid(void *, uint16_t ppid, int *apid, uint32_t *owner)
 int pmicRead(void *, int apid, uint8_t reg, uint8_t *value, unsigned n)
 {
   if (!mapSpmi()) return -19;
-  return pianopower::spmiRead(gIo, apid, reg, value, n) == pianopower::ReadResult::ok ? 0 : -5;
+  return sm8750power::spmiRead(gIo, apid, reg, value, n) == sm8750power::ReadResult::ok ? 0 : -5;
 }
 
 // ---------------------------------------------------------------------------------------------------------------- cmd-db
@@ -367,12 +271,7 @@ int cmdDbLookup(void *, const char *name, uint32_t *address)
     map->release();
     gCmdDb = copy;
   }
-  return pianokeyboard::cmdDbFind(gCmdDb, kCmdDbBytes, name, address);
-}
-void cmdDbFree()
-{
-  if (gCmdDb) IOFreeData(gCmdDb, kCmdDbBytes);
-  gCmdDb = nullptr;
+  return sm8750_rpmh::cmdDbFind(gCmdDb, kCmdDbBytes, name, address);
 }
 const Pmic gPmic = {nullptr, pmicApid, pmicRead, cmdDbLookup};
 
@@ -423,15 +322,15 @@ bool mapRsc()
   }
   gRscVa = uintptr_t(gRscMap->getVirtualAddress());
   const uint32_t id = rd32(gRscVa);
-  gRsc.layout = pianokeyboard::rscLayout(id);
+  gRsc.layout = sm8750_rpmh::rscLayout(id);
   note("rsc: apps DRV-2 id %#x (version %u.%u), TCS block +%#x", id, (id >> 16) & 0xff, (id >> 8) & 0xff, kRscTcsBlock);
   return true;
 }
 
-// ------------------------------------------------------------------ the shared multimedia votes (PianoMmVotes.h): MXC, MMCX, MM1
+// ------------------------------------------------------------------ the shared multimedia votes (Sm8750MmVotes.h): MXC, MMCX, MM1
 // This kext is the helper's camera client: CAMCC's domains (levels 2 and 3), MM1 for the camera NoC (level 3). The resources from
 // the cmd-db copy (the helper's reader), each transaction one TCS on apps DRV-2 under the DRV-2 lock (rpmhSend).
-PianoMmArc gArc[2];   // mxc.lvl, mmcx.lvl
+Sm8750MmArc gArc[2];   // mxc.lvl, mmcx.lvl
 uint32_t gMm1Addr;
 int gMmLookup = 1;    // 1 not looked up, 0 found, negative missing
 const char *gMmMissing = "";
@@ -444,10 +343,10 @@ int mmLookup()
     gMmMissing = "cmd-db";
     return gMmLookup = -12;
   }
-  int rc = piano_mm_cmd_db_arc(gCmdDb, kCmdDbBytes, "mxc.lvl", &gArc[0]);
+  int rc = sm8750_mm_cmd_db_arc(gCmdDb, kCmdDbBytes, "mxc.lvl", &gArc[0]);
   if (rc) gMmMissing = "mxc.lvl";
-  if (!rc && (rc = piano_mm_cmd_db_arc(gCmdDb, kCmdDbBytes, "mmcx.lvl", &gArc[1]))) gMmMissing = "mmcx.lvl";
-  if (!rc && (rc = piano_mm_cmd_db(gCmdDb, kCmdDbBytes, "MM1", PIANO_MM_SLAVE_BCM, &gMm1Addr, nullptr, nullptr))) gMmMissing = "MM1";
+  if (!rc && (rc = sm8750_mm_cmd_db_arc(gCmdDb, kCmdDbBytes, "mmcx.lvl", &gArc[1]))) gMmMissing = "mmcx.lvl";
+  if (!rc && (rc = sm8750_mm_cmd_db(gCmdDb, kCmdDbBytes, "MM1", SM8750_MM_SLAVE_BCM, &gMm1Addr, nullptr, nullptr))) gMmMissing = "MM1";
   if (!rc && (gArc[0].addr == gArc[1].addr || gMm1Addr == gArc[0].addr || gMm1Addr == gArc[1].addr)) {
     rc = -3;
     gMmMissing = "distinct addresses";
@@ -458,54 +357,53 @@ int mmLookup()
          gArc[0].vlvl[gArc[0].count - 1], gArc[1].addr, gArc[1].count, gMm1Addr);
   return gMmLookup;
 }
-uint32_t mmAddress(void *, unsigned r) { return r == PIANO_MM_MXC ? gArc[0].addr : r == PIANO_MM_MMCX ? gArc[1].addr : r == PIANO_MM_MM1 ? gMm1Addr : 0; }
-int mmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r < 2 ? piano_mm_arc_level(&gArc[r], vlvl, hlvl) : -3; }
-int mmSend(void *, const PianoMmCmd *cmds, unsigned n)
+uint32_t mmAddress(void *, unsigned r) { return r == SM8750_MM_MXC ? gArc[0].addr : r == SM8750_MM_MMCX ? gArc[1].addr : r == SM8750_MM_MM1 ? gMm1Addr : 0; }
+int mmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r < 2 ? sm8750_mm_arc_level(&gArc[r], vlvl, hlvl) : -3; }
+int mmSend(void *, const Sm8750MmCmd *cmds, unsigned n)
 {
   if (!mapRsc()) return -19;
   RpmhCmd c[3];
   for (unsigned i = 0; i < n && i < 3; ++i) c[i] = {cmds[i].addr, cmds[i].data};
   VrmResult res;
   const int rc = rpmhSend(gRsc, gRscIo, c, n, res);
-  note("rsc: shared votes: %u command(s) (%#x=%#x%s) via piano_rpmh_write_batch %s (rc %d)", n, c[0].addr, c[0].data,
+  note("rsc: shared votes: %u command(s) (%#x=%#x%s) via sm8750_rpmh_write_batch %s (rc %d)", n, c[0].addr, c[0].data,
        n > 1 ? ", ..." : "", rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", rc);
   return rc;
 }
 void mmSleep(void *, uint32_t ms) { IOSleep(ms); }
 void mmReport(void *, uint32_t event, uint32_t a, uint32_t b)
 {
-  if (event == PianoMmLockWaiting) note("votes: the shared vote lock is held by %#x; waiting", a);
-  else if (event == PianoMmLockGot) note("votes: the shared vote lock taken after %u ms (from %#x)", b, a);
-  else if (event == PianoMmLockBusy) note("votes: the shared vote lock stayed held by %#x for %u ms: nothing voted", a, b);
-  else if (event == PianoMmLockLost) note("votes: the shared vote lock was found held by %#x when given back", a);
+  if (event == Sm8750MmLockWaiting) note("votes: the shared vote lock is held by %#x; waiting", a);
+  else if (event == Sm8750MmLockGot) note("votes: the shared vote lock taken after %u ms (from %#x)", b, a);
+  else if (event == Sm8750MmLockBusy) note("votes: the shared vote lock stayed held by %#x for %u ms: nothing voted", a, b);
+  else if (event == Sm8750MmLockLost) note("votes: the shared vote lock was found held by %#x when given back", a);
 }
-const PianoMmVotesOps gMmOps = {nullptr, mmAddress, mmLevel, mmSend, mmSleep, mmReport};
-PianoMmVotes gMm;
-int mmUpdate(uint32_t mask, const uint32_t need[PIANO_MM_RESOURCES], const char *what)
+const Sm8750MmVotesOps gMmOps = {nullptr, mmAddress, mmLevel, mmSend, mmSleep, mmReport};
+Sm8750MmVotes gMm;
+int mmUpdate(uint32_t mask, const uint32_t need[SM8750_MM_RESOURCES], const char *what)
 {
   if (mmLookup()) {
     note("votes: %s: cmd-db lacks %s: nothing voted", what, gMmMissing);
     return -19;
   }
-  gMm.words = piano_mm_votes;
-  gMm.lock = &piano_mm_votes_owner;
-  gMm.tag = PianoMmTagCamera;
-  gMm.client = PIANO_MM_CAMERA;
-  gMm.floor[PIANO_MM_MMCX] = gArgs.mmcxFloor;
+  gMm.words = sm8750_mm_votes;
+  gMm.lock = &sm8750_mm_votes_owner;
+  gMm.tag = Sm8750MmTagCamera;
+  gMm.client = SM8750_MM_CAMERA;
+  gMm.floor[SM8750_MM_MMCX] = kCamMmcxFloor;
   gMm.ops = &gMmOps;
-  const int rc = piano_mm_votes_update(&gMm, mask, need);
-  if (mask & (1u << PIANO_MM_MXC))
+  const int rc = sm8750_mm_votes_update(&gMm, mask, need);
+  if (mask & (1u << SM8750_MM_MXC))
     note("votes: %s: %s; mxc hlvl %u (vlvl %#x, others %#x), mmcx hlvl %u (vlvl %#x, floor %#x, others %#x); %u command(s) sent", what,
-         rc ? "FAILED" : "ok", gMm.level[PIANO_MM_MXC], gMm.vote[PIANO_MM_MXC], gMm.others[PIANO_MM_MXC], gMm.level[PIANO_MM_MMCX],
-         gMm.vote[PIANO_MM_MMCX], gArgs.mmcxFloor, gMm.others[PIANO_MM_MMCX], gMm.count);
+         rc ? "FAILED" : "ok", gMm.level[SM8750_MM_MXC], gMm.vote[SM8750_MM_MXC], gMm.others[SM8750_MM_MXC], gMm.level[SM8750_MM_MMCX],
+         gMm.vote[SM8750_MM_MMCX], kCamMmcxFloor, gMm.others[SM8750_MM_MMCX], gMm.count);
   else
-    note("votes: %s: %s; MM1 %08x (other clients %s it); %u command(s) sent", what, rc ? "FAILED" : "ok", gMm.level[PIANO_MM_MM1],
-         gMm.others[PIANO_MM_MM1] ? "need" : "do not need", gMm.count);
+    note("votes: %s: %s; MM1 %08x (other clients %s it); %u command(s) sent", what, rc ? "FAILED" : "ok", gMm.level[SM8750_MM_MM1],
+         gMm.others[SM8750_MM_MM1] ? "need" : "do not need", gMm.count);
   return rc;
 }
 
 // --------------------------------------------------------------------------------------------------------------- the report
-const char *onOff(bool on) { return on ? "on" : "off"; }
 const char *branchWord(uint32_t v)
 {
   if (branchRunning(v)) return branchEnabled(v) ? "on" : "on (not ours: voted/hw)";
@@ -572,8 +470,7 @@ void reportControllers(const Survey &s)
   if (!c.read) {
     note("camcc: not read (%s)", c.why);
   } else {
-    // Lines of at most ~200 characters: the console cuts a line at 255 with its prefix and loses its newline (c3r, 2026-11-12: the
-    // branches, RCGs and PLLs ran into one cut line).
+    // Lines of at most ~200 characters: the console cuts a line at 255 with its prefix and loses its newline.
     // One Lines for the four (each is 0.3 KiB of the camera thread's stack).
     Lines l("camcc gdsc");
     for (unsigned i = 0; i < kCcGdscCount; ++i)
@@ -616,64 +513,6 @@ void reportControllers(const Survey &s)
     note("cci0: not read (%s)", s.cci.why);
 }
 
-void reportSurvey(const Survey &s)
-{
-  reportControllers(s);
-  if (s.se1.read)
-    note("qup2 se1: GENI fw revision %08x (protocol %u%s), status %08x", s.se1.fwRevision, s.se1.protocol(),
-         s.se1.protocol() == 3 ? ": I2C" : "", s.se1.status);
-  else
-    note("qup2 se1: not read (%s)", s.se1.why);
-  for (unsigned i = 0; i < kPinCount; ++i) {
-    const PinState &p = s.pins[i];
-    note("pin %s gpio%u: cfg %08x (function %u, pull %s, %u mA, %s%s) io %08x (in %u out %u)%s", kPins[i].name, kPins[i].gpio, p.cfg,
-         pinFunction(p.cfg), pullName(p.cfg), drvMa(p.cfg), (p.cfg & kTlmmOe) ? "output" : "input",
-         (p.cfg & kTlmmEgpioPresent) ? ((p.cfg & kTlmmEgpioEnable) ? ", egpio: ours" : ", egpio: NOT ours") : "", p.io, p.io & 1u,
-         (p.io >> 1) & 1u, pinDrivenHigh(p.cfg, p.io) ? " DRIVEN HIGH" : "");
-  }
-  for (unsigned i = 0; i < kRailCount; ++i) {
-    const RailState &r = s.rails[i];
-    const Rail &t = kRails[i];
-    if (!r.found)
-      note("rail %s %s (%s, SID %u LDO %u): no LDO found at page %#x or %#x%s; cmd-db %s %#x", t.supply, t.regulator, t.cmdDb, t.sid,
-           t.ldo, ldoPage(t.ldo), ldoPageAlt(t.ldo), gArgs.spmi ? "" : " (sm8750-camera-spmi=0)", r.cmdDbRc ? "MISSING" : "at", r.address);
-    else
-      note("rail %s %s (%s): PPID %#x%s APID %d owner EE %u: type %02x subtype %02x status %02x (%s) %u mV mode %02x en %02x (%s)%s; "
-           "cmd-db %s %#x%s",
-           t.supply, t.regulator, t.cmdDb, r.ppid, r.alt ? " (SM8550 page rule)" : "", r.apid, r.owner, r.type, r.subtype, r.status,
-           r.ready() ? "ready" : "not ready", r.mv, r.mode, r.en, r.enabled() ? "ENABLED" : "disabled", r.read ? "" : " (NOT READ)",
-           r.cmdDbRc ? "MISSING" : "at", r.address, t.voted ? "" : "; read only, never voted");
-  }
-  const SmmuState &mm = s.smmu;
-  if (!mm.read) {
-    note("smmu: not read (%s)", mm.why);
-  } else {
-    note("smmu: scr0 %08x idr0 %08x idr1 %08x: %u groups (%u free), %u banks; %u group(s) cover streams %#x-%#x", mm.scr0, mm.idr0,
-         mm.idr1, mm.groups, mm.freeGroups, mm.banks, mm.count, kCamStream, kCamStreamScanLast);
-    for (unsigned i = 0; i < mm.count; ++i) {
-      const SmmuGroup &g = mm.found[i];
-      const unsigned type = (g.s2cr >> 16) & 3u;
-      note("smmu group %u: smr %08x (id %#x mask %#x) s2cr %08x (%s%s) cbar %08x sctlr %08x", g.index, g.smr, g.smr & 0x7fffu,
-           (g.smr >> 16) & 0x7fffu, g.s2cr, type == 0 ? "translate via bank " : type == 1 ? "bypass" : "fault",
-           type == 0 ? (g.bankRead ? "" : "?") : "", g.cbar, g.sctlr);
-    }
-  }
-}
-
-void summary(const Survey &s, char *out, unsigned size)
-{
-  unsigned on = 0, read = 0;
-  for (unsigned i = 0; i < kRailCount; ++i) {
-    read += s.rails[i].read;
-    on += s.rails[i].enabled();
-  }
-  snprintf(out, size, "gcc cam-ahb %s mclk-ahb %s; camcc %s titan %s; mclk-cc %s mclk1 %s mclk4 %s; cci0 %s; rails %u/%u read, %u on; smmu %u group(s)",
-           onOff(gccClockOn(s.gcc.cameraAhb)), onOff(gccClockOn(s.gcc.mclkAhb)), s.cc.read ? "read" : "not read",
-           s.cc.read ? onOff(s.cc.titanOn()) : "?", s.mclk.read ? "read" : "not read",
-           s.mclk.read ? onOff(branchRunning(s.mclk.branch[1])) : "?", s.mclk.read ? onOff(branchRunning(s.mclk.branch[4])) : "?",
-           s.cci.read ? "read" : "gated", read, kRailCount, on, s.smmu.count);
-}
-
 // --------------------------------------------------------------------------------------------------------------- level 2 ops
 class Ops {
  public:
@@ -684,16 +523,16 @@ class Ops {
   };
   bool rearReset(bool high) {
     if (!mapSpmi()) return false;
-    auto a = pianopower::spmiFindApid(gIo, gArbiter, ERHAI_CAMERA_REAR_RESET_PPID);
+    auto a = sm8750power::spmiFindApid(gIo, gArbiter, ERHAI_CAMERA_REAR_RESET_PPID);
     if (a.apid < 0 || a.owner != 0) return false;
     Region channel = {};
     if (!mapRegion(channel, 0x0c500000ull + uint64_t(a.apid)*0x1000, 0x20)) return false;
     const bool ok = erhaicamera::pmicReset(high,
       [&](uint8_t reg, uint8_t &value) { return pmicRead(nullptr,a.apid,reg,&value,1)==0; },
       [&](uint8_t reg, uint8_t value) {
-        return pianospmi::write([&](uint32_t off) { return rd32(channel.va+off); },
+        return sm8750spmi::write([&](uint32_t off) { return rd32(channel.va+off); },
           [&](uint32_t off,uint32_t v) { wr32(channel.va+off,v); },
-          [&](unsigned us) { IODelay(us); },reg,&value,1)==pianospmi::Result::ok;
+          [&](unsigned us) { IODelay(us); },reg,&value,1)==sm8750spmi::Result::ok;
       });
     unmapRegion(channel);
     return ok;
@@ -785,13 +624,13 @@ class Ops {
   }
   int mmRails(bool on)
   {
-    const uint32_t need[PIANO_MM_RESOURCES] = {on ? kCamMxcNeed : 0u, on ? kCamMmcxNeed : 0u, 0u};
-    return mmUpdate(1u << PIANO_MM_MXC | 1u << PIANO_MM_MMCX, need, on ? "CAMCC's domains up" : "CAMCC's domains withdrawn");
+    const uint32_t need[SM8750_MM_RESOURCES] = {on ? kCamMxcNeed : 0u, on ? kCamMmcxNeed : 0u, 0u};
+    return mmUpdate(1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need, on ? "CAMCC's domains up" : "CAMCC's domains withdrawn");
   }
   int mmBus(bool on)
   {
-    const uint32_t need[PIANO_MM_RESOURCES] = {0u, 0u, on ? PIANO_MM_BCM_ON : 0u};
-    return mmUpdate(1u << PIANO_MM_MM1, need, on ? "the camera NoC (MM1) on" : "the camera NoC (MM1) withdrawn");
+    const uint32_t need[SM8750_MM_RESOURCES] = {0u, 0u, on ? SM8750_MM_BCM_ON : 0u};
+    return mmUpdate(1u << SM8750_MM_MM1, need, on ? "the camera NoC (MM1) on" : "the camera NoC (MM1) withdrawn");
   }
   void step(int n, const char *what)
   {
@@ -813,7 +652,7 @@ class Ops {
   bool reserveDma()
   {
     Dma d;
-    if (!dmaAlloc(kRawCap, true, d)) return false;
+    if (!dmaAlloc(kDmaReserveBytes, true, d)) return false;
     dmaReserve.install(d);
     ::note("dma reserve ready bytes=%llu pa=%#llx tables=%#llx alignment=2097152 policy=early-dma-v1",
            (unsigned long long)d.bytes, (unsigned long long)d.pa, (unsigned long long)d.tablePa);
@@ -921,15 +760,7 @@ class Ops {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000;
   }
-  // Level 5: the stream's last frame (the write master stopped, the buffer invalidated by the statistics) into memory type 0.
-  void frameReady(const uint8_t *buf, const StreamResult &r)
-  {
-    const uint64_t n = uint64_t(r.stats.stride) * r.height;
-    gKept = 0;
-    if (!gKeepFrame || !gRawBytes || !n || n > r.frameBytes || n > kRawCap) return;
-    memcpy(gRawBytes, buf, n);
-    gKept = n;
-  }
+  void frameReady(const uint8_t *, const StreamResult &) {}   // live frames go through liveFrame
   uint64_t hostTicks() { return mach_absolute_time(); }
   bool liveCancelled()
   {
@@ -991,98 +822,10 @@ class Ops {
   bool gccHeld = false;
 };
 
-IOLock *gSequenceLock;   // held while a level 2 sequence runs: a power transition waits for its power-down
-char gResult[2][200];
-
-void reportResult(const SensorResult &r)
-{
-  const SensorFacts &f = kSensors[r.which == Sensor::rear ? 0 : 1];
-  if (r.failure == Failure::refused) {
-    note("%s %s: REFUSED: %s; nothing written for it", f.name, f.part, r.why ? r.why : "?");
-  } else if (r.idOk) {
-    note("%s %s: chip ID %#06x (expected %#06x): OK over %s after %u tr%s; MCLK %u Hz", f.name, f.part, r.id, f.idValue, r.bus,
-         r.tries, r.tries == 1 ? "y" : "ies", r.mclkHz);
-  } else {
-    note("%s %s: FAILED at step %d: %s%s%s (chip ID read %#06x, %u tr%s, bus %s, cci %s, i2c %s, last value %08x)", f.name, f.part,
-         -r.failedStep, failureName(r.failure), r.why ? ": " : "", r.why ? r.why : "", r.id, r.tries, r.tries == 1 ? "y" : "ies", r.bus,
-         cciName(r.cci), i2cName(r.i2c), r.lastValue);
-  }
-  if (r.cciVersion) note("%s: CCI0 HW_VERSION %08x", f.name, r.cciVersion);
-  const unsigned first = r.which == Sensor::rear ? kRailRearVddd : kRailFrontVddio, count = 3;
-  for (unsigned i = 0; i < count; ++i) {
-    const RailRecord &x = r.rails[first + i];
-    note("%s rail %s (%s): found %u mV en %02x; on %u mV en %02x status %02x; off en %02x%s", f.name, kRails[first + i].supply,
-         kRails[first + i].cmdDb, x.found.mv, x.found.en, x.on.mv, x.on.en, x.on.status, x.off.en,
-         x.voted ? (x.ours ? "" : " (vote failed)") : x.found.found ? " (not voted: found on)" : " (not reached)");
-  }
-  note("%s: %u writes logged, %u software I2C line changes, %u refused, %u off-side warnings; power down %s", f.name, r.writes,
-       r.quietWrites, r.refusedStores, r.offWarnings, r.cleanOff ? "complete (everything as found)" : "INCOMPLETE");
-  char *out = gResult[r.which == Sensor::rear ? 0 : 1];
-  if (r.failure == Failure::refused) snprintf(out, sizeof gResult[0], "refused: %s", r.why ? r.why : "?");
-  else if (r.idOk) snprintf(out, sizeof gResult[0], "chip id %#06x ok over %s, mclk %u Hz", r.id, r.bus, r.mclkHz);
-  else snprintf(out, sizeof gResult[0], "failed at step %d: %s", -r.failedStep, failureName(r.failure));
-}
-
-// ---------------------------------------------------------------------------------------------------------------- level 3
-char gL3[240];
-// After the power-down: the verdict and the power-down's line (everything the stream found was logged before the power-down by
-// Stream::run, CameraStream.h reportStream).
-void reportStream(const StreamResult &r)
-{
-  const SensorFacts &f = kSensors[r.which == Sensor::rear ? 0 : 1];
-  const FrameStats &s = r.stats;
-  if (r.failedStep)
-    note("level 3: %s %s %ux%u RAW10: FAILED at step %d: %s%s%s", f.name, f.part, r.width, r.height, -r.failedStep,
-         streamFailureName(r.failure), r.why ? ": " : "", r.why ? r.why : "");
-  else
-    note("level 3: %s %s %ux%u RAW10: %s (%u frames, %u stale BUF_DONE; guard %s; window fault %s)", f.name, f.part, r.width, r.height,
-         r.ok ? "OK" : "streamed, but see the checks", r.bufDone, r.staleBufDone, s.done ? (s.guardIntact ? "intact" : "DAMAGED") : "not read",
-         (r.fault.fsr & iova::kFsrFaults) ? "YES" : "none");
-  note("level 3: %u writes logged, %u quiet (the lane table, the stream's status clears), %u refused, %u off-side warnings; power down %s; "
-       "buffer %s",
-       r.writes, r.quietWrites, r.refusedStores, r.offWarnings, r.cleanOff ? "complete (everything as found)" : "INCOMPLETE",
-       r.bufferFreed ? "freed" : r.pa ? "KEPT (not confirmed idle)" : "never allocated");
-  if (r.failedStep)
-    snprintf(gL3, sizeof gL3, "%s: failed at step %d: %s", f.name, -r.failedStep, streamFailureName(r.failure));
-  else
-    snprintf(gL3, sizeof gL3, "%s: %u frames, %s, guard %s, means %u/%u/%u/%u, ae %s (exposure %u gain %u), power down %s", f.name,
-             r.bufDone, routeName(r.route), s.guardIntact ? "intact" : "damaged", s.ch[0].mean(), s.ch[1].mean(), s.ch[2].mean(),
-             s.ch[3].mean(), aeVerdictShort(r.aeVerdict), r.exposure, r.gain, r.cleanOff ? "complete" : "incomplete");
-}
-
-// Level 5: the last capture's description from its stream's result.
-void fillInfo(const StreamResult &r)
-{
-  Sm8750CameraFrameInfo &i = gInfo;
-  const bool rear = r.which == Sensor::rear;
-  const ExposureFacts &f = rear ? kRearExposure : kFrontExposure;
-  memset(&i, 0, sizeof i);
-  i.version = kSm8750CameraABIVersion;
-  i.status = r.ok && gKept ? 0u : r.failedStep ? uint32_t(-r.failedStep) : 2u;
-  i.sensor = rear ? kSm8750CameraRear : kSm8750CameraFront;
-  i.width = r.width;
-  i.height = r.height;
-  i.stride = r.stats.stride;
-  i.bayer = kSensorBayer;
-  i.black = kRawBlack;
-  i.bytes = i.status ? 0 : gKept;
-  i.exposure = r.exposure;
-  i.gain = r.gain;
-  i.gainUnit = f.gUnit;
-  i.aeVerdict = uint32_t(r.aeVerdict);
-  i.aeSamples = r.aeCount;
-  for (unsigned p = 0; p < 4; ++p) i.means[p] = r.stats.ch[p].mean();
-  i.sequence = ++gCaptures;
-  i.level = 5;
-  uint64_t ns = 0;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-  i.timeNs = ns;
-  snprintf(i.verdict, sizeof i.verdict, "%s", gL3);
-}
+IOLock *gSequenceLock;   // held while a sequence runs: a power transition waits for its power-down
 
 // ------------------------------------------------------------------------------------------- the sequence's objects, off the stack
-// One object in static storage, built in place for each use and destroyed after it (level 2's Session per cycle, level 3's Session
-// and Stream): a Session is 2.6 KiB with its survey copy, a Stream 1.9 KiB with its result, on a 16 KiB stack (see stackMark).
+// One object in static storage, built in place for each use and destroyed after it (a stream's Session and Stream): a Session is 2.6 KiB with its survey copy, a Stream 1.9 KiB with its result, on a 16 KiB stack (see stackMark).
 template <class T>
 class Slot {
  public:
@@ -1121,7 +864,6 @@ Work gWork;
 class Sm8750Camera : public IOService {
   OSDeclareDefaultStructors(Sm8750Camera)
   void run();
-  bool sequence(char *verdict, size_t size);
   void serveLive(uint32_t sensor);
   void serve();
   static void thread(void *self, wait_result_t);
@@ -1136,43 +878,15 @@ OSDefineMetaClassAndStructors(Sm8750Camera, IOService)
 
 IOService *Sm8750Camera::probe(IOService *provider, SInt32 *score)
 {
-  readArgs();
-  gBootDiagnostic = gArgs.level != 0;
-  if (!gArgs.level) gArgs.level = 5;
-  if ( !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  if (!OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
 bool Sm8750Camera::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  note("start: sm8750-camera=%u sensor=%u rear-bus=%s mclk24=%u cci=%u kHz i2c-half=%u us pull=%u blind=%u hold=%u ms stop=%u cycles=%u "
-       "delay=%u s; survey cc=%u mclkcc=%u blocks=%u qup=%u spmi=%u smmu=%u; votes=%u mmcx-floor=%#x ae=%u target=%u",
-       gArgs.level, gArgs.sensor, gArgs.rearBus ? "gpio" : "cci", gArgs.mclk24, gArgs.cciKhz, gArgs.halfUs, gArgs.pull, gArgs.blind,
-       gArgs.hold, gArgs.stop, gArgs.cycles, gArgs.delay, gArgs.cc, gArgs.mclkcc, gArgs.blocks, gArgs.qup, gArgs.spmi, gArgs.smmu,
-       gArgs.votes, gArgs.mmcxFloor, gArgs.ae, gArgs.aeTarget);
-  if (gArgs.level > 3) {   // 4 (the software ISP) lives in user space: both are level 5's kernel side
-    if (gArgs.level != 5) note("sm8750-camera=%u: level 4 is the user-space ISP; running 5", gArgs.level);
-    gArgs.level = 5;
-    note("level 5: Sm8750CameraUserClient diagnostic ABI 1 and entitled live ABI 2");
-    setProperty("IOUserClientClass", "Sm8750CameraUserClient");
-  }
-  if (gPlanText[0] && gPlan.error)
-    note("plan: '%s' not run (%s): the survey only", gPlanText,
-         gPlan.error == -1 ? "an unknown name (one of c1b c2f c2r c2rg c2r24 c3rp c3r c3rs c3f)"
-         : gPlan.error == -2 ? "more than 8 names" : "empty");
-  else if (gPlan.count)
-    note("plan: %s (%u sequences after the survey, each with its image's arguments, the next only after a complete power-down)",
-         gPlanText, gPlan.count);
-  else if (gArgs.level == 3)
-    note("level 3: %s sensor, frames=%u pattern=%u timeout=%u ms gain=%u mclk24=%u", gArgs.sensor == 2 ? "the front" : "the rear", gArgs.frames,
-         gArgs.pattern, gArgs.timeoutMs, gArgs.gain, gArgs.mclk24);
-  if (gArgs.level == 1) note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
-  setProperty("sm8750-camera", gArgs.level, 32);
-  // Share the actual boot policy with the CMIO publisher; synthetic cameras are
-  // diagnostic devices too, and must not survive sm8750-camera-pattern=0.
-  setProperty("sm8750-camera-pattern", gArgs.pattern, 32);
-  note("cmio-apps3-device-policy-v1: pattern=%u", gArgs.pattern);
+  note("start: Sm8750CameraUserClient live ABI 2");
+  setProperty("IOUserClientClass", "Sm8750CameraUserClient");
   gSequenceLock = IOLockAlloc();
   gServeLock = IOLockAlloc();
   thread_t t = nullptr;
@@ -1184,7 +898,7 @@ bool Sm8750Camera::start(IOService *provider)
     return true;
   }
   thread_deallocate(t);
-  if (gArgs.level >= 2) pianopower::join(this);   // setPowerState(kOff) waits for a running sequence's power-down
+  sm8750power::join(this);   // setPowerState(kOff) waits for a running sequence's power-down
   registerService();
   return true;
 }
@@ -1199,225 +913,16 @@ void Sm8750Camera::thread(void *self, wait_result_t)
   reportStack();
 }
 
-// Everything of size in gWork (the camera thread's stack is 16 KiB; c3rp of 2026-11-13 overflowed it).
+// Everything of size in gWork (the camera thread's stack is 16 KiB).
 void Sm8750Camera::run()
 {
   // Reserve managed memory before the desktop fragments it; this performs no MMIO.
   // Allocation on demand remains available if the early reserve cannot be made.
-  if (gArgs.level >= 5 && !gWork.ops.reserveDma()) note("early DMA reserve unavailable; allocate on capture");
-  if (gArgs.delay) {
-    note("waiting %u s", gArgs.delay);
-    IOSleep(gArgs.delay * 1000);
-  }
-  Work &k = gWork;
-  SurveyOptions &so = k.so;
-  so.cc = gArgs.cc != 0;
-  so.mclkcc = gArgs.mclkcc != 0;
-  so.blocks = gArgs.blocks != 0;
-  so.qup = gArgs.qup != 0;
-  so.spmi = gArgs.spmi != 0;
-  so.smmu = gArgs.smmu != 0;
-  if (!gBootDiagnostic) { serve(); return; }
-  stage(1, "the survey (loads only; the SPMI observer for the PMIC)");
-  Survey &s = k.survey;
-  survey(gLoader, gPmic, so, s);
-  reportSurvey(s);
-  char line[220];
-  summary(s, line, sizeof line);
-  setProperty("sm8750-camera-survey", line);
-  note("summary: %s", line);
-  BusChoice bus;
-  bus.rearCci = !gArgs.rearBus;
-  bus.blind = gArgs.blind != 0;
-  const Sensor both[2] = {Sensor::rear, Sensor::front};
-  for (Sensor w : both) {
-    const char *why = sensorRefusal(s, w, bus);
-    if (why && !s.mclk.read && gArgs.mclkcc && !gccClockOn(s.gcc.mclkAhb))
-      note("level 2 verdict, %s: pending: the clock controllers were not readable (GCC's AHB off); level 2's step 201 turns them on "
-           "(for the rear on CCI0 after voting CAMCC's domains) and checks again at step 203",
-           kSensors[w == Sensor::rear ? 0 : 1].name);
-    else
-      note("level 2 verdict, %s: %s%s", kSensors[w == Sensor::rear ? 0 : 1].name, why ? "would refuse: " : "ready",
-           why ? why : " (its rails, pins and MCLK are as level 2 expects)");
-  }
-  note("survey: %llu MMIO loads, %u observer reads (%u failed), %u map failures", (unsigned long long)gLoads, s.pmicReads, s.pmicFailures,
-       gMapFailures);
-  {   // the SPMI lock every kext shares (PianoSpmi.h): this kext's transactions and waits, and every kext's
-    char lockLine[360];
-    pianospmi::format(lockLine, sizeof lockLine);
-    note("%s", lockLine);
-  }
-  if (gArgs.level < 2) {
-    stage(2, "done (level 1)");
-    note("done: %llu MMIO loads, 0 stores", (unsigned long long)gLoads);
-    cmdDbFree();
-    unmapAll();
-    unmapRegion(gCore);
-    unmapRegion(gCnfg);
-    unmapRegion(gObsv);
-    return;
-  }
-  char verdict[240];
-  if (!gPlan.count) {
-    if (gArgs.level >= 5) {
-      serve();   // never returns
-      return;
-    }
-    sequence(verdict, sizeof verdict);
-    cmdDbFree();
-    return;
-  }
-  // The plan (CameraPlan.h): each item with its image's arguments, the next only after a complete power-down; at level 5 the
-  // plan first (its items' own arguments), then the user client with the image's.
-  const Args image = gArgs;
-  static char results[kPlanMax][240];
-  unsigned ran = 0;
-  bool stopped = false;
-  for (unsigned i = 0; i < gPlan.count; ++i) {
-    const PlanItem &p = *gPlan.item[i];
-    applyPlanItem(p);
-    note("plan %u/%u: %s (level %u, the %s; rear-bus %s mclk24 %u pattern %u frames %u stop %u)", i + 1, gPlan.count, p.name, p.level,
-         p.sensor == 2 ? "front" : "rear", p.rearBus ? "gpio" : "cci", p.mclk24, p.pattern, p.frames, p.stop);
-    const bool goesOn = sequence(verdict, sizeof verdict);
-    snprintf(results[i], sizeof results[i], "%s", verdict);
-    ++ran;
-    if (!goesOn) {
-      stopped = true;
-      note("plan: stopped after %s (its power-down was not complete, or its buffer was kept): %u of %u not run", p.name,
-           gPlan.count - i - 1, gPlan.count);
-      break;
-    }
-  }
-  for (unsigned i = 0; i < ran; ++i) note("plan result %u/%u %s: %s", i + 1, gPlan.count, gPlan.item[i]->name, results[i]);
-  note("plan: %u of %u run%s", ran, gPlan.count, stopped ? " (stopped)" : "");
-  setProperty("sm8750-camera-plan", gPlanText);
-  gArgs = image;
-  if (gArgs.level >= 5) {
-    if (stopped) {
-      stage(-7, "level 5 not started: the plan stopped (a power-down was not complete)");
-      return;
-    }
-    reportStack();
-    serve();   // never returns
-    return;
-  }
-  cmdDbFree();
+  if (!gWork.ops.reserveDma()) note("early DMA reserve unavailable; allocate on capture");
+  serve();
 }
 
-// One image's sequence after the survey, from gArgs (level 2: each sensor of sm8750-camera-sensor, cycles; level 3: one sensor). The
-// verdict line is the image's property; true when the plan may go on (CameraPlan.h planGoesOn).
-bool Sm8750Camera::sequence(char *verdict, size_t size)
-{
-  Work &k = gWork;
-  const SurveyOptions &so = k.so;
-  Survey &s = k.survey;
-  const Sensor both[2] = {Sensor::rear, Sensor::front};
-  if (gArgs.level == 2) stage(3, "level 2: power each sensor, read its chip ID, power it down");
-  PowerOptions &po = k.po;
-  renew(po);
-  po.rearCci = !gArgs.rearBus;
-  po.mclk24 = gArgs.mclk24 != 0;
-  po.cciKhz = gArgs.cciKhz;
-  po.bitHalfUs = gArgs.halfUs;
-  po.busPullUp = gArgs.pull != 0;
-  po.blind = gArgs.blind != 0;
-  po.holdMs = gArgs.hold;
-  po.stopAt = int(gArgs.stop);
-  po.votes = gArgs.votes != 0;
-  po.camss = true;   // TITAN_TOP and CAMCC's domains for either sensor (c2fx, 2026-11-13: the front's MCLK4 needs them)
-  Ops &ops = k.ops;
-  ops.survey = &s;
-  if (gArgs.level == 3) {
-    // One sensor (sm8750-camera-sensor=2: the front; else the rear), TITAN_TOP and CAMCC's domains for either bus, the rear's MCLK at
-    // Linux's 24 MHz (sm8750-camera-mclk24 defaults to 1 here); sm8750-camera-stop below 300 stops level 2's part.
-    const Sensor w = gArgs.sensor == 2 ? Sensor::front : Sensor::rear;
-    po.camss = true;
-    po.votes = true;
-    po.stopAt = gArgs.stop < 300 ? int(gArgs.stop) : 0;
-    StreamOptions &o = k.o;
-    renew(o);
-    o.frames = gArgs.frames;
-    o.full = gArgs.full != 0;
-    o.pattern = gArgs.pattern != 0;
-    o.timeoutMs = gArgs.timeoutMs;
-    o.gain = gArgs.gain;
-    o.ae = gArgs.ae != 0;
-    o.aeTarget = gArgs.aeTarget;
-    o.aeSteps = gArgs.aeSteps;
-    o.stopAt = gArgs.stop >= 300 ? int(gArgs.stop) : 0;
-    stage(5, "level 3: RAW10 frames through CSIPHY, CSID-lite0 and TFE-lite0's RDI0 into memory");
-    IOLockLock(gSequenceLock);
-    // PM may have acquired the sequence lock after the request was posted but before its worker got here.
-    if (suspended()) {
-      if (gKeepFrame) {
-        IOLockLock(gServeLock);
-        gRequestResult = kIOReturnOffline;
-        IOLockUnlock(gServeLock);
-      }
-      IOLockUnlock(gSequenceLock);
-      snprintf(verdict, size, "camera suspended");
-      return false;
-    }
-    Session<Ops> &session = k.session.make(ops, po);
-    Stream<Ops> &stream = k.stream.make(ops, session, o);
-    const StreamResult &r = stream.run(w, gLoader, gPmic, so, s);
-    IOLockUnlock(gSequenceLock);
-    reportResult(r.sensor);
-    reportStream(r);
-    if (gKeepFrame) {
-      IOLockLock(gServeLock);
-      fillInfo(r);   // after reportStream: the description carries its result line
-      if (!r.cleanOff) gHardwareUnsafe = true;
-      IOLockUnlock(gServeLock);
-    }
-    setProperty("sm8750-camera-level3", gL3);
-    stage(r.failedStep ? -6 : 6, r.ok ? "done (level 3)" : "done (level 3, see the lines above)");
-    note("done: level 3 %s; %llu MMIO loads, %llu stores logged, %llu quiet stores, %u map failures", r.ok ? "ok" : "not ok",
-         (unsigned long long)gLoads, (unsigned long long)gStores, (unsigned long long)gQuietStores, gMapFailures);
-    snprintf(verdict, size, "%s", gL3);
-    const bool goesOn = planGoesOn(r.cleanOff, r.pa && !r.bufferFreed);
-    k.stream.drop();
-    k.session.drop();
-    return goesOn;
-  }
-  unsigned passed[2] = {0, 0}, attempted[2] = {0, 0};
-  bool refused[2] = {false, false};   // a sensor the checks refused is not tried again in later cycles
-  bool clean = true;
-  for (unsigned cycle = 0; cycle < gArgs.cycles; ++cycle) {
-    for (Sensor w : both) {
-      const unsigned i = w == Sensor::rear ? 0 : 1;
-      if (!(gArgs.sensor & (1u << i)) || refused[i]) continue;
-      note("cycle %u: %s %s", cycle + 1, kSensors[i].name, kSensors[i].part);
-      IOLockLock(gSequenceLock);
-      if (suspended()) {
-        IOLockUnlock(gSequenceLock);
-        snprintf(verdict, size, "camera suspended");
-        return false;
-      }
-      Session<Ops> &session = k.session.make(ops, po);   // a fresh session for each cycle, as before
-      const SensorResult &r = session.run(w, gLoader, gPmic, so, s);
-      IOLockUnlock(gSequenceLock);
-      reportResult(r);
-      ++attempted[i];
-      passed[i] += r.idOk && r.cleanOff;
-      refused[i] = r.failure == Failure::refused;
-      clean = clean && r.cleanOff;
-      k.session.drop();
-    }
-  }
-  if (gArgs.sensor & 1) setProperty("sm8750-camera-rear", gResult[0]);
-  if (gArgs.sensor & 2) setProperty("sm8750-camera-front", gResult[1]);
-  stage(4, "done (level 2)");
-  note("done: rear %u/%u, front %u/%u (chip ID and a clean power-down); %llu MMIO loads, %llu stores logged, %llu software I2C line "
-       "changes, %u map failures",
-       passed[0], attempted[0], passed[1], attempted[1], (unsigned long long)gLoads, (unsigned long long)gStores,
-       (unsigned long long)gQuietStores, gMapFailures);
-  if (gArgs.sensor == 3) snprintf(verdict, size, "rear %s; front %s", gResult[0], gResult[1]);
-  else snprintf(verdict, size, "%s %s", kSensors[gArgs.sensor == 2 ? 1 : 0].name, gResult[gArgs.sensor == 2 ? 1 : 0]);
-  return planGoesOn(clean, false);
-}
-
-// Run the same hardware sequence as ABI 1 with its live consumer and cancellation.
+// One live stream (ABI 2): power the sensor, stream into the two targets, hand frames to the client ring, power down.
 void Sm8750Camera::serveLive(uint32_t sensor)
 {
   IOLockLock(gSequenceLock);
@@ -1429,45 +934,13 @@ void Sm8750Camera::serveLive(uint32_t sensor)
   if (!cancelled) {
     note("abi2 worker start sensor=%u", sensor);
     renew(k.po);
-    k.po.rearCci = !gArgs.rearBus;
-    k.po.mclk24 = true;
-    k.po.cciKhz = gArgs.cciKhz;
-    k.po.bitHalfUs = gArgs.halfUs;
-    k.po.busPullUp = gArgs.pull != 0;
-    k.po.blind = gArgs.blind != 0;
-    k.po.camss = k.po.votes = true;
     renew(k.o);
     k.o.live = true;
-    k.o.full = gArgs.full != 0;
-    k.o.pattern = false;
-    k.o.ae = gArgs.ae != 0;
-    k.o.aeTarget = gArgs.aeTarget;
-    k.o.liveDiagnostics = gArgs.liveDiagnostics != 0;
     k.ops.survey = &k.survey;
     const Sensor which = sensor == kSm8750CameraRear ? Sensor::rear : Sensor::front;
-    auto run = [&](unsigned probeFrames) {
-      k.o.liveProbeFrames = probeFrames;
-      Session<Ops> &session = k.session.make(k.ops, k.po);
-      Stream<Ops> &stream = k.stream.make(k.ops, session, k.o);
-      return &stream.run(which, gLoader, gPmic, k.so, k.survey);
-    };
-    if (k.o.liveDiagnostics && which == Sensor::front && !gFrontProbePassed) {
-      constexpr unsigned frames = 30;
-      note("abi2 front probe begin limit=%u timeout-ms=%u", frames, k.o.timeoutMs);
-      result = run(frames);
-      gFrontProbePassed = result->ok && result->bufferFreed && result->bufDone == frames;
-      note("abi2 front probe end frames=%u clean=%u passed=%u failedStep=%d", result->bufDone, result->cleanOff, gFrontProbePassed,
-           int(result->failedStep));
-      if (gFrontProbePassed && !k.ops.liveCancelled()) {
-        k.stream.drop();
-        k.session.drop();
-        result = nullptr;
-      }
-    }
-    if (!result && !k.ops.liveCancelled()) {
-      if (k.o.liveDiagnostics) note("abi2 app stream begin sensor=%u", sensor);
-      result = run(0);
-    }
+    Session<Ops> &session = k.session.make(k.ops, k.po);
+    Stream<Ops> &stream = k.stream.make(k.ops, session, k.o);
+    result = &stream.run(which, gLoader, gPmic, k.so, k.survey);
   } else {
     note("abi2 worker cancelled before hardware sensor=%u", sensor);
   }
@@ -1499,66 +972,19 @@ void Sm8750Camera::serveLive(uint32_t sensor)
   mem->release();
 }
 
-// Level 5: the camera thread waits for a user client's capture (gRequest), runs it as a level-3 sequence with the request's sensor,
-// pattern and exposure loop (one frame after the loop), keeps the frame in memory type 0 and its description in gInfo, and is idle
-// (everything powered down) between captures.
+// The camera thread waits for a client's live stream and runs it; everything is powered down between streams.
 void Sm8750Camera::serve()
 {
-  gRawMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared),
-                                                     kRawCap, 1);
-  gRawBytes = gRawMem ? static_cast<uint8_t *>(gRawMem->getBytesNoCopy()) : nullptr;
-  memset(&gInfo, 0, sizeof gInfo);
-  gInfo.version = kSm8750CameraABIVersion;
-  gInfo.status = 1;
-  gInfo.level = 5;
-  if (!gRawBytes) {
-    note("level 5: failed step=%s bytes=%llu result=%#x", gRawMem ? "raw-cpu-view" : "raw-alloc",
-         (unsigned long long)kRawCap, kIOReturnNoMemory);
-    if (gRawMem) gRawMem->release();
-    gRawMem = nullptr;
-    stage(-7, "level 5: no memory for the frame (16 MiB); no user client");
-    return;
-  }
   IOLockLock(gServeLock);
   gServing = true;
   IOLockUnlock(gServeLock);
-  stage(7, "level 5: ready for captures (Sm8750CameraUserClient)");
+  stage(7, "ready for live streams (Sm8750CameraUserClient)");
   for (;;) {
     IOLockLock(gServeLock);
-    while ((!gRequestPending || gRequestDone) && !gLiveActive) IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
-    if (gLiveActive) {
-      const uint32_t sensor = gLiveSensor;
-      IOLockUnlock(gServeLock);
-      serveLive(sensor);
-      continue;
-    }
-    const Sm8750CameraCaptureArgs q = gRequest;
+    while (!gLiveActive) IOLockSleep(gServeLock, &gLiveActive, THREAD_UNINT);
+    const uint32_t sensor = gLiveSensor;
     IOLockUnlock(gServeLock);
-    note("level 5: capture %u: the %s, %s, exposure loop %s (target %u)", gCaptures + 1, q.sensor == kSm8750CameraFront ? "front" : "rear",
-         q.pattern ? "colour bars" : "the scene", q.ae ? "on" : "off", q.aeTarget ? q.aeTarget : gArgs.aeTarget);
-    const Args saved = gArgs;
-    gArgs.level = 3;
-    gArgs.sensor = q.sensor == kSm8750CameraFront ? 2 : 1;
-    gArgs.pattern = q.pattern ? 1 : 0;
-    gArgs.ae = q.ae ? 1 : 0;
-    if (q.aeTarget) gArgs.aeTarget = clampArg(q.aeTarget, 16, 800);
-    gArgs.frames = 1;
-    gArgs.stop = 0;
-    gArgs.mclk24 = 1;
-    gKeepFrame = true;
-    gKept = 0;
-    char verdict[240];
-    sequence(verdict, sizeof verdict);
-    gKeepFrame = false;
-    gArgs = saved;
-    reportStack();
-    note("level 5: capture %u: %s; %llu bytes kept (status %u)", gInfo.sequence, gInfo.verdict, (unsigned long long)gInfo.bytes,
-         gInfo.status);
-    IOLockLock(gServeLock);
-    gRequestDone = true;
-    if (gRequestAbandoned) gRequestPending = false;
-    IOLockWakeup(gServeLock, &gRequestDone, false);
-    IOLockUnlock(gServeLock);
+    serveLive(sensor);
   }
 }
 
@@ -1586,7 +1012,7 @@ class Sm8750CameraUserClient : public IOUserClient {
 
 OSDefineMetaClassAndStructors(Sm8750CameraUserClient, IOUserClient)
 
-// The signed provider can use ABI 2. ABI 1 remains an administrator diagnostic.
+// An administrator or a client with the camera entitlement opens it.
 bool Sm8750CameraUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties)
 {
   admin_ = clientHasPrivilege(securityToken, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
@@ -1643,9 +1069,9 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
     return kIOReturnBadArgument;
   }
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gRequestPending || gLiveActive || !gServing || gSuspended || gHardwareUnsafe) {
-    note("abi2 start failed sensor=%u step=arbitration closed=%u token=%llu pending=%u active=%u serving=%u suspended=%u unsafe=%u result=%#x",
-         args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveActive, gServing, gSuspended, gHardwareUnsafe,
+  if (closed_ || token_ || gLiveActive || !gServing || gSuspended || gHardwareUnsafe) {
+    note("abi2 start failed sensor=%u step=arbitration closed=%u token=%llu active=%u serving=%u suspended=%u unsafe=%u result=%#x",
+         args.sensor, closed_, (unsigned long long)token_, gLiveActive, gServing, gSuspended, gHardwareUnsafe,
          kIOReturnBusy);
     IOLockUnlock(gServeLock);
     return kIOReturnBusy;
@@ -1668,9 +1094,9 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
   // A new mapping can be read even before the first lease.
   memset(ring->getBytesNoCopy(), 0, ringBytes);
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gRequestPending || gLiveActive || gSuspended || gHardwareUnsafe) {
-    note("abi2 start failed sensor=%u step=publish-arbitration closed=%u token=%llu pending=%u active=%u suspended=%u unsafe=%u result=%#x",
-         args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveActive, gSuspended, gHardwareUnsafe, kIOReturnBusy);
+  if (closed_ || token_ || gLiveActive || gSuspended || gHardwareUnsafe) {
+    note("abi2 start failed sensor=%u step=publish-arbitration closed=%u token=%llu active=%u suspended=%u unsafe=%u result=%#x",
+         args.sensor, closed_, (unsigned long long)token_, gLiveActive, gSuspended, gHardwareUnsafe, kIOReturnBusy);
     IOLockUnlock(gServeLock);
     ring->release();
     return kIOReturnBusy;
@@ -1690,7 +1116,7 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
   gLiveActive = true;
   note("abi2 ring ready sensor=%u bytes=%llu alignment=runtime-page token=%llu", args.sensor, (unsigned long long)ringBytes,
        (unsigned long long)token_);
-  IOLockWakeup(gServeLock, &gRequestPending, false);
+  IOLockWakeup(gServeLock, &gLiveActive, false);
   IOLockUnlock(gServeLock);
   return kIOReturnSuccess;
 }
@@ -1769,40 +1195,6 @@ IOReturn Sm8750CameraUserClient::liveMethod(uint32_t selector, IOExternalMethodA
 }
 
 
-// One capture: posted to the camera thread, waited for (at most the request's timeout); one at a time.
-static IOReturn capture(const Sm8750CameraCaptureArgs &args, Sm8750CameraFrameInfo &out)
-{
-  IOLockLock(gServeLock);
-  if (!gServing) {
-    IOLockUnlock(gServeLock);
-    return kIOReturnNotReady;
-  }
-  if (gRequestPending || gLiveActive || gSuspended || gHardwareUnsafe) {
-    IOLockUnlock(gServeLock);
-    return kIOReturnBusy;
-  }
-  gRequest = args;
-  gRequestDone = false;
-  gRequestAbandoned = false;
-  gRequestResult = kIOReturnSuccess;
-  gRequestPending = true;
-  IOLockWakeup(gServeLock, &gRequestPending, false);
-  uint64_t deadline = 0;
-  clock_interval_to_deadline(args.timeoutMs ? args.timeoutMs : 20000, kMillisecondScale, &deadline);
-  while (!gRequestDone) {
-    if (IOLockSleepDeadline(gServeLock, &gRequestDone, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && !gRequestDone) {
-      gRequestAbandoned = true;
-      IOLockUnlock(gServeLock);
-      return kIOReturnTimeout;   // the capture goes on; a later info call reads its result
-    }
-  }
-  const IOReturn result = gRequestResult;
-  if (!result) out = gInfo;
-  gRequestPending = false;
-  IOLockUnlock(gServeLock);
-  return result;
-}
-
 IOReturn Sm8750CameraUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *,
                                                 void *)
 {
@@ -1811,32 +1203,7 @@ IOReturn Sm8750CameraUserClient::externalMethod(uint32_t selector, IOExternalMet
     return kIOReturnBadArgument;
   }
   if (selector >= kSm8750CameraLiveStart && selector <= kSm8750CameraLiveRelease) return liveMethod(selector, a);
-  if (!admin_ && selector != kSm8750CameraInfo) return kIOReturnNotPrivileged;
-  if (!a->structureOutput || a->structureOutputSize < sizeof(Sm8750CameraFrameInfo)) return kIOReturnBadArgument;
-  Sm8750CameraFrameInfo info;
-  IOReturn rc = kIOReturnSuccess;
-  switch (selector) {
-  case kSm8750CameraInfo:
-    IOLockLock(gServeLock);
-    info = gInfo;
-    IOLockUnlock(gServeLock);
-    break;
-  case kSm8750CameraCapture: {
-    Sm8750CameraCaptureArgs args;
-    if (!a->structureInput || a->structureInputSize != sizeof args) return kIOReturnBadArgument;
-    memcpy(&args, a->structureInput, sizeof args);
-    if (args.version != kSm8750CameraABIVersion || (args.sensor != kSm8750CameraRear && args.sensor != kSm8750CameraFront))
-      return kIOReturnBadArgument;
-    rc = capture(args, info);
-    if (rc) return rc;
-    break;
-  }
-  default:
-    return kIOReturnUnsupported;
-  }
-  memcpy(a->structureOutput, &info, sizeof info);
-  a->structureOutputSize = sizeof info;
-  return rc;
+  return kIOReturnUnsupported;
 }
 
 IOReturn Sm8750CameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
@@ -1846,7 +1213,6 @@ IOReturn Sm8750CameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
   IOBufferMemoryDescriptor *buffer = nullptr;
   if (!closed_) {
     if (type == kSm8750CameraMemoryRing) buffer = ring_;
-    if (type == kSm8750CameraMemoryRaw && admin_ && gServing) buffer = gRawMem;
   }
   if (buffer) buffer->retain();
   IOLockUnlock(gServeLock);
@@ -1862,7 +1228,7 @@ IOReturn Sm8750CameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
 // Block new capture requests and signal live cancellation before waiting for the hardware sequence.
 IOReturn Sm8750Camera::setPowerState(unsigned long state, IOService *)
 {
-  const bool off = state == pianopower::kOff;
+  const bool off = state == sm8750power::kOff;
   if (gServeLock) {
     IOLockLock(gServeLock);
     gSuspended = off;
@@ -1873,5 +1239,5 @@ IOReturn Sm8750Camera::setPowerState(unsigned long state, IOService *)
     IOLockLock(gSequenceLock);
     IOLockUnlock(gSequenceLock);
   }
-  return pianopower::kAckNow;
+  return sm8750power::kAckNow;
 }

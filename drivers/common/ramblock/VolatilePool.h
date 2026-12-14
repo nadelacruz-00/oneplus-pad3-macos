@@ -2,25 +2,13 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeRamBlock/VolatilePool.h
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 #pragma once
-// UniXNU-piano: the memory of the volatile Data disk (VolatileDisk.h), so that its I/O path never allocates and never waits without a
-// bound.
+// The memory of the volatile Data disk (VolatileDisk.h), so that its I/O path never allocates and never waits without a bound.
+// A page allocated in the I/O path under the disk's lock deadlocks: a zalloc short of pages waits for the pageout daemon, whose
+// writeback of dirty Data pages needs that lock. A 2 MiB IOMallocAligned fails once kmem's shared data range (also the GPU's kernel
+// buffers' range) is fragmented, long before RAM runs out, hence the boot reservation and the smaller chunk sizes and other ranges.
 //
-// Why (2026-11-11, three attended runs with data-persist=0 hard-reset 1-2 minutes after the login, under Spotlight's first import): the
-// first VolatileDisk took every page with IOMallocZero(4096) inside doAsyncReadWrite, with the disk's lock held. That is a kalloc
-// zone allocation (KHEAP_DEFAULT): the zone maps are bounded (this kernel: 1843 MiB per general map, 2457 MiB data), and a zalloc that
-// waits for free pages waits for the pageout daemon, whose writeback of dirty Data pages needs this disk's lock. Nothing ever failed
-// a write; the system stopped.
-//
-// Why the reservation and the fallbacks (2026-11-12, the first desktop session, 26 minutes): at 1080 MiB held the refill thread's
-// 2 MiB IOMallocAligned failed 87474 times in a row, 13 writes were refused (no memory), and APFS then read blocks of those writes
-// back as zeros (cksum 0, oid 0: container corruption). IOMallocAligned takes kernel VA from kmem's shared data range (4536 MiB on
-// this kernel), the range the GPU's kernel buffers (IOBufferMemoryDescriptor: its 1 GiB BO pool, 920 MiB of BOs outside it) live in,
-// and an allocation short of pages waits (VM_PAGE_WAIT) instead of failing: the fast failures were that range, not RAM. And each
-// failure woke the writers, whose wake cut the refill thread's backoff short: a busy loop, no status line.
-//
-// Now:
 //   - The pages come from chunks taken by a refill thread that holds no lock while it allocates and may wait for memory as long as it
-//     needs. At start it takes prefillPages (the boot reservation, data-volatile-reserve-mib) at once, while memory and the kernel's
+//     needs. At start it takes prefillPages (the boot reservation) at once, while memory and the kernel's
 //     address ranges are still unfragmented; past that it keeps reservePages ready ahead of the writers (deeper after every wait).
 //   - A chunk is 2 MiB when it can be; when that fails it falls back to 512, 128, 32 KiB and single pages, and over the allocator
 //     kinds the caller offers (the kernel: private data range, shared data range, the default heap): a failure there is fragmentation

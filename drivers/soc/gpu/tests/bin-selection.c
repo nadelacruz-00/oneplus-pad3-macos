@@ -4,14 +4,14 @@
 #include "erhai/ErhaiGpuInputs.h"
 #include <assert.h>
 #include <stdio.h>
-static const Sm8750GpuLevel levels[][16]={PIANO_GPU_BIN0_LEVELS,PIANO_GPU_BIN1_LEVELS,
-    PIANO_GPU_BIN2_LEVELS,PIANO_GPU_BIN3_LEVELS,PIANO_GPU_BIN4_LEVELS,PIANO_GPU_BIN5_LEVELS};
+static const Sm8750GpuLevel levels[][16]={SM8750_GPU_BIN0_LEVELS,SM8750_GPU_BIN1_LEVELS,
+    SM8750_GPU_BIN2_LEVELS,SM8750_GPU_BIN3_LEVELS,SM8750_GPU_BIN4_LEVELS,SM8750_GPU_BIN5_LEVELS};
 int main(void)
 {
-    const unsigned counts[]={PIANO_GPU_BIN0_COUNT,PIANO_GPU_BIN1_COUNT,PIANO_GPU_BIN2_COUNT,
-        PIANO_GPU_BIN3_COUNT,PIANO_GPU_BIN4_COUNT,PIANO_GPU_BIN5_COUNT};
-    const unsigned speed[]=PIANO_GPU_BIN_SPEED, skus[]=PIANO_GPU_BIN_SKU_COUNT, initial[]=PIANO_GPU_BIN_INITIAL;
-    const unsigned sku[][4]=PIANO_GPU_BIN_SKU;
+    const unsigned counts[]={SM8750_GPU_BIN0_COUNT,SM8750_GPU_BIN1_COUNT,SM8750_GPU_BIN2_COUNT,
+        SM8750_GPU_BIN3_COUNT,SM8750_GPU_BIN4_COUNT,SM8750_GPU_BIN5_COUNT};
+    const unsigned speed[]=SM8750_GPU_BIN_SPEED, skus[]=SM8750_GPU_BIN_SKU_COUNT, initial[]=SM8750_GPU_BIN_INITIAL;
+    const unsigned sku[][4]=SM8750_GPU_BIN_SKU;
     const unsigned soc[]={0,0,0,1,0,3};
     Sm8750GpuBin bins[6]={0};
     for(unsigned i=0;i<6;i++) {

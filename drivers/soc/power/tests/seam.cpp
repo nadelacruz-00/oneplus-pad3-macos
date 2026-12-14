@@ -104,6 +104,10 @@ struct World {
     int apdoMinMv = 3300, apdoMaxMv = 11000, lineMohm = 120, ppsCeilMv = 0;
     bool ppsEn = false, refusePps = false; int ppsReqMv = 0; unsigned ppsReqMa = 0;
     unsigned ppsBusMa = 0;                 // into the pumps
+    unsigned pumpAcceptMa = 0;             // the most the switching pumps draw, 0 no limit
+    // A PPS source that switches its output off, instead of limiting its current, once its load passes the
+    // requested current; the buck's input is its charge current times the cell over VBUS, within ICL.
+    bool ppsTrip = false;
     // A DCP that is HVDCP too: the firmware detects it when asked (BATT_SET_QC 0) and then reports 0x81; a 9 V request
     // raises VBUS unless qcStuck.
     bool hvdcp = false, qcStuck = false;
@@ -111,7 +115,8 @@ struct World {
     uint64_t overlapMs = 0;
     unsigned pdoWhilePump = 0, tailsTaken = 0, opens = 0, icl2aAfter = 0;
     unsigned frames = 0, responseReports = 0;
-    unsigned ppsRefusals = 0, qcProbes = 0, outsideApdo = 0, ppsOpens = 0, aicls = 0;
+    unsigned ppsRefusals = 0, qcProbes = 0, outsideApdo = 0, ppsOpens = 0, aicls = 0, ppsTrips = 0;
+    uint64_t buckOnPpsMs = 0;              // the buck input drew from a raised PPS contract
     uint64_t revertedAt = 0; ep::Write revertWrite;   // the decision that completed a PPS revert, and its write
     uint64_t curveAt = 0, readyAt = 0, deliverAt = 0;
     std::vector<std::string> events;
@@ -127,6 +132,11 @@ struct World {
     int pumpBusMa(int c) const { return chip[c].on() ? chip[c].ibusMa : 0; }
     bool buckActive() const { return online() && icl != 0 && chgEn; }
     int batteryMa() const { return 2 * (pumpBusMa(0) + pumpBusMa(1)) + (buckActive() ? buckMa : 0); }
+    unsigned buckInMa() const {
+        if (!buckActive() || vbusMv <= 0) return 0;
+        const unsigned ma = unsigned(buckMa * cellMv / vbusMv), cap = icl / 1000;
+        return ma < cap ? ma : cap;
+    }
     // At the pumps' input: in 2:1 the bus sits 100 mV + 0.2 mV/mA above twice the cell, below the source by the
     // cable's drop; the source in current limit sags to it.
     int busMv() const {
@@ -139,6 +149,7 @@ struct World {
         int ma = online() && pumpOn() ? (vbusMv - 2 * cellMv - 100) * 1000 / (200 + lineMohm) : 0;
         if (ma < 0) ma = 0;
         if (ma > int(ppsReqMa)) ma = int(ppsReqMa);
+        if (pumpAcceptMa && ma > int(pumpAcceptMa)) ma = int(pumpAcceptMa);
         ppsBusMa = unsigned(ma);
         const bool s1 = chip[1].on();
         chip[0].ibusMa = s1 ? ma / 2 : ma;
@@ -413,6 +424,15 @@ struct World {
         if (cutUntil && now >= cutUntil) { cutUntil = 0; ev("VBUS back at 5 V"); }
         adapter();
         ppsLoad();
+        if (ppsEn && ppsReqMv > 5000 && ppsReqMa && online() && buckActive()) {
+            buckOnPpsMs++;
+            if (ppsTrip && ppsBusMa + buckInMa() > ppsReqMa) {
+                ppsTrips++;
+                ev("source: %u mA over a %u mA request, output off", ppsBusMa + buckInMa(), ppsReqMa);
+                ppsEn = false; ppsReqMv = 0; ppsReqMa = 0;
+                cutVbus();
+            }
+        }
         if (now >= nextPump) pumpStep();
         if (now >= nextModel) modelCycle();
         if (pumpOn() && buckActive()) {
@@ -825,9 +845,9 @@ int main(int argc, char **argv) {
                "refused %u, outside the APDO %u, opens %u", delivering, (unsigned long long)at, w.ppsBusMa, peak,
                w.ppsReqMv, w.ppsReqMa, maxMv, (unsigned long long)w.overlapMs, w.ppsRefusals, w.outsideApdo, w.opens);
     }
-    // A source whose output stops below the pumps' entry window: three entry timeouts exhaust the APDO, the fixed
-    // contract takes over and PPS stays away with the same capabilities; another APDO clears it and PPS returns from
-    // 9 V in a retry slot.
+    // A source whose output stops below the pumps' entry window: the walk's requests reach the ceiling and the APDO
+    // is exhausted, the fixed contract takes over and PPS stays away with the same capabilities; another APDO clears
+    // it and PPS returns from 9 V in a retry slot.
     if (want("ppsexh") || want("ppscaps")) {
         World w; w.logModel = true;
         w.pd = true; w.adapterType = 17; w.adapterSvooc = false; w.apdoMa = 3000; w.ppsCeilMv = 7900;
@@ -839,7 +859,7 @@ int main(int argc, char **argv) {
             if (verbose) w.dump();
             report("ppsexh", exhausted && w.st.exhausted && w.ppsOpens == ppsOpens && ppsOpens == 1 &&
                    w.vbusMv == 9000 && w.m.supply.path == ep::Supply::Fixed9 && !w.overlapMs,
-                   "exhausted after the entry timeouts, 9 V takes over, no PPS session again in 60 s with the same APDO",
+                   "exhausted after the walk, 9 V takes over, no PPS session again in 60 s with the same APDO",
                    "exhausted %d, PPS sessions %u (+%u in 60 s), VBUS %d mV, path %d, overlap %llu ms", exhausted, ppsOpens,
                    w.ppsOpens - ppsOpens, w.vbusMv, w.m.supply.path, (unsigned long long)w.overlapMs);
         }
@@ -878,6 +898,45 @@ int main(int argc, char **argv) {
                "PPS sessions before 9 V %u, again %d after %llu ms at 9 V, pumping %d (IBUS %u mA), overlap %llu ms, "
                "PDO while switching %u", ppsOpens, back, (unsigned long long)slot, pumping, w.ppsBusMa,
                (unsigned long long)w.overlapMs, w.pdoWhilePump);
+    }
+    // Pumps that engage on a PPS source but never carry (under 300 mA): every session ends pump-low-ibus. Such a
+    // session never delivered, so PPS comes back from 9 V in the three slots of a route that did not deliver
+    // (30, 120, 480 s after 9 V is stable), and 9 V charges in between.
+    if (want("ppsidle")) {
+        World w; w.logModel = true;
+        w.pd = true; w.adapterType = 17; w.adapterSvooc = false; w.apdoMa = 5000; w.pumpAcceptMa = 200;
+        uint64_t idleMs = 0, nineMs = 0;   // online with neither the buck nor the pumps carrying; at 9 V
+        bool delivered = false;
+        w.until([&] {
+            if (w.online() && !w.buckActive() && w.ppsBusMa < 300) idleMs++;
+            if (w.online() && w.vbusMv == 9000 && w.buckActive()) nineMs++;
+            delivered |= w.st.delivering;
+            return false;
+        }, 900000);
+        if (verbose) w.dump();
+        report("ppsidle", !delivered && w.ppsOpens == 4 && w.s->lastExit && !strcmp(w.s->lastExit, "pump-low-ibus") &&
+               nineMs >= 800000 && !w.overlapMs,
+               "no delivery reported, four PPS sessions in 15 min (the first, then three slots), 9 V the rest",
+               "delivered %d, PPS sessions %u, last exit %s, without input %llu ms, at 9 V %llu ms, overlap %llu ms",
+               delivered, w.ppsOpens, w.s->lastExit ? w.s->lastExit : "-", (unsigned long long)idleMs,
+               (unsigned long long)nineMs, (unsigned long long)w.overlapMs);
+    }
+    // The buck input is suspended before the first PPS request (stock oplus_chg_pps.c:2129-2133) and stays so: a
+    // source that switches its output off when its load passes the requested current never does, though the buck
+    // would take more than the 1 A start request at 8.4 V (6 A at the cell, the FCC the entry allows).
+    if (want("ppstrip")) {
+        World w; w.logModel = true;
+        w.pd = true; w.adapterType = 17; w.adapterSvooc = false; w.apdoMa = 5000; w.buckMa = 6000; w.ppsTrip = true;
+        const bool delivering = w.until([&] { return w.st.delivering && w.m.supply.path == ep::Supply::Pps; }, 60000);
+        w.run(30000);
+        if (verbose) w.dump();
+        report("ppstrip", delivering && w.st.delivering && !w.ppsTrips && !w.buckOnPpsMs && w.ppsOpens == 1 &&
+               w.ppsBusMa + 200 >= 4000 && !w.overlapMs && !w.ppsRefusals,
+               "the buck never draws from the PPS contract, the source never trips, PPS delivers 4 A and more",
+               "delivering %d (still %d), source trips %u, buck on PPS %llu ms, PPS sessions %u, IBUS %u mA, "
+               "overlap %llu ms, refused %u", delivering, w.st.delivering, w.ppsTrips,
+               (unsigned long long)w.buckOnPpsMs, w.ppsOpens, w.ppsBusMa, (unsigned long long)w.overlapMs,
+               w.ppsRefusals);
     }
     // The source lowers its PPS grant mid-session (USB property 36): the same APDO, so the session goes on at the
     // new current, with no revert and no new session.

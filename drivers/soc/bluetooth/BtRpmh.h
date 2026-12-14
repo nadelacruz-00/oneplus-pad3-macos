@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // One VRM transaction on the application processor's RSC (apps DRV-2), for the shared rails helper's `vrm` (package/include/
-// PianoWcnRails.h) when Sm8750Bluetooth brings the rails up itself: an idle ACTIVE TCS (2, 1, then 0), its commands (message id
+// Sm8750WcnRails.h) when Sm8750Bluetooth brings the rails up itself: an idle ACTIVE TCS (2, 1, then 0), its commands (message id
 // "write, response required", address, data), WAIT_FOR_CMPL and CMD_ENABLE for them, its IRQ enable bit, the trigger, completion
 // polled for at most 100 ms (the TCS's IRQ status bit, or every command's CMD_STATUS completed), then the TCS reclaimed with
-// CMD_ENABLE, WAIT_FOR_CMPL and CONTROL back at 0 (PianoA830 takes a TCS as idle only when all three read 0). A TCS that did not
-// complete is left as it is and never used again. The caller holds the DRV-2 lock (PianoA830's sm8750_rpmh_drv2_owner) around it,
+// CMD_ENABLE, WAIT_FOR_CMPL and CONTROL back at 0 (Sm8750Gpu takes a TCS as idle only when all three read 0). A TCS that did not
+// complete is left as it is and never used again. The caller holds the DRV-2 lock (Sm8750Gpu's sm8750_rpmh_drv2_owner) around it,
 // as every other user does, so nothing in here may sleep: with `delayUs` the poll is a busy wait of kTcsPollUs steps
-// (sleeping or logging under the DRV-2 lock stalls callers such as PianoA830 and fails GPU bring-up); `sleepMs`
+// (sleeping or logging under the DRV-2 lock stalls callers such as Sm8750Gpu and fails GPU bring-up); `sleepMs`
 // (1 ms steps) is only the fallback of a caller that gives no `delayUs`.
-// The same sequence as PianoWifi.cpp's vrmLocked and PianoKeyboard.cpp's voteLocked (this repository, BSD-2-Clause-Patent), over
+// The same sequence as Sm8750Wifi.cpp's vrmLocked and ErhaiKeyboard.cpp's voteLocked (this repository, BSD-2-Clause-Patent), over
 // callbacks so the host tests (tests/bt_bringup_host.cpp) run it against an RSC model; the register layout and the cmd-db lookup are
-// package/PianoKeyboard/CmdDb.h's (included, not copied).
+// package/ErhaiKeyboard/CmdDb.h's (included, not copied).
 #pragma once
 #include <stdint.h>
 #include "CmdDb.h"
-#include "PianoWcnRails.h"
+#include "Sm8750WcnRails.h"
 
 namespace sm8750bt {
 
-using pianokeyboard::RscLayout;
+using sm8750_rpmh::RscLayout;
 
 constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteResp = 8u | 1u << 8 | 1u << 16, kCmdCompleted = 1u << 16;
 constexpr unsigned kTcsPollMs = 100, kTcsPollUs = 10;
@@ -65,7 +65,7 @@ inline bool rscControlSync(const RscIo &io, uint32_t offset, uint32_t value, uns
 
 // `base` is the resource's RPMh address (cmd-db); each command's register is an offset from it. 0, -16 (no idle TCS), -22 (bad
 // arguments) or -60 (not completed within 100 ms).
-inline int vrmSend(Rsc &rsc, const RscIo &io, uint32_t base, const PianoWcnVrmCmd *cmds, unsigned count, VrmResult &res)
+inline int vrmSend(Rsc &rsc, const RscIo &io, uint32_t base, const Sm8750WcnVrmCmd *cmds, unsigned count, VrmResult &res)
 {
   res = VrmResult();
   if (!io.rd || !io.wr || (!io.sleepMs && !io.delayUs) || !base || !cmds || !count || count > 3) return -22;

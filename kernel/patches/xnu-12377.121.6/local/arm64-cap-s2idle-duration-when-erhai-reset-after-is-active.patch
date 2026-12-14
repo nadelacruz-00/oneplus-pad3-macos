@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 01:47:00 +0800
+Subject: [PATCH] arm64: cap s2idle duration when erhai-reset-after is active
+
+Unattended RAM-boot runs pass erhai-reset-after=N whose thread_call is
+frozen during s2idle while sm8750_s2idle_loop continues pinging the
+watchdog. Apply the same 30-second default sleep ceiling as
+sm8750-sleep-test whenever erhai-reset-after is nonzero and
+sm8750-sleep-max is unset; installed runs (--reset-after 0) keep
+unlimited s2idle sleep.
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index ba4a170..8b08979 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -1765,7 +1765,9 @@ sm8750_sleep_init(void)
+ 	} else if (sm8750_sleep_poll_ms > 1000) {
+ 		sm8750_sleep_poll_ms = 1000;
+ 	}
+-	if (sm8750_sleep_test_s != 0 && sm8750_sleep_max_s == 0) {
++	uint32_t reset_after = 0;
++	if (sm8750_sleep_max_s == 0 && (sm8750_sleep_test_s != 0 ||
++	    (PE_parse_boot_argn("erhai-reset-after", &reset_after, sizeof(reset_after)) && reset_after != 0))) {
+ 		sm8750_sleep_max_s = 30;                   /* an unattended test always comes back */
+ 	}
+ 	sm8750_pm_probe();

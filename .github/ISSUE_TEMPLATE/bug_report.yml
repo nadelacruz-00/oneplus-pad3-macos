@@ -97,8 +97,8 @@ body:
         请粘贴故障时间窗口内的关键日志或子系统遥测（勿粘贴整份未裁剪的数万行日志）：
         • 通用内核/系统日志：`sudo dmesg | tail -n 120` 或 `log show --last 5m --style compact`
         • 安装/升级失败：`tools/install` 终端完整输出
-        • 显示/GPU：`ioreg -rn PianoDpu -w0`、`sysctl machdep.piano_gpu_paged`
-        • 充电/待机：`ioreg -rc ErhaiPower -w0`、`ioreg -rc ErhaiPump -w0`、`sysctl machdep.piano_sleep`
+        • 显示/GPU：`ioreg -rn Sm8750Dpu -w0`、`sysctl machdep.sm8750_gpu_paged`
+        • 充电/待机：`ioreg -rc ErhaiPower -w0`、`ioreg -rc ErhaiPump -w0`、`sysctl machdep.sm8750_sleep`
         • 触控/输入：`sysctl machdep.erhai_touch_native`
       render: text
     validations:

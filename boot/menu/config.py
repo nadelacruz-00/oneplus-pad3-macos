@@ -14,8 +14,9 @@ from typing import Sequence
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_BOARD_CONFIG = REPO / "boards/erhai/board.toml"
 SCHEMA_VERSION = 1
-# Default multi-OS menu countdown in seconds (UniXNU unixnu.toml specification).
-DEFAULT_MULTI_TIMEOUT = 3
+# Default multi-OS menu countdown in seconds (UniXNU unixnu.toml specification): long enough to reach a Volume key
+# and pick another entry before the default boots.
+DEFAULT_MULTI_TIMEOUT = 5
 # Idle wait limit before returning to countdown or cancelling Confirm/Tools.
 # 15 s fits inside the 30 s Gunyah watchdog bark (drivers/watchdog/gunyah_wdt.c)
 # even after a 5 s main-menu feed.

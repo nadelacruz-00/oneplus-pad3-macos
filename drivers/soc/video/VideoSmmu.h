@@ -5,11 +5,11 @@
 // in tests/bringup_host.cpp: the plan against SMMU models, the table walked as the SMMU would, the routes, the teardown, and a
 // firmware model that reaches the queues only through this table).
 //
-// After two helpers of this repository (BSD-2-Clause-Patent; UPSTREAM has their sha256): package/PianoUsbHost/SmmuIdentity.h
+// After two helpers of this repository (BSD-2-Clause-Patent; UPSTREAM has their sha256): package/Sm8750UsbHost/SmmuIdentity.h
 // (the plan/apply split, the geometry checks, the bank search from one below the top skipping every bank a valid group translates
 // through and every bank with translation on, the context bank's words in Linux arm_smmu_write_context_bank's order for stage 1,
 // S2CR before SMR, the context TLBIALL + TLBSYNC and the global TLBIALLNSNH + sTLBGSYNC with non-zero values (Qualcomm's trapped
-// SMMU MMIO), bounded waits, nothing panics) and package/PianoDpu/DpuSmmu.h (the VMSAv8-64 4 KiB-granule table with a 32-bit
+// SMMU MMIO), bounded waits, nothing panics) and package/Sm8750Dpu/DpuSmmu.h (the VMSAv8-64 4 KiB-granule table with a 32-bit
 // input (T0SZ 32, the walk from level 1), TCR2 SEP 7 because SEP 0 faults every IOVA with bit 31 set under this hypervisor
 // family, non-cacheable walks over tables cleaned to the PoC, the fault registers). Re-expressed for this case:
 //   - two streams, each an exact stream-match group (mask 0, as the DT gives them), both translating through one fresh bank; the
@@ -22,7 +22,7 @@
 //   - SCTLR = M | TRE | AFE | CFRE | ASIDPNE (Linux's stage-1 bits without CFIE: no fault interrupt is attached, FSR is polled);
 //   - WifiSmmuWindow.h's required SCTLR bits and bank-number ASID; CameraSmmu.h's capability-checked restoration. Release
 //     invalidates SMRs before a legal S2CR, disables translation and synchronizes with the video buses still on. A failed release
-//     keeps the tables and UC memory. Unsupported reset words are never written back (docs/drivers/camera.md section 4.3).
+//     keeps the tables and UC memory. Unsupported reset words are never written back.
 #pragma once
 #include <stdint.h>
 #include "VideoHw.h"
@@ -145,7 +145,7 @@ Plan plan(Read rd)
     p.smrFound[k] = rd(smrOffset(p.group[k]));
     p.s2crFound[k] = rd(s2crOffset(p.group[k]));
   }
-  p.asid = p.bank;   // Same shared ASID namespace contract as PianoWifi.
+  p.asid = p.bank;   // Same shared ASID namespace contract as Sm8750Wifi.
   p.sctlrFound = rd(p.cb() + kSctlr);
   p.cbarFound = rd(cbarOffset(p.bank));
   p.cba2rFound = rd(cba2rOffset(p.bank));

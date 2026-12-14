@@ -33,8 +33,6 @@ static NmbDevice *gDevice;
 static NSString *lastError() { return @"fixture"; }
 static void noteProblem(NSString *) {}
 static NSString *familyBlockers(id, SEL, NSInteger) { return @""; }
-static BOOL (*gFamilyAnswer)(id, SEL, NSInteger);
-static BOOL familyForCaller(id self, SEL cmd, NSInteger family) { return gFamilyAnswer(self, cmd, family); }
 static const struct { const char *name; uint32_t kind; } answers[] = {
 ''',
     *rows,
