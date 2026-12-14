@@ -441,7 +441,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
     const uint32_t reqKhz = (taskDemand && !critical)
-        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz)
+        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
         : 0;
 
     int status = 0;
@@ -703,11 +703,18 @@ bool Sm8750Thermal::prepareHardware() {
         __atomic_store_n(&schedState.curKhz[d], initKhz, __ATOMIC_RELEASE);
         __atomic_store_n(&schedState.sched[d].nextLevel, saved[d] >= 0 ? uint32_t(saved[d]) : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(domains[d].count - 1), __ATOMIC_RELEASE);
-        const uint32_t rlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
-        nanoseconds_to_absolutetime(uint64_t(rlUs) * 1000ULL, &schedState.sched[d].rateLimitAbs);
+        const uint32_t hwRlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
+        const uint32_t upRlUs = governor::upRateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
+        const uint32_t downRlUs = governor::downRateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
+        nanoseconds_to_absolutetime(uint64_t(upRlUs) * 1000ULL, &schedState.sched[d].upRateLimitAbs);
+        nanoseconds_to_absolutetime(uint64_t(downRlUs) * 1000ULL, &schedState.sched[d].downRateLimitAbs);
         char name[48];
         snprintf(name, sizeof(name), "cpu%u-rate-limit-us", d);
-        setProperty(name, rlUs, 32);
+        setProperty(name, hwRlUs, 32);
+        snprintf(name, sizeof(name), "cpu%u-up-rate-limit-us", d);
+        setProperty(name, upRlUs, 32);
+        snprintf(name, sizeof(name), "cpu%u-down-rate-limit-us", d);
+        setProperty(name, downRlUs, 32);
     }
     if (fastSwitchReady) {
         for (auto &cd : schedState.coreDomain) cd = -1;
@@ -754,7 +761,7 @@ void Sm8750Thermal::stop(IOService *provider) {
             // No scheduler or timer writer remains. Honor the last write's
             // firmware interval before restoring the boot OPP, with IRQs enabled.
             auto &ds = schedState.sched[d];
-            if (ds.lastUpdate) clock_delay_until(ds.lastUpdate + ds.rateLimitAbs);
+            if (ds.lastUpdate) clock_delay_until(ds.lastUpdate + ds.upRateLimitAbs);
             if (scmi::fastLevelSet(schedState.fcSet[d], domains[d], unsigned(saved[d])))
                 __atomic_store_n(&ds.lastUpdate, mach_absolute_time(), __ATOMIC_RELEASE);
         } else {

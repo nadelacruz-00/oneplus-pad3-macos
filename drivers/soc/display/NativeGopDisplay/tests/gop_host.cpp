@@ -81,13 +81,15 @@ static void testGeometry()
 static uint32_t referenceBlend(uint32_t dst, uint32_t src)
 {
   const unsigned a = src >> 24;
+  if (a == 255) return src;
+  if (a == 0) return dst;
   uint32_t out = 0xff000000u;
   for (unsigned shift = 0; shift < 24; shift += 8) {
-    const double v = double(src >> shift & 255) + double(dst >> shift & 255) * (255 - a) / 255.0;
-    const long r = std::lround(std::floor(v + 0.5));
+    const unsigned num = (src >> shift & 255) * a + (dst >> shift & 255) * (255 - a);
+    const unsigned r = (2 * num + 255) / 510;
     out |= uint32_t(r > 255 ? 255 : r) << shift;
   }
-  return a == 255 ? src : src == 0 ? dst : out;
+  return out;
 }
 static double halfValue(uint16_t h)
 {
@@ -107,8 +109,9 @@ static void testPixels()
   CHECK(blendOver(0xff123456, 0xffabcdef) == 0xffabcdef);   // opaque source
   CHECK(blendOver(0xff123456, 0) == 0xff123456);            // transparent
   CHECK(blendOver(0xffffffff, 0x80000000) == 0xff7f7f7f);   // half black over white
-  CHECK(blendOver(0xffffffff, 0x80ffffff) == 0xffffffff);   // not premultiplied: saturates, does not wrap
-  CHECK(blendOver(0xff000000, 0x40404040) == 0xff404040);   // premultiplied quarter grey over black
+  CHECK(blendOver(0xffffffff, 0x80ffffff) == 0xffffffff);   // half white over white
+  CHECK(blendOver(0xff000000, 0x80ffffff) == 0xff808080);   // half straight-alpha white over black
+  CHECK(blendOver(0xff000000, 0x06555555) == 0xff020202);   // WindowServer 2.4%-alpha white tip over black (no halo)
   std::mt19937 random(1);
   bool matches = true;
   for (int i = 0; i < 200000; i++) {

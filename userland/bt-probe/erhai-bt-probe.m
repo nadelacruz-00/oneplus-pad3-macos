@@ -20,6 +20,8 @@
 #include <unistd.h>
 
 extern char **environ;
+extern int IOBluetoothPreferenceGetControllerPowerState(void);
+extern void IOBluetoothPreferenceSetControllerPowerState(int state);
 
 static NSString *normalizeColonUpper(NSString *raw)
 {
@@ -346,7 +348,7 @@ static int runTone(long freqHz, long seconds, NSString *optAddr)
 
 static int usage(void)
 {
-    fputs("usage: erhai-bt-probe --status | --scan SEC | --pair ADDR | --connect ADDR | --le-connect SUBSTR | --tone HZ SEC [ADDR]\n", stderr);
+    fputs("usage: erhai-bt-probe --status | --power 0|1 | --unpair ADDR | --scan SEC | --pair ADDR | --connect ADDR | --le-connect SUBSTR | --tone HZ SEC [ADDR]\n", stderr);
     return 2;
 }
 
@@ -375,7 +377,51 @@ int main(int argc, const char *argv[])
         NSInteger power = ctrl ? ctrl.powerState : -1;
         printf("erhai-bt-probe: controller=%u power=%ld\n", ctrl != nil, (long)power);
         if (argc == 2 && !strcmp(argv[1], "--status")) return power == 1 ? 0 : 3;
+        if (argc == 3 && !strcmp(argv[1], "--power")) {
+            if (strcmp(argv[2], "0") != 0 && strcmp(argv[2], "1") != 0) return usage();
+            int val = argv[2][0] == '1' ? 1 : 0;
+            int prefBefore = IOBluetoothPreferenceGetControllerPowerState();
+            IOBluetoothPreferenceSetControllerPowerState(val);
+            for (unsigned i = 0; i < 60; ++i) {
+                pumpRunLoop(0.15);
+                if (ctrl && (long)ctrl.powerState == (long)val) break;
+            }
+            long after = ctrl ? (long)ctrl.powerState : -1L;
+            printf("erhai-bt-probe: power ctrl=%ld->%ld pref=%d->%d set=%d\n",
+                   (long)power, after, prefBefore, IOBluetoothPreferenceGetControllerPowerState(), val);
+            return after == (long)val ? 0 : 4;
+        }
         if (power != 1) return 3;
+
+        if (argc == 3 && !strcmp(argv[1], "--unpair")) {
+            NSString *colon = normalizeColonUpper([NSString stringWithUTF8String:argv[2]]);
+            if (!colon) return usage();
+            NSString *dash = [[colon lowercaseString] stringByReplacingOccurrencesOfString:@":" withString:@"-"];
+            IOBluetoothDevice *dev = nil;
+            for (IOBluetoothDevice *d in [IOBluetoothDevice pairedDevices]) {
+                NSString *norm = d.addressString ? normalizeColonUpper(d.addressString) : nil;
+                if (norm && [norm isEqualToString:colon]) { dev = d; break; }
+            }
+            if (!dev) dev = [IOBluetoothDevice deviceWithAddressString:dash];
+            BOOL wasPaired = dev && [dev isPaired];
+            if (dev && [dev isConnected]) {
+                (void)[dev closeConnection];
+                pumpRunLoop(0.4);
+            }
+            SEL remSel = NSSelectorFromString(@"remove");
+            if (dev && [dev respondsToSelector:remSel]) {
+                ((void(*)(id, SEL))objc_msgSend)(dev, remSel);
+                for (unsigned i = 0; i < 20 && [dev isPaired]; ++i) pumpRunLoop(0.15);
+            }
+            BOOL stillPaired = dev && [dev isPaired];
+            for (IOBluetoothDevice *d in [IOBluetoothDevice pairedDevices]) {
+                NSString *norm = d.addressString ? normalizeColonUpper(d.addressString) : nil;
+                if (norm && [norm isEqualToString:colon]) stillPaired = YES;
+            }
+            printf("erhai-bt-probe: unpair addr=%s was_paired=%u now_paired=%u\n",
+                   colon.UTF8String, (unsigned)wasPaired, (unsigned)stillPaired);
+            return stillPaired ? 4 : 0;
+        }
 
         if (argc == 3 && !strcmp(argv[1], "--scan")) {
             char *end = NULL;

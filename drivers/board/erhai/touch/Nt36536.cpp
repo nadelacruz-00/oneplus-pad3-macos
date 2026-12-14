@@ -42,6 +42,7 @@ using namespace erhai;
 using namespace erhaitouch;
 
 extern "C" void sm8750_cpu_input_boost(void);
+extern "C" void sm8750_gpu_input_boost(void);
 
 static_assert(erhai::height == erhaitouchboard::panel_width && erhai::width == erhaitouchboard::panel_height,
               "NT36536 sensor axes must match board.toml panel active size");
@@ -280,7 +281,7 @@ class ErhaiTouchHID : public IOService {
     }
     void sendPen(){
         if(!pen)return;
-        if(penReport[1])sm8750_cpu_input_boost();
+        if(penReport[1]){sm8750_cpu_input_boost();sm8750_gpu_input_boost();}
         if(penReportBuf){
             memcpy(penReportBuf->getBytesNoCopy(),penReport,sizeof(penReport));
             pen->handleReport(penReportBuf);
@@ -701,7 +702,7 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         nc[outCount++] = NativeContact{uint8_t(id), pts[i].palm, pts[i].px, pts[i].py};
     }
     contactsDown = outCount != 0;
-    if (outCount) sm8750_cpu_input_boost();
+    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
     if (!screen) return;
     NativeOut no;
     nativeUpdate(nativeRouter, nc, outCount, height, width, no);

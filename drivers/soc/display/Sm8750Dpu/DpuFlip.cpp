@@ -765,6 +765,68 @@ int cleanSkipSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
   return 0;
 }
 
+void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns, uint64_t refusedStores,
+                            bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps)
+{
+  if (!gOwner) return;
+  gOwner->setProperty("sm8750-dpu-latch-timeouts", timeouts, 64);
+  gOwner->setProperty("sm8750-dpu-late-latches", late, 64);
+  gOwner->setProperty("sm8750-dpu-underruns", underruns, 64);
+  gOwner->setProperty("sm8750-dpu-refused-stores", refusedStores, 64);
+  gOwner->setProperty("sm8750-dpu-cursor-ready", curReady);
+  gOwner->setProperty("sm8750-dpu-cursor-flips", curFlips, 64);
+  gOwner->setProperty("sm8750-dpu-cursor-only-flips", curOnly, 64);
+  gOwner->setProperty("sm8750-dpu-cursor-maps", curMaps, 64);
+}
+
+int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+  if (!lock) return ENODEV;
+  IOLockLock(lock);
+  if (!gHw.mdss || __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE)) {
+    IOLockUnlock(lock);
+    return EAGAIN;
+  }
+  const uint64_t t0 = nowUs();
+  for (unsigned m = 0; m < 4; ++m)
+    gHw.wr(kMdp + kLmBase + kLmStride * m + kLmMisrCtrl, kMisrStatusClear);
+  gHw.barrier();
+  for (unsigned m = 0; m < 4; ++m)
+    gHw.wr(kMdp + kLmBase + kLmStride * m + kLmMisrCtrl, kMisrFrameCount | kMisrEnable | kMisrFreeRun);
+  gHw.barrier();
+  bool done = false;
+  uint32_t ctrl[4] = {}, sig[4] = {};
+  IOSleep(12);
+  for (unsigned tries = 0; tries < 30; ++tries) {
+    done = true;
+    for (unsigned m = 0; m < 4; ++m) {
+      ctrl[m] = gHw.rd(kMdp + kLmBase + kLmStride * m + kLmMisrCtrl);
+      if (!(ctrl[m] & kMisrStatus)) done = false;
+    }
+    if (done) break;
+    IOSleep(2);
+  }
+  for (unsigned m = 0; m < 4; ++m) {
+    sig[m] = gHw.rd(kMdp + kLmBase + kLmStride * m + kLmMisrSig);
+    gHw.wr(kMdp + kLmBase + kLmStride * m + kLmMisrCtrl, 0);
+  }
+  gHw.barrier();
+  const uint32_t ms = uint32_t((nowUs() - t0) / 1000);
+  const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
+  const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
+  const uint64_t refusedStores = gHw.refusedStores;
+  const bool curReady = gFlipper.cursorReady;
+  IOLockUnlock(lock);
+  publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
+  char out[192];
+  snprintf(out, sizeof out,
+           "ok=%u lm0=%08x lm1=%08x lm2=%08x lm3=%08x ctrl=%08x,%08x,%08x,%08x ms=%u",
+           unsigned(done), sig[0], sig[1], sig[2], sig[3], ctrl[0], ctrl[1], ctrl[2], ctrl[3], ms);
+  return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+
 void registerCleanSkipSysctl()
 {
   static struct sysctl_oid oid;
@@ -777,6 +839,17 @@ void registerCleanSkipSysctl()
   oid.oid_descr = "Sm8750Dpu WC-clean policy (0 full clean, 1 conditional)";
   oid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&oid);
+
+  static struct sysctl_oid oidMisr;
+  oidMisr.oid_parent = &sysctl__machdep_children;
+  oidMisr.oid_number = OID_AUTO;
+  oidMisr.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oidMisr.oid_name = "sm8750_dpu_misr";
+  oidMisr.oid_handler = misrSysctl;
+  oidMisr.oid_fmt = "A";
+  oidMisr.oid_descr = "Sm8750Dpu LM0..LM3 hardware pixel MISR signatures";
+  oidMisr.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oidMisr);
 }
 
 }  // namespace
@@ -878,17 +951,11 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     const bool failed = gFlipper.state == flip::State::failed;
     if (failed) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
     const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
-    const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips;
+    const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
+    const uint64_t refusedStores = gHw.refusedStores;
     const bool curReady = gFlipper.cursorReady;
     IOLockUnlock(lock);
-    if (gOwner) {
-      gOwner->setProperty("sm8750-dpu-latch-timeouts", timeouts, 64);
-      gOwner->setProperty("sm8750-dpu-late-latches", late, 64);
-      gOwner->setProperty("sm8750-dpu-underruns", underruns, 64);
-      gOwner->setProperty("sm8750-dpu-cursor-ready", curReady);
-      gOwner->setProperty("sm8750-dpu-cursor-flips", curFlips, 64);
-      gOwner->setProperty("sm8750-dpu-cursor-only-flips", curOnly, 64);
-    }
+    publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
     if (failed) {
       IOLockLock(lock);
       gFlipper.summary(true);

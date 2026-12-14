@@ -34,10 +34,16 @@ constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
-// Explicit touch/keyboard/trackpad input boost (~2.23 GHz Perf / 2.25 GHz Prime, 100 ms),
-// strictly subordinate to thermalCapKhz via effectiveTargetKhz.
-constexpr uint32_t kInputBoostFloorKhz = 2246400;
-constexpr uint32_t kInputBoostDurationMs = 100;
+// Per-domain touch/keyboard/trackpad input boost (SM8750 SCMI OPP 13: 3072 MHz Perf / 3801.6 MHz Prime,
+// 200 ms Linux cpu-boost window), strictly subordinate to thermalCapKhz via effectiveTargetKhz.
+constexpr uint32_t kInputBoostFloorPerfKhz = 3072000;
+constexpr uint32_t kInputBoostFloorPrimeKhz = 3801600;
+constexpr uint32_t kInputBoostDurationMs = 200;
+
+constexpr uint32_t inputBoostTargetKhz(unsigned domain)
+{
+  return domain ? kInputBoostFloorPrimeKhz : kInputBoostFloorPerfKhz;
+}
 
 constexpr uint32_t effectiveTargetKhz(uint32_t thermalCapKhz, uint32_t utilFreqKhz, uint32_t interactiveFloorKhz)
 {
@@ -105,6 +111,24 @@ inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
   return delayUs ? delayUs : kDefaultLatencyUs;
 }
 
+// Asymmetric schedutil rate limits (Linux kernel/sched/cpufreq_schedutil.c up/down_rate_limit_us):
+// 500 us ramp-up keeps burst/touch response immediate while cutting 45 us SCMI doorbell churn;
+// 5 ms ramp-down avoids inter-frame dips without holding idle background wakes above OPP0.
+constexpr uint32_t kMinUpRateLimitUs = 500;
+constexpr uint32_t kDownRateLimitUs = 5000;
+
+inline uint32_t upRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
+{
+  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
+  return hw > kMinUpRateLimitUs ? hw : kMinUpRateLimitUs;
+}
+
+inline uint32_t downRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
+{
+  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
+  return hw > kDownRateLimitUs ? hw : kDownRateLimitUs;
+}
+
 // Kept in the thread's perfcontrol state (<= 64 B); only the core switching the thread touches it.
 struct ThreadLoad {
   uint64_t stamp;    // last update; 0 before the first switch seen
@@ -148,10 +172,10 @@ class Tracker {
     }
   }
 
-  uint32_t inputBoostFloorKhz(uint64_t now) const
+  uint32_t inputBoostFloorKhz(unsigned domain, uint64_t now) const
   {
     const uint64_t until = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_ACQUIRE);
-    return (until && now < until) ? kInputBoostFloorKhz : 0u;
+    return (until && now < until) ? inputBoostTargetKhz(domain) : 0u;
   }
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread.
@@ -337,7 +361,7 @@ class Tracker {
   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
   // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
-                           uint32_t thermalCapKhz = 0) const
+                           uint32_t thermalCapKhz = 0, unsigned domain = 0) const
   {
     uint32_t peak = 0;
     for (uint64_t m = coreMask; m; m &= m - 1) {
@@ -346,7 +370,7 @@ class Tracker {
       if (req > peak) peak = req;
     }
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
-    const uint32_t inputFloor = inputBoostFloorKhz(now);
+    const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     return effectiveTargetKhz(cap, peak, floorKhz);
@@ -366,16 +390,18 @@ enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
 
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
-  uint64_t rateLimitAbs = 0;
+  uint64_t upRateLimitAbs = 0;
+  uint64_t downRateLimitAbs = 0;
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
   uint32_t maxLevel = 0;   // atomic upper OPP ceiling (thermal / cap* / fixed* / mode 0/1)
   uint32_t savedIdle[Tracker::kCores]{};
 
-  bool shouldUpdate(uint64_t now) const
+  bool shouldUpdate(uint64_t now, bool rising = true) const
   {
     const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
-    return !prev || (now >= prev && now - prev >= rateLimitAbs);
+    const uint64_t limit = rising ? upRateLimitAbs : (downRateLimitAbs ? downRateLimitAbs : upRateLimitAbs);
+    return !prev || (now >= prev && now - prev >= limit);
   }
 
   unsigned clampLevel(unsigned target) const
@@ -400,9 +426,10 @@ struct SchedutilDomain {
   {
     target = clampLevel(target);
     const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
-    if ((request == FastRequest::RiseOnly && target <= current) ||
+    const bool rising = target > current;
+    if ((request == FastRequest::RiseOnly && !rising) ||
         (request == FastRequest::Demand && target == current) ||
-        (request != FastRequest::Clamp && !shouldUpdate(clock())) ||
+        (request != FastRequest::Clamp && !shouldUpdate(clock(), rising)) ||
         !scmi::fastLevelSet(fc, dom, target)) return -1;
     __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);

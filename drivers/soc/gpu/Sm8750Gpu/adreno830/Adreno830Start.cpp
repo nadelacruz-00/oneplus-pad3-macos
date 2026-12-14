@@ -2598,12 +2598,10 @@ void bindPower(Adreno830Device *d)
     /* pagani-screenoff bit 1: slumber while the display is off (bit 3: the full collapse instead of keeping CX). */
     power.screenSlumber=!(knobs.screenoff&2u)?A830SlumberOff:(knobs.screenoff&8u)?A830SlumberFull:A830SlumberCxKeep;
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (A830Idle.h): sm8750-gpu-idle=2 with its slumber is P1's full collapse after sm8750-gpu-idle-ms, unless
-     * sm8750-gpu-slumber chose a mode itself. No touch pre-wake from level 1 on: nothing on piano counts touches for it
-     * (pagani_input_touch_events), and asleep the thread then looked at that counter every 16 ms for nothing. */
+    /* sm8750-gpu-idle=2 selects P1 full slumber after sm8750-gpu-idle-ms unless sm8750-gpu-slumber chose
+     * a mode; touchPrewake stays enabled because ErhaiTouch/ErhaiKeyboard wake DCVS directly without polling. */
     gIdle=A830IdleConfig{};
     adreno830_board_idle(&gIdle);
-    if(gIdle.mode>=1)power.touchPrewake=false;
     if(gIdle.mode>=2 && gIdle.slumber && !(d->board->flags&(1u<<Adreno830KnobSlumber))) {
         power.slumber=A830SlumberFull;
         power.idleMs=gIdle.idleMs;
@@ -2828,8 +2826,10 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.hostFloorKbps=adreno830_ddr_kbps(b->knobs.ddr_floor);
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (A830Idle.h): from sm8750-gpu-idle=1 on no wake boost (an isolated frame runs at the floor) and the idle window;
-     * from 2 on the idle votes. */
+    /* SM8750 bin-2 OPPs (ErhaiGpuInputs.h): wake boost 660 MHz for Android KGSL 80 ms burst window, touch boost 734 MHz. */
+    config.wakeBoostKhz=660000;
+    config.wakeBoostMs=80;
+    config.touchBoostKhz=734000;
     if(gIdle.mode>=1)config.idleWindowMs=gIdle.windowMs;
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
     gIdleDdrFloorKbps=config.hostFloorKbps;

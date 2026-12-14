@@ -23,6 +23,7 @@
 #include <sys/sysctl.h>
 
 extern "C" void sm8750_cpu_input_boost(void);
+extern "C" void sm8750_gpu_input_boost(void);
 
 namespace {
 using erhaiwire::little16;
@@ -369,6 +370,7 @@ void counts() {
 void deliverKey(const uint8_t *data,unsigned length) {
     if(!devices[0]) return;
     sm8750_cpu_input_boost();
+    sm8750_gpu_input_boost();
     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
     if(r && devices[0]->handleReport(r)==kIOReturnSuccess) ++session.reports;
     else ++session.failedReports;
@@ -380,7 +382,7 @@ void deliverKey(const uint8_t *data,unsigned length) {
 bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &now) {
     auto *h = devices[1];
     if (!h) return false;
-    if (now.occupied()) sm8750_cpu_input_boost();
+    if (now.occupied()) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
     const uint64_t nowMs = erhaiuart::milliseconds();
     const uint64_t elapsed = session.touchClock.next(nowMs >= session.touchEpoch ? nowMs - session.touchEpoch : 0);
     erhaimt::InputReport r;

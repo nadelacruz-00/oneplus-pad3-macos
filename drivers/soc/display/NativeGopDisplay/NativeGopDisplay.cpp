@@ -2705,22 +2705,28 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     if (*flipped || (plan.count && plan.full))   // the panel shows the whole current state again
         __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
     gopcompose::commitJob(fPanel, plan, *flipped, onPanel);
-    // One count per content generation, including a previously unfinished frame's successful retry.
-    // Refresh copies, a reshow without a latch, dropped jobs and failed/partial copies do not count.
-    if ((latched || copied) && job.content && job.content != fPresentedContent) {
+    // One count per content generation, including a previously unfinished frame's successful retry and
+    // non-blocking pure-move hardware cursor updates (which arm CTL_FLUSH without blocking for VSYNC).
+    // Refresh copies, a base reshow without a latch, dropped jobs and failed/partial copies do not count.
+    const bool armedCursor = *flipped && !latched && plan.cursorOnlyFlip;
+    if ((latched || copied || armedCursor) && job.content && job.content != fPresentedContent) {
         fPresentedContent = job.content;
         ++fPresented;
         uint64_t latchAbs = 0;
         if ((*flipped && latched && request.latchTimeAbs) || (copied && plan.bootBack && request.latchTimeAbs)) {
             latchAbs = request.latchTimeAbs;
+        } else if (armedCursor) {
+            const uint64_t nowAbs = mach_absolute_time();
+            const uint64_t prevAbs = __atomic_load_n(&fLastLatchAbs, __ATOMIC_ACQUIRE);
+            latchAbs = nowAbs > prevAbs ? nowAbs : prevAbs;
         } else {
             const uint64_t hwVsyncAbs = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
             latchAbs = hwVsyncAbs ? hwVsyncAbs : mach_absolute_time();
         }
         __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
-        erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(job.content), latched ? 1u : 0u,
+        erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(job.content), (latched || armedCursor) ? 1u : 0u,
                    static_cast<uint32_t>(__atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_RELAXED)));
-        if (latched) ++fPresentedFlips; else ++fPresentedCopies;
+        if (latched || armedCursor) ++fPresentedFlips; else ++fPresentedCopies;
         setProperty("frames-shown", fPresented, 64);
         setProperty("frames-flipped", fPresentedFlips, 64);
         setProperty("frames-copied", fPresentedCopies, 64);
@@ -3867,8 +3873,8 @@ bool NativeGopDisplay::createDisplayAttributes()
             break;
         }
         for (unsigned i = 0; i < 4; ++i) {
-            const uint32_t pw = i == 0 ? sm8750dpu::kRenderMaxWidth : (i == 1 && fHwCursor) ? 256u : 0u;
-            const uint32_t ph = i == 0 ? sm8750dpu::kRenderMaxHeight : (i == 1 && fHwCursor) ? 256u : 0u;
+            const uint32_t pw = i == 0 ? sm8750dpu::kRenderMaxWidth : (i == 1 && fHwCursor) ? 512u : 0u;
+            const uint32_t ph = i == 0 ? sm8750dpu::kRenderMaxHeight : (i == 1 && fHwCursor) ? 512u : 0u;
             OSNumber *w = OSNumber::withNumber(pw, 32);
             OSNumber *h = OSNumber::withNumber(ph, 32);
             if (w) pipeWidths->setObject(w);
@@ -3885,7 +3891,7 @@ bool NativeGopDisplay::createDisplayAttributes()
             break;
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
             break;
-        // Expose Layer 1 for the hardware cursor (<= 256x256) while keeping general RGB and YUV multi-plane detachment off.
+        // Expose Layer 1 for the hardware cursor (<= 512x512, matching DpuCursor::kMaxDim) while keeping general RGB/YUV multi-plane off.
         const uint32_t maxLayers = fHwCursor ? 2u : 1u;
         if (!appendNumber(numLayers, "MaxNumLayers", maxLayers, 32) || !setProperty("IOMFBNumLayers", numLayers))
             break;
@@ -3920,7 +3926,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         return false;
     }
     GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; yuv=0\n",
-           fHwCursor ? 2u : 1u, fHwCursor ? "base + hw cursor plane (256x256)" : "single composed plane");
+           fHwCursor ? 2u : 1u, fHwCursor ? "base + hw cursor plane (512x512)" : "single composed plane");
     if (fBuiltin && fFlipMode && !setProperty("hardware-scale-api", uint64_t(kSm8750DpuFlipVersion), 32))
         return false;
     return true;

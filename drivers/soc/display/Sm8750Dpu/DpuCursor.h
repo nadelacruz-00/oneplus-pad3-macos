@@ -12,13 +12,14 @@ constexpr unsigned kPipeIndex[2] = {8, 9};       // kPipes[8]=DMA4 (left LM0+LM1
 constexpr unsigned kStage = 6;                   // blend stage 6, above desktop stage 5
 constexpr int32_t kHalfWidth = int32_t(kPanelWidth / 2);
 constexpr uint32_t kMaxDim = 512;
-constexpr uint32_t kFormat = 0x000237ffu;        // linear BGRA8888 with SRCC3_EN (per-pixel alpha)
-constexpr uint32_t kUnpack = 0x03020001u;        // B, G, R, A byte order
-constexpr uint32_t kOpMode = 1u << 31;           // MDSS_MDP_OP_PE_OVERRIDE
-constexpr uint32_t kConstAlpha = 0x03ff0000u;    // DPU v12 combined 10-bit alpha: fg=0x3ff (1.0), bg=0
-// DPU v12 premultiplied blend (dpu_hw_mdss.h + dpu_crtc.c DRM_MODE_BLEND_PREMULTI + dpu_hw_lm.c color_out3):
-// FG_ALPHA=FG_CONST(0), BG_ALPHA=FG_PIXEL(2<<8), BG_INV_ALPHA(1<<10), COLOR_OUT3(1<<30).
-constexpr uint32_t kBlendOp = 0x40000600u;
+constexpr uint32_t kFormatValue = 0x000237ffu;   // linear BGRA8888 with SRCC3_EN (per-pixel alpha)
+constexpr uint32_t kUnpackValue = 0x03020001u;   // B, G, R, A byte order (written to sm8750dpu::kUnpack)
+constexpr uint32_t kOpModeValue = 1u << 31;      // MDSS_MDP_OP_PE_OVERRIDE (written to sm8750dpu::kOpMode)
+constexpr uint32_t kConstAlphaValue = 0x03ff0000u; // DPU v12 combined 10-bit alpha: fg=0x3ff (1.0), bg=0
+// DPU v12 straight-alpha coverage blend (dpu_hw_mdss.h + dpu_crtc.c DRM_MODE_BLEND_COVERAGE + color_out3):
+// macOS WindowServer Layer 1 cursor IOSurfaces store unpremultiplied BGRA (observed in DRAM: 0x06555555, 0x2ac8c8c8).
+// FG_ALPHA=FG_PIXEL(2<<0), BG_ALPHA=FG_PIXEL(2<<8), BG_INV_ALPHA(1<<10), COLOR_OUT3(1<<30).
+constexpr uint32_t kBlendOpValue = 0x40000602u;
 constexpr uint32_t kNoSource = 0xc0c0u;
 constexpr uint32_t kSideSource[2] = {0xc000u | kPipes[kPipeIndex[0]].id, 0xc000u | kPipes[kPipeIndex[1]].id};
 constexpr uint32_t kFetchBit[2] = {1u << kPipes[kPipeIndex[0]].activeBit, 1u << kPipes[kPipeIndex[1]].activeBit};
@@ -31,9 +32,13 @@ constexpr uint32_t kStageFlush[2] = {
 constexpr uint32_t kPixExt[3] = {0x100, 0x110, 0x120};  // SSPP_SW_PIX_EXT C0, C1/C2, C3
 
 struct PipeDefaults {
-  uint32_t ubwcStatic = 0xc0000101u;
   uint32_t fetchConfig = 0x00000087u;
   uint32_t qosCtrl = 0x00000001u;
+  uint32_t dangerLut = 0x0003ffffu;   // Linux dpu_12_0_sm8750.h sm8750_perf_data.danger_lut_tbl[0] (linear)
+  uint32_t safeLut = 0x0000fe00u;     // Linux dpu_12_0_sm8750.h sm8750_perf_data.safe_lut_tbl[0] (linear)
+  uint32_t creqLut0 = 0x22335777u;    // Linux dpu_hw_catalog.c sc7180_qos_linear low 32 bits
+  uint32_t creqLut1 = 0x00112222u;    // Linux dpu_hw_catalog.c sc7180_qos_linear high 32 bits
+  uint32_t cdpCntl = 0x00000009u;     // Linux dpu_hw_util.c CDP_PRELOAD_AHEAD_64 | CDP_ENABLE
 };
 
 struct HalfTarget {
@@ -46,6 +51,12 @@ struct HalfTarget {
     return active == o.active && addr == o.addr && stride == o.stride &&
            srcX == o.srcX && srcY == o.srcY && outX == o.outX && outY == o.outY && w == o.w && h == o.h;
   }
+  bool sameExceptOutXy(const HalfTarget &o) const
+  {
+    if (!active && !o.active) return true;
+    return active == o.active && addr == o.addr && stride == o.stride &&
+           srcX == o.srcX && srcY == o.srcY && w == o.w && h == o.h;
+  }
   uint32_t srcSize() const { return (uint32_t(h) << 16) | w; }
   uint32_t srcXy() const { return (uint32_t(srcY) << 16) | srcX; }
   uint32_t outSize() const { return (uint32_t(h) << 16) | w; }
@@ -56,7 +67,12 @@ struct Target {
   HalfTarget half[2]{};
   bool dirtyPixels = false;  // force pipe flush even when geometry/addr match (in-place glyph redraw)
   bool visible() const { return half[0].active || half[1].active; }
+  bool singleHalf() const { return half[0].active != half[1].active; }
   bool sameGeometry(const Target &o) const { return half[0] == o.half[0] && half[1] == o.half[1]; }
+  bool pureMoveFrom(const Target &o) const
+  {
+    return visible() && half[0].sameExceptOutXy(o.half[0]) && half[1].sameExceptOutXy(o.half[1]);
+  }
 };
 
 // Verify CTL0 drives 4-LM dual-split (LM0+LM1 on INTF1, LM2+LM3 on INTF2) with idle DMA4/DMA5 and free stage 6.
@@ -69,7 +85,7 @@ inline bool capable(const Survey &s, int ctl, PipeDefaults *defaults)
   for (unsigned m = 0; m < 4; ++m)
     if (s.lms[m].src[kStage] != kNoSource) return false;
   if (defaults) {
-    defaults->ubwcStatic = s.pipes[0].ubwcStatic;
+    *defaults = PipeDefaults{};
     defaults->fetchConfig = s.pipes[0].fetchConfig;
     defaults->qosCtrl = s.pipes[0].qos;
   }
@@ -147,12 +163,18 @@ void program(Hw &hw, uint64_t ctlPa, const Target &prev, bool prevValid, const T
         hw.wr(pipePa + kSrc3Addr, 0);
         hw.wr(pipePa + kYStride1, 0);
         hw.wr(pipePa + kMultirect, 0);
-        hw.wr(pipePa + kUbwcStatic, defs.ubwcStatic);
+        hw.wr(pipePa + kConstColor, 0);
         hw.wr(pipePa + kFetchConfig, defs.fetchConfig);
+        hw.wr(pipePa + kDangerLut, defs.dangerLut);
+        hw.wr(pipePa + kSafeLut, defs.safeLut);
+        hw.wr(pipePa + kCreqLut0, defs.creqLut0);
+        hw.wr(pipePa + kCreqLut1, defs.creqLut1);
+        hw.wr(pipePa + kCdpCntl, defs.cdpCntl);
         hw.wr(pipePa + kQosCtrl, defs.qosCtrl);
-        hw.wr(pipePa + kSrcFormat, kFormat);
-        hw.wr(pipePa + kUnpack, kUnpack);
-        hw.wr(pipePa + kOpMode, kOpMode);
+        hw.wr(pipePa + sm8750dpu::kSrcFormat, kFormatValue);
+        hw.wr(pipePa + sm8750dpu::kUnpack, kUnpackValue);
+        hw.wr(pipePa + sm8750dpu::kOpMode, kOpModeValue);
+        hw.wr(pipePa + kUbwcError, 1u << 31);
         for (uint32_t ext : kPixExt) {
           hw.wr(pipePa + ext, 0);
           hw.wr(pipePa + ext + 4, 0);
@@ -170,8 +192,8 @@ void program(Hw &hw, uint64_t ctlPa, const Target &prev, bool prevValid, const T
       if (start) {
         const uint64_t lms[2] = {lm0, lm1};
         for (uint64_t lm : lms) {
-          hw.wr(lm + kLmConstAlpha, kConstAlpha);
-          hw.wr(lm + kLmBlendOp, kBlendOp);
+          hw.wr(lm + kLmConstAlpha, kConstAlphaValue);
+          hw.wr(lm + kLmBlendOp, kBlendOpValue);
           hw.wr(lm + kLmFgSrcSel, kSideSource[s]);
         }
         hw.wr(ctlPa + kCtlFetchActive, hw.rd(ctlPa + kCtlFetchActive) | kFetchBit[s]);

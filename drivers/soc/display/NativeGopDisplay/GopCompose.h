@@ -135,19 +135,18 @@ inline uint32_t mul255(uint32_t a, uint32_t b)
   const uint32_t t = a * b + 128;
   return (t + (t >> 8)) >> 8;
 }
-// A premultiplied 'BGRA' pixel (the little-endian word 0xAARRGGBB, what WindowServer's cursor surfaces hold) over an opaque panel pixel:
-// each channel src + dst * (255 - alpha) / 255, saturated (a non-premultiplied pixel brighter than its alpha cannot wrap); the result
-// is opaque. Fully transparent (all zero): dst as it is.
+// Straight-alpha 'BGRA' pixel (0xAARRGGBB, what WindowServer Layer 1 cursor surfaces hold) over an opaque panel pixel:
+// each channel (src * alpha + dst * (255 - alpha)) / 255, matching DpuCursor DRM_MODE_BLEND_COVERAGE.
 inline uint32_t blendOver(uint32_t dst, uint32_t src)
 {
   const uint32_t alpha = src >> 24;
   if (alpha == 255) return src;
-  if (!src) return dst;
+  if (!alpha) return dst;
   const uint32_t inverse = 255 - alpha;
   uint32_t out = kBlack;
   for (unsigned shift = 0; shift < 24; shift += 8) {
-    const uint32_t v = (src >> shift & 255) + mul255(dst >> shift & 255, inverse);
-    out |= (v > 255 ? 255 : v) << shift;
+    const uint32_t t = (src >> shift & 255) * alpha + (dst >> shift & 255) * inverse + 128;
+    out |= ((t + (t >> 8)) >> 8) << shift;
   }
   return out;
 }

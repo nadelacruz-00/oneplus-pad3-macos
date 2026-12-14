@@ -78,13 +78,13 @@ constexpr unsigned kSlots = 4;
 constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 16384 PTEs a slot on Erhai (64 MiB)
 constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 32 level-3 tables (2 MiB each) a slot
 constexpr uint32_t kCursorWindowBase = 0x20000000u, kCursorSlotBytes = 2u << 20;
-constexpr unsigned kCursorSlots = 2;                             // dedicated 2 MiB windows so cursors never evict desktop frames
+constexpr unsigned kCursorSlots = 16;                            // dedicated 2 MiB windows covering WindowServer's cursor pool without live TLBIALL thrash
 constexpr unsigned kCursorSlotPages = kCursorSlotBytes / 4096;   // 512 PTEs per cursor slot
 constexpr unsigned kCursorL3PerSlot = kCursorSlotBytes >> 21;    // 1 level-3 table per cursor slot
 constexpr unsigned kGuardPages = 4;                              // one 16 KiB scratch page after every surface
 constexpr unsigned kL1Page = 0, kL2Page = 1, kL3FirstPage = 2;
 constexpr unsigned kCursorL3FirstPage = kL3FirstPage + kSlots * kL3PerSlot;
-constexpr unsigned kTablePages = kCursorL3FirstPage + kCursorSlots * kCursorL3PerSlot;   // 132 pages, 528 KiB, contiguous
+constexpr unsigned kTablePages = kCursorL3FirstPage + kCursorSlots * kCursorL3PerSlot;   // 146 pages, 584 KiB, contiguous
 constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
 constexpr uint64_t kIdentityBase = 0x80000000ull, kIdentityEnd = 0x100000000ull;
 constexpr uint32_t slotIova(unsigned slot) { return kWindowBase + kSlotBytes * slot; }

@@ -122,7 +122,10 @@ struct Sm8750DpuCursorRequest {
 struct Sm8750DpuFlipRequest {
   uint32_t size;              // sizeof(Sm8750DpuFlipRequest)
   uint32_t version;           // kSm8750DpuFlipVersion
-  // in (keepBase != 0: keep current flipped base surface and update cursor only;
+  // in (keepBase != 0: keep current flipped base surface and update cursor only; single-half pure coordinate moves
+  //     arm the single 32-bit OUT_XY write + CTL_FLUSH without blocking for VSYNC and return latched == 0 to coalesce
+  //     with the next VSYNC or desktop flip, while in-place redraws, slot/shape changes, seam/clip changes and hides
+  //     wait synchronously for VSYNC with latched == 1;
   //     else surface == nullptr: back to boot framebuffer, surface != nullptr: flip base surface)
   uint32_t keepBase;
   void *surface;              // the IOSurface (an OSObject): the window cache's key; retained while it has a window
@@ -139,8 +142,8 @@ struct Sm8750DpuFlipRequest {
   uint32_t result;            // Sm8750DpuFlipResult
   uint32_t latchUs;           // flush to latch
   uint32_t workUs;            // the CPU time of the flip itself (map, clean, program)
-  uint32_t latched;           // 1 only after a new target latched; 0 for a reshow
-  uint64_t latchTimeAbs;      // mach_absolute_time() of the hardware vsync IRQ that latched this flip (0 if reshow/polled)
+  uint32_t latched;           // 1 only after a new target latched synchronously; 0 for a reshow or non-blocking pure cursor move
+  uint64_t latchTimeAbs;      // mach_absolute_time() of the hardware vsync IRQ that latched this flip (0 if reshow/non-blocking/polled)
   uint64_t latchSeq;          // hardware vsync sequence number at latch (0 if none)
 };
 

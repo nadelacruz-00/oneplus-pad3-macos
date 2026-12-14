@@ -71,7 +71,7 @@ REQUIRED = ['_adreno830_start', '_adreno830_status', '_native_adreno_publish', '
             '_native_adreno_recovery_end', '_native_adreno_retire_completed', '_native_adreno_coherent_imports',
             '_native_adreno_report_rows', '_native_adreno_publish_status', '_native_adreno_client_tick',
             # run-time entry points: recovery reports, the power state, DCVS and the display/input hooks (M10-M13)
-            '_adreno830_recovery_report', '_adreno830_power_state', '_adreno830_dcvs_submit', '_adreno830_dcvs_vsync',
+            '_adreno830_recovery_report', '_adreno830_power_state', '_adreno830_dcvs_submit', '_sm8750_gpu_input_boost', '_adreno830_dcvs_vsync',
             '_adreno830_dcvs_late_frame', '_adreno830_dcvs_underruns', '_pagani_display_vsync', '_pagani_display_late',
             '_pagani_display_underrun',
             # what PaganiArmCpu's governor reads (pagani-cpufreq=2; ArmCpu.cpp carries weak defaults), 2026-10-30

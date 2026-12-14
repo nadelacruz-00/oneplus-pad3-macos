@@ -1185,6 +1185,9 @@ void Sm8750Bluetooth::pump()
     setProperty("sm8750-bt-h4-disconnections", fDisconnections, 64);
     setProperty("sm8750-bt-h4-le-masks", fShim->leMaskCount, 64);
     setProperty("sm8750-bt-h4-le-masks-patched", fShim->leMaskPatched, 64);
+    setProperty("sm8750-bt-h4-le-mask-from", fShim->lastLeMaskFrom, 64);
+    setProperty("sm8750-bt-h4-le-mask-to", fShim->lastLeMaskTo, 64);
+    setProperty("sm8750-bt-h4-le-ready-synth", fShim->leReadySynth, 64);
     setProperty("sm8750-bt-vsc-count", fShim->vscCount, 64);
     setProperty("sm8750-bt-h4-le-pb-fixed", fShim->leAclPbFixed, 64);
     fUartIrq.publish(this);

@@ -3,6 +3,19 @@
 
 [中文](CHANGELOG.md)
 
+## 0.10.2
+
+2026-12-15
+
+This release fixes green-tinted cursors, screen corruption and frame drops when moving the hardware pointer, and delivers major improvements to touch responsiveness, memory compression/swap and idle power efficiency. Settled touch latency drops from 26.4 ms to 6.1 ms (-77%), idle system load drops from 5.80 W to 4.88 W, and macOS memory compression with encrypted disk swap is now active to smooth out multi-tab workloads. Upgrade from `0.8.2`, `0.9.x`, `0.10.0` or `0.10.1` with `tools/install update`.
+
+- **Hardware cursor color, corruption and smoothness fix** (#263, superseding #269): fixes local register-offset shadowing in the DPU cursor plane that left pixel unpack and op-mode misconfigured (causing green tint and corruption), switches both hardware stage-6 blending and the CPU fallback to straight-alpha coverage blending matching macOS's unpremultiplied cursor surfaces, expands the cursor SMMU mapping pool from 2 slots to a 32-slot LRU, adds a non-blocking fast path for pure cursor moves, and raises the hardware cursor limit to 512×512. Verified on hardware with bit-exact display-controller MISR checks across the left pipe, right pipe and center seam plus real framebuffer inspection; continuous multi-shape cursor sweeps run at 120.7 fps with zero underruns and zero fallback copies. Thanks to @wuyi-levard for the report and analysis.
+- **Touch and GPU responsiveness**: pre-wakes the GPU directly on touch and keyboard-cover input with a 150 ms boost and extends GPU slumber timeout from 100 ms to 4000 ms to avoid mid-interaction rail collapse. On the same tablet against `0.10.1`, empty-desktop `erhai-bench touchlat 8` median latency drops from 26.43 ms to 6.14 ms (-76.8%) and median submit latency drops from 16.44 ms to 4.66 ms (-71.6%); post-wake touch inject measures 3.25 ms median; standard 120 Hz desktop animation rises from 93.0 fps to 99.1 fps (110.4 fps empty desktop, 101.5 fps with Chrome open).
+- **Asymmetric CPU DVFS and per-domain input boost**: replaces symmetric 45 µs DVFS rate limiting with asymmetric 500 µs ramp-up / 5 ms ramp-down and per-domain 200 ms input boost (3072 MHz performance / 3801.6 MHz prime). SCMI DVFS writes during `touchlat 8` drop from 16,515 to 826 (-95.0%); settled idle system load drops from 5.80 W to 4.88 W (-15.8%, 36.6 °C hottest); `erhai-bench cpu 3` holds full peak throughput at 470.8 median / 473.4 peak single-thread (Ubuntu 451.5) and 3214.1 eight-thread (Ubuntu 3250.5) at 88.4 °C with zero throttling.
+- **Memory compression and encrypted disk swap**: enables `vm_compressor=4` and restores macOS 4 KiB pageout balance. Under a live multi-app desktop the compressor and swap subsystem operate cleanly (176k compressions, 48k decompressions, 49k pageouts), eliminating the zero-compression stall and memory-exception reporting overhead seen in `0.10.1`.
+- **arm64 XNU micro-architecture and VM hotpath tuning**: reports true cache sizes via `FEAT_CCIDX` (`hw.l1icachesize` 128 KiB, `hw.l1dcachesize` 64 KiB, `hw.l2cachesize` 12 MiB), uses local TLB invalidation on cpuidle wake, skips redundant PIPT I-cache and non-coherent DMA flushes, batches `pmap_remove_options` up to 128 leaves, and rate-limits `host_statistics64` counter scans.
+- **Bluetooth diagnostics and regression hardening**: publishes LE event-mask rewrite and ready-synthesis counters in `Sm8750Bluetooth` IORegistry and adds `--unpair` and `--power` to `erhai-bt-probe`; verified on hardware across BLE GATT (MTU 517), Classic BR/EDR pairing/connect, post-sleep BLE-only HOGP mouse input, and controller power cycling.
+
 ## 0.10.1
 
 2026-12-14

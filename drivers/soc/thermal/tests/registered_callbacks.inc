@@ -102,8 +102,8 @@ struct Sm8750Thermal : IOService {
     bool taskDemand = false, fastSwitchReady = true;
     bool start(IOService *);
     void startPolling() {}
-    IOSimpleLock lock;
-    uint32_t mmio = 0;
+    IOSimpleLock lock, lock1;
+    uint32_t mmio = 0, mmio1 = 0;
     bool prepareHardware() {
         schedState = {};
         tracker = {};
@@ -111,13 +111,24 @@ struct Sm8750Thermal : IOService {
         domain = makeDomain(kPerfOpps);
         schedState.fcLock[0] = &lock;
         schedState.fcSet[0].chan = &mmio;
-        schedState.fastSwitchReady = 1;
         schedState.domainMask[0] = 1;
         schedState.curKhz[0] = kPerfOpps[0];
         schedState.maxKhz[0] = kPerfOpps[15];
-        schedState.sched[0].rateLimitAbs = governor::rateLimitUs(domain);
+        schedState.sched[0].upRateLimitAbs = governor::upRateLimitUs(domain);
+        schedState.sched[0].downRateLimitAbs = governor::downRateLimitUs(domain);
         schedState.sched[0].maxLevel = 15;
-        schedState.inputBoostDurationAbs = 100000;
+        auto &prime = schedState.domains[1];
+        prime = makeDomain(kPrimeOpps);
+        schedState.fcLock[1] = &lock1;
+        schedState.fcSet[1].chan = &mmio1;
+        schedState.domainMask[1] = 1ULL << 6;
+        schedState.curKhz[1] = kPrimeOpps[0];
+        schedState.maxKhz[1] = kPrimeOpps[15];
+        schedState.sched[1].upRateLimitAbs = governor::upRateLimitUs(prime);
+        schedState.sched[1].downRateLimitAbs = governor::downRateLimitUs(prime);
+        schedState.sched[1].maxLevel = 15;
+        schedState.fastSwitchReady = 1;
+        schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
         tracker.halfLife = 32000;
         tracker.base = mach_absolute_time();
         return true;
@@ -234,33 +245,41 @@ void testOldDispatchAfterRestart()
 void testInputBoost()
 {
     TestDomain hw;
-    const auto &domain = schedState.domains[0];
-    const unsigned wantLevel = scmi::slowestAtLeast(domain, governor::kInputBoostFloorKhz);
-    CHECK(wantLevel > 0 && domain.levels[wantLevel].khz >= governor::kInputBoostFloorKhz);
+    const auto &perf = schedState.domains[0];
+    const auto &prime = schedState.domains[1];
+    const unsigned wantPerf = scmi::slowestAtLeast(perf, governor::kInputBoostFloorPerfKhz);
+    const unsigned wantPrime = scmi::slowestAtLeast(prime, governor::kInputBoostFloorPrimeKhz);
+    CHECK(wantPerf > 0 && perf.levels[wantPerf].khz == governor::kInputBoostFloorPerfKhz);
+    CHECK(wantPrime > 0 && prime.levels[wantPrime].khz == governor::kInputBoostFloorPrimeKhz);
 
-    // Idle domain immediately jumps to the input boost floor on touch/keyboard event.
+    // Idle domains immediately jump to per-domain input boost floors on touch/keyboard event.
     clockNow = 500000;
     boostInputNow();
-    CHECK(hw.mmio == domain.levels[wantLevel].key);
-    CHECK(schedState.levelChanges[0] == 1 && schedState.inputBoosts == 1);
-    CHECK(tracker.inputBoostFloorKhz(clockNow) == governor::kInputBoostFloorKhz);
-    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15]) == governor::kInputBoostFloorKhz);
+    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 1);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == governor::kInputBoostFloorPerfKhz);
+    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) ==
+          governor::kInputBoostFloorPrimeKhz);
 
-    // Continuous drag extends the deadline without issuing redundant MMIO writes.
+    // Continuous drag extends the 200 ms deadline without issuing redundant MMIO writes.
     clockNow += 50000;
     boostInputNow();
-    CHECK(schedState.levelChanges[0] == 1 && schedState.inputBoosts == 2);
-    CHECK(tracker.inputBoostFloorKhz(clockNow + 99999) == governor::kInputBoostFloorKhz);
-    CHECK(tracker.inputBoostFloorKhz(clockNow + 100000) == 0u);
+    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 2);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 199999) == governor::kInputBoostFloorPerfKhz);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 200000) == 0u);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 200000) == 0u);
 
     // Thermal ceiling strictly caps input boost.
     schedState.sched[0].maxLevel = 3;
     schedState.sched[0].nextLevel = 0;
     hw.mmio = 0;
-    clockNow += 200000;
+    clockNow += 250000;
     boostInputNow();
-    CHECK(hw.mmio == domain.levels[3].key);
-    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], domain.levels[3].khz) == domain.levels[3].khz);
+    CHECK(hw.mmio == perf.levels[3].key);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], perf.levels[3].khz, 0) ==
+          perf.levels[3].khz);
 }
 
 }  // namespace registered_callbacks

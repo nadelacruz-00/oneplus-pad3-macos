@@ -75,6 +75,7 @@ struct ErhaiBtHciShim {
   uint64_t lastLeMaskTo = 0;
   uint64_t vscCount = 0;
   uint64_t leAclPbFixed = 0;
+  uint64_t leReadySynth = 0;
 
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
@@ -265,7 +266,10 @@ struct ErhaiBtHciShim {
           0x1bu, 0x00u, 0x48u, 0x01u,  // MaxTxOctets = 27, MaxTxTime = 0x0148 (328 us)
           0x1bu, 0x00u, 0x48u, 0x01u,  // MaxRxOctets = 27, MaxRxTime = 0x0148 (328 us)
       };
-      if (enqueueRx(lenEv, sizeof(lenEv))) leHandleReadySeen[idx] |= 0x01u;
+      if (enqueueRx(lenEv, sizeof(lenEv))) {
+        leHandleReadySeen[idx] |= 0x01u;
+        ++leReadySynth;
+      }
     }
     if ((m[5] & 0x01u) != 0u && (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) &&
         (leHandleReadySeen[idx] & 0x02u) == 0u) {
@@ -273,7 +277,10 @@ struct ErhaiBtHciShim {
           0x04u, 0x3eu, 0x06u, 0x0cu, 0x00u, lo, hi,
           0x01u, 0x01u,  // TX_PHY = 1M, RX_PHY = 1M
       };
-      if (enqueueRx(phyEv, sizeof(phyEv))) leHandleReadySeen[idx] |= 0x02u;
+      if (enqueueRx(phyEv, sizeof(phyEv))) {
+        leHandleReadySeen[idx] |= 0x02u;
+        ++leReadySynth;
+      }
     }
   }
 
