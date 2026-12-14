@@ -705,8 +705,9 @@ class Acceptance(unittest.TestCase):
     def test_every_layout_installs_into_one_macos_partition(self):
         installed = installed_table()
         self.assertEqual(validate(installed), 'linux-macos')
-        with self.assertRaisesRegex(ValueError, 'Unrecognized partition layout'):
-            validate(earlier_layout_table())
+        # LAB (lab/opd2415, revert of b306dfa): the earlier layout is recognized, so install --keep-android-linux can
+        # replace macos_root and macos_data with the one macos partition.
+        self.assertEqual(validate(earlier_layout_table()), 'linux-macos')
         for layout in LAYOUTS:
             planned = plan(installed, layout, 50 * GIB)
             names = [p.name for p in planned.parts[14:]]
@@ -734,17 +735,14 @@ class Acceptance(unittest.TestCase):
         earlier = earlier_layout_table()
         installed = installed_table()
         self.assertEqual(validate(plan(installed, 'android-linux-macos', 0)), 'linux-macos')
-        # Connecting refuses the earlier layout, so inspect, update and install all stop before any write.
+        # LAB (revert of b306dfa): inspect reads the earlier layout and says to install anew; update refuses it before
+        # any write.
         app = self.app(action='inspect', table=earlier)
-        with self.assertRaisesRegex(ValueError, 'Unrecognized partition layout'):
-            self.run_app(app)
+        self.run_app(app)
+        self.assertIn(main.EARLIER_MACOS, self.log.getvalue())
         self.assertFalse(self.writes(app))
         app = self.app(action='update', apply=True, table=earlier)
-        with self.assertRaisesRegex(ValueError, 'Unrecognized partition layout'):
-            self.run_app(app)
-        self.assertFalse(self.writes(app))
-        app = self.keep_app('earlier', earlier, self.hooked_android_boot)
-        with self.assertRaisesRegex(ValueError, 'Unrecognized partition layout'):
+        with self.assertRaisesRegex(ValueError, 'earlier layout'):
             self.run_app(app)
         self.assertFalse(self.writes(app))
         # An installation over an installed tablet lays out everything after userdata anew, header last.
@@ -795,9 +793,13 @@ class Acceptance(unittest.TestCase):
     def test_install_keeping_android_and_linux(self):
         layout = 'android-linux-macos'
         installed = distinct(installed_table())
+        earlier = distinct(earlier_layout_table())
         # boot_a with this bundle's Stage 0 and UEFI stays as it is; any other is hooked again and trial-booted first.
+        # LAB (revert of b306dfa): the earlier layout's macos_root and macos_data become the one macos partition.
         for name, table, boot, rehook in (('kept', installed, self.hooked_android_boot, False),
-                                          ('rehook', installed, self.android_boot_bytes, True)):
+                                          ('rehook', installed, self.android_boot_bytes, True),
+                                          ('earlier', earlier, self.hooked_android_boot, False),
+                                          ('earlier-rehook', earlier, self.android_boot_bytes, True)):
             with self.subTest(name=name):
                 self.log = io.StringIO()
                 app = self.app(apply=True, layout=layout, table=table, next_boot='linux')
@@ -811,7 +813,8 @@ class Acceptance(unittest.TestCase):
                                  (table.parts[19].first, table.last, MACOS_NAME))
                 self.assertEqual(len(final.parts), 20)
                 gpt = [c for c in app.channel.commands if c.startswith('sgdisk --set-alignment=')]
-                self.assertEqual(gpt, [])
+                self.assertEqual([re.findall(r'--delete=(\d+)', c) for c in gpt],
+                                 [['20', '21']] if table is earlier else [])
                 self.assertFalse([c for c in app.fb.commands if 'erase' in c])
                 self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c],
                                  ['boot_a'] * rehook + ['macos_esp', 'macos_nvram', MACOS_NAME, MACOS_NAME] +

@@ -2012,3 +2012,8 @@ HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --t
   tests/metal/test_host_tile_store_bounds.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "opd2415-keep-earlier-layout"
+paths = ["tools/installer/layout.py", "boards/erhai/board.toml", "tests/installer/test_opd2415_keep.py"]
+run = "python3 tests/installer/test_opd2415_keep.py"
