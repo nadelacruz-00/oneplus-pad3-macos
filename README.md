@@ -12,7 +12,7 @@
 > [!CAUTION]
 > **This port is experimental. The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. Then only EDL (Qualcomm emergency download) can recover it. This page records the procedure on one tablet. Compare each value with your own tablet. Do not start if you cannot recover the tablet with EDL.
 
-macOS 27.3 runs natively on a OnePlus Pad 3. The macOS port version is 0.7.1, the upstream release. Ubuntu runs on the same tablet. The UniXNU boot menu starts each system.
+macOS 27.3 runs natively on a OnePlus Pad 3. The macOS port version is 0.10.2, the upstream release, plus upstream PR #269 (the display queue order fix). Ubuntu runs on the same tablet. The UniXNU boot menu starts each system.
 
 Upstream wrote almost all of the port for the Pad 2 Pro (OPD2413). The two tablets use the same board ("erhai", Snapdragon 8 Elite SM8750). They also use the same panel, touch controller, keyboard cover and 512 GB disk. This fork adds the changes that the Pad 3 needs. It also records the measurements on the Pad 3 and the procedure for the lab tablet.
 
@@ -20,7 +20,7 @@ Report problems with this port in this repository, not upstream. The upstream RE
 
 ## Status
 
-These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.7.1, 2026-12-09.
+These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.10.2 with PR #269, 2026-12-15.
 
 | | Feature | Result on the OnePlus Pad 3 |
 | :---: | --- | --- |
@@ -31,10 +31,10 @@ These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.
 | ✅ | Wi‑Fi | Operates with the OPD2415 `bdwlan.elf` file |
 | ✅ | Bluetooth | Operates (WCN7860, firmware `BTFW.GANGES`) |
 | ✅ | Charging | The buck charger charges the battery. Fast charging (SUPERVOOC and PPS) is off on purpose. Refer to [Charging](#charging) |
-| ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, then to 0.7.1 (ESP and `boot_a`). It did not change the system volume or the user data |
+| ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, 0.7.1 and 0.7.3 (ESP and `boot_a`), and from 0.10.1 to 0.10.2 (ESP only). It did not change the system volume or the user data. From 0.7.x to 0.8 or later, only a macOS reinstall is possible. Refer to [From 0.7.x to 0.8 or later](#from-07x-to-08-or-later) |
 | ✅ | Slot health | Slot A is marked successful, and `boot_b` is a copy of `boot_a`. Refer to [step 11](#11-mark-slot-a-successful-) |
 | ✅ | Ubuntu dual boot | Ubuntu (TheMojoMan's erhai kernel) starts from the UniXNU menu after the install |
-| 🟡 | Window drag | Approximately 40 fps, not 120. The cursor and small redraws operate at 120 Hz. Refer to [Screen and GPU](#screen-and-gpu) |
+| ✅ | Window drag | Smooth with 0.10.2 and PR #269. Without PR #269, the hardware cursor makes the display show some frames out of order (torn blocks and flicker during drags, typing and clicks) |
 | ❌ | Stylus (OnePlus Stylo 2) | No pen input in macOS. The same pen operates in Ubuntu. Refer to [Stylus](#stylus) |
 | ❌ | Stylus charging | macOS cannot charge the stylus. Upstream has the same limit |
 
@@ -57,6 +57,8 @@ The other stock firmware files in the build are the same, or they have only smal
 
 ### Screen and GPU
 
+- **Update, 0.10.2 (2026-12-15):** a trackpad drag of the System Settings window gives approximately 108 flips per second, with 0 underruns. The measurements below are from 0.7.1. Version 0.10.2 wakes the GPU at input and changes the CPU and GPU frequency rules.
+- With the 0.10.2 hardware cursor and without PR #269, the display showed 9 of 425 frames out of swap order in a 15 s trace (up to 3 frames back). The result was torn blocks and flicker. PR #269 sorts the swap queue. After it, a 15 s trace with a Settings drag, typing and a click shows 1 of 1611 frames out of order (0.06 %), 3.9 % long frames (53 % before), a frame interval p95 of 16.6 ms (108 ms before) and WindowServer at 11 to 46 % CPU during the drag (90 to 200 % before). Each swap waits longer before the display programs it (p50 6.7 ms), because the queue keeps the order.
 - The panel operates at **120 Hz**. The screen driver measures a vblank interval of 8.33 ms.
 - In a trace with cursor movement only, the frame interval is 8.34 ms (p50).
 - **A window drag gives approximately 40 fps.** The frame interval is 25 ms, which is three vblanks.
@@ -347,6 +349,21 @@ An update changes the boot files on the ESP. If the Stage 0 or the board UEFI ch
 The plan stops with an error if the new bundle needs a full install. A different system volume or memory map needs a full install.
 
 The update keeps the old kernel as `BOOT.PREV.BIN`. If the new kernel does not boot, the boot menu starts the old kernel. The update from 0.6.1 to 0.6.3 changed only `BOOT.BIN`. It took less than 5 minutes. The update from 0.6.3 to 0.7.1 also changed the board UEFI in `boot_a`. It took approximately 6 minutes, with the trial boot.
+
+### From 0.7.x to 0.8 or later
+
+Version 0.8.0 put the macOS root and data partitions into one `macos` partition. `tools/install update` cannot change 0.7.x to that layout. Upstream also removed the support for the earlier layout. This fork keeps it (commit "lab: installer keeps Android and Linux over the earlier two-partition macOS layout"). Thus `install --keep-android-linux` replaces only the two macOS partitions. Partitions 1 to 19 stay the same, and Ubuntu stays. The macOS user data is erased.
+
+1. Get an Android backup of `boot_a`, `init_boot_a` and `vendor_boot_a` (stock images). The installer needs them with `--android-backup <dir>` when the migrated Ubuntu has no `erhai-switch` archive.
+2. Make sure that slot A is active and not unbootable. If not, run `fastboot -s <SN> --set-active=a` ⚠️.
+3. Run `tools/install install --keep-android-linux` without `--execute` and examine the plan. Then run it with `--execute` ⚠️.
+4. Do [step 11](#11-mark-slot-a-successful-) again, because the install wrote `boot_a`.
+
+On the lab tablet (2026-12-14), this changed 0.7.3 to 0.10.1. Partition 20 became `macos`, sectors 66074624 to 124196858.
+
+### Slot health service
+
+Nothing on this tablet marks the boot slot successful, and each write of `boot_a` clears the mark. Then ABL counts down the retries of slot A at each boot, and at 0 it starts slot B. The lab Ubuntu has a oneshot service, `erhai-slot-healthy.service`. It starts 90 s after each Ubuntu boot and sets the successful bit of the active slot if it is clear. It does nothing if no slot or both slots are active, if the slot is unbootable or if `sgdisk -v` finds a problem. The runbook is `runbooks/erhai-slot-healthy-install.sh` in the lab notes.
 
 ## If a problem occurs
 
