@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The required Metal protocol methods the frontend answers nil/0 through NBObject's forwarding (tests/metal/protocol_coverage.py).
+# [noop: ...] groups are right to answer so; [gap: ...] groups are methods still to implement, by what they need.
+
+[noop: unified memory: the CPU and the GPU see the same pages, as synchronizeResource: does nothing]
+NBBlitEncoder synchronizeTexture:slice:level:
+
+[noop: hints for Apple's own texture compression; the contents stay as they are]
+NBBlitEncoder optimizeContentsForCPUAccess:
+NBBlitEncoder optimizeContentsForCPUAccess:slice:level:
+NBBlitEncoder optimizeContentsForGPUAccess:
+NBBlitEncoder optimizeContentsForGPUAccess:slice:level:
+
+[noop: debug markers and capture boundaries, which only Metal's debugger reads]
+NBBuffer addDebugMarker:range:
+NBBuffer removeAllDebugMarkers
+NBQueue insertDebugCaptureBoundary
+
+[noop: residency sets: every GPU mapping is wired and resident while it lives]
+NBCommandBuffer useResidencySet:
+NBCommandBuffer useResidencySets:count:
+NBQueue addResidencySet:
+NBQueue addResidencySets:count:
+NBQueue removeResidencySet:
+NBQueue removeResidencySets:count:
+
+[noop: counters: supportsCounterSampling: answers NO, so there is no counter set to sample or resolve]
+NBBlitEncoder resolveCounters:inRange:destinationBuffer:destinationOffset:
+NBBlitEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:
+NBComputeEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:
+NBRenderEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:
+
+[noop: one GPU: no peer device to view a resource from]
+NBBuffer newRemoteBufferViewForDevice:
+NBBuffer remoteStorageBuffer
+NBTexture newRemoteTextureViewForDevice:
+NBTexture remoteStorageTexture
+
+[noop: zero is the answer: no sparse tiers, lossless compression, no command buffer logs or error options, default shader validation, an indirect command buffer is never aliasable]
+NBBuffer sparseBufferTier
+NBCommandBuffer errorOptions
+NBCommandBuffer logs
+NBComputePipeline shaderValidation
+NBIndirectCommandBuffer isAliasable
+NBIndirectCommandBuffer makeAliasable
+NBRenderPipeline shaderValidation
+NBTexture compressionType
+NBTexture sparseTextureTier
+
+[gap: encoders the runtime does not make: parallel render (answered nil), resource state]
+NBCommandBuffer parallelRenderCommandEncoderWithDescriptor:
+NBCommandBuffer resourceStateCommandEncoder
+NBCommandBuffer resourceStateCommandEncoderWithDescriptor:
+
+[gap: attribute-stride bindings: the runtime has them (render/vertex_strides.rs, compute.rs set_*_with_stride), the bridge exports none]
+NBComputeEncoder setBuffer:offset:attributeStride:atIndex:
+NBComputeEncoder setBufferOffset:attributeStride:atIndex:
+NBComputeEncoder setBuffers:offsets:attributeStrides:withRange:
+NBComputeEncoder setBytes:length:attributeStride:atIndex:
+NBRenderEncoder setVertexBuffer:offset:attributeStride:atIndex:
+NBRenderEncoder setVertexBufferOffset:attributeStride:atIndex:
+NBRenderEncoder setVertexBuffers:offsets:attributeStrides:withRange:
+NBRenderEncoder setVertexBytes:length:attributeStride:atIndex:
+
+[gap: queue-stage barriers (barrierAfterQueueStages:beforeStages:): no runtime counterpart]
+NBBlitEncoder barrierAfterQueueStages:beforeStages:
+NBComputeEncoder barrierAfterQueueStages:beforeStages:
+NBEncoder barrierAfterQueueStages:beforeStages:
+NBRenderEncoder barrierAfterQueueStages:beforeStages:
+
+[gap: compute stage-in regions and imageblocks: the runtime has them (compute.rs set_stage_in_region, set_imageblock_size)]
+NBComputeEncoder setImageblockWidth:height:
+NBComputeEncoder setStageInRegion:
+NBComputeEncoder setStageInRegionWithIndirectBuffer:indirectBufferOffset:
+NBComputePipeline imageblockMemoryLengthForDimensions:
+NBIndirectComputeCommand setImageblockWidth:height:
+NBIndirectComputeCommand setStageInRegion:
+
+[gap: vertex amplification: the runtime has set_vertex_amplification_count (render.rs)]
+NBRenderEncoder setVertexAmplificationCount:viewMappings:
+
+[gap: mesh and object stages: the runtime draws them (render/mesh.rs), the frontend has neither the draws nor their bindings]
+NBBinaryArchive addMeshRenderPipelineFunctionsWithDescriptor:error:
+NBIndirectRenderCommand drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+NBIndirectRenderCommand drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+NBIndirectRenderCommand setMeshBuffer:offset:atIndex:
+NBIndirectRenderCommand setObjectBuffer:offset:atIndex:
+NBIndirectRenderCommand setObjectThreadgroupMemoryLength:atIndex:
+NBRenderEncoder drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+NBRenderEncoder drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+NBRenderEncoder drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+NBRenderEncoder setMeshBuffer:offset:atIndex:
+NBRenderEncoder setMeshBufferOffset:atIndex:
+NBRenderEncoder setMeshBuffers:offsets:withRange:
+NBRenderEncoder setMeshBytes:length:atIndex:
+NBRenderEncoder setMeshSamplerState:atIndex:
+NBRenderEncoder setMeshSamplerState:lodMinClamp:lodMaxClamp:atIndex:
+NBRenderEncoder setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:
+NBRenderEncoder setMeshSamplerStates:withRange:
+NBRenderEncoder setMeshTexture:atIndex:
+NBRenderEncoder setMeshTextures:withRange:
+NBRenderEncoder setObjectBuffer:offset:atIndex:
+NBRenderEncoder setObjectBufferOffset:atIndex:
+NBRenderEncoder setObjectBuffers:offsets:withRange:
+NBRenderEncoder setObjectBytes:length:atIndex:
+NBRenderEncoder setObjectSamplerState:atIndex:
+NBRenderEncoder setObjectSamplerState:lodMinClamp:lodMaxClamp:atIndex:
+NBRenderEncoder setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:
+NBRenderEncoder setObjectSamplerStates:withRange:
+NBRenderEncoder setObjectTexture:atIndex:
+NBRenderEncoder setObjectTextures:withRange:
+NBRenderEncoder setObjectThreadgroupMemoryLength:atIndex:
+NBRenderPipeline maxTotalThreadgroupsPerMeshGrid
+NBRenderPipeline maxTotalThreadsPerMeshThreadgroup
+NBRenderPipeline maxTotalThreadsPerObjectThreadgroup
+NBRenderPipeline meshThreadExecutionWidth
+NBRenderPipeline objectThreadExecutionWidth
+NBRenderPipeline requiredThreadsPerMeshThreadgroup
+NBRenderPipeline requiredThreadsPerObjectThreadgroup
+
+[gap: tile shaders beyond the bindings the frontend has]
+NBBinaryArchive addTileRenderPipelineFunctionsWithDescriptor:error:
+NBRenderEncoder setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:
+NBRenderPipeline requiredThreadsPerTileThreadgroup
+NBRenderPipeline threadgroupSizeMatchesTileSize
+
+[gap: ray tracing, intersection and visible function tables, function handles and binary functions]
+NBArgumentEncoder setAccelerationStructure:atIndex:
+NBArgumentEncoder setIntersectionFunctionTable:atIndex:
+NBArgumentEncoder setIntersectionFunctionTables:withRange:
+NBArgumentEncoder setVisibleFunctionTable:atIndex:
+NBArgumentEncoder setVisibleFunctionTables:withRange:
+NBCommandBuffer accelerationStructureCommandEncoder
+NBCommandBuffer accelerationStructureCommandEncoderWithDescriptor:
+NBComputeEncoder setAccelerationStructure:atBufferIndex:
+NBComputeEncoder setIntersectionFunctionTable:atBufferIndex:
+NBComputeEncoder setIntersectionFunctionTables:withBufferRange:
+NBComputeEncoder setVisibleFunctionTable:atBufferIndex:
+NBComputeEncoder setVisibleFunctionTables:withBufferRange:
+NBComputePipeline functionHandleWithBinaryFunction:
+NBComputePipeline functionHandleWithFunction:
+NBComputePipeline functionHandleWithName:
+NBComputePipeline newComputePipelineStateWithAdditionalBinaryFunctions:error:
+NBComputePipeline newComputePipelineStateWithBinaryFunctions:error:
+NBComputePipeline newIntersectionFunctionTableWithDescriptor:
+NBComputePipeline newVisibleFunctionTableWithDescriptor:
+NBHeap newAccelerationStructureWithDescriptor:
+NBHeap newAccelerationStructureWithDescriptor:offset:
+NBHeap newAccelerationStructureWithSize:
+NBHeap newAccelerationStructureWithSize:offset:
+NBLibrary newIntersectionFunctionWithDescriptor:completionHandler:
+NBLibrary newIntersectionFunctionWithDescriptor:error:
+NBRenderEncoder setFragmentAccelerationStructure:atBufferIndex:
+NBRenderEncoder setFragmentIntersectionFunctionTable:atBufferIndex:
+NBRenderEncoder setFragmentIntersectionFunctionTables:withBufferRange:
+NBRenderEncoder setFragmentVisibleFunctionTable:atBufferIndex:
+NBRenderEncoder setFragmentVisibleFunctionTables:withBufferRange:
+NBRenderEncoder setTileAccelerationStructure:atBufferIndex:
+NBRenderEncoder setTileIntersectionFunctionTable:atBufferIndex:
+NBRenderEncoder setTileIntersectionFunctionTables:withBufferRange:
+NBRenderEncoder setTileVisibleFunctionTable:atBufferIndex:
+NBRenderEncoder setTileVisibleFunctionTables:withBufferRange:
+NBRenderEncoder setVertexAccelerationStructure:atBufferIndex:
+NBRenderEncoder setVertexIntersectionFunctionTable:atBufferIndex:
+NBRenderEncoder setVertexIntersectionFunctionTables:withBufferRange:
+NBRenderEncoder setVertexVisibleFunctionTable:atBufferIndex:
+NBRenderEncoder setVertexVisibleFunctionTables:withBufferRange:
+NBRenderPipeline functionHandleWithBinaryFunction:stage:
+NBRenderPipeline functionHandleWithFunction:stage:
+NBRenderPipeline functionHandleWithName:stage:
+NBRenderPipeline newIntersectionFunctionTableWithDescriptor:stage:
+NBRenderPipeline newRenderPipelineStateWithAdditionalBinaryFunctions:error:
+NBRenderPipeline newRenderPipelineStateWithBinaryFunctions:error:
+NBRenderPipeline newVisibleFunctionTableWithDescriptor:stage:
+
+[gap: tessellated draws recorded in indirect command buffers]
+NBIndirectRenderCommand drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:
+NBIndirectRenderCommand drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:
+
+[gap: depth-stencil states in argument buffers (their gpuResourceID and the encoder setters)]
+NBArgumentEncoder setDepthStencilState:atIndex:
+NBArgumentEncoder setDepthStencilStates:withRange:
+NBDepthStencil gpuResourceID
+
+[gap: pipeline and library introspection: reflection, allocatedSize, supportIndirectCommandBuffers, installName, the specialization descriptor]
+NBComputePipeline allocatedSize
+NBComputePipeline reflection
+NBComputePipeline supportIndirectCommandBuffers
+NBLibrary installName
+NBLibrary reflectionForFunctionWithName:
+NBRenderPipeline allocatedSize
+NBRenderPipeline newRenderPipelineDescriptorForSpecialization
+NBRenderPipeline reflection
+NBRenderPipeline supportIndirectCommandBuffers
+
+[gap: binary archives take whole pipelines only, not single functions or libraries]
+NBBinaryArchive addFunctionWithDescriptor:library:error:
+NBBinaryArchive addLibraryWithDescriptor:error:
+
+[gap: render state added in Metal 26: the color attachment map and depth test bounds]
+NBRenderEncoder setColorAttachmentMap:
+NBRenderEncoder setDepthTestMinBound:maxBound:
+
+[gap: textures shared across processes by handle]
+NBTexture isShareable
+NBTexture newSharedTextureHandle
+
+[gap: tensors]
+NBBlitEncoder copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions:
+NBBuffer newTensorWithDescriptor:offset:error:

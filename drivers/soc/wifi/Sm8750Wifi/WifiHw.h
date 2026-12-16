@@ -685,7 +685,8 @@ constexpr uint32_t kScanNamesMax = 9;
 // frame that failed its check may carry any bytes at all, and a network's address must never come from one).
 constexpr uint32_t kWmiRxStatusErrCrc = 0x01, kWmiRxStatusErrDecrypt = 0x08, kWmiRxStatusErrMic = 0x10,
                    kWmiRxStatusErrKeyCacheMiss = 0x20;
-constexpr uint32_t kWmiRxStatusBad = kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt | kWmiRxStatusErrKeyCacheMiss;
+constexpr uint32_t kWmiRxStatusBad = kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt | kWmiRxStatusErrMic |
+                                     kWmiRxStatusErrKeyCacheMiss;
 // The signal strength of a received management frame is the signal-to-noise ratio the firmware reports plus the noise floor,
 // which is what its own host uses when it has measured none of its own.
 constexpr int32_t kNoiseFloorDbm = -95;
@@ -790,9 +791,10 @@ constexpr uint32_t kWmiStatsEventWords = 11, kWmiPdevStatsWords = 44, kWmiPdevSt
 // command or event (the group in bits 23:12, the first of a group is 1), the tags are positions in the firmware's tag list. No
 // code, comment or table of that tree is here.
 enum WmiStaCommand : uint32_t {
-  kWmiCmdVdevStart = 0x05003, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006, kWmiCmdVdevDown = 0x05007,
-  kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009, kWmiCmdPeerCreate = 0x06001, kWmiCmdPeerDelete = 0x06002,
-  kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005, kWmiCmdMgmtTxSend = 0x07008, kWmiCmdStaPowersaveMode = 0x09001,
+  kWmiCmdVdevStart = 0x05003, kWmiCmdVdevRestart = 0x05004, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006,
+  kWmiCmdVdevDown = 0x05007, kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009, kWmiCmdPeerCreate = 0x06001,
+  kWmiCmdPeerDelete = 0x06002, kWmiCmdPeerFlushTids = 0x06003, kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005,
+  kWmiCmdMgmtTxSend = 0x07008, kWmiCmdStaPowersaveMode = 0x09001,
 };
 enum WmiStaEvent : uint32_t {
   kWmiEvtVdevStartResp = 0x05001, kWmiEvtVdevStopped = 0x05002, kWmiEvtVdevInstallKeyComplete = 0x05003,
@@ -803,7 +805,7 @@ enum WmiStaTag : uint32_t {
   kWmiTagVdevStartRespEvent = 0x028, kWmiTagVdevStoppedEvent = 0x029, kWmiTagPeerStaKickoutEvent = 0x02b,
   kWmiTagScanChanListCmd = 0x04f, kWmiTagVdevStartCmd = 0x058, kWmiTagVdevUpCmd = 0x05c, kWmiTagVdevStopCmd = 0x05d,
   kWmiTagVdevInstallKeyCompleteEvent = 0x02a, kWmiTagVdevDownCmd = 0x05e, kWmiTagVdevSetParamCmd = 0x05f,
-  kWmiTagVdevInstallKeyCmd = 0x060, kWmiTagPeerCreateCmd = 0x061, kWmiTagPeerDeleteCmd = 0x062,
+  kWmiTagVdevInstallKeyCmd = 0x060, kWmiTagPeerCreateCmd = 0x061, kWmiTagPeerDeleteCmd = 0x062, kWmiTagPeerFlushTidsCmd = 0x063,
   kWmiTagPeerSetParamCmd = 0x064, kWmiTagPeerAssocCmd = 0x065, kWmiTagVhtRateSet = 0x066, kWmiTagStaPowersaveModeCmd = 0x06c,
   kWmiTagMgmtTxSendCmd = 0x1a6, kWmiTagMgmtTxComplEvent = 0x1a7, kWmiTagPeerAssocConfEvent = 0x1b2,
   kWmiTagPeerDeleteRespEvent = 0x1c3, kWmiTagRegRule = 0x260, kWmiTagRegChanListCcEvent = 0x261, kWmiTagRegRuleExt = 0x3a9,
@@ -863,7 +865,9 @@ constexpr uint16_t kDot11HtCapLdpc = 0x0001, kDot11HtCap40 = 0x0002, kDot11HtCap
                    kDot11HtCapSmPsStatic = 0x0000, kDot11HtCapSmPsDynamic = 0x0004, kDot11HtCapSgi20 = 0x0020,
                    kDot11HtCapSgi40 = 0x0040, kDot11HtCapTxStbc = 0x0080, kDot11HtCapRxStbcMask = 0x0300;
 constexpr uint32_t kDot11HtCapRxStbcShift = 8;
-constexpr uint32_t kDot11VhtCapRxLdpc = 0x10, kDot11VhtCapSgi80 = 0x20, kDot11VhtCapTxStbc = 0x80, kDot11VhtCapRxStbc1 = 0x100,
+constexpr uint32_t kDot11VhtCapMaxMpduMask = 0x3u, kDot11VhtCapMaxMpdu11454 = 0x2u,
+                   kDot11VhtCapRxLdpc = 0x10, kDot11VhtCapSgi80 = 0x20, kDot11VhtCapTxStbc = 0x80,
+                   kDot11VhtCapRxStbc1 = 0x100, kDot11VhtCapRxStbcMask = 7u << 8,
                    kDot11VhtCapAmpduShift = 23, kDot11VhtCapAmpduMask = 7u << 23;
 // The channels level 7 may put in that list, as centre frequencies: the 2.4 GHz band's 13 and the 5 GHz band's 25 (36-64,
 // 100-144, 149-165); the regulatory event's rules decide which go out and which are passive or radar channels.
@@ -889,8 +893,10 @@ constexpr uint32_t kWmiVdevStartOk = 0;
 // device alone. The start's answer (WMI_VDEV_START_RESP) is twelve words: the device (0), the requestor (1), what it answers
 // (2: 0 a start, 1 a restart), the status (3: 0 taken), the chain mask (4) and the stream mode (5).
 constexpr uint32_t kWmiVdevUpWords = 8, kWmiVdevStartRespWords = 6;
-// A device parameter (WMI_VDEV_SET_PARAM): device, parameter, value. The one this level sets is the stream count.
-constexpr uint32_t kWmiVdevParamNss = 0x22, kWmiVdevParamSetHeMuMode = 0x8002;
+// A device parameter (WMI_VDEV_SET_PARAM): device, parameter, value.
+constexpr uint32_t kWmiVdevParamBmissCountMax = 0x11, kWmiVdevParamBmissFirstBcnt = 0x12, kWmiVdevParamBmissFinalBcnt = 0x13,
+                   kWmiVdevParamNss = 0x22, kWmiVdevParamDropUnencry = 0x2f, kWmiVdevParamSetHeMuMode = 0x8002;
+constexpr uint32_t kWmiPeerFlushTidsWords = 4;
 // The station's power save (WMI_STA_POWERSAVE_MODE): device, mode (0 off). Off at this level: the radio stays awake.
 constexpr uint32_t kWmiStaPsOff = 0, kWmiStaPsOn = 1;
 // A peer (WMI_PEER_CREATE): device, the peer's address (two words), its type (0 default); then an array holding one
@@ -926,20 +932,28 @@ constexpr uint32_t kAssocListenInterval = 5;      // beacons, as this firmware's
 // copied into the command too, and "transmit parameters valid" (0). Then those first bytes (at most 64) as a byte array. The
 // firmware reads the whole frame from the bus address: it must be in the 32-bit window.
 constexpr uint32_t kWmiMgmtTxWords = 8, kWmiMgmtTxInlineMax = 64;
-constexpr uint32_t kWmiMgmtTxStatusOk = 0;        // the completion's status: 0 acknowledged, anything else not
+constexpr uint32_t kWmiMgmtTxStatusOk = 0;        // WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK: acknowledged
+constexpr uint32_t kWmiMgmtTxStatusDiscard = 1;   // WMI_MGMT_TX_COMP_TYPE_DISCARD: transient firmware drop (e.g. MCC channel switch)
+constexpr uint32_t kWmiMgmtTxStatusNoAck = 3;     // WMI_MGMT_TX_COMP_TYPE_COMPLETE_NO_ACK: peer did not ACK (off-channel)
 // 802.11 frames of the association (the frame control's first byte, type management, and the fields each body begins with).
 constexpr uint8_t kDot11AssocRequest = 0x00, kDot11AssocResponse = 0x10, kDot11Disassoc = 0xa0, kDot11Auth = 0xb0,
                   kDot11Deauth = 0xc0;
 constexpr uint32_t kDot11AuthOpen = 0, kDot11AuthBodyBytes = 6, kDot11AssocRespFixedBytes = 6;
 constexpr uint16_t kDot11CapEss = 0x0001, kDot11CapPrivacy = 0x0010, kDot11CapShortPreamble = 0x0020,
                    kDot11CapShortSlot = 0x0400;
-constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50;
+constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50,
+                   kDot11ElementRsnxe = 244;
+constexpr uint8_t kRsnxeSaeH2e = 0x20;
 constexpr uint16_t kDot11ReasonLeaving = 3;
 // RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
 // capability bits 6 (management frame protection required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
-constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnAkmPsk = 2, kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
+constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnAkm8021x = 1, kRsnAkmPsk = 2, kRsnAkm8021xSha256 = 5,
+                  kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
+constexpr uint8_t kRsnMgmtCipherBipCmac128 = 6;
 constexpr uint16_t kRsnCapMfpRequired = 1u << 6, kRsnCapMfpCapable = 1u << 7;
+constexpr uint32_t kCcmpHdrBytes = 8, kCcmpMicBytes = 8;
+constexpr uint8_t kCcmpExtIv = 0x20;
 // How long level 7 waits, by default (sm8750-wifi-assoc's bits change none of them).
 constexpr uint32_t kAssocProfileWaitMs = 600000;  // for the join profile (machdep.sm8750_wifi_join), after level 6's scan
 constexpr uint32_t kAssocFrameWaitMs = 500, kAssocFrameTries = 3;   // an authentication or association answer, and retries
@@ -1033,7 +1047,7 @@ constexpr uint32_t kStaListenInterval = kAssocListenInterval;   // what the asso
 //   WBM2SW3 (released receive buffers: the receive error ring of this chip's host; WBM2SW1 is never programmed, as that host does)
 //   REO2SW1 (received MSDUs, reordered), REO2SW0 (the reorder unit's exceptions, fragments and BARs), 8-word entries
 //   WBM idle link (host -> WBM: the link descriptors REO and the receive DMA build their lists from), 2-word entries
-//   SW2WBM0 (host -> WBM: returns owned REO exception MSDU link descriptors to the idle list), 8-word entries
+//   SW2WBM0 (host -> WBM: returns owned REO exception / RXDMA error MSDU link descriptors to the idle list), 8-word entries
 //   Linux ath12k: wifi7/hal_wcn7850.c:205, hal_qcc2072.c:40, wifi7/hal.h:39 (wbm_sw_release_ring_base_lsb = 0x37c),
 //   hal.h:986-990,1013-1017,1266-1267, wifi7/hal_rx.c:535-546.
 constexpr uint32_t kDpTcl1R0 = kUnitTcl + 0x918, kDpTcl1R2 = kUnitTcl + 0x2000;
@@ -1071,6 +1085,9 @@ constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | 
 constexpr uint32_t kDpRbmSw0 = 5, kDpRbmSw1 = 6, kDpRbmIdleDescDev0 = 1;
 constexpr uint32_t kDpTclBankShift = 2, kDpTclCmdNumShift = 16, kDpTclVdevShift = 24, kDpTclTidShift = 4, kDpTclPmacShift = 9;
 constexpr uint32_t kDpTclTidOverwrite = 1u << 0, kDpTclToFw = 1u << 21, kDpTclCacheSetShift = 20;
+// TCL data command info2 checksum insertion enables (ath12k/wifi7/hal_desc.h:1097-1101, dp_tx.c:245-249).
+constexpr uint32_t kDpTclCksumIp4 = 1u << 16, kDpTclCksumUdp4 = 1u << 17, kDpTclCksumUdp6 = 1u << 18,
+                   kDpTclCksumTcp4 = 1u << 19, kDpTclCksumTcp6 = 1u << 20;
 constexpr uint32_t kDpTclMetaVdevType = 1, kDpTclMetaVdevShift = 3, kDpTclMetaPdevShift = 11;
 // A WBM release entry (8 words, no cookie conversion): the buffer address info (the cookie in 31:12 of word 1, the manager in
 // 11:8), info0 the release source (2:0: 0 TQM, 1 receive DMA, 2 REO, 3 firmware, 4 software), the descriptor type (8:6), the
@@ -1082,6 +1099,16 @@ constexpr uint32_t kDpRelSrcMask = 0x7, kDpRelSrcTqm = 0, kDpRelSrcRxdma = 1, kD
 constexpr uint32_t kDpRelBmActShift = 3, kDpRelBmActPutInIdle = 0;
 constexpr uint32_t kDpRelDescTypeShift = 6, kDpRelDescTypeMsduLink = 1;
 constexpr uint32_t kDpTqmReasonShift = 13, kDpTqmReasonMask = 0xf;
+// A REO entrance ring descriptor (HTT_RXDMA_NON_MONITOR_DEST, 8 words, ath12k wifi7/hal_desc.h hal_reo_entrance_ring):
+// buf_addr_info (words 0-1), rx_mpdu_info (words 2-3), queue_addr_lo (word 4), info0 (word 5), info1 (word 6:
+// rxdma_push_reason 1:0, rxdma_error_code 6:2), info2 (word 7).
+constexpr uint32_t kDpEntrInfo1At = 24, kDpEntrRxdmaPushMask = 0x3u, kDpEntrRxdmaErrShift = 2,
+                   kDpEntrRxdmaErrMask = 0x1fu;
+constexpr uint32_t kDpEntrPushErrDetected = 0, kDpEntrPushRouting = 1, kDpEntrPushRxFlush = 2;
+// Fatal HAL_REO_ENTR_RING_RXDMA_ECODE_* bits (ath12k hal.h): overflow(0), mpdu_len(1), fcs(2), msdu_len(6),
+// msdu_limit(7), wifi_parse(8), amsdu_parse(9), flush_request(13).
+constexpr uint32_t kDpRxdmaFatalErrMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 7) | (1u << 8) |
+                                          (1u << 9) | (1u << 13);
 // Cookie conversion (the hardware turning a cookie into a host address through tables in the chip's memory): this host does
 // not set it up, so the release and destination entries keep the address and cookie the host wrote. Its two enables are read
 // back for the log only: REO1_SW_COOKIE_CFG1 (REO + 0x70: enable 19, global enable 20) and WBM_SW_COOKIE_CONVERT_CFG (WBM +
@@ -1095,19 +1122,37 @@ constexpr uint32_t kDpMsduFirst = 1u << 0, kDpMsduLast = 1u << 1, kDpMsduContinu
 constexpr uint32_t kDpMsduLenShift = 3, kDpMsduLenMask = 0x3fff;
 constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoErrShift = 3;
 // The receive buffer: QCC2072's descriptor (392 bytes) and then the frame at 392 + the L3 padding. In it: msdu_end's tag at 0
-// and its fields from 4 — info5 (16 bits at 46: L3 padding 11:10, first MSDU 12, last MSDU 13), info10 (at 76: the MSDU length
-// 13:0), info11 (at 80: the decapsulation 9:8: 0 raw, 1 native Wi-Fi, 2 Ethernet II, 3 802.3), info13 (at 124: multicast or
-// broadcast 2, null data 7, A-MSDU error 12, overflow 16, MSDU length error 17, MPDU length error 27, TKIP MIC 28, decryption
-// 29, FCS 31),
+// and its fields from 4 — info5 (16 bits at 46: L3 padding 11:10, first MSDU 12, last MSDU 13), info7 (16 bits at 64: A-MSDU
+// parser error 15), info10 (at 76: the MSDU length 13:0), info11 (at 80: the decapsulation 9:8: 0 raw, 1 native Wi-Fi, 2
+// Ethernet II, 3 802.3), info13 (at 124: multicast or broadcast 2, null data 7, A-MSDU error 12, overflow 16, MSDU length error
+// 17, A-MSDU address mismatch 22, MPDU length error 27, TKIP MIC 28, decryption 29, FCS 31),
 // info14 (at 128: the decryption status 12:10, MSDU done 31); mpdu_start's tag at 140, its info2 at 148 (the TID 18:15), info4
-// at 176, the software peer at 186; the 802.11 header's TLV at 264.
-constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80, kRxDescInfo13 = 124,
-                   kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescPeerId = 186;
+// at 176, the software peer at 186, info6 at 196 (A-MSDU present 30); the 802.11 header's TLV at 264.
+// Offsets and bits match Linux ath12k/wifi7/hal_rx_desc.h (hal_rx_desc_qcc2072:103,709,775).
+constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo7 = 64, kRxDescInfo10 = 76, kRxDescInfo11 = 80,
+                   kRxDescPeerMeta = 88, kRxDescPpduTsHi = 100, kRxDescPpduTsLo = 108, kRxDescInfo13 = 124,
+                   kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescMpduInfo4 = 176, kRxDescPeerId = 186,
+                   kRxDescMpduInfo6 = 196, kRxDescMpduFctrl = 200, kRxDescMpduAddr1 = 204, kRxDescMpduAddr2 = 210,
+                   kRxDescMpduAddr3 = 216;
 constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 140, kRxDescPktHdr = 264;
+constexpr uint32_t kRxDescInfo5ToDs = 1u << 2, kRxDescInfo5FromDs = 1u << 14;
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
+constexpr uint32_t kRxDescAmsduParserErr = 1u << 15, kRxDescMpduAmsduPresent = 1u << 30;
+constexpr uint32_t kRxMpduFctrlValid = 1u << 0, kRxMpduAddr1Valid = 1u << 2, kRxMpduAddr2Valid = 1u << 3,
+                   kRxMpduAddr3Valid = 1u << 4, kRxMpduFromDs = 1u << 16, kRxMpduToDs = 1u << 17,
+                   kRxMpduEncrypted = 1u << 18;
+constexpr uint32_t kRxMpduCoreAddrValid = kRxMpduFctrlValid | kRxMpduAddr1Valid | kRxMpduAddr2Valid | kRxMpduAddr3Valid;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;
-constexpr uint32_t kRxDescMcbc = 1u << 2, kRxDescNullData = 1u << 7;
-constexpr uint32_t kRxDescErrors = (1u << 31) | (1u << 29) | (1u << 28) | (1u << 27) | (1u << 17) | (1u << 16) | (1u << 12);
+// QCC2072 msdu_end info11/info13 checksum classification and failure bits (ath12k/wifi7/hal_rx_desc.h:731-741,771-772,
+// hal_qcc2072.c:349-359).
+constexpr uint32_t kRxDescIpv4 = 1u << 10, kRxDescIpv6 = 1u << 11, kRxDescTcp = 1u << 12, kRxDescUdp = 1u << 13,
+                   kRxDescIpFrag = 1u << 14, kRxDescIpFixedHdrValid = 1u << 19, kRxDescIpExtnHdrValid = 1u << 20,
+                   kRxDescTcpUdpHdrValid = 1u << 21;
+constexpr uint32_t kRxDescTcpUdpCksumFail = 1u << 18, kRxDescIpCksumFail = 1u << 19;
+constexpr uint32_t kRxDescMcbc = 1u << 2, kRxDescNullData = 1u << 7, kRxDescAmsduErr = 1u << 12,
+                   kRxDescAmsduAddrMismatch = 1u << 22;
+constexpr uint32_t kRxDescErrors = (1u << 31) | (1u << 29) | (1u << 28) | (1u << 27) | kRxDescAmsduAddrMismatch |
+                                   (1u << 17) | (1u << 16) | kRxDescAmsduErr;
 constexpr uint32_t kRxDescMsduDone = 1u << 31, kRxDescTidShift = 15, kRxDescTidMask = 0xf;
 constexpr uint32_t kRxDecapRaw = 0, kRxDecapNativeWifi = 1, kRxDecapEthernet = 2, kRxDecap8023 = 3;
 // The receive DMA's ring selection (HTT_H2T 0x0c, 18 words), as this chip's host sends it for each radio buffer ring: word 0
@@ -1119,7 +1164,11 @@ constexpr uint32_t kRxDecapRaw = 0, kRxDecapNativeWifi = 1, kRxDecapEthernet = 2
 constexpr uint32_t kHttRxSelectionWords = 18;
 constexpr uint32_t kHttRxSelOffsetValid = 1u << 26, kHttRxSelRxMon = 1u << 28;
 constexpr uint32_t kHttRxSelCtrlBar = 1u << 24;
-constexpr uint32_t kHttRxSelDataMcast = 1u << 18, kHttRxSelDataUcast = 1u << 21, kHttRxSelDataNull = 1u << 24;
+constexpr uint32_t kHttRxSelDataMcast = 1u << 18, kHttRxSelDataMdMcast = 1u << 19, kHttRxSelDataMoMcast = 1u << 20;
+constexpr uint32_t kHttRxSelDataUcast = 1u << 21, kHttRxSelDataMdUcast = 1u << 22, kHttRxSelDataMoUcast = 1u << 23;
+constexpr uint32_t kHttRxSelDataNull = 1u << 24;
+constexpr uint32_t kHttRxSelDataAwdl =
+    kHttRxSelDataMdMcast | kHttRxSelDataMoMcast | kHttRxSelDataMdUcast | kHttRxSelDataMoUcast;
 constexpr uint32_t kHttRxSelTlvs = (1u << 0) | (1u << 2) | (1u << 3);
 // The 802.1X frames (EAPOL) of the four-way handshake: Ethernet type 0x888e.
 constexpr uint16_t kEtherTypeEapol = 0x888e;

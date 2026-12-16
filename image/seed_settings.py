@@ -26,13 +26,8 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# System-domain jobs with no hardware or network behind them on this tablet; Spotlight and cryptexd stay on.
-DESKTOP_DISABLED = (
-    'com.apple.watchdogd', 'com.apple.PerfPowerServices', 'com.apple.PerfPowerServicesExtended',
-    'com.apple.AppSSODaemon',
-    'com.apple.msrpc.wkssvc', 'com.apple.msrpc.netlogon', 'com.apple.msrpc.srvsvc',
-    'com.apple.msrpc.echosvc', 'com.apple.msrpc.lsarpc', 'com.apple.msrpc.mdssvc',
-)
+# System-domain jobs with no hardware or network behind them on this tablet (the image applies the same list at every boot).
+DESKTOP_DISABLED = tuple(Path(__file__).with_name('disabled-jobs').read_text().split())
 
 
 # With Setup Assistant skipped, the recipe's language goes where the assistant writes it: AppleLanguages and
@@ -83,11 +78,10 @@ def input_sources(language):
             'AppleCurrentKeyboardLayoutInputSourceID': 'com.apple.keylayout.ABC'}
 
 
-def launchd_overrides(settings, previous):
+def launchd_overrides(previous):
     original = plistlib.loads(previous) if previous is not None else {}
     disabled = original.copy()
-    if settings.get('auto_login'):
-        disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
+    disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
     if disabled == original:
         return previous
     return plistlib.dumps(disabled, fmt=plistlib.FMT_BINARY)
@@ -101,7 +95,7 @@ def files(settings, originals):
         return path, plistlib.dumps(values, fmt=plistlib.FMT_BINARY), mode, uid, gid
 
     previous = originals.get(DISABLED)
-    disabled = launchd_overrides(settings, previous)
+    disabled = launchd_overrides(previous)
     if disabled != previous:
         yield DISABLED, disabled, 0o644, 0, 0
     if skips_setup(settings):
@@ -141,8 +135,8 @@ def files(settings, originals):
     verifier = hashlib.pbkdf2_hmac('sha512', password, salt, rounds, 128)
     shadow = plistlib.dumps({'SALTED-SHA512-PBKDF2': dict(entropy=verifier, iterations=rounds, salt=salt)},
                             fmt=plistlib.FMT_BINARY)
-    # Without a Secure Enclave, a password change of a SecureToken-eligible user fails creating the SEP credential
-    # (eDSOperationFailed); DisabledTags makes the account ineligible, as on a Mac without FileVault users.
+    # DisabledTags keeps the default account on the shadow hash alone; the software SecureToken (KeyStoreStandIn aks_fv_*)
+    # serves accounts created later in System Settings.
     record = dict(name=[name], realname=[name], uid=[str(uid)], gid=['20'], home=['/' + home],
                   shell=['/bin/zsh'], generateduid=[str(uuid.uuid4()).upper()], passwd=['********'],
                   authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', ';DisabledTags;SecureToken'],

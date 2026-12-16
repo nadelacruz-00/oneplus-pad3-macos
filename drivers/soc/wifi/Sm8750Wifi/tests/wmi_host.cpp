@@ -1195,6 +1195,21 @@ static void testRadioSetup()
     CHECK(h.run(800) == kLinkDone);
     CHECK(h.link.hwModeAnswered && h.link.hwModeStatus == 1 && h.link.error == kLinkErrNone);
   }
+  {   // kLinkSendHwMode sends DBS whatever mode the firmware advertises
+    const uint32_t advertised[][2] = {{0x3u, 5u}, {0x1u, 0u}, {0u, 0u}};   // {phyMap, hwMode}
+    for (const auto &c : advertised) {
+      Host h;
+      CHECK(h.start());
+      h.begin(LinkOptions{});
+      h.firmware.sendReady();
+      for (int t = 0; t < 400 && h.link.step != kLinkReadyWait; ++t) h.turn();
+      CHECK(h.link.step == kLinkReadyWait);
+      h.link.caps.phyMap = c[0];
+      h.link.caps.hwMode = c[1];
+      CHECK(h.run(800) == kLinkDone);
+      CHECK(h.firmware.hwModeSeen && h.firmware.hwModeIndex == kWmiHwModeDbs);
+    }
+  }
   {   // an event this level knows nothing about: its identifier is kept for the log
     Host h;
     CHECK(h.start());

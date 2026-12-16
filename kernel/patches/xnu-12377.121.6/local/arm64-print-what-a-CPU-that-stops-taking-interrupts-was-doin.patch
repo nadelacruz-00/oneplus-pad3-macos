@@ -1,0 +1,537 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:49:52 +0800
+Subject: [PATCH] arm64: print what a CPU that stops taking interrupts was
+ doing
+
+About one boot in eight a CPU does not park for a system sleep ("CPUs 0x8 did not park within 1 s") and then takes no
+interrupt for the rest of the boot: the next reboot panics on it in DebuggerXCallEnter, and on the installed system the
+boot guard resets the tablet ("a CPU stopped taking interrupts"). Neither path said what that CPU was doing, so the cause
+could not be told apart: a wakeup lost in an idle state, a thread that masked interrupts or stalls on a load, or a park
+thread that was never scheduled.
+
+When a CPU does not park, does not stop taking interrupts at the freeze, or does not leave the park after an abort or a
+wake, and when the guard finds a CPU quiet, the observing CPU prints "sm8750-stuck:" lines for it from memory alone: its
+last idle entry and exit (state, power_state, PSCI answer, recorded in sm8750_idle_do), PSCI AFFINITY_INFO, pending
+cpu_signal bits and AST, the decrementer deadline, its interrupt counts and when it last entered and left an interrupt
+(recorded in sleh_irq), the interrupted PC if it is inside one, whether a nop IPI raised its interrupt count within 20 ms,
+the processor state, the running thread (tid, name, process, state, priority, preemption count) and the park thread with
+the phase it reached. sm8750_stuck_policy.h turns these into the verdict the first line carries: answers, in-idle, in-irq
+or in-thread.
+
+The guard's resets also keep the console from before their last tick in the panic area, as a panic's reset does, since
+the boot chain rewrites the pstore ring and machdep.sm8750_last_console was empty after them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 44d6dcf..106977c 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1478,6 +1478,18 @@ erhai_panic_console_save(void)
+ 	__builtin_arm_dsb(0xf);
+ }
+ 
++/* A reset of the boot guard's own: the console from MARK on, as a panic's reset keeps it, for the next boot's
++ * machdep.sm8750_last_console (the boot chain rewrites the pstore ring). */
++static void
++erhai_reset_console_keep(uint64_t mark)
++{
++	if (os_atomic_load(&erhai_panic_written, relaxed)) {
++		return;   /* a panic's console is kept instead */
++	}
++	erhai_panic_console_mark = mark;
++	erhai_panic_console_save();
++}
++
+ const char *
+ erhai_panic_console(uint32_t *len)
+ {
+@@ -1977,11 +1989,13 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
+ 		sm8750_guard_max_gap_ns = now - sm8750_guard_last_ns;
+ 	}
+ 	sm8750_guard_last_ns = now;
++	const uint64_t mark = console_pstore_mark();
+ 	if (sm8750_reboot_ns != 0 && !sm8750_guard_silent && now - sm8750_reboot_ns > (uint64_t)sm8750_reboot_grace_s * NSEC_PER_SEC) {
+ 		sm8750_guard_silent = true;
+ 		printf("erhai-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
+ 		    (now - sm8750_reboot_ns) / NSEC_PER_SEC, sm8750_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
+ 		erhai_reset_cause_set(ERHAI_RESET_GUARD_HALT);
++		erhai_reset_console_keep(mark);
+ 		delay(200000);
+ 		(void)sm8750_psci_call(sm8750_reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
+ 		return;   /* still here: the watchdog bites within 32 s */
+@@ -1993,7 +2007,13 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
+ 			sm8750_guard_silent = true;
+ 			printf("erhai-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
+ 			    "into %s\n", stuck, SM8750_GUARD_QUIET_TICKS, into);
++			uint32_t quiet = 0;
++			for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++				quiet |= sm8750_guard_quiet[cpu] >= SM8750_GUARD_QUIET_TICKS ? 1u << cpu : 0;
++			}
++			sm8750_stuck_dump("erhai-boot-guard", quiet, false);
+ 			erhai_reset_cause_set(ERHAI_RESET_GUARD_CPU);
++			erhai_reset_console_keep(mark);
+ 			delay(200000);
+ 			sm8750_psci_reset();
+ 			return;   /* still here: no more pings, the watchdog bites within 32 s */
+@@ -2012,6 +2032,7 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
+ 		    sm8750_guard_exec_name, into);
+ 		sm8750_guard_log();
+ 		erhai_reset_cause_set(ERHAI_RESET_GUARD);
++		erhai_reset_console_keep(mark);
+ 		delay(200000);
+ 		sm8750_psci_reset();
+ 		return;   /* still here: no more pings, the watchdog bites within 32 s */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e6d92fd..e92cb6c 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -30,6 +30,7 @@
+ #include <arm/caches_internal.h>
+ #include <arm/cpu_data.h>
+ #include <arm/cpu_data_internal.h>
++#include <arm64/sm8750_pm.h>
+ #include <arm/misc_protos.h>
+ #include <arm/thread.h>
+ #include <arm/rtclock.h>
+@@ -3236,6 +3237,7 @@ sleh_irq(arm_saved_state_t *state)
+ #endif
+ 
+ 
++	sm8750_irq_crumb_in(cdp->cpu_number);
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 	boot_progress_irq(get_saved_state_pc(state), get_saved_state_cpsr(state), get_saved_state_sp(state));
+ 
+@@ -3248,6 +3250,7 @@ sleh_irq(arm_saved_state_t *state)
+ 	    cdp->interrupt_nub,
+ 	    cdp->interrupt_source);
+ #endif
++	sm8750_irq_crumb_out(cdp->cpu_number);
+ 
+ 	entropy_collect();
+ 
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 528d2d7..8e9d4be 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -78,6 +78,8 @@ _Static_assert(SM8750_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
+ 
+ static bool sm8750_sdam2_ready;
+ 
++struct sm8750_irq_crumb sm8750_irq_crumbs[MAX_CPUS];
++
+ static bool
+ sm8750_sdam2_ensure_ready(void)
+ {
+@@ -155,6 +157,10 @@ struct sm8750_idle_cpu {
+ 	uint64_t pd_t0;
+ 	uint64_t icc_pmr, icc_bpr1, icc_ctlr, icc_igrpen1, icc_sre;
+ 	bool     ready;
++	/* the last idle entry and exit (counter ticks) and the PSCI answer, for sm8750_stuck_dump on another CPU */
++	volatile uint64_t crumb_in, crumb_out;
++	volatile uint32_t crumb_param;
++	volatile int32_t crumb_level, crumb_ret;
+ } __attribute__((aligned(128)));
+ 
+ static struct sm8750_idle_cpu sm8750_idle[MAX_CPUS];
+@@ -1140,6 +1146,15 @@ sm8750_idle_pick(struct sm8750_idle_cpu *pc, int cpu, int max, uint64_t now, uin
+ 	return sm8750_pm_pick_domain(&p, param);
+ }
+ 
++static inline void
++sm8750_idle_crumb(struct sm8750_idle_cpu *pc, int level, uint32_t param)
++{
++	pc->crumb_level = level;
++	pc->crumb_param = param;
++	pc->crumb_ret = 0;
++	pc->crumb_in = sm8750_counter();
++}
++
+ /*
+  * Enter LEVEL (0: WFI) with interrupts masked, POWER_STATE its param; T0 the counter when the idle period started. Returns the
+  * level that was in force. ALLOW_PD: the idle loop only (a power-down comes back through cpu_idle_exit, into the idle thread).
+@@ -1162,13 +1177,16 @@ sm8750_idle_do(cpu_data_t *cdp, struct sm8750_idle_cpu *pc, int level, uint32_t
+ 			pc->pd_pending = 1;
+ 			__builtin_arm_dsb(DSB_SY);
+ 		}
++		sm8750_idle_crumb(pc, level, param);
+ 		int64_t r = (int64_t)sm8750_pm_call(PSCI_CPU_SUSPEND64, param, sm8750_resume_pa, (uint64_t)cpu);
+ 		if (r == PSCI_E_DENIED && level >= 2) {
+ 			/* OSI: a CPU of the domain was not suspended after all; this CPU's own state instead */
+ 			pc->denied[level]++;
+ 			level = 1;
++			sm8750_idle_crumb(pc, level, pc->table[1].param);
+ 			r = (int64_t)sm8750_pm_call(PSCI_CPU_SUSPEND64, pc->table[1].param, sm8750_resume_pa, (uint64_t)cpu);
+ 		}
++		pc->crumb_ret = (int32_t)r;
+ 		pc->pd_pending = 0;
+ 		os_atomic_andnot(&sm8750_idle_mask, 1u << cpu, release);
+ 		if (r != 0) {
+@@ -1182,11 +1200,14 @@ sm8750_idle_do(cpu_data_t *cdp, struct sm8750_idle_cpu *pc, int level, uint32_t
+ 			level = 0;
+ 		}
+ 	} else {
++		sm8750_idle_crumb(pc, 0, 0);
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+ 	}
++	const uint64_t now = sm8750_counter();
++	pc->crumb_out = now;
+ 	pc->entries[level]++;
+-	pc->ticks[level] += sm8750_counter() - t0;
++	pc->ticks[level] += now - t0;
+ 	return level;
+ }
+ 
+@@ -1223,9 +1244,11 @@ sm8750_cpuidle_reset_resume(cpu_data_t *cdp)
+ 	ClearIdlePop(FALSE);   /* the decrementer again: its compare value did not survive the reset */
+ 	pc->pd_pending = 0;
+ 	os_atomic_andnot(&sm8750_idle_mask, 1u << cdp->cpu_number, release);
++	const uint64_t now = sm8750_counter();
++	pc->crumb_out = now;
+ 	pc->reset_resumes++;
+ 	pc->entries[pc->pd_level]++;
+-	pc->ticks[pc->pd_level] += sm8750_counter() - pc->pd_t0;
++	pc->ticks[pc->pd_level] += now - pc->pd_t0;
+ }
+ 
+ /* ---- latency holds ---- */
+@@ -1510,6 +1533,8 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, sm8750_cpuidle_init);
+ #include <arm/cpu_internal.h>
+ #include <arm/commpage/commpage.h>
+ #include <arm64/sm8750_guard_policy.h>
++#include <mach/resource_monitors.h>   /* MAXCOMLEN */
++#include <arm64/sm8750_stuck_policy.h>
+ 
+ #define ICC_IAR1_EL1            "S3_0_C12_C12_0"
+ #define ICC_EOIR1_EL1           "S3_0_C12_C12_1"
+@@ -1587,6 +1612,10 @@ static volatile uint32_t sm8750_park_release;
+ static volatile uint32_t sm8750_park_frozen;
+ static int sm8750_park_level;
+ static uint64_t sm8750_park_windows[MAX_CPUS], sm8750_park_swallowed[MAX_CPUS];
++/* Where each park thread is (sm8750_stuck_dump) and the generation it last took */
++enum { SM8750_PARK_NONE, SM8750_PARK_WAITING, SM8750_PARK_WOKEN, SM8750_PARK_PARKED, SM8750_PARK_LEAVING };
++static volatile uint8_t sm8750_park_phase[MAX_CPUS];
++static volatile uint32_t sm8750_park_seen[MAX_CPUS];
+ 
+ static uint32_t sm8750_sleep_count, sm8750_sleep_aborts, sm8750_sleep_last_irq = 1023;
+ static int sm8750_sleep_last_reason;
+@@ -2169,6 +2198,7 @@ sm8750_park_here(int cpu)
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | CNTV_CTL_EL0_IMASKED);   /* this CPU's timer cannot wake it */
+ 	__builtin_arm_isb(ISB_SY);
+ 	os_atomic_or(&sm8750_parked, 1u << cpu, release);
++	sm8750_park_phase[cpu] = SM8750_PARK_PARKED;
+ 	for (;;) {
+ 		if (sm8750_park_release) {
+ 			break;
+@@ -2197,6 +2227,7 @@ sm8750_park_here(int cpu)
+ 			}
+ 		}
+ 	}
++	sm8750_park_phase[cpu] = SM8750_PARK_LEAVING;
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
+ 	timer_resync_deadlines();
+@@ -2220,6 +2251,7 @@ sm8750_park_main(void *arg, wait_result_t wr __unused)
+ 	thread_bind(cpu_to_processor(cpu));
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	for (;;) {
++		sm8750_park_phase[cpu] = SM8750_PARK_WAITING;
+ 		assert_wait((event_t)&sm8750_park_gen, THREAD_UNINT);
+ 		if (os_atomic_load(&sm8750_park_gen, acquire) != seen) {
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+@@ -2231,6 +2263,8 @@ sm8750_park_main(void *arg, wait_result_t wr __unused)
+ 			continue;
+ 		}
+ 		seen = gen;
++		sm8750_park_seen[cpu] = gen;
++		sm8750_park_phase[cpu] = SM8750_PARK_WOKEN;
+ 		if ((sm8750_park_want & (1u << cpu)) != 0 && cpu_number() == cpu) {
+ 			sm8750_park_here(cpu);
+ 		}
+@@ -2265,6 +2299,131 @@ sm8750_park_signal(uint32_t mask)
+ 	}
+ }
+ 
++/* ---- what a CPU that stopped answering was doing, from memory alone ---- */
++
++#define PSCI_AFFINITY_INFO64    0xC4000004ULL
++
++extern const char *proc_name_address(void *p);
++
++static const char *const sm8750_park_phase_names[] = { "none", "waiting", "woken", "parked", "leaving" };
++static const char *const sm8750_processor_state_names[PROCESSOR_STATE_LEN] = {
++	"off-line", "?", "start", "pending-off-line", "idle", "dispatching", "running",
++};
++
++/* mach_absolute_time() THEN as microseconds before NOW, negative when it is ahead. */
++static long long
++sm8750_abs_us(uint64_t now, uint64_t then)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(then <= now ? now - then : then - now, &ns);
++	return then <= now ? (long long)(ns / NSEC_PER_USEC) : -(long long)(ns / NSEC_PER_USEC);
++}
++
++static void
++sm8750_stuck_thread(int cpu, const char *what, thread_t t, uint64_t now_abs)
++{
++	if (t == THREAD_NULL || !ml_validate_nofault((vm_offset_t)t, sizeof(*t))) {
++		printf("sm8750-stuck: cpu%d %s %p unreadable\n", cpu, what, t);
++		return;
++	}
++	char name[MAXTHREADNAMESIZE] = "";
++	thread_get_thread_name(t, name);
++	char comm[MAXCOMLEN + 1] = "?";
++	int pid = -1;
++	task_t task = get_threadtask(t);
++	if (task != TASK_NULL && ml_validate_nofault((vm_offset_t)task, sizeof(*task))) {
++		pid = task_pid(task);
++		void *proc = get_bsdtask_info(task);
++		if (proc != NULL && ml_nofault_copy((vm_offset_t)proc_name_address(proc), (vm_offset_t)comm, MAXCOMLEN) != MAXCOMLEN) {
++			strlcpy(comm, "?", sizeof(comm));
++		}
++		comm[MAXCOMLEN] = '\0';
++	}
++	processor_t runq = os_atomic_load(&t->__runq.runq, relaxed), bound = t->bound_processor, last = t->last_processor;
++	printf("sm8750-stuck: cpu%d %s tid=%llu name=%.32s proc=%s pid=%d state=%#x pri=%d preempt=%u bound=%d runq=%d last=%d "
++	    "made-runnable=%lldus on-park-gen=%d\n", cpu, what, thread_tid(t), name, comm, pid, t->state, t->sched_pri,
++	    t->machine.preemption_count, bound != PROCESSOR_NULL ? bound->cpu_id : -1, runq != PROCESSOR_NULL ? runq->cpu_id : -1,
++	    last != PROCESSOR_NULL ? last->cpu_id : -1, t->last_made_runnable_time ? sm8750_abs_us(now_abs, t->last_made_runnable_time) : -1,
++	    t->wait_event == CAST_EVENT64_T(&sm8750_park_gen));
++}
++
++void
++sm8750_stuck_dump(const char *who, uint32_t mask, bool poke)
++{
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	uint32_t irq0[MAX_CPUS] = { 0 };
++	kern_return_t poked[MAX_CPUS] = { 0 };
++	if (poke) {
++		for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++			cpu_data_t *cdp = (mask & (1u << cpu)) ? cpu_datap(cpu) : NULL;
++			if (cdp != NULL) {
++				irq0[cpu] = (uint32_t)os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed);
++				poked[cpu] = cpu_signal(cdp, SIGPnop, NULL, NULL);
++			}
++		}
++		/* 4 times the slowest exit: ss3's exit-latency-us 4400 (Linux sm8750.dtsi domain-idle-states) */
++		delay(20000);
++	}
++	const uint64_t now = sm8750_counter(), now_abs = mach_absolute_time();
++	uint64_t up_ns = 0;
++	absolutetime_to_nanoseconds(now_abs, &up_ns);
++	printf("sm8750-stuck: %s: CPUs %#x, seen from cpu%d at %llu ms: idle mask %#x, parked %#x, frozen %#x, park generation %u\n",
++	    who, mask, cpu_number(), up_ns / NSEC_PER_MSEC, os_atomic_load(&sm8750_idle_mask, relaxed),
++	    os_atomic_load(&sm8750_parked, relaxed), os_atomic_load(&sm8750_frozen_ack, relaxed),
++	    os_atomic_load(&sm8750_park_gen, relaxed));
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *cdp = (mask & (1u << cpu)) ? cpu_datap(cpu) : NULL;
++		if (cdp == NULL) {
++			continue;
++		}
++		const struct sm8750_idle_cpu *pc = &sm8750_idle[cpu];
++		const uint32_t irqs = (uint32_t)os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed);
++		const arm_saved_state_t *st = (const arm_saved_state_t *)cdp->cpu_int_state;
++		const struct sm8750_stuck_view v = {
++			.idle_in = pc->crumb_in, .idle_out = pc->crumb_out,
++			.irq_in = sm8750_irq_crumbs[cpu].in, .irq_out = sm8750_irq_crumbs[cpu].out,
++			.in_irq = st != NULL, .poked = poke && poked[cpu] == KERN_SUCCESS, .poke_irqs = irqs - irq0[cpu],
++		};
++		const int level = pc->crumb_level;
++		const int32_t affinity = (int32_t)sm8750_pm_call(PSCI_AFFINITY_INFO64, cdp->cpu_phys_id, 0, 0);
++		printf("sm8750-stuck: cpu%d verdict=%s idle=%s param=%#x entered=%lldus left=%lldus psci=%d affinity=%d signal=%#x ast=%#x "
++		    "pop=%lldus\n", cpu, sm8750_stuck_verdict_name(sm8750_stuck_verdict(&v)),
++		    v.idle_in == 0 ? "never" : sm8750_idle_e[level >= 0 && level < SM8750_IDLE_LEVELS ? level : 0].name, pc->crumb_param,
++		    sm8750_stuck_ago_us(now, v.idle_in, frq), v.idle_out >= v.idle_in ? sm8750_stuck_ago_us(now, v.idle_out, frq) : -1,
++		    pc->crumb_ret, affinity, cdp->cpu_signal, cdp->cpu_pending_ast,
++		    cdp->rtcPop == EndOfAllTime ? -1 : sm8750_abs_us(now_abs, cdp->rtcPop));
++
++		char poke_text[32] = "-";
++		if (v.poked) {
++			(void)snprintf(poke_text, sizeof(poke_text), "+%u/20ms", v.poke_irqs);
++		} else if (poke) {
++			(void)snprintf(poke_text, sizeof(poke_text), "refused(%d)", poked[cpu]);
++		}
++		printf("sm8750-stuck: cpu%d irq=%u ipi=%llu timer=%llu poke=%s irq-entered=%lldus irq-left=%lldus in-irq=%#llx/%#llx/%#x\n",
++		    cpu, irqs, cdp->cpu_stat.ipi_cnt, cdp->cpu_stat.timer_cnt, poke_text, sm8750_stuck_ago_us(now, v.irq_in, frq),
++		    v.irq_out >= v.irq_in ? sm8750_stuck_ago_us(now, v.irq_out, frq) : -1,
++		    st != NULL ? (unsigned long long)VM_KERNEL_UNSLIDE(get_saved_state_pc(st)) : 0ULL,
++		    st != NULL ? (unsigned long long)VM_KERNEL_UNSLIDE(get_saved_state_lr(st)) : 0ULL,
++		    st != NULL ? get_saved_state_cpsr(st) : 0u);
++
++		processor_t proc = cpu_to_processor(cpu);
++		if (proc != PROCESSOR_NULL) {
++			printf("sm8750-stuck: cpu%d processor=%s running-since=%lldus idle-thread=%d\n", cpu,
++			    (unsigned)proc->state < PROCESSOR_STATE_LEN ? sm8750_processor_state_names[proc->state] : "?",
++			    sm8750_abs_us(now_abs, proc->last_dispatch), cdp->cpu_active_thread == proc->idle_thread);
++		}
++		sm8750_stuck_thread(cpu, "thread", cdp->cpu_active_thread, now_abs);
++		if (sm8750_park_thread[cpu] != THREAD_NULL) {
++			const uint8_t phase = sm8750_park_phase[cpu];
++			char what[40];
++			(void)snprintf(what, sizeof(what), "park phase=%s seen=%u",
++			    phase < sizeof(sm8750_park_phase_names) / sizeof(sm8750_park_phase_names[0]) ? sm8750_park_phase_names[phase] : "?",
++			    sm8750_park_seen[cpu]);
++			sm8750_stuck_thread(cpu, what, sm8750_park_thread[cpu], now_abs);
++		}
++	}
++}
++
+ /* ---- the boot CPU's loop ---- */
+ 
+ static uint32_t
+@@ -2904,6 +3063,7 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		for (int i = 0; i < 10000 && os_atomic_load(&sm8750_parked, acquire) != 0; i++) {
+ 			delay(100);
+ 		}
++		const uint32_t unreleased = os_atomic_load(&sm8750_parked, acquire);
+ 		const int why = cancelled ? SM8750_WAKE_CANCELLED : SM8750_WAKE_ABORTED;
+ 		if (cancelled) {
+ 			printf("sm8750-sleep: suspend %u cancelled during the park by %s (%s): the CPUs released, nothing suspended\n", n,
+@@ -2911,6 +3071,13 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		} else {
+ 			sm8750_sleep_aborts++;
+ 			printf("sm8750-sleep: suspend %u aborted: CPUs %#x %s\n", n, missing, abort_why);
++			if (missing != 0) {
++				sm8750_stuck_dump("sm8750-sleep", missing, true);
++			}
++		}
++		if (unreleased != 0) {
++			printf("sm8750-sleep: suspend %u: CPUs %#x did not leave the park within 1 s\n", n, unreleased);
++			sm8750_stuck_dump("sm8750-sleep", unreleased, true);
+ 		}
+ 		sm8750_sleep_last_ms = 0;
+ 		sm8750_sleep_last_reason = why;
+@@ -3010,6 +3177,7 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	printf("sm8750-sleep: suspend %u wake: SoCCP %s (TCSR %#x)\n", n, sm8750_soccp_dstate_name(soccp), soccp);
+ 	sm8750_rpmh_log_tcs_snap(n);
+ 	if (stuck != 0) {
++		sm8750_stuck_dump("sm8750-sleep", stuck, true);
+ 		panic("sm8750-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
+ 	}
+ 	sm8750_cancel_end();   /* k27 0064 */
+@@ -3192,6 +3360,11 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, sm8750_sleep_init);
+ 
+ #else /* !defined(XNU_VM_GUEST) */
+ 
++void
++sm8750_stuck_dump(const char *who __unused, uint32_t mask __unused, bool poke __unused)
++{
++}
++
+ size_t
+ sm8750_cpuidle_format(char *buf, size_t len)
+ {
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index 7532975..d21df81 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -21,6 +21,24 @@ extern bool sm8750_cpuidle_on;
+ void sm8750_cpuidle_enter(cpu_data_t *cdp);
+ /* arm_init_idle_cpu: a CPU back through the reset vector after a power-down CPU_SUSPEND (sm8750-cpuidle-pd=1). */
+ void sm8750_cpuidle_reset_resume(cpu_data_t *cdp);
++
++/* sleh_irq: when each CPU last entered and left an interrupt (counter ticks), for sm8750_stuck_dump on another CPU. */
++struct sm8750_irq_crumb {
++	volatile uint64_t in, out;
++} __attribute__((aligned(128)));
++extern struct sm8750_irq_crumb sm8750_irq_crumbs[MAX_CPUS];
++
++static inline void
++sm8750_irq_crumb_in(unsigned int cpu)
++{
++	sm8750_irq_crumbs[cpu].in = __builtin_arm_rsr64("CNTVCT_EL0");
++}
++
++static inline void
++sm8750_irq_crumb_out(unsigned int cpu)
++{
++	sm8750_irq_crumbs[cpu].out = __builtin_arm_rsr64("CNTVCT_EL0");
++}
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+ __BEGIN_DECLS
+@@ -103,6 +121,11 @@ void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
+ size_t erhai_panic_record_format(char *buf, size_t len);
+ size_t erhai_panic_area_format(char *buf, size_t len);
+ const char *erhai_panic_console(uint32_t *len);
++/*
++ * A CPU that stopped answering (sm8750-sleep's park, the boot guard's check): for each CPU in MASK, what memory says without its
++ * help, as "sm8750-stuck:" lines. POKE: each gets a nop IPI first and its interrupts are counted across 20 ms. Thread context.
++ */
++void sm8750_stuck_dump(const char *who, uint32_t mask, bool poke);
+ __END_DECLS
+ 
+ #define SM8750_WAKE_NONE         0
+diff --git a/osfmk/arm64/sm8750_stuck_policy.h b/osfmk/arm64/sm8750_stuck_policy.h
+new file mode 100644
+index 0000000..682f5e7
+--- /dev/null
++++ b/osfmk/arm64/sm8750_stuck_policy.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * What a CPU that stopped answering was doing, from what another CPU can read (osfmk/arm64/sm8750_pm.c, sm8750_stuck_dump):
++ * the verdict on its "sm8750-stuck:" lines. Plain inline C, so host tests compile the same bytes.
++ */
++#ifndef SM8750_STUCK_POLICY_H
++#define SM8750_STUCK_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* One CPU as memory shows it. Times are counter ticks, 0 for never. */
++struct sm8750_stuck_view {
++	uint64_t idle_in, idle_out;     /* its last idle entry and exit (sm8750_idle_do) */
++	uint64_t irq_in, irq_out;       /* its last interrupt's entry and exit (sleh_irq) */
++	bool in_irq;                    /* cpu_int_state is set: it is inside an interrupt */
++	bool poked;                     /* a nop IPI was sent to it */
++	uint32_t poke_irqs;             /* the interrupts it took after that IPI */
++};
++
++enum {
++	SM8750_STUCK_ANSWERS,           /* it took the IPI: it takes interrupts, so its park thread was not run */
++	SM8750_STUCK_IN_IDLE,           /* in an idle state it never left: a wakeup lost there */
++	SM8750_STUCK_IN_IRQ,            /* in an interrupt it never left */
++	SM8750_STUCK_IN_THREAD,         /* out of idle and of interrupts, taking none: its thread masked them or stalls on a load */
++};
++
++static inline int
++sm8750_stuck_verdict(const struct sm8750_stuck_view *v)
++{
++	if (v->poked && v->poke_irqs != 0) {
++		return SM8750_STUCK_ANSWERS;
++	}
++	if (v->idle_in != 0 && v->idle_out < v->idle_in) {
++		return SM8750_STUCK_IN_IDLE;
++	}
++	if (v->in_irq || (v->irq_in != 0 && v->irq_out < v->irq_in)) {
++		return SM8750_STUCK_IN_IRQ;
++	}
++	return SM8750_STUCK_IN_THREAD;
++}
++
++static inline const char *
++sm8750_stuck_verdict_name(int verdict)
++{
++	static const char *const names[] = { "answers", "in-idle", "in-irq", "in-thread" };
++	return verdict >= 0 && verdict < (int)(sizeof(names) / sizeof(names[0])) ? names[verdict] : "?";
++}
++
++/* Counter ticks THEN as microseconds before NOW, at FRQ ticks a second: -1 for never, 0 when THEN was stored after NOW was read. */
++static inline long long
++sm8750_stuck_ago_us(uint64_t now, uint64_t then, uint64_t frq)
++{
++	if (then == 0) {
++		return -1;
++	}
++	if (then >= now || frq == 0) {
++		return 0;
++	}
++	const uint64_t d = now - then;
++	return (long long)(d / frq * 1000000u + d % frq * 1000000u / frq);
++}
++
++#endif /* SM8750_STUCK_POLICY_H */

@@ -15,6 +15,8 @@ This page covers the first installation, moving to a new version, and getting ba
 
 **Tablet**: OnePlus Pad 2 Pro, model OPD2413 (the same tablet flashed with the global OxygenOS, whose project ID becomes 24976, also works), 256 GB or 512 GB version (12 GB or 16 GB of RAM), with the bootloader unlocked and slot A active. Ubuntu does not need to be installed first. For the OnePlus Pad 3 (OPD2415) lab port, first read the [OPD2415 bring-up](OPD2415-PORT.en.md).
 
+**Stock system version**: development and testing use ColorOS 16 `OPD2413_11.C.34_1340_202607031844`, the update package the bundled stock firmware comes from; installation on ColorOS 15 (`A.25`) has also reached the macOS desktop. Do not move to ColorOS 17, for the reason in [switching across systems](#switching-across-systems).
+
 If slot B is active (`fastboot getvar current-slot` shows `b`, common after the tablet has taken a system update), do not switch with `fastboot --set-active=a`: it does not swap the vbmeta partitions' types, so the installer refuses, and slot A still holds the older Android. Instead, in the stock system on slot B, install the full package of the same version from Settings → Software update → Local install; the system writes it to slot A and restarts from slot A. Start the installation once `current-slot` reads `a`.
 
 **Computer**:
@@ -126,7 +128,7 @@ The installer decides from the installed `VERSION` whether an upgrade applies; i
 - The new bundle's system disk must match the installed one. The installer checks the system's code identity (the code-signing hashes of all its programs), its build inputs (the Apple system images, the files on the system disk and the scripts that assemble it) and the system disk's size, not the image bytes, so a fresh clone or a rebuild in another directory still upgrades in place. Changing the system or the system disk's size needs a new installation.
 - Without a recognizable `VERSION` on the ESP it refuses rather than guess compatibility.
 
-Build the new version's bundle as in [preparation](#preparation), with the installed layout; put the tablet in fastboot, preview, then execute:
+Build the new version's bundle as in [preparation](#preparation), with the installed layout. For an upgrade alone, add `--update-only` to `tools/build bundle`: it writes `update-<layout>` with only the boot components an upgrade uses, without the system disk's two sparse images and the whole-ESP image (over 20 GB less), and it serves `update` only. Put the tablet in fastboot, preview, then execute:
 
 ```sh
 python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle \

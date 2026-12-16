@@ -432,9 +432,9 @@ struct VdevStart {
   bool passive = false, radar = false, pmf = false;
 };
 
-inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start)
+inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start, bool restart)
 {
-  wmiBegin(w, buffer, capacity, kWmiCmdVdevStart);
+  wmiBegin(w, buffer, capacity, restart ? kWmiCmdVdevRestart : kWmiCmdVdevStart);
   uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, kWmiVdevStartWords);
   if (cmd) {
     wmiPut(cmd, 0, start.vdevId);
@@ -470,6 +470,11 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
   }
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no notice-of-absence descriptors
   return wmiEnd(w);
+}
+
+inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start)
+{
+  return assocBuildVdevStartEx(w, buffer, capacity, start, false);
 }
 
 struct VdevStartResp {
@@ -811,6 +816,19 @@ inline bool assocParsePeerDeleteResp(uint32_t &vdevId, uint8_t *peer, const uint
   return true;
 }
 
+inline uint32_t assocBuildPeerFlushTids(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *peer,
+                                        uint32_t tidBitmap = 0xffffffffu)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdPeerFlushTids);
+  uint8_t *cmd = wmiStruct(w, kWmiTagPeerFlushTidsCmd, kWmiPeerFlushTidsWords);
+  if (cmd) {
+    wmiPut(cmd, 0, vdevId);
+    for (unsigned i = 0; i < 6; ++i) cmd[1 * 4 + i] = peer ? peer[i] : 0;
+    wmiPut(cmd, 3, tidBitmap);
+  }
+  return wmiEnd(w);
+}
+
 struct RoamEvent {
   bool seen = false;
   uint32_t vdevId = 0, reason = 0;
@@ -867,8 +885,9 @@ inline uint32_t assocBuildInstallKey(WmiWriter &w, uint8_t *buffer, uint32_t cap
 }
 
 struct KeyComplete {
-  bool seen = false;
+  bool seen = false, hasStatus = false;
   uint32_t vdevId = 0, index = 0, flags = 0, status = 0;
+  uint8_t peer[6] = {};
 };
 
 inline bool assocParseKeyComplete(KeyComplete &out, const uint8_t *payload, uint32_t length)
@@ -876,13 +895,16 @@ inline bool assocParseKeyComplete(KeyComplete &out, const uint8_t *payload, uint
   uint32_t size = 0;
   const uint8_t *ev = wmiFind(payload, length, kWmiTagVdevInstallKeyCompleteEvent, &size);
   if (!ev || size < 4 * 4) return false;
+  renew(out);
   out.seen = true;
   out.vdevId = wmiGet(ev, 0);
-  // The event carries the peer's address, then the key's index, its flags and the status; the address is not kept (nothing
-  // logs it).
+  for (unsigned i = 0; i < 6; ++i) out.peer[i] = ev[4 + i];
   out.index = wmiGet(ev, 3);
   if (size >= 5 * 4) out.flags = wmiGet(ev, 4);
-  if (size >= 6 * 4) out.status = wmiGet(ev, 5);
+  if (size >= 6 * 4) {
+    out.hasStatus = true;
+    out.status = wmiGet(ev, 5);
+  }
   return true;
 }
 

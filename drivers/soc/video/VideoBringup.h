@@ -19,6 +19,7 @@
 // nowUs/note/stage, VideoRpmh.h's drv2Take/drv2Give, VideoFirmware.h's firmware, carveout and secure-call members, and:
 //   const uint8_t *cmdDb(uint32_t *bytes)   the AOP command database (a snapshot, kCmdDbBytes; nullptr when not readable)
 //   bool dmaAlloc(Dma &d) / void dmaFree(Dma &d)   V3's memory (below); zeroed, the tables cleaned by cleanToPoc
+//   bool dmaAllocArena(const Dma &d, Arena &a, uint32_t bytes) / void dmaFreeArena(Arena &a)   one session's arena (below)
 // The includer declares snprintf (libkern/libkern.h in the kernel, <stdio.h> on the host).
 #pragma once
 #include <stdint.h>
@@ -29,6 +30,7 @@
 #include "VideoArena.h"
 #include "VideoSession.h"
 #include "VideoZeroCopy.h"
+#include "VideoLoad.h"
 
 namespace sm8750video {
 
@@ -52,10 +54,51 @@ struct Dma {
   uint64_t *tables = nullptr;
   uint64_t tablesPa = 0;
   void *owner = nullptr;   // the Hw's bookkeeping
-  bool session = false;
-  uint32_t arenaBytes = 0;
-  volatile uint8_t *arena = nullptr;
-  uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
+  bool session = false;    // the table covers the session ranges, not only the UC region
+};
+
+// One session's arena: the Hw's allocation, its 4 KiB physical pages and the CPU's cacheable view.
+struct Arena {
+  void *owner = nullptr;
+  uint32_t bytes = 0;
+  volatile uint8_t *cpu = nullptr;
+  uint64_t *pages = nullptr;   // CPU metadata owned with the prepared buffers, not KC static __DATA
+};
+
+// A range of the bank's IOVA space handed out first fit in 2 MiB granules, the span of one level-3 table.
+template <uint32_t Base, uint32_t End>
+struct IovaSpace {
+  static constexpr uint32_t kGranule = 1u << 21;
+  static constexpr unsigned kCount = (End - Base) / kGranule;
+  static_assert(Base % kGranule == 0 && End % kGranule == 0, "whole granules");
+  bool used[kCount] = {};
+  uint32_t take(uint32_t bytes)
+  {
+    const unsigned need = unsigned((uint64_t(bytes) + kGranule - 1) / kGranule);
+    if (!need || need > kCount) return 0;
+    for (unsigned at = 0, run = 0; at < kCount; ++at) {
+      run = used[at] ? 0 : run + 1;
+      if (run < need) continue;
+      for (unsigned i = at + 1 - need; i <= at; ++i) used[i] = true;
+      return Base + (at + 1 - need) * kGranule;
+    }
+    return 0;
+  }
+  void give(uint32_t iova, uint32_t bytes)
+  {
+    if (iova < Base || iova >= End) return;
+    const unsigned first = (iova - Base) / kGranule, need = unsigned((uint64_t(bytes) + kGranule - 1) / kGranule);
+    for (unsigned i = first; i < first + need && i < kCount; ++i) used[i] = false;
+  }
+};
+
+// What one session holds of the core: its buffers in its arena, its zero-copy window and its share of the budget.
+struct Lease {
+  session::Layout layout;
+  Arena arena;
+  zerocopy::Slots extSlots;
+  vload::Demand demand;
+  bool admitted = false;
 };
 
 // "Off 1.5 s after the last frame": the collapse decision, from the last activity.
@@ -96,7 +139,6 @@ class Bringup {
   vsmmu::Plan plan;
   vsmmu::Routed routed;
   vsmmu::Tables tables;
-  zerocopy::Slots extSlots;
   Dma dma;
   bool dmaHeld = false;
   hfi::Mem mem;
@@ -105,18 +147,18 @@ class Bringup {
   IdleClock idle;
   Report rep;
   Options opt;
-  caps::CodecId codec = caps::CodecId::Avc;
-  uint32_t avcWidth = 0, avcHeight = 0; // selected before DMA preparation; zero preserves the legacy qualification
-  uint32_t bitdepth = 8;
-  uint32_t minDpb = 0;
+  hfi::Router router;
+  vload::Budget budget;
+  Lease *leases[vload::kMaxSessions] = {};
+  IovaSpace<session::kArenaBase, uint32_t(kIovaLimit)> arenaIova;
+  IovaSpace<vsmmu::kZeroCopyBase, vsmmu::kZeroCopyEnd> zcIova;
+  Lease ladder;   // level 5's one self-test session
   unsigned doorbells = 0, txEvents = 0, rxEvents = 0, dbgChecks = 0, dbgErrors = 0, msgDrops = 0, watchdogSamples = 0;
   uint32_t watchdogSeen = 0;
   int teardownRc = kOk;
   int quarantineReason = kOk; // native safety latch; dependencies live until boot reset
   bool firstHfi = false;
   bool residentCollapsed = false;
-  bool customLayout = false;
-  session::Layout layout;
   session::Result v4;
   unsigned lifecycleEvent = 0;
   void phase(const char *name, int rc) { hw.note("V3 lifecycle %u %s result %d", ++lifecycleEvent, name, rc); }
@@ -511,6 +553,7 @@ class Bringup {
       hw.note("V3 teardown power result %d warnings %u rails %u bus %u controller %u codec %u", offRc, pst.offWarnings,
               unsigned(pst.railsUp), unsigned(pst.busOn), unsigned(pst.ctrlGdsc), unsigned(pst.codecGdsc));
       if (!offRc && dmaHeld) {
+        (void)unmapArena(ladder, false);   // the bank is detached and the core off
         hw.dmaFree(dma);
         dmaHeld = false;
         mem.uc = nullptr;
@@ -551,45 +594,72 @@ class Bringup {
     failureRaw(stepNo, rc);
     return rc;
   }
-  bool prepareLayout()
+  // The arena's IOVA, backing and leaf entries; the caller synchronizes the bank's TLB.
+  bool mapArena(Lease &l)
   {
-    if (customLayout) return layout.bytes != 0 && layout.arenaBytes() != 0;
-    if (!avcWidth) return layout.init();
-    return layout.initCodec(codec, avcWidth, avcHeight, bitdepth, minDpb);
-  }
-  bool mapArena()
-  {
-    if (!dma.arena || !session::buildArena(tables, layout, dma.arenaPages, dma.arenaBytes)) return false;
-    const uint32_t span = layout.arenaBytes();
-    unsigned mapped = 0;
-    for (unsigned i = 0; i < span / 4096; ++i) mapped += layout.mapped(i);
-    hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
-            session::kArenaBase, session::kArenaBase + span, layout.bytes, mapped, span / 4096 - mapped, tables.pageCount);
-    for (unsigned i = 0; i < layout.used; ++i) {
-      const session::Buffer &b = layout.buf[i];
-      hw.note("V4 mapping type %u index %u port %u capacity %u IOVA [%08x,%08x) PA-first %llx PA-last %llx",
-              b.type,b.index,b.port,b.capacity,b.iova(),b.iova()+b.capacity,
-              (unsigned long long)dma.arenaPages[b.off/4096],
-              (unsigned long long)dma.arenaPages[(b.off+b.capacity-1)/4096]);
+    const uint32_t span = l.layout.arenaBytes();
+    if (!span || l.arena.cpu) return false;
+    const uint32_t iova = arenaIova.take(span);
+    if (!iova) return false;
+    if (!hw.dmaAllocArena(dma, l.arena, span)) {
+      arenaIova.give(iova, span);
+      return false;
     }
+    l.layout.place(iova, l.arena.cpu);
+    if (!session::buildArena(tables, l.layout, l.arena.pages, l.arena.bytes)) {
+      (void)unmapArena(l, false);   // never mapped for the firmware: no TLB entry to drop
+      return false;
+    }
+    unsigned mapped = 0;
+    for (unsigned i = 0; i < span / 4096; ++i) mapped += l.layout.mapped(i);
+    hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
+            iova, iova + span, l.layout.bytes, mapped, span / 4096 - mapped, tables.usedPages);
     return true;
   }
-  bool configureExternalBuffers(uint32_t bufferBytes, uint32_t base = vsmmu::kZeroCopyBase,
-                                uint32_t size = vsmmu::kZeroCopyBytes)
+  int unmapArena(Lease &l, bool synchronize)
   {
-    if (!extSlots.configure(bufferBytes, base, size)) return false;
-    hw.note("zc: window [%08x,%08x) stride %u slots %u frameBytes %u",
-            extSlots.window.base, extSlots.window.base + extSlots.window.size,
-            extSlots.window.stride, extSlots.window.count, bufferBytes);
-    return true;
+    if (!l.arena.cpu) return kOk;
+    session::clearArena(tables, l.layout, l.arena.bytes);
+    hw.barrier();
+    if (synchronize && !vsmmu::tlbSync(ops, plan.cb())) {
+      quarantineReason = kErrSmmu;
+      return kErrSmmu;
+    }
+    arenaIova.give(l.layout.iovaBase, l.arena.bytes);
+    hw.dmaFreeArena(l.arena);
+    l.arena = Arena{};
+    l.layout.place(session::kArenaBase, nullptr);
+    return kOk;
   }
-  int tryExternalBufferHit(const void *md, uint64_t offset, uint32_t bytes, uint32_t *outIova, int *outSlot)
+  // The session's zero-copy window: a slot for every frame it can hold at once, the RAW buffers queued to the firmware and the
+  // decoded frames the caller holds (stream::Credits), at most zerocopy::kMaxSlots, from what the other sessions leave.
+  bool configureExternalBuffers(Lease &l, uint32_t bufferBytes, unsigned frames)
+  {
+    if (l.extSlots.window.count) return true;
+    const uint64_t stride = (uint64_t(bufferBytes) + 4095ull) & ~4095ull;
+    if (!bufferBytes || stride > vsmmu::kZeroCopyBytes) return false;
+    unsigned want = frames < zerocopy::kMaxSlots ? frames : zerocopy::kMaxSlots;
+    for (; want; --want) {
+      const uint64_t bytes = stride * want;
+      const uint32_t base = bytes <= vsmmu::kZeroCopyBytes ? zcIova.take(uint32_t(bytes)) : 0;
+      if (!base) continue;
+      if (!l.extSlots.configure(bufferBytes, base, uint32_t(bytes))) {
+        zcIova.give(base, uint32_t(bytes));
+        return false;
+      }
+      hw.note("zc: window [%08x,%08x) stride %u slots %u frameBytes %u", l.extSlots.window.base,
+              l.extSlots.window.base + l.extSlots.window.size, l.extSlots.window.stride, l.extSlots.window.count, bufferBytes);
+      return true;
+    }
+    return false;
+  }
+  int tryExternalBufferHit(Lease &l, const void *md, uint64_t offset, uint32_t bytes, uint32_t *outIova, int *outSlot)
   {
     if (quarantineReason) return quarantineReason;
     if (!outIova || !outSlot || opt.level != 6 || !firstHfi || !dmaHeld)
       return kErrArgument;
     uint32_t iova = 0;
-    const int slot = extSlots.tryHit(md, offset, bytes, &iova);
+    const int slot = l.extSlots.tryHit(md, offset, bytes, &iova);
     if (slot == -2) return 1;
     if (slot < 0) return kErrNoMemory;
     *outIova = iova;
@@ -597,10 +667,11 @@ class Bringup {
     return kOk;
   }
   template <class ReleaseFn>
-  int importExternalBuffer(const void *md, uint64_t offset, uint32_t bytes, const uint64_t *pages,
+  int importExternalBuffer(Lease &l, const void *md, uint64_t offset, uint32_t bytes, const uint64_t *pages,
                            unsigned pageCount, void *handle, uint32_t *outIova, int *outSlot,
                            ReleaseFn &&releaseHandle, bool *handleOwned = nullptr)
   {
+    zerocopy::Slots &extSlots = l.extSlots;
     if (handleOwned) *handleOwned = false;
     if (quarantineReason) return quarantineReason;
     if (opt.level != 6 || !firstHfi || !dmaHeld || !domainPowerReady() ||
@@ -656,13 +727,14 @@ class Bringup {
     *outSlot = res.slot;
     return kOk;
   }
-  bool releaseExternalBufferInFlight(int slot)
+  bool releaseExternalBufferInFlight(Lease &l, int slot)
   {
-    return slot >= 0 && extSlots.releaseInFlight(unsigned(slot));
+    return slot >= 0 && l.extSlots.releaseInFlight(unsigned(slot));
   }
   template <class ReleaseFn>
-  int unbindExternalBuffer(int slot, ReleaseFn &&releaseHandle)
+  int unbindExternalBuffer(Lease &l, int slot, ReleaseFn &&releaseHandle)
   {
+    zerocopy::Slots &extSlots = l.extSlots;
     if (slot < 0 || !extSlots.canUnbind(unsigned(slot))) return kErrArgument;
     const auto e = extSlots.entries[slot];
     vsmmu::unmap(tables, e.iova, e.pages);
@@ -677,14 +749,13 @@ class Bringup {
     if (e.handle) releaseHandle(e.handle);
     return kOk;
   }
+  // Every binding of the session released; the window itself stays the session's until its lease ends.
   template <class ReleaseFn>
-  int unbindAllExternalBuffers(ReleaseFn &&releaseHandle, bool firmwareQuiesced)
+  int unbindAllExternalBuffers(Lease &l, ReleaseFn &&releaseHandle, bool firmwareQuiesced)
   {
+    zerocopy::Slots &extSlots = l.extSlots;
     const unsigned active = extSlots.activeCount();
-    if (!active) {
-      extSlots.reset();
-      return kOk;
-    }
+    if (!active) return kOk;
     if (quarantineReason && pst.on) {
       extSlots.leaked += active;
       return quarantineReason;
@@ -708,12 +779,36 @@ class Bringup {
       if (h) releaseHandle(h);
     }
     extSlots.restored += active;
-    extSlots.reset();
     return kOk;
   }
-  int prepareResidentSession()
+  // iris_vidc.c:62-77 and iris_utils.c:110-145: a session joins the core only within its sessions, frames and rate.
+  int admit(Lease &l)
   {
-    if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld) return kErrHfi;
+    if (l.admitted) return kErrArgument;
+    if (budget.admit(l.demand) != vload::Admit::Ok) return kErrBusy;
+    unsigned free = vload::kMaxSessions;
+    for (unsigned i = 0; i < vload::kMaxSessions && free == vload::kMaxSessions; ++i)
+      if (!leases[i]) free = i;
+    if (free == vload::kMaxSessions || !budget.add(&l.demand)) return kErrBusy;
+    leases[free] = &l;
+    l.admitted = true;
+    return kOk;
+  }
+  unsigned leaseCount() const
+  {
+    unsigned n = 0;
+    for (const Lease *l : leases) n += l != nullptr;
+    return n;
+  }
+  // The lowest operating point that covers every session's cycles.
+  int retune()
+  {
+    if (residentCollapsed || !domainPowerReady()) return kOk;
+    return setOpp(vload::oppFor(budget.cycles()));
+  }
+  int prepareResidentSession(Lease &l)
+  {
+    if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld || !l.admitted) return kErrHfi;
     if (residentCollapsed) {
       if (const int rc = resumeResident()) return rc;
     }
@@ -722,39 +817,47 @@ class Bringup {
     ++watchdogSamples;
     if (watchdogSeen) return kErrWatchdog;
     if (const int rc = checkFault()) return rc;
-    if (!prepareLayout() || !layout.arenaBytes()) return kErrNoMemory;
-    if (!hw.dmaAllocArena(dma, layout.arenaBytes())) return kErrNoMemory;
-    // The previous CLOSE ack fences arena DMA. Keep the live UC/queues
-    // intact and synchronize changed arena leaves before the next OPEN.
-    if (!mapArena()) { session::clearArena(tables); hw.barrier(); hw.dmaFreeArena(dma); return kErrSmmu; }
+    if (!l.layout.arenaBytes()) return kErrNoMemory;
+    // The arena's IOVA or backing not available now: the core's budget, not a fault.
+    if (!mapArena(l)) { hw.barrier(); return kErrBusy; }
     hw.barrier();
     // Stage-1 arena PTE updates invalidate only this context bank (Linux arm_smmu_tlb_sync_context).
     if (!vsmmu::tlbSync(ops, plan.cb())) return kErrSmmu;
-    return checkFault();
-  }
-  int releaseResidentSession()
-  {
-    if (!dma.arena) return kOk;
-    session::clearArena(tables);
-    hw.barrier();
-    if (!vsmmu::tlbSync(ops, plan.cb())) {
-      quarantineReason = kErrSmmu;
-      return kErrSmmu;
-    }
-    hw.dmaFreeArena(dma);
+    if (const int rc = checkFault()) return rc;
+    (void)retune();
     return kOk;
+  }
+  int setOpp(unsigned opp)
+  {
+    if (quarantineReason) return quarantineReason;
+    if (!domainPowerReady()) return kErrArgument;
+    return power.setOpp(opp);
+  }
+  // The session leaves the core: its budget, its zero-copy window, its arena; the clock follows the sessions that remain.
+  int releaseResidentSession(Lease &l)
+  {
+    if (l.admitted) {
+      budget.remove(&l.demand);
+      for (auto &p : leases)
+        if (p == &l) p = nullptr;
+      l.admitted = false;
+    }
+    if (l.extSlots.window.count) {
+      zcIova.give(l.extSlots.window.base, l.extSlots.window.size);
+      l.extSlots = zerocopy::Slots{};
+    }
+    const int rc = unmapArena(l, true);
+    (void)retune();
+    return rc;
   }
   int smmuSetup()
   {
     hw.stage(kStepSmmuTables, "the UC region's memory and our table");
     dma.session = opt.level >= 5;
-    if (dma.session && !prepareLayout()) return smmuFail(kStepSmmuTables, kErrNoMemory);
+    if (opt.level == 5 && !ladder.layout.init()) return smmuFail(kStepSmmuTables, kErrNoMemory);
     if (!dmaHeld) {
-      dma.arenaBytes = dma.session ? layout.arenaBytes() : 0u;
       if (!hw.dmaAlloc(dma)) return smmuFail(kStepSmmuTables, kErrNoMemory);
       dmaHeld = true;
-    } else if (dma.session && !dma.arena) {
-      if (!hw.dmaAllocArena(dma, layout.arenaBytes())) return smmuFail(kStepSmmuTables, kErrNoMemory);
     }
     tables.cpu = dma.tables;
     tables.pa = dma.tablesPa;
@@ -763,7 +866,7 @@ class Bringup {
       hw.note("smmu: a page of the UC region or the table is not a 4 KiB page of XNU's RAM");
       return smmuFail(kStepSmmuTables, kErrSmmu);
     }
-    if (dma.session && !mapArena()) return smmuFail(kStepSmmuTables, kErrSmmu);
+    if (opt.level == 5 && !mapArena(ladder)) return smmuFail(kStepSmmuTables, kErrSmmu);
     hw.barrier();
     for (unsigned i = 0; i < vsmmu::kWindowPages; ++i) {   // the self-check: every page of the window as the SMMU will walk it
       const uint64_t want = i < vsmmu::kUcPages ? dma.pages[i] : dma.scratch;
@@ -1040,12 +1143,12 @@ class Bringup {
   int suspendResident(ReleaseFn &&releaseHandle)
   {
     if (opt.level != 6 || !firstHfi || !fst.loaded || residentCollapsed || quarantineReason) return kOk;
-    if (extSlots.activeCount() != 0) {
-      // Never unmap L1[1] or power off VPU while firmware still holds an external buffer.
-      if (extSlots.anyInFlight()) return kErrPc;
-      const int zcRc = unbindAllExternalBuffers(releaseHandle, false);
-      if (zcRc != kOk) return zcRc;
-    }
+    // Never unmap L1[1] or power off VPU while firmware still holds an external buffer.
+    for (Lease *l : leases)
+      if (l && l->extSlots.anyInFlight()) return kErrPc;
+    for (Lease *l : leases)
+      if (l && l->extSlots.activeCount())
+        if (const int zcRc = unbindAllExternalBuffers(*l, releaseHandle, false)) return zcRc;
     const int rc = collapse();
     if (rc == kOk) {
       residentCollapsed = true;
@@ -1061,21 +1164,21 @@ class Bringup {
   {
     if (!residentCollapsed) return kOk;
     if (quarantineReason) return quarantineReason;
-    if (extSlots.activeCount() != 0) {
-      quarantineReason = kErrSmmu;
-      return kErrSmmu;
-    }
+    for (const Lease *l : leases)
+      if (l && l->extSlots.activeCount()) {
+        quarantineReason = kErrSmmu;
+        return kErrSmmu;
+      }
     const int rc = resume(false);
     if (rc == kOk) {
       // Invalidate context-bank TLB on wake so no stale L1[1] mappings survive power collapse.
       hw.barrier();
       if (!vsmmu::tlbSync(ops, plan.cb())) {
-        ++extSlots.tlbFailures;
         quarantineReason = kErrSmmu;
         return kErrSmmu;
       }
       residentCollapsed = false;
-      return kOk;
+      return retune();
     }
     quarantineReason = rc;
     return rc;
@@ -1145,7 +1248,7 @@ class Bringup {
       return kOk;
     }
     if (opt.level == 5) {
-      session::SelfTest<Bringup<Hw>> test(*this, layout);
+      session::SelfTest<Bringup<Hw>> test(*this, ladder.layout);
       rc = test.run();
       int outerStep = 0;
       v4 = test.r;

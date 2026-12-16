@@ -48,6 +48,61 @@ def cloned_repo(base, copy_dirs):
     return dest
 
 
+class BundleTest(unittest.TestCase):
+    def test_update_only(self):
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp).resolve()
+            layout = 'android-linux-macos'
+            args = ['tools/build', 'bundle', '--inputs', tmp, '--output', tmp, '--layout', layout, '--update-only',
+                    '--android-gib', '128', '--linux-gib', '128']
+            (output / 'erhai-memory.json').touch()
+            full = output / ('bundle-' + layout)
+            full.mkdir()
+            (full / 'original').touch()
+            update = output / ('update-' + layout)
+            update.mkdir()
+            (update / 'original').touch()
+            for name in ('UniXNU.efi', 'Ext4Dxe.efi'):
+                (output / name).touch()
+
+            def invoke(argv, fail=False):
+                def run(*cmd):
+                    if cmd[1] == REPO / 'tools/installer-pack':
+                        self.assertIn('--update-only', cmd)
+                        self.assertEqual(cmd[cmd.index('--linux-gib') + 1], '128')
+                        self.assertTrue((cmd[cmd.index('--esp-files') + 1] / 'EFI/UniXNU/Ext4Dxe.efi').exists())
+                        if fail:
+                            raise subprocess.CalledProcessError(1, cmd)
+                        cmd[cmd.index('--output') + 1].mkdir()
+                real = runpy.run_path
+                def load(path):
+                    return {'check': lambda *a: []} if str(path).endswith('/preflight.py') else real(path)
+                with patch.object(sys, 'platform', 'linux'), patch.object(sys, 'argv', argv), \
+                        patch.object(runpy, 'run_path', load), patch.dict(build['main'].__globals__, run=run), \
+                        patch.object(sys, 'stdout', io.StringIO()) as log, patch.object(sys, 'stderr', io.StringIO()):
+                    build['main']()
+                    return log.getvalue()
+
+            for invalid in (args + ['--esp-files', tmp], [args[0], 'desktop', *args[2:]]):
+                with self.assertRaises(SystemExit):
+                    invoke(invalid)
+            preview = invoke(args + ['--dry-run'])
+            self.assertIn('--update-only', preview)
+            self.assertIn('disk.sparse', preview)
+            with self.assertRaises(subprocess.CalledProcessError):
+                invoke(args, fail=True)
+            self.assertTrue((update / 'original').exists())
+            for log in (preview, invoke(args)):
+                self.assertIn('tools/install update', log)
+                self.assertIn(str(update), log)
+                self.assertNotIn('--erase-android', log)
+                self.assertNotIn('--execute', log)
+            self.assertTrue(update.is_dir())
+            self.assertFalse((update / 'original').exists())
+            self.assertTrue((full / 'original').exists())
+
+
 class ProductCacheTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -499,6 +554,48 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(key0, key1)
         self.assertNotEqual(key0, vol_mod['disk_cache_key'](id0, 'd' * 64, 204800, tools))
 
+    def test_disabled_jobs_invalidates_data_and_disk_but_not_root_identity(self):
+        repo = cloned_repo(self.root, ['image', 'tools'])
+        desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        volumes = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
+        tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
+        profile = self.root / 'profile.toml'
+        profile.write_text('')
+
+        def snapshot():
+            seed = runpy.run_path(str(repo / 'image/seed_settings.py'))
+            data = desktop['_recipe_volume_digests'](profile)['Data']
+            identity = root_inputs.identity(False)
+            disk = volumes['disk_cache_key'](identity, data, 102400, tools)
+            return seed['launchd_overrides'](None), data, disk, identity
+
+        with patch.object(root_inputs, 'REPO', repo):
+            plist0, data0, disk0, identity0 = snapshot()
+            jobs = repo / 'image/disabled-jobs'
+            jobs.write_text(jobs.read_text() + '\norg.example.integration.fixture\n')
+            plist1, data1, disk1, identity1 = snapshot()
+        self.assertNotEqual(plist0, plist1)
+        self.assertNotEqual(data0, data1)
+        self.assertNotEqual(disk0, disk1)
+        self.assertEqual(identity0, identity1)
+
+    def test_recipe_file_owner_and_mode_invalidate_the_volume(self):
+        desktop = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
+        source = self.root / 'file'
+        source.write_text('x')
+        source.chmod(0o644)
+        profile = self.root / 'profile.toml'
+
+        def data(extra=''):
+            profile.write_text(f'[[file]]\nsource = {json.dumps(str(source))}\npath = "f"\nvolume = "Data"\n{extra}')
+            return desktop['_recipe_volume_digests'](profile)['Data']
+
+        base = data()
+        self.assertNotEqual(data('uid = 501\n'), base)
+        self.assertNotEqual(data('gid = 20\n'), base)
+        source.chmod(0o755)
+        self.assertNotEqual(data(), base)
+
     def test_volume_group_uuid_is_the_same_on_board_disk_and_kernel(self):
         # The System and Data volume group's UUID is written three times: the board's /chosen/boot-uuid (kern.bootuuid for
         # launchd's libignition), image/build_volumes.py UUID['Data'] (the Data volume, whose UUID the group takes) and the
@@ -764,7 +861,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('usr/local/bin/erhai-abi-probe', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/erhai-abi-probe', util['BINARIES'])
 
-        # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, and VERSION.
+        # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, the video
+        # driver's decoder list, and VERSION.
         for rel in (
             'userland/torch/erhai-torch.c',
             'userland/usb-shell/sm8750-usb-shell.c',
@@ -776,7 +874,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
             'userland/abi-probe/erhai-abi-probe.c',
+            'userland/video-service/build.py',
             'drivers/soc/camera/Sm8750CameraABI.h',
+            'drivers/soc/video/vt/Sm8750VideoCaps.h',
+            'drivers/soc/video/vt/Sm8750VideoVTContract.h',
         ):
             p = repo / rel
             orig = p.read_text()
@@ -1136,6 +1237,17 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(classify(['EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h']), 'full')
         self.assertEqual(classify(['EXTERNAL_HEADERS/TrustCache/API.h']), 'full')
         self.assertEqual(classify(['bsd/kern/syscalls.master']), 'full')
+
+    def test_bt_extended_adv_boot_args_in_command_line_head(self):
+        kc_mod = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
+        filler = ' '.join(f'k{i}=1' for i in range(180))
+        raw = f'sheng-smp=1 {filler} sm8750-bt=1 bt_pcie_srs=2 bt-transport-override=3'
+        head, tail = kc_mod['split_boot_args'](raw)
+        self.assertIsNotNone(tail)
+        tokens = head.decode('ascii').split()
+        self.assertIn('bt_pcie_srs=2', tokens)
+        self.assertIn('bt-transport-override=3', tokens)
+        self.assertLess(tokens.index('bt_pcie_srs=2'), tokens.index('bt-transport-override=3'))
 
 
 if __name__ == '__main__':

@@ -366,15 +366,21 @@ def input_version():
 
 def power_version():
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
-    # [power] includes [power.pump]; the pump driver also reads [usb.host] and checks [thermal] connector names.
+    # [power] includes [power.pump]; the pump driver also reads [usb.host] and checks [thermal] connector names;
+    # the board pen charger driver reads [stylus.charger] and links ErhaiPower.
     inputs = {
         'power': board['power'],
         'usb_host': board['usb']['host'],
         'thermal_connectors': sorted(c['name'] for c in board['thermal']['connectors']),
+        'stylus_charger': board['stylus']['charger'],
     }
     state = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
-    power = REPO / 'drivers/soc/power'
-    files = sorted(p for p in power.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.json', '.py'))
+    files = []
+    for root in (REPO / 'drivers/soc/power', REPO / 'drivers/board/erhai/pen-charger'):
+        files += sorted(p for p in root.rglob('*')
+                        if p.is_file() and 'tests' not in p.relative_to(root).parts
+                        and p.suffix in ('.cpp', '.c', '.h', '.json', '.py'))
+    files.append(REPO / 'drivers/common/tlmm/Sm8750TlmmIrq.h')
     state.update(audio_tools()['compiler_inputs']('power'))
     for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -511,9 +517,9 @@ def _driver_artifacts(output, group, persistent=False):
         'video': ['Sm8750Video'],
         'sensors': ['Sm8750Sensors'],
         'bluetooth': ['Sm8750Bluetooth'],
-        'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet'],
+        'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink'],
         'audio': ['ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput'],
-        'power': ['ErhaiPower', 'ErhaiPump'],
+        'power': ['ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger'],
         'keyboard': ['ErhaiKeyboard'],
         'torch': ['Sm8750Torch'],
         'dp': ['Sm8750Dp'],
@@ -597,6 +603,7 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     if 'power' in missing:
         in_container(output, inputs, image, '/project/drivers/soc/power/compile.py')
         in_container(output, inputs, image, '/project/drivers/soc/power/pump/compile.py')
+        in_container(output, inputs, image, '/project/drivers/board/erhai/pen-charger/compile.py')
 
     for group in missing:
         ver = versions[group]
@@ -1262,10 +1269,9 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         config = firmware_lock['erhai']
         console = config['ramoops_base'] + config['console_offset']
         args = (f'sheng-smp=1 pstore-console={console:#x} pstore-console-size={config["console_size"]:#x} '
-                'vm_compression_limit=1572864 vm_compressor=4 '
+                'vm_compressor=4 '
                 'sm8750-usb=2 sm8750-usb-net=1 sm8750-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
                 'rootauth=0 sm8750-gpu=2 sm8750-gpu-user-vm=1 '
-                'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'panic_on_crash_disabled=1')
         # There is no Secure Enclave. acm_fastsim=1 makes AppleCredentialManager (in the collection's keep list) run
         # its built-in software command dispatcher instead of waiting for AppleSEPManager, so LocalAuthentication can
@@ -1301,7 +1307,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' sm8750-llcc-island=0 sm8750-llcc-island-live=1 sm8750-sleep-wake=0x3'
                  f' sm8750-policy-lid={int(sleep_cfg["lid_enabled"])} sm8750-policy-lid-sleep-ac=1'
                  f' sm8750-sleep-hall-gpio={sleep_cfg["hall_gpio"]} sm8750-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
-                 f' sm8750-gpu-suspend=1 sm8750-gpu-cohtest=1 native-ufs-suspend=1 sm8750-wifi-sleepoff=2 sm8750-bt=1')
+                 f' sm8750-gpu-suspend=1 sm8750-gpu-cohtest=1 native-ufs-suspend=1 sm8750-wifi-sleepoff=2 sm8750-bt=1'
+                 f' bt_pcie_srs=2 bt-transport-override=3')
         args += ' sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 sm8750-dpu-pcc=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 sm8750-torch=2'
         # Publish the SM8750 Iris VPU 3.5 decoder to VideoToolbox at boot (allocates ~6 MiB core UC/SMMU
         # tables and registers kern.sm8750_video_vt at stage 2; per-session DMA arenas are allocated
@@ -1311,7 +1318,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     else:
         config = firmware_lock['erhai']
         console = config['ramoops_base'] + config['console_offset']
-        args = f'-v pstore-console={console:#x} pstore-console-size={config["console_size"]:#x} vm_compression_limit=1572864'
+        args = f'-v pstore-console={console:#x} pstore-console-size={config["console_size"]:#x}'
     args += f' sm8750-usb-shell={int(development)} sm8750-usb-hid={int(development)}'
     if development:
         args += ' erhai-touch-inject=1'
@@ -1631,7 +1638,7 @@ def disk_capacity(layout, disk_sectors=None, android_gib=None, linux_gib=None):
 
 
 def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False,
-           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False):
+           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False, update_only=False):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1639,7 +1646,7 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
     loader = output / 'boot-esp-persistent.img'
     payload = output / 'BOOT.BIN'
     volumes = output / 'desktop/volumes'
-    final = output / f'bundle-{layout}'
+    final = output / (f'update-{layout}' if update_only else f'bundle-{layout}')
     python = sys.executable
 
     def step(title, *command):
@@ -1706,7 +1713,8 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
         if not dry_run:
             generation = generation.resolve(strict=True)
         loader, payload = generation / loader.name, generation / payload.name
-    step('Install bundle', python, REPO / 'tools/installer-pack', '--inputs', inputs,
+    title = 'Update bundle (skip disk.sparse, disk-header.sparse, esp.fat and unixnu.toml)' if update_only else 'Install bundle'
+    step(title, python, REPO / 'tools/installer-pack', '--inputs', inputs, *(['--update-only'] if update_only else []),
          '--installer-image', installer / 'installer.img', '--disk', disk, '--payload', payload,
          '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout,
          *size_args,
@@ -1718,6 +1726,11 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
         (work / 'bundle').rename(final)
         shutil.rmtree(work)
     print(f'Bundle: {final}')
+    if update_only:
+        print('Preview the update (read-only):')
+        print('  ' + shlex.join(['python3', 'tools/install', 'update', '--serial', serial or 'SERIAL',
+                                 '--bundle', str(final), '--work', '/path/to/private-update']))
+        return
     print('Preview the installation (read-only), then add --erase-android to install:')
     print('  ' + shlex.join(['python3', 'tools/install', '--serial', serial or 'SERIAL', '--bundle', str(final),
                              '--layout', layout, '--work', '/path/to/private-install']))
@@ -1761,6 +1774,7 @@ def main():
     parser.add_argument('--memory-map', type=Path, help='target ABL/DDR map from tools/erhai-memory.py')
     parser.add_argument('--serial', help='bundle: read a missing memory map from this tablet in bootloader fastboot')
     parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
+    parser.add_argument('--update-only', action='store_true', help='bundle: package only the files for tools/install update')
     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
     args = parser.parse_args()
     if sys.platform == 'darwin' and args.target in ('volumes', 'desktop', 'bundle'):
@@ -1800,6 +1814,8 @@ def main():
         parser.error('desktop and boot with a seed require --persistent-data: the system disk is read from the macos partition')
     if args.cryptex_in_system and args.target not in ('desktop', 'volumes', 'bundle'):
         parser.error('--cryptex-in-system requires desktop, volumes or bundle')
+    if args.update_only and (args.target != 'bundle' or args.esp_files):
+        parser.error('--update-only requires bundle without --esp-files')
     if args.target != 'bundle' and (args.serial or args.esp_files or args.dry_run):
         parser.error('--serial, --esp-files and --dry-run require bundle')
     sectors = args.disk_sectors or layout_mod['DISK_PRESETS'][args.disk_gib]
@@ -1823,7 +1839,7 @@ def main():
 def _dispatch(args, output, inputs, mode, data_size, memory_map):
     if args.target == 'bundle':
         bundle(output, inputs, args.layout, memory_map.resolve(), args.serial, args.recipe and args.recipe.resolve(),
-               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development,
+               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development, update_only=args.update_only,
                disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
                android_gib=args.android_gib, linux_gib=args.linux_gib, cryptex_in_system=args.cryptex_in_system)
         return

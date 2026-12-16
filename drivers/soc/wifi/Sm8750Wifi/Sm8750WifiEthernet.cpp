@@ -46,8 +46,6 @@
                               // that acts on them is included at the end of this file)
 
 namespace {
-constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of this chip reaches; macOS shows it, nothing more
-
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
@@ -72,9 +70,10 @@ class Sm8750WifiEthernet : public IOEthernetController {
   bool fAttached = false;
   IOBasicOutputQueue *fQueue = nullptr;   // owned by IONetworkController
   bool fQueueEnabled = false, fQueueLink = false, fQueueRunning = false;  // fWorkLoop only
-  enum class QueueOp : uintptr_t { enable, link, service };
-  static IOReturn queueWorkLoopAction(OSObject *owner, void *arg0, void *arg1, void *, void *);
-  void runQueueOp(QueueOp op, bool value = false);
+  int fLinkState = SM8750_WIFI_LINK_DOWN;                                 // fWorkLoop only
+  enum class QueueOp : uintptr_t { enable, link, medium, service };
+  static IOReturn queueWorkLoopAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
+  void runQueueOp(QueueOp op, uintptr_t value = 0, uintptr_t extra = 0, void *out = nullptr);
   UInt32 sendPacket(mbuf_t packet, bool queued);
   UInt32 queuedOutput(mbuf_t packet, void *) { return sendPacket(packet, true); }
   static uint32_t queueAction(void *ctx, sm8750_wifi_queue_action action);
@@ -82,12 +81,15 @@ class Sm8750WifiEthernet : public IOEthernetController {
   // after boot 10f-c (the port open, en0 "link up", and not one frame of en0's ever handed to Sm8750Wifi): why each output was
   // dropped, whether the stack brought the interface up at all, and the first frames each way (length, type, group bit)
   UInt64 fTxDown = 0, fTxSize = 0, fTxRefused = 0, fEnables = 0, fDisables = 0;
+  UInt32 fRxBatchCount = 0;
+  UInt64 fRxBatchBytes = 0;
   int fLastRefusal = 0;
   unsigned fRxLogged = 0;
   void counters(const char *why);
 
-  static void netInput(void *ctx, const uint8_t *frame, uint32_t length);
-  static void netLink(void *ctx, int up, const uint8_t *mac);
+  static void netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);
+  static void netFlush(void *ctx);
+  static void netLink(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);
 
  protected:
   // Called after the link state and selected medium are updated. The plain
@@ -95,13 +97,16 @@ class Sm8750WifiEthernet : public IOEthernetController {
   // the hook for the sheng event pair.
   virtual void linkChanged(bool) {}
   void syncRunning(bool authorized, bool force = false);
+  bool setMedium11(bool on11);
 
   // The link's medium, for Sm8750Wifi80211 (the subclass included at the end of this file): the Ethernet one is always there,
   // the IEEE 802.11 one (sm8750-wifi-sheng bit 0x1, the UniXNU-sheng macOS fact: "the framework lists wireless interfaces by
   // this media type" — their en0's SIOCGIFMEDIA answer, ShengEthernet.cpp:271-277) beside it while the apple80211 front end
   // runs, and which of the two is the selected medium is a run-time switch (machdep.sm8750_wifi_sheng re-selects).
+  // fMedium11On, fLinkUp and fLinkSpeed are mutated strictly on fWorkLoop; fLinkUp uses acquire/release for lockless reads.
   IONetworkMedium *fMedium = nullptr;
   IONetworkMedium *fMedium11 = nullptr;
+  UInt64 fLinkSpeed = 0;
   bool fMedium11On = false, fLinkUp = false;
 
  protected:   // Sm8750Wifi80211's free() reaches the chain (the medium members above too: applyMedium re-selects them)
@@ -132,16 +137,27 @@ class Sm8750WifiEthernet : public IOEthernetController {
   }
   IOReturn enable(IONetworkInterface *) override
   {
-    runQueueOp(QueueOp::enable, true);
+    runQueueOp(QueueOp::enable, 1);
     ++fEnables;
-    note("the interface is brought up (enable %llu): the stack may send now%s", fEnables, fLinkUp ? "" : " (the link is down)");
+    note("the interface is brought up (enable %llu): the stack may send now%s", fEnables,
+         __atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE) ? "" : " (the link is down)");
     return kIOReturnSuccess;
   }
   IOReturn disable(IONetworkInterface *) override
   {
-    runQueueOp(QueueOp::enable, false);
+    runQueueOp(QueueOp::enable, 0);
     ++fDisables;
     note("the interface is taken down (disable %llu)", fDisables);
+    return kIOReturnSuccess;
+  }
+  IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool) override
+  {
+    if (!checksumMask) return kIOReturnBadArgument;
+    if (checksumFamily != kChecksumFamilyTCPIP) {
+      *checksumMask = 0;
+      return kIOReturnUnsupported;
+    }
+    *checksumMask = kChecksumIP | kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6;
     return kIOReturnSuccess;
   }
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
@@ -165,8 +181,9 @@ void Sm8750WifiEthernet::counters(const char *why)
        fTxRefused, fLastRefusal, fQueue ? fQueue->IOBasicOutputQueue::getDropCount() : 0, fRxFrames, fRxDrops);
 }
 
-// A received frame, on Sm8750Wifi's thread (one at a time): into an mbuf of the family's and up the stack.
-void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length)
+// A received frame, on Sm8750Wifi's thread (serialized by Sm8750Wifi's gNetCallLock): into an mbuf of the family's input
+// queue, flushed at poll end or before an EAPOL handoff by netFlush().
+void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid)
 {
   auto *self = static_cast<Sm8750WifiEthernet *>(ctx);
   if (!self || !self->fInterface || !frame || length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) return;
@@ -180,10 +197,27 @@ void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t leng
     ++self->fRxDrops;
     return;
   }
-  self->fInterface->inputPacket(m, length);
-  if (ifnet_t ifp = self->fInterface->getIfnet()) {
-    if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
-      ifnet_stat_increment_in(ifp, 1, length, 0);
+  if (csum_valid) {
+    UInt32 validMask = 0;
+    if (csum_valid & SM8750_WIFI_CSUM_IP4) validMask |= kChecksumIP;
+    if (csum_valid & SM8750_WIFI_CSUM_TCP4) validMask |= kChecksumTCP;
+    if (csum_valid & SM8750_WIFI_CSUM_UDP4) validMask |= kChecksumUDP;
+    if (csum_valid & SM8750_WIFI_CSUM_TCP6) validMask |= kChecksumTCPIPv6;
+    if (csum_valid & SM8750_WIFI_CSUM_UDP6) validMask |= kChecksumUDPIPv6;
+    if (validMask) self->setChecksumResult(m, kChecksumFamilyTCPIP, validMask, validMask);
+  }
+  const UInt32 submitted = self->fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
+  if (submitted) {
+    const UInt64 bytes = self->fRxBatchBytes + length;
+    self->fRxBatchCount = 0;
+    self->fRxBatchBytes = 0;
+    if (ifnet_t ifp = self->fInterface->getIfnet()) {
+      if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+        ifnet_stat_increment_in(ifp, submitted, bytes, 0);
+    }
+  } else {
+    ++self->fRxBatchCount;
+    self->fRxBatchBytes += length;
   }
   ++self->fRxFrames;
   if (self->fRxLogged < 6) {
@@ -193,32 +227,63 @@ void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t leng
   }
 }
 
+void Sm8750WifiEthernet::netFlush(void *ctx)
+{
+  auto *self = static_cast<Sm8750WifiEthernet *>(ctx);
+  if (!self || !self->fInterface || !self->fRxBatchCount) return;
+  const UInt32 submitted = self->fInterface->flushInputQueue();
+  const UInt64 bytes = self->fRxBatchBytes;
+  self->fRxBatchCount = 0;
+  self->fRxBatchBytes = 0;
+  if (submitted) {
+    if (ifnet_t ifp = self->fInterface->getIfnet()) {
+      if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+        ifnet_stat_increment_in(ifp, submitted, bytes, 0);
+    }
+  }
+}
+
 // The link's state, on Sm8750Wifi's thread (and once from the attach).
-void Sm8750WifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
+void Sm8750WifiEthernet::netLink(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps)
 {
   auto *self = static_cast<Sm8750WifiEthernet *>(ctx);
   if (!self) return;
-  const bool now = up != 0;
+  if (state != SM8750_WIFI_LINK_DOWN && state != SM8750_WIFI_LINK_DATA && state != SM8750_WIFI_LINK_EAP)
+    state = SM8750_WIFI_LINK_DOWN;
+  const bool queueOpen = state != SM8750_WIFI_LINK_DOWN;
+  const bool dataUp = state == SM8750_WIFI_LINK_DATA;
   // The station takes en0's address unless a join profile names one of its own (WifiProfile.h, mac=); en0 then takes the
   // station's, as a Mac's Wi-Fi interface takes a private address, so that its frames carry the source the station joined with.
-  if (mac && now && memcmp(mac, self->fAddress.bytes, sizeof self->fAddress.bytes) != 0) {
+  if (mac && queueOpen && memcmp(mac, self->fAddress.bytes, sizeof self->fAddress.bytes) != 0) {
     ifnet_t ifp = self->fInterface ? self->fInterface->getIfnet() : nullptr;
     const errno_t rc = ifp ? ifnet_set_lladdr(ifp, mac, sizeof self->fAddress.bytes) : ENXIO;
     if (!rc) memcpy(self->fAddress.bytes, mac, sizeof self->fAddress.bytes);
     note("the station joined with an address of its own (a join profile names one): the interface %s (%d)",
          rc ? "cannot take it, its frames carry the wrong source" : "takes it", rc);
   }
-  self->runQueueOp(QueueOp::link, now);
-  if (now == self->fLinkUp) { self->syncRunning(now); return; }
-  self->fLinkUp = now;
-  ++self->fLinkChanges;
-  IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
-  self->setLinkStatus(now ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium,
-                      now ? kLinkSpeed : 0);
-  self->syncRunning(now, true);
-  self->linkChanged(now);
-  note("the link is %s (Sm8750Wifi's port %s)", now ? "up" : "down", now ? "is authorized" : "closed: the association ended");
-  self->counters(now ? "at the link's up" : "at the link's down");
+  bool stateChanged = false;
+  self->runQueueOp(QueueOp::link, uintptr_t(state), dataUp ? rate_mbps : 0u, &stateChanged);
+  if (!stateChanged) {
+    self->syncRunning(dataUp);
+    return;
+  }
+  // Verified against XNU 12377 (bsd/net/ndrv.c _ndrv_output/_ndrv_input, bsd/net/dlil.c _dlil_output/
+  // _dlil_input_packet_list_common, _ifnet_enqueue_mbuf_chain) and macOS 27.3 IONetworkingFamily
+  // (IONetworkInterface::if_output/inputPacket/flushInputQueue): PF_NDRV TX/RX checks only IFF_UP,
+  // never IFF_RUNNING, so keeping IFF_RUNNING=0 and kIONetworkLinkActive=0 during SM8750_WIFI_LINK_EAP
+  // passes eapolclient EAPOL-EAP frames while holding DHCP/IPv4 closed until SM8750_WIFI_LINK_DATA.
+  self->syncRunning(dataUp, true);
+  // On SM8750_WIFI_LINK_EAP, Sm8750Wifi publishes eapReady=true immediately after netTellLink() returns
+  // so eapolclient cannot transmit before fQueue->start(); waitAssociationOutcome()/associationTick()
+  // emit the association events once eapReady is visible.
+  if (state != SM8750_WIFI_LINK_EAP) self->linkChanged(dataUp);
+  note("the link is %s (Sm8750Wifi's port %s, %u Mbps)",
+       dataUp ? "up" : state == SM8750_WIFI_LINK_EAP ? "eap" : "down",
+       dataUp ? "is authorized"
+              : state == SM8750_WIFI_LINK_EAP ? "open for native EAP only (DHCP closed)"
+                                              : "closed: the association ended",
+       dataUp ? rate_mbps : 0u);
+  self->counters(dataUp ? "at the link's up" : state == SM8750_WIFI_LINK_EAP ? "at EAP start" : "at the link's down");
 }
 
 // Family enable can set RUNNING while the station is still waiting for its
@@ -236,29 +301,49 @@ void Sm8750WifiEthernet::syncRunning(bool authorized, bool force)
   }
 }
 
-void Sm8750WifiEthernet::runQueueOp(QueueOp op, bool value)
+bool Sm8750WifiEthernet::setMedium11(bool on11)
 {
-  if (!fWorkLoop || !fQueue) return;
-  fWorkLoop->runAction(&Sm8750WifiEthernet::queueWorkLoopAction, this,
-                       reinterpret_cast<void *>(static_cast<uintptr_t>(op)), value ? this : nullptr);
+  bool changed = false;
+  runQueueOp(QueueOp::medium, on11 ? 1u : 0u, 0, &changed);
+  return changed;
 }
 
-// All IOBasicOutputQueue control calls (setCapacity/start/stop/flush/service) run
-// under fWorkLoop per IOBasicOutputQueue.h, matching Sm8750UsbNet's serialization.
-IOReturn Sm8750WifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, void *arg1, void *, void *)
+void Sm8750WifiEthernet::runQueueOp(QueueOp op, uintptr_t value, uintptr_t extra, void *out)
+{
+  if (!fWorkLoop) return;
+  fWorkLoop->runAction(&Sm8750WifiEthernet::queueWorkLoopAction, this,
+                       reinterpret_cast<void *>(static_cast<uintptr_t>(op)), reinterpret_cast<void *>(value),
+                       reinterpret_cast<void *>(extra), out);
+}
+
+// All IOBasicOutputQueue control calls (setCapacity/start/stop/flush/service) and link/medium status updates run
+// under fWorkLoop, matching IOBasicOutputQueue.h and preventing concurrent netLink()/applyMedium() races.
+IOReturn Sm8750WifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3)
 {
   auto *self = static_cast<Sm8750WifiEthernet *>(owner);
   const auto op = static_cast<QueueOp>(reinterpret_cast<uintptr_t>(arg0));
-  const bool value = arg1 != nullptr;
-  if (!self->fQueue) return kIOReturnSuccess;
+  const uintptr_t rawValue = reinterpret_cast<uintptr_t>(arg1);
+  const bool value = rawValue != 0;
   if (op == QueueOp::service) {
-    if (self->fQueueRunning) self->fQueue->IOBasicOutputQueue::service(IOBasicOutputQueue::kServiceAsync);
+    if (self->fQueue && self->fQueueRunning) self->fQueue->IOBasicOutputQueue::service(IOBasicOutputQueue::kServiceAsync);
     return kIOReturnSuccess;
   }
-  if (op == QueueOp::link) self->fQueueLink = value;
+  if (op == QueueOp::medium) {
+    IONetworkMedium *chosen = value ? self->fMedium11 : self->fMedium;
+    if (!chosen || !self->fMedium11 || value == self->fMedium11On) return kIOReturnSuccess;
+    self->fMedium11On = value;
+    self->setSelectedMedium(chosen);
+    const bool up = self->fLinkUp;
+    self->setLinkStatus(up ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen,
+                        up ? self->fLinkSpeed : 0);
+    if (arg3) *static_cast<bool *>(arg3) = true;
+    return kIOReturnSuccess;
+  }
+  const int state = int(rawValue);
+  if (op == QueueOp::link) self->fQueueLink = state != SM8750_WIFI_LINK_DOWN;
   else self->fQueueEnabled = value;
   const bool run = self->fQueueEnabled && self->fQueueLink;
-  if (run != self->fQueueRunning) {
+  if (self->fQueue && run != self->fQueueRunning) {
     // Direct calls to the concrete k27 family implementations (same pattern as Sm8750UsbNet).
     self->fQueue->IOBasicOutputQueue::setCapacity(run ? SM8750_WIFI_NET_QUEUE_SLOTS : 0);
     if (run) self->fQueue->IOBasicOutputQueue::start();
@@ -268,13 +353,42 @@ IOReturn Sm8750WifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, vo
     }
     self->fQueueRunning = run;
   }
+  if (op == QueueOp::link) {
+    const bool dataUp = state == SM8750_WIFI_LINK_DATA;
+    const uint32_t rateMbps = dataUp ? uint32_t(reinterpret_cast<uintptr_t>(arg2)) : 0u;
+    const UInt64 speed = dataUp ? UInt64(rateMbps) * 1000000ULL : 0ULL;
+    const bool stateChanged = state != self->fLinkState;
+    const bool dataChanged = dataUp != self->fLinkUp;
+    const bool speedChanged = dataUp && speed != self->fLinkSpeed;
+    self->fLinkState = state;
+    if (dataChanged || speedChanged) {
+      __atomic_store_n(&self->fLinkUp, dataUp, __ATOMIC_RELEASE);
+      self->fLinkSpeed = speed;
+      if (dataChanged) ++self->fLinkChanges;
+      IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
+      self->setLinkStatus(dataUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium, speed);
+    }
+    if (arg3) *static_cast<bool *>(arg3) = stateChanged;
+  }
   return kIOReturnSuccess;
 }
 
 UInt32 Sm8750WifiEthernet::sendPacket(mbuf_t packet, bool queued)
 {
   const size_t length = mbuf_pkthdr_len(packet);
-  const int rc = length <= SM8750_WIFI_NET_FRAME_MAX ? sm8750_wifi_net_send_mbuf(this, packet, uint32_t(length), queued) : EMSGSIZE;
+  uint32_t csumFlags = 0;
+  if (length <= SM8750_WIFI_NET_FRAME_MAX) {
+    UInt32 demand = 0;
+    getChecksumDemand(packet, kChecksumFamilyTCPIP, &demand);
+    if (demand & kChecksumIP) csumFlags |= SM8750_WIFI_CSUM_IP4;
+    if (demand & kChecksumTCP) csumFlags |= SM8750_WIFI_CSUM_TCP4;
+    if (demand & kChecksumUDP) csumFlags |= SM8750_WIFI_CSUM_UDP4;
+    if (demand & kChecksumTCPIPv6) csumFlags |= SM8750_WIFI_CSUM_TCP6;
+    if (demand & kChecksumUDPIPv6) csumFlags |= SM8750_WIFI_CSUM_UDP6;
+  }
+  const int rc = length <= SM8750_WIFI_NET_FRAME_MAX
+                     ? sm8750_wifi_net_send_mbuf(this, packet, uint32_t(length), queued, csumFlags)
+                     : EMSGSIZE;
   if (queued && rc == EAGAIN) return kIOReturnOutputStall;  // only the family owns this mbuf
   freePacket(packet);
   if (!rc) {
@@ -329,10 +443,9 @@ bool Sm8750WifiEthernet::start(IOService *provider)
   PE_parse_boot_argn("sm8750-wifi-apple80211", &apple80211On, sizeof apple80211On);
   PE_parse_boot_argn("sm8750-wifi-sheng", &sheng, sizeof sheng);
   OSDictionary *media = OSDictionary::withCapacity(2);
-  IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex),
-                                                    kLinkSpeed);
+  IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), 0);
   if (apple80211On) {
-    if (IONetworkMedium *medium11 = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), kLinkSpeed)) {
+    if (IONetworkMedium *medium11 = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 0)) {
       if (IONetworkMedium::addMedium(media, medium11)) fMedium11 = medium11;
       else medium11->release();
     }
@@ -368,6 +481,7 @@ bool Sm8750WifiEthernet::start(IOService *provider)
   client.version = SM8750_WIFI_NET_VERSION;
   client.ctx = this;
   client.input = &Sm8750WifiEthernet::netInput;
+  client.flush = &Sm8750WifiEthernet::netFlush;
   client.link = &Sm8750WifiEthernet::netLink;
   const int rc = sm8750_wifi_net_attach_queue(&client, &Sm8750WifiEthernet::queueAction);
   fAttached = rc == 0;
@@ -385,7 +499,7 @@ void Sm8750WifiEthernet::stop(IOService *provider)
 {
   if (fAttached) sm8750_wifi_net_detach(this);   // returns when no callback of ours runs
   fAttached = false;
-  runQueueOp(QueueOp::link, false);
+  runQueueOp(QueueOp::link, SM8750_WIFI_LINK_DOWN);
   counters("at the stop");
   if (fInterface) {
     detachInterface(fInterface);

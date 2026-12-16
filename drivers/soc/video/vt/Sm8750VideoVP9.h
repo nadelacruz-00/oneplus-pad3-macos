@@ -22,7 +22,7 @@ struct Config {
   uint32_t color = 0x14000003; // unspecified video-signal, limited range
   uint32_t maxDpb = 11;
 
-  bool valid() const { return rawBytes >= 12 && caps::dimensionsSupported(width, height); }
+  bool valid() const { return rawBytes >= 12 && caps::dimensionsSupported(*caps::findById(caps::CodecId::Vp9), width, height); }
   bool same(const Config &c) const {
     return valid() && c.valid() && width == c.width && height == c.height &&
            rawBytes == c.rawBytes && !memcmp(raw, c.raw, rawBytes);
@@ -57,7 +57,7 @@ struct Config {
 inline bool config(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height, Config &c) {
   memset(&c, 0, sizeof(c));
   c.color = 0x14000003u;
-  if (!p || n < 12 || n > MaxConfigBytes || !caps::dimensionsSupported(width, height)) return false;
+  if (!p || n < 12 || n > MaxConfigBytes || !caps::dimensionsSupported(*caps::findById(caps::CodecId::Vp9), width, height)) return false;
   if (p[0] != 1) return false; // only vpcC v1
   const uint32_t profile = p[4];
   const uint32_t level = p[5];
@@ -77,7 +77,9 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height
   c.bitDepth = bitDepth;
   c.maxDpb = 11;
   const uint32_t primaries = p[7], transfer = p[8], matrix = p[9];
-  c.color = matrix | (transfer << 8) | (primaries << 16) | (1u << 24) | (5u << 26) | (fullRange ? 0u : (1u << 29));
+  // HFI_PROP_SIGNAL_COLOR_INFO: [24]=descPresent, [25]=fullRange, [28:26]=videoFormat(5), [29]=sigPresent.
+  c.color = matrix | (transfer << 8) | (primaries << 16) | (1u << 24) |
+            (fullRange ? (1u << 25) : 0u) | (5u << 26) | (1u << 29);
   memcpy(c.raw, p, n);
   c.rawBytes = n;
   return c.hfiLevel() != UINT32_MAX;
@@ -92,7 +94,7 @@ struct Picture {
 // Parse the minimal VP9 uncompressed header bits needed to identify keyframe and show_frame.
 inline bool parseFrameHeader(const uint8_t *p, uint32_t n, Picture &out) {
   out = Picture{};
-  if (!p || n < 2) return false;
+  if (!p || !n) return false;
   uint32_t bitPos = 0;
   auto bit = [&]() -> int {
     const uint32_t byteIdx = bitPos >> 3;
@@ -120,8 +122,9 @@ inline bool parseFrameHeader(const uint8_t *p, uint32_t n, Picture &out) {
   if (showExisting) {
     out.showExisting = true;
     out.showFrame = true;
-    return bits(3) >= 0; // frame_to_show_map_idx
+    return bits(3) >= 0; // frame_to_show_map_idx (1 byte total for Profile 0/2 per VP9 §6.2)
   }
+  if (n < 2) return false;
   const int frameType = bit(), showFrame = bit(), errResilient = bit();
   if (frameType < 0 || showFrame < 0 || errResilient < 0) return false;
   out.keyframe = (frameType == 0);
@@ -134,10 +137,41 @@ inline bool parseFrameHeader(const uint8_t *p, uint32_t n, Picture &out) {
 }
 
 // Whole AUs (including Annex B superframes) pass straight through to firmware
-// matching Linux V4L2_PIX_FMT_VP9; validate the leading VP9 frame header.
+// matching Linux V4L2_PIX_FMT_VP9; validate leading or all superframe constituent headers
+// so showFrame distinguishes standalone invisible alt-ref frames from superframes.
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
   if (!p || !n || n > MaxAu || !c.valid()) return false;
   Picture pic;
+  const uint8_t marker = p[n - 1];
+  if ((marker & 0xe0u) == 0xc0u) {
+    const uint32_t bytesPerSize = ((marker >> 3) & 3u) + 1u;
+    const uint32_t count = (marker & 7u) + 1u;
+    const uint32_t indexSize = 2u + count * bytesPerSize;
+    if (n > indexSize && p[n - indexSize] == marker) {
+      const uint8_t *idx = p + (n - indexSize + 1u);
+      uint32_t sizes[8] = {};
+      uint64_t sum = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        uint32_t sz = 0;
+        for (uint32_t b = 0; b < bytesPerSize; ++b) sz |= uint32_t(idx[i * bytesPerSize + b]) << (8u * b);
+        sizes[i] = sz;
+        sum += sz;
+      }
+      if (sum == uint64_t(n - indexSize)) {
+        uint32_t off = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+          Picture sub;
+          if (!sizes[i] || !parseFrameHeader(p + off, sizes[i], sub)) return false;
+          pic.keyframe = pic.keyframe || sub.keyframe;
+          pic.showFrame = pic.showFrame || sub.showFrame;
+          pic.showExisting = pic.showExisting || sub.showExisting;
+          off += sizes[i];
+        }
+        if (picture) *picture = pic;
+        return true;
+      }
+    }
+  }
   if (!parseFrameHeader(p, n, pic)) return false;
   if (picture) *picture = pic;
   return true;

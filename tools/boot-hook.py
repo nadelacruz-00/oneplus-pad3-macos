@@ -46,6 +46,7 @@ STAGE0_STACK_BYTES = 8192
 RAM_IMAGE_BYTES = 240 << 20  # above it the image overwrites the DTB ABL keeps at the end of its 0xA8000000 window
 BUNDLE_HEADER = 16 + 1024  # struct boot_bundle: four sizes and the command line (boot/darwin/Handoff.h)
 EMBEDDED_MANAGER_MAGIC = 0x4d42554e58696e55  # "UniXNUBM"
+BOOT_VERSION_PROPS = ('com.android.build.boot.os_version', 'com.android.build.boot.security_patch')
 SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
 SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
 
@@ -804,6 +805,23 @@ def seal_boot_image(payload, capacity, avb_meta, avbtool, output_path):
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def seal_boot_version(image_path, source_path, avbtool, output_path):
+    """IMAGE_PATH sealed again with the boot version properties of SOURCE_PATH's footer; IMAGE_PATH when it has none.
+    For an image started with `fastboot boot`, ABL reads the version from the boot vbmeta chained from the disk's
+    boot_a, then from the started image's header (QcomModulePkg/Library/avb/VerifiedBoot.c GetOsVerAndSecPactchLevel);
+    a v4 Android header holds 0 there, which ABL rejects."""
+    source = parse_avb_footer(Path(source_path).read_bytes())
+    props = {key: value for key, value in (source['props'] if source else {}).items() if key in BOOT_VERSION_PROPS}
+    if not props:
+        return Path(image_path)
+    data = Path(image_path).read_bytes()
+    avb = parse_avb_footer(data)
+    need(avb is not None, f'{image_path}: not AVB sealed')
+    seal_boot_image(data[:avb['original_size']], len(data), dict(avb, props={**avb['props'], **props}), avbtool,
+                    output_path)
+    return Path(output_path)
 
 
 def hook_boot_image(*, android_path=None, no_android=False, stage0_path, uefi_path, output_path,

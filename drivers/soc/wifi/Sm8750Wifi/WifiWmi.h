@@ -423,15 +423,15 @@ inline bool wmiParseReady(WmiReady &out, const uint8_t *payload, uint32_t length
 // ------------------------------------------------------------------------------- 604: a station virtual device, and its end
 // The fixed structure is eleven words (identifier, type, subtype, the MAC address and its padding, how many stream entries
 // follow, the radio, and four the host leaves zero), then one stream entry per band.
-inline uint32_t wmiBuildVdevCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *mac,
-                                   uint32_t pdevId, uint32_t chains)
+inline uint32_t wmiBuildVdevCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, uint32_t type,
+                                        uint32_t subtype, const uint8_t *mac, uint32_t pdevId, uint32_t chains)
 {
   wmiBegin(w, buffer, capacity, kWmiCmdVdevCreate);
   uint8_t *cmd = wmiStruct(w, kWmiTagVdevCreateCmd, 11);
   if (cmd) {
     wmiPut(cmd, 0, vdevId);
-    wmiPut(cmd, 1, kWmiVdevTypeStation);
-    wmiPut(cmd, 2, kWmiVdevSubtypeNone);
+    wmiPut(cmd, 1, type);
+    wmiPut(cmd, 2, subtype);
     for (unsigned i = 0; i < 6; ++i) cmd[3 * 4 + i] = mac ? mac[i] : 0;
     wmiPut(cmd, 5, kWmiBandCount);
     wmiPut(cmd, 6, pdevId);
@@ -451,6 +451,12 @@ inline uint32_t wmiBuildVdevCreate(WmiWriter &w, uint8_t *buffer, uint32_t capac
       wmiPut(entry + 4, 2, chains ? chains : 1);
     }
   return wmiEnd(w);
+}
+
+inline uint32_t wmiBuildVdevCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *mac,
+                                   uint32_t pdevId, uint32_t chains)
+{
+  return wmiBuildVdevCreateTyped(w, buffer, capacity, vdevId, kWmiVdevTypeStation, kWmiVdevSubtypeNone, mac, pdevId, chains);
 }
 
 inline uint32_t wmiBuildVdevDelete(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId)
@@ -567,7 +573,7 @@ inline uint32_t wmiBuildStopScan(WmiWriter &w, uint8_t *buffer, uint32_t capacit
 
 // ----------------------------------------------------------------------------- 606: the scan's events and its results
 struct WmiScanEvent {
-  uint32_t type = 0, reason = 0, freq = 0, requestorId = 0, scanId = 0, vdevId = 0;
+  uint32_t type = 0, reason = 0, freq = 0, requestorId = 0, scanId = 0, vdevId = 0, tsfTimestamp = 0;
 };
 
 inline bool wmiParseScanEvent(WmiScanEvent &out, const uint8_t *payload, uint32_t length)
@@ -581,6 +587,7 @@ inline bool wmiParseScanEvent(WmiScanEvent &out, const uint8_t *payload, uint32_
   out.requestorId = wmiGet(ev, 3);
   out.scanId = wmiGet(ev, 4);
   out.vdevId = wmiGet(ev, 5);
+  out.tsfTimestamp = size >= 4 * 7 ? wmiGet(ev, 6) : 0;
   return true;
 }
 
@@ -603,6 +610,7 @@ inline const char *wmiScanReasonName(uint32_t reason)
 struct ScanSecurity {
   bool rsn = false, wpa1 = false;
   uint8_t groupCipher = 0;          // the 00-0F-AC type, 0 when none or another organisation's
+  uint8_t mgmtCipher = kRsnMgmtCipherBipCmac128;   // 00-0F-AC group management cipher; default BIP-CMAC-128, 0xff invalid
   uint32_t pairwise = 0, akm = 0;   // bit N: 00-0F-AC type N; bit 31: a suite of another organisation
   uint16_t rsnCaps = 0;
   bool truncated = false;           // the element ended inside a field: nothing after that field is believed
@@ -631,6 +639,9 @@ struct ScanEntry {
   ScanSecurity security;
   uint8_t rsnElement[64] = {};      // the RSN element whole (identifier, length, body) for level 8's 802.1X port; 0 bytes when
   uint8_t rsnElementLength = 0;     // there is none or it is longer than this (the handshake's check then has nothing to compare)
+  uint8_t rsnxe[18] = {};           // complete RSNXE (ID 244, length, up to 16 capability bytes); 0 when absent or malformed
+  uint8_t rsnxeLength = 0;
+  bool rsnxeMalformed = false;      // truncated, bad length encoding, oversized, or duplicate RSNXE
   // HT, VHT and WMM (level 7's sm8750-wifi-phy, boot 10r): the elements' bodies as the frame carried them (the HT operation's
   // first two bytes, the VHT operation's first three), and whether the network speaks WMM (QoS: HT needs it)
   uint8_t htCap[26] = {}, htOp[2] = {}, vhtCap[12] = {}, vhtOp[3] = {};
@@ -659,6 +670,9 @@ struct ScanList {
 
 struct WmiMgmtRx {
   uint32_t channel = 0, snr = 0, rate = 0, phyMode = 0, bytes = 0, status = 0, flags = 0, freq = 0;
+  uint32_t tsfDelta = 0, pdevId = 0;
+  uint64_t rxTsf = 0;
+  bool hasTsf = false;
   int32_t rssi = 0;          // the header's own word, kept for the log
   int32_t signalDbm = 0;     // the signal-to-noise ratio plus the noise floor: what a list shows
   const uint8_t *frame = nullptr;
@@ -678,6 +692,15 @@ inline bool wmiParseMgmtRx(WmiMgmtRx &out, const uint8_t *payload, uint32_t leng
   out.status = wmiGet(hdr, 5);
   out.flags = wmiGet(hdr, 10);
   out.rssi = int32_t(wmiGet(hdr, 11));
+  out.tsfDelta = size >= 4 * 13 ? wmiGet(hdr, 12) : 0;
+  if (size >= 4 * 15) {
+    out.rxTsf = uint64_t(wmiGet(hdr, 13)) | (uint64_t(wmiGet(hdr, 14)) << 32);
+    out.hasTsf = true;
+  } else {
+    out.rxTsf = 0;
+    out.hasTsf = false;
+  }
+  out.pdevId = size >= 4 * 16 ? wmiGet(hdr, 15) : 0;
   out.freq = size >= 4 * 17 ? wmiGet(hdr, 16) : 0;
   out.signalDbm = int32_t(out.snr) + kNoiseFloorDbm;
   uint32_t frameBytes = 0;
@@ -707,6 +730,7 @@ inline uint32_t dot11ChannelFreq(uint32_t channel, uint32_t heard)
 inline void wmiParseRsn(ScanSecurity &out, const uint8_t *body, uint32_t bytes)
 {
   out.rsn = true;
+  out.mgmtCipher = kRsnMgmtCipherBipCmac128;
   uint32_t at = 2;   // the version
   auto suite = [&](uint32_t from, uint8_t &type) {
     const bool ours = body[from] == 0x00 && body[from + 1] == 0x0f && body[from + 2] == 0xac;
@@ -742,7 +766,32 @@ inline void wmiParseRsn(ScanSecurity &out, const uint8_t *body, uint32_t bytes)
       else bits |= 1u << 31;
     }
   }
-  if (bytes >= at + 2) out.rsnCaps = uint16_t(body[at] | body[at + 1] << 8);
+  if (bytes < at + 2) {
+    if (bytes != at) out.truncated = true;
+    return;
+  }
+  out.rsnCaps = uint16_t(body[at] | body[at + 1] << 8);
+  at += 2;
+  if (bytes == at) return;
+  if (bytes < at + 2) {
+    out.truncated = true;
+    return;
+  }
+  const uint32_t pmkids = uint32_t(body[at] | body[at + 1] << 8);
+  at += 2;
+  if (pmkids > 16 || bytes < at + 16 * pmkids) {
+    out.truncated = true;
+    return;
+  }
+  at += 16 * pmkids;
+  if (bytes == at) return;
+  if (bytes < at + 4) {
+    out.mgmtCipher = 0xff;
+    out.truncated = true;
+    return;
+  }
+  if (suite(at, type) && type != 0) out.mgmtCipher = type;
+  else out.mgmtCipher = 0xff;
 }
 
 inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe)
@@ -759,7 +808,13 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
   uint32_t at = kDot11HeaderBytes + kDot11BeaconFixedBytes;
   while (at + 2 <= length) {
     const uint32_t id = frame[at], bytes = frame[at + 1];
-    if (at + 2 + bytes > length) break;
+    if (at + 2 + bytes > length) {
+      if (id == kDot11ElementRsnxe) {
+        out.rsnxeLength = 0;
+        out.rsnxeMalformed = true;
+      }
+      break;
+    }
     const uint8_t *body = frame + at + 2;
     if (id == kDot11ElementSsid && bytes <= kSsidMax) {
       out.ssidLength = uint8_t(bytes);
@@ -784,6 +839,16 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
       if (2 + bytes <= sizeof out.rsnElement) {
         for (uint32_t i = 0; i < 2 + bytes; ++i) out.rsnElement[i] = frame[at + i];
         out.rsnElementLength = uint8_t(2 + bytes);
+      }
+    } else if (id == kDot11ElementRsnxe) {
+      // IEEE 802.11-2020 §9.4.2.241: low 4 bits of octet 0 encode (field length - 1).
+      if (out.rsnxeLength || out.rsnxeMalformed || bytes < 1 || 2 + bytes > sizeof out.rsnxe ||
+          uint32_t(body[0] & 0x0fu) + 1u != bytes) {
+        out.rsnxeLength = 0;
+        out.rsnxeMalformed = true;
+      } else {
+        for (uint32_t i = 0; i < 2 + bytes; ++i) out.rsnxe[i] = frame[at + i];
+        out.rsnxeLength = uint8_t(2 + bytes);
       }
     } else if (id == kDot11ElementHtCap) {
       out.ht = true;
@@ -908,6 +973,18 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     if (found.rsnElementLength) {
       have.rsnElementLength = found.rsnElementLength;
       for (unsigned k = 0; k < sizeof have.rsnElement; ++k) have.rsnElement[k] = found.rsnElement[k];
+      have.rsnxeMalformed = found.rsnxeMalformed;
+      have.rsnxeLength = found.rsnxeMalformed ? 0 : found.rsnxeLength;
+      for (unsigned k = 0; k < sizeof have.rsnxe; ++k)
+        have.rsnxe[k] = have.rsnxeLength ? found.rsnxe[k] : 0;
+    } else if (found.rsnxeMalformed) {
+      have.rsnxeLength = 0;
+      have.rsnxeMalformed = true;
+      for (unsigned k = 0; k < sizeof have.rsnxe; ++k) have.rsnxe[k] = 0;
+    } else if (found.rsnxeLength) {
+      have.rsnxeMalformed = false;
+      have.rsnxeLength = found.rsnxeLength;
+      for (unsigned k = 0; k < sizeof have.rsnxe; ++k) have.rsnxe[k] = found.rsnxe[k];
     }
     if (found.htCapSeen) {
       for (unsigned k = 0; k < sizeof have.htCap; ++k) have.htCap[k] = found.htCap[k];

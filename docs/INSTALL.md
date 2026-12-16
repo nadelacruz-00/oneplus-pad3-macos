@@ -15,6 +15,8 @@
 
 **平板**：一加平板 2 Pro，型号 OPD2413（刷了海外版 OxygenOS、项目号变为 24976 的同一台平板也可以），256 GB 或 512 GB 版本（内存 12 GB 或 16 GB）；Bootloader 已解锁，当前活动槽是 A。不需要先装 Ubuntu。 OnePlus Pad 3（OPD2415）实验移植请先阅读 [OPD2415 移植过程](OPD2415-PORT.en.md)（英文）。
 
+**原厂系统版本**：开发和测试用的是 ColorOS 16 的 `OPD2413_11.C.34_1340_202607031844`，随仓的原厂固件也取自这个更新包；在 ColorOS 15（`A.25`）上也已装成并进入 macOS 桌面。不要升级到 ColorOS 17，原因见[多系统切换](#多系统切换)。
+
 活动槽是 B 时（`fastboot getvar current-slot` 显示 `b`，平板接收过系统更新后常见），不要用 `fastboot --set-active=a` 切换：它不会交换 vbmeta 分区的类型，安装器会拒绝，A 槽里也还是旧版的 Android。请在 B 槽的原厂系统里，从“设置 → 软件更新 → 本地安装”安装同一版本的完整系统包，系统会写入 A 槽并从 A 槽重启。确认 `current-slot` 为 `a` 后再开始安装。
 
 **电脑**：
@@ -126,7 +128,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 - 新安装包的系统盘要和已装的一样。安装器核对系统的代码身份（全部程序的代码签名哈希）、构建输入（Apple 系统映像、系统盘里的文件和组装脚本）和系统盘大小，不要求镜像逐字节相同，所以重新克隆仓库、换目录重建之后照样能升级。换系统或者改系统盘大小要重新安装。
 - ESP 上没有可识别的 `VERSION` 时拒绝，不猜兼容性。
 
-按[准备](#准备)构建新版本的安装包，布局和已装的一致；平板进 fastboot，先预览、再执行：
+按[准备](#准备)构建新版本的安装包，布局和已装的一致。只用来升级时，在 `tools/build bundle` 上加 `--update-only`，输出 `update-<布局>`：只含升级用到的启动组件，不生成系统盘的两份 sparse 和整盘 ESP（少二十多 GB），只能用于 `update`。平板进 fastboot，先预览、再执行：
 
 ```sh
 python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle \

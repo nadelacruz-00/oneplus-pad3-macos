@@ -493,6 +493,9 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     w.plist(cc(",cid"), p, cid);
     assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     assert(t.sessionSlot != nullptr);
+    uint8_t other[16]; memcpy(other, uuid, 16); other[15] ^= 1;
+    assert(sm8750_video_vtenc_owns(t.sessionSlot, uuid) && !sm8750_video_vtenc_owns(t.sessionSlot, other) &&
+           !sm8750_video_vtenc_owns(nullptr, uuid));
   }
 
   // 3. esup, eset (AverageBitRate + DataRateLimits + Quality + color + delay), ecop round-trip
@@ -1003,6 +1006,7 @@ int main()
   testPipelinedTwoSlotWaitAndMixedRange(true);
   testHardwareBusyFallback();
   testForeignSurfaceRefused();
+  sm8750video::vtsurface::releaseSurfaceRoot();
   std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback"
               " + foreign surface refused)\n");
   return 0;

@@ -27,8 +27,10 @@
 #pragma once
 #include <stdint.h>
 #include "WifiAssoc.h"
+#include "WifiBip.h"
 #include "WifiDot11.h"
 #include "WifiHtt.h"
+#include "WifiSae.h"
 #include "WifiWmi.h"
 
 namespace sm8750wifi {
@@ -113,6 +115,8 @@ enum StaReport : uint32_t {
   kStaRepFrameCheck,       // a: the frame's descriptor, b: the check's bits (StaFrameCheck)
   kStaRepScanPlan,         // a: the scan's number, b: its kind (1 directed 5 GHz, 2 directed 2.4 GHz, 3 passive) | channels << 8
   kStaRepKickoutKept,      // a: the firmware's reason, b: how many in this association (options.kickoutEnds off)
+  kStaRepSaeArmed,         // a: 1 if SAE H2E, 0 if H&P; b: 0
+  kStaRepSaeFrame,         // a: SAE transaction (1 commit, 2 confirm), b: payload bytes
 };
 
 enum StaDisconnect : uint32_t { kStaDiscNone = 0, kStaDiscDeauth, kStaDiscDisassoc, kStaDiscKickout, kStaDiscBeaconMiss };
@@ -205,6 +209,7 @@ struct StaEnv {
   const RegDomain *reg = nullptr;
   const HeRadio *heRadio = nullptr;
   bool svc11ax = false;
+  uint32_t fwVhtCaps = 0;
   const ChanList *chanList = nullptr;
   const HttRx *htt = nullptr;           // null: the data interface is not connected (no peer map to wait for)
   StaDma frame[kAssocFrameBuffers];
@@ -225,6 +230,17 @@ struct StaChoice {
 constexpr uint32_t kStaOutBytes = 768;
 constexpr unsigned kStaFrameAuth = 0, kStaFrameAssoc = 1, kStaFrameDeauth = 2;
 
+struct StaPmf {
+  bool have = false;
+  bool rxMgmtPnSet = false;
+  bool txProtected = false;
+  uint8_t keyId = 0;
+  uint8_t key[16] = {};
+  uint8_t lastIpn[kBipIpnBytes] = {};
+  uint64_t rxMgmtPn = 0;
+  uint64_t txMgmtPn = 0;
+};
+
 struct Sta {
   StaOptions options;
   PhyChoice phy;                       // boot 10r: this candidate's HT/VHT (postVdevStart)
@@ -241,7 +257,9 @@ struct Sta {
   bool nextCandidate = false;           // the teardown running is between two candidates: the next one follows it
   uint8_t bssid[6] = {};
   bool rsn = false;
+  bool saeActive = false, saeH2e = false;
   uint8_t groupCipher = 0, pairwise = 0, akm = 0;
+  SaeRelay sae;
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
   uint32_t outLength = 0;
@@ -271,12 +289,81 @@ struct Sta {
        vdevStopped = false;
   uint32_t tdPhase = 0;
   uint64_t teardownWait = 0;
+  // PMF (802.11w) per-association state
+  StaPmf pmf;
+  uint32_t pmfDropped = 0;
   // counters
   uint32_t events = 0, mgmtSeen = 0, mgmtOurs = 0, mgmtOthers = 0;
   void (*note)(void *ctx, int step, const char *what) = nullptr;
   void (*report)(void *ctx, uint32_t what, uint32_t a, uint32_t b) = nullptr;
   void *ctx = nullptr;
 };
+
+inline uint32_t staAssociationGeneration(uint32_t armedGeneration, uint32_t currentGeneration)
+{
+  return armedGeneration ? armedGeneration : currentGeneration + 1u;
+}
+
+inline void staPmfReset(Sta &s)
+{
+  for (volatile uint8_t *at = reinterpret_cast<volatile uint8_t *>(s.pmf.key);
+       at < reinterpret_cast<volatile uint8_t *>(s.pmf.key) + sizeof s.pmf.key; ++at)
+    *at = 0;
+  s.pmf = StaPmf{};
+}
+
+inline bool staPmfActive(const Sta &s)
+{
+  return s.rsn && (s.akm == kRsnAkm8021xSha256 || s.akm == kRsnAkmPskSha256 || s.akm == kRsnAkmSae);
+}
+
+inline bool staEnterpriseActive(const Sta &s)
+{
+  return s.rsn && (s.akm == kRsnAkm8021x || s.akm == kRsnAkm8021xSha256);
+}
+
+inline uint16_t staOwnRsnCaps(const Sta &s)
+{
+  if (!staPmfActive(s)) return 0;
+  uint16_t caps = kRsnCapMfpCapable;
+  if (s.akm == kRsnAkmSae || (s.choice.net.security.rsnCaps & kRsnCapMfpRequired)) caps |= kRsnCapMfpRequired;
+  return caps;
+}
+
+inline bool staPmfArm(Sta &s, uint8_t keyId, const uint8_t key[16], uint64_t rsc)
+{
+  if (!staPmfActive(s) || !key || (keyId != 4 && keyId != 5)) return false;
+  s.pmf.have = true;
+  s.pmf.keyId = keyId;
+  for (unsigned i = 0; i < 16; ++i) s.pmf.key[i] = key[i];
+  for (unsigned i = 0; i < kBipIpnBytes; ++i) s.pmf.lastIpn[i] = uint8_t(rsc >> (8 * i));
+  return true;
+}
+
+inline bool staPmfEndAllowed(Sta &s, const uint8_t *f, uint32_t length, const Dot11Answer &a)
+{
+  if (!staPmfActive(s)) return !a.protectedFrame;
+  if (a.toUs) {
+    if (!s.pmf.txProtected) return !a.protectedFrame;
+    if (!a.protectedFrame) return false;
+    if (a.pn == 0 || (s.pmf.rxMgmtPnSet && a.pn <= s.pmf.rxMgmtPn)) return false;
+    s.pmf.rxMgmtPn = a.pn;
+    s.pmf.rxMgmtPnSet = true;
+    return true;
+  }
+  if (a.broadcast) {
+    if (!s.assocAnswered || s.assocStatus != kDot11StatusSuccess) return !a.protectedFrame;
+    if (a.protectedFrame || !s.pmf.have) return false;
+    uint8_t keyId = 0;
+    const uint8_t *mic = nullptr, *ipn = nullptr;
+    if (!bipParseMmie(f, length, keyId, mic, ipn)) return false;
+    if (keyId != s.pmf.keyId || !bipIpnNewer(ipn, s.pmf.lastIpn)) return false;
+    if (!bipMicOk(s.pmf.key, f, length, mic)) return false;
+    for (unsigned i = 0; i < kBipIpnBytes; ++i) s.pmf.lastIpn[i] = ipn[i];
+    return true;
+  }
+  return false;
+}
 
 namespace stadetail {
 
@@ -316,6 +403,8 @@ inline int fail(Sta &s, int error, uint64_t nowMs)
   if (s.peerCreated || s.vdevStartSent) {
     beginTeardown(s, nowMs);
   } else {
+    staPmfReset(s);
+    saeRelayReset(s.sae);
     s.outLength = 0;
     s.step = kStaStopped;
     if (s.note) s.note(s.ctx, kStaStopped, staStepName(kStaStopped));
@@ -440,22 +529,76 @@ inline StaChoice choose(const Sta &s)
   return n ? list[0] : none;
 }
 
-// The security the profile wants against the network's: an open profile needs an open network; WPA2-PSK needs an RSN element
-// with PSK key management and CCMP, and no required management frame protection (not in the first version). Returns false
-// when the join must not be tried.
+// The security the profile wants against the network's: open needs an open network; WPA2-PSK prefers
+// PSK-SHA256 (AKM 6) + PMF when offered with BIP-CMAC-128 and CCMP group and otherwise falls back to
+// PSK (AKM 2) when PMF is not required; WPA2-Enterprise mirrors this with 802.1X-SHA256 (AKM 5) + PMF
+// and 802.1X (AKM 1), while WPA2-Enterprise-SHA256 requires AKM 5 + PMF without downgrade; WPA3-SAE
+// requires AKM 8, CCMP pairwise & group, MFPC, BIP-CMAC-128, a valid RSNXE (if present), and an AP
+// RSN[+RSNXE] that fits the 802.1X LINK buffer.
 inline bool securityFits(Sta &s)
 {
   const ScanEntry &n = s.choice.net;
   const ScanSecurity &sec = n.security;
-  if (s.security == 0) {   // open
+  s.saeActive = false;
+  s.saeH2e = false;
+  if (s.security == Sm8750WifiSecOpen) {   // open
     s.rsn = false;
+    s.groupCipher = s.pairwise = s.akm = 0;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
-  if (!(sec.akm & (1u << kRsnAkmPsk))) return false;
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
-  if (sec.rsnCaps & kRsnCapMfpRequired) return false;
+  if (s.security == Sm8750WifiSecSae) {   // WPA3-SAE
+    if (!(sec.akm & (1u << kRsnAkmSae))) return false;
+    if (sec.groupCipher != kRsnCipherCcmp) return false;
+    if (!(sec.rsnCaps & kRsnCapMfpCapable) || sec.mgmtCipher != kRsnMgmtCipherBipCmac128) return false;
+    if (n.rsnxeMalformed) return false;
+    const bool h2e = n.rsnxeLength >= 3 && n.rsnxe[0] == kDot11ElementRsnxe &&
+                     uint32_t(n.rsnxe[1]) + 2u == n.rsnxeLength && (n.rsnxe[2] & kRsnxeSaeH2e) != 0;
+    const uint32_t apRsnTotal = uint32_t(n.rsnElementLength) + (h2e ? uint32_t(n.rsnxeLength) : 0u);
+    if (!n.rsnElementLength || apRsnTotal > sizeof(sm8750_wifi_8021x_link::ap_rsn)) return false;
+    s.rsn = true;
+    s.saeActive = true;
+    s.saeH2e = h2e;
+    s.groupCipher = kRsnCipherCcmp;
+    s.pairwise = kRsnCipherCcmp;
+    s.akm = kRsnAkmSae;
+    return true;
+  }
+  if (sm8750_wifi_security_is_enterprise(s.security)) {
+    if (!n.rsnElementLength || n.rsnElementLength > sizeof(sm8750_wifi_8021x_link::ap_rsn)) return false;
+    if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+    const bool canEntPmf = (sec.akm & (1u << kRsnAkm8021xSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
+                           sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && sec.groupCipher == kRsnCipherCcmp;
+    if (canEntPmf) {
+      s.rsn = true;
+      s.groupCipher = kRsnCipherCcmp;
+      s.pairwise = kRsnCipherCcmp;
+      s.akm = kRsnAkm8021xSha256;
+      return true;
+    }
+    if (s.security == Sm8750WifiSecWpa2EnterpriseSha256) return false;
+    if (sec.rsnCaps & kRsnCapMfpRequired) return false;
+    if (!(sec.akm & (1u << kRsnAkm8021x))) return false;
+    s.rsn = true;
+    s.groupCipher = sec.groupCipher;
+    s.pairwise = kRsnCipherCcmp;
+    s.akm = kRsnAkm8021x;
+    return true;
+  }
+  if (s.security != Sm8750WifiSecWpa2Psk) return false;
   if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+  const bool canPmf = (sec.akm & (1u << kRsnAkmPskSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
+                      sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && sec.groupCipher == kRsnCipherCcmp;
+  if (canPmf) {
+    s.rsn = true;
+    s.groupCipher = kRsnCipherCcmp;
+    s.pairwise = kRsnCipherCcmp;
+    s.akm = kRsnAkmPskSha256;
+    return true;
+  }
+  if (sec.rsnCaps & kRsnCapMfpRequired) return false;
+  if (!(sec.akm & (1u << kRsnAkmPsk))) return false;
   s.rsn = true;
   s.groupCipher = sec.groupCipher;
   s.pairwise = kRsnCipherCcmp;
@@ -495,7 +638,7 @@ constexpr uint32_t kStaReoqBytes = 16 * kReoQueueQosBytes + kReoQueueNonQosBytes
 
 // The frame and its command, checked against what they must carry (StaFrameCheck), from the bytes that go out: the frame in
 // the window and the command in the outbox, read back as the firmware and the access point read them.
-inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8_t subtype)
+inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8_t subtype, bool protectedFrame = false)
 {
   uint32_t bits = 0;
   const uint8_t *f = d.va;
@@ -506,7 +649,7 @@ inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8
     if ((f[0] & kDot11FcTypeMask) == kDot11FcTypeManagement && (f[0] & kDot11FcSubtypeMask) == subtype &&
         (f[0] & 0x03) == 0)
       bits |= kStaChkType;
-    if (f[1] == 0) bits |= kStaChkFlags;
+    if (f[1] == (protectedFrame ? 0x40u : 0u)) bits |= kStaChkFlags;
     if (uint32_t(f[22] | f[23] << 8) == uint32_t(s.seq) << kStaFrameSeqShift) bits |= kStaChkSeq;
   }
   if (s.env.ownMac && wmiMacUsable(s.env.ownMac)) bits |= kStaChkOwnUsable;
@@ -531,7 +674,7 @@ inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8
   return bits;
 }
 
-inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype)
+inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype, bool protectedFrame = false)
 {
   const StaDma &d = s.env.frame[which];
   MgmtTx tx;
@@ -542,7 +685,7 @@ inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype)
   tx.frame = d.va;
   tx.bytes = length;
   if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildMgmtTx(w, b, c, tx); })) return false;
-  s.lastFrameCheck = frameCheck(s, d, length, subtype);
+  s.lastFrameCheck = frameCheck(s, d, length, subtype, protectedFrame);
   say(s, kStaRepFrameCheck, tx.descId, s.lastFrameCheck);
   return true;
 }
@@ -552,6 +695,17 @@ inline bool postAuth(Sta &s)
   const StaDma &d = s.env.frame[kStaFrameAuth];
   const uint32_t length = dot11BuildAuth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq);
   return length && postFrame(s, kStaFrameAuth, length, kDot11Auth);
+}
+
+inline bool postAuthSae(Sta &s, uint32_t transaction, const uint8_t *payload, uint32_t payloadBytes)
+{
+  const StaDma &d = s.env.frame[kStaFrameAuth];
+  const uint16_t status = transaction == kDot11AuthTransactionCommit ? s.sae.commitStatus : 0u;
+  const uint32_t length = dot11BuildAuthSae(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, transaction, status, payload,
+                                            payloadBytes);
+  if (!length || !postFrame(s, kStaFrameAuth, length, kDot11Auth)) return false;
+  say(s, kStaRepSaeFrame, transaction, payloadBytes);
+  return true;
 }
 
 inline bool postAssoc(Sta &s)
@@ -569,12 +723,19 @@ inline bool postAssoc(Sta &s)
   r.groupCipher = s.groupCipher;
   r.pairwise = s.pairwise;
   r.akm = s.akm;
+  r.rsnCaps = staOwnRsnCaps(s);
+  if (s.saeActive && s.sae.pmkidSet) {
+    for (unsigned i = 0; i < kSaePmkidBytes; ++i) r.pmkid[i] = s.sae.pmkid[i];
+    r.pmkidSet = true;
+  }
+  r.saeH2e = s.saeActive && s.saeH2e;
   r.maxPowerDbm = int8_t(s.choice.powerDbm);
   // the supported channels of the spectrum-management pair: the 5 GHz sub-band the network is in, four channels of 20 MHz
   r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
   r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
   r.ht = s.phy.kind != kPhyLegacy;
   r.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+  r.vhtCap = s.phy.ownVhtCap;
   r.he = s.phy.kind == kPhyHe ? &s.phy.ownHe : nullptr;
   r.wmm = s.phy.qos;
   const uint32_t length = dot11BuildAssocRequest(d.va, d.bytes, r);
@@ -654,7 +815,7 @@ inline bool postPeerAssoc(Sta &s)
   }
   a.needPtk4Way = s.rsn;
   a.needGtk2Way = false;
-  a.pmf = false;
+  a.pmf = staPmfActive(s);
   a.newAssoc = true;
   return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildPeerAssoc(w, b, c, a); });
 }
@@ -663,7 +824,8 @@ inline bool postVdevStart(Sta &s)
 {
   // boot 10r: the candidate's HT/VHT choice, made here (its first use) and kept for the association and the peer's
   s.phy = phyChoose(s.choice.net, s.options.phy, s.options.chains, s.choice.band5, s.choice.freq,
-                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0);
+                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0,
+                    s.env.fwVhtCaps);
   VdevStart v;
   v.vdevId = s.options.vdevId;
   v.freq = s.choice.freq;
@@ -682,7 +844,7 @@ inline bool postVdevStart(Sta &s)
   v.maxPowerDbm = s.choice.powerDbm;
   v.passive = s.choice.passive;
   v.radar = false;   // the radar flag is an access point's business; a station's channel is only passive
-  v.pmf = false;
+  v.pmf = staPmfActive(s);
   return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildVdevStart(w, b, c, v); });
 }
 
@@ -721,6 +883,9 @@ inline void resetJoin(Sta &s)
   s.deauthSent = s.downSent = s.peerDeleteSent = s.peerDeleted = s.stopSent = s.vdevStopped = false;
   s.tdPhase = 0;
   s.teardownWait = 0;
+  staPmfReset(s);
+  saeRelayReset(s.sae);
+  s.pmfDropped = 0;
 }
 
 // The next candidate after one that failed (its teardown done): the join again from its peer.
@@ -755,6 +920,32 @@ inline int failCandidate(Sta &s, int error, uint64_t nowMs)
     return error;
   }
   return fail(s, error, nowMs);
+}
+
+inline uint32_t staSaePortAuth(Sta &s, uint32_t transaction, uint16_t status, const uint8_t *payload,
+                               uint32_t payloadBytes, const uint8_t *pmkid, uint64_t nowMs)
+{
+  if (!s.saeActive || s.step != kStaAuth || s.outLength) return uint32_t(kSaePortIdle);
+  const SaePortDecision d = saeRelayPortAuth(s.sae, transaction, status, payload, payloadBytes, pmkid, nowMs,
+                                             s.options.frameWaitMs * 2);
+  if (d == kSaePortSend) {
+    if (!postAuthSae(s, transaction, payload, payloadBytes)) fail(s, kStaErrBuild, nowMs);
+  } else if (d == kSaePortVerdict) {
+    s.authAnswered = true;
+    s.authMs = uint32_t(nowMs - s.stepAt);
+    if (saeRelayDone(s.sae)) {
+      s.authStatus = kDot11StatusSuccess;
+      say(s, kStaRepAuthAnswer, 0, s.authMs);
+      s.tries = 0;
+      s.frameOut = false;
+      enter(s, kStaAssoc, nowMs, s.options.frameWaitMs * 2);
+    } else {
+      s.authStatus = 15;   // authentication challenge/confirm failure
+      say(s, kStaRepAuthAnswer, s.authStatus, s.authMs);
+      failCandidate(s, kStaErrAuthRefused, nowMs);
+    }
+  }
+  return uint32_t(d);
 }
 
 // The probe requests' rates (a probe request must carry them): the 5 GHz band's eight OFDM rates; the 2.4 GHz band's four
@@ -836,6 +1027,8 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   const bool bssidGiven = s.bssidGiven;
   for (unsigned i = 0; i < kSsidMax; ++i) ssid[i] = s.ssid[i];
   for (unsigned i = 0; i < 6; ++i) bssid[i] = s.bssidPref[i];
+  staPmfReset(s);
+  saeRelayReset(s.sae);
   renew(s);
   s.note = note;
   s.report = report;
@@ -855,11 +1048,11 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   stadetail::enter(s, kStaProfileWait, nowMs, options.profileWaitMs);
 }
 
-// The profile: the network's name (1-32 bytes), its security (0 open, 1 WPA2-PSK) and, when given, the access point to
-// prefer. The passphrase is not the kernel's business at this level (the four-way handshake is user space's, piece 3).
+// The profile: the network's name (1-32 bytes), its security (Sm8750WifiSec*) and, when given, the
+// access point to prefer. The passphrase is not the kernel's business at this level (user space runs SAE and 4-way).
 inline bool staSetProfile(Sta &s, const uint8_t *ssid, uint32_t ssidLength, uint8_t security, const uint8_t *bssid)
 {
-  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > 1) return false;
+  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > Sm8750WifiSecWpa2EnterpriseSha256) return false;
   s.ssidLength = uint8_t(ssidLength);
   for (uint32_t i = 0; i < kSsidMax; ++i) s.ssid[i] = i < ssidLength ? ssid[i] : 0;
   s.security = security;
@@ -933,6 +1126,10 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       s.tries = 0;
       s.frameOut = false;
       enter(s, kStaAuth, nowMs, s.options.frameWaitMs);
+      if (s.saeActive) {
+        saeRelayBegin(s.sae, nowMs, s.options.frameWaitMs * 8, s.saeH2e);
+        say(s, kStaRepSaeArmed, s.saeH2e ? 1u : 0u, 0);
+      }
     }
     return true;
   }
@@ -956,7 +1153,42 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       ++s.mgmtOthers;
       return false;   // a beacon or someone else's: the scan list's
     }
-    if (a.kind == kDot11AnsAuth && a.toUs && a.authSeq == kDot11AuthRespSeq) {
+    if (a.kind == kDot11AnsAuth && a.toUs && s.saeActive) {
+      if (a.authAlg != kDot11AuthSae) {
+        ++s.mgmtOthers;
+        return false;
+      }
+      ++s.mgmtOurs;
+      if (s.step != kStaAuth || s.authAnswered) return true;
+      uint32_t tx = 0, payBytes = 0;
+      uint16_t st = 0;
+      const uint8_t *pay = nullptr;
+      if (dot11ParseAuthSae(rx.frame, rx.bytes, tx, st, pay, payBytes)) {
+        if (saeRelayAirAuth(s.sae, tx, st, pay, payBytes, nowMs, s.options.frameWaitMs * 8)) {
+          say(s, kStaRepSaeFrame, tx, payBytes);
+          if (!saeRelayStatusMatches(s.sae, tx, st)) {
+            s.authAnswered = true;
+            s.authStatus = st;
+            s.authMs = uint32_t(nowMs - s.stepAt);
+            say(s, kStaRepAuthAnswer, st, s.authMs);
+            failCandidate(s, kStaErrAuthRefused, nowMs);
+          }
+        }
+      } else if ((a.authSeq == kDot11AuthTransactionCommit || a.authSeq == kDot11AuthTransactionConfirm) &&
+                 a.status != kDot11StatusSuccess && a.status != SM8750_WIFI_SAE_H2E_STATUS) {
+        // Peer SAE refusal without a Group-19 Commit/Confirm payload (e.g. status 1/13/77): fail directly without 0-byte AUTH_RX.
+        ++s.sae.refused;
+        s.authAnswered = true;
+        s.authStatus = a.status;
+        s.authMs = uint32_t(nowMs - s.stepAt);
+        say(s, kStaRepAuthAnswer, a.status, s.authMs);
+        failCandidate(s, kStaErrAuthRefused, nowMs);
+      } else {
+        ++s.sae.dropped;
+      }
+      return true;
+    }
+    if (a.kind == kDot11AnsAuth && a.toUs && !s.saeActive && a.authSeq == kDot11AuthRespSeq) {
       ++s.mgmtOurs;
       if (s.step != kStaAuth || s.authAnswered) return true;
       s.authAnswered = true;
@@ -1003,8 +1235,12 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       return true;
     }
     if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
+      if (!staPmfEndAllowed(s, rx.frame, rx.bytes, a)) {
+        ++s.pmfDropped;
+        return true;
+      }
       ++s.mgmtOurs;
-      if ((s.step == kStaAuth || s.step == kStaAssoc) && s.tries < s.options.frameTries) {
+      if (!s.saeActive && (s.step == kStaAuth || s.step == kStaAssoc) && s.tries < s.options.frameTries) {
         s.frameOut = false;
         s.authAnswered = false;
         s.pace = nowMs + 120;
@@ -1262,6 +1498,18 @@ inline int staRun(Sta &s, uint64_t nowMs)
     if (nowMs > s.deadline) fail(s, kStaErrTimeout, nowMs);
     break;
   case kStaAuth:
+    if (s.saeActive) {
+      if (!paced) break;
+      const SaeTick tick = saeRelayTick(s.sae, nowMs, s.options.frameTries, s.options.frameWaitMs * 2);
+      if (tick == kSaeTickRetry) {
+        if (!postAuthSae(s, s.sae.lastTransaction, s.sae.lastPayload, s.sae.lastPayloadBytes))
+          fail(s, kStaErrBuild, nowMs);
+      } else if (tick == kSaeTickFail) {
+        failCandidate(s, kStaErrNoAnswer, nowMs);
+      }
+      break;
+    }
+    [[fallthrough]];
   case kStaAssoc: {
     const bool auth = s.step == kStaAuth;
     if (!s.frameOut) {
@@ -1336,8 +1584,12 @@ inline int staRun(Sta &s, uint64_t nowMs)
       s.tdPhase = 1;
       if (s.vdevUp && !s.disconnect && (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
         const StaDma &d = s.env.frame[kStaFrameDeauth];
-        const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving);
-        if (length && postFrame(s, kStaFrameDeauth, length, kDot11Deauth)) {
+        const bool protect = staPmfActive(s) && s.pmf.txProtected;
+        uint64_t nextPn = s.pmf.txMgmtPn;
+        const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving,
+                                                 protect, protect ? &nextPn : nullptr);
+        if (length && postFrame(s, kStaFrameDeauth, length, kDot11Deauth, protect)) {
+          if (protect) s.pmf.txMgmtPn = nextPn;
           s.deauthSent = true;
           s.teardownWait = nowMs + 150;   // the frame leaves before the station goes down
           say(s, kStaRepTeardown, kStaTdDeauth, 1);
@@ -1375,6 +1627,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
         advanceCandidate(s, nowMs);
         break;
       }
+      staPmfReset(s);
+      saeRelayReset(s.sae);
       s.step = s.error ? kStaStopped : kStaDone;
       if (s.note) s.note(s.ctx, s.step, staStepName(s.step));
       break;

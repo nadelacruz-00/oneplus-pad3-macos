@@ -14,6 +14,39 @@
 enum { kErhaiSparklineCap = 28 };
 
 typedef struct {
+    double width;
+    double scale;
+    bool committed;
+} ErhaiBarLayerState;
+
+/* Returns true when a menu bar refresh must re-rasterize the offscreen CGImage
+ * (initial commit, metric/appearance change, or backing scale change). */
+static inline bool erhai_bar_should_render(const ErhaiBarLayerState *state,
+                                           bool sig_equal,
+                                           bool appearance_equal,
+                                           double scale) {
+    if (!state || !isfinite(scale) || scale < 1.0) return false;
+    return !state->committed || !sig_equal || !appearance_equal || scale != state->scale;
+}
+
+/* Commits the rendered width and scale into *state and reports whether
+ * statusItem.length must change. Steady-state same-width ticks return false so
+ * callers only swap CALayer.contents without triggering an AppKit redraw. */
+static inline bool erhai_bar_commit_needs_resize(ErhaiBarLayerState *state,
+                                                 double new_width_pt,
+                                                 double scale) {
+    if (!state || !isfinite(new_width_pt) || new_width_pt <= 0.0 ||
+        !isfinite(scale) || scale < 1.0) {
+        return false;
+    }
+    bool resize = !state->committed || new_width_pt != state->width;
+    state->width = new_width_pt;
+    state->scale = scale;
+    state->committed = true;
+    return resize;
+}
+
+typedef struct {
     uint16_t msglen;
     uint8_t version;
     uint8_t type;

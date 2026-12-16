@@ -3,10 +3,10 @@
 // Keyboard when neither the magnetic keyboard cover nor an external physical
 // keyboard is attached, and hides it when a physical keyboard is attached.
 //
-// Runs in both LoginWindow and Aqua sessions via org.erhai.osk.plist. Uses
-// IOKit notifications on dispatch_get_main_queue() with zero polling:
+// Runs in both LoginWindow and Aqua sessions via org.erhai.osk.plist. Event-driven, with zero polling:
 //   - ErhaiKeyboard's "erhai-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - External keyboard IOHIDDevice arrival/termination (PrimaryUsage 0x01/0x06)
+//   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //
 // Diagnostics:
 //   erhai-osk --probe | --once | --stderr
@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "OskPolicy.h"
 
 _Static_assert(ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
@@ -33,6 +34,10 @@ _Static_assert(ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
 #define APP_ID "org.erhai.osk"
 #define COVER_CLASS "ErhaiKeyboard"
 #define COVER_ATTACH_KEY "erhai-keyboard-attached"
+// Posted to the distributed center by UAVirtualKeyboardSetEnabled (UniversalAccessCore) after it writes the setting,
+// with the poster's pid in userInfo (libUAPreferences UAPreferencesSendNotification).
+#define UA_DOMAIN CFSTR("com.apple.universalaccess")
+#define UA_CHANGED CFSTR("UniversalAccessDomainAssistiveControlSettingsDidChangeNotification")
 
 typedef Boolean (*UABoolGetFn)(void);
 typedef void (*UAVirtualKeyboardSetFn)(Boolean enabled,
@@ -316,6 +321,23 @@ static void coverInterestCallback(void *ctx, io_service_t service, natural_t mes
     }
 }
 
+static void uaChangedCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name,
+                              const void *object, CFDictionaryRef userInfo) {
+    (void)center;
+    (void)observer;
+    (void)name;
+    (void)object;
+    // Our own SHOW or HIDE is not a change by the user.
+    CFNumberRef pid = userInfo ? CFDictionaryGetValue(userInfo, CFSTR("pid")) : NULL;
+    int poster = 0;
+    if (pid && CFGetTypeID(pid) == CFNumberGetTypeID() && CFNumberGetValue(pid, kCFNumberIntType, &poster) &&
+        poster == getpid()) {
+        return;
+    }
+    CFPreferencesAppSynchronize(UA_DOMAIN);
+    if (gRunning) reconcile("ua-changed");
+}
+
 static void drainCoverIterator(io_iterator_t iterator, bool notifyReconcile) {
     bool foundNew = false;
     for (io_service_t s; (s = IOIteratorNext(iterator));) {
@@ -496,11 +518,15 @@ int main(int argc, char **argv) {
             drainHidMatched(gHidMatchIter, false);
         }
 
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, uaChangedCallback, UA_CHANGED,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+
         gRunning = true;
         note("started (session=%s cover=%d ext=%u)",
              sessionName(), gCoverAttached ? 1 : 0, gExternalCount);
         reconcile("startup");
-        dispatch_main();
+        // The distributed center delivers on the main run loop, which also drains the main queue.
+        CFRunLoopRun();
     }
     return 0;
 }

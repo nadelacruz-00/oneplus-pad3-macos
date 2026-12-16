@@ -159,7 +159,7 @@ static void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { CC_SHA256(p,
 
 // ------------------------------------------------------------------------------------------------------------------ the SoC
 struct Faults {
-  bool gccStuck = false, gdscStuck = false, codecGdscStuck = false, pllNoLock = false, rcgStuck = false,
+  bool gccStuck = false, gdscStuck = false, codecGdscStuck = false, pllNoLock = false, pllNoLatchAck = false, rcgStuck = false,
        branchStuck = false, wrongDivider = false, rpmhNoComplete = false, drv2Busy = false, rscReadback = false, lpiDeny = false,
        cpuLpiStuck = false, notIdle = false, noCmdDb = false, noFile = false, dmaFail = false, fwNoBoot = false, fwBadUc = false,
        fwNoReply = false, fwInitFail = false, fwSysError = false, fwNoVersion = false, fwNotIdle = false, smmuExisting = false,
@@ -299,9 +299,17 @@ struct Model {
   void vote(uint32_t addr, uint32_t data)
   {
     if (addr == kAddrMxc) {
+      if (pllOut()) {
+        const uint32_t needHlvl = oppNeedMxcHlvl(pllActiveL);
+        if (data < needHlvl) violation("MXC lowered below active PLL0 OPP (hlvl %u < %u)", data, needHlvl);
+      }
       mxc = data;
       event("vote mxc " + std::to_string(data));
     } else if (addr == kAddrMmcx) {
+      if (pllOut()) {
+        const uint32_t needHlvl = oppNeedMmcxHlvl(pllActiveL);
+        if (data < needHlvl) violation("MMCX lowered below active PLL0 OPP (hlvl %u < %u)", data, needHlvl);
+      }
       mmcx = data;
       event("vote mmcx " + std::to_string(data));
       if (data < kMmcxNomL1 && !allowMmcxDrop) violation("MMCX voted below the boot display's NOM_L1 (hlvl %u)", data);
@@ -377,8 +385,33 @@ struct Model {
   }
 
   // ------------------------------------------------------------------------------------------------------- VIDEO_CC
-  bool pcalDone = false, rcgPending = false;
+  bool pcalDone = false, rcgPending = false, pllAckLatched = false;
   uint32_t rcgActive = 0;   // the CFG the RCG runs with
+  uint32_t pllActiveL = 0, pllActiveAlpha = 0;
+  static bool validOppL(uint32_t l)
+  {
+    for (unsigned i = 0; i < kVideoOppCount; ++i)
+      if (kVideoOpps[i].pllL == l) return true;
+    return false;
+  }
+  static uint32_t oppNeedMxcHlvl(uint32_t l)
+  {
+    uint32_t vlvl = kVlvlSvs;
+    for (unsigned i = 0; i < kVideoOppCount; ++i)
+      if (kVideoOpps[i].pllL == l) { vlvl = kVideoOpps[i].mxcVlvl; break; }
+    for (unsigned h = 0; h < sizeof(kMxcLevels) / sizeof(kMxcLevels[0]); ++h)
+      if (kMxcLevels[h] >= vlvl) return h;
+    return 0;
+  }
+  static uint32_t oppNeedMmcxHlvl(uint32_t l)
+  {
+    uint32_t vlvl = kVlvlLowSvs;
+    for (unsigned i = 0; i < kVideoOppCount; ++i)
+      if (kVideoOpps[i].pllL == l) { vlvl = kVideoOpps[i].mmcxVlvl; break; }
+    for (unsigned h = 0; h < sizeof(kMmcxLevels) / sizeof(kMmcxLevels[0]); ++h)
+      if (kMmcxLevels[h] >= vlvl) return h;
+    return 0;
+  }
   bool vccOk()
   {
     const uint32_t v = gccRd(kGccVideoAhb);
@@ -388,7 +421,8 @@ struct Model {
   bool pllLocked()
   {
     const uint64_t p = kVideoCc + kCcPll0;
-    return R(p + kPllOpmode) == kPllRun && (R(p) & kPllResetN) && (R(p + kPllL) & 0xffff) == kPllConfigL && !f.pllNoLock;
+    const uint32_t l = pllActiveL ? pllActiveL : (R(p + kPllL) & kPllLValMask);
+    return R(p + kPllOpmode) == kPllRun && (R(p) & kPllResetN) && validOppL(l) && !f.pllNoLock;
   }
   bool pllOut() { return pllLocked() && (R(kVideoCc + kCcPll0) & kPllOutctrl) && (R(kVideoCc + kCcPll0 + kPllUserCtl) & 7) == 7; }
   bool rcgRunning() { return ((rcgActive >> 8) & 7) == 1 ? pllOut() : true; }
@@ -414,7 +448,11 @@ struct Model {
   {
     uint32_t v = R(kVideoCc + o);
     switch (o) {
-    case kCcPll0: return (v & ~(kPllLockDet | kPllPcalNotDone)) | (pllLocked() ? kPllLockDet : 0) | (pcalDone ? 0 : kPllPcalNotDone);
+    case kCcPll0:
+      return (v & ~(kPllLockDet | kPllPcalNotDone | kPllAckLatch)) |
+             (pllLocked() ? kPllLockDet : 0) |
+             (pcalDone ? 0 : kPllPcalNotDone) |
+             (pllAckLatched ? kPllAckLatch : 0);
     case kCcMvs0Rcg: {
       v &= ~(kRcgUpdate | kRcgRootOff);
       if (rcgPending) {
@@ -461,8 +499,39 @@ struct Model {
       if (!mvs0cOn()) violation("a core clock enabled with its GDSC off");
       if (mxc < kMxcSvs) violation("the core clock on below MXC svs");
     }
+    const uint32_t prevMode = (o == kCcPll0) ? R(kVideoCc + kCcPll0) : 0;
     R(kVideoCc + o) = v & (o == kCcMvs0Rcg ? ~kRcgUpdate : ~0u);
-    if (o == kCcPll0 + kPllOpmode && v == kPllRun && pllLocked()) pcalDone = true;
+    if (o == kCcPll0 + kPllL && R(kVideoCc + kCcPll0 + kPllOpmode) != kPllRun) {
+      pllActiveL = v & kPllLValMask;
+    }
+    if (o == kCcPll0 + kPllAlpha && R(kVideoCc + kCcPll0 + kPllOpmode) != kPllRun) {
+      pllActiveAlpha = v & 0xffffu;
+    }
+    if (o == kCcPll0) {
+      if ((v & kPllLatchInput) && !(prevMode & kPllLatchInput)) {
+        if (!f.pllNoLatchAck) {
+          const uint32_t newL = R(kVideoCc + kCcPll0 + kPllL) & kPllLValMask;
+          const uint32_t newAlpha = R(kVideoCc + kCcPll0 + kPllAlpha) & 0xffffu;
+          if (!validOppL(newL)) violation("PLL0 latched invalid L_VAL %#x", newL);
+          if (mxc < oppNeedMxcHlvl(newL)) violation("PLL0 latched L=%#x above MXC hlvl %u", newL, mxc);
+          if (mmcx < oppNeedMmcxHlvl(newL)) violation("PLL0 latched L=%#x above MMCX hlvl %u", newL, mmcx);
+          pllActiveL = newL;
+          pllActiveAlpha = newAlpha;
+          pllAckLatched = true;
+          event("pll latch " + std::to_string(newL));
+        }
+      } else if (!(v & kPllLatchInput)) {
+        pllAckLatched = false;
+      }
+    }
+    if (o == kCcPll0 + kPllOpmode && v == kPllRun) {
+      const uint32_t runL = R(kVideoCc + kCcPll0 + kPllL) & kPllLValMask;
+      if (validOppL(runL)) {
+        if (mxc < oppNeedMxcHlvl(runL)) violation("PLL0 enabled at L=%#x above MXC hlvl %u", runL, mxc);
+        if (mmcx < oppNeedMmcxHlvl(runL)) violation("PLL0 enabled at L=%#x above MMCX hlvl %u", runL, mmcx);
+      }
+      if (pllLocked()) pcalDone = true;
+    }
     const bool isC = mvs0cOn(), isD = mvs0On();
     if (!wasC && isC) event("gdsc mvs0c on");
     if (wasC && !isC) {
@@ -639,8 +708,8 @@ struct Model {
 
   // ------------------------------------------------------------------------------------------ physical memory, DMA, the core's view
   std::map<uint64_t, uint8_t *> phys;   // 4 KiB page -> host bytes
-  std::vector<uint8_t> uc, scratchPage, sessionArena;
-  std::vector<uint64_t> tableMem, sessionPa;
+  std::vector<uint8_t> uc, scratchPage;
+  std::vector<uint64_t> tableMem;
   unsigned dmaAllocs = 0, dmaFrees = 0;
   void (*duringDmaAlloc)(Model &) = nullptr;
   uint8_t *physPtr(uint64_t pa)
@@ -663,7 +732,7 @@ struct Model {
   }
   bool dmaAlloc(Dma &d)
   {
-    if (f.dmaFail || d.uc || d.tables || d.arena) return false;
+    if (f.dmaFail || d.uc || d.tables) return false;
     ++dmaAllocs;
     if (duringDmaAlloc) duringDmaAlloc(*this);
     uc.assign(kUcBytes, 0);
@@ -679,34 +748,45 @@ struct Model {
     d.tablesPa = 0x8e1000000ull;
     for (unsigned i = 0; i < tablePages; ++i) phys[d.tablesPa + 4096 * i] = reinterpret_cast<uint8_t *>(tableMem.data()) + 4096 * i;
     d.tables = tableMem.data();
-    if (d.session && !dmaAllocArena(d, d.arenaBytes))
-      return false;
     d.uc = reinterpret_cast<volatile uint32_t *>(uc.data());
     return true;
   }
-  bool dmaAllocArena(Dma &d, uint32_t arenaBytes)
+  // Every session's arena: scattered pages of its own physical range.
+  struct ModelArena {
+    std::vector<uint64_t> pa;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<std::unique_ptr<ModelArena>> arenas;
+  uint64_t nextArenaPa = 0x900000000ull;
+  bool dmaAllocArena(const Dma &, Arena &a, uint32_t arenaBytes)
   {
-    if (f.dmaFail || d.arena || !arenaBytes || arenaBytes > session::kArenaBytes) return false;
+    if (f.dmaFail || a.cpu || !arenaBytes || arenaBytes > session::kArenaBytes) return false;
+    if (arenas.empty()) nextArenaPa = 0x900000000ull;
+    auto m = std::make_unique<ModelArena>();
     const unsigned arenaPages = arenaBytes / 4096;
-    sessionPa.assign(arenaPages, 0);
-    d.arenaPages = sessionPa.data();
-    sessionArena.assign(arenaBytes, 0);
-    d.arena = sessionArena.data();
-    d.arenaBytes = arenaBytes;
+    m->pa.assign(arenaPages, 0);
+    m->bytes.assign(arenaBytes, 0);
     for (unsigned i = 0; i < arenaPages; ++i) {
-      d.arenaPages[i] = 0x900000000ull + uint64_t((i * 7907u) % arenaPages) * 4096;
-      phys[d.arenaPages[i]] = sessionArena.data() + 4096 * i;
+      m->pa[i] = nextArenaPa + uint64_t((i * 7907u) % arenaPages) * 4096;
+      phys[m->pa[i]] = m->bytes.data() + 4096 * i;
     }
+    nextArenaPa += arenaBytes;
+    a.owner = m.get();
+    a.cpu = m->bytes.data();
+    a.pages = m->pa.data();
+    a.bytes = arenaBytes;
+    arenas.push_back(std::move(m));
     return true;
   }
-  void dmaFreeArena(Dma &d)
+  void dmaFreeArena(Arena &a)
   {
-    for (uint64_t pa : sessionPa) if (pa) phys.erase(pa);
-    sessionPa.clear();
-    sessionArena.clear();
-    d.arena = nullptr;
-    d.arenaPages = nullptr;
-    d.arenaBytes = 0;
+    for (auto it = arenas.begin(); it != arenas.end(); ++it)
+      if (it->get() == a.owner) {
+        for (uint64_t pa : (*it)->pa) phys.erase(pa);
+        arenas.erase(it);
+        break;
+      }
+    a = Arena{};
   }
   void dmaFree(Dma &d)
   {
@@ -723,8 +803,6 @@ struct Model {
     ++dmaFrees;
     phys.clear();
     d.uc = nullptr;
-    d.arena = nullptr;
-    d.arenaPages = nullptr;
     d.tables = nullptr;
   }
   bool dmaRd(uint16_t sid, uint32_t iova, uint32_t *v)
@@ -1662,13 +1740,14 @@ static void testV4Lifetime()
     const uint8_t *db=x.m->cmdDb(&bytes);
     x.b->opt=x.o; x.b->res=rpmh::resources(db,bytes);
     CHECK(x.b->smmuSetup()==0 && x.b->on()==0 && x.b->smmuApply()==0 && x.b->firmware.load()==0 && x.b->bootCore()==0);
-    CHECK(x.b->tables.pageCount==vsmmu::kMaxSessionTablePages && x.b->dma.arena);
-    for (unsigned i=0;i<session::kArenaPages;++i) if (x.b->layout.mapped(i)) {
+    CHECK(x.b->tables.pageCount==vsmmu::kMaxSessionTablePages && x.b->ladder.arena.cpu);
+    CHECK(x.b->ladder.layout.iovaBase==session::kArenaBase && x.b->ladder.layout.cpu==x.b->ladder.arena.cpu);
+    for (unsigned i=0;i<session::kArenaPages;++i) if (x.b->ladder.layout.mapped(i)) {
       uint64_t pa=0;
-      CHECK(x.m->translate(kStreamFirst,session::kArenaBase+4096*i,&pa) && pa==x.b->dma.arenaPages[i]);
-      CHECK(x.m->translate(kStreamSecond,session::kArenaBase+4096*i,&pa) && pa==x.b->dma.arenaPages[i]);
+      CHECK(x.m->translate(kStreamFirst,session::kArenaBase+4096*i,&pa) && pa==x.b->ladder.arena.pages[i]);
+      CHECK(x.m->translate(kStreamSecond,session::kArenaBase+4096*i,&pa) && pa==x.b->ladder.arena.pages[i]);
     }
-    session::SelfTest<Bringup<Model>> test(*x.b,x.b->layout);
+    session::SelfTest<Bringup<Model>> test(*x.b,x.b->ladder.layout);
     CHECK(test.run()==kErrHfiTimeout && test.r.stage==session::Finished && test.r.close!=0 && !test.r.closed);
     CHECK(x.b->dmaHeld && x.m->dmaFrees==0 && x.m->fw.authed);
     if (kind==1) x.m->f.scmFail="shutdown";
@@ -1703,14 +1782,17 @@ static void testV5DemandLifetime()
     Run x(6);
     CHECK(x.go() == kOk && x.b->firstHfi);
     const unsigned globalSyncsAfterBoot = x.m->count("smmu global-sync");
-    CHECK(x.b->releaseResidentSession() == kOk && x.b->dma.arena == nullptr);
-    x.b->codec = caps::CodecId::Vp9; x.b->avcWidth = 1920; x.b->avcHeight = 1088; x.b->bitdepth = 8;
-    CHECK(x.b->prepareResidentSession() == kOk && x.b->dma.arena != nullptr);
+    Lease lease;
+    CHECK(x.b->releaseResidentSession(lease) == kOk && lease.arena.cpu == nullptr);
+    CHECK(lease.layout.initCodec(caps::CodecId::Vp9, 1920, 1088, 8));
+    lease.demand.mbpf = vload::mbpf(1920, 1088);
+    CHECK(x.b->prepareResidentSession(lease) == kErrHfi);   // only an admitted session maps an arena
+    CHECK(x.b->admit(lease) == kOk && x.b->prepareResidentSession(lease) == kOk && lease.arena.cpu != nullptr);
     CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
     x.m->f.tlbStuck = true;
-    CHECK(x.b->releaseResidentSession() == kErrSmmu && x.b->dma.arena != nullptr && x.b->quarantineReason == kErrSmmu);
+    CHECK(x.b->releaseResidentSession(lease) == kErrSmmu && lease.arena.cpu != nullptr && x.b->quarantineReason == kErrSmmu);
     x.m->f.tlbStuck = false;
-    CHECK(x.b->releaseResidentSession() == kOk && x.b->dma.arena == nullptr);
+    CHECK(x.b->releaseResidentSession(lease) == kOk && lease.arena.cpu == nullptr && !x.b->leaseCount());
     CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
   }
 }
@@ -1745,8 +1827,11 @@ static void testZeroCopyLifecycle()
   {
     Run x(6);
     CHECK(x.go() == kOk && x.b->dmaHeld && x.b->firstHfi);
+    Lease lease;
+    lease.demand.mbpf = 1;
+    CHECK(x.b->admit(lease) == kOk);
     constexpr uint32_t kFrameBytes = 16 * 4096;
-    CHECK(x.b->configureExternalBuffers(kFrameBytes));
+    CHECK(x.b->configureExternalBuffers(lease, kFrameBytes, zerocopy::kMaxSlots));
     std::vector<uint64_t> pages1(16), pages2(16);
     for (unsigned i = 0; i < 16; ++i) {
       pages1[i] = 0x9c0000000ull + uint64_t(i) * 4096;
@@ -1761,7 +1846,7 @@ static void testZeroCopyLifecycle()
       p->released = true;
       p->bankSyncsAtRelease = x.m->count("smmu bank-sync");
     };
-    CHECK(x.b->importExternalBuffer(&mdSlot, 0, kFrameBytes, pages1.data(), 16, &pin1, &iova1, &slot1, releaseCb) == kOk);
+    CHECK(x.b->importExternalBuffer(lease, &mdSlot, 0, kFrameBytes, pages1.data(), 16, &pin1, &iova1, &slot1, releaseCb) == kOk);
     CHECK(slot1 == 0 && iova1 == vsmmu::kZeroCopyBase);
     uint64_t pa = 0;
     // Single WB-RWA/SH_IS pageDesc path translates both L1[1] and L1[2] UC.
@@ -1770,13 +1855,13 @@ static void testZeroCopyLifecycle()
     CHECK(x.m->translate(kStreamFirst, kIovaBase, &pa));
 
     // Same md while still inFlight must return 1 (slot-busy); once idle it hits slot 0 with 0 SMMU writes.
-    CHECK(x.b->tryExternalBufferHit(&mdSlot, 0, kFrameBytes, &iovaHit, &slotHit) == 1);
-    CHECK(x.b->releaseExternalBufferInFlight(slot1));
+    CHECK(x.b->tryExternalBufferHit(lease, &mdSlot, 0, kFrameBytes, &iovaHit, &slotHit) == 1);
+    CHECK(x.b->releaseExternalBufferInFlight(lease, slot1));
     // Unbind while inFlight vs idle: first test unbind fails while inFlight after re-acquiring via hit.
     const unsigned writesBeforeHit = x.b->log.writes;
     const unsigned gsyncBeforeHit = x.m->count("smmu global-sync");
-    CHECK(x.b->tryExternalBufferHit(&mdSlot, 0, kFrameBytes, &iovaHit, &slotHit) == kOk);
-    CHECK(slotHit == slot1 && iovaHit == iova1 && x.b->extSlots.hits == 1);
+    CHECK(x.b->tryExternalBufferHit(lease, &mdSlot, 0, kFrameBytes, &iovaHit, &slotHit) == kOk);
+    CHECK(slotHit == slot1 && iovaHit == iova1 && lease.extSlots.hits == 1);
     CHECK(x.b->log.writes == writesBeforeHit && x.m->count("smmu global-sync") == gsyncBeforeHit);
 
     // Invalid/unmanaged page fails pre-validation without modifying tables or quarantining core.
@@ -1785,16 +1870,16 @@ static void testZeroCopyLifecycle()
     int badMd = 112;
     Pin badPin{};
     uint32_t badIova = 0; int badSlot = -1;
-    CHECK(x.b->importExternalBuffer(&badMd, 0, kFrameBytes, badPages.data(), 16, &badPin, &badIova, &badSlot, releaseCb) == kErrArgument);
-    CHECK(!x.b->quarantineReason && !badPin.released && x.b->extSlots.activeCount() == 1);
+    CHECK(x.b->importExternalBuffer(lease, &badMd, 0, kFrameBytes, badPages.data(), 16, &badPin, &badIova, &badSlot, releaseCb) == kErrArgument);
+    CHECK(!x.b->quarantineReason && !badPin.released && lease.extSlots.activeCount() == 1);
 
     // Unbind invariant: cannot unbind while firmware still holds slot (inFlight == true).
-    CHECK(x.b->unbindExternalBuffer(slot1, releaseCb) == kErrArgument);
-    CHECK(x.b->unbindAllExternalBuffers(releaseCb, false) == kErrArgument);
+    CHECK(x.b->unbindExternalBuffer(lease, slot1, releaseCb) == kErrArgument);
+    CHECK(x.b->unbindAllExternalBuffers(lease, releaseCb, false) == kErrArgument);
     CHECK(!pin1.released && x.m->translate(kStreamFirst, iova1, &pa));
 
     // After FBD clears inFlight: unmap -> barrier -> per-bank tlbSync -> releaseCb (NO globalSync).
-    CHECK(x.b->releaseExternalBufferInFlight(slot1));
+    CHECK(x.b->releaseExternalBufferInFlight(lease, slot1));
     const unsigned bankSyncBefore = x.m->count("smmu bank-sync");
     const unsigned gsyncBeforeUnbind = x.m->count("smmu global-sync");
     bool walkWasZeroInCb = false;
@@ -1802,38 +1887,41 @@ static void testZeroCopyLifecycle()
       walkWasZeroInCb = (vsmmu::walk(x.b->tables, iova1) == 0) && !x.m->translate(kStreamFirst, iova1, &pa);
       releaseCb(h);
     };
-    CHECK(x.b->unbindExternalBuffer(slot1, checkOrderCb) == kOk);
+    CHECK(x.b->unbindExternalBuffer(lease, slot1, checkOrderCb) == kOk);
     CHECK(pin1.released && walkWasZeroInCb);
     CHECK(pin1.bankSyncsAtRelease == bankSyncBefore + 1);
     CHECK(x.m->count("smmu global-sync") == gsyncBeforeUnbind);
 
     // Reuse the EXACT same md pointer address with new physical pages -> must miss, remap pages2, not false-hit pages1.
-    CHECK(x.b->tryExternalBufferHit(&mdSlot, 0, kFrameBytes, &iova2, &slot2) == kErrNoMemory);
-    CHECK(x.b->importExternalBuffer(&mdSlot, 0, kFrameBytes, pages2.data(), 16, &pin2, &iova2, &slot2, releaseCb) == kOk);
+    CHECK(x.b->tryExternalBufferHit(lease, &mdSlot, 0, kFrameBytes, &iova2, &slot2) == kErrNoMemory);
+    CHECK(x.b->importExternalBuffer(lease, &mdSlot, 0, kFrameBytes, pages2.data(), 16, &pin2, &iova2, &slot2, releaseCb) == kOk);
     CHECK(x.m->translate(kStreamFirst, iova2, &pa) && pa == pages2[0]);
     CHECK(x.m->translate(kStreamFirst, iova2 + 15 * 4096, &pa) && pa == pages2[15]);
 
     // TLB sync failure during unbind marks whole core kErrSmmu and keeps handle pinned.
-    CHECK(x.b->releaseExternalBufferInFlight(slot2));
+    CHECK(x.b->releaseExternalBufferInFlight(lease, slot2));
     x.m->f.tlbStuck = true;
-    CHECK(x.b->unbindExternalBuffer(slot2, releaseCb) == kErrSmmu);
+    CHECK(x.b->unbindExternalBuffer(lease, slot2, releaseCb) == kErrSmmu);
     CHECK(x.b->quarantineReason == kErrSmmu && !pin2.released);
     x.m->f.tlbStuck = false;
     x.b->quarantineReason = kOk;
 
     // After STOP/CLOSE (firmwareQuiesced=true), unbindAllExternalBuffers releases all remaining handles.
-    CHECK(x.b->unbindAllExternalBuffers(releaseCb, true) == kOk);
-    CHECK(pin2.released && x.b->extSlots.activeCount() == 0);
-    CHECK(x.b->extSlots.restored == 2 && x.b->extSlots.tlbFailures == 1 && x.b->extSlots.leaked == 0);
+    CHECK(x.b->unbindAllExternalBuffers(lease, releaseCb, true) == kOk);
+    CHECK(pin2.released && lease.extSlots.activeCount() == 0);
+    CHECK(lease.extSlots.restored == 2 && lease.extSlots.tlbFailures == 1 && lease.extSlots.leaked == 0);
   }
 
   // 2. Bounded slot pool: slots-full returns kErrNoMemory (per-frame copy fallback, no session lock-out) and LRU eviction preserves unbind order.
   {
     Run x(6);
     CHECK(x.go() == kOk && x.b->dmaHeld && x.b->firstHfi);
+    Lease lease;
+    lease.demand.mbpf = 1;
+    CHECK(x.b->admit(lease) == kOk);
     constexpr uint32_t kFrameBytes = 64 * 1024;
-    CHECK(x.b->configureExternalBuffers(kFrameBytes, vsmmu::kZeroCopyBase, 4 * kFrameBytes));
-    CHECK(x.b->extSlots.window.count == 4);
+    CHECK(x.b->configureExternalBuffers(lease, kFrameBytes, 4));
+    CHECK(lease.extSlots.window.count == 4);
     std::vector<uint64_t> pages(16);
     for (unsigned i = 0; i < 16; ++i) pages[i] = 0x9e0000000ull + uint64_t(i) * 4096;
     int mds[5] = {1, 2, 3, 4, 5};
@@ -1841,20 +1929,20 @@ static void testZeroCopyLifecycle()
     auto rel = [&](void *h) { static_cast<Pin *>(h)->released = true; };
     for (unsigned i = 0; i < 4; ++i) {
       uint32_t io = 0; int sl = -1;
-      CHECK(x.b->importExternalBuffer(&mds[i], 0, kFrameBytes, pages.data(), 16, &pins[i], &io, &sl, rel) == kOk && sl == int(i));
+      CHECK(x.b->importExternalBuffer(lease, &mds[i], 0, kFrameBytes, pages.data(), 16, &pins[i], &io, &sl, rel) == kOk && sl == int(i));
     }
     uint32_t fullIo = 0; int fullSl = -1;
-    CHECK(x.b->importExternalBuffer(&mds[4], 0, kFrameBytes, pages.data(), 16, &pins[4], &fullIo, &fullSl, rel) == kErrNoMemory);
+    CHECK(x.b->importExternalBuffer(lease, &mds[4], 0, kFrameBytes, pages.data(), 16, &pins[4], &fullIo, &fullSl, rel) == kErrNoMemory);
 
     // Release slot 0 -> LRU eviction reuses slot 0 after unmap -> bank tlbSync -> release.
-    CHECK(x.b->releaseExternalBufferInFlight(0));
+    CHECK(x.b->releaseExternalBufferInFlight(lease, 0));
     const unsigned syncPreEvict = x.m->count("smmu bank-sync");
     const unsigned gsyncPreEvict = x.m->count("smmu global-sync");
-    CHECK(x.b->importExternalBuffer(&mds[4], 0, kFrameBytes, pages.data(), 16, &pins[4], &fullIo, &fullSl, rel) == kOk);
-    CHECK(fullSl == 0 && pins[0].released && x.b->extSlots.evictions == 1);
+    CHECK(x.b->importExternalBuffer(lease, &mds[4], 0, kFrameBytes, pages.data(), 16, &pins[4], &fullIo, &fullSl, rel) == kOk);
+    CHECK(fullSl == 0 && pins[0].released && lease.extSlots.evictions == 1);
     CHECK(x.m->count("smmu bank-sync") >= syncPreEvict + 2);
     CHECK(x.m->count("smmu global-sync") == gsyncPreEvict);
-    CHECK(x.b->unbindAllExternalBuffers(rel, true) == kOk);
+    CHECK(x.b->unbindAllExternalBuffers(lease, rel, true) == kOk);
     for (unsigned i = 0; i < 5; ++i) CHECK(pins[i].released);
   }
 }
@@ -2099,7 +2187,9 @@ static void testResidentSleepResume()
   {
     Run x(6);
     CHECK(x.go() == kOk && x.b->firstHfi && !x.b->residentCollapsed);
-    CHECK(x.b->releaseResidentSession() == kOk && x.b->dma.arena == nullptr);
+    Lease lease;
+    lease.demand.mbpf = vload::mbpf(1920, 1088);
+    CHECK(x.b->admit(lease) == kOk);
     const unsigned collapses0 = x.b->rep.collapses;
     const unsigned remote0 = x.m->count("scm remote0");
     const unsigned remote1 = x.m->count("scm remote1");
@@ -2107,10 +2197,10 @@ static void testResidentSleepResume()
     CHECK(x.b->rep.collapses == collapses0 + 1 && x.m->allOff() && x.m->fw.authed);
     CHECK(x.m->count("scm remote0") == remote0 + 1);
     CHECK(x.b->suspendResident() == kOk && x.b->rep.collapses == collapses0 + 1);
-    x.b->codec = caps::CodecId::Avc; x.b->avcWidth = 1920; x.b->avcHeight = 1080; x.b->bitdepth = 8;
-    CHECK(x.b->prepareResidentSession() == kOk && !x.b->residentCollapsed && x.b->pst.on && x.b->dma.arena != nullptr);
+    CHECK(lease.layout.initCodec(caps::CodecId::Avc, 1920, 1088, 8));
+    CHECK(x.b->prepareResidentSession(lease) == kOk && !x.b->residentCollapsed && x.b->pst.on && lease.arena.cpu != nullptr);
     CHECK(x.m->count("scm remote1") == remote1 + 1);
-    CHECK(x.b->releaseResidentSession() == kOk && x.b->teardown() == kOk && x.m->allOff());
+    CHECK(x.b->releaseResidentSession(lease) == kOk && x.b->teardown() == kOk && x.m->allOff());
   }
   {
     Run x(6);
@@ -2124,9 +2214,12 @@ static void testResidentSleepResume()
   {
     Run x(6);
     CHECK(x.go() == kOk && x.b->firstHfi && !x.b->residentCollapsed);
+    Lease lease;
+    lease.demand.mbpf = 1;
+    CHECK(x.b->admit(lease) == kOk);
     constexpr unsigned kPages = 8;
     constexpr uint32_t kFrameBytes = kPages * 4096u;
-    CHECK(x.b->configureExternalBuffers(kFrameBytes));
+    CHECK(x.b->configureExternalBuffers(lease, kFrameBytes, zerocopy::kMaxSlots));
     std::vector<uint64_t> pages1(kPages), pages2(kPages), pagesNew(kPages);
     for (unsigned i = 0; i < kPages; ++i) {
       pages1[i] = 0x9c0000000ull + uint64_t(i) * 4096ull;
@@ -2147,8 +2240,8 @@ static void testResidentSleepResume()
       p->walkZero = (vsmmu::walk(x.b->tables, vsmmu::kZeroCopyBase) == 0) &&
                     (vsmmu::walk(x.b->tables, vsmmu::kZeroCopyBase + kFrameBytes) == 0);
     };
-    CHECK(x.b->importExternalBuffer(&md1, 0, kFrameBytes, pages1.data(), kPages, &pin1, &iova1, &slot1, relCb) == kOk);
-    CHECK(x.b->importExternalBuffer(&md2, 0, kFrameBytes, pages2.data(), kPages, &pin2, &iova2, &slot2, relCb) == kOk);
+    CHECK(x.b->importExternalBuffer(lease, &md1, 0, kFrameBytes, pages1.data(), kPages, &pin1, &iova1, &slot1, relCb) == kOk);
+    CHECK(x.b->importExternalBuffer(lease, &md2, 0, kFrameBytes, pages2.data(), kPages, &pin2, &iova2, &slot2, relCb) == kOk);
     uint64_t pa = 0;
     CHECK(x.m->translate(kStreamFirst, iova1, &pa) && pa == pages1[0]);
     CHECK(x.m->translate(kStreamFirst, iova2 + (kPages - 1) * 4096u, &pa) && pa == pages2[kPages - 1]);
@@ -2159,11 +2252,11 @@ static void testResidentSleepResume()
     CHECK(!pin1.released && !pin2.released && x.m->translate(kStreamFirst, iova1, &pa));
 
     // Once idle, suspendResident unbinds & TLB-syncs L1[1] strictly BEFORE VPU power collapse.
-    CHECK(x.b->releaseExternalBufferInFlight(slot1));
-    CHECK(x.b->releaseExternalBufferInFlight(slot2));
+    CHECK(x.b->releaseExternalBufferInFlight(lease, slot1));
+    CHECK(x.b->releaseExternalBufferInFlight(lease, slot2));
     const unsigned gsyncPreSleep = x.m->count("smmu global-sync");
     CHECK(x.b->suspendResident(relCb) == kOk && x.b->residentCollapsed && !x.b->pst.on && x.m->allOff());
-    CHECK(x.b->extSlots.activeCount() == 0 && x.b->extSlots.restored == 2);
+    CHECK(lease.extSlots.activeCount() == 0 && lease.extSlots.restored == 2);
     CHECK(pin1.released && pin1.powerWasOn && pin1.walkZero && pin1.remote0AtRelease == remote0Pre);
     CHECK(pin2.released && pin2.powerWasOn && pin2.walkZero && pin2.remote0AtRelease == remote0Pre);
     CHECK(x.m->count("smmu global-sync") == gsyncPreSleep);
@@ -2177,37 +2270,40 @@ static void testResidentSleepResume()
       CHECK(vsmmu::walk(x.b->tables, iova2 + 4096u * p) == 0);
     }
     uint32_t hitIo = 0; int hitSl = -1;
-    CHECK(x.b->tryExternalBufferHit(&md1, 0, kFrameBytes, &hitIo, &hitSl) == kErrNoMemory);
+    CHECK(x.b->tryExternalBufferHit(lease, &md1, 0, kFrameBytes, &hitIo, &hitSl) == kErrNoMemory);
 
     // Re-configure L1[1] after wake and bind md1 with fresh pagesNew -> translates new pages only.
-    CHECK(x.b->configureExternalBuffers(kFrameBytes));
+    CHECK(x.b->configureExternalBuffers(lease, kFrameBytes, zerocopy::kMaxSlots));
     Pin pinNew{};
-    CHECK(x.b->importExternalBuffer(&md1, 0, kFrameBytes, pagesNew.data(), kPages, &pinNew, &iovaNew, &slotNew, relCb) == kOk);
+    CHECK(x.b->importExternalBuffer(lease, &md1, 0, kFrameBytes, pagesNew.data(), kPages, &pinNew, &iovaNew, &slotNew, relCb) == kOk);
     CHECK(x.m->translate(kStreamFirst, iovaNew, &pa) && pa == pagesNew[0]);
-    CHECK(x.b->releaseExternalBufferInFlight(slotNew));
-    CHECK(x.b->unbindAllExternalBuffers(relCb, true) == kOk && pinNew.released);
+    CHECK(x.b->releaseExternalBufferInFlight(lease, slotNew));
+    CHECK(x.b->unbindAllExternalBuffers(lease, relCb, true) == kOk && pinNew.released);
     CHECK(x.b->teardown() == kOk && x.m->allOff());
   }
   // TLB sync failure during pre-sleep unbind quarantines without powering off and keeps descriptor pinned.
   {
     Run x(6);
     CHECK(x.go() == kOk && x.b->firstHfi);
+    Lease lease;
+    lease.demand.mbpf = 1;
+    CHECK(x.b->admit(lease) == kOk);
     constexpr uint32_t kFrameBytes = 8 * 4096u;
-    CHECK(x.b->configureExternalBuffers(kFrameBytes));
+    CHECK(x.b->configureExternalBuffers(lease, kFrameBytes, zerocopy::kMaxSlots));
     std::vector<uint64_t> pages(8);
     for (unsigned i = 0; i < 8; ++i) pages[i] = 0x9f0000000ull + uint64_t(i) * 4096ull;
     int md = 33; uint32_t io = 0; int sl = -1;
     struct Pin { bool released = false; } pin{};
     auto relCb = [&](void *h) { static_cast<Pin *>(h)->released = true; };
-    CHECK(x.b->importExternalBuffer(&md, 0, kFrameBytes, pages.data(), 8, &pin, &io, &sl, relCb) == kOk);
-    CHECK(x.b->releaseExternalBufferInFlight(sl));
+    CHECK(x.b->importExternalBuffer(lease, &md, 0, kFrameBytes, pages.data(), 8, &pin, &io, &sl, relCb) == kOk);
+    CHECK(x.b->releaseExternalBufferInFlight(lease, sl));
     x.m->f.tlbStuck = true;
     CHECK(x.b->suspendResident(relCb) == kErrSmmu);
     CHECK(x.b->quarantineReason == kErrSmmu && !x.b->residentCollapsed && x.b->pst.on);
-    CHECK(!pin.released && x.b->extSlots.tlbFailures == 1 && x.b->extSlots.leaked == 1);
+    CHECK(!pin.released && lease.extSlots.tlbFailures == 1 && lease.extSlots.leaked == 1);
     x.m->f.tlbStuck = false;
     x.b->quarantineReason = kOk;
-    CHECK(x.b->unbindAllExternalBuffers(relCb, true) == kOk && pin.released);
+    CHECK(x.b->unbindAllExternalBuffers(lease, relCb, true) == kOk && pin.released);
     CHECK(x.b->teardown() == kOk && x.m->allOff());
   }
 }
@@ -2242,6 +2338,121 @@ static void testRealFirmware()
     if (st.mdt.segment[i].load) stored += st.mdt.segment[i].file_size;
   std::printf("Sm8750Video bring-up host tests: the owner's vpu35_4v.mbn: pin ok; %s; %llu bytes to store\n",
               m.lines.empty() ? "" : m.lines.back().c_str() + 10, (unsigned long long)stored);
+}
+
+static void testOppScaling()
+{
+  // Every DT OPP's rate from its PLL0 words, within 1 MHz of the table; both rails never fall as the rate rises.
+  for (unsigned i = 0; i < kVideoOppCount; ++i) {
+    CHECK(vload::oppHz(kVideoOpps[i]) / 1000000 == kOppMHz[i] && kVideoOpps[i].coreMHz == kOppMHz[i]);
+    CHECK(i == 0 || (kVideoOpps[i].mxcVlvl >= kVideoOpps[i - 1].mxcVlvl && kVideoOpps[i].mmcxVlvl >= kVideoOpps[i - 1].mmcxVlvl));
+  }
+
+  Run x(6);
+  auto &m = *x.m;
+  auto &b = *x.b;
+  Lease idle;
+  CHECK(b.setOpp(1) == kErrArgument); // refused when unpowered
+  CHECK(x.go() == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && !b.pst.pllDirty &&
+        m.pllActiveL == kPllConfigL && m.mxc == kMxcSvs && m.mmcx == kMmcxNomL1);
+
+  // 0 -> 1 (240 -> 338 MHz): zero extra RPMh commands, CAL_L preserved, L=0x34 alpha=0xd000 latched.
+  const uint32_t reqBefore = b.votes.requests;
+  CHECK(b.setOpp(1) == kOk);
+  CHECK(b.pst.oppIndex == 1 && b.pst.railOppIndex == 1 && b.votes.requests == reqBefore);
+  CHECK(m.pllActiveL == 0x34 && m.pllActiveAlpha == 0xd000);
+  CHECK((m.R(kVideoCc + kCcPll0 + kPllL) & ~kPllLValMask) == kPllCalL);
+
+  // 1 -> 5 (338 -> 570 MHz): MXC rises to NOM (hlvl 6) BEFORE PLL latches 0x59/0x1000; MMCX stays at display floor.
+  m.events.clear();
+  CHECK(b.setOpp(5) == kOk);
+  CHECK(b.pst.oppIndex == 5 && b.pst.railOppIndex == 5 && m.mxc == 6 && m.mmcx == kMmcxNomL1);
+  CHECK(m.pllActiveL == 0x59 && m.pllActiveAlpha == 0x1000);
+  CHECK(m.first("vote mxc 6") >= 0 && m.first("pll latch 89") > m.first("vote mxc 6"));
+
+  // 5 -> 0 (570 -> 240 MHz): PLL lowers to 0x25/0x8000 BEFORE MXC lowers back to SVS (hlvl 4).
+  m.events.clear();
+  CHECK(b.setOpp(0) == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && m.mxc == kMxcSvs && m.mmcx == kMmcxNomL1);
+  CHECK(m.pllActiveL == kPllConfigL && m.pllActiveAlpha == kPllConfigAlpha);
+  CHECK(m.first("pll latch 37") >= 0 && m.first("vote mxc 4") > m.first("pll latch 37"));
+
+  // Fault 1: latch ACK timeout on raise -> direct releaseResidentSession() cleans PLL L_VAL & lowers MXC (no rail leak).
+  m.f.pllNoLatchAck = true;
+  CHECK(b.setOpp(5) == kErrPll);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 5 && b.pst.pllDirty && !(m.R(kVideoCc + kCcPll0) & kPllLatchInput));
+  CHECK(m.mxc == 6);
+  m.f.pllNoLatchAck = false;
+  CHECK(b.releaseResidentSession(idle) == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && !b.pst.pllDirty &&
+        m.pllActiveL == kPllConfigL && m.mxc == kMxcSvs);
+
+  // Fault 2: latch ACK timeout followed by failed controllerOff() restore during suspend -> resumeResident()
+  // reprograms standby PLL0 back to 720 MHz before pllEnable() (no under-voltage violation or permanent kErrPll brick).
+  {
+    Run x2(6);
+    auto &m2 = *x2.m;
+    auto &b2 = *x2.b;
+    CHECK(x2.go() == kOk);
+    m2.f.pllNoLatchAck = true;
+    CHECK(b2.setOpp(5) == kErrPll);
+    CHECK(b2.suspendResident() == kOk && b2.residentCollapsed);
+    CHECK(b2.pst.pllDirty && b2.pst.offWarnings == 1 && m2.mxc == 0 && m2.mmcx == kMmcxNomL1);
+    CHECK(b2.setOpp(5) == kErrArgument); // refused while collapsed
+    m2.f.pllNoLatchAck = false;
+    CHECK(b2.resumeResident() == kOk && !b2.residentCollapsed);
+    CHECK(b2.pst.oppIndex == 0 && b2.pst.railOppIndex == 0 && !b2.pst.pllDirty &&
+          m2.pllActiveL == kPllConfigL && m2.pllActiveAlpha == kPllConfigAlpha && m2.mxc == kMxcSvs);
+    CHECK(m2.violations.empty());
+  }
+
+  // Fault 3: LOCK_DET timeout post-latch leaves pllDirty=true and railOppIndex=2; subsequent setOpp(0) recovers cleanly.
+  m.f.pllNoLock = true;
+  CHECK(b.setOpp(5) == kErrPll);
+  CHECK(b.pst.pllDirty && b.pst.railOppIndex == 5 && m.mxc == 6);
+  m.f.pllNoLock = false;
+  CHECK(b.setOpp(0) == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && !b.pst.pllDirty &&
+        m.pllActiveL == kPllConfigL && m.mxc == kMxcSvs);
+
+  // Fault 4: scale-down railsLevel() failure keeps railOppIndex raised so retry lowers MXC back to SVS (no MXC leak).
+  CHECK(b.setOpp(5) == kOk && b.pst.oppIndex == 5 && b.pst.railOppIndex == 5 && m.mxc == 6);
+  m.f.rpmhNoComplete = true;
+  CHECK(b.setOpp(0) == kErrRpmh);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 5 && !b.pst.pllDirty && m.pllActiveL == kPllConfigL && m.mxc == 6);
+  m.f.rpmhNoComplete = false;
+  CHECK(b.setOpp(0) == kOk);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && m.mxc == kMxcSvs);
+
+  // Fault 5: railsDown() failure during off() while railOppIndex == 5 leaves railsUp == true and MXC at NOM;
+  // subsequent power.on() must NOT clobber railOppIndex to 0 so setOpp(0) still lowers MXC back to SVS.
+  {
+    Run x3(6);
+    auto &m3 = *x3.m;
+    auto &b3 = *x3.b;
+    CHECK(x3.go() == kOk);
+    CHECK(b3.setOpp(5) == kOk && b3.pst.railOppIndex == 5 && m3.mxc == 6);
+    m3.f.rpmhNoComplete = true;
+    CHECK(b3.power.off() == kErrRpmh);
+    CHECK(b3.pst.railsUp && b3.pst.railOppIndex == 5 && !b3.pst.pll && m3.mxc == 6);
+    m3.f.rpmhNoComplete = false;
+    CHECK(b3.power.on() == kOk);
+    CHECK(b3.pst.oppIndex == 0 && b3.pst.railOppIndex == 5 && m3.mxc == 6);
+    CHECK(b3.setOpp(0) == kOk && b3.pst.railOppIndex == 0 && m3.mxc == kMxcSvs);
+    CHECK(m3.violations.empty());
+  }
+
+  // Clean sleep/wake while at OPP 2 -> standby restores 720 MHz, resume boots at 240 MHz, re-applying OPP 2 works.
+  CHECK(b.setOpp(5) == kOk && b.pst.oppIndex == 5);
+  CHECK(b.suspendResident() == kOk && b.residentCollapsed);
+  CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && !b.pst.pllDirty && m.pllActiveL == kPllConfigL && m.mxc == 0);
+  CHECK(b.resumeResident() == kOk && !b.residentCollapsed);
+  CHECK(b.setOpp(5) == kOk && b.pst.oppIndex == 5 && m.pllActiveL == 0x59 && m.mxc == 6);
+
+  // Clean teardown.
+  CHECK(b.pst.offWarnings == 0 && b.teardown() == kOk);
+  CHECK(m.violations.empty());
 }
 
 int main()
@@ -2279,6 +2490,7 @@ int main()
   testPoweredVerdict();
   testIdleClock();
   testResidentSleepResume();
+  testOppScaling();
   testRealFirmware();
   if (failures) {
     std::printf("Sm8750Video bring-up host tests: %d failed\n", failures);

@@ -1,0 +1,151 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+The shader disk caches' directory, or none, named by the process instead of MESA_SHADER_CACHE_DIR and MESA_SHADER_CACHE_DISABLE:
+the Metal frontend opens Turnip when an app's other threads already run, and a setenv then races them reading the environment.
+disk_cache_set_process_dir takes the place those variables had, behind them when they are set; Turnip exports it to the frontend
+as tu_darwin_set_shader_cache_dir.
+
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 37fe6d3..84aa66f 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -46,6 +46,7 @@ struct NativeAdrenoAbiFencePage {
+ static_assert(sizeof(NativeAdrenoAbiFencePage) == 24, "Native Adreno fence page layout");
+ 
+ 
++#include "util/disk_cache.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "util/rb_tree.h"
+@@ -3473,3 +3474,12 @@ tu_knl_darwin_load(struct tu_instance *instance)
+    darwin_limits_device = device;
+    return VK_SUCCESS;
+ }
++
++/* The shader disk caches' directory, or NULL where the process has none it may write, named by the Metal frontend before the first
++ * device: by then the process's other threads may be reading its environment, so it is not given through MESA_SHADER_CACHE_DIR. */
++extern "C" __attribute__((visibility("default"))) void tu_darwin_set_shader_cache_dir(const char *dir);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_set_shader_cache_dir(const char *dir)
++{
++   disk_cache_set_process_dir(dir);
++}
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 3aaa4a8..d374b4f 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -147,7 +147,8 @@ disk_cache_type_create(const char *gpu_name,
+          goto path_fail;
+    }
+ 
+-   if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR"))
++   if (!os_get_option("MESA_SHADER_CACHE_DIR") && !disk_cache_process_dir() &&
++       !os_get_option("MESA_GLSL_CACHE_DIR"))
+       disk_cache_touch_cache_user_marker(cache->path);
+ 
+    cache->type = cache_type;
+@@ -232,8 +233,8 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+       /* Since switching the default cache to <mesa_shader_cache_db>, remove the
+        * old cache folder if it hasn't been modified for more than 7 days.
+        */
+-      if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR") &&
+-          disk_cache_enabled())
++      if (!os_get_option("MESA_SHADER_CACHE_DIR") && !disk_cache_process_dir() &&
++          !os_get_option("MESA_GLSL_CACHE_DIR") && disk_cache_enabled())
+          disk_cache_delete_old_cache();
+    } else if (debug_get_bool_option("MESA_DISK_CACHE_MULTI_FILE", true)) {
+       cache_type = DISK_CACHE_MULTI_FILE;
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b7..957ed96 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -170,6 +170,15 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
+                          uint64_t driver_flags, const char *cache_dir_name,
+                          uint32_t max_size);
+ 
++/**
++ * Name the caches' directory where MESA_SHADER_CACHE_DIR is unset, or with
++ * NULL turn the caches off where MESA_SHADER_CACHE_DISABLE is unset: for a
++ * process that cannot set those once its threads run. Call before the first
++ * cache is created.
++ */
++void
++disk_cache_set_process_dir(const char *dir);
++
+ /**
+  * Destroy a cache object, (freeing all associated resources).
+  */
+@@ -287,6 +296,11 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
+    return NULL;
+ }
+ 
++static inline void
++disk_cache_set_process_dir(const char *dir)
++{
++}
++
+ static inline void
+ disk_cache_destroy(struct disk_cache *cache)
+ {
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 15b6a81..55bf9e3 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -967,6 +967,23 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+  * If the mkdir param is set we create the directory if it doesn't already
+  * exist, if it does not exist and the param is false NULL will be returned.
+  */
++static char *process_dir;
++static bool process_disabled;
++
++void
++disk_cache_set_process_dir(const char *dir)
++{
++   free(process_dir);
++   process_dir = dir ? strdup(dir) : NULL;
++   process_disabled = !dir;
++}
++
++const char *
++disk_cache_process_dir(void)
++{
++   return process_dir;
++}
++
+ const char *
+ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+                               const char *driver_id,
+@@ -989,6 +1006,8 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+ 
+    const char *path = os_get_option_secure("MESA_SHADER_CACHE_DIR");
+ 
++   if (!path)
++      path = process_dir;
+    if (!path) {
+       path = os_get_option_secure("MESA_GLSL_CACHE_DIR");
+       if (path)
+@@ -1096,6 +1115,9 @@ disk_cache_enabled()
+ #else
+    bool disable_by_default = false;
+ #endif
++   if (process_disabled && !os_get_option("MESA_SHADER_CACHE_DISABLE"))
++      return false;
++
+    char *envvar_name = "MESA_SHADER_CACHE_DISABLE";
+ #if !DETECT_OS_ANDROID
+    if (!os_get_option(envvar_name)) {
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 40251f3..91db886 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -168,6 +168,9 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+ bool
+ disk_cache_enabled(void);
+ 
++const char *
++disk_cache_process_dir(void);
++
+ bool
+ disk_cache_load_cache_index_foz(void *mem_ctx, struct disk_cache *cache);
+ 

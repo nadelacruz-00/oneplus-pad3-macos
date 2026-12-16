@@ -60,7 +60,7 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
     p.online = view.modelKnown ? view.online : v[PbmUsbOnline] != 0;
     p.amperageMa = int(-int64_t(v[PbmCurrent]) / 1000);
     p.full = p.online && (view.supervised ? view.full : v[PbmStatus] == 4 || p.percent >= 100);
-    p.charging = p.online && !p.full && view.enabled && (view.holding ||
+    p.charging = p.online && !p.full && view.enabled && !view.limitHeld && (view.holding ||
         (-int64_t(v[PbmCurrent]) > 0 && (view.supervised || view.pump || v[PbmStatus] == 1)));
     p.toEmpty = p.amperageMa < 0 ? firmwareMinutes(pagani_bm_has(&b, PbmTimeToEmpty), v[PbmTimeToEmpty]) : 65535;
     p.toFull = p.charging ? firmwareMinutes(pagani_bm_has(&b, PbmTimeToFull), v[PbmTimeToFull]) : 65535;

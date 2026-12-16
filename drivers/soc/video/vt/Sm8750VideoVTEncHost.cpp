@@ -18,6 +18,16 @@ using namespace vtwire;
 namespace enc = sm8750video::vtenc;
 namespace contract = sm8750video::vtcontract;
 
+#ifdef KERNEL
+#include <vm/memory_types.h>
+extern "C" {
+int arm_aperture_contains_pa(unsigned long long pa);
+boolean_t pmap_valid_address(uint64_t pa);
+unsigned pmap_cache_attributes(ppnum_t pn);
+vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
+}
+#endif
+
 namespace {
 
 // Standard VideoToolbox OSStatus error codes (VideoToolbox/VTErrors.h).
@@ -163,11 +173,59 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
   bool ok = false;
   if (found && enc::validEncodeSurface(v, s->geom.width, s->geom.height, s->geom.bitDepth) && !c.memory->prepare()) {
     sm8750video::vtsurface::lock(c, sm8750video::vtsurface::kLockReadOnly);
+#ifdef KERNEL
+    struct PhysicalReadWindow {
+      IOMemoryDescriptor *md;
+      uint64_t baseOff, limit;
+      mutable uint64_t curOff = 0, curLen = 0;
+      mutable const uint8_t *curVa = nullptr;
+      bool operator()(uint64_t offset, const uint8_t *&va, uint64_t &len) const
+      {
+        if (offset >= limit) return false;
+        if (curVa && offset >= curOff && offset < curOff + curLen) {
+          const uint64_t delta = offset - curOff;
+          va = curVa + delta;
+          len = curLen - delta;
+          return true;
+        }
+        IOByteCount segLen = 0;
+        const addr64_t pa = md->getPhysicalSegment(IOByteCount(baseOff + offset), &segLen, kIOMemoryMapperNone);
+        if (!pa || !segLen) return false;
+        const uint64_t maxWant = limit - offset;
+        vm_size_t run = segLen < maxWant ? vm_size_t(segLen) : vm_size_t(maxWant);
+        if (!arm_aperture_contains_pa(pa) || !pmap_valid_address(pa)) return false;
+        const vm_offset_t addr = phystokv_range(pa, &run);
+        if (!addr || !run || run > maxWant || run > UINTPTR_MAX - addr) return false;
+        // phystokv_range() maps DRAM as cacheable Normal WB-RWA. GPU/Metal/Turnip
+        // and WindowServer IOSurfaces use VM_WIMG_WCOMB (Normal Non-Cacheable);
+        // reject any non-default-cacheable page so readSurfaceIntoRaw() falls back
+        // to createMappingInTask(), honoring pmap_cache_attributes(pn).
+        if (!enc::cacheablePhysicalRun(pa, uint64_t(run),
+                                       [](uint64_t p) { return pmap_cache_attributes(ppnum_t(atop(p))); },
+                                       VM_WIMG_MASK, VM_WIMG_USE_DEFAULT, VM_WIMG_COPYBACK))
+          return false;
+        curOff = offset;
+        curVa = reinterpret_cast<const uint8_t *>(addr);
+        curLen = uint64_t(run);
+        va = curVa;
+        len = curLen;
+        return true;
+      }
+    } window{c.memory, c.offset, v.size};
+    ok = enc::copySurfaceSegmentsToRaw(v, s->geom, rawDst, rawCap, window);
+    if (!ok) {
+      IOMemoryMap *map = c.memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere, c.offset, v.size);
+      const uint8_t *src = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
+      ok = src && map->getLength() >= v.size && enc::copySurfaceToRaw(v, src, s->geom, rawDst, rawCap);
+      OSSafeReleaseNULL(map);
+    }
+#else
     IOMemoryMap *map = c.memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere, c.offset, v.size);
     const uint8_t *src = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
     ok = src && map->getLength() >= v.size && enc::copySurfaceToRaw(v, src, s->geom, rawDst, rawCap);
-    if (ok) surfFullRange = (v.format == cc("420f") || v.format == cc("xf20"));
     OSSafeReleaseNULL(map);
+#endif
+    if (ok) surfFullRange = (v.format == cc("420f") || v.format == cc("xf20"));
     sm8750video::vtsurface::unlock(c);
     c.memory->complete();
   }
@@ -303,7 +361,7 @@ int ensureNativePrepared(EncHostSession *s)
   if (prepRc) {
     sm8750_video_native_enc_close(s->native);
     s->native = 0;
-    return kEncodeMalfunction;
+    return prepRc == -16 ? kEncoderBusy : kEncodeMalfunction;
   }
   s->avccScratchCap = s->geom.bitstream;
   s->sbufScratchCap = s->geom.bitstream + 4096u;
@@ -652,6 +710,11 @@ void sm8750_video_vtenc_destroy(void **sessionSlot)
   teardownEncSession(s);
   IOLockFree(s->lock);
   delete s;
+}
+
+bool sm8750_video_vtenc_owns(const void *session, const uint8_t uuid[16])
+{
+  return session && !memcmp(static_cast<const EncHostSession *>(session)->uuid, uuid, 16);
 }
 
 int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,

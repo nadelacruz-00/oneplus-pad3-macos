@@ -49,6 +49,11 @@ struct Config {
     default:            return false;
     }
   }
+  // Session reuse (dcan) also requires identical output color range/pixel format
+  // when container colr nclx overrides an unspecified bitstream color range.
+  bool sameFormat(const Config &c) const {
+    return same(c) && pixelFormat() == c.pixelFormat() && s.color == c.s.color;
+  }
   uint32_t parameterBytes() const {
     switch (kind) {
     case CodecId::Avc:  return avc.parameterBytes();
@@ -95,14 +100,22 @@ struct Config {
     const CodecCaps *c = caps::findById(kind);
     return c ? c->fourcc : 0u;
   }
-  uint32_t pixelFormat() const { return depth == 10 ? 0x78343230u : 0x34323076u; } // x420 / 420v
+  bool fullRange() const { return (s.color & (1u << 25)) != 0; }
+  uint32_t pixelFormat() const {
+    return depth == 10 ? (fullRange() ? 0x78663230u : 0x78343230u)
+                       : (fullRange() ? 0x34323066u : 0x34323076u); // xf20 / x420 / 420f / 420v
+  }
+  uint32_t dpbFrames() const {
+    if (kind == CodecId::Avc) return avc.dpbFrames;
+    return s.maxDpb ? s.maxDpb : 1u;
+  }
 };
 
 inline bool nativeAdmitted(const Config &c) {
   const CodecCaps *info = caps::findById(c.kind);
   return info && c.valid() &&
-         caps::dimensionsSupported(c.s.width, c.s.height) &&
-         caps::codedDimensionsSupported(c.s.codedWidth, c.s.codedHeight) &&
+         caps::dimensionsSupported(*info, c.s.width, c.s.height) &&
+         caps::codedDimensionsSupported(*info, c.s.codedWidth, c.s.codedHeight) &&
          caps::is10BitPixelFormatSupported(c.kind, c.depth) &&
          c.s.level <= info->maxLevel;
 }
@@ -135,9 +148,9 @@ inline bool parseHevc(const uint8_t *p, uint32_t n, Config &c) {
   c.s.profile = s.pt.profile;
   c.s.level = s.pt.level;
   c.s.color = s.color;
-  c.s.maxReorder = s.maxReorder;
-  c.s.maxDpb = s.maxDpb;
-  c.s.refs = s.maxDpb ? s.maxDpb - 1u : 0u;
+  c.s.maxReorder = c.hevc.maxReorder;
+  c.s.maxDpb = c.hevc.maxDpb;
+  c.s.refs = c.s.maxDpb ? c.s.maxDpb - 1u : 0u;
   c.s.pocType = 0;
   c.s.pocBits = s.pocBits;
   return true;
@@ -191,7 +204,7 @@ inline bool parseConfig(uint32_t fourcc, const uint8_t *p, uint32_t n, uint32_t 
   }
 }
 
-struct Picture { bool idr = false, reference = false, showFrame = true, hasPoc = false; uint32_t nalType = 0, temporalId = 0, pocLsb = 0; };
+struct Picture { bool idr = false, reference = false, showFrame = true, hasPoc = false; uint32_t nalType = 0, temporalId = 0, pocLsb = 0, pocBits = 0; };
 
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
   Picture out;
@@ -200,7 +213,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
     hevc::Picture v;
     if (!hevc::accessUnit(p, n, c.hevc, &v)) return false;
     out.idr = v.idr; out.reference = v.reference; out.hasPoc = v.hasPoc;
-    out.nalType = v.nalType; out.temporalId = v.temporalId; out.pocLsb = v.pocLsb;
+    out.nalType = v.nalType; out.temporalId = v.temporalId; out.pocLsb = v.pocLsb; out.pocBits = v.pocBits;
     break;
   }
   case CodecId::Avc: {
@@ -212,7 +225,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   case CodecId::Vp9: {
     vp9::Picture v;
     if (!vp9::accessUnit(p, n, c.vp9, &v)) return false;
-    out.idr = v.keyframe; out.reference = true;
+    out.idr = v.keyframe; out.reference = true; out.showFrame = v.showFrame;
     break;
   }
   case CodecId::Av1: {
@@ -235,7 +248,7 @@ inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *p
     hevc::Picture v;
     if (!hevc::normalized(p, n, c.hevc, &v)) return false;
     out.idr = v.idr; out.reference = v.reference; out.hasPoc = v.hasPoc;
-    out.nalType = v.nalType; out.temporalId = v.temporalId; out.pocLsb = v.pocLsb;
+    out.nalType = v.nalType; out.temporalId = v.temporalId; out.pocLsb = v.pocLsb; out.pocBits = v.pocBits;
     break;
   }
   case CodecId::Avc: {
@@ -247,7 +260,7 @@ inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   case CodecId::Vp9: {
     vp9::Picture v;
     if (!vp9::normalized(p, n, c.vp9, &v)) return false;
-    out.idr = v.keyframe; out.reference = true;
+    out.idr = v.keyframe; out.reference = true; out.showFrame = v.showFrame;
     break;
   }
   case CodecId::Av1: {

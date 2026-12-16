@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+import zlib
 
 from layout import (
     CFG,
@@ -115,6 +116,18 @@ EARLIER_MACOS = ('macOS here is the earlier layout, a system volume (macos_root)
                  '(install --keep-android-linux keeps Android and Linux)')
 
 
+UPDATE_FORMAT = 'update-1'
+
+
+UPDATE_FILES = dict(installer='installer.img', payload='BOOT.BIN', version='VERSION', stage0='stage0.bin',
+                    uefi_esp='uefi-esp.img', uni_xnu_efi='UniXNU.efi', ext4_dxe='Ext4Dxe.efi')
+
+
+def update_files(layout):
+    linux = 'linux' in LAYOUT_SYSTEMS[layout]
+    return {role: name for role, name in UPDATE_FILES.items() if linux or role != 'ext4_dxe'}
+
+
 class Installer:
     def __init__(self, args, fastboot=None, serial=None, board_toml=BOARD_TOML, gop_toml=GOP_TOML):
         self.args = args
@@ -127,6 +140,16 @@ class Installer:
         self.verified = set()
         self.board_toml = Path(board_toml)
         self.gop_toml = Path(gop_toml)
+        if self.bundle:
+            need(isinstance(self.manifest, dict), 'Invalid install.json')
+            fmt = self.manifest.get('format')
+            need(fmt == UPDATE_FORMAT or (type(fmt) is int and fmt == 2), 'Unknown bundle format')
+            if fmt == UPDATE_FORMAT:
+                need(args.action == 'update' and not args.installer_image,
+                     'An update bundle requires update without --installer-image')
+                self.validate_update_bundle()
+            elif args.action == 'update':
+                self.validate_bundle()
 
     def file(self, role):
         entry = self.manifest['files'][role]
@@ -185,6 +208,11 @@ class Installer:
         show(self.table)
         if earlier_macos(self.table):
             print(EARLIER_MACOS)
+
+    def finish_preview(self):
+        self.channel.reboot_bootloader()
+        need(self.fb.variable('current-slot') == 'a', 'RAM session did not return to slot-A fastboot')
+        print('Returned to fastboot without issuing storage write commands.')
 
     def inspect(self):
         if self.args.memory_output:
@@ -286,6 +314,31 @@ class Installer:
                   current=info, android=android_info, android_source=source))
         return backup
 
+    def validate_update_bundle(self):
+        manifest = self.manifest
+        need(manifest.get('layout') in LAYOUTS, 'Bundle layout is missing or unsupported')
+        names = update_files(manifest['layout'])
+        files = manifest.get('files')
+        need(isinstance(files, dict) and files.keys() == names.keys(), 'Unexpected update bundle roles')
+        for role, name in names.items():
+            entry = files[role]
+            need(isinstance(entry, dict) and entry.get('name') == name, f'Expected {name} for {role}')
+            need(type(entry.get('bytes')) is int and entry['bytes'] > 0 and 'sha256' in entry, f'Invalid {role} record')
+        self.verify_files(names)
+        version = json.loads(self.file('version').read_text())
+        need(isinstance(version, dict), 'Invalid VERSION')
+        need(type(manifest.get('store_bytes')) is int and manifest['store_bytes'] > 0, 'Invalid store size')
+        hashes = ['root_code_sha256', 'root_inputs_sha256', 'memory_sha256']
+        if 'project_sha256' in manifest or 'project_sha256' in version:
+            hashes.append('project_sha256')
+        for record in (manifest, version):
+            need(isinstance(record.get('version'), str) and record['version'].strip(), 'Invalid version')
+            need(type(record.get('disk_bytes')) is int and record['disk_bytes'] > 0, 'Invalid disk_bytes')
+            for key in hashes:
+                need(isinstance(record.get(key), str) and re.fullmatch('[0-9a-fA-F]{64}', record[key]), f'Invalid {key}')
+        for key in ('version', 'disk_bytes', *hashes):
+            need(version[key] == manifest[key], f'VERSION differs from install.json for {key}')
+
     def validate_bundle(self):
         need(self.manifest and self.manifest.get('format') == 2, 'Expected installer bundle format 2')
         need(self.manifest.get('layout') in LAYOUTS, 'Bundle layout is missing or unsupported')
@@ -327,17 +380,22 @@ class Installer:
         return target
 
     def keeps_boot(self, boot):
-        """An installation that keeps Android and Linux leaves boot_a (BOOT, a copy) as it is when it carries this
-        bundle's Stage 0 and board UEFI, as update decides. It never adds or drops the Android kernel a hooked boot_a
-        holds: a layout that would is refused."""
+        """Keep a matching boot_a. Only installation can start from an unhooked image."""
         hook = runpy.run_path(str(HOOK_TOOL))
         data = Path(boot).read_bytes()
-        hooked = hook['inspect_hooked_boot'](data)
-        android = 'android' in LAYOUT_SYSTEMS[self.args.layout]
-        need(hooked is None or bool(hooked['have_android']) == android,
-             f'boot_a {"holds the" if not android else "has no"} Android kernel, and --layout {self.args.layout} would '
-             f'{"drop" if not android else "add"} it; an installation that keeps Android and Linux keeps the systems '
-             'boot_a starts, so nothing was written: give the installed layout')
+        try:
+            hooked = hook['inspect_hooked_boot'](data)
+        except zlib.error as exc:
+            raise ValueError('Invalid compressed kernel in boot_a') from exc
+        if hooked is None:
+            need(self.args.action != 'update',
+                 'boot_a does not carry the unified Stage 0 boot image; reinstall with a full bundle')
+            return False
+        layout = self.manifest['layout']
+        android = 'android' in LAYOUT_SYSTEMS[layout]
+        need(hooked['have_android'] == android,
+             f'boot_a {"holds the" if not android else "has no"} Android kernel, and layout {layout} would '
+             f'{"drop" if not android else "add"} it; give the installed layout')
         return hook['matches_stage0_and_uefi'](data, stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'),
                                                board_path=self.board_toml, gop_path=self.gop_toml)[0]
 
@@ -398,7 +456,8 @@ class Installer:
         hook_mode = ('--android ' + str(self.work / 'backup/android/boot_a.img')) if 'android' in systems else '--no-android'
         self.preview(f'{when}tools/boot-hook.py {hook_mode} --stage0 stage0.bin --uefi uefi-esp.img -o ' +
                      str(self.work / 'boot-target.img'))
-        self.preview(f'{when}sync; reboot-bootloader; fastboot flash boot_a installer.img; fastboot boot installer.img; '
+        self.preview(f'{when}sync; reboot-bootloader; fastboot flash boot_a installer.img (with the boot version '
+                     'properties of boot-target.img); fastboot boot installer.img; '
                      'sha256sum /dev/disk/by-partlabel/boot_a')
         self.preview('installer-device inspect')
         if cmd:
@@ -471,7 +530,7 @@ class Installer:
         if rehook:
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-            self.park_boot()
+            self.park_boot(self.work / 'boot-target.img')
         need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
         if cmd:
             self.channel.run('blockdev --setrw ' + CFG['disk'])
@@ -494,17 +553,22 @@ class Installer:
             self.channel = None
         self.wait_ram_session(timeout=timeout)
 
-    def park_boot(self, mismatch_message='boot_a does not hold the RAM installer; the GPT is unchanged, stop'):
+    def park_boot(self, trial=None, mismatch_message='boot_a does not hold the RAM installer; the GPT is unchanged, stop'):
         """Put the sealed RAM installer in boot_a before the table changes, then start it again.
         An old system left in boot_a would start after any reset on partitions the new table re-points;
         an erased boot_a is no way out either, as this bootloader then refuses `fastboot boot` (Load
-        Error). A reset now starts the read-only RAM installer, whose session ends in fastboot."""
+        Error). A reset now starts the read-only RAM installer, whose session ends in fastboot.
+        ABL takes the boot version of the TRIAL image started with `fastboot boot` from boot_a, so the parked
+        installer carries TRIAL's."""
         image = self.args.installer_image or self.file('installer')
         with image.open('rb') as stream:
             stream.seek(-64, os.SEEK_END)
             sealed = stream.read(4) == b'AVBf'
         need(sealed and image.stat().st_size == int(self.fb.variable('partition-size:boot_a'), 16),
              'The RAM installer image must be AVB sealed to fill boot_a')
+        if trial is not None:
+            image = runpy.run_path(str(HOOK_TOOL))['seal_boot_version'](image, trial, AVBTOOL,
+                                                                         self.work / 'installer-parked.img')
         self.fb.flash('boot_a', image)
         self.reconnect()
         text = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a')
@@ -775,6 +839,7 @@ class Installer:
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
             self.park_boot(
+                boot_target,
                 mismatch_message='Failed to re-park the RAM installer in boot_a after readback mismatch; '
                                  f'backups are in {self.work / "backup"}'
             )
@@ -867,9 +932,19 @@ class Installer:
 
     def update(self):
         """Upgrade ESP components in place, and re-hook Stage 0 / UEFI in boot_a after trial boot if needed."""
-        self.validate_bundle()
         self.check_memory()
         installed = self.installed_version()
+        systems = LAYOUT_SYSTEMS[self.manifest['layout']]
+        need((self.existing == 'linux-macos') == ('linux' in systems), 'Linux presence differs from bundle layout')
+        need(self.table.part(MACOS_NAME).size == self.manifest['store_bytes'], 'macos partition size differs from bundle')
+        need(isinstance(installed, dict), 'The ESP has no readable VERSION; a boot-only update cannot check compatibility')
+        need(installed.get('disk_bytes') == self.manifest['disk_bytes'],
+             'The installed system disk has another size than this bundle\'s; install anew')
+        need(installed.get('root_code_sha256') and installed['root_code_sha256'] == self.manifest.get('root_code_sha256'),
+             'The programs on the installed system volume differ from this bundle\'s (root_code_sha256); install anew')
+        need(installed.get('root_inputs_sha256') and installed['root_inputs_sha256'] == self.manifest.get('root_inputs_sha256'),
+             'The installed system was built from other inputs than this bundle\'s (root_inputs_sha256: the Apple '
+             'images, where the OS cryptex goes or the scripts that lay out the disk); install anew')
         esp_device = CFG['disk'] + str(self.table.part('macos_esp').number)
         has_ext4 = 'ext4_dxe' in self.manifest['files']
         managed = [
@@ -897,49 +972,31 @@ class Installer:
                 self.preview(f'when /run/esp/{rel} changes: cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
                              f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync')
             self.preview(f'cp /run/{name}.NEW /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync')
-        self.preview('when boot_a Stage 0 or board UEFI differs: re-hook boot_a, park installer.img in boot_a, '
+        self.preview('when boot_a Stage 0 or board UEFI differs: re-hook boot_a, park installer.img (with the boot '
+                     'version properties of the re-hooked image) in boot_a, '
                      f'trial-boot with "{TRIAL_BOOT_ARGS}", verify PMIC SDAM2 guard counters clear, '
                      'then flash boot_a and readback; otherwise reboot via fastboot (boot_a untouched)')
-        if not self.apply:
-            print('Read-only update plan. Add --execute to apply updates; the Android and macos partitions are untouched.')
-            return
-
-        need(isinstance(installed, dict), 'The ESP has no readable VERSION; a boot-only update cannot check compatibility')
-        need(installed.get('disk_bytes') == self.manifest['disk_bytes'],
-             'The installed system disk has another size than this bundle\'s (or is the older two-partition layout); '
-             'install anew')
-        need(installed['root_code_sha256'] == self.manifest['root_code_sha256'],
-             'The programs on the installed system volume differ from this bundle\'s (root_code_sha256); install anew')
-        need(installed['root_inputs_sha256'] == self.manifest['root_inputs_sha256'],
-             'The installed system was built from other inputs than this bundle\'s (root_inputs_sha256: the Apple '
-             'images, where the OS cryptex goes or the scripts that lay out the disk); install anew')
         self.verify_files([role for role, _, _ in managed] + ['stage0', 'uefi_esp'])
 
-        hook_mod = runpy.run_path(str(HOOK_TOOL))
         with tempfile.TemporaryDirectory() as temporary:
             boot_copy = Path(temporary) / 'boot_a.img'
             self.channel.download('/dev/disk/by-partlabel/boot_a', boot_copy)
             expected_boot = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[0]
             need(digest(boot_copy) == expected_boot, 'boot_a transfer mismatch while checking Stage 0')
-            boot_bytes = boot_copy.read_bytes()
-            boot_ok, reason = hook_mod['matches_stage0_and_uefi'](
-                boot_bytes,
-                stage0_path=self.file('stage0'),
-                uefi_path=self.file('uefi_esp'),
-                board_path=self.board_toml,
-                gop_path=self.gop_toml,
-            )
+            boot_ok = self.keeps_boot(boot_copy)
+            if not self.apply:
+                print('boot_a: unchanged' if boot_ok else 'boot_a: re-hook required')
+                print('Read-only update plan. Add --execute to apply updates; the Android and macos partitions are untouched.')
+                return
             boot_target = None
             if not boot_ok:
-                hook_info = hook_mod['inspect_hooked_boot'](boot_bytes)
-                need(hook_info is not None, f'{reason}; reinstall with this bundle')
                 boot_backup = backup / 'boot_a.img'
                 backup.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(boot_copy, boot_backup)
-                have_android = bool(hook_info['have_android'])
+                have_android = 'android' in systems
                 self.work.mkdir(parents=True, exist_ok=True)
                 boot_target = self.work / 'boot-target.img'
-                hook_mod['hook_boot_image'](
+                runpy.run_path(str(HOOK_TOOL))['hook_boot_image'](
                     android_path=boot_backup if have_android else None,
                     no_android=not have_android,
                     stage0_path=self.file('stage0'),
@@ -949,8 +1006,8 @@ class Installer:
                     gop_path=self.gop_toml,
                     avbtool_path=AVBTOOL,
                 )
-                need(boot_target.stat().st_size == len(boot_bytes),
-                     f'Re-hooked boot_a ({boot_target.stat().st_size} B) differs from live boot_a ({len(boot_bytes)} B)')
+                need(boot_target.stat().st_size == boot_copy.stat().st_size,
+                     f'Re-hooked boot_a ({boot_target.stat().st_size} B) differs from live boot_a ({boot_copy.stat().st_size} B)')
 
         backup.mkdir(parents=True, exist_ok=True)
         self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o ro {esp_device} /run/esp')
@@ -1015,7 +1072,8 @@ class Installer:
             )
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-            self.park_boot(mismatch_message='boot_a does not hold the RAM installer before update trial boot; stop')
+            self.park_boot(boot_target,
+                           mismatch_message='boot_a does not hold the RAM installer before update trial boot; stop')
             self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp_device)
             self.channel.run('installer-device clear-boot-state')
             self.channel.reboot_bootloader()
@@ -1181,16 +1239,22 @@ def cli(argv=None):
     app = Installer(args)
     if app.apply and app.manifest and args.action in ('install', 'resume', 'update'):
         # Hash the bundle (the system disk store alone is tens of GB) before the RAM installer's session timer starts.
-        app.verify_files([role for role in ('disk', 'esp', 'payload', 'version', 'stage0', 'uefi_esp',
-                                            'uni_xnu_efi', 'ext4_dxe', 'unixnu_toml')
-                          if role in app.manifest['files']])
+        roles = (UPDATE_FILES if args.action == 'update' else
+                 ('disk', 'esp', 'payload', 'version', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'ext4_dxe', 'unixnu_toml'))
+        app.verify_files([role for role in roles if role in app.manifest['files']])
     try:
         app.connect()
-        getattr(app, args.action.replace('-', '_'))()
+        try:
+            getattr(app, args.action.replace('-', '_'))()
+        except ValueError as refusal:
+            if not app.apply and args.action == 'update':
+                try:
+                    app.finish_preview()
+                except Exception as exit_error:
+                    raise refusal from exit_error
+            raise
         if not app.apply:
-            app.channel.reboot_bootloader()
-            need(app.fb.variable('current-slot') == 'a', 'RAM session did not return to slot-A fastboot')
-            print('Returned to fastboot without issuing storage write commands.')
+            app.finish_preview()
     finally:
         if app.channel:
             app.channel.close()

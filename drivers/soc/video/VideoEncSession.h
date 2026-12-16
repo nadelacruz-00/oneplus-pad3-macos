@@ -150,6 +150,13 @@ public:
   bool outputHeld[EncGeometry::kOutputSlots] = {};
 
   EncSession(Owner &owner, Layout &l) : o(owner), layout(l) {}
+  ~EncSession() { o.router.remove(this); }
+  EncSession(const EncSession &) = delete;
+  EncSession &operator=(const EncSession &) = delete;
+  static int routed(void *self, const uint32_t *b, uint32_t bytes)
+  {
+    return static_cast<EncSession *>(self)->handleMessage(b, bytes);
+  }
 
   void dumpFwDiag()
   {
@@ -278,6 +285,7 @@ public:
     if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
     sessionId = sid;
     params = p;
+    if (!o.router.add(sid, this, &EncSession::routed)) return fail(kErrHfi);
 
     // Stage A: Enable Q2 firmware error/fatal/high diagnostics, then OPEN + CODEC (2=AVC, 4=HEVC).
     // No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
@@ -398,7 +406,7 @@ public:
       if (!b) return fail(kErrHfi);
       inputBusy[i] = true;
       index = i;
-      cpu = const_cast<uint8_t *>(o.dma.arena + b->off);
+      cpu = const_cast<uint8_t *>(layout.cpu + b->off);
       capacity = b->capacity;
       return 0;
     }
@@ -480,8 +488,10 @@ public:
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t *p = msg + at / 4;
       const uint32_t sz = p[0], type = p[1], flags = p[2], port = p[4];
-      if ((flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd))
+      if ((flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd)) {
+        o.router.fatal = kErrSysError;
         return fail(kErrHfi, type, flags, port);
+      }
       if (sid && sid == sessionId) {
         if (type == enc_hfi::kCmdStart) {
           if (!(flags & enc_hfi::kFwSuccess) || (flags & enc_hfi::kFwError))
@@ -558,8 +568,13 @@ public:
       const int rc = hfi::read(o.mem, hfi::kMsgq, o.rx, sizeof o.rx, &bytes, [&] { o.hw.barrier(); });
       if (rc == 1) break;
       if (rc < 0) return fail(kErrHfi);
+      if (bytes >= kHfiHeaderBytes && o.rx[1] && o.rx[1] != sessionId) {
+        o.router.deliver(o.rx, bytes);
+        continue;
+      }
       if (const int hrc = handleMessage(o.rx, bytes)) return hrc;
     }
+    if (o.router.fatal) return fail(o.router.fatal);
     if (!pendingOutputs && !anyInputBusy()) deadline = UINT64_MAX;
     if (!cleanup && deadline != UINT64_MAX && o.hw.nowUs() >= deadline)
       return fail(kErrHfiTimeout);

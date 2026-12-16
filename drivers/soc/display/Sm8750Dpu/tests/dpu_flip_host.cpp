@@ -1857,9 +1857,10 @@ static void testCursorPlane()
   for (auto &ec : extraCursors) CHECK(ec.refs == 0);
 }
 
-static void testCursorFastMove()
+// A cursor-only request is one commit like any other: it programs the pipe, flushes and latches in the next frame (the display
+// driver merges the swaps that arrive meanwhile into the following commit).
+static void testCursorOnlyMoves()
 {
-  const uint64_t dma4 = kMdp + kPipes[8].base, dma5 = kMdp + kPipes[9].base;
   auto curOnly = [](FakeSurface *s, int32_t x, int32_t y) {
     Sm8750DpuFlipRequest q{};
     q.size = sizeof q;
@@ -1873,82 +1874,32 @@ static void testCursorFastMove()
   r.hw.attachIrq();
   CHECK(r.ready() && r.f.cursorReady);
   FakeSurface d0(0x8d0000000ull, 2400ull * 13568), d1(0x8d4000000ull, 2400ull * 13568);
-  FakeSurface c0(0x8e0000000ull, 64ull * 256), c1(0x8e0100000ull, 64ull * 256);
+  FakeSurface c0(0x8e0000000ull, 64ull * 256);
 
   Sm8750DpuFlipRequest q = req(&d0);
   q.cursor = curReq(&c0, 200, 300);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.cursorFlips == 1);
 
-  const uint64_t tBefore = r.hw.now;
-  const uint32_t fBefore = r.dpu.frameCount;
-  r.dpu.writes.clear();
-  q = curOnly(&c0, 260, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0 && q.latchUs == 0 && q.workUs == 100);
-  CHECK(r.hw.now == tBefore + 100 && r.dpu.frameCount == fBefore);
-  CHECK(r.f.cursorPending && r.f.cursorPendingMask == cursor::kFlushBit[0]);
-  CHECK(r.f.st.cursorFlips == 2 && r.f.st.cursorOnlyFlips == 1);
-  CHECK(r.dpu.writes.size() == 2 && r.dpu.writes[0].first == dma4 + kOutXy &&
-        r.dpu.writes[0].second == ((340u << 16) | 260u) &&
-        r.dpu.writes[1].first == DpuModel::kFlush && r.dpu.writes[1].second == cursor::kFlushBit[0]);
+  for (int32_t x : {260, 1660, 2300}) {   // in DMA4, across the seam, in DMA5
+    const uint32_t frames = r.dpu.frameCount;
+    q = curOnly(&c0, x, 340);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && q.latchTimeAbs != 0);
+    CHECK(r.dpu.frameCount == frames + 1 && r.f.cursorSlots.pending == -1);
+    CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed));
+  }
+  CHECK(r.f.st.cursorOnlyFlips == 3 && r.f.st.lateLatches == 0);
 
-  q = req(&d1);
-  q.cursor = curReq(&c0, 260, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && q.latchTimeAbs != 0);
-  CHECK(r.dpu.frameCount == fBefore + 1 && !r.f.cursorPending && r.f.st.lateLatches == 0);
-  CHECK(r.f.st.cursorFlips == 2 && r.f.cursorSlots.pending == -1 && r.dpu.act(8, kOutXy) == ((340u << 16) | 260u));
+  const uint32_t frames = r.dpu.frameCount;
+  q = req(&d1);   // a new frame and the cursor in one commit
+  q.cursor = curReq(&c0, 2200, 360);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.dpu.frameCount == frames + 1);
+  CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed) && r.f.st.cursorOnlyFlips == 3);
 
-  const uint32_t fRedraw = r.dpu.frameCount;
-  q = curOnly(&c0, 260, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && q.latchTimeAbs != 0);
-  CHECK(r.dpu.frameCount == fRedraw + 1 && !r.f.cursorPending && r.f.st.cursorFlips == 3 && r.f.st.cursorOnlyFlips == 2);
-
-  q = curOnly(&c0, 280, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0 && r.f.cursorPending && r.f.st.cursorFlips == 4);
-  const uint32_t fSafe = r.dpu.frameCount;
-  q = req(&d0);
-  q.cursor = curReq(&c0, 300, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && !r.f.cursorPending);
-  CHECK(r.dpu.frameCount == fSafe + 1 && r.f.st.cursorFlips == 5 && r.dpu.act(8, kOutXy) == ((340u << 16) | 300u));
-
-  q = curOnly(&c0, 320, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0 && r.f.cursorPending && r.f.st.cursorFlips == 6);
-  const uint32_t fKeep = r.dpu.frameCount;
-  q = req(&d1);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && !r.f.cursorPending);
-  CHECK(r.dpu.frameCount == fKeep + 1 && r.f.st.cursorFlips == 6 && r.f.cursorCurrent.half[0].outX == 320);
-
-  q = curOnly(&c0, 340, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0 && r.f.cursorPending);
-  r.hw.advance(9000);
-  q = req(&d1);
-  q.cursor = curReq(&c0, 340, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0 && q.latchTimeAbs == 0 && !r.f.cursorPending && r.f.st.lateLatches == 0);
-
-  q = curOnly(&c0, 360, 340);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0 && r.f.cursorPending);
-  const uint32_t fDrain = r.dpu.frameCount;
-  q = curOnly(&c0, 1660, 400);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && !r.f.cursorPending);
-  CHECK(r.dpu.frameCount == fDrain + 2 && r.f.st.lateLatches == 0);
-
-  q = curOnly(&c0, 2200, 500);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && !r.f.cursorPending);
-  const uint32_t fDma5 = r.dpu.frameCount;
-  r.dpu.writes.clear();
-  q = curOnly(&c0, 2300, 520);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0 && r.dpu.frameCount == fDma5);
-  CHECK(r.f.cursorPending && r.f.cursorPendingMask == cursor::kFlushBit[1]);
-  CHECK(r.dpu.writes.size() == 2 && r.dpu.writes[0].first == dma5 + kOutXy &&
-        r.dpu.writes[0].second == ((520u << 16) | uint32_t(2300 - cursor::kHalfWidth)) &&
-        r.dpu.writes[1].first == DpuModel::kFlush && r.dpu.writes[1].second == cursor::kFlushBit[1]);
-
-  const uint32_t fBoot = r.dpu.frameCount;
   q = req(nullptr);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && !r.f.cursorPending);
-  CHECK(r.dpu.frameCount == fBoot + 2 && r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
-  r.f.revert("fastMove cleanup");
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
+  r.f.revert("cursor-only moves cleanup");
   CHECK(r.dpu.refusedStores == 0);
-  CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0 && c1.refs == 0);
+  CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);
 }
 
 int main(int argc, char **argv)
@@ -1991,7 +1942,7 @@ int main(int argc, char **argv)
   testCadence();
   testVblankOffDelay();
   testCursorPlane();
-  testCursorFastMove();
+  testCursorOnlyMoves();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

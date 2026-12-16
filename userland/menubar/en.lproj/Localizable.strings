@@ -118,6 +118,7 @@
 "cust.done" = "Done";
 
 "admin.customize" = "Customize Display…";
+"admin.lockRotation" = "Lock Rotation";
 
 "update.check" = "Check for Updates";
 "update.checking" = "Checking for Updates…";

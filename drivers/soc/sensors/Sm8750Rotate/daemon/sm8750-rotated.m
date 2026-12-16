@@ -23,9 +23,10 @@
 //   sm8750-rotate-settle=MS (600), -interval=MS (1000), -detach=MS (1500)   the policy's times (AutoRotate.h)
 //   sm8750-rotate-cover=N       2 (default) held at 0 while the cover is attached, 1 turned to 0 at attach only, 0 the cover ignored
 //   sm8750-rotate-test=1        the edge from the preference TestEdge instead of Sm8750Sensors (a test of everything but the sensor)
-// The user's rotation lock: `defaults write org.erhai.sm8750-rotated Locked -bool true`, then `notifyutil -p
-// org.erhai.sm8750-rotated.prefs` (or SIGHUP). Command line, for the USB root shell: --probe (what it sees; changes nothing),
-// --set DEGREES [--touch] (one rotation, read back), --level N (instead of the boot argument), --stderr (the log on stderr too).
+// The user's rotation lock (ErhaiStatus's Lock Rotation sets it the same way): `defaults write org.erhai.sm8750-rotated Locked
+// -bool true`, then `notifyutil -p org.erhai.sm8750-rotated.prefs` (or SIGHUP). Command line, for the USB root shell: --probe
+// (what it sees; changes nothing), --set DEGREES [--touch] (one rotation, read back), --level N (instead of the boot argument),
+// --stderr (the log on stderr too).
 // Log: os_log subsystem org.erhai.sm8750-rotated (`log show --last 5m --predicate 'subsystem == "org.erhai.sm8750-rotated"'`).
 // Build: tooling/k27/build-sm8750-rotated.sh (the host tests, then arm64, ad-hoc signed by the linker).
 #import <Foundation/Foundation.h>

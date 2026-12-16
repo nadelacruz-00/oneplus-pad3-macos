@@ -9,8 +9,22 @@
 extern "C" {
 #endif
 
-#define SM8750_WIFI_ASSOC_SNAPSHOT_VERSION 3u
+#define SM8750_WIFI_ASSOC_SNAPSHOT_VERSION 4u
 #define SM8750_WIFI_ASSOC_SSID_MAX 32u
+
+enum {
+  SM8750_WIFI_AUTH_OPEN = 1,
+  SM8750_WIFI_AUTH_WPA2_PSK = 2,
+  SM8750_WIFI_AUTH_WPA2_PSK_SHA256 = 3,
+  SM8750_WIFI_AUTH_WPA3_SAE = 4,
+  SM8750_WIFI_AUTH_WPA2_ENTERPRISE = 5,
+  SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256 = 6,
+};
+
+static inline int sm8750_wifi_auth_type_is_enterprise(uint8_t auth_type)
+{
+  return auth_type == SM8750_WIFI_AUTH_WPA2_ENTERPRISE || auth_type == SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256;
+}
 
 struct sm8750_wifi_assoc_snapshot {
   uint32_t version;
@@ -26,13 +40,14 @@ struct sm8750_wifi_assoc_snapshot {
   int32_t rssi_dbm;
   int32_t noise_dbm;
   uint32_t rate_mbps;
-  uint8_t auth_type;  // 1=open, 2=WPA2-PSK
+  uint8_t auth_type;  // SM8750_WIFI_AUTH_*
   uint8_t cipher;     // 0=open, 4=CCMP-128
   uint8_t op_mode;    // 1=station
   uint8_t reserved;
   uint32_t associate_result;
   uint32_t user_stop;  // public link hidden during user stop/replacement; local leave is voluntary
   uint32_t join_generation;  // accepted SET20 serial, zero for kernel-only diagnostic joins
+  uint32_t link_generation;  // level-8 802.1X link generation (atomic with associated/bssid for enterprise)
   uint8_t phy_kind;          // WifiHtVht.h PhyKind: 0=legacy, 1=HT, 2=VHT, 3=HE
   uint8_t bandwidth_mhz;     // 20, 40, 80, 160
   uint8_t ht40_above;        // 1 when 40 MHz secondary channel is above primary
@@ -99,6 +114,13 @@ int sm8750_wifi_scan(const uint8_t (*names)[32], const uint8_t *lengths, uint32_
 // leave or a stop took the radio, ENXIO the radio went down. *published: the scan lists published so far (it moves with every
 // one, whichever scan published it: the scan cache changed).
 uint32_t sm8750_wifi_scan_done(int *result, uint32_t *published);
+
+// Native 802.1X Enterprise PMK binding between Sm8750Wifi80211 and Sm8750Wifi.
+// The front end verifies platform-signed com.apple.eapolclient with
+// com.apple.wlan.authentication before calling either entry point.
+void sm8750_wifi_enterprise_observe(uint32_t link_generation, uint64_t owner_id);
+int sm8750_wifi_enterprise_set_pmk(uint32_t link_generation, uint64_t owner_id,
+                                   const uint8_t *pmk, uint32_t pmk_len);
 
 #ifdef __cplusplus
 }

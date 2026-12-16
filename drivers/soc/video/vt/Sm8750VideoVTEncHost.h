@@ -45,4 +45,6 @@ int sm8750_video_vtenc_message(void **sessionSlot, const sm8750video::vtenc::Hos
                               const uint32_t *surfaces, unsigned surfaceCount);
 // Tear down and free an active encoder session on client close.
 void sm8750_video_vtenc_destroy(void **sessionSlot);
+// Whether the session is the one a message's UUID names.
+bool sm8750_video_vtenc_owns(const void *session, const uint8_t uuid[16]);
 }

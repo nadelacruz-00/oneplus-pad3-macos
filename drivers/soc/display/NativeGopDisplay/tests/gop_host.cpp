@@ -1016,12 +1016,14 @@ struct Config {
   int64_t fullPeriod = 400000;
   unsigned dropOneIn = 0;    // the family drops a queued frame swap that a newer frame swap follows, one in N (0: never)
   bool gapGuard = true;      // the driver makes a frame whole after a swap-number gap (SwapSequence)
+  bool priorityCursor = false;   // the family puts cursor-only swaps at the head of its queue (queue_move_entry_gated)
 };
 struct Result {
   unsigned torn = 0, garbage = 0, idleChecks = 0, idleMismatches = 0, timeouts = 0, frames = 0, swaps = 0, deferred = 0;
   unsigned copies = 0, cursorJobs = 0, skippedRefresh = 0, flips = 0, flippedWithCursor = 0;
   unsigned unfinished = 0, retries = 0, aborted = 0, earlyCompletions = 0;
-  unsigned behind = 0, stalled = 0;   // swap_begin_gated left a swap queued behind a waiting one / with none current
+  unsigned behind = 0, stalled = 0;   // swap_begin_gated left a swap queued behind a full in-flight list / with room
+  unsigned outOfOrder = 0;            // swaps completed after a newer one
   unsigned damageCopies = 0, auditTrips = 0, auditPoints = 0, periodic = 0, familyDrops = 0, gaps = 0;
   int64_t damageArea = 0, copiedArea = 0;   // pixels composed by damage copies / by every frame's composition
   bool finalMatches = false;
@@ -1092,8 +1094,12 @@ private:
   std::deque<FamilySwap> queue;
   uint32_t nextId = 0;
   SwapSequence sequence;
-  bool hasCurrent = false;
-  FamilySwap current;
+  FamilySwap current;   // the one being programmed
+  struct Waiting {
+    FamilySwap swap;
+    uint64_t job = 0;   // its own job's serial (0: none)
+  };
+  InFlight<Waiting, 16> inFlight;   // programmed, waiting for their jobs (NativeGopDisplay's fInFlight)
   LayerState shown;   // what the family has on screen (completed swaps)
   // NativeGopDisplay
   Pipeline pipe;
@@ -1153,12 +1159,13 @@ private:
   {
     for (unsigned i = 0; i < kLayers; i++)
       if (shown.surface[i] == s) return true;
-    if (hasCurrent)
+    for (unsigned k = 0; k < inFlight.count; k++)
       for (unsigned i = 0; i < kLayers; i++)
-        if (current.layers.surface[i] == s) return true;
+        if (inFlight.entry[(inFlight.first + k) % 16].swap->swap.layers.surface[i] == s) return true;
     for (const FamilySwap &q : queue)
       for (unsigned i = 0; i < kLayers; i++)
         if (q.layers.surface[i] == s) return true;
+    if (held && heldSwap.layers.surface[0] == s) return true;
     return s->claimed || s->writing;
   }
   void wsFrame()
@@ -1251,40 +1258,54 @@ private:
   // ---------------------------------------------------------------- the family
   void submit(const SwapLayers &l)
   {
-    queue.push_back({l, ++nextId});
+    const FamilySwap swap{l, ++nextId};
     result.swaps++;
+    // dropObsoleteSwaps_gated, as far as it matters here: a frame that a newer frame replaces before the driver takes it is never
+    // shown, and its number never reaches the driver
+    if (cfg.dropOneIn && l.mask == 1) {
+      if (held) {
+        held = false;
+        result.familyDrops++;
+      }
+      if (now < cfg.duration - 100000 && random() % cfg.dropOneIn == 0) {
+        held = true;
+        heldSwap = swap;
+        return;
+      }
+    }
+    if (cfg.priorityCursor && l.mask == 2)
+      queue.push_front(swap);
+    else
+      queue.push_back(swap);
     swapBegin();
   }
-  void complete()
+  void complete(const FamilySwap &swap, uint64_t ownJob)
   {
     // the rule of defer=2 (and flip mode): the swap's own job is done before the swap completes
-    if ((cfg.defer == kDeferAlways || cfg.flipMode) && currentJob && doneSerial < currentJob) result.earlyCompletions++;
+    if ((cfg.defer == kDeferAlways || cfg.flipMode) && ownJob && doneSerial < ownJob) result.earlyCompletions++;
+    if (completedAny && int32_t(swap.id - lastCompleted) <= 0) result.outOfOrder++;
+    completedAny = true;
+    lastCompleted = swap.id;
     for (unsigned i = 0; i < kLayers; i++)
-      if (current.layers.mask >> i & 1) shown.surface[i] = current.layers.surface[i];
-    if (current.layers.mask & 2 && current.layers.surface[1]) {
-      shown.x1 = current.layers.x1;
-      shown.y1 = current.layers.y1;
+      if (swap.layers.mask >> i & 1) shown.surface[i] = swap.layers.surface[i];
+    if (swap.layers.mask & 2 && swap.layers.surface[1]) {
+      shown.x1 = swap.layers.x1;
+      shown.y1 = swap.layers.y1;
     }
-    hasCurrent = false;
   }
+  bool completedAny = false;
+  uint32_t lastCompleted = 0;
   // ---------------------------------------------------------------- NativeGopDisplay (swap_begin_gated, program_hardware_gated)
   void swapBegin()
   {
     framesThisCall = 0;
-    while (!hasCurrent && !queue.empty()) {
-      // dropObsoleteSwaps_gated, as far as it matters here: a queued frame that a newer queued frame replaces may never be shown
-      if (cfg.dropOneIn && queue.size() >= 2 && queue[0].layers.mask == 1 && queue[1].layers.mask == 1 && random() % cfg.dropOneIn == 0) {
-        queue.pop_front();
-        result.familyDrops++;
-        continue;
-      }
+    while (!inFlight.full() && !queue.empty()) {
       current = queue.front();
       queue.pop_front();
-      hasCurrent = true;
       program();
     }
     // the periodic line's counters, as swap_begin_gated keeps them
-    const QueueTick q = queueTick(!queue.empty(), hasCurrent);
+    const QueueTick q = queueTick(!queue.empty(), inFlight.full());
     if (q == QueueTick::Behind) result.behind++;
     if (q == QueueTick::Stalled) result.stalled++;
     Job r;
@@ -1316,29 +1337,40 @@ private:
     }
     LayerChange change;
     const Job job = pipe.swapJob(current.layers, true, submitted, cfg.flipMode, &change);
-    currentJob = job.kind != Job::kNone ? job.serial : 0;
+    const uint64_t ownJob = job.kind != Job::kNone ? job.serial : 0;
     if (change.base) framesThisCall++;
     const Admission a = admitSwap(slot, busy, job, change, cfg.flipMode ? uint32_t(kDeferAlways) : cfg.defer);
     if (a.abortBusy) abortRefresh();
-    if (a.waitSerial && doneSerial < a.waitSerial) {
+    const uint64_t waitSerial = a.waitSerial > inFlight.lastSerial() ? a.waitSerial : inFlight.lastSerial();
+    if (!inFlight.empty() || (waitSerial && doneSerial < waitSerial)) {
+      waiting.push_back({current, ownJob});
+      inFlight.push({&waiting.back(), current.id, waitSerial, 0});
       pipe.pending = true;
-      pipe.waitSerial = a.waitSerial;
       result.deferred++;
     } else {
-      complete();
+      complete(current, ownJob);
     }
     kick();
   }
+  std::deque<Waiting> waiting;   // the entries' storage
+  bool held = false;             // a frame the family holds until a newer one makes it obsolete
+  FamilySwap heldSwap;
   void jobDone(bool flipped)
   {
-    if (!pipe.pending || doneSerial < pipe.waitSerial) return;
-    pipe.swapDone(flipped);
-    complete();
+    decltype(inFlight)::Entry e;
+    bool any = false;
+    while (inFlight.popDone(doneSerial, &e)) {
+      complete(e.swap->swap, e.swap->job);
+      any = true;
+    }
+    while (!waiting.empty() && (inFlight.empty() || &waiting.front() != inFlight.front().swap)) waiting.pop_front();
+    if (!any) return;
+    if (inFlight.empty()) pipe.swapDone(flipped);
     swapBegin();
   }
   // ---------------------------------------------------------------- the copy thread
   bool waitingFence = false;
-  uint64_t fenceGeneration = 0, finishGeneration = 0, currentJob = 0;
+  uint64_t fenceGeneration = 0, finishGeneration = 0;
   uint32_t fenceWanted = 0;
   Job job;
   bool unfinished = false;     // a swap's job was left undrawn (its fence had not passed): the ticks retry
@@ -1522,7 +1554,7 @@ private:
         }
         refreshRunning = false;
       }
-      const bool signal = finishJob(busy, &doneSerial, pipe.pending ? pipe.waitSerial : 0);
+      const bool signal = finishJob(busy, &doneSerial, inFlight.empty() ? 0 : inFlight.front().serial);
       copyBusy = false;
       job = Job();
       if (signal) jobDone(flipped);
@@ -1542,7 +1574,7 @@ private:
   // ---------------------------------------------------------------- checks
   bool idle() const
   {
-    if (copyBusy || slot.busy || hasCurrent || !queue.empty() || pipe.pending || gpuBusyUntil > now || waitingFence || unfinished)
+    if (copyBusy || slot.busy || !inFlight.empty() || !queue.empty() || pipe.pending || gpuBusyUntil > now || waitingFence || unfinished)
       return false;
     for (const Surface &s : surfaces)
       if (s.writing || s.claimed) return false;
@@ -1604,9 +1636,8 @@ static void testSimulation()
         CHECK(r.idleChecks > 3 && r.idleMismatches == 0);
         CHECK(r.finalMatches);
         CHECK(r.frames > 30 && r.cursorJobs > 5 && r.deferred > 0);
-        // queue6 (2026-11-12): swaps faster than the copies queue behind the one that waits ("behind"), the queue never stalls
-        CHECK(r.stalled == 0);
-        if (defer == kDeferAlways) CHECK(r.behind > 0);
+        // Swaps faster than the copies do not queue behind one that waits: they are programmed into the next copy (#263).
+        CHECK(r.stalled == 0 && r.behind == 0);
         aborted += r.aborted;
         if (seed == 1)
           std::printf("sim %u buffers, defer=%u refresh=%u: %u frames, %u swaps, %u deferred, %u full copies, %u cursor updates, %u "
@@ -1630,6 +1661,25 @@ static void testSimulation()
     }
   }
   CHECK(aborted > 0);   // refresh copies in the way of a swap were cut short
+  // #263: frames at the panel's rate with the cursor moving, the family putting every cursor swap first. The cursor swaps go into the
+  // next commit with the frames instead of taking a refresh each, so the frames keep their rate and nothing is shown torn.
+  for (unsigned seed = 1; seed <= 6; seed++) {
+    Config c;
+    c.seed = seed;
+    c.flipMode = true;
+    c.frameMin = c.frameMax = 8333;
+    c.gpuMin = 1000;
+    c.gpuMax = 6000;
+    const Result fifo = World(c).run();
+    c.priorityCursor = true;
+    const Result r = World(c).run();
+    CHECK(r.torn == 0 && r.garbage == 0 && r.earlyCompletions == 0 && r.stalled == 0 && r.behind == 0);
+    CHECK(r.finalMatches && r.idleMismatches == 0);
+    CHECK(r.frames * 10 >= fifo.frames * 9 && r.outOfOrder == 0);   // one swap per refresh: 10% fewer frames, 149 out of order
+    if (seed == 1)
+      std::printf("sim cursor first: %u frames (%u with the queue in order), %u swaps, %u completed after a newer one\n", r.frames,
+                  fifo.frames, r.swaps, r.outOfOrder);
+  }
   // Damage (2026-11-12): WindowServer's frames change a part of the scene and say so in their dirty region. With damage copies the
   // panel still equals the reference whenever everything is idle and at the end, no copy reads a frame in progress or a surface being
   // drawn, and the frames cost their region, not the panel; a region that leaves changes out trips the audit once (damage off, the
@@ -1685,7 +1735,7 @@ static void testSimulation()
     c.dirty = 1;
     c.damageMode = true;
     c.dropOneIn = 2;
-    c.frameMin = 2000;   // frames faster than the copies: they queue behind one another, so the family has some to drop
+    c.frameMin = 2000;
     c.frameMax = 12000;
     const Result r = World(c).run();
     CHECK(r.familyDrops > 0 && r.gaps > 0);
@@ -1725,8 +1775,7 @@ static void testSimulation()
       CHECK(r.timeouts > 0 && r.unfinished > 0 && r.retries > 0);
       CHECK(r.garbage == 0);
       CHECK(r.torn == 0);
-      CHECK(r.stalled == 0);   // a slow GPU holds swaps behind the waiting one (defer=2), it never stalls the queue
-      if (defer == kDeferAlways) CHECK(r.behind > 0);
+      CHECK(r.stalled == 0);   // a slow GPU can fill the in-flight list: then swaps wait in the family's queue, never stall
       CHECK(r.finalMatches);
       CHECK(r.idleMismatches == 0);
       if (seed == 1)
@@ -1746,7 +1795,7 @@ static void testSimulation()
     CHECK(r.earlyCompletions == 0);
     CHECK(r.idleMismatches == 0 && r.finalMatches);
     CHECK(r.flips > 0 && r.copies > 0);
-    CHECK(r.stalled == 0 && r.behind > 0);   // flip mode always waits for the swap's own job
+    CHECK(r.stalled == 0 && r.behind == 0 && r.deferred > 0);   // flip mode always waits for the swap's own job, in flight
     if (seed == 1) std::printf("sim flip mode: %u flips, %u copies (cursor on or refused), %u cursor updates\n", r.flips, r.copies, r.cursorJobs);
   }
 }

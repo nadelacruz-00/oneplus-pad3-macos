@@ -280,6 +280,8 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
             if (e->kind == kErhaiTraceFenceDone && c && !c->has_fence_done && e->t >= c->program_t) {
                 c->fence_done_t = e->t;
                 c->has_fence_done = 1;
+                // A DisplayHold job learns its fence only here (b); c bit 0 = retired, bit 2 = fenced.
+                if (c->fence == 0 && e->b != 0 && (e->c & 5u) == 5u) c->fence = e->b;
             } else if (e->kind == kErhaiTraceFlipRequest && c) {
                 c->flip_req_t = e->t;
                 c->has_flip_req = 1;

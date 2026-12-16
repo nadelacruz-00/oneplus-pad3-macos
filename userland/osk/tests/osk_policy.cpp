@@ -63,8 +63,13 @@ static void testStartupAndCoverTransitions() {
     assert(d.action == ERHAI_OSK_SHOW && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "keyboard-removed") == 0);
 
-    // Duplicate detached notification while user manually closed OSK -> respects user choice.
+    // Closed by the user with no physical keyboard -> shown again (the only way to type, also at the login window).
     d = erhai_osk_evaluate(&p, false, 0, false, false);
+    assert(d.action == ERHAI_OSK_SHOW && !d.hasKeyboard);
+    assert(std::strcmp(d.reason, "closed-without-keyboard") == 0);
+
+    // The OSK reported on again after that -> nothing to do.
+    d = erhai_osk_evaluate(&p, false, 0, true, false);
     assert(d.action == ERHAI_OSK_NONE && std::strcmp(d.reason, "unchanged") == 0);
 
     // Cover re-attaches while OSK is on -> hides OSK.
@@ -102,6 +107,12 @@ static void testExternalKeyboardInteraction() {
     assert(d.action == ERHAI_OSK_NONE && d.hasKeyboard);
 
     // Detach cover while USB keyboard remains plugged -> stays hidden!
+    d = erhai_osk_evaluate(&p, false, 1, false, false);
+    assert(d.action == ERHAI_OSK_NONE && d.hasKeyboard);
+
+    // With a keyboard, closing the OSK and opening it by hand are both left alone.
+    d = erhai_osk_evaluate(&p, false, 1, true, false);
+    assert(d.action == ERHAI_OSK_NONE && d.hasKeyboard);
     d = erhai_osk_evaluate(&p, false, 1, false, false);
     assert(d.action == ERHAI_OSK_NONE && d.hasKeyboard);
 

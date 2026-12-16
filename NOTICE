@@ -114,7 +114,8 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   https://github.com/apple-oss-distributions/xnu at
   ac9718fb1af618d5ce8678d0dc6e8a58f252216f (APSL-2.0), fetched by the build.
   The imported patches are kept under kernel/patches/xnu-12377.121.6:
-  droidvm/0001 through 0046, 0048 and 0049 from Droid-VM/macOS-DroidVM
+  droidvm/0001 through 0034, 0036 through 0046, 0048 and 0049 from
+    Droid-VM/macOS-DroidVM
     abcbc18f4791b9cd4a3b2a52c92ef8382435376d, patches/xnu-12377/;
   droidvm/pr2-nojop-all-pac-keys-off.patch from Droid-VM/macOS-DroidVM
     pull request #2 by gshost1, commit
@@ -143,6 +144,12 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   the same revision.
   The DEVELOPMENT sanitizer/debug-tracking strip and 4 KiB macOS free-page
   reserve scaling follow UniXNU/UniXNU 4e9ef649 and 4a4dbb03 (APSL-2.0).
+  local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c,
+  arm64-hotpath-cache-idle, arm64-ccidx-cache-info, arm64-user-ssbs-default,
+  arm64-commpage-crypto-from-isar0 and arm64-inner-shareable-normal-memory adapt
+  patches/xnu-x1e/0024, 0025 and 0031 through 0034 of sqlsec/Snapdragon-Hackintosh
+  7ad4c767de76f00c24f1a2bb7c5a42847626f017 (APSL-2.0, as changes to XNU); each carries an
+  Origin: line naming its source.
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
@@ -180,7 +187,7 @@ Native build inputs
   and the board's tuning while the controller is lent, and arm each serial
   bulk OUT transfer one maximum packet long, as Linux
   drivers/usb/gadget/function/u_serial.c does.
-  drivers/soc/power/pump/TimedI2c.h derives from
+  drivers/common/tlmm/Sm8750TimedI2c.h derives from
   package/PianoBacklight/BitI2c.h at this revision: the open-drain software
   I2C master on two TLMM pins, with the bus timing kept by the counter to
   the fast-mode and standard-mode minimums of the I2C specification.
@@ -386,22 +393,25 @@ Ubuntu kernel
   linux_rootfs without rewriting boot_a.
 
 WCN7860 Wi-Fi and macOS network services
-  lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent,
-  3365412ecd7bfe63fd7a7c83e309a25c8bec6119. The build fetches
-  package/PianoWifi, package/include, the two native driver descriptors,
-  the piano-wifi-supplicant, piano-wifi-controls and piano-wifi-join
-  helpers, and the piano-airportd-kick script and launchd jobs. Upstream
-  package/PianoWifi/UPSTREAM and LICENSE accompany the extracted source.
-  drivers/soc/wifi holds package/PianoWifi and package/include/PianoWcnRails.h
-  unchanged without the package/ prefix (drivers/soc/wifi/ORIGIN.toml); the
-  rest of package/include is the one in drivers/soc/power, the same files.
-  drivers/soc/wifi adapts board resources, power, firmware delivery and
-  WLAN configuration. userland/wifi-services/erhai-interface.patch
-  discovers the actual BSD interface and waits for its publication.
-  The local changes in drivers/soc/wifi and erhai-interface.patch also carry
-  the later upstream commits 84efb729 (join receipts scoped to the current association) and
-  fb0c440f (radio OFF acknowledgements across a same-cycle ON).
-  Trust cache assembly calls the pinned stage-soft-metal.py helpers.
+  lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent:
+  drivers/soc/wifi holds the WCN7860 driver promoted from
+  3365412ecd7bfe63fd7a7c83e309a25c8bec6119 and renamed to Sm8750Wifi /
+  Sm8750WifiEthernet; userland/wifi-services holds the vendored macOS
+  userland services (sm8750-wifi-supplicant, sm8750-wifi-controls,
+  sm8750-wifi-join, sm8750-airportd-kick) under BSD-2-Clause-Patent.
+  drivers/soc/wifi adapts board resources, power, firmware delivery, WLAN
+  configuration, PMF (802.11w) / BIP-CMAC-128, and WPA3-SAE Group 19 H&P/H2E
+  (importing WifiBip.h and WifiSae.h from 8980e9c353acecf7e3165be9b76bea5ffc78d0c4
+  under BSD-2-Clause-Patent and matching Linux ath12k PMF management-frame and
+  host-SW IGTK behavior).
+  userland/wifi-services/sm8750-wifi-supplicant adds BSD-2-Clause-Patent
+  AES-128-CMAC, KDF-384, IGTK KDE, and NIST P-256 WPA3-SAE Group 19 H&P/H2E
+  support (SaeP256.h, SaeCrypto.h) per IEEE 802.11-2020 section 12.4/12.7,
+  RFC 4493, RFC 5869, and RFC 9380; sm8750-wifi-join adds WPA3-Personal
+  saved-profile provisioning.
+  The local changes in drivers/soc/wifi also carry the upstream fixes 84efb729
+  (join receipts scoped to the current association) and fb0c440f (radio OFF
+  acknowledgements across a same-cycle ON).
   The six WCN7860 firmware files are stock inputs listed below.
 
 OnePlus stock firmware and configuration
@@ -744,6 +754,19 @@ Native peripheral and display integration:
   drivers/common/crypto holds NativeAES.cpp, OriginalAESABI.h and LICENSE of
   that revision, replacing the older copy from UniXNU-xiaomipad8pro, and its
   local changes add UID1-derived FairPlay selectors 0x89c and 0x89d.
+
+Measuring tools
+  userland/bench/snapdragon-hackintosh holds, at their upstream paths,
+  tools/perf-suite/cpu_mem_bw.c (MIT under the repository LICENSE, kept
+  beside it), gpu_microbench.mm (MIT) and real_mouse_drag.m,
+  tools/frame-pacing/auto_safari_drag.m, frame-pacing.html,
+  native_window_drag.m, receive.py and report.py (BSD-2-Clause-Patent) and
+  tools/stage4-native-metal/probes/pixel_regression.m (MIT) of
+  https://github.com/sqlsec/Snapdragon-Hackintosh
+  3563c007c6de461a9c6899f8e0ffe091dbd8e971 (sqlsec and the Snapdragon
+  Hackintosh contributors; ORIGIN.toml). Its local change removes an unused
+  variable from pixel_regression.m so that userland/bench/build.py builds it
+  with -Werror.
 
 Stock redistribution status
   pins/stock-license-status.lock.toml enumerates every bundled OTA member,

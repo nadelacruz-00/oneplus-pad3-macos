@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Native single-line SF Symbol template NSImage renderer for the ErhaiStatus
-// menu bar item (plus optional dual-row network throughput mode).
+// Retina offscreen CGImage renderer for the ErhaiStatus menu bar item
+// (single-line SF Symbol metrics plus optional dual-row network throughput mode).
 #import "MenuBarRenderer.h"
 #import "StatusFormat.h"
 #include <math.h>
@@ -119,26 +119,89 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
             showPwr ? 1 : 0, fastPwr ? 1 : 0, pwrVal];
 }
 
-- (NSImage *)renderImageForPrefs:(ErhaiStatusPrefs)prefs
-                             cpu:(ErhaiCpuSample)cpu
-                          memory:(ErhaiMemSample)mem
-                         network:(ErhaiNetSample)net
-                           power:(ErhaiPowerSample)power {
+static void drawTintedIcon(CGContextRef cgCtx, NSImage *icon, CGRect rect, CGColorRef fgColor) {
+    CGContextSaveGState(cgCtx);
+    CGContextBeginTransparencyLayerWithRect(cgCtx, rect, NULL);
+    [icon drawInRect:NSRectFromCGRect(rect)
+            fromRect:NSZeroRect
+           operation:NSCompositingOperationSourceOver
+            fraction:1.0
+      respectFlipped:YES
+               hints:nil];
+    CGContextSetBlendMode(cgCtx, kCGBlendModeSourceIn);
+    CGContextSetFillColorWithColor(cgCtx, fgColor);
+    CGContextFillRect(cgCtx, rect);
+    CGContextEndTransparencyLayer(cgCtx);
+    CGContextRestoreGState(cgCtx);
+}
+
+static CGImageRef _Nullable createOffscreenBarImage(
+    CGFloat width, CGFloat height, CGFloat scale, NSAppearance *_Nullable appearance,
+    void (^drawBlock)(CGContextRef cgCtx, NSColor *fgColor)) {
+    if (!isfinite(width) || !isfinite(height) || !isfinite(scale) ||
+        width <= 0.0 || height <= 0.0 || scale < 1.0) return NULL;
+    size_t pxW = (size_t)llround(width * scale);
+    size_t pxH = (size_t)llround(height * scale);
+    if (pxW == 0 || pxH == 0) return NULL;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) return NULL;
+    CGContextRef cgCtx = CGBitmapContextCreate(
+        NULL, pxW, pxH, 8, 0, cs,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+    CGColorSpaceRelease(cs);
+    if (!cgCtx) return NULL;
+
+    // Match AppKit flipped:YES coordinates (origin at top-left in points).
+    CGContextTranslateCTM(cgCtx, 0.0, (CGFloat)pxH);
+    CGContextScaleCTM(cgCtx, scale, -scale);
+
+    NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:cgCtx flipped:YES];
+    if (!gc) { CGContextRelease(cgCtx); return NULL; }
+    NSGraphicsContext *prevGC = [NSGraphicsContext currentContext];
+    [NSGraphicsContext setCurrentContext:gc];
+
+    NSAppearance *effective = appearance ?: [NSAppearance currentDrawingAppearance];
+    [effective performAsCurrentDrawingAppearance:^{ drawBlock(cgCtx, [NSColor labelColor]); }];
+
+    [NSGraphicsContext setCurrentContext:prevGC];
+    CGImageRef image = CGBitmapContextCreateImage(cgCtx);
+    CGContextRelease(cgCtx);
+    return image;
+}
+
+- (nullable CGImageRef)createBarCGImageForPrefs:(ErhaiStatusPrefs)prefs
+                                            cpu:(ErhaiCpuSample)cpu
+                                         memory:(ErhaiMemSample)mem
+                                        network:(ErhaiNetSample)net
+                                          power:(ErhaiPowerSample)power
+                                     appearance:(nullable NSAppearance *)appearance
+                                          scale:(CGFloat)scale
+                                       outWidth:(CGFloat *)outWidth {
     BOOL showPowerNow = [self shouldShowPowerForPrefs:prefs power:power];
     BOOL anyItem = prefs.showCpu || prefs.showMemory || prefs.showBarNetwork || showPowerNow;
     if (!anyItem) {
-        if (_fallbackGaugeIcon) return _fallbackGaugeIcon;
-        NSImage *dot = [NSImage imageWithSize:NSMakeSize(18.0, kBarHeight)
-                                      flipped:YES
-                               drawingHandler:^BOOL(NSRect dstRect) {
-            (void)dstRect;
+        if (_fallbackGaugeIcon) {
+            NSSize isz = _fallbackGaugeIcon.size;
+            CGFloat totalWidth = ceil(isz.width) + 2.0 * kOuterMarginX;
+            if (outWidth) *outWidth = totalWidth;
+            NSImage *icon = _fallbackGaugeIcon;
+            return createOffscreenBarImage(totalWidth, kBarHeight, scale, appearance,
+                                           ^(CGContextRef cgCtx, NSColor *fgColor) {
+                CGFloat ix = (totalWidth - isz.width) * 0.5;
+                CGFloat iy = (kBarHeight - isz.height) * 0.5;
+                drawTintedIcon(cgCtx, icon, CGRectMake(ix, iy, isz.width, isz.height), fgColor.CGColor);
+            });
+        }
+        CGFloat totalWidth = 18.0;
+        if (outWidth) *outWidth = totalWidth;
+        return createOffscreenBarImage(totalWidth, kBarHeight, scale, appearance,
+                                       ^(CGContextRef cgCtx, NSColor *fgColor) {
+            (void)cgCtx;
             NSBezierPath *p = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(5.0, 7.0, 8.0, 8.0)];
-            [[NSColor blackColor] setFill];
+            [fgColor setFill];
             [p fill];
-            return YES;
-        }];
-        dot.template = YES;
-        return dot;
+        });
     }
 
     char rxBuf[24] = "0 KB/s";
@@ -165,15 +228,6 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
 
     NSDictionary<NSAttributedStringKey, id> *valAttrs = @{
         NSFontAttributeName: _barFont,
-        NSForegroundColorAttributeName: [NSColor blackColor],
-    };
-    NSDictionary<NSAttributedStringKey, id> *netDualAttrs = @{
-        NSFontAttributeName: _netDualFont,
-        NSForegroundColorAttributeName: [NSColor blackColor],
-    };
-    NSDictionary<NSAttributedStringKey, id> *netDualIdleAttrs = @{
-        NSFontAttributeName: _netDualFont,
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.65],
     };
     BOOL rxIdle = (strcmp(rxBuf, "0 KB/s") == 0);
     BOOL txIdle = (strcmp(txBuf, "0 KB/s") == 0);
@@ -207,17 +261,28 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     if (prefs.showBarNetwork) { if (cols++) totalX += kItemGapX; totalX += netSlotW; }
     if (showPowerNow)         { if (cols++) totalX += kItemGapX; totalX += pwrSlotW; }
     CGFloat totalWidth = ceil(totalX + kOuterMarginX);
+    if (outWidth) *outWidth = totalWidth;
 
     CGFloat lineH = [@"99%" sizeWithAttributes:valAttrs].height;
     CGFloat textY = (kBarHeight - lineH) * 0.5;
 
     NSImage *cpuImg = _cpuIcon;
     NSImage *memImg = _memIcon;
+    NSFont *barFont = _barFont;
+    NSFont *netDualFont = _netDualFont;
 
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(totalWidth, kBarHeight)
-                                  flipped:YES
-                           drawingHandler:^BOOL(NSRect dstRect) {
-        (void)dstRect;
+    return createOffscreenBarImage(totalWidth, kBarHeight, scale, appearance,
+                                   ^(CGContextRef cgCtx, NSColor *fgColor) {
+        CGColorRef fgCG = fgColor.CGColor;
+        NSDictionary<NSAttributedStringKey, id> *drawAttrs =
+            @{ NSFontAttributeName: barFont, NSForegroundColorAttributeName: fgColor };
+        NSDictionary<NSAttributedStringKey, id> *netDualAttrs =
+            @{ NSFontAttributeName: netDualFont, NSForegroundColorAttributeName: fgColor };
+        NSDictionary<NSAttributedStringKey, id> *netDualIdleAttrs = @{
+            NSFontAttributeName: netDualFont,
+            NSForegroundColorAttributeName: [fgColor colorWithAlphaComponent:CGColorGetAlpha(fgCG) * 0.65],
+        };
+
         CGFloat x = kOuterMarginX;
         unsigned drawn = 0;
 
@@ -226,17 +291,12 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
                 if (icon) {
                     NSSize isz = icon.size;
                     CGFloat iy = (kBarHeight - isz.height) * 0.5;
-                    [icon drawInRect:NSMakeRect(slotX, iy, isz.width, isz.height)
-                            fromRect:NSZeroRect
-                           operation:NSCompositingOperationSourceOver
-                            fraction:1.0
-                      respectFlipped:YES
-                               hints:nil];
+                    drawTintedIcon(cgCtx, icon, CGRectMake(slotX, iy, isz.width, isz.height), fgCG);
                 }
                 CGFloat vx = slotX + iconW + (icon ? gap : 0.0);
-                NSSize vsz = [val sizeWithAttributes:valAttrs];
+                NSSize vsz = [val sizeWithAttributes:drawAttrs];
                 CGFloat rightEdge = MAX(vx + vsz.width, slotRight);
-                [val drawAtPoint:NSMakePoint(rightEdge - vsz.width, textY) withAttributes:valAttrs];
+                [val drawAtPoint:NSMakePoint(rightEdge - vsz.width, textY) withAttributes:drawAttrs];
             };
 
         if (prefs.showCpu) {
@@ -270,10 +330,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
             if (drawn++) x += kItemGapX;
             drawIconText(x, pwrIcon, pwrIconW, kIconTextGapX, pwrStr, x + pwrSlotW);
         }
-        return YES;
-    }];
-    img.template = YES;
-    return img;
+    });
 }
 
 @end

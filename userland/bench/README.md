@@ -3,7 +3,7 @@
 
 `erhai-bench cpu 5 8` 先跑单线程、再跑八线程，输出整数依赖链的百万次迭代/秒，数值越大越好。这是微基准，不是综合 CPU 得分。线程统一起跑，打印 checksum 防止编译器删除工作。
 
-在项目钉住的构建容器内运行 `python3 userland/bench/build.py OUTPUT`；设置 `MACOS_SDK`、`LD`（项目 darwin-ld）、`SIGNER`（rcodesign）。Linux 目标需要 aarch64 glibc 头文件和链接库，Clang 从 `/usr` 的交叉 GCC 工具链读取。输出 macOS arm64e、Linux aarch64 及 `cdhash.txt`；把该 SHA-256 CodeDirectory 的 20 字节摘要交给现有 `trust_bundle`，与原信任清单合并。两平台均用 Clang 21、`-O2`。Ubuntu 本机也可 `gcc -O2 -pthread erhai-bench.c -o erhai-bench`，但 GCC 与 Clang 结果不应混为同编译器对比。
+在项目钉住的构建容器内运行 `python3 userland/bench/build.py OUTPUT`；设置 `MACOS_SDK`、`LD`（项目 darwin-ld）、`SIGNER`（rcodesign）。Linux 目标需要 aarch64 glibc 头文件和链接库，Clang 从 `/usr` 的交叉 GCC 工具链读取。输出 macOS arm64e、Linux aarch64 及 `cdhash.txt`，后者每个 macOS 二进制一行：SHA-256 CodeDirectory 的 20 字节摘要和文件名；把这些摘要交给现有 `trust_bundle`，与原信任清单合并。两平台均用 Clang 21、`-O2`。Ubuntu 本机也可 `gcc -O2 -pthread erhai-bench.c -o erhai-bench`，但 GCC 与 Clang 结果不应混为同编译器对比。
 
 `erhai-bench freq` 读取 Sm8750Thermal 的 SCMI 读回档位或 Linux cpufreq sysfs。这些是固件报告的档位，不是周期计数器测出的瞬时频率。
 
@@ -24,3 +24,11 @@ Sm8750Thermal 的 `kern.erhai_cpu.mode`：0 恢复启动档，1 固定档，2 �
 - `erhai-bench modes [WxH]`（macOS）：列出主屏的全部显示模式（含 HiDPI 档位），带 `WxH` 时把当前会话切到该尺寸的 HiDPI 模式；要在控制台用户的会话里运行。
 
 比较时固定分辨率、刷新率、供电、温度起点、线程数、工具版本和操作脚本；每种配置至少三次，保留每次结果并报告中位数。先测 mode=0，再测 mode=2，最后用相同二进制工作负载测 Ubuntu；另记温度及频率读回。帧数在相同操作时间窗内独立测，不与 CPU 压力测试同时跑。
+
+同一次构建也生成 [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 的测量工具，原样放在 `snapdragon-hackintosh/`（见其 `ORIGIN.toml`），结果可与它公布的 Snapdragon X Elite 数据对比：
+
+- `erhai-mem-bw-macos` 与 `erhai-mem-bw-linux`（`cpu_mem_bw.c`，两端均 `-O3`）：在三个各 `--mb` MiB（默认 256）的数组上测 Read、Write、Copy、Triad 内存带宽，对 `--threads` 中每个线程数（默认 1,4,8,12；本 SoC 八核，请用 `--threads=1,2,8`）取 `--reps` 次的最佳值与中位数。
+- `erhai-gpu-microbench`（`gpu_microbench.mm`）：Metal 设备限制、缓冲带宽、FP32 吞吐、dispatch 与提交开销、1024 SGEMM、3K 纹理六遍模糊；OpenCL 报告 GPU 时附带其设备信息。
+- `erhai-pixel-regression [dir]`（`pixel_regression.m`）：以小尺寸渲染一组固定的 Metal、Core Image、CARenderer、IOSurface 用例，各存为 PNG 到 `dir`（默认 `/tmp/pixel-reg`）；与同版本 macOS 的 Mac 上同样运行的结果比对。
+- `frame-pacing.html` 在任意浏览器里记录 `requestAnimationFrame` 间隔，负载为滚动长列表、移动大块元素、毛玻璃动画或 canvas 粒子；`?auto=scroll,drag&seconds=30&label=名称&post=http://主机:8000/` 依次运行并把每次结果发给主机上的 `receive.py 输出目录`。`report.py` 汇总这些 JSON（平均帧率、分位数、错过的 vblank）。同一页面在 macOS 的 Safari 与 Ubuntu 的浏览器中运行，即得对比的两个数。
+- `erhai-mouse-drag` 用合成鼠标事件拖动最大的 Safari 窗口标题栏，`erhai-window-drag` 在每次 display link 回调移动自己的半透明窗口，`erhai-safari-drag` 用 Apple 事件移动 Safari 窗口并按 `report.py` 的格式记录 display link 间隔：作为 `erhai-bench trace capture` 的合成器负载。须在控制台用户的会话里运行；`erhai-mouse-drag` 需要“辅助功能”权限，`erhai-safari-drag` 需要控制 Safari 的权限。

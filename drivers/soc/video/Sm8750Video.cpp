@@ -66,7 +66,6 @@ volatile int32_t sm8750_video_stage = 0;
 #include "VideoBringup.h"
 #include "VideoIrq.h"
 #include "VideoEncSession.h"
-#include "VideoNativeState.h"
 #include "vt/Sm8750VideoNative.h"
 #include "vt/Sm8750VideoVTContract.h"
 
@@ -92,6 +91,7 @@ struct Args {
 };
 Args gArgs;
 extern "C" int sm8750_video_vt_attach(void);
+extern "C" void sm8750_video_vt_release_surface_root(void);
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -613,26 +613,29 @@ struct KernelHw {
   }
 
   // Prepared XNU owners; coherent SMMU bank shares cacheable Normal WB-RWA ISH views directly.
-  IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr, *arenaMem = nullptr, *ledgerMem = nullptr;
-  bool ucPrepared = false, tablePrepared = false, arenaPrepared = false, ledgerPrepared = false;
-  uint64_t *uniquePages = nullptr;
-  unsigned uniqueCapacity = 0;
+  IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr;
+  bool ucPrepared = false, tablePrepared = false;
+  // One session's arena and its ledger: the arena's pages, then a hash set proving no page of it is the core's or repeated.
+  struct ArenaOwner {
+    IOBufferMemoryDescriptor *arenaMem = nullptr, *ledgerMem = nullptr;
+    bool arenaPrepared = false, ledgerPrepared = false;
+    uint64_t *uniquePages = nullptr;
+    unsigned uniqueCapacity = 0;
+  };
   void dmaOwners(const char *stage)
   {
-    ::note("V9h boot reservation owners %s ledger %u UC %u tables %u arena %u prepared %u/%u/%u/%u coherent 1",
-           stage, unsigned(ledgerMem != nullptr), unsigned(ucMem != nullptr), unsigned(tableMem != nullptr),
-           unsigned(arenaMem != nullptr), unsigned(ledgerPrepared), unsigned(ucPrepared),
-           unsigned(tablePrepared), unsigned(arenaPrepared));
+    ::note("V9h boot reservation owners %s UC %u tables %u prepared %u/%u coherent 1", stage, unsigned(ucMem != nullptr),
+           unsigned(tableMem != nullptr), unsigned(ucPrepared), unsigned(tablePrepared));
   }
-  bool rememberPage(uint64_t pa)
+  static bool rememberPage(ArenaOwner &o, uint64_t pa)
   {
     if ((pa & 4095) || !managedPage(pa)) return false;
     const uint64_t n = pa >> 12;
-    const unsigned mask = uniqueCapacity - 1;
+    const unsigned mask = o.uniqueCapacity - 1;
     unsigned slot = unsigned(n ^ (n >> 15)) & mask;
-    for (unsigned i = 0; i < uniqueCapacity; ++i) {
-      if (uniquePages[slot] == pa) return false;
-      if (!uniquePages[slot]) { uniquePages[slot] = pa; return true; }
+    for (unsigned i = 0; i < o.uniqueCapacity; ++i) {
+      if (o.uniquePages[slot] == pa) return false;
+      if (!o.uniquePages[slot]) { o.uniquePages[slot] = pa; return true; }
       slot = (slot + 1) & mask;
     }
     return false;
@@ -640,7 +643,7 @@ struct KernelHw {
   uint32_t tableAllocatedBytes = 0;
   bool dmaAllocCore(Dma &d)
   {
-    if (ucMem || tableMem || arenaMem || ledgerMem || d.uc || d.tables || d.arena) return false;
+    if (ucMem || tableMem || d.uc || d.tables) return false;
     const uint64_t bytes = (uint64_t(kUcBytes) + 4096 + 0x3fff) & ~0x3fffull;
     const unsigned tablePages = d.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages;
     const uint64_t tableBytes = (tablePages * 4096ull + 16383) & ~16383ull;
@@ -688,73 +691,73 @@ struct KernelHw {
            (unsigned long long)d.tablesPa, (unsigned long long)(tableBytes / 4096));
     return true;
   }
-  bool dmaAllocArena(Dma &d, uint32_t arenaBytes)
+  bool dmaAlloc(Dma &d) { return dmaAllocCore(d); }
+  bool dmaAllocArena(const Dma &d, Arena &a, uint32_t arenaBytes)
   {
-    if (arenaMem || ledgerMem || d.arena || d.arenaPages || !arenaBytes || !d.uc || !d.tablesPa) return false;
+    if (a.owner || a.cpu || !arenaBytes || !d.uc || !d.tablesPa) return false;
+    auto *o = new ArenaOwner;
+    if (!o) return false;
+    a.owner = o;
     static constexpr uint64_t arenaPhysicalMask = 0x0000000ffffff000ull;
     const unsigned arenaPages = arenaBytes / 4096;
     unsigned cap = 4096;
     const unsigned need = arenaPages + vsmmu::kUcPages + (tableAllocatedBytes / 4096) + 64u;
     while (cap < need * 2u) cap <<= 1;
-    uniqueCapacity = cap;
-    const uint64_t ledgerBytes = uint64_t(uniqueCapacity + arenaPages) * sizeof(uint64_t);
-    ledgerMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), ledgerBytes, arenaPhysicalMask);
-    arenaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), arenaBytes, arenaPhysicalMask);
-    if (!ledgerMem || !arenaMem) {
+    o->uniqueCapacity = cap;
+    const uint64_t ledgerBytes = uint64_t(o->uniqueCapacity + arenaPages) * sizeof(uint64_t);
+    o->ledgerMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), ledgerBytes, arenaPhysicalMask);
+    o->arenaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), arenaBytes, arenaPhysicalMask);
+    if (!o->ledgerMem || !o->arenaMem) {
       ::note("V11 arena allocation refused bytes %u metadata %llu owners ledger %u arena %u",
-             arenaBytes, (unsigned long long)ledgerBytes, unsigned(ledgerMem != nullptr), unsigned(arenaMem != nullptr));
-      dmaFreeArena(d);
+             arenaBytes, (unsigned long long)ledgerBytes, unsigned(o->ledgerMem != nullptr), unsigned(o->arenaMem != nullptr));
+      dmaFreeArena(a);
       return false;
     }
-    ledgerPrepared = ledgerMem->prepare() == kIOReturnSuccess;
-    arenaPrepared = arenaMem->prepare() == kIOReturnSuccess;
-    uint64_t *ledger = ledgerPrepared ? static_cast<uint64_t *>(ledgerMem->getBytesNoCopy()) : nullptr;
-    uint8_t *arenaCached = arenaPrepared ? static_cast<uint8_t *>(arenaMem->getBytesNoCopy()) : nullptr;
+    o->ledgerPrepared = o->ledgerMem->prepare() == kIOReturnSuccess;
+    o->arenaPrepared = o->arenaMem->prepare() == kIOReturnSuccess;
+    uint64_t *ledger = o->ledgerPrepared ? static_cast<uint64_t *>(o->ledgerMem->getBytesNoCopy()) : nullptr;
+    uint8_t *arenaCached = o->arenaPrepared ? static_cast<uint8_t *>(o->arenaMem->getBytesNoCopy()) : nullptr;
     if (!ledger || !arenaCached) {
-      dmaFreeArena(d);
+      dmaFreeArena(a);
       return false;
     }
     bzero(ledger, ledgerBytes);
     bzero(arenaCached, arenaBytes);
-    d.arenaPages = ledger;
-    d.arenaBytes = arenaBytes;
-    uniquePages = ledger + arenaPages;
+    a.pages = ledger;
+    a.bytes = arenaBytes;
+    o->uniquePages = ledger + arenaPages;
     bool ok = true;
-    for (unsigned i = 0; ok && i < vsmmu::kUcPages; ++i) ok = rememberPage(d.pages[i]);
-    ok = ok && rememberPage(d.scratch);
-    for (unsigned i = 0; ok && i < tableAllocatedBytes / 4096; ++i) ok = rememberPage(d.tablesPa + 4096ull * i);
+    for (unsigned i = 0; ok && i < vsmmu::kUcPages; ++i) ok = rememberPage(*o, d.pages[i]);
+    ok = ok && rememberPage(*o, d.scratch);
+    for (unsigned i = 0; ok && i < tableAllocatedBytes / 4096; ++i) ok = rememberPage(*o, d.tablesPa + 4096ull * i);
     for (unsigned i = 0; ok && i < arenaPages; ++i) {
       IOByteCount segment = 0;
-      d.arenaPages[i] = arenaMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
-      ok = segment >= 4096 && rememberPage(d.arenaPages[i]);
+      a.pages[i] = o->arenaMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
+      ok = segment >= 4096 && rememberPage(*o, a.pages[i]);
     }
-    d.arena = ok ? reinterpret_cast<volatile uint8_t *>(arenaCached) : nullptr;
-    if (!ok || !d.arena) {
-      dmaFreeArena(d);
+    a.cpu = ok ? reinterpret_cast<volatile uint8_t *>(arenaCached) : nullptr;
+    if (!ok || !a.cpu) {
+      dmaFreeArena(a);
       return false;
     }
     dsb();
-    ::note("V11 session arena allocated %u bytes (%u pages, hash-cap %u)", arenaBytes, arenaPages, uniqueCapacity);
+    ::note("V11 session arena allocated %u bytes (%u pages, hash-cap %u)", arenaBytes, arenaPages, o->uniqueCapacity);
     return true;
   }
-  void dmaFreeArena(Dma &d)
+  void dmaFreeArena(Arena &a)
   {
-    if (arenaMem) { if (arenaPrepared) arenaMem->complete(); arenaMem->release(); }
-    if (ledgerMem) { if (ledgerPrepared) ledgerMem->complete(); ledgerMem->release(); }
-    arenaMem = ledgerMem = nullptr;
-    arenaPrepared = ledgerPrepared = false;
-    uniquePages = nullptr; uniqueCapacity = 0;
-    d.arenaPages = nullptr; d.arena = nullptr; d.arenaBytes = 0;
-  }
-  bool dmaAlloc(Dma &d)
-  {
-    const uint32_t wantArena = d.arenaBytes;
-    if (!dmaAllocCore(d)) return false;
-    if (d.session && !dmaAllocArena(d, wantArena)) {
-      dmaFree(d);
-      return false;
+    auto *o = static_cast<ArenaOwner *>(a.owner);
+    if (o) {
+      if (o->arenaMem) { if (o->arenaPrepared) o->arenaMem->complete(); o->arenaMem->release(); }
+      if (o->ledgerMem) { if (o->ledgerPrepared) o->ledgerMem->complete(); o->ledgerMem->release(); }
+      delete o;
     }
-    return true;
+    a = Arena{};
+  }
+  IOMemoryDescriptor *arenaMemory(const Arena &a) const
+  {
+    const auto *o = static_cast<const ArenaOwner *>(a.owner);
+    return o ? o->arenaMem : nullptr;
   }
   void hashActive(const volatile uint8_t *base, char text[65])
   {
@@ -764,7 +767,6 @@ struct KernelHw {
   }
   void dmaFree(Dma &d)
   {
-    dmaFreeArena(d);
     if (ucMem) { if (ucPrepared) ucMem->complete(); ucMem->release(); }
     if (tableMem) { if (tablePrepared) tableMem->complete(); tableMem->release(); }
     ucMem = tableMem = nullptr;
@@ -932,32 +934,32 @@ void irisIrqDisable(const Bringup<KernelHw> &core)
   video_irq::quiesce(q.inFlight, [] { __asm__ volatile("yield"); });
 }
 
-// Level 6 uses the boot-lifetime core and backing. The serialized worker
-// owns only the HFI session, its history and the output loans.
+// Level 6: the boot-lifetime core is shared by up to vload::kMaxSessions sessions (iris core->instances). gCoreLock serializes
+// the core, the HFI queues and every session's state; a session's frames are read by its worker outside it.
 struct NativeOwner {
-  Bringup<KernelHw> &core;
+  Lease lease;
   session::SelfTest<Bringup<KernelHw>> tx;
   IOMemoryDescriptor *loans[stream::Raws] = {};
+  bool loanActive[stream::Raws] = {};
   codec::Config config;
   diagnostic::History history;
   int error = 0;
   bool prepared = false, attempted = false, residentCleanReject = false;
-  NativeOwner() : core(gBringup), tx(core, core.layout) {}
+  NativeOwner() : tx(gBringup, lease.layout) {}
 };
-IOLock *gNativeLock;
-IOLock *gCoreLock;
-bool gSystemSleeping;
-bool gPmJoined;
-stream::Owner gNativeState;
-NativeOwner *gNativeOwner;
 struct NativeEncOwner {
-  Bringup<KernelHw> &core;
+  Lease lease;
   session::EncSession<Bringup<KernelHw>> tx;
   int error = 0;
   bool prepared = false, attempted = false, residentCleanReject = false;
-  NativeEncOwner() : core(gBringup), tx(core, core.layout) {}
+  NativeEncOwner() : tx(gBringup, lease.layout) {}
 };
-NativeEncOwner *gNativeEncOwner;
+IOLock *gCoreLock;
+bool gSystemSleeping;
+bool gPmJoined;
+vload::Sessions gSessions;
+NativeOwner *gDecoders[vload::kMaxSessions];
+NativeEncOwner *gEncoders[vload::kMaxSessions];
 IOService *gVideoService;
 session::Observation gPreviousNative;
 bool gTimeoutCaptured=false;
@@ -983,10 +985,10 @@ void nativeSnapshot(NativeOwner &owner, bool sampleMmio)
   gTimeoutCaptured=true;
   // All sampling precedes formatting/logging and any worker error cleanup.
   gTimeoutCurrent=owner.tx.observation();
-  gTimeoutHardware.capture(owner.core,sampleMmio);
+  gTimeoutHardware.capture(gBringup,sampleMmio);
   auto &s=gTimeoutText;
-  s.note("V6f native owner prepared %u attempted %u phase %u serial %u previous-valid %u",
-    unsigned(owner.prepared),unsigned(owner.attempted),unsigned(gNativeState.phase),gNativeState.serial,unsigned(gPreviousNative.sid!=0));
+  s.note("V6f native owner prepared %u attempted %u sessions %u serial %u previous-valid %u",
+    unsigned(owner.prepared),unsigned(owner.attempted),gBringup.leaseCount(),gSessions.serial,unsigned(gPreviousNative.sid!=0));
   session::printTimeoutObservation(s,gTimeoutHardware,gPreviousNative,gTimeoutCurrent,owner.history);
   const bool exported=gVideoService&&gVideoService->setProperty("sm8750-video-first-error",s.text);
   ::note("V6f snapshot exported IORegistry %u bytes %u truncated %u",unsigned(exported),s.used,unsigned(s.truncated));
@@ -1008,25 +1010,65 @@ void nativeStartTrace(Bringup<KernelHw> &core, uint32_t sid, bool resident, int 
        core.ops.rd(kIris+kAonVideoCtlNocLpiCtl),core.ops.rd(kIris+kAonVideoCtlNocLpiStatus));
 }
 
+// Under gCoreLock.
+NativeOwner *decoder(uint32_t sid)
+{
+  const int i = gSessions.index(sid);
+  return i < 0 ? nullptr : gDecoders[i];
+}
+NativeEncOwner *encoder(uint32_t sid)
+{
+  const int i = gSessions.index(sid);
+  return i < 0 ? nullptr : gEncoders[i];
+}
+struct CoreHold {
+  CoreHold() { IOLockLock(gCoreLock); }
+  ~CoreHold() { IOLockUnlock(gCoreLock); }
+};
+// The busy budget is what VideoToolbox must hear as "not available now", so its caller decodes in software.
+int nativeStatus(int rc) { return rc == kErrBusy ? -16 : rc; }
+
+// Brings the core up for the first session, then maps this session's arena. kErrBusy and kErrNoMemory are refused before any
+// hardware or HFI is touched.
+int bringUp(Lease &lease, uint32_t sid)
+{
+  auto &core = gBringup;
+  if (core.quarantineReason) return core.quarantineReason;
+  int rc = core.admit(lease);
+  const bool resident = core.firstHfi;
+  if (!rc && !resident) {
+    Options options; options.level = 6; options.mmcxFloor = gArgs.mmcxFloor;
+    rc = core.run(options);
+  }
+  if (!rc) rc = core.prepareResidentSession(lease);
+  if (!rc) irisIrqEnable();
+  nativeStartTrace(core, sid, resident, rc);
+  return rc;
+}
+bool cleanReject(int rc)
+{
+  const auto &core = gBringup;
+  return (rc == kErrBusy || rc == kErrNoMemory) && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason;
+}
+
 }  // namespace
 
 extern "C" bool sm8750_video_native_ready(void)
 {
-  return gArgs.level == 6 && gNativeLock && gBringup.dmaHeld;
+  return gArgs.level == 6 && gCoreLock && gBringup.dmaHeld;
 }
 
 extern "C" int sm8750_video_native_open(uint32_t *sessionId)
 {
   if (!sm8750_video_native_ready()) return -45;
-  IOLockLock(gNativeLock);
-  const int rc = gNativeState.acquire(sessionId);
-  const unsigned phase = unsigned(gNativeState.phase);
-  const bool resident = !rc && gBringup.firstHfi;
-  IOLockUnlock(gNativeLock);
-  const uint64_t openUs = rc == 0 ? nowUs() : 0;
-  note("V5 native reserve result %d session %08x firmware-open %u", rc, rc ? 0 : *sessionId, unsigned(resident));
-  if (!rc) note("V9g native open session %08x uptime-us %llu", *sessionId, (unsigned long long)openUs);
-  if (rc) note("V9c cycle refused reason reserve-%d phase %u no-bootstrap 1",rc,phase);
+  int rc;
+  unsigned open;
+  {
+    CoreHold hold;
+    rc = gBringup.quarantineReason ? -45 : gSessions.acquire(sessionId);
+    open = gBringup.leaseCount();
+  }
+  note("V5 native reserve result %d session %08x sessions %u", rc, rc ? 0 : *sessionId, open);
   return rc;
 }
 
@@ -1035,21 +1077,18 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   // All work here depends on the validated format, not an access unit. VT's
   // synchronous StartSession must finish it before item/window eligibility.
   if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format)) return -22;
-  IOLockLock(gNativeLock);
-  const bool ours=gNativeState.owns(sid);
-  IOLockUnlock(gNativeLock);
-  if (!ours || gNativeOwner || gNativeEncOwner) return -22;
-  if (!gCoreLock) return -45;
-  IOLockLock(gCoreLock);
+  CoreHold hold;
+  const int index = gSessions.index(sid);
+  if (index < 0 || gDecoders[index] || gEncoders[index]) return -22;
   if (gSystemSleeping) {
-    IOLockUnlock(gCoreLock);
     note("V11 sleep deferred session %08x prepare while sleeping", sid);
     return -35;
   }
-  auto *owner=new NativeOwner;
-  if (!owner) { IOLockUnlock(gCoreLock); return kErrNoMemory; }
-  const uint64_t prepareUs=nowUs();
-  gNativeOwner=owner;owner->config=*format;
+  auto *owner = new NativeOwner;
+  if (!owner) return kErrNoMemory;
+  gDecoders[index] = owner;
+  const uint64_t prepareUs = nowUs();
+  owner->config = *format;
   note("V9c cycle begin reason session-format session %08x previous %08x previous-close %d previous-teardown %d",
        sid,gPreviousNative.sid,gPreviousNative.closeRc,gPreviousNative.teardownRc);
   owner->tx.timeoutObserver=nativeTimeoutSnapshot;owner->tx.observerContext=owner;
@@ -1057,34 +1096,31 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   owner->tx.sessionId=sid;owner->tx.checkGolden=false;
   owner->tx.initialRawCount=0;
   owner->tx.accessUnit=nullptr;owner->tx.accessUnitBytes=0;
-  int rc=0;
   const uint32_t align = format->codecAlign();
   const uint32_t codedWidth = caps::codedAlignUp(format->s.codedWidth, align);
   const uint32_t codedHeight = caps::codedAlignUp(format->s.codedHeight, align);
-  owner->core.codec = format->codec();
-  owner->core.avcWidth = codedWidth;
-  owner->core.avcHeight = codedHeight;
-  owner->core.bitdepth = format->depth;
-  owner->core.minDpb = format->s.maxDpb;
-  auto &core = owner->core;
-  const bool resident = core.firstHfi;
-  if (resident) {
-    rc = core.prepareResidentSession();
-    if (!rc) irisIrqEnable();
-    // Layout > arena or OOM returns kErrNoMemory before mapArena() touches SMMU or HFI.
-    owner->residentCleanReject = (rc == kErrNoMemory && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
-  } else {
-    Options options; options.level = 6; options.mmcxFloor = gArgs.mmcxFloor;
-    rc = core.run(options);
-    if (!rc) irisIrqEnable();
-  }
-  IOLockUnlock(gCoreLock);
-  owner->prepared = rc == 0;
-  nativeStartTrace(core, sid, resident, rc);
+  const auto *ccaps = caps::findById(format->codec());
+  auto &d = owner->lease.demand;
+  d.kind = format->format();
+  d.kindLimit = ccaps->maxSessions;
+  d.mbpf = vload::mbpf(codedWidth, codedHeight);
+  d.fps = vload::kMaximumFps;
+  d.decoder = true;
+  int rc = owner->lease.layout.initCodec(format->codec(), codedWidth, codedHeight, format->depth, format->dpbFrames())
+               ? kOk : kErrNoMemory;
   if (!rc) {
-    note("V11 session arena leased session %08x codec %08x backing %u layout %u dpb %u raw %u resident %u",
-         sid, format->format(), core.dma.arenaBytes, core.layout.arenaBytes(),
-         core.layout.dpbCount, core.layout.rawCount, unsigned(resident));
+    owner->tx.activeWidth = format->s.width;
+    owner->tx.activeHeight = format->s.height;
+    d.stage = owner->tx.hfiStageValue();
+    rc = bringUp(owner->lease, sid);
+  }
+  owner->residentCleanReject = cleanReject(rc);
+  owner->prepared = rc == 0;
+  auto &core = gBringup;
+  if (!rc) {
+    note("V11 session arena leased session %08x codec %08x iova %08x layout %u dpb %u raw %u sessions %u",
+         sid, format->format(), owner->lease.layout.iovaBase, owner->lease.layout.arenaBytes(),
+         owner->lease.layout.dpbCount, owner->lease.layout.rawCount, core.leaseCount());
     owner->tx.expectedPoc = format->s.pocType;
     owner->tx.expectedProfile = format->hfiProfile();
     owner->tx.expectedLevel = format->hfiLevel();
@@ -1095,10 +1131,7 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
     owner->tx.psc.level = owner->tx.expectedLevel;
     owner->tx.psc.depth = (format->depth << 16) | format->depth;
     owner->tx.psc.tier = format->hfiTier();
-    const auto *ccaps = caps::findById(format->codec());
-    owner->tx.psc.n = ccaps ? ccaps->defaultMinOutput : 4u;
-    owner->tx.activeWidth = format->s.width;
-    owner->tx.activeHeight = format->s.height;
+    owner->tx.psc.n = ccaps->defaultMinOutput;
     owner->tx.psc.resolution = (codedWidth << 16) | codedHeight;
     owner->tx.psc.crop[0] = (format->s.left << 16) | format->s.top;
     owner->tx.psc.crop[1] = ((format->s.right + codedWidth - format->s.codedWidth) << 16) |
@@ -1108,10 +1141,10 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
     owner->attempted = true;
     rc = owner->tx.prepareInput();
   }
-  if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
+  if (rc && !owner->residentCleanReject) { owner->error = rc; nativeSnapshot(*owner, false); }
   note("V9j eager-session input-ready session %08x status %d elapsed-us %llu before-dsta-reply 1 ETB %u",
        sid,rc,(unsigned long long)(nowUs()-prepareUs),owner->tx.r.etb);
-  return rc;
+  return nativeStatus(rc);
 }
 
 extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
@@ -1120,13 +1153,15 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
   codec::Picture pic;
   if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format) ||
       !codec::normalized(bytes, size, *format, &pic)) return -22;
-  const bool expectNoShow = format->isAv1() && !pic.showFrame;
-  IOLockLock(gNativeLock);
-  const bool ours = gNativeState.owns(sid);
-  IOLockUnlock(gNativeLock);
-  NativeOwner *owner = gNativeOwner;
-  if (!ours || !owner || !owner->prepared || owner->error || !owner->config.same(*format) ||
-      size > owner->core.layout.inputBytes()) return -22;
+  const bool expectNoShow = (format->isAv1() || format->isVp9()) && !pic.showFrame;
+  CoreHold hold;
+  NativeOwner *owner = decoder(sid);
+  if (!owner || !owner->prepared || owner->error || !owner->config.same(*format) ||
+      size > owner->lease.layout.inputBytes()) return -22;
+  auto &d = owner->lease.demand;
+  const uint64_t cycles = d.cycles();
+  d.queued(nowUs(), size);
+  if (d.cycles() != cycles) (void)gBringup.retune();
   int rc = 0;
   if (!owner->tx.r.etb) {
     if (!owner->tx.nativeInput(sid, bytes, size, token, expectNoShow)) return -22;
@@ -1134,7 +1169,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
     rc = owner->tx.transaction();
     note("V11 native first-input session %08x status %d elapsed-us %llu output-ready %u",
          sid, rc, (unsigned long long)(nowUs() - inputUs), unsigned(owner->tx.rawStarted));
-    if (!rc) { IOLockLock(gNativeLock); gNativeState.start(sid); IOLockUnlock(gNativeLock); }
+    if (!rc) gSessions.start(sid);
     if (rc) { owner->error = rc; nativeSnapshot(*owner, false); }
   } else {
     rc = owner->tx.streamSubmit(bytes, size, token, expectNoShow);
@@ -1143,10 +1178,13 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
 }
 extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
 {
-  if(!frame||!gNativeOwner||!gNativeState.owns(sid))return -22;
-  NativeOwner &o=*gNativeOwner;
+  if (!frame || !gCoreLock) return -22;
+  CoreHold hold;
+  NativeOwner *owner = decoder(sid);
+  if (!owner) return -22;
+  NativeOwner &o = *owner;
   const uint32_t wd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
-  if (wd) o.core.watchdogSeen |= wd;
+  if (wd) gBringup.watchdogSeen |= wd;
   if (__atomic_load_n(&gIrisIrq.stormed, __ATOMIC_ACQUIRE) &&
       !__atomic_exchange_n(&gIrisIrq.stormLogged, 1u, __ATOMIC_ACQ_REL)) {
     note("irq: SPI %u stuck (status %08x, count %llu spurious %llu): line disabled until the next session or power-up",
@@ -1155,12 +1193,17 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
   }
   // Caller may already hold one output loan during a guest request. Pumping
   // continues without replacing it; other RAW completions remain in the ledger.
-  const int rc=o.tx.pump();if(rc)return rc;
-  if (o.core.mem.uc) {
+  const unsigned delivered = gBringup.router.delivered, dropped = gBringup.router.dropped;
+  const int rc=o.tx.pump();
+  if (gBringup.router.dropped != dropped) note("V12 HFI messages for no open session dropped %u", gBringup.router.dropped);
+  // Messages this pump handed to other sessions: their workers look again.
+  if (gBringup.router.delivered != delivered) irisWake();
+  if (rc) return rc;
+  if (gBringup.mem.uc) {
     const uint32_t h = hfi::qhdr(hfi::kMsgq);
-    if (o.core.mem.ld(h + hfi::kQRead) != o.core.mem.ld(h + hfi::kQWrite)) irisWake();
+    if (gBringup.mem.ld(h + hfi::kQRead) != gBringup.mem.ld(h + hfi::kQWrite)) irisWake();
   }
-  if(frame->memory)return 1;
+  if(frame->hasFrame())return 1;
   session::SelfTest<Bringup<KernelHw>>::OutputFrame f;
   if(!o.tx.popOutput(f))return 1;
   if (f.index == ~0u) {
@@ -1173,25 +1216,25 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
     frame->layout.format = o.config.pixelFormat();
     return 0;
   }
-  auto *b=o.core.layout.find(session::Raw,f.index);
-  if(!b||b->queued||b->pendingRelease||b->readonly||o.loans[f.index])return kErrHfi;
-  auto *loan=IOSubMemoryDescriptor::withSubRange(o.core.hw.arenaMem,b->off,b->size,kIODirectionInOut);
-  if(!loan)return kErrNoMemory;
+  auto *b=o.lease.layout.find(session::Raw,f.index);
+  if(!b||b->queued||b->pendingRelease||b->readonly||o.loanActive[f.index])return kErrHfi;
+  IOMemoryDescriptor *loan = nullptr;
+  if (f.zeroCopySlot < 0) {
+    loan=IOSubMemoryDescriptor::withSubRange(gHw.arenaMemory(o.lease.arena),b->off,b->size,kIODirectionInOut);
+    if(!loan)return kErrNoMemory;
+  }
   o.loans[f.index]=loan;
-  frame->memory=loan;frame->cpu=o.core.dma.arena+b->off;frame->length=b->size;
+  o.loanActive[f.index]=true;
+  frame->memory=loan;frame->cpu=loan ? (o.lease.layout.cpu+b->off) : nullptr;frame->length=b->size;
   frame->iova=b->iova();frame->token=f.token;frame->index=f.index;frame->zeroCopySlot=f.zeroCopySlot;
-  const auto &l=o.core.layout;const auto &psc=o.tx.psc;
-  const uint32_t width=l.geo.width;
-  const uint32_t height=l.geo.height;
-  const uint32_t stride=l.geo.stride;
-  const uint32_t scanlines=l.geo.scanlines;
+  const auto &l=o.lease.layout;const auto &psc=o.tx.psc;
   const uint32_t pixelBytes=o.config.depth==10?2:1;
   frame->layout.width=o.config.s.width;frame->layout.height=o.config.s.height;
-  frame->layout.codedWidth=width;frame->layout.codedHeight=height;
+  frame->layout.codedWidth=l.geo.width;frame->layout.codedHeight=l.geo.height;
   frame->layout.cropLeft=psc.crop[0]>>16;frame->layout.cropTop=psc.crop[0]&65535;
-  frame->layout.stride=stride;frame->layout.scanlines=scanlines;
-  frame->layout.yOffset=frame->layout.cropTop*stride+frame->layout.cropLeft*pixelBytes;
-  frame->layout.uvOffset=l.uvOffset()+(frame->layout.cropTop/2)*stride+frame->layout.cropLeft*pixelBytes;
+  frame->layout.stride=l.geo.stride;frame->layout.scanlines=l.geo.scanlines;
+  frame->layout.yOffset=frame->layout.cropTop*l.geo.stride+frame->layout.cropLeft*pixelBytes;
+  frame->layout.uvOffset=l.uvOffset()+(frame->layout.cropTop/2)*l.geo.stride+frame->layout.cropLeft*pixelBytes;
   frame->layout.bytes=l.rawBytes();frame->layout.codec=o.config.format();frame->layout.bitdepth=o.config.depth;frame->layout.format=o.config.pixelFormat();
   frame->layout.rawCount=o.tx.rawQueueCount();
   frame->noOutput=!f.bytes;
@@ -1212,9 +1255,12 @@ static void freeZeroCopyPin(void *h)
 }
 extern "C" bool sm8750_video_native_layout(uint32_t sid, native::Layout *out)
 {
-  if (!out || !gNativeOwner || !gNativeState.owns(sid) || !gNativeOwner->tx.rawStarted) return false;
-  NativeOwner &o = *gNativeOwner;
-  const auto &l = o.core.layout;
+  if (!out || !gCoreLock) return false;
+  CoreHold hold;
+  NativeOwner *owner = decoder(sid);
+  if (!owner || !owner->tx.rawStarted) return false;
+  NativeOwner &o = *owner;
+  const auto &l = o.lease.layout;
   const auto &psc = o.tx.psc;
   const uint32_t pixelBytes = o.config.depth == 10 ? 2 : 1;
   out->width = o.config.s.width;
@@ -1234,39 +1280,30 @@ extern "C" bool sm8750_video_native_layout(uint32_t sid, native::Layout *out)
   out->rawCount = o.tx.rawQueueCount();
   return true;
 }
+// A session whose window the bank's IOVA space cannot hold copies its frames ("slots-full").
 extern "C" bool sm8750_video_native_zerocopy_init(uint32_t sid)
 {
   if (!gCoreLock) return false;
-  IOLockLock(gCoreLock);
-  bool ok = false;
-  if (gNativeOwner && gNativeState.owns(sid) && gNativeOwner->tx.rawStarted &&
-      !gSystemSleeping && !gNativeOwner->core.residentCollapsed) {
-    const uint32_t rawBytes = gNativeOwner->core.layout.rawBytes();
-    const auto &w = gNativeOwner->core.extSlots.window;
-    ok = (w.count && w.stride == ((uint64_t(rawBytes) + 4095ull) & ~4095ull)) ||
-         gNativeOwner->core.configureExternalBuffers(rawBytes);
-  }
-  IOLockUnlock(gCoreLock);
-  return ok;
+  CoreHold hold;
+  NativeOwner *o = decoder(sid);
+  if (!o || !o->tx.rawStarted || gSystemSleeping || gBringup.residentCollapsed) return false;
+  (void)gBringup.configureExternalBuffers(o->lease, o->lease.layout.rawBytes(), o->tx.rawQueueCount() + stream::Credits);
+  return true;
 }
 extern "C" int sm8750_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescriptor *md, uint64_t offset,
                                                 uint32_t bytes, uint32_t *outIova, int *outSlot)
 {
-  if (!gCoreLock || !gNativeOwner || !gNativeState.owns(sid) || !md || !bytes || (bytes & 4095u) ||
-      (offset & 4095u) || !outIova || !outSlot)
+  if (!gCoreLock || !md || !bytes || (bytes & 4095u) || (offset & 4095u) || !outIova || !outSlot)
     return -22;
-  NativeOwner &o = *gNativeOwner;
-  IOLockLock(gCoreLock);
-  if (gSystemSleeping || o.core.residentCollapsed) {
-    IOLockUnlock(gCoreLock);
-    return kErrNoMemory;
+  {
+    CoreHold hold;
+    NativeOwner *o = decoder(sid);
+    if (!o) return -22;
+    if (gSystemSleeping || gBringup.residentCollapsed) return kErrNoMemory;
+    const int hitRc = gBringup.tryExternalBufferHit(o->lease, md, offset, bytes, outIova, outSlot);
+    if (hitRc == kOk) return 0;
+    if (hitRc != kErrNoMemory) return hitRc;
   }
-  const uint32_t rawBytes = o.core.layout.rawBytes();
-  if (!o.core.extSlots.window.count && rawBytes) (void)o.core.configureExternalBuffers(rawBytes);
-  const int hitRc = o.core.tryExternalBufferHit(md, offset, bytes, outIova, outSlot);
-  IOLockUnlock(gCoreLock);
-  if (hitRc == kOk) return 0;
-  if (hitRc != kErrNoMemory) return hitRc;
   if (offset > md->getLength() || bytes > md->getLength() - offset) return -22;
   if (md->prepare() != kIOReturnSuccess) return kErrNoMemory;
   const unsigned pageCount = bytes / 4096u;
@@ -1299,15 +1336,16 @@ extern "C" int sm8750_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
   md->retain();
   pin->md = md;
   bool handleOwned = false;
-  // Unbind order in core: unmap -> barrier -> per-bank tlbSync -> freeZeroCopyPin (complete+release).
-  IOLockLock(gCoreLock);
   int rc = kErrNoMemory;
-  if (!gSystemSleeping && !o.core.residentCollapsed) {
-    if (!o.core.extSlots.window.count && rawBytes) (void)o.core.configureExternalBuffers(rawBytes);
-    rc = o.core.importExternalBuffer(md, offset, bytes, pages, pageCount, pin,
-                                     outIova, outSlot, freeZeroCopyPin, &handleOwned);
+  // Unbind order in core: unmap -> barrier -> per-bank tlbSync -> freeZeroCopyPin (complete+release).
+  {
+    CoreHold hold;
+    NativeOwner *o = decoder(sid);
+    if (!o) rc = -22;
+    else if (!gSystemSleeping && !gBringup.residentCollapsed)
+      rc = gBringup.importExternalBuffer(o->lease, md, offset, bytes, pages, pageCount, pin,
+                                         outIova, outSlot, freeZeroCopyPin, &handleOwned);
   }
-  IOLockUnlock(gCoreLock);
   IOFree(pages, uint64_t(pageCount) * sizeof(uint64_t));
   if (rc && !handleOwned) {
     md->complete();
@@ -1319,35 +1357,42 @@ extern "C" int sm8750_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
 extern "C" void sm8750_video_native_zerocopy_release_inflight(uint32_t sid, int slot)
 {
   if (!gCoreLock) return;
-  IOLockLock(gCoreLock);
-  if (gNativeOwner && gNativeState.owns(sid) && slot >= 0)
-    (void)gNativeOwner->core.releaseExternalBufferInFlight(slot);
-  IOLockUnlock(gCoreLock);
+  CoreHold hold;
+  NativeOwner *o = decoder(sid);
+  if (o && slot >= 0) (void)gBringup.releaseExternalBufferInFlight(o->lease, slot);
 }
 extern "C" int sm8750_video_native_raw_free_index(uint32_t sid)
 {
-  if (!gNativeOwner || !gNativeState.owns(sid)) return -22;
-  return gNativeOwner->tx.findFreeRaw();
+  if (!gCoreLock) return -22;
+  CoreHold hold;
+  NativeOwner *o = decoder(sid);
+  return o ? o->tx.findFreeRaw() : -22;
 }
 extern "C" int sm8750_video_native_raw_requeue(uint32_t sid, uint32_t index, uint32_t extIova, int extSlot)
 {
-  if (!gNativeOwner || !gNativeState.owns(sid) || index >= stream::Raws) return -22;
-  return gNativeOwner->tx.requeueRaw(index, extIova, extSlot);
+  if (!gCoreLock || index >= stream::Raws) return -22;
+  CoreHold hold;
+  NativeOwner *o = decoder(sid);
+  return o ? o->tx.requeueRaw(index, extIova, extSlot) : -22;
 }
 extern "C" int sm8750_video_native_frame_release_ext(uint32_t sid, native::Frame *frame,
                                                     uint32_t nextExtIova, int nextSlot, bool requeue)
 {
-  if(!frame||!gNativeOwner||!gNativeState.owns(sid))return -22;
-  NativeOwner &o=*gNativeOwner;
+  if (!frame || !gCoreLock) return -22;
+  CoreHold hold;
+  NativeOwner *owner = decoder(sid);
+  if (!owner) return -22;
+  NativeOwner &o=*owner;
   if(frame->index==~0u && !frame->memory && frame->noOutput){
     const uint64_t tok=frame->token; *frame=native::Frame{};
     return o.tx.ledger.retire(tok)?0:-22;
   }
-  if(!frame->memory||frame->index>=stream::Raws)return -22;
-  if(o.loans[frame->index]!=frame->memory)return -22;
+  if(!frame->hasFrame()||frame->index>=stream::Raws)return -22;
+  if(!o.loanActive[frame->index]||o.loans[frame->index]!=frame->memory)return -22;
   const auto index=frame->index;const auto token=frame->token;const int oldSlot=frame->zeroCopySlot;
-  o.loans[index]->release();o.loans[index]=nullptr;*frame=native::Frame{};
-  if(oldSlot>=0 && (!requeue || oldSlot!=nextSlot)) (void)o.core.releaseExternalBufferInFlight(oldSlot);
+  if(o.loans[index]){o.loans[index]->release();o.loans[index]=nullptr;}
+  o.loanActive[index]=false;*frame=native::Frame{};
+  if(oldSlot>=0 && (!requeue || oldSlot!=nextSlot)) (void)gBringup.releaseExternalBufferInFlight(o.lease, oldSlot);
   return o.tx.releaseOutput(index,token,nextExtIova,nextSlot,requeue);
 }
 extern "C" int sm8750_video_native_frame_release(uint32_t sid,native::Frame *frame)
@@ -1356,18 +1401,26 @@ extern "C" int sm8750_video_native_frame_release(uint32_t sid,native::Frame *fra
 }
 extern "C" void sm8750_video_native_cancel(uint32_t sid)
 {
-  if(gNativeOwner&&gNativeState.owns(sid))gNativeOwner->tx.cleanup=true;
+  if (!gCoreLock) return;
+  CoreHold hold;
+  if (NativeOwner *o = decoder(sid)) o->tx.cleanup = true;
 }
 extern "C" int sm8750_video_native_drain(uint32_t sid)
 {
-  if(!gNativeState.owns(sid))return -22;
-  return gNativeOwner?gNativeOwner->tx.beginDrain():0;
+  if (!gCoreLock) return -22;
+  CoreHold hold;
+  if (gSessions.index(sid) < 0) return -22;
+  NativeOwner *o = decoder(sid);
+  return o ? o->tx.beginDrain() : 0;
 }
 extern "C" int sm8750_video_native_drain_status(uint32_t sid,uint64_t *noOutputToken)
 {
-  if(!gNativeState.owns(sid))return -22;
-  if(!gNativeOwner)return 1;
-  auto &tx=gNativeOwner->tx;
+  if (!gCoreLock) return -22;
+  CoreHold hold;
+  if (gSessions.index(sid) < 0) return -22;
+  NativeOwner *o = decoder(sid);
+  if (!o) return 1;
+  auto &tx=o->tx;
   const int status=tx.drainStatus();
   if(status!=2)return status;
   // All FBDs preceding LAST must be copied/released first; no-output does not
@@ -1381,27 +1434,40 @@ extern "C" int sm8750_video_native_drain_status(uint32_t sid,uint64_t *noOutputT
   return 0;
 }
 
+namespace {
+// A core failure (firmware, watchdog, SMMU) ends every session and quarantines the core; anything else ends this session only.
+int coreError()
+{
+  const auto &core = gBringup;
+  return core.rep.error ? core.rep.error : core.watchdogSeen ? kErrWatchdog : core.rep.fsr ? kErrFault : core.quarantineReason;
+}
+void quarantine(int rc)
+{
+  auto &core = gBringup;
+  if (!core.quarantineReason) core.quarantineReason = rc;
+  irisIrqDisable(core);
+  if (!core.teardownRc) (void)core.teardown();
+}
+}  // namespace
+
 extern "C" int sm8750_video_native_close(uint32_t sid)
 {
-  if (!gNativeLock) return -45;
-  IOLockLock(gNativeLock);
+  if (!gCoreLock) return -45;
+  CoreHold hold;
+  const int index = gSessions.index(sid);
+  NativeOwner *owner = index < 0 ? nullptr : gDecoders[index];
   bool loans=false;
-  if(gNativeOwner)for(auto *p:gNativeOwner->loans)loans|=p!=nullptr;
-  const int start = gNativeState.closing(sid,loans);
-  IOLockUnlock(gNativeLock);
+  if(owner)for(unsigned i=0;i<stream::Raws;++i)loans|=(owner->loans[i]!=nullptr||owner->loanActive[i]);
+  const int start = gSessions.closing(sid,loans);
   if (start) return start; // never free while worker or descriptor consumer owns it
-  NativeOwner *owner = gNativeOwner;
+  auto &core = gBringup;
   int rc = 0;
   bool held = false;
-  if (gCoreLock) IOLockLock(gCoreLock);
   if (owner) {
-    const int coreRc = owner->core.rep.error ? owner->core.rep.error :
-                       owner->core.watchdogSeen ? kErrWatchdog :
-                       owner->core.rep.fsr ? kErrFault :
-                       owner->core.quarantineReason;
+    const int coreRc = coreError();
     const int sessionRc = owner->error ? owner->error : owner->tx.r.error;
     bool recovered = false;
-    if (!coreRc && owner->residentCleanReject && !owner->prepared && !owner->attempted) {
+    if (!coreRc && owner->residentCleanReject && !owner->attempted) {
       rc = 0;
       recovered = true;
       note("V9c cycle end reason resident-layout-rejected session %08x error %d close 0", sid, sessionRc);
@@ -1410,18 +1476,15 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
       rc = owner->tx.shutdown(true);
       note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u zc-hits %llu zc-misses %llu zc-evictions %llu",sid,
            owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans),
-           (unsigned long long)owner->core.extSlots.hits,(unsigned long long)owner->core.extSlots.misses,(unsigned long long)owner->core.extSlots.evictions);
+           (unsigned long long)owner->lease.extSlots.hits,(unsigned long long)owner->lease.extSlots.misses,(unsigned long long)owner->lease.extSlots.evictions);
     } else if (!coreRc && sessionRc && owner->prepared && owner->attempted && owner->tx.sessionRecoverable()) {
       // Session-scoped failure on a healthy resident core (e.g. rejected PSC or
       // firmware HFI_ERROR_*): run bounded STOP/CLOSE to fence arena DMA so only
       // this session fails while keeping the VPU resident (Linux iris_common.c).
       owner->tx.ledger.cancel();
       const int closeRc = owner->tx.shutdown(true, true);
-      note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u zc-hits %llu zc-misses %llu zc-evictions %llu",sid,
-           owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans),
-           (unsigned long long)owner->core.extSlots.hits,(unsigned long long)owner->core.extSlots.misses,(unsigned long long)owner->core.extSlots.evictions);
       if (!closeRc && (!owner->tx.openSent || owner->tx.r.closed) && !owner->tx.coreFatal &&
-          !owner->core.watchdogSeen && !owner->core.rep.fsr) {
+          !core.watchdogSeen && !core.rep.fsr) {
         rc = 0;
         recovered = true;
         note("V9c cycle end reason session-error-recovered session %08x error %d close 0", sid, sessionRc);
@@ -1434,58 +1497,50 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
     if (rc) {
       nativeSnapshot(*owner,false);
       // A failed cold bring-up may already have entered quarantine.
-      if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
-      irisIrqDisable(owner->core);
-      if (!owner->core.teardownRc) (void)owner->core.teardown();
+      quarantine(rc);
     }
     if (owner->prepared && !recovered)
       note("V9c cycle end reason %s session %08x status %d",rc?"native-failure":"healthy-session-close",sid,rc);
-    held = owner->core.dmaHeld;
+    held = core.dmaHeld;
     // Only after firmware STOP/CLOSE or core power-off/teardown: unmap -> bank tlbSync -> complete/release.
-    const bool fwQuiesced = !owner->core.pst.on || !owner->core.fst.loaded ||
+    const bool fwQuiesced = !core.pst.on || !core.fst.loaded ||
                             !owner->tx.rawStarted || owner->tx.r.stopRaw || owner->tx.r.closed;
-    if (!owner->core.quarantineReason || !owner->core.pst.on) {
-      const int zcRc = owner->core.unbindAllExternalBuffers(freeZeroCopyPin, fwQuiesced);
+    if (!core.quarantineReason || !core.pst.on) {
+      const int zcRc = core.unbindAllExternalBuffers(owner->lease, freeZeroCopyPin, fwQuiesced);
       if (zcRc && !rc) {
         rc = zcRc;
         nativeSnapshot(*owner, false);
-        if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
-        irisIrqDisable(owner->core);
-        if (!owner->core.teardownRc) (void)owner->core.teardown();
-        held = owner->core.dmaHeld;
+        quarantine(rc);
+        held = core.dmaHeld;
       }
     } else {
-      owner->core.extSlots.leaked += owner->core.extSlots.activeCount();
+      owner->lease.extSlots.leaked += owner->lease.extSlots.activeCount();
     }
     gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
-    gPreviousNative.teardownRc=owner->core.teardownRc;gPreviousNative.dmaHeld=held;
+    gPreviousNative.teardownRc=core.teardownRc;gPreviousNative.dmaHeld=held;
     note("V6 native close session %08x result %d ETB %u EBD %u PSC %u decoded %u drain-ack %u LAST %u STOP %u/%u CLOSE %u "
          "teardown %d dma-held %u watchdog %u fault-bits %08x zc-restored %llu zc-leaked %llu zc-tlb-fail %llu",
          sid, rc, owner->tx.r.etb, owner->tx.r.ebd, owner->tx.r.psc,
          owner->tx.r.decoded, unsigned(owner->tx.r.drainAck), unsigned(owner->tx.r.last), unsigned(owner->tx.r.stopRaw),
-         unsigned(owner->tx.r.stopInput), unsigned(owner->tx.r.closed), owner->core.teardownRc, unsigned(held),
-         unsigned(owner->core.watchdogSeen != 0), owner->core.rep.fsr,
-         (unsigned long long)owner->core.extSlots.restored, (unsigned long long)owner->core.extSlots.leaked,
-         (unsigned long long)owner->core.extSlots.tlbFailures);
+         unsigned(owner->tx.r.stopInput), unsigned(owner->tx.r.closed), core.teardownRc, unsigned(held),
+         unsigned(core.watchdogSeen != 0), core.rep.fsr,
+         (unsigned long long)owner->lease.extSlots.restored, (unsigned long long)owner->lease.extSlots.leaked,
+         (unsigned long long)owner->lease.extSlots.tlbFailures);
     if (!rc) {
-      rc = owner->core.releaseResidentSession();
+      rc = core.releaseResidentSession(owner->lease);
       if (rc) {
         nativeSnapshot(*owner, false);
-        irisIrqDisable(owner->core);
-        if (!owner->core.teardownRc) (void)owner->core.teardown();
-        held = owner->core.dmaHeld;
+        quarantine(rc);
+        held = core.dmaHeld;
       }
     }
     if (!rc) {
       delete owner;
-      gNativeOwner = nullptr;
+      gDecoders[index] = nullptr;
     } else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
-  } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
-  if (gCoreLock) IOLockUnlock(gCoreLock);
-  IOLockLock(gNativeLock);
-  // Boot backing stays wired in both cases. Only quarantine poisons the lease.
-  gNativeState.closed(rc && held,rc);
-  IOLockUnlock(gNativeLock);
+  } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(core.firstHfi));
+  // Boot backing stays wired in both cases. Only quarantine poisons the entry.
+  gSessions.closed(sid, rc && held);
   return rc;
 }
 
@@ -1529,8 +1584,10 @@ extern "C" int sm8750_video_native_wait(uint32_t seen, uint64_t deadlineUs)
 
 extern "C" uint64_t sm8750_video_native_deadline_us(uint32_t sid)
 {
-  if (!gNativeOwner || !gNativeState.owns(sid)) return UINT64_MAX;
-  return gNativeOwner->tx.deadline;
+  if (!gCoreLock) return UINT64_MAX;
+  CoreHold hold;
+  NativeOwner *o = decoder(sid);
+  return o ? o->tx.deadline : UINT64_MAX;
 }
 
 extern "C" uint64_t sm8750_video_native_irq_count(void)
@@ -1545,97 +1602,81 @@ extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncP
   if (!geom.configure(params->width, params->height, params->stage1,
                       params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
     return -22;
-  IOLockLock(gNativeLock);
-  const bool ours = gNativeState.owns(sid);
-  IOLockUnlock(gNativeLock);
-  if (!ours || gNativeOwner || gNativeEncOwner) return -22;
-  if (!gCoreLock) return -45;
-  IOLockLock(gCoreLock);
+  CoreHold hold;
+  const int index = gSessions.index(sid);
+  if (index < 0 || gDecoders[index] || gEncoders[index]) return -22;
   if (gSystemSleeping) {
-    IOLockUnlock(gCoreLock);
     note("V11 sleep deferred enc session %08x prepare while sleeping", sid);
     return -35;
   }
   auto *owner = new NativeEncOwner;
-  if (!owner) { IOLockUnlock(gCoreLock); return kErrNoMemory; }
-  gNativeEncOwner = owner;
-  auto &core = owner->core;
-  int rc = 0;
-  const bool resident = core.firstHfi;
-  if (!session::populateEncLayout(core.layout, geom)) {
-    rc = kErrNoMemory;
-    owner->residentCleanReject = (!core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
-  } else {
-    core.customLayout = true;
-    if (resident) {
-      rc = core.prepareResidentSession();
-      if (!rc) irisIrqEnable();
-      // Layout > arena or OOM returns kErrNoMemory before mapArena() touches SMMU or HFI.
-      owner->residentCleanReject = (rc == kErrNoMemory && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
-    } else {
-      core.codec = caps::CodecId::Avc;
-      core.avcWidth = 0;
-      core.avcHeight = 0;
-      core.bitdepth = 8;
-      core.minDpb = 0;
-      Options options;
-      options.level = 6;
-      options.mmcxFloor = gArgs.mmcxFloor;
-      rc = core.run(options);
-      if (!rc) irisIrqEnable();
-    }
-    core.customLayout = false;
-  }
-  IOLockUnlock(gCoreLock);
+  if (!owner) return kErrNoMemory;
+  gEncoders[index] = owner;
+  auto &d = owner->lease.demand;
+  d.mbpf = vload::mbpf(params->width, params->height);
+  d.fps = params->fps ? params->fps : vload::kDefaultFps;
+  d.stage = params->stage1 ? 1 : 2;
+  d.maxInput = geom.raw;   // iris_scale_clocks sizes an encoder's cycles by its raw input frames
+  int rc = session::populateEncLayout(owner->lease.layout, geom) ? kOk : kErrNoMemory;
+  if (!rc) rc = bringUp(owner->lease, sid);
+  owner->residentCleanReject = cleanReject(rc);
   owner->prepared = (rc == 0);
-  nativeStartTrace(core, sid, resident, rc);
   if (!rc) {
     owner->attempted = true;
     rc = owner->tx.start(sid, *params);
     if (!rc) {
-      IOLockLock(gNativeLock);
-      gNativeState.start(sid);
-      IOLockUnlock(gNativeLock);
-      note("V11 native enc ready session %08x %ux%u layout %u backing %u resident %u",
-           sid, params->width, params->height, core.layout.bytes, core.dma.arenaBytes, unsigned(resident));
+      gSessions.start(sid);
+      note("V11 native enc ready session %08x %ux%u layout %u iova %08x sessions %u",
+           sid, params->width, params->height, owner->lease.layout.bytes, owner->lease.layout.iovaBase, gBringup.leaseCount());
     }
   }
-  if (rc) owner->error = rc;
-  return rc;
+  if (rc && !owner->residentCleanReject) owner->error = rc;
+  return nativeStatus(rc);
 }
 
 extern "C" int sm8750_video_native_enc_acquire_input(uint32_t sid, uint32_t *index, uint8_t **cpu, uint32_t *capacity)
 {
-  if (!index || !cpu || !capacity || !gNativeEncOwner || !gNativeState.owns(sid)) return -22;
-  return gNativeEncOwner->tx.acquireInput(*index, *cpu, *capacity);
+  if (!index || !cpu || !capacity || !gCoreLock) return -22;
+  CoreHold hold;
+  NativeEncOwner *o = encoder(sid);
+  return o ? o->tx.acquireInput(*index, *cpu, *capacity) : -22;
 }
 
 extern "C" void sm8750_video_native_enc_abort_input(uint32_t sid, uint32_t index)
 {
-  if (gNativeEncOwner && gNativeState.owns(sid)) gNativeEncOwner->tx.abortInput(index);
+  if (!gCoreLock) return;
+  CoreHold hold;
+  if (NativeEncOwner *o = encoder(sid)) o->tx.abortInput(index);
 }
 
 extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index, uint64_t token, bool forceKeyFrame,
                                                    uint32_t dynamicBitrate, int32_t dynamicGop, uint32_t dynamicColorInfo)
 {
-  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
-  return gNativeEncOwner->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo);
+  if (!gCoreLock) return -22;
+  CoreHold hold;
+  NativeEncOwner *o = encoder(sid);
+  return o ? o->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo) : -22;
 }
 
 extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
 {
-  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
-  auto &o = *gNativeEncOwner;
+  if (!gCoreLock) return -22;
+  CoreHold hold;
+  NativeEncOwner *owner = encoder(sid);
+  if (!owner) return -22;
+  auto &o = *owner;
   const uint32_t wd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
-  if (wd) o.core.watchdogSeen |= wd;
+  if (wd) gBringup.watchdogSeen |= wd;
+  const unsigned delivered = gBringup.router.delivered;
   const int rc = o.tx.pump();
+  if (gBringup.router.delivered != delivered) irisWake();
   if (rc) return rc;
   if (!out) return 1;
   session::EncOutput f;
   if (!o.tx.popOutput(f)) return 1;
-  const auto *b = o.core.layout.find(session::Bitstream, f.index);
+  const auto *b = o.lease.layout.find(session::Bitstream, f.index);
   if (!b || f.offset > b->capacity || f.bytes > b->capacity - f.offset) return kErrHfi;
-  out->cpu = o.core.dma.arena + b->off + f.offset;
+  out->cpu = o.lease.layout.cpu + b->off + f.offset;
   out->bytes = f.bytes;
   out->index = f.index;
   out->flags = f.flags;
@@ -1645,73 +1686,68 @@ extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out
 
 extern "C" int sm8750_video_native_enc_release_output(uint32_t sid, uint32_t index)
 {
-  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
-  return gNativeEncOwner->tx.releaseOutput(index);
+  if (!gCoreLock) return -22;
+  CoreHold hold;
+  NativeEncOwner *o = encoder(sid);
+  return o ? o->tx.releaseOutput(index) : -22;
 }
 
 extern "C" void sm8750_video_native_enc_cancel(uint32_t sid)
 {
-  if (gNativeEncOwner && gNativeState.owns(sid)) gNativeEncOwner->tx.cleanup = true;
+  if (!gCoreLock) return;
+  CoreHold hold;
+  if (NativeEncOwner *o = encoder(sid)) o->tx.cleanup = true;
 }
 
 extern "C" int sm8750_video_native_enc_close(uint32_t sid)
 {
-  if (!gNativeLock) return -45;
-  IOLockLock(gNativeLock);
-  const int start = gNativeState.closing(sid, false);
-  IOLockUnlock(gNativeLock);
+  if (!gCoreLock) return -45;
+  CoreHold hold;
+  const int index = gSessions.index(sid);
+  NativeEncOwner *owner = index < 0 ? nullptr : gEncoders[index];
+  const int start = gSessions.closing(sid, false);
   if (start) return start;
-  NativeEncOwner *owner = gNativeEncOwner;
+  auto &core = gBringup;
   int rc = 0;
   bool held = false;
-  if (gCoreLock) IOLockLock(gCoreLock);
   if (owner) {
-    const int coreRc = owner->core.rep.error ? owner->core.rep.error :
-                       owner->core.watchdogSeen ? kErrWatchdog :
-                       owner->core.rep.fsr ? kErrFault :
-                       owner->core.quarantineReason;
+    const int coreRc = coreError();
     const int sessionRc = owner->error ? owner->error : owner->tx.stats.error;
     bool recovered = false;
-    if (!coreRc && owner->residentCleanReject && !owner->prepared && !owner->attempted) {
+    if (!coreRc && owner->residentCleanReject && !owner->attempted) {
       rc = 0;
       recovered = true;
       note("V11 enc cycle end reason resident-layout-rejected session %08x error %d close 0", sid, sessionRc);
     } else {
       rc = coreRc ? coreRc : sessionRc;
       if (!rc && owner->attempted) rc = owner->tx.shutdown();
-      if (rc) {
-        if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
-        irisIrqDisable(owner->core);
-        if (!owner->core.teardownRc) (void)owner->core.teardown();
-      }
+      if (rc) quarantine(rc);
     }
-    held = owner->core.dmaHeld;
+    held = core.dmaHeld;
     note("V11 native enc close session %08x result %d raw %u/%u bs %u/%u stop %u/%u close %u teardown %d",
          sid, rc, owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
          owner->tx.stats.bsQueued, owner->tx.stats.bsDone,
          unsigned(owner->tx.stats.stopRawAck), unsigned(owner->tx.stats.stopBsAck),
-         unsigned(owner->tx.stats.closeAck), owner->core.teardownRc);
-    if (!rc && !recovered) {
-      rc = owner->core.releaseResidentSession();
-      if (rc) {
-        irisIrqDisable(owner->core);
-        if (!owner->core.teardownRc) (void)owner->core.teardown();
-        held = owner->core.dmaHeld;
+         unsigned(owner->tx.stats.closeAck), core.teardownRc);
+    if (!rc) {
+      rc = core.releaseResidentSession(owner->lease);
+      if (rc && !recovered) {
+        quarantine(rc);
+        held = core.dmaHeld;
       }
     }
-    if (!rc) { delete owner; gNativeEncOwner = nullptr; }
+    if (!rc) { delete owner; gEncoders[index] = nullptr; }
   }
-  if (gCoreLock) IOLockUnlock(gCoreLock);
-  IOLockLock(gNativeLock);
-  gNativeState.closed(rc && held, rc);
-  IOLockUnlock(gNativeLock);
+  gSessions.closed(sid, rc && held);
   return rc;
 }
 
 extern "C" uint64_t sm8750_video_native_enc_deadline_us(uint32_t sid)
 {
-  if (!gNativeEncOwner || !gNativeState.owns(sid)) return UINT64_MAX;
-  return gNativeEncOwner->tx.deadlineUs();
+  if (!gCoreLock) return UINT64_MAX;
+  CoreHold hold;
+  NativeEncOwner *o = encoder(sid);
+  return o ? o->tx.deadlineUs() : UINT64_MAX;
 }
 
 // ------------------------------------------------------------------------------------------------------------ the service
@@ -1741,16 +1777,10 @@ bool Sm8750Video::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   if (gArgs.level == 6) {
-    gNativeLock = IOLockAlloc();
     gCoreLock = IOLockAlloc();
-    if (!gNativeLock || !gCoreLock) {
-      if (gCoreLock) { IOLockFree(gCoreLock); gCoreLock = nullptr; }
-      if (gNativeLock) { IOLockFree(gNativeLock); gNativeLock = nullptr; }
-      return false;
-    }
+    if (!gCoreLock) return false;
     gVideoService=this;
     gBringup.dma.session = true;
-    gBringup.dma.arenaBytes = 0;
     if (!bootArg("sm8750-video-vt", 0)) {
       note("V11 boot core reservation skipped: sm8750-video-vt=0, no session can open");
     } else if ((gBringup.dmaHeld = gHw.dmaAllocCore(gBringup.dma))) {
@@ -1759,7 +1789,7 @@ bool Sm8750Video::start(IOService *provider)
     } else {
       note("V11 boot core reservation failed no-decoders 1");
     }
-    note("V6 bounded AVC streaming ready level 6 exclusive credits8 inputs2 RAW-reuse coherent 1");
+    note("V6 bounded AVC streaming ready level 6 sessions %u credits8 inputs2 RAW-reuse coherent 1", vload::kMaxSessions);
     note("V6c completion disposition AVC-known NOSHOW40 ancillary-ignored finish-sticky");
     note("V6f first-timeout snapshot armed passive console IORegistry before-cleanup");
     note("V8 bounded AVC High geometry1920x1080 aperture256 Ncap16 scratch4");
@@ -1802,6 +1832,7 @@ void Sm8750Video::stop(IOService *provider)
     PMstop();
     gPmJoined = false;
   }
+  sm8750_video_vt_release_surface_root();
   IOService::stop(provider);
 }
 
@@ -1817,12 +1848,12 @@ IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
       rc = gBringup.suspendResident(freeZeroCopyPin);
       if (rc != kOk && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
     }
-    note("sleep: kOff resident=%u collapsed=%u zc-active=%u rc=%d", unsigned(gBringup.firstHfi),
-         unsigned(gBringup.residentCollapsed), gBringup.extSlots.activeCount(), rc);
+    note("sleep: kOff resident=%u collapsed=%u sessions=%u rc=%d", unsigned(gBringup.firstHfi),
+         unsigned(gBringup.residentCollapsed), gBringup.leaseCount(), rc);
   } else {
     gSystemSleeping = false;
     int rc = kOk;
-    if ((gNativeOwner || gNativeEncOwner) && gBringup.residentCollapsed) {
+    if (gBringup.leaseCount() && gBringup.residentCollapsed) {
       rc = gBringup.resumeResident();
       if (!rc) irisIrqEnable();
       note("sleep: kOn active-session resume rc=%d", rc);

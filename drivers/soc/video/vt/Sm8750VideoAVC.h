@@ -10,7 +10,9 @@
 #include <string.h>
 #include "Sm8750VideoCaps.h"
 namespace sm8750video { namespace avc {
-constexpr uint32_t MaxAu = 8u << 20, MaxParameter = 512;
+// MaxParameterSets bounds the host's one copy of a record's sets, which the firmware takes in the first input: room for
+// the largest set of each kind (MaxParameter) and many of the tens of bytes real sets take.
+constexpr uint32_t MaxAu = 8u << 20, MaxParameter = 512, MaxParameterSets = 4096;
 struct Bits {
   const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
   uint32_t read(unsigned count) {
@@ -56,6 +58,7 @@ inline bool ebsp(const uint8_t *p, uint32_t n) {
 struct Sps {
   uint32_t id = 0, profile = 0, level = 0, constraints = 0, refs = 0, pocType = 0, frameBits = 0, pocBits = 0;
   uint32_t maxReorder = 0, maxDpb = 0;
+  bool hasBitstreamRestriction = false;
   uint32_t codedWidth = 0, codedHeight = 0, width = 0, height = 0;
   uint32_t left = 0, top = 0, right = 0, bottom = 0;
   uint32_t color = 0x14000003; // unspecified video signal, limited-range
@@ -89,8 +92,14 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
     if (b.read(1)) for (unsigned i = 0; i < 8; ++i) if (b.read(1) && !scaling(b, i < 6 ? 16 : 64)) return false;
   }
   s.frameBits = b.ue() + 4; s.pocType = b.ue();
-  if (s.frameBits > 16 || (s.pocType != 0 && s.pocType != 2)) return false;
+  if (s.frameBits > 16 || s.pocType > 2) return false;
   if (!s.pocType) { s.pocBits = b.ue() + 4; if (s.pocBits > 16) return false; }
+  if (s.pocType == 1) { // H.264 7.3.2.1.1; the decoder derives the order (8.2.1.2), the host only skips the fields
+    b.read(1); b.se(); b.se();
+    const uint32_t cycle = b.ue();
+    if (!b.good || cycle > 255) return false; // num_ref_frames_in_pic_order_cnt_cycle, 7.4.2.1.1
+    for (uint32_t i = 0; i < cycle; ++i) b.se();
+  }
   s.refs = b.ue();
   if (s.refs > 16) return false; b.read(1); // H.264 §7.4.2.1.1 gaps_in_frame_num_value_allowed_flag
   const uint32_t mbw = b.ue() + 1, mbh = b.ue() + 1;
@@ -102,15 +111,17 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
   if (!caps::dimensionsSupported(s.width, s.height)) return false;
-  s.maxReorder = s.pocType ? 0 : s.refs; s.maxDpb = s.refs;
+  s.maxReorder = s.pocType == 2 ? 0 : s.refs; s.maxDpb = s.refs; // only POC type 2 is output order (8.2.1.3)
   if (b.read(1)) {
-    if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (!aspect || aspect > 16) return false; }
+    if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (aspect > 16) return false; }
     if (b.read(1)) b.read(1);
     if (b.read(1)) {
-      const uint32_t format=b.read(3); if (b.read(1)) return false; // 420v is video-range
-      const bool description=b.read(1);uint32_t primaries=0,transfer=0,matrix=3;
-      if(description){primaries=b.read(8);transfer=b.read(8);matrix=b.read(8);}
-      s.color=matrix|(transfer<<8)|(primaries<<16)|(uint32_t(description)<<24)|(format<<26)|(1u<<29);
+      const uint32_t format = b.read(3);
+      const bool fullRange = b.read(1) != 0;
+      const bool description = b.read(1); uint32_t primaries = 0, transfer = 0, matrix = 3;
+      if (description) { primaries = b.read(8); transfer = b.read(8); matrix = b.read(8); }
+      s.color = matrix | (transfer << 8) | (primaries << 16) | (uint32_t(description) << 24) |
+                (uint32_t(fullRange) << 25) | (format << 26) | (1u << 29);
     }
     if (b.read(1)) { if (b.ue() > 5 || b.ue() > 5) return false; }
     if (b.read(1)) { uint32_t tick = b.read(32), scale = b.read(32); b.read(1); if (!tick || !scale) return false; }
@@ -119,12 +130,39 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
     if (nalHrd || vclHrd) b.read(1);
     b.read(1);
     if (b.read(1)) {
+      s.hasBitstreamRestriction = true;
       b.read(1);
       if (b.ue() > 16 || b.ue() > 16 || b.ue() > 16 || b.ue() > 16) return false;
       s.maxReorder = b.ue(); s.maxDpb = b.ue();
     }
   }
   return b.end() && s.maxReorder <= 16 && s.maxDpb >= s.refs && s.maxDpb <= 16 && s.maxReorder <= s.maxDpb;
+}
+// ITU-T H.264 Table A-1 MaxDpbMbs and Annex E.2.1 max_dec_frame_buffering upper bound.
+inline uint32_t maxDpbMbs(uint32_t level, uint32_t constraints = 0) {
+  if (level == 11 && (constraints & 0x10u)) return 396u; // Level 1b (constraint_set3_flag)
+  switch (level) {
+  case 10: return 396u;
+  case 11: return 900u;
+  case 12: case 13: case 20: return 2376u;
+  case 21: return 4752u;
+  case 22: case 30: return 8100u;
+  case 31: return 18000u;
+  case 32: return 20480u;
+  case 40: case 41: return 32768u;
+  case 42: return 34816u;
+  case 50: return 110400u;
+  case 51: case 52: return 184320u;
+  default: return 696320u; // Level 6.0-6.2
+  }
+}
+inline uint32_t maxDpbFrames(const Sps &s) {
+  const uint32_t explicitDpb = s.maxDpb ? s.maxDpb : 1u;
+  if (s.hasBitstreamRestriction) return explicitDpb;
+  const uint64_t mbs = s.macroblocks();
+  uint32_t limit = mbs ? uint32_t(maxDpbMbs(s.level, s.constraints) / mbs) : 16u;
+  if (limit > 16u) limit = 16u;
+  return limit > explicitDpb ? limit : explicitDpb;
 }
 inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
   if (n > MaxParameter || !ebsp(p, n) || (p[0] & 31) != 8) return false;
@@ -147,9 +185,9 @@ inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
   return secondChroma >= -12 && secondChroma <= 12 && b.end();
 }
 struct Config {
-  uint8_t sps[MaxParameter] = {}, pps[MaxParameter] = {};
-  uint32_t spsBytes = 0, ppsBytes = 0;
-  Sps s; Pps p;
+  uint8_t sets[MaxParameterSets] = {}; // every SPS, then every PPS, of the record, each behind a start code
+  uint32_t setBytes = 0, dpbFrames = 0;
+  Sps s; Pps p; // the first of each: the session's format
   uint32_t pocType = 0;
   // Gen2 uses the V4L2 enumeration: Baseline0, ConstrainedBaseline1,
   // Main2 (UniXNU-sheng QcomIrisSession.h at the UPSTREAM reference pin).
@@ -159,23 +197,57 @@ struct Config {
       case 20: return 5; case 21: return 6; case 22: return 7; case 30: return 8; case 31: return 9; case 32: return 10; case 40: return 11; case 41: return 12; case 42: return 13;
       case 50: return 14; case 51: return 15; case 52: return 16; case 60: return 17; case 61: return 18; case 62: return 19; default: return UINT32_MAX; }
   }
-  bool valid() const { return spsBytes && ppsBytes; }
-  bool same(const Config &v) const { return valid() && v.valid() && spsBytes == v.spsBytes && ppsBytes == v.ppsBytes &&
-    !memcmp(sps, v.sps, spsBytes) && !memcmp(pps, v.pps, ppsBytes); }
-  uint32_t parameterBytes() const { return 8 + spsBytes + ppsBytes; }
+  bool valid() const { return setBytes != 0; }
+  bool same(const Config &v) const { return valid() && v.valid() && setBytes == v.setBytes && !memcmp(sets, v.sets, setBytes); }
+  uint32_t parameterBytes() const { return setBytes; }
 };
+inline bool keep(Config &c, uint32_t &used, const uint8_t *p, uint32_t n) {
+  if (n > MaxParameterSets - used || MaxParameterSets - used - n < 4) return false;
+  uint8_t *at = c.sets + used;
+  at[0] = at[1] = at[2] = 0; at[3] = 1; memcpy(at + 4, p, n); used += 4 + n;
+  return true;
+}
+// ISO/IEC 14496-15 5.3.3.1: every SPS and PPS goes to the firmware, which activates them by id per slice
+// (H.264 7.4.1.2.1). They must share one picture geometry: the session follows a single resolution.
 inline bool config(const uint8_t *p, uint32_t n, Config &c) {
-  c = Config{};
-  if (!p || n < 11 || p[0] != 1 || p[4] != 0xff || p[5] != 0xe1) return false;
-  const uint32_t ns = uint32_t(p[6]) * 256 + p[7];
-  if (!ns || ns > MaxParameter || ns > n - 11 || p[8 + ns] != 1) return false;
-  const uint32_t np = uint32_t(p[9 + ns]) * 256 + p[10 + ns];
-  if (!np || np > MaxParameter || n < 11 + ns + np || !sps(p + 8, ns, c.s) || !pps(p + 11 + ns, np, c.s, c.p)) return false;
-  const uint32_t base = 11 + ns + np;
-  if (n != base && (c.s.profile != 100 || n != base + 4 || p[base] != 0xfd || p[base+1] != 0xf8 || p[base+2] != 0xf8 || p[base+3])) return false;
-  if (p[1] != c.s.profile || p[2] != p[10] || p[3] != c.s.level) return false;
-  memcpy(c.sps, p + 8, ns); memcpy(c.pps, p + 11 + ns, np); c.spsBytes = ns; c.ppsBytes = np; c.pocType = c.s.pocType;
-  return c.hfiLevel() != UINT32_MAX;
+  memset(&c, 0, sizeof(c));
+  if (!p || n < 7 || p[0] != 1 || p[4] != 0xff || (p[5] & 0xe0) != 0xe0 || !(p[5] & 31)) return false;
+  const uint32_t spsCount = p[5] & 31;
+  uint32_t at = 6, ids = 0, used = 0;
+  uint8_t profiles[32] = {};
+  for (uint32_t i = 0; i < spsCount; ++i) {
+    if (n - at < 2) return false;
+    const uint32_t bytes = uint32_t(p[at]) * 256 + p[at + 1]; at += 2;
+    Sps s;
+    if (!bytes || bytes > MaxParameter || bytes > n - at || !sps(p + at, bytes, s) || (ids >> s.id & 1) || !keep(c, used, p + at, bytes)) return false;
+    if (!i) c.s = s;
+    else if (s.codedWidth != c.s.codedWidth || s.codedHeight != c.s.codedHeight || s.left != c.s.left || s.right != c.s.right ||
+             s.top != c.s.top || s.bottom != c.s.bottom) return false;
+    const uint32_t dpb = maxDpbFrames(s);
+    if (dpb > c.dpbFrames) c.dpbFrames = dpb;
+    ids |= 1u << s.id; profiles[s.id] = uint8_t(s.profile); at += bytes;
+  }
+  if (n - at < 1 || !p[at]) return false;
+  const uint32_t ppsCount = p[at++];
+  uint32_t seen[8] = {};
+  for (uint32_t i = 0; i < ppsCount; ++i) {
+    if (n - at < 2) return false;
+    const uint32_t bytes = uint32_t(p[at]) * 256 + p[at + 1]; at += 2;
+    if (!bytes || bytes > MaxParameter || bytes > n - at) return false;
+    Bits b{p + at + 1, bytes - 1}; b.ue(); const uint32_t spsId = b.ue();
+    if (!b.good || spsId > 31 || !(ids >> spsId & 1)) return false;
+    Sps s; Pps v;
+    s.id = spsId; s.profile = profiles[spsId]; // all a PPS reads of its SPS
+    if (!pps(p + at, bytes, s, v) || (seen[v.id / 32] >> (v.id % 32) & 1) || !keep(c, used, p + at, bytes)) return false;
+    seen[v.id / 32] |= 1u << (v.id % 32);
+    if (!i) c.p = v;
+    at += bytes;
+  }
+  if (n != at && (c.s.profile != 100 || n != at + 4 || p[at] != 0xfd || p[at+1] != 0xf8 || p[at+2] != 0xf8 || p[at+3])) return false;
+  if (p[1] != c.s.profile || p[2] != c.s.constraints || p[3] != c.s.level) return false;
+  if (c.hfiLevel() == UINT32_MAX) return false;
+  c.pocType = c.s.pocType; c.setBytes = used;
+  return true;
 }
 struct Picture {
   bool idr = false, reference = false;
@@ -212,13 +284,9 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
   if (!out || !accessUnit(p, n, c)) return 0;
   const uint32_t prefix = prepend ? c.parameterBytes() : 0;
   if (n > cap || prefix > cap - n || prefix + n > MaxAu) return 0;
-  uint32_t at = 0;
   const uint8_t start[4] = {0,0,0,1};
-  if (prepend) {
-    memcpy(out, start, 4); memcpy(out + 4, c.sps, c.spsBytes);
-    at = c.spsBytes + 4; memcpy(out + at, start, 4); memcpy(out + at + 4, c.pps, c.ppsBytes); at += c.ppsBytes + 4;
-  }
-  uint32_t in = 0;
+  if (prepend) memcpy(out, c.sets, c.setBytes);
+  uint32_t at = prefix, in = 0;
   while (in < n) {
     const uint32_t len = uint32_t(p[in]) << 24 | uint32_t(p[in+1]) << 16 | uint32_t(p[in+2]) << 8 | p[in+3];
     memcpy(out + at, start, 4); memcpy(out + at + 4, p + in + 4, len); in += len + 4; at += len + 4;

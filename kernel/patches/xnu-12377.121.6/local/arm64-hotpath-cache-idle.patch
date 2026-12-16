@@ -14,6 +14,8 @@ Subject: [PATCH] arm64: trim cpuidle TLB, non-cacheable DMA flush, and I-cache i
   per-line ic ivau in InvalidatePoU_IcacheRegion() when all online CPUs
   report PIPT L1 I-cache via CTR_EL0.
 
+Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0025-x1e-arm64-hotpath-cache-idle.patch
+
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c

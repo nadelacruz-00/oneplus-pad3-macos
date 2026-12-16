@@ -1,0 +1,236 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent
+     G0 frame-pacing page (docs/handbook/08-gpu-display.md): the same page runs in Safari on the bare-metal macOS, in a browser on
+     Omarchy Linux and on a real Mac. It records requestAnimationFrame intervals while one workload runs and saves them as JSON for
+     tools/frame-pacing/report.py. No network access: open it as a local file. -->
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>X1E frame pacing</title>
+<style>
+  :root { color-scheme: light dark; font: 14px -apple-system, system-ui, sans-serif; }
+  body { margin: 0; overflow: hidden; }
+  #panel { position: fixed; top: 8px; left: 8px; z-index: 10; padding: 10px 12px; border-radius: 10px;
+           background: rgba(127,127,127,.18); backdrop-filter: blur(6px); max-width: 460px; }
+  #panel select, #panel button, #panel input { font: inherit; margin: 2px 4px 2px 0; }
+  #stats { font-variant-numeric: tabular-nums; white-space: pre; margin-top: 6px; }
+  #stage { position: fixed; inset: 0; }
+  #scroller { position: fixed; inset: 0; overflow-y: scroll; display: none; }
+  .row { height: 64px; border-bottom: 1px solid rgba(127,127,127,.3); padding: 8px 16px; box-sizing: border-box; }
+  .row:nth-child(odd) { background: rgba(127,127,127,.08); }
+  #glass { position: fixed; inset: 0; display: none; }
+  .blob { position: absolute; width: 220px; height: 220px; border-radius: 50%; }
+  .pane { position: absolute; width: 360px; height: 240px; border-radius: 24px; backdrop-filter: blur(24px) saturate(1.6);
+          background: rgba(255,255,255,.18); border: 1px solid rgba(127,127,127,.35); }
+  #drag { position: absolute; width: 520px; height: 340px; border-radius: 12px; display: none;
+          background: linear-gradient(135deg,#3a7bd5,#00d2ff); box-shadow: 0 20px 60px rgba(0,0,0,.45); }
+  canvas { position: fixed; inset: 0; display: none; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="scroller"></div>
+  <div id="glass"></div>
+  <div id="drag"></div>
+  <canvas id="canvas"></canvas>
+</div>
+<div id="panel">
+  <div>
+    <label>标签 <input id="label" size="14" placeholder="linux-90hz"></label>
+    <select id="workload">
+      <option value="idle">idle：只跑 rAF</option>
+      <option value="scroll">scroll：自动滚动长列表</option>
+      <option value="drag">drag：大块元素来回移动（拖窗口）</option>
+      <option value="glass">glass：毛玻璃叠加 + 动画</option>
+      <option value="canvas">canvas：全屏 2D 粒子</option>
+    </select>
+    <select id="seconds"><option>10</option><option selected>30</option><option>60</option></select> 秒
+  </div>
+  <div>
+    <button id="start">开始</button>
+    <button id="save" disabled>保存 JSON</button>
+  </div>
+  <div id="stats">准备就绪。开始前请把窗口最大化，测试期间不要操作。</div>
+</div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const scroller = $('scroller'), glass = $('glass'), drag = $('drag'), canvas = $('canvas');
+let result = null;
+
+// Long list for scrolling.
+for (let i = 0; i < 2000; i++) {
+  const d = document.createElement('div');
+  d.className = 'row';
+  d.textContent = `第 ${i} 行 · The quick brown fox jumps over the lazy dog · ${'█'.repeat(i % 40)}`;
+  scroller.appendChild(d);
+}
+// Glass scene: moving colour blobs under blurred panes.
+const blobs = [];
+for (let i = 0; i < 6; i++) {
+  const b = document.createElement('div');
+  b.className = 'blob';
+  b.style.background = `hsl(${i * 60},90%,55%)`;
+  glass.appendChild(b);
+  blobs.push(b);
+}
+const panes = [];
+let glassTick = 0;
+for (let i = 0; i < 4; i++) {
+  const p = document.createElement('div');
+  p.className = 'pane';
+  p.style.left = `${80 + i * 260}px`;
+  p.style.top = `${120 + (i % 2) * 200}px`;
+  glass.appendChild(p);
+  panes.push(p);
+}
+
+const scenes = {
+  idle:   { show() {}, step() {} },
+  scroll: { show() { scroller.style.display = 'block'; scroller.scrollTop = 0; },
+            step(t) { const max = scroller.scrollHeight - scroller.clientHeight;
+                      scroller.scrollTop = (t * 1.2) % max; } },          // 1200 px/s
+  drag:   { show() { drag.style.display = 'block'; },
+            step(t) { const w = innerWidth - 520, h = innerHeight - 340;
+                      const x = (Math.sin(t / 600) * .5 + .5) * w, y = (Math.cos(t / 900) * .5 + .5) * h;
+                      drag.style.transform = `translate(${x}px,${y}px)`; } },
+  glass:  { show() { glass.style.display = 'block'; },
+            step(t) { blobs.forEach((b, i) => {
+                        const x = (Math.sin(t / 700 + i) * .5 + .5) * (innerWidth - 220);
+                        const y = (Math.cos(t / 900 + i * 1.7) * .5 + .5) * (innerHeight - 220);
+                        b.style.transform = `translate(${x}px,${y}px)`; });
+                      // 绕开 Safari/WebKit 对静态 backdrop-filter 图层不随下方动画重采样的缓存 bug，
+                      // 每帧微调 opacity 触发 CABackdropLayer 实时重绘。
+                      const op = (glassTick++ & 1) ? '0.999' : '1';
+                      for (const p of panes) p.style.opacity = op; } },
+  canvas: { ctx: null, parts: [],
+            show() { canvas.style.display = 'block'; canvas.width = innerWidth * devicePixelRatio;
+                     canvas.height = innerHeight * devicePixelRatio; this.ctx = canvas.getContext('2d');
+                     this.parts = Array.from({ length: 3000 }, () => ({ x: Math.random(), y: Math.random(),
+                       vx: (Math.random() - .5) * .004, vy: (Math.random() - .5) * .004 })); },
+            step() { const c = this.ctx, W = canvas.width, H = canvas.height;
+                     c.fillStyle = 'rgba(10,10,20,.35)'; c.fillRect(0, 0, W, H); c.fillStyle = '#7cf';
+                     for (const p of this.parts) { p.x = (p.x + p.vx + 1) % 1; p.y = (p.y + p.vy + 1) % 1;
+                       c.fillRect(p.x * W, p.y * H, 3 * devicePixelRatio, 3 * devicePixelRatio); } } },
+};
+
+function hideAll() {
+  scroller.style.display = glass.style.display = drag.style.display = canvas.style.display = 'none';
+}
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * p / 100) - 1)];
+}
+
+function summarize(intervals) {
+  const s = [...intervals].sort((a, b) => a - b);
+  const total = intervals.reduce((a, b) => a + b, 0);
+  return { frames: intervals.length, avg_fps: total ? intervals.length / (total / 1000) : 0,
+           p50: percentile(s, 50), p95: percentile(s, 95), p99: percentile(s, 99), max: s[s.length - 1] || 0 };
+}
+
+// Auto mode (no clicking over screen sharing): frame-pacing.html?auto=idle,scroll,drag&seconds=30&label=macos-4.15
+// &post=http://<dev-host>:8000/ runs the workloads in turn and POSTs each result as text to that address
+// (tools/frame-pacing/receive.py on the Linux host saves them).
+const params = new URLSearchParams(location.search);
+let onDone = null;
+
+function runWorkload(workload, seconds) {
+  $('workload').value = workload;
+  $('seconds').value = String(seconds);
+  $('start').onclick();
+}
+
+if (params.get('auto')) {
+  const queue = params.get('auto').split(',').filter(w => scenes[w]);
+  const seconds = +(params.get('seconds') || 30);
+  const post = params.get('post');
+  if (params.get('label')) $('label').value = params.get('label');
+  if (![...$('seconds').options].some(o => o.value === String(seconds)))
+    $('seconds').add(new Option(String(seconds), String(seconds)));
+  onDone = () => {
+    // &title=1: put a summary into the window title, where `osascript -e 'tell application "Safari" to name of front
+    // document'` can read it without any network access: frame count, total ms, then every interval over 1.5 periods
+    // as "<ms since the first frame>:<interval ms>" (the full list does not fit in a title).
+    // &title=json: the whole result back through the title (POSTs to the lab host are dropped by macOS local-network
+    // privacy after a reboot). Safari cuts titles at about 1000 characters, so the JSON is split into 900-character
+    // chunks: the title reads "FPJ <workload> <k>/<n> <chunk k>"; setting the URL fragment to #c=<k> shows chunk k
+    // (a same-document navigation, the page is not reloaded). tools/frame-pacing/run-auto-macos.sh reassembles them.
+    if (params.get('title') === 'json' && result) {
+      const json = JSON.stringify(result), chunks = [];
+      for (let i = 0; i < json.length; i += 900) chunks.push(json.slice(i, i + 900));
+      const show = () => {
+        const m = /^#c=(\d+)$/.exec(location.hash), k = m ? Math.min(+m[1], chunks.length - 1) : 0;
+        document.title = `FPJ ${result.workload} ${k}/${chunks.length} ${chunks[k]}`;
+      };
+      window.addEventListener('hashchange', show);
+      show();
+    } else if (params.get('title') && result) {
+      const iv = result.intervals_ms, slow = [];
+      let at = 0;
+      for (const v of iv) { at += v; if (v > 25) slow.push(`${Math.round(at)}:${Math.round(v)}`); }
+      document.title = `FP ${result.workload} n=${iv.length} ms=${Math.round(at)} slow=${slow.length} ${slow.join(' ')}`;
+    }
+    if (post && result)
+      fetch(post, { method: 'POST', mode: 'no-cors', body: JSON.stringify(result) }).catch(() => {});
+    const next = queue.shift();
+    if (next) setTimeout(() => runWorkload(next, seconds), 1500);
+    else $('stats').textContent += '\n全部完成。';
+  };
+  setTimeout(() => runWorkload(queue.shift(), seconds), 3000);
+}
+
+$('start').onclick = () => {
+  const workload = $('workload').value, seconds = +$('seconds').value;
+  const scene = scenes[workload];
+  hideAll();
+  scene.show();
+  $('start').disabled = true;
+  $('save').disabled = true;
+  $('stats').textContent = '预热 2 秒…';
+  const stamps = [];
+  let t0 = null, warm = null;
+  function frame(t) {
+    if (warm === null) warm = t;
+    scene.step(t - warm);
+    if (t - warm >= 2000) {
+      if (t0 === null) t0 = t;
+      stamps.push(t);
+      if ((stamps.length & 31) === 0)
+        $('stats').textContent = `测量中 ${((t - t0) / 1000).toFixed(1)} / ${seconds} s`;
+    }
+    if (t0 === null || t - t0 < seconds * 1000) {
+      requestAnimationFrame(frame);
+      return;
+    }
+    const intervals = stamps.slice(1).map((v, i) => +(v - stamps[i]).toFixed(3));
+    const sum = summarize(intervals);
+    result = {
+      kind: 'raf', version: 1, label: $('label').value || 'unlabelled', workload, seconds,
+      user_agent: navigator.userAgent, device_pixel_ratio: devicePixelRatio,
+      screen: { width: screen.width, height: screen.height }, viewport: { width: innerWidth, height: innerHeight },
+      started: new Date().toISOString(), intervals_ms: intervals, summary: sum,
+    };
+    $('stats').textContent =
+      `${workload}: ${sum.frames} 帧，平均 ${sum.avg_fps.toFixed(1)} FPS\n` +
+      `P50 ${sum.p50.toFixed(2)} ms  P95 ${sum.p95.toFixed(2)} ms  P99 ${sum.p99.toFixed(2)} ms  max ${sum.max.toFixed(2)} ms`;
+    $('start').disabled = false;
+    $('save').disabled = false;
+    if (onDone) onDone();
+  }
+  requestAnimationFrame(frame);
+};
+
+$('save').onclick = () => {
+  if (!result) return;
+  const blob = new Blob([JSON.stringify(result)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `raf-${result.label}-${result.workload}-${result.started.replace(/[:.]/g, '')}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+</script>
+</body>
+</html>

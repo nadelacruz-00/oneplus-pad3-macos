@@ -182,9 +182,30 @@ static void test_ring_wrap_and_fence_wrap(void) {
     free(gbuf);
 }
 
+static void test_fence_known_only_at_fence_done(void) {
+    ErhaiTraceEntry gpu[2] = {
+        {ms_to_ticks(1.0), kErhaiTraceGpuSubmit, 100, 1, 0},
+        {ms_to_ticks(4.0), kErhaiTraceGpuRetire, 100, 99, 0},
+    };
+    ErhaiTraceEntry disp[3] = {
+        {ms_to_ticks(0.5), kErhaiTraceSwapProgram, 1, 0, 10},
+        {ms_to_ticks(4.5), kErhaiTraceFenceDone, 10, 100, 7},
+        {ms_to_ticks(11.0), kErhaiTraceShown, 10, 1, 0},
+    };
+    ErhaiTraceSummary s;
+    assert(erhaiTraceAnalyzeEntries(gpu, 2, 0, disp, 3, 0, kNumer, kDenom, 120.0, &s) == 0);
+    assert(s.shown_frames == 1 && s.gpu_render_ms.n == 1);
+    assert(approx(s.gpu_render_ms.mean, 3.0, 0.05));
+
+    disp[1].c = 2; /* waited but not retired: no GPU sample */
+    assert(erhaiTraceAnalyzeEntries(gpu, 2, 0, disp, 3, 0, kNumer, kDenom, 120.0, &s) == 0);
+    assert(s.gpu_render_ms.n == 0);
+}
+
 int main(void) {
     test_pipeline_decomposition();
     test_ring_wrap_and_fence_wrap();
+    test_fence_known_only_at_fence_done();
     puts("test_bench_host: OK");
     return 0;
 }

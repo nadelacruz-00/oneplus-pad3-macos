@@ -84,6 +84,30 @@ inline uint8_t dot11RateForFirmware(uint8_t rate)
   return uint8_t(r | (dot11RateIsCck(r) ? 0x80u : 0u));
 }
 
+// CCMP header helpers for protected unicast management frames (IEEE 802.11-2020 §12.5.3.2).
+// WCN7860 requires host-generated 8-byte CCMP IV + 8-byte zero MIC tailroom on TX (ath12k/mac.c)
+// and delivers HW-decrypted RX management frames with Protected=1, 8-byte IV, body, and 8-byte MIC.
+inline void dot11CcmpWriteIv(uint8_t *iv, uint64_t pn, uint8_t keyId = 0)
+{
+  iv[0] = uint8_t(pn);
+  iv[1] = uint8_t(pn >> 8);
+  iv[2] = 0;
+  iv[3] = uint8_t(kCcmpExtIv | ((keyId & 0x3u) << 6));
+  iv[4] = uint8_t(pn >> 16);
+  iv[5] = uint8_t(pn >> 24);
+  iv[6] = uint8_t(pn >> 32);
+  iv[7] = uint8_t(pn >> 40);
+}
+
+inline bool dot11CcmpReadPn(const uint8_t *iv, uint64_t &pn)
+{
+  pn = 0;
+  if (!iv || iv[2] != 0 || (iv[3] & kCcmpExtIv) == 0) return false;
+  pn = uint64_t(iv[0]) | (uint64_t(iv[1]) << 8) | (uint64_t(iv[4]) << 16) | (uint64_t(iv[5]) << 24) |
+       (uint64_t(iv[6]) << 32) | (uint64_t(iv[7]) << 40);
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------------- the authentication
 // Open System: the algorithm 0, the transaction sequence 1, the status 0. Returns the frame's length.
 inline uint32_t dot11BuildAuth(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq)
@@ -99,6 +123,8 @@ inline uint32_t dot11BuildAuth(uint8_t *f, uint32_t capacity, const uint8_t *own
   return bytes;
 }
 
+inline constexpr uint8_t kOwnSaeRsnxe[3] = {uint8_t(kDot11ElementRsnxe), 1, kRsnxeSaeH2e};
+
 // ----------------------------------------------------------------------------------------- the association request
 struct AssocRequest {
   const uint8_t *own = nullptr, *bssid = nullptr;
@@ -108,13 +134,18 @@ struct AssocRequest {
   uint16_t seq = 0;
   uint16_t listenInterval = kStaListenInterval;
   const ScanEntry *net = nullptr;   // the network's capability, rates and RSN element decide what is offered
-  bool rsn = false;                 // WPA2: an RSN element of our choice goes in
+  bool rsn = false;                 // WPA2/WPA3: an RSN element of our choice goes in
   uint8_t groupCipher = kRsnCipherCcmp, pairwise = kRsnCipherCcmp, akm = kRsnAkmPsk;
+  uint16_t rsnCaps = 0;
+  uint8_t pmkid[16] = {};
+  bool pmkidSet = false;
+  bool saeH2e = false;
   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
   int8_t minPowerDbm = 0, maxPowerDbm = 20;
   uint8_t firstChannel = 36, channelCount = 0;
   // boot 10r: this station's HT and VHT capability elements and WMM's information element (what WifiHtVht.h chose)
   bool ht = false, vht = false, wmm = false;
+  uint32_t vhtCap = kOwnVhtCap;
   const HeCaps *he = nullptr;
 };
 
@@ -139,8 +170,11 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
   const uint32_t rateCount = dot11OfferRates(*r.net, r.band5, rates, sizeof rates);
   const uint32_t supported = rateCount > 8 ? 8 : rateCount, extended = rateCount - supported;
   const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && r.channelCount;
+  const uint32_t rsnBodyBytes = r.pmkidSet ? 38u : 20u;
+  const bool emitRsnxe = r.rsn && r.saeH2e;
   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
-                   (r.rsn ? 2 + 20 : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
+                   (r.rsn ? 2 + rsnBodyBytes : 0) + (emitRsnxe ? uint32_t(sizeof kOwnSaeRsnxe) : 0) +
+                   (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
                    (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0) + (r.he ? 2 + heIeSize(*r.he) : 0);
   if (capacity < bytes) return 0;
   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
@@ -171,10 +205,9 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = r.channelCount;
   }
   if (r.rsn) {
-    // version 1, the group suite, one pairwise suite, one key-management suite, no capabilities (no management frame
-    // protection in the first version)
+    // version 1, group suite, one pairwise suite, one AKM, RSN capabilities, and optional SAE PMKID
     f[at++] = kDot11ElementRsn;
-    f[at++] = 20;
+    f[at++] = uint8_t(rsnBodyBytes);
     put16(f + at, 1);
     at += 2;
     const uint8_t oui[3] = {0x00, 0x0f, 0xac};
@@ -189,8 +222,13 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     put16(f + at, 1);
     at += 2;
     suite(r.akm);
-    put16(f + at, 0);
+    put16(f + at, r.rsnCaps);
     at += 2;
+    if (r.pmkidSet) {
+      put16(f + at, 1);
+      at += 2;
+      for (unsigned i = 0; i < 16; ++i) f[at++] = r.pmkid[i];
+    }
   }
   // HT's capability (after RSN, in the standard's order), then VHT's, then WMM's information element (a vendor element, last)
   if (r.ht) {
@@ -209,8 +247,9 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = kDot11ElementVhtCap;
     f[at++] = kDot11VhtCapBytes;
     uint8_t *body = f + at;
-    put16(body, uint16_t(kOwnVhtCap & 0xffff));
-    put16(body + 2, uint16_t(kOwnVhtCap >> 16));
+    const uint32_t vhtCap = r.vhtCap ? r.vhtCap : kOwnVhtCap;
+    put16(body, uint16_t(vhtCap & 0xffff));
+    put16(body + 2, uint16_t(vhtCap >> 16));
     put16(body + 4, kOwnVhtMcsMap);      // receive MCS map, the highest rate left to the map
     put16(body + 6, 0);
     put16(body + 8, kOwnVhtMcsMap);      // transmit
@@ -222,6 +261,9 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = uint8_t(heIeSize(*r.he));
     heWriteCap(f + at, *r.he);
     at += heIeSize(*r.he);
+  }
+  if (emitRsnxe) {
+    for (uint8_t b : kOwnSaeRsnxe) f[at++] = b;
   }
   if (r.wmm) {
     const uint8_t wmm[9] = {uint8_t(kDot11ElementVendor), 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00};   // version 1, no U-APSD
@@ -238,7 +280,8 @@ enum Dot11FrameKind : uint32_t {
 struct Dot11Answer {
   uint32_t kind = kDot11AnsNone;
   uint16_t status = 0, reason = 0, aid = 0, capability = 0, authSeq = 0, authAlg = 0;
-  bool toUs = false, fromBssid = false, broadcast = false;
+  bool toUs = false, fromBssid = false, broadcast = false, protectedFrame = false;
+  uint64_t pn = 0;
   uint8_t rates[16] = {};
   uint8_t rateCount = 0;
   bool qos = false;     // the answer carries a WMM element (we never ask for QoS, so this is noted only)
@@ -306,7 +349,15 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
   case kDot11Deauth:
   case kDot11Disassoc:
     a.kind = subtype == kDot11Deauth ? kDot11AnsDeauth : kDot11AnsDisassoc;
-    a.reason = uint16_t(get16(body));
+    if (f[1] & 0x40u) {
+      uint64_t pn = 0;
+      if (bodyBytes < kCcmpHdrBytes + 2 + kCcmpMicBytes || !dot11CcmpReadPn(body, pn)) return Dot11Answer{};
+      a.protectedFrame = true;
+      a.pn = pn;
+      a.reason = uint16_t(get16(body + kCcmpHdrBytes));
+    } else {
+      a.reason = uint16_t(get16(body));
+    }
     return a;
   default:
     a.kind = kDot11AnsOther;
@@ -315,14 +366,23 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
 }
 
 // A deauthentication of ours (the teardown of an association: reason 3, "leaving").
+// Under PMF after PTK installation, `protect` sets Protected=1, writes the 8-byte CCMP IV header
+// with an incremented PN, places the 2-byte reason after the IV, and appends 8 zero bytes of HW MIC tailroom.
 inline uint32_t dot11BuildDeauth(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
-                                 uint16_t reason)
+                                 uint16_t reason, bool protect = false, uint64_t *txPn = nullptr)
 {
   using namespace dot11detail;
-  const uint32_t bytes = kDot11HeaderBytes + 2;
-  if (!f || capacity < bytes || !own || !bssid) return 0;
+  const uint32_t bytes = kDot11HeaderBytes + 2 + (protect ? kCcmpHdrBytes + kCcmpMicBytes : 0);
+  if (!f || capacity < bytes || !own || !bssid || (protect && !txPn)) return 0;
   header(f, kDot11Deauth, bssid, own, bssid, seq);
-  put16(f + kDot11HeaderBytes, reason);
+  if (protect) {
+    f[1] |= 0x40u;
+    dot11CcmpWriteIv(f + kDot11HeaderBytes, ++(*txPn));
+    put16(f + kDot11HeaderBytes + kCcmpHdrBytes, reason);
+    for (uint32_t i = 0; i < kCcmpMicBytes; ++i) f[kDot11HeaderBytes + kCcmpHdrBytes + 2 + i] = 0;
+  } else {
+    put16(f + kDot11HeaderBytes, reason);
+  }
   return bytes;
 }
 

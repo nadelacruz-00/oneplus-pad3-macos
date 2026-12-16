@@ -14,6 +14,7 @@ struct ChargeView {
     // stands: online through a pump source's reset (VBUS gone for about a
     // second) until 3 s without power, and charging while it holds.
     bool modelKnown = false, online = false, holding = false;
+    bool limitHeld = false; // the charge model holds at chargeLimit (m.held), distinct from pump holding
     // The charge pumps hold the input (a SUPERVOOC or a PPS session): the
     // firmware's charge status does not see their charge. What they draw,
     // 0 before they deliver, and the adapter's rating (a SUPERVOOC model's,
@@ -84,6 +85,12 @@ struct PowerValues {
     uint64_t systemPowerInMw, systemLoadMw;
     int64_t batteryPowerMw;
 };
+// macOS 27.3 powerd BatteryChargingStateManager tests NotChargingReason bit 24
+// for charge-limit hold (observed on MacBookPro18,2 at an 80% CHLS hold).
+constexpr uint64_t kNotChargingReasonChargeLimit = 1ULL << 24;
+inline uint64_t notChargingReason(const PowerValues &p, const ChargeView &view) {
+    return p.online && view.limitHeld ? kNotChargingReasonChargeLimit : 0;
+}
 // Convert ADSP BATT_TTE_AVG / BATT_TTF_AVG (seconds, negative = unavailable;
 // Linux drivers/power/supply/qcom_battmgr.c, BatteryBattmgr.c) to macOS
 // AvgTimeToEmpty / AvgTimeToFull minutes (65535 = unknown, max 65534).

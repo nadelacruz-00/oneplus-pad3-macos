@@ -232,9 +232,9 @@ int main()
     while (netQueuePut(q, frame, sizeof frame, put == 0)) ++put;
     CHECK(put == kNetQueueSlots - 1 && q.full == 1 && netQueueCount(q) == kNetQueueSlots - 1);
     const NetFrame *f = netQueuePeek(q);
-    CHECK(f && f->eapol && f->length == 100);
+    CHECK(f && f->traffic == NetTraffic::handshake && f->isControl() && f->length == 100);
     netQueuePop(q, true);
-    CHECK(!netQueuePeek(q)->eapol && q.sent == 1);
+    CHECK(!netQueuePeek(q)->isControl() && q.sent == 1);
     netQueueClear(q);
     CHECK(!netQueuePeek(q) && q.dropped == kNetQueueSlots - 2 && netQueueCount(q) == 0);
   }
@@ -267,7 +267,152 @@ int main()
     // a new association: nothing of the old one waits, the counters stay
     CHECK(netKeysOffer(k, gk, 40));
     netKeysReset(k);
-    CHECK(!k.groupWaiting && !k.pairwiseDone && k.group.key[0] == 0 && k.installed == 1);
+    CHECK(!k.groupWaiting && !k.pairwiseDone && !k.completionUncertain && k.group.key[0] == 0 && k.installed == 1);
+
+    // Late firmware key-completion protection across same-BSSID reassociation:
+    // 1. Key-type bit 0 and explicit status word are enforced by netKeysMatches(); higher WMI usage bits are tolerated.
+    const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    CHECK(netKeysOffer(k, pk, 50));
+    CHECK(netKeysNext(k, &seq) && seq == 50);
+    netKeysSent(k, false, 2000, 0, bssid);
+    CHECK(netKeysMatches(k, 0, 0, kWmiKeyPairwise, bssid, true));
+    CHECK(netKeysMatches(k, 0, 0, kWmiKeyPairwise | 0x08u, bssid, true));  // higher WMI usage bit tolerated
+    CHECK(!netKeysMatches(k, 0, 0, kWmiKeyGroup, bssid, true));            // wrong key kind (bit 0)
+    CHECK(!netKeysMatches(k, 0, 0, kWmiKeyGroup | 0x08u, bssid, true));
+    CHECK(!netKeysMatches(k, 0, 0, kWmiKeyPairwise, bssid, false));        // missing status word
+    // 2. Teardown while a key is still in flight promotes completionUncertain so a late reply on
+    //    the same BSSID cannot match or authorize a new association until radio reset clears it.
+    netKeysReset(k);
+    CHECK(k.completionUncertain && !k.inFlight);
+    CHECK(!netKeysOffer(k, pk, 51));  // refused directly inside NetKeys while completionUncertain
+    CHECK(netKeysNext(k, &seq) == nullptr);
+    CHECK(!netKeysMatches(k, 0, 0, kWmiKeyPairwise, bssid, true));
+    CHECK(!netKeysReady(k, false));
+    // Clean radio pass reset (power-down + fresh firmware) clears completionUncertain.
+    netKeysRadioReset(k);
+    CHECK(!k.completionUncertain && k.installed == 1 && k.refused == 1);
+    // 3. Key install timeout also marks completionUncertain until radio reset.
+    CHECK(netKeysOffer(k, pk, 52));
+    CHECK(netKeysNext(k, &seq) && seq == 52);
+    netKeysSent(k, false, 3000, 0, bssid);
+    CHECK(netKeysDone(k, false, true) == 52 && k.completionUncertain && k.keyFailed);
+    CHECK(!netKeysReady(k, false));
+    netKeysReset(k);
+    CHECK(k.completionUncertain);  // persists across association reset on the same firmware instance
+    netKeysRadioReset(k);
+    CHECK(!k.completionUncertain);
+    // 4. Re-authentication PTK/GTK/IGTK clear their done flags so a failed rotated GTK or IGTK
+    //    cannot be masked by stale completion from the prior handshake.
+    sm8750_wifi_8021x_key ik = {};
+    ik.group = 1;
+    ik.index = 4;
+    ik.cipher = 7;
+    ik.key_len = 16;
+    ik.key[0] = 0x33;
+    CHECK(netKeysOffer(k, pk, 60));
+    CHECK(netKeysNext(k, &seq) && seq == 60);
+    netKeysSent(k, false, 4000, 0, bssid);
+    CHECK(netKeysDone(k, true) == 60 && k.pairwiseDone);
+    CHECK(netKeysOffer(k, gk, 61));
+    CHECK(netKeysNext(k, &seq) && seq == 61);
+    netKeysSent(k, true, 4010, 0, bssid);
+    CHECK(netKeysDone(k, true) == 61 && k.groupDone);
+    CHECK(netKeysOffer(k, ik, 62));
+    sm8750_wifi_8021x_key ikOut = {};
+    CHECK(netKeysTakeIgtk(k, ikOut, seq) && seq == 62);
+    netKeysIgtkDone(k, true);
+    CHECK(netKeysReady(k, true));
+    // Re-auth: rotated PTK succeeds, rotated GTK is refused -> netKeysReady must be false.
+    CHECK(netKeysOffer(k, pk, 63));
+    CHECK(!k.pairwiseDone);
+    CHECK(netKeysOffer(k, gk, 64));
+    CHECK(!k.groupDone);
+    next = netKeysNext(k, &seq);
+    CHECK(next && !next->group && seq == 63);
+    netKeysSent(k, false, 4100, 0, bssid);
+    CHECK(netKeysDone(k, true) == 63 && k.pairwiseDone);
+    next = netKeysNext(k, &seq);
+    CHECK(next && next->group && seq == 64);
+    netKeysSent(k, true, 4110, 0, bssid);
+    CHECK(netKeysDone(k, false) == 64 && !k.groupDone && k.keyFailed);
+    CHECK(!netKeysReady(k, false));
+    // Re-auth: rotated GTK succeeds, rotated IGTK fails -> netKeysReady(needIgtk=true) must be false.
+    CHECK(netKeysOffer(k, gk, 65));
+    CHECK(netKeysNext(k, &seq) && seq == 65);
+    netKeysSent(k, true, 4200, 0, bssid);
+    CHECK(netKeysDone(k, true) == 65 && k.groupDone);
+    CHECK(netKeysOffer(k, ik, 66) && !k.igtkDone);
+    CHECK(netKeysTakeIgtk(k, ikOut, seq) && seq == 66);
+    netKeysIgtkDone(k, false);
+    CHECK(!k.igtkDone && k.keyFailed && !netKeysReady(k, true) && !netKeysReady(k, false));
+  }
+  {
+    // Native 802.1X Enterprise PMK wire message and per-generation owner binding.
+    uint8_t pmk1[SM8750_WIFI_8021X_PMK_BYTES] = {}, pmk2[SM8750_WIFI_8021X_PMK_BYTES] = {}, out[SM8750_WIFI_8021X_PMK_BYTES] = {};
+    for (uint32_t i = 0; i < SM8750_WIFI_8021X_PMK_BYTES; ++i) {
+      pmk1[i] = uint8_t(0x10 + i);
+      pmk2[i] = uint8_t(0x80 + i);
+    }
+    uint8_t wire[kNetHdrBytes + sizeof(sm8750_wifi_8021x_pmk)] = {};
+    CHECK(netBuildPmk(wire, sizeof wire - 1, 1, 7, pmk1) == 0);
+    CHECK(netBuildPmk(wire, sizeof wire, 1, 0, pmk1) == 0);
+    CHECK(netBuildPmk(wire, sizeof wire, 9, 7, pmk1) == sizeof wire);
+    sm8750_wifi_8021x_hdr hdr = {};
+    sm8750_wifi_8021x_pmk body = {};
+    std::memcpy(&hdr, wire, sizeof hdr);
+    std::memcpy(&body, wire + sizeof hdr, sizeof body);
+    CHECK(hdr.type == SM8750_WIFI_8021X_PMK && hdr.length == sizeof wire && hdr.seq == 9);
+    CHECK(body.version == SM8750_WIFI_8021X_PMK_VERSION && body.generation == 7 &&
+          std::memcmp(body.pmk, pmk1, sizeof pmk1) == 0);
+
+    NetEnterprisePmk ep;
+    netEnterprisePmkReset(ep, 7);
+    CHECK(ep.generation == 7 && ep.boundOwner == 0 && !ep.pending);
+    // Unbound SET is stale; unbound CLEAR is an idempotent no-op that never binds the caller.
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk1, sizeof pmk1) == NetPmkResult::stale);
+    CHECK(netEnterprisePmkClear(ep, 7, 1001) == NetPmkResult::ok && ep.boundOwner == 0);
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk1, sizeof pmk1) == NetPmkResult::stale);
+    // Observing generation 7 binds owner 1001; another owner cannot hijack or clear its PMK.
+    const uint32_t revBeforeBind = ep.rev;
+    CHECK(!netEnterprisePmkObserve(ep, 6, 1001));
+    CHECK(netEnterprisePmkObserve(ep, 7, 1001) && ep.boundOwner == 1001 && ep.rev == revBeforeBind + 1);
+    const uint32_t revAfterBind = ep.rev;
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk1, sizeof pmk1) == NetPmkResult::ok && ep.pending && ep.rev == revAfterBind + 1);
+    CHECK(netEnterprisePmkSet(ep, 7, 2002, pmk2, sizeof pmk2) == NetPmkResult::stale);
+    CHECK(netEnterprisePmkClear(ep, 7, 2002) == NetPmkResult::stale && ep.pending);
+    CHECK(netEnterprisePmkSet(ep, 6, 1001, pmk2, sizeof pmk2) == NetPmkResult::stale);
+    CHECK(netEnterprisePmkClear(ep, 6, 1001) == NetPmkResult::stale && ep.pending);
+    // Taking the PMK hands it out once and wipes the kernel slot immediately.
+    CHECK(!netEnterprisePmkTake(ep, 6, out));
+    CHECK(netEnterprisePmkTake(ep, 7, out) && !ep.pending && ep.delivered);
+    CHECK(std::memcmp(out, pmk1, sizeof pmk1) == 0);
+    for (uint8_t b : ep.pmk) CHECK(b == 0);
+    CHECK(!netEnterprisePmkTake(ep, 7, out));
+    // In-session EAP re-authentication and clear/owner-takeover each advance rev so a concurrent
+    // failed-enqueue restore cannot resurrect a cleared or superseded PMK.
+    const uint32_t revBeforeReauth = ep.rev;
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk2, sizeof pmk2) == NetPmkResult::ok && ep.pending && ep.rev == revBeforeReauth + 1);
+    const uint32_t revBeforeClear = ep.rev;
+    CHECK(netEnterprisePmkClear(ep, 7, 1001) == NetPmkResult::ok && !ep.pending && ep.rev == revBeforeClear + 1);
+    for (uint8_t b : ep.pmk) CHECK(b == 0);
+    const uint32_t revBeforeSecond = ep.rev;
+    CHECK(netEnterprisePmkSet(ep, 7, 1001, pmk2, sizeof pmk2) == NetPmkResult::ok && ep.pending && ep.rev == revBeforeSecond + 1);
+    // A restarted eapolclient observing generation 7 wipes any unconsumed PMK from the prior owner, bumps rev, and takes over.
+    const uint32_t revBeforeTakeover = ep.rev;
+    CHECK(netEnterprisePmkObserve(ep, 7, 2002) && ep.boundOwner == 2002 && !ep.pending && ep.rev == revBeforeTakeover + 1);
+    for (uint8_t b : ep.pmk) CHECK(b == 0);
+    CHECK(netEnterprisePmkSet(ep, 7, 2002, pmk2, sizeof pmk2) == NetPmkResult::ok && ep.pending);
+    CHECK(netEnterprisePmkTake(ep, 7, out) && std::memcmp(out, pmk2, sizeof pmk2) == 0);
+    // Reconnect resets boundOwner so a reused eapolclient process must observe the new generation before SET.
+    netEnterprisePmkReset(ep, 8);
+    CHECK(ep.generation == 8 && ep.boundOwner == 0 && !ep.pending && !ep.delivered);
+    CHECK(netEnterprisePmkSet(ep, 8, 2002, pmk1, sizeof pmk1) == NetPmkResult::stale);
+    CHECK(netEnterprisePmkObserve(ep, 8, 2002));
+    CHECK(netEnterprisePmkSet(ep, 8, 2002, pmk1, sizeof pmk1) == NetPmkResult::ok);
+    // Disconnect rejects PMK SET with notConnected and accepts teardown CLEAR idempotently.
+    netEnterprisePmkReset(ep, 0);
+    CHECK(netEnterprisePmkSet(ep, 0, 2002, pmk1, sizeof pmk1) == NetPmkResult::notConnected);
+    CHECK(netEnterprisePmkClear(ep, 0, 2002) == NetPmkResult::ok);
   }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);

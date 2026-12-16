@@ -17,9 +17,44 @@
 #pragma once
 #include <stdint.h>
 #include "VideoHw.h"
+#include "VideoLoad.h"
 
 namespace sm8750video {
 namespace hfi {
+
+// The sessions sharing the message queue. A message goes to the session its header names; one for no open session is dropped
+// (iris_hfi_gen2_response.c:931-933). A system error ends every session (iris_hfi_gen2_handle_system_error).
+struct Router {
+  struct Route {
+    uint32_t sid = 0;
+    void *session = nullptr;
+    int (*receive)(void *, const uint32_t *, uint32_t) = nullptr;
+  };
+  Route routes[vload::kMaxSessions];
+  int fatal = 0;
+  unsigned delivered = 0, dropped = 0;
+  bool add(uint32_t sid, void *session, int (*receive)(void *, const uint32_t *, uint32_t))
+  {
+    for (auto &r : routes)
+      if (!r.sid) { r = Route{sid, session, receive}; return true; }
+    return false;
+  }
+  void remove(const void *session)
+  {
+    for (auto &r : routes)
+      if (r.session == session) r = Route{};
+  }
+  void deliver(const uint32_t *message, uint32_t bytes)
+  {
+    for (auto &r : routes)
+      if (r.sid && r.sid == message[1]) {
+        ++delivered;
+        r.receive(r.session, message, bytes);
+        return;
+      }
+    ++dropped;
+  }
+};
 
 // Session codec IDs, flags, and properties from Linux iris_hfi_gen2_defines.h.
 constexpr uint32_t kHfiCodecDecodeAvc = 1, kHfiCodecDecodeHevc = 3, kHfiCodecDecodeVp9 = 5, kHfiCodecDecodeAv1 = 7;

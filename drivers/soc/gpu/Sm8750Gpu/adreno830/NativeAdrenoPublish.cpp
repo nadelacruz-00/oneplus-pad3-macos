@@ -643,9 +643,9 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
     strlcpy(box->name,name_,sizeof box->name);
     bool decoder=false;
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (gpu/slots2): also on the 256 GiB table, whose decoder slot 63 nobody else takes (the 64 GiB table's slot 58 stays as
+    /* UniXNU-piano (gpu/slots2): also on the 512 GiB table, whose decoder slot 63 nobody else takes (the 64 GiB table's slot 58 stays as
      * it was: never handed out, the decoder takes an ordinary slot there). */
-    if(!kernel && (g.windows==NativeAdrenoClientWindows16G || g.windows==NativeAdrenoClientWindows256G)) {
+    if(!kernel && (g.windows==NativeAdrenoClientWindows16G || g.windows==NativeAdrenoClientWindows512G)) {
         proc_t process=current_proc();
         if(process && csproc_get_platform_binary(process))
             decoder=NativeAdrenoDecoderClient(true,cs_identity_get(process));
@@ -705,15 +705,12 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
         box->core.setAllocationCancel(&closing_);
         /* The queue meter's attribution (ARCHITECTURE 4.13.5): the render server's jobs, in whatever slot it got, against everyone's. */
         box->core.setRenderServer(render_server);
+        box->core.setClientFlags(NativeAdrenoClientRoleFlags(kernel || render_server,decoder,g.windows,slot));
         if(terms.reserve)
             (void)box->core.setReserve(NativeAdrenoVmRenderReserveObjects,NativeAdrenoVmRenderReserveSpans,
                 NativeAdrenoMemory::poolBytes()/NativeAdrenoPoolRenderShare);
         status=kernel?box->core.setScope(0,0,0):
             box->core.setScope(slot*NativeAdrenoAbiMaxQueues,g.windows[slot].start,g.windows[slot].bytes);
-#ifdef ADRENO830_MACOS
-        /* UniXNU-piano (gpu/slots2): the slot's per-object limit (1 GiB but in slot 0 on the 256 GiB table; 0 elsewhere: the window's) */
-        if(!status && !kernel)status=box->core.setObjectLimit(NativeAdrenoClientObjectLimit(g.windows,slot));
-#endif
         if(status) {
             noteMountFailure(3,status,slot);
             box->core.releaseAll(&g.clock,0);
@@ -2234,11 +2231,11 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     service->setProperty("NativeAdrenoClientSlots",(unsigned long long)NativeAdrenoClientWindowCount(windows),32);
     service->setProperty("NativeAdrenoClientVaEndMiB",(unsigned long long)(NativeAdrenoClientWindowsEnd(windows)>>20),32);
     service->setProperty("NativeAdrenoClientWindowMiB",(unsigned long long)(windows[NativeAdrenoLargeSlots+1].bytes>>20),32);
-    /* gpu/slots2: an ordinary slot's per-object limit in MiB (Query's max_bo_bytes: its window's unless the table caps it) and the GPU
-     * input size the clients get (Query's input_bits). */
+    /* gpu/slots2: an ordinary slot's per-object limit in MiB (Query's max_bo_bytes: its window's, at most NativeAdrenoMemoryMaxBytes) and
+     * the GPU input size the clients get (Query's input_bits). */
     {
-        const uint64_t cap=NativeAdrenoClientObjectLimit(windows,NativeAdrenoLargeSlots+1),window=windows[NativeAdrenoLargeSlots+1].bytes;
-        const uint64_t object=cap && cap<window?cap:window<NativeAdrenoMemoryMaxBytes?window:uint64_t(NativeAdrenoMemoryMaxBytes);
+        const uint64_t window=windows[NativeAdrenoLargeSlots+1].bytes;
+        const uint64_t object=window<NativeAdrenoMemoryMaxBytes?window:uint64_t(NativeAdrenoMemoryMaxBytes);
         service->setProperty("NativeAdrenoClientObjectMiB",(unsigned long long)(object>>20),32);
         service->setProperty("NativeAdrenoClientInputBits",(unsigned long long)input_bits,32);
         /* one console line ("Sm8750Gpu: gpu windows: ...") whatever the trace: the table the boot runs with */

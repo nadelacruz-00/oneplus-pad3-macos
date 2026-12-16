@@ -30,20 +30,41 @@ extern "C" {
  * address Sm8750Wifi publishes as the registry property sm8750-wifi-mac, and the link callback passes it again.
  *
  * Received frames: every frame of the associated access point except EAPOL (type 0x888e, which goes to the 802.1X port) is
- * given to `input`, on Sm8750Wifi's own thread, only while the link is up. The frame lives only during the call (copy it).
- * Sent frames: sm8750_wifi_net_send copies the frame into Sm8750Wifi's queue and returns at once; the queue is drained by
- * Sm8750Wifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
- * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
- * 802.1X client sends SM8750_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends. */
-#define SM8750_WIFI_NET_VERSION 1u
+ * given to `input`, on Sm8750Wifi's own thread, only while the link is up; `flush` submits the queued batch at the end of a
+ * poll or before an EAPOL handoff. The frame lives only during `input` (copy it). `csum_valid` carries SM8750_WIFI_CSUM_*
+ * bits verified by hardware.
+ * Sent frames: sm8750_wifi_net_send / sm8750_wifi_net_send_mbuf copy the frame into Sm8750Wifi's queue and return at once; the
+ * queue is drained by Sm8750Wifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
+ * The link: `link(ctx, SM8750_WIFI_LINK_DATA, mac, rate_mbps)` when the port is authorized (open networks: right after
+ * the association; WPA2/WPA3/Enterprise: when the 802.1X client sends SM8750_WIFI_8021X_AUTHORIZE),
+ * `link(ctx, SM8750_WIFI_LINK_EAP, mac, 0)` during an enterprise association before authorization (opens en0's TX queue
+ * for PF_NDRV EAPOL-EAP frames only, keeping IFF_RUNNING and kIONetworkLinkActive clear), and
+ * `link(ctx, SM8750_WIFI_LINK_DOWN, mac, 0)` when the association ends. */
+#define SM8750_WIFI_NET_VERSION 3u
 #define SM8750_WIFI_NET_FRAME_MAX 1600u
-#define SM8750_WIFI_NET_QUEUE_SLOTS 128u
+#define SM8750_WIFI_NET_QUEUE_SLOTS 512u
+
+enum {
+  SM8750_WIFI_LINK_DOWN = 0,
+  SM8750_WIFI_LINK_DATA = 1,
+  SM8750_WIFI_LINK_EAP = 2
+};
+
+/* Hardware TCP/IP checksum offload flags shared across the kext boundary (RX verified / TX requested). */
+#define SM8750_WIFI_CSUM_IP4  (1u << 0)
+#define SM8750_WIFI_CSUM_TCP4 (1u << 1)
+#define SM8750_WIFI_CSUM_UDP4 (1u << 2)
+#define SM8750_WIFI_CSUM_TCP6 (1u << 3)
+#define SM8750_WIFI_CSUM_UDP6 (1u << 4)
+#define SM8750_WIFI_CSUM_MASK \
+  (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4 | SM8750_WIFI_CSUM_UDP4 | SM8750_WIFI_CSUM_TCP6 | SM8750_WIFI_CSUM_UDP6)
 
 struct sm8750_wifi_net_client {
-  uint32_t version;                                                   /* SM8750_WIFI_NET_VERSION */
-  void *ctx;                                                          /* given back to both callbacks */
-  void (*input)(void *ctx, const uint8_t *frame, uint32_t length);   /* a received frame */
-  void (*link)(void *ctx, int up, const uint8_t *mac);               /* the link's state and the station's address (6 bytes) */
+  uint32_t version;                                                                      /* SM8750_WIFI_NET_VERSION */
+  void *ctx;                                                                             /* given back to callbacks */
+  void (*input)(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);  /* a received frame */
+  void (*flush)(void *ctx);                                                              /* submit queued input frames */
+  void (*link)(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);            /* SM8750_WIFI_LINK_*, MAC (6 B), rate */
 };
 
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
@@ -55,7 +76,7 @@ typedef uint32_t (*sm8750_wifi_queue_handler)(void *ctx, enum sm8750_wifi_queue_
 int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client *client, sm8750_wifi_queue_handler handler);
 struct __mbuf;
 /* Copies the mbuf without consuming it. EAGAIN lets IOBasicOutputQueue retain and retry it. */
-int sm8750_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry);
+int sm8750_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry, uint32_t csum_flags);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void sm8750_wifi_net_detach(void *ctx);
 /* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer
@@ -106,14 +127,40 @@ enum {
   SM8750_WIFI_8021X_EAPOL_RX = 2,    /* struct sm8750_wifi_8021x_eapol, then the PDU */
   SM8750_WIFI_8021X_RESULT = 3,      /* struct sm8750_wifi_8021x_result */
   SM8750_WIFI_8021X_PROFILE = 4,     /* struct sm8750_wifi_8021x_profile; ephemeral menu credential */
+  SM8750_WIFI_8021X_AUTH_RX = 5,     /* struct sm8750_wifi_8021x_auth: AP SAE auth frame payload */
+  SM8750_WIFI_8021X_PMK = 6,         /* struct sm8750_wifi_8021x_pmk: native enterprise PMK from SET 3 */
   /* client -> kext */
   SM8750_WIFI_8021X_EAPOL_TX = 16,   /* struct sm8750_wifi_8021x_eapol (src ignored), then the PDU */
   SM8750_WIFI_8021X_KEY = 17,        /* struct sm8750_wifi_8021x_key */
   SM8750_WIFI_8021X_AUTHORIZE = 18,  /* struct sm8750_wifi_8021x_request */
   SM8750_WIFI_8021X_LINK_QUERY = 19, /* struct sm8750_wifi_8021x_request (generation ignored): a LINK message comes back */
-  SM8750_WIFI_8021X_LEAVE = 20       /* struct sm8750_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
+  SM8750_WIFI_8021X_LEAVE = 20,      /* struct sm8750_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
                                        kext deauthenticates and the association ends (the LINK message says so) */
+  SM8750_WIFI_8021X_AUTH_TX = 21     /* struct sm8750_wifi_8021x_auth: STA SAE commit/confirm or confirm verdict */
 };
+
+#define SM8750_WIFI_8021X_AUTH_COMMIT_BYTES 98u   /* group id 2 + scalar 32 + element 64 */
+#define SM8750_WIFI_8021X_AUTH_CONFIRM_BYTES 34u  /* send-confirm 2 + confirm 32 */
+#define SM8750_WIFI_8021X_AUTH_PAYLOAD_MAX SM8750_WIFI_8021X_AUTH_COMMIT_BYTES
+#define SM8750_WIFI_8021X_AUTH_PMKID_BYTES 16u
+#define SM8750_WIFI_8021X_AUTH_TX_COMMIT 1u
+#define SM8750_WIFI_8021X_AUTH_TX_CONFIRM 2u
+#define SM8750_WIFI_SAE_H2E_STATUS 126u  /* commit only */
+#define SM8750_WIFI_RSNXE_ID 244u
+#define SM8750_WIFI_RSNXE_H2E 0x20u
+#define SM8750_WIFI_8021X_AUTH_TX_VERIFIED 3u  /* local verdict, no frame, status or payload */
+#define SM8750_WIFI_8021X_AUTH_TX_MISMATCH 4u  /* local confirm MIC mismatch, no frame, status or payload */
+
+struct sm8750_wifi_8021x_auth {
+  uint32_t generation;
+  uint16_t transaction;   /* 1 commit, 2 confirm, 3/4 local confirm verdicts */
+  uint16_t payload_len;   /* commit: 98, confirm: 34, local verdicts: 0 */
+  uint16_t status;        /* frame status (0 H&P / confirm, 126 H2E commit) */
+  uint8_t pmkid_len;      /* AUTH_TX only: 0 or 16 */
+  uint8_t reserved;
+  uint8_t payload[SM8750_WIFI_8021X_AUTH_PAYLOAD_MAX];
+  uint8_t pmkid[SM8750_WIFI_8021X_AUTH_PMKID_BYTES];
+} __attribute__((packed));
 
 /* A menu SET 20 has no root-only file for the supplicant to read.  The kext sends
  * this short-lived profile over the privileged control socket before LINK/EAPOL;
@@ -121,7 +168,7 @@ enum {
 struct sm8750_wifi_8021x_profile {
   uint32_t version;
   uint32_t generation;
-  uint8_t security;                /* 0 open, 1 WPA2-PSK */
+  uint8_t security;                /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE */
   uint8_t ssid_len;
   uint8_t psk_len;                 /* 0, 8..63 passphrase, or 64 hex PMK */
   uint8_t reserved;
@@ -129,6 +176,19 @@ struct sm8750_wifi_8021x_profile {
   uint8_t psk[64];
 } __attribute__((packed));
 static const uint32_t SM8750_WIFI_8021X_PROFILE_VERSION = 1u;
+
+#define SM8750_WIFI_8021X_PMK_VERSION 1u
+#define SM8750_WIFI_8021X_PMK_BYTES 32u
+
+/* Native macOS eapolclient delivers the 64-byte EAP MSK through Apple80211 SET 3;
+ * Sm8750Wifi pushes its first 32 bytes (IEEE 802.11 PMK, RFC 5247 section 1.2)
+ * over the privileged control socket for the active enterprise generation and
+ * wipes its kernel copy immediately. */
+struct sm8750_wifi_8021x_pmk {
+  uint32_t version;                  /* SM8750_WIFI_8021X_PMK_VERSION */
+  uint32_t generation;               /* LINK generation this PMK belongs to */
+  uint8_t pmk[SM8750_WIFI_8021X_PMK_BYTES];
+} __attribute__((packed));
 
 enum {
   SM8750_WIFI_8021X_STATE_IDLE = 0,        /* no association (yet, or any more) */
@@ -160,7 +220,7 @@ struct sm8750_wifi_8021x_link {
   uint8_t bssid[6];        /* the access point's (the authenticator's AA) */
   uint16_t aid;
   uint16_t freq;           /* MHz */
-  uint8_t security;        /* 0 open, 1 WPA2-PSK (the join profile's) */
+  uint8_t security;        /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE, 3 WPA2-Enterprise, 4 WPA2-Enterprise-SHA256 */
   uint8_t pairwise;        /* the pairwise cipher's suite type */
   uint8_t group;           /* the group cipher's suite type */
   uint8_t akm;             /* the key management suite type */

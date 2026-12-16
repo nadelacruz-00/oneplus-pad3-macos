@@ -15,7 +15,7 @@
 #pragma once
 #include <stdint.h>
 
-namespace erhaipump {
+namespace sm8750i2c {
 
 struct I2cLines {
     void *ctx;
@@ -200,4 +200,4 @@ private:
     uint64_t lastStop_ = 0, lastRise_ = 0, lastFall_ = 0;
 };
 
-}  // namespace erhaipump
+}  // namespace sm8750i2c

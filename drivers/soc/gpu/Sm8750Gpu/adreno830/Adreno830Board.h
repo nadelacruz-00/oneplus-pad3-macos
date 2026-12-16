@@ -147,9 +147,9 @@ static inline void Adreno830KnobDefaults(Adreno830Board::Adreno830Knobs *knobs)
     knobs->stop=Adreno830StopNever;knobs->status=1;knobs->rails=1;knobs->ddr_boot=11;knobs->ddr_floor=11;knobs->actlr=0x303;
     knobs->dcvs=1;knobs->dcvs_min_mhz=160;knobs->perf=2;knobs->va=16;
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (2026-11-25, gpu/slots2): the 256 GiB aperture (38-bit input, paged mode only), ordinary client windows of 4 GiB; falls
-     * back to 64, 16, then 4 GiB. pagani-gpu-va=64 is the 2026-11-22 table (1 GiB ordinary windows), the A/B switch. */
-    knobs->va=256;
+    /* The 512 GiB aperture (39-bit input, paged mode only): WindowServer's window 63.5 GiB, ordinary client windows 7 GiB; falls back to
+     * 64, 16, then 4 GiB. pagani-gpu-va=64 is the 2026-11-22 table (1 GiB ordinary windows), the A/B switch. */
+    knobs->va=512;
 #endif
     knobs->hwsched=0;knobs->trace=1;knobs->kopt=NativeAdrenoKoptAll;
 }

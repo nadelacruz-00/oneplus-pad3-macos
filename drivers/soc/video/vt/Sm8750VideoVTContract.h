@@ -14,6 +14,10 @@ constexpr uint32_t kMaxAuBytes = 8u << 20;
 // need completion; a dfrm error reply alone does not retire a VT frame.
 constexpr uint32_t kMaxMessageBytes = 16u << 20;
 constexpr uint32_t kMaxSurfaceBytes = 128u << 20; // supports up to 8K P010 IOSurface
+// A tile session's canvas: up to the decoder's own picture side, as P010 (192 MiB) with IOSurface's row and plane padding.
+constexpr uint32_t kMaxCanvasSide = caps::kMaxWidth, kMaxCanvasBytes = 256u << 20;
+// A tile: its crop of the decoded picture (,tco ,tcd) and where it goes in the caller's canvas (,opb).
+struct Placement { uint32_t x = 0, y = 0, width = 0, height = 0, dx = 0, dy = 0; };
 constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
 
 // Authoritative VT capability/inventory metadata generated directly from Sm8750VideoCaps.h.
@@ -72,6 +76,26 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t width, uint32_t heig
   return pixelBufferAttributes(p, width, height, width, height, pixelFormat, depth);
 }
 inline uint32_t completionInfo(uint32_t flags,bool image,int error) {return (flags&1)|((image&&!error)?0u:2u);}
+// TDsr's ,cba: the canvas the host writes a tile into is the decoder's own output format.
+inline int canvasAttributes(vtwire::Plist &p, uint32_t pixelFormat) {
+  const int fmt = p.integer(pixelFormat);
+  const int keys[] = {p.string("PixelFormatType"), p.string("IOSurfaceProperties")};
+  const int values[] = {p.array(&fmt, 1), p.dict(nullptr, nullptr, 0)};
+  return p.dict(keys, values, 2);
+}
+// TDsr's ,tdr (kVTTileDecoderRequirement_* in VideoToolbox 26C5035r): tiles are pictures the decoder takes, placed at
+// even offsets for 4:2:0 chroma, clipped by the host's copy, into a canvas within kMaxCanvasSide.
+inline int tileRequirements(vtwire::Plist &p, const caps::CodecCaps &c) {
+  const int keys[] = {p.string("TileWidthPixelAlignment"), p.string("TileHeightPixelAlignment"), p.string("TileByteAlignment"),
+                      p.string("MinimumTileWidth"), p.string("MinimumTileHeight"), p.string("MaximumTileWidth"),
+                      p.string("MaximumTileHeight"), p.string("MinimumDecodableWidth"), p.string("MinimumDecodableHeight"),
+                      p.string("DecoderCanClipEdges"), p.string("MaximumCanvasWidth"), p.string("MaximumCanvasHeight"),
+                      p.string("MaximumCanvasRowBytes")};
+  const int values[] = {p.integer(2), p.integer(2), p.integer(1), p.integer(caps::kMinWidth), p.integer(caps::kMinHeight),
+                        p.integer(c.maxWidth), p.integer(c.maxHeight), p.integer(caps::kMinWidth), p.integer(caps::kMinHeight),
+                        p.boolean(true), p.integer(kMaxCanvasSide), p.integer(kMaxCanvasSide), p.integer(kMaxCanvasSide * 2)};
+  return p.dict(keys, values, sizeof(keys) / sizeof(keys[0]));
+}
 inline bool atoms(const uint8_t *p, uint32_t n) {
   const uint8_t *at = p, *end = p + n;
   vtwire::Atom a;
@@ -272,14 +296,37 @@ struct InputReport {
   codec::Picture picture;
   uint32_t parameterType = 0, bytes = 0;
   const uint8_t *data = nullptr;
+  Placement at;           // a dtil's
+  uint8_t canvas[16] = {};
   const char *decision = "frame-parameter";
 };
-inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr) {
+// A VTInt32Point or VTInt32Size parameter (=32p, =32s): two big-endian int32, here none negative.
+inline bool paramPair(const uint8_t *m, uint32_t n, uint32_t key, uint32_t type, uint32_t &a, uint32_t &b) {
+  vtwire::Param p;
+  if (!vtwire::param(m, n, key, p) || p.type != type || p.size != 8 || (p.value[0] & 0x80) || (p.value[4] & 0x80)) return false;
+  a = vtwire::be32(p.value); b = vtwire::be32(p.value + 4);
+  return true;
+}
+// dfrm names its frame ,frm; dtil (ParavirtualizedVideoDecoder_DecodeTile, 26C5035r 0x196e1275c) names its tile ,til and adds
+// the crop (,tco ,tcd), the canvas's UUID (,uui) and the crop's place in it (,opb).
+inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr, bool tile = false) {
   r = InputReport{};
-  if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,vtwire::cc(",frm"),r.token))) return false;
+  const uint32_t tokenKey = tile ? vtwire::cc(",til") : vtwire::cc(",frm");
+  if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,tokenKey,r.token))) return false;
   vtwire::Param p; vtwire::Atom sbuf,sdat;
   if (cfg) {
-    if (!vtwire::param(m,n,vtwire::cc(",frm"),p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
+    if (!vtwire::param(m,n,tokenKey,p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
+    if (tile) {
+      r.decision = "tile-placement";
+      if (!paramPair(m,n,vtwire::cc(",tco"),vtwire::cc("=32p"),r.at.x,r.at.y) ||
+          !paramPair(m,n,vtwire::cc(",tcd"),vtwire::cc("=32s"),r.at.width,r.at.height) ||
+          !paramPair(m,n,vtwire::cc(",opb"),vtwire::cc("=32p"),r.at.dx,r.at.dy) ||
+          !vtwire::param(m,n,vtwire::cc(",uui"),p) || p.type != vtwire::cc("=uui") || p.size != 16 ||
+          !r.at.width || !r.at.height || ((r.at.x | r.at.y | r.at.dx | r.at.dy) & 1) ||
+          r.at.x > cfg->s.width || r.at.width > cfg->s.width - r.at.x ||
+          r.at.y > cfg->s.height || r.at.height > cfg->s.height - r.at.y) return false;
+      memcpy(r.canvas, p.value, 16);
+    }
     r.decision = "decode-flags";
     if (vtwire::param(m,n,vtwire::cc(",dfl"),p)) {
       if ((p.type != vtwire::cc("=u32") && p.type != vtwire::cc("=s32")) || p.size != 4) { r.transportReject = true; return false; }
@@ -380,9 +427,20 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
     if (find(d.extensions, r.atomBytes, caps::kCodecs[i].configAtom, protectedAtom)) return false;
   }
   Atom colr;
-  if(find(d.extensions,r.atomBytes,cc("colr"),colr)) {
-    if(!unique(d.extensions,r.atomBytes,cc("colr"),colr)||colr.size<10)return false;
-    if(vtwire::be32(colr.body)==cc("nclx") && (colr.size!=11 || (colr.body[10]&0x80)))return false;
+  if (find(d.extensions, r.atomBytes, cc("colr"), colr)) {
+    if (!unique(d.extensions, r.atomBytes, cc("colr"), colr) || colr.size < 10) return false;
+    if (vtwire::be32(colr.body) == cc("nclx")) {
+      if (colr.size != 11) return false;
+      if ((colr.body[10] & 0x80u) && !(parsed.s.color & (1u << 29))) {
+        const uint32_t prim16 = vtwire::be16(colr.body + 4);
+        const uint32_t xfer16 = vtwire::be16(colr.body + 6);
+        const uint32_t mat16 = vtwire::be16(colr.body + 8);
+        const uint32_t prim = prim16 <= 255u ? prim16 : 2u;
+        const uint32_t xfer = xfer16 <= 255u ? xfer16 : 2u;
+        const uint32_t mat = mat16 <= 255u ? mat16 : 2u;
+        parsed.s.color = mat | (xfer << 8) | (prim << 16) | (1u << 24) | (1u << 25) | (5u << 26) | (1u << 29);
+      }
+    }
   }
   r.decision = "accept";
   return true;
@@ -437,7 +495,9 @@ inline bool layout(const native::Layout &l, uint64_t length) {
     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
     uint64_t(l.yOffset) == uint64_t(l.cropTop)*l.stride+uint64_t(l.cropLeft)*sampleBytes &&
     uint64_t(l.uvOffset) == uint64_t(l.stride)*l.scanlines+uint64_t(l.cropTop/2)*l.stride+uint64_t(l.cropLeft)*sampleBytes &&
-    l.bytes <= length && l.bytes <= kMaxSurfaceBytes && l.format == vtwire::cc(ten?"x420":"420v") &&
+    l.bytes <= length && l.bytes <= kMaxSurfaceBytes &&
+    (ten ? (l.format == vtwire::cc("x420") || l.format == vtwire::cc("xf20"))
+         : (l.format == vtwire::cc("420v") || l.format == vtwire::cc("420f"))) &&
     !(l.yOffset & (sampleBytes-1)) && !(l.uvOffset & (sampleBytes-1)) &&
     extent(l.yOffset,l.stride,l.height,uint64_t(l.width)*sampleBytes,l.bytes) &&
     extent(l.uvOffset,l.stride,l.height/2,uint64_t(l.width)*sampleBytes,l.bytes) &&
@@ -447,8 +507,28 @@ struct Plane { uint64_t width = 0, height = 0, offset = 0, stride = 0; uint32_t 
 struct Surface {
   uint64_t size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[2];
 };
+// The crop lies in the picture and lands inside the canvas's planes and allocation; 4:2:0 chroma needs even offsets, and an
+// odd crop takes the half chroma sample it covers. The canvas holds the picture's samples, in either range's format.
+inline bool placement(const Surface &s, uint32_t format, uint32_t pictureWidth, uint32_t pictureHeight, const Placement &at) {
+  const bool ten = format == vtwire::cc("x420") || format == vtwire::cc("xf20");
+  const bool canvasTen = s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20");
+  const bool canvasEight = s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f");
+  if ((!ten && format != vtwire::cc("420v") && format != vtwire::cc("420f")) || !(ten ? canvasTen : canvasEight) || s.planes != 2 ||
+      !s.size || s.size > kMaxCanvasBytes || !at.width || !at.height || ((at.x | at.y | at.dx | at.dy) & 1) ||
+      at.x > pictureWidth || at.width > pictureWidth - at.x || at.y > pictureHeight || at.height > pictureHeight - at.y)
+    return false;
+  const uint64_t bytes = ten ? 2 : 1, chromaWidth = (at.width + 1) / 2, chromaHeight = (at.height + 1) / 2;
+  const Plane &luma = s.plane[0], &chroma = s.plane[1];
+  return !luma.nonlinear && !chroma.nonlinear && luma.offset <= s.size && luma.stride <= s.size &&
+    chroma.offset <= s.size && chroma.stride <= s.size && uint64_t(at.dx) + at.width <= luma.width &&
+    uint64_t(at.dy) + at.height <= luma.height && at.dx / 2 + chromaWidth <= chroma.width &&
+    at.dy / 2 + chromaHeight <= chroma.height && !((luma.offset | luma.stride | chroma.offset | chroma.stride) & (bytes - 1)) &&
+    extent(luma.offset + at.dy * luma.stride + at.dx * bytes, luma.stride, at.height, at.width * bytes, s.size) &&
+    extent(chroma.offset + at.dy / 2 * chroma.stride + at.dx * bytes, chroma.stride, chromaHeight, chromaWidth * 2 * bytes, s.size);
+}
 inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
-  const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
+  const bool ten = format == vtwire::cc("x420") || format == vtwire::cc("xf20");
+  const uint64_t rowBytes = uint64_t(width) * (ten ? 2 : 1);
   const uint32_t maxPlaneW=width+128u;
   const uint32_t maxPlaneH=(height+95u)&~31u;
   return (ten||format==vtwire::cc("420v")||format==vtwire::cc("420f")) && caps::dimensionsSupported(width, height) &&
@@ -468,7 +548,8 @@ inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 24
 inline zerocopy::DirectPlan zeroCopyPlan(const native::Layout &l, const Surface &s, uint64_t allocOffset = 0,
                                          uint32_t maxSlotBytes = 0) {
   zerocopy::DirectPlan p;
-  const bool fmtOk = l.format == vtwire::cc("420v") || l.format == vtwire::cc("420f") || l.format == vtwire::cc("x420");
+  const bool fmtOk = l.format == vtwire::cc("420v") || l.format == vtwire::cc("420f") ||
+                     l.format == vtwire::cc("x420") || l.format == vtwire::cc("xf20");
   if (!fmtOk || s.format != l.format || s.planes != 2 || s.plane[0].nonlinear || s.plane[1].nonlinear) {
     p.refused = "format";
     return p;
@@ -546,5 +627,152 @@ struct State {
   // rejected sample. No native input means nothing to drain or terminate.
   void finish() { if (accepted) terminal = true; }
   void cancel() { cancelled = terminal = true; }
+};
+// Reassembles macOS 27.3 FlagFragment (0x10) guest dfrm messages whose
+// serialized =sbf sample buffer exceeds the 2 MiB single-message limit.
+// Chunk 1 carries metadata atoms (,frm, ,dfl, optional ,fop) plus the first
+// ,sbf (=sbf) slice (or empty if metadata filled the chunk); continuation
+// chunks carry only ,sbf (=sbf) slices with flags=FlagFragment; the final
+// chunk carries the last ,sbf (=sbf) slice with flags=FlagRequest (or 0) and
+// the caller's request ID.
+struct FragmentAssembler {
+  // Metadata atoms (,frm, ,dfl, optional ,fop) fit well within 64 KiB; macOS 27.3
+  // splits > 2 MiB messages into 2 MiB chunks, so kMaxMessageBytes (16 MiB) needs
+  // <= 9 chunks (capped at 16 to bound continuation chains at >= 1 MiB/chunk).
+  static constexpr uint32_t kMaxMetaBytes = 64u << 10;
+  static constexpr uint32_t kMaxChunks = 16u;
+  uint8_t *buf = nullptr;
+  uint32_t cap = 0, sbfParaOff = 0, sbfLen = 0, chunks = 0;
+  uint8_t uuid[16] = {};
+  uint32_t type = 0;
+  bool inProgress = false;
+
+  bool active() const { return inProgress; }
+  uint32_t totalBytes() const { return inProgress ? (sbfParaOff + 16u + sbfLen) : 0u; }
+
+  template <class FreeFn>
+  void reset(FreeFn &&freeFn) {
+    if (buf) freeFn(buf, cap);
+    buf = nullptr;
+    cap = sbfParaOff = sbfLen = chunks = type = 0;
+    memset(uuid, 0, sizeof uuid);
+    inProgress = false;
+  }
+
+  template <class AllocFn, class FreeFn>
+  bool reserve(uint32_t need, AllocFn &&allocFn, FreeFn &&freeFn) {
+    if (need > kMaxMessageBytes) return false;
+    if (need <= cap) return true;
+    uint32_t next = cap ? cap : (need < (4u << 20) ? (need * 2u < 4096u ? 4096u : need * 2u) : (4u << 20));
+    while (next < need) {
+      if (next >= kMaxMessageBytes / 2u) { next = kMaxMessageBytes; break; }
+      next <<= 1;
+    }
+    if (next > kMaxMessageBytes) next = kMaxMessageBytes;
+    uint8_t *nb = static_cast<uint8_t *>(allocFn(next));
+    if (!nb) return false;
+    if (buf) {
+      const uint32_t used = sbfParaOff + 16u + sbfLen;
+      if (used) memcpy(nb, buf, used);
+      freeFn(buf, cap);
+    }
+    buf = nb;
+    cap = next;
+    return true;
+  }
+
+  // Feed a chunk (isFinal == false for FlagFragment, true for final chunk).
+  // Returns 0 on success, -12909 on protocol violation, -12904 on OOM.
+  template <class AllocFn, class FreeFn>
+  int push(const uint8_t *m, uint32_t n, bool isFinal, AllocFn &&allocFn, FreeFn &&freeFn) {
+    vtwire::Header hdr;
+    if (!m || n < vtwire::HeaderBytes || n > kMaxMessageBytes || !message(m, n) ||
+        !vtwire::header(m, n, hdr) || (hdr.type != vtwire::cc("dfrm") && hdr.type != vtwire::cc("dtil")) ||
+        (inProgress && hdr.type != type)) {
+      reset(freeFn);
+      return -12909;
+    }
+    if (!inProgress) {
+      if (isFinal) return -12909;
+      const uint8_t *at = m + vtwire::HeaderBytes, *end = m + n;
+      vtwire::Atom a;
+      uint32_t metaBytes = 0;
+      const uint8_t *sbfPtr = nullptr;
+      uint32_t sbfSlice = 0;
+      while (vtwire::next(at, end, a)) {
+        const uint32_t key = vtwire::be32(a.body);
+        const uint32_t valType = vtwire::be32(a.body + 4);
+        if (key == vtwire::cc(",sbf")) {
+          if (valType != vtwire::cc("=sbf") || a.size <= 8u) { reset(freeFn); return -12909; }
+          sbfPtr = a.body + 8;
+          sbfSlice = a.size - 8u;
+        } else {
+          const uint32_t atomTotal = a.size + 8u;
+          if (atomTotal > kMaxMetaBytes - metaBytes) { reset(freeFn); return -12909; }
+          metaBytes += atomTotal;
+        }
+      }
+      if (!metaBytes && !sbfSlice) { reset(freeFn); return -12909; }
+      const uint32_t paraOff = vtwire::HeaderBytes + metaBytes;
+      if (sbfSlice > kMaxMessageBytes - paraOff - 16u) { reset(freeFn); return -12909; }
+      const uint32_t need = paraOff + 16u + sbfSlice;
+      if (!reserve(need, allocFn, freeFn)) { reset(freeFn); return -12904; }
+      memcpy(buf, m, vtwire::HeaderBytes);
+      uint32_t dstOff = vtwire::HeaderBytes;
+      at = m + vtwire::HeaderBytes;
+      while (vtwire::next(at, end, a)) {
+        if (vtwire::be32(a.body) == vtwire::cc(",sbf")) continue;
+        const uint32_t atomTotal = a.size + 8u;
+        memcpy(buf + dstOff, a.body - 8, atomTotal);
+        dstOff += atomTotal;
+      }
+      sbfParaOff = paraOff;
+      memset(buf + sbfParaOff, 0, 16u);
+      if (sbfPtr && sbfSlice) memcpy(buf + sbfParaOff + 16u, sbfPtr, sbfSlice);
+      sbfLen = sbfSlice;
+      memcpy(uuid, hdr.uuid, 16u);
+      type = hdr.type;
+      chunks = 1;
+      inProgress = true;
+      return 0;
+    }
+
+    if (chunks >= kMaxChunks || memcmp(uuid, hdr.uuid, 16u) != 0) { reset(freeFn); return -12909; }
+    const uint8_t *at = m + vtwire::HeaderBytes, *end = m + n;
+    vtwire::Atom a;
+    const uint8_t *sbfPtr = nullptr;
+    uint32_t sbfSlice = 0;
+    while (vtwire::next(at, end, a)) {
+      if (vtwire::be32(a.body) != vtwire::cc(",sbf") ||
+          vtwire::be32(a.body + 4) != vtwire::cc("=sbf") || a.size <= 8u) {
+        reset(freeFn);
+        return -12909;
+      }
+      sbfPtr = a.body + 8;
+      sbfSlice = a.size - 8u;
+    }
+    if (!sbfPtr || !sbfSlice) {
+      if (!isFinal || !sbfLen) { reset(freeFn); return -12909; }
+    }
+    const uint32_t prefix = sbfParaOff + 16u;
+    if (sbfSlice) {
+      if (sbfSlice > kMaxMessageBytes - prefix - sbfLen) { reset(freeFn); return -12909; }
+      const uint32_t need = prefix + sbfLen + sbfSlice;
+      if (!reserve(need, allocFn, freeFn)) { reset(freeFn); return -12904; }
+      memcpy(buf + prefix + sbfLen, sbfPtr, sbfSlice);
+      sbfLen += sbfSlice;
+    }
+    ++chunks;
+    if (isFinal) {
+      if (!sbfLen) { reset(freeFn); return -12909; }
+      memcpy(buf, m, vtwire::HeaderBytes);
+      vtwire::put32(buf + sbfParaOff + 0u, 16u + sbfLen);
+      vtwire::put32(buf + sbfParaOff + 4u, vtwire::cc("para"));
+      vtwire::put32(buf + sbfParaOff + 8u, vtwire::cc(",sbf"));
+      vtwire::put32(buf + sbfParaOff + 12u, vtwire::cc("=sbf"));
+      if (!message(buf, prefix + sbfLen)) { reset(freeFn); return -12909; }
+    }
+    return 0;
+  }
 };
 } }

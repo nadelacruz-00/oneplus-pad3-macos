@@ -1,0 +1,12 @@
+com.apple.watchdogd
+com.apple.mobileactivationd
+com.apple.prngseedd
+com.apple.AppSSODaemon
+com.apple.msrpc.wkssvc
+com.apple.msrpc.netlogon
+com.apple.msrpc.srvsvc
+com.apple.msrpc.echosvc
+com.apple.msrpc.lsarpc
+com.apple.msrpc.mdssvc
+com.apple.security.xprotectd
+com.apple.endpointsecurity.endpointsecurityd

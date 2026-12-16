@@ -36,12 +36,107 @@ struct Config {
   uint32_t hfiTier() const { return tier; }
 };
 
+// Best-effort AV1 Sequence Header OBU color_config() parser (AV1 Spec §5.5.1 / §5.5.2)
+// to pack HFI_PROP_SIGNAL_COLOR_INFO (including bit 25 fullRange). Leaves colorOut
+// unchanged on truncated/synthetic sequence headers.
+inline void parseSeqHdrColor(const uint8_t *p, uint32_t n, uint32_t &colorOut) {
+  if (!p || n < 4) return;
+  uint32_t bitPos = 0;
+  bool ok = true;
+  auto readBits = [&](unsigned k) -> uint32_t {
+    if (!ok) return 0;
+    uint32_t v = 0;
+    for (unsigned i = 0; i < k; ++i) {
+      const uint32_t bi = bitPos >> 3;
+      if (bi >= n) { ok = false; return 0; }
+      v = (v << 1) | ((p[bi] >> (7u - (bitPos & 7u))) & 1u);
+      ++bitPos;
+    }
+    return v;
+  };
+  auto skipUvlc = [&]() {
+    unsigned zeros = 0;
+    while (ok && !readBits(1)) {
+      if (++zeros >= 32) { ok = false; return; }
+    }
+    if (ok && zeros > 0) readBits(zeros);
+  };
+  const uint32_t seqProfile = readBits(3);
+  (void)readBits(1); // still_picture
+  const bool reducedStill = readBits(1) != 0;
+  if (reducedStill) {
+    (void)readBits(5); // seq_level_idx[0]
+  } else {
+    const bool timingPresent = readBits(1) != 0;
+    bool decModelPresent = false;
+    uint32_t bdl = 0;
+    if (timingPresent) {
+      (void)readBits(32); (void)readBits(32);
+      if (readBits(1)) skipUvlc();
+      decModelPresent = readBits(1) != 0;
+      if (decModelPresent) {
+        bdl = readBits(5) + 1u;
+        (void)readBits(32); (void)readBits(5); (void)readBits(5);
+      }
+    }
+    const bool initDelayPresent = readBits(1) != 0;
+    const uint32_t opCnt = readBits(5);
+    for (uint32_t i = 0; i <= opCnt && ok; ++i) {
+      (void)readBits(12);
+      const uint32_t lvl = readBits(5);
+      if (lvl > 7) (void)readBits(1);
+      if (decModelPresent && readBits(1)) {
+        (void)readBits(bdl); (void)readBits(bdl); (void)readBits(1);
+      }
+      if (initDelayPresent && readBits(1)) (void)readBits(4);
+    }
+  }
+  const uint32_t wBits = readBits(4) + 1u;
+  const uint32_t hBits = readBits(4) + 1u;
+  (void)readBits(wBits);
+  (void)readBits(hBits);
+  if (!reducedStill && readBits(1)) {
+    (void)readBits(4); (void)readBits(3);
+  }
+  (void)readBits(3); // sb128, filter_intra, intra_edge_filter
+  if (!reducedStill) {
+    (void)readBits(4); // interintra, masked, warped, dual_filter
+    const bool orderHint = readBits(1) != 0;
+    if (orderHint) (void)readBits(2);
+    uint32_t forceScreen = 2;
+    if (!readBits(1)) forceScreen = readBits(1);
+    if (forceScreen > 0 && !readBits(1)) (void)readBits(1);
+    if (orderHint) (void)readBits(3);
+  }
+  (void)readBits(3); // superres, cdef, restoration
+  // color_config()
+  const bool highBitDepth = readBits(1) != 0;
+  if (seqProfile == 2 && highBitDepth) (void)readBits(1);
+  const bool monoChrome = (seqProfile != 1) ? (readBits(1) != 0) : false;
+  const bool colorDesc = readBits(1) != 0;
+  uint32_t primaries = 2, transfer = 2, matrix = 2;
+  if (colorDesc) {
+    primaries = readBits(8);
+    transfer = readBits(8);
+    matrix = readBits(8);
+  }
+  // av1C already enforced 4:2:0 non-monochrome; ignore contradictory monochrome
+  // or sRGB identity (1/13/0, which mandates 4:4:4 per AV1 Spec §5.5.2).
+  if (!ok || monoChrome || (primaries == 1 && transfer == 13 && matrix == 0)) return;
+  const bool fullRange = readBits(1) != 0;
+  if (!ok) return;
+  colorOut = (matrix & 0xffu) | ((transfer & 0xffu) << 8) | ((primaries & 0xffu) << 16) |
+             (uint32_t(colorDesc) << 24) | (fullRange ? (1u << 25) : 0u) | (5u << 26) | (1u << 29);
+}
+
 struct ObuWalk {
   bool hasSeqHdr = false;
   bool hasFrame = false;
   bool hasKeyframe = false;
   bool showFrame = false;
   bool reducedStill = false;
+  const uint8_t *seqHdr = nullptr;
+  uint32_t seqHdrBytes = 0;
 };
 
 inline bool walkObus(const uint8_t *p, uint32_t n, ObuWalk *out = nullptr, bool initReducedStill = false) {
@@ -72,8 +167,10 @@ inline bool walkObus(const uint8_t *p, uint32_t n, ObuWalk *out = nullptr, bool 
     if (!done || obuSize > n - at) return false;
     if (type == 1u) {
       w.hasSeqHdr = true;
+      w.seqHdr = p + at;
+      w.seqHdrBytes = uint32_t(obuSize);
       if (obuSize > 0) w.reducedStill = (p[at] & 0x08u) != 0;
-    } else if (type == 3u || type == 6u || type == 4u) {
+    } else if (type == 3u || type == 6u) {
       w.hasFrame = true;
       if (w.reducedStill) {
         w.hasKeyframe = true;
@@ -113,7 +210,10 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height
   const bool monochrome = (p[2] & 0x10u) != 0;
   const bool subX = (p[2] & 0x08u) != 0;
   const bool subY = (p[2] & 0x04u) != 0;
-  if (profile != 0 || level > caps::findById(caps::CodecId::Av1)->maxLevel) return false;
+  const uint32_t maxLevel = caps::findById(caps::CodecId::Av1)->maxLevel;
+  // AV1 Spec §6.4.1: seq_level_idx == 31 denotes maximum parameters (unconstrained);
+  // map to VPU maxLevel (Level 6.1) for HFI admission while keeping av1c[] verbatim.
+  if (profile != 0 || (level > maxLevel && level != 31u)) return false;
   if (twelveBit || monochrome || !subX || !subY) return false; // 8/10-bit 4:2:0 only
   const uint32_t obuBytes = n - 4u;
   if (obuBytes > MaxConfigObus) return false;
@@ -127,11 +227,12 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height
   c.codedWidth = caps::codedAlignUp(width, 16u);
   c.codedHeight = caps::codedAlignUp(height, 16u);
   c.profile = profile;
-  c.level = level;
+  c.level = (level == 31u) ? maxLevel : level;
   c.tier = tier;
   c.bitDepth = highBitDepth ? 10u : 8u;
   c.maxDpb = 11u;
   c.reducedStill = cw.reducedStill;
+  if (cw.seqHdr && cw.seqHdrBytes) parseSeqHdrColor(cw.seqHdr, cw.seqHdrBytes, c.color);
   return true;
 }
 

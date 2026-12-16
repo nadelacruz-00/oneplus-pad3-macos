@@ -32,9 +32,10 @@ def seeded(originals=None, **settings):
 
 class NativeDefaults(unittest.TestCase):
     def test_desktop_keeps_default_media_routing(self):
-        overrides = plistlib.loads(seed.launchd_overrides({'auto_login': True}, None))
+        overrides = plistlib.loads(seed.launchd_overrides(None))
         self.assertNotIn('com.apple.audiomxd', overrides)
-        self.assertIs(overrides['com.apple.watchdogd'], True)
+        for job in ('com.apple.watchdogd', 'com.apple.mobileactivationd', 'com.apple.prngseedd'):
+            self.assertIs(overrides[job], True)
 
     def test_a_carried_over_disabled_list_keeps_its_entries(self):
         # The seed adds its own disables to a recipe's disabled.plist and changes nothing else in it.
@@ -42,17 +43,16 @@ class NativeDefaults(unittest.TestCase):
             previous = plistlib.dumps({'com.apple.audiomxd': True, 'com.apple.apsd': True,
                                        'com.apple.security.cryptexd': cryptex_val,
                                        'com.apple.filesystems.fskitd': True, 'other.job': True})
-            for auto in (False, True):
-                with self.subTest(auto_login=auto, cryptexd=cryptex_val):
-                    updated = seed.launchd_overrides({'auto_login': auto}, previous)
-                    overrides = plistlib.loads(updated)
-                    self.assertIs(overrides['com.apple.audiomxd'], True)
-                    self.assertIs(overrides['com.apple.apsd'], True)
-                    self.assertIs(overrides['com.apple.security.cryptexd'], cryptex_val)
-                    self.assertIs(overrides['com.apple.filesystems.fskitd'], True)
-                    self.assertIs(overrides['other.job'], True)
-                    self.assertEqual(updated == previous, not auto)
-                    self.assertEqual(seed.launchd_overrides({'auto_login': auto}, updated), updated)
+            with self.subTest(cryptexd=cryptex_val):
+                updated = seed.launchd_overrides(previous)
+                overrides = plistlib.loads(updated)
+                self.assertIs(overrides['com.apple.audiomxd'], True)
+                self.assertIs(overrides['com.apple.apsd'], True)
+                self.assertIs(overrides['com.apple.security.cryptexd'], cryptex_val)
+                self.assertIs(overrides['com.apple.filesystems.fskitd'], True)
+                self.assertIs(overrides['other.job'], True)
+                self.assertIs(overrides['com.apple.mobileactivationd'], True)
+                self.assertEqual(seed.launchd_overrides(updated), updated)
 
     def test_wallpaper_screen_saver_and_lock_delay_stay_macos_defaults(self):
         for auto in (True, False):
@@ -70,6 +70,16 @@ class NativeDefaults(unittest.TestCase):
         self.assertNotIn('com.apple.security.cryptexd', disabled)
         self.assertFalse([p for p in entries if p.startswith('Library/LaunchDaemons/')])
         self.assertFalse([p for p in entries if p.startswith('Library/Scripts/')])
+
+    def test_bluetooth_scan_enhancements_stay_on(self):
+        # With ScanEnhancements.DisableScanEnhancements set, Classic inquiry ends in error 0x1 and pairing in 0x1f.
+        bt_debug = 'Library/Preferences/com.apple.MobileBluetooth.debug.plist'
+        for auto in (True, False):
+            self.assertNotIn(bt_debug, seeded(auto_login=auto))
+        self.assertNotIn(bt_debug, seeded({bt_debug: plistlib.dumps({'ScanEnhancements': {'OtherKey': 1}})}))
+        links = (Path(__file__).resolve().parents[2] / 'image/project-links.sh').read_text()
+        self.assertIn('/usr/bin/defaults delete "$bt" ScanEnhancements', links)
+        self.assertIn('/usr/bin/defaults write "$bt" GATT -dict-add MTU -int 512', links)
 
 
 class ScreenLock(unittest.TestCase):

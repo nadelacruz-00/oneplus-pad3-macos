@@ -1,0 +1,134 @@
+SPDX-License-Identifier: MIT
+
+Keep TU_BO_ALLOC_NO_32B_ROLLOVER ranges inside one 4 GiB block. All known
+firmwares fetch the wrong words of an IB1 that crosses a multiple of 4 GiB
+after a preemption (tu_bo_ib1_flags); upstream's DRM backend keeps such BOs
+in one block with util_vma's nospan_shift = 32, and the Darwin backend now
+does the same in its best-fit and top-down paths and when it reuses a cached
+BO for such a request. This is the only constraint the hardware puts on
+where a BO lies, so the kernel's client windows may cross 4 GiB lines.
+
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 488abd1..5839e10 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -889,11 +889,29 @@ darwin_va_carve(struct darwin_va *va, struct darwin_va_hole *hole, uint64_t at,
+    va->used += size;
+ }
+ 
++/* All known firmwares fetch the wrong words of an IB1 that crosses a multiple of 4 GiB after a preemption (tu_bo_ib1_flags), so a
++ * TU_BO_ALLOC_NO_32B_ROLLOVER range keeps to one 4 GiB block, as upstream's nospan_shift = 32 keeps it (tu_knl_drm.cc). */
++static bool
++darwin_va_spans_4g(uint64_t at, uint64_t size)
++{
++   return (at >> 32) != ((at + size - 1) >> 32);
++}
++
++/* The highest address at or below top - size, aligned, whose range [at, at + size) stays inside one 4 GiB block when no_span. */
++static uint64_t
++darwin_va_top(uint64_t top, uint64_t size, uint64_t alignment, bool no_span)
++{
++   uint64_t at = (top - size) & ~(alignment - 1);
++   if (no_span && darwin_va_spans_4g(at, size))
++      at = ((top & ~(((uint64_t)1 << 32) - 1)) - size) & ~(alignment - 1);
++   return at;
++}
++
+ /* From the smallest hole that fits (best fit); a high allocation takes the end of it. 0 when nothing fits. */
+ static uint64_t
+-darwin_va_alloc(struct darwin_va *va, uint64_t size, uint64_t alignment, bool high)
++darwin_va_alloc(struct darwin_va *va, uint64_t size, uint64_t alignment, bool high, bool no_span)
+ {
+-   if (!size || !alignment || (alignment & (alignment - 1)))
++   if (!size || !alignment || (alignment & (alignment - 1)) || (no_span && size > ((uint64_t)1 << 32)))
+       return 0;
+    struct darwin_va_hole *hole = darwin_va_smallest_fit(va, size);
+    while (hole) {
+@@ -901,10 +919,12 @@ darwin_va_alloc(struct darwin_va *va, uint64_t size, uint64_t alignment, bool hi
+       uint64_t at;
+       bool fits;
+       if (high) {
+-         at = (end - size) & ~(alignment - 1);
++         at = darwin_va_top(end, size, alignment, no_span);
+          fits = at >= hole->start;
+       } else {
+          at = (hole->start + alignment - 1) & ~(alignment - 1);
++         if (no_span && darwin_va_spans_4g(at, size))
++            at = ((at >> 32) + 1) << 32;
+          fits = at >= hole->start && at <= end && end - at >= size;
+       }
+       if (fits) {
+@@ -920,9 +940,9 @@ darwin_va_alloc(struct darwin_va *va, uint64_t size, uint64_t alignment, bool hi
+ /* From the highest-address hole that fits, taking the top of it. Keeps small (<= 1 MiB) BOs and the non-aging
+  * small BO cache packed at the high end of the VA window so they do not pin inside freed large-surface holes. */
+ static uint64_t
+-darwin_va_alloc_high(struct darwin_va *va, uint64_t size, uint64_t alignment)
++darwin_va_alloc_high(struct darwin_va *va, uint64_t size, uint64_t alignment, bool no_span)
+ {
+-   if (!size || !alignment || (alignment & (alignment - 1)))
++   if (!size || !alignment || (alignment & (alignment - 1)) || (no_span && size > ((uint64_t)1 << 32)))
+       return 0;
+    struct rb_node *biggest = rb_tree_last(&va->size);
+    if (!biggest || rb_node_data(struct darwin_va_hole, biggest, by_size)->size < size)
+@@ -932,7 +952,7 @@ darwin_va_alloc_high(struct darwin_va *va, uint64_t size, uint64_t alignment)
+       if (hole->size < size)
+          continue;
+       const uint64_t end = hole->start + hole->size;
+-      const uint64_t at = (end - size) & ~(alignment - 1);
++      const uint64_t at = darwin_va_top(end, size, alignment, no_span);
+       if (at >= hole->start) {
+          darwin_va_carve(va, hole, at, size);
+          return at;
+@@ -994,6 +1014,7 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
+       va->seeded = true;
+       darwin_va_add(va, dev->physical_device->va_start, dev->physical_device->va_size);
+    }
++   const bool no_span = flags & TU_BO_ALLOC_NO_32B_ROLLOVER;
+    if (flags & TU_BO_ALLOC_REPLAYABLE) {
+       if (client_iova) {
+          if (darwin_va_alloc_at(va, client_iova, size))
+@@ -1003,12 +1024,12 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
+             return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
+          }
+       } else {
+-         *iova = darwin_va_alloc(va, size, os_page_size, true);
++         *iova = darwin_va_alloc(va, size, os_page_size, true, no_span);
+       }
+    } else if (size <= ((uint64_t)1 << 20)) {
+-      *iova = darwin_va_alloc_high(va, size, os_page_size);
++      *iova = darwin_va_alloc_high(va, size, os_page_size, no_span);
+    } else {
+-      *iova = darwin_va_alloc(va, size, os_page_size, false);
++      *iova = darwin_va_alloc(va, size, os_page_size, false, no_span);
+    }
+    /* An address range is what this device runs out of without the kernel refusing anything (the virtio GPU gives each context a
+     * slice of the host GPU's address space, 2 GiB): say so, with what the range holds, so a lost device is traced to it. */
+@@ -1262,7 +1283,7 @@ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, cons
+  * otherwise prefer matching CPU-view state so host-visible allocations reuse mapped BOs and GPU-only ones do not steal them. */
+ static bool
+ darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping,
+-                 bool want_mapping, struct darwin_cached_bo *out)
++                 bool want_mapping, bool no_span, struct darwin_cached_bo *out)
+ {
+    retire->last_alloc_ns = os_time_get_nano();
+    ++retire->cache_stats.lookups;
+@@ -1272,7 +1293,8 @@ darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_on
+    int best = -1;
+    for (unsigned i = 0; i < retire->cache_count; ++i) {
+       const struct darwin_cached_bo *e = &retire->cache[i];
+-      if (e->size < size || e->size - size > size / 4 || e->read_only != read_only || (need_mapping && !e->mapping))
++      if (e->size < size || e->size - size > size / 4 || e->read_only != read_only || (need_mapping && !e->mapping) ||
++          (no_span && darwin_va_spans_4g(e->iova, e->size)))
+          continue;
+       if (best >= 0) {
+          const struct darwin_cached_bo *b = &retire->cache[best];
+@@ -1964,7 +1986,8 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+       const bool need_mapping = !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
+       const bool want_mapping = need_mapping || !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+       pthread_mutex_lock(&retire->lock);
+-      reused = darwin_cache_get(retire, alloc_size, read_only, need_mapping, want_mapping, &hit);
++      reused = darwin_cache_get(retire, alloc_size, read_only, need_mapping, want_mapping,
++                                !!(flags & TU_BO_ALLOC_NO_32B_ROLLOVER), &hit);
+       pthread_mutex_unlock(&retire->lock);
+       if (reused) {
+          handle = hit.handle;

@@ -14,7 +14,7 @@ import sys
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'tools/installer'))
-from main import digest, memory_identity
+from main import UPDATE_FORMAT, digest, memory_identity, update_files
 from layout import DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, MIB, SECTOR, need, disk_capacity_mib, macos_bytes
 sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config
@@ -66,6 +66,7 @@ def recorded_inputs(stamp, disk):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--inputs', type=Path, help='Pinned tool download cache')
+    p.add_argument('--update-only', action='store_true', help='Package for tools/install update')
     p.add_argument('--native', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--root-code-sha256', help=argparse.SUPPRESS)
     p.add_argument('--root-inputs-sha256', help=argparse.SUPPRESS)
@@ -125,6 +126,8 @@ def main():
         native_args = ['--root-code-sha256', root_code(disk), '--root-inputs-sha256', recorded_inputs(disk.parent / STAMP, disk),
                        '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
                        '--layout', args.layout, '--disk-sectors', str(sizes['disk_sectors'])]
+        if args.update_only:
+            native_args.append('--update-only')
         if args.android_gib is not None:
             native_args += ['--android-gib', str(args.android_gib)]
         if args.linux_gib is not None:
@@ -136,7 +139,9 @@ def main():
         print(out / 'install.json')
         return
     files = {}
-    def add(role, path, destination):
+    names = update_files(args.layout)
+    def add(role, path):
+        destination = names.get(role, path.name)
         target = out / destination
         if path != target:
             shutil.copyfile(path, target)
@@ -145,26 +150,17 @@ def main():
     hook['validate_stage0_template'](args.stage0.read_bytes())
     uefi_info = hook['read_uefi_input'](args.uefi_esp.read_bytes())
     need(bool(uefi_info['dtb']), '--uefi-esp must carry the ABL splash handoff DTB')
-    add('payload', args.payload, 'BOOT.BIN')
+    add('payload', args.payload)
     with args.installer_image.open('rb') as stream:
         stream.seek(-64, os.SEEK_END)
         need(stream.read(4) == b'AVBf', 'installer must be AVB sealed')
-    add('installer', args.installer_image, 'installer.img')
-    add('stage0', args.stage0, 'stage0.bin')
-    add('uefi_esp', args.uefi_esp, 'uefi-esp.img')
-    add('uni_xnu_efi', args.esp_files / 'EFI/UniXNU/UniXNU.efi', 'UniXNU.efi')
+    add('installer', args.installer_image)
+    add('stage0', args.stage0)
+    add('uefi_esp', args.uefi_esp)
+    add('uni_xnu_efi', args.esp_files / 'EFI/UniXNU/UniXNU.efi')
     if 'linux' in LAYOUT_SYSTEMS[args.layout]:
-        add('ext4_dxe', args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi', 'Ext4Dxe.efi')
-    toml_text = menu_config.generate_unixnu_toml(LAYOUT_SYSTEMS[args.layout])
-    (out / 'unixnu.toml').write_text(toml_text, encoding='utf-8')
-    add('unixnu_toml', out / 'unixnu.toml', 'unixnu.toml')
-    # The store of the system disk, written as the whole macos partition: the partition this layout gives the tablet.
-    # The header goes in a second image, flashed last: an installation that stops earlier leaves no valid store.
+        add('ext4_dxe', args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi')
     store_bytes = macos_bytes(args.layout, **sizes)
-    pages, present, _ = system_disk.store_image(args.disk, out / 'disk.sparse', store_bytes)
-    system_disk.store_header_image(out / 'disk-header.sparse', store_bytes, pages, present)
-    add('disk', out / 'disk.sparse', 'disk.sparse')
-    add('disk_header', out / 'disk-header.sparse', 'disk-header.sparse')
     # The installer refuses a tablet whose memory map differs, and an update over a system of other code or inputs.
     version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk),
                    root_inputs_sha256=args.root_inputs_sha256 or recorded_inputs(args.disk.parent / STAMP, args.disk),
@@ -174,21 +170,32 @@ def main():
     if len(disks) == 2:
         version['project_sha256'] = hashlib.sha256(disks[1]).hexdigest()
     (out / 'VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')
-    add('version', out / 'VERSION', 'VERSION')
-    image = out / 'esp.fat'
-    subprocess.run(['mformat', '-i', image, '-C', '-F', '-S', '5', '-M', '4096',
-                    '-T', str(GIB // SECTOR), '-h', '1', '-s', '1', '-c', '1', '-H', '0',
-                    '-v', 'MACOS_ESP', '::'], check=True)
-    for directory in ('::/EFI', '::/EFI/DARWIN', '::/EFI/UniXNU'):
-        subprocess.run(['mmd', '-i', image, directory], check=True)
-    if args.esp_files:
-        for entry in sorted(args.esp_files.iterdir()):
-            subprocess.run(['mcopy', '-i', image, '-s', '-o', entry, '::/'], check=True)
-    subprocess.run(['mcopy', '-i', image, '-o', out / 'unixnu.toml', '::/EFI/UniXNU/unixnu.toml'], check=True)
-    for name in ('BOOT.BIN', 'VERSION'):
-        subprocess.run(['mcopy', '-i', image, '-o', out / name, '::/EFI/DARWIN/' + name], check=True)
-    add('esp', image, 'esp.fat')
-    manifest = dict(format=2, layout=args.layout, **version, store_bytes=store_bytes, files=files)
+    add('version', out / 'VERSION')
+    if not args.update_only:
+        toml_text = menu_config.generate_unixnu_toml(LAYOUT_SYSTEMS[args.layout])
+        (out / 'unixnu.toml').write_text(toml_text, encoding='utf-8')
+        add('unixnu_toml', out / 'unixnu.toml')
+        # The store of the system disk, written as the whole macos partition: the partition this layout gives the tablet.
+        # The header goes in a second image, flashed last: an installation that stops earlier leaves no valid store.
+        pages, present, _ = system_disk.store_image(args.disk, out / 'disk.sparse', store_bytes)
+        system_disk.store_header_image(out / 'disk-header.sparse', store_bytes, pages, present)
+        add('disk', out / 'disk.sparse')
+        add('disk_header', out / 'disk-header.sparse')
+        image = out / 'esp.fat'
+        subprocess.run(['mformat', '-i', image, '-C', '-F', '-S', '5', '-M', '4096',
+                        '-T', str(GIB // SECTOR), '-h', '1', '-s', '1', '-c', '1', '-H', '0',
+                        '-v', 'MACOS_ESP', '::'], check=True)
+        for directory in ('::/EFI', '::/EFI/DARWIN', '::/EFI/UniXNU'):
+            subprocess.run(['mmd', '-i', image, directory], check=True)
+        if args.esp_files:
+            for entry in sorted(args.esp_files.iterdir()):
+                subprocess.run(['mcopy', '-i', image, '-s', '-o', entry, '::/'], check=True)
+        subprocess.run(['mcopy', '-i', image, '-o', out / 'unixnu.toml', '::/EFI/UniXNU/unixnu.toml'], check=True)
+        for name in ('BOOT.BIN', 'VERSION'):
+            subprocess.run(['mcopy', '-i', image, '-o', out / name, '::/EFI/DARWIN/' + name], check=True)
+        add('esp', image)
+    manifest = dict(format=UPDATE_FORMAT if args.update_only else 2, layout=args.layout, **version,
+                    store_bytes=store_bytes, files=files)
     (out / 'install.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(out / 'install.json')
     print('Private bundle: contains Apple and possibly per-device inputs. Do not publish it.')

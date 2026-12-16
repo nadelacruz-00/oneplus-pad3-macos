@@ -62,6 +62,8 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
     return !erhai_osk_streq(transport, "Virtual");
 }
 
+// Without a physical keyboard the on-screen keyboard is the only way to type, at the login window too, so it comes
+// back whenever it is closed. With one, it hides when the keyboard arrives and is otherwise the user's to open.
 static inline ErhaiOskDecision erhai_osk_evaluate(ErhaiOskPolicy *p,
                                                   bool coverAttached,
                                                   unsigned externalCount,
@@ -75,24 +77,24 @@ static inline ErhaiOskDecision erhai_osk_evaluate(ErhaiOskPolicy *p,
     const bool changed = !wasInit || (hasKeyboard != p->lastHasKeyboard);
     p->initialized = true;
     p->lastHasKeyboard = hasKeyboard;
-    if (!changed) return out;
 
     // Never interfere when Switch Control is active.
     if (switchControlActive) {
-        out.reason = "switch-control-active";
+        if (changed) out.reason = "switch-control-active";
         return out;
     }
 
     if (!hasKeyboard) {
         if (oskEnabled) {
-            out.reason = wasInit ? "already-shown" : "startup-already-shown";
+            if (changed) out.reason = wasInit ? "already-shown" : "startup-already-shown";
             return out;
         }
         out.action = ERHAI_OSK_SHOW;
-        out.reason = wasInit ? "keyboard-removed" : "startup-no-keyboard";
+        out.reason = !wasInit ? "startup-no-keyboard" : changed ? "keyboard-removed" : "closed-without-keyboard";
         return out;
     }
 
+    if (!changed) return out;
     if (!oskEnabled) {
         out.reason = wasInit ? "already-hidden" : "startup-already-hidden";
         return out;

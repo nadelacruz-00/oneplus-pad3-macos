@@ -44,7 +44,7 @@ enum : int32_t {
   kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kStatusDevName = 23, kSupportedChannels = 27, kLocale = 28,
   kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kRadioInfo = 54,
   kGuardInterval = 55, kMcs = 57, kRsnConf = 77,
-  kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177, kChannelsInfo = 207,
+  kPmkCache = 83, kScanReqMultiple = 86, kScanCacheClear = 90, kVirtualIfCreate = 94, kVirtualIfRole = 96, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177, kChannelsInfo = 207,
   kHwSupportedChannels = 254, kNss = 353, kScanControl = 360, kCurPmk = 376, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
   kSuspendInterface = 606, kAggressiveEdca = 607,
 };
@@ -88,6 +88,7 @@ inline const char *requestName(int32_t type)
   case kPmkCache: return "PMK_CACHE";
   case kScanReqMultiple: return "SCAN_REQ_MULTIPLE";
   case kScanCacheClear: return "SCANCACHE_CLEAR";
+  case kVirtualIfCreate: return "VIRTUAL_IF_CREATE";
   case kVirtualIfRole: return "VIRTUAL_IF_ROLE";
   case kCurrentNetwork: return "CURRENT_NETWORK";
   case kLinkChangedEventData: return "LINK_CHANGED_EVENT_DATA";
@@ -286,8 +287,15 @@ enum : uint32_t {
 constexpr uint8_t kCapTkip = 1;  // RSN group cipher 2 (TKIP), confirmed in Associate2.
 constexpr uint8_t kCapWpa = 13;   // WPA fallback gate, inferred from handle+0x59 bit 5.
 constexpr uint8_t kCapWpa2 = 14;  // RSN/WPA2 gate, confirmed from handle+0x59 bit 6.
-constexpr uint8_t kCapNamedScan = 22, kCapScanDoneEvent = 46;
-constexpr uint8_t kCapBits[] = {kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapNamedScan, kCapScanDoneEvent};
+constexpr uint8_t kCapNamedScan = 22, kCapDualBand = 29, kCapAwdl = 32, kCapScanDoneEvent = 46;
+// 27.3 IO80211 / airportd WPA3-Personal + PMF capability bits:
+//   48 (handle+0x5e bit 0): MFP/PMF (_getMFPCaps and Apple80211Associate2 test bit 48 or 52).
+//   75 (handle+0x61 bit 3): WPA3-SAE (airportd __allowJoinCandidate:trigger:reply:, IO80211 Apple80211IsAuthSelAllowed
+//       and Apple80211Associate2). Keep bits 33 (FT), 76 (GCMP), 96 (OWE), 105/107/109, 140/141, 160 clear.
+constexpr uint8_t kCapMfp = 48;
+constexpr uint8_t kCapWpa3Sae = 75;
+constexpr uint8_t kCapBits[] = {kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapNamedScan,
+                                kCapDualBand, kCapScanDoneEvent, kCapMfp, kCapWpa3Sae};
 constexpr uint32_t kCapBytes = 23;
 constexpr int kErrPowerOff = 82;      // EPWROFF on Darwin: "device power is off"
 constexpr int kErrNotAssociated = 2;  // ENOENT (sheng's answer for what needs an association)
@@ -340,11 +348,13 @@ struct ChannelList {
 };
 static_assert(sizeof(ChannelList) == 8 + 12 * kChannelsMax, "channel list");
 
-// IO80211's CHANNELS_INFO reply is an out-of-line 0x2720-byte record on 27.3.
-// The parser consumes a 16-bit count at +0x0c, six consecutive 400-byte (0x190)
-// 1-byte-per-channel arrays at unit stride, and one 32-bit bitmap array at +0x12d0.
+// IO80211's CHANNELS_INFO reply is an out-of-line 0x2720-byte SoA record on 27.3.
+// Header: u32 version=1 at +0x00, u16 count at +0x0c, u16 chanSpec[400] at +0x0e,
+// followed by six u8[400] (0x190-byte) arrays (channel, indoor, DFS, passive, 40MHz, 80MHz)
+// and u32 chanBitmap[400] at +0x12d0.
 constexpr uint32_t kChannelsInfoBytes = 0x2720;
 constexpr uint32_t kChannelsInfoCountAt = 0x0c;
+constexpr uint32_t kChannelsInfoSpecAt = 0x0e;
 constexpr uint32_t kChannelsInfoChannelAt = 0x32e;
 constexpr uint32_t kChannelsInfoIndoorAt = 0x4be;
 constexpr uint32_t kChannelsInfoDfsAt = 0x64e;
@@ -355,6 +365,9 @@ constexpr uint32_t kChannelsInfoBitmapAt = 0x12d0;
 constexpr uint32_t kChannelsInfoMax = 0x190;
 static_assert(SM8750_WIFI_REG_CHANNELS_MAX <= kChannelsMax && SM8750_WIFI_REG_CHANNELS_MAX <= kChannelsInfoMax,
               "regulatory channel snapshot fits Apple80211 channel tables");
+// VIRTUAL_IF_CREATE (IOC 94): 32 bytes {u32 version (0 or 1), u8 mac[6], u16 rsv, u32 role (6=AWDL), char name[16]}.
+constexpr uint32_t kVirtualIfCreateBytes = 32;
+constexpr uint32_t kVirtualIfRoleAwdl = 6;
 
 constexpr uint16_t kChannelFreqs[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
                                       5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825};
@@ -443,6 +456,8 @@ struct Bss {
   uint8_t rateCount = 0;
   uint8_t rsn[64] = {};          // the RSN element whole (48, length, body)
   uint8_t rsnLength = 0;
+  uint8_t rsnxe[8] = {};         // RSNXE whole (244, len, body); capped at 8B to stay under the 32 KiB State budget
+  uint8_t rsnxeLength = 0;
 };
 
 struct ScanSnapshot {
@@ -510,6 +525,10 @@ inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity)
   if (rates > 8) put(50, b.rates + 8, rates - 8);
   if (b.rsnLength >= 2 && b.rsn[0] == 48 && uint32_t(b.rsn[1]) + 2 <= b.rsnLength && n + b.rsn[1] + 2u <= capacity) {
     for (uint32_t i = 0; i < uint32_t(b.rsn[1]) + 2; ++i) out[n++] = b.rsn[i];
+  }
+  if (b.rsnxeLength >= 3 && b.rsnxe[0] == kDot11ElementRsnxe && uint32_t(b.rsnxe[1]) + 2u == b.rsnxeLength &&
+      uint32_t(b.rsnxe[2] & 0x0fu) + 1u == b.rsnxe[1] && n + b.rsnxeLength <= capacity) {
+    for (uint32_t i = 0; i < b.rsnxeLength; ++i) out[n++] = b.rsnxe[i];
   }
   return n;
 }
@@ -604,11 +623,12 @@ struct Association {
   int32_t rssi = -95;
   int32_t noise = -95;
   uint32_t rate = 0;
-  uint8_t authType = 1;
+  uint8_t authType = SM8750_WIFI_AUTH_OPEN;
   uint8_t cipher = 0;
   uint8_t opMode = kOpModeStation;
   uint32_t result = 0;
   uint32_t generation = 0;
+  uint32_t linkGeneration = 0;
   uint32_t state = kStateInit;
   uint8_t phyKind = 0;         // 0=legacy, 1=HT, 2=VHT, 3=HE
   uint8_t bandwidthMhz = 20;
@@ -701,6 +721,7 @@ struct State {
   uint32_t acceptedUnknown = 0;   // requests answered only because of `accept`
   uint32_t sheng = 0;             // kSheng*: the UniXNU-sheng binding bits above (a runtime switch)
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
+  bool awdlEnabled = false;       // true when Sm8750AirLink has registered a VIRTUAL_IF_CREATE handler
 };
 
 // A successful SET19 must notify even when it repeats the boot-on state:
@@ -750,7 +771,25 @@ enum : uint32_t {
   kDoDisassociate = 0x8,   // ask the radio worker to tear down and suppress retry
   kDoRefreshScan = 0x4,    // (asked before the handler runs for SCAN_REQ: the kext refreshes the snapshot first)
   kDoSetCountry = 0x10,    // SET 51 for another country: the kext has the firmware set Answer::country (its answer is the error)
+  kDoVirtualIfCreate = 0x20,  // SET 94 for role=6 (AWDL): hand off (virtualIfMac, virtualIfRole) to Sm8750AirLink
+  kDoCipherKey = 0x40,        // SET 3 (148 B native MSK record): verify eapolclient and pass PMK/clear to Sm8750Wifi
 };
+
+// macOS 27.3 eapolclient submits the 64-byte EAP MSK through SET CIPHER_KEY (IOC 3) using a 148-byte
+// record: {u32 version=1, u32 keyLength (0=clear, 64=MSK), u32 cipher (9=primary MSK, 7=preauth),
+// u32 index=0, u8 key[64] at +0x10, ...}. IEEE 802.11 PMK is key[0..31] (RFC 5247 §1.2).
+struct NativeMskHeader {
+  uint32_t version;
+  uint32_t keyLength;
+  uint32_t cipher;
+  uint32_t index;
+};
+static_assert(sizeof(NativeMskHeader) == 16);
+constexpr uint32_t kNativeMskRecordBytes = 148;
+constexpr uint32_t kNativeMskPrimary = 9;
+constexpr uint32_t kNativeMskPreauth = 7;
+constexpr uint32_t kNativeMskBytes = 64;
+constexpr uint32_t kNativePmkBytes = 32;
 
 struct Answer {
   int error = 0;           // the ioctl's result (0 or an errno)
@@ -758,6 +797,8 @@ struct Answer {
   uint32_t wrote = 0;      // bytes copied out (the log line's "wrote")
   bool accepted = false;   // answered by an accept mode, not by a handler of ours
   bool associationProfile = false;  // SET 20 parsed into associationProfileData below
+  bool cipherKeyClear = false;      // kDoCipherKey: keyLength == 0 (invalidate pending PMK)
+  bool cipherKeyHasPmk = false;     // kDoCipherKey: keyLength == 64 (PMK at rq.data + sizeof(NativeMskHeader))
   bool powerOn = false;            // requested SET19 state, published only by the owner
   uint32_t associationProblem = kAssociateProblemNone;
   uint32_t associationLayout = 0;
@@ -769,7 +810,10 @@ struct Answer {
   uint32_t associationCredentialCipher = 0;
   bool associationHeaderValid = false;
   sm8750_wifi_profile associationProfileData = {};
+  uint32_t cipherKeyLinkGeneration = 0;
   char country[3] = {};            // kDoSetCountry: the country asked for
+  uint32_t virtualIfRole = 0;      // kDoVirtualIfCreate: requested virtual interface role
+  uint8_t virtualIfMac[6] = {};    // kDoVirtualIfCreate: requested MAC address
 };
 
 // The user-space copies (copyin/copyout in the kext, memcpy in the host test); each returns 0 or an errno.
@@ -787,6 +831,10 @@ static_assert(sizeof(ScanResult) <= kScratchBytes && sizeof(ChannelList) <= kScr
 
 namespace detail {
 inline void zero(uint8_t *p, uint32_t n)
+{
+  for (uint32_t i = 0; i < n; ++i) p[i] = 0;
+}
+inline void wipe(volatile uint8_t *p, uint32_t n)
 {
   for (uint32_t i = 0; i < n; ++i) p[i] = 0;
 }
@@ -902,42 +950,52 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
                              (version == 1 || (version == 0 && a.associationHeader8 == 1));
   if (!modernVersion && version != 1) {
     associateProblem(a, kAssociateProblemVersion, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   // Associate2's selector is open-system (1); the upper word is the upper
   // authentication bit field of a keyed request: WPA_PSK 0x02, WPA2_PSK 0x08
-  // (the value a real 27.3 menu join sends: wifi-join8, "h0c 00000008"),
-  // and the 0x10 / 0x40 encodings of the host fixtures.  Reject a keyed
-  // request without one of them and an open request with any.
+  // (27.3 menu join), SHA256_PSK 0x0400, WPA3_SAE 0x1000, and the 0x10 / 0x40
+  // encodings of the host fixtures. Enterprise requests carry WPA2_8021X
+  // (0x0004) or SHA256_8021X / WPA3-Enterprise 128-bit (0x0800) with zero
+  // credential because macOS eapolclient owns EAP and delivers the MSK later.
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
-  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40;
-  if (selector != 1 || (network->key_length ? !wpa2Flags : flags != 0)) {
+  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40 || flags == 0x0400;
+  const bool saeFlags = flags == 0x1000;
+  const bool enterprise = (flags == 0x0004 || flags == 0x0800) && network->key_length == 0 && network->key_cipher == 0;
+  if (selector != 1 || (network->key_length ? (!wpa2Flags && !saeFlags) : (flags != 0 && !enterprise))) {
     associateProblem(a, kAssociateProblemAuth, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   if (network->ssid_length < 1 || network->ssid_length > kSsidMax) {
     associateProblem(a, kAssociateProblemSsid, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   if (network->key_length > sizeof network->key) {
     associateProblem(a, kAssociateProblemKeyLength, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
-  if (network->key_length && !((network->key_cipher == 6 && network->key_length == 32) ||
-                               (network->key_cipher == 10 && network->key_length >= 8 && network->key_length <= 63))) {
-    associateProblem(a, kAssociateProblemCipher, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
-    return false;
+  if (network->key_length) {
+    const bool saeOk = saeFlags && network->key_cipher == 10 && network->key_length >= 8 && network->key_length <= 64;
+    const bool wpa2Ok = !saeFlags && ((network->key_cipher == 6 && network->key_length == 32) ||
+                                      (network->key_cipher == 10 && network->key_length >= 8 && network->key_length <= 63));
+    if (!saeOk && !wpa2Ok) {
+      associateProblem(a, kAssociateProblemCipher, layout);
+      wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
+      return false;
+    }
   }
   sm8750_wifi_profile &p = a.associationProfileData;
   p.magic = SM8750_WIFI_PROFILE_MAGIC;
   p.version = SM8750_WIFI_PROFILE_VERSION;
-  p.security = network->key_length ? Sm8750WifiSecWpa2Psk : Sm8750WifiSecOpen;
+  p.security = enterprise ? (flags == 0x0800 ? Sm8750WifiSecWpa2EnterpriseSha256 : Sm8750WifiSecWpa2Enterprise)
+             : !network->key_length ? Sm8750WifiSecOpen
+             : saeFlags ? Sm8750WifiSecSae
+                        : Sm8750WifiSecWpa2Psk;
   p.ssid_len = uint8_t(network->ssid_length);
   for (uint32_t i = 0; i < network->ssid_length; ++i) p.ssid[i] = network->ssid[i];
   bool bssid = false;
@@ -961,13 +1019,13 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   if (problem) {
     associateProblem(a, kAssociateProblemProfile, layout);
     sm8750_wifi_profile_wipe(&p);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   a.associationProfile = true;
   a.associationProblem = kAssociateProblemNone;
   a.associationLayout = layout;
-  zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+  wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
   return true;
 }
 }  // namespace detail
@@ -991,12 +1049,13 @@ inline uint32_t fillChannelList(ChannelList &out, const struct sm8750_wifi_reg_c
   return 8 + 12 * out.count;
 }
 
-// The 27.3 CHANNELS_INFO parser reads only the prefix selected by count, indexing each 0x190-byte attribute array at unit
-// stride. The channel bitmap carries the same 20 MHz band/active flags as GET 27/254.
+// Fill 27.3 CHANNELS_INFO SoA arrays (u16 chanSpec[400], u8 channel/indoor/DFS/passive/40MHz/80MHz[400],
+// and u32 chanBitmap[400] carrying the same 20 MHz band/active flags as GET 27/254).
 inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct sm8750_wifi_reg_channels *regulatory = nullptr)
 {
   if (!out || capacity < kChannelsInfoBytes) return 0;
   detail::zero(out, kChannelsInfoBytes);
+  out[0] = 1;  // version = 1
   const bool haveReg = regulatory && regulatory->count > 0;
   const uint32_t rawCount = haveReg ? (regulatory->count <= SM8750_WIFI_REG_CHANNELS_MAX ? regulatory->count
                                                                                         : SM8750_WIFI_REG_CHANNELS_MAX)
@@ -1008,6 +1067,10 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct s
     const uint32_t freq = haveReg ? regulatory->channels[i].frequency : kChannelFreqs[i];
     Channel ch;
     fillChannel(ch, freq, 0);
+    const bool is5g = freq >= 4900;
+    const uint16_t spec = uint16_t((is5g ? 0xd000u : 0x1000u) | (ch.channel & 0xffu));
+    out[kChannelsInfoSpecAt + i * 2u] = uint8_t(spec & 0xffu);
+    out[kChannelsInfoSpecAt + i * 2u + 1u] = uint8_t(spec >> 8);
     uint32_t bitmap = ch.flags;
     out[kChannelsInfoChannelAt + i] = uint8_t(ch.channel);
     if (haveReg) {
@@ -1020,6 +1083,10 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct s
       out[kChannelsInfo80At + i] = rc.max_bw_mhz >= 80 ? 1 : 0;
     } else {
       bitmap |= kChanActive;
+      if (is5g && ch.channel != 165) {
+        out[kChannelsInfo40At + i] = 1;
+        out[kChannelsInfo80At + i] = 1;
+      }
     }
     for (unsigned byte = 0; byte < sizeof bitmap; ++byte)
       out[kChannelsInfoBitmapAt + i * sizeof(uint32_t) + byte] = uint8_t(bitmap >> (8 * byte));
@@ -1118,7 +1185,49 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       }
       a.effects |= kDoDisassociate;
       return a;
-    case kCipherKey:
+    case kCipherKey: {
+      // Validate only the 16-byte header of the 148-byte macOS 27.3 eapolclient MSK record
+      // (cipher 9 primary, cipher 7 preauth). Caller identity verification and reading the
+      // 32-byte IEEE 802.11 PMK prefix (never the trailing EMSK) run outside fLock in
+      // Sm8750Wifi80211::apple80211().
+      const bool enterprise = s.association.associated &&
+                              sm8750_wifi_auth_type_is_enterprise(s.association.authType) != 0;
+      if (rq.length == kNativeMskRecordBytes && rq.data) {
+        uint8_t rawHdr[sizeof(NativeMskHeader)] = {};
+        const int copyErr = copyIn(rq, io, rawHdr, sizeof rawHdr);
+        if (copyErr) {
+          a.error = copyErr;
+          return a;
+        }
+        auto le32 = [&](uint32_t off) {
+          return uint32_t(rawHdr[off]) | (uint32_t(rawHdr[off + 1]) << 8) | (uint32_t(rawHdr[off + 2]) << 16) |
+                 (uint32_t(rawHdr[off + 3]) << 24);
+        };
+        const NativeMskHeader hdr = {le32(0), le32(4), le32(8), le32(12)};
+        if (hdr.version == 1 && hdr.cipher == kNativeMskPreauth) {
+          a.error = kErrUnsupported;
+          return a;
+        }
+        if (hdr.version == 1 && hdr.cipher == kNativeMskPrimary && hdr.index == 0 &&
+            (hdr.keyLength == 0 || hdr.keyLength == kNativeMskBytes)) {
+          a.effects |= kDoCipherKey;
+          a.cipherKeyClear = hdr.keyLength == 0;
+          a.cipherKeyHasPmk = hdr.keyLength == kNativeMskBytes;
+          a.cipherKeyLinkGeneration = enterprise ? s.association.linkGeneration : 0u;
+          a.error = 0;
+          return a;
+        }
+        a.error = enterprise ? kErrInval : 0;
+        return a;
+      }
+      if (enterprise) {
+        a.error = kErrInval;
+        return a;
+      }
+      // Legacy non-enterprise bind command from airportd: accept idempotently.
+      a.error = 0;
+      return a;
+    }
     case kAuthType:
     case kRsnIe:
       // The native supplicant owns the join.  airportd may still issue these
@@ -1126,6 +1235,28 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       // and report the real link through the following gets/events.
       a.error = 0;
       return a;
+    case kVirtualIfCreate: {
+      if (!s.awdlEnabled) {
+        a.error = kErrUnsupported;
+        return a;
+      }
+      uint8_t req[kVirtualIfCreateBytes] = {};
+      if (rq.length < kVirtualIfCreateBytes) { a.error = kErrInval; return a; }
+      if ((a.error = copyIn(rq, io, req, sizeof req))) return a;
+      const uint32_t ver = uint32_t(req[0]) | (uint32_t(req[1]) << 8) | (uint32_t(req[2]) << 16) | (uint32_t(req[3]) << 24);
+      const uint32_t role = uint32_t(req[12]) | (uint32_t(req[13]) << 8) | (uint32_t(req[14]) << 16) | (uint32_t(req[15]) << 24);
+      uint8_t macOr = 0;
+      for (unsigned i = 0; i < 6; ++i) macOr |= req[4 + i];
+      // Live 26C5035r wifip2pd sends version == 0 or 1 with role == 6 (AWDL).
+      if (ver > 1u || role != kVirtualIfRoleAwdl || macOr == 0u) {
+        a.error = kErrInval;
+        return a;
+      }
+      a.virtualIfRole = role;
+      for (unsigned i = 0; i < 6; ++i) a.virtualIfMac[i] = req[4 + i];
+      a.effects |= kDoVirtualIfCreate;
+      return a;
+    }
     case kInfraEnumerated:
       if (s.accept & kAcceptInfraEnumerated) {
         a.accepted = true;
@@ -1156,6 +1287,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   }
   case kCardCapabilities: {
     for (uint8_t b : kCapBits) scratch[b / 8] |= uint8_t(1u << (b % 8));
+    if (s.awdlEnabled) scratch[kCapAwdl / 8] |= uint8_t(1u << (kCapAwdl % 8));
     a.error = bytes(rq, io, scratch, kCapBytes, a);
     return a;
   }
@@ -1239,7 +1371,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       for (unsigned i = 0; i < 6; ++i) b.bssid[i] = s.association.bssid[i];
       b.ssidLength = s.association.ssidLength; for (unsigned i = 0; i < b.ssidLength; ++i) b.ssid[i] = s.association.ssid[i];
       b.channel = s.association.channel; b.freq = s.association.frequency; b.rssi = s.association.rssi;
-      if (s.association.authType == 2) b.capability |= 0x11; // ESS + privacy even after cache clear
+      if (s.association.authType >= 2) b.capability |= 0x11; // ESS + privacy even after cache clear
       if (!b.rateCount) {
         b.rateCount = 1;
         b.rates[0] = uint8_t(s.association.rate > 63 ? 126 : s.association.rate * 2);
@@ -1248,10 +1380,17 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       stampScanResult(scratch, s.nowNs);
       a.error = copyOut(rq, io, r, resultBytes(*r), a); }
     return a;
-  case kAuthType:
-    w[0] = 1; w[1] = 1; w[2] = s.association.authType == 2 ? 0x10 : 0; w[3] = 0;
+  case kAuthType: {
+    const uint32_t upper = s.association.authType == SM8750_WIFI_AUTH_WPA3_SAE ? 0x1000u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256 ? 0x0800u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_PSK_SHA256 ? 0x0400u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_PSK ? 0x0008u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_ENTERPRISE ? 0x0004u
+                                                                                      : 0u;
+    w[0] = 1; w[1] = 1; w[2] = upper; w[3] = 0;
     a.error = copyOut(rq, io, w, 16, a);
     return a;
+  }
   case kRsnIe:
     a.error = s.association.associated ? kErrUnsupported : kErrNotAssociated;
     return a;

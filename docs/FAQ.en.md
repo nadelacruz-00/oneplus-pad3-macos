@@ -87,9 +87,10 @@ Only what had to change:
 | Setup Assistant, Keyboard Setup Assistant | Skipped | So the tablet is usable straight after installation |
 | Language, input sources | Simplified Chinese, with Pinyin – Simplified added (ABC stays selected) | Setup Assistant, where you would pick a language, is skipped, so Chinese is the default; change it in System Settings → General → Language & Region and Keyboard → Text Input |
 | Automatic login as `erhai`, administrator | On | Same as above |
-| SecureToken for the account | Not enabled | The tablet has no Apple security chip; with it enabled the password cannot be changed |
+| SecureToken for the account | Not enabled | The default account logs in with the password check only; accounts created in Users & Groups get a software SecureToken (no security chip behind it, see [SECURITY](../SECURITY.en.md)) |
 | Lock delay | One extra system profile setting | Without a security chip the system locks the moment the screen turns off; with this setting, locking follows the native delay |
-| Background services watchdogd, PerfPowerServices, AppSSODaemon, msrpc.* | Off | The hardware or services they need are not on this tablet; left on they only keep failing |
+| Bluetooth GATT MTU | 512 (stock 527) | The detached official keyboard's HID report map over Bluetooth is 567 bytes, over ATT's 512-byte attribute limit; at an MTU of 517 the system reads only the first 516 bytes and neither keyboard nor trackpad works. Checked at every boot |
+| Background services watchdogd, mobileactivationd, prngseedd, xprotectd, endpointsecurityd, AppSSODaemon, msrpc.* | Off | The hardware (such as a Secure Enclave) or services they need are not on this tablet; left on they keep restarting and keep the programs that call them waiting. An upgrade turns them off at boot too, and turns back on at boot a service that a newer version no longer turns off |
 
 The wallpaper, screen saver, password on wake and Spotlight are the same as on native macOS. Security differences are described in [security](../SECURITY.en.md).
 
@@ -109,6 +110,8 @@ When you open an issue, include the version, the installation layout (`--layout`
 - **System log**: soon after the problem, run `log show --last 10m --style compact > ~/Desktop/system-log.txt` and attach the file.
 - **App crashes**: crash reports are in `/Library/Logs/DiagnosticReports` and `~/Library/Logs/DiagnosticReports`.
 - **Kernel log**: `sudo dmesg > ~/Desktop/kernel-log.txt`.
+- **The tablet restarted by itself**: soon after the restart, run `sudo sysctl -n machdep.sm8750_last_reset machdep.sm8750_last_panic > ~/Desktop/last-reset.txt` and `sudo sysctl -n machdep.sm8750_last_console > ~/Desktop/last-console.txt` and attach both files: the first says how the last session ended (an orderly restart, a kernel panic, a watchdog or boot-guard reset), the second is the kernel log from before the restart.
+- **The desktop suddenly returns to the login window**: WindowServer exited; it is not a restart. Attach the `WindowServer` report from `/Library/Logs/DiagnosticReports` with the matching time and the system log for that period.
 - **Installation or upgrade errors**: attach the complete terminal output of `tools/install`. Do not attach the backup files in `--work`.
 
 Remove personal information such as serial numbers, Wi‑Fi network names and account names before attaching. Do not report security problems in public issues; see [security](../SECURITY.en.md).

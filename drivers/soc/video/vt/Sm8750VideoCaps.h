@@ -41,6 +41,11 @@ struct CodecCaps {
   const char *vtName;
   const char *vtId;
   const char *shortName;
+  // The decoder's frame and concurrent sessions: stock media_codecs_sun_vendor.xml c2.qti.<codec>.decoder "size",
+  // "block-count", "concurrent-instances" (vp9 247-257: 4096, 36864, 6; avc, hevc, av1: 8192 and 16, lines 131-138,
+  // 189-199, 299-309); their blocks the core's NUM_MBS_8K.
+  uint32_t maxWidth, maxHeight, maxMbpf;
+  unsigned maxSessions;
 };
 
 // Single capability table driving VT inventory, dcap, admission, and buffer sizing.
@@ -63,6 +68,7 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     "Sm8750Video native AVC",
     "org.erhai.sm8750video.decoder.avc",
     "avc",
+    kMaxWidth, kMaxHeight, kMaxMbpf, 16u,
   },
   {
     CodecId::Hevc,
@@ -73,21 +79,22 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     10u,
     32u,
     4u,          // output_min_count() for HEVC (iris_vpu_buffer.c:2375)
-    2u,
-    {1u, 2u, 0u, 0u},
-    {"1", "2", "", ""},
+    3u,
+    {1u, 2u, 3u, 0u},
+    {"1", "2", "3", ""},
     "hvc1",
     "hvcC",
     "Sm8750Video native HEVC Main Main10",
     "org.erhai.sm8750video.decoder.hevc",
     "hevc",
+    kMaxWidth, kMaxHeight, kMaxMbpf, 16u,
   },
   {
     CodecId::Vp9,
     0x76703039u, // 'vp09'
     0x76706343u, // 'vpcC'
     5u,          // HFI_CODEC_DECODE_VP9
-    60u,         // VP9 Level 6.0 (V4L2_MPEG_VIDEO_VP9_LEVEL_6_0 = 11)
+    52u,         // VP9 Level 5.2 (4096x2176 at 120 fps): the highest level within the decoder's 4096 and 36864 blocks
     10u,
     16u,
     9u,          // output_min_count() for VP9 (iris_vpu_buffer.c:2387-2388)
@@ -99,6 +106,7 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     "Sm8750Video native VP9",
     "org.erhai.sm8750video.decoder.vp9",
     "vp9",
+    4096u, 4096u, 36864u, 6u,
   },
   {
     CodecId::Av1,
@@ -117,6 +125,7 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     "Sm8750Video native AV1 Main",
     "org.erhai.sm8750video.decoder.av1",
     "av1",
+    kMaxWidth, kMaxHeight, kMaxMbpf, 16u,
   },
 };
 
@@ -149,6 +158,17 @@ inline bool codedDimensionsSupported(uint32_t width, uint32_t height) {
   const uint64_t mbw = (uint64_t(width) + 15u) / 16u;
   const uint64_t mbh = (uint64_t(height) + 15u) / 16u;
   return mbw * mbh <= kMaxMbpf;
+}
+
+// The codec's own frame limits (the table above) on top of the core's.
+inline bool dimensionsSupported(const CodecCaps &c, uint32_t width, uint32_t height) {
+  return dimensionsSupported(width, height) && width <= c.maxWidth && height <= c.maxHeight &&
+         ((width + 15u) / 16u) * ((height + 15u) / 16u) <= c.maxMbpf;
+}
+
+inline bool codedDimensionsSupported(const CodecCaps &c, uint32_t width, uint32_t height) {
+  return codedDimensionsSupported(width, height) && width <= c.maxWidth && height <= c.maxHeight &&
+         ((width + 15u) / 16u) * ((height + 15u) / 16u) <= c.maxMbpf;
 }
 
 inline bool is10BitPixelFormatSupported(CodecId id, uint32_t bitDepth) {

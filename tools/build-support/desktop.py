@@ -32,6 +32,7 @@ PROJECT_MOUNTS = (
     'System/Library/Extensions',
     'System/Library/LaunchAgents',
     'System/Library/LaunchDaemons',
+    'System/Library/Video/Plug-Ins',
     'opt/erhai',
 )
 # Shared Data directories stay writable: a component staged in one goes to the image's tree, and the paths text files name are
@@ -193,6 +194,7 @@ def desktop_recipe(output, recipe, work, development=False):
     add(PROJECT / 'userland/firmware-loader/org.unixnu.adreno-firmware.plist',
         'Library/LaunchDaemons/org.unixnu.adreno-firmware.plist')
     add(PROJECT / 'image/project-links.sh', 'opt/erhai/libexec/erhai-project-links', mode=0o755)
+    add(PROJECT / 'image/disabled-jobs', 'opt/erhai/share/disabled-jobs')
     add(PROJECT / 'image/org.erhai.project-links.plist', 'System/Library/LaunchDaemons/org.erhai.project-links.plist')
     add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
     add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
@@ -358,13 +360,17 @@ def _recipe_volume_digests(profile_path):
             board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())
             h.update(json.dumps(board['desktop'], sort_keys=True).encode() + b'\0')
             # Everything that decides the seed's contents: a change to any of them rebuilds it.
-            for script in ('image/seed_settings.py', 'image/data-template.sh', 'image/build_volumes.py'):
-                h.update((PROJECT / script).read_bytes())
+            for rel in ('image/seed_settings.py', 'image/disabled-jobs', 'image/data-template.sh',
+                        'image/build_volumes.py'):
+                h.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
         for item in sorted((f for f in cfg.get('file', []) if f['volume'] == vol), key=lambda x: x['path']):
-            h.update(item['path'].encode() + b'\0' + str(item.get('mode', 0o644)).encode() + b'\0')
+            h.update(item['path'].encode() + b'\0')
             if 'link' in item:
                 h.update(item['link'].encode() + b'\0')
                 continue
+            # What image/build_volumes.py overlay() gives the entry: without a mode, the source file's.
+            mode = item.get('mode', Path(item['source']).stat().st_mode & 0o777)
+            h.update(json.dumps([mode, item.get('uid', 0), item.get('gid', 0)]).encode() + b'\0')
             with Path(item['source']).open('rb') as stream:
                 h.update(hashlib.file_digest(stream, 'sha256').digest())
         hashes[vol] = h.hexdigest()

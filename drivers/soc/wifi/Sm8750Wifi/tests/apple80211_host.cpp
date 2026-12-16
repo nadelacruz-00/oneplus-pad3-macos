@@ -374,8 +374,12 @@ int main()
     // 22, a scan naming a list of networks (SCAN_REQ_MULTIPLE) is sent rather than refused with -3903; not 73
     CHECK(r.at(0)[46 / 8] & (1u << (46 % 8)));
     CHECK(r.at(0)[22 / 8] & (1u << (22 % 8)));
+    CHECK(r.at(0)[kCapMfp / 8] & (1u << (kCapMfp % 8)));
+    CHECK(r.at(0)[kCapWpa3Sae / 8] & (1u << (kCapWpa3Sae % 8)));
     CHECK((r.at(0)[73 / 8] & (1u << (73 % 8))) == 0);
     CHECK((r.at(0)[45 / 8] & (1u << (45 % 8))) == 0 && (r.at(0)[47 / 8] & (1u << (47 % 8))) == 0);
+    for (uint8_t unsupported : {33u, 76u, 96u, 105u, 107u, 109u, 140u, 141u, 160u})
+      CHECK((r.at(0)[unsupported / 8] & (1u << (unsupported % 8))) == 0);
     r.st.sheng = kShengAll;   // no sheng bit changes the bitmap (0x4, which added 46, is retired: 46 is always there)
     std::vector<uint8_t> plain(r.at(0), r.at(0) + 23);
     std::memset(r.user.mem.data(), 0xa5, 64);
@@ -587,12 +591,16 @@ int main()
     CHECK(a.error == 0 && std::memcmp(r.at(0), "XX", 3) == 0 && r.rq.length == 3);
     r.user.mem.resize(kChannelsInfoBytes + 64, 0xa5);
     a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
-    CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(kChannelsInfoCountAt) == 22);
-    // Default CHANNELS_INFO writes channels contiguously at unit stride without touching Indoor/DFS/Passive/40/80 arrays.
+    auto u16At = [&](uint32_t off) -> uint16_t {
+      return uint16_t(r.at(off)[0]) | uint16_t(uint16_t(r.at(off)[1]) << 8);
+    };
+    CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(0) == 1 && u16At(kChannelsInfoCountAt) == 22);
+    CHECK(u16At(kChannelsInfoSpecAt) == 0x1001u && u16At(kChannelsInfoSpecAt + 26) == (0xd000u | 36u));
     CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[1] == 2 &&
           r.at(kChannelsInfoChannelAt)[13] == 36 && r.at(kChannelsInfoChannelAt)[21] == 165);
     CHECK(r.at(kChannelsInfoIndoorAt)[0] == 0 && r.at(kChannelsInfoDfsAt)[0] == 0 &&
           r.at(kChannelsInfoPassiveAt)[0] == 0 && r.at(kChannelsInfo40At)[0] == 0 && r.at(kChannelsInfo80At)[0] == 0);
+    CHECK(r.at(kChannelsInfo40At)[13] == 1 && r.at(kChannelsInfo80At)[13] == 1 && r.at(kChannelsInfo80At)[21] == 0);
     CHECK(r.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
     CHECK(r.u32(kChannelsInfoBitmapAt + 13 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
     // Regulatory-backed CHANNELS_INFO and GET 27/254: CN domain (indoor 36-48, DFS/passive 52-64, 80 MHz, ch 165 20 MHz).
@@ -607,7 +615,8 @@ int main()
       cn.channels[3] = {5825, 0, 20};
       r.reg = &cn;
       a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
-      CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(kChannelsInfoCountAt) == 4);
+      CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(0) == 1 && u16At(kChannelsInfoCountAt) == 4);
+      CHECK(u16At(kChannelsInfoSpecAt) == 0x1001u && u16At(kChannelsInfoSpecAt + 2) == (0xd000u | 36u));
       CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[1] == 36 &&
             r.at(kChannelsInfoChannelAt)[2] == 52 && r.at(kChannelsInfoChannelAt)[3] == 165);
       CHECK(r.at(kChannelsInfoIndoorAt)[0] == 0 && r.at(kChannelsInfoIndoorAt)[1] == 1 &&
@@ -638,12 +647,33 @@ int main()
       us.channels[us.count++] = {5180, 0, 80};
       r.reg = &us;
       a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
-      CHECK(a.error == 0 && r.u32(kChannelsInfoCountAt) == 12);
+      CHECK(a.error == 0 && u16At(kChannelsInfoCountAt) == 12);
       CHECK(r.at(kChannelsInfoChannelAt)[10] == 11 && r.at(kChannelsInfoChannelAt)[11] == 36);
       CHECK(r.u32(kChannelsInfoBitmapAt + 10 * sizeof(uint32_t)) == (kChan20MHz | kChan2GHz | kChanActive));
       CHECK(r.u32(kChannelsInfoBitmapAt + 11 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
       r.reg = nullptr;
     }
+    // AWDL capability bit 32 and SET 94 VIRTUAL_IF_CREATE handoff are gated by State::awdlEnabled.
+    CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == kErrUnsupported);
+    r.st.awdlEnabled = true;
+    a = r.ask(false, kCardCapabilities, kCapBytes);
+    CHECK(a.error == 0 && (r.at(0)[kCapDualBand / 8] & (1u << (kCapDualBand % 8))) != 0);
+    CHECK((r.at(0)[kCapAwdl / 8] & (1u << (kCapAwdl % 8))) != 0);
+    std::memset(r.user.mem.data(), 0, kVirtualIfCreateBytes);
+    r.put32(0, 0);  // live 26C5035r wifip2pd sends version == 0
+    r.user.mem[4] = 0x02; r.user.mem[5] = 0xaa; r.user.mem[9] = 0x55;
+    r.put32(12, kVirtualIfRoleAwdl);
+    a = r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes);
+    CHECK(a.error == 0 && (a.effects & kDoVirtualIfCreate) && a.virtualIfRole == kVirtualIfRoleAwdl &&
+          a.virtualIfMac[0] == 0x02 && a.virtualIfMac[5] == 0x55);
+    r.put32(0, 1);  // version == 1 also accepted
+    CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == 0);
+    r.put32(12, 2);  // non-AWDL role rejected
+    CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == kErrInval);
+    r.put32(12, kVirtualIfRoleAwdl);
+    std::memset(r.user.mem.data() + 4, 0, 6);  // all-zero MAC rejected
+    CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == kErrInval);
+    r.st.awdlEnabled = false;
     r.st.gaps = kGapCountryCode;
     CHECK(r.ask(false, kChannelsInfo, kChannelsInfoBytes).error == kErrUnsupported);
     r.st.gaps = kGapChannelsInfo;
@@ -656,6 +686,58 @@ int main()
     CHECK(r.associate().error == 0);
     CHECK(r.ask(true, kCipherKey, 148).error == 0);
     CHECK(r.ask(false, 9999, 16).error == kErrUnsupported);
+    // SET 3 (CIPHER_KEY): 148-byte native eapolclient MSK record (cipher 9 primary, cipher 7 preauth)
+    {
+      Rig e;
+      e.st.association.associated = true;
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE;
+      e.st.association.linkGeneration = 42;
+      std::memset(e.user.mem.data(), 0, kNativeMskRecordBytes);
+      e.put32(0, 1);
+      e.put32(4, kNativeMskBytes);
+      e.put32(8, kNativeMskPrimary);
+      e.put32(12, 0);
+      Answer k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyHasPmk && !k.cipherKeyClear &&
+            k.cipherKeyLinkGeneration == 42);
+      // WPA2-Enterprise-SHA256 / WPA3-Enterprise 128-bit uses the same primary MSK handoff.
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256;
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyHasPmk && k.cipherKeyLinkGeneration == 42);
+      // Zero keyLength clears the pending PMK.
+      e.put32(4, 0);
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyClear && !k.cipherKeyHasPmk &&
+            k.cipherKeyLinkGeneration == 42);
+      // Preauthentication record (cipher 7) returns EOPNOTSUPP.
+      e.put32(8, kNativeMskPreauth);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrUnsupported);
+      // Malformed header fields or non-148 B length during Enterprise are refused with EINVAL.
+      e.put32(8, kNativeMskPrimary);
+      e.put32(4, 32);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(4, kNativeMskBytes);
+      e.put32(12, 1);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(12, 0);
+      e.put32(0, 2);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(0, 1);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes - 1).error == kErrInval);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes + 1).error == kErrInval);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes, false).error == kErrInval);
+      // Non-enterprise / disconnected: primary MSK still routes to kDoCipherKey (gen 0) so caller verification
+      // and late teardown clear stay consistent; legacy non-MSK records remain idempotent.
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_PSK;
+      e.put32(4, 0);
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyClear && k.cipherKeyLinkGeneration == 0);
+      e.put32(8, 5);   // legacy CCMP cipher record on PSK
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && !(k.effects & kDoCipherKey));
+      k = e.ask(true, kCipherKey, 64);
+      CHECK(k.error == 0 && !(k.effects & kDoCipherKey));
+    }
     // Country SET has a version word. The country already set is done; another is the firmware's to set: the kext is asked
     // (kDoSetCountry) and the state keeps the old country until the firmware's domain changes.
     std::memset(r.user.mem.data(), 0, 8);
@@ -685,7 +767,36 @@ int main()
           a.associationProfileData.psk_len == 13 && std::memcmp(a.associationProfileData.ssid, "test", 4) == 0);
     CHECK(a.associationHeaderValid && a.associationHeader0 == 1 && a.associationHeader8 == 1 &&
           a.associationHeaderC == 0x08 && a.associationCredentialLength == 13 && a.associationCredentialCipher == 10);
-    for (uint32_t f : {0x02u, 0x08u, 0x10u, 0x40u}) { r.wpaFlags = f; CHECK(r.associate().error == 0); }
+    for (uint32_t f : {0x02u, 0x08u, 0x10u, 0x40u, 0x0400u}) {
+      r.wpaFlags = f;
+      a = r.associate();
+      CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == Sm8750WifiSecWpa2Psk);
+    }
+    r.wpaFlags = 0x1000u;
+    a = r.associate(sizeof(AssociateRequest27), 10, 13);
+    CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == Sm8750WifiSecSae &&
+          a.associationProfileData.psk_len == 13);
+    a = r.associate(sizeof(AssociateRequest27), 10, 64);   // 64-byte non-hex passphrase ('a'..'t') is valid for SAE
+    CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == Sm8750WifiSecSae &&
+          a.associationProfileData.psk_len == 64);
+    a = r.associate(sizeof(AssociateRequest27), 6, 32);    // raw PMK is rejected for SAE
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemCipher);
+    a = r.associate(sizeof(AssociateRequest27), 0, 0);     // empty key with SAE auth flags is rejected
+    r.put32(0x0c, 0x1000u);
+    a = r.ask(true, kAssociate, sizeof(AssociateRequest27));
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemAuth);
+    // 64-byte all-hex passphrase and control bytes are rejected for SAE by profile validation.
+    (void)r.associate(sizeof(AssociateRequest27), 10, 64);
+    for (uint32_t i = 0; i < 64; ++i) r.user.mem[0x10 + 0x3c + i] = 'a';
+    a = r.ask(true, kAssociate, sizeof(AssociateRequest27));
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemProfile);
+    (void)r.associate(sizeof(AssociateRequest27), 10, 13);
+    r.user.mem[0x10 + 0x3c + 2] = 0x0a;
+    a = r.ask(true, kAssociate, sizeof(AssociateRequest27));
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemProfile);
+    r.wpaFlags = 0x08u;
+    a = r.associate(sizeof(AssociateRequest27), 10, 64);   // 64-byte passphrase (cipher 10) stays rejected for WPA2-PSK
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemCipher);
     r.wpaFlags = 0x00; CHECK(r.associate().error != 0);   // a keyed request without an upper-auth bit is refused
     r.wpaFlags = 0x08;
     a = r.associate(sizeof(AssociateRequestLegacy), 10, 8);
@@ -763,28 +874,48 @@ int main()
     CHECK(r.ask(false, kChannel, 0, false).error == 0 && r.rq.value == 36);
     CHECK(r.ask(false, kRate, 0, false).error == 0 && r.rq.value == 433);
     CHECK(r.ask(false, kRssi, 52).error == 0 && int32_t(r.u32(28)) == -47);
-    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x10);
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x08);
+    r.st.association.authType = 3;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x0400);
+    r.st.association.authType = 4;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x1000);
+    r.st.association.authType = 1;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x0000);
+    r.st.association.authType = 2;
     CHECK(r.ask(false, kNoise, 52).error == 0 && int32_t(r.u32(28)) == -95);
     CHECK(r.ask(false, kAssociateResult, 0, false).error == 0 && r.rq.value == 1);
     CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(0) == 1 && r.u32(4) == 1 && r.u32(8) == 36 &&
           r.u32(12) == (kChan20MHz | kChan5GHz));
-    Answer a = r.ask(false, kCurrentNetwork, kScanResultBytes27);
-    CHECK(a.error == 0 && a.wrote >= offsetof(ScanResult, elements) && r.u32(8) == 36);
-    ScanResult joined;
-    std::memcpy(&joined, r.at(0), sizeof joined);
-    CHECK(joined.ssidLength == 4 && std::memcmp(joined.ssid, "test", 4) == 0 && joined.bssid[5] == 0x55 &&
-          joined.rssi == -47 && (joined.capability & 0x11) == 0x11);
+    for (uint8_t auth : {uint8_t(2), uint8_t(3), uint8_t(4)}) {
+      r.st.association.authType = auth;
+      Answer a = r.ask(false, kCurrentNetwork, kScanResultBytes27);
+      CHECK(a.error == 0 && a.wrote >= offsetof(ScanResult, elements) && r.u32(8) == 36);
+      ScanResult joined;
+      std::memcpy(&joined, r.at(0), sizeof joined);
+      CHECK(joined.ssidLength == 4 && std::memcmp(joined.ssid, "test", 4) == 0 && joined.bssid[5] == 0x55 &&
+            joined.rssi == -47 && (joined.capability & 0x11) == 0x11);
+    }
+    r.st.association.authType = 2;
     auto &candidate = r.st.scan.bss[0];
     std::memcpy(candidate.bssid, bssid, sizeof bssid);
     candidate.rsnLength = 4;
     candidate.rsn[0] = 48;
     candidate.rsn[1] = 2;
     candidate.rsn[2] = 1;
+    candidate.rsnxeLength = 3;
+    candidate.rsnxe[0] = kDot11ElementRsnxe;
+    candidate.rsnxe[1] = 1;
+    candidate.rsnxe[2] = kRsnxeSaeH2e;
     candidate.beaconInterval = 125;
     r.st.scan.count = 1;
     CHECK(r.ask(false, kCurrentNetwork, kScanResultBytes27).error == 0);
+    ScanResult joined;
     std::memcpy(&joined, r.at(0), sizeof joined);
-    CHECK(joined.beaconInterval == 125 && joined.rssi == -47 && joined.elements[joined.elementsLength - 4] == 48);
+    CHECK(joined.beaconInterval == 125 && joined.rssi == -47 &&
+          joined.elements[joined.elementsLength - 7] == 48 &&
+          joined.elements[joined.elementsLength - 3] == kDot11ElementRsnxe &&
+          joined.elements[joined.elementsLength - 2] == 1 &&
+          joined.elements[joined.elementsLength - 1] == kRsnxeSaeH2e);
     CHECK(r.associate().error == 0 && r.ask(true, kDisassociate, 0).error == 0);
   }
 
@@ -1054,6 +1185,20 @@ int main()
     b.rsn[1] = 200;   // a length the element does not have: left out
     uint8_t big[400];
     CHECK(buildElements(b, big, sizeof big) == 34 + 10 + 3 + 6);
+    // Valid RSNXE is appended after RSN; malformed RSNXE (wrong tag, bad length, bad field-length nibble) is dropped.
+    b = network(4, "sae", 5180, -52, true);
+    b.rsnxe[0] = kDot11ElementRsnxe;
+    b.rsnxe[1] = 1;
+    b.rsnxe[2] = kRsnxeSaeH2e;
+    b.rsnxeLength = 3;
+    const uint32_t withRsnxe = buildElements(b, big, sizeof big);
+    CHECK(withRsnxe == 5 + 10 + 6 + 22 + 3 &&
+          big[withRsnxe - 3] == kDot11ElementRsnxe && big[withRsnxe - 2] == 1 && big[withRsnxe - 1] == kRsnxeSaeH2e);
+    b.rsnxe[2] = uint8_t(kRsnxeSaeH2e | 0x01u);   // field-length nibble claims 2 bytes, but element len is 1
+    CHECK(buildElements(b, big, sizeof big) == 5 + 10 + 6 + 22);
+    b.rsnxe[0] = 243;
+    b.rsnxe[2] = kRsnxeSaeH2e;
+    CHECK(buildElements(b, big, sizeof big) == 5 + 10 + 6 + 22);
   }
 
   // ---- the log's table: a kind once, its repeats not, a full table counted
@@ -1198,6 +1343,31 @@ int main()
     PhyChoice leg;
     const PhyMetrics mLeg = phyMetrics(leg, se);
     CHECK(mLeg.bandwidthMhz == 20 && mLeg.nss == 1 && mLeg.mcs == 0 && mLeg.rateMbps == 54u);
+  }
+
+  // ---- Enterprise SET 20 (0x0004 / 0x0800 with zero credential) and GET 2 AUTH_TYPE reporting
+  {
+    Rig r;
+    r.wpaFlags = 0x0004;
+    Answer a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    CHECK(a.error == 0 && a.associationProfile &&
+          a.associationProfileData.security == Sm8750WifiSecWpa2Enterprise && a.associationProfileData.psk_len == 0);
+    r.wpaFlags = 0x0800;
+    a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    CHECK(a.error == 0 && a.associationProfile &&
+          a.associationProfileData.security == Sm8750WifiSecWpa2EnterpriseSha256 && a.associationProfileData.psk_len == 0);
+    // Reject enterprise flags carrying a PSK or non-zero cipher
+    a = r.associate(sizeof(AssociateRequest27), 10, 13);
+    CHECK(a.error == kErrInval && !a.associationProfile);
+    r.wpaFlags = 0x0004;
+    a = r.associate(sizeof(AssociateRequest27), 10, 13);
+    CHECK(a.error == kErrInval && !a.associationProfile);
+    // GET 2 AUTH_TYPE reports 0x0004 for WPA2-Enterprise and 0x0800 for WPA2-Enterprise-SHA256
+    r.st.association.associated = true;
+    r.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0004u);
+    r.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0800u);
   }
 
   if (failures) {

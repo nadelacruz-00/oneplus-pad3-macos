@@ -118,6 +118,7 @@
 "cust.done" = "完成";
 
 "admin.customize" = "自定义显示…";
+"admin.lockRotation" = "锁定屏幕方向";
 
 "update.check" = "检查更新";
 "update.checking" = "正在检查更新…";

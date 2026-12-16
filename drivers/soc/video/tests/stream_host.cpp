@@ -13,6 +13,7 @@
 #include <string>
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoSession.h"
+#include "VideoLoad.h"
 using namespace sm8750video;
 using namespace sm8750video::session;
 static unsigned failures;
@@ -43,6 +44,7 @@ struct Peer {
   Hardware hw;Registers ops;vsmmu::Plan plan;hfi::Mem mem;hfi::Ids ids;
   uint32_t tx[hfi::kBufferWords]={},rx[hfi::kBufferWords]={};
   struct {volatile uint8_t *arena=nullptr;} dma;
+  hfi::Router router;
   struct {uint32_t fsr=0;} rep;
   unsigned watchdogSamples=0,watchdogSeen=0,rxEvents=0;
   std::vector<uint32_t> uc;
@@ -158,7 +160,7 @@ struct Peer {
 struct Fixture {
   Peer peer;Layout layout;SelfTest<Peer> tx;
   uint32_t sid=0x56361234;
-  Fixture():tx(peer,layout) {CHECK(layout.init());tx.streaming=true;tx.checkGolden=false;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
+  Fixture():tx(peer,layout) {CHECK(layout.init());layout.cpu=peer.arena.data();tx.streaming=true;tx.checkGolden=false;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
   void start(uint64_t token=0x100000001ull) {CHECK(tx.nativeInput(sid,kAccessUnit,sizeof kAccessUnit,token));CHECK(tx.transaction()==0);CHECK(tx.r.psc==1&&peer.opens==1&&peer.drains==0&&peer.decodeOrderProperties==1);}
   void pump() {CHECK(tx.pump()==0);}
   void releaseAll() {SelfTest<Peer>::OutputFrame f;while(tx.popOutput(f))CHECK(tx.releaseOutput(f.index,f.token)==0);}
@@ -327,20 +329,17 @@ static void guestTests() {
   CHECK(!replacement.reply(101,demt)&&!replacement.expired(12001));
 }
 static void ownerTests() {
-  // A known native failure must block acquisition even after DMA was freed.
-  for (int error : {-20,-24,-25}) {
-    stream::Owner failed; uint32_t session=0,next=0;
-    CHECK(failed.acquire(&session)==0 && failed.start(session));
-    CHECK(failed.closing(session,false)==0);
-    failed.closed(false,error);
-    CHECK(failed.phase==stream::Owner::Poisoned && failed.acquire(&next)==-16 && next==0);
-  }
-  stream::Owner o;uint32_t a=0,b=0;
-  CHECK(o.acquire(nullptr)==-22&&o.acquire(&a)==0&&o.owns(a));
-  CHECK(o.acquire(&b)==-16&&!o.owns(a+1)&&!o.start(a+1));CHECK(o.start(a)&&!o.start(a));
-  CHECK(o.closing(a,true)==-16&&o.closing(a+1,false)==-22&&o.closing(a,false)==0&&!o.owns(a));
-  CHECK(o.acquire(&b)==-16);o.closed(false);CHECK(o.phase==stream::Owner::Idle&&o.acquire(&b)==0&&b!=a);
-  CHECK(o.closing(b,false)==0);o.closed(true);CHECK(o.phase==stream::Owner::Poisoned&&o.acquire(&a)==-16);
+  // Up to 16 sessions at once, each with an ID no other had; a session that could not release what it owns keeps its entry.
+  vload::Sessions t;uint32_t ids[vload::kMaxSessions]={},more=0;
+  CHECK(t.acquire(nullptr)==-22);
+  for(auto &id:ids)CHECK(t.acquire(&id)==0&&t.index(id)>=0);
+  CHECK(t.acquire(&more)==-16&&more==0);
+  for(unsigned i=1;i<vload::kMaxSessions;++i)CHECK(ids[i]!=ids[i-1]);
+  CHECK(t.start(ids[3])&&!t.start(ids[3])&&!t.start(ids[3]+0x100));
+  CHECK(t.closing(ids[3],true)==-16&&t.closing(0x1234,false)==-22&&t.closing(ids[3],false)==0&&t.index(ids[3])<0);
+  t.closed(ids[3],false);CHECK(t.acquire(&more)==0&&more!=ids[3]&&t.index(ids[4])>=0);
+  CHECK(t.closing(ids[5],false)==0);t.closed(ids[5],true);
+  uint32_t again=0;CHECK(t.acquire(&again)==-16&&t.index(ids[5])<0);
 }
 static void persistentTests() {
   Fixture f;f.start();f.pump();CHECK(f.tx.r.ebd==1);
@@ -516,7 +515,9 @@ static void negativeTests(unsigned kind) {
     case 14:{auto *b=f.layout.find(Raw,0);Words v={Raw,0,b->iova()+4096,0,0,b->size,0,kRawBytes,0x23456789,1,0,0,0,0,0,0};f.peer.reply({Peer::packet(Buffers,0,2,5,v),Peer::packet(0x03000162,0,2,1,{2})});break;}
     case 15:f.peer.output(0x123456789ull,2,0x10000000);break; // unsolicited LAST
   }
-  CHECK(f.tx.pump()!=0&&f.tx.r.error!=0&&f.peer.dma.arena==f.peer.arena.data());
+  // A message for no open session is dropped (iris_hfi_gen2_response.c:931-933); it is no error of this one.
+  if(kind==4)CHECK(f.tx.pump()==0&&!f.tx.r.error&&f.peer.router.dropped==1);
+  else CHECK(f.tx.pump()!=0&&f.tx.r.error!=0&&f.peer.dma.arena==f.peer.arena.data());
   f.tx.shutdown();CHECK(f.peer.stops==2&&f.peer.closes==1);
 }
 static void staleRetiredTests() {
@@ -588,7 +589,7 @@ static void firstTimeoutObservationTests() {
     StalledPeer p;Layout l;CHECK(l.init());p.autoEbd=false;
     p.ids.header=3;p.ids.packet=10;
     p.mem.st(hfi::qhdr(0)+hfi::kQRead,113);p.mem.st(hfi::qhdr(0)+hfi::kQWrite,113);
-    SelfTest<StalledPeer> t(p,l);TimeoutWitness witness;diagnostic::History history;
+    l.cpu=p.arena.data();SelfTest<StalledPeer> t(p,l);TimeoutWitness witness;diagnostic::History history;
     t.streaming=true;t.checkGolden=false;t.expectedPoc=t.psc.poc=0;t.expectedProfile=t.psc.profile=2;t.expectedLevel=t.psc.level=4;
     if(hooked){t.timeoutObserver=TimeoutWitness::capture;t.observerContext=&witness;t.history=&history;}
     CHECK(t.nativeInput(0x56360002,kAccessUnit,sizeof kAccessUnit,1));

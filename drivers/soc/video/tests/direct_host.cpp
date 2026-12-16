@@ -282,8 +282,8 @@ struct MiniHw {
   }
   bool dmaAlloc(Dma &) { return false; }
   void dmaFree(Dma &) {}
-  bool dmaAllocArena(Dma &, uint32_t) { return false; }
-  void dmaFreeArena(Dma &) {}
+  bool dmaAllocArena(const Dma &, Arena &, uint32_t) { return false; }
+  void dmaFreeArena(Arena &) {}
   void *lockSmmu() { return this; }
   void unlockSmmu(void *) {}
 };
@@ -318,8 +318,11 @@ static void smmuAndLifecycleTests()
 
   constexpr unsigned kPages = 8;
   constexpr uint32_t kBufBytes = kPages * 4096u;
-  CHECK(b.configureExternalBuffers(kBufBytes, vsmmu::kZeroCopyBase, 3u * kBufBytes));
-  CHECK(b.extSlots.window.count == 3u);
+  Lease lease;
+  lease.demand.mbpf = 1;
+  CHECK(b.admit(lease) == kOk);
+  CHECK(b.configureExternalBuffers(lease, kBufBytes, 3));
+  CHECK(lease.extSlots.window.count == 3u);
 
   uint64_t pagesA[kPages], pagesB[kPages], pagesC[kPages], pagesD[kPages];
   for (unsigned i = 0; i < kPages; ++i) {
@@ -346,15 +349,15 @@ static void smmuAndLifecycleTests()
   uint32_t outIova = 0;
   int outSlot = -1;
   bool owned = false;
-  CHECK(b.importExternalBuffer(&badMd, 0, kBufBytes, badAlign, kPages, &pins[4], &outIova, &outSlot,
+  CHECK(b.importExternalBuffer(lease, &badMd, 0, kBufBytes, badAlign, kPages, &pins[4], &outIova, &outSlot,
                                releaseCheck, &owned) == kErrArgument);
-  CHECK(!owned && !b.quarantineReason && hw.bankSyncs == 0 && b.extSlots.activeCount() == 0);
+  CHECK(!owned && !b.quarantineReason && hw.bankSyncs == 0 && lease.extSlots.activeCount() == 0);
   CHECK(vsmmu::walk(b.tables, vsmmu::kZeroCopyBase) == 0);
 
   uint64_t badRange[kPages];
   std::memcpy(badRange, pagesA, sizeof pagesA);
   badRange[5] = 0x80000000ull; // below dramBase() (kDramBase = 0x880000000)
-  CHECK(b.importExternalBuffer(&badMd, 0, kBufBytes, badRange, kPages, &pins[4], &outIova, &outSlot,
+  CHECK(b.importExternalBuffer(lease, &badMd, 0, kBufBytes, badRange, kPages, &pins[4], &outIova, &outSlot,
                                releaseCheck, &owned) == kErrArgument);
   CHECK(!owned && !b.quarantineReason && hw.bankSyncs == 0);
 
@@ -362,42 +365,42 @@ static void smmuAndLifecycleTests()
   int mdA = 10, mdB = 20, mdC = 30, mdD = 40;
   uint32_t ioA = 0, ioB = 0, ioC = 0, ioD = 0;
   int slA = -1, slB = -1, slC = -1, slD = -1;
-  CHECK(b.importExternalBuffer(&mdA, 0, kBufBytes, pagesA, kPages, &pins[0], &ioA, &slA, releaseCheck, &owned) == kOk);
+  CHECK(b.importExternalBuffer(lease, &mdA, 0, kBufBytes, pagesA, kPages, &pins[0], &ioA, &slA, releaseCheck, &owned) == kOk);
   CHECK(owned && slA == 0 && ioA == vsmmu::kZeroCopyBase && hw.globalSyncs == 0 && hw.bankSyncs == 1);
   for (unsigned i = 0; i < kPages; ++i)
     CHECK(vsmmu::walk(b.tables, ioA + 4096u * i + 123u) == pagesA[i] + 123u);
 
   // 3. Slot hit while inFlight -> returns 1 (busy); once released -> returns 0 with 0 TLB syncs.
-  CHECK(b.tryExternalBufferHit(&mdA, 0, kBufBytes, &outIova, &outSlot) == 1);
-  CHECK(b.releaseExternalBufferInFlight(slA));
+  CHECK(b.tryExternalBufferHit(lease, &mdA, 0, kBufBytes, &outIova, &outSlot) == 1);
+  CHECK(b.releaseExternalBufferInFlight(lease, slA));
   const unsigned syncsBeforeHit = hw.bankSyncs;
-  CHECK(b.tryExternalBufferHit(&mdA, 0, kBufBytes, &outIova, &outSlot) == kOk);
-  CHECK(outIova == ioA && outSlot == slA && b.extSlots.hits == 1 && hw.bankSyncs == syncsBeforeHit);
+  CHECK(b.tryExternalBufferHit(lease, &mdA, 0, kBufBytes, &outIova, &outSlot) == kOk);
+  CHECK(outIova == ioA && outSlot == slA && lease.extSlots.hits == 1 && hw.bankSyncs == syncsBeforeHit);
 
   // Fill slots 1 and 2; while all 3 are inFlight, bind 4th -> kErrNoMemory ("slots-full").
-  CHECK(b.importExternalBuffer(&mdB, 0, kBufBytes, pagesB, kPages, &pins[1], &ioB, &slB, releaseCheck, &owned) == kOk);
-  CHECK(b.importExternalBuffer(&mdC, 0, kBufBytes, pagesC, kPages, &pins[2], &ioC, &slC, releaseCheck, &owned) == kOk);
-  CHECK(b.importExternalBuffer(&mdD, 0, kBufBytes, pagesD, kPages, &pins[3], &ioD, &slD, releaseCheck, &owned) == kErrNoMemory);
+  CHECK(b.importExternalBuffer(lease, &mdB, 0, kBufBytes, pagesB, kPages, &pins[1], &ioB, &slB, releaseCheck, &owned) == kOk);
+  CHECK(b.importExternalBuffer(lease, &mdC, 0, kBufBytes, pagesC, kPages, &pins[2], &ioC, &slC, releaseCheck, &owned) == kOk);
+  CHECK(b.importExternalBuffer(lease, &mdD, 0, kBufBytes, pagesD, kPages, &pins[3], &ioD, &slD, releaseCheck, &owned) == kErrNoMemory);
   CHECK(!owned && !pins[0].released && !pins[1].released && !pins[2].released);
 
   // 4. Release slot 0 -> LRU evicts slot 0 strictly: unmap -> barrier -> per-bank tlbSync -> releaseHandle.
-  CHECK(b.releaseExternalBufferInFlight(slA));
+  CHECK(b.releaseExternalBufferInFlight(lease, slA));
   inspectIova = ioA;
   const unsigned syncsPreEvict = hw.bankSyncs;
-  CHECK(b.importExternalBuffer(&mdD, 0, kBufBytes, pagesD, kPages, &pins[3], &ioD, &slD, releaseCheck, &owned) == kOk);
-  CHECK(owned && slD == slA && ioD == ioA && b.extSlots.evictions == 1);
+  CHECK(b.importExternalBuffer(lease, &mdD, 0, kBufBytes, pagesD, kPages, &pins[3], &ioD, &slD, releaseCheck, &owned) == kOk);
+  CHECK(owned && slD == slA && ioD == ioA && lease.extSlots.evictions == 1);
   CHECK(pins[0].released && pins[0].walkAtRelease == 0 && pins[0].syncsAtRelease == syncsPreEvict + 1);
   CHECK(hw.bankSyncs == syncsPreEvict + 2 && hw.globalSyncs == 0);
   for (unsigned i = 0; i < kPages; ++i) CHECK(vsmmu::walk(b.tables, ioD + 4096u * i) == pagesD[i]);
 
   // 5. TLB sync timeout during unbindAllExternalBuffers quarantines core and keeps handles pinned.
   hw.tlbStuck = true;
-  CHECK(b.unbindAllExternalBuffers(releaseCheck, true) == kErrSmmu);
-  CHECK(b.quarantineReason == kErrSmmu && b.extSlots.tlbFailures == 1 && b.extSlots.leaked == 3);
+  CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kErrSmmu);
+  CHECK(b.quarantineReason == kErrSmmu && lease.extSlots.tlbFailures == 1 && lease.extSlots.leaked == 3);
   CHECK(!pins[1].released && !pins[2].released && !pins[3].released);
 
   // Subsequent import under quarantine returns kErrSmmu without unbinding pinned handles.
-  CHECK(b.importExternalBuffer(&badMd, 0, kBufBytes, pagesA, kPages, &pins[4], &outIova, &outSlot,
+  CHECK(b.importExternalBuffer(lease, &badMd, 0, kBufBytes, pagesA, kPages, &pins[4], &outIova, &outSlot,
                                releaseCheck, &owned) == kErrSmmu);
   CHECK(!owned && !pins[4].released);
 
@@ -405,34 +408,35 @@ static void smmuAndLifecycleTests()
   hw.tlbStuck = false;
   b.quarantineReason = kOk;
   inspectIova = ioB;
-  CHECK(b.unbindAllExternalBuffers(releaseCheck, true) == kOk);
+  CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk);
   CHECK(pins[1].released && pins[2].released && pins[3].released && pins[1].walkAtRelease == 0);
-  CHECK(b.extSlots.activeCount() == 0 && b.extSlots.restored == 4 && hw.globalSyncs == 0);
+  CHECK(lease.extSlots.activeCount() == 0 && lease.extSlots.restored == 4 && hw.globalSyncs == 0);
   for (unsigned s = 0; s < 3; ++s) {
     const uint32_t sIova = vsmmu::kZeroCopyBase + s * kBufBytes;
     for (unsigned p = 0; p < kPages; ++p) CHECK(vsmmu::walk(b.tables, sIova + 4096u * p) == 0);
   }
 
   // 6. Install-time TLB sync failure quarantines core and keeps the newly mapped handle owned/pinned.
-  b.configureExternalBuffers(kBufBytes, vsmmu::kZeroCopyBase, 2u * kBufBytes);
+  b.configureExternalBuffers(lease, kBufBytes, 3);
   PinHandle qPin;
+  const auto tlbFailures = lease.extSlots.tlbFailures;
   hw.tlbStuck = true;
-  CHECK(b.importExternalBuffer(&mdA, 0, kBufBytes, pagesA, kPages, &qPin, &outIova, &outSlot,
+  CHECK(b.importExternalBuffer(lease, &mdA, 0, kBufBytes, pagesA, kPages, &qPin, &outIova, &outSlot,
                                releaseCheck, &owned) == kErrSmmu);
-  CHECK(owned && b.quarantineReason == kErrSmmu && b.extSlots.tlbFailures == 1 && !qPin.released);
+  CHECK(owned && b.quarantineReason == kErrSmmu && lease.extSlots.tlbFailures == tlbFailures + 1 && !qPin.released);
   hw.tlbStuck = false;
   b.quarantineReason = kOk;
-  CHECK(b.unbindAllExternalBuffers(releaseCheck, true) == kOk);
+  CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk);
   CHECK(qPin.released);
 
   // 7. Sleep/wake L1[1] guards: suspendResident refuses inFlight, quarantines on stuck TLB, and resumeResident rejects stale active slots.
   b.fst.loaded = true;
-  b.configureExternalBuffers(kBufBytes, vsmmu::kZeroCopyBase, 2u * kBufBytes);
+  b.configureExternalBuffers(lease, kBufBytes, 3);
   PinHandle sPin;
-  CHECK(b.importExternalBuffer(&mdA, 0, kBufBytes, pagesA, kPages, &sPin, &outIova, &outSlot,
+  CHECK(b.importExternalBuffer(lease, &mdA, 0, kBufBytes, pagesA, kPages, &sPin, &outIova, &outSlot,
                                releaseCheck, &owned) == kOk);
   CHECK(b.suspendResident(releaseCheck) == kErrPc && !b.residentCollapsed && !sPin.released);
-  CHECK(b.releaseExternalBufferInFlight(outSlot));
+  CHECK(b.releaseExternalBufferInFlight(lease, outSlot));
   hw.tlbStuck = true;
   CHECK(b.suspendResident(releaseCheck) == kErrSmmu && b.quarantineReason == kErrSmmu && !b.residentCollapsed && !sPin.released);
   hw.tlbStuck = false;
@@ -441,7 +445,7 @@ static void smmuAndLifecycleTests()
   CHECK(b.resumeResident() == kErrSmmu && b.quarantineReason == kErrSmmu);
   b.residentCollapsed = false;
   b.quarantineReason = kOk;
-  CHECK(b.unbindAllExternalBuffers(releaseCheck, true) == kOk && sPin.released);
+  CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk && sPin.released);
 }
 
 int main()

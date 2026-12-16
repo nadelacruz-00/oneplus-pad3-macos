@@ -103,6 +103,17 @@ paths = ["drivers/board/erhai/backlight/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "erhai-pen-charger"
+paths = ["drivers/board/erhai/pen-charger/", "drivers/soc/power/PenLink.h", "drivers/common/tlmm/Sm8750TimedI2c.h", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/board/erhai/pen-charger/compile.py --header boards/erhai/board.toml "$OUT/ErhaiPenChargerBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -Idrivers/board/erhai/pen-charger -Idrivers/soc/power -Idrivers/common/tlmm \
+  drivers/board/erhai/pen-charger/tests/pen_charger.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "ramblock-data-unmap"
 paths = ["drivers/common/ramblock/", "drivers/soc/ufs/RootUnmap.h"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/ramblock/tests/data-unmap.cpp -o $OUT/t && $OUT/t"
@@ -112,7 +123,7 @@ name = "platform-keystore"
 paths = ["drivers/common/platform/"]
 run = '''
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/host/libkern/c++" "$OUT/host/libkern/crypto" "$OUT/host/mach" "$OUT/host/sys"
-for h in IOKit/IODeviceTreeSupport.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMemoryDescriptor.h IOKit/IOService.h IOKit/IOUserClient.h kern/clock.h kern/thread_call.h libkern/c++/OSBoolean.h libkern/c++/OSData.h libkern/copyio.h libkern/crypto/sha2.h mach/mach_time.h sys/codesign.h sys/dirent.h sys/fcntl.h sys/kauth.h sys/uio.h sys/vnode.h; do
+for h in IOKit/IODeviceTreeSupport.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMemoryDescriptor.h IOKit/IOService.h IOKit/IOUserClient.h kern/clock.h kern/thread_call.h libkern/c++/OSBoolean.h libkern/c++/OSData.h libkern/copyio.h libkern/crypto/sha2.h mach/mach_time.h sys/codesign.h sys/dirent.h sys/fcntl.h sys/kauth.h sys/random.h sys/uio.h sys/vnode.h; do
   echo '#include "KeyStoreHostFixture.h"' > "$OUT/host/$h"
 done
 c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/platform/tests drivers/common/platform/tests/keystore.cpp -lcrypto -o "$OUT/t"
@@ -206,10 +217,15 @@ for test in drivers/soc/wifi/tests/datapath.cpp drivers/soc/wifi/tests/he.cpp \
             "$wifi/tests/wmi_host.cpp" "$wifi/tests/phy_host.cpp" \
             "$wifi/tests/assoc_host.cpp" "$wifi/tests/sta_host.cpp" \
             "$wifi/tests/ba_host.cpp" "$wifi/tests/apple80211_host.cpp" \
-            "$wifi/tests/user_control_host.cpp"; do
-  c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$wifi" "$test" -o "$OUT/t"
+            "$wifi/tests/pmf_sae_host.cpp" "$wifi/tests/profile_host.cpp" \
+            "$wifi/tests/user_control_host.cpp" "$wifi/tests/awdl_radio_host.cpp" \
+            "$wifi/tests/awdl_bridge_host.cpp"; do
+  c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$wifi" -Idrivers/soc/wifi/include "$test" -o "$OUT/t"
   "$OUT/t"
 done
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$wifi" -c "$wifi/WifiQrtr.c" -o "$OUT/WifiQrtr.o"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$wifi" "$wifi/tests/qmi_host.cpp" "$OUT/WifiQrtr.o" -o "$OUT/qmi_host"
+"$OUT/qmi_host"
 '''
 
 [[test]]
@@ -218,11 +234,34 @@ paths = ["drivers/soc/wifi/Sm8750WifiEthernet.json", "tests/collection/test_wifi
 run = "python3 -m unittest discover -s tests/collection -p test_wifi_en0.py"
 
 [[test]]
+name = "wifi-supplicant-sae"
+paths = ["userland/wifi-services/sm8750-wifi-supplicant/"]
+run = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c -o $OUT/sae_host && $OUT/sae_host"
+
+[[test]]
+name = "wifi-awdl-abi"
+paths = ["drivers/soc/wifi/abi/", "drivers/soc/wifi/tooling/"]
+run = "python3 drivers/soc/wifi/tooling/awdl-abi.py self-test"
+
+[[test]]
+name = "wifi-airlink"
+paths = ["drivers/soc/wifi/Sm8750AirLink/", "drivers/soc/wifi/Sm8750AirLink.json", "drivers/soc/wifi/include/"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/wifi/Sm8750AirLink -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750AirLink/tests/airlink_state_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "camera"
 paths = ["drivers/soc/camera/", "drivers/common/rpmh/CmdDb.h", "boards/erhai/board.toml"]
 run = '''
 make -s -C drivers/soc/camera test OUT="$OUT" CXX="c++ -fsanitize=address,undefined -fno-sanitize-recover=all"
 '''
+
+[[test]]
+name = "camera-extension-isp"
+paths = ["userland/camera-extension/", "drivers/soc/camera/CameraIsp.h"]
+run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -Idrivers/soc/camera -Iuserland/camera-extension userland/camera-extension/tests/isp_host.c -lm -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "audio-data-source"
@@ -497,6 +536,27 @@ c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=
 '''
 
 [[test]]
+name = "gpu-client-windows"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoMemory.h",
+  "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.h",
+  "drivers/soc/gpu/tests/client-windows.cpp",
+]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -I"$a" -Idrivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K -Idrivers/common/include \
+  drivers/soc/gpu/tests/client-windows.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "gpu-error-contract"
 paths = ["drivers/soc/gpu/"]
 run = '''
@@ -550,6 +610,11 @@ paths = ["drivers/soc/power/", "drivers/common/privilege/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/common/privilege/tests/host drivers/soc/power/tests/controls.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-smc"
+paths = ["drivers/soc/power/SmcChargeLimit.h", "drivers/soc/power/ChargeModel.h", "drivers/soc/power/tests/smc.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/smc.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "power-reserve"
 paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/tests/reserve.cpp"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp -o $OUT/t && $OUT/t"
@@ -558,6 +623,11 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 name = "power-telemetry"
 paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/PowerSourceMap.h", "drivers/soc/power/tests/telemetry.cpp"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/telemetry.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "power-source"
+paths = ["drivers/soc/power/PowerSource.cpp", "drivers/soc/power/PowerSource.h", "drivers/soc/power/PowerSourceMap.h", "drivers/soc/power/PowerValues.h", "drivers/soc/power/BatteryWire.h", "drivers/soc/power/Sm8750Power/ChargeContract.h", "drivers/soc/power/protocol/", "drivers/soc/power/tests/power-source/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/tests/power-source -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/power-source/power_source.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "power-seam"
@@ -610,9 +680,14 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
-name = "pump-i2c"
-paths = ["drivers/soc/power/pump/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump drivers/soc/power/pump/tests/i2c.cpp -o $OUT/t && $OUT/t"
+name = "power-pen-link"
+paths = ["drivers/soc/power/PenLink.h", "drivers/soc/power/ErhaiPower.cpp", "drivers/soc/power/tests/pen_link.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/pen_link.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "tlmm-timed-i2c"
+paths = ["drivers/common/tlmm/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/tlmm drivers/common/tlmm/tests/timed-i2c.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "pump-session"
@@ -784,6 +859,11 @@ paths = ["userland/thermald/"]
 run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/thermald userland/thermald/tests/thermal_notify_map.c -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "menubar-localization"
+paths = ["userland/menubar/"]
+run = "python3 userland/menubar/tests/localization_test.py"
+
+[[test]]
 name = "menubar-version"
 paths = ["userland/menubar/ErhaiVersion.h", "userland/menubar/tests/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/version_test.c -o $OUT/t && $OUT/t"
@@ -792,6 +872,11 @@ run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 name = "menubar-format"
 paths = ["userland/menubar/StatusFormat.h", "userland/menubar/tests/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/format_test.c -lm -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "video-service-info"
+paths = ["userland/video-service/", "drivers/soc/video/", "boards/erhai/board.toml", "pins/vendor-firmware.lock.toml"]
+run = "python3 userland/video-service/tests/test_info.py"
 
 [[test]]
 name = "usb-shell-relay"
@@ -814,6 +899,11 @@ run = "python3 tests/image/test_root_inputs.py"
 name = "image-seed-settings"
 paths = ["tests/image/test_seed_settings.py", "image/"]
 run = "python3 tests/image/test_seed_settings.py"
+
+[[test]]
+name = "image-project-links"
+paths = ["tests/image/test_project_links.py", "image/project-links.sh"]
+run = "python3 tests/image/test_project_links.py"
 
 [[test]]
 name = "image-persist-name"
@@ -966,6 +1056,17 @@ paths = ["drivers/soc/gpu/DisplayHold.h", "drivers/soc/gpu/tests/display-hold.cp
 run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu drivers/soc/gpu/tests/display-hold.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "bench-imported-tools"
+paths = ["userland/bench/snapdragon-hackintosh/", "userland/bench/build.py"]
+run = '''
+cc -O3 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+  userland/bench/snapdragon-hackintosh/tools/perf-suite/cpu_mem_bw.c -o "$OUT/mem-bw"
+"$OUT/mem-bw" --mb=4 --iters=1 --reps=1 --threads=1,2 | grep -q 'Triad  ( 2T): best'
+python3 -c 'import json, sys; json.dump({"kind": "raf", "label": "t", "workload": "scroll", "intervals_ms": [8.333] * 119 + [25.0]}, open(sys.argv[1], "w"))' "$OUT/raf.json"
+python3 -I userland/bench/snapdragon-hackintosh/tools/frame-pacing/report.py "$OUT/raf.json" | grep -q '120 intervals, avg 118.0 FPS'
+'''
+
+[[test]]
 name = "bench-frame-trace"
 paths = ["userland/bench/", "drivers/soc/frametrace/"]
 run = '''
@@ -1083,6 +1184,21 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-sched-clutch-interactivity"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c.patch",
+  "tests/kernel/test_sched_clutch_interactivity.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/kern/sched_clutch_interactivity.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/kern" tests/kernel/test_sched_clutch_interactivity.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-cpuidle-level"
 paths = [
   "kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch",
@@ -1178,6 +1294,23 @@ paths = ["userland/metal/macOS-DroidVM/", "tests/metal/test_cache_dir.cpp"]
 run = '''
 ! grep -q 'access(.*W_OK' userland/metal/macOS-DroidVM/overlay/metal/* || exit 1
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/macOS-DroidVM/overlay/metal tests/metal/test_cache_dir.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-plugin-environment"
+paths = [
+  "userland/metal/macOS-DroidVM/",
+  "userland/metal/NativeMetal/",
+  "tests/metal/plugin_environment.py",
+]
+run = "PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/plugin_environment.py"
+
+[[test]]
+name = "metal-shader-disk-cache-dir"
+paths = ["userland/metal/NativeMetal/SharedShaderCache.h", "tests/metal/test_shader_disk_cache_dir.cpp"]
+run = '''
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_shader_disk_cache_dir.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1294,6 +1427,45 @@ paths = [
 ]
 needs = ["MESA_SOURCE"]
 run = "python3 tests/turnip/run_builtin_variant_test.py"
+
+[[test]]
+name = "turnip-bo-cache-slot-budget"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.h",
+  "userland/turnip/patches/0039-turnip-darwin-bo-cache-panel-budget.patch",
+  "tests/turnip/test_bo_cache_slot_budget.cpp",
+]
+run = '''
+python3 - <<'PY' > "$OUT/bo_cache_default.inc"
+from pathlib import Path
+lines = []
+in_fn = False
+for raw in Path("userland/turnip/patches/0039-turnip-darwin-bo-cache-panel-budget.patch").read_text().splitlines():
+    if raw.startswith(("---", "+++", "@@", "-")):
+        continue
+    text = raw[1:] if raw.startswith(("+", " ")) else raw
+    if text == "static uint64_t":
+        in_fn = True
+        lines = [text]
+        continue
+    if in_fn:
+        lines.append(text)
+        if text == "}":
+            break
+assert lines and "darwin_cache_default_mb" in "\n".join(lines)
+print("\n".join(lines))
+PY
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -isystem "$OUT/host" -isystem "$a/tests" -I"$a" -Idrivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K -Idrivers/common/include \
+  tests/turnip/test_bo_cache_slot_budget.cpp -o "$OUT/t"
+"$OUT/t"
+'''
 
 [[test]]
 name = "turnip-error-contract"
@@ -1505,7 +1677,7 @@ c++ -std=c++17 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-reco
   -I"$OUT/enc_stubs" -Idrivers/soc/video/tests -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
   drivers/soc/video/tests/vt_surface_host.cpp -o "$OUT/vt_surface_host"
 "$OUT/vt_surface_host"
-for t in direct_host vt_contract_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host video_host vt_host; do
+for t in direct_host vt_contract_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host video_host vt_host load_host; do
   extra=""
   case "$t" in
     session_host|stream_host) extra="-lcrypto" ;;
@@ -1681,6 +1853,21 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-stuck-cpu"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-print-what-a-CPU-that-stops-taking-interrupts-was-doin.patch",
+  "tests/kernel/test_stuck_policy.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_stuck_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-print-what-a-CPU-that-stops-taking-interrupts-was-doin.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_stuck_policy.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-reset-cause"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-record-how-the-last-session-ended-in-a-PMIC-SDAM-byte.patch",
@@ -1739,6 +1926,39 @@ ERHAI_MIGRATE_TESTDIR="$OUT" sh tools/opd2415/ubuntu-migrate/tests/run-tests.sh
 '''
 
 [[test]]
+name = "kernel-userspace-abi"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/work_interval-serve-instance-start-update-finish.patch",
+  "kernel/patches/xnu-12377.121.6/local/persona-serve-pidinfo-by-audit-token.patch",
+  "tests/kernel/test_userspace_abi.c",
+]
+run = '''
+sed -n -e '/^+#define WORK_INTERVAL_OPERATION_\(START\|UPDATE\|FINISH\) /s/^+//p' \
+  -e '/^+struct work_interval_instance_params {/,/^+};/s/^+//p' \
+  kernel/patches/xnu-12377.121.6/local/work_interval-serve-instance-start-update-finish.patch > "$OUT/abi.h"
+sed -n '/^+#define PERSONA_OP_PIDINFO_AUDIT_TOKEN /s/^+//p' \
+  kernel/patches/xnu-12377.121.6/local/persona-serve-pidinfo-by-audit-token.patch >> "$OUT/abi.h"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/kernel/test_userspace_abi.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "kernel-vm-compressor-kva"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch",
+  "tests/kernel/test_vm_compressor_kva.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/vm/vm_compressor_kva_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/vm" tests/kernel/test_vm_compressor_kva.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "turnip-cs-reset"
 paths = ["userland/turnip/patches/", "tests/turnip/test_cs_reset.cpp"]
 needs = ["MESA_SOURCE"]
@@ -1770,6 +1990,22 @@ for p in userland/turnip/patches/00*.patch; do
   patch --batch --forward -s -p1 -d "$OUT/mesa" -i "$PWD/$p" || exit 1
 done
 PYTHONDONTWRITEBYTECODE=1 python3 tests/turnip/test_autotune_mode.py "$OUT/mesa/src/freedreno/vulkan"
+'''
+
+[[test]]
+name = "turnip-disk-cache-process-dir"
+paths = ["userland/turnip/patches/", "tests/turnip/disk_cache_process_dir.py", "tests/turnip/test_disk_cache_process_dir.c"]
+needs = ["MESA_SOURCE"]
+run = '''
+mkdir "$OUT/mesa"
+git -C "$MESA_SOURCE" archive 6faf5977d56fb4d7b859a6047590e30b2573f811 | tar -x -C "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  patch --batch --forward -s -p1 -d "$OUT/mesa" -i "$PWD/$p" || exit 1
+done
+PYTHONDONTWRITEBYTECODE=1 python3 tests/turnip/disk_cache_process_dir.py "$OUT/mesa" > "$OUT/disk_cache_process_dir.inc"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem "$OUT" \
+  tests/turnip/test_disk_cache_process_dir.c -o "$OUT/t"
+"$OUT/t"
 '''
 
 [[test]]
@@ -1853,6 +2089,32 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "turnip-va-segregation"
+paths = [
+  "userland/turnip/patches/0055-turnip-darwin-va-segregate-small-bos.patch",
+  "userland/turnip/patches/0056-turnip-darwin-va-no-32b-rollover.patch",
+  "tests/turnip/test_va_segregation.cpp",
+]
+run = '''
+git init -q "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  if grep -q 'src/freedreno/vulkan/tu_knl_darwin\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin.cc "$PWD/$p"
+  fi
+done
+python3 - "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" > "$OUT/tu_va_slice.inc" <<'PY'
+import sys
+src = open(sys.argv[1]).read()
+start = src.index("static int\ndarwin_va_cmp_address(")
+end = src.index("\nstatic void\ndarwin_free_iova(", start)
+print(src[start:end])
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/turnip/test_va_segregation.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-armcpu-spi-counts"
 paths = [
   "kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch",
@@ -1879,6 +2141,17 @@ unset SHENG_DIAG TEST_RENDER_SERVER TEST_DUMP_ARMED NATIVE_METAL_DUMP_CB
 SHENG_DIAG=1 NATIVE_METAL_DUMP_CB=5:2 "$OUT/t"
 SHENG_DIAG=1 TEST_RENDER_SERVER=1 TEST_DUMP_ARMED=1 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-protocol-coverage"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "tests/metal/protocol_coverage.py",
+  "tests/metal/protocol-coverage-allowlist.txt",
+  "pins/kernel-build.lock.toml",
+]
+needs = ["BUILD"]
+run = 'PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/protocol_coverage.py "$BUILD"'
 
 [[test]]
 name = "metal-device-query-abi"
@@ -2017,3 +2290,67 @@ HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --t
 name = "opd2415-keep-earlier-layout"
 paths = ["tools/installer/layout.py", "boards/erhai/board.toml", "tests/installer/test_opd2415_keep.py"]
 run = "python3 tests/installer/test_opd2415_keep.py"
+
+[[test]]
+name = "metal-ycbcr-in-place-patch"
+paths = [
+  "userland/metal/patches/ycbcr-in-place-codes-and-read.patch",
+  "userland/metal/patches/series",
+  "tests/metal/host_tile_store_bounds.py",
+  "tests/metal/ycbcr_in_place_patch.py",
+  "tests/metal/test_ycbcr_in_place_patch.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/ycbcr_in_place_patch.py \
+  userland/metal/patches/ycbcr-in-place-codes-and-read.patch > "$OUT/ycbcr_in_place_patch.rs"
+YCBCR_IN_PLACE_PATCH="$OUT/ycbcr_in_place_patch.rs" rustc --edition 2021 -D warnings --test \
+  tests/metal/test_ycbcr_in_place_patch.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-ycbcr-in-place-frontend"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "tests/metal/submit_frontend.py",
+  "tests/metal/ycbcr_in_place_frontend.py",
+  "tests/metal/test_ycbcr_in_place_frontend.cpp",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/ycbcr_in_place_frontend.py "$OUT"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" tests/metal/test_ycbcr_in_place_frontend.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-memory-reclaim"
+paths = [
+  "userland/metal/patches/reclaim-preallocated-and-ahead-blocks.patch",
+  "userland/metal/patches/series",
+  "tests/metal/memory_reclaim.py",
+  "tests/metal/test_memory_reclaim.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/memory_reclaim.py \
+  userland/metal/patches/reclaim-preallocated-and-ahead-blocks.patch > "$OUT/memory_reclaim.rs"
+MEMORY_RECLAIM_HELPERS="$OUT/memory_reclaim.rs" rustc --edition 2021 -D warnings --test \
+  tests/metal/test_memory_reclaim.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-oom-relief-retry"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "userland/metal/NativeMetal/bridge/NativeMetalPurge.rs",
+  "tests/metal/oom_relief_retry.py",
+  "tests/metal/test_oom_relief_retry.cpp",
+  "tests/metal/test_oom_relief_bridge.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/oom_relief_retry.py "$OUT"
+'''

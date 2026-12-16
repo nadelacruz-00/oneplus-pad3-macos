@@ -8,6 +8,8 @@ SM8750 Oryon cores implement ARMv8.3 FEAT_CCIDX, where CCSIDR_EL1 uses
 32-bit layout. Gate decoding on ID_AA64MMFR2_EL1.CCIDX [23:20] so L1/L2
 sizes, c_bulksize_op, and vm_cache_geometry_colors reflect real hardware.
 
+Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0031-x1e-ccidx-cache-geometry.patch
+
 diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
 --- a/osfmk/arm/cpuid.c
 +++ b/osfmk/arm/cpuid.c

@@ -51,12 +51,6 @@ struct HalfTarget {
     return active == o.active && addr == o.addr && stride == o.stride &&
            srcX == o.srcX && srcY == o.srcY && outX == o.outX && outY == o.outY && w == o.w && h == o.h;
   }
-  bool sameExceptOutXy(const HalfTarget &o) const
-  {
-    if (!active && !o.active) return true;
-    return active == o.active && addr == o.addr && stride == o.stride &&
-           srcX == o.srcX && srcY == o.srcY && w == o.w && h == o.h;
-  }
   uint32_t srcSize() const { return (uint32_t(h) << 16) | w; }
   uint32_t srcXy() const { return (uint32_t(srcY) << 16) | srcX; }
   uint32_t outSize() const { return (uint32_t(h) << 16) | w; }
@@ -67,12 +61,7 @@ struct Target {
   HalfTarget half[2]{};
   bool dirtyPixels = false;  // force pipe flush even when geometry/addr match (in-place glyph redraw)
   bool visible() const { return half[0].active || half[1].active; }
-  bool singleHalf() const { return half[0].active != half[1].active; }
   bool sameGeometry(const Target &o) const { return half[0] == o.half[0] && half[1] == o.half[1]; }
-  bool pureMoveFrom(const Target &o) const
-  {
-    return visible() && half[0].sameExceptOutXy(o.half[0]) && half[1].sameExceptOutXy(o.half[1]);
-  }
 };
 
 // Verify CTL0 drives 4-LM dual-split (LM0+LM1 on INTF1, LM2+LM3 on INTF2) with idle DMA4/DMA5 and free stage 6.

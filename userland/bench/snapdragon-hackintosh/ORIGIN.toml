@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The upstream of this tree: the import commit holds these upstream paths unchanged at this commit;
+# tools/upstream-diff compares and merges later commits. Each file's SPDX line gives its licence;
+# cpu_mem_bw.c has none and is under the upstream LICENSE (MIT).
+url = "https://github.com/sqlsec/Snapdragon-Hackintosh"
+commit = "3563c007c6de461a9c6899f8e0ffe091dbd8e971"
+license = "MIT AND BSD-2-Clause-Patent"
+paths = [
+    "LICENSE",
+    "tools/frame-pacing/auto_safari_drag.m",
+    "tools/frame-pacing/frame-pacing.html",
+    "tools/frame-pacing/native_window_drag.m",
+    "tools/frame-pacing/receive.py",
+    "tools/frame-pacing/report.py",
+    "tools/perf-suite/cpu_mem_bw.c",
+    "tools/perf-suite/gpu_microbench.mm",
+    "tools/perf-suite/real_mouse_drag.m",
+    "tools/stage4-native-metal/probes/pixel_regression.m",
+]

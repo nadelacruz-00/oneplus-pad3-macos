@@ -261,12 +261,50 @@ static void test_rt_iflist2_heterogeneous_records(void) {
     assert(!erhai_rtmsg_next(bad_trunc, sizeof(bad_trunc), &bad_off, &view));
 }
 
+static void test_bar_layer_commit_plan(void) {
+    ErhaiBarLayerState st;
+    memset(&st, 0, sizeof(st));
+
+    /* Invalid dimensions/scale on initial commit must not poison state. */
+    assert(!erhai_bar_should_render(&st, false, false, 0.0));
+    assert(!erhai_bar_should_render(&st, false, false, NAN));
+    assert(!erhai_bar_commit_needs_resize(&st, NAN, 2.0));
+    assert(!erhai_bar_commit_needs_resize(&st, 0.0, 2.0));
+    assert(!erhai_bar_commit_needs_resize(&st, 172.0, 0.5));
+    assert(!st.committed);
+
+    /* Initial valid commit resizes statusItem.length once. */
+    assert(erhai_bar_should_render(&st, true, true, 2.0));
+    assert(erhai_bar_commit_needs_resize(&st, 172.0, 2.0));
+    assert(st.committed && st.width == 172.0 && st.scale == 2.0);
+
+    /* Identical tick skips rendering completely. */
+    assert(!erhai_bar_should_render(&st, true, true, 2.0));
+
+    /* Steady-state 2s metric tick at the same integer width: re-render contents
+     * only, never resize statusItem.length. */
+    assert(erhai_bar_should_render(&st, false, true, 2.0));
+    assert(!erhai_bar_commit_needs_resize(&st, 172.0, 2.0));
+
+    /* Light/Dark appearance change or backing scale change forces re-render
+     * even with an unchanged metric signature, without resizing same width. */
+    assert(erhai_bar_should_render(&st, true, false, 2.0));
+    assert(erhai_bar_should_render(&st, true, true, 1.0));
+    assert(!erhai_bar_commit_needs_resize(&st, 172.0, 1.0));
+    assert(st.scale == 1.0);
+
+    /* Width change (e.g. Customize toggles item) requests a statusItem resize. */
+    assert(erhai_bar_commit_needs_resize(&st, 210.0, 1.0));
+    assert(st.width == 210.0);
+}
+
 int main(void) {
     test_net_rate_computation();
     test_net_rate_formatting();
     test_refresh_interval_clamping();
     test_sparkline_ring_and_helpers();
     test_rt_iflist2_heterogeneous_records();
+    test_bar_layer_commit_plan();
     puts("format_test: passed");
     return 0;
 }

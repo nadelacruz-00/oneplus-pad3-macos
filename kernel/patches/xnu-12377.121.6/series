@@ -33,7 +33,6 @@ droidvm/0031-k27-TrustCacheInterface_t-gains-queryWithLength-macO.patch
 droidvm/0032-k27-the-owner-boot-manifest-replaces-the-all-zero-bo.patch
 droidvm/0033-k27-mpo_vnode_check_lookup_preflight-gains-macOS-27-.patch
 droidvm/0034-iokit-log-print-each-distinct-external-method-call-c.patch
-droidvm/0035-k27-deny-exec-exec-of-the-listed-paths-fails-with-EP.patch
 droidvm/0036-k27-diagnostics-sample-name-takes-a-comma-list-the-f.patch
 droidvm/0037-k27-k27_amfi_page_shift-31-what-macOS-27-s-AMFI-read.patch
 droidvm/0038-k27-real-firmlinks-for-the-root-s-writable-entries-a.patch
@@ -145,8 +144,17 @@ local/makedefs-pass-assembler-with-cpp-in-SFLAGS_GEN.patch
 local/config-strip-DEVELOPMENT-sanitizer-and-debug-tracking-overhe.patch
 local/vm-scale-4-KiB-macOS-free-page-reserve-limits-to-16-KiB-pari.patch
 local/arm64-keep-shared-region-TLB-global-on-bare-metal-and-gate-i.patch
-local/vm-macos-pageout-balance.patch
 local/arm64-ccidx-cache-info.patch
 local/arm64-hotpath-cache-idle.patch
 local/arm64-pmap-remove-batch.patch
-local/host-vm-stats-count-ratelimit.patch
+local/host-vm-stats-newer-revision.patch
+local/config-adopt-macos-vm-options-and-encrypted-swap.patch
+local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch
+local/vm-scale-compressor-free-reserved-limit-4k-parity.patch
+local/arm64-user-ssbs-default.patch
+local/arm64-commpage-crypto-from-isar0.patch
+local/arm64-inner-shareable-normal-memory.patch
+local/work_interval-serve-instance-start-update-finish.patch
+local/persona-serve-pidinfo-by-audit-token.patch
+local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c.patch
+local/arm64-print-what-a-CPU-that-stops-taking-interrupts-was-doin.patch

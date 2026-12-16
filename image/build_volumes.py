@@ -107,7 +107,7 @@ def overlay(path, volume, recipe, settings, originals):
             entry.uid, entry.gid = item.get('uid', 0), item.get('gid', 0)
             entry.mode = item.get('mode', src.stat().st_mode & 0o777)
             if volume == 'Data' and str(dest) == seed.DISABLED:
-                data = seed.launchd_overrides(settings, src.read_bytes())
+                data = seed.launchd_overrides(src.read_bytes())
                 entry.size = len(data)
                 tar.addfile(entry, io.BytesIO(data))
                 has_launchd_overrides = True

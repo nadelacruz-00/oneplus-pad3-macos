@@ -2,12 +2,12 @@
 // The software I2C master against a simulated bus: open-drain lines that read high a set time after the last side
 // lets go (both are let go at time 0, as when the driver takes the pins), and a device at 0x6F that acknowledges
 // every byte of a write. Writes, back to back from the first, must succeed however slowly the lines rise. Build:
-// c++ -std=c++17 -fsanitize=address,undefined -I.. i2c.cpp
-#include "TimedI2c.h"
+// c++ -std=c++17 -fsanitize=address,undefined -I.. timed-i2c.cpp
+#include "Sm8750TimedI2c.h"
 #include <cstdio>
 #include <vector>
 
-using namespace erhaipump;
+using namespace sm8750i2c;
 
 namespace {
 

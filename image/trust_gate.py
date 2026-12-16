@@ -13,7 +13,11 @@ import uuid
 import tomllib
 
 import apfs_vm
+
 from packed_ramdisk import regions
+
+# The system disk's APFS volume roles (apfs-add-volumes.py ROLES): Apple's System volume as OS, Preboot, Data and VM.
+VOLUME_ROLES = {'OS': 0x1, 'Preboot': 0x10, 'Data': 0x40, 'VM': 0x8}
 
 
 def prepare_scanner(work):
@@ -103,7 +107,7 @@ def disk_volumes(path):
     if Path(path).stat().st_size < layout['offset'] + layout['size']:
         raise ValueError('Expected the system disk that disk.json describes')
     roles = {v['role']: v['index'] for v in layout['volumes']}
-    return [(label, roles[role], (layout['offset'], layout['size'])) for label, role in (('OS', 0x1), ('Preboot', 0x10), ('Data', 0x40))]
+    return [(label, roles[VOLUME_ROLES[label]], (layout['offset'], layout['size'])) for label in ('OS', 'Preboot', 'Data')]
 
 
 def file_sha256(path):
@@ -164,15 +168,16 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
     packed = [('Project', project_image)] if project_image else []
     root = None
     if sys.platform == 'darwin':
-        if not root_inventory:
-            raise ValueError('macOS hosts do not support the single-container system disk yet; scan it on Linux')
+        import apfs_macos
+        targets = [] if root_inventory else apfs_macos.system_targets(root_image)
         root_stamp, root_hash = stable_digest(root_image)
         binding = dict(root_stat=list(root_stamp[:4]), root_platform='darwin', root_sha256=root_hash)
         stamps = {root_image: root_stamp}
         packed_hashes = {}
-        root = json.loads(Path(root_inventory).read_text())
-        if not root_matches(root, root_image, binding=binding):
-            raise ValueError('Root image changed since the supplied inventory')
+        if root_inventory:
+            root = json.loads(Path(root_inventory).read_text())
+            if not root_matches(root, root_image, binding=binding):
+                raise ValueError('Root image changed since the supplied inventory')
     unpacked = []
     for name, source in packed:
         target = scratch / f'scan-{name.lower()}.img'
@@ -188,13 +193,16 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
             for offset, block in extents:
                 f.seek(offset); f.write(block)
         unpacked.append(target)
-    volumes = [] if root_inventory else disk_volumes(root_image)
-    labels = [name for name, _, _ in volumes] + [name for name, _ in packed]
+    if sys.platform == 'darwin':
+        targets.extend((p, name) for p, (name, _) in zip(unpacked, packed, strict=True))
+        labels = [target[1] for target in targets]
+    else:
+        volumes = [] if root_inventory else disk_volumes(root_image)
+        labels = [name for name, _, _ in volumes] + [name for name, _ in packed]
     outputs = [scratch / (name + '.inventory') for name in labels]
     if sys.platform == 'darwin':
-        import apfs_macos
         try:
-            apfs_macos.scan_images([(p, name) for p, (name, _) in zip(unpacked, packed)], outputs, work / 'inventory.log')
+            apfs_macos.scan_images(targets, outputs, work / 'inventory.log')
         finally:
             for target in unpacked:
                 target.unlink(missing_ok=True)

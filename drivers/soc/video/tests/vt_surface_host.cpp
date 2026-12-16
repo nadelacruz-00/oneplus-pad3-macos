@@ -265,8 +265,79 @@ static void copyTest(bool ten) {
   assert(!vtsurface::copyAndPublishSegments(l,src.size(),src.data(),s,failWin,failPub));
   assert(failPub.completions==0);
 }
+// A tile's crop lands at its place in a larger canvas, odd crops taking the half chroma sample they cover; nothing else
+// in the canvas is written, and a crop or place outside the picture or canvas is refused before any write.
+static void tileCopyTest(bool ten) {
+  using namespace sm8750video;
+  native::Layout l;
+  const uint32_t sample=ten?2:1;
+  l.codec=vtwire::cc("hvc1");l.width=l.codedWidth=512;l.height=l.codedHeight=512;l.bitdepth=ten?10:8;
+  l.format=vtwire::cc(ten?"x420":"420v");l.stride=512*sample;l.scanlines=512;
+  l.uvOffset=l.stride*l.scanlines;l.bytes=l.uvOffset+l.stride*256;
+  std::vector<uint8_t> src(l.bytes);
+  for(size_t i=0;i<src.size();++i)src[i]=uint8_t(i*7+i/509);
+  vtcontract::Surface canvas;canvas.id=9;canvas.format=l.format;canvas.planes=2;
+  const uint64_t stride=1280*sample;
+  canvas.plane[0]={1201,901,0,stride,0};
+  canvas.plane[1]={601,451,stride*901+64,stride,0};
+  canvas.size=canvas.plane[1].offset+stride*451;
+  struct LinearWindow {
+    std::vector<uint8_t> &buf;
+    bool operator()(uint64_t offset,uint8_t *&va,uint64_t &len) const {
+      if(offset>=buf.size())return false;
+      va=buf.data()+offset;len=buf.size()-offset;return true;
+    }
+  };
+  struct NoopPublisher { void clean(const uint8_t *,uint64_t) const {} void finish() const {} } noop;
+  for(const vtcontract::Placement at:{vtcontract::Placement{64,32,447,301,600,500},vtcontract::Placement{0,0,512,512,688,388},
+                                      vtcontract::Placement{510,510,2,2,0,0}}){
+    std::vector<uint8_t> dst(canvas.size,0xa5),touched(canvas.size);
+    LinearWindow linear{dst};
+    assert(vtsurface::copyTileAndPublishSegments(l,src.size(),src.data(),canvas,at,linear,noop));
+    for(unsigned p=0;p<2;++p){
+      const unsigned rows=p?(at.height+1)/2:at.height,bytes=p?(at.width+1)/2*2*sample:at.width*sample;
+      for(unsigned y=0;y<rows;++y){
+        const uint64_t out=canvas.plane[p].offset+uint64_t((p?at.dy/2:at.dy)+y)*stride+at.dx*sample;
+        const uint64_t in=(p?l.uvOffset:l.yOffset)+uint64_t((p?at.y/2:at.y)+y)*l.stride+at.x*sample;
+        assert(!memcmp(dst.data()+out,src.data()+in,bytes));
+        memset(touched.data()+out,1,bytes);
+      }
+    }
+    for(size_t i=0;i<dst.size();++i)if(!touched[i])assert(dst[i]==0xa5);
+  }
+  std::vector<uint8_t> dst(canvas.size,0xa5);LinearWindow linear{dst};
+  const vtcontract::Placement good{64,32,447,301,600,500};
+  auto refused=[&](const vtcontract::Surface &c,const vtcontract::Placement &at){
+    return !vtsurface::copyTileAndPublishSegments(l,src.size(),src.data(),c,at,linear,noop);
+  };
+  auto at=good;at.dx=601;assert(refused(canvas,at));
+  at=good;at.y=33;assert(refused(canvas,at));
+  {std::vector<uint8_t> scratch(canvas.size);LinearWindow window{scratch};at=good;at.width=448; // a crop to the picture's right edge
+   assert(vtsurface::copyTileAndPublishSegments(l,src.size(),src.data(),canvas,at,window,noop));}
+  at=good;at.width=449;assert(refused(canvas,at));            // past the picture's right edge
+  at=good;at.dx=756;assert(refused(canvas,at));               // past the canvas's right edge
+  at=good;at.dy=602;assert(refused(canvas,at));               // past its bottom
+  at=good;at.width=0;assert(refused(canvas,at));
+  auto c=canvas;c.format=vtwire::cc(ten?"420v":"x420");assert(refused(c,good));   // another depth
+  {std::vector<uint8_t> scratch(canvas.size);LinearWindow window{scratch};c=canvas;c.format=vtwire::cc(ten?"xf20":"420f"); // the other range
+   assert(vtsurface::copyTileAndPublishSegments(l,src.size(),src.data(),c,good,window,noop));}
+  c=canvas;c.planes=1;assert(refused(c,good));
+  c=canvas;c.plane[1].width=300;assert(refused(c,good));       // chroma plane narrower than the luma one implies
+  c=canvas;c.size=c.plane[1].offset+stride*300;assert(refused(c,good));
+  c=canvas;c.size=uint64_t(vtcontract::kMaxCanvasBytes)+1;assert(refused(c,good));
+  c=canvas;c.plane[0].stride=UINT64_MAX/2;assert(refused(c,good));
+  if(ten){c=canvas;++c.plane[1].offset;assert(refused(c,good));}
+  auto badLayout=l;badLayout.uvOffset+=2;
+  assert(!vtsurface::copyTileAndPublishSegments(badLayout,src.size(),src.data(),canvas,good,linear,noop));
+  for(size_t i=0;i<dst.size();++i)assert(dst[i]==0xa5);
+}
 int main() {
-  copyTest(false);copyTest(true);
+  copyTest(false);copyTest(true);tileCopyTest(false);tileCopyTest(true);
   callerTest();
-  puts("Sm8750Video VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication caller-task-only device-lock pass");
+  // cachedSurfaceRoot() reuses one retained instance and releaseSurfaceRoot() drops it cleanly.
+  IOService *r1 = cachedSurfaceRoot();
+  IOService *r2 = cachedSurfaceRoot();
+  assert(r1 && r1 == r2);
+  releaseSurfaceRoot();
+  puts("Sm8750Video VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication caller-task-only device-lock tile-placement pass");
 }

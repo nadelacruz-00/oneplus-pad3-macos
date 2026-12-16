@@ -51,7 +51,7 @@ static const uint8_t kAp[6] = {0x3c, 0x52, 0xa1, 0x10, 0x20, 0x30};
 
 // A received MSDU as the hardware leaves it: the descriptor's fields in the buffer, the frame after it and its padding.
 static void fillRx(HttRx &rx, uint32_t cookie, const std::vector<uint8_t> &frame, uint32_t pad, uint32_t info13 = 0,
-                   bool done = true, uint32_t decap = kRxDecapEthernet)
+                   bool done = true, uint32_t decap = kRxDecapEthernet, uint32_t info11Extra = 0)
 {
   uint8_t *va = rx.refillVa[cookie];
   std::memset(va, 0, kRxBufferBytes);
@@ -61,8 +61,22 @@ static void fillRx(HttRx &rx, uint32_t cookie, const std::vector<uint8_t> &frame
   va[kRxDescInfo5] = uint8_t(info5);
   va[kRxDescInfo5 + 1] = uint8_t(info5 >> 8);
   put32(va + kRxDescInfo10, uint32_t(frame.size()) & kRxDescMsduLenMask);
-  put32(va + kRxDescInfo11, decap << kRxDescDecapShift);
+  put32(va + kRxDescInfo11, (decap << kRxDescDecapShift) | info11Extra);
   std::memcpy(va + kRxDescBytes + pad, frame.data(), frame.size());
+}
+
+static void setRxAmsdu(HttRx &rx, uint32_t cookie, uint32_t info7, uint32_t mpduInfo6, bool first, bool last)
+{
+  uint8_t *va = rx.refillVa[cookie];
+  uint32_t info5 = uint32_t(va[kRxDescInfo5] | va[kRxDescInfo5 + 1] << 8);
+  info5 &= ~(kRxDescFirstMsdu | kRxDescLastMsdu);
+  if (first) info5 |= kRxDescFirstMsdu;
+  if (last) info5 |= kRxDescLastMsdu;
+  va[kRxDescInfo5] = uint8_t(info5);
+  va[kRxDescInfo5 + 1] = uint8_t(info5 >> 8);
+  va[kRxDescInfo7] = uint8_t(info7);
+  va[kRxDescInfo7 + 1] = uint8_t(info7 >> 8);
+  put32(va + kRxDescMpduInfo6, mpduInfo6);
 }
 
 // One REO destination entry naming refill buffer `cookie` (its address as the refill ring gave it, or a wrong one).
@@ -215,17 +229,17 @@ int main()
   reoEntry(dp, 1, rx.refillBus[6], 6, uint32_t(ip.size()));
   *dp.reo.theirs = 2 * dp.reo.words;
   struct Got {
-    uint32_t kind, length;
+    uint32_t kind, length, csumValid;
     std::vector<uint8_t> bytes;
   };
   std::vector<Got> got;
   const uint32_t postedBefore = rx.refillPosted;
-  auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
-    got.push_back({kind, length, std::vector<uint8_t>(frame, frame + length)});
+  auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+    got.push_back({kind, length, csumValid, std::vector<uint8_t>(frame, frame + length)});
   };
-  CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
+  CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     CHECK(rx.refillPosted == postedBefore && *refill.head == refillBefore * refill.entryWords);
-    deliver(kind, frame, length);
+    deliver(kind, frame, length, csumValid);
   }) == 2);
   CHECK(got.size() == 2);
   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
@@ -253,14 +267,16 @@ int main()
   reoEntry(dp, 5, rx.refillBus[10], 10, 300);
   reoEntry(dp, 6, rx.refillBus[11] + 4096, 11, 300);    // an address that is not the cookie's
   reoEntry(dp, 7, rx.refillBus[12], 12, 300, kDpMsduFirst | kDpMsduContinuation);
-  reoEntry(dp, 8, dp.linkBus, 0, 0, 0, kDpReoBufTypeLinkDesc);
-  *dp.reo.theirs = 9 * dp.reo.words;
+  reoEntry(dp, 8, rx.refillBus[17], 17, 300, kDpMsduLast);  // trailing continuation buffer must also be dropped
+  reoEntry(dp, 9, dp.linkBus, 0, 0, 0, kDpReoBufTypeLinkDesc);
+  *dp.reo.theirs = 10 * dp.reo.words;
   fillRx(rx, 12, ip, 0);
-  CHECK(dpPoll(dp, io, deliver) == 7);
+  fillRx(rx, 17, ip, 0);
+  CHECK(dpPoll(dp, io, deliver) == 8);
   CHECK(got.empty());
   CHECK(dp.st.rxNotDone == 1 && dp.st.rxErrors == 1 && dp.st.lastErrors == 1u << 31 && dp.st.rxNullData == 1);
-  CHECK(dp.st.rxNotEthernet == 1 && dp.st.rxBadCookie == 1 && dp.st.rxMulti == 1 && dp.st.rxLinkDesc == 1);
-  CHECK(dp.st.rxRecycled == 2 + 5);
+  CHECK(dp.st.rxNotEthernet == 1 && dp.st.rxBadCookie == 1 && dp.st.rxMulti == 2 && dp.st.rxLinkDesc == 1);
+  CHECK(dp.st.rxRecycled == 2 + 6 && !dp.rxInContinuation);
   // the refill ring full: a buffer that comes back while there is no room is counted
   *refill.tail = refill.ours * refill.entryWords;       // the firmware has taken everything up to our head: all free
   CHECK(httRefillFree(rx) == refill.entries - 1);
@@ -450,9 +466,226 @@ int main()
     CHECK(p && !p->hasSearch && p->peerId == 4);
   }
 
-  // ---- the transmit side
+  // ---- RX checksum offload classification (ath12k/wifi7/dp_rx.c:329-334 & hal_qcc2072.c:349-359)
+  {
+    const uint32_t v4Tcp = kRxDescIpv4 | kRxDescTcp | kRxDescIpFixedHdrValid | kRxDescTcpUdpHdrValid;
+    const uint32_t v4Udp = kRxDescIpv4 | kRxDescUdp | kRxDescIpFixedHdrValid | kRxDescTcpUdpHdrValid;
+    const uint32_t v6Tcp = kRxDescIpv6 | kRxDescTcp | kRxDescIpFixedHdrValid | kRxDescTcpUdpHdrValid;
+    const uint32_t v6Udp = kRxDescIpv6 | kRxDescUdp | kRxDescIpFixedHdrValid | kRxDescTcpUdpHdrValid;
+    CHECK(dpRxCksumValid(v4Tcp, 0) == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
+    CHECK(dpRxCksumValid(v4Udp, 0) == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4));
+    CHECK(dpRxCksumValid(v6Tcp, 0) == SM8750_WIFI_CSUM_TCP6);
+    CHECK(dpRxCksumValid(v6Udp, 0) == SM8750_WIFI_CSUM_UDP6);
+    CHECK(dpRxCksumValid(kRxDescIpv4 | kRxDescIpFixedHdrValid, 0) == SM8750_WIFI_CSUM_IP4);
+    CHECK(dpRxCksumValid(kRxDescIpv6 | kRxDescIpFixedHdrValid, 0) == 0);
+    // Either IP or L4 failure clears offload for the entire packet.
+    CHECK(dpRxCksumValid(v4Tcp, kRxDescIpCksumFail) == 0);
+    CHECK(dpRxCksumValid(v4Tcp, kRxDescTcpUdpCksumFail) == 0);
+    CHECK(dpRxCksumValid(v6Tcp, kRxDescTcpUdpCksumFail) == 0);
+    // Fragmented, extension header, missing fixed IP header, or contradictory v4+v6 / tcp+udp clear offload.
+    CHECK(dpRxCksumValid(v4Tcp | kRxDescIpFrag, 0) == 0);
+    CHECK(dpRxCksumValid(v6Tcp | kRxDescIpExtnHdrValid, 0) == 0);
+    CHECK(dpRxCksumValid(v4Tcp & ~kRxDescIpFixedHdrValid, 0) == 0);
+    CHECK(dpRxCksumValid(v4Tcp | kRxDescIpv6, 0) == 0);
+    CHECK(dpRxCksumValid(v4Tcp | kRxDescUdp, 0) == SM8750_WIFI_CSUM_IP4);
+    // End-to-end delivery: valid IPv4 TCP carries offload bits; EAPOL never carries checksum offload.
+    got.clear();
+    const uint32_t slot0 = dp.reo.ours, slot1 = (slot0 + 1) % dp.reo.entries;
+    fillRx(rx, 40, ip, 0, 0, true, kRxDecapEthernet, v4Tcp);
+    fillRx(rx, 41, eapol, 0, 0, true, kRxDecapEthernet, v4Tcp);
+    reoEntry(dp, slot0, rx.refillBus[40], 40, uint32_t(ip.size()));
+    reoEntry(dp, slot1, rx.refillBus[41], 41, uint32_t(eapol.size()));
+    *dp.reo.theirs = ((slot1 + 1) % dp.reo.entries) * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 2 && got.size() == 2);
+    CHECK(got[0].kind == kDpRxEthernet && got[0].csumValid == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
+    CHECK(got[1].kind == kDpRxEapol && got[1].csumValid == 0);
+  }
+  // ---- RX A-MSDU subframes, CVE-2020-24588 guards, A-MSDU parser/address errors, and multi-buffer continuation across polls
+  {
+    const uint32_t v4Tcp = kRxDescIpv4 | kRxDescTcp | kRxDescIpFixedHdrValid | kRxDescTcpUdpHdrValid;
+    std::vector<uint8_t> sub0 = ethFrame(0x0800, 100, 0xa1);
+    std::vector<uint8_t> sub1 = ethFrame(0x0800, 120, 0xa2);
+    std::vector<uint8_t> sub2 = ethFrame(0x0800, 140, 0xa3);
+    std::vector<uint8_t> mcast = ethFrame(0x0800, 80, 0xb1);
+    mcast[0] = 0x01;  // multicast DA
+    // 1. Multi-subframe unicast A-MSDU (first / middle / last) delivered on REO2SW1 with checksum offload intact.
+    got.clear();
+    uint32_t slot = dp.reo.ours;
+    fillRx(rx, 50, sub0, 0, 0, true, kRxDecapEthernet, v4Tcp);
+    setRxAmsdu(rx, 50, 0, kRxDescMpduAmsduPresent, true, false);
+    fillRx(rx, 51, sub1, 2, 0, true, kRxDecapEthernet, v4Tcp);
+    setRxAmsdu(rx, 51, 0, 0, false, false);
+    fillRx(rx, 52, sub2, 0, 0, true, kRxDecapEthernet, v4Tcp);
+    setRxAmsdu(rx, 52, 0, 0, false, true);
+    reoEntry(dp, slot, rx.refillBus[50], 50, uint32_t(sub0.size()), kDpMsduFirst);
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[51], 51, uint32_t(sub1.size()), 0);
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[52], 52, uint32_t(sub2.size()), kDpMsduLast);
+    slot = (slot + 1) % dp.reo.entries;
+    *dp.reo.theirs = slot * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 3 && got.size() == 3);
+    CHECK(got[0].bytes == sub0 && got[0].csumValid == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
+    CHECK(got[1].bytes == sub1 && got[2].bytes == sub2);
+
+    // 2. CVE-2020-24588 & A-MSDU error rejections on REO2SW1:
+    //    - 1-subframe A-MSDU EAPOL / MCBC / RFC 1042 DA (first & last, mpduInfo6 bit 30 set)
+    //    - Forged 2-subframe A-MSDUs where subframe 1 fails (RFC 1042 DA, AMSDU_ADDR_MISMATCH, or decap=802.3)
+    //      followed by a clean unicast subframe 2: subframe 2 must be dropped (0 delivered).
+    //    - Orphan non-first subframe (simulating subframe 1 diverted to reoExc/rel3): 0 delivered.
+    //    - Mid-A-MSDU multicast and parser-error subframes after a valid first subframe: tainted tail dropped.
+    got.clear();
+    std::vector<uint8_t> rfc1042 = ethFrame(0x0800, 100, 0xc1);
+    rfc1042[0] = 0xaa; rfc1042[1] = 0xaa; rfc1042[2] = 0x03;
+    rfc1042[3] = 0x00; rfc1042[4] = 0x00; rfc1042[5] = 0x00;
+    const uint32_t multiBefore = dp.st.rxMulti, errBefore = dp.st.rxErrors, notEthBefore = dp.st.rxNotEthernet;
+    // 1-subframe A-MSDU rejections (EAPOL, MCBC, RFC 1042 DA)
+    fillRx(rx, 53, eapol, 0);
+    setRxAmsdu(rx, 53, 0, kRxDescMpduAmsduPresent, true, true);
+    fillRx(rx, 54, sub0, 0, kRxDescMcbc);
+    setRxAmsdu(rx, 54, 0, kRxDescMpduAmsduPresent, true, true);
+    fillRx(rx, 55, rfc1042, 0);
+    setRxAmsdu(rx, 55, 0, kRxDescMpduAmsduPresent, true, true);
+    // Forged 2-subframe A-MSDU #1: sub0 has RFC 1042 DA (no HW error bits), sub1 is clean unicast IPv4
+    fillRx(rx, 56, rfc1042, 0);
+    setRxAmsdu(rx, 56, 0, kRxDescMpduAmsduPresent, true, false);
+    fillRx(rx, 57, sub1, 0);
+    setRxAmsdu(rx, 57, 0, kRxDescMpduAmsduPresent, false, true);
+    // Forged 2-subframe A-MSDU #2: sub0 has AMSDU_ADDR_MISMATCH, sub1 is clean unicast IPv4
+    fillRx(rx, 58, sub0, 0, kRxDescAmsduAddrMismatch);
+    setRxAmsdu(rx, 58, 0, kRxDescMpduAmsduPresent, true, false);
+    fillRx(rx, 59, sub2, 0);
+    setRxAmsdu(rx, 59, 0, kRxDescMpduAmsduPresent, false, true);
+    // Forged 2-subframe A-MSDU #3: sub0 has decap=kRxDecap8023, sub1 is clean unicast IPv4
+    fillRx(rx, 60, sub0, 0, 0, true, kRxDecap8023);
+    setRxAmsdu(rx, 60, 0, kRxDescMpduAmsduPresent, true, false);
+    fillRx(rx, 61, sub1, 0);
+    setRxAmsdu(rx, 61, 0, kRxDescMpduAmsduPresent, false, true);
+    // Orphan non-first subframe (sub0 never appeared on REO2SW1)
+    fillRx(rx, 62, sub2, 0);
+    setRxAmsdu(rx, 62, 0, kRxDescMpduAmsduPresent, false, true);
+    const std::pair<uint32_t, uint32_t> cveSeq[] = {
+      {53u, kDpMsduFirst | kDpMsduLast}, {54u, kDpMsduFirst | kDpMsduLast}, {55u, kDpMsduFirst | kDpMsduLast},
+      {56u, kDpMsduFirst}, {57u, kDpMsduLast},
+      {58u, kDpMsduFirst}, {59u, kDpMsduLast},
+      {60u, kDpMsduFirst}, {61u, kDpMsduLast},
+      {62u, kDpMsduLast},
+    };
+    for (const auto &item : cveSeq) {
+      reoEntry(dp, slot, rx.refillBus[item.first], item.first, uint32_t(sub0.size()), item.second);
+      slot = (slot + 1) % dp.reo.entries;
+    }
+    *dp.reo.theirs = slot * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 10 && got.empty());
+    CHECK(dp.st.rxMulti == multiBefore + 8 && dp.st.rxErrors == errBefore + 1 && dp.st.rxNotEthernet == notEthBefore + 1);
+
+    // 2b. Forged 3-subframe A-MSDU split across two dpPoll turns (sub0 RFC 1042 DA in poll 1; clean sub1/sub2 + normal frame in poll 2).
+    got.clear();
+    fillRx(rx, 63, rfc1042, 0);
+    setRxAmsdu(rx, 63, 0, kRxDescMpduAmsduPresent, true, false);
+    fillRx(rx, 64, sub1, 0);
+    setRxAmsdu(rx, 64, 0, kRxDescMpduAmsduPresent, false, false);
+    fillRx(rx, 65, sub2, 0);
+    setRxAmsdu(rx, 65, 0, kRxDescMpduAmsduPresent, false, true);
+    fillRx(rx, 66, sub0, 0);
+    reoEntry(dp, slot, rx.refillBus[63], 63, uint32_t(rfc1042.size()), kDpMsduFirst);
+    slot = (slot + 1) % dp.reo.entries;
+    *dp.reo.theirs = slot * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && !dp.rxAmsduActive);
+    reoEntry(dp, slot, rx.refillBus[64], 64, uint32_t(sub1.size()), 0);
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[65], 65, uint32_t(sub2.size()), kDpMsduLast);
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[66], 66, uint32_t(sub0.size()), kDpMsduFirst | kDpMsduLast);
+    slot = (slot + 1) % dp.reo.entries;
+    *dp.reo.theirs = slot * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 3 && got.size() == 1 && got[0].bytes == sub0);
+
+    // 2c. A group inner DA in a unicast A-MSDU is delivered with its neighbours; a parser error sets kRxDescAmsduErr.
+    got.clear();
+    const uint32_t errParser = dp.st.rxErrors;
+    fillRx(rx, 67, sub0, 0);
+    setRxAmsdu(rx, 67, 0, kRxDescMpduAmsduPresent, true, false);
+    fillRx(rx, 68, mcast, 0);
+    setRxAmsdu(rx, 68, 0, kRxDescMpduAmsduPresent, false, false);
+    fillRx(rx, 69, sub2, 0);
+    setRxAmsdu(rx, 69, 0, kRxDescMpduAmsduPresent, false, true);
+    fillRx(rx, 70, sub1, 0);
+    setRxAmsdu(rx, 70, 0, kRxDescMpduAmsduPresent, true, false);
+    fillRx(rx, 71, sub2, 0);
+    setRxAmsdu(rx, 71, kRxDescAmsduParserErr, kRxDescMpduAmsduPresent, false, true);
+    reoEntry(dp, slot, rx.refillBus[67], 67, uint32_t(sub0.size()), kDpMsduFirst);
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[68], 68, uint32_t(mcast.size()), 0);
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[69], 69, uint32_t(sub2.size()), kDpMsduLast);
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[70], 70, uint32_t(sub1.size()), kDpMsduFirst);
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[71], 71, uint32_t(sub2.size()), kDpMsduLast);
+    slot = (slot + 1) % dp.reo.entries;
+    *dp.reo.theirs = slot * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 5 && got.size() == 4 && got[0].bytes == sub0 && got[1].bytes == mcast &&
+          got[2].bytes == sub2 && got[3].bytes == sub1);
+    CHECK(dp.st.rxErrors == errParser + 1 && dp.st.lastErrors == kRxDescAmsduErr);
+
+    // 3. Multi-buffer continuation split across two dpPoll turns (also tainting any subsequent subframe of the same A-MSDU).
+    got.clear();
+    const uint32_t multiCont = dp.st.rxMulti;
+    fillRx(rx, 72, sub0, 0);
+    fillRx(rx, 73, sub1, 0);
+    fillRx(rx, 74, sub2, 0);
+    fillRx(rx, 75, sub0, 0);
+    reoEntry(dp, slot, rx.refillBus[72], 72, uint32_t(sub0.size()), kDpMsduFirst | kDpMsduContinuation);
+    slot = (slot + 1) % dp.reo.entries;
+    *dp.reo.theirs = slot * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && dp.rxInContinuation && dp.st.rxMulti == multiCont + 1);
+    reoEntry(dp, slot, rx.refillBus[73], 73, uint32_t(sub1.size()), kDpMsduFirst);  // trailing buffer of sub0
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[74], 74, uint32_t(sub2.size()), kDpMsduLast);   // tainted sub1 of same A-MSDU
+    slot = (slot + 1) % dp.reo.entries;
+    reoEntry(dp, slot, rx.refillBus[75], 75, uint32_t(sub0.size()), kDpMsduFirst | kDpMsduLast);  // next MPDU
+    slot = (slot + 1) % dp.reo.entries;
+    *dp.reo.theirs = slot * dp.reo.words;
+    CHECK(dpPoll(dp, io, deliver) == 3 && !dp.rxInContinuation && !dp.rxAmsduActive && dp.st.rxMulti == multiCont + 3);
+    CHECK(got.size() == 1 && got[0].bytes == sub0);
+
+    // 4. rel3 (WBM2SW3) never delivers A-MSDU subframes (neither multi-subframe nor 1-subframe AMSDU_PRESENT).
+    got.clear();
+    const uint32_t multiRel = dp.st.rxMulti;
+    fillRx(rx, 76, sub0, 0);
+    setRxAmsdu(rx, 76, 0, kRxDescMpduAmsduPresent, true, true);
+    fillRx(rx, 77, sub1, 0);
+    setRxAmsdu(rx, 77, 0, 0, true, false);
+    uint32_t rslot = dp.rel3.ours;
+    for (uint32_t cookie : {76u, 77u}) {
+      uint8_t *re = dp.rel3.va + rslot * dp.rel3.words * 4;
+      put32(re, uint32_t(rx.refillBus[cookie]));
+      put32(re + 4, (uint32_t(rx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+      put32(re + 8, kDpRelSrcReo);
+      rslot = (rslot + 1) % dp.rel3.entries;
+    }
+    *dp.rel3.theirs = rslot * dp.rel3.words;
+    CHECK(dpPoll(dp, io, deliver) == 2 && got.empty() && dp.st.rxMulti == multiRel + 2);
+
+    // 5. dpTxStop clears rxInContinuation and rxAmsduActive so teardown cannot poison the next association.
+    dp.rxInContinuation = true;
+    dp.rxAmsduActive = true;
+    dpTxStop(dp);
+    CHECK(!dp.rxInContinuation && !dp.rxAmsduActive);
+  }
+
+  // ---- the transmit side (MMIO-free staging + batched doorbell + checksum offload)
+  auto sendOne = [&](const uint8_t *frame, uint32_t len, uint32_t csum = 0) {
+    if (!dpStageTx(dp, frame, len, csum)) return false;
+    dpFlushTx(dp, io);
+    return true;
+  };
+  CHECK(dpTclCksumBits(SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4) == (kDpTclCksumIp4 | kDpTclCksumTcp4));
+  CHECK(dpTclCksumBits(SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4) == (kDpTclCksumIp4 | kDpTclCksumUdp4));
+  CHECK(dpTclCksumBits(SM8750_WIFI_CSUM_TCP6 | SM8750_WIFI_CSUM_UDP6) == (kDpTclCksumTcp6 | kDpTclCksumUdp6));
   std::vector<uint8_t> out = ethFrame(kEtherTypeEapol, 121 - 14, 0x77);
-  CHECK(!dpSend(dp, io, out.data(), uint32_t(out.size())) && dp.st.txNotReady == 1);
+  CHECK(!sendOne(out.data(), uint32_t(out.size())) && dp.st.txNotReady == 1);
   HttPeerMap peer;
   peer.hasSearch = true;
   peer.hwPeerId = 58;
@@ -460,7 +693,7 @@ int main()
   dpTxSetupPeer(dp, io, 1, kDpPdevSingle, &peer);
   CHECK(dp.txReady);
   CHECK(chip.regs[kDpTclBankConfig] == 0x4a04u);
-  CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())));
+  CHECK(sendOne(out.data(), uint32_t(out.size())));
   {
     const uint8_t *e = dp.tcl.va;
     CHECK(get32(e) == uint32_t(dp.tx[0].bus));
@@ -486,37 +719,78 @@ int main()
     CHECK(dp.st.txCompletions == 1 && dp.st.txAcked == 1 && !dp.tx[0].busy);
     CHECK(chip.regs[kDpWbm2Sw0R2 + 4] == 8);
   }
+  // Batched staging: 3 frames staged with 0 MMIO writes, checksum bits encoded in info2, 1 doorbell on dpFlushTx.
+  {
+    const size_t writesBefore = chip.writes.size();
+    const uint32_t slotStart = dp.tcl.ours;
+    const uint32_t c0 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
+    const uint32_t c1 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4;
+    const uint32_t c2 = SM8750_WIFI_CSUM_TCP6;
+    CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c0));
+    CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c1));
+    CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c2));
+    CHECK(chip.writes.size() == writesBefore);  // strictly zero MMIO while staging
+    CHECK(get32(dp.tcl.va + ((slotStart + 0) % dp.tcl.entries) * 32 + 16) ==
+          (uint32_t(ip.size()) | kDpTclCksumIp4 | kDpTclCksumTcp4));
+    CHECK(get32(dp.tcl.va + ((slotStart + 1) % dp.tcl.entries) * 32 + 16) ==
+          (uint32_t(ip.size()) | kDpTclCksumIp4 | kDpTclCksumUdp4));
+    CHECK(get32(dp.tcl.va + ((slotStart + 2) % dp.tcl.entries) * 32 + 16) ==
+          (uint32_t(ip.size()) | kDpTclCksumTcp6));
+    dpFlushTx(dp, io);
+    CHECK(chip.writes.size() == writesBefore + 1 && chip.writes.back().first == kDpTcl1R2 &&
+          chip.writes.back().second == dp.tcl.ours * dp.tcl.words);
+    // Complete all 3 so free list returns cleanly to buffer 0 for the next checks.
+    uint32_t compHead = dp.txComp.ours;
+    for (uint32_t slot = 0; slot < 3; ++slot) {
+      const uint8_t *te = dp.tcl.va + ((slotStart + slot) % dp.tcl.entries) * 32;
+      const uint32_t cookie = dpdetail::cookieOf(te);
+      uint8_t *ce = dp.txComp.va + compHead * dp.txComp.words * 4;
+      put32(ce, uint32_t(dp.tx[cookie].bus));
+      put32(ce + 4, (uint32_t(dp.tx[cookie].bus >> 32) & 0xffu) | 5u << 8 | cookie << 12);
+      put32(ce + 8, kDpRelSrcTqm);
+      compHead = (compHead + 1) % dp.txComp.entries;
+    }
+    *dp.txComp.theirs = compHead * dp.txComp.words;
+    CHECK(dpReapTx(dp, io) == 3);
+    for (const DpTxBuf &b : dp.tx) CHECK(!b.busy);
+  }
   // a frame not acknowledged (reason 2), one released by the firmware, one with a cookie that is not in flight
   {
-    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())));   // buffer 0 again, slot 1
-    uint8_t *e = dp.txComp.va + 8 * 4;
-    put32(e, uint32_t(dp.tx[0].bus));
-    put32(e + 4, (uint32_t(dp.tx[0].bus >> 32) & 0xffu) | 5u << 8);
+    const uint32_t cookie = dp.freeTx;
+    CHECK(sendOne(out.data(), uint32_t(out.size())));
+    uint32_t compHead = dp.txComp.ours;
+    uint8_t *e = dp.txComp.va + compHead * dp.txComp.words * 4;
+    put32(e, uint32_t(dp.tx[cookie].bus));
+    put32(e + 4, (uint32_t(dp.tx[cookie].bus >> 32) & 0xffu) | 5u << 8 | cookie << 12);
     put32(e + 8, kDpRelSrcTqm | 2u << kDpTqmReasonShift);
-    e += 32;
-    put32(e, uint32_t(dp.tx[3].bus));
-    put32(e + 4, (uint32_t(dp.tx[3].bus >> 32) & 0xffu) | 5u << 8 | 3u << 12);
+    compHead = (compHead + 1) % dp.txComp.entries;
+    const uint32_t otherCookie = (cookie + 3) % kDpTxBuffers;
+    e = dp.txComp.va + compHead * dp.txComp.words * 4;
+    put32(e, uint32_t(dp.tx[otherCookie].bus));
+    put32(e + 4, (uint32_t(dp.tx[otherCookie].bus >> 32) & 0xffu) | 5u << 8 | otherCookie << 12);
     put32(e + 8, kDpRelSrcFw);
-    *dp.txComp.theirs = 3 * dp.txComp.words;
+    compHead = (compHead + 1) % dp.txComp.entries;
+    *dp.txComp.theirs = compHead * dp.txComp.words;
     CHECK(dpPoll(dp, io, deliver) == 2);
     CHECK(dp.st.txNotAcked == 1 && dp.st.txFwReleased == 1 && dp.st.txBadCookie == 1);
     CHECK(dp.st.lastTxSource == kDpRelSrcFw);   // the last one seen
-    CHECK(!dp.tx[0].busy);
+    CHECK(!dp.tx[cookie].busy);
   }
   // the limits: too short, too long, every buffer in flight
-  CHECK(!dpSend(dp, io, out.data(), 10) && dp.st.txTooLong == 1);
+  CHECK(!sendOne(out.data(), 10) && dp.st.txTooLong == 1);
   {
     std::vector<uint8_t> big(kDpTxBufferBytes + 1, 0);
-    CHECK(!dpSend(dp, io, big.data(), uint32_t(big.size())) && dp.st.txTooLong == 2);
+    CHECK(!sendOne(big.data(), uint32_t(big.size())) && dp.st.txTooLong == 2);
   }
   uint32_t sent = 0;
   while (true) {
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
-    if (!dpSend(dp, io, out.data(), uint32_t(out.size()))) break;
+    if (!dpStageTx(dp, out.data(), uint32_t(out.size()))) break;
     ++sent;
   }
+  dpFlushTx(dp, io);
   CHECK(sent == kDpTxBuffers && dp.st.txNoBuffer == 1);
-  // inline reap inside dpSend frees a completed cookie without waiting for dpPoll
+  // dpStageTx never performs MMIO on buffer exhaustion; caller reaps with dpReapTx before staging again.
   {
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
     const uint32_t compSlot = dp.txComp.ours;
@@ -525,7 +799,10 @@ int main()
     put32(e + 4, (uint32_t(dp.tx[42].bus >> 32) & 0xffu) | 5u << 8 | 42u << 12);
     put32(e + 8, kDpRelSrcTqm);
     *dp.txComp.theirs = ((compSlot + 1) % dp.txComp.entries) * dp.txComp.words;
-    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())));
+    const size_t writesBefore = chip.writes.size();
+    CHECK(!dpStageTx(dp, out.data(), uint32_t(out.size())) && chip.writes.size() == writesBefore);
+    CHECK(dpReapTx(dp, io) == 1 && !dp.tx[42].busy);
+    CHECK(sendOne(out.data(), uint32_t(out.size())));
     CHECK(dp.tx[42].busy && dp.freeTx == kDpTxBuffers);
   }
   // stale/duplicate completions cannot corrupt the free list; full reverse-order wrap returns all kDpTxBuffers cookies
@@ -554,17 +831,18 @@ int main()
   {
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;   // everything so far read
     uint32_t more = 0;
-    while (dpSend(dp, io, out.data(), uint32_t(out.size()))) ++more;
+    while (dpStageTx(dp, out.data(), uint32_t(out.size()))) ++more;
+    dpFlushTx(dp, io);
     CHECK(more == kDpTclEntries - 1 && dp.st.txRingFull == 1);
     const uint32_t headBefore = dp.freeTx;
     CHECK(headBefore < kDpTxBuffers && !dp.tx[headBefore].busy);
-    CHECK(!dpSend(dp, io, out.data(), uint32_t(out.size())));
+    CHECK(!dpStageTx(dp, out.data(), uint32_t(out.size())));
     CHECK(dp.st.txRingFull == 2 && dp.freeTx == headBefore && !dp.tx[headBefore].busy);
     *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
-    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
+    CHECK(sendOne(out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
   }
   dpTxStop(dp);
-  CHECK(!dpSend(dp, io, out.data(), uint32_t(out.size())));
+  CHECK(!sendOne(out.data(), uint32_t(out.size())));
 
   // ---- block by block (boot 10c's reset): the trace comes before each block's first access, and the owner may stop early
   {
@@ -635,7 +913,7 @@ int main()
         const unsigned slice = remaining < kDpRxBudget ? remaining : kDpRxBudget;
         CHECK(dpTrafficPending(dp));
         const uint32_t before = rx.refillPosted;
-        CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *f, uint32_t length) {
+        CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *f, uint32_t length, uint32_t) {
           CHECK(kind == kDpRxEthernet && length == ip.size() && get32(f + 14) == delivered);
           ++delivered;
         }) == slice);

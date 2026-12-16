@@ -287,6 +287,36 @@ static void testCycleCount() {
     puts("cycle count mapping: absent, zero, positive, negative sentinel rejected");
 }
 
+static void testLimitHeld() {
+    const uint64_t now = 10000;
+    PbmState b = makeBattery(4000000, -1500000, true);
+    b.value[PbmTimeToFull] = 3600;
+    b.valid |= pagani_bm_bit(PbmTimeToFull);
+    Sm8750ChargeContract c = {};
+    ChargeView view;
+    view.modelKnown = true;
+    view.online = true;
+    PowerValues p = mapPower(b, c, view, now);
+    assert(p.valid && p.online && p.charging && !p.full && p.toFull == 60);
+    assert(notChargingReason(p, view) == 0);
+
+    view.limitHeld = true;
+    p = mapPower(b, c, view, now);
+    assert(p.valid && p.online && !p.charging && !p.full && p.toFull == 65535);
+    assert(notChargingReason(p, view) == 0x01000000u);
+
+    view.limitHeld = false;
+    p = mapPower(b, c, view, now);
+    assert(p.charging && notChargingReason(p, view) == 0);
+
+    PbmState offline = makeBattery(4000000, 1500000, false);
+    view.online = false;
+    view.limitHeld = true;
+    p = mapPower(offline, c, view, now);
+    assert(!p.online && !p.charging && !p.full && notChargingReason(p, view) == 0);
+    puts("limit hold: charging off, toFull=65535, NotChargingReason bit 24 only while online");
+}
+
 int main() {
     testOffline();
     testSupervoocPump();
@@ -295,5 +325,6 @@ int main() {
     testQc9();
     testBasePaths();
     testCycleCount();
+    testLimitHeld();
     return 0;
 }

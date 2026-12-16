@@ -27,8 +27,8 @@ void testGeometryAndArena()
   assert(!g.configure(128, 126));
   assert(!g.configure(129, 128));
   assert(!g.configure(128, 129));
-  assert(!g.configure(3842, 2160));
-  assert(!g.configure(3840, 2162));
+  assert(!g.configure(4098, 2160));
+  assert(!g.configure(4096, 2162));
 
   struct Case {
     uint32_t w, h;
@@ -44,6 +44,9 @@ void testGeometryAndArena()
     {3840, 2160, false, false, 212},
     {3840, 2160, true, false, 180},
     {3840, 2160, true, true, 210},
+    {4096, 2160, false, false, 230},
+    {4096, 2160, true, false, 196},
+    {4096, 2160, true, true, 224},
   };
   // Verify Arena ceiling enforcement: 4K Stage 2 + CQ exceeds 256 MiB and must be rejected.
   assert(g.configure(3840, 2160, false, true));
@@ -134,6 +137,9 @@ void testGeometryAndArena()
     {3840, 2160, false, false, 2},
     {3840, 2160, true, false, 2},
     {3840, 2160, true, true, 2},
+    {4096, 2160, false, false, 2},
+    {4096, 2160, true, false, 2},
+    {4096, 2160, true, true, 2},
   };
   for (const auto &c : cases10) {
     assert(g.configure(c.w, c.h, c.s1, c.cq, true, 10));
@@ -152,7 +158,8 @@ void testGeometryAndArena()
                   g.inputSlots, double(l10.bytes) / (1024.0 * 1024.0), g.raw, g.bin, g.dpb);
     }
   }
-  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC + 6 HEVC10 configs)\n", sizeof(cases) / sizeof(cases[0]));
+  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC + %zu HEVC10 configs)\n",
+              sizeof(cases) / sizeof(cases[0]), sizeof(cases10) / sizeof(cases10[0]));
 }
 
 struct RecordedPkt {
@@ -200,6 +207,7 @@ struct MockOwner {
   struct Dma {
     volatile uint8_t *arena = nullptr;
   } dma;
+  hfi::Router router;
   std::vector<uint32_t> ucBuf;
   std::vector<uint8_t> arenaBuf;
   hfi::Mem mem;
@@ -330,6 +338,7 @@ void testScriptedEncodeSession(bool expectInvalidate)
 {
   MockOwner<HwT> owner;
   Layout layout;
+  layout.cpu = owner.dma.arena;
   EncSession<MockOwner<HwT>> enc(owner, layout);
 
   EncParams p;
@@ -415,6 +424,7 @@ void testScriptedHevcSession()
 {
   MockOwner<MockHwCached> owner;
   Layout layout;
+  layout.cpu = owner.dma.arena;
   EncSession<MockOwner<MockHwCached>> enc(owner, layout);
 
   EncParams p;
@@ -463,6 +473,7 @@ void testScriptedHevc10Session()
 {
   MockOwner<MockHwCached> owner;
   Layout layout;
+  layout.cpu = owner.dma.arena;
   EncSession<MockOwner<MockHwCached>> enc(owner, layout);
 
   EncParams p;
@@ -561,7 +572,8 @@ void testVgaPrepare()
   for (const auto &c : cases) {
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<decltype(owner)> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<decltype(owner)> enc(owner, layout);
     EncParams p;
     p.width = 640; p.height = 480; p.bitrate = 6000000; p.level = 9;
     owner.autoRespondStart = false;
@@ -615,6 +627,7 @@ void testDebugSnapshots()
 {
   MockOwner<MockHw<false>> owner;
   Layout layout;
+  layout.cpu = owner.dma.arena;
   EncSession<decltype(owner)> enc(owner, layout);
   auto enqueue = [&](const std::string &msg) {
     std::vector<uint32_t> pkt((17 + msg.size() + 4) / 4);
@@ -657,6 +670,7 @@ void testSubpacketSizeWraparound()
 {
   MockOwner<MockHw<false>> owner;
   Layout layout;
+  layout.cpu = owner.dma.arena;
   EncSession<decltype(owner)> enc(owner, layout);
   enc.sessionId = 1;
 
@@ -677,6 +691,7 @@ void testSubpacketCountUnderrun()
 {
   MockOwner<MockHw<false>> owner;
   Layout layout;
+  layout.cpu = owner.dma.arena;
   EncSession<decltype(owner)> enc(owner, layout);
   enc.sessionId = 1;
 
@@ -699,7 +714,8 @@ void testBackpressureAndErrorPaths()
   {
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360002u, p) == 0);
     uint32_t ids[4], cap = 0; uint8_t *cpu = nullptr;
@@ -716,7 +732,8 @@ void testBackpressureAndErrorPaths()
   {
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360003u, p) == 0);
     // Seed a firmware debug queue message (16B hfi_debug_header + 1B tag + ASCII) and SFR string.
@@ -750,7 +767,8 @@ void testBackpressureAndErrorPaths()
   {
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360004u, p) == 0);
     owner.injectBadBsOffset = true;
@@ -764,7 +782,8 @@ void testBackpressureAndErrorPaths()
   {
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360005u, p) == 0);
     owner.ops.intrStatus = 1u << 3;
@@ -775,7 +794,8 @@ void testBackpressureAndErrorPaths()
   {
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360006u, p) == 0);
     owner.autoRespondStop = false;
@@ -786,7 +806,8 @@ void testBackpressureAndErrorPaths()
   {
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360007u, p) == 0);
     assert(enc.stats.rawQueued == 0);
@@ -799,7 +820,8 @@ void testBackpressureAndErrorPaths()
   {
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360008u, p) == 0);
     assert(enc.deadlineUs() == UINT64_MAX);
@@ -829,7 +851,8 @@ void testBackpressureAndErrorPaths()
     // Completing rawDone + bsDone returns deadlineUs() to UINT64_MAX.
     MockOwner<MockHw<false>> owner;
     Layout layout;
-    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    layout.cpu = owner.dma.arena;
+  EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360009u, p) == 0);
     uint32_t idx = 0, cap = 0; uint8_t *cpu = nullptr;
@@ -875,7 +898,7 @@ void testV11DecodeToEncodeDynamicArenaLifecycle()
     for (unsigned p = 0; p < 4u; ++p) assert(vsmmu::walk(t, zcIova + 4096u * p) == basePa + (48ull << 20) + 4096ull * p);
     vsmmu::unmap(t, zcIova, 4u);
     for (unsigned p = 0; p < 4u; ++p) assert(vsmmu::walk(t, zcIova + 4096u * p) == 0);
-    clearArena(t);
+    clearArena(t, decLayout, span);
     assert(vsmmu::walk(t, kArenaBase) == 0);
   }
 
@@ -893,7 +916,7 @@ void testV11DecodeToEncodeDynamicArenaLifecycle()
     assert(vsmmu::walk(t, b.iova()) == encPages[b.off / 4096u]);
   }
   assert(vsmmu::walk(t, kIovaBase) == ucPages[0]);
-  clearArena(t);
+  clearArena(t, encLayout, encSpan);
   assert(vsmmu::walk(t, kArenaBase) == 0);
 
   Layout lbLayout;
@@ -903,7 +926,7 @@ void testV11DecodeToEncodeDynamicArenaLifecycle()
   for (size_t i = 0; i < lbPages.size(); ++i) lbPages[i] = basePa + (64ull << 20) + 4096ull * i;
   assert(buildArena(t, lbLayout, lbPages.data(), lbSpan));
   assert(vsmmu::walk(t, kIovaBase) == ucPages[0]);
-  clearArena(t);
+  clearArena(t, lbLayout, lbSpan);
   std::printf("enc_host: V11 5x decode->encode->loopback dynamic arena lifecycle PASS\n");
 }
 

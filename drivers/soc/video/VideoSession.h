@@ -5,6 +5,7 @@
 // V4 supplies the fixture; V5 supplies caller bytes/session/token and retains RAW until the consumer finishes.
 // Protocol facts: Linux iris gen2/VPU35 (iris_hfi_gen2.c, iris_hfi_gen2_command.c, iris_hfi_gen2_response.c).
 #pragma once
+#include <string.h>
 #include "VideoOps.h"
 #include "VideoSmmu.h"
 #include "VideoHfi.h"
@@ -238,7 +239,18 @@ public:
   diagnostic::History *history = nullptr; // storage belongs to the native owner, never the kernel stack
   void (*timeoutObserver)(void *, const SelfTest &) = nullptr;
   void *observerContext = nullptr;
+  int routedError = 0;   // an error found while another session's pump delivered this session's message
   explicit SelfTest(Owner &owner, Layout &l) : o(owner), layout(l) {}
+  ~SelfTest() { o.router.remove(this); }
+  SelfTest(const SelfTest &) = delete;
+  SelfTest &operator=(const SelfTest &) = delete;
+  static int routed(void *self, const uint32_t *b, uint32_t bytes)
+  {
+    auto &t = *static_cast<SelfTest *>(self);
+    const int rc = t.receive(b, bytes);
+    if (rc && !t.routedError) t.routedError = rc;
+    return rc;
+  }
   Observation observation() const {
     Observation s; s.r=r;s.psc=psc;s.ledger=ledger;s.sid=sessionId;s.token=token;s.deadline=deadline;s.outputCount=outputCount;
     s.flags=unsigned(openSent)|(unsigned(inputStarted)<<1)|(unsigned(rawStarted)<<2)|(unsigned(drainSent)<<3)|
@@ -444,6 +456,7 @@ public:
       const uint32_t *p = b + at / 4;
       if ((p[2] & 8) || (p[1] > 0x05000000 && p[1] < 0x05ffffff)) {
         coreFatal = true;
+        o.router.fatal = kErrSysError;
         return fail(kErrSysError, p[1], p[2], p[4], p[5], b[2]);
       }
     }
@@ -814,7 +827,7 @@ public:
     }
     o.hw.barrier();
     char hash[65];
-    o.hw.hashActive(o.dma.arena + b->off, hash);
+    o.hw.hashActive(layout.cpu + b->off, hash);
     o.hw.note("V4 active SHA256 %s", hash);
     r.checksum = sameText(hash, kGolden);
     o.hw.note("V4 RAW FBD decoded %u active 115200 checksum %s readonly %u", r.decoded, r.checksum ? "PASS" : "FAIL",
@@ -829,7 +842,9 @@ public:
   }
   int pump()
   {
-    int rc = 0;
+    int rc = routedError;
+    routedError = 0;
+    if (rc && failClosedCleanup) return rc;
     for (unsigned n = 0; n < 64; ++n) {
       uint32_t bytes = 0;
       const int read = hfi::read(o.mem, hfi::kMsgq, o.rx, sizeof o.rx, &bytes, [this] { o.hw.barrier(); });
@@ -842,6 +857,10 @@ public:
         break;
       }
       o.packetTrace("RX", ++o.rxEvents, o.rx, bytes);
+      if (bytes >= kHfiHeaderBytes && o.rx[1] && o.rx[1] != sessionId) {
+        o.router.deliver(o.rx, bytes);
+        continue;
+      }
       const int got = receive(o.rx, bytes);
       if (got) {
         rc = got;
@@ -854,6 +873,11 @@ public:
     o.watchdogSeen |= irq & (1u << 3);
     if (o.watchdogSeen) {
       rc = fail(kErrWatchdog);
+      if (failClosedCleanup) return rc;
+    }
+    if (o.router.fatal) {
+      coreFatal = true;
+      rc = fail(o.router.fatal);
       if (failClosedCleanup) return rc;
     }
     const vsmmu::Fault fault = vsmmu::fault(o.plan, o.ops);
@@ -884,10 +908,15 @@ public:
       o.hw.sleepMs(1);
     }
   }
+  // Our command is consumed once the read index has passed it: messages this pump delivers may queue other commands behind it.
   int consumed()
   {
-    const uint32_t target = o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQWrite);
-    return wait([this, target] { return o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead) == target; });
+    constexpr uint32_t h = hfi::qhdr(hfi::kCmdq), words = kHfiQueueBytes / 4;
+    const uint32_t target = o.mem.ld(h + hfi::kQWrite);
+    return wait([this, target] {
+      const uint32_t w = o.mem.ld(h + hfi::kQWrite), r = o.mem.ld(h + hfi::kQRead);
+      return (w + words - r) % words <= (w + words - target) % words;
+    });
   }
   int scratch(unsigned set, unsigned n)
   {
@@ -917,6 +946,8 @@ public:
     deadline = o.hw.nowUs() + 5000000;
     stage(Opening);
     const uint32_t sid = sessionId;
+    if (!o.router.add(sid, this, &SelfTest::routed))
+      return fail(kErrHfi);
     if (tx(Open, 3, 0, 1, &sid, 1, true))
       return r.error;
     openSent = true;
@@ -976,8 +1007,7 @@ public:
     } else if (!openSent || r.stage != Input) return kErrArgument;
     deadline = o.hw.nowUs() + 5000000;
     Buffer &input = *layout.find(Bitstream, 0);
-    for (unsigned i = 0; i < accessUnitBytes; ++i)
-      o.dma.arena[input.off + i] = accessUnit[i];
+    memcpy(const_cast<uint8_t *>(layout.cpu) + input.off, accessUnit, accessUnitBytes);
     o.hw.barrier();
     if (streaming && (!ledger.accept(token, inputExpectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(token, 0))) return fail(kErrHfi);
     ++r.etb;
@@ -1023,10 +1053,10 @@ public:
       Buffer &b = *layout.find(Raw, i);
       if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
       for (unsigned j = 0; j < layout.rawBytes(); ++j)
-        o.dma.arena[b.off + j] = 0xa5;
+        layout.cpu[b.off + j] = 0xa5;
       char hash[65];
       if(layout.general){o.hw.barrier();if(buffer(b))return r.error;continue;}
-      o.hw.hashActive(o.dma.arena + b.off, hash);
+      o.hw.hashActive(layout.cpu + b.off, hash);
       if (sameText(hash, kGolden))
         return fail(kErrHfi);
       o.hw.note("V4 sentinel RAW index %u active SHA256 %s differs-golden 1", i, hash);
@@ -1070,7 +1100,7 @@ public:
     if(!ledger.accept(t, expectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
-    for(unsigned i=0;i<size;++i)o.dma.arena[b.off+i]=bytes[i];
+    memcpy(const_cast<uint8_t *>(layout.cpu) + b.off, bytes, size);
     o.hw.barrier();token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
     return buffer(b,false,size);
   }
