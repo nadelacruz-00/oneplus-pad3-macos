@@ -38,7 +38,7 @@ These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.
 | ✅ | Memory | Swap is encrypted (`vm.swapusage` shows `(encrypted)`). Nobody did a memory stress test on the Pad 3 |
 | ✅ | Charging | The buck charger charges the battery. Fast charging (SUPERVOOC and PPS) is off on purpose. Refer to [Charging](#charging) |
 | ✅ | Stylus charging | The CPS8601 charger charges an attached OnePlus Stylo 2. The OPD2415 stock dtbo has the same charger settings as the Pad 2 Pro |
-| ⚠️ | Stylus input (OnePlus Stylo 2) | No pen input on 0.10.2. Version 0.10.3 added more NT36536 pen types (upstream PR #242). Nobody tested the pen on 0.12.0. Refer to [Stylus](#stylus) |
+| ✅ | Stylus input (OnePlus Stylo 2) | Operates on 0.12.0. On 0.10.2 the pen gave no input. Version 0.10.3 added more NT36536 pen types (upstream PR #242). Refer to [Stylus](#stylus) |
 | ✅ | Window drag | Smooth. Version 0.10.3 merges all ready frames into each refresh. This replaces PR #269, which this port used with 0.10.2 |
 | ✅ | Ghostty and other apps | Version 0.11.1 stops the random crash at app launch (upstream issue #271). No crash after the update |
 | ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, 0.7.1 and 0.7.3 (ESP and `boot_a`), and from 0.10.1 to 0.10.2 and from 0.10.2 to 0.12.0 (ESP only). It did not change the system volume or the user data. From 0.7.x to 0.8 or later, only a macOS reinstall is possible. Refer to [From 0.7.x to 0.8 or later](#from-07x-to-08-or-later) |
@@ -88,7 +88,7 @@ The other stock firmware files in the build are the same, or they have only smal
 - The pen had a full charge. It operated in Ubuntu on the same tablet some hours before. Thus the problem is in the macOS driver.
 - The driver sends the pen-scan command of the Pad 2 Pro (`0x107f` and `0x117f` to register `0x130950`). The Pad 3 and the Stylo 2 possibly need a different command or pen protocol setting.
 - Next step: compare the driver with the pen setup in the Linux NT36536 driver, which operates.
-- These results are from 0.10.2. Version 0.10.3 added NT36536 pen types 1 to 6 (upstream PR #242). Do the test again on 0.12.0.
+- These results are from 0.10.2. Version 0.10.3 added NT36536 pen types 1 to 6 (upstream PR #242). On 0.12.0 (2026-12-17), the pen operates on the Pad 3.
 - Stylus charging operates since 0.11.0. The tablet charges an attached pen, and the pen stays connected over Bluetooth.
 
 ### AirDrop and the Apple ID
