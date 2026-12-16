@@ -12,7 +12,7 @@
 > [!CAUTION]
 > **This port is experimental. The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. Then only EDL (Qualcomm emergency download) can recover it. This page records the procedure on one tablet. Compare each value with your own tablet. Do not start if you cannot recover the tablet with EDL.
 
-macOS 27.3 runs natively on a OnePlus Pad 3. The macOS port version is 0.10.2, the upstream release, plus upstream PR #269 (the display queue order fix). Ubuntu runs on the same tablet. The UniXNU boot menu starts each system.
+macOS 27.3 runs natively on a OnePlus Pad 3. The macOS port version is 0.12.0, the upstream release. Ubuntu runs on the same tablet. The UniXNU boot menu starts each system.
 
 Upstream wrote almost all of the port for the Pad 2 Pro (OPD2413). The two tablets use the same board ("erhai", Snapdragon 8 Elite SM8750). They also use the same panel, touch controller, keyboard cover and 512 GB disk. This fork adds the changes that the Pad 3 needs. It also records the measurements on the Pad 3 and the procedure for the lab tablet.
 
@@ -20,25 +20,32 @@ Report problems with this port in this repository, not upstream. The upstream RE
 
 ## Status
 
-These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.10.2 with PR #269, 2026-12-15.
+These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.12.0, 2026-12-17.
 
 | | Feature | Result on the OnePlus Pad 3 |
 | :---: | --- | --- |
 | ✅ | Install | `tools/install` installed macOS with the `linux-macos` layout (macOS and Ubuntu) |
 | ✅ | Boot | Stage 0, then the UniXNU menu, then macOS or Ubuntu |
 | ✅ | Screen | 3392×2400 at 120 Hz. The measured vblank interval is 8.33 ms. HiDPI scales operate |
-| ✅ | Touchscreen, keyboard cover, trackpad | Operate as on the Pad 2 Pro |
-| ✅ | Wi‑Fi | Operates with the OPD2415 `bdwlan.elf` file |
+| ✅ | Touchscreen, keyboard cover, trackpad | Operate as on the Pad 2 Pro when the keyboard cover is attached |
+| ✅ | Keyboard cover, detached | Typing operates over Bluetooth LE. You must pair the keyboard one time. Refer to [Keyboard cover over Bluetooth](#keyboard-cover-over-bluetooth) |
+| ❌ | Trackpad, detached | Does not operate. Upstream has the same limit (upstream issue #287) |
+| ✅ | Wi‑Fi | Operates with the OPD2415 `bdwlan.elf` file. Measured 188 Mbit/s down and 182 Mbit/s up. WPA3 and enterprise Wi‑Fi are in the port. Nobody tested them on the Pad 3 |
 | ✅ | Bluetooth | Operates (WCN7860, firmware `BTFW.GANGES`) |
+| ✅ | AirDrop | Operates in the two directions with an iPhone, **only when no Apple ID is signed in**. Refer to [AirDrop and the Apple ID](#airdrop-and-the-apple-id) |
+| ✅ | Front camera | Operates in Photo Booth as "Front Camera" |
+| ✅ | Video | YouTube in Safari plays smoothly with hardware decoding |
+| ✅ | Memory | Swap is encrypted (`vm.swapusage` shows `(encrypted)`). Nobody did a memory stress test on the Pad 3 |
 | ✅ | Charging | The buck charger charges the battery. Fast charging (SUPERVOOC and PPS) is off on purpose. Refer to [Charging](#charging) |
-| ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, 0.7.1 and 0.7.3 (ESP and `boot_a`), and from 0.10.1 to 0.10.2 (ESP only). It did not change the system volume or the user data. From 0.7.x to 0.8 or later, only a macOS reinstall is possible. Refer to [From 0.7.x to 0.8 or later](#from-07x-to-08-or-later) |
+| ✅ | Stylus charging | The CPS8601 charger charges an attached OnePlus Stylo 2. The OPD2415 stock dtbo has the same charger settings as the Pad 2 Pro |
+| ⚠️ | Stylus input (OnePlus Stylo 2) | No pen input on 0.10.2. Version 0.10.3 added more NT36536 pen types (upstream PR #242). Nobody tested the pen on 0.12.0. Refer to [Stylus](#stylus) |
+| ✅ | Window drag | Smooth. Version 0.10.3 merges all ready frames into each refresh. This replaces PR #269, which this port used with 0.10.2 |
+| ✅ | Ghostty and other apps | Version 0.11.1 stops the random crash at app launch (upstream issue #271). No crash after the update |
+| ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, 0.7.1 and 0.7.3 (ESP and `boot_a`), and from 0.10.1 to 0.10.2 and from 0.10.2 to 0.12.0 (ESP only). It did not change the system volume or the user data. From 0.7.x to 0.8 or later, only a macOS reinstall is possible. Refer to [From 0.7.x to 0.8 or later](#from-07x-to-08-or-later) |
 | ✅ | Slot health | Slot A is marked successful, and `boot_b` is a copy of `boot_a`. Refer to [step 11](#11-mark-slot-a-successful-) |
 | ✅ | Ubuntu dual boot | Ubuntu (TheMojoMan's erhai kernel) starts from the UniXNU menu after the install |
-| ✅ | Window drag | Smooth with 0.10.2 and PR #269. Without PR #269, the hardware cursor makes the display show some frames out of order (torn blocks and flicker during drags, typing and clicks) |
-| ❌ | Stylus (OnePlus Stylo 2) | No pen input in macOS. The same pen operates in Ubuntu. Refer to [Stylus](#stylus) |
-| ❌ | Stylus charging | macOS cannot charge the stylus. Upstream has the same limit |
 
-The other features come from upstream: audio, sensors, sleep, cameras and video decoding. They probably operate as in the [upstream status table](UPSTREAM-README.md#status). Nobody tested them one by one on the Pad 3.
+The other features come from upstream: audio, sensors, sleep and the battery charge limit. They probably operate as in the [upstream status table](UPSTREAM-README.md#status). Nobody tested them one by one on the Pad 3.
 
 ## Findings
 
@@ -57,6 +64,7 @@ The other stock firmware files in the build are the same, or they have only smal
 
 ### Screen and GPU
 
+- **Update, 0.12.0 (2026-12-17):** upstream 0.10.3 fixed the frame order in a different way, and upstream closed PR #269. This port now uses the upstream fix. The PR #269 measurements below are history.
 - **Update, 0.10.2 (2026-12-15):** a trackpad drag of the System Settings window gives approximately 108 flips per second, with 0 underruns. The measurements below are from 0.7.1. Version 0.10.2 wakes the GPU at input and changes the CPU and GPU frequency rules.
 - With the 0.10.2 hardware cursor and without PR #269, the display showed 9 of 425 frames out of swap order in a 15 s trace (up to 3 frames back). The result was torn blocks and flicker. PR #269 sorts the swap queue. After it, a 15 s trace with a Settings drag, typing and a click shows 1 of 1611 frames out of order (0.06 %), 3.9 % long frames (53 % before), a frame interval p95 of 16.6 ms (108 ms before) and WindowServer at 11 to 46 % CPU during the drag (90 to 200 % before). Each swap waits longer before the display programs it (p50 6.7 ms), because the queue keeps the order.
 - The panel operates at **120 Hz**. The screen driver measures a vblank interval of 8.33 ms.
@@ -80,6 +88,22 @@ The other stock firmware files in the build are the same, or they have only smal
 - The pen had a full charge. It operated in Ubuntu on the same tablet some hours before. Thus the problem is in the macOS driver.
 - The driver sends the pen-scan command of the Pad 2 Pro (`0x107f` and `0x117f` to register `0x130950`). The Pad 3 and the Stylo 2 possibly need a different command or pen protocol setting.
 - Next step: compare the driver with the pen setup in the Linux NT36536 driver, which operates.
+- These results are from 0.10.2. Version 0.10.3 added NT36536 pen types 1 to 6 (upstream PR #242). Do the test again on 0.12.0.
+- Stylus charging operates since 0.11.0. The tablet charges an attached pen, and the pen stays connected over Bluetooth.
+
+### AirDrop and the Apple ID
+
+- AirDrop finds no device when an Apple ID is signed in. Sign out of the Apple ID, set AirDrop to "Everyone", and AirDrop operates in the two directions.
+- Cause: with an Apple ID, `sharingd` uses the Apple ID path. That path needs an IDS registration for the tablet. Apple refuses IDS registration for this hardware: iMessage activation fails with `ServerRegistrationUnsupported`, and the `com.apple.private.alloy.nearby` account has no `fromURI` (`IDSIDQueryController` error -3000). FaceTime activation operates, but it does not help.
+- The Wi‑Fi and Bluetooth parts operate in the two cases. The `awdl0` link and the BLE discovery have no errors.
+- Thus you must select: the Apple ID (iCloud, Find My, FaceTime) or AirDrop. The software cannot change this, because Apple's servers refuse the registration.
+- Version 0.12.0 removes the `DisableScanEnhancements` Bluetooth setting that 0.11.0 wrote. Upstream found that this setting stops Classic Bluetooth search and pairing. AirDrop operates without it. Do not write the setting again.
+
+### Keyboard cover over Bluetooth
+
+- The keyboard cover is the same as the Pad 2 Pro cover. It advertises as "OnePlus Pad 3 Keyboard", with the same Bluetooth LE vendor and product ID (`0x22D9`/`0x3869`), the same 567-byte HID report map and the same report IDs (1, 2 and 3).
+- The keyboard does not appear in System Settings > Bluetooth. To pair it, scan with CoreBluetooth for all devices (`scanForPeripheralsWithServices:nil`). Then attach the keyboard to the tablet. After approximately 5 s, the keyboard advertises. Connect to it (`connectPeripheral:`), and macOS pairs it.
+- After the pairing, typing operates when the keyboard is detached. The detached trackpad does not operate. Upstream issue #287 tracks the trackpad.
 
 ### Charging
 
@@ -333,7 +357,7 @@ If slot A fails later, slot B then starts the same UniXNU menu, not a boot loop.
 
 An update changes the boot files on the ESP. If the Stage 0 or the board UEFI changed, it also writes `boot_a`, after a trial boot. It does not install the system again, and it keeps your files.
 
-1. Build a new bundle from the new source (step 3).
+1. Build a new bundle from the new source (step 3). For an update only, add `--update-only` (0.12.0 or later). Then the build writes `update-<layout>` with only the boot files, and it does not make the disk image. The 0.12.0 update build took 45 minutes. Use that directory as `<new bundle>`.
 2. Put the tablet in bootloader fastboot.
 3. Run the update without `--execute`. This run only reads the tablet and shows the plan:
    ```sh
@@ -345,6 +369,13 @@ An update changes the boot files on the ESP. If the Stage 0 or the board UEFI ch
    ```
    If the update writes `boot_a`, the tablet does a trial boot. It can start macOS, then it resets into fastboot after a maximum of 180 s. Do not touch the tablet during this time.
 5. If the update wrote `boot_a`, do [step 11](#11-mark-slot-a-successful-) again.
+
+After the update to 0.12.0 from 0.11.x or earlier, turn on the battery history again. In macOS Terminal, run these commands, then restart:
+
+```sh
+sudo launchctl enable system/com.apple.PerfPowerServices
+sudo launchctl enable system/com.apple.PerfPowerServicesExtended
+```
 
 The plan stops with an error if the new bundle needs a full install. A different system volume or memory map needs a full install.
 
@@ -373,6 +404,9 @@ Nothing on this tablet marks the boot slot successful, and each write of `boot_a
 | The install stopped before the end | Do the `resume` procedure in [step 8](#8-install-). Keep the `--work` directory |
 | The tablet starts slot B and does a boot loop | Hold Volume Down at the reset to get fastboot. Run `fastboot -s <SN> --set-active=a`. Then do [step 11](#11-mark-slot-a-successful-) |
 | The slot A retry count is low | Read `slot-retry-count:a` in fastboot before each normal boot. Stop at 3 or less. Refer to [the details](docs/OPD2415-PORT.en.md#boot-path-and-retry-count) |
+| AirDrop finds no device | Sign out of the Apple ID, and set AirDrop to "Everyone". Refer to [AirDrop and the Apple ID](#airdrop-and-the-apple-id) |
+| The keyboard cover is not in the Bluetooth list | Pair it with a CoreBluetooth scan. Refer to [Keyboard cover over Bluetooth](#keyboard-cover-over-bluetooth) |
+| An app stops at launch at random (for example Ghostty) | Update to 0.11.1 or later (upstream issue #271) |
 | A new Ubuntu kernel does not boot | In a Ubuntu that starts, run `sudo /usr/lib/erhai-migrate/erhai-uefi rollback` |
 | Android or GPT recovery | Refer to [installation](docs/INSTALL.en.md#installation-stopped-midway) |
 | Nothing else operates | Use EDL with the stock firmware package for your firmware version |
