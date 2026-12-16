@@ -39,8 +39,8 @@ These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.
 | ✅ | Charging | The buck charger charges the battery. Fast charging (SUPERVOOC and PPS) is off on purpose. Refer to [Charging](#charging) |
 | ✅ | Stylus charging | The CPS8601 charger charges an attached OnePlus Stylo 2. The OPD2415 stock dtbo has the same charger settings as the Pad 2 Pro |
 | ✅ | Stylus input (OnePlus Stylo 2) | Operates on 0.12.0. On 0.10.2 the pen gave no input. Version 0.10.3 added more NT36536 pen types (upstream PR #242). Refer to [Stylus](#stylus) |
-| ✅ | Window drag | Smooth. Version 0.10.3 merges all ready frames into each refresh. This replaces PR #269, which this port used with 0.10.2 |
-| ✅ | Ghostty and other apps | Version 0.11.1 stops the random crash at app launch (upstream issue #271). No crash after the update |
+| ✅ | Window drag and general use | Smooth on 0.12.0. Window drags of System Settings and Finder are smooth, and almost all daily use is smooth (user report, 2026-12-17, not a frame trace). Version 0.10.3 merges all ready frames into each refresh and replaces PR #269, which this port used with 0.10.2 |
+| ✅ | Ghostty and other apps | Version 0.11.1 stops the random crash at app launch (upstream issue #271). Ghostty opens from the Dock with no crash, and no launcher script is necessary |
 | ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, 0.7.1 and 0.7.3 (ESP and `boot_a`), and from 0.10.1 to 0.10.2 and from 0.10.2 to 0.12.0 (ESP only). It did not change the system volume or the user data. From 0.7.x to 0.8 or later, only a macOS reinstall is possible. Refer to [From 0.7.x to 0.8 or later](#from-07x-to-08-or-later) |
 | ✅ | Slot health | Slot A is marked successful, and `boot_b` is a copy of `boot_a`. Refer to [step 11](#11-mark-slot-a-successful-) |
 | ✅ | Ubuntu dual boot | Ubuntu (TheMojoMan's erhai kernel) starts from the UniXNU menu after the install |
@@ -64,7 +64,7 @@ The other stock firmware files in the build are the same, or they have only smal
 
 ### Screen and GPU
 
-- **Update, 0.12.0 (2026-12-17):** upstream 0.10.3 fixed the frame order in a different way, and upstream closed PR #269. This port now uses the upstream fix. The PR #269 measurements below are history.
+- **Update, 0.12.0 (2026-12-17):** upstream 0.10.3 fixed the frame order in a different way, and upstream closed PR #269. This port now uses the upstream fix. On 0.12.0, window drags of System Settings and Finder are smooth, and almost all daily use is smooth (user report, not a frame trace). The measurements below are history: from 0.10.2 with PR #269, and from 0.7.1. Do a new frame trace on 0.12.0 to replace them.
 - **Update, 0.10.2 (2026-12-15):** a trackpad drag of the System Settings window gives approximately 108 flips per second, with 0 underruns. The measurements below are from 0.7.1. Version 0.10.2 wakes the GPU at input and changes the CPU and GPU frequency rules.
 - With the 0.10.2 hardware cursor and without PR #269, the display showed 9 of 425 frames out of swap order in a 15 s trace (up to 3 frames back). The result was torn blocks and flicker. PR #269 sorts the swap queue. After it, a 15 s trace with a Settings drag, typing and a click shows 1 of 1611 frames out of order (0.06 %), 3.9 % long frames (53 % before), a frame interval p95 of 16.6 ms (108 ms before) and WindowServer at 11 to 46 % CPU during the drag (90 to 200 % before). Each swap waits longer before the display programs it (p50 6.7 ms), because the queue keeps the order.
 - The panel operates at **120 Hz**. The screen driver measures a vblank interval of 8.33 ms.
