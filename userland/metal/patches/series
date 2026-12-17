@@ -21,3 +21,5 @@ simdgroup-matrix-shuffle-xor.patch
 host-in-place-tile-store-bounds.patch
 ycbcr-in-place-codes-and-read.patch
 reclaim-preallocated-and-ahead-blocks.patch
+metal-wake-room-waiter.patch
+unheld-memoryless-colors-left-out.patch

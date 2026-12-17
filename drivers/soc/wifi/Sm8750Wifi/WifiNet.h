@@ -869,4 +869,60 @@ inline bool netEnterprisePmkTake(NetEnterprisePmk &p, uint32_t linkGeneration,
   return true;
 }
 
+// RFC 3748 section 2, step 3: the authenticator has one outstanding Request. Keep a private copy only across
+// association -> station-up, when the AP can already transmit but en0 cannot yet answer.
+enum class NetEapRx : uint8_t { ignore, held, direct };
+struct NetEarlyEap {
+  uint32_t length = 0, link = 0, join = 0, revision = 0;
+  uint8_t bytes[14 + SM8750_WIFI_8021X_EAPOL_MAX] = {};
+
+  void clear()
+  {
+    netdetail::wipe(bytes, length);
+    length = 0;
+  }
+
+  NetEapRx receive(const uint8_t *frame, uint32_t size, int state, const NetEnterprisePmk &port,
+                   uint32_t profile, const uint8_t *ap, const uint8_t *own)
+  {
+    if (!netNativeEapol(frame, size, size, ap, own, false)) return NetEapRx::ignore;
+    // RFC 3748 section 4.1: a Request has a Type after the EAP header.
+    const uint32_t eapLength = (uint32_t(frame[20]) << 8) | frame[21];
+    const bool request = frame[18] == 1 && eapLength >= 5 && frame[22] != 0;
+    // The AP may retransmit after station-up but before the socket registers. Replace in place, keeping
+    // the original association and revocation fence until the next drain.
+    const bool replace = state == SM8750_WIFI_LINK_EAP && length && request;
+    if (!replace && state != SM8750_WIFI_LINK_DOWN) {
+      if (request) clear();
+      return NetEapRx::direct;
+    }
+    if (!port.generation || (!replace && port.boundOwner) || !request) return NetEapRx::ignore;
+    clear();
+    netdetail::copy(bytes, frame, size);
+    length = size;
+    if (replace) return NetEapRx::held;
+    link = port.generation;
+    join = profile;
+    revision = port.rev;
+    return NetEapRx::held;
+  }
+
+  // Only the first owner observation may intervene. A clear, key or subsequent owner advances rev again.
+  // The worker consumes before calling en0, then wipes the borrowed bytes after the synchronous copy.
+  uint32_t take(const NetEnterprisePmk &port, uint32_t profile, const uint8_t *ap, const uint8_t *own, bool listening)
+  {
+    if (!length) return 0;
+    if (link != port.generation || join != profile || port.pending || port.delivered ||
+        port.rev != revision + (port.boundOwner ? 1u : 0u) ||
+        !netNativeEapol(bytes, length, length, ap, own, false)) {
+      clear();
+      return 0;
+    }
+    if (!listening) return 0;
+    const uint32_t size = length;
+    length = 0;
+    return size;
+  }
+};
+
 }  // namespace sm8750wifi

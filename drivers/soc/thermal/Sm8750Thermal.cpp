@@ -46,7 +46,7 @@ constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) 
 constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
-int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 1;
+int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
@@ -366,10 +366,9 @@ void Sm8750Thermal::readConnectors() {
 void Sm8750Thermal::applyClassPolicy() {
     const int value = __atomic_load_n(&allClusters, __ATOMIC_RELAXED);
     if (value == appliedClassPolicy) return;
-    // The native platform supplies no Apple performance controller. AMP's
-    // static default otherwise confines utility/background work to E cores,
-    // even with a runnable queue and idle P cores (processor.c).
-    // Follow the thread group's recommendation; QoS priorities stay in force.
+    // AMP's default, kept as on a Mac: utility and background work stays on the six-core cluster. A unit of work costs
+    // 25-70 % more on the two Prime cores (the firmware's energy model), and eight background threads allowed onto them
+    // ran at 86-95 C, 104 C peaks, against 64 C confined, for 25 % less throughput nobody waits for.
     sched_perfcontrol_inherit_recommendation_from_tg(PERFCONTROL_CLASS_UTILITY, value != 0);
     sched_perfcontrol_inherit_recommendation_from_tg(PERFCONTROL_CLASS_BACKGROUND, value != 0);
     appliedClassPolicy = value;

@@ -7,6 +7,8 @@
 #   ERHAI_MIGRATE_REF  the OPD2415 erhai-migrate kit's reference root (./etc, ./boot and ./usr of your own Ubuntu
 #          rootfs backup; tools/opd2415/ubuntu-migrate/README.md, Tests). It is personal data and stays outside the repo.
 #   MESA_SOURCE  a Mesa git object store containing the commit pinned in pins/kernel-build.lock.toml.
+# The metal2vulkan device tests take BUILD's metal/metal2vulkan checkout and metal/rustup toolchain, the build
+# container's llvm-as (pins/kernel-build.lock.toml) and the host's lavapipe.
 # C and C++ tests build with -Wall -Wextra -Werror and AddressSanitizer/UndefinedBehaviorSanitizer unless noted.
 
 [[test]]
@@ -44,6 +46,18 @@ run = '''
 python3 drivers/board/erhai/keyboard/board-header.py boards/erhai/board.toml "$OUT/KeyboardBoard.h"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/board/erhai/keyboard/tests/native-trackpad.cpp -o "$OUT/t"
 "$OUT/t"
+'''
+
+[[test]]
+name = "keyboard-ble"
+paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
+run = '''
+kbd=drivers/board/erhai/keyboard
+python3 "$kbd/board-header.py" boards/erhai/board.toml "$OUT/KeyboardBoard.h"
+for suite in ble-contacts ble-reports; do
+    c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$kbd" "$kbd/tests/$suite.cpp" -o "$OUT/t" || exit 1
+    "$OUT/t" || exit 1
+done
 '''
 
 [[test]]
@@ -862,6 +876,18 @@ run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-s
 name = "menubar-localization"
 paths = ["userland/menubar/"]
 run = "python3 userland/menubar/tests/localization_test.py"
+
+[[test]]
+name = "menubar-popover"
+paths = ["userland/menubar/"]
+needs = ["METAL_SDK"]
+run = '''
+cd userland/menubar
+xcrun clang -isysroot "$METAL_SDK" -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.0 -I. \
+    tests/popover_test.m StatusPopoverView.m -framework AppKit -framework Foundation \
+    -framework CoreGraphics -framework QuartzCore -o "$OUT/t"
+"$OUT/t"
+'''
 
 [[test]]
 name = "menubar-version"
@@ -2338,6 +2364,32 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/memory_reclaim.py \
 MEMORY_RECLAIM_HELPERS="$OUT/memory_reclaim.rs" rustc --edition 2021 -D warnings --test \
   tests/metal/test_memory_reclaim.rs -o "$OUT/t"
 "$OUT/t"
+'''
+
+# metal2vulkan's device tests of the unheld colors left out of render passes, on the patched pin, under lavapipe.
+[[test]]
+name = "metal-unheld-colors"
+paths = [
+  "userland/metal/patches/unheld-memoryless-colors-left-out.patch",
+  "userland/metal/patches/series",
+  "pins/metal2vulkan.lock.toml",
+]
+needs = ["BUILD"]
+run = '''
+pin() { python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); print(d[sys.argv[2]][sys.argv[3]])' "$@"; }
+SRC="$OUT/metal2vulkan"
+git clone -q --no-checkout "$BUILD/metal/metal2vulkan" "$SRC"
+git -C "$SRC" checkout -q "$(pin pins/metal2vulkan.lock.toml source commit)"
+for p in $(grep -v '^#' userland/metal/patches/series); do git -C "$SRC" apply "$PWD/userland/metal/patches/$p"; done
+TOOLS="$BUILD/metal/rustup/toolchains/$(pin pins/metal2vulkan.lock.toml rust toolchain)-x86_64-unknown-linux-gnu/bin"
+mkdir "$OUT/bin"
+printf '#!/bin/sh\nexec docker run --rm -i --network none --platform linux/amd64 %s llvm-as "$@"\n' \
+  "$(pin pins/kernel-build.lock.toml container image)" > "$OUT/bin/llvm-as"
+chmod +x "$OUT/bin/llvm-as"
+cd "$SRC"
+PATH="$OUT/bin:$TOOLS:$PATH" RUSTC="$TOOLS/rustc" RUSTC_WRAPPER= RUSTFLAGS="--cfg m2v_cpu_icd" \
+  CARGO_TARGET_DIR="$OUT/target" VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  "$TOOLS/cargo" test -q -p metal2vulkan-runtime --lib -- tests::unheld_colors
 '''
 
 [[test]]

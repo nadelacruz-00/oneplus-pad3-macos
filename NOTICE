@@ -30,7 +30,8 @@ Source only; build outputs must not be distributed
   These GPL-2.0-only files are compiled into the kernel collection, where
   they are linked with the APSL-2.0 XNU kernel and Apple's own kernel
   extensions: drivers/board/erhai/keyboard (ErhaiKeyboard.cpp,
-  PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h),
+  PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h,
+  BleContacts.h, BleReports.h),
   drivers/soc/audio/Aw88261.cpp and AwRegisters.h,
   drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/Wcd9390.h
   and qmp-sm8750-dp.tbl, drivers/soc/camera/SmartSens.h, SmartSensTables.h
@@ -574,6 +575,9 @@ Erhai keyboard cover
   follows vendor/oplus/kernel/device_info/pogo_keyboard/pogo_keyboard_core.c
   and owb.h in OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
   cc463675855afb8702a263f415330a240f5cd919 (GPL).
+
+  BleContacts.h and BleReports.h describe the HID reports of the OnePlus
+  Pad 2 Pro Keyboard (22d9:3869, device version 768) read from the device.
 
   The MT2 feature payload tables, contact placeholders and HID collection
   layout follow VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp,

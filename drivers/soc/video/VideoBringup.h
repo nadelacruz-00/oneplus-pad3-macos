@@ -1200,7 +1200,6 @@ class Bringup {
             opt.resumes, opt.unload ? "; then unload" : "");
     hw.note("V3 evidence contract vid-v3b: S1 lifecycle; c5 power/PAS and HFI unchanged");
     power.traceOff = true;
-    ops.traceSmmu = true;
     ++rep.cycles;
     int rc = smmuSetup();
     phase("memory-prepared", rc);

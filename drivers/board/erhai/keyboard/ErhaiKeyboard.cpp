@@ -4,6 +4,7 @@
 // The standard IOHIDDevice publication/report pattern follows ErhaiKeyboard
 // (UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119).
 #include "KeyState.h"
+#include "BleReports.h"
 #include "CoverAttach.h"
 #include "TrackpadFeatures.h"
 #include "KeyboardBoard.h"
@@ -16,6 +17,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/hid/IOHIDInterface.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -189,10 +191,158 @@ void ledOutput(unsigned value) {
     erhaiuart::notify();
 }
 }
+namespace {
+// The platform worker is permanent. Expose its inbox only after GPIO setup.
+// The interface's command gate can call us while holding the parent workloop.
+IOLock *bleLock;
+// Distinct FIFOs: a slow trackpad match must not block typing.
+erhaible::Inbox inbox[2]{};
+uint64_t sequenceNumber;
+bool bleAllowed;
+void flushBle() { for (auto &q:inbox) q.clear(); }
+OSObject *producer;
+IOHIDDevice *bleSource;
+uint64_t sourceGeneration;
+}
+
+// IOHIDInterface::open installs one interrupt action for all three reports.
+// Preserve the keyboard and consumer collections when taking the touchpad.
+class ErhaiBleCover : public IOService {
+    OSDeclareDefaultStructors(ErhaiBleCover);
+    IOHIDInterface *opened = nullptr;
+    static void input(OSObject *target, AbsoluteTime, IOMemoryDescriptor *data,
+                      IOHIDReportType type, UInt32 id, void *) {
+        if (type != kIOHIDReportTypeInput || !data) return;
+        unsigned n = erhaible::reportSize(id);
+        if (!n) return;
+        erhaible::Report r{};
+        bool valid = data->getLength()==n && data->readBytes(0,r.bytes,n)==n && r.bytes[0]==id;
+        IOLockLock(bleLock);
+        auto &queue=inbox[id==3];
+        bool accepted = producer==target && queue.enabled;
+        if (accepted) {
+            if (valid) { r.sequence=++sequenceNumber; queue.push(r); }
+            else queue.clear();
+        }
+        IOLockUnlock(bleLock);
+        if (accepted) erhaiuart::notify();
+    }
+    void disconnect() {
+        if (!__atomic_load_n(&bleLock,__ATOMIC_ACQUIRE)) return;
+        IOLockLock(bleLock);
+        IOHIDInterface *link = opened;
+        opened = nullptr;
+        IOHIDDevice *old = nullptr;
+        if (producer==this) {
+            producer=nullptr;
+            old=bleSource;
+            bleSource=nullptr;
+            ++sourceGeneration;
+            flushBle();
+        }
+        IOLockUnlock(bleLock);
+        if (link) link->close(this);
+        if (old) { old->release(); erhaiuart::notify(); }
+    }
+public:
+    bool start(IOService *provider) override {
+        if (!__atomic_load_n(&bleLock,__ATOMIC_ACQUIRE)) return false;
+        auto *link=OSDynamicCast(IOHIDInterface,provider);
+        if (!link || !IOService::start(provider)) return false;
+        IORegistryEntry *parent=link->copyParentEntry(gIOServicePlane);
+        auto *peer=OSDynamicCast(IOHIDDevice,parent);
+        if (!peer || !link->open(this,0,input,nullptr)) {
+            // A seized IOHIDDevice records a client even when handleOpen fails.
+            // Unwind that membership, leaving the interface's actual opener alone.
+            if (peer && peer->isOpen(this)) peer->close(this);
+            OSSafeReleaseNULL(parent);
+            return false;
+        }
+        IOLockLock(bleLock);
+        bool bind=!producer && !isInactive();
+        if (bind) {
+            opened=link;
+            producer=this;
+            bleSource=peer; // owns copyParentEntry until disconnect
+            for (auto &q:inbox) q.select(bleAllowed);
+            ++sourceGeneration;
+            flushBle();
+        }
+        IOLockUnlock(bleLock);
+        if (!bind) { link->close(this); parent->release(); return false; }
+        erhaiuart::notify();
+        return true;
+    }
+    IOReturn message(UInt32 type, IOService *provider, void *arg) override {
+        if (type!=kIOMessageServiceIsRequestingClose || !__atomic_load_n(&bleLock,__ATOMIC_ACQUIRE))
+            return IOService::message(type,provider,arg);
+        IOLockLock(bleLock);
+        if (producer==this) flushBle();
+        IOLockUnlock(bleLock);
+        erhaiuart::notify();
+        return kIOReturnSuccess;
+    }
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {
+        disconnect();
+        return IOService::didTerminate(provider,options,defer);
+    }
+    void stop(IOService *provider) override {
+        disconnect();
+        IOService::stop(provider);
+    }
+};
+OSDefineMetaClassAndStructors(ErhaiBleCover,IOService)
+
 class ErhaiCoverHID : public IOHIDDevice {
     OSDeclareDefaultStructors(ErhaiCoverHID);
 public:
     bool trackpad;
+    IOHIDDevice *peer = nullptr;
+    // The IOHIDDevice client set owns this pointer until handleClose.
+    IOService *eventClient = nullptr;
+    bool eventsReady = false;
+    bool handleOpen(IOService *client, IOOptionBits options, void *arg) override {
+        if (!IOHIDDevice::handleOpen(client,options,arg)) return false;
+        if (peer && client && client->metaCast(trackpad ? "AppleMultitouchTrackpadHIDEventDriver" : "IOHIDEventDriver")) {
+            IOLockLock(bleLock);
+            eventClient=client;
+            eventsReady=false;
+            IOLockUnlock(bleLock);
+            erhaiuart::notify();
+        }
+        return true;
+    }
+    void handleClose(IOService *client, IOOptionBits options) override {
+        if (peer) {
+            IOLockLock(bleLock);
+            if (client && client==eventClient) {
+                eventClient=nullptr;
+                eventsReady=false;
+                if (generation==sourceGeneration) inbox[trackpad].clear();
+            }
+            IOLockUnlock(bleLock);
+        }
+        IOHIDDevice::handleClose(client,options);
+    }
+    void checkMatch() {
+        // The parent opens before IOHIDInterface installs its interrupt action.
+        // Wait for the interface's initial matching pass to finish as well.
+        IOLockLock(bleLock);
+        IOService *client=eventsReady ? nullptr : eventClient;
+        if (client) client->retain();
+        IOLockUnlock(bleLock);
+        if (!client) return;
+        IORegistryEntry *entry=client->copyParentEntry(gIOServicePlane);
+        auto *link=OSDynamicCast(IOHIDInterface,entry);
+        if (link && (link->getState() & kIOServiceMatchedState) && !client->isInactive()) {
+            IOLockLock(bleLock);
+            if (client==eventClient) eventsReady=true;
+            IOLockUnlock(bleLock);
+        }
+        OSSafeReleaseNULL(entry);
+        client->release();
+    }
+    uint64_t generation = 0;
     IOLock *featureLock = nullptr;
     IOBufferMemoryDescriptor *input = nullptr;
     erhaimt::Trackpad pad{};
@@ -200,6 +350,7 @@ public:
     unsigned modeGeneration = 0, observedGeneration = 0;
 
     void free() override {
+        if (peer) peer->release();
         if (featureLock) IOLockFree(featureLock);
         if (input) input->release();
         IOHIDDevice::free();
@@ -251,6 +402,10 @@ public:
         return IOHIDDevice::getReport(report, type, options);
     }
     IOReturn newReportDescriptor(IOMemoryDescriptor **desc) const override {
+        if (peer && !trackpad) {
+            *desc=IOBufferMemoryDescriptor::withBytes(erhaible::keys,sizeof(erhaible::keys),kIODirectionNone);
+            return *desc?kIOReturnSuccess:kIOReturnNoMemory;
+        }
         using erhaikbd::kKeyboardDescriptor;
         using erhaimt::kTrackpadDescriptor;
         const uint8_t *data=trackpad?kTrackpadDescriptor:kKeyboardDescriptor;
@@ -259,7 +414,7 @@ public:
     }
     // Mirror the external USB MT2 report format. The donor's TopCase 613 rule
     // matches the Apple VID, PID and mouse usage on IOHIDInterface.
-    OSString *newTransportString() const override {return OSString::withCString(trackpad?"USB":"Serial");}
+    OSString *newTransportString() const override {return OSString::withCString(trackpad?"USB":peer?"Virtual":"Serial");}
     OSString *newManufacturerString() const override {return OSString::withCString("OnePlus");}
     OSString *newProductString() const override {return OSString::withCString(trackpad?"OnePlus Pad 2 Pro Keyboard Touchpad":"OnePlus Pad 2 Pro Keyboard");}
     OSNumber *newVendorIDNumber() const override {return OSNumber::withNumber(trackpad?0x05ac:0x22d9,32);}
@@ -273,6 +428,17 @@ public:
             return kIOReturnUnsupported;
         }
         if(type!=kIOHIDReportTypeOutput || !report) return kIOReturnUnsupported;
+        if (peer) {
+            // Only the BLE keyboard collection's one-byte LED output.
+            if ((options&255)!=1 || report->getLength()!=2) return kIOReturnUnsupported;
+            uint8_t id=0;
+            if (report->readBytes(0,&id,1)!=1 || id!=1) return kIOReturnBadArgument;
+            IOLockLock(bleLock);
+            bool live=peer==bleSource && generation==sourceGeneration && inbox[0].enabled;
+            IOLockUnlock(bleLock);
+            if (!live || peer->isInactive()) return kIOReturnOffline;
+            return peer->setReport(report,type,1);
+        }
         uint8_t data[2]={};
         const auto n=report->readBytes(0,data,sizeof(data));
         if(n==2 && data[0]==5) ledOutput(data[1]);
@@ -284,6 +450,7 @@ public:
 OSDefineMetaClassAndStructors(ErhaiCoverHID,IOHIDDevice)
 namespace {
 ErhaiCoverHID *devices[2];
+erhaible::Decoder bleDecoder;
 void phase(const char *name) {
     session.owner->setProperty("CoverPhase",name);
 }
@@ -400,6 +567,7 @@ bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &no
 }
 
 void releaseTouch() {
+    bleDecoder={};
     session.touchRxErr = false;
     if (devices[1]) devices[1]->pad.release(deliverTouch);
 }
@@ -418,7 +586,8 @@ void syncTouchMode() {
 
 bool touchEnabled() {
     auto *h = devices[1];
-    if (!h || !session.synced || session.hallClosed || session.touchpadState == 1) return false;
+    if (!h || session.hallClosed) return false;
+    if (!h->peer && (!session.synced || session.touchpadState == 1)) return false;
     IOLockLock(h->featureLock);
     bool enabled = !h->closed && h->pad.features.enabled && h->observedGeneration == h->modeGeneration;
     IOLockUnlock(h->featureLock);
@@ -451,8 +620,17 @@ void drainInject() {
         IOLockUnlock(gInjectLock);
     }
 }
+void releaseKeys() {
+    if (devices[0] && devices[0]->peer) {
+        uint8_t key[erhaible::reportSize(1)]={1}, media[erhaible::reportSize(2)]={2};
+        deliverKey(key,sizeof(key));
+        deliverKey(media,sizeof(media));
+    } else {
+        session.keys.release();sendKeys();
+    }
+}
 void releaseInput() {
-    session.keys.release();sendKeys();
+    releaseKeys();
     releaseTouch();
 }
 void removeHids() {
@@ -466,32 +644,108 @@ void removeHids() {
     session.online=false;
     __atomic_store_n(&gHidOnline,false,__ATOMIC_RELEASE);
 }
-bool publishHids() {
-    for(unsigned i=0;i<2;++i){
-        ErhaiCoverHID *h=new ErhaiCoverHID;
-        if(!h || !h->init()){if(h)h->release();removeHids();return false;}
-        h->trackpad=i!=0;
-        if (h->trackpad) {
-            h->featureLock = IOLockAlloc();
-            h->input = IOBufferMemoryDescriptor::withCapacity(sizeof(erhaimt::InputReport::bytes),kIODirectionNone);
-            if (!h->featureLock || !h->input) {h->release(); removeHids(); return false;}
-            session.touchEpoch = erhaiuart::milliseconds();
-            session.touchClock.reset();
-            session.lastTouchRx = 0;
-            session.touchRxErr = false;
-        }
-        // The removable trackpad follows 613's TrackpadEmbedded=false and
-        // DefaultMultitouchProperties["MT Built-In"]=false.
-        h->setProperty("Built-In",i?kOSBooleanFalse:kOSBooleanTrue);
-        if(!h->attach(session.owner)){h->release();removeHids();return false;}
-        if(!h->start(session.owner)){h->detach(session.owner);h->release();removeHids();return false;}
-        devices[i]=h;
+bool publishHid(unsigned i, IOHIDDevice *peer, uint64_t generation) {
+    ErhaiCoverHID *h=new ErhaiCoverHID;
+    if(!h || !h->init()){if(h)h->release();return false;}
+    h->trackpad=i!=0;
+    if (peer) { peer->retain(); h->peer=peer; h->generation=generation; }
+    if (h->trackpad) {
+        h->featureLock = IOLockAlloc();
+        h->input = IOBufferMemoryDescriptor::withCapacity(sizeof(erhaimt::InputReport::bytes),kIODirectionNone);
+        if (!h->featureLock || !h->input) {h->release(); return false;}
+        session.touchEpoch = erhaiuart::milliseconds();
+        session.touchClock.reset();
+        session.lastTouchRx = 0;
+        session.touchRxErr = false;
     }
+    // The removable trackpad follows 613's TrackpadEmbedded=false and
+    // DefaultMultitouchProperties["MT Built-In"]=false.
+    h->setProperty("Built-In",(i || peer)?kOSBooleanFalse:kOSBooleanTrue);
+    if(!h->attach(session.owner)){h->release();return false;}
+    if(!h->start(session.owner)){h->detach(session.owner);h->release();return false;}
+    devices[i]=h;
+    return true;
+}
+bool publishHids(IOHIDDevice *peer=nullptr, uint64_t generation=0) {
+    if (!publishHid(0,peer,generation)) return false;
+    if (!publishHid(1,peer,generation)) {
+        if (!peer) { removeHids(); return false; }
+        phase("BLE keyboard only");
+        return true;
+    }
+    if (peer) { phase("BLE HID published"); return true; }
     session.online=true;++session.attachments;
     __atomic_store_n(&gHidOnline,true,__ATOMIC_RELEASE);
     count("CoverAttachments",session.attachments);
     phase("HID published");return true;
 }
+// Only the existing keyboard worker publishes and retires HID children.
+// Only pin references under bleLock. Open, close and send outside that lock.
+void serviceBle(bool allow) {
+    if (!bleLock) return;
+    static uint64_t failedGeneration, padFailedGeneration;
+    IOLockLock(bleLock);
+    uint64_t generation=sourceGeneration;
+    bleAllowed=allow;
+    bool enabled=allow && generation!=failedGeneration;
+    inbox[0].select(enabled);
+    inbox[1].select(enabled && generation!=padFailedGeneration);
+    auto *peer = enabled ? bleSource : nullptr;
+    if (peer) peer->retain();
+    IOLockUnlock(bleLock);
+
+    if (devices[0] && devices[0]->peer && (!peer || devices[0]->generation!=generation)) {
+        removeHids();
+        phase("BLE HID removed");
+    }
+    if (!peer) return;
+    if (!devices[0]) {
+        bool published=publishHids(peer,generation);
+        if (!published || !devices[1]) {
+            // Do not retry on every GPIO poll or collect unusable input.
+            IOLockLock(bleLock);
+            if (!published) failedGeneration=generation;
+            padFailedGeneration=generation;
+            if (generation==sourceGeneration) {
+                if (!published) inbox[0].select(false);
+                inbox[1].select(false);
+            }
+            IOLockUnlock(bleLock);
+            if (!published) {
+                peer->release();
+                phase("BLE HID publication failed");
+                return;
+            }
+        } else padFailedGeneration=0;
+    }
+    peer->release();
+    syncTouchMode();
+    for (auto *h:devices) if (h) h->checkMatch();
+    for (unsigned i=0; i<2*erhaible::Inbox::capacity; ++i) {
+        erhaible::Report r{};
+        IOLockLock(bleLock);
+        bool current=generation==sourceGeneration && !__atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE);
+        bool resetKeys=current && inbox[0].release;
+        bool resetPad=current && inbox[1].release;
+        if (current) inbox[0].release=inbox[1].release=false;
+        bool ready=current && erhaible::nextReport(inbox, devices[0]->eventsReady,
+                                                   devices[1] && devices[1]->eventsReady, r);
+        IOLockUnlock(bleLock);
+        if (resetKeys) releaseKeys();
+        if (resetPad) releaseTouch();
+        if (!ready) break;
+        if (r.bytes[0]!=3) { deliverKey(r.bytes,erhaible::reportSize(r.bytes[0])); continue; }
+        if (!touchEnabled()) continue;
+        auto next=bleDecoder;
+        if (!next.update(r.bytes,sizeof(r.bytes))) { releaseTouch(); continue; }
+        auto &pad=devices[1]->pad;
+        erhaiwire::Contacts lift;
+        if (next.releaseReplaced(bleDecoder,lift)) pad.publish(lift,deliverTouch);
+        pad.publish(next.state,deliverTouch);
+        bleDecoder=next;
+    }
+}
+
 void frame(const uint8_t *f) {
     const unsigned cmd=f[3],n=f[4];const uint8_t *d=f+5;
     Pending &p=session.pending;
@@ -826,6 +1080,7 @@ bool leds(uint64_t generation,bool target,bool output) {
 void worker(void *,wait_result_t) {
     session.touchpadState=session.touchpadAtSync=-1;
     if(!erhaiuart::setupPins()){phase("connector registers unavailable");return;}
+    __atomic_store_n(&bleLock,IOLockAlloc(),__ATOMIC_RELEASE);
     setCoverAttached(false);
     session.owner->setProperty("ChargerReady",kOSBooleanFalse);
     bool watching=erhaicharger::subscribe();
@@ -842,6 +1097,7 @@ void worker(void *,wait_result_t) {
     for(;;) {
         unsigned seen=erhaiuart::generation();uint64_t now=erhaiuart::milliseconds();
         if(__atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE)){
+            serviceBle(false);
             if(powered){
                 releaseInput();
                 erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
@@ -870,6 +1126,7 @@ void worker(void *,wait_result_t) {
             count("ChargerStateSequence",session.charger.sequence);count("ChargerGeneration",session.charger.generation);
             count("ChargerStateUptimeMS",session.charger.uptimeMs);
         }
+        serviceBle(!powered && !session.online && !session.attach.hardware && !session.hallClosed);
         if(!powered){
             if(now<nextSample){erhaiuart::wait(seen,unsigned(nextSample-now));continue;}
             const bool low=erhaiuart::detected();
@@ -886,6 +1143,7 @@ void worker(void *,wait_result_t) {
                 clearControls("disconnected");
             }
             if(event==erhaiwire::AttachSense::attach){
+                serviceBle(false);
                 ++session.powerCycles;phase("configuring SE0");
                 if(!erhaiuart::start(session.owner)){
                     erhaiuart::stop();sense.failed();

@@ -71,7 +71,7 @@ struct sm8750_wifi_net_client {
  * this returns (the link callback first, with the state at that moment). */
 int sm8750_wifi_net_attach(const struct sm8750_wifi_net_client *client);
 /* Queue-aware clients receive these calls under the same detach barrier as input/link. */
-enum sm8750_wifi_queue_action { SM8750_WIFI_TX_RESUME, SM8750_WIFI_TX_DROP_COUNT };
+enum sm8750_wifi_queue_action { SM8750_WIFI_TX_RESUME, SM8750_WIFI_TX_DROP_COUNT, SM8750_WIFI_RX_EAP_LISTENER };
 typedef uint32_t (*sm8750_wifi_queue_handler)(void *ctx, enum sm8750_wifi_queue_action action);
 int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client *client, sm8750_wifi_queue_handler handler);
 struct __mbuf;

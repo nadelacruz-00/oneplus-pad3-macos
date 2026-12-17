@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include "BleContacts.h"
+
+namespace erhaible {
+// KA030 22d9:3869, VersionNumber 768. Report map read from IOHIDUserDevice.
+// Only the first two complete collections are passed to the keyboard child.
+constexpr uint8_t keys[] = {
+    0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,
+    0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,0x95,0x01,0x75,0x08,0x81,0x01,0x95,0x05,
+    0x75,0x01,0x05,0x08,0x19,0x01,0x29,0x05,0x91,0x02,0x95,0x01,0x75,0x03,0x91,0x01,
+    0x95,0x06,0x75,0x08,0x15,0x00,0x26,0xa4,0x00,0x05,0x07,0x19,0x00,0x2a,0xa4,0x00,
+    0x81,0x00,0xc0,0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,0x15,0x00,0x25,0x01,0x95,
+    0x09,0x75,0x01,0x09,0x6f,0x09,0x70,0x09,0xb6,0x09,0xcd,0x09,0xb5,0x09,0xe2,0x09,
+    0xe9,0x09,0xea,0x0a,0x24,0x02,0x81,0x02,0x95,0x07,0x75,0x01,0x81,0x01,0xc0,
+};
+// Lengths include the Report ID. Keyboard is an eight-byte boot report,
+// consumer control has nine bits in two bytes, touch is five records plus trailer.
+constexpr unsigned reportSize(unsigned id) {
+    return id == 1 ? 9 : id == 2 ? 3 : id == 3 ? Decoder::reportSize : 0;
+}
+struct Report {
+    uint8_t bytes[Decoder::reportSize];
+    uint64_t sequence = 0;
+};
+
+// Caller serializes all operations. Never block or call into another HID
+// device under the BLE callback's IOHID workloop gate.
+struct Inbox {
+    // A memory bound, not a time window: an overrun drops the backlog and
+    // sends releases first, so no key or contact stays held.
+    static constexpr unsigned capacity = 2048 / sizeof(Report);
+    Report pending[capacity];
+    unsigned head, count;
+    bool enabled, release;
+
+    void clear() {
+        while (count) {
+            pending[head] = {};
+            head = (head+1)%capacity;
+            --count;
+        }
+        release = true;
+    }
+    void select(bool allow) {
+        if (enabled != allow) { clear(); enabled=allow; }
+    }
+    void push(const Report &r) {
+        if (!enabled) return;
+        if (count == capacity) clear();
+        pending[(head+count)%capacity]=r;
+        ++count;
+    }
+    bool pop(Report &r) {
+        if (!count) return false;
+        r=pending[head];
+        pending[head]={};
+        head=(head+1)%capacity;
+        --count;
+        return true;
+    }
+};
+inline bool nextReport(Inbox *queues, bool keysReady, bool padReady, Report &r) {
+    auto &keyQueue=queues[0], &pad=queues[1];
+    bool k=keysReady && keyQueue.count, p=padReady && pad.count;
+    if (!k && !p) return false;
+    // Preserve modifier-down / click / modifier-up ordering when both are ready.
+    if (k && (!p || keyQueue.pending[keyQueue.head].sequence < pad.pending[pad.head].sequence))
+        return keyQueue.pop(r);
+    return pad.pop(r);
+}
+}

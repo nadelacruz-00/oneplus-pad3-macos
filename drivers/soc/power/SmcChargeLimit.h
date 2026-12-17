@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // AppleSMC CHLS (charge limit) wire contract and validation. macOS 27.3's
-// powerd reads CHLS key info and writes [socLimit, flags] through the
-// 0x50-byte SMCKeyData over selector 2. Pure code, so the protocol is
-// covered by host tests.
+// powerd and libSMC callers (including PerfPowerServices) send 0x50- or
+// 0xa8-byte SMCKeyData structs over selector 2. Pure code, so the protocol
+// is covered by host tests.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -16,10 +16,13 @@ constexpr uint32_t smcFourCC(char a, char b, char c, char d) {
 }
 constexpr uint32_t kSmcKeyChls = smcFourCC('C', 'H', 'L', 'S');
 
+// macOS 27.3 libSMC.dylib (SMCOpenAppleSMC type 0, SMCKextCall 0xa8,
+// SMCGetKeyFromIndex cmd 8 -> 0xb8) and powerd (type 1, 0x50 / 0xa8).
 constexpr uint32_t kSmcKeyDataBytes = 0x50;
-constexpr uint32_t kSmcClientType = 1;
-constexpr uint8_t kSmcCmdReadBytes = 5, kSmcCmdWriteBytes = 6, kSmcCmdReadKeyInfo = 9;
-constexpr uint8_t kSmcResultOk = 0, kSmcResultNotFound = 0x84;
+constexpr uint32_t kSmcKeyDataV2Bytes = 0xa8;
+constexpr uint32_t kSmcLibClientType = 0, kSmcClientType = 1;
+constexpr uint8_t kSmcCmdReadBytes = 5, kSmcCmdWriteBytes = 6, kSmcCmdGetKeyFromIndex = 8, kSmcCmdReadKeyInfo = 9;
+constexpr uint8_t kSmcResultOk = 0, kSmcResultNotFound = 0x84, kSmcResultKeyIndexOutOfBounds = 0xb8;
 
 struct SmcKeyData {
     uint32_t key;              // 0x00: the FourCC as a host-order number
@@ -40,7 +43,9 @@ struct SmcKeyData {
 static_assert(sizeof(SmcKeyData) == kSmcKeyDataBytes, "AppleSMC SMCKeyData size");
 static_assert(offsetof(SmcKeyData, key) == 0x00 && offsetof(SmcKeyData, dataSize) == 0x1c &&
               offsetof(SmcKeyData, result) == 0x28 && offsetof(SmcKeyData, data8) == 0x2a &&
-              offsetof(SmcKeyData, bytes) == 0x30, "AppleSMC SMCKeyData layout");
+              offsetof(SmcKeyData, data32) == 0x2c && offsetof(SmcKeyData, bytes) == 0x30,
+              "AppleSMC SMCKeyData layout");
+static_assert(offsetof(SmcKeyData, bytes) + 120 == kSmcKeyDataV2Bytes, "AppleSMC 0xa8 SMCKeyData size");
 
 struct SmcChargeLimit {
     bool valid = false;
@@ -66,8 +71,12 @@ constexpr SmcChargeState unpackSmcChargeState(uint64_t state) {
 
 enum class SmcOpenStatus : uint8_t { Allowed, Unsupported, NotPrivileged };
 
+constexpr bool validSmcClientType(uint32_t type) {
+    return type == kSmcLibClientType || type == kSmcClientType;
+}
+
 inline SmcOpenStatus smcOpenStatus(uint32_t type, bool socEntitlement, bool smcEntitlement, bool platformBinary) {
-    if (type != kSmcClientType) return SmcOpenStatus::Unsupported;
+    if (!validSmcClientType(type)) return SmcOpenStatus::Unsupported;
     return socEntitlement && smcEntitlement && platformBinary ? SmcOpenStatus::Allowed : SmcOpenStatus::NotPrivileged;
 }
 
@@ -92,13 +101,18 @@ struct SmcCallResult {
 
 // Selector 2 handler. `currentLimit` is the authoritative chargeLimit and
 // `currentFlags` is the last accepted CHLS byte 1; READ_BYTES reports both.
-// Unknown keys are SMC NotFound (0x84).
+// Key enumeration (GET_KEY_FROM_INDEX) returns 0xb8 (zero enumerated keys);
+// unknown keys are SMC NotFound (0x84).
 inline SmcCallResult smcCall(const SmcKeyData &in, unsigned currentLimit, uint8_t currentFlags,
                              SmcKeyData &out) {
     SmcCallResult result;
     out = {};
-    out.key = in.key;
     out.data8 = in.data8;
+    if (in.data8 == kSmcCmdGetKeyFromIndex) {
+        out.result = kSmcResultKeyIndexOutOfBounds;
+        return result;
+    }
+    out.key = in.key;
     out.dataSize = in.dataSize;
     if (in.key != kSmcKeyChls) {
         out.result = kSmcResultNotFound;
@@ -153,8 +167,8 @@ struct SmcEndpointArgs {
     bool active = true;
 };
 
-// Selector 0/1 are powerd's open/close no-ops; selector 2 carries the
-// 0x50-byte SMCKeyData. Kept pure so selector and size handling are tested.
+// Selector 0/1 are open/close no-ops; selector 2 carries a matching 0x50- or
+// 0xa8-byte SMCKeyData. Kept pure so selector and size handling are tested.
 inline SmcEndpointResult smcEndpointCall(const SmcEndpointArgs &args, unsigned currentLimit, uint8_t currentFlags) {
     SmcEndpointResult result;
     if (!args.active || args.scalarInputCount || args.scalarOutputCount || args.hasInputDescriptor ||
@@ -170,8 +184,9 @@ inline SmcEndpointResult smcEndpointCall(const SmcEndpointArgs &args, unsigned c
         result.status = SmcCallStatus::Unsupported;
         return result;
     }
-    if (!args.input || args.inputSize != kSmcKeyDataBytes ||
-        !args.output || args.outputSize != kSmcKeyDataBytes) {
+    const bool validSize = args.inputSize == args.outputSize &&
+                           (args.inputSize == kSmcKeyDataBytes || args.inputSize == kSmcKeyDataV2Bytes);
+    if (!args.input || !args.output || !validSize) {
         result.status = SmcCallStatus::BadArgument;
         return result;
     }
@@ -182,10 +197,11 @@ inline SmcEndpointResult smcEndpointCall(const SmcEndpointArgs &args, unsigned c
         result.status = call.status;
         return result;
     }
+    memset(args.output, 0, args.outputSize);
     memcpy(args.output, &out, sizeof out);
     result.apply = call.apply;
     result.value = call.value;
-    result.outputSize = sizeof out;
+    result.outputSize = args.outputSize;
     return result;
 }
 }

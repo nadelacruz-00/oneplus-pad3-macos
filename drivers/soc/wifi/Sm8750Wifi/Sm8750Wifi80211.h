@@ -31,6 +31,7 @@
 #include <libkern/copyio.h>   // copyin / copyout of the requesting task's buffers
 #include <net/if_media.h>     // IFM_IEEE80211 / IFM_AUTO: the SIOCGIFMEDIA answer of sheng bit 0x20
 #include <net/kpi_interfacefilter.h>
+#include <net/net_kev.h>
 #include <IOKit/IOUserClient.h>
 #include <sys/codesign.h>
 #include <sys/kern_event.h>
@@ -109,6 +110,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   unsigned fOtherCount = 0;
 
   static errno_t filterIoctl(void *cookie, ifnet_t, protocol_family_t, unsigned long cmd, void *arg);
+  static void filterEvent(void *cookie, ifnet_t, protocol_family_t, const struct kev_msg *event);
   static void filterDetached(void *cookie, ifnet_t);
   static void attachTick(thread_call_param_t self, thread_call_param_t);
   static bool interfacePublished(void *self, void *, IOService *, IONotifier *);
@@ -513,6 +515,7 @@ void Sm8750Wifi80211::attachStep()
   filter.iff_cookie = this;
   filter.iff_name = "org.erhai.driver.Sm8750Wifi80211";
   filter.iff_protocol = 0;   // every protocol's ioctls
+  filter.iff_event = &Sm8750Wifi80211::filterEvent;
   filter.iff_ioctl = &Sm8750Wifi80211::filterIoctl;
   filter.iff_detached = &Sm8750Wifi80211::filterDetached;
   retain();   // the filter's reference, given back in filterDetached
@@ -589,10 +592,33 @@ errno_t Sm8750Wifi80211::filterIoctl(void *cookie, ifnet_t, protocol_family_t, u
   return EOPNOTSUPP;   // not ours: the protocol and the interface handle it as before
 }
 
+// XNU dlil_event_internal passes the filter protocol as argument three. The attached family is in dv[0].
+void Sm8750Wifi80211::filterEvent(void *cookie, ifnet_t, protocol_family_t, const struct kev_msg *event)
+{
+  if (!event || event->vendor_code != KEV_VENDOR_APPLE || event->kev_class != KEV_NETWORK_CLASS ||
+      event->kev_subclass != KEV_DL_SUBCLASS ||
+      (event->event_code != KEV_DL_PROTO_ATTACHED && event->event_code != KEV_DL_PROTO_DETACHED) ||
+      !event->dv[0].data_ptr || event->dv[0].data_length != sizeof(kev_dl_proto_data)) return;
+  // Apple eap8021x EAP8021X.fproj/eapol_socket.c:64,194, EAPOL_802_1_X_FAMILY for NDRV_SETDMXSPEC.
+  constexpr uint32_t kEapolFamily = 0x8021ec;
+  const auto *data = static_cast<const kev_dl_proto_data *>(event->dv[0].data_ptr);
+  if (data->proto_family != kEapolFamily) return;
+  auto *self = static_cast<Sm8750Wifi80211 *>(cookie);
+  if (event->event_code == KEV_DL_PROTO_ATTACHED)
+    __atomic_add_fetch(&self->fEapListeners, 1u, __ATOMIC_RELEASE);
+  else {
+    // Ignore detach for a binding older than this filter.
+    uint32_t count = __atomic_load_n(&self->fEapListeners, __ATOMIC_RELAXED);
+    while (count && !__atomic_compare_exchange_n(&self->fEapListeners, &count, count - 1, false,
+                                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+  }
+}
+
 // The stack has freed the filter (our detach, or the interface's own teardown): nothing may be detached after this.
 void Sm8750Wifi80211::filterDetached(void *cookie, ifnet_t)
 {
   auto *self = static_cast<Sm8750Wifi80211 *>(cookie);
+  __atomic_store_n(&self->fEapListeners, 0u, __ATOMIC_RELEASE);
   self->fFilter = nullptr;
   self->fFilterGone = true;
   self->release();

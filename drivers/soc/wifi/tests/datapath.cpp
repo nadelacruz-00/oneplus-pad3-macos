@@ -224,7 +224,8 @@ void nativeEapolRouting()
     return std::vector<uint8_t>(buf, buf + frameLen);
   };
   // Native TX: EAP-Packet (type 0), EAPOL-Start (1), EAPOL-Logoff (2) allowed during Enterprise EAP and re-auth.
-  const auto eapTx = makeEapol(ap, own, 0, 12, 12, 18 + 12);
+  auto eapTx = makeEapol(ap, own, 0, 12, 12, 18 + 12);
+  eapTx[18] = 2; eapTx[22] = 1;   // EAP Response/Identity
   const auto startTx = makeEapol(ap, own, 1, 0, 0, 18);
   const auto logoffTx = makeEapol(ap, own, 2, 0, 0, 18);
   const auto keyTx = makeEapol(ap, own, 3, 95, 0, 18 + 95);
@@ -242,12 +243,129 @@ void nativeEapolRouting()
   assert(!netNativeEapol(paddedTx.data(), kNativeEapolHeaderBytes, uint32_t(paddedTx.size()), own, ap, true));
   assert(!netNativeEapol(eapTx.data(), 18, uint32_t(eapTx.size()), own, ap, true));
   // Native RX: EAP-Success padded to 60-byte Ethernet minimum is accepted; Start/Logoff/Key RX rejected.
-  const auto eapSuccessRx = makeEapol(own, ap, 0, 4, 4, 60);
+  auto eapSuccessRx = makeEapol(own, ap, 0, 4, 4, 60);
+  eapSuccessRx[18] = 3;
   const auto startRx = makeEapol(own, ap, 1, 0, 0, 18);
   const auto keyRx = makeEapol(own, ap, 3, 95, 0, 18 + 95);
   assert(netNativeEapol(eapSuccessRx.data(), uint32_t(eapSuccessRx.size()), uint32_t(eapSuccessRx.size()), ap, own, false));
   assert(!netNativeEapol(startRx.data(), 18, 18, ap, own, false));
   assert(!netNativeEapol(keyRx.data(), uint32_t(keyRx.size()), uint32_t(keyRx.size()), ap, own, false));
+
+  // The AP can issue its first Request after association but before the station and native client are ready.
+  NetEarlyEap early;
+  NetEnterprisePmk port;
+  auto request = makeEapol(own, ap, kEapolTypeEap, 5, 5, 56);   // padded Identity Request
+  request[22] = 1;
+  auto receive = [&](const std::vector<uint8_t> &rx, int state = SM8750_WIFI_LINK_DOWN) {
+    return early.receive(rx.data(), uint32_t(rx.size()), state, port, 12, ap, own);
+  };
+  auto take = [&](uint32_t join = 12, const uint8_t *peer = nullptr, bool listening = true) {
+    return early.take(port, join, peer ? peer : ap, own, listening);
+  };
+  auto empty = [&] {
+    assert(!early.length);
+    for (auto c : early.bytes) assert(!c);
+  };
+  for (unsigned id : {1u, 255u}) {
+    netEnterprisePmkReset(port, 7);
+    request[19] = uint8_t(id);
+    assert(receive(request) == NetEapRx::held);
+    request[19] = 0;   // DMA storage reused before station-up
+    assert(!take(12, ap, false) && early.length == 56);
+    assert(!netEnterprisePmkObserve(port, 6, 42) && !take(12, ap, false));
+    assert(netEnterprisePmkObserve(port, 7, 42));
+    const uint32_t length = take();
+    assert(length == 56 && early.bytes[19] == id && !take());
+    netdetail::wipe(early.bytes, length);
+    empty();
+  }
+
+  netEnterprisePmkReset(port, 8);
+  assert(receive(request) == NetEapRx::held);
+  auto replacement = request;
+  replacement[19] = 22;
+  assert(receive(replacement) == NetEapRx::held);
+  auto wrongSource = request;
+  wrongSource[11] ^= 1;
+  auto wrongDestination = request;
+  wrongDestination[5] ^= 1;
+  auto responseRx = request;
+  responseRx[18] = 2;
+  auto large = request;
+  large.resize(15 + SM8750_WIFI_8021X_EAPOL_MAX);
+  for (auto bad : {startRx, keyRx, eapSuccessRx, responseRx, large, wrongSource, wrongDestination,
+                   makeEapol(own, ap, 0, 4, 4, 56),
+                   makeEapol(own, ap, 0, 5, 5, 56), makeEapol(own, ap, 0, 5, 6, 56)}) {
+    assert(receive(bad) == NetEapRx::ignore);
+    assert(early.length == 56 && early.bytes[19] == 22);
+  }
+  // After station-up, a malformed Request cannot retire the saved exchange before client observation.
+  for (auto bad : {makeEapol(own, ap, 0, 4, 4, 56), makeEapol(own, ap, 0, 5, 5, 56)})
+    assert(receive(bad, SM8750_WIFI_LINK_EAP) == NetEapRx::direct);
+  assert(netEnterprisePmkObserve(port, 8, 42));
+  const uint32_t saved = take();
+  assert(saved == 56 && early.bytes[19] == 22);
+  netdetail::wipe(early.bytes, saved);
+  empty();
+  netEnterprisePmkReset(port, 8);
+  assert(receive(request) == NetEapRx::held);
+  assert(netEnterprisePmkObserve(port, 8, 42));
+  assert(receive(request, SM8750_WIFI_LINK_EAP) == NetEapRx::held);   // observed during poll
+  assert(!take(12, ap, false));   // a GET alone is not a socket
+  const uint32_t newer = take();
+  assert(newer == 56 && !take());
+  netdetail::wipe(early.bytes, newer);
+  empty();
+
+  // NDRV can deliver a Request before any client GET. This never grants permission to supply the PMK.
+  netEnterprisePmkReset(port, 8);
+  assert(receive(request) == NetEapRx::held);
+  assert(!take(12, ap, false));
+  assert(receive(replacement, SM8750_WIFI_LINK_EAP) == NetEapRx::held);
+  assert(!take(12, ap, false));
+  const uint32_t unbound = take();
+  assert(unbound == 56 && early.bytes[19] == 22 && !take() && !port.boundOwner);
+  uint8_t fakePmk[SM8750_WIFI_8021X_PMK_BYTES] = {};
+  assert(netEnterprisePmkSet(port, 8, 42, fakePmk, sizeof fakePmk) == NetPmkResult::stale);
+  netdetail::wipe(early.bytes, unbound);
+  empty();
+
+  assert(receive(request) == NetEapRx::held);
+  assert(netEnterprisePmkClear(port, 8, 42) == NetPmkResult::ok);
+  assert(receive(replacement, SM8750_WIFI_LINK_EAP) == NetEapRx::held);
+  assert(!take(12, ap, false) && !take());
+  empty();
+  auto eapFailureRx = eapSuccessRx;
+  eapFailureRx[18] = 4;
+  for (const auto &terminal : {eapSuccessRx, eapFailureRx}) {
+    netEnterprisePmkReset(port, 9);
+    assert(receive(request) == NetEapRx::held);
+    assert(receive(terminal, SM8750_WIFI_LINK_EAP) == NetEapRx::direct);
+    assert(netEnterprisePmkObserve(port, 9, 42));
+    const uint32_t original = take();
+    assert(original == 56 && !take());
+    netdetail::wipe(early.bytes, original);
+    empty();
+  }
+  netEnterprisePmkReset(port, 9);
+  assert(receive(request, SM8750_WIFI_LINK_EAP) == NetEapRx::direct);
+  assert(receive(request, SM8750_WIFI_LINK_DATA) == NetEapRx::direct);
+  assert(receive(keyRx, SM8750_WIFI_LINK_EAP) == NetEapRx::ignore);
+
+  for (unsigned cancel = 0; cancel < 6; ++cancel) {
+    netEnterprisePmkReset(port, 10);
+    assert(receive(request) == NetEapRx::held);
+    if (cancel == 0) early.clear();
+    if (cancel == 1) netEnterprisePmkReset(port, 11);   // rejoin same AP, same profile
+    assert(netEnterprisePmkObserve(port, port.generation, 42));
+    if (cancel == 2) assert(netEnterprisePmkClear(port, 10, 42) == NetPmkResult::ok);
+    if (cancel == 3) assert(netEnterprisePmkObserve(port, 10, 43));
+    assert(!take(cancel == 4 ? 13 : 12, cancel == 5 ? other : ap));
+    empty();
+  }
+  netEnterprisePmkReset(port);   // personal network
+  assert(receive(request) == NetEapRx::ignore);
+  empty();
 
   // netInterfaceTx gate: during LINK_EAP (enterprise=true, txData=false, txEapol=true), only native EAP passes;
   // IPv4/ARP data is blocked until txData=true, and EAPOL-Key is blocked even on authorized personal/enterprise links.

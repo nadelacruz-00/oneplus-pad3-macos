@@ -1708,8 +1708,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 
     CGFloat totalH = contentTop + bodyH + 12.0;
     NSSize targetSize = NSMakeSize(kPopoverWidth, totalH);
-    _effectView.frame = NSMakeRect(0, 0, kPopoverWidth, totalH);
-    _container.frame = NSMakeRect(0, 0, kPopoverWidth, totalH);
+    // NSPopover positions the controller's view within its window.
+    [_effectView setFrameSize:targetSize];
     self.preferredContentSize = targetSize;
     if (self.owningPopover) {
         self.owningPopover.contentSize = targetSize;

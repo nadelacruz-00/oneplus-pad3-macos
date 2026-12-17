@@ -4355,6 +4355,7 @@ PortResult gPortResult[kPortResults];
 unsigned gPortResultHead, gPortResultTail;
 // The ladder's own (no lock: only its thread).
 struct Level8 {
+  NetEarlyEap earlyEap;
   bool on = false, selectionSent = false, live = false, txUp = false, linkUpTold = false;
   uint32_t selectionTries = 0, selections = 0;
   uint64_t associatedAt = 0, authorizedAt = 0, disconnectGraceUntil = 0, firstRxAt = 0, firstEapolAt = 0, lastStatus = 0,
@@ -5877,6 +5878,53 @@ void level8Selection()
        "TLVs at 0, 140 and 264, the frame at %u)", kRxDescBytes);
 }
 
+template <class Batch>
+void level8NativeInput(Batch &batch, const uint8_t *frame, uint32_t length)
+{
+  if (batch.deliver(frame, length, 0)) ++gL8.toEn0;
+  else ++gL8.en0Dropped;
+  batch.flush();
+}
+
+// EAPOLController can pass an already bound NDRV socket to eapolclient. Its first wireless GET
+// may follow reception (EAPOLSocket.c:1217-1223). Only key submission requires the verified GET.
+template <class Batch>
+void level8EarlyInput(Batch &batch)
+{
+  auto &early = gL8.earlyEap;
+  if (!early.length) return;
+  if (!gL8.live || !stationLinkLive() || !staEnterpriseActive(gSta) || gSta.authorized || !gProfileLock) {
+    early.clear();
+    return;
+  }
+  if (!gL8.txUp || !gDp.txReady || __atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_EAP) return;
+  const bool listening = netQueueAction(SM8750_WIFI_RX_EAP_LISTENER) != 0;
+  // A new SET20 can leave the old station live until the next turn. Commit the handoff against
+  // the same selection and client observation, releasing both locks before en0 takes its call lock.
+  IOLockLock(gPortLock);
+  IOLockLock(gProfileLock);
+  uint32_t length = 0;
+  const bool observed = gEntPmk.boundOwner != 0;
+  if (gUserControl.allowed(gUserControl.read()) &&
+      (!gJoinRequest.nativeOwner || (gJoinRequest.consumed && !gJoinRequest.terminal &&
+                                    gJoinRequest.generation == gStaProfileGeneration)))
+    length = early.take(gEntPmk, gStaProfileGeneration, gSta.bssid, gLink.vdevMac, listening);
+  else
+    early.clear();
+  IOLockUnlock(gProfileLock);
+  IOLockUnlock(gPortLock);
+  if (!length) {
+    if (!early.length) note("Sm8750WifiEapRxV2: early Request invalidated (listener %u, owner %u)",
+                            unsigned(listening), unsigned(observed));
+    return;
+  }
+  const uint32_t before = gL8.toEn0;
+  level8NativeInput(batch, early.bytes, length);
+  netdetail::wipe(early.bytes, length);
+  note("Sm8750WifiEapRxV2: NDRV registered, early Request to en0 %u (owner %u)",
+       unsigned(gL8.toEn0 != before), unsigned(observed));
+}
+
 // One received frame: EAPOL to the port, everything else batched to en0 (while its link is up).
 template <class Batch>
 void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid, uint64_t now, Batch &batch)
@@ -5898,14 +5946,14 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
     const EapolKind k = netEapolKind(pdu, pduLength);
     const bool enterprise = staEnterpriseActive(gSta);
     const int toldState = __atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE);
-    const bool nativeEap = enterprise && gL8.live && toldState != SM8750_WIFI_LINK_DOWN &&
-                           gUserControl.allowed(gUserControl.read()) &&
-                           netNativeEapol(frame, length, length, gSta.bssid, gLink.vdevMac, false);
     const bool privateHandshake = !enterprise || (gL8.live && fromAp && pduLength >= 4 && k.type == kEapolTypeKey);
     if (k.message < 7) ++gL8.eapolMsg[k.message];
     if (!gL8.firstEapolAt) gL8.firstEapolAt = now;
     IOLockLock(gPortLock);
     const bool client = gCtlUnit != 0;
+    const auto native = enterprise && gL8.live && gUserControl.allowed(gUserControl.read())
+        ? gL8.earlyEap.receive(frame, length, toldState, gEntPmk, gStaProfileGeneration, gSta.bssid, gLink.vdevMac)
+        : NetEapRx::ignore;
     IOLockUnlock(gPortLock);
     const bool toPort = client && privateHandshake && pduLength <= SM8750_WIFI_8021X_EAPOL_MAX;
     if (gL8.eapolLogged < 24) {
@@ -5915,19 +5963,15 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
            gDp.st.rxEapol, fromAp ? "from the access point" : "NOT from the access point", length, pduLength,
            netEapolMessageName(k.message), k.descriptor, k.keyInfo, k.keyDataLength,
            (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0),
-           nativeEap ? "handed to en0 for native 802.1X"
+           native == NetEapRx::direct ? "handed to en0 for native 802.1X"
+                     : native == NetEapRx::held ? "held for native 802.1X"
                      : toPort ? "handed to the 802.1X port"
                      : !privateHandshake ? "ignored"
                                          : "no 802.1X client is connected: counted only");
       deferPhase();
     }
-    if (nativeEap) {
-      if (batch.deliver(frame, length, 0)) {
-        batch.flush();
-        ++gL8.toEn0;
-      } else {
-        ++gL8.en0Dropped;
-      }
+    if (native != NetEapRx::ignore) {
+      if (native == NetEapRx::direct) level8NativeInput(batch, frame, length);
       return;
     }
     if (toPort) {
@@ -5966,6 +6010,7 @@ void level8Follow(uint64_t now)
   const bool live = matchesRequest && gUserControl.allowed(gUserControl.read()) && stationLinkLive();
   const bool up = live && gSta.vdevUp;
   if (live && !gL8.live) {
+    gL8.earlyEap.clear();
     gL8.live = true;
     gL8.associatedAt = now;
     const bool enterprise = staEnterpriseActive(gSta);
@@ -6034,6 +6079,7 @@ void level8Follow(uint64_t now)
     deferPhase();
   }
   if (up && gSta.authorized && (!request.nativeOwner || result == 1) && !gL8.linkUpTold) {
+    gL8.earlyEap.clear();
     gL8.linkUpTold = true;
     gL8.authorizedAt = now;
     gL8.disconnectGraceUntil = 0;
@@ -6070,6 +6116,8 @@ void level8Follow(uint64_t now)
       return;
     }
     if (gUserControl.allowed(gUserControl.read()) && gL8.disconnectGraceUntil && now < gL8.disconnectGraceUntil) return;
+    if (gL8.earlyEap.length) note("Sm8750WifiEapRxV2: association ended with early Request pending");
+    gL8.earlyEap.clear();
     gL8.live = false;
     gL8.txUp = false;
     gL8.linkUpTold = false;
@@ -6498,6 +6546,7 @@ bool level8Turn(uint64_t now)
           client = sm8750_wifi_net_client{};
           IOLockUnlock(gNetCallLock);
         });
+    level8EarlyInput(batch);
     // AWDL's receive (the MD/MO selection on or being taken back) puts en0 behind dpAllowEn0Frame; otherwise the station's
     // data path alone.
     const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
@@ -6545,6 +6594,8 @@ void level8End(IOService *owner, uint64_t now)
   if (!gL8.on) return;
   reportStack("level 8 ends");
   if (gL8.live || gL8.saeArmedGeneration) {
+    if (gL8.earlyEap.length) note("Sm8750WifiEapRxV2: association ended with early Request pending");
+    gL8.earlyEap.clear();
     gL8.live = false;
     gL8.txUp = false;
     gL8.saeArmedGeneration = 0;

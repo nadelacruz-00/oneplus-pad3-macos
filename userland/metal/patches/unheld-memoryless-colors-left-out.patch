@@ -1,0 +1,1061 @@
+SPDX-License-Identifier: MIT
+
+Leave a memoryless color loaded and stored DontCare out of every render pass instance until a
+command uses it.
+
+Such a color (an unheld one: memoryless, DontCare/DontCare, unresolved, in its own image) went
+into every instance's PassShape, VkRenderPass, VkFramebuffer and clear values, its DontCare load
+turned into a clear to zero so that a read before any write reads Metal's zero. WindowServer puts
+one beside every composition pass and most passes never touch it, yet a tiler pays for it: Turnip
+counts the clear's bandwidth against SYSMEM, which moves linear full-screen passes into GMEM, and
+backs the lazily allocated image wherever the pass runs in SYSMEM.
+
+A pass now opens with its unheld colors left out of the first instance's shape, where another
+attachment remains, whether that instance records inline or in a secondary: the same shape
+(`PassShape::leaving_unheld`, `render_target::unheld`) for both. A draw that writes one under
+any write mask (blending included), fetches one, or reaches the imageblock, and an execution of
+render commands, records into a new instance holding every color; other splits keep leaving them
+out. A split brings the backing as before, cleared to zero ahead of the first instance that holds
+the color: before the pass where the first instance is a secondary, after the inline first
+instance or before the inline split it arrives with otherwise. So the color reads zero until
+written. Pipelines are made against the instance's shape as draws record, so the decision is
+taken there, not at the pass's end.
+
+diff --git a/crates/metal2vulkan-runtime/src/color_list.rs b/crates/metal2vulkan-runtime/src/color_list.rs
+index f2a8910..81f3d55 100644
+--- a/crates/metal2vulkan-runtime/src/color_list.rs
++++ b/crates/metal2vulkan-runtime/src/color_list.rs
+@@ -43,6 +43,19 @@ impl<T: Copy + Default> ColorList<T> {
+         }
+         Ok(list)
+     }
++
++    /// Keep the elements `keep` holds for, in order.
++    pub(crate) fn retain(&mut self, keep: impl Fn(&T) -> bool) {
++        let mut len = 0;
++        for at in 0..self.len {
++            if keep(&self.items[at]) {
++                self.items[len] = self.items[at];
++                len += 1;
++            }
++        }
++        self.items[len..self.len].fill(T::default());
++        self.len = len;
++    }
+ }
+ 
+ impl<T: Copy + Default> Default for ColorList<T> {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 9ade578..c7045d6 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2332,7 +2332,13 @@ impl CommandBuffer {
+             None => (full, None, descriptor),
+         };
+         let rate_map = RateMappedPass::of(CALL, descriptor, &layout, screen)?;
+-        let shape = PassShape::of(&layout)?;
++        // Its unheld colors left out until a command uses them (`render_target::unheld`), but in
++        // a pass of several color groups, whose later groups record its calls again against
++        // shapes of their own (`render/color_groups.rs`).
++        let shape = match groups {
++            1 => PassShape::of(&layout)?.leaving_unheld(&layout),
++            _ => PassShape::of(&layout)?,
++        };
+         let compatible = render_target::shared_compatible_pass(device, &shape)?;
+         if again.is_none() {
+             if let Some(problem) = self.state().refusal() {
+@@ -4563,6 +4569,7 @@ impl RenderLowering {
+                 None,
+                 &[],
+                 &[],
++                false,
+             )?;
+             self.begin_new_draws(&mut next)?;
+             self.install(next, stood, None, Split::Visibility);
+@@ -5273,7 +5280,7 @@ impl RenderLowering {
+             (Some(_), None) => return Err(internal("a shader-side depth test without a depth")),
+             (None, _) => None,
+         };
+-        let clear_values = render_target::clear_values(&layout);
++        let clear_values = render_target::clear_values(&layout, &instances[0].shape);
+         // Fetched textures' scratch images: copied in where Metal loads the texture, and back
+         // where it stores it (`attachment_stand_in.rs`).
+         // Each over the render area, but the copy back of a stand-in its pass clears past the
+@@ -5796,6 +5803,23 @@ impl RenderLowering {
+                 (false, _) => {}
+             }
+         }
++        // An unheld color the first instance leaves out, whose backing a split brought
++        // (`next_instance`): cleared before the pass to the zero its `DontCare` load reads, as no
++        // instance before the one that holds it touches the backing. Where the first instance
++        // recorded inline the backing is cleared after it, or before the split it arrived with
++        // (`render/inline_splits.rs`).
++        for (index, color) in layout.colors.iter().enumerate() {
++            let Some(color) = color.as_ref().filter(|_| !inline) else {
++                continue;
++            };
++            let backed = (color.stand_in.as_ref()).is_some_and(|s| s.cause == Cause::Backing);
++            if instances[0].shape.leaves_out(&layout, index)
++                && backed
++                && color.load == LoadAction::Clear
++            {
++                clears.push((&color.target, color.clear));
++            }
++        }
+         let clears = Clears::plan(clears)?;
+         let bounded = tiles.as_ref().map(|tiles| (&dont_care, tiles));
+         // Where the first instance recorded inline, its own clears reached as far as Metal's (it
+@@ -7275,6 +7299,33 @@ impl RenderLowering {
+             })
+     }
+ 
++    /// Whether the current instance leaves out any color of the pass (`render_target::unheld`).
++    pub(super) fn leaves_out_any(&self) -> bool {
++        (0..self.layout.colors.len())
++            .any(|index| self.current.shape.leaves_out(&self.layout, index))
++    }
++
++    /// Whether a draw of `pipeline`, its colors routed by `routing` (`zeroed`: as
++    /// `writes_memoryless` takes it), fetching the colors `fetched`, uses a color the current
++    /// instance leaves out (`render_target::unheld`): writes it under any write mask, blending
++    /// included, or fetches it.
++    fn uses_left_out(
++        &self,
++        pipeline: &DrawingState,
++        routing: &Routing,
++        zeroed: bool,
++        fetched: &[u32],
++    ) -> bool {
++        let left_out = |index: usize| self.current.shape.leaves_out(&self.layout, index);
++        if !self.leaves_out_any() {
++            return false;
++        }
++        let writes = linear_attachment::writes(&pipeline.base().graphics.color_attachments);
++        let writes = linear_attachment::pass_writes(&writes, routing, zeroed);
++        (writes.iter().enumerate()).any(|(index, write)| write.is_some() && left_out(index))
++            || fetched.iter().any(|&index| left_out(index as usize))
++    }
++
+     /// Whether a draw of `pipeline`, its colors routed by `routing` (its variant zeroing the pass
+     /// colors at no place of its record where `zeroed`), writes a pass color of a memoryless
+     /// texture rendered in place, through no stand-in (`linear_attachment::pass_writes`): what no
+@@ -7324,7 +7375,10 @@ impl RenderLowering {
+     /// `texture/attached_reads.rs`) into one after the pass's first, which runs them with no
+     /// draw. Refused (`NotImplemented(Render)`) where a fetched texture's scratch cannot be
+     /// copied, and (`Unsupported`) where the device cannot run the sample planes' copies.
+-    /// `by`: the state of the draw that fetches them, which a scratch's notice names.
++    /// `by`: the state of the draw that fetches them, which a scratch's notice names. A new
++    /// instance leaves out the unheld colors the current one does (`render_target::unheld`), but
++    /// where the command `brings` them: one that uses one records into a new instance holding
++    /// every color.
+     fn next_instance(
+         &self,
+         (fetched, by): (&[u32], Option<&DrawingState>),
+@@ -7334,6 +7388,7 @@ impl RenderLowering {
+         hidden: Option<Target>,
+         locations: &[Option<u32>],
+         reformats: &[Reformat],
++        brings: bool,
+     ) -> Result<(Next, Option<Box<PassLayout>>), Error> {
+         let device = self.core.device();
+         let maker = self.core.command_buffer();
+@@ -7481,7 +7536,7 @@ impl RenderLowering {
+         }
+         let images = standing.iter().any(|s| !matches!(s, Standing::Planes(..)));
+         let takes = (storage, locations, reformats);
+-        if self.takes_current(takes, (shadow, shader_tests), views, images) && !ordered {
++        if self.takes_current(takes, (shadow, shader_tests), views, images) && !ordered && !brings {
+             let stood = (!standing.is_empty()).then(|| Box::new(stood(&self.layout, standing)));
+             return Ok((Next::Current, stood));
+         }
+@@ -7563,6 +7618,10 @@ impl RenderLowering {
+             .with_storage(storage)?
+             .with_view_mask(views.view_mask)
+             .with_locations(locations)?;
++        if !brings {
++            let current = &self.current.shape;
++            shape = shape.leaving_out(|index| current.leaves_out(&self.layout, index));
++        }
+         for reformat in reformats {
+             match shape.colors.get_mut(reformat.index) {
+                 Some(Some(format)) => *format = reformat.target.format,
+@@ -8203,6 +8262,7 @@ impl RenderLowering {
+             None,
+             &[],
+             &[],
++            false,
+         )?;
+         let continuation = match &next {
+             Next::New { split: true, .. } => {
+@@ -9748,6 +9808,12 @@ impl RenderLowering {
+         let unheld_writes = (self.current.inline || deciding)
+             && self.writes_memoryless(&pipeline, routing, zeroes_colors);
+         let first_write = self.current.inline && unheld_writes;
++        // A draw that uses a color the current instance leaves out records into one that holds
++        // it (`render_target::unheld`): it writes or fetches it, or reaches the imageblock, which
++        // overlays the colors.
++        let brings = self.uses_left_out(&pipeline, routing, zeroes_colors, &fetched)
++            || (self.leaves_out_any()
++                && (imageblock_use.is_some() || self.imageblock.is_some() || self.tile_imageblock));
+         let (next, stood) = self.next_instance(
+             (&fetched, Some(&pipeline)),
+             (stencil_use.is_some(), tests_use.is_some()),
+@@ -9760,6 +9826,7 @@ impl RenderLowering {
+             hidden,
+             &routing.locations,
+             &reformats,
++            brings,
+         )?;
+         if first_write && matches!(next, Next::New { split: true, .. }) {
+             device.shared().counts.inline_memoryless_write_split();
+@@ -11297,6 +11364,7 @@ impl RenderLowering {
+                     None,
+                     &routing.locations,
+                     &reformats,
++                    false,
+                 )?;
+                 // The current instance would have taken it: the new one continues it.
+                 if let Next::New { instance, .. } = &mut next {
+@@ -11401,7 +11469,7 @@ impl RenderLowering {
+             Split::AttachedRead
+         } else if apart {
+             Split::Feedback
+-        } else if first_write {
++        } else if first_write || brings {
+             Split::MemorylessWrite
+         } else if pending_split {
+             Split::PendingPipeline
+diff --git a/crates/metal2vulkan-runtime/src/render/executions.rs b/crates/metal2vulkan-runtime/src/render/executions.rs
+index 1f2971f..bf7b202 100644
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -635,7 +635,11 @@ impl RenderLowering {
+         // descriptors of those colors name that layout (`render/snapshot.rs`): the commands read
+         // the attachments in place, in `GENERAL`. Nor one its first draw's snapshots lead, which
+         // runs as one render pass instance after theirs.
++        // The commands may use any color: one the current instance leaves out comes back
++        // (`render_target::unheld`).
++        let brings = self.leaves_out_any();
+         let continues = self.current.inline
++            && !brings
+             && self.takes_current(
+                 (&[], &[], &[]),
+                 (false, false),
+@@ -653,6 +657,7 @@ impl RenderLowering {
+             hidden,
+             &[],
+             &[],
++            brings,
+         )?;
+         if let Next::New { instance, .. } = &mut next {
+             instance.continues = continues;
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_first.rs b/crates/metal2vulkan-runtime/src/render/inline_first.rs
+index d4a61e2..3f2b0f9 100644
+--- a/crates/metal2vulkan-runtime/src/render/inline_first.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_first.rs
+@@ -88,7 +88,10 @@
+ //!   keeps a channel: `RenderCommandEncoder::writes_memoryless`), and a later draw that writes
+ //!   one splits the pass before it: the draw records into a new instance, from which on the
+ //!   backing the split brings stands in. That instance records inline too where it can, its
+-//!   backings cleared before it in place of after the first (`render/inline_splits.rs`).
++//!   backings cleared before it in place of after the first (`render/inline_splits.rs`). An
++//!   unheld color (`render_target::unheld`) is left out of the instance altogether, so no draw
++//!   that records in it uses it: the first that does records into a new instance holding it,
++//!   after the split, from the backing cleared as above.
+ //! - **Bytes over host pages** that an attachment lies in may be detached or rebound while the
+ //!   pass is open (`detach.rs`, `rebind.rs`), which swaps its images out from under the
+ //!   framebuffer the first instance recorded with. The pass holds those bytes from its open, as
+@@ -634,7 +637,7 @@ impl RenderLowering {
+             shared.counts.inline_pass();
+             return;
+         }
+-        let clear_values = render_target::clear_values(&self.layout);
++        let clear_values = render_target::clear_values(&self.layout, &shape);
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(pass.raw)
+             .framebuffer(framebuffer.raw)
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_splits.rs b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+index ab47f83..627caa3 100644
+--- a/crates/metal2vulkan-runtime/src/render/inline_splits.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+@@ -717,12 +717,14 @@ impl RenderLowering {
+ 
+ /// Whether `shape`, a new instance's, is `first`'s, the pass's first instance's, but for the
+ /// attachments its draws' subpass leaves out for the pixel interlock (`PassShape::storage`),
+-/// which its own render pass leaves out too.
++/// which its own render pass leaves out too, and the unheld colors `first` leaves out that it
++/// holds (`render_target::unheld`), whose backings arrive cleared at the pass's first split.
+ fn same_but_storage(shape: &PassShape, first: &PassShape) -> bool {
+     let storage = first.storage.clone();
++    let left_out = |index: usize| first.colors.get(index).is_some_and(Option::is_none);
+     PassShape {
+         storage,
+-        ..shape.clone()
++        ..shape.clone().leaving_out(left_out)
+     } == *first
+ }
+ 
+@@ -808,7 +810,7 @@ fn record_kept(
+         unsafe { clears.record_in(raw, held) };
+     }
+     let [width, height] = layout.extent;
+-    let clear_values = render_target::clear_values(layout);
++    let clear_values = render_target::clear_values(layout, &instance.shape);
+     let info = vk::RenderPassBeginInfo::default()
+         .render_pass(pass)
+         .framebuffer(framebuffer)
+diff --git a/crates/metal2vulkan-runtime/src/render/reroute.rs b/crates/metal2vulkan-runtime/src/render/reroute.rs
+index 95a3b7f..bc53165 100644
+--- a/crates/metal2vulkan-runtime/src/render/reroute.rs
++++ b/crates/metal2vulkan-runtime/src/render/reroute.rs
+@@ -172,6 +172,7 @@ impl RenderLowering {
+                 None,
+                 &locations,
+                 &[],
++                false,
+             )
+             .and_then(|(mut next, stood)| {
+                 self.begin_new_draws(&mut next)?;
+diff --git a/crates/metal2vulkan-runtime/src/render_target.rs b/crates/metal2vulkan-runtime/src/render_target.rs
+index 9fb0681..89eac18 100644
+--- a/crates/metal2vulkan-runtime/src/render_target.rs
++++ b/crates/metal2vulkan-runtime/src/render_target.rs
+@@ -37,6 +37,12 @@
+ //!   multisampled images instead (a device with multisampled storage images), the subpass keeps
+ //!   none, since its draws write what it leaves out: its pipelines' samples, which link checks
+ //!   against `framebufferNoAttachmentsSampleCounts` where no attachment is left.
++//! - **Unheld colors** ([`unheld`]): a memoryless color neither loaded nor stored, resolved
++//!   nowhere, rendered in its own image. An instance is made without it (its shape's color is
++//!   `None`: no attachment, reference, framebuffer view or clear value) until a command uses it,
++//!   from which instance on it is held (`render.rs`'s `next_instance`). Nothing Metal does reads
++//!   it in an instance whose commands neither write nor read it, while a tiler that holds it
++//!   counts its clear's bandwidth and backs its lazily allocated memory (Turnip on Adreno).
+ //! - **Passes without attachments.** A pass with no attachment at all records, makes its
+ //!   pipelines against, and begins the pass its device keeps for its sample count
+ //!   (`attachmentless.rs`), so that MoltenVK rasterizes the pipelines' samples there.
+@@ -160,6 +166,7 @@ use crate::release;
+ use ash::vk;
+ use metal2vulkan::bind::ViewSetup;
+ use metal2vulkan::device::{DeviceProfile, DriverFact};
++use metal2vulkan::metal::format::ExtendedRange;
+ use std::sync::Arc;
+ 
+ /// The color attachments of a render pass instance in
+@@ -257,6 +264,39 @@ impl PassShape {
+         })
+     }
+ 
++    /// This shape without the unheld colors of `layout` ([`unheld`]), where an attachment would
++    /// remain: a pass of nothing else keeps them.
++    pub(super) fn leaving_unheld(self, layout: &PassLayout) -> PassShape {
++        let unheld = |index: usize| {
++            (layout.colors.get(index))
++                .and_then(Option::as_ref)
++                .is_some_and(unheld)
++        };
++        let remains = layout.depth_stencil.is_some()
++            || (layout.colors.iter().enumerate()).any(|(index, c)| c.is_some() && !unheld(index));
++        match remains {
++            true => self.leaving_out(unheld),
++            false => self,
++        }
++    }
++
++    /// This shape without the colors `left_out` holds for.
++    pub(super) fn leaving_out(mut self, left_out: impl Fn(usize) -> bool) -> PassShape {
++        for (index, color) in self.colors.iter_mut().enumerate() {
++            if left_out(index) {
++                *color = None;
++            }
++        }
++        self.no_inputs.retain(|&index| !left_out(index as usize));
++        self
++    }
++
++    /// Whether it leaves out color `index` of `layout` ([`unheld`]).
++    pub(super) fn leaves_out(&self, layout: &PassLayout, index: usize) -> bool {
++        (layout.colors.get(index)).is_some_and(Option::is_some)
++            && (self.colors.get(index)).is_some_and(Option::is_none)
++    }
++
+     /// This shape as a pipeline's key holds it (`pipeline/graphics.rs`): its resolves left out,
+     /// which render pass compatibility ignores in a pass of one subpass, as every instance's pass
+     /// is (the module docs). A pipeline made against a pass that resolves is then the one a draw
+@@ -400,6 +440,31 @@ impl PassShape {
+     }
+ }
+ 
++/// Whether `color` is unheld (the module docs): a memoryless texture's own image, of a format held
++/// directly, loaded and stored `DontCare`, resolved nowhere.
++pub(super) fn unheld(color: &ColorTarget) -> bool {
++    (color.memoryless || color.target.texture.is_memoryless())
++        && color.load == LoadAction::DontCare
++        && color.store == StoreAction::DontCare
++        && !color.late_store
++        && color.resolve.is_none()
++        && color.copied_resolve.is_none()
++        && color.stand_in.is_none()
++        && color.planes.is_none()
++        && ExtendedRange::of(color.target.texture.pixel_format()).is_none()
++}
++
++/// The colors of `layout` an instance of `shape` holds, by index: every one but those it leaves
++/// out ([`PassShape::leaves_out`]).
++fn held<'a>(
++    layout: &'a PassLayout,
++    shape: &'a PassShape,
++) -> impl Iterator<Item = (usize, &'a ColorTarget)> + Clone {
++    (layout.colors.iter().enumerate())
++        .filter_map(|(index, color)| Some((index, color.as_ref()?)))
++        .filter(|&(index, _)| !shape.leaves_out(layout, index))
++}
++
+ /// The resolve of `color` the pass's subpass makes: its resolve, where the device makes it and
+ /// no exact resolve after the pass does (`color_resolve.rs`).
+ pub(super) fn subpass_resolve(color: Option<&ColorTarget>) -> Option<&Resolve> {
+@@ -1379,6 +1444,20 @@ impl KeptRenderPasses {
+         kept.find(|k| k.resolves == resolves).map(|k| k.raw)
+     }
+ 
++    /// The shape of every pass it keeps, with its color attachments' load and store operations.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(super) fn kept(
++        &self,
++    ) -> Vec<(
++        PassShape,
++        Vec<(vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
++    )> {
++        let ops = |k: &KeptPass| k.colors.iter().map(|o| (o.load, o.store)).collect();
++        let passes = (self.by_shape.iter())
++            .flat_map(|(shape, kept)| kept.iter().map(move |k| (shape.clone(), ops(k))));
++        passes.collect()
++    }
++
+     /// Destroy every kept pass; the device is idle, and is destroyed next.
+     pub(super) fn destroy(&self, raw: &ash::Device) {
+         for kept in self.by_shape.values().flatten() {
+@@ -1410,11 +1489,8 @@ pub(super) fn final_pass(
+     }
+     let anchor = shape.anchor(device.compile_device().profile());
+     let dont_care = DontCare::of(device);
+-    let colors: Vec<Ops> = layout
+-        .colors
+-        .iter()
+-        .enumerate()
+-        .filter_map(|(index, color)| Some((index as u32, color.as_ref()?)))
++    let colors: Vec<Ops> = held(layout, shape)
++        .map(|(index, color)| (index as u32, color))
+         .map(|(index, color)| match shape.storage.contains(&index) {
+             // A color its draws read and write as a storage image: the sample planes' anchor,
+             // which the subpass keeps, or one it leaves out.
+@@ -1484,13 +1560,9 @@ pub(super) fn leading_pass(
+         stencil_load: vk::AttachmentLoadOp::LOAD,
+         stencil_store: vk::AttachmentStoreOp::NONE,
+     };
+-    let colors: Vec<Ops> = layout
+-        .colors
+-        .iter()
+-        .enumerate()
+-        .filter_map(|(index, color)| Some((index as u32, color.as_ref()?)))
+-        .map(|(index, _)| match shape.storage.contains(&index) {
+-            true if anchor == Some(index) => ANCHORED,
++    let colors: Vec<Ops> = held(layout, shape)
++        .map(|(index, _)| match shape.storage.contains(&(index as u32)) {
++            true if anchor == Some(index as u32) => ANCHORED,
+             true => LEFT_OUT,
+             false => read_only,
+         })
+@@ -2312,7 +2384,7 @@ pub(super) fn framebuffer_over(
+     feedback: Feedback,
+     extent: [u32; 2],
+ ) -> Result<FramebufferObject, Error> {
+-    let colors = layout.colors.iter().flatten();
++    let colors = held(layout, shape).map(|(_, color)| color);
+     let resolves = colors.clone().filter_map(|c| subpass_resolve(Some(c)));
+     let mut targets = colors
+         .clone()
+@@ -2330,10 +2402,7 @@ pub(super) fn framebuffer_over(
+     let anchor = shape.anchor(device.compile_device().profile());
+     let mut placeholders = Vec::new();
+     let mut attachments = Vec::new();
+-    for (index, color) in layout.colors.iter().enumerate() {
+-        let Some(color) = color else {
+-            continue;
+-        };
++    for (index, color) in held(layout, shape) {
+         let target = viewed(&color.target);
+         let left_out = shape.storage.contains(&(index as u32))
+             && anchor != Some(index as u32)
+@@ -2438,14 +2507,15 @@ impl ClearValues {
+     }
+ }
+ 
+-/// The clear values of `layout`'s attachments, in the framebuffer's order (ignored where the load
+-/// operation is not `CLEAR`).
+-pub(super) fn clear_values(layout: &PassLayout) -> ClearValues {
++/// The clear values of the attachments of `layout` an instance of `shape` holds, in the
++/// framebuffer's order (ignored where the load operation is not `CLEAR`, as in every instance
++/// after the first).
++pub(super) fn clear_values(layout: &PassLayout, shape: &PassShape) -> ClearValues {
+     let mut values = ClearValues {
+         values: [vk::ClearValue::default(); MAX_COLOR_ATTACHMENTS + 1],
+         len: 0,
+     };
+-    for color in layout.colors.iter().flatten() {
++    for (_, color) in held(layout, shape) {
+         values.push(vk::ClearValue { color: color.clear });
+     }
+     if let Some(ds) = &layout.depth_stencil {
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index df3cfaf..b52350d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -931,6 +931,8 @@ mod two_plane_rows;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod unchanged_truth_copies;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod unheld_colors;
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod uniform_bind_offsets;
+ #[cfg(m2v_cpu_icd)]
+ mod uniform_texels;
+diff --git a/crates/metal2vulkan-runtime/src/tests/unheld_colors.rs b/crates/metal2vulkan-runtime/src/tests/unheld_colors.rs
+new file mode 100644
+index 0000000..652d5a1
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/unheld_colors.rs
+@@ -0,0 +1,534 @@
++//! A pass's unheld colors (`render_target::unheld`): a memoryless color loaded and stored
++//! `DontCare` is in no render pass of an instance none of whose draws writes or reads it, neither
++//! attached nor cleared; the first draw that writes it (blending included) or fetches it records
++//! into an instance that holds it, where it reads zero, as Metal's does. Each case runs where the
++//! pass's first instance records inline (its stored color loaded `Clear`) and where it records in
++//! a secondary (loaded `DontCare`, which rules inline out), and a pass whose colors are all held
++//! keeps them in every render pass.
++//!
++//! A device test (`m2v_gpu`, `m2v_cpu_icd`). The functions are of the owned fixtures
++//! `mli_memoryless_step` (`mli_count_seed` writes (1, 2, 3, 4) to color 0 alone; `mli_tag_step`
++//! adds (1, 2, 3, 4) to what it reads of color 1), `exf2_fetch_unwritten` (color 0 becomes
++//! `c · 3 + t`, `t` read of color 1), `rt6_resolves`' `rt6_resolve_full`, `xrb_color2` (a fill of
++//! color 2 from a buffer, and a copy of color 2 to color 0) and `tob_renders`' `tob_rect` and
++//! `tob_solid`.
++
++use crate::device::lock;
++use crate::library::Library;
++use crate::{
++    BlitOption, Buffer, ClearColor, CommandQueue, CpuCacheMode, Device, DeviceKind, DeviceOptions,
++    HazardTrackingMode, LoadAction, Origin, PipelineOptions, RenderCommandEncoder,
++    RenderPassDescriptor, RenderPipelineState, ResourceOptions, ShaderCacheOptions, Size,
++    StorageMode, StoreAction, Texture, TextureDescriptor, WorkCounts,
++};
++use metal2vulkan::metal::{BlendFactor, ColorWriteMask, PixelFormat, PrimitiveType, TextureUsage};
++use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource};
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++const WAIT: Duration = Duration::from_secs(60);
++
++/// The targets' side, in pixels.
++const SIDE: u64 = 4;
++
++/// A scratch directory for the device's shader cache, of the test's own name, so each test has a
++/// device of its own (the same options would return one device), removed when dropped.
++struct Scratch(PathBuf);
++
++impl Scratch {
++    fn new(name: &str) -> Scratch {
++        let path = std::env::temp_dir().join(format!("m2v-unheld-{name}-{}", std::process::id()));
++        std::fs::create_dir_all(&path).unwrap();
++        Scratch(path)
++    }
++}
++
++impl Drop for Scratch {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++fn device(cache: &Path) -> Device {
++    let options = DeviceOptions {
++        kinds: match cfg!(m2v_cpu_icd) {
++            true => vec![DeviceKind::Cpu],
++            false => vec![
++                DeviceKind::Discrete,
++                DeviceKind::Integrated,
++                DeviceKind::Virtual,
++            ],
++        },
++        shader_cache: ShaderCacheOptions {
++            directory: Some(cache.to_owned()),
++            ..ShaderCacheOptions::default()
++        },
++        ..DeviceOptions::default()
++    };
++    Device::system_default_with(&options).unwrap()
++}
++
++fn library(device: &Device, stem: &str) -> Library {
++    let ll = metal2vulkan_devtools::engine_dir().join(format!("{stem}.ll"));
++    let bitcode = metal2vulkan_devtools::llvm_assemble(&ll).unwrap();
++    let library = metal2vulkan::library::Library::from_air(&bitcode).unwrap();
++    device.new_library_with_compile_library(library)
++}
++
++/// A color of `pf`, written where `writes`.
++fn color(pf: PixelFormat, writes: bool) -> Option<ColorAttachmentDescriptor> {
++    let mut color = ColorAttachmentDescriptor::new(pf);
++    if !writes {
++        color.write_mask = ColorWriteMask::NONE;
++    }
++    Some(color)
++}
++
++fn state(
++    device: &Device,
++    (vertices, vertex): (&Library, &str),
++    (fragments, fragment): (&Library, &str),
++    colors: &[Option<ColorAttachmentDescriptor>],
++) -> RenderPipelineState {
++    let vertex = vertices.new_function_with_name(vertex).unwrap();
++    let fragment = fragments.new_function_with_name(fragment).unwrap();
++    let mut descriptor =
++        RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
++    descriptor.fragment = Some(StageSource::Function(fragment.function_descriptor()));
++    for (index, color) in colors.iter().enumerate() {
++        descriptor.color_attachments[index] = color.clone();
++    }
++    device
++        .new_render_pipeline_state(&descriptor, &PipelineOptions::default())
++        .unwrap()
++}
++
++fn target(device: &Device, pf: PixelFormat) -> Texture {
++    let mut descriptor = TextureDescriptor::texture_2d(pf, SIDE, SIDE, false);
++    descriptor.usage = TextureUsage::RENDER_TARGET;
++    device.new_texture(&descriptor).unwrap()
++}
++
++fn memoryless(device: &Device, pf: PixelFormat) -> Texture {
++    let mut descriptor = TextureDescriptor::texture_2d(pf, SIDE, SIDE, false);
++    descriptor.usage = TextureUsage::RENDER_TARGET;
++    descriptor.resource_options = ResourceOptions::new(
++        StorageMode::Memoryless,
++        CpuCacheMode::DefaultCache,
++        HazardTrackingMode::Default,
++    );
++    device.new_texture(&descriptor).unwrap()
++}
++
++/// A pass storing `stored` as color 0, loaded `load` (cleared to `clear`), beside the memoryless
++/// `unheld` as color `index`, loaded and stored `DontCare`.
++fn pass(
++    stored: &Texture,
++    (load, clear): (LoadAction, ClearColor),
++    (unheld, index): (&Texture, usize),
++) -> RenderPassDescriptor {
++    let mut descriptor = RenderPassDescriptor::new();
++    let color = &mut descriptor.color_attachments[0];
++    color.texture = Some(stored.clone());
++    color.load_action = load;
++    color.clear_color = clear;
++    color.store_action = StoreAction::Store;
++    let color = &mut descriptor.color_attachments[index];
++    color.texture = Some(unheld.clone());
++    color.load_action = LoadAction::DontCare;
++    color.store_action = StoreAction::DontCare;
++    descriptor
++}
++
++/// Run a pass of `descriptor` twice, its draws recorded by `draws`, and read `texture` back,
++/// `bytes` a texel: its bytes, and the device's counts around the second pass, whose pipelines
++/// the first made (a pass whose first draw's pipeline is being made records in a secondary).
++fn run(
++    device: &Device,
++    queue: &CommandQueue,
++    descriptor: &RenderPassDescriptor,
++    draws: impl Fn(&mut RenderCommandEncoder, &mut Vec<Buffer>),
++    readback: (&Texture, u64),
++) -> (Vec<u8>, WorkCounts, WorkCounts) {
++    run_once(device, queue, descriptor, &draws, readback);
++    run_once(device, queue, descriptor, &draws, readback)
++}
++
++fn run_once(
++    device: &Device,
++    queue: &CommandQueue,
++    descriptor: &RenderPassDescriptor,
++    draws: &impl Fn(&mut RenderCommandEncoder, &mut Vec<Buffer>),
++    (texture, bytes): (&Texture, u64),
++) -> (Vec<u8>, WorkCounts, WorkCounts) {
++    let length = SIDE * SIDE * bytes;
++    let back = device
++        .new_buffer(length, ResourceOptions::shared())
++        .unwrap();
++    let before = device.work_counts();
++    let command_buffer = queue.command_buffer().unwrap();
++    let mut encoder = command_buffer.render_command_encoder(descriptor).unwrap();
++    let mut held = Vec::new();
++    draws(&mut encoder, &mut held);
++    encoder.end_encoding().unwrap();
++    let mut blit = command_buffer.blit_command_encoder().unwrap();
++    blit.copy_from_texture_to_buffer(
++        texture,
++        0,
++        0,
++        Origin::new(0, 0, 0),
++        Size::new(SIDE, SIDE, 1),
++        &back,
++        0,
++        SIDE * bytes,
++        length,
++        BlitOption::None,
++    )
++    .unwrap();
++    blit.end_encoding().unwrap();
++    command_buffer.commit().unwrap();
++    command_buffer.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(command_buffer.error(), None);
++    let after = device.work_counts();
++    let contents = back.contents().unwrap();
++    // SAFETY: the buffer's bytes, which no command uses now.
++    let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), length as usize) };
++    (bytes.to_vec(), before, after)
++}
++
++/// The fullscreen triangle of `rt6_resolve_full` at depth 0, under `state`.
++fn full(encoder: &mut RenderCommandEncoder, state: &RenderPipelineState) {
++    encoder.set_render_pipeline_state(state).unwrap();
++    encoder.set_vertex_bytes(&0f32.to_le_bytes(), 0).unwrap();
++    encoder
++        .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++        .unwrap();
++}
++
++/// What the render passes of the pass's instances that `device` keeps do with color `index`:
++/// whether one leaves it out, whether one holds it, and whether one clears it. Not a compatible
++/// pass, every operation `LOAD` and `STORE`, which a pipeline is made against (one of every
++/// color, made as its state is created), nor one of a texture alone the device clears.
++fn instances(device: &Device, index: usize) -> (bool, bool, bool) {
++    use ash::vk::{AttachmentLoadOp, AttachmentStoreOp};
++    let mut kept = lock(&device.shared().render_passes).kept();
++    let keeps = |ops: &[(AttachmentLoadOp, AttachmentStoreOp)]| {
++        (ops.iter()).all(|&op| op == (AttachmentLoadOp::LOAD, AttachmentStoreOp::STORE))
++    };
++    kept.retain(|(shape, ops)| {
++        shape.colors.len() > index && shape.colors[0].is_some() && !keeps(ops)
++    });
++    let has = |shape: &crate::render_target::PassShape| shape.colors[index].is_some();
++    let left_out = kept.iter().any(|(shape, _)| !has(shape));
++    let held = kept.iter().any(|(shape, _)| has(shape));
++    let clears = kept.iter().any(|(shape, ops)| {
++        let at = shape.colors.iter().take(index).flatten().count();
++        has(shape)
++            && ops
++                .get(at)
++                .is_some_and(|op| op.0 == AttachmentLoadOp::CLEAR)
++    });
++    (left_out, held, clears)
++}
++
++fn uints(lanes: [u32; 4]) -> Vec<u8> {
++    let texel: Vec<u8> = lanes.iter().flat_map(|c| c.to_le_bytes()).collect();
++    texel.repeat((SIDE * SIDE) as usize)
++}
++
++/// The stored color loaded `Clear` (the first instance may record inline) or `DontCare` (it
++/// records in a secondary).
++const LOADS: [LoadAction; 2] = [LoadAction::Clear, LoadAction::DontCare];
++
++/// The inline passes `before` to `after` counted, as the load `load` makes them.
++fn path(load: LoadAction, before: &WorkCounts, after: &WorkCounts) {
++    let inline = after.inline_passes - before.inline_passes;
++    assert_eq!(
++        inline,
++        u64::from(load == LoadAction::Clear),
++        "{load:?}: inline passes"
++    );
++}
++
++/// A pass whose draws write color 0 alone, under a state with a memoryless color 1 it does not
++/// write: no render pass holds color 1, so none clears it, and the draws' writes are stored.
++#[test]
++fn an_unused_unheld_color_is_in_no_render_pass() {
++    for load in LOADS {
++        let scratch = Scratch::new(&format!("unused-{load:?}"));
++        let device = device(&scratch.0);
++        let queue = device.new_command_queue().unwrap();
++        let vertices = library(&device, "rt6_resolves");
++        let seeds = library(&device, "mli_memoryless_step");
++        let pf = PixelFormat::RGBA32Uint;
++        let seed = state(
++            &device,
++            (&vertices, "rt6_resolve_full"),
++            (&seeds, "mli_count_seed"),
++            &[color(pf, true), color(pf, false)],
++        );
++        let count = target(&device, pf);
++        let tag = memoryless(&device, pf);
++        let clear = ClearColor::new(9.0, 9.0, 9.0, 9.0);
++        let descriptor = pass(&count, (load, clear), (&tag, 1));
++        let (bytes, before, after) = run(
++            &device,
++            &queue,
++            &descriptor,
++            |encoder, _| full(encoder, &seed),
++            (&count, 16),
++        );
++        path(load, &before, &after);
++        assert_eq!(bytes, uints([1, 2, 3, 4]), "{load:?}: the seed");
++        let (left_out, held, clears) = instances(&device, 1);
++        assert!(left_out && !held && !clears, "{load:?}: color 1 in no pass");
++    }
++}
++
++/// A pass that seeds color 0 and then fetches the memoryless color 1 it never wrote
++/// (`exf2_fetch_unwritten`): the fetch records into an instance that holds color 1, after the
++/// seed's that leaves it out, and reads zero: `(1, 2, 3, 4) · 3`.
++#[test]
++fn a_fetch_of_an_unheld_color_reads_zero_in_an_instance_that_holds_it() {
++    for load in LOADS {
++        let scratch = Scratch::new(&format!("fetch-{load:?}"));
++        let device = device(&scratch.0);
++        let queue = device.new_command_queue().unwrap();
++        let vertices = library(&device, "rt6_resolves");
++        let seeds = library(&device, "mli_memoryless_step");
++        let folds = library(&device, "exf2_fetch_unwritten");
++        let pf = PixelFormat::RGBA32Uint;
++        let at = (&vertices, "rt6_resolve_full");
++        let seed = state(
++            &device,
++            at,
++            (&seeds, "mli_count_seed"),
++            &[color(pf, true), color(pf, false)],
++        );
++        let fold = state(
++            &device,
++            at,
++            (&folds, "exf2_fetch_unwritten"),
++            &[color(pf, true), color(pf, false)],
++        );
++        let count = target(&device, pf);
++        let tag = memoryless(&device, pf);
++        let clear = ClearColor::new(9.0, 9.0, 9.0, 9.0);
++        let descriptor = pass(&count, (load, clear), (&tag, 1));
++        let (bytes, before, after) = run(
++            &device,
++            &queue,
++            &descriptor,
++            |encoder, _| {
++                full(encoder, &seed);
++                full(encoder, &fold);
++            },
++            (&count, 16),
++        );
++        path(load, &before, &after);
++        let splits =
++            after.instance_splits_memoryless_write - before.instance_splits_memoryless_write;
++        assert_eq!(splits, 1, "{load:?}: the fetch's split");
++        assert_eq!(
++            bytes,
++            uints([3, 6, 9, 12]),
++            "{load:?}: the tag read as zero"
++        );
++        let (left_out, held, _) = instances(&device, 1);
++        assert!(left_out && held, "{load:?}: color 1 left out, then held");
++    }
++}
++
++/// A pass that seeds color 0, then steps the memoryless color 1 twice (`mli_tag_step`, a write
++/// that reads it) and folds it into color 0: the steps start from zero, `(1, 2, 3, 4) · 5`.
++#[test]
++fn writes_of_an_unheld_color_start_from_zero() {
++    for load in LOADS {
++        let scratch = Scratch::new(&format!("write-{load:?}"));
++        let device = device(&scratch.0);
++        let queue = device.new_command_queue().unwrap();
++        let vertices = library(&device, "rt6_resolves");
++        let steps = library(&device, "mli_memoryless_step");
++        let folds = library(&device, "exf2_fetch_unwritten");
++        let pf = PixelFormat::RGBA32Uint;
++        let at = (&vertices, "rt6_resolve_full");
++        let seed = state(
++            &device,
++            at,
++            (&steps, "mli_count_seed"),
++            &[color(pf, true), color(pf, false)],
++        );
++        let step = state(
++            &device,
++            at,
++            (&steps, "mli_tag_step"),
++            &[color(pf, false), color(pf, true)],
++        );
++        let fold = state(
++            &device,
++            at,
++            (&folds, "exf2_fetch_unwritten"),
++            &[color(pf, true), color(pf, false)],
++        );
++        let count = target(&device, pf);
++        let tag = memoryless(&device, pf);
++        let clear = ClearColor::new(9.0, 9.0, 9.0, 9.0);
++        let descriptor = pass(&count, (load, clear), (&tag, 1));
++        let (bytes, before, after) = run(
++            &device,
++            &queue,
++            &descriptor,
++            |encoder, _| {
++                full(encoder, &seed);
++                full(encoder, &step);
++                full(encoder, &step);
++                full(encoder, &fold);
++            },
++            (&count, 16),
++        );
++        path(load, &before, &after);
++        assert_eq!(
++            bytes,
++            uints([5, 10, 15, 20]),
++            "{load:?}: the steps from zero"
++        );
++        let (left_out, held, _) = instances(&device, 1);
++        assert!(left_out && held, "{load:?}: color 1 left out, then held");
++    }
++}
++
++/// The `half` bits of 0.25, 0.5, 0.75 and 1.
++const BLENDED: [u16; 4] = [0x3400, 0x3800, 0x3a00, 0x3c00];
++
++/// A pass that fills color 0 (`tob_solid`), then blends a fill into the memoryless color 2
++/// (`xrb_color2_fill`, `One` and `One`: what it held plus the fill) and copies color 2 to color 0
++/// (`xrb_color2_copy`): the blend reads zero, so color 0 holds the fill.
++#[test]
++fn a_blend_into_an_unheld_color_blends_over_zero() {
++    for load in LOADS {
++        let scratch = Scratch::new(&format!("blend-{load:?}"));
++        let device = device(&scratch.0);
++        let queue = device.new_command_queue().unwrap();
++        let rects = library(&device, "tob_renders");
++        let fills = library(&device, "xrb_color2");
++        let pf = PixelFormat::RGBA16Float;
++        let solid = state(
++            &device,
++            (&rects, "tob_rect"),
++            (&rects, "tob_solid"),
++            &[color(pf, true), None, color(pf, false)],
++        );
++        let mut blended = color(pf, true);
++        if let Some(blend) = blended.as_mut() {
++            blend.blending_enabled = true;
++            blend.destination_rgb_blend_factor = BlendFactor::One;
++            blend.destination_alpha_blend_factor = BlendFactor::One;
++        }
++        let at = (&fills, "xrb_color2_vertex");
++        let fill = state(
++            &device,
++            at,
++            (&fills, "xrb_color2_fill"),
++            &[color(pf, false), None, blended],
++        );
++        let copy = state(
++            &device,
++            at,
++            (&fills, "xrb_color2_copy"),
++            &[color(pf, true), None, color(pf, false)],
++        );
++        let stored = target(&device, pf);
++        let unheld = memoryless(&device, pf);
++        let descriptor = pass(
++            &stored,
++            (load, ClearColor::new(0.0, 0.0, 0.0, 0.0)),
++            (&unheld, 2),
++        );
++        let texel: Vec<u8> = BLENDED.iter().flat_map(|h| h.to_le_bytes()).collect();
++        let values = texel.repeat((SIDE * SIDE) as usize);
++        let (bytes, before, after) = run(
++            &device,
++            &queue,
++            &descriptor,
++            |encoder, held| {
++                encoder.set_render_pipeline_state(&solid).unwrap();
++                let corners: Vec<u8> = [-1f32, -1.0, 1.0, 1.0]
++                    .iter()
++                    .flat_map(|f| f.to_le_bytes())
++                    .collect();
++                encoder.set_vertex_bytes(&corners, 0).unwrap();
++                let red: Vec<u8> = [1f32, 0.0, 0.0, 1.0]
++                    .iter()
++                    .flat_map(|f| f.to_le_bytes())
++                    .collect();
++                encoder.set_fragment_bytes(&red, 0).unwrap();
++                encoder
++                    .draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++                    .unwrap();
++                let buffer = device
++                    .new_buffer_with_bytes(&values, ResourceOptions::shared())
++                    .unwrap();
++                encoder.set_render_pipeline_state(&fill).unwrap();
++                encoder.set_fragment_buffer(Some(&buffer), 0, 0).unwrap();
++                let width = u32::try_from(SIDE).unwrap().to_le_bytes();
++                encoder.set_fragment_bytes(&width, 1).unwrap();
++                encoder
++                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++                encoder.set_render_pipeline_state(&copy).unwrap();
++                encoder
++                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++                held.push(buffer);
++            },
++            (&stored, 8),
++        );
++        path(load, &before, &after);
++        assert_eq!(bytes, values, "{load:?}: the fill blended over zero");
++        let (left_out, held, _) = instances(&device, 2);
++        assert!(left_out && held, "{load:?}: color 2 left out, then held");
++    }
++}
++
++/// A pass whose second color is no memoryless texture, or is one the pass clears: no render pass
++/// leaves it out, as before.
++#[test]
++fn held_colors_stay_in_every_render_pass() {
++    for (load, held_memoryless) in [(LoadAction::Clear, false), (LoadAction::Clear, true)] {
++        let scratch = Scratch::new(&format!("held-{held_memoryless}"));
++        let device = device(&scratch.0);
++        let queue = device.new_command_queue().unwrap();
++        let vertices = library(&device, "rt6_resolves");
++        let seeds = library(&device, "mli_memoryless_step");
++        let pf = PixelFormat::RGBA32Uint;
++        let seed = state(
++            &device,
++            (&vertices, "rt6_resolve_full"),
++            (&seeds, "mli_count_seed"),
++            &[color(pf, true), color(pf, false)],
++        );
++        let count = target(&device, pf);
++        let other = match held_memoryless {
++            true => memoryless(&device, pf),
++            false => target(&device, pf),
++        };
++        let clear = ClearColor::new(9.0, 9.0, 9.0, 9.0);
++        let mut descriptor = pass(&count, (load, clear), (&other, 1));
++        if held_memoryless {
++            descriptor.color_attachments[1].load_action = LoadAction::Clear;
++        }
++        let (bytes, _, _) = run(
++            &device,
++            &queue,
++            &descriptor,
++            |encoder, _| full(encoder, &seed),
++            (&count, 16),
++        );
++        assert_eq!(bytes, uints([1, 2, 3, 4]), "the seed");
++        let (left_out, held, _) = instances(&device, 1);
++        assert!(
++            !left_out && held,
++            "memoryless {held_memoryless}: color 1 held"
++        );
++    }
++}

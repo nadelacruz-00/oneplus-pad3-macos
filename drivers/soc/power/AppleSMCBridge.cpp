@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// AppleSMC endpoint for powerd's charge limit: BatteryChargingStateManager
-// writes [socLimit, flags] to the SMC key CHLS (READ_KEYINFO, then WRITE_BYTES
-// over selector 2). The tablet has no SMC and the kernel collection stands in
-// for AppleSMC.kext, so ErhaiPower publishes the class itself, serving only
-// CHLS and only to platform tasks holding powerd's two entitlements.
+// AppleSMC endpoint for powerd's charge limit and libSMC callers (such as
+// PerfPowerServices): serves only CHLS (and reports zero enumerated keys on
+// GET_KEY_FROM_INDEX) over selector 2. The tablet has no SMC and the kernel
+// collection stands in for AppleSMC.kext, so ErhaiPower publishes AppleSMC
+// and stock-named AppleSMCClient itself, gated on platform tasks holding
+// both AppleSMC/soc-limit entitlements.
 #include "AppleSMCBridge.h"
 #include "SmcChargeLimit.h"
 #include <IOKit/IOService.h>
@@ -32,8 +33,8 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleSMC, IOService)
 
-class ErhaiSMCClient : public IOUserClient {
-    OSDeclareDefaultStructors(ErhaiSMCClient)
+class AppleSMCClient : public IOUserClient {
+    OSDeclareDefaultStructors(AppleSMCClient)
     AppleSMC *fOwner = nullptr;
 public:
     bool start(IOService *provider) override;
@@ -42,13 +43,13 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
                             OSObject *target, void *reference) override;
 };
-OSDefineMetaClassAndStructors(ErhaiSMCClient, IOUserClient)
+OSDefineMetaClassAndStructors(AppleSMCClient, IOUserClient)
 
 IOReturn AppleSMC::openClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                               IOUserClient **handler) {
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
-    const bool check = type == erhaipower::kSmcClientType && owningTask;
+    const bool check = erhaipower::validSmcClientType(type) && owningTask;
     const bool soc = check && holdsEntitlement(owningTask, "com.apple.private.iokit.soc-limit");
     const bool smc = check && holdsEntitlement(owningTask, "com.apple.private.applesmc.user-access");
     const bool platform = check && task_get_platform_binary(owningTask) != 0;
@@ -61,7 +62,7 @@ IOReturn AppleSMC::openClient(task_t owningTask, void *securityID, UInt32 type, 
     default:
         return kIOReturnNotPrivileged;
     }
-    ErhaiSMCClient *client = OSTypeAlloc(ErhaiSMCClient);
+    AppleSMCClient *client = OSTypeAlloc(AppleSMCClient);
     if (!client) return kIOReturnNoMemory;
     if (!client->initWithTask(owningTask, securityID, type, properties) || !client->attach(this)) {
         client->release();
@@ -85,23 +86,23 @@ IOReturn AppleSMC::newUserClient(task_t owningTask, void *securityID, UInt32 typ
     return openClient(owningTask, securityID, type, nullptr, handler);
 }
 
-bool ErhaiSMCClient::start(IOService *provider) {
+bool AppleSMCClient::start(IOService *provider) {
     fOwner = OSDynamicCast(AppleSMC, provider);
     return fOwner && IOUserClient::start(provider);
 }
 
-IOReturn ErhaiSMCClient::clientClose() {
+IOReturn AppleSMCClient::clientClose() {
     __atomic_store_n(&fOwner, nullptr, __ATOMIC_RELEASE);
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
 }
 
-void ErhaiSMCClient::free() {
+void AppleSMCClient::free() {
     __atomic_store_n(&fOwner, nullptr, __ATOMIC_RELEASE);
     IOUserClient::free();
 }
 
-IOReturn ErhaiSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                                         OSObject *, void *) {
     if (!args) return kIOReturnBadArgument;
     const erhaipower::SmcChargeState current = erhaipower::unpackSmcChargeState(erhai_power_charge_state());

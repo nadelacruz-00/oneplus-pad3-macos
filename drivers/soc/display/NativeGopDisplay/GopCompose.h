@@ -465,6 +465,68 @@ struct Job {
   uint64_t content = 0;   // unchanged by refresh/retry; one presentation per new swap state
   uint64_t holdWatermark = 0;   // active GPU display-hold watermark at swap admission (0: none)
 };
+// Per-swap GPU sync state captured at swap_submit() admission time, before IOMobileFramebufferLegacy queues the swap behind an
+// earlier frame's VSync/flip. program_hardware_gated() consumes it by swapID so a delayed program step never captures a later
+// frame's DisplayHold watermark or fence.
+struct SwapSync {
+  uint32_t swapID = 0;
+  bool valid = false;
+  uint64_t holdWatermark = 0;
+  bool fenced = false;
+  uint32_t fence = 0;
+};
+struct SwapSyncTable {
+  static constexpr unsigned kSlots = 16;   // matches NativeGopDisplay::fSubmitTime[16]
+  SwapSync slots[kSlots]{};
+
+  void reset()
+  {
+    for (unsigned i = 0; i < kSlots; ++i) slots[i] = SwapSync{};
+  }
+  void record(uint32_t swapID, uint64_t holdWatermark, bool fenced, uint32_t fence)
+  {
+    if (!swapID || (!holdWatermark && !fenced)) return;
+    SwapSync &s = slots[swapID & (kSlots - 1)];
+    s.swapID = swapID;
+    s.valid = true;
+    s.holdWatermark = holdWatermark;
+    s.fenced = fenced;
+    s.fence = fence;
+  }
+  void cancel(uint32_t swapID)
+  {
+    if (!swapID) return;
+    SwapSync &s = slots[swapID & (kSlots - 1)];
+    if (s.valid && s.swapID == swapID) s = SwapSync{};
+  }
+  bool take(uint32_t swapID, SwapSync *out)
+  {
+    if (!swapID || !out) return false;
+    SwapSync &s = slots[swapID & (kSlots - 1)];
+    if (!s.valid || s.swapID != swapID) return false;
+    *out = s;
+    s = SwapSync{};
+    return true;
+  }
+};
+// Tracks the newest ring-0 GPU fence already waited while draining job.holdWatermark so a merged job carrying both
+// holdWatermark and fenced waits on job.fence iff the hold retired cleanly and ring 0 has not already covered job.fence.
+struct HoldFenceCover {
+  uint32_t waitedRing0 = 0;
+  bool hasRing0 = false;
+
+  void noteWaited(uint32_t ring, uint32_t seqno)
+  {
+    if (ring == 0 && (!hasRing0 || static_cast<int32_t>(seqno - waitedRing0) > 0)) {
+      waitedRing0 = seqno;
+      hasRing0 = true;
+    }
+  }
+  bool needsFence(const Job &job, bool holdRetired) const
+  {
+    return holdRetired && job.fenced && (!hasRing0 || static_cast<int32_t>(job.fence - waitedRing0) > 0);
+  }
+};
 // A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the fence of whichever has one, the
 // union of what both had to compose of layer 0 (the frames merged were never drawn, so each one's change is still to show).
 inline Job mergeJobs(const Job &older, const Job &newer)

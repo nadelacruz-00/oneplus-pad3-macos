@@ -34,10 +34,12 @@ constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
-// Per-domain touch/keyboard/trackpad input boost (SM8750 SCMI OPP 13: 3072 MHz Perf / 3801.6 MHz Prime,
-// 200 ms Linux cpu-boost window), strictly subordinate to thermalCapKhz via effectiveTargetKhz.
-constexpr uint32_t kInputBoostFloorPerfKhz = 3072000;
-constexpr uint32_t kInputBoostFloorPrimeKhz = 3801600;
+// Per-domain touch/keyboard/trackpad input boost for 200 ms (Linux cpu-boost's window), strictly subordinate to
+// thermalCapKhz via effectiveTargetKhz. Every touch frame renews it, so it holds both clusters through a whole gesture:
+// the lowest OPPs at or above 2.4 GHz, where the firmware's energy model prices a unit of work 25 % (Perf) and 41 %
+// (Prime) below 3.072 / 3.8016 GHz; demand above it still raises the clock.
+constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
+constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
 constexpr uint32_t kInputBoostDurationMs = 200;
 
 constexpr uint32_t inputBoostTargetKhz(unsigned domain)

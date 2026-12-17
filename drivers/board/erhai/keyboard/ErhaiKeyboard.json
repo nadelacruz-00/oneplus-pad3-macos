@@ -26,6 +26,15 @@
       "IOProbeScore": 100,
       "IOMatchCategory": "ErhaiKeyboard"
     },
+    "ErhaiBleCover": {
+      "CFBundleIdentifier": "org.erhai.driver.ErhaiKeyboard",
+      "IOClass": "ErhaiBleCover",
+      "IOProviderClass": "IOHIDInterface",
+      "Transport": "Bluetooth Low Energy",
+      "VendorID": 8921,
+      "ProductID": 14441,
+      "IOProbeScore": 3001
+    },
     "ErhaiKeyboardHIDEventDriver": {
       "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
       "IOClass": "IOHIDEventDriver",

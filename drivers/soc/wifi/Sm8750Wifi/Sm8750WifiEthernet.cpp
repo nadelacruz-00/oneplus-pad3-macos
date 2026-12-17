@@ -92,6 +92,9 @@ class Sm8750WifiEthernet : public IOEthernetController {
   static void netLink(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);
 
  protected:
+  // XNU posts detach on last reference, which can follow a replacement attach (dlil_subr.c:if_proto_free).
+  // This is an RX readiness hint only. It conveys no authority to set the PMK.
+  uint32_t fEapListeners = 0;
   // Called after the link state and selected medium are updated. The plain
   // Ethernet personality has no additional event work; Sm8750Wifi80211 uses
   // the hook for the sheng event pair.
@@ -414,6 +417,8 @@ uint32_t Sm8750WifiEthernet::queueAction(void *ctx, sm8750_wifi_queue_action act
   case SM8750_WIFI_TX_RESUME:
     self->runQueueOp(QueueOp::service);
     return 0;
+  case SM8750_WIFI_RX_EAP_LISTENER:
+    return __atomic_load_n(&self->fEapListeners, __ATOMIC_ACQUIRE) != 0;
   case SM8750_WIFI_TX_DROP_COUNT:
     return self->fQueue ? self->fQueue->IOBasicOutputQueue::getDropCount() : 0;
   }

@@ -311,7 +311,7 @@ bool tlbSync(O &ops, uint32_t cb)
   ops.wr(kSmmu + cb + kTlbSync, 0xffffffffu, "smmu bank TLBSYNC");
   uint32_t last = 0;
   const bool ok = ops.poll(kSmmu + cb + kTlbStatus, 1, 0, kSyncPolls, 1, &last);
-  ops.hw.note("smmu: bank sync cb %#x result %u status %08x", cb, unsigned(ok), last);
+  if (!ok) ops.hw.note("smmu: bank sync cb %#x timed out, status %08x", cb, last);
   return ok;
 }
 template <class O>
