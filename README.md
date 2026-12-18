@@ -12,7 +12,7 @@
 > [!CAUTION]
 > **This port is experimental. The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. Then only EDL (Qualcomm emergency download) can recover it. This page records the procedure on one tablet. Compare each value with your own tablet. Do not start if you cannot recover the tablet with EDL.
 
-macOS 27.3 runs natively on a OnePlus Pad 3. The macOS port version is 0.12.0, the upstream release. Ubuntu runs on the same tablet. The UniXNU boot menu starts each system.
+macOS 27.3 runs natively on a OnePlus Pad 3. The macOS port version is 0.12.3, the upstream release, with one fix for the detached keyboard cover (upstream PR #390). Ubuntu runs on the same tablet. The UniXNU boot menu starts each system.
 
 Upstream wrote almost all of the port for the Pad 2 Pro (OPD2413). The two tablets use the same board ("erhai", Snapdragon 8 Elite SM8750). They also use the same panel, touch controller, keyboard cover and 512 GB disk. This fork adds the changes that the Pad 3 needs. It also records the measurements on the Pad 3 and the procedure for the lab tablet.
 
@@ -20,7 +20,7 @@ Report problems with this port in this repository, not upstream. The upstream RE
 
 ## Status
 
-These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.12.0, 2026-12-17.
+These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.12.3, 2026-12-18.
 
 | | Feature | Result on the OnePlus Pad 3 |
 | :---: | --- | --- |
@@ -28,8 +28,8 @@ These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.
 | ✅ | Boot | Stage 0, then the UniXNU menu, then macOS or Ubuntu |
 | ✅ | Screen | 3392×2400 at 120 Hz. The measured vblank interval is 8.33 ms. HiDPI scales operate |
 | ✅ | Touchscreen, keyboard cover, trackpad | Operate as on the Pad 2 Pro when the keyboard cover is attached |
-| ✅ | Keyboard cover, detached | Typing operates over Bluetooth LE. You must pair the keyboard one time. Refer to [Keyboard cover over Bluetooth](#keyboard-cover-over-bluetooth) |
-| ❌ | Trackpad, detached | Does not operate. Upstream has the same limit (upstream issue #287) |
+| ✅ | Keyboard cover, detached | Typing operates over Bluetooth LE, with the same Mac key layout as the attached cover: the magnifier key is fn, Command is next to the space bar, and Esc is Escape (upstream PR #390, user test 2026-12-18). You must pair the keyboard one time. Refer to [Keyboard cover over Bluetooth](#keyboard-cover-over-bluetooth) |
+| ✅ | Trackpad, detached | Operates over Bluetooth LE as a native trackpad, with gestures and press to click. Upstream added this in 0.12.1 (upstream issue #287) |
 | ✅ | Wi‑Fi | Operates with the OPD2415 `bdwlan.elf` file. Measured 188 Mbit/s down and 182 Mbit/s up. WPA3 and enterprise Wi‑Fi are in the port. Nobody tested them on the Pad 3 |
 | ✅ | Bluetooth | Operates (WCN7860, firmware `BTFW.GANGES`) |
 | ✅ | AirDrop | Operates in the two directions with an iPhone, **only when no Apple ID is signed in**. Refer to [AirDrop and the Apple ID](#airdrop-and-the-apple-id) |
@@ -41,7 +41,7 @@ These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, macOS port 0.
 | ✅ | Stylus input (OnePlus Stylo 2) | Operates on 0.12.0. On 0.10.2 the pen gave no input. Version 0.10.3 added more NT36536 pen types (upstream PR #242). Refer to [Stylus](#stylus) |
 | ✅ | Window drag and general use | Smooth on 0.12.0. Window drags of System Settings and Finder are smooth, and almost all daily use is smooth (user report, 2026-12-17, not a frame trace). Version 0.10.3 merges all ready frames into each refresh and replaces PR #269, which this port used with 0.10.2 |
 | ✅ | Ghostty and other apps | Version 0.11.1 stops the random crash at app launch (upstream issue #271). Ghostty opens from the Dock with no crash, and no launcher script is necessary |
-| ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, 0.7.1 and 0.7.3 (ESP and `boot_a`), and from 0.10.1 to 0.10.2 and from 0.10.2 to 0.12.0 (ESP only). It did not change the system volume or the user data. From 0.7.x to 0.8 or later, only a macOS reinstall is possible. Refer to [From 0.7.x to 0.8 or later](#from-07x-to-08-or-later) |
+| ✅ | Update | `tools/install update` changed the tablet from 0.6.1 to 0.6.3, 0.7.1 and 0.7.3 (ESP and `boot_a`), and from 0.10.1 to 0.10.2, from 0.10.2 to 0.12.0, from 0.12.0 to 0.12.2 and from 0.12.2 to 0.12.3 (ESP only). It did not change the system volume or the user data. From 0.7.x to 0.8 or later, only a macOS reinstall is possible. Refer to [From 0.7.x to 0.8 or later](#from-07x-to-08-or-later) |
 | ✅ | Slot health | Slot A is marked successful, and `boot_b` is a copy of `boot_a`. Refer to [step 11](#11-mark-slot-a-successful-) |
 | ✅ | Ubuntu dual boot | Ubuntu (TheMojoMan's erhai kernel) starts from the UniXNU menu after the install |
 
@@ -103,7 +103,9 @@ The other stock firmware files in the build are the same, or they have only smal
 
 - The keyboard cover is the same as the Pad 2 Pro cover. It advertises as "OnePlus Pad 3 Keyboard", with the same Bluetooth LE vendor and product ID (`0x22D9`/`0x3869`), the same 567-byte HID report map and the same report IDs (1, 2 and 3).
 - The keyboard does not appear in System Settings > Bluetooth. To pair it, scan with CoreBluetooth for all devices (`scanForPeripheralsWithServices:nil`). Then attach the keyboard to the tablet. After approximately 5 s, the keyboard advertises. Connect to it (`connectPeripheral:`), and macOS pairs it.
-- After the pairing, typing operates when the keyboard is detached. The detached trackpad does not operate. Upstream issue #287 tracks the trackpad.
+- After the pairing, the keys and the trackpad operate when the keyboard is detached. Upstream 0.12.1 added the detached trackpad (upstream issue #287).
+- Up to 0.12.3, upstream sends the detached keys to macOS without the Mac key layout: the magnifier key is F23, Option is next to the space bar, and Esc is "Back". This port has the fix of upstream PR #390 (issue #389). Then the detached keys use the same layout as the attached cover: the magnifier key is fn (F keys, Page Up/Down, Home/End, forward delete), Command is next to the space bar, and Esc is Escape.
+- If you swapped Alt and Command with `hidutil` or the Modifier Keys setting, remove that change. If you do not remove it, the keys are swapped two times.
 
 ### Charging
 
@@ -370,7 +372,7 @@ An update changes the boot files on the ESP. If the Stage 0 or the board UEFI ch
    If the update writes `boot_a`, the tablet does a trial boot. It can start macOS, then it resets into fastboot after a maximum of 180 s. Do not touch the tablet during this time.
 5. If the update wrote `boot_a`, do [step 11](#11-mark-slot-a-successful-) again.
 
-After the update to 0.12.0 from 0.11.x or earlier, turn on the battery history again. In macOS Terminal, run these commands, then restart:
+After the update to 0.12.x from 0.11.x or earlier, turn on the battery history again. Version 0.12.1 and later also stop PerfPowerServices from using one CPU core all the time. In macOS Terminal, run these commands, then restart:
 
 ```sh
 sudo launchctl enable system/com.apple.PerfPowerServices
