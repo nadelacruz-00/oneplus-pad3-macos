@@ -9,7 +9,7 @@ using namespace erhaible;
 
 // Walk the virtual keyboard's HID short items independently of the callback's length table.
 void framing(const uint8_t *map, unsigned length) {
-    unsigned input[256]{}, output[256]{}, id = 0, size = 0, count = 0;
+    unsigned input[256]{}, output[256]{}, id = 0, size = 0, count = 0, usages = 0;
     for (unsigned i = 0; i < length;) {
         const unsigned tag = map[i++];
         const unsigned n = (tag & 3) == 3 ? 4 : tag & 3;
@@ -20,10 +20,19 @@ void framing(const uint8_t *map, unsigned length) {
             case 0x95: count = map[i]; break;
             case 0x81: input[id] += size * count; break;
             case 0x91: output[id] += size * count; break;
+            case 0x09:
+            case 0x0a:
+                // applyKeys() reads report 2's bits in this usage order.
+                if (id == 2) {
+                    assert(usages < sizeof(consumerBits) / sizeof(consumerBits[0]));
+                    assert(consumerBits[usages++] == (n == 1 ? map[i] : map[i] | unsigned(map[i + 1]) << 8));
+                }
+                break;
         }
         i += n;
     }
     assert(input[1] == 64 && input[2] == 16 && !input[3]);
+    assert(usages == sizeof(consumerBits) / sizeof(consumerBits[0]));
     for (unsigned i = 0; i < 256; ++i) {
         assert(output[i] == (i == 1 ? 8u : 0u)); // Keyboard LEDs only.
         if (i < 1 || i > 2) assert(!input[i]);

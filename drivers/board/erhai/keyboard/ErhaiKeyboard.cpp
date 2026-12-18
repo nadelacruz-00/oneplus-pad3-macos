@@ -402,10 +402,8 @@ public:
         return IOHIDDevice::getReport(report, type, options);
     }
     IOReturn newReportDescriptor(IOMemoryDescriptor **desc) const override {
-        if (peer && !trackpad) {
-            *desc=IOBufferMemoryDescriptor::withBytes(erhaible::keys,sizeof(erhaible::keys),kIODirectionNone);
-            return *desc?kIOReturnSuccess:kIOReturnNoMemory;
-        }
+        // The detached BLE cover goes through the attached path's KeyState too,
+        // so both publish the same keyboard (report 5) and consumer (report 6).
         using erhaikbd::kKeyboardDescriptor;
         using erhaimt::kTrackpadDescriptor;
         const uint8_t *data=trackpad?kTrackpadDescriptor:kKeyboardDescriptor;
@@ -428,22 +426,26 @@ public:
             return kIOReturnUnsupported;
         }
         if(type!=kIOHIDReportTypeOutput || !report) return kIOReturnUnsupported;
+        uint8_t data[2]={};
+        const auto n=report->readBytes(0,data,sizeof(data));
+        unsigned leds;
+        if(n==2 && data[0]==5) leds=data[1];
+        else if(n==1 && (options&255)==5) leds=data[0];
+        else return kIOReturnUnsupported;
         if (peer) {
-            // Only the BLE keyboard collection's one-byte LED output.
-            if ((options&255)!=1 || report->getLength()!=2) return kIOReturnUnsupported;
-            uint8_t id=0;
-            if (report->readBytes(0,&id,1)!=1 || id!=1) return kIOReturnBadArgument;
+            // Report 5's LED byte is the BLE keyboard collection's one-byte LED output, report 1.
             IOLockLock(bleLock);
             bool live=peer==bleSource && generation==sourceGeneration && inbox[0].enabled;
             IOLockUnlock(bleLock);
             if (!live || peer->isInactive()) return kIOReturnOffline;
-            return peer->setReport(report,type,1);
+            const uint8_t out[2]={1,uint8_t(leds)};
+            auto *r=IOBufferMemoryDescriptor::withBytes(out,sizeof(out),kIODirectionOut);
+            if (!r) return kIOReturnNoMemory;
+            IOReturn result=peer->setReport(r,type,1);
+            r->release();
+            return result;
         }
-        uint8_t data[2]={};
-        const auto n=report->readBytes(0,data,sizeof(data));
-        if(n==2 && data[0]==5) ledOutput(data[1]);
-        else if(n==1 && (options&255)==5) ledOutput(data[0]);
-        else return kIOReturnUnsupported;
+        ledOutput(leds);
         return kIOReturnSuccess;
     }
 };
@@ -621,13 +623,7 @@ void drainInject() {
     }
 }
 void releaseKeys() {
-    if (devices[0] && devices[0]->peer) {
-        uint8_t key[erhaible::reportSize(1)]={1}, media[erhaible::reportSize(2)]={2};
-        deliverKey(key,sizeof(key));
-        deliverKey(media,sizeof(media));
-    } else {
-        session.keys.release();sendKeys();
-    }
+    session.keys.release();sendKeys();
 }
 void releaseInput() {
     releaseKeys();
@@ -734,7 +730,7 @@ void serviceBle(bool allow) {
         if (resetKeys) releaseKeys();
         if (resetPad) releaseTouch();
         if (!ready) break;
-        if (r.bytes[0]!=3) { deliverKey(r.bytes,erhaible::reportSize(r.bytes[0])); continue; }
+        if (erhaible::applyKeys(session.keys,r.bytes)) { sendKeys(); continue; }
         if (!touchEnabled()) continue;
         auto next=bleDecoder;
         if (!next.update(r.bytes,sizeof(r.bytes))) { releaseTouch(); continue; }

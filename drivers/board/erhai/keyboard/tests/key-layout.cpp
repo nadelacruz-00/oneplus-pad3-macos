@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Mac key positions of [keyboard.layout]: raw cover reports in, HID reports out.
 #include "../KeyState.h"
+#include "../BleReports.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -159,6 +160,56 @@ int main() {
         assert(s.applyKeyboard(keyDown,false));
         s.reports(o.keys,o.usage);
         assert(keys(o,0x08,{0x04}));
+    }
+    // Detached BLE cover: reports 1 and 2 take the attached path's layout.
+    // The magnifier and magnifier + microphone reports are captures from 22d9:3869;
+    // the others follow the same report 1 and report 2 layouts of the BLE map.
+    {
+        KeyState s{};
+        auto ble=[&s](std::initializer_list<uint8_t> raw) {
+            uint8_t r[9]={}; unsigned i=0;
+            for(auto b:raw) r[i++]=b;
+            assert(r[0]==1 && i==erhaible::reportSize(1));
+            assert(erhaible::applyKeys(s,r));
+            Out o; s.reports(o.keys,o.usage);
+            return o;
+        };
+        auto bleMedia=[&s](uint8_t lo, uint8_t hi) {
+            const uint8_t r[3]={2,lo,hi};
+            assert(erhaible::applyKeys(s,r));
+            Out o; s.reports(o.keys,o.usage);
+            return o;
+        };
+        // Magnifier alone is the Fn layer key and never reaches macOS.
+        assert(keys(ble({1,0,0,0x72,0,0,0,0,0}),0,{}));
+        // Magnifier + microphone (0x68) is F3, as attached; it stays F3 until released.
+        assert(keys(ble({1,0,0,0x72,0x68,0,0,0,0}),0,{0x3c}));
+        assert(keys(ble({1,0,0,0,0x68,0,0,0,0}),0,{0x3c}));
+        assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
+        // Magnifier + Up is Page Up.
+        ble({1,0,0,0x72,0,0,0,0,0});
+        assert(keys(ble({1,0,0,0x72,0x52,0,0,0,0}),0,{0x4b}));
+        assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
+        // Left Alt (bit 2) is Command (bit 3) and Left GUI is Option, as attached.
+        assert(keys(ble({1,0x04,0,0x04,0,0,0,0,0}),0x08,{0x04}));
+        assert(keys(ble({1,0x08,0,0,0,0,0,0,0}),0x04,{}));
+        assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
+        // Report 2 bits follow the map: bit 6 is Volume Up 0xe9, bit 8 is Back 0x224 (Escape).
+        assert(consumer(bleMedia(0x40,0))==0xe9);
+        assert(consumer(bleMedia(0,0))==0);
+        Out o=bleMedia(0,1);
+        assert(keys(o,0,{0x29}) && consumer(o)==0);
+        assert(keys(bleMedia(0,0),0,{}));
+        // Two bits give both usages; bits past the ninth are padding.
+        o=bleMedia(0x03,0xfe);
+        assert(consumer(o,0)==0x6f && consumer(o,1)==0x70);
+        assert(consumer(bleMedia(0,0))==0);
+        // With the magnifier held the top-row consumer keys become F keys by position.
+        ble({1,0,0,0x72,0,0,0,0,0});
+        o=bleMedia(0x02,0);
+        assert(keys(o,0,{0x3a}) && consumer(o)==0);
+        bleMedia(0,0);
+        assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
     }
     puts("key-layout: ok");
 }
