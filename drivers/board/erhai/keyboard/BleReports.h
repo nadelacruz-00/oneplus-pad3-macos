@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include "BleContacts.h"
+#include "KeyState.h"
 
 namespace erhaible {
 // KA030 22d9:3869, VersionNumber 768. Report map read from IOHIDUserDevice.
-// Only the first two complete collections are passed to the keyboard child.
+// Its first two collections: keyboard (report 1) and consumer bits (report 2).
 constexpr uint8_t keys[] = {
     0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,
     0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,0x95,0x01,0x75,0x08,0x81,0x01,0x95,0x05,
@@ -14,6 +15,29 @@ constexpr uint8_t keys[] = {
     0x09,0x75,0x01,0x09,0x6f,0x09,0x70,0x09,0xb6,0x09,0xcd,0x09,0xb5,0x09,0xe2,0x09,
     0xe9,0x09,0xea,0x0a,0x24,0x02,0x81,0x02,0x95,0x07,0x75,0x01,0x81,0x01,0xc0,
 };
+// Report 2's bits in the order of the map's consumer usages.
+constexpr uint16_t consumerBits[] = {0x6f,0x70,0xb6,0xcd,0xb5,0xe2,0xe9,0xea,0x224};
+// Feed reports 1 and 2 to the attached path's [keyboard.layout] translation.
+// Report 1 after its ID is the pogo link's boot report (magnifier = 0x72);
+// the pogo consumer packet carries at most two usages as LE16.
+inline bool applyKeys(erhaiwire::KeyState &state, const uint8_t *report) {
+    if (report[0] == 1) {
+        state.keyboard(report+1);
+        return true;
+    }
+    if (report[0] != 2) return false;
+    const unsigned bits = report[1] | unsigned(report[2]&1)<<8;
+    uint8_t usages[4] = {};
+    unsigned n = 0;
+    for (unsigned i=0; i<sizeof(consumerBits)/sizeof(consumerBits[0]) && n<2; ++i) {
+        if (!(bits>>i & 1)) continue;
+        usages[2*n] = uint8_t(consumerBits[i]);
+        usages[2*n+1] = uint8_t(consumerBits[i]>>8);
+        ++n;
+    }
+    state.consumer(usages);
+    return true;
+}
 // Lengths include the Report ID. Keyboard is an eight-byte boot report,
 // consumer control has nine bits in two bytes, touch is five records plus trailer.
 constexpr unsigned reportSize(unsigned id) {
