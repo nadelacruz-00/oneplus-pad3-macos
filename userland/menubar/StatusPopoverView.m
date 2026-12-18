@@ -1683,20 +1683,26 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         [_expandToggleBtn setNeedsDisplay:YES];
         y += 28.0;
 
-        _switchCard.hidden = !_prefs.showPanelBootSwitch;
-        if (_prefs.showPanelBootSwitch) {
+        BOOL hasPending = (_pendingNext.length > 0);
+        ErhaiSwitchCardLayout swLayout = erhai_compute_switch_layout(_haveLinux, _haveAndroid, hasPending);
+        BOOL showSwitchCard = _prefs.showPanelBootSwitch && swLayout.show_card;
+        _switchCard.hidden = !showSwitchCard;
+        if (showSwitchCard) {
             if (visibleSections++) y += 8.0;
-            BOOL hasPending = (_pendingNext.length > 0);
-            CGFloat swH = hasPending ? 80.0 : 48.0;
             _pendingBanner.hidden = !hasPending;
-            CGFloat btnY = hasPending ? 41.0 : 9.0;
-            _ubuntuBtn.frame = NSMakeRect(12.0, btnY, 152.0, 30.0);
-            _androidBtn.frame = NSMakeRect(172.0, btnY, 152.0, 30.0);
-            _switchCard.frame = NSMakeRect(0, y, kInnerWidth, swH);
-            y += swH;
+            _ubuntuBtn.hidden = !swLayout.show_linux;
+            if (swLayout.show_linux) {
+                _ubuntuBtn.frame = NSMakeRect(swLayout.linux_x, swLayout.linux_y, swLayout.linux_w, 30.0);
+            }
+            _androidBtn.hidden = !swLayout.show_android;
+            if (swLayout.show_android) {
+                _androidBtn.frame = NSMakeRect(swLayout.android_x, swLayout.android_y, swLayout.android_w, 30.0);
+            }
+            _switchCard.frame = NSMakeRect(0, y, kInnerWidth, swLayout.card_height);
+            y += swLayout.card_height;
         }
 
-        _emptyHintCard.hidden = (visibleSections > 1 || _expandAllDetails || _prefs.showPanelBootSwitch);
+        _emptyHintCard.hidden = (visibleSections > 1 || _expandAllDetails || showSwitchCard);
         if (!_emptyHintCard.hidden) {
             _emptyHintCard.frame = NSMakeRect(0, y + 8.0, kInnerWidth, 58.0);
             y += 66.0;
@@ -1729,6 +1735,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 - (void)updateBootSwitchHaveLinux:(BOOL)haveLinux
                       haveAndroid:(BOOL)haveAndroid
                       pendingNext:(NSString *)pendingNext {
+    BOOL inventoryChanged = (_haveLinux != haveLinux || _haveAndroid != haveAndroid);
     BOOL pendingChanged = ((_pendingNext ?: @"") != (pendingNext ?: @"")) &&
                           ![(_pendingNext ?: @"") isEqualToString:(pendingNext ?: @"")];
     _haveLinux = haveLinux;
@@ -1736,7 +1743,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _pendingNext = [pendingNext copy];
     if (!self.isViewLoaded) return;
     [self refreshBootSwitchCard];
-    if (pendingChanged) {
+    if (inventoryChanged || pendingChanged) {
         [self relayoutPopover];
     }
 }
@@ -1752,11 +1759,11 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     }
 
     _ubuntuBtn.enabled = _haveLinux;
-    _ubuntuBtn.text = _haveLinux ? LPop(@"panel.switch.ubuntu") : LPop(@"panel.switch.ubuntuMissing");
+    _ubuntuBtn.text = LPop(@"panel.switch.ubuntu");
     [_ubuntuBtn setNeedsDisplay:YES];
 
     _androidBtn.enabled = _haveAndroid;
-    _androidBtn.text = _haveAndroid ? LPop(@"panel.switch.android") : LPop(@"panel.switch.androidMissing");
+    _androidBtn.text = LPop(@"panel.switch.android");
     [_androidBtn setNeedsDisplay:YES];
 }
 

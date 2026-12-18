@@ -261,6 +261,8 @@ Native build inputs
   Thxsry/unixnu-elden f1609a8417ad34aabbedb9244040832be232663d
   (turnip-r41-p4-tile-cull-load-store-pred; MIT; Thxsry) as a reference
   for reusing Mesa's geometric visibility test.
+  Patch 0057 backports Mesa e9532f4a (Danylo Piliaiev; MIT), the A830
+  degenerate-primitive quirk.
 
   Graphics linking uses the Apple Command Line Tools package locally with
   Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the

@@ -167,6 +167,10 @@ def check(output, inputs, memory_map, serial, pin, digest):
         if not busybox:
             problems.append('host: a statically linked busybox is needed (APFS helper VM; Debian/Ubuntu package '
                             'busybox-static)')
+        if shutil.which('cc') and subprocess.run(['cc', '-E', '-x', 'c', '-o', os.devnull, '-'], input='#include <stdlib.h>\n',
+                                                 capture_output=True, text=True).returncode:
+            problems.append('host: the C compiler finds no C library headers (APFS tools; Debian/Ubuntu package '
+                            'libc6-dev)')
         if not library('elf'):
             problems.append('host: libelf.so.1 not found (objtool of the pinned helper kernel headers; '
                             'Debian/Ubuntu package libelf1t64 or libelf1)')

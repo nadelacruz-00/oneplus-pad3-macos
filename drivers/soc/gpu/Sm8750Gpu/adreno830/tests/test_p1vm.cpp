@@ -79,17 +79,14 @@ struct Paged {
     NativeAdrenoVm vm;
     NativeAdrenoSmmuContext smmu;
     uint64_t root=0;
-    std::vector<uint32_t> scratch=std::vector<uint32_t>(size_t(1)<<16);
 };
-static NativeAdrenoVmPagedConfig config(uint64_t aperture=UINT64_C(64)<<30,uint64_t cap=0,uint64_t reserve=0,size_t table_cap=0,
-    Paged *p=nullptr)
+static NativeAdrenoVmPagedConfig config(uint64_t aperture=UINT64_C(64)<<30,uint64_t cap=0,uint64_t reserve=0,size_t table_cap=0)
 {
     NativeAdrenoVmPagedConfig c;
     c.input_bits=36;c.output_bits=36;   /* SM8750: IDR2 0x5511, OAS 36 */c.aperture=aperture;
     if(cap)c.cap_bytes=cap;
     if(reserve)c.reserve_bytes=reserve;
     if(table_cap)c.table_cap_pages=table_cap;
-    if(p) {c.alias_scratch=p->scratch.data();c.alias_scratch_entries=p->scratch.size();}
     return c;
 }
 static IOReturn up(Paged &p,const NativeAdrenoVmPagedConfig &c)
@@ -163,7 +160,7 @@ static void transactions()
 {
     Paged p;
     fixture.mode=ScatterUnlessContiguous;
-    CHECK(up(p,config(UINT64_C(64)<<30,0,0,0,&p))==kIOReturnSuccess);
+    CHECK(up(p,config())==kIOReturnSuccess);
     /* a kernel buffer as the GPU context maps them: privileged read/write at 0x300000, contiguous */
     NativeAdrenoMemory memptrs;
     CHECK(!memptrs.allocate(4096,40,true,4096));
@@ -459,7 +456,7 @@ static unsigned replay(bool full)
     }
     Paged p;
     fixture.mode=ScatterUnlessContiguous;
-    CHECK(up(p,config(UINT64_C(64)<<30,0,0,0,&p))==kIOReturnSuccess);
+    CHECK(up(p,config())==kIOReturnSuccess);
     /* the six kernel buffers (contiguous) */
     static const uint64_t kIova[6]={0x100000,0x180000,0x200000,0x300000,0x301000,0x302000};
     static const size_t kBytes[6]={0x1C000,0x7000,0x8000,0x1000,0x1000,0x1000};

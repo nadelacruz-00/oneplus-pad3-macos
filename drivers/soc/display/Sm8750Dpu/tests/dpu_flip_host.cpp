@@ -1169,22 +1169,29 @@ static void testConditionalClean()
       r.hw.cleanEvents.emplace_back(i % 2 ? "CPU published" : "GPU retired");
       CHECK(show(*surface) == kSm8750DpuFlipShown);
       const auto &events = r.hw.cleanEvents;
+      const auto checks = std::count(events.begin(), events.end(), "check");
       const auto check = std::find(events.begin(), events.end(), "check");
       const auto clean = std::find(events.begin(), events.end(), "clean");
       const auto flush = std::find(events.begin(), events.end(), "flush");
-      CHECK(check < flush && flush != events.end());
-      CHECK(std::find(check, flush, "barrier") != flush);
-      if (i == 0) CHECK(check < clean && clean < flush);
-      else CHECK(clean == events.end());
+      CHECK(flush != events.end());
+      if (i == 0) {
+        // Initial bind performs pre-clean verify() + one-time post-clean TOCTOU verify() (2 walks, down from 3).
+        CHECK(checks == 2 && check < clean && clean < flush);
+        CHECK(std::find(check, flush, "barrier") != flush);
+      } else {
+        // Retained, pinned, initialized swapchain slots skip per-flip page-attribute walks and cache cleans.
+        CHECK(checks == 0 && clean == events.end());
+        CHECK(std::find(events.begin(), flush, "barrier") != flush);
+      }
     }
   }
   CHECK(r.f.st.maps == 3 && r.f.st.cleanInits == 3 && r.f.st.cleans == 3 && r.f.st.cleanSkips == 12);
-  CHECK(r.f.st.cleanUs == 300 && r.f.st.cleanCheckUs >= 150);
+  CHECK(r.f.st.cleanUs == 300 && r.f.st.cleanCheckUs == 60);
   CHECK(r.ram.cleans >= 3 && r.smmu.onlyBankWrites());
 
   r.hw.cleanEvents.clear();
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanSkips == 13);
-  CHECK((r.hw.cleanEvents == std::vector<std::string>{"check", "barrier"}));
+  CHECK((r.hw.cleanEvents == std::vector<std::string>{"barrier"}));
   auto q = req(&c);
   q.offset = 4096;
   CHECK(r.f.request(q, true) == kSm8750DpuFlipShown && r.f.current.base % sm::kSlotBytes == 4096);
@@ -1192,11 +1199,21 @@ static void testConditionalClean()
   q.offset = UINT64_MAX - 63;
   CHECK(r.f.request(q, true) == kSm8750DpuFlipSize && r.f.st.cleanSkips == 14);
 
-  // The last backing page is outside the pixel span. It still invalidates the epoch.
+  // While initialized, steady-state flips skip the full page walk; invalidating or rebinding triggers a full
+  // page-attribute re-verification covering the entire backing (including the last page outside the pixel span).
   r.hw.nonWcPage = c.pages.back();
+  r.hw.cleanEvents.clear();
+  CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanSkips == 15);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 0 &&
+        std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == 0);
+  r.f.invalidateCleanEpochs();
+  r.hw.cleanEvents.clear();
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::attributes)] == 1);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 1);
   r.hw.nonWcPage = 0;
+  r.hw.cleanEvents.clear();
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanInits == 4);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 2);
   c.cacheMode = 0x700;
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::mode)] == 1);
   c.cacheMode = kSurfaceWriteCombined;
@@ -1207,7 +1224,7 @@ static void testConditionalClean()
   r.hw.cleanEvents.clear();
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::forced)] == 1);
   CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == 1);
-  CHECK(r.f.st.cleanSkips == 14 && !r.f.cleanEpochs[r.f.slots.shown].initialized);
+  CHECK(r.f.st.cleanSkips == 15 && !r.f.cleanEpochs[r.f.slots.shown].initialized);
   r.f.cfg.forceFullClean = false;
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanInits == 6);
   r.hw.failCleanBytes = allocation;   // the required initial clean fails; the scanout-only fallback works
@@ -1215,14 +1232,18 @@ static void testConditionalClean()
   CHECK(r.f.st.cleanFailures == 1 && r.f.st.cleanInits == 6 && r.f.st.cleanFull == 5);
   r.hw.failCleanBytes = UINT64_MAX;
   CHECK(show(e) == kSm8750DpuFlipClean && r.f.st.cleanFailures == 3 && r.f.st.cleanInits == 6);
-  CHECK(r.f.slots.slot[r.f.slots.shown].key == &d && r.f.st.cleanSkips == 14);
+  CHECK(r.f.slots.slot[r.f.slots.shown].key == &d && r.f.st.cleanSkips == 15);
   CHECK(a.refs == 0 && r.f.st.evictions == 1);
   r.hw.failCleanBytes = 0;
   CHECK(show(e) == kSm8750DpuFlipShown && r.f.st.cleanInits == 7);
+  r.hw.cleanEvents.clear();
   CHECK(show(a) == kSm8750DpuFlipShown && r.f.st.cleanInits == 8 && a.refs == 1);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 2);
   q = req(&a);
-  q.memory = &q;   // new descriptor for the same surface identity
+  q.memory = &q;   // new descriptor for the same surface identity -> rebind triggers re-verification
+  r.hw.cleanEvents.clear();
   CHECK(r.f.request(q, true) == kSm8750DpuFlipShown && r.f.st.cleanInits == 9 && a.refs == 2);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 2);
   CHECK(show(a) == kSm8750DpuFlipShown && r.f.st.cleanInits == 10);
 
   e.mapFails = true;
@@ -1234,7 +1255,7 @@ static void testConditionalClean()
   r.dpu.latchNever = true;
   // A successful acquisition clean preceding a failed latch is a pass, but never a shown initialization.
   c.cacheMode = kSurfaceWriteCombined;
-  CHECK(show(c) == kSm8750DpuFlipLatch && r.f.st.cleanInits == 11 && r.f.st.cleanSkips == 14 && r.f.st.cleanFull == 5);
+  CHECK(show(c) == kSm8750DpuFlipLatch && r.f.st.cleanInits == 11 && r.f.st.cleanSkips == 15 && r.f.st.cleanFull == 5);
   CHECK(r.f.st.flips + r.f.st.reshows == r.f.st.cleanInits + r.f.st.cleanSkips + r.f.st.cleanFull);
 }
 

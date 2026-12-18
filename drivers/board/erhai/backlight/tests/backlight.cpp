@@ -245,12 +245,107 @@ static void testConcurrentSequenceCoalescing()
   CHECK(rb[0].fullyOff() && rb[1].fullyOff());
 }
 
+static void testRequestDeduplication()
+{
+  PolicyState st{};
+  // 1. Steady state (cleanly applied at 1488) -> repeated same-code async requests are coalesced.
+  st.ready = true;
+  st.displayPower = true;
+  st.systemAwake = true;
+  st.target = 1488u;
+  st.seq = 0u;
+  st.appliedSeq = 0u;
+  st.appliedOk = true;
+  CHECK(!st.updateRequest(false, 1488u, false));
+  CHECK(st.seq == 0u);
+
+  // 2. Real target change -> bumps seq; duplicate same-code request while in flight is coalesced.
+  CHECK(st.updateRequest(false, 1489u, false));
+  CHECK(st.seq == 1u && st.wantCode() == 1489u);
+  CHECK(!st.updateRequest(false, 1489u, false));
+  CHECK(st.seq == 1u);
+
+  // 3. Target reverses while previous sync is still in flight -> bumps seq so worker picks up new target.
+  CHECK(st.updateRequest(false, 1488u, false));
+  CHECK(st.seq == 2u && st.wantCode() == 1488u);
+
+  // 4. Previous sync failed (appliedOk == false) -> same target retries instead of being coalesced.
+  st.appliedSeq = st.seq;
+  st.appliedOk = false;
+  CHECK(st.updateRequest(false, 1488u, false));
+  CHECK(st.seq == 3u);
+  st.appliedSeq = st.seq;
+  st.appliedOk = true;
+
+  // 5. While display is off, target updates are stored without waking I2C, and display-on restores the new target.
+  CHECK(st.updateRequest(true, 0u, false));
+  CHECK(st.seq == 4u && !st.wantOn() && st.wantCode() == 0u);
+  st.appliedSeq = st.seq;
+  st.appliedOk = true;
+  CHECK(!st.updateRequest(false, 1200u, false));
+  CHECK(st.seq == 4u && st.target == 1200u && !st.wantOn());
+  CHECK(st.updateRequest(true, 0u, true));
+  CHECK(st.seq == 5u && st.wantOn() && st.wantCode() == 1200u);
+  st.appliedSeq = st.seq;
+  st.appliedOk = true;
+
+  // 6. Forced synchronous request on unchanged state still bumps seq so hardware readback executes.
+  CHECK(st.updateRequest(true, 0u, true, true));
+  CHECK(st.seq == 6u);
+
+  // 7. End-to-end handshake with syncLamps(): transient failure leaves appliedOk=false so same-code
+  //    request retries and succeeds, after which repeated same-code requests trigger zero I2C writes.
+  FakeKtz8868 hw;
+  hw.seedOn(1488u);
+  hw.failAllReadsForLamp = 1u;
+  PolicyState e2e{};
+  e2e.ready = true;
+  e2e.displayPower = true;
+  e2e.systemAwake = true;
+  e2e.target = 1488u;
+  e2e.seq = 0u;
+  e2e.appliedSeq = 0u;
+  e2e.appliedOk = true;
+  LampState rb[2]{};
+  auto runSync = [&]() {
+    return syncLamps(
+        hw, [&](unsigned) {}, 0x37u,
+        [&](bool &ready, unsigned &code, bool &on, uint64_t &seq) {
+          ready = e2e.ready;
+          code = e2e.wantCode();
+          on = e2e.wantOn();
+          seq = e2e.seq;
+        },
+        [&](uint64_t seq, bool appliedOk, unsigned, bool, const LampState[2]) {
+          e2e.appliedSeq = seq;
+          e2e.appliedOk = appliedOk;
+        },
+        rb);
+  };
+  CHECK(e2e.updateRequest(false, 1500u, false));
+  CHECK(!runSync());
+  CHECK(e2e.appliedSeq == 1u && !e2e.appliedOk);
+  // Hardware recovers; same code 1500 must NOT be coalesced because appliedOk == false.
+  hw.failAllReadsForLamp = 2u;
+  hw.writes.clear();
+  CHECK(e2e.updateRequest(false, 1500u, false));
+  CHECK(e2e.seq == 2u);
+  CHECK(runSync());
+  CHECK(e2e.appliedSeq == 2u && e2e.appliedOk);
+  CHECK(rb[0].code == 1500u && rb[1].code == 1500u);
+  // Subsequent same-code micro-ramp requests are coalesced with zero further syncs.
+  hw.writes.clear();
+  CHECK(!e2e.updateRequest(false, 1500u, false));
+  CHECK(e2e.seq == 2u && hw.writes.empty());
+}
+
 int main()
 {
   testSleepForcesOffEvenWithLitDisplayPower();
   testDarkWakeStaysOffThenDisplayOnRestores();
   testRetryAndFailureReporting();
   testConcurrentSequenceCoalescing();
+  testRequestDeduplication();
   if (gFailures) {
     std::fprintf(stderr, "erhai-backlight: %u failures in %u checks\n", gFailures, gChecks);
     return 1;

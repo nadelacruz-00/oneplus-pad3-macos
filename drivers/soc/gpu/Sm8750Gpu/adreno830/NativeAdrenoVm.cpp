@@ -1171,8 +1171,7 @@ IOReturn NativeAdrenoVm::preparePaged(const NativeAdrenoVmPagedConfig &config,ui
     if(attached_ || ranges_ || poisoned_ || paged_)return kIOReturnBusy;
     if(config.input_bits<32 || config.input_bits>48 || config.output_bits<32 || config.output_bits>48 || !config.aperture ||
         (config.aperture&4095) || config.aperture>(UINT64_C(1)<<config.input_bits) || !config.table_cap_pages ||
-        config.table_cap_pages>size_t(NativeAdrenoVmPagedMaxChunks)*512 || !config.cap_bytes || config.reserve_bytes>=config.cap_bytes ||
-        (config.alias_scratch && !config.alias_scratch_entries))
+        config.table_cap_pages>size_t(NativeAdrenoVmPagedMaxChunks)*512 || !config.cap_bytes || config.reserve_bytes>=config.cap_bytes)
         return kIOReturnBadArgument;
     if(!lock_ && !(lock_=lockAlloc()))return kIOReturnNoMemory;
     if(!grow_lock_ && !(grow_lock_=growLockAlloc()))return kIOReturnNoMemory;

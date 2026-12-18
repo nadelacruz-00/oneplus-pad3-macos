@@ -39,3 +39,9 @@ To be listed anonymously or under a different name, leave a message in Issues.
 - xxbin
 - 枸杞炒饭
 - 大扬子
+- iu还好吧
+- WDDXH
+- 默
+- 青山揽梦
+- CL
+- 호주산 랍스터

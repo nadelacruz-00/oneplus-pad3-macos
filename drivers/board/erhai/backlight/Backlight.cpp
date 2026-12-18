@@ -13,7 +13,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
-#include <kern/thread_call.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "Sm8750BitI2c.h"
 #include "BacklightLogic.h"
@@ -193,14 +193,17 @@ class ErhaiBacklight : public IOService {
     Lamp lamps[2];
     IOLock *stateLock = nullptr;
     IOLock *hwLock = nullptr;
-    thread_call_t work = nullptr;
+    bool workerRunning = false;
+    bool workerStop = false;
+    bool workerDone = false;
     bool pmJoined = false;
     erhaibacklight::PolicyState policy{};
     uint64_t failures = 0;
-    static void applyCall(thread_call_param_t self, thread_call_param_t);
+    static void workerEntry(void *self, wait_result_t);
+    void workerLoop();
     bool publish(unsigned code, bool calibration);
-    void recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
-    bool syncNow(Lamp::State readback[2], bool *okOut = nullptr);
+    bool recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
+    bool syncNow(Lamp::State readback[2], bool *okOut = nullptr, bool onlyIfPending = false);
     IOReturn request(bool powerRequest, int64_t value, bool sync);
     void shutdown();
 public:
@@ -236,7 +239,7 @@ bool ErhaiBacklight::publish(unsigned code, bool calibration) {
         setProperty("backlight-control", true);
 }
 
-void ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq) {
+bool ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq) {
     for (unsigned i = 0; i < 2; ++i) {
         setProperty(i == 0 ? "erhai-primary-code" : "erhai-secondary-code", uint64_t(readback[i].code), 32);
         setProperty(i == 0 ? "erhai-primary-control" : "erhai-secondary-control", uint64_t(readback[i].control), 32);
@@ -251,10 +254,21 @@ void ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsi
     }
     setProperty("erhai-backlight-applied", done);
     setProperty("erhai-backlight-request", seq, 64);
+    return done;
 }
 
-bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
+bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut, bool onlyIfPending) {
     IOLockLock(hwLock);
+    if (onlyIfPending) {
+        IOLockLock(stateLock);
+        const bool skip = workerStop || !policy.ready || policy.seq == policy.appliedSeq;
+        IOLockUnlock(stateLock);
+        if (skip) {
+            IOLockUnlock(hwLock);
+            if (okOut) *okOut = true;
+            return true;
+        }
+    }
     LampArrayIo io{lamps};
     const bool ok = erhaibacklight::syncLamps(
         io, [&io](unsigned ms) { io.finishBurst(); IOSleep(ms); }, kSinks,
@@ -267,10 +281,11 @@ bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
             IOLockUnlock(stateLock);
         },
         [this](uint64_t seq, bool appliedOk, unsigned code, bool on, const Lamp::State rb[2]) {
+            const bool done = recordReadback(rb, appliedOk, code, on, seq);
             IOLockLock(stateLock);
             policy.appliedSeq = seq;
+            policy.appliedOk = done;
             IOLockUnlock(stateLock);
-            recordReadback(rb, appliedOk, code, on, seq);
         },
         readback);
     IOLockUnlock(hwLock);
@@ -278,23 +293,42 @@ bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
     return ok;
 }
 
-void ErhaiBacklight::applyCall(thread_call_param_t arg, thread_call_param_t) {
-    auto *self = static_cast<ErhaiBacklight *>(arg);
-    Lamp::State readback[2]{};
-    (void)self->syncNow(readback);
+void ErhaiBacklight::workerEntry(void *arg, wait_result_t) {
+    static_cast<ErhaiBacklight *>(arg)->workerLoop();
+}
+
+// Bit-banged I2C busy-waits for milliseconds; on the shared kernel thread-call pool it starves other callouts.
+void ErhaiBacklight::workerLoop() {
+    for (;;) {
+        IOLockLock(stateLock);
+        while (!workerStop && (!policy.ready || policy.seq == policy.appliedSeq)) {
+            IOLockSleep(stateLock, &policy, THREAD_UNINT);
+        }
+        if (workerStop) {
+            workerDone = true;
+            IOLockWakeup(stateLock, &workerDone, false);
+            IOLockUnlock(stateLock);
+            return;
+        }
+        IOLockUnlock(stateLock);
+        Lamp::State readback[2]{};
+        (void)syncNow(readback, nullptr, true);
+    }
 }
 
 IOReturn ErhaiBacklight::request(bool powerRequest, int64_t value, bool sync) {
     IOLockLock(stateLock);
     if (!policy.ready) { IOLockUnlock(stateLock); return kIOReturnNotReady; }
-    if (powerRequest) policy.displayPower = value != 0;
-    else if (value > 0) policy.target = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
-    else if (value == 0) policy.target = 0;
+    unsigned code = 0;
+    bool powerOn = false;
+    if (powerRequest) powerOn = value != 0;
+    else if (value > 0) code = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
+    else if (value == 0) code = 0;
     else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
-    ++policy.seq;
-    if (!sync) thread_call_enter(work);
+    const bool needsSync = policy.updateRequest(powerRequest, code, powerOn, sync);
+    if (needsSync && !sync) IOLockWakeup(stateLock, &policy, true);
     IOLockUnlock(stateLock);
-    if (!sync) return kIOReturnSuccess;
+    if (!sync || !needsSync) return kIOReturnSuccess;
     Lamp::State readback[2]{};
     return syncNow(readback) ? kIOReturnSuccess : kIOReturnIOError;
 }
@@ -331,10 +365,9 @@ bool ErhaiBacklight::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     stateLock = IOLockAlloc();
     hwLock = IOLockAlloc();
-    work = thread_call_allocate_with_options(applyCall, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     Lamp::State s[2]{};
     LampArrayIo io{lamps};
-    if (!stateLock || !hwLock || !work || !lamps[0].acquire(0) || !lamps[1].acquire(1) ||
+    if (!stateLock || !hwLock || !lamps[0].acquire(0) || !lamps[1].acquire(1) ||
         !erhaibacklight::readLampState(io, 0, s[0]) || !erhaibacklight::readLampState(io, 1, s[1])) {
         shutdown();
         return false;
@@ -348,7 +381,25 @@ bool ErhaiBacklight::start(IOService *provider) {
         shutdown();
         return false;
     }
-    recordReadback(rb, true, policy.target, policy.displayPower, 0u);
+    const bool initialApplied = recordReadback(rb, true, policy.target, policy.displayPower, 0u);
+    IOLockLock(stateLock);
+    policy.appliedSeq = 0u;
+    policy.appliedOk = initialApplied;
+    workerStop = false;
+    workerDone = false;
+    workerRunning = true;
+    IOLockUnlock(stateLock);
+    thread_t worker = nullptr;
+    if (kernel_thread_start(workerEntry, this, &worker) != KERN_SUCCESS) {
+        IOLog("ErhaiBacklight: failed to start worker thread\n");
+        IOLockLock(stateLock);
+        workerRunning = false;
+        IOLockUnlock(stateLock);
+        shutdown();
+        return false;
+    }
+    thread_set_thread_name(worker, "ErhaiBacklight");
+    thread_deallocate(worker);
     IOLockLock(stateLock);
     policy.ready = true;
     IOLockUnlock(stateLock);
@@ -385,12 +436,13 @@ void ErhaiBacklight::shutdown() {
     if (stateLock) {
         IOLockLock(stateLock);
         policy.ready = false;
+        workerStop = true;
+        IOLockWakeup(stateLock, &policy, false);
+        while (workerRunning && !workerDone) {
+            IOLockSleep(stateLock, &workerDone, THREAD_UNINT);
+        }
+        workerRunning = false;
         IOLockUnlock(stateLock);
-    }
-    if (work) {
-        thread_call_cancel_wait(work);
-        thread_call_free(work);
-        work = nullptr;
     }
     if (pmJoined) {
         pmJoined = false;

@@ -108,7 +108,6 @@ struct NativeAdrenoVmPagedConfig {
     uint64_t aperture=0;                     /* the space is [0, aperture) */
     size_t table_cap_pages=NativeAdrenoVmPagedTableCap;
     uint64_t cap_bytes=NativeAdrenoVmPagedCapDefault,reserve_bytes=NativeAdrenoVmPagedReserveDefault;
-    uint32_t *alias_scratch=nullptr;size_t alias_scratch_entries=0;   /* the cross-class alias index of imports */
 };
 /* machdep.sm8750_gpu_pt and the `gpu pt:` line (a copy under the VM lock). */
 struct NativeAdrenoVmPagedStats {

@@ -28,10 +28,28 @@ struct PolicyState {
     unsigned target = 0;
     uint64_t seq = 0;
     uint64_t appliedSeq = 0;
+    bool appliedOk = false;
     uint32_t sleepSeq = 0;
 
     bool wantOn() const { return ready && systemAwake && displayPower && target != 0u; }
     unsigned wantCode() const { return wantOn() ? target : 0u; }
+
+    // Records a brightness or display-power request and reports whether the lamps need a new I2C sync.
+    // Unchanged effective hardware targets are coalesced when already applied cleanly or already in flight,
+    // so CoreBrightness 16.16 micro-ramps that round to the same 11-bit KTZ8868 code do not spin bit-banged I2C.
+    bool updateRequest(bool powerRequest, unsigned code, bool powerOn, bool forceSync = false) {
+        const bool prevOn = wantOn();
+        const unsigned prevCode = wantCode();
+        if (powerRequest) displayPower = powerOn;
+        else target = code;
+        const bool nextOn = wantOn();
+        const unsigned nextCode = wantCode();
+        if (!forceSync && nextOn == prevOn && nextCode == prevCode && (seq != appliedSeq || appliedOk)) {
+            return false;
+        }
+        ++seq;
+        return true;
+    }
 };
 
 template <class Io>

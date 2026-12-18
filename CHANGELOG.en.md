@@ -3,6 +3,20 @@
 
 [中文](CHANGELOG.md)
 
+## 0.12.3
+
+2026-12-18
+
+This is a fix and optimisation release: it fixes stutter and heat that could come with auto-brightness, and covers an Adreno 830 drawing case that faults the GPU; the tablet also wakes less when idle and keeps about 44 MiB less memory resident. You can upgrade directly from `0.8.2`, `0.9.x`, `0.10.x`, `0.11.x` or `0.12.x` with `tools/install update`.
+
+- **Stutter and heat with auto-brightness** (#337): while auto-brightness adjusts, the system sends a stream of requests that map to the same hardware level, and the backlight driver did a bit-banged I2C busy-wait for each one on the kernel's shared worker thread. With display refreshes bringing new requests, that thread could stay busy for seconds while storage completions waited behind it, so the whole system stuttered; one user recorded 106 °C on the CPU and the thermal state flapping. Requests that do not change the hardware level are now merged, and backlight writes run on a thread of their own. Thanks to @wuyi-levard for the diagnosis and fix, and to @firewelly for the measurements.
+- **GPU fault**: upstream Mesa found that the Adreno 830 faults when one indexed draw meets about 32,768 degenerate triangles while rendering straight to memory (the Cyberpunk 2077 benchmark triggers it). On Linux upstream relies on a hardware bit the kernel sets and on newer firmware, so its workaround is on only with the Android kernel driver; our kernel driver does not set that bit and the firmware is the stock one, so the workaround is backported and kept on.
+- **Fewer idle wake-ups**: the GPU mailbox is checked once a second instead of 10 times when idle, and a doorbell race that could make a request wait up to 100 ms longer is fixed (#350); with Wi‑Fi off, the wireless driver no longer wakes 50 times a second (#347); a display flip no longer queries the cache attributes of every page (#356). Thanks to @snwct.
+- **About 44 MiB less resident memory**: the camera no longer locks 16 MiB of contiguous memory at boot and maps pages only when used (#345); the RAM disk's resident staging buffers go from 31 MiB to 5 MiB with the same throughput (#344); the GPU allocates 2 MiB less (#355); each video decode or encode session uses 2–8 MiB less (#366). Thanks to @snwct.
+- **Metal**: when WindowServer has an encode thread of its own, no duplicate translation thread starts behind it (#341); the Adreno 830 no longer writes back render targets an app marks as not needed (#343); a surface flush that ran at every submit and completion but did nothing is gone (#343); the depth clip mode an app sets now takes effect (#358). Thanks to @snwct.
+- **Display and status bar**: WindowServer no longer keeps trying to set ICC colour matrices the hardware does not support yet, which failed about 3,472 times in 10 hours (#292); the status bar's system switch card lists only installed systems, without greyed-out "not installed" buttons (#369). Thanks to @wuyi-levard.
+- **Building from a source archive** (#330): building from a release's source archive no longer fails for lack of `.git`, and the preflight reports missing C library headers (`libc6-dev`). Thanks to @hvp4cjj6yj for the write-up.
+
 ## 0.12.2
 
 2026-12-18

@@ -44,7 +44,6 @@ struct PagedVmHarness {
     NativeAdrenoVm vm;
     NativeAdrenoSmmuContext smmu;
     uint64_t root = 0;
-    std::vector<uint32_t> scratch = std::vector<uint32_t>(size_t(1) << 16);
 
     void up(uint64_t cap = 4ULL * GiB) {
         gModel.boot(91);
@@ -56,8 +55,6 @@ struct PagedVmHarness {
         c.aperture = 64ULL * GiB;
         c.cap_bytes = cap;
         c.reserve_bytes = 256ULL * MiB;
-        c.alias_scratch = scratch.data();
-        c.alias_scratch_entries = scratch.size();
         CHECK(vm.preparePaged(c, &root) == kIOReturnSuccess);
         CHECK(smmu.preparePaged(root, c.aperture, size_t(c.aperture / PG), 0, 1, 4000, c.output_bits, c.input_bits) == kIOReturnSuccess);
         NativeAdrenoSmmuBinding b{&gProg, smmu.configHandle(), 0, A830SmmuModel::cb(0), gRoutes, 2};

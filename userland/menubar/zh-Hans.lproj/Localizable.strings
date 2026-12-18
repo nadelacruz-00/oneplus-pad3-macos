@@ -78,9 +78,7 @@
 "panel.switch.pending" = "下次启动：%@";
 "panel.switch.cancel" = "取消";
 "panel.switch.ubuntu" = "重启到 Ubuntu";
-"panel.switch.ubuntuMissing" = "Ubuntu 未安装";
 "panel.switch.android" = "重启到 Android";
-"panel.switch.androidMissing" = "Android 未安装";
 
 "switch.target.linux" = "Ubuntu";
 "switch.target.android" = "Android";

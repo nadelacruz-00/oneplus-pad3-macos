@@ -3963,6 +3963,9 @@ bool NativeGopDisplay::createDisplayAttributes()
         setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
         setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue);
         setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue);
+        // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
+        // neither NativeGopDisplay nor Sm8750Dpu implements IOMFB per-layer ICC LUT/matrix hooks yet.
+        setProperty("IOMFBSupportsICC", kOSBooleanFalse);
         setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008750");
         // External, display index 0: the attributes macOS 27's WindowServer accepted on the VM-era display (UPSTREAM).
         // native-gop-display-builtin=1: the panel built-in instead (fBuiltin).

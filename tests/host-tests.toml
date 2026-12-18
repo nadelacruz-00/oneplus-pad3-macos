@@ -599,6 +599,11 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
 [[test]]
+name = "gpu-idle"
+paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuIdle.h", "drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "power-battmgr"
 paths = ["drivers/soc/power/protocol/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c -o $OUT/t && $OUT/t"
@@ -784,6 +789,31 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 name = "usb-acm-rx"
 paths = ["drivers/soc/usb/Sm8750Dwc3/"]
 run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-ncm"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/ncm_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-smmu-stream"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/smmu_stream_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-handoff"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-log-cursor"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/log_cursor_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-idle"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_idle_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-sleep"
@@ -1817,7 +1847,7 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -
 name = "ramblock-persist-writeback"
 paths = ["drivers/common/ramblock/"]
 run = '''
-c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/common/ramblock drivers/common/ramblock/tests/persist_writeback.cpp -o "$OUT/t"
 "$OUT/t"
 '''

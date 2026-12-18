@@ -1103,7 +1103,6 @@ class Flipper {
       return refuse(r, kSm8750DpuFlipSize);
     uint64_t mapUs = 0;
     bool mapped = false;
-    CleanPages before{};
     if (s < 0) {
       s = slots.victim();
       if (s < 0) return refuse(r, kSm8750DpuFlipSlots);
@@ -1119,9 +1118,6 @@ class Flipper {
         hw.surfaceRelease(cookie);
         return refuse(r, kSm8750DpuFlipSize);
       }
-      const uint64_t start = hw.nowUs();
-      before = hw.surfaceAttributes(pages, count);
-      st.cleanCheckUs += hw.nowUs() - start;
       if (!mapPages(unsigned(s), count, &why)) {
         hw.note("flip: a %llux%llu surface not mapped into window %d: %s", (unsigned long long)r.width, (unsigned long long)r.height, s, why);
         hw.surfaceRelease(cookie);
@@ -1136,7 +1132,7 @@ class Flipper {
       st.mapUs += mapUs;
     }
     const uint64_t c0 = hw.nowUs();
-    const auto action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped ? &before : nullptr);
+    const auto action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped);
     if (action == CleanEpoch::Action::refused) return refuse(r, kSm8750DpuFlipClean);
     const uint64_t cleanUs = hw.nowUs() - c0;
     PreparedCursor pc{};
@@ -1407,27 +1403,36 @@ class Flipper {
   }
 
  private:
-  CleanEpoch::Action cleanForFlip(unsigned s, const Sm8750DpuFlipRequest &r, uint64_t bytes, bool producerComplete, const CleanPages *before)
+  CleanEpoch::Action cleanForFlip(unsigned s, const Sm8750DpuFlipRequest &r, uint64_t bytes, bool producerComplete, bool mapped)
   {
     const smmu::Slot &slot = slots.slot[s];
     const uint64_t *ptes = tables.slotL3(s);
-    const bool reportMap = before && st.maps <= cfg.detailFlips;
+    const bool reportMap = mapped && st.maps <= cfg.detailFlips;
     uint32_t mode = 0;
-    CleanPages after{};
+    CleanPages attrs{};
     const auto verify = [&] {
       const uint64_t start = hw.nowUs();
       mode = hw.surfaceCacheMode(slot.cookie);
-      if (reportMap || mode == kSurfaceWriteCombined) after = hw.surfaceAttributes(ptes, slot.pages);
+      if (reportMap || mode == kSurfaceWriteCombined) attrs = hw.surfaceAttributes(ptes, slot.pages);
       st.cleanCheckUs += hw.nowUs() - start;
-      return cleanEligibility(mode, after);
+      return cleanEligibility(mode, attrs);
     };
     CleanReason reason = CleanReason::eligible;
     if (cfg.forceFullClean) reason = CleanReason::forced;
     else if (!producerComplete) reason = CleanReason::handoff;
-    if (reason == CleanReason::eligible) reason = verify();
-    else if (reportMap) verify();
-    if (reason == CleanReason::eligible && before && !before->allWriteCombined()) reason = CleanReason::attributes;
-    const CleanPages mappedAttributes = after;
+    if (reason == CleanReason::eligible) {
+      if (cleanEpochs[s].initialized) {
+        // Retained, wired slot pages and their pmap cache attributes stay pinned until eviction,
+        // rebind, or invalidation; skip the per-flip full-backing page walk on steady-state flips.
+        mode = hw.surfaceCacheMode(slot.cookie);
+        if (!mode) reason = CleanReason::unknownMode;
+        else if (mode != kSurfaceWriteCombined) reason = CleanReason::mode;
+      } else {
+        reason = verify();
+      }
+    } else if (reportMap) {
+      verify();
+    }
     const auto clean = [&](bool wholeBacking) {
       const uint64_t start = hw.nowUs();
       const bool ok = hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : r.offset, wholeBacking ? backingBytes[s] : bytes);
@@ -1439,10 +1444,9 @@ class Flipper {
     const auto result = cleanEpochs[s].prepare(reason, clean, verify, [&] { hw.barrier(); });
     if (result.reason != CleanReason::eligible) ++st.cleanReasons[unsigned(result.reason)];
     if (reportMap)
-      hw.note("clean map %llu: span %u off %u row %u mode %#x WC/other/unknown %u/%u/%u -> %u/%u/%u init %u reason %s",
+      hw.note("clean map %llu: span %u off %u row %u mode %#x WC/other/unknown %u/%u/%u init %u reason %s",
               static_cast<unsigned long long>(st.maps), unsigned(backingBytes[s]), unsigned(r.offset), unsigned(r.rowBytes), mode,
-              before->wc, before->other, before->unknown, mappedAttributes.wc, mappedAttributes.other, mappedAttributes.unknown,
-              result.action == CleanEpoch::Action::initialized, cleanReasonName(result.reason));
+              attrs.wc, attrs.other, attrs.unknown, result.action == CleanEpoch::Action::initialized, cleanReasonName(result.reason));
     return result.action;
   }
 

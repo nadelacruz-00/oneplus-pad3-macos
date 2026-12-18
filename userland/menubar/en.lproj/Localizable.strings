@@ -78,9 +78,7 @@
 "panel.switch.pending" = "Next Boot: %@";
 "panel.switch.cancel" = "Cancel";
 "panel.switch.ubuntu" = "Restart to Ubuntu";
-"panel.switch.ubuntuMissing" = "Ubuntu Not Installed";
 "panel.switch.android" = "Restart to Android";
-"panel.switch.androidMissing" = "Android Not Installed";
 
 "switch.target.linux" = "Ubuntu";
 "switch.target.android" = "Android";

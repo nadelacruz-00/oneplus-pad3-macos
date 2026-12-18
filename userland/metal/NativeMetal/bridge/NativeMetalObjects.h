@@ -39,12 +39,10 @@ const void *nmb_function_constant_air(size_t *length);
 
 /* Where a Rust panic's message and place go, before it unwinds (any thread, once per panic): the runtime's own threads catch none. */
 void nmb_set_panic_note(void (*note)(const char *what));
-/* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders. */
-NmbDevice *nmb_device_open(const char *loader, const char *cache);
-/* Device workers call this once before starting work. The callback must be
- * thread-safe, return promptly and remain callable for the process lifetime.
- * A null callback preserves the ordinary device-open scheduling. */
-NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*worker_start)(void));
+/* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders.
+ * worker_start, if not null, is called once by each device worker before it starts work; it must be thread-safe, return
+ * promptly and remain callable for the process lifetime. encode_thread: the caller encodes on a thread of its own. */
+NmbDevice *nmb_device_open(const char *loader, const char *cache, void (*worker_start)(void), bool encode_thread);
 void nmb_device_release(NmbDevice *);
 size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
 uint64_t nmb_device_max_buffer_length(const NmbDevice *);
@@ -557,6 +555,7 @@ bool nmb_render_set_stencil_reference(NmbEncoder *, uint32_t front, uint32_t bac
 bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
 bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
 bool nmb_render_set_line_width(NmbEncoder *, float width);
+bool nmb_render_set_depth_clip_mode(NmbEncoder *, uint64_t mode);
 bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
 bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
 /* NULL indices: drawPrimitives:indirectBuffer:; otherwise the indexed indirect draw. */

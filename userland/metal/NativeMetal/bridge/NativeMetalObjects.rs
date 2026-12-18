@@ -9,7 +9,7 @@ use metal2vulkan::reflection::{ArrayType, PointerType, StructMember, StructType,
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
+    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
     PrimitiveType, RenderStages, ResourceUsage, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureSwizzle,
     TextureSwizzleChannels, TextureUsage,
@@ -654,20 +654,13 @@ fn flow_bits() -> u32 {
 }
 
 /// # Safety
-/// `loader` and `cache` are C strings.
+/// `loader` and `cache` are C strings; `worker_start`, if given, is a process-lifetime, thread-safe callback.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_char) -> *mut NmbDevice {
-    // SAFETY: unchanged loader/cache contract, with default worker scheduling.
-    unsafe { nmb_device_open_with_worker_start(loader, cache, None) }
-}
-
-/// # Safety
-/// `loader` and `cache` are C strings; `worker_start` is a process-lifetime, thread-safe callback.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_device_open_with_worker_start(
+pub unsafe extern "C" fn nmb_device_open(
     loader: *const c_char,
     cache: *const c_char,
     worker_start: Option<extern "C" fn()>,
+    encode_thread: bool,
 ) -> *mut NmbDevice {
     guard(std::ptr::null_mut(), || {
         if loader.is_null() || cache.is_null() {
@@ -689,8 +682,9 @@ pub unsafe extern "C" fn nmb_device_open_with_worker_start(
         options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
         // Render encoder calls are checked at the call and lowered on the device's lowering thread, so the program's thread does not
         // pay for them (the render server's main thread spent most of the plugin's CPU time lowering). A refusal only the lowering
-        // finds fails the command buffer, naming the call. `metal-flow=` without bit 1 keeps the lowering at the call.
-        if flow_bits() & 1 != 0 {
+        // finds fails the command buffer, naming the call. `metal-flow=` without bit 1 keeps the lowering at the call. A frontend
+        // that encodes on its own thread lowers there: a second thread behind it only waited for the lowering slot.
+        if !encode_thread && flow_bits() & 1 != 0 {
             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
         }
         let records = (!cache.to_bytes().is_empty() && flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
@@ -4791,6 +4785,15 @@ pub extern "C" fn nmb_render_set_depth_bias(encoder: *mut NmbEncoder, bias: f32,
 pub extern "C" fn nmb_render_set_line_width(encoder: *mut NmbEncoder, width: f32) -> bool {
     guard(false, || {
         render(encoder)?.set_line_width(width).map_err(e("line width"))?;
+        Ok(true)
+    })
+}
+
+/// `setDepthClipMode:` (`MTLDepthClipMode`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_clip_mode(encoder: *mut NmbEncoder, mode: u64) -> bool {
+    guard(false, || {
+        render(encoder)?.set_depth_clip_mode(raw::<DepthClipMode>(mode, "depth clip mode")?).map_err(e("depth clip mode"))?;
         Ok(true)
     })
 }

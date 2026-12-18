@@ -64,8 +64,6 @@
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
 
-extern "C" void sys_dcache_flush(void *start, size_t length);
-
 static NmbDevice *gDevice;
 static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
 static id gDeviceObject;
@@ -200,8 +198,6 @@ static std::atomic<uint64_t> gCompileCached;   // requests the shader cache answ
 static Timed gTimeWaitScheduled,gTimeWaitCompleted;
 static Timed gTimeResourceWait;
 static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
-static Timed gTimeSurfaceFlush;
-static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
 // The screen-size passes (2 Mpx or more) of a command buffer: how many, those whose draws' scissors reach 90 % of the target, and the
 // last one over an IOSurface: the surface's id, its seed and whether it is in use (by the display) as the pass begins.
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;uint16_t big,whole;uint32_t surface,seed;uint8_t inUse;};
@@ -1892,39 +1888,6 @@ NB_RESOURCE_SPI
  [self getBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height fromRegion:r mipmapLevel:level slice:0];
 }
 @end
-// A command can use many independent imports/views of one IOSurface. Their
-// owners keep the mapping live through this phase. Maintain each exact CPU
-// range once; no address identity or decision is carried into another phase
-// or command, and distinct/partially overlapping ranges retain their calls.
-// iPadOS 27's sys_dcache_flush is a barrier alone (dsb ish; ret): the call did no maintenance, while finding each surface's base address
-// (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
-// kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
-// unmapped, and write-combined surfaces hold no line at all.
-#if (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 270000) || \
-    (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000)
-static constexpr bool kSurfaceFlush=false;
-#else
-static constexpr bool kSurfaceFlush=true;
-#endif
-// Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
-static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
-static uint64_t flushSurfaces(NSMutableSet *surfaces) {
- if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return 0;
- std::vector<std::pair<uintptr_t,size_t>> ranges;
- ranges.reserve(surfaces.count);
- for(NBTexture *texture in surfaces)if(texture.surface)
-  ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
- std::sort(ranges.begin(),ranges.end());
- const auto last=std::unique(ranges.begin(),ranges.end());
- gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
- uint64_t flushed=0;
- for(auto it=ranges.begin();it!=last;++it) {
-  const uint64_t began=nowUs();
-  sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
-  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);flushed+=it->second;
- }
- return flushed;
-}
 static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
  NmbTexture *handle=retryOnDeviceOom([&]{return nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);});
@@ -4452,8 +4415,10 @@ static uint64_t encodeCommandOf(id object) {
 }
 - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
- static std::atomic<bool> told{false};
- if(mode!=MTLDepthClipModeClip && !told.exchange(true))NBLOG(@"native-metal: depth clamp requested; drawn with depth clipping");
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:(uint64_t)mode];
+ const uint64_t v=(uint64_t)mode;
+ if(!_stateCache.updateDepthClipMode(v))return;
+ ENCODE([self check:nmb_render_set_depth_clip_mode(self.handle,v) what:"setDepthClipMode"]);
 }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
  ENCODE([self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"]);
@@ -5513,8 +5478,6 @@ static void noteSampleBuffers(id attachments,const char *what) {
  DetailCommandScope commandScope(traceNumber);
  traceThread(3);
  FRONT_STAGE(traceNumber,self.commitIndex,8);
- const uint64_t flushed=flushSurfaces(_surfaces);
- FRONT_STAGE(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
  if(_dumpAppIndex) {
   if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
   else dumpWrite("native-metal dump cb %llu: pass snapshots failed: %s\n",(unsigned long long)_dumpAppIndex,self.error.localizedDescription.UTF8String?:"command refused");
@@ -5655,8 +5618,6 @@ static void noteSampleBuffers(id attachments,const char *what) {
  }
  if(!self.encodeFailure) {
   FRONT_STAGE(traceNumber,self.commitIndex,4);
-  const uint64_t flushed=flushSurfaces(_surfaces);
-  FRONT_STAGE(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
   surfacesync::awaitWriters(surfaceTicket);   // the render server's reads of other processes' surfaces wait for their writers
@@ -7617,7 +7578,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   }
  }
  const char *cachePath=cache ? cache : "";
- gDevice=isRenderServer()?nmb_device_open_with_worker_start(loader,cachePath,renderWorkerStart):nmb_device_open(loader,cachePath);
+ gDevice=nmb_device_open(loader,cachePath,isRenderServer()?renderWorkerStart:nullptr,encodeThreadOn());
  if(loader)gLoaderPath=loader;
  if(diagOn() && loader) {
   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
@@ -8174,9 +8135,6 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  row("J completed wait n=%llu total=%llums max=%llums t=%llu",(ull)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()),(ull)gWaitTimeouts.load());
  row("J resource wait n=%llu total=%llums max=%llums",(ull)gTimeResourceWait.count.load(),ms(gTimeResourceWait.total.load()),ms(gTimeResourceWait.slowest.load()));
  row("J resource checks=%llu skipped=%llu",(ull)gResourceChecks.load(),(ull)gResourceSkipped.load());
- row("J surface cache n=%llu bytes=%llu dup=%llu us=%llu max=%llu",(ull)gTimeSurfaceFlush.count.load(),
-  (ull)gSurfaceFlushBytes.load(),(ull)gSurfaceFlushDuplicates.load(),
-  (ull)gTimeSurfaceFlush.total.load(),(ull)gTimeSurfaceFlush.slowest.load());
  if(gDevice) {
   // What held the runtime's batches back from the GPU (nmb_device_scheduler_counts): heads held for a host step and of them at their
   // gate (the GPU drained first), for an event value, behind an earlier commit; batches held and for how long; grouped submissions,

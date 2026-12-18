@@ -21,7 +21,9 @@
 namespace sm8750gpu {
 
 constexpr uint32_t kMailboxActiveMs = 1, kMailboxIdleMs = 16, kMailboxActiveUs = 1000000;
-constexpr uint32_t kMailboxDarkMsDefault = 250, kMailboxDarkMsMax = 1000, kTrustedMs = 100;
+// No ring is lost, so the trusted look only finds a request that came without one, and request() counts that against
+// the trust; kTrustedMs is the longest wait sm8750-gpu-mailbox-dark-ms already allows a request (kMailboxDarkMsMax).
+constexpr uint32_t kMailboxDarkMsDefault = 250, kMailboxDarkMsMax = 1000, kTrustedMs = 1000;
 constexpr uint32_t kTrustAfter = 8, kTrustRatio = 64;
 
 struct MailboxPace {
@@ -55,6 +57,14 @@ struct MailboxPace {
 };
 
 inline uint32_t clampDarkMs(uint32_t ms) { return ms > kMailboxDarkMsMax ? kMailboxDarkMsMax : ms; }
+
+// Checked under g.lock right before IOLockSleepDeadline() so a doorbell ring or mailbox
+// request that arrived after the previous check can never be lost across a long kTrustedMs wait.
+inline bool mailboxShouldSleep(uint32_t ringsNow, uint32_t ringsSeen,
+                               uint32_t reqSeq, uint32_t lastSeq, uint32_t ackSeq)
+{
+  return ringsNow == ringsSeen && !(reqSeq != lastSeq && reqSeq != ackSeq);
+}
 
 // pagani_screen_state after the display's state became OFF (true) or on: bit 0 the state, a change counted above it.
 inline uint32_t screenWord(uint32_t before, bool off)
