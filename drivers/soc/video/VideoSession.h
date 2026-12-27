@@ -226,7 +226,7 @@ public:
       if (b.type == Raw) b.size = g.raw;
       else if (b.type == Dpb) b.size = g.dpb;
     }
-    o.hw.note("V11 PSC codec %u active %ux%u coded %ux%u crop %08x/%08x depth %u byte-stride %u pixel-stride %u scanlines %u UV %u RAW %u DPB %u N %u dpbCap %u rawCap %u returned %08x",
+    if (qualificationTrace()) o.hw.note("V11 PSC codec %u active %ux%u coded %ux%u crop %08x/%08x depth %u byte-stride %u pixel-stride %u scanlines %u UV %u RAW %u DPB %u N %u dpbCap %u rawCap %u returned %08x",
       unsigned(layout.codec), activeWidth, activeHeight, g.width, g.height, psc.crop[0], psc.crop[1],
       expectedDepth, g.stride, rawPixelStride(), g.scanlines, g.uvOffset, g.raw, g.dpb, psc.n, layout.dpbCount, layout.rawCount, psc.returned);
     return true;
@@ -288,7 +288,7 @@ public:
   {
     r.stage = s;
     o.hw.stage(60 + int(s), "V4 single-frame transaction");
-    o.hw.note("V4 phase %u", unsigned(s));
+    if (qualificationTrace()) o.hw.note("V4 phase %u", unsigned(s));
   }
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0, uint32_t id = 0, uint32_t header = 0)
   {
@@ -321,9 +321,7 @@ public:
     }
     hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
     hfi::add(o.tx, type, flags, payload, data, words, o.ids, port);
-    // Keep the reviewed OPB/output-START proof without formatting every command
-    // twice (property and packet); the complete packet still enters history.
-    if (qualificationTrace() || type == 0x03000184 || (type == Start && port == 2))
+    if (qualificationTrace())
       o.hw.note("V4 TX stage %u session %08x header %u packet %u type %08x port %u flags %08x payload %u words %u", r.stage, o.tx[1], o.tx[2],
               o.tx[13], type, port, flags, payload, words);
     if(streaming&&history)history->commands.add(o.tx,o.tx[0],o.hw.nowUs());
@@ -524,7 +522,9 @@ public:
             continue;
           if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
             frameError = true;
-            fail(kErrHfi, type, flags, port, p[5], b[2]);
+            // Corrupt data and an overflow are about one picture (iris_hfi_gen2_response.c:208-215): the stream goes on.
+            if (type == 0x06000001 || !streaming)
+              fail(kErrHfi, type, flags, port, p[5], b[2]);
           }
           if (type == 0x06000006) {
             if (!drainSent)
@@ -604,10 +604,12 @@ public:
           if (type == Settings) {
             if (recoverCleanup)
               continue;
-            if(layout.general)o.hw.note("V11 PSC observed codec %u port %u returned %08x res %08x crop %08x/%08x depth %08x N %u profile %u level %u tier %u expected %u/%u/%u/%u",
-              unsigned(layout.codec),port,psc.returned,psc.resolution,psc.crop[0],psc.crop[1],psc.depth,psc.n,psc.profile,psc.level,psc.tier,
-              expectedDepth,expectedProfile,expectedLevel,expectedTier);
             if (port != 1 || r.psc || !pscSupported()) {
+              // The refused PSC's returned mask and both crop words: the evidence of the first error.
+              if (layout.general)
+                o.hw.note("V11 PSC observed codec %u port %u returned %08x res %08x crop %08x/%08x depth %08x N %u profile %u level %u tier %u expected %u/%u/%u/%u",
+                  unsigned(layout.codec), port, psc.returned, psc.resolution, psc.crop[0], psc.crop[1], psc.depth, psc.n, psc.profile,
+                  psc.level, psc.tier, expectedDepth, expectedProfile, expectedLevel, expectedTier);
               fail(kErrHfi, type, flags, port, p[5], b[2]);
               continue;
             }
@@ -618,11 +620,13 @@ public:
               expectedTier = psc.tier;
             }
             ++r.psc;
-            o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
-            for (unsigned i = 1; i < pscCount(); ++i)
-              if(pscField(i))o.hw.note("V4 PSC property %08x value %08x source %s", pscId(i), psc.value(i),
-                        (psc.returned & (1u << i)) ? "returned" : "seeded");
-            o.hw.note("V4 PSC crop %08x/%08x supported 1", psc.crop[0], psc.crop[1]);
+            if (qualificationTrace()) {
+              o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
+              for (unsigned i = 1; i < pscCount(); ++i)
+                if (pscField(i)) o.hw.note("V4 PSC property %08x value %08x source %s", pscId(i), psc.value(i),
+                                          (psc.returned & (1u << i)) ? "returned" : "seeded");
+              o.hw.note("V4 PSC crop %08x/%08x supported 1", psc.crop[0], psc.crop[1]);
+            }
           } else if (type == Buffers)
             completion(p, b[2]);
           else if (type == Drain) {
@@ -650,14 +654,14 @@ public:
               else
                 r.stopInput = true;
               stopPending = 0;
-              o.hw.note("V4 STOP port %u success 1", port);
+              if (qualificationTrace()) o.hw.note("V4 STOP port %u success 1", port);
             }
           } else if (type == Close) {
             if (!closeSent || port || !(flags & 1) || (flags & 4))
               fail(kErrHfi, type, flags, port, p[5], b[2]);
             else {
               r.closed = true;
-              o.hw.note("V4 CLOSE success 1 session %08x", sessionId);
+              if (qualificationTrace()) o.hw.note("V4 CLOSE success 1 session %08x", sessionId);
             }
           }
           // OPEN/START/RESUME and subscriptions have no mandatory standalone ACK in the reference protocol.
@@ -689,7 +693,7 @@ public:
       b->released = true;
       b->readonly = false;
       ++r.releases;
-      o.hw.note("V4 RELEASE_DONE type %u index %u iova %08x matched-pending 1", b->type, b->index, b->iova());
+      if (qualificationTrace()) o.hw.note("V4 RELEASE_DONE type %u index %u iova %08x matched-pending 1", b->type, b->index, b->iova());
       return;
     }
     if (v[10] & 1) {
@@ -760,13 +764,24 @@ public:
     const bool isAvc = !layout.general || layout.codec == caps::CodecId::Avc;
     const bool isVp9OrAv1 = layout.general && (layout.codec == caps::CodecId::Vp9 || layout.codec == caps::CodecId::Av1);
     const bool noShow = streaming && !isAvc && (picture & hfi::kHfiPictureNoshow);
+    if (streaming && !cleanup && frameError && !(isVp9OrAv1 && noShow) && !(v[10] & 0x10000000)) {
+      // An unusable picture (V4L2_BUF_FLAG_ERROR in iris_hfi_gen2_response.c:113): the frame completes without an image.
+      const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
+      if (!rawStarted || v[6] || b->readonly || outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
+        fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
+      }
+      outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, b->index, 0, b->extSlot};
+      ++outputCount; ++r.decoded;
+      deadline = o.hw.nowUs() + 5000000;
+      return;
+    }
     if (!v[7] && !noShow) {
       if (v[10] & 0x10000000)
         return;
       if (streaming && !cleanup) {
         const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
         const auto *rec = ledger.find(returnedToken);
-        if (!rawStarted || v[6] || b->readonly || frameError) {
+        if (!rawStarted || v[6] || b->readonly) {
           fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
         }
         if (isVp9OrAv1 && rec && (rec->flags & stream::kFlagNoShow)) {
@@ -792,7 +807,7 @@ public:
       const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
       if (isVp9OrAv1 && noShow) {
         const auto *rec = ledger.find(returnedToken);
-        if (!rawStarted || v[6] || b->readonly || frameError || !rec) {
+        if (!rawStarted || v[6] || b->readonly || !rec) {
           fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
         }
         if (rec->flags & stream::kFlagNoShow) {
@@ -934,7 +949,7 @@ public:
       if (buffer(b)) return r.error;
       ++count;
     }
-    o.hw.note("V11 scratch set %u N %u COMV %u count %u general %u", set, n, layout.scratchSize(1, n, set), count, unsigned(layout.general));
+    if (qualificationTrace()) o.hw.note("V11 scratch set %u N %u COMV %u count %u general %u", set, n, layout.scratchSize(1, n, set), count, unsigned(layout.general));
     return 0;
   }
   // Format/layout-only control path. No AU, frame credit or output port is
@@ -1000,7 +1015,7 @@ public:
     if (cleanup || r.etb || rawStarted || !accessUnit || !accessUnitBytes) return kErrArgument;
     if (checkGolden) o.hw.note("V4 evidence contract vid-v4a: bounded one-AU kernel AVC no-consumer");
     if (checkGolden) o.hw.note("V4 fixture bytes %u SHA256 %s", unsigned(sizeof kAccessUnit), kAuSha);
-    else o.hw.note("V5 transaction caller-input session %08x token %llu bytes %u embedded-fixture 0", sessionId,
+    else if (qualificationTrace()) o.hw.note("V5 transaction caller-input session %08x token %llu bytes %u embedded-fixture 0", sessionId,
                    (unsigned long long)token, accessUnitBytes);
     if (!inputStarted) {
       if (const int rc = prepareInput()) return rc;
@@ -1014,7 +1029,7 @@ public:
     stage(FirstPsc); // RX may arrive immediately after ETB; the next pump sees this phase
     if (buffer(input, false, accessUnitBytes) || wait([this] { return r.psc == 1; }))
       return r.error;
-    o.hw.note("V4 acceptance OPEN CONFIG START BITSTREAM downstream-PSC 1");
+    if (qualificationTrace()) o.hw.note("V4 acceptance OPEN CONFIG START BITSTREAM downstream-PSC 1");
     stage(Reconfigure);
     if (!adoptPscGeometry()) return fail(kErrHfi,Settings);
     if (property(0x03000184, 1, 2) || property(0x03000101, expectedDepth == 10 ? 3 : 1, 2, 9) ||
@@ -1066,8 +1081,9 @@ public:
     }
     if (streaming) {
       accessUnit = nullptr; accessUnitBytes = 0;
-      o.hw.note("V6 persistent OPEN ready session %08x PSC %u N %u dpb %u raw %u/%u decode-order 1 aperture %u entries %u",
-                sessionId, r.psc, psc.n, dpbCnt, initRawCnt, rawCnt, layout.bytes, layout.used);
+      if (qualificationTrace())
+        o.hw.note("V6 persistent OPEN ready session %08x PSC %u N %u dpb %u raw %u/%u decode-order 1 aperture %u entries %u",
+                  sessionId, r.psc, psc.n, dpbCnt, initRawCnt, rawCnt, layout.bytes, layout.used);
       return 0;
     }
     const unsigned expectedReleases = scratchCountExpected(0);
@@ -1229,13 +1245,14 @@ public:
       refs += b.readonly;
       pending += b.pendingRelease;
       if (b.queued || b.readonly || b.pendingRelease)
-        o.hw.note("V4 ledger type %u index %u iova %08x queued %u readonly %u pending-release %u %s", b.type, b.index,
+        if (qualificationTrace()) o.hw.note("V4 ledger type %u index %u iova %08x queued %u readonly %u pending-release %u %s", b.type, b.index,
                   b.iova(), unsigned(b.queued), unsigned(b.readonly), unsigned(b.pendingRelease),
                   released ? "released-on-close 1" : "retained-until-PAS 1");
       if (released) { b.queued = b.readonly = b.pendingRelease = false; b.extIova = 0; b.extSlot = -1; }
     }
-    o.hw.note("V4 session end closed %u close-error %d queued %u readonly %u pending %u arena-retained 1", unsigned(r.closed), r.close,
-              queued, refs, pending);
+    if (qualificationTrace() || !r.closed || r.close)
+      o.hw.note("V4 session end closed %u close-error %d queued %u readonly %u pending %u arena-retained 1", unsigned(r.closed), r.close,
+                queued, refs, pending);
     stage(Finished);
     return rc;
   }

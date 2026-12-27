@@ -87,10 +87,84 @@ test_rtc_feed_and_final_wake(void)
 	assert(!sm8750_s2idle_rtc_is_feed(1010u, 1060u, false));
 }
 
+/* The USB-C port's status byte: a PC or charger reads 0x29, a dock we supply 0x69, an empty port 0. */
+static void
+test_usb_power_wake(void)
+{
+	struct sm8750_pm_wake b;
+	const uint32_t src = SM8750_SRC_USB;
+
+	/* A charger comes to an empty port. */
+	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, true, 0u);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, false, 0x29u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+	/* It was there before: it leaves without a word, and comes back. */
+	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, true, 0x29u);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+	/* A dock we supply: it is pulled, or a charger on it takes over. */
+	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, true, 0x69u);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x69u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x60u) == SM8750_PM_WAKE_USB);
+	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, true, 0x69u);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+	/* No reading before the suspend: not a source. */
+	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, false, 0u);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == 0);
+}
+
+/* The hall line: 0 closed, 1 open. */
+static void
+test_cover_wake(void)
+{
+	struct sm8750_pm_wake b;
+
+	/* Closed at the start: two open readings in a row. */
+	sm8750_pm_wake_arm(&b, SM8750_SRC_LID, true, true, 0u, true, 0u, false, 0u, false, 0u);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == SM8750_PM_WAKE_LID);
+	/* Open at the start: it stays asleep until the cover has closed and opens again. */
+	sm8750_pm_wake_arm(&b, SM8750_SRC_LID, true, true, 0u, true, 1u, false, 0u, false, 0u);
+	assert(b.src == SM8750_SRC_LID && !b.closed);
+	for (int i = 0; i < 4; i++) {
+		assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == 0);
+	}
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == SM8750_PM_WAKE_LID);
+	/* With the interrupt armed: one that comes as it is armed wakes nothing, closing neither, opening does. */
+	sm8750_pm_wake_arm(&b, SM8750_SRC_LID, true, true, 0u, true, 1u, false, 0u, false, 0u);
+	assert(!sm8750_pm_wake_cover(&b, 1u));
+	assert(!sm8750_pm_wake_cover(&b, 0u));
+	assert(sm8750_pm_wake_check(&b, true, 0u, !b.closed, 0u, false, 0u) == 0);
+	assert(sm8750_pm_wake_cover(&b, 1u));
+	/* No hall line: not a source. */
+	sm8750_pm_wake_arm(&b, SM8750_SRC_LID, true, true, 0u, false, 0u, false, 0u, false, 0u);
+	assert(b.src == 0u);
+}
+
+/* A wake scheduled for second 1060 of the calendar, with and without sm8750-sleep-max. */
+static void
+test_scheduled_wake(void)
+{
+	assert(sm8750_pm_timer(0u, 1060u, 1000u) == 60u);
+	assert(sm8750_pm_timer(30u, 1060u, 1000u) == 30u);
+	assert(sm8750_pm_timer(90u, 1060u, 1000u) == 60u);
+	/* It has rung, or there is none. */
+	assert(sm8750_pm_timer(0u, 1060u, 1060u) == 0u);
+	assert(sm8750_pm_timer(30u, 1060u, 2000u) == 30u);
+	assert(sm8750_pm_timer(0u, 0u, 1000u) == 0u);
+}
+
 int
 main(void)
 {
+	test_scheduled_wake();
+	test_cover_wake();
 	test_pon_known_and_kbd_latch_wake();
+	test_usb_power_wake();
 	test_lid_reopen_cancel_and_consume();
 	test_rtc_feed_and_final_wake();
 	puts("test_pm_wake_and_cancel: OK");

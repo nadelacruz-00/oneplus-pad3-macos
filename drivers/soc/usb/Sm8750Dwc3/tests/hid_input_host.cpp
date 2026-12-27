@@ -4,8 +4,8 @@
 // that a walk of the descriptor gives.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../ErhaiKeyboard hid_input_host.cpp -o /tmp/hid_input_host && /tmp/hid_input_host
 #include "HidInput.h"
+#include "HidReports.h"
 #include "UsbHidDescriptors.h"
-#include "Wn8030Touchpad.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -15,9 +15,10 @@ using namespace sm8750usb;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
-static_assert(kKeyboardReportBytes == sm8750_hid::kKeyboardBytes && kConsumerReportBytes == sm8750_hid::kConsumerBytes &&
-              kPointerReportBytes == sm8750_hid::kPointerBytes, "report sizes are ErhaiKeyboard's");
-static_assert(kReportKeyboard == sm8750_hid::kIdKeyboard && kReportConsumer == sm8750_hid::kIdConsumer, "report IDs");
+static_assert(kKeyboardReportBytes == 9 && kConsumerReportBytes == 3 && kPointerReportBytes == 7,
+              "report sizes match ErhaiKeyboard HID reports");
+static_assert(erhaikbd::kKeyboardDescriptor[6] == 0x85 && erhaikbd::kKeyboardDescriptor[7] == kReportKeyboard &&
+              kReportConsumer == 0x06, "report IDs match ErhaiKeyboard HidReports.h");
 
 // Input report sizes (bytes, the ID byte included when the descriptor uses IDs) by report ID, from a HID 1.11 descriptor walk.
 static std::map<unsigned, unsigned> inputReports(const uint8_t *d, unsigned n)

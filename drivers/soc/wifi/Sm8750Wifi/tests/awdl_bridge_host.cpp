@@ -127,6 +127,29 @@ static void pushHttPeer(HttRx &htt, bool unmap, uint32_t vdevId, uint16_t peerId
   ++htt.peerEvents;
 }
 
+// A WMI_MGMT_RX event with an AWDL action frame (PSF) from `src`.
+static uint32_t makeMgmtRx(uint8_t *out, uint32_t cap, uint32_t status, const uint8_t src[6], uint64_t tsf)
+{
+  WmiWriter w;
+  wmiBegin(w, out, cap, kWmiEvtMgmtRx);
+  uint8_t *hdr = wmiStruct(w, kWmiTagMgmtRxHeader, 17);
+  wmiPut(hdr, 0, 149);
+  wmiPut(hdr, 4, 48);
+  wmiPut(hdr, 5, status);
+  wmiPut(hdr, 11, uint32_t(-50));
+  wmiPut(hdr, 13, uint32_t(tsf & 0xffffffffu));
+  wmiPut(hdr, 14, uint32_t(tsf >> 32));
+  wmiPut(hdr, 16, 5745);
+  uint8_t *arr = wmiTlv(w, kWmiTagArrayByte, 48);
+  arr[0] = 0xd0u;
+  macCopy(arr + 10, src);
+  arr[24] = kAwdlActionCategoryVendor;
+  arr[25] = 0x00u; arr[26] = 0x17u; arr[27] = 0xf2u; arr[28] = kAwdlActionType;
+  arr[29] = kAwdlActionVersion;
+  arr[30] = kAwdlActionSubtypePsf;
+  return wmiEnd(w);
+}
+
 static void testFullLifecycleAndData()
 {
   const uint32_t memBytes = 256 * 1024;
@@ -252,7 +275,6 @@ static void testFullLifecycleAndData()
   // IPv6 Solicited-Node Multicast (33:33:ff:xx:yy:zz) must be sent verbatim (no unicast rewrite).
   const uint8_t snm[6] = {0x33, 0x33, 0xff, peerMac[3], peerMac[4], peerMac[5]};
   assert(bridge->enqueueData(snm, 0x86ddu, ipv6, 64));
-  assert(bridge->hasReadyTx());
   stepAt();
   assert(bridge->dataWmiInFlight == 1u);
   assert(macEquals(bridge->mgmtSlots[kAwdlActionSlotCount].dma.va + 4, snm));
@@ -364,8 +386,6 @@ static void testRxFilterRetryAndTeardownTimeouts()
     bridge->step(io, t, t * 1000, &htt);
   };
 
-  // Fail radio 1 RX filter enable on bringup; Running MUST retry until both radios are active.
-  radio.rxFilterFailMask = 0x2u;
   for (int i = 0; i < 16 && bridge->state != AwdlState::WaitingBssMap; ++i) stepAt();
   assert(bridge->state == AwdlState::WaitingBssMap);
   pushHttPeer(htt, false, kAwdlVdevId, 20, 0x200, 0x1, kAwdlDefaultBssid);
@@ -373,6 +393,21 @@ static void testRxFilterRetryAndTeardownTimeouts()
   feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
   for (int i = 0; i < 10 && bridge->state != AwdlState::Running; ++i) stepAt();
   assert(bridge->state == AwdlState::Running);
+
+  // The selection stays closed, with en0's frames in the reorder unit, until another station's action frame comes.
+  stepAt(5000);
+  uint8_t rxEv[256] = {};
+  uint32_t rxLen = makeMgmtRx(rxEv, sizeof rxEv, 0u, selfMac, 1u);
+  assert(bridge->onWmiEvent(kWmiEvtMgmtRx, rxEv + 4, rxLen - 4, t * 1000, &io));
+  stepAt();
+  assert(bridge->rxFilterMask == 0u && radio.rxFilterCalls == 0u);
+
+  // Fail radio 1 RX filter enable; Running MUST retry until both radios are active.
+  radio.rxFilterFailMask = 0x2u;
+  const uint8_t peerMac[6] = {0x02, 0x61, 0x62, 0x63, 0x64, 0x65};
+  rxLen = makeMgmtRx(rxEv, sizeof rxEv, 0u, peerMac, 2u);
+  assert(bridge->onWmiEvent(kWmiEvtMgmtRx, rxEv + 4, rxLen - 4, t * 1000, &io));
+  stepAt();
   assert(bridge->rxFilterMask == 0x1u && radio.rxFilterApplied == 0x1u);
 
   radio.rxFilterFailMask = 0u;
@@ -405,6 +440,7 @@ static void testRxFilterRetryAndTeardownTimeouts()
   bridge->setDesiredConfig(cfg);
   stepAt();
   assert(!bridge->rxFilterDirty() && bridge->rxFilterMask == 0u && radio.rxFilterApplied == 0u);
+  assert(!bridge->peerHeard);
   assert(bridge->state == AwdlState::Off && bridge->vdevDeleteStuck);
 
   // Resetting the radio pass clears the unconfirmed-delete latch.
@@ -502,28 +538,6 @@ static void testAuditSafetyGuards()
 
   const uint8_t selfMac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x45};
   const uint8_t peerMac[6] = {0x02, 0x51, 0x52, 0x53, 0x54, 0x55};
-
-  // Helper to build a WMI_MGMT_RX AWDL Action event with configurable rx.status and source MAC.
-  auto makeMgmtRx = [](uint8_t *out, uint32_t cap, uint32_t status, const uint8_t src[6], uint64_t tsf) {
-    WmiWriter w;
-    wmiBegin(w, out, cap, kWmiEvtMgmtRx);
-    uint8_t *hdr = wmiStruct(w, kWmiTagMgmtRxHeader, 17);
-    wmiPut(hdr, 0, 149);
-    wmiPut(hdr, 4, 48);
-    wmiPut(hdr, 5, status);
-    wmiPut(hdr, 11, uint32_t(-50));
-    wmiPut(hdr, 13, uint32_t(tsf & 0xffffffffu));
-    wmiPut(hdr, 14, uint32_t(tsf >> 32));
-    wmiPut(hdr, 16, 5745);
-    uint8_t *arr = wmiTlv(w, kWmiTagArrayByte, 48);
-    arr[0] = 0xd0u;
-    macCopy(arr + 10, src);
-    arr[24] = kAwdlActionCategoryVendor;
-    arr[25] = 0x00u; arr[26] = 0x17u; arr[27] = 0xf2u; arr[28] = kAwdlActionType;
-    arr[29] = kAwdlActionVersion;
-    arr[30] = kAwdlActionSubtypePsf;
-    return wmiEnd(w);
-  };
 
   // MGMT RX while AWDL is Off must return false without mutating stats or anchorHwTsf.
   uint8_t rxEv[256] = {};
@@ -637,7 +651,6 @@ static void testAuditSafetyGuards()
   assert(bridge->mgmtInFlight == 0u && bridge->stats.tx_action_timeout == 2u);
   // Queueing another action MUST NOT overwrite either orphaned DMA slot!
   assert(bridge->enqueueAction(shortTlv, sizeof shortTlv, 5745u));
-  assert(!bridge->hasReadyTx());  // no free action slot
   tick();
   assert(bridge->actionCount == 1u && bridge->mgmtSlots[0].descId == slot0Desc);
   // Late completion for slot 0 safely reclaims it without double-counting tx_action_ok!
@@ -759,7 +772,6 @@ static void testMifTemplateSchedule()
   bigMif[29] = kAwdlActionVersion; bigMif[30] = kAwdlActionSubtypeMif;
   bigMif[sizeof(bigMif) - 1] = 0x5au;
   bridge->setMifTemplate(bigMif, sizeof bigMif, 100);
-  assert(bridge->hasReadyTx());
   tick(1);
   assert(bridge->lastMgmtTxLen == sizeof bigMif);
   assert(bridge->mgmtSlots[1].dma.va[sizeof(bigMif) - 1] == 0x5au);
@@ -965,6 +977,72 @@ static void testUnicastNoAckRetryAndAmsduRx()
 
 }  // namespace
 
+// The ladder's thread sleeps until something happens unless needsFastWake(): frames that no vdev will ever send must not count.
+static void testQueuedFramesWithoutAVdev()
+{
+  const uint32_t memBytes = 256 * 1024;
+  uint8_t *mem = static_cast<uint8_t *>(std::aligned_alloc(4096, memBytes));
+  std::memset(mem, 0, memBytes);
+  Arena arena;
+  arenaInit(arena, mem, 0x96000000ull, memBytes);
+
+  auto *bridge = new WifiAwdlBridge();
+  HttRx htt;
+  MockRadio radio;
+  AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan,
+                  MockRadio::onPeer, nullptr, nullptr, MockRadio::setRxFilter};
+  uint64_t t = 1000;
+  auto stepAt = [&](uint64_t dt = 1) {
+    t += dt;
+    bridge->step(io, t, t * 1000, &htt);
+  };
+  const uint8_t selfMac[6] = {0x02, 0x71, 0x72, 0x73, 0x74, 0x75};
+  const uint8_t mdns[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
+  const uint8_t payload[64] = {0x60};
+  uint8_t action[64] = {0xd0};
+  auto queueOneOfEach = [&] {
+    assert(bridge->enqueueData(mdns, 0x86ddu, payload, sizeof payload));
+    assert(bridge->enqueueAction(action, sizeof action, 5745));
+    assert(bridge->enqueuePeerCmd(true, selfMac, 0));
+  };
+
+  // awdl0 is up and AWDL was never asked for: the radio pass has no DMA for it.
+  bridge->setRadioReady(true, 2, 0);
+  queueOneOfEach();
+  stepAt();
+  assert(!bridge->needsFastWake());
+  assert(bridge->stats.tx_data_drop == 1u && bridge->stats.tx_action_err == 1u && radio.wmiCmds.empty());
+
+  // The bring-up is on its way: a frame waits for it.
+  assert(bridge->initDma(arena));
+  sm8750_wifi_awdl_config cfg{};
+  cfg.enabled = 1;
+  cfg.master_channel = 149;
+  cfg.bw_mhz = 80;
+  macCopy(cfg.self_mac, selfMac);
+  macCopy(cfg.bssid, kAwdlDefaultBssid);
+  bridge->setDesiredConfig(cfg);
+  queueOneOfEach();
+  assert(bridge->needsFastWake());
+  stepAt();
+  assert(bridge->state != AwdlState::Off && bridge->dataCount == 1u && bridge->actionCount == 1u);
+
+  // The firmware answers nothing: the delete is never confirmed and no other bring-up follows in this pass.
+  for (int i = 0; i < 40 && bridge->state != AwdlState::Off; ++i) stepAt(kAwdlStepTimeoutMs);
+  assert(bridge->state == AwdlState::Off && bridge->vdevDeleteStuck);
+  stepAt();
+  assert(!bridge->needsFastWake() && bridge->stats.tx_data_drop == 2u);
+
+  // Nor does a frame of this radio pass go out in the next one.
+  queueOneOfEach();
+  bridge->setRadioReady(false, 0, 0);
+  bridge->setRadioReady(true, 2, 0);
+  assert(bridge->dataCount == 0u && bridge->actionCount == 0u && bridge->peerCmdCount == 0u);
+
+  delete bridge;
+  std::free(mem);
+}
+
 int main()
 {
   testFullLifecycleAndData();
@@ -973,6 +1051,7 @@ int main()
   testAuditSafetyGuards();
   testMifTemplateSchedule();
   testUnicastNoAckRetryAndAmsduRx();
+  testQueuedFramesWithoutAVdev();
   std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
   return 0;
 }

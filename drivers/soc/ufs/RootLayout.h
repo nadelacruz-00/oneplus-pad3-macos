@@ -6,6 +6,7 @@
 // ---- LUN 0 GPT: the macos partition, which holds the system disk's store ------------------------------------------------
 struct StoreLayout {
   PartitionRange macos;                   // 4096-byte LBAs on LUN 0
+  PartitionRange nvram;                   // macos_nvram, the boot guard counters (boot_guard.h); zero when absent or duplicated
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
 };
@@ -96,6 +97,8 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
   }
   // GPT encodes the first three GUID fields little-endian.
   static const uint8_t apfs[] = { 0xef,0x57,0x34,0x7c,0,0,0xaa,0x11,0xaa,0x11,0,0x30,0x65,0x43,0xec,0xac };
+  static const uint8_t nvramType[] = BOOT_GUARD_PART_TYPE_GPT;
+  unsigned nvrams = 0;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
@@ -120,6 +123,11 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
     IOLog ("NativeUfs: GPT LUN0 entry=%u name=%s type=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x first=%llu last=%llu\n",
            index + 1, label, le32 (entry), entry[4] | (entry[5] << 8), entry[6] | (entry[7] << 8),
            entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15], entryFirst, entryLast);
+    if (!memcmp (entry, nvramType, sizeof (nvramType)) && !strcmp (label, BOOT_GUARD_PART_NAME)) {
+      layout->nvram = { entryFirst, entryLast };
+      ++nvrams;
+      continue;
+    }
     if (memcmp (entry, apfs, sizeof (apfs)) || strcmp (label, kMacosName)) continue;
     if (layout->macos.first) {
       *why = "duplicate macos partition";
@@ -131,6 +139,7 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
     *why = "no macos partition";
     return false;
   }
+  if (nvrams != 1) layout->nvram = {};
   gRootDiagnostic.first = layout->macos.first;
   gRootDiagnostic.last = layout->macos.last;
   return true;

@@ -29,7 +29,7 @@ int main()
     Writer<Store> w;
     w.advance(kSwitch, 10);   // nothing before a begin
     assert(gWrites == 0 && !w.running());
-    w.begin(1000, 1, false, 0x5c);
+    w.begin(1000, 1, 0x5c);
     w.advance(kRelease, 1100);
     w.advance(kReleased, 1200);
     w.advance(kSwitch, 1300);
@@ -41,14 +41,14 @@ int main()
     Previous p = afterReset(0x5c, 2);
     assert(p.outstanding() && p.step() == kPortReset && !p.panicked() && p.bytes[1] == 18 && p.bytes[2] == 0x5c);
     describe(line, sizeof line, p);
-    assert(has(line, "step 10 (root port in reset) at +1.8 s") && has(line, "no kernel panic") && has(line, "we source VBUS") &&
+    assert(has(line, "step 8 (root port in reset) at +1.8 s") && has(line, "no kernel panic") && has(line, "we source VBUS") &&
            has(line, "loan 1 of that boot"));
     describePon(line, sizeof line, p);
     assert(!strcmp(line, "PMIC PON log 0x5c -> 0x5c since the loan began: 0 bytes pushed (no PMIC reset or fault logged)"));
   }
   {   // A panic during the session marks the step once; a PMIC event moved the PON log across its block boundary.
     Writer<Store> w;
-    w.begin(0, 0, true, 0xe8);
+    w.begin(0, 0, 0xe8);
     w.advance(kDevice, 900);
     w.mark(kPanicked);
     const unsigned writes = gWrites;
@@ -61,8 +61,7 @@ int main()
     assert(p.ponRecordBytes == 2 * kPonBlockBytes - 0xe8 + 0x06 && p.ponRecordBytes == sizeof pushed && p.panicked() &&
            p.outstanding());
     describe(line, sizeof line, p);
-    assert(has(line, "step 12 (device enumerated)") && has(line, "kernel panic,") && has(line, "we sink") &&
-           has(line, "(diagnostic)"));
+    assert(has(line, "step 10 (device enumerated)") && has(line, "kernel panic,") && has(line, "we sink"));
     ponLine(line, sizeof line, p);
     assert(!strcmp(line, "trace: PMIC PON log 0xe8 -> 0x6 since the loan began: 8 bytes pushed, the first: 01060084 01070001"));
     p.ponRecordBytes = 4;   // fewer read than pushed: those listed
@@ -71,7 +70,7 @@ int main()
   }
   {   // A loan that returned leaves nothing outstanding; an orderly restart during a session is not a fault.
     Writer<Store> w;
-    w.begin(0, -1, false, 0xff);
+    w.begin(0, -1, 0xff);
     w.advance(kPortEnabled, 400);
     w.advance(kAppleUp, 500);   // ports sampled during Apple's start may come first
     assert(gSdam[0] == kPortEnabled);
@@ -86,11 +85,11 @@ int main()
     assert(ponLine(line, sizeof line, afterReset(-1, 0)) == 0 && !line[0]);
     w.mark(kHalted);   // nothing outstanding: no write
     assert(gSdam[0] == 0);
-    w.begin(0, -1, false, 0xff);
+    w.begin(0, -1, 0xff);
     w.advance(kDevice, 100);
     w.mark(kHalted);
     Previous p = afterReset(-1, 0);
-    assert(p.halted() && !p.outstanding() && (p.bytes[3] >> 3) == 2);
+    assert(p.halted() && !p.outstanding() && (p.bytes[3] >> 2) == 2);
     describe(line, sizeof line, p);
     assert(has(line, "an orderly halt or restart") && has(line, "power direction unknown"));
     describePon(line, sizeof line, p);
@@ -101,7 +100,7 @@ int main()
   }
   {   // The time saturates; the heartbeat moves it while the CPU that runs the loan is stuck.
     Writer<Store> w;
-    w.begin(0, 1, false, 0);
+    w.begin(0, 1, 0);
     w.advance(kSwitch, 100);
     for (uint64_t t = 600; t <= 40000; t += kTickMs) w.tick(t);
     assert(gSdam[0] == kSwitch && gSdam[1] == 255);
@@ -121,11 +120,11 @@ int main()
     ponAt(kPonBlockBytes, block, reg);
     assert(block == 1 && reg == kPonFirst);
     assert(ponPushed(10, 10, 2) == 0 && ponPushed(230, 2, 2) == 6 && ponPushed(5, 9, 0) == 0);
-    assert(flags(1, false, 40) == (2 | 31 << 3) && tenths(99) == 0 && tenths(25499) == 254 && tenths(25500) == 255);
+    assert(flags(1, 80) == (2 | 63 << 2) && tenths(99) == 0 && tenths(25499) == 254 && tenths(25500) == 255);
   }
   {   // The last loan's steps with their times survive its end, for the registry; a new loan starts them afresh.
     Writer<Store> w;
-    w.begin(10000, 1, true, 0x20);
+    w.begin(10000, 1, 0x20);
     w.advance(kRelease, 10100);
     w.advance(kAppleUp, 13250);
     w.advance(kAppleUp, 14000);   // the first arrival counts
@@ -133,9 +132,9 @@ int main()
     w.end();
     char loan[600];
     loanLine(loan, sizeof loan, w);
-    assert(!strcmp(loan, "loan 1: 1 loan begun +0.0 s, 2 gadget release asked +0.1 s, 8 Apple xHCI running +3.2 s, "
-                         "13 loan returning +60.1 s"));
-    w.begin(80000, 1, true, 0x20);
+    assert(!strcmp(loan, "loan 1: 1 loan begun +0.0 s, 2 gadget release asked +0.1 s, 6 Apple xHCI running +3.2 s, "
+                         "11 loan returning +60.1 s"));
+    w.begin(80000, 1, 0x20);
     loanLine(loan, sizeof loan, w);
     assert(!strcmp(loan, "loan 2: 1 loan begun +0.0 s"));
   }

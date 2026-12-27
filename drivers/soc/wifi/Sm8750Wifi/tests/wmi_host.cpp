@@ -31,6 +31,7 @@
 #include <vector>
 
 using namespace sm8750wifi;
+static constexpr uint64_t kMsiAddress = 0x120c01000ull;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
@@ -853,7 +854,7 @@ struct Host {
   {
     arenaInit(arena, device.memory.data(), kBusBase, uint32_t(device.memory.size()));
     if (!cePlan(ce, arena, withHtt ? kCePipeMaskWithHtt : kCePipeMaskLevel6)) return false;
-    ceProgram(ce, device.io());
+    ceProgram(ce, device.io(), kMsiAddress);
     for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(ce, device.io(), i);
     hasHtt = withHtt && httPlan(htt, arena, rbmSw1);
     if (hasHtt) httFill(htt);
@@ -912,7 +913,11 @@ static void testRings()
       CHECK(ring.base == pipe.src.bus && ring.entries == want.srcEntries && ring.words == kCeSrcDescWords);
       CHECK(ring.enabled && ring.pointer == pipe.src.theirsBus);
       CHECK((h.device.regs[unit + kRingMisc] & kRingMiscLoopCountDisable) != 0);
-      CHECK(h.device.regs[unit + kSrcRingConsumerInt0] == 0 && h.device.regs[unit + kSrcRingConsumerInt1] == 0);
+      // an MSI for every message the chip has taken
+      CHECK(h.device.regs[unit + kSrcRingConsumerInt0] == kCeSrcDescWords && h.device.regs[unit + kSrcRingConsumerInt1] == 0);
+      CHECK(h.device.regs[unit + kRingMsiAddrLo] == uint32_t(kMsiAddress) &&
+            h.device.regs[unit + kRingMsiAddrHi] == (uint32_t(kMsiAddress >> 32) | 1u << 8) &&
+            h.device.regs[unit + kRingMsiData] == kMsiVectorCe);
     }
     if (!pipe.hasDst) continue;
     const uint32_t unit = kUnitCe0Dst + want.pipe * kCeUnitStride;
@@ -922,6 +927,13 @@ static void testRings()
     Device::Ring status = h.device.ring(unit + kCeStatusRingBase, unit + kCeStatusR2Hp, false);
     CHECK(status.base == pipe.status.bus && status.entries == want.dstEntries && status.words == kCeStatusDescWords);
     CHECK(status.enabled && status.pointer == pipe.status.theirsBus);
+    // ... and for every buffer it has filled; the empty buffers' ring sends none
+    const uint32_t statusUnit = unit + kCeStatusRingBase;
+    CHECK(h.device.regs[statusUnit + kDstRingProducerInt] == (512u << 16 | kCeStatusDescWords));
+    CHECK(h.device.regs[statusUnit + kRingMsiAddrLo] == uint32_t(kMsiAddress) &&
+          h.device.regs[statusUnit + kRingMsiAddrHi] == (uint32_t(kMsiAddress >> 32) | 1u << 8) &&
+          h.device.regs[statusUnit + kRingMsiData] == kMsiVectorCe);
+    CHECK(!h.device.regs.count(unit + kRingMsiAddrHi) && h.device.regs[unit + kSrcRingConsumerInt0] == 0);
     CHECK(status.ringId == ((kRingIdCe0DstStatus + want.pipe) & 0xffu));   // only the rings the chip produces into carry one
     // Every buffer but the two elements a ring leaves free was posted.
     CHECK(pipe.rxCount == want.dstEntries - kCeDstKeepFree);
@@ -933,18 +945,21 @@ static void testRings()
   std::memset(h.ce.tx[buffer].va, 0x5a, 64);
   CHECK(ceSend(h.ce, h.device.io(), kCePipeMsgOut, unsigned(buffer), 64, 0x1234));
   CHECK(h.ce.tx[buffer].busy);
+  CHECK(!cePending(h.ce));                // on its way: the chip has not taken it
   h.device.run();
+  CHECK(cePending(h.ce));
   CHECK(h.device.fromHost.size() == 1 && h.device.fromHost[0].first == 3 && h.device.fromHost[0].second.size() == 64);
   unsigned sent = 0, received = 0;
   cePoll(h.ce, h.device.io(), [&](uint32_t kind, uint32_t, uint8_t *, uint32_t, uint32_t) {
     if (kind == kCeSent) ++sent;
     if (kind == kCeReceived) ++received;
   });
-  CHECK(sent == 1 && received == 0 && !h.ce.tx[buffer].busy);
+  CHECK(sent == 1 && received == 0 && !h.ce.tx[buffer].busy && !cePending(h.ce));
   // A message in: the chip fills a posted buffer and reports it in the status ring.
   std::vector<uint8_t> message(100, 0xa5);
   h.device.toHost.push_back({2, message});
   h.device.run();
+  CHECK(cePending(h.ce));
   uint32_t length = 0;
   cePoll(h.ce, h.device.io(), [&](uint32_t kind, uint32_t pipe, uint8_t *va, uint32_t bytes, uint32_t) {
     if (kind != kCeReceived) return;
@@ -952,7 +967,7 @@ static void testRings()
     length = bytes;
     CHECK(pipe == 2 && va[0] == 0xa5);
   });
-  CHECK(received == 1 && length == 100);
+  CHECK(received == 1 && length == 100 && !cePending(h.ce));
   CHECK(h.ce.received == 1 && h.ce.sent == 1 && h.ce.dropped == 0);
   // The buffer is free again once it has been given back.
   CHECK(cePostRx(h.ce, h.device.io(), kCePipeMsgIn) == 1);
@@ -2042,6 +2057,37 @@ static void testOffice()
   CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -82);   // a new round: the newest signal, not the best ever
   CHECK(scanAdd(list, better.rx) && list.entries[0].rssi == -55);   // the same round: its strongest
   CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -55);
+
+  WmiScanEvent event{};
+  event.type = kWmiScanEvCompleted;
+  event.reason = kWmiScanReasonCompleted;
+  CHECK(scanCompleted(event));
+  event.reason = kWmiScanReasonCancelled;
+  CHECK(!scanCompleted(event));
+  event.reason = kWmiScanReasonCompleted;
+  event.type = kWmiScanEvDequeued;
+  CHECK(!scanCompleted(event));
+  event.type = kWmiScanEvStartFailed;
+  CHECK(!scanCompleted(event));
+  scanRoundBegin(list);
+  CHECK(scanAdd(list, near.rx) && list.entries[0].rssi == -40);
+  scanRoundAbort(list);
+  CHECK(list.round == 1 && !list.roundFrames);
+  // A directed scan can hear the same BSS before another background scan begins.
+  CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -82);
+  scanRoundBegin(list);
+  CHECK(scanAdd(list, near.rx) && list.entries[0].rssi == -40);
+  scanRoundAbort(list);
+  scanRoundBegin(list);
+  CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -82);
+  scanRoundBegin(list);
+  CHECK(scanAdd(list, near.rx));
+  scanRoundAbort(list);
+  scanRoundBegin(list);
+  Beacon another(0, 2, -55);
+  CHECK(scanAdd(list, another.rx));
+  CHECK(scanExpire(list, 2, near.frame + 16, nullptr) == 1 && list.count == 1);
+  CHECK(list.entries[0].rssi == -55);
 
   // a full list of entries from round 1 (the first is the network the station is on); round 2 hears a newcomer
   ScanListWith<> full;

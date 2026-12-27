@@ -12,7 +12,7 @@ enum {
     DARWIN_SERIAL_LEN = 10,
     DARWIN_MLB_LEN = 17,
     DARWIN_ROM_LEN = 6,
-    DARWIN_ADT_EXTRA_BYTES = 256,
+    DARWIN_ADT_EXTRA_BYTES = 8192,
 };
 
 // This tablet's identity from EFI/DARWIN/IDENTITY.BIN (v2 layout in DarwinBundle.c). Present is FALSE when the file is
@@ -36,6 +36,10 @@ BOOLEAN darwin_nvram_set_var(UINT8 *nv, UINTN sz, const CHAR8 *name, const UINT8
 // Inserts or replaces a property on ADT root (/). Leaves the tree untouched on failure.
 BOOLEAN darwin_adt_set_root_property(UINT8 *tree, UINTN *tlen, UINTN cap,
                                      const CHAR8 *key, const UINT8 *val, UINTN vlen);
+
+// Inserts or replaces a property on ADT /chosen. Leaves the tree untouched on failure.
+BOOLEAN darwin_adt_set_chosen_property(UINT8 *tree, UINTN *tlen, UINTN cap,
+                                       const CHAR8 *key, const UINT8 *val, UINTN vlen);
 
 #ifndef DARWIN_IDENTITY_HOST_TEST
 // Feeds the Gunyah watchdog: EFI_SUCCESS when the hypervisor accepted it.

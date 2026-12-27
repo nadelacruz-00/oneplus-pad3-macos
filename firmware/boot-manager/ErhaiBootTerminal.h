@@ -3,8 +3,8 @@
  * Shared Fastboot reboot-reason and bounded terminal state helpers for
  * UniXNULaunchDxe and UniXNULib (ErhaiBootBridge.c).
  *
- * Requires Checkpoint.h, ErhaiBootBoard.h, BootHandoff.h, ErhaiSdam.h, and
- * UefiRuntimeServicesTableLib.h to be included beforehand.
+ * Requires Checkpoint.h, ErhaiBootBoard.h, BootHandoff.h, ErhaiSdam.h,
+ * ErhaiGuardStore.h and UefiRuntimeServicesTableLib.h to be included beforehand.
  */
 #ifndef ERHAI_BOOT_TERMINAL_H
 #define ERHAI_BOOT_TERMINAL_H
@@ -43,10 +43,9 @@ ErhaiWriteFastbootRebootReason(struct mailbox *Box, CONST CHAR8 *Tag)
         ErhaiTerminalCheckpoint(Box, Tag, "fastboot failed: reboot-reason write");
         return Status;
     }
-    struct stage0_sdam_io Sdam;
-    UINT16                SdamApid = 0;
-    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &SdamApid))) {
-        (VOID)stage0_sdam_guard_clear(&Sdam);
+    struct boot_guard_io Guard;
+    if (!EFI_ERROR(ErhaiGuardInit(&Guard))) {
+        (VOID)boot_guard_clear(&Guard);
     }
     ErhaiTerminalCheckpoint(Box, Tag, "fastboot reason written");
     return EFI_SUCCESS;

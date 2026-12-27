@@ -6,48 +6,26 @@ static bool validProgrammer(const NativeAdrenoSmmuProgrammer *p)
 {
     return p && p->io && p->claim && p->program && p->route && p->verify && p->fault && p->disable;
 }
-IOReturn NativeAdrenoSmmuContext::prepare(NativeAdrenoMemory *tables,unsigned upper,uint64_t iova,
-    size_t bytes,size_t leaf_budget,unsigned bank,unsigned asid,unsigned poll_budget,unsigned output_bits,unsigned input_bits)
+IOReturn NativeAdrenoSmmuContext::prepare(uint64_t root,unsigned bank,unsigned asid,unsigned output_bits,unsigned input_bits)
 {
     if(prepared_ || poisoned_)return kIOReturnBusy;
     /* ASID 0 is refused: ASID = bank + 1 keeps every bank's ASID unique while SCTLR.ASIDPNE does not stick (ARCHITECTURE 1.3 #3). */
-    if(!tables || upper>1 || !bytes || (iova&4095) || !leaf_budget || leaf_budget>MaxLeaves ||
-        bank>63 || !asid || asid>0xffff || !poll_budget || poll_budget>1048576 || input_bits<32 || input_bits>48)
-        return kIOReturnBadArgument;
-    const IOReturn prepared=NativeAdrenoPrepareSmmuMemory(tables,input_bits,output_bits,iova,bytes,upper,leaf_budget,
-        &arena_,&state_,&visibility_);
-    if(prepared!=kIOReturnSuccess)return prepared==kIOReturnNoResources?prepared:kIOReturnBadArgument;
+    if(!root || (root&4095) || bank>63 || !asid || asid>0xffff || input_bits<32 || input_bits>48 || output_bits<32 || output_bits>48 ||
+        root>=(UINT64_C(1)<<output_bits))return kIOReturnBadArgument;
+    /* What the kit's encoder checks: the root is the whole pool, MAIR 0xff44 (NC, WB), the start level of input_bits. */
+    tables_={input_bits,output_bits,root,1};
+    root_={root,0xff44,1,0,4u-(input_bits-12u+8u)/9u,0};
     /* The adreno SMMU node is dma-coherent, so table walks are inner write-back (TCR IRGN/ORGN WBWA, SH IS). Terminate on a fault
      * (no stall) with HUPCF: a faulting transaction reads zeros or is dropped and the GPU does not hang (ARCHITECTURE 4.12.3). */
-    config_=(ArmSmmu4KContextConfig){.lower=upper?nullptr:&arena_.config,.upper=upper?&arena_.config:nullptr,
-        .lower_tables=upper?nullptr:&state_.tables,.upper_tables=upper?&state_.tables:nullptr,.id0=0,.id2=0,
+    config_=(ArmSmmu4KContextConfig){.lower=&tables_,.upper=nullptr,.lower_tables=&root_,.upper_tables=nullptr,.id0=0,.id2=0,
         .asid=asid,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
-    tables_=tables;bank_=bank;poll_budget_=poll_budget;prepared_=true;
-    return kIOReturnSuccess;
-}
-IOReturn NativeAdrenoSmmuContext::preparePaged(uint64_t root,uint64_t bytes,size_t leaf_budget,unsigned bank,unsigned asid,
-    unsigned poll_budget,unsigned output_bits,unsigned input_bits)
-{
-    if(prepared_ || poisoned_)return kIOReturnBusy;
-    if(!root || (root&4095) || !bytes || !leaf_budget || leaf_budget>MaxLeaves || bank>63 || !asid || asid>0xffff || !poll_budget ||
-        poll_budget>1048576 || input_bits<32 || input_bits>48 || output_bits<32 || output_bits>48 ||
-        root>=(UINT64_C(1)<<output_bits) || (input_bits<64 && bytes>(UINT64_C(1)<<input_bits)))return kIOReturnBadArgument;
-    /* What the kit's encoder checks: the root is the "pool", one page of it, MAIR 0xff44, the start level of input_bits. */
-    arena_=(ArmSmmu4KLiveArena){{input_bits,output_bits,root,leaf_budget},0,bytes,0,nullptr,0,nullptr,0};
-    state_={};
-    state_.tables=(ArmSmmu4KResult){root,0xff44,1,0,4u-(input_bits-12u+8u)/9u,0};
-    state_.prepared=1;
-    config_=(ArmSmmu4KContextConfig){.lower=&arena_.config,.upper=nullptr,.lower_tables=&state_.tables,.upper_tables=nullptr,.id0=0,.id2=0,
-        .asid=asid,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
-    tables_=nullptr;bank_=bank;poll_budget_=poll_budget;prepared_=true;
+    bank_=bank;prepared_=true;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSmmuContext::setUpperGuard(uint64_t physical)
 {
     if(!prepared_ || programmed_ || poisoned_)return kIOReturnNotReady;
-    /* Only a lower context has a free TTBR1; the guard must lie below the context's output size and be page aligned. */
-    if(config_.upper || (physical&4095) || (physical && physical>=(UINT64_C(1)<<arena_.config.output_bits)))
-        return kIOReturnBadArgument;
+    if((physical&4095) || (physical && physical>=(UINT64_C(1)<<tables_.output_bits)))return kIOReturnBadArgument;
     upper_guard_=physical;
     return kIOReturnSuccess;
 }
@@ -82,7 +60,7 @@ IOReturn NativeAdrenoSmmuContext::program(const NativeAdrenoSmmuProgrammer *prog
 }
 IOReturn NativeAdrenoSmmuContext::attach()
 {
-    if(!programmed_ || attached_ || poisoned_ || disabled_)return kIOReturnBadArgument;
+    if(!programmed_ || attached_ || poisoned_)return kIOReturnBadArgument;
     for(size_t i=routed_;i<stream_count_;++i) {
         const IOReturn status=programmer_.route(programmer_.cookie,bank_,&streams_[i]);
         if(status!=kIOReturnSuccess) {poisoned_=true;return status;}
@@ -93,7 +71,7 @@ IOReturn NativeAdrenoSmmuContext::attach()
 }
 IOReturn NativeAdrenoSmmuContext::addStream(const ArmSmmu4KStream &stream)
 {
-    if(!attached_ || poisoned_ || disabled_)return kIOReturnBadArgument;
+    if(!attached_ || poisoned_)return kIOReturnBadArgument;
     if(stream_count_>=MaxStreams)return kIOReturnNoResources;
     for(size_t i=0;i<stream_count_;++i)
         if(streams_[i].slot==stream.slot || streams_[i].sid==stream.sid)return kIOReturnBadArgument;
@@ -104,23 +82,8 @@ IOReturn NativeAdrenoSmmuContext::addStream(const ArmSmmu4KStream &stream)
     routed_=stream_count_;
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoSmmuContext::observe() const
-{
-    if(!attached_ || poisoned_ || disabled_)return kIOReturnBadArgument;
-    return programmer_.verify(programmer_.cookie,bank_,streams_,stream_count_);
-}
-IOReturn NativeAdrenoSmmuContext::disable()
-{
-    if(!attached_ || poisoned_ || disabled_)return kIOReturnBadArgument;
-    /* ARCHITECTURE 4.5.7: streams FAULT first (SMRs kept), then SCTLR = 0 with TLBIALL and TLBSYNC. */
-    IOReturn status=programmer_.fault(programmer_.cookie,bank_,streams_,stream_count_);
-    if(status==kIOReturnSuccess)status=programmer_.disable(programmer_.cookie,bank_);
-    if(status!=kIOReturnSuccess) {poisoned_=true;return status;}
-    attached_=false;disabled_=true;
-    return kIOReturnSuccess;
-}
 NativeAdrenoSmmuBinding NativeAdrenoSmmuContext::binding()
 {
-    if(!attached_ || poisoned_ || disabled_)return {};
+    if(!attached_ || poisoned_)return {};
     return {&programmer_,&config_,bank_,report_.context_offset,streams_,stream_count_};
 }

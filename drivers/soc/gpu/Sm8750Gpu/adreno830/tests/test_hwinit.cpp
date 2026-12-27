@@ -78,7 +78,7 @@ int main()
         std::string root=__FILE__;
         root.resize(root.rfind("/tests/"));
         const std::string c="printf '#include \"A830HwInit.h\"\\nint main(void){return (int)A830HwInitNonctxt[0].value-0x101;}\\n' | "
-            "xcrun clang -std=c11 -Wall -Wextra -Werror -x c -I '"+root+"' - -o /dev/null";
+            "${CC:-cc} -std=c11 -Wall -Wextra -Werror -x c -I '"+root+"' - -o /dev/null";
         CHECK(std::system(c.c_str())==0);
         /* The generator re-derives the tables from the pinned KGSL/Linux sources and compares them byte for byte; the sources
          * live outside the repository (ARCHITECTURE 0.2 K/, L/), so their absence is reported, not failed. */

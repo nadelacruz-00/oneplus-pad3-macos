@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "OutputVolume.h"
+#include "Sm8750Audio/AudioLevelDictionary.h"
 
 #include <cmath>
 #include <cstdio>
@@ -82,7 +83,7 @@ int main()
     CHECK((erhai_output_level_dictionary<Dictionary, Array>(dict, 6U, setNumber, 2U)));
     CHECK(dict->numbers["minimum value"] == 0);
     CHECK(dict->numbers["maximum value"] == 100);
-    CHECK(dict->numbers["transfer function"] == 0);
+    CHECK(dict->numbers["transfer function"] == 5);
     CHECK(dict->numbers["left value"] == 6);
     CHECK(dict->numbers["center value"] == 6);
     CHECK(dict->numbers["right value"] == 6);
@@ -157,6 +158,25 @@ int main()
     delete range;
     delete map;
     dict->release();
+
+    /* The microphone's level: one range whose top stays at or below 0 dB in the HAL's Float32. */
+    for (uint32_t channels : {1U, 2U}) {
+        dict = Dictionary::withCapacity(16);
+        CHECK((sm8750_audio_level_dictionary<Dictionary, Array>(dict, 60U, setNumber, channels)));
+        CHECK(dict->numbers["minimum value"] == 0 && dict->numbers["maximum value"] == 100);
+        CHECK(dict->numbers["left value"] == 60 && dict->numbers["right value"] == 60);
+        CHECK(dict->numbers["left channel"] == 1 && dict->numbers["right channel"] == channels);
+        map = dict->arrays["range map"];
+        CHECK(map != nullptr && map->items.size() == 1);
+        range = map->items[0];
+        CHECK(range->numbers["start int value"] == 0 && range->numbers["integer steps"] == 100);
+        const double first = decodeFixed64(range->numbers["start db value"]);
+        const float last = float(first + 100 * decodeFixed64(range->numbers["db per step"]));
+        CHECK(first == -36.0 && last <= 0.0f && last > -5e-6f);
+        delete range;
+        delete map;
+        dict->release();
+    }
 
     std::printf("audio output volume host: %u checks (floor -60 dB, 101-entry table, HAL/DSP match)\n", gChecks);
     return 0;

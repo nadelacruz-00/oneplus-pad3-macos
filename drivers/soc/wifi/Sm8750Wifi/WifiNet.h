@@ -461,7 +461,9 @@ inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool
   }) == NetOffer::queued;
 }
 
-inline bool netQueueWake(const NetQueue &q, bool waiting) { return waiting && netQueueCount(q) == 1; }
+// The sender's thread empties the queue in one turn or leaves it full of frames the hardware has no room for: only the first
+// frame of a queue has to wake it.
+inline bool netQueueWake(const NetQueue &q) { return netQueueCount(q) == 1; }
 
 // Resume once the software ring has drained to half the usable data quota (matches Sm8750UsbNet's size / 2 low-water mark).
 inline bool netQueueResume(NetQueue &q)
@@ -504,8 +506,6 @@ template <class Step> inline TxSlice netDrain(unsigned budget, Step step)
   }
   return TxSlice::budget;
 }
-
-inline bool netShouldWait(const NetQueue &q, bool blocked) { return blocked || q.head == q.tail; }
 
 // Batch consecutive data-frame deliveries under a single hold and flush before control/EAPOL handoff or poll end.
 template <class Acquire, class Deliver, class Flush>

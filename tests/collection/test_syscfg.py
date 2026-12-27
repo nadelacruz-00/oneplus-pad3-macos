@@ -23,3 +23,9 @@ class SysCfg(unittest.TestCase):
         self.assertEqual(rule['CFBundleIdentifier'], spec['bundle'])
         self.assertEqual((rule['IOProviderClass'], rule['IONameMatch']), ('IOPlatformDevice', 'chosen'))
         self.assertNotIn('IOUserClientClass', rule)
+
+    def test_wifi_module_vendor_is_a_string(self):
+        # BlueTool hands MobileGestalt's answer to CFStringGetCString: data in its place would end it.
+        spec = json.loads((ROOT / 'drivers/common/platform/ARMPlatformStandIn.json').read_text())
+        rule, = [r for r in spec['personalities'].values() if r['IOClass'] == 'AppleOLYHAL']
+        self.assertIsInstance(rule['vendor-id'], str)

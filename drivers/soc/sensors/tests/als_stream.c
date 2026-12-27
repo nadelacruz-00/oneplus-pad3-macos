@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SensorsStream.h"
+#include "SensorsColour.h"
 #include <assert.h>
 #include <limits.h>
+#include <math.h>
 #include <string.h>
 
 static uint64_t gNowMs;
@@ -97,12 +99,12 @@ static void deliver_response(SsEngine *e, uint16_t txn, int ok)
     ss_receive(e, SS_LIGHT, q, n);
 }
 
-static void deliver_als_bits(SsEngine *e, const SscSuid *suid, uint32_t bits, int status)
+static void deliver_data(SsEngine *e, const SscSuid *suid, const uint32_t *data, unsigned count, int status)
 {
-    uint8_t ev_payload[32], body[128], ind[160];
+    uint8_t ev_payload[128], body[192], ind[256];
     SpbOut po;
     spb_out(&po, ev_payload, sizeof ev_payload);
-    spb_put_fixed32(&po, 1, bits);
+    for (unsigned i = 0; i < count; ++i) spb_put_fixed32(&po, 1, data[i]);
     spb_put_varint(&po, 2, (uint64_t)status);
     const uint32_t ev_len = spb_done(&po);
     assert(ev_len > 0);
@@ -144,6 +146,20 @@ static void deliver_als_bits(SsEngine *e, const SscSuid *suid, uint32_t bits, in
     ss_receive(e, SS_LIGHT, ind, n);
 }
 
+/* What the stk37600's "rgb" sensor sends: raw counts, a sequence number and constants around the two values used. */
+static void deliver_rgb(SsEngine *e, const SscSuid *suid, uint32_t kelvin, uint32_t lux, unsigned count)
+{
+    const uint32_t one = float_bits(1.0f);
+    const uint32_t data[16] = {kelvin, one, one, one, float_bits(2.0f), 0, 0, 0, 0, lux, float_bits(31.0f), one};
+    deliver_data(e, suid, data, count, 3);
+}
+
+static void deliver_als_bits(SsEngine *e, const SscSuid *suid, uint32_t bits, int status)
+{
+    if (e->cfg.light_rgb) deliver_rgb(e, suid, float_bits(5300.0f), bits, 16);
+    else deliver_data(e, suid, &bits, 1, status);
+}
+
 static void test_lux_conversion(void)
 {
     assert(ss_lux_valid(0x00000000u) && sfx_lux(0x00000000u, 1000) == 0u);
@@ -180,16 +196,20 @@ static void test_light_gate(void)
     assert(!ss_light_wanted(&c) && strcmp(ss_light_blocker(&c), "lid closed") == 0);
 }
 
-static void test_stream_state_machine(void)
+static const SscSuid kAlsSuid = {0x35224c5254436162ull, 0x9b18ad21b20e5f14ull};
+static const SsOps kOps = {.now_ms = op_now, .send = op_send, .may_request = op_may, .publish = op_publish};
+
+static void test_stream_state_machine(int rgb)
 {
-    static const SscSuid kAlsSuid = {0x35224c5254436162ull, 0x9b18ad21b20e5f14ull};
-    static const SsOps kOps = {.now_ms = op_now, .send = op_send, .may_request = op_may, .publish = op_publish};
+    SsConfig config;
+    ss_defaults(&config);
+    config.light_rgb = rgb;
     SsEngine eng;
     gNowMs = 1000;
     gSentCount = gPublishes = 0;
     memset(&gOut, 0, sizeof gOut);
 
-    ss_init(&eng, &kOps, NULL);
+    ss_init(&eng, &kOps, &config);
     ss_port_opened(&eng, SS_LIGHT);
     ss_service(&eng, SS_LIGHT, 1, 1);
     ss_sensor(&eng, SS_LIGHT, 1, &kAlsSuid, SSC_STREAM_ON_CHANGE, 0);
@@ -215,9 +235,10 @@ static void test_stream_state_machine(void)
     /* 0 lux first sample in a dark room must immediately publish light_valid=1 and lux=0. */
     gNowMs += 50;
     deliver_als_bits(&eng, &kAlsSuid, 0x00000000u, 3);
-    assert(gPublishes == 1 && gOut.light_valid == 1 && gOut.light_fault == 0);
+    assert(gPublishes == 1 && gOut.light_valid == 1);
     assert(gOut.lux == 0u && gOut.light_session == 1u);
-    assert(gOut.changed == (SS_OUT_LIGHT_STATE | SS_OUT_LUX));
+    assert(gOut.changed == (SS_OUT_LIGHT_STATE | SS_OUT_LUX | (rgb ? SS_OUT_COLOUR : 0)));
+    assert(gOut.light.kelvin == (rgb ? float_bits(5300.0f) : 0));
 
     /* Direct calibrated lux publication without custom curve clamping. */
     gNowMs += 200;
@@ -283,17 +304,69 @@ static void test_stream_state_machine(void)
         deliver_response(&eng, gLastTxn, 0);
     }
     assert(eng.light.stream.state == PAS_OFF && eng.light.stream.fails == 6);
-    assert(gOut.light_fault == 0 && gOut.light_valid == 0);
+    assert(gOut.light_valid == 0);
     gNowMs += 32000;
     ss_tick(&eng);
     deliver_response(&eng, gLastTxn, 1);
     assert(eng.light.stream.state == PAS_ON && eng.light.stream.fails == 0);
 }
 
+static void test_colour_stream(void)
+{
+    SsConfig config;
+    ss_defaults(&config);
+    assert(config.light_rgb && strcmp(sc_type_name[SC_LIGHT], "rgb") == 0);   /* boards/erhai/board.toml */
+    SsEngine eng;
+    gNowMs = 1000;
+    gPublishes = 0;
+    memset(&gOut, 0, sizeof gOut);
+    ss_init(&eng, &kOps, &config);
+    ss_port_opened(&eng, SS_LIGHT);
+    ss_service(&eng, SS_LIGHT, 1, 1);
+    ss_sensor(&eng, SS_LIGHT, 1, &kAlsSuid, SSC_STREAM_ON_CHANGE, 0);
+    const SsConditions cond = {.light_consumer = 1, .display = 1, .lid = -1};
+    ss_conditions(&eng, &cond);
+    ss_tick(&eng);
+    deliver_response(&eng, gLastTxn, 1);
+
+    const uint32_t k3000 = float_bits(3000.0f), k5000 = float_bits(5000.0f), lux = float_bits(200.4f);
+    deliver_rgb(&eng, &kAlsSuid, k3000, lux, 9);
+    assert(eng.ch[SS_LIGHT].malformed == 1 && gPublishes == 0);
+    deliver_rgb(&eng, &kAlsSuid, 0, lux, 16);
+    deliver_rgb(&eng, &kAlsSuid, 0x7fc00001u, lux, 16);
+    assert(eng.light.invalid == 2 && gPublishes == 0);
+    deliver_rgb(&eng, &kAlsSuid, k3000, lux, 16);
+    assert(gPublishes == 1 && gOut.lux == 200 && gOut.light.lux == lux && gOut.light.kelvin == k3000);
+
+    /* The colour alone changes; neither changes. */
+    deliver_rgb(&eng, &kAlsSuid, k5000, lux, 16);
+    assert(gPublishes == 2 && gOut.changed == SS_OUT_COLOUR && gOut.lux == 200 && gOut.light.kelvin == k5000);
+    deliver_rgb(&eng, &kAlsSuid, k5000, lux, 16);
+    assert(gPublishes == 2);
+}
+
+static void test_colour_conversion(void)
+{
+    /* CIE 015: illuminant A, a Planckian radiator at 2856 K, is x 0.44757 y 0.40745. */
+    double xyz[3];
+    sensors_colour_xyz(2856, 250, xyz);
+    const double white = xyz[0] + xyz[1] + xyz[2];
+    assert(xyz[1] == 250 && fabs(xyz[0] / white - .44757) < 5e-4 && fabs(xyz[1] / white - .40745) < 5e-4);
+    /* McCamy's formula, by which CoreBrightness finds the temperature again. */
+    for (double kelvin = 2000; kelvin <= 8000; kelvin += 500) {
+        sensors_colour_xyz(kelvin, 250, xyz);
+        const double sum = xyz[0] + xyz[1] + xyz[2], n = (xyz[0] / sum - .3320) / (.1858 - xyz[1] / sum);
+        assert(fabs(449 * n * n * n + 3525 * n * n + 6823.3 * n + 5520.33 - kelvin) < 30);
+    }
+}
+
 int main(void)
 {
     test_lux_conversion();
     test_light_gate();
-    test_stream_state_machine();
+    test_stream_state_machine(0);
+    test_stream_state_machine(1);
+    test_colour_stream();
+    test_colour_conversion();
     return 0;
 }

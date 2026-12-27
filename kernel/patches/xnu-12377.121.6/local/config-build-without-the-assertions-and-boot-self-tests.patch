@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:33:27 +0800
+Subject: [PATCH] config: build without the assertions and boot self-tests
+
+A Mac's kernel is a RELEASE kernel: assert() compiles to nothing and the
+XNU power-on tests are not in it. This configuration keeps DEVELOPMENT for
+the sysctls and boot arguments the drivers rely on, and had both.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 54fcc9a..922b4df 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -5696,7 +5696,7 @@ sysctl_simultaneous_panic_test SYSCTL_HANDLER_ARGS
+ 	}
+ }
+ 
+-#if __arm64__ && (DEVELOPMENT || DEBUG)
++#if __arm64__ && CONFIG_XNUPOST
+ #if CONFIG_SPTM
+ extern void __attribute__((noreturn)) sptm_vs_xnu_panic_test(void);
+ extern void __attribute__((noreturn)) xnu_vs_sptm_panic_test(void);
+@@ -5740,7 +5740,7 @@ sysctl_panic_test SYSCTL_HANDLER_ARGS
+ 	return 0;
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, panic_test, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_MASKED, 0, 0, sysctl_panic_test, "I", "panic test");
+-#endif /* __arm64__ && (DEVELOPMENT || DEBUG) */
++#endif /* __arm64__ && CONFIG_XNUPOST */
+ 
+ extern unsigned int panic_test_failure_mode;
+ SYSCTL_INT(_debug, OID_AUTO, xnu_panic_failure_mode, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &panic_test_failure_mode, 0, "panic/debugger test failure mode");
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 8f3c4da..25e5095 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -25,7 +25,7 @@
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+ #  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE config_delay_idle_sleep config_proc_udata_storage ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 53ede01..4b8c4e4 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -22,7 +22,7 @@ SFLAGS+= -include meta_features.h
+ #-DIOKITDEBUG=-1
+ 
+ CFLAGS_RELEASE += -DIOASSERT=0
+-CFLAGS_DEVELOPMENT += -DIOASSERT=1
++CFLAGS_DEVELOPMENT += -DIOASSERT=0
+ CFLAGS_DEBUG += -DIOASSERT=1
+ 
+ #
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+index b4293ab..6aef0aa 100644
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,11 +200,11 @@ struct ipc_port {
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+-#else /* DEVELOPMENT || DEBUG */
++#else /* MACH_ASSERT */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ 
+ static inline bool

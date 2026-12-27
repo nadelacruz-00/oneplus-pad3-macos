@@ -8,7 +8,7 @@
  *
  * While adreno830_start runs, and while a power or recovery operation re-runs a stage body, the orchestrator passes every
  * register access it binds for the modules (its own GPU/GMU/CX_MISC/RSCC words, GCC and GPU_CC for Sm8750GpuPower, the
- * DRV-2 TCSs, AOSS QMP and IPCC, LLCC, TSENS, the SMMU io of A830Smmu and the VM, the GMU io of A830Gmu, A830GmuFirmware
+ * DRV-2 TCSs, AOSS QMP and IPCC, TSENS, the SMMU io of A830Smmu and the VM, the GMU io of A830Gmu, A830GmuFirmware
  * and the CX timer, the A830Irq windows) and every SMC through this tracer BEFORE the access executes. The tracer hands one
  * text line to a sink; the orchestrator's sink is BootProgress's boot_progress_trace, which has the line in the Android
  * ramoops region (DRAM) when it returns. After a hang and a manual reset the last access line of the log names the
@@ -31,7 +31,7 @@
  *   g start p<profile> stop <stage|-> t=<us>  /  g done <ior> <us>us lines <n> drops <n>
  * S is the status stage (0-a, f once running), step the status step (ARCHITECTURE 8.3; the GCC/GPU_CC accesses of
  * Sm8750GpuPowerOn/Off carry its Sm8750GpuPowerStep instead, the S1 failure steps), BLK the window name the orchestrator
- * gives (GPU, RSCC, DBGC, CXM, GMU, GMUAO, GPUCC, GCC, SMMU, DRV2, AOSS, IPCC, TSNS, LLC0-3, LLCO, LLCA) or SCM, addr the
+ * gives (GPU, RSCC, DBGC, CXM, GMU, GMUAO, GPUCC, GCC, SMMU, DRV2, AOSS, IPCC, TSNS) or SCM, addr the
  * physical address (SCM: the function id).
  *
  * Runs keep it cheap. An access that repeats one of the last A830TraceRuns keys is counted instead of written: the same

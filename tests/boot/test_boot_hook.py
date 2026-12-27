@@ -334,6 +334,26 @@ class Stage0AndBootHookTests(unittest.TestCase):
                            '--boot-manager', str(self.work / 'UniXNU.efi'), '-o', str(self.work / 'x.img'))
         self.assertIn('not a Darwin bundle', bad.stderr)
 
+    def test_board_without_a_device_tree_gets_a_v4_header(self):
+        self.board_path.write_text(re.sub(r'(?m)^device_tree = .*\n', '', self.board_path.read_text()))
+        shim = make_bootshim()
+        (self.work / 'uefi-bundle.img').write_bytes(HOOK['write_v4_boot'](shim))
+        ram = self.work / 'ram.img'
+        res = self.run_cli('--no-android', '--ram', '--uefi', str(self.work / 'uefi-bundle.img'), '-o', str(ram))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = ram.read_bytes()
+        image = HOOK['read_uefi_input'](data)
+        self.assertEqual((image['shim'], image['dtb']), (shim, b''))
+        magic, kernel, ramdisk, os_version, header = struct.unpack_from('<8s4I', data)
+        self.assertEqual((magic, ramdisk, header, struct.unpack_from('<I', data, 40)[0]), (b'ANDROID!', 0, 1584, 4))
+        self.assertTrue(os_version, 'ABL refuses a header without an OS version')
+        self.assertEqual(len(data), PAGE + -(-kernel // PAGE) * PAGE)
+        self.assertIsNone(HOOK['parse_avb_footer'](data), 'a RAM image is not sealed for boot_a')
+
+        (self.work / 'v2.img').write_bytes(HOOK['write_v2_boot'](shim, b'', make_fdt(), b'', 0, (0x8000, 0, 0x100, 0x1F00000)))
+        bad = self.run_cli('--no-android', '--uefi', str(self.work / 'v2.img'), '-o', str(self.work / 'x.img'))
+        self.assertIn('names no device_tree', bad.stderr)
+
     def test_refusals(self):
         shim = make_bootshim()
         uefi_v2 = self.work / 'esp-loader.img'
@@ -388,7 +408,8 @@ class Stage0AndBootHookTests(unittest.TestCase):
         # Out-of-range or reserved PMIC SDAM2 offsets must be refused cleanly.
         for bad_off, needle in (
             (0x38, 'sdam_offset'),
-            (0x79, 'sdam_offset'),
+            (0x7F, 'sdam_offset'),
+            (0x54, 'reserved SDAM'),
             (0x48, 'reserved SDAM'),
             (0x58, 'reserved SDAM'),
             (0x60, 'reserved SDAM'),
@@ -421,9 +442,10 @@ class Stage0AndBootHookTests(unittest.TestCase):
             (0x75, 'reserved SDAM'),
             (0x76, 'reserved SDAM'),
             (0x7C, 'reserved SDAM'),
-            (0x4F, 'overlaps boot mailbox'),
-            (0x50, 'overlaps boot mailbox'),
-            (0x56, 'overlaps boot mailbox'),
+            (0x4F, 'overlaps boot request'),
+            (0x50, 'overlaps boot request'),
+            (0x51, 'overlaps boot request'),
+            (0x54, 'reserved SDAM'),
             (0x57, 'reserved SDAM'),
             (0x68, 'overlaps sleep forensics'),
             (0x6F, 'overlaps sleep forensics'),
@@ -445,7 +467,7 @@ class Stage0AndBootHookTests(unittest.TestCase):
         import tomllib
         raw = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text(encoding='utf-8'))
         board = HOOK['load_board_config'](REPO / 'boards/erhai/board.toml')
-        mailbox_range = set(range(board['sdam_offset'], board['sdam_offset'] + 8))
+        mailbox_range = set(range(board['sdam_offset'], board['sdam_offset'] + 2))
         stage_range = set(range(board['sdam_stage_offset'], board['sdam_stage_offset'] + 2))
         sleep_range = set(range(raw['sleep']['sdam_poll_offset'], raw['sleep']['sdam_poll_offset'] + 8))
         rtc_range = set(range(raw['rtc']['sdam_offset'], raw['rtc']['sdam_offset'] + 4))
@@ -453,7 +475,7 @@ class Stage0AndBootHookTests(unittest.TestCase):
         # Stock DT cells on sdam@7100: restart@48, wr_thermal-flag@58, alarm-log@76 (6B),
         # fmd-set@9a, fmd-cont-after-pon@9c, fmd-chg-pon@9f, fmd-cnt2-stop@a2; plus Linux rtc-offset@bc (4B).
         stock_dt_cells = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2, *range(0xBC, 0xC0)}
-        observed_firmware_bytes = {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
+        observed_firmware_bytes = {0x49, 0x4E, 0x55, *range(0x5A, 0x62), 0x67, 0x7C}
         self.assertTrue(mailbox_range.issubset(set(range(0x45, 0x80))))
         self.assertEqual(mailbox_range & stock_dt_cells, set())
         self.assertEqual(mailbox_range & observed_firmware_bytes, set())

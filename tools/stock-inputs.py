@@ -14,14 +14,14 @@ import runpy
 import struct
 import subprocess
 import tempfile
-import tomllib
 
 PROJECT = Path(__file__).resolve().parents[1]
-PINS = tomllib.loads((PROJECT / 'pins/firmware.lock.toml').read_text())
+BOARD = runpy.run_path(str(PROJECT / 'tools/board.py'))
+UEFI = BOARD['CONFIG']['boot']['firmware']
 
 
 def firmware_hashes():
-    source = PROJECT / 'drivers/soc/gpu/erhai/StockFirmware.h'
+    source = BOARD['DRIVERS'] / 'gpu/StockFirmware.h'
     records = re.findall(r'\{"([^"]+)",\s*\d+,\s*\{([^}]*)\}\}', source.read_text())
     if not records:
         raise ValueError(f'No firmware records in {source}')
@@ -95,8 +95,7 @@ def read_device(wanted, need_uefi):
 
 def secpart(uefi):
     decoder = runpy.run_path(str(PROJECT / 'tools/fw-extract-stock-uefi.py'))
-    board = PINS['erhai']
-    fd = decoder['fd_from_elf'](uefi, board['base'], board['size'])
+    fd = decoder['fd_from_elf'](uefi, UEFI['base'], UEFI['size'])
     context = {'files': []}
     decoder['parse_volume'](fd, 'fd', context)
     matches = [body for entry in context['files'] if decoder['ui_name'](entry) == 'SecParti.cfg'
@@ -110,7 +109,7 @@ def collect(inputs, host):
     if inputs.resolve().is_relative_to(PROJECT):
         raise ValueError('Choose an inputs directory outside the source repository')
     pins = firmware_hashes()
-    hashes = {**pins, 'SecParti.cfg': PINS['erhai']['secpart_sha256']}
+    hashes = {**pins, 'SecParti.cfg': UEFI['secpart_sha256']}
     paths = {name: inputs / 'firmware' / name for name in pins}
     paths['SecParti.cfg'] = inputs / 'SecParti.cfg'
     missing = {n for n, p in paths.items() if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != hashes[n]}

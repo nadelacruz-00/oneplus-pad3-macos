@@ -8,7 +8,6 @@
   "stands_in_for": [
     "com.apple.driver.AppleARMPlatform",
     "com.apple.driver.AppleIISController",
-    "com.apple.driver.AppleAudioClockLibs",
     "com.apple.driver.AppleSMC",
     "com.apple.driver.RTBuddy",
     "com.apple.driver.AppleA7IOP",
@@ -21,7 +20,8 @@
   "libraries": {
     "com.apple.kpi.iokit": "18.0.0",
     "com.apple.kpi.libkern": "18.0.0",
-    "com.apple.kpi.bsd": "18.0.0"
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kec.corecrypto": "1.0"
   },
   "personalities": {
     "Erhai read-only SysCfg": {
@@ -30,6 +30,14 @@
       "IOProviderClass": "IOPlatformDevice",
       "IONameMatch": "chosen",
       "IOMatchCategory": "AppleDiagnosticDataAccessReadOnly"
+    },
+    "Wi-Fi module vendor": {
+      "CFBundleIdentifier": "org.erhai.driver.ARMPlatformStandIn",
+      "IOClass": "AppleOLYHAL",
+      "IOMatchCategory": "AppleOLYHAL",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "vendor-id": "Qualcomm"
     },
     "AppleKeyStore": {
       "CFBundleIdentifier": "org.erhai.driver.ARMPlatformStandIn",

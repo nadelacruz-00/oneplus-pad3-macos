@@ -1,6 +1,5 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../../Sm8750Dpu -I../../Sm8750UsbHost -I../../Sm8750Dwc3 -I"${dp_stress_tables:=$(mktemp -d)}$(python3 ../../../tooling/dp/dp-phy-tables.py header ../../../data/dp "${dp_stress_tables:?}/DpQmpTables.h")" dp_edid_aux_stress_host.cpp -o /tmp/dp_edid_aux_stress_host && /tmp/dp_edid_aux_stress_host ; dp_stress_rc=$?; rm -f "${dp_stress_tables:?}/DpQmpTables.h"; rmdir "$dp_stress_tables"; exit "$dp_stress_rc"
 #include "DpHandoffModel.h"
 #include "DpQmpPhy.h"
 
@@ -125,13 +124,6 @@ void testEdidFraming()
 
 void testCtaFraming()
 {
-  for (size_t length = 1; length < kHd60.size(); ++length) {
-    const size_t start = kChecksum - length;
-    Block cta{2, 3, uint8_t(start)};
-    std::copy_n(kHd60.begin(), length, cta.begin() + start);
-    expectInvalid(makeEdid(kHd60, {cta}), EdidStatus::BadExtension);
-  }
-
   for (uint8_t length = 0; length < 31; ++length) {
     Block cta{2, 3, uint8_t(5 + length), 0, uint8_t(0x40 | (length + 1))};
     std::fill_n(cta.begin() + 5, length, 16);
@@ -169,17 +161,14 @@ void testAdmission()
       EdidInfo info;
       CHECK(parseEdid(bytes.data(), bytes.size(), info) == EdidStatus::Ok);
       CHECK(info.tile.columns == columns && info.tile.rows == 1 && info.modeCount == 8);
-      CHECK((preferredFittingMode(info, fullLink) != nullptr) == (columns == 1));
       CHECK((buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count != 0) == (columns == 1));
     }
   }
 
-  // HBR2 payload and the two framing symbols per TU give different ceilings.
   for (unsigned lanes : {1u, 2u, 4u}) {
     const DpLink link{kDpHbr2Khz, lanes};
-    const uint32_t payloadCeiling = 180000 * lanes, tuCeiling = 174375 * lanes;
-    for (uint32_t clock : {tuCeiling - 1, tuCeiling, tuCeiling + 1, payloadCeiling - 1,
-                           payloadCeiling, payloadCeiling + 1}) {
+    const uint32_t payloadCeiling = 180000 * lanes;
+    for (uint32_t clock : {payloadCeiling - 1, payloadCeiling, payloadCeiling + 1}) {
       Block did = displayId();
       setDisplayIdClock(did, clock);
       const auto bytes = makeEdid(kUhd60, {did});
@@ -187,13 +176,9 @@ void testAdmission()
       CHECK(parseEdid(bytes.data(), bytes.size(), info) == EdidStatus::Ok && info.modeCount == 2);
       const DpTiming &timing = info.modes[1].timing;
       CHECK(timing.pixelKhz == clock && edidModeFits(timing, link) == (clock <= payloadCeiling));
-      DpMsaTu msa;
-      CHECK(computeDpMsaTu(timing, link, msa) == (clock <= tuCeiling));
-      if (clock == tuCeiling)
-        CHECK(msa.validSymbols == 62 && msa.validSymbolsFloor == 62 && msa.validSymbolsNumerator == 0);
       if (lanes < 4) {
         const auto modes = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
-        CHECK(modes.count == (clock <= tuCeiling ? 1u : 0u));
+        CHECK(modes.count == (clock <= payloadCeiling ? 1u : 0u));
         if (modes.count) CHECK(modes.modes[0].pixelHz == clock * 1000u);
       }
     }
@@ -205,17 +190,24 @@ void testAdmission()
   CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
   ++info.modes[0].timing.pixelKhz;
   CHECK(dpStreamFits(info.modes[0].timing, fullLink));
-  CHECK(!buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count);
-  CHECK(!buildDpExternalModes(info, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb8).count);
+  CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
+  constexpr DpLink hbr3{kDpHbr3Khz, 4};
+  CHECK(buildDpExternalModes(info, hbr3, DpPixelFormat::Rgb8).count == 1);
+
+  for (uint32_t clock : {kDpMaxPixelKhz, kDpMaxPixelKhz + 1}) {
+    info.modes[0].timing.pixelKhz = clock;
+    CHECK(dpStreamFits(info.modes[0].timing, hbr3));
+    CHECK(buildDpExternalModes(info, hbr3, DpPixelFormat::Rgb8).count == (clock == kDpMaxPixelKhz));
+  }
 }
 
 enum class Training { Connect, Fallback, Oscillate };
 enum class FaultAt { None, Caps, PatternWrite, StatusRead, PatternStop };
 
-constexpr std::array<DpLink, 9> kFallback{{
-    {kDpHbr2Khz, 4}, {kDpHbrKhz, 4}, {kDpRbrKhz, 4},
-    {kDpHbr2Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
-    {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
+constexpr std::array<DpLink, 12> kFallback{{
+    {kDpHbr3Khz, 4}, {kDpHbr2Khz, 4}, {kDpHbrKhz, 4}, {kDpRbrKhz, 4},
+    {kDpHbr3Khz, 2}, {kDpHbr2Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
+    {kDpHbr3Khz, 1}, {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
 }};
 
 struct TrainingAttempt {
@@ -232,11 +224,10 @@ struct StressSink {
   FaultAt faultAt = FaultAt::None;
   Aux fault = Aux::Ack;
   std::span<const uint8_t> edid;
-  std::span<const Aux> burst;
-  std::optional<size_t> burstOffset; // absent means repeat the burst at each chunk
-  size_t edidOffset = 0, burstReplies = 0;
+  std::optional<size_t> edidFaultAt;
+  size_t edidOffset = 0;
   uint32_t expectedPixelHz = 148500000;
-  unsigned edidReads = 0, retryDelays = 0, probeReads = 0, nativeCalls = 0, statusDelays = 0;
+  unsigned edidReads = 0, probeReads = 0, nativeCalls = 0, statusDelays = 0;
   unsigned starts = 0, teardowns = 0;
   bool streaming = false;
   Pattern pattern = Pattern::Disabled;
@@ -244,17 +235,13 @@ struct StressSink {
 
   Aux readEdid(size_t offset, uint8_t *bytes, size_t size)
   {
-    CHECK(++edidReads <= 128);
+    CHECK(++edidReads <= 32);
     CHECK(probeReads == 1 && attempts.empty() && size == 16 && offset == edidOffset);
     CHECK(offset + size <= edid.size());
-    const Aux reply = !burstOffset || offset == *burstOffset ? burstAtOffset() : Aux::Ack;
-    if (reply == Aux::Ack || reply == Aux::ShortTransfer)
-      std::copy_n(edid.data() + offset, reply == Aux::Ack ? size : size - 1, bytes);
-    if (reply == Aux::Ack) {
-      edidOffset += size;
-      chunkReplies = 0;
-    }
-    return reply;
+    if (offset == edidFaultAt) return fault;
+    std::copy_n(edid.data() + offset, size, bytes);
+    edidOffset += size;
+    return Aux::Ack;
   }
 
   Aux auxRead(uint32_t address, uint8_t *bytes, size_t size)
@@ -320,8 +307,9 @@ struct StressSink {
     }
   }
 
-  bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned preemphasis)
+  bool setPhy(uint32_t rate, unsigned lanes, bool enhanced, unsigned swing, unsigned preemphasis)
   {
+    CHECK(enhanced);
     CHECK(probeReads == 1 && edidOffset == edid.size());
     if (pattern == Pattern::Disabled) {
       CHECK(attempts.size() < kFallback.size() && !swing && !preemphasis);
@@ -335,7 +323,7 @@ struct StressSink {
     attempt.drive = {swing, preemphasis};
     DpQmpPhySettings settings;
     CHECK(lookupDpQmpPhy(rate, attempt.drive, settings));
-    const bool high = rate == kDpHbr2Khz;
+    const bool high = rate == kDpHbr2Khz || rate == kDpHbr3Khz;
     const auto &swingTable = high ? sm8750_dp_qmp_swing_hbr3_hbr2 : sm8750_dp_qmp_swing_hbr_rbr;
     const auto &preTable = high ? sm8750_dp_qmp_pre_emphasis_hbr3_hbr2 : sm8750_dp_qmp_pre_emphasis_hbr_rbr;
     CHECK(settings.rate->link_clk_hz == rate * 1000u);
@@ -348,12 +336,9 @@ struct StressSink {
   void delayUs(unsigned us)
   {
     switch (pattern) {
-      case Pattern::Disabled:
-        CHECK(us == 400 && ++retryDelays <= 96);
-        break;
       case Pattern::Tps1:
       case Pattern::Tps2:
-        CHECK(us == (pattern == Pattern::Tps1 ? 100u : 400u) && ++statusDelays <= 198);
+        CHECK(us == (pattern == Pattern::Tps1 ? 100u : 400u) && ++statusDelays <= 16 * kFallback.size());
         break;
       default:
         CHECK(false);
@@ -369,6 +354,8 @@ struct StressSink {
     return true;
   }
 
+  bool wanted() { return true; }
+
   void teardown()
   {
     CHECK(++teardowns == 1 && pattern == Pattern::Disabled);
@@ -376,16 +363,6 @@ struct StressSink {
   }
 
  private:
-  size_t chunkReplies = 0;
-
-  Aux burstAtOffset()
-  {
-    if (burst.empty()) return Aux::Ack;
-    CHECK(chunkReplies < burst.size());
-    ++burstReplies;
-    return burst[chunkReplies++];
-  }
-
   template <size_t N>
   Aux readReply(FaultAt at, const std::array<uint8_t, N> &reply, uint8_t *bytes) const
   {
@@ -396,39 +373,24 @@ struct StressSink {
   }
 };
 
-void testEdidRetries()
+// Retries are the transfer's (DpSource): what comes back here is final.
+void testEdidErrors()
 {
   const auto edid = fourBlockEdid(true);
   const size_t chunks = edid.size() / 16;
-  unsigned cases = 0;
   for (size_t chunk = 0; chunk < chunks; ++chunk) {
-    for (Aux terminal : {Aux::Ack, Aux::Nack, Aux::ShortTransfer, Aux::Defer, Aux::Timeout}) {
-      for (unsigned prefix : {0u, 1u, 3u}) {
-        if ((terminal == Aux::Defer || terminal == Aux::Timeout) && prefix != 3) continue;
-        std::array<Aux, 4> script{Aux::Defer, Aux::Timeout, Aux::Defer, Aux::Ack};
-        if (chunk % 2) script = {Aux::Timeout, Aux::Defer, Aux::Timeout, Aux::Ack};
-        script[prefix] = terminal;
-        StressSink sink;
-        sink.edid = edid;
-        sink.burstOffset = chunk * 16;
-        sink.burst = script;
-        DpHotplug port;
-        const bool success = terminal == Aux::Ack;
-        const auto expected = success ? Hotplug::Active : Hotplug::EdidAuxError;
-        CHECK(port.hpd(sink, true, false, 4) == expected);
-        CHECK(sink.burstReplies == prefix + 1 && sink.retryDelays == prefix);
-        CHECK(sink.edidReads == (success ? chunks + prefix : chunk + prefix + 1));
-        CHECK(sink.edidOffset == (success ? edid.size() : *sink.burstOffset));
-        CHECK(sink.streaming == success && sink.starts == unsigned(success));
-        CHECK(sink.attempts.size() == unsigned(success) && sink.teardowns == unsigned(!success));
-        CHECK((port.modes().count > 0) == success);
-        CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
-        CHECK(!sink.streaming && sink.teardowns == 1 && !port.link().lanes && !port.modes().count);
-        ++cases;
-      }
+    for (Aux reply : {Aux::Nack, Aux::ShortTransfer, Aux::Defer, Aux::Timeout, Aux::IoError}) {
+      StressSink sink;
+      sink.edid = edid;
+      sink.edidFaultAt = chunk * 16;
+      sink.fault = reply;
+      DpHotplug port;
+      CHECK(port.hpd(sink, true, false, 4) == Hotplug::EdidAuxError);
+      CHECK(sink.edidReads == chunk + 1 && sink.edidOffset == chunk * 16);
+      CHECK(!sink.streaming && !sink.starts && sink.attempts.empty() && sink.teardowns == 1 && !port.modes().count);
+      CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 1 && !port.link().lanes);
     }
   }
-  CHECK(cases == 352);
 }
 
 void testNativeAuxErrors()
@@ -440,12 +402,12 @@ void testNativeAuxErrors()
       sink.fault = reply;
       const auto result = trainDpLink(sink, 4);
       CHECK(result.status == DpTrainStatus::AuxError && result.auxStatus == reply);
-      CHECK(sink.pattern == Pattern::Disabled && sink.probeReads == 1 && !sink.retryDelays);
+      CHECK(sink.pattern == Pattern::Disabled && sink.probeReads == 1);
       const bool probed = stage != FaultAt::Caps;
       CHECK(sink.attempts.size() == unsigned(probed) && result.attempts == unsigned(probed));
       if (probed) {
         const auto &attempt = sink.attempts.front();
-        CHECK(attempt.stops == 1 && attempt.link.rateKhz == kDpHbr2Khz && attempt.link.lanes == 4);
+        CHECK(attempt.stops == 1 && attempt.link.rateKhz == kDpHbr3Khz && attempt.link.lanes == 4);
         CHECK(attempt.crPolls == unsigned(stage != FaultAt::PatternWrite));
         CHECK(attempt.eqPolls == unsigned(stage == FaultAt::PatternStop));
       }
@@ -466,26 +428,23 @@ void checkFallback(const StressSink &sink)
 
 void testFallbackAndQmp()
 {
-  // Every EDID chunk reaches the last permitted attempt before the EQ fallback matrix runs.
   const auto edid = fourBlockEdid(true, kVga60);
-  constexpr std::array burst{Aux::Defer, Aux::Timeout, Aux::Defer, Aux::Ack};
   for (unsigned swing = 0; swing <= 3; ++swing) {
     for (unsigned preemphasis = 0; preemphasis <= 3 - swing; ++preemphasis) {
       StressSink sink(Training::Fallback);
       sink.request = {swing, preemphasis};
       sink.edid = edid;
-      sink.burst = burst;
       sink.expectedPixelHz = 25170000;
       DpHotplug port;
       CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
       CHECK(port.link().rateKhz == kDpRbrKhz && port.link().lanes == 1 && port.modes().count == 1);
-      CHECK(sink.edidReads == 128 && sink.burstReplies == 128 && sink.retryDelays == 96 && sink.edidOffset == edid.size());
+      CHECK(sink.edidReads == 32 && sink.edidOffset == edid.size());
       checkFallback(sink);
       for (const auto &attempt : sink.attempts) {
         CHECK(attempt.crPolls == 1 && attempt.eqPolls == 6 && attempt.drive == sink.request);
         CHECK(attempt.driveChanges == unsigned(swing || preemphasis));
       }
-      CHECK(sink.statusDelays == 63);
+      CHECK(sink.statusDelays == (1 + 6) * kFallback.size());
       CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 1 && !sink.streaming);
     }
   }
@@ -497,88 +456,73 @@ void testFallbackAndQmp()
   checkFallback(oscillating);
   for (const auto &attempt : oscillating.attempts)
     CHECK(attempt.crPolls == 16 && !attempt.eqPolls && attempt.driveChanges == 15);
-  CHECK(oscillating.statusDelays == 144);
+  CHECK(oscillating.statusDelays == 16 * kFallback.size());
 }
 
 void testHpdStorm()
 {
   constexpr unsigned cycles = 256;
-  Handoff h;
-  CHECK(h.panel.submit(100) && h.panel.present(h.panel.begin()));
-  CHECK(h.panel.submit(101) && h.panel.submit(102) && h.panel.submit(103));
-  const auto panel = h.panel.framebuffer;
-  const Framebuffer framebuffer = *panel;
-  const Flip panelFlip = h.panel.begin();
-  const auto panelQueue = h.panel.queued;
-  const auto panelCompletions = h.panel.completed;
-  const auto checkPanel = [&] {
-    CHECK(h.panel.framebuffer == panel && panel->generation == framebuffer.generation);
-    CHECK(panel->width == framebuffer.width && panel->height == framebuffer.height && panel->lastSwap == framebuffer.lastSwap);
-    CHECK(h.panel.pending == panelFlip && h.panel.queued == panelQueue && h.panel.completed == panelCompletions);
-    CHECK((h.claims.ctl & kPanelPath.ctl) == kPanelPath.ctl && (h.claims.intf & kPanelPath.intf) == kPanelPath.intf);
-    CHECK(h.claims.dsc == kPanelPath.dsc);
-  };
-  std::optional<Flip> stale;
+  Rig r;
   for (unsigned i = 0; i < cycles; ++i) {
     const uint8_t pin = i % 2 ? 4 : 3;
-    h.sinkEdid = i % 2 ? fourBlockEdid(i % 4 == 1) : makeEdid(kHd60);
-    const unsigned probes = h.probes, attempts = h.phyAttempts, starts = h.streamStarts, irqs = h.irqReads;
-    const unsigned trainingReads = h.trainingReads;
+    r.m.edid = i % 2 ? fourBlockEdid(i % 4 == 1) : makeEdid(kHd60);
+    const unsigned transfers = r.m.transfers, plls = r.m.plls;
 
-    for (unsigned pulse = 0; pulse < 3; ++pulse) {
-      h.signal(true, true, pin);
-      h.advance(Handoff::kDebounceMs - 1);
-      h.signal(false, true, pin);
-      h.run();
-      parked(h);
+    for (unsigned pulse = 0; pulse < 3; ++pulse) {   // over before the thread looks
+      r.port(true, true, pin);
+      r.port(false, true, pin);
+      CHECK(r.run().empty());
+      r.m.off();
     }
-    CHECK(h.probes == probes && h.teardowns == 2 * i);
-    checkPanel();
+    CHECK(r.m.transfers == transfers);
+    CHECK(r.m.plls == plls);
 
-    h.maxTrainedLanes = 4;
-    h.maxTrainedRate = kDpHbr2Khz;
-    h.unplugDuring = i % 2 ? Pattern::Tps2 : Pattern::Tps1;
-    plug(h, pin);
-    parked(h);
-    CHECK(h.probes == probes + 1 && h.phyAttempts == attempts + 1 && h.streamStarts == starts);
-    CHECK(h.trainingReads == trainingReads + i % 2 && h.blockedAux == 2 * (i + 1));
-    CHECK(h.teardowns == 2 * i + 1 && h.notices.size() == 2 * i);
-    checkPanel();
+    r.m.goodLanes = 4;
+    r.m.goodRate = kDpHbr3Khz;
+    r.m.pullAt = i % 2 ? 2 : 1;
+    r.port(true, false, pin);
+    r.m.log.clear();
+    r.pass();
+    CHECK(r.m.stale);
+    CHECK(!r.m.pullAt);
+    CHECK(r.m.plls == plls + 1);
+    CHECK((r.m.log == Log{"hold", "power", "power off", "release"}));
+    CHECK(r.out.status() == Hotplug::Disconnected);
+    CHECK(!r.m.announced);
+    r.m.off();
+    r.port(false, false, pin);
+    CHECK(r.run().empty());
 
     // The following high level trains afresh, falling back to two HBR lanes.
-    h.maxTrainedLanes = 2;
-    h.maxTrainedRate = kDpHbrKhz;
-    plug(h, pin);
-    active(h, kDpHbrKhz, 2, 1920, 1080, 148500000);
-    CHECK(h.probes == probes + 2 && h.phyAttempts == attempts + (pin == 3 ? 6u : 3u));
-    CHECK(h.streamStarts == starts + 1 && h.notices.size() == 2 * i + 1);
-    CHECK(h.external.submit(1) && h.vblank(h.external.begin()));
-    CHECK(h.external.submit(2) && h.external.submit(3));
-    const Flip pending = h.external.begin();
-    CHECK(!stale || (pending.generation != stale->generation && !h.vblank(*stale)));
-    CHECK(h.external.framebuffer->lastSwap == 1 && h.external.pending == pending);
-    checkPanel();
+    r.m.goodLanes = 2;
+    r.m.goodRate = kDpHbrKhz;
+    r.port(true, false, pin);
+    CHECK((r.run() == Log{"hold", "power", "start 1920", "plugged"}));
+    CHECK(r.out.status() == Hotplug::Active);
+    CHECK(r.out.link().rateKhz == kDpHbrKhz);
+    CHECK(r.out.link().lanes == 2);
+    CHECK(r.m.plls == plls + 1 + (pin == 3 ? 7u : 3u));
+    CHECK(r.m.scanned.pixelKhz == 148500);
+    CHECK(r.m.shown.modes[r.m.shown.current].timing == r.m.scanned);
+    CHECK(r.link(kLinkActiveHorVer) == (1080u << 16 | 1920));
+    if (pin == 3) CHECK(r.m.shown.count == 1);
+    for (size_t mode = 0; mode < r.m.shown.count; ++mode) CHECK(r.m.shown.modes[mode].timing.pixelKhz <= 180000);
+    CHECK(r.usb3() == (pin == 4));
 
-    for (unsigned irq = 0; irq < 16; ++irq) h.signal(true, true, pin);
-    h.run();
-    CHECK(h.irqReads == irqs + 1 && h.external.pending == pending);
-    for (unsigned irq = 0; irq < 16; ++irq) h.signal(true, true, pin);
-    const std::weak_ptr<Framebuffer> retired = h.external.framebuffer;
-    h.signal(false, true, pin);
-    CHECK(!h.vblank(pending)); // low HPD gates a late completion before the work loop runs
-    h.run();
-    parked(h);
-    CHECK(h.irqReads == irqs + 1 && h.teardowns == 2 * (i + 1));
-    CHECK(retired.expired() && !h.vblank(pending) && !h.external.submit(4));
-    CHECK(h.notices.size() == 2 * (i + 1) && h.registrations == i + 1);
-    CHECK((h.notices.back() == Notice{pending.generation, false, kPanelPath, false, false, false, 0}));
-    const auto &completed = h.external.completed;
-    CHECK(completed.size() == 3 * (i + 1));
-    CHECK((completed[3 * i] == Completion{{pending.generation, 1}, true}));
-    CHECK((completed[3 * i + 1] == Completion{pending, false}));
-    CHECK((completed.back() == Completion{{pending.generation, 3}, false}));
-    checkPanel();
-    stale = pending;
+    const unsigned streaming = r.m.transfers;
+    for (unsigned irq = 0; irq < 16; ++irq) r.port(true, true, pin);
+    CHECK(r.run().empty());
+    CHECK(r.m.transfers == streaming + 1);
+    for (unsigned irq = 0; irq < 16; ++irq) r.port(true, true, pin);
+    r.port(false, true, pin);
+    CHECK(r.run() == kDown);
+    CHECK(r.m.transfers == streaming + 1);
+    CHECK(r.out.status() == Hotplug::Disconnected);
+    CHECK(!r.out.link().lanes);
+    CHECK(!r.m.announced);
+    r.m.off();
+    r.port(false, true, pin);
+    CHECK(r.run().empty());
   }
 }
 
@@ -589,9 +533,9 @@ int main()
   testEdidFraming();
   testCtaFraming();
   testAdmission();
-  testEdidRetries();
+  testEdidErrors();
   testNativeAuxErrors();
   testFallbackAndQmp();
   testHpdStorm();
-  std::puts("Sm8750Dp EDID/AUX stress: passed (352 EDID retry scripts, 20 native AUX faults, 30 QMP settings, 256 HPD cycles)");
+  std::puts("Sm8750Dp EDID/AUX stress: passed (160 EDID faults, 20 native AUX faults, 40 QMP settings, 256 HPD cycles)");
 }

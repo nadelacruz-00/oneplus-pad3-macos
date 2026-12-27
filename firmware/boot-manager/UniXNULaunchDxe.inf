@@ -36,6 +36,7 @@
   gSiliciumEntryArgHobGuid
 
 [Protocols]
+  gEfiBlockIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid
   gEfiPartitionInfoProtocolGuid
 

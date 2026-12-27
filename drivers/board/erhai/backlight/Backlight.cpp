@@ -8,14 +8,13 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSBoolean.h>
-#include <libkern/c++/OSData.h>
-#include <libkern/c++/OSDictionary.h>
-#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include "Sm8750BacklightProperties.h"
 #include "Sm8750BitI2c.h"
+#include "Sm8750BoardServices.h"
 #include "BacklightLogic.h"
 #include "ErhaiBacklightBoard.h"
 
@@ -148,43 +147,6 @@ unsigned nearest(uint32_t value, bool byCode) {
     }
     return value - at(first) <= at(last) - value ? first : last;
 }
-uint32_t milli(uint32_t fixed) { return (uint64_t(fixed) * 1000 + 32768) >> 16; }
-
-class NativeProperties {
- public:
-  explicit NativeProperties(IOService &service) : service_(service), fields_(OSDictionary::withCapacity(6)) {}
-  ~NativeProperties() { OSSafeReleaseNULL(fields_); }
-
-  bool range(const char *key, uint32_t min, uint32_t max, uint32_t value)
-  {
-    OSDictionary *range = OSDictionary::withCapacity(3);
-    const bool ok = fields_ && range && put(range, "min", min) && put(range, "max", max)
-        && put(range, "value", value) && fields_->setObject(key, range);
-    OSSafeReleaseNULL(range);
-    return ok;
-  }
-  bool number(const char *key, uint32_t value) { return put(fields_, key, value); }
-  bool scalar(const char *key, uint32_t value) { return service_.setProperty(key, uint64_t(value), 32); }
-  bool data(const char *key, const void *bytes, unsigned size)
-  {
-    OSData *data = OSData::withBytes(bytes, size);
-    const bool ok = data && service_.setProperty(key, data);
-    OSSafeReleaseNULL(data);
-    return ok;
-  }
-  bool commit(const char *key) { return fields_ && service_.setProperty(key, fields_); }
-
- private:
-  static bool put(OSDictionary *dict, const char *key, uint32_t value)
-  {
-    OSNumber *number = OSNumber::withNumber(uint64_t(value), 32);
-    const bool ok = dict && number && dict->setObject(key, number);
-    OSSafeReleaseNULL(number);
-    return ok;
-  }
-  IOService &service_;
-  OSDictionary *fields_;
-};
 
 }  // namespace
 
@@ -217,26 +179,10 @@ public:
 OSDefineMetaClassAndStructors(ErhaiBacklight, IOService)
 
 bool ErhaiBacklight::publish(unsigned code, bool calibration) {
-    const uint32_t lo = kPanel[kMinLevel].nits, hi = kPanel[kLastLevel].nits;
-    const uint32_t nits = code ? kPanel[nearest(code, true)].nits : 0;
-    NativeProperties params(*this);
-    if (!params.range("brightness", kPanel[kMinLevel].code, kPanel[kLastLevel].code, code) ||
-        !params.range("BrightnessMilliNits", milli(lo), milli(hi), milli(nits)) ||
-        !params.commit("IODisplayParameters")) return false;
-    if (!calibration) return true;
-    const uint32_t table[] = {lo, kPanel[(kMinLevel + kLastLevel) / 2].nits, hi};
-    NativeProperties props(*this);
-    // No force-brightness-control, as on the Apple silicon backlight nodes: brightness arrives with the
-    // swap (ErhaiBacklightNits), and WindowServer's sandbox allows brightness-nits only on AppleARMBacklight.
-    return props.number("lMinProduct", table[0]) && props.number("lMidProduct", table[1]) &&
-        props.number("lMaxProduct", table[2]) && props.number("lMinPanel", table[0]) &&
-        props.number("lMidPanel", table[1]) && props.number("lMaxPanel", table[2]) &&
-        props.commit("backlight-calibration-parameters") &&
-        props.data("backlight-marketing-table", table, sizeof(table)) &&
-        props.data("LmaxProduct", &table[2], sizeof(table[2])) &&
-        props.scalar("LminProduct", (table[0] + 32768) >> 16) &&
-        props.scalar("LmidProduct", (table[1] + 32768) >> 16) &&
-        setProperty("backlight-control", true);
+    const sm8750backlight::Range range{{kPanel[kMinLevel].code, kPanel[kLastLevel].code},
+        {kPanel[kMinLevel].nits, kPanel[(kMinLevel + kLastLevel) / 2].nits, kPanel[kLastLevel].nits}};
+    return sm8750backlight::publish(*this, range, code, code ? kPanel[nearest(code, true)].nits : 0) &&
+        (!calibration || sm8750backlight::publishCalibration(*this, range));
 }
 
 bool ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq) {
@@ -322,8 +268,7 @@ IOReturn ErhaiBacklight::request(bool powerRequest, int64_t value, bool sync) {
     unsigned code = 0;
     bool powerOn = false;
     if (powerRequest) powerOn = value != 0;
-    else if (value > 0) code = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
-    else if (value == 0) code = 0;
+    else if (value >= 0) code = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
     else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
     const bool needsSync = policy.updateRequest(powerRequest, code, powerOn, sync);
     if (needsSync && !sync) IOLockWakeup(stateLock, &policy, true);
@@ -414,6 +359,7 @@ bool ErhaiBacklight::start(IOService *provider) {
     if (auto *plat = IOService::getPlatform()) plat->PMRegisterDevice(provider, this);
     if (registerPowerDriver(this, states, 2) == kIOReturnSuccess) changePowerStateTo(1);
 
+    setName(SM8750_BACKLIGHT_SERVICE);
     registerService();
     IOLog("ErhaiBacklight: paired KTZ8868 ready, inherited code %u, display power %u\n",
           policy.target, unsigned(policy.displayPower));

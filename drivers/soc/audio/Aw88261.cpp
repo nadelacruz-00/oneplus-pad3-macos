@@ -8,11 +8,11 @@
 #include "AwRegisters.h"
 #include "AwSysst.h"
 #include "AwProfile.h"
-#include "BitI2c.h"
+#include "Sm8750BitI2c.h"
 namespace erhai {
 namespace {
 struct Pin { Mmio reg; uint32_t ctl, io; };
-struct Bus { Pin sda,scl; sm8750audio::BitI2c io; };
+struct Bus { Pin sda,scl; sm8750i2c::BitI2c io; };
 Bus buses[2];
 Pin tdm[4];
 bool force[6];
@@ -74,13 +74,13 @@ void finishBurst() {
 bool read(unsigned n, unsigned reg, unsigned &value) {
     ensureMuxed();
     uint8_t cmd=reg, bytes[2]={};
-    if(buses[n/3].io.writeRead(0x34+n%3,&cmd,1,bytes,2)!=sm8750audio::I2c::ok) return false;
+    if(buses[n/3].io.writeRead(0x34+n%3,&cmd,1,bytes,2)!=sm8750i2c::I2c::ok) return false;
     value=(unsigned(bytes[0])<<8)|bytes[1]; return true;
 }
 bool write(unsigned n,unsigned reg,unsigned value) {
     ensureMuxed();
     uint8_t bytes[3]={uint8_t(reg),uint8_t(value>>8),uint8_t(value)};
-    return buses[n/3].io.write(0x34+n%3,bytes,3)==sm8750audio::I2c::ok;
+    return buses[n/3].io.write(0x34+n%3,bytes,3)==sm8750i2c::I2c::ok;
 }
 bool update(unsigned n,unsigned reg,unsigned keep,unsigned value) {
     unsigned cur=0;

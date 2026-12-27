@@ -8,12 +8,12 @@
 //
 // Who votes what (2026-11-12): Sm8750Video (V1-V3: MXC svs, MMCX low_svs, MM1 on while the core is powered) and Sm8750Camera (levels
 // 2-3: MXC low_svs for CAMCC, MMCX no need of its own (the boot display's vote covers CAMCC's low_svs) but its floor declared, MM1 on
-// for the camera NoC's qnm_camnoc_hf while a level 3 stream runs). The display has no
-// driver that votes (the boot framebuffer: ABL left MMCX at NOM_L1, and nothing natively lowers it): its need is the MMCX floor every
+// for the camera NoC's qnm_camnoc_hf while a level 3 stream runs). The boot
+// framebuffer's need (ABL left MMCX at NOM_L1) is the MMCX floor every
 // client declares (Sm8750Video's sm8750-video-mmcx-floor, Sm8750Camera's sm8750-camera-mmcx-floor, both 0x140 by default); the floor word
 // keeps the highest floor any client declared, so no client's vote ever goes below another's floor. Sm8750Gpu votes CX, MX, the DDR
-// BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three: it only defines the words. A client slot is reserved for the display
-// and one for the GPU, for when either votes one of these resources.
+// BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three: it only defines the words. Sm8750Dpu (its cold path) and Sm8750Dp
+// (the DisplayPort controller, while it runs) need MMCX.
 //
 // The words (defined by Sm8750Gpu in board/Sm8750Gpu.cpp next to sm8750_scm_owner and the WCN rails' words, for the same reason:
 // Sm8750Gpu links before every user, whose descriptors name org.erhai.driver.Sm8750Gpu as a library, so the KC resolves every import
@@ -55,8 +55,8 @@ enum {
     SM8750_MM_ALL = (1u << SM8750_MM_RESOURCES) - 1,
     SM8750_MM_VIDEO = 0,                       // clients
     SM8750_MM_CAMERA = 1,
-    SM8750_MM_DISPLAY = 2,                     // reserved
-    SM8750_MM_GPU = 3,                         // reserved
+    SM8750_MM_DISPLAY = 2,
+    SM8750_MM_DP = 3,
     SM8750_MM_CLIENTS = 4,
     SM8750_MM_WORDS = 32,
 };

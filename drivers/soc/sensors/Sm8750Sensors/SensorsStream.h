@@ -3,9 +3,10 @@
 /* Level 4 of Sm8750Sensors (docs/drivers/sensors.md section 5c): the two streams macOS's consumers need, each on a QMI client of its own
  * (its own QRTR port: libssc and Android's sensors HAL keep one client per sensor) of the hub's sensor client service 400:
  *
- *   light  the default "ambient_light" sensor on change (request 514, no payload; 513 at its lowest advertised rate if its attributes
+ *   light  the board's light sensor on change (request 514, no payload; 513 at its lowest advertised rate if its attributes
  *          say it is a streaming sensor), wanted while a native HID consumer has the ALS service open, the display is on and any cover
- *          lid is open. Each sample (event 1025, data[0] = calibrated float lux) is rounded to integer lux via sfx_lux(bits, 1000).
+ *          lid is open. Each sample (event 1025) carries calibrated lux as a float, rounded to integer lux via sfx_lux(bits, 1000):
+ *          "ambient_light" in data[0]; "rgb" in data[9], with the colour temperature the hub computed in data[0].
  *   accel  the default "accel" sensor streaming at 10 Hz (request 513 {sample_rate}), wanted while the rotation agent reads the edge,
  *          the display is on and the keyboard cover is detached. Each sample (event 1025, data[0..2] = m/s^2) goes through
  *          ps_accel_sample (SensorsFixed's axis map, SensorsOrient's state machine) into the output edge (ps_edge_of).
@@ -21,9 +22,7 @@
  *
  * Teardown: a condition that goes away (display, lid, cover, consumer) disables the stream; a system sleep (ss_sleep) disables both
  * and, for a stream that is not off within the glue's wait, ss_force_off closes its port (the hub forgets a client whose port is gone:
- * QRTR DEL_CLIENT); the guard's strike (ss_off) sends nothing more: the outputs go to rest (the edge "none", the light's consumer told
- * to leave automatic mode once), every later packet is ignored, and the ports that carried a stream are closed when the glue says the
- * DSP may still be told (ss_close_all). Portable C, single threaded (the driver's own thread), integer only, no allocation, no C
+ * QRTR DEL_CLIENT). Portable C, single threaded (the driver's own thread), integer only, no allocation, no C
  * library; host-tested against a simulated hub (tests/streams.c). */
 #ifndef SENSORS_STREAM_H
 #define SENSORS_STREAM_H
@@ -37,17 +36,25 @@ extern "C" {
 #endif
 
 enum {SS_LIGHT = 0, SS_ACCEL = 1, SS_STREAMS = 2};
-enum {SS_OUT_LUX = 1, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
+enum {SS_OUT_LUX = 1, SS_OUT_COLOUR = 2, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
 #define SS_ACCEL_HZ 10u                  /* the rotation's rate (sensors.md 5a.5): the lowest that still turns within a second */
 #define SS_LOG_BURST 8u
 #define SS_LOG_REFILL_MS 30000u
 
+/* The "rgb" sensor's data (stock sensors.qsh.so, oplus_rgb::handle_oplus_rgb_event, which refuses fewer than ten). */
+enum {SS_RGB_KELVIN = 0, SS_RGB_LUX = 9, SS_RGB_COUNT = 10};
+
 typedef struct {
+    uint32_t lux, kelvin;                /* float bits; kelvin 0: the sensor does not tell the colour */
+} SsReading;
+
+typedef struct {
+    SsReading light;                     /* what lux was rounded from, and its colour temperature */
     uint32_t lux;                        /* sm8750-sensors-lux: the front light sensor's last reading, integer lux */
     int edge;                            /* sm8750-sensors-edge: PS_EDGE_* (ps_edge_name), PS_EDGE_NONE while the stream is off */
     uint64_t seq;                        /* sm8750-sensors-seq: moves with every change of the outputs */
     unsigned changed;                    /* SS_OUT_*: what moved in this publication */
-    int light_valid, light_fault;         /* lux belongs to this live session; fault: the sensors are turned off for the boot */
+    int light_valid;                     /* lux belongs to this live session */
     uint32_t light_session;
 } SsOutputs;
 
@@ -72,6 +79,7 @@ typedef struct {
     uint32_t accel_batch_ms;             /* 0: no batching (as libssc); else the hub may hold samples this long */
     SfxAxes axes;                        /* PS_ACCEL_AXES (sm8750-sensors-axes) */
     PasConfig stream;                    /* AutoStream's defaults */
+    int light_rgb;                       /* PS_LIGHT_RGB: the light sensor is "rgb" */
 } SsConfig;
 void ss_defaults(SsConfig *c);
 
@@ -91,7 +99,7 @@ typedef struct {
 } SsLog;
 
 typedef struct {
-    int open;                            /* the glue has a port for it (0 after ss_force_off / ss_close_all until ss_port_opened) */
+    int open;                            /* the glue has a port for it (0 after ss_force_off until ss_port_opened) */
     int up;                              /* the port's view of service 400 */
     uint32_t generation;
     int found;                           /* the level-3 list has its default sensor */
@@ -106,7 +114,6 @@ typedef struct {
     uint32_t rearmed_seen;               /* ... and its re-arms already logged */
     uint32_t sample_session;             /* the session whose first sample was logged */
     int last_state;                      /* the stream's state as last logged */
-    int ever_sent;                       /* a request went out on this port (its client exists at the hub) */
     const char *why;                     /* why it is not wanted (the off line's reason) */
     SsLog log;
     uint32_t requests, refused_port, responses, refused_hub, timeouts, reports, samples, unreliable, physical, errors;
@@ -117,7 +124,7 @@ typedef struct {
 
 typedef struct {
     PasStream stream;
-    uint32_t lux;
+    SsReading reading;
     uint32_t raw_bits;
     int sample_valid;
     uint32_t samples, invalid;
@@ -133,7 +140,6 @@ typedef struct {
     SsChannel ch[SS_STREAMS];
     SsConditions cond;
     int asleep;                          /* ss_sleep: a system sleep is under way */
-    int off;                             /* ss_off: the guard struck (for the rest of the boot) */
     SsOutputs out;
 } SsEngine;
 
@@ -163,7 +169,7 @@ const char *ss_accel_blocker(const SsConditions *c);
 void ss_sleep(SsEngine *e, int asleep);
 /* One QMI message the stream's port received. */
 void ss_receive(SsEngine *e, int stream, const uint8_t *data, uint32_t length);
-/* Time and the next requests: call it after every input and at least every 250 ms while ss_deadline asks. */
+/* Time and the next requests: call it after every input and when ss_deadline asks. */
 void ss_tick(SsEngine *e);
 /* When ss_tick has something to do next (absolute ms), 0 when only an input can change anything. */
 uint64_t ss_deadline(const SsEngine *e);
@@ -171,10 +177,6 @@ uint64_t ss_deadline(const SsEngine *e);
 int ss_idle(const SsEngine *e);
 /* The sleep's wait is over: each stream not idle has its port closed (the hub drops its requests) and starts afresh on a new one. */
 void ss_force_off(SsEngine *e);
-/* The guard struck: nothing more is sent, the outputs go to rest, every later packet is ignored (for the rest of the boot). */
-void ss_off(SsEngine *e);
-/* After ss_off, when the DSP may still be told: the ports that carried a request are closed (the hub forgets their streams). */
-void ss_close_all(SsEngine *e);
 /* One line about the stream for the status property. */
 void ss_status(const SsEngine *e, int stream, char *out, uint32_t size);
 const char *ss_stream_name(int stream);

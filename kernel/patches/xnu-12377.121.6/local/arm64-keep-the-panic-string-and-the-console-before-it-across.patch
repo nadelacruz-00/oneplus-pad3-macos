@@ -19,6 +19,14 @@ Both are plain stores into memory mapped at boot, so nothing can wait
 on a lock or a mapping, and a nested panic leaves the first record in
 place.
 
+The record then gets the calls that led to the panic behind the string,
+" <- 0c347ffc 0ae5f598 ...": the return addresses above the panic's
+caller, as many as fit and eight even behind a long string, by their low
+32 bits in the kernel file. The panic log would name them, but it does not reach the
+console here. The walk takes any mapped kernel stack, so a panic in an
+interrupt has them as well, and it runs once the string is stored, so a
+stack it faults on costs only them.
+
 DRAM is not refreshed well through the reset: the console ring in the
 same region came back with about a third of its 1 bits read as 0 and
 few 0 bits read as 1, too many for a plain majority of identical
@@ -36,9 +44,10 @@ and 0 bits now set, and the 1 bits in the plain and complemented record
 copies: thousands in the plain ones mean a record was written.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index 1461eec..d9243f3 100644
+index 2c438be..8514829 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
 @@ -4,6 +4,7 @@
@@ -111,7 +120,7 @@ index 1461eec..d9243f3 100644
   * piano: a deliberate panic, so what a panic leaves behind on the tablet (the reset-cause byte, the panic record, the
   * panic flow's own reset) is checked against one known to have happened. Reads 1 when the boot argument erhai-panic-test=1 armed it; writing
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 3f17969..dee7556 100644
+index 0ebf5ea..826a4a3 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -977,6 +977,7 @@ ml_read_psci_conduit(void)
@@ -122,7 +131,7 @@ index 3f17969..dee7556 100644
  #define GH_WDT_CONTROL  0x86000005ULL
  #define GH_WDT_STATUS   0x86000006ULL
  #define GH_WDT_PING     0x86000007ULL
-@@ -1406,6 +1407,172 @@ erhai_reset_cause_init(void)
+@@ -1406,6 +1407,185 @@ erhai_reset_cause_init(void)
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, erhai_reset_cause_init);
  
@@ -166,6 +175,19 @@ index 3f17969..dee7556 100644
 +	const size_t len = n < 0 ? 0 : (size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1;
 +	struct erhai_panic_record rec;
 +	erhai_panic_record_fill(&rec, (uint32_t)cpu_number(), caller, vm_kernel_slide, text, len);
++	erhai_panic_record_store(area, &rec);
++	__builtin_arm_dsb(0xf);
++	/*
++	 * The calls that led here, now that the string is safe: a damaged stack can fault. backtrace() does not walk the interrupt stack.
++	 */
++	uintptr_t pcs[40];
++	unsigned int calls = 0;
++	for (uintptr_t *fp = __builtin_frame_address(0); calls < sizeof(pcs) / sizeof(pcs[0]) && VM_KERNEL_ADDRESS(fp) &&
++	    ml_validate_nofault((vm_offset_t)fp, 2 * sizeof(*fp)); fp = (uintptr_t *)VM_KERNEL_STRIP_PTR(fp[0])) {
++		pcs[calls++] = VM_KERNEL_STRIP_PTR(fp[1]);
++	}
++	const size_t whole = erhai_panic_trace(text, len, pcs, calls, caller, vm_kernel_slide);
++	erhai_panic_record_fill(&rec, (uint32_t)cpu_number(), caller, vm_kernel_slide, text, whole);
 +	erhai_panic_record_store(area, &rec);
 +	__builtin_arm_dsb(0xf);
 +}
@@ -295,7 +317,7 @@ index 3f17969..dee7556 100644
  static int
  sm8750_set_restart_reason(uint8_t reason, const char *who)
  {
-@@ -1581,6 +1748,9 @@ sm8750_pe_halt_restart(unsigned int type)
+@@ -1581,6 +1761,9 @@ sm8750_pe_halt_restart(unsigned int type)
  	const char *name = fn == SM8750_PSCI_SYSTEM_RESET ? "SYSTEM_RESET" : "SYSTEM_OFF";
  	erhai_reset_cause_set(panic_active() ? ERHAI_RESET_PANIC : fn == SM8750_PSCI_SYSTEM_RESET ? ERHAI_RESET_RESTART :
  	    ERHAI_RESET_POWER_OFF);
@@ -307,10 +329,10 @@ index 3f17969..dee7556 100644
  	    sm8750_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
 diff --git a/osfmk/arm64/erhai_panic_record.h b/osfmk/arm64/erhai_panic_record.h
 new file mode 100644
-index 0000000..aa37c1e
+index 0000000..4d9e97a
 --- /dev/null
 +++ b/osfmk/arm64/erhai_panic_record.h
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,221 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
 + * The panic string kept across the reset (osfmk/arm64/machine_routines.c, erhai-panic-record=<physical address>): written in the
@@ -343,7 +365,7 @@ index 0000000..aa37c1e
 +	uint32_t len;                   /* bytes of text, at most ERHAI_PANIC_TEXT - 1 */
 +	uint64_t caller;                /* the panic's caller, as the panic log prints it */
 +	uint64_t slide;                 /* the kernel's slide: caller - slide is the address in the kernel file */
-+	char text[ERHAI_PANIC_TEXT];    /* "panic(cpu N caller 0x...): " is not repeated: the panic string itself */
++	char text[ERHAI_PANIC_TEXT];    /* the panic string itself, and erhai_panic_trace's addresses */
 +};
 +_Static_assert(sizeof(struct erhai_panic_record) == 256, "one record is 256 bytes");
 +
@@ -469,6 +491,39 @@ index 0000000..aa37c1e
 +	rec->crc = erhai_panic_crc32(raw + 8, sizeof(*rec) - 8);
 +}
 +
++/*
++ * TEXT (LEN bytes, in ERHAI_PANIC_TEXT) with the calls that led to the panic behind it: " <- 0c347ffc 0ae5f598 ...", each return
++ * address's low 32 bits in the kernel file, where the others are 0xfffffff0. PCS: N of them, the newest first; up to CALLER they are
++ * the panic's own and left out. A long text is cut for ERHAI_PANIC_TRACE of them. Returns the new length.
++ */
++#define ERHAI_PANIC_TRACE       8u
++static inline size_t
++erhai_panic_trace(char *text, size_t len, const uintptr_t *pcs, unsigned n, uint64_t caller, uint64_t slide)
++{
++	unsigned first = 0;
++	while (first < n && pcs[first] != caller) {
++		first++;
++	}
++	first = first < n ? first + 1 : 0;
++	const size_t arrow = 3, one = 9, count = n - first < ERHAI_PANIC_TRACE ? n - first : ERHAI_PANIC_TRACE;
++	const size_t cut = ERHAI_PANIC_TEXT - 1 - arrow - count * one;
++	if (count == 0) {
++		return len;
++	}
++	len = len < cut ? len : cut;
++	for (size_t i = 0; i < arrow; i++) {
++		text[len++] = " <-"[i];
++	}
++	for (; first < n && len + one < ERHAI_PANIC_TEXT; first++) {
++		const uint32_t pc = (uint32_t)(pcs[first] - slide);
++		text[len++] = ' ';
++		for (int shift = 28; shift >= 0; shift -= 4) {
++			text[len++] = "0123456789abcdef"[pc >> shift & 15];
++		}
++	}
++	return len;
++}
++
 +/* REC's copies into AREA: an all-zero REC is what the boot leaves, which reads as no record. */
 +static inline void
 +erhai_panic_record_store(volatile uint8_t *area, const struct erhai_panic_record *rec)
@@ -500,7 +555,7 @@ index 0000000..aa37c1e
 +
 +#endif /* ERHAI_PANIC_RECORD_H */
 diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
-index f8be47b..97fab3d 100644
+index a8d0781..d49b9a1 100644
 --- a/osfmk/arm64/sm8750_pm.h
 +++ b/osfmk/arm64/sm8750_pm.h
 @@ -11,6 +11,7 @@
@@ -524,7 +579,7 @@ index f8be47b..97fab3d 100644
  
  #define SM8750_WAKE_NONE         0
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index 32c36f6..fa17f99 100644
+index 3e4ac67..f43c09f 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
 @@ -536,6 +536,7 @@ static uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
@@ -601,7 +656,7 @@ index 220c130..026d583 100644
  void console_dump_boot_framebuffer(void);
  #endif
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index 7b56e47..a9fa87c 100644
+index 0e626f1..7b2e6f0 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -266,6 +266,7 @@ va_list *debugger_panic_args = NULL;

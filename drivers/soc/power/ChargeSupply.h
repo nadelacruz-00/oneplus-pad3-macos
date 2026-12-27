@@ -51,7 +51,6 @@ struct PumpRoute {
     // a SUPERVOOC VBUS dip (0.2-0.6 V for 1.15-1.56 s) is not a removal within 3 s.
     static constexpr uint64_t voocOnlineKeepMs = 3000;
     static constexpr uint64_t resetMs = voocOnlineKeepMs;
-    static constexpr uint32_t presentUV = 2500000;    // ... nor later with VBUS above this
     // A withdrawn session that has not reported closed within this is taken
     // as closed: the pumps' own watchdog has stopped them by then (1 s for
     // SUPERVOOC; 5 s for PPS, whose stop fence ends after 5001 ms).
@@ -71,15 +70,9 @@ struct PumpRoute {
     uint32_t openSeq = 0;             // PumpWant::sequence of this session's open
     bool acked = false;               // a report made with this session open was seen
     bool resulted = false;            // this session's result was taken
-    bool evidence = false;            // the source answered SVOOC during this attachment
+    bool evidence = false;            // the source answered SVOOC, in this attachment or before its own reset
+    bool answered = false;            // ... in this attachment
     bool blocked = false;             // a protection ended the pump path, both profiles, until removal
-    // The pump's time on this attachment (both profiles, closed sessions) and its end: once the board's budget is
-    // spent no session opens until removal; like blocked, kept across a source's reset, and by the model also across
-    // a longer loss of VBUS while the plug is still detected.
-    uint64_t usedMs = 0;
-    bool expired = false;
-    // The plug-in's warm state (limits::WarmLowered, WarmFull): kept and cleared exactly as the budget.
-    uint8_t warm = 0;
     bool backoff = false;
     unsigned failures = 0;
     uint64_t retryAt = 0;
@@ -92,9 +85,10 @@ struct PumpRoute {
     uint64_t reserveUntil = 0;
     // The buck tail after a normal end, until a recharge or a removal.
     bool tail = false, tailServed = false;
+    bool tailWarm = false;            // the cell was warm at the end, by the session's own hysteresis (44, back at 43 C)
+    static constexpr int warmTemp = 430, cooledTemp = 400;
     bool tailOff = false;             // the buck output off was acknowledged after it
     PumpWant::Kind tailKind = PumpWant::Svooc;
-    uint64_t tailAt = 0;
     uint32_t detected = ~0u;          // the adapter type a failure count belongs to
     uint64_t detectedAt = 0;
     bool guessTried = false;          // the one try at a guessed source was made
@@ -175,10 +169,10 @@ struct Supply {
     uint32_t caps = 0, adapter = ~0u;
     bool qcProbed = false;            // HVDCP detection was asked during this attachment
     uint64_t qcProbedAt = 0;
-    // Input votes of the pump path. They outlive a removal like the other
-    // ICL votes and are released once while offline.
+    // Input votes at 5 V. They outlive a removal like the other ICL votes
+    // and are released once while offline.
     bool suspended = false;           // the buck input may be suspended (ICL 0)
-    bool vote = false;                // the 5 V vote for a known pump source
+    enum Vote : uint8_t { NoVote, PumpVote, PortVote } vote = NoVote; // for a known pump source, for a computer port
     // The PPS revert (pps_revert) is owed from the first entry write until
     // it ran in full with VBUS back at 5 V, or offline. It outlives the
     // attachment and a charger service restart.
@@ -248,7 +242,7 @@ struct Supply {
             takenAt = 0;
             // The 5 V pump-source vote is released, not restored, on the way back.
             if (!iclTouched) { iclSaved = vote ? releaseUA : f.usb.iclUA; iclTouched = true; }
-            vote = false;
+            vote = NoVote;
         }
         reason = !s.online ? Offline : raisedPath() ? InUse : !allowed ? CellGate :
             !s.portKnown ? NoSourceList : !s.pd && !qcSource(s) ? NotPd : s.pd && !s.fixedUA ? NoFixedObject :
@@ -256,10 +250,24 @@ struct Supply {
     }
 
     // A known pump source at 5 V gets the board's 10 W vote and an AICL
-    // rerun: back from the pump it may be classified as a computer port.
+    // rerun: back from the pump it may be classified as a computer port. After
+    // its own reset not before it answered again: it may be one.
     bool serialVote(const Facts &f) const {
-        return path == Base && !iclTouched && !suspended && pump.evidence &&
+        return path == Base && !iclTouched && !suspended && pump.answered &&
             f.usb.vbusUV >= PumpRoute::idleMinUV && f.usb.vbusUV <= PumpRoute::idleMaxUV;
+    }
+    // On a computer port (SDP) the firmware takes 500 mA, less than the
+    // tablet draws in use. The port gives what it offers over USB-C, or else
+    // the 900 mA the firmware names as its maximum.
+    static uint32_t portUA(const Facts &f) {
+        return f.usb.offerUA ? f.usb.offerUA : f.usb.maxKnown ? f.usb.maxUA : 0;
+    }
+    bool portVote(const Facts &f) const {
+        return path == Base && !iclTouched && !suspended && !pump.evidence && f.usb.adapterType == 1 &&
+            portUA(f) > standbyUA;
+    }
+    bool voteEnded(const Facts &f) const {
+        return vote == PortVote ? pump.evidence || f.usb.adapterType != 1 : vote && !pump.evidence;
     }
 
     // The input levers this path wants. Lowering to 5 V reverses raising:
@@ -294,7 +302,8 @@ struct Supply {
         if (qcTouched) p.qc = {true, defaultMv};
         if (iclTouched) p.icl = {true, pdoTouched || qcTouched ? standby() : iclSaved};
         else if (serialVote(f)) p.icl = {true, pumpSourceUA};
-        else if (vote && !pump.evidence) p.icl = {true, releaseUA};    // left from an earlier attachment
+        else if (portVote(f)) p.icl = {true, portUA(f)};
+        else if (voteEnded(f)) p.icl = {true, releaseUA};    // left from an earlier attachment or adapter type
         // Let the PMIC find what a weak non-PD port can carry, once per
         // attachment and adapter type, after APSD has named the type.
         p.aicl = !aiclDone && (serialVote(f) || (f.usb.adapterType && (s.computerPort || (s.portKnown && !s.pd))));
@@ -303,9 +312,13 @@ struct Supply {
     // After the levers moved: a finished return to 5 V releases the votes.
     void settle(const Facts &f, const Source &s, const Levers &l, uint32_t fixedMv, uint64_t now) {
         if (!s.online) return;
-        if (suspended && l.same(Icl, releaseUA)) { suspended = vote = false; aiclDone = false; }
-        if (vote && !pump.evidence && l.same(Icl, releaseUA)) vote = false;
-        if (serialVote(f)) vote = true;
+        if (suspended && l.same(Icl, releaseUA)) { suspended = false; vote = NoVote; aiclDone = false; }
+        if (voteEnded(f) && l.same(Icl, releaseUA)) vote = NoVote;
+        if (serialVote(f)) vote = PumpVote;
+        else if (portVote(f)) {
+            if (vote != PortVote) aiclDone = false;
+            vote = PortVote;
+        }
         if (raisedPath()) {
             if (!takenAt && l.same(contract().lever, raisedMv(fixedMv))) takenAt = now;
             return;

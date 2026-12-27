@@ -29,7 +29,7 @@ uint64_t ArmSmmu4KPagedLeaf(const ArmSmmu4KPagedAttrs *a,uint64_t physical)
     if(a->writeback)attrs|=1u<<2;
     return physical|attrs;
 }
-/* A table descriptor is exactly PA|3 of a page the allocator gave (the only form this kit and ArmSmmu4KBuild write). */
+/* A table descriptor is exactly PA|3 of a page the allocator gave. */
 static volatile uint64_t *table_at(const Space *s,uint64_t entry)
 {
     const uint64_t physical=entry&PA_MASK;

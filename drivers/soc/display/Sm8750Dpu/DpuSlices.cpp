@@ -9,8 +9,9 @@
 //   sm8750-dpu-pcc-encode=0               a diagonal as macOS sends it (default: from linear light to the encoded values)
 //   sm8750-dpu-pcc-negative=1             negative coefficients as two's complement S3.15 (default: clamped to 0)
 //   sm8750-dpu-pcc-test=R,G,B             a diagonal in thousandths written as the PCC's values after the start (e.g. 1000,1000,500)
-//   native-gop-display-night-shift=1      the location-9 matrix and correction through DSPP0/1
-//   sm8750-dpu-panel=1                    the panel's light sleep with display sleep (NativeGopDisplay calls Sm8750DpuPanel)
+//   native-gop-display-night-shift=1      the location-9 matrix and correction through the active DSPPs
+//   sm8750-dpu-panel=1                    the panel's light sleep with display sleep (NativeGopDisplay calls Sm8750DpuPanel). On a
+//                                        command-mode panel (DpuCommandPanel.h) this driver is always ready for it
 //   sm8750-dpu-panel-engines=0            DCS only: the timing engines keep running
 //   sm8750-dpu-panel-hs=1                 DCS in high speed (default: low power, the panel's MIPI_DSI_MODE_LPM)
 //   sm8750-dpu-panel-video-only=1         clear CMD_MODE_EN when restoring video after a successful stopped-host wake
@@ -24,7 +25,8 @@
 //                           call's third argument (logged)
 //   "Sm8750DpuGammaTable"    p1 = the table's 32-bit words, p2 = how many (fitted when sm8750-dpu-pcc=2 and 771 words)
 //   "Sm8750DpuPanel"         p1 = on (0 / 1): with sm8750-dpu-panel=1 synchronous, from NativeGopDisplay's copy thread (M5a: display
-//                           sleep, then the PCC / Night Shift replay inside the wake); Night Shift alone: a notify (M4)
+//                           sleep, then the PCC / Night Shift replay inside the wake); without it, Night Shift follows
+//                           NativeGopDisplay's sm8750-display-power notifications via gDisplayFollow
 //   "Sm8750DpuNightShiftMatrix"     p1 = nine S31.32 matrix words copied synchronously
 //   "Sm8750DpuNightShiftCorrection" p1 = the unsigned Q16.16 gain
 //   "Sm8750DpuNightShiftModeSet"    replay the colour after a display mode change
@@ -52,21 +54,23 @@
 #include "DpuNightShift.h"
 #include "DpuPanel.h"
 #include "DpuFlipKernel.h"
+#if SM8750_DPU_COMMAND_PANEL
+#include "DpuBacklight.h"
+#include "DpuCommandPanel.h"
+#else
 #include "Sm8750DisplayFollow.h"
 #include "SleepScanout.h"
 #include "DpuCold.h"
+#endif
+#include <Sm8750Bandwidth.h>
 #include <Sm8750MmVotes.h>
+#include <Sm8750RpmhVote.h>
 
 using namespace sm8750dpu;
 using namespace sm8750dpu::slices;
 
 extern "C" {
-// The kernel's RPMh transport (apps DRV-2: an ACTIVE write waits for its completion; a SLEEP write only updates the cache the
-// suspend flushes) and Sm8750Gpu's shared multimedia vote words (Sm8750MmVotes.h).
-struct sm8750_rpmh_cmd {
-  uint32_t addr, data, wait;
-};
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
+// Sm8750Gpu's shared multimedia vote words (Sm8750MmVotes.h).
 extern volatile uint32_t sm8750_mm_votes_owner;
 extern volatile uint32_t sm8750_mm_votes[32];
 extern volatile int32_t sm8750_dpu_stage;          // Sm8750Dpu.cpp's survey: 5 when done (B1b's steps 6..8 follow), negative when failed
@@ -78,6 +82,7 @@ bool dpuSlicesWanted();
 void dpuSlicesStart(IOService *dpu);
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
 void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
+void scanoutBandwidth(bool on);   // Sm8750Dpu.cpp
 
 namespace {
 
@@ -91,8 +96,10 @@ void readSliceArgs()
 {
   if (gArgsRead) return;
   gA = readStartupArgs(PE_parse_boot_argn, PE_parse_boot_arg_str);
-  // XN242 inherits the firmware video timing; KTZ8868 owns panel blanking.
-  gA.panel = false;
+  // XN242 inherits the firmware video timing; KTZ8868 owns panel blanking. A command-mode panel is this driver's: its refresh rate, its
+  // brightness and its sleep are DCS.
+  gA.panel = kPanelCommand;
+  if (kPanelCommand) gA.pcc = 0;   // the colour goes through Night Shift's transaction, under the flips' lock
   if (gA.level >= 2) gA.ahbVote = 1;
   gA.panelTrace = false;
   if (gA.panelTrace && !gPanelTrace) {   // zero-filled = an empty ring (total 0)
@@ -159,9 +166,15 @@ uintptr_t pageVa(uint64_t pa)
   return gPages[gPageCount++].va;
 }
 
+#if SM8750_DPU_COMMAND_PANEL
+PanelLink gLink;
+#endif
+
 struct KernelIo {
-  // Firmware owns the fixed XN242 mode; no foreign-panel bandwidth transaction.
-  bool voteModeBandwidth(const Mode &) { return false; }
+#if SM8750_DPU_COMMAND_PANEL
+  void beforeFlush() { gLink.beforeFlush(); }
+  void afterFlush() { gLink.afterFlush(); }
+#endif
   uint32_t rd(uint64_t pa)
   {
     const uintptr_t va = pa & 3u ? 0 : pageVa(pa);
@@ -241,7 +254,7 @@ struct Shared {
   pcc::State color;
   bool colorDirty = false;
   pcc::NightShift nightShift;
-  bool nightShiftDirty = false, modeSet = false;
+  bool nightShiftDirty = false, modeSet = false, displayWake = false;
   uint32_t nightMatrixCalls = 0, nightCorrectionCalls = 0;
   uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, panelCalls = 0;
   uint64_t lastRaw[9] = {};
@@ -255,13 +268,22 @@ struct Shared {
   panel::RequestGate panelGate;
   bool panelBusy = false, panelDone = false;
   IOReturn panelResult = kIOReturnNotReady;
+#if SM8750_DPU_COMMAND_PANEL
+  uint32_t level = kBrightnessDefault;      // the brightness wanted, and whether the display is to be lit at all
+  bool lit = true;
+  uint32_t lightAsked = 0, lightDone = 0;   // requests so far, and the last one the panel follows
+  bool lightOk = false;
+#endif
 } gS;
 
 // The worker's own state (only it touches these).
 LivePath gPath;
 bool gAsleep, gEnginesStopped, gPanelBroken, gPanelUnsafe, gPccBroken;
+#if !SM8750_DPU_COMMAND_PANEL
 panel::Fetch gPanelFetch;
+#endif
 uint32_t gSleeps, gPccApplies, gPccFailures;
+unsigned gNightShiftEnabled;   // the DSPPs whose PCC the last change left on
 pcc::Matrix gPccBase = pcc::identity(), gPccLast = pcc::identity();
 bool gPccLastValid;
 pcc::PanelPcc gNightShiftBase, gNightShiftLast;
@@ -269,6 +291,7 @@ bool gDisplayOff;
 uint32_t gSleepFlags;
 bool gSleepScanoutStopped;
 bool gSleepExternalActive;
+#if !SM8750_DPU_COMMAND_PANEL
 panel::Options gPanelOptions;
 // The worker fills the preallocated ring (gPanelTrace, allocated with the arguments), then publishes a separate copy.
 struct PanelTraceReport {
@@ -277,6 +300,7 @@ struct PanelTraceReport {
   panel::Sent dcs[2];
   uint32_t dsiBeforeReset[2] = {};
 } gPanelReport;
+#endif
 
 void updateSleepFlags()
 {
@@ -291,12 +315,20 @@ void updateSleepFlags()
   __atomic_store_n(&gSleepFlags, f, __ATOMIC_RELEASE);
 }
 
+// The DRAM first, then what fetches from it.
+void beforeScanout()
+{
+  scanoutBandwidth(true);
+  if (const int status = sm8750_bandwidth_settle()) note("scanout: no DRAM bandwidth vote (rpmh %d)", status);
+}
+
 void publishScanout(IOService *svc)
 {
   updateSleepFlags();
-  if (!svc) return;
   const bool active = panel::scanoutActive(gAsleep, gEnginesStopped, gPanelUnsafe,
                                            gSleepScanoutStopped, gSleepExternalActive);
+  scanoutBandwidth(active);
+  if (!svc) return;
   svc->setProperty("sm8750-display-scanout", active ? kOSBooleanTrue : kOSBooleanFalse);
 }
 
@@ -314,6 +346,7 @@ void publish()
 
 void nightShiftUpdate(bool replay, const char *why);
 
+#if !SM8750_DPU_COMMAND_PANEL
 bool reread(const char *after)
 {
   const LivePath p = readPath(gIo, gA.ahbVote == 1);
@@ -324,6 +357,7 @@ bool reread(const char *after)
   gPath = p;
   return true;
 }
+#endif
 
 // ------------------------------------------------------------------------------------------------------------- B1d
 void logMatrix(const char *what, const pcc::Matrix &m)
@@ -422,10 +456,13 @@ void pccUpdate(bool force, const char *why)
   pccApply(m, why);
 }
 
+bool nightShiftDisplayOff();
+
 // Caller holds the flip transaction lock through the PCC latch.
 void nightShiftUpdateLocked(bool replay, const char *why)
 {
-  if (gPccBroken || gDisplayOff || gAsleep || gPanelUnsafe) return;
+  const bool displayOff = gA.panel ? gDisplayOff : nightShiftDisplayOff();
+  if (gPccBroken || displayOff || gAsleep || gPanelUnsafe) return;
   IOLockLock(gLock);
   const pcc::NightShift state = gS.nightShift;
   IOLockUnlock(gLock);
@@ -443,17 +480,27 @@ void nightShiftUpdateLocked(bool replay, const char *why)
   const pcc::Apply &a = update.result;
   ++gPccApplies;
   if (a.ok) {
+    unsigned enMask = 0, first = 0;
+    for (unsigned d = 0; d < kDsppCount; ++d) {
+      if (!((a.dspps >> d) & 1u)) continue;
+      if (!((a.dspps >> first) & 1u)) first = d;
+      enMask |= (a.enable[d] & 1u) << d;
+    }
     if (changed) {
-      const auto &l = a.readback[0], &r = a.readback[1];
+      const auto &p = a.readback[first];
       // Ascending offsets +0x10..+0x30, grouped by input R/G/B.
-      note("night shift: PCC read back apply %u, %s, en %x/%x, %d us; DSPP0 %05x %05x %05x | %05x %05x %05x | %05x %05x %05x; "
-           "DSPP1 %05x %05x %05x | %05x %05x %05x | %05x %05x %05x",
-           gPccApplies, why, a.enable[0], a.enable[1], a.latchUs,
-           l[0][0], l[1][0], l[2][0], l[0][1], l[1][1], l[2][1], l[0][2], l[1][2], l[2][2],
-           r[0][0], r[1][0], r[2][0], r[0][1], r[1][1], r[2][1], r[0][2], r[1][2], r[2][2]);
+      char line[96];
+      snprintf(line, sizeof line, "%05x %05x %05x | %05x %05x %05x | %05x %05x %05x",
+               p[0][0], p[1][0], p[2][0], p[0][1], p[1][1], p[2][1], p[0][2], p[1][2], p[2][2]);
+      gService->setProperty("sm8750-dpu-night-shift-pcc", line);
+      // True Tone fades in hundreds of steps: only the switch between on and off is worth a line.
+      if (enMask != gNightShiftEnabled)
+        note("night shift: PCC read back apply %u, %s, dspps %x, en %x, %d us; DSPP%u %s", gPccApplies, why, a.dspps, enMask, a.latchUs,
+             first, line);
+      gNightShiftEnabled = enMask;
     } else if (replay) {
-      note("night shift: %s, %s; DSPP0/1 read back (enable %x/%x), one CTL flush latched in %d us, apply %u",
-           why, state.neutral() ? "base" : "matrix and correction", a.enable[0], a.enable[1], a.latchUs, gPccApplies);
+      note("night shift: %s, %s; dspps %x read back (en %x), one CTL flush latched in %d us, apply %u",
+           why, state.neutral() ? "base" : "matrix and correction", a.dspps, enMask, a.latchUs, gPccApplies);
     }
   } else {
     ++gPccFailures;
@@ -476,6 +523,95 @@ void nightShiftUpdate(bool replay, const char *why)
 }
 
 // ------------------------------------------------------------------------------------------------------------- B1e
+#if SM8750_DPU_COMMAND_PANEL
+constinit panel::CommandPanel<KernelIo, PanelLink> gPanel(gIo, gLink);
+int64_t gLevelShown = -1;   // the last level the panel took, -1 when it may show another
+
+bool told(const char *what, const char *why)
+{
+  note("panel: %s: %s", what, why ? why : "ok");
+  return !why;
+}
+
+void publishPanelTrace() {}
+
+bool panelSleep()
+{
+  if (gAsleep) return false;
+  flipPanelBegin();
+  told("off (DCS 28, 10)", gPanel.off());
+  gAsleep = gEnginesStopped = gPanel.isOff;
+  gSleeps += gAsleep;
+  flipPanelEnd(gAsleep);
+  publish();
+  return gAsleep;
+}
+
+bool panelWake()
+{
+  if (!gAsleep) return true;
+  beforeScanout();
+  told("on (DCS 11, a frame, 29)", gPanel.on());
+  gAsleep = gEnginesStopped = false;
+  gLevelShown = -1;
+  flipPanelEnd(false);
+  publish();
+  return true;
+}
+
+// The brightness last asked for, once the panel is awake; asleep, the wake's own request brings it.
+void lightUpdate()
+{
+  IOLockLock(gLock);
+  const uint32_t asked = gS.lightAsked, level = gS.lit ? gS.level : 0;
+  IOLockUnlock(gLock);
+  bool ok = true;
+  if (!gAsleep && gLevelShown != level) {
+    const char *why = gPanel.setBrightness(level);
+    ok = !why;
+    gLevelShown = ok ? level : -1;
+    if (why) told("brightness", why);
+    else backlightPublish(level);
+  }
+  IOLockLock(gLock);
+  gS.lightDone = asked;
+  gS.lightOk = ok;
+  IOLockWakeup(gLock, &gS.lightDone, false);
+  IOLockUnlock(gLock);
+}
+
+uint32_t framesIn(uint32_t ms)
+{
+  const uint32_t first = gIo.rd(command::kTearPointer) >> 16;
+  IOSleep(ms);
+  return uint16_t((gIo.rd(command::kTearPointer) >> 16) - first);
+}
+
+void panelStart()
+{
+  const char *why = gPanel.identify();
+  const uint8_t *id = gPanel.identity;
+  static_assert(sizeof gPanel.identity == 4, "the line below");
+  note("panel: registers %02x %02x %02x %02x read %02x %02x %02x %02x: %s", kPanelIdentity[0].reg, kPanelIdentity[1].reg,
+       kPanelIdentity[2].reg, kPanelIdentity[3].reg, id[0], id[1], id[2], id[3],
+       why ? why : gPanel.known ? "the board's panel" : "another panel: no refresh rate commands");
+  if (gPanel.known) {
+    const uint32_t before = framesIn(1000);
+    told("refresh", gPanel.setMode(0));
+    note("panel: %u Hz: %u frames of its own in 1 s, %u before", kModes[0].hz, framesIn(1000), before);
+  }
+  lightUpdate();
+  backlightStart(gService, kBrightnessDefault);
+  for (unsigned k = 0; k < gA.panelTest; ++k) {
+    if (!panelSleep()) break;
+    IOSleep(5000);
+    panelWake();
+    lightUpdate();
+    IOSleep(5000);
+    note("panel: test cycle %u of %u done", k + 1, gA.panelTest);
+  }
+}
+#else
 void logPanel(const char *what, const panel::Result &r)
 {
   note("panel: %s: %s (step %u)%s; dcs %02x %s in %u us%s, %02x %s in %u us; engines intf1 %d us intf2 %d us status %x/%x%s; at %llu/%llu/"
@@ -615,6 +751,7 @@ bool panelWake()
     return false;
   }
   panel::TraceRing *trace = beginPanelTrace();
+  beforeScanout();
   const panel::Result r = panel::panelOn(gIo, gPath, gPanelOptions, gEnginesStopped, gPanelFetch, trace);
   finishPanelTrace(trace, true, r);
   logPanel(gEnginesStopped ? "wake (DCS 11/29, bonded route and timing)" : "wake (DCS 11/29)", r);
@@ -664,6 +801,8 @@ void panelStart()
   }
 }
 
+#endif
+
 // ------------------------------------------------------------------------------------------------------------- the worker
 void serve()
 {
@@ -683,9 +822,9 @@ void serve()
     gS.wake = false;
     const int want = gS.panelWant;
     gS.panelWant = -1;
-    const bool nightShiftDirty = gS.nightShiftDirty, modeSet = gS.modeSet;
+    const bool nightShiftDirty = gS.nightShiftDirty, modeSet = gS.modeSet, displayWake = gS.displayWake;
     const uint32_t nightMatrices = gS.nightMatrixCalls, nightCorrections = gS.nightCorrectionCalls;
-    gS.nightShiftDirty = gS.modeSet = false;
+    gS.nightShiftDirty = gS.modeSet = gS.displayWake = false;
     const bool colorDirty = gS.colorDirty, matrixLog = gS.matrixLog;
     uint64_t raw[9];
     memcpy(raw, gS.lastRaw, sizeof raw);
@@ -710,14 +849,18 @@ void serve()
     // synchronous caller is released, so the display comes back with its PCC), then the result handed to the waiting copy thread
     bool panelOk = true;
     if (want >= 0 && gA.panel) panelOk = want ? panelWake() : gAsleep || panelSleep();
+#if SM8750_DPU_COMMAND_PANEL
+    lightUpdate();
+#endif
     if (colorDirty && gA.pcc) pccUpdate(false, "macOS's matrices");
     if (gA.nightShift) {
-      if (want >= 0) {
+      if (want >= 0 && gA.panel) {
         gDisplayOff = !want;
         updateSleepFlags();
       }
-      if ((want != 1 || panelOk) && (want == 1 || modeSet || nightShiftDirty))
-        nightShiftUpdate(want == 1 || modeSet, want == 1 ? "display wake" : modeSet ? "display mode set" : "colour update");
+      const bool replayWake = (want == 1 && panelOk) || (!gA.panel && displayWake);
+      if (replayWake || modeSet || nightShiftDirty)
+        nightShiftUpdate(replayWake || modeSet, replayWake ? "display wake" : modeSet ? "display mode set" : "colour update");
       if (nightMatrices != publishedMatrices) {
         gService->setProperty("sm8750-dpu-night-shift-matrix-calls", nightMatrices, 32);
         publishedMatrices = nightMatrices;
@@ -788,7 +931,7 @@ void worker(void *, wait_result_t)
     return;
   }
   gPath = p;
-  if (gA.panel) {
+  if (gA.panel && !kPanelCommand) {
     const CounterInit init = initCounters(gIo, gPath);
     gPanelBroken = !init.moving;
     note("panel: INTF counters: count-en %x/%x -> %x/%x; %s", p.link[0].countEn, p.link[1].countEn,
@@ -804,7 +947,7 @@ void worker(void *, wait_result_t)
     gNightShiftLast = gNightShiftBase;
     gService->setProperty("sm8750-dpu-night-shift-matrix-calls", uint64_t(0), 32);
     gService->setProperty("sm8750-dpu-night-shift-correction-calls", uint64_t(0), 32);
-    note("night shift: %s", gPccBroken ? "PCC base unavailable for DSPP0/1" : "captured base PCC for DSPP0/1");
+    note("night shift: %s (dspps %x, lms %02x)", gPccBroken ? "PCC base unavailable" : "captured base PCC", gPath.dspps, gPath.lms);
   }
   if (gA.panel && !gPanelBroken) {
     sm8750_dpu_slices_stage = 5;
@@ -830,15 +973,40 @@ bool dpuSlicesWanted()
   return gA.wanted();
 }
 
+#if SM8750_DPU_COMMAND_PANEL
+IOReturn panelLight(bool power, uint32_t value, bool wait)
+{
+  IOLockLock(gLock);
+  if (power) gS.lit = value != 0;
+  else gS.level = value;
+  const uint32_t mine = ++gS.lightAsked;
+  gS.wake = true;
+  IOLockWakeup(gLock, &gS, false);
+  uint64_t deadline;
+  clock_interval_to_deadline(panel::kPanelReplyTimeoutMs, kMillisecondScale, &deadline);
+  const auto done = [mine] { return int32_t(gS.lightDone - mine) >= 0; };
+  while (wait && !done() && IOLockSleepDeadline(gLock, &gS.lightDone, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {}
+  const IOReturn result = !wait ? kIOReturnSuccess : !done() ? kIOReturnTimeout : gS.lightOk ? kIOReturnSuccess : kIOReturnIOError;
+  IOLockUnlock(gLock);
+  return result;
+}
+#endif
+
 namespace {
+#if SM8750_DPU_COMMAND_PANEL
+bool nightShiftDisplayOff() { return gDisplayOff; }
+#else
 IOService *gSleepSvc;
 IOMemoryMap *gSleepGcc, *gSleepDispcc, *gSleepIntf;
 bool gSleepOn;
 sleep_scanout::State gSleepState;
 IOLock *gSleepProbeLock;
 sm8750display::Follow gDisplayFollow;
+bool gDisplayFollowStarted, gDisplayFollowOk;
 uint32_t gWakePending, gDispOnPending, gDispOffPending;
 uint32_t gWakeSeq, gDispOnSeq, gDispOffSeq;
+
+bool nightShiftDisplayOff() { return gDisplayFollow.dark(); }
 
 IOMemoryMap *sleepMap(uint64_t phys, uint32_t size, bool ro)
 {
@@ -918,19 +1086,14 @@ sleep_scanout::DisplayPolicy readDisplayPolicy()
         bool known = false;
         const bool on = propBool(d, "sm8750-display-power", &known);
         if (propBool(d, "sm8750-display-power-messages")) { pol.internalKnown = known; pol.internalOff = known && !on; }
-        else if (known && on) pol.externalActive = true;
       }
       it->release();
     }
     m->release();
   }
-  if (OSDictionary *m = IOService::serviceMatching("Sm8750Dp")) {
-    if (IOService *dp = IOService::copyMatchingService(m)) {
-      if (propBool(dp, "HPD") && propBool(dp, "AltMode")) pol.externalActive = true;
-      dp->release();
-    }
-    m->release();
-  }
+#if SM8750_DPU_EXTERNAL
+  pol.externalActive = externalHeld();
+#endif
   return pol;
 }
 
@@ -1263,6 +1426,29 @@ bool coldWake(unsigned seq, bool *rebuilt)
   return false;
 }
 
+void onDisplayPower(void *, int st)
+{
+  if (st == sm8750display::kOn) sleepProbeEnqueue(&gDispOnPending);
+  else if (st == sm8750display::kOff) sleepProbeEnqueue(&gDispOffPending);
+  if (!gA.panel && gA.nightShift && st == sm8750display::kOn) {
+    if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+      IOLockLock(lock);
+      gS.displayWake = gS.wake = true;
+      IOLockWakeup(lock, &gS, false);
+      IOLockUnlock(lock);
+    }
+  }
+}
+
+bool startDisplayFollow()
+{
+  if (!gDisplayFollowStarted) {
+    gDisplayFollowStarted = true;
+    gDisplayFollowOk = gDisplayFollow.start(onDisplayPower, nullptr);
+  }
+  return gDisplayFollowOk;
+}
+
 void sleepScanoutInit(IOService *dpu)
 {
   if (!dpu || gSleepSvc || gA.level < 2) return;
@@ -1280,10 +1466,7 @@ void sleepScanoutInit(IOService *dpu)
   if (gSleepProbeLock) {
     thread_t t = nullptr;
     if (kernel_thread_start(sleepProbeLoop, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
-    gDisplayFollow.start([](void *, int st) {
-      if (st == sm8750display::kOn) sleepProbeEnqueue(&gDispOnPending);
-      else if (st == sm8750display::kOff) sleepProbeEnqueue(&gDispOffPending);
-    }, nullptr);
+    startDisplayFollow();
   }
 }
 
@@ -1306,6 +1489,15 @@ void sleepScanoutPreSleep()
   const bool open = sleepClockOpen(&why);
   auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
   flipPanelBegin();
+#if SM8750_DPU_EXTERNAL
+  if (externalHeld()) {   // since the policy was read; from here on nobody can
+    flipPanelEnd(false);
+    gSleepExternalActive = true;
+    gSleepScanoutStopped = false;
+    publishScanout(gSleepSvc);
+    return;
+  }
+#endif
   const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
   const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
   const auto out = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, open, why, gSleepState);
@@ -1330,6 +1522,7 @@ void sleepScanoutPostResume()
       } else if (intf) {
         const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
         const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
+        beforeScanout();
         const auto out = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gSleepState);
         note("sleep scanout: resume %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
         if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
@@ -1341,24 +1534,34 @@ void sleepScanoutPostResume()
   }
   sleepProbeEnqueue(&gWakePending);
 }
+#endif
 }  // namespace
 
 void dpuSlicesStart(IOService *dpu)
 {
+  const bool wantSlices = dpuSlicesWanted() && gA.level && !gService;
+  if (wantSlices && !__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+    if (IOLock *lock = IOLockAlloc()) __atomic_store_n(&gLock, lock, __ATOMIC_RELEASE);
+  }
+#if !SM8750_DPU_COMMAND_PANEL
   sleepScanoutInit(dpu);
-  if (!dpuSlicesWanted() || gLock) return;
+#endif
+  if (!dpuSlicesWanted() || gService) return;
   note("slices: pcc=%u panel=%u (B1d/B1e: these write; the survey above stays read only)%s", gA.pcc,
        gA.panel, gA.level ? "" : ": sm8750-dpu=0, not started");
   if (!gA.level) return;
   gService = dpu;
   updateSleepFlags();
-  gLock = IOLockAlloc();
   thread_t t = nullptr;
-  if (!gLock || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
+  if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE) || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
     sm8750_dpu_slices_stage = -1;
     note("slices: FAILED: no lock or no thread; nothing written");
     return;
   }
+#if !SM8750_DPU_COMMAND_PANEL
+  if (!gA.panel && gA.nightShift && !startDisplayFollow())
+    note("night shift: display-power follow unavailable; display-off gating and wake PCC replay off");
+#endif
   thread_deallocate(t);
   if (gA.level < 2) dpu->registerService();   // level 2 publishes the shared service in Sm8750Dpu::start
 }
@@ -1383,8 +1586,10 @@ void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, c
 
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result)
 {
+#if !SM8750_DPU_COMMAND_PANEL
   if (name && name->isEqualTo("IOPlatformSleepAction")) { sleepScanoutPreSleep(); *result = kIOReturnSuccess; return true; }
   if (name && name->isEqualTo("IOPlatformWakeAction")) { sleepScanoutPostResume(); *result = kIOReturnSuccess; return true; }
+#endif
   if (!name) return false;
   if (!gLock) {
     if (!gA.panel || !name->isEqualTo("Sm8750DpuPanel")) return false;
@@ -1475,13 +1680,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
   }
   if (gA.panel && name->isEqualTo("Sm8750DpuPanel")) {
     IOLockLock(gLock);
-    if (!gA.panel && gA.nightShift) {   // M4 without M5a: the display power for the PCC replay, a notify (the worker does the rest)
-      ++gS.panelCalls;
-      gS.panelWant = p1 ? 1 : 0;
-      gS.wake = true;
-      IOLockWakeup(gLock, &gS, false);
-      *result = kIOReturnSuccess;
-    } else if (!gS.panelGate.admit(p1 != nullptr, [](const char *line) { note("%s", line); })) {
+    if (!gS.panelGate.admit(p1 != nullptr, [](const char *line) { note("%s", line); })) {
       *result = kIOReturnNotReady;
     } else if (gS.panelBusy) {
       *result = kIOReturnBusy;

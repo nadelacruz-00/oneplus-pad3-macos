@@ -13,6 +13,7 @@
 [Sources]
   DarwinLoader.c
   DarwinBundle.c
+  ErhaiMemoryFdt.c
   Entry.S
 
 [Packages]
@@ -31,6 +32,7 @@
   IoLib
   MemoryAllocationLib
   MemoryMapHelperLib
+  MemoryMapLib
   PcdLib
   PrintLib
   UefiBootServicesTableLib
@@ -39,6 +41,8 @@
   gSiliciumEntryArgHobGuid
 
 [Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiPartitionInfoProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
   gUniXNULoaderProtocolGuid
 

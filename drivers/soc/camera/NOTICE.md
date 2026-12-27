@@ -12,4 +12,6 @@ The original BSD license is retained in `LICENSE`. Board configuration, sensor s
 
 `CameraTables.h` retains the 103-entry CSIPHY lane data from the pinned UniXNU `data/camera/csiphy-v2.4.tbl`. Its Linux source is `drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c` in yzddmr6/linux-sm8750 at 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01, as recorded in the top-level `NOTICE`. License: GPL-2.0-only; copyright (c) 2011–2015 The Linux Foundation and (c) 2016–2018 Linaro Ltd. The SmartSens reference Linux revision uses a different CSIPHY source without a `CAMSS_8750` initialization case; it is not claimed as the source of this lane table.
 
+`ErhaiCameraShading.h` contains lens shading tables from `com.qti.tuned.erhaimain.bin` and `com.qti.tuned.erhaifront.bin` of OnePlus OTA C.34, as recorded in the top-level `pins/stock-license-status.lock.toml`, under `LicenseRef-OnePlus-C34-Stock`.
+
 New adapter and client files have their licenses declared individually. No Apple SDK, kernel collection or system-volume material is included.

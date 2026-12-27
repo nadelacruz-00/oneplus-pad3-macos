@@ -15,8 +15,9 @@
 // Every pointer the host owns lives in the chip's register space and is written through the BAR0 window (ChipIo); every pointer
 // the chip owns lives in the window, in a block of its own, and is read with a volatile load.
 //
-// Nothing here maps memory, allocates or sleeps: the arena is the owner's and every wait is the owner's bounded poll. No
-// interrupt is used (no MSI is programmed and no interrupt threshold is set): the owner polls, as levels 4 and 5 do.
+// Nothing here maps memory, allocates or sleeps: the arena and the waits are the owner's. The source and the
+// destination-status rings send the owner's MSI for every entry, as ath12k has them (ce.c ath12k_ce_init_ring); the
+// destination rings send none: the owner fills them again after each turn.
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
@@ -43,6 +44,12 @@ struct CeRing {
   uint32_t taken = 0;                     // producer rings: the next slot whose completion we have not taken yet
   volatile uint32_t *theirs = nullptr;    // where the chip writes its own pointer (a byte offset into the ring)
   uint64_t theirsBus = 0;
+};
+
+// A ring's MSI: vector `vector` written to `address` (0: the ring sends none).
+struct RingIrq {
+  uint64_t address = 0;
+  uint32_t vector = 0, batch = 0, timerUs = 0;
 };
 
 struct CeBuffer {
@@ -128,33 +135,44 @@ inline bool planRing(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, 
 
 // The registers of one ring. A ring the host produces into (the source and the destination rings) tells the chip where to write
 // its tail pointer; a ring the chip produces into (the destination-status ring) tells it where to write its head pointer.
-inline void programRing(Ce &ce, const ChipIo &io, CeRing &r, bool hostProduces)
+// The WBM's idle link ring (`idleLink`, WifiDp.h) has no ring identifier check and keeps its own tail pointer.
+inline void programRing(uint32_t &writes, const ChipIo &io, CeRing &r, bool hostProduces, const RingIrq &irq, bool idleLink = false)
 {
+  auto write = [&](uint32_t address, uint32_t value) {
+    ++writes;
+    io.write(io.ctx, address, value);
+  };
   const uint32_t sizeWords = r.entries * r.words;
   // The host's two indexes and the word the chip writes its own pointer into all start at zero, so that a ring programmed
   // again (after a teardown, say) cannot leave the two sides disagreeing about where they are.
   r.ours = 0;
   r.taken = 0;
   if (r.theirs) *r.theirs = 0;
-  chipWrite(ce, io, r.r0, uint32_t(r.bus & kRingAddrLowMask));
-  chipWrite(ce, io, r.r0 + kRingBaseMsb,
-            uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
-  chipWrite(ce, io, r.r0 + kRingId,
-            (r.words & kRingIdEntrySizeMask) | (hostProduces ? 0u : (r.ringId & 0xffu) << kRingIdRingIdShift));
-  // No interrupt of any kind: no MSI address, no timer and no batch threshold (the owner polls).
-  if (hostProduces) {
-    chipWrite(ce, io, r.r0 + kSrcRingConsumerInt0, 0);
-    chipWrite(ce, io, r.r0 + kSrcRingConsumerInt1, 0);
-    chipWrite(ce, io, r.r0 + kSrcRingTpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
-    chipWrite(ce, io, r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
-  } else {
-    chipWrite(ce, io, r.r0 + kDstRingProducerInt, 0);
-    chipWrite(ce, io, r.r0 + kDstRingHpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
-    chipWrite(ce, io, r.r0 + kDstRingHpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
+  if (irq.address) {
+    write(r.r0 + kRingMsiAddrLo, uint32_t(irq.address & kRingAddrLowMask));
+    write(r.r0 + kRingMsiAddrHi, (uint32_t(irq.address >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | kRingMsiEnable);
+    write(r.r0 + kRingMsiData, irq.vector);
   }
-  chipWrite(ce, io, r.r2, 0);
-  chipWrite(ce, io, r.r2 + 4, 0);
-  chipWrite(ce, io, r.r0 + kRingMisc, kRingMiscEnable | (hostProduces ? kRingMiscLoopCountDisable : 0u));
+  write(r.r0, uint32_t(r.bus & kRingAddrLowMask));
+  write(r.r0 + kRingBaseMsb,
+        uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
+  write(r.r0 + kRingId, (r.words & kRingIdEntrySizeMask) | (hostProduces ? 0u : (r.ringId & 0xffu) << kRingIdRingIdShift));
+  const uint32_t timer = hostProduces ? irq.timerUs : irq.timerUs >> kDstRingIntTimerUnitShift;
+  write(r.r0 + (hostProduces ? kSrcRingConsumerInt0 : kDstRingProducerInt), timer << kRingIntTimerShift | irq.batch * r.words);
+  if (hostProduces) {
+    write(r.r0 + kSrcRingConsumerInt1, 0);
+    if (!idleLink) {
+      write(r.r0 + kSrcRingTpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
+      write(r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
+    }
+  } else {
+    write(r.r0 + kDstRingHpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
+    write(r.r0 + kDstRingHpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
+  }
+  write(r.r2, 0);
+  write(r.r2 + 4, 0);
+  write(r.r0 + kRingMisc,
+        kRingMiscEnable | (hostProduces ? kRingMiscLoopCountDisable : 0u) | (idleLink ? kRingMiscNoRingId : 0u));
 }
 
 // Both pointers of a ring count 32-bit words, not bytes and not descriptors (the ring's size register counts words too): the
@@ -230,19 +248,20 @@ inline bool cePlan(Ce &ce, Arena &arena, uint32_t pipeMask = kCePipeMaskLevel6)
 }
 
 // The rings' registers, through the window. The destination ring also carries the largest buffer the chip may fill.
-inline void ceProgram(Ce &ce, const ChipIo &io)
+inline void ceProgram(Ce &ce, const ChipIo &io, uint64_t msiAddress)
 {
   using namespace cedetail;
+  const RingIrq sent = {msiAddress, kMsiVectorCe, 1, 0}, filled = {msiAddress, kMsiVectorCe, 1, kCeStatusIrqUs};
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) {
     CePipe &pipe = ce.pipes[i];
-    if (pipe.hasSrc) programRing(ce, io, pipe.src, true);
+    if (pipe.hasSrc) programRing(ce.writes, io, pipe.src, true, sent);
     if (!pipe.hasDst) continue;
-    programRing(ce, io, pipe.dst, true);
+    programRing(ce.writes, io, pipe.dst, true, {});
     const uint32_t dstUnit = kUnitCe0Dst + pipe.pipe * kCeUnitStride;
     const uint32_t ctrl = (io.read(io.ctx, dstUnit + kCeDstRingCtrl) & ~kCeDstRingCtrlMaxLen) |
                           (kCeHostPipes[i].bufferBytes & kCeDstRingCtrlMaxLen);
     chipWrite(ce, io, dstUnit + kCeDstRingCtrl, ctrl);
-    programRing(ce, io, pipe.status, false);
+    programRing(ce.writes, io, pipe.status, false, filled);
   }
 }
 
@@ -400,6 +419,17 @@ inline void ceStop(Ce &ce, const ChipIo &io)
     chipWrite(ce, io, pipe.dst.r0 + kRingMisc, 0);
     chipWrite(ce, io, pipe.status.r0 + kRingMisc, 0);
   }
+}
+
+// Whether a ring has something for the next cePoll.
+inline bool cePending(const Ce &ce)
+{
+  using namespace cedetail;
+  for (const CePipe &pipe : ce.pipes) {
+    if (pipe.hasSrc && pipe.src.taken != pipe.src.ours && pipe.src.taken != slotOf(pipe.src, load(pipe.src.theirs))) return true;
+    if (pipe.hasDst && pipe.status.ours != slotOf(pipe.status, load(pipe.status.theirs))) return true;
+  }
+  return false;
 }
 
 // True when nothing of ours is in the chip's hands any more: every outbound buffer has had its completion. The teardown waits

@@ -59,18 +59,8 @@ def fetch(url, wanted, cache):
 def copy_pkg(dmg, work):
     """KernelDebugKit.pkg of the disk image, copied to work."""
     target = work / 'KernelDebugKit.pkg'
-    if sys.platform == 'darwin':
-        mount = work / 'mnt'
-        mount.mkdir()
-        subprocess.run(['hdiutil', 'attach', '-nobrowse', '-readonly', '-mountpoint', mount, dmg], check=True,
-                       stdout=subprocess.DEVNULL)
-        try:
-            shutil.copyfile(next(mount.rglob('KernelDebugKit.pkg')), target)
-        finally:
-            subprocess.run(['hdiutil', 'detach', mount], check=True, stdout=subprocess.DEVNULL)
-    else:
-        subprocess.run(['7z', 'e', '-y', f'-o{work}', dmg, '*/KernelDebugKit.pkg', '-r'], check=True,
-                       stdout=subprocess.DEVNULL)
+    subprocess.run(['7z', 'e', '-y', f'-o{work}', dmg, '*/KernelDebugKit.pkg', '-r'], check=True,
+                   stdout=subprocess.DEVNULL)
     if not target.is_file():
         sys.exit(f'{dmg}: no KernelDebugKit.pkg')
     return target

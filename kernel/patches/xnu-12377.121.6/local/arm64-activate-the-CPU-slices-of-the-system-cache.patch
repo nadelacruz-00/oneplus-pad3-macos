@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:44:53 +0800
+Subject: [PATCH] arm64: activate the CPU slices of the system cache
+
+Linux activates them when llcc-qcom probes; nothing did here, so the CPUs' and
+the SMMUs' traffic went to the DRAM without the last-level cache.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 1040262..1221623 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -928,6 +928,63 @@ out_unmap:
+ 	}
+ }
+ 
++/*
++ * The slices Linux activates at probe (llcc-qcom.c sm8750_data, activate_on_init) that something here uses. Until a slice is
++ * active its traffic goes to the DRAM uncached, and nothing before the kernel activates one.
++ */
++static const struct {
++	const char *name;
++	uint32_t id, kib;
++	bool fixed, write_scid;
++} sm8750_llcc_slices[] = {
++	{ "CPUSS", 1, 5120, false, true },
++	{ "MMUHWT", 18, 768, true, false },
++	{ "WRCACHE", 31, 512, true, false },
++};
++
++static void
++sm8750_llcc_activate(void)
++{
++	const volatile uint32_t *bank0 = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BANK0_PA + (SM8750_LLCC_V6_STATUS0_OFF & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	const volatile uint32_t *every = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_AND_PA, 0x20000, VM_WIMG_IO, VM_PROT_READ, true);
++	volatile uint32_t *any = (volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_OR_PA, 0x43000, VM_WIMG_IO, VM_PROT_READ | VM_PROT_WRITE, true);
++	const uint32_t banks = bank0[(SM8750_LLCC_V6_STATUS0_OFF & 0xfffu) / 4u] >> 28;
++
++	for (size_t i = 0; banks != 0 && i < sizeof(sm8750_llcc_slices) / sizeof(sm8750_llcc_slices[0]); i++) {
++		const uint32_t id = sm8750_llcc_slices[i].id;
++		volatile uint32_t *attr = any + (0x41000u + 64u * id) / 4u, *control = any + id * 0x1000u / 4u;
++		const uint32_t found = control[1];
++		uint32_t us = 0;
++
++		attr[0] = 0;                                                    /* reserved ways */
++		attr[2] = 0xffffffffu;                                          /* bonus ways */
++		attr[4] = (sm8750_llcc_slices[i].fixed ? 1u << 8 : 0u) | 1u << 12;      /* fixed size, priority 1 */
++		attr[5] = sm8750_llcc_slices[i].kib * 1024u / banks / 64u;
++		if (sm8750_llcc_slices[i].write_scid) {
++			any[0x42080u / 4u] |= 1u << id;
++		}
++		__builtin_arm_dsb(DSB_SY);
++		control[0] = 1u << 1 | 1u << 0;                                 /* activate, trigger */
++		__builtin_arm_dsb(DSB_SY);
++		control[0] = 1u << 1;
++		__builtin_arm_dsb(DSB_SY);
++		/* Complete on every bank, inactive on none. */
++		while ((!(every[id * 0x1000u / 4u + 1] & 1u << 4) || (control[1] & 1u << 1)) && us++ < 100) {
++			delay(1);
++		}
++		printf("sm8750-pm: LLCC %s (SCID %u) %u KiB: status %#x -> %#x after %u us\n", sm8750_llcc_slices[i].name, id,
++		    sm8750_llcc_slices[i].kib, found, control[1], us);
++		control[2] = 1;                                                 /* clear the completion */
++		__builtin_arm_dsb(DSB_SY);
++	}
++	ml_io_unmap((vm_offset_t)any, 0x43000);
++	ml_io_unmap((vm_offset_t)every, 0x20000);
++	ml_io_unmap((vm_offset_t)bank0, 0x1000);
++}
++
+ /* The boot reading (thread context: the first call maps the window and logs it). */
+ static bool
+ sm8750_llcc_island_ok(void)
+@@ -944,6 +1001,7 @@ sm8750_llcc_island_ok(void)
+ 		} else {
+ 			if (sm8750_llcc_early == 1) {
+ 				sm8750_llcc_early_program(trp);
++				sm8750_llcc_activate();
+ 			}
+ 			sm8750_llcc_res = trp[(SM8750_LLCC_ISLAND1 * 64) / 4];
+ 			sm8750_llcc_bonus = trp[(SM8750_LLCC_ISLAND1 * 64 + 8) / 4];

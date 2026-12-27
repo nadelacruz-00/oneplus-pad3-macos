@@ -34,7 +34,7 @@ def board_defines(board_path: Path) -> list[str]:
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--host":
         out_bin = Path(sys.argv[2]).resolve()
-        board = Path(sys.argv[3]).resolve() if len(sys.argv) >= 4 else (REPO / "boards/erhai/board.toml")
+        board = Path(sys.argv[3]).resolve() if len(sys.argv) >= 4 else runpy.run_path(str(REPO / "tools/board.py"))["TOML"]
         extra = sys.argv[4:]
         out_bin.parent.mkdir(parents=True, exist_ok=True)
         cc = os.environ.get("CC", "cc")
@@ -45,15 +45,16 @@ def main() -> int:
     if len(sys.argv) < 2 or len(sys.argv) > 3:
         sys.exit("usage: build.py [--host OUT_BIN [BOARD_TOML] [CFLAGS...]] | OUTPUT_DIR [BOARD_TOML]")
     out = Path(sys.argv[1]).resolve()
-    board = Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else (REPO / "boards/erhai/board.toml")
+    board = Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else runpy.run_path(str(REPO / "tools/board.py"))["TOML"]
     defs = board_defines(board)
     out.mkdir(parents=True, exist_ok=True)
 
     sdk = os.environ.get("MACOS_SDK") or os.environ["SDK"]
     cc = os.environ.get("CC", "/usr/lib/llvm-21/bin/clang")
-    ld = os.environ.get("LD") or (str(REPO / "tools/build-support/darwin-ld")
-                                  if Path("/link-service/ld.sock").exists() else "/usr/lib/llvm-21/bin/ld64.lld")
-    signer = os.environ["SIGNER"]
+    ld = os.environ.get("LD") or ("/opt/apple-toolchain/bin/aarch64-apple-darwin-ld"
+                                  if Path("/opt/apple-toolchain/bin/aarch64-apple-darwin-ld").is_file()
+                                  else "/usr/lib/llvm-21/bin/ld64.lld")
+    signer = os.environ.get("SIGNER", "/usr/local/bin/rcodesign")
 
     macos_obj = out / "boot-switch-macos.o"
     macos_bin = out / "boot-switch-macos"

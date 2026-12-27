@@ -8,7 +8,7 @@
 // for a temporary RAM boot, carries the boot manager in its own volume; a
 // development RAM image may carry it after its embedded bundle (Handoff.h).
 //
-// Consecutive unconfirmed starts are counted in PMIC SDAM2: if UniXNU.efi fails
+// Consecutive unconfirmed starts are counted in macos_nvram: if UniXNU.efi fails
 // twice in a row (including hangs caught by the Gunyah watchdog), the launcher
 // falls back to UniXNU.prev.efi. If no copy starts, the first failure waits
 // 30 s and cold-resets; on the second consecutive failure it waits up to 30 s
@@ -29,6 +29,7 @@
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
+#include <Protocol/BlockIo.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/PartitionInfo.h>
 #include <Uefi/UefiInternalFormRepresentation.h>
@@ -45,6 +46,7 @@
 #endif
 
 #include "ErhaiSdam.h"
+#include "ErhaiGuardStore.h"
 #include "ErhaiBootTerminal.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
@@ -112,10 +114,9 @@ STATIC VOID PublishFirmwareVendor(EFI_SYSTEM_TABLE *SystemTable)
 
 STATIC VOID NoteLauncherAttemptOnce(VOID)
 {
-    struct stage0_sdam_io Sdam;
-    UINT16                Apid = 0;
-    if (!mCountedThisBoot && !EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
-        (VOID)stage0_sdam_guard_note_launcher(&Sdam);
+    struct boot_guard_io Guard;
+    if (!mCountedThisBoot && !EFI_ERROR(ErhaiGuardInit(&Guard))) {
+        (VOID)boot_guard_note_launcher(&Guard);
         mCountedThisBoot = TRUE;
     }
 }
@@ -223,10 +224,9 @@ STATIC VOID FeedWatchdog(VOID)
 
 STATIC VOID ClearLauncherGuardForManualRetry(VOID)
 {
-    struct stage0_sdam_io Sdam;
-    UINT16                Apid = 0;
-    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
-        (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
+    struct boot_guard_io Guard;
+    if (!EFI_ERROR(ErhaiGuardInit(&Guard))) {
+        (VOID)boot_guard_clear_launcher(&Guard);
     }
 }
 
@@ -300,15 +300,20 @@ EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
     }
     PublishFirmwareVendor(SystemTable);
 
-    struct stage0_guard   Guard;
     struct stage0_sdam_io Sdam;
     UINT16                Apid = 0;
-    stage0_guard_zero(&Guard);
     if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
         (VOID)stage0_sdam_stage_write(&Sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_UEFI);
-        (VOID)stage0_sdam_guard_read(&Sdam, &Guard);
     }
-    struct boot_launcher_plan Plan = boot_launcher_plan_for(Guard.launcher);
+    struct boot_guard    Counts;
+    struct boot_guard_io Guard;
+    boot_guard_zero(&Counts);
+    if (!EFI_ERROR(ErhaiGuardInit(&Guard))) {
+        boot_guard_read(&Guard, &Counts);
+    } else {
+        Log("No macos_nvram: boot guard off");
+    }
+    struct boot_launcher_plan Plan = boot_launcher_plan_for(Counts.launcher);
 
     // A development RAM image that carries its boot manager boots only with it: falling back to the ESP's would start
     // the installed system in its place.

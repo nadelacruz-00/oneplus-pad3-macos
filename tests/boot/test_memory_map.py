@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Offline: the board UEFI memory map, as tools/erhai-memory.py stages it for the stock ABL grant, keeps every
-board carve-out reserved and hands the OS all other granted RAM."""
+"""Offline: the board UEFI memory map, as SEC plans it (tests/boot/memory_oracle.py) for the stock ABL grant, keeps
+every board carve-out reserved and hands the OS all other granted RAM."""
 from pathlib import Path
 import re
 import runpy
@@ -10,6 +10,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 MEMORY = runpy.run_path(str(REPO / 'tools/erhai-memory.py'))
+ORACLE = runpy.run_path(str(REPO / 'tests/boot/memory_oracle.py'))
 # The live device tree stock ABL hands the stock OS: its /memory nodes are the RAM ABL grants.
 LIVE = REPO / 'tests/linux_uefi/fixtures/android-live-sanitized.dtb'
 ROW = re.compile(r'\s*\{"([^"]+)",\s*(0x[0-9a-fA-F]+)\w*,\s*(0x[0-9a-fA-F]+)\w*,\s*(.+?)\},?\s*$')
@@ -46,7 +47,7 @@ class MemoryMapTest(unittest.TestCase):
     def setUpClass(cls):
         cls.base = rows(board_table())
         cls.layout = MEMORY['physical_layout'](*(MEMORY['extract'](LIVE)[key] for key in ('banks', 'granted', 'reserved')))
-        cls.staged = rows(MEMORY['fd_map'](cls.layout, board_table())[0])
+        cls.staged = rows(ORACLE['fd_map'](cls.layout, board_table())[0])
         board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
         cls.carve_outs = sorted((base, base + size, name) for name, base, size in board['sensors']['reserved'])
         cls.processors = [(board['adsp']['image_base'], board['adsp']['image_base'] + board['adsp']['image_size']),

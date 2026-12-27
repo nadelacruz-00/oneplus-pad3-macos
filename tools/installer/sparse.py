@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Android sparse RAW/FILL images. FILL zeros replace stale filesystem bytes."""
+import hashlib
+import os
 import struct
 from pathlib import Path
 
@@ -62,3 +64,57 @@ def zero_image(path, partition_bytes):
     data = struct.pack('<IHHHHIIII', MAGIC, 1, 0, 28, 12, BLOCK, blocks, 1, 0)
     data += struct.pack('<HHIII', 0xCAC2, 0, blocks, 16, 0)
     Path(path).write_bytes(data)
+
+
+def write(source, device):
+    """Write SOURCE, sparse or raw, to DEVICE as fastboot flash would: RAW and FILL chunks written, DONT_CARE left as it
+    is. Then read back every written range, past the page cache, and refuse any difference."""
+    written = []
+    piece = 4 << 20
+    with Path(source).open('rb') as src, Path(device).open('r+b') as dst:
+        capacity = dst.seek(0, 2)
+        need_size = logical_size(source)
+        if need_size > capacity:
+            raise ValueError(f'{source} ({need_size} bytes) does not fit {device} ({capacity} bytes)')
+
+        def put(offset, data):
+            dst.seek(offset)
+            dst.write(data)
+            written.append((offset, len(data), hashlib.sha256(data).digest()))
+
+        header = src.read(28)
+        if len(header) == 28 and struct.unpack_from('<I', header)[0] == MAGIC:
+            total_chunks = struct.unpack_from('<I', header, 20)[0]
+            offset = 0
+            for _ in range(total_chunks):
+                kind, _, count, size = struct.unpack('<HHII', src.read(12))
+                length = count * BLOCK
+                if kind == 0xCAC1:
+                    for at in range(0, length, piece):
+                        put(offset + at, src.read(min(piece, length - at)))
+                elif kind == 0xCAC2:
+                    fill = src.read(4) * (piece // 4)
+                    for at in range(0, length, piece):
+                        put(offset + at, fill[:min(piece, length - at)])
+                elif kind == 0xCAC3:
+                    pass
+                elif kind == 0xCAC4:
+                    src.read(4)
+                    continue
+                else:
+                    raise ValueError(f'Unknown sparse chunk type {kind:#x} in {source}')
+                offset += length
+        else:
+            src.seek(0)
+            offset = 0
+            while data := src.read(piece):
+                put(offset, data)
+                offset += len(data)
+        dst.flush()
+        os.fsync(dst.fileno())
+        os.posix_fadvise(dst.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        for offset, length, want in written:
+            dst.seek(offset)
+            if hashlib.sha256(dst.read(length)).digest() != want:
+                raise ValueError(f'{device} does not read back what was written at byte {offset}')
+    return sum(length for _, length, _ in written)

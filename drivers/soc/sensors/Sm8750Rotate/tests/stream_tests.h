@@ -4,12 +4,9 @@
 //   stream   AutoStream.c: one request outstanding, no nested close, the first event never dropped (also before the enable's answer),
 //            readings resume after every off/on (Ubuntu v1.1.1's bug, 20 cycles), re-arm on a missing first event, timeouts and late
 //            answers, the hub's error events, backoff and giving up, deadlines
-//   light    AutoLight.c over SensorsPolicy's ps_als_step: the first sample at once, smoothing to the curve with ticks only while moving,
-//            the stream off with the display or the lid, and the fresh start at wake (no fade from the level before the sleep)
 #ifndef SM8750_AUTO_STREAM_TESTS_H
 #define SM8750_AUTO_STREAM_TESTS_H
 #include "AutoStream.h"
-#include "AutoLight.h"
 
 static PasStream st;
 
@@ -197,100 +194,8 @@ static void test_stream(void)
            "error events, backoff and failure\n");
 }
 
-static PalLight light;
-
-static void light_enable(uint64_t t)
-{
-    CHECK(send_now(&light.stream, t) == PAS_ACT_ENABLE);
-    pas_response(&light.stream, 1, t + 10);
-}
-
-static void test_light(void)
-{
-    PasConfig c;
-    pas_defaults(&c);
-    pal_init(&light, &c);
-    pal_conditions(&light, 1, 0, -1, 0);
-    CHECK(pas_action(&light.stream, 0) == PAS_ACT_NONE);               // the display is off: no stream
-    pal_conditions(&light, 1, 1, -1, 0);                                // on, lid unknown (counts as open)
-    light_enable(0);
-    /* Invalid IEEE values never seed the first-event gate. Both signed zeros and positive subnormals are valid. */
-    const uint32_t bad[] = {0x7fc00000u, 0x7f800001u, 0x7f800000u, 0xff800000u, 0xbf800000u, 0x80000001u};
-    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
-        CHECK(pal_event(&light, bad[i], 50 + i) == -1 && !light.stream.got_event && light.stream.waiting);
-        CHECK(light.raw_bits == bad[i] && !light.sample_valid && light.samples == 0 && light.invalid == i + 1);
-    }
-    CHECK(pal_lux_valid(0) && pal_lux_valid(0x80000000u) && pal_lux_valid(1));
-    // the first sample applies at once: 300 lux -> the curve's 370 permille
-    CHECK(pal_event(&light, float_bits(300.0f), 100) == 370 && light.lux == 300 && pal_settled(&light) && light.tick_at == 0);
-    CHECK(pal_deadline(&light, 100) == 0);                              // at rest: no timer
-    // brighter: smoothed up to 574 (1000 lux), at most one target per 250 ms, rising, only while moving
-    int32_t out = pal_event(&light, float_bits(1000.0f), 200);
-    CHECK(out == -1 && light.tick_at == 450 && pal_deadline(&light, 200) == 450);
-    int32_t last = 370;
-    uint64_t t = 450, last_t = 100;
-    unsigned published = 0;
-    while (light.tick_at) {
-        CHECK(pal_deadline(&light, t) == light.tick_at);
-        t = light.tick_at;
-        out = pal_tick(&light, t);
-        if (out >= 0) {
-            CHECK(out > last && t - last_t >= PS_ALS_PUBLISH_MS);
-            last = out;
-            last_t = t;
-            ++published;
-        }
-        CHECK(t < 30000);
-    }
-    CHECK(last == 574 && published >= 3 && pal_settled(&light) && pal_deadline(&light, t) == 0);
-    // a small change (under the 3 % hysteresis) moves nothing
-    CHECK(pal_event(&light, float_bits(990.0f), t + 1000) == -1 && pal_settled(&light));
-    // the display sleeps: the stream goes off, samples are dropped, no ticks
-    pal_conditions(&light, 1, 0, -1, t + 2000);
-    CHECK(send_now(&light.stream, t + 2000) == PAS_ACT_DISABLE);
-    CHECK(pal_event(&light, float_bits(5.0f), t + 2001) == -1);
-    pas_response(&light.stream, 1, t + 2010);
-    CHECK(pal_tick(&light, t + 3000) == -1 && light.tick_at == 0);
-    // wake in a dark room: the new session's first sample (0 lux, valid darkness) applies at once, no fade from 574
-    pal_conditions(&light, 1, 1, 1, 60000);
-    light_enable(60000);
-    CHECK(pal_event(&light, float_bits(0.0f), 60100) == 40 && light.restarts == 1 && pal_settled(&light));
-    // the lid closed: off as with the display; opened: on, fresh again
-    pal_conditions(&light, 1, 1, 0, 61000);
-    CHECK(send_now(&light.stream, 61000) == PAS_ACT_DISABLE);
-    pas_response(&light.stream, 1, 61010);
-    pal_conditions(&light, 1, 1, 1, 62000);
-    light_enable(62000);
-    CHECK(pal_event(&light, float_bits(10000.0f), 62100) == 1000 && light.restarts == 2);
-    // a re-armed stream (no first event) also starts afresh from its first sample
-    pal_conditions(&light, 1, 0, 1, 63000);
-    send_now(&light.stream, 63000);
-    pas_response(&light.stream, 1, 63010);
-    pal_conditions(&light, 1, 1, 1, 64000);
-    light_enable(64000);
-    CHECK(pal_tick(&light, 67010) == -1 && light.stream.rearm == 1);
-    CHECK(send_now(&light.stream, 67010) == PAS_ACT_DISABLE);
-    pas_response(&light.stream, 1, 67020);
-    light_enable(67020);
-    CHECK(pal_event(&light, float_bits(100.0f), 67100) == 240 && light.restarts == 3);
-    // the consumer off: the stream off
-    pal_conditions(&light, 0, 1, 1, 70000);
-    CHECK(send_now(&light.stream, 70000) == PAS_ACT_DISABLE);
-    /* Finite values beyond the curve saturate before milli conversion; no signed rounding overflow. */
-    pas_response(&light.stream, 1, 70010);
-    pal_conditions(&light, 1, 1, 1, 71000);
-    light_enable(71000);
-    CHECK(pal_event(&light, 0x7f7fffffu, 71100) == 1000 && light.lux == 10000 && light.sample_valid);
-    CHECK(light.valid_ms == 71100 && light.sample_ms == 71100);
-    PsAls saturated;
-    ps_als_init(&saturated);
-    CHECK(ps_als_step(&saturated, 1, 0x7fffffff, 0) == 1000);
-    printf("PASS light: first sample at once, smoothing only while moving, off with the display and the lid, a fresh start at wake\n");
-}
-
 static void stream_tests(void)
 {
     test_stream();
-    test_light();
 }
 #endif

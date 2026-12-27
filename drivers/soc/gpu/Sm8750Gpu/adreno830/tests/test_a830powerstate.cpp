@@ -1,14 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* host-test: A830PowerState.cpp A830Recovery.cpp A830Dcvs.cpp platform/sm8750/Sm8750Tsens.c
- * The power state machine of ARCHITECTURE 4.17 against a register model and logged operations: P0 never sleeps; P1
- * enters slumber only after 250 ms quiet (no holder, everything retired) with the exact S1..S10 order (OOB, pending
- * interrupt check, GPU mask, lowest idle, RSCC TCS, PREPARE_SLUMBER, CX idle, RSCC sleep, GBIF halt, GMU masks, CX
- * power-off); the CX-keeping variant stops before S10; a wake restores CX, SMMU and the CX timer only after a collapse,
- * starts the GMU at the boost level of its reason, keeps the memptrs fence, and re-enables the lines; aborts and
- * failures (with the fault sink) leave the GPU unusable until recovered; IFPC switches through a GMU restart. The design
- * profile throughout, then the annibale profile's one difference here: the OOB_GPU a bring-up keeps is released by
- * slumber entry and the IFPC cycle, not by an abort. */
+ * A830PowerState against a register model and logged operations (ARCHITECTURE 4.17): what sleeps and when, the exact order of
+ * a slumber entry and of a wake, aborts and failures at every step, IFPC, the screen rule and the recovery's interface. */
 #include "A830PowerFakes.h"
+#include "A830Suspend.h"
 
 static uint32_t gSinkCause,gSinkCalls;
 static uint64_t gSinkDetail;
@@ -94,7 +89,7 @@ static void testSlumberSequence()
     runFor(20);
     CHECK(gPower.phase()==A830PowerSlumber);
     /* Exact order of S2..S10. */
-    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
+    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","hfi:33:00000000:00000000","rsccSleep",
                                              "irq:3f:off","cxPowerOff"};
     CHECK(gOps.calls==expected);
     const long mask=gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0);
@@ -130,7 +125,7 @@ static void testSlumberSequence()
     const std::vector<std::string> wake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume","irq:3f:on"};
     CHECK(gOps.calls==wake);
     CHECK(gOps.lastArgs.level==6 && gOps.lastArgs.bus==4 && gOps.lastArgs.rsccWake && gOps.lastArgs.cxLost &&
-          !gOps.lastArgs.ifpc && gOps.fence==41);
+          !gOps.lastArgs.ifpc);
     CHECK(gPower.cxOn() && !gPower.cxLost() && !gPower.rsccSlept() && gPower.stats().wakes==1 && gStatus.running==1);
     CHECK(gPower.votedLevel()==6 && gPower.votedBus()==4 && gPower.stats().sleptNs>=3000000000ull);
     gPower.release();
@@ -230,7 +225,7 @@ static void testFailures()
         {"oobSet",A830SlumberStepOob,[] {gOps.fail["oobSet"]=kIOReturnTimeout;}},
         {"lowest idle",A830SlumberStepLowestIdle,[] {gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=0xf;}},
         {"rpmh",A830SlumberStepRpmh,[] {gHw.at(A830PowerWinRscc,R(A8XX_RSCC_TCS_DRV0_STATUS(7)))=0;}},
-        {"prepare",A830SlumberStepPrepare,[] {gOps.fail["hfi:33:ffff0002:00000002"]=kIOReturnTimeout;}},
+        {"prepare",A830SlumberStepPrepare,[] {gOps.fail["hfi:33:00000000:00000000"]=kIOReturnTimeout;}},
         {"cx idle",A830SlumberStepCxIdle,[] {gHw.at(A830PowerWinGmu,M(A8XX_GMUAO_GPU_CX_BUSY_STATUS))=A830_GMU_CX_BUSY_KGSL;}},
         {"rscc",A830SlumberStepRscc,[] {gOps.fail["rsccSleep"]=kIOReturnTimeout;}},
         {"gbif",A830SlumberStepGbif,[] {gHw.gbifAck=false;}},
@@ -312,47 +307,10 @@ static void testIfpc()
     CHECK(!gPower.ifpcActive() && !gOps.lastArgs.ifpc && gPower.stats().ifpcCycles==2);
 }
 
-/* The annibale profile (A830Profile.h): every bring-up leaves its OOB_GPU set (the orchestrator's S7 and secureResume do
- * not clear it, kernel-sequences section 14 row 28), so slumber entry drops that reference together with its own and the
- * GMU can idle; an abort keeps it; the IFPC switch cycle does the same. The design profile clears once (above). Here the
- * held reference is the fake's oobDepth 1 at the start. */
-static void testAnnibale()
-{
-    adreno830_profile_value=A830ProfileAnnibale;
-    boot(full());
-    gOps.oobDepth=1;
-    runFor(300);
-    CHECK(gPower.phase()==A830PowerSlumber && gOps.oobDepth==0);
-    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
-                                             "irq:3f:off","cxPowerOff"};
-    CHECK(gOps.calls==expected);
-    /* The wake is the design's: the bring-up operations set it again (gmuStart), resume keeps it (not modelled here). */
-    gOps.calls.clear();
-    CHECK(gPower.acquire()==kIOReturnSuccess && gOps.count("oobClear")==0);
-    gPower.release();
-    /* An enabled interrupt pending: only the entry's own reference goes, the bring-up's stays. */
-    boot(full());
-    gOps.oobDepth=1;
-    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_STATUS))=A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS;
-    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnBusy && gOps.oobDepth==1);
-    CHECK(gOps.calls==std::vector<std::string>({"oobSet","oobClear"}));
-    /* The IFPC switch (a CX-keeping cycle) releases it the same way; GX readers then stack on the held reference. */
-    A830PowerConfig c;c.ifpc=true;
-    boot(c);
-    gOps.oobDepth=1;
-    gPower.tick(gEnv.now);
-    CHECK(gPower.ifpcActive() && gOps.count("oobClear")==2 && gOps.oobDepth==0);
-    /* The same full slumber in the design profile: one clear, nothing held before. */
-    adreno830_profile_value=A830ProfileDesign;
-    boot(full());
-    runFor(300);
-    CHECK(gPower.phase()==A830PowerSlumber && gOps.count("oobClear")==1 && gOps.oobDepth==0);
-}
-
 /* The screen rule (A830PowerConfig::screenSlumber, pagani-screenoff bits 1 and 3): under P0 the GPU sleeps only once the display
  * has been off and the GPU quiet for screenIdleMs, counted from the later of the two; touches on the dark display are no activity
  * and do not wake it; a submission wakes it as always and it sleeps again after the next quiet second; the display coming back
- * wakes it at once at the touch level; a failed entry or wake ends the rule for the boot (the recovery takes the GPU back); the
+ * wakes it at once at the touch level; a failed entry or wake goes to the recovery, after which the rule applies again; the
  * full variant collapses CX; with P1 configured, P1 decides and the display coming back still pre-wakes what slept while dark;
  * without the rule the screen state changes nothing. */
 static A830PowerConfig screenRule(uint8_t mode=A830SlumberCxKeep) {A830PowerConfig c;c.screenSlumber=mode;return c;}
@@ -385,7 +343,7 @@ static void testScreenRule()
     CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty());
     runFor(20);
     CHECK(gPower.phase()==A830PowerSlumber && gPower.screenSlept() && gPower.stats().screenEntries==1 && gPower.cxOn());
-    const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep","irq:27:off"};
+    const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:00000000:00000000","rsccSleep","irq:27:off"};
     CHECK(gOps.calls==entry && gOps.count("cxPowerOff")==0);
     /* A touch on the dark display: no activity, no pre-wake. */
     gOps.calls.clear();
@@ -442,33 +400,29 @@ static void testScreenRule()
     CHECK(gPower.phase()==A830PowerActive && gOps.index("cxPowerOn")==0 && gOps.count("smmuRestore")==1 &&
           gOps.count("cxTimerSeed")==1);
 
-    /* A failed entry: the recovery takes the GPU back and the rule is off for the boot. */
+    /* A failed entry, then a failed wake: each time the recovery takes the GPU back and the rule goes on. */
     boot(screenRule());
     gOps.fail["rsccSleep"]=kIOReturnTimeout;
     gPower.setScreenOff(true,gEnv.now);
     runFor(1100);
-    CHECK(gPower.phase()==A830PowerRecovering && gSinkCause==A830FaultSlumber && gPower.stats().screenBlocked);
+    CHECK(gPower.phase()==A830PowerRecovering && gSinkCause==A830FaultSlumber && gPower.stats().screenEntries==0);
+    gOps.fail.clear();
     gPower.lock();
     CHECK(gPower.beginRecovery()==kIOReturnSuccess);
     gPower.endRecovery(true,2,2);
     gPower.unlock();
-    gOps.calls.clear();
-    runFor(5000);
-    CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty() && gPower.stats().screenEntries==0);
-    /* A failed wake: the same. */
-    boot(screenRule());
-    gPower.setScreenOff(true,gEnv.now);
     runFor(1100);
-    CHECK(gPower.phase()==A830PowerSlumber);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.stats().screenEntries==1);
     gOps.fail["gmuStart"]=kIOReturnTimeout;
     gPower.setScreenOff(false,gEnv.now);
     gPower.tick(gEnv.now);
-    CHECK(gPower.phase()==A830PowerRecovering && gSinkCause==A830FaultWake && gPower.stats().screenBlocked);
+    CHECK(gPower.phase()==A830PowerRecovering && gSinkCause==A830FaultWake);
+    gOps.fail.clear();
     gPower.lock();gPower.beginRecovery();gPower.endRecovery(true,2,2);gPower.unlock();
     CHECK(!gPower.screenSlept());
     gPower.setScreenOff(true,gEnv.now);
-    runFor(3000);
-    CHECK(gPower.phase()==A830PowerActive);
+    runFor(1100);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.stats().screenEntries==2);
 
     /* P1 configured: P1's 250 ms decide; what slept while dark is pre-woken when the display comes back, what slept while lit
      * waits for its submission or touch as before. */
@@ -546,10 +500,118 @@ static void testRecoveryInterface()
     CHECK(gPower.targetLevel()==9 && gPower.targetBus()==8);
 }
 
+/* ---- the system suspend (A830Suspend.h) ---- */
+static void testSuspendTargets()
+{
+    CHECK(A830SuspendRailVlvl(0,A830ScanoutRunning,0x140)==0x140 && A830SuspendRailVlvl(0,A830ScanoutUnknown,0x40)==0x40);
+    CHECK(A830SuspendRailVlvl(0,A830ScanoutStopped,0x140)==0 && A830SuspendRailVlvl(0x180,A830ScanoutRunning,0x140)==0x180);
+    static const uint16_t cx[16]={0,0x10,0x30,0x38,0x40,0x60,0x80,0xc0,0xd0,0x100,0x120,0x140,0x150,0x180,0x1a0,0x1c0};
+    CHECK(A830SuspendRailHlvl(cx,16,15,0)==0 && A830SuspendRailHlvl(cx,16,15,0x140)==11);
+    CHECK(A830SuspendRailHlvl(cx,16,15,0x141)==12);   /* the first level reaching it */
+    CHECK(A830SuspendRailHlvl(cx,16,4,0x140)==4);     /* never above what is held */
+    CHECK(A830SuspendRailHlvl(cx,16,15,0x1d0)==15 && A830SuspendRailHlvl(nullptr,0,9,0x140)==9);
+}
+
+static void testSuspendMachine()
+{
+    A830SuspendMachine m;
+    CHECK(m.sleepWanted() && !m.votesDownWanted() && !m.votesUpWanted() && !m.wakeWanted());
+    m.sleepDone(A830SuspendOk);
+    CHECK(!m.sleepWanted() && m.votesDownWanted() && m.wakeWanted());
+    m.votesDownDone(true);
+    CHECK(m.votesUpWanted() && !m.wakeWanted() && !m.votesDownWanted());
+    /* A failed restore: no wake while the votes are down, tried again. */
+    m.votesUpDone(false);
+    CHECK(m.votesUpWanted() && !m.wakeWanted() && m.voteFailures==1);
+    m.votesUpDone(true);
+    CHECK(m.wakeWanted());
+    m.wakeDone(true,150000,100);
+    CHECK(m.sleepWanted() && m.wakes==1 && m.overBound==1);
+    /* The votes could not go down: the GPU still is, and only it comes back. */
+    m.sleepDone(A830SuspendOk);
+    m.votesDownDone(false);
+    CHECK(m.wakeWanted() && !m.votesUpWanted());
+    m.wakeDone(false,0,100);
+    CHECK(m.sleepWanted() && m.wakeFailures==1 && m.wakes==1);
+    m.sleepDone(A830SuspendLost);
+    CHECK(m.refusals==1 && !m.votesDownWanted());
+    CHECK(!A830SuspendMachine::cancelWanted(A830SuspendOk) && !A830SuspendMachine::cancelWanted(A830SuspendLost));
+}
+
+/* What happens elsewhere while suspend() waits. */
+static std::function<void()> gOnWait;
+static void waitEvent(void *context,const void *event,bool (*ready)(void *argument),void *argument,uint64_t deadline)
+{
+    if(!ready(argument) && gOnWait) {gEnv.now+=1000000;gOnWait();gOnWait=nullptr;}
+    else envWaitEvent(context,event,ready,argument,deadline);
+}
+
+static void bootSuspend(const A830PowerConfig &config)
+{
+    boot(config);
+    A830PowerEnv env=gPowerEnv;env.waitEvent=waitEvent;
+    CHECK(gPower.init(config,gIo,env,gPowerOps)==kIOReturnSuccess);
+    gPower.start(2,2);
+    gOps.lastSubmitted=gOps.retired=7;
+    gOnWait=nullptr;
+}
+
+static void testSuspend()
+{
+    const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:00000000:00000000","rsccSleep","irq:3f:off",
+                                          "cxPowerOff"};
+    const std::vector<std::string> wake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume","irq:3f:on"};
+    A830PowerState::SuspendInfo info{};
+    bootSuspend(A830PowerConfig{});
+    CHECK(gPower.suspend(&info)==kIOReturnSuccess && gOps.calls==entry && gPower.phase()==A830PowerSlumber);
+    CHECK(gPower.suspended() && !gPower.cxOn() && gPower.cxLost() && !info.alreadyAsleep && !gEnv.locked);
+    /* Shut: no tick or touch wakes it; a submission waits suspendWaitMs without the mutex, then fails. */
+    gOps.calls.clear();
+    const size_t logged=gHw.log.size();
+    gPower.noteTouch();
+    runFor(3000);
+    const uint64_t before=gEnv.now;
+    CHECK(gPower.acquire()==A830ReturnNotResponding && gPower.holders()==0 && gEnv.now-before>=5000ull*1000000);
+    CHECK(gPower.wake(A830WakeTouch)==A830ReturnNotResponding && !gPower.accessBegin(false));
+    CHECK(gOps.calls.empty() && gHw.log.size()==logged && !gEnv.locked);
+    CHECK(gPower.suspend(&info)==kIOReturnSuccess && info.alreadyAsleep && gOps.calls.empty());
+    CHECK(gPower.resume(true,nullptr)==kIOReturnSuccess && gOps.calls==wake && gPower.phase()==A830PowerActive);
+    CHECK(!gPower.suspended() && gPower.acquire()==kIOReturnSuccess);
+    /* A holder and the work in flight are waited for, and only then the entry runs. */
+    gOps.calls.clear();
+    gOps.lastSubmitted=9;
+    gOnWait=[] {CHECK(gOps.calls.empty());gOps.retired=9;gPower.release();};
+    CHECK(gPower.suspend(&info)==kIOReturnSuccess && !gOnWait && gOps.calls==entry && info.waitedUs>=1000);
+    /* Left asleep by the resume: the first submission wakes it. */
+    gOps.calls.clear();
+    CHECK(gPower.resume(false,nullptr)==kIOReturnSuccess && gOps.calls.empty() && gPower.phase()==A830PowerSlumber);
+    CHECK(gPower.acquire()==kIOReturnSuccess && gOps.calls==wake);
+    gPower.release();
+    /* Lost: refused at once. */
+    bootSuspend(A830PowerConfig{});
+    gPower.markLost();
+    CHECK(gPower.suspend(&info)==A830ReturnNotResponding && gOps.calls.empty() && !gPower.suspended());
+    /* A failed entry: the recovery has the GPU and the gate is open again. */
+    bootSuspend(A830PowerConfig{});
+    gOps.fail["rsccSleep"]=kIOReturnTimeout;
+    CHECK(gPower.suspend(&info)==kIOReturnIOError && gSinkCalls==1 && gSinkCause==A830FaultSlumber);
+    CHECK(gPower.phase()==A830PowerRecovering && !gPower.suspended() && !gEnv.locked);
+    /* A CX-keeping slumber: up, then the full one. A failed wake at the resume goes to the recovery. */
+    A830PowerConfig keep;keep.slumber=A830SlumberCxKeep;
+    bootSuspend(keep);
+    runFor(300);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.cxOn());
+    gOps.calls.clear();
+    CHECK(gPower.suspend(&info)==kIOReturnSuccess && !info.alreadyAsleep && !gPower.cxOn());
+    std::vector<std::string> expected={"gmuStart","cpStart","secureResume","irq:3f:on"};
+    expected.insert(expected.end(),entry.begin(),entry.end());
+    CHECK(gOps.calls==expected);
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    CHECK(gPower.resume(true,nullptr)==A830ReturnNotResponding && gSinkCause==A830FaultWake && !gPower.suspended());
+}
+
 int main()
 {
-    /* The design profile for the cases written for it; testAnnibale switches to the annibale one (the boot default). */
-    adreno830_profile_value=A830ProfileDesign;
     testInit();
     testP0();
     testSlumberSequence();
@@ -561,13 +623,9 @@ int main()
     testIfpc();
     testRecoveryInterface();
     testScreenRule();
-    testAnnibale();
-    std::printf("PASS: A830 power states: P0 never sleeps, P1 slumber S1-S10 in order after 250 ms quiet, CX-keeping S1-S9, "
-                "wake with CX/SMMU/timer restore only after a collapse, touch pre-wake, aborts, 13 failure steps to the "
-                "fault sink, IFPC switch by GMU restart; the screen rule (pagani-screenoff): slumber 1 s after the display "
-                "goes off and the GPU is quiet, dark touches ignored, submissions wake and it sleeps again, the display back "
-                "wakes it at the touch level, a failed entry or wake ends the rule, the full variant, P1 alongside, off by "
-                "default; a release stamped after the tick's clock reading still waits the quiet time (rule and P1); annibale "
-                "profile: slumber and the IFPC cycle release the held OOB_GPU, an abort keeps it (%u checks)\n",gChecks);
+    testSuspendTargets();
+    testSuspendMachine();
+    testSuspend();
+    std::printf("PASS: A830 power states (%u checks)\n",gChecks);
     return 0;
 }

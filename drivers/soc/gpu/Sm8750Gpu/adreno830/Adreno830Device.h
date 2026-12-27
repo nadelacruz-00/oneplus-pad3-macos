@@ -21,13 +21,6 @@ struct Adreno830Device;
  * (A830SmmuBindMmio, A830GmuKernelOs, A830ScmKernelOps, A830ZapKernelMemory, a830_kernel_power_env, ...); in host builds
  * the orchestrator builds those service tables from this one. Thread context unless noted. */
 enum : uint32_t {Adreno830MapDevice=0,Adreno830MapWriteCombined=1};   /* Device-nGnRE (kIOMapInhibitCache) / Normal-NC */
-struct Adreno830MetalReport {   /* publishMetal (ARCHITECTURE 3.3), for the S9 page */
-    uint32_t step;              /* 1 IOGPUFamily loaded, 2 IOAcceleratorES metaclass (136 bytes), 3 own class registered and
-                                   136 bytes, 4 object initialised with its three properties, 5 attached and registered */
-    int32_t kext;               /* OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily") */
-    uint32_t parent_bytes;      /* IOAcceleratorES getClassSize(), must be 136 */
-    uint32_t instance_bytes;    /* native_adreno_accelerator_instance_size(), must be 136 */
-};
 struct Adreno830Os {
     uint64_t (*now_us)(void);                               /* monotonic, mach_absolute_time based */
     void (*delay_us)(uint32_t microseconds);                /* busy wait (IODelay); any context */
@@ -54,17 +47,10 @@ struct Adreno830Os {
     IOReturn (*spi_disable)(uint32_t intid);
     IOReturn (*spi_enable)(uint32_t intid);
     uint64_t (*spi_count)(uint32_t intid);
-    /* The CPU generic counter (mach_absolute_time's source) and interrupt masking on this CPU (the CX timer seed). */
+    /* The CPU generic counter (NativeAdrenoKernelTime) and interrupt masking on this CPU (the CX timer seed). */
     uint64_t (*counter)(void);
     uintptr_t (*irq_disable)(void);
     void (*irq_restore)(uintptr_t state);
-    /* publishMetal split at the only point after which nothing can fail: prepare loads IOGPUFamily, checks the 136-byte
-     * IOAcceleratorES, runs the staged class initializer between preModLoad/postModLoad, checks the 136-byte instance,
-     * allocates, initialises and sets the three properties of AGXAccelerator; commit attaches it to the platform expert
-     * and registers it; discard releases a prepared object that was never attached. */
-    IOReturn (*metal_prepare)(Adreno830MetalReport *report);
-    IOReturn (*metal_commit)(Adreno830MetalReport *report);
-    void (*metal_discard)(void);
 };
 const Adreno830Os *adreno830_os(void);
 
@@ -74,8 +60,7 @@ const Adreno830Os *adreno830_os(void);
  * touched, ARCHITECTURE 0.3). */
 enum Adreno830WindowId : unsigned {
     A830WinGpu,A830WinRscc,A830WinCxDbgc,A830WinCxMisc,A830WinGmu,A830WinGmuAo,A830WinGpuCc,A830WinGcc,A830WinSmmu,
-    A830WinCmdDb,A830WinSmem,A830WinZap,A830WinQfprom,A830WinRscDrv2,A830WinAossMsgram,A830WinIpcc,A830WinTsensTm,
-    A830WinLlcc0,A830WinLlcc1,A830WinLlcc2,A830WinLlcc3,A830WinLlccOr,A830WinLlccAnd,A830WinCount
+    A830WinCmdDb,A830WinSmem,A830WinZap,A830WinQfprom,A830WinRscDrv2,A830WinAossMsgram,A830WinIpcc,A830WinTsensTm,A830WinCount
 };
 struct Adreno830Mmio {volatile uint8_t *base;uint64_t phys,bytes;};
 /* The mapped window (base null when the board leaves an optional window out or the stage that maps it has not run). */

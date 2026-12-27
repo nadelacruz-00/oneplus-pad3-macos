@@ -137,10 +137,19 @@ void queue() {
 }
 }
 
+// A detached cover counts as a keyboard from its first key on: not for the touchpad, nor for the empty report of a new link.
+static void typing() {
+    const uint8_t a[9] = {1, 0, 0, 4}, shift[9] = {1, 2}, released[9] = {1}, volume[3] = {2, 0x40}, silent[3] = {2};
+    uint8_t touch[Decoder::reportSize] = {3, 0xff, 0xff};
+    assert(typed(a) && typed(shift) && typed(volume));
+    assert(!typed(released) && !typed(silent) && !typed(touch));
+}
+
 int main() {
     framing(keys, sizeof(keys));
     assert(reportSize(3) == 30);
     queue();
     ordering();
+    typing();
     std::puts("BLE reports passed (keyboard framing, FIFO, overflow, ordering, wired priority)");
 }

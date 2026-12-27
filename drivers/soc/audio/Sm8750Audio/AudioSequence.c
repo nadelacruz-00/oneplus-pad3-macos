@@ -178,55 +178,61 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
     s->state = ArSeqUnwinding;
 }
 
-/* ---------------------------------------------------------------------------------------------------- piano's speaker plan */
-static const ArSpeakerPlan *plan(const ArSeq *s) {return (const ArSpeakerPlan *)s->context;}
+/* -------------------------------------------------------------------------------------------------- the playbacks' plans */
+static const ArPlaybackPlan *plan(const ArSeq *s) {return (const ArPlaybackPlan *)s->context;}
+static const ArPlayback *graph(const ArSeq *s) {return plan(s)->graph;}
 static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK);}
 static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, 0);}
-static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_speaker_device(o, c, s->port, t);}
-static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);}
-static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_logger(o, c, s->port, t);}
-static uint32_t dev_mfc(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_mfc(o, c, s->port, t, &plan(s)->slots);}
-static uint32_t dev_tdm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_tdm(o, c, s->port, t, &plan(s)->tdm, &plan(s)->slots);}
-static uint32_t open_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_stream(o, c, s->port, t);}
-static uint32_t close_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_PLAY);}
-static uint32_t str_shmem(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_shmem(o, c, s->port, t, &plan(s)->stream);}
-static uint32_t str_pcm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_stream(o, c, s->port, t, &plan(s)->stream);}
-static uint32_t str_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_logger(o, c, s->port, t);}
+static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_device(o, c, s->port, t, graph(s));}
+static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, graph(s)->device);}
+static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_device_logger(o, c, s->port, t, graph(s));}
+static uint32_t dev_mfc(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_mfc(o, c, s->port, t, graph(s), &plan(s)->device);}
+static uint32_t dev_tdm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_tdm(o, c, s->port, t, &plan(s)->tdm, &plan(s)->device);}
+static uint32_t dev_dp(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_display_sink(o, c, s->port, t, &plan(s)->device);}
+static uint32_t open_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_stream(o, c, s->port, t, graph(s));}
+static uint32_t close_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, graph(s)->stream);}
+static uint32_t str_shmem(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_shmem(o, c, s->port, t, graph(s), &plan(s)->stream);}
+static uint32_t str_pcm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_stream(o, c, s->port, t, graph(s), &plan(s)->stream);}
+static uint32_t str_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_logger(o, c, s->port, t, graph(s));}
 static uint32_t map(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 {
-    const ArSpeakerPlan *p = plan(s);
+    const ArPlaybackPlan *p = plan(s);
     uint64_t address;
     if (p->buffer_phys % 4096u || ar_dsp_address(p->buffer_phys, p->stream_id, &address)) return 0;   /* not DSP-addressable */
     return ar_map(o, c, s->port, t, address, p->buffer_bytes);
 }
 static uint32_t unmap(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return s->handle ? ar_unmap(o, c, s->port, t, s->handle) : 0;}
-static uint32_t prep_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER);}
-static uint32_t prep_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, AR_SG_PLAY);}
-static uint32_t start_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, AR_SG_SPEAKER);}
-static uint32_t stop_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, AR_SG_SPEAKER);}
-static uint32_t start_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, AR_SG_PLAY);}
-static uint32_t stop_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, AR_SG_PLAY);}
-static int amps_on(const ArSeq *s) {const ArSpeakerPlan *p = plan(s); return p->amps_on ? p->amps_on(p->owner) : -1;}
-static int amps_off(const ArSeq *s) {const ArSpeakerPlan *p = plan(s); return p->amps_off ? p->amps_off(p->owner) : -1;}
+static uint32_t prep_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, graph(s)->device);}
+static uint32_t prep_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, graph(s)->stream);}
+static uint32_t start_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, graph(s)->device);}
+static uint32_t stop_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, graph(s)->device);}
+static uint32_t start_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, graph(s)->stream);}
+static uint32_t stop_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, graph(s)->stream);}
+static int sink_on(const ArSeq *s) {const ArPlaybackPlan *p = plan(s); return p->sink_on ? p->sink_on(p->owner) : -1;}
+static int sink_off(const ArSeq *s) {const ArPlaybackPlan *p = plan(s); return p->sink_off ? p->sink_off(p->owner) : -1;}
 
 #define CMD(name, b, op, ans) name, b, op, ans, 0
 #define UNDO(b, op, ans) b, op, ans, 0
 #define NOUNDO 0, 0, 0, 0
-#define SPEAKER_GRAPH_STEPS \
-    {CMD("open speaker device graph", open_dev, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
+#define GRAPH_STEPS(open_name, mfc_name, sink_name, sink_config) \
+    {CMD(open_name, open_dev, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
     {CMD("device logger", dev_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
-    {CMD("device MFC 4 x 32-bit FL FR LS RS", dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
-    {CMD("device TDM interface", dev_tdm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD(mfc_name, dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD(sink_name, sink_config, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("open playback stream graph", open_str, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_str, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
     {CMD("stream shared memory format", str_shmem, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("stream decoder and converter", str_pcm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("stream logger", str_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("map the period buffer", map, AR_OP_MEM_MAP, ArMapped), UNDO(unmap, AR_OP_MEM_UNMAP, ArBasicResult), 0}, \
     {CMD("prepare device", prep_dev, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}, \
-    {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}, \
-    {CMD("start device (bit clock runs)", start_dev, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
-    {CMD("start stream", start_str, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_str, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
-    {"amplifiers on", 0, 0, 0, amps_on, 0, 0, 0, amps_off, 0}
+    {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}
+#define START_STEPS(device_name) \
+    {CMD(device_name, start_dev, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
+    {CMD("start stream", start_str, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_str, AR_OP_GRAPH_STOP, ArBasicResult), 0}
+#define SINK_STEP(name) {name, 0, 0, 0, sink_on, 0, 0, 0, sink_off, 0}
+#define SPEAKER_GRAPH_STEPS \
+    GRAPH_STEPS("open speaker device graph", "device MFC 4 x 32-bit FL FR LS RS", "device TDM interface", dev_tdm), \
+    START_STEPS("start device (bit clock runs)"), SINK_STEP("amplifiers on")
 
 static const ArStep kSpeaker[] = {
     {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
@@ -243,6 +249,18 @@ static const ArStep kSpeakerReleaseHeld[] = {
     {"tdm bit clock 6.144 MHz (held)", 0, 0, 0, 0, UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
     SPEAKER_GRAPH_STEPS,
 };
+
+static const ArStep kDisplay[] = {
+    GRAPH_STEPS("open display device graph", "device MFC 2 x 24-bit", "device DisplayPort interface", dev_dp),
+    SINK_STEP("DisplayPort sound on"),
+    START_STEPS("start device"),
+};
+
+const ArStep *ar_display_steps(unsigned *count)
+{
+    *count = sizeof kDisplay / sizeof kDisplay[0];
+    return kDisplay;
+}
 
 const ArStep *ar_speaker_steps(unsigned *count)
 {
@@ -267,12 +285,22 @@ const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, uns
     return ar_speaker_steps(count);
 }
 
-void ar_speaker_defaults(ArSpeakerPlan *p)
+void ar_speaker_defaults(ArPlaybackPlan *p)
 {
     for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
+    p->graph = &ar_speaker;
     ar_sm8750_tdm(&p->tdm);
     p->stream.rate = 48000; p->stream.bits = 16; p->stream.channels = 4;
-    p->slots.rate = 48000; p->slots.bits = 32; p->slots.channels = ERHAI_AUDIO_TDM_SLOTS;
+    p->device.rate = 48000; p->device.bits = 32; p->device.channels = ERHAI_AUDIO_TDM_SLOTS;
+    p->stream_id = 0x1001;
+}
+
+void ar_display_defaults(ArPlaybackPlan *p)
+{
+    for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
+    p->graph = &ar_display;
+    p->stream.rate = 48000; p->stream.bits = 24; p->stream.channels = 2;
+    p->device = p->stream;
     p->stream_id = 0x1001;
 }
 
@@ -360,13 +388,13 @@ void ar_mic_defaults(ArMicPlan *p)
 }
 
 /* --------------------------------------------------------------------------------------------------------- the period pump */
-int ar_pump_init(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
+int ar_pump_init(ArPump *p, uint32_t shmem, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
                  uint32_t late_ms)
 {
     for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
     if (slots < 2 || slots > AR_PUMP_MAX_SLOTS || !depth || depth > slots || !period_bytes || !handle || !late_ms) return -1;
     if ((uint64_t)(uint32_t)base + (uint64_t)slots * period_bytes > 0x100000000ull) return -1;
-    p->base = base; p->handle = handle; p->port = port; p->slots = slots; p->period_bytes = period_bytes; p->depth = depth;
+    p->shmem = shmem; p->base = base; p->handle = handle; p->port = port; p->slots = slots; p->period_bytes = period_bytes; p->depth = depth;
     p->late_ms = late_ms; p->token_base = 0x4000u;
     return 0;
 }
@@ -374,7 +402,7 @@ int ar_pump_init(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint3
 int ar_pump_init_capture(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
                          uint32_t late_ms)
 {
-    if (ar_pump_init(p, base, handle, port, slots, period_bytes, depth, late_ms)) return -1;
+    if (ar_pump_init(p, 0, base, handle, port, slots, period_bytes, depth, late_ms)) return -1;
     p->capture = 1;
     p->token_base = 0x5000u;
     return 0;
@@ -393,7 +421,7 @@ uint32_t ar_pump_write(ArPump *p, uint8_t *out, uint32_t capacity, uint32_t now_
     const uint64_t at = p->base + (uint64_t)slot * p->period_bytes;
     const uint32_t token = p->token_base + (uint32_t)slot;
     const uint32_t n = p->capture ? ar_read(out, capacity, p->port, token, at, p->handle, p->period_bytes)
-                                  : ar_write(out, capacity, p->port, token, at, p->handle, p->period_bytes);
+                                  : ar_write(out, capacity, p->port, token, p->shmem, at, p->handle, p->period_bytes);
     if (!n) return 0;
     p->busy[slot] = 1; p->sent_ms[slot] = now_ms; p->in_flight++; p->sent++;
     p->next = (p->next + 1) % p->slots;

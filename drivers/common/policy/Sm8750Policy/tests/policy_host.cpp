@@ -4,8 +4,8 @@
 // Sm8750Thermal and Sm8750Gpu are sent (start, close and open on battery and on power, plugging and unplugging with the cover
 // closed, a boot with the cover closed, the ErhaiKeyboard conflict, the power key, gpio95 with its hold-off, Low Power Mode on and
 // off, Sm8750Thermal's passive trip around the shared GPU ceiling, Sm8750Gpu's own slot for us (client 1: no arbitration), a missing
-// Sm8750Thermal call), the display's messages in place of the 5 s tick (and its fallback), the profile through Sm8750Thermal's
-// Governor.h to its CPU caps, and machdep.sm8750_sleep's parse and its read resolved (EPERM: the boot arguments; ENOENT: absent).
+// Sm8750Thermal call), the display's messages in place of the 5 s tick (and its fallback), the profile Sm8750Thermal is left
+// with, and machdep.sm8750_sleep's parse and its read resolved (EPERM: the boot arguments; ENOENT: absent).
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. policy_host.cpp -o /tmp/policy_host && /tmp/policy_host
 #include "Policy.h"
 #include <cstdio>
@@ -89,10 +89,10 @@ static void table()
                     in.sleepOn = sleep > 0;
                     in.wakeMask = kWakePowerKey | kWakeKeyboard | (sleep == 2 ? kWakeLid : 0);
                     const View v = view(c, in, seen);
-                    // The cover: acted on only with the opt-in and a hall reading; sleeps only on battery with sleep, the
-                    // cover-open wake and the cover seen open; every other case locks only.
+                    // The cover: acted on only with the opt-in and a hall reading; macOS's clamshell rule only with sleep, the
+                    // cover-open wake, the cover seen open and a known power source; every other case locks only.
                     if (!lidOn || lid == Lid::unknown) CHECK(v.close == Close::none);
-                    else if (power == Power::battery && sleep == 2 && seen) CHECK(v.close == Close::sleep);
+                    else if (power != Power::unknown && sleep == 2 && seen) CHECK(v.close == Close::sleep);
                     else CHECK(v.close == Close::lock);
                     CHECK(*v.closeWhy);
                     // The profile: Power Saver with Low Power Mode (the user's choice) whatever the power source; its GPU ceiling
@@ -139,22 +139,19 @@ static void coverOnBattery()
   // Open after the wake: the state and a user-active request.
   in.lid = Lid::open;
   CHECK(run(e, in) == "root:kIOPMClamshellOpened user");
-  // Plug in with the cover open: clamshell sleep refused before the adaptor shows.
+  // Plug in, close, unplug and plug in again with the cover closed: the adaptor and the state only. Whether it sleeps is macOS's.
   in.power = Power::external;
-  CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (connected)");
-  // Close on power: the state only (lock, no sleep).
+  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (connected)");
   in.lid = Lid::closed;
   CHECK(run(e, in) == "root:kIOPMClamshellClosed");
-  CHECK(view(e.config(), in, e.seenOpen()).close == Close::lock);
-  // Unplug with the cover closed: the adaptor gone, then clamshell sleep allowed: IOPMrootDomain re-evaluates and sleeps.
+  CHECK(view(e.config(), in, e.seenOpen()).close == Close::sleep);
   in.power = Power::battery;
-  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell");
-  // Plug in while closed (a USB-C wake): refused first.
+  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none)");
   in.power = Power::external;
-  CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (connected)");
-  // The power source disappears: nothing about the adaptor; clamshell sleep refused (it already is).
+  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (connected)");
+  // The power source disappears: nothing about the adaptor; clamshell sleep refused.
   in.power = Power::unknown;
-  CHECK(run(e, in) == "");
+  CHECK(run(e, in) == "root:kIOPMDisableClamshell");
 }
 
 static void bootClosed()
@@ -197,20 +194,20 @@ static void coverRecovery()
   // Keep clamshell sleep disabled through an unplug while disarmed, then re-arm as the cover opens.
   in.power = Power::external;
   in.lid = Lid::closed;
-  CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (connected) root:kIOPMClamshellClosed");
+  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (connected) root:kIOPMClamshellClosed");
   in.lidSleepArmed = false;
   in.power = Power::battery;
-  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none)");
+  CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (none)");
   in.lidSleepArmed = true;
   in.lid = Lid::open;
   CHECK(run(e, in) == "root:kIOPMClamshellOpened user root:kIOPMEnableClamshell");
   in.lid = Lid::closed;
   CHECK(run(e, in) == "root:kIOPMClamshellClosed");
   in.power = Power::external;
-  CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (connected)");
+  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (connected)");
   in.power = Power::battery;
   in.lid = Lid::open;
-  CHECK(run(e, in) == "root:kIOPMClamshellOpened user root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell");
+  CHECK(run(e, in) == "root:kIOPMClamshellOpened user root:kIOPMSetACAdaptorConnected (none)");
 }
 
 static void noSleep()
@@ -565,9 +562,8 @@ static void ownGpuSlot()
   CHECK(run(ob, oi).find("gpu:342000@1") != std::string::npos);
 }
 
-// The power profile reaching Sm8750Thermal's CPU caps (docs/policy.md 5.2): what Sm8750Policy sends, through Sm8750Thermal's own
-// Governor.h (profilePower, the source the governor is handed), gives the battery caps exactly when Sm8750Policy decided Power Saver
-// and the external-power caps exactly when it decided Balanced. Sm8750Thermal measures the same ExternalConnected (unknown = battery).
+// The profile Sm8750Thermal is left with after each turn: its Low Power Mode CPU ceiling (mode 1) exactly when Sm8750Policy decided
+// Power Saver, whatever the power source.
 static void profileReachesThermal()
 {
   static_assert(kThermalAuto == 0 && kThermalSaver == 1 && kThermalBalanced == 2, "Sm8750Policy thermal profile wire IDs");
@@ -594,15 +590,13 @@ static void profileReachesThermal()
                   mode = a.a[i].value;
                   e.profileDone(a.a[i].value, Result::taken);
                 }
-              const Power handed = mode == kThermalSaver ? Power::battery
-                                 : mode == kThermalBalanced ? Power::external : p;
               const View v = view(c, in, true);
-              CHECK((handed == Power::external) == (v.profile == Profile::balanced));
+              CHECK((mode == kThermalSaver) == (v.profile == Profile::saver));
             };
             turn(start, lpm0);
             turn(power, lpm);
           }
-  // Without Sm8750Thermal's call (unsupported: sm8750-cpufreq < 2): never asked again, the caps by the power source.
+  // A Sm8750Thermal without the call: never asked again, no CPU ceiling.
   Engine u(actLid());
   Inputs in = base();
   in.lpm = true;
@@ -691,38 +685,19 @@ static void resolve()
   CHECK(view(c, in, true).close == Close::lock);
 }
 
-static void acDemandSleep()
+// `date -u -d ... +%s`
+static void wakeDates()
 {
-  Config c = actLid(); c.lidSleepAC = true;
-  for (Power power : {Power::unknown, Power::battery, Power::external})
-    for (bool on : {false, true}) for (bool wake : {false, true}) for (bool seen : {false, true}) {
-      Inputs in = base(); in.power = power; in.sleepOn = on; in.wakeMask = wake ? kWakeLid : 0;
-      CHECK((view(c, in, seen).close == Close::sleep) == (power != Power::unknown && on && wake && seen));
-    }
-  Engine e(c); Inputs in = base(); in.power = Power::external;
-  in.lidSleepArmed=false; CHECK(view(c,in,true).close==Close::lock);
-  in.lidSleepArmed=true;
-  CHECK(run(e, in).find("kIOPMSleepNow") == std::string::npos);
-  in.lid = Lid::closed;
-  const Actions closeActs = e.step(in, 0);
-  const std::string close = str(closeActs);
-  CHECK(close.find("kIOPMClamshellClosed") < close.find("kIOPMSleepNow"));
-  CHECK(closeActs.n >= 2 && closeActs.a[closeActs.n - 1].kind == Kind::root &&
-        closeActs.a[closeActs.n - 1].value == kLidSleepNow);
-  CHECK(run(e, in).empty());
-  in.lid = Lid::open; run(e, in); in.lid = Lid::closed;
-  const Actions reopenCloseActs = e.step(in, 0);
-  CHECK(str(reopenCloseActs).find("kIOPMSleepNow") != std::string::npos);
-  CHECK(reopenCloseActs.n >= 2 && reopenCloseActs.a[reopenCloseActs.n - 1].kind == Kind::root &&
-        reopenCloseActs.a[reopenCloseActs.n - 1].value == kLidSleepNow);
-  c.lidConflict = true; Engine conflict(c); in.lid = Lid::open; run(conflict, in); in.lid = Lid::closed;
-  CHECK(run(conflict, in).empty());
+  CHECK(wakeSecond(1970, 1, 1, 0, 0, 0) == 0);
+  CHECK(wakeSecond(2026, 12, 24, 18, 51, 56) == 1798138316u);
+  CHECK(wakeSecond(2028, 2, 29, 23, 59, 59) == 1835481599u);
+  CHECK(wakeSecond(2028, 3, 1, 0, 0, 0) == 1835481600u);
+  CHECK(wakeSecond(0, 0, 0, 0, 0, 0) == 0);
 }
 
 int main()
 {
   table();
-  acDemandSleep();
   coverOnBattery();
   coverRecovery();
   bootClosed();
@@ -738,6 +713,7 @@ int main()
   observe();
   parse();
   resolve();
+  wakeDates();
   if (failures) {
     std::printf("policy_host: %d of %d checks FAILED\n", failures, checks);
     return 1;

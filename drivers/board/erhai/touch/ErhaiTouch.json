@@ -26,14 +26,6 @@
       "IOMatchCategory": "ErhaiTouch",
       "IOResourceMatch": "IOConsoleUsersSeed"
     },
-    "ErhaiStylusHIDEventDriver": {
-      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
-      "IOClass": "IOHIDEventDriver",
-      "IOProviderClass": "IOHIDInterface",
-      "VendorID": 6900,
-      "ProductID": 20565,
-      "IOProbeScore": 3000
-    },
     "ErhaiTouchScreenEventDriver": {
       "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
       "IOClass": "IOHIDEventDriver",
@@ -47,16 +39,16 @@
   },
   "vtable": [
     {
-      "class": "ErhaiStylusHID",
-      "base": "IOHIDDevice",
+      "class": "ErhaiPenService",
+      "base": "IOHIDEventService",
       "base_kext": "com.apple.iokit.IOHIDFamily",
-      "slots": 334,
+      "slots": 326,
       "ignore_slots": [
         16
       ]
     },
     {
-      "class": "ErhaiTouchScreenHID",
+      "class": "Sm8750TouchScreen",
       "base": "IOHIDDevice",
       "base_kext": "com.apple.iokit.IOHIDFamily",
       "slots": 334,

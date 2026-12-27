@@ -321,7 +321,7 @@ bool globalSync(O &ops)
   ops.wr(kSmmu + kTlbGsync, 0xffffffffu, "smmu sTLBGSYNC");
   uint32_t last = 0;
   const bool ok = ops.poll(kSmmu + kTlbGstatus, 1, 0, kSyncPolls, 1, &last);
-  ops.hw.note("smmu: global sync result %u status %08x", unsigned(ok), last);
+  if (!ok || ops.hw.ladder()) ops.hw.note("smmu: global sync result %u status %08x", unsigned(ok), last);
   return ok;
 }
 
@@ -389,7 +389,7 @@ template <class O>
 bool verify(O &ops, const char *word, uint64_t pa, uint32_t want, uint32_t mask)
 {
   const uint32_t got = ops.rd(pa), mismatch = (want ^ got) & mask;
-  ops.hw.note("smmu: verify %s want %08x got %08x mask %08x mismatch %08x %s", word, want, got, mask, mismatch,
+  if (mismatch || ops.hw.ladder()) ops.hw.note("smmu: verify %s want %08x got %08x mask %08x mismatch %08x %s", word, want, got, mask, mismatch,
               mismatch ? "FAIL" : "PASS");
   return !mismatch;
 }
@@ -403,7 +403,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   const char *conflict = available(p, ops);
   uint64_t before = 0, after = 0;
   if (!conflict) conflict = owners(p, ops, before);
-  ops.hw.note("smmu: V3 recheck %s bank %u ASID %u owners %016llx", conflict ? conflict : "clear", p.bank,
+  if (conflict || ops.hw.ladder()) ops.hw.note("smmu: V3 recheck %s bank %u ASID %u owners %016llx", conflict ? conflict : "clear", p.bank,
               p.asid, (unsigned long long)before);
   if (conflict) return conflict;
   const uint32_t cb = p.cb();
@@ -422,7 +422,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   ops.wr(kSmmu + cb + kMair0, kMair0Video, "smmu bank MAIR0: Linux LPAE attrs (idx1 WB-RWA)");
   ops.wr(kSmmu + cb + kMair1, 0, "smmu bank MAIR1");
   const uint32_t fsr = ops.rd(kSmmu + cb + kFsr);
-  ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
+  if ((fsr & kFsrFaults) || ops.hw.ladder()) ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
               unsigned((fsr & kFsrFaults) != 0));
   if (fsr & kFsrSs) ops.wr(kSmmu + cb + kResume, 1, "smmu bank RESUME: terminate a stalled transaction");
   if (fsr & kFsrFaults) ops.wr(kSmmu + cb + kFsr, fsr & kFsrFaults, "smmu bank FSR: stale faults cleared");
@@ -438,7 +438,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   check("TCR", cb + kTcr, kTcrVideo);
   check("TCR2", cb + kTcr2, tcr2For(p.pasize), kTcr2Fields);
   const uint32_t tcr2 = ops.rd(kSmmu + cb + kTcr2);
-  ops.hw.note("smmu: TCR2 fields PASize %u SEP %u AS %u TBI %02x tolerated %02x", tcr2 & 7, (tcr2 >> 15) & 7,
+  if (ops.hw.ladder()) ops.hw.note("smmu: TCR2 fields PASize %u SEP %u AS %u TBI %02x tolerated %02x", tcr2 & 7, (tcr2 >> 15) & 7,
               (tcr2 >> 4) & 1, tcr2 & kTcr2Tbi, kTcr2Tbi);
   check("TTBR0-lo", cb + kTtbr0Lo, uint32_t(tablePa));
   check("TTBR0-hi", cb + kTtbr0Hi, ttbrHi(tablePa, p.asid));
@@ -448,7 +448,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   check("MAIR1", cb + kMair1, 0);
   if (!ok) return "the S1 bank fields do not read back (see verify FAIL)";
   conflict = owners(p, ops, after);
-  ops.hw.note("smmu: owners before-routes %016llx->%016llx ASID %u result %u", (unsigned long long)before,
+  if (ops.hw.ladder()) ops.hw.note("smmu: owners before-routes %016llx->%016llx ASID %u result %u", (unsigned long long)before,
               (unsigned long long)after, p.asid, unsigned(!conflict && before == after));
   if (conflict || before != after) return conflict ? conflict : "other SMMU owners changed during bank apply";
   // Recheck the selected groups immediately before publishing. Program and verify BOTH S2CRs before either SMR.
@@ -466,7 +466,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   }
   for (unsigned k = 0; k < 2; ++k) {
     const unsigned g = p.group[k];
-    ops.hw.note("smmu: S2CR group %u TYPE/bank verified attributes want 00000000 got %08x", g,
+    if (ops.hw.ladder()) ops.hw.note("smmu: S2CR group %u TYPE/bank verified attributes want 00000000 got %08x", g,
                 ops.rd(kSmmu + s2crOffset(g)) & kS2crAttrs);
     ops.wr(kSmmu + smrOffset(g), 0x80000000u | kStreams[k], "smmu SMR: valid, the video stream, mask 0");
     if (!verify(ops, "SMR", kSmmu + smrOffset(g), 0x80000000u | kStreams[k], 0xffffffffu))

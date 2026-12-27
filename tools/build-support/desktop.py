@@ -10,7 +10,6 @@ import re
 import runpy
 import struct
 import sys
-import tempfile
 import tomllib
 
 DEFAULT_USER = 'erhai'
@@ -19,12 +18,14 @@ DEFAULT_PASSWORD = 'yzddmr6'
 PROJECT = Path(__file__).resolve().parents[2]
 SUPPORT = PROJECT / 'tools/build-support'
 sys.path.insert(0, str(PROJECT / 'image'))
+import macos_release
 import root_inputs
-BUNDLE = 'NativeAdrenoMetal.bundle'
+BUNDLE = 'TurnipMetal.bundle'
 # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
-# volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
+# volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed. The directory of
+# project_identity.py is one more.
 PROJECT_MOUNTS = (
-    'Library/Application Support/onepluspad-2pro-macos',
+    'Library/Application Support/ErhaiStatus',
     'Library/Firmware/Adreno830',
     'Library/Firmware/Sm8750Video',
     'Library/Firmware/WCN7860',
@@ -42,11 +43,25 @@ RELOCATED = (
     ('usr/local/libexec/', 'opt/erhai/libexec/', False),
     ('Library/PrivilegedHelperTools/', 'opt/erhai/libexec/', False),
     ('Applications/', 'opt/erhai/Applications/', True),
+    ('Library/Input Methods/', 'opt/erhai/Applications/', True),
     ('Library/LaunchDaemons/', 'System/Library/LaunchDaemons/', False),
     ('Library/LaunchAgents/', 'System/Library/LaunchAgents/', False),
     ('Library/Displays/', 'opt/erhai/share/Displays/', True),
 )
 RELOCATED_LIST = 'opt/erhai/share/relocated'
+# Utilities for one driver's hardware: a board that does not link the driver goes without them.
+DRIVER_UTILITIES = {
+    'Sm8750Camera': ('Applications/ErhaiCamera.app/', 'usr/local/bin/erhai-camera',
+                     'usr/local/libexec/ErhaiCameraExtension.systemextension/', 'Library/LaunchDaemons/org.erhai.camera.extension.plist'),
+    'Sm8750Torch': ('usr/local/bin/erhai-torch',),
+    'ErhaiKeyboard': ('usr/local/libexec/erhai-cover', 'Library/LaunchAgents/org.erhai.cover.plist'),
+    'ErhaiPenCharger': ('usr/local/bin/erhai-pen', 'Applications/ErhaiPen.app/', 'Library/LaunchAgents/org.erhai.pen.plist'),
+}
+
+
+def has_hardware(target, linked):
+    """Whether a board that links the drivers LINKED has the hardware of the utility installed at TARGET."""
+    return not target.startswith(tuple(path for module, paths in DRIVER_UTILITIES.items() if module not in linked for path in paths))
 
 
 def relocate(files, work):
@@ -61,14 +76,15 @@ def relocate(files, work):
                 target = new + item['path'][len(old):]
                 moved['/' + item['path']] = '/' + target
                 if link:
-                    # An application bundle is one entry: the bundle directory.
-                    parts = 2 if old == 'Applications/' else None
+                    # An application is one entry, its bundle. It cannot be a mount of its own: the system takes the root of a mount
+                    # for a volume, not for an application.
+                    parts = old.count('/') + 1 if new == 'opt/erhai/Applications/' else None
                     head = '/'.join(item['path'].split('/')[:parts])
                     links[head] = new + head[len(old):]
                 item['path'] = target
                 break
-    if any(any(c in path for c in ' \t\n') for path in links):
-        raise ValueError('relocated paths must not contain white space')
+    if any(any(c in path for c in '\t\n') for path in links):
+        raise ValueError('relocated paths must not contain a tab or a line break')
     staging = work / 'relocated'
     for index, item in enumerate(files):
         if item['volume'] != 'Project':
@@ -99,48 +115,37 @@ def save_private(path, text):
 
 
 def firmware_entries():
-    specs = PROJECT / 'drivers/soc/gpu/erhai/StockFirmware.h'
+    board = runpy.run_path(str(PROJECT / 'tools/board.py'))
+    specs = board['DRIVERS'] / 'gpu/StockFirmware.h'
     records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', specs.read_text())
     if not records:
         raise ValueError(f'No GPU firmware entries in {specs}')
     for name, length, values in records:
-        src = PROJECT / 'firmware/vendor/erhai/Adreno830' / name
+        src = board['FIRMWARE'] / 'Adreno830' / name
         digest = bytes(int(v, 0) for v in values.split(','))
         if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
             raise ValueError(f'GPU firmware differs from the board pin: {src}')
         yield src, 'Library/Firmware/Adreno830/' + name
 
 
-def touch_firmware():
-    """The touch firmware at the path ErhaiTouch reads, checked against its stock pin."""
-    header = (PROJECT / 'drivers/board/erhai/touch/ErhaiBoard.h').read_text()
-    path, = re.findall(r'firmwarePath\[\]\s*=\s*"/(Library/Firmware/[^"]+)"', header)
-    member = path.removeprefix('Library/Firmware/')
-    pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
-    pin, = [f for f in pins['file'] if f['path'] == member]
-    src = PROJECT / 'firmware/vendor/erhai' / member
-    data = src.read_bytes()
-    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
-        raise ValueError(f'Touch firmware differs from its pin: {src}')
-    return src, path
-
-
-def video_firmware():
-    """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
-    member = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['video']['firmware_path']
-    pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
-    pin, = [f for f in pins['file'] if f['path'] == member]
-    src = PROJECT / 'firmware/vendor/erhai' / member
-    data = src.read_bytes()
-    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
-        raise ValueError(f'Video firmware differs from its pin: {src}')
-    return src, 'Library/Firmware/' + member
+def driver_firmware():
+    """The files the board's drivers and Sm8750Video read from /Library/Firmware, checked against their stock pins."""
+    board = runpy.run_path(str(PROJECT / 'tools/board.py'))
+    pins = tomllib.loads((board['PINS'] / 'vendor-firmware.lock.toml').read_text())
+    for member in [*(name for group in board['GROUPS'].values() for name in group.get('firmware', [])),
+                   board['CONFIG']['video']['firmware_path']]:
+        pin, = [f for f in pins['file'] if f['path'] == member]
+        src = board['FIRMWARE'] / member
+        data = src.read_bytes()
+        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
+            raise ValueError(f'Vendor firmware differs from its pin: {src}')
+        yield src, 'Library/Firmware/' + member
 
 
 def display_override(work):
     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
     driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
-    display = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['display']
+    display = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']
     width, height = display['panel']['active']
     hidpi = display['hidpi']
     vendor, product = hidpi['vendor_id'], hidpi['product_id']
@@ -175,17 +180,18 @@ def desktop_recipe(output, recipe, work, development=False):
     entries = runpy.run_path(str(SUPPORT / 'wifi.py'))['install_entries'](wifi)
     for file, mode in entries:
         add(file, str(file.relative_to(wifi)), mode=mode)
-    rot = output / 'rotate/install'
-    rot_entries = runpy.run_path(str(SUPPORT / 'rotate.py'))['install_entries'](rot)
-    for file, mode in rot_entries:
-        add(file, str(file.relative_to(rot)), mode=mode)
+    linked = runpy.run_path(str(PROJECT / 'tools/board.py'))['MODULES']
+    if 'Sm8750Sensors' in linked:
+        rot = output / 'rotate/install'
+        for file, mode in runpy.run_path(str(SUPPORT / 'rotate.py'))['install_entries'](rot):
+            add(file, str(file.relative_to(rot)), mode=mode)
     utilities = output / 'utilities/install'
     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
-        add(file, str(file.relative_to(utilities)), mode=mode)
-    for src, target in firmware_entries():
+        target = str(file.relative_to(utilities))
+        if has_hardware(target, linked):
+            add(file, target, mode=mode)
+    for src, target in [*firmware_entries(), *driver_firmware()]:
         add(src, target)
-    add(*touch_firmware())
-    add(*video_firmware())
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
         target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
         add(src, str(target), mode=src.stat().st_mode & 0o777)
@@ -199,6 +205,9 @@ def desktop_recipe(output, recipe, work, development=False):
     add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
     add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
     add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
+    # ErhaiStatus reads its device profile from this fixed path; the image starts the app, so the profile sets manages_app.
+    add(runpy.run_path(str(PROJECT / 'tools/board.py'))['DIR'] / 'status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
+    add(PROJECT / 'image/org.erhai.status.plist', 'Library/LaunchAgents/org.erhai.status.plist')
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
     add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
@@ -207,7 +216,8 @@ def desktop_recipe(output, recipe, work, development=False):
     for item in options.get('file', []):
         files.append(dict(item, source=str((recipe.parent / item['source']).resolve())))
     files.append(dict(source=str(relocate(files, work)), path=RELOCATED_LIST, volume='Project', mode=0o644))
-    used = [m for m in PROJECT_MOUNTS if any(f['volume'] == 'Project' and Path(f['path']).is_relative_to(m) for f in files)]
+    mounts = sorted([f"Library/Application Support/{identity['NAME']}", *PROJECT_MOUNTS])
+    used = [m for m in mounts if any(f['volume'] == 'Project' and Path(f['path']).is_relative_to(m) for f in files)]
     lines = ['project_mounts = ' + json.dumps(used), '', '[settings]']
     lines.extend(f'{json.dumps(k)} = {json.dumps(v, ensure_ascii=False)}' for k, v in settings.items())
     for item in files:
@@ -231,8 +241,6 @@ def _inventory_tools_key():
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     files = ['image/macho_inventory.c', 'image/trust_gate.py', 'image/apfs_vm.py']
-    if sys.platform == 'darwin':
-        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
     files += ['image/' + p for p in tools['linux-apfs-rw'].get('patches', [])]
     for rel in files:
         state.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
@@ -247,9 +255,6 @@ def _write_root_inventory_from(inventory, dest):
 
 
 def final_trustcache(work, inputs):
-    if sys.platform == 'darwin':
-        with tempfile.TemporaryDirectory(dir=work, prefix='.cached-inventory-') as folder:
-            return _final_trustcache(work, inputs, Path(folder))
     return _final_trustcache(work, inputs, work)
 
 
@@ -318,10 +323,14 @@ def _final_trustcache(work, inputs, cache_stage):
                     pc['evict'](cache_root, 'root-inventory', root_inv_key)
             prev_env = dict(os.environ)
             try:
-                if inputs is not None and sys.platform != 'darwin':
+                if inputs is not None:
                     tools_lock = tomllib.loads((PROJECT / 'pins/image-tools.lock.toml').read_text())
                     volumes_mod = runpy.run_path(str(SUPPORT / 'volumes.py'))
-                    os.environ['APFS_GUEST_ROOT'] = str(volumes_mod['prepare_guest'](work, inputs, tools_lock['guest']))
+                    need_headers = not os.environ.get('APFS_PREBUILT_DIR')
+                    if need_headers:
+                        runpy.run_path(str(PROJECT / 'tools/build'))['container_image'](inputs, work)
+                    os.environ['APFS_GUEST_ROOT'] = str(volumes_mod['prepare_guest'](
+                        work, inputs, tools_lock['guest'], need_headers=need_headers))
                     for name in ('apfsprogs', 'linux-apfs-rw'):
                         pin = tools_lock[name]
                         archive = inputs / (name + '-' + pin['commit'][:8] + '.tar.gz')
@@ -344,20 +353,25 @@ def _final_trustcache(work, inputs, cache_stage):
         trust_gate.make_trust(inventory['records'], (work / 'apple.trustcache').read_bytes()))
 
 
+def region_recipe(recipe, path):
+    """The part of RECIPE an update reads, at PATH: the region. The ESP keeps this one, without the account's password."""
+    settings = tomllib.loads(Path(recipe).read_text()).get('settings', {})
+    lines = [f'{k} = {json.dumps(settings[k])}' for k in ('language', 'locale', 'time_zone') if k in settings]
+    path.write_text('[settings]\n' + '\n'.join(lines) + '\n')
+    return path
+
+
 def _recipe_volume_digests(profile_path):
     cfg = tomllib.loads(profile_path.read_text())
     hashes = {}
     for vol in ('Data', 'Project'):
         h = hashlib.sha256()
-        if sys.platform == 'darwin':
-            h.update((PROJECT / 'image/apfs_macos.py').read_bytes())
-            h.update((PROJECT / 'image/system-macos.toml').read_bytes())
         if vol == 'Project':
             h.update(json.dumps(cfg.get('project_mounts', [])).encode() + b'\0')
         if vol == 'Data':
             h.update(json.dumps(cfg.get('settings', {}), sort_keys=True).encode() + b'\0')
             # seed_settings.py reads [desktop] (keyboard types) from the board file.
-            board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())
+            board = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']
             h.update(json.dumps(board['desktop'], sort_keys=True).encode() + b'\0')
             # Everything that decides the seed's contents: a change to any of them rebuilds it.
             for rel in ('image/seed_settings.py', 'image/disabled-jobs', 'image/data-template.sh',
@@ -410,4 +424,6 @@ def build(output, inputs, recipe, size, development=False, cryptex_in_system=Fal
     # disk.img now holds what these inputs make: kept only when they had not changed, built from them otherwise.
     root_inputs.record(work, root_identity)
     final_trustcache(work, inputs)
+    if not cryptex_in_system:   # a debug build whose System volume is not Apple's
+        macos_release.check_release(json.loads((work / 'root-inventory.json').read_text())['records'])
     return work

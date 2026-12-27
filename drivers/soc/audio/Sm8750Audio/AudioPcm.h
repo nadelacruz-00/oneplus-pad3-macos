@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The PCM transport under the macOS devices (Sm8750AudioDevice.cpp): one period at a time, interleaved S16 at 48 kHz.
+/* The PCM transports under the macOS devices (Sm8750AudioDevice.cpp): one period at a time, interleaved at 48 kHz, S16 for the
+ * built-in devices and the top 24 bits of 32 for the external display.
  * running() is called with the engine thread stopped; play() and capture() from that thread only. */
 #ifndef SM8750_AUDIO_PCM_H
 #define SM8750_AUDIO_PCM_H
@@ -12,7 +13,7 @@ typedef struct Sm8750OutputSink {
     void *context;
     void (*ready)(void *context, uint64_t anchor_host_time);
     void (*stopped)(void *context, int failed);
-    uint32_t (*pull)(void *context, int16_t *stereo, uint32_t frames, uint64_t host_time);
+    uint32_t (*pull)(void *context, void *stereo, uint32_t frames, uint64_t host_time);
 } Sm8750OutputSink;
 
 typedef struct Sm8750PcmTransport {
@@ -36,6 +37,15 @@ typedef struct Sm8750PcmTransport {
 
 /* ErhaiAudio.cpp: the DSP transport. */
 const Sm8750PcmTransport *sm8750_pcm_dsp(void);
+/* An external display that plays sound. Its generation is another one after every plug. */
+typedef struct Sm8750PcmDisplay {
+    uint32_t generation;
+    uint16_t product;
+    uint32_t serial;
+    char vendor[4], name[14];    /* EDID's; the name may be empty */
+} Sm8750PcmDisplay;
+/* The one there is and its transport, or null. */
+const Sm8750PcmTransport *sm8750_pcm_display(Sm8750PcmDisplay *display);
 /* 0 not tried, 1 transport set, 2 family loaded, 3 classes linked, 4 published; negative: failed there. */
 int sm8750_audio_devices_stage(void);
 

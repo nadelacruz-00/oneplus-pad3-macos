@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include <tuple>
 #include <vector>
 using namespace erhaipump;
 namespace ep = erhaipower;
@@ -73,6 +74,13 @@ struct World {
     uint64_t cutUntil = 0;
     // cell
     int cellMv = 3900, soc = 50, tempDdc = 250, cpExtraMv = 0, buckMa = 2000;
+    // The gauge's thermistor reads whole degrees and rises with the current: on the tablet 1 C from 3 A, 2 C from
+    // 6 A and 4 C from 10 A, gone with the current.
+    bool tempFollowsLoad = false;
+    int gaugeTemp() const {
+        const int ma = tempFollowsLoad ? batteryMa() : 0;
+        return tempDdc + (ma >= 10000 ? 40 : ma >= 6000 ? 20 : ma >= 3000 ? 10 : 0);
+    }
     // charger firmware
     uint32_t icl = 1500000; bool chgEn = true; uint32_t fcc = 4000000;
     bool fwInFlight = false; uint64_t ackAt = 0; ep::Write pending;
@@ -92,9 +100,13 @@ struct World {
     uint64_t nextFrame = 0;
     unsigned id = 0, tmp = 0; uint16_t code = 0;
     unsigned curCode = 0;
-    uint64_t lastCurAsk = 0;
     bool needCur = false;
     bool adapterSvooc = true;
+    bool ccFromVbus = false;               // a USB-A brick: the cable pulls CC up from VBUS, so a cut reads as unplugged
+    uint64_t quitMs = 0, runAt = 0;        // the adapter goes silent this long into a session, 0 never
+    unsigned cuts = 0;
+    bool asksOnce = false;                 // the adapter never asks for the current again
+    bool keepsFirst = false;               // ... or asks, and stays at a session's first request
     bool cutAtTail = false;                // the adapter cuts VBUS the moment the pump reports its tail
     // PD list: 5 V, 9 V when fixed9, an APDO when apdoMa (3.3-11 V by default). USB property 36 is ppsGrantMa (0:
     // unknown). The firmware's PPS contract is USB properties 49, 34 and 35: the source holds the requested voltage
@@ -209,17 +221,16 @@ struct World {
             [](void *c) { return of(c)->now; },
             [](void *) { return uint16_t(0x2a55); }};
     }
-    explicit World(const ep::limits::Profile *limits = &ep::limits::kOpd2413) {
+    World() {
         m.fixedMv = 9000; m.maxInputUA = 3000000; m.pumpSourceUA = 2000000;
-        m.profile = limits;
-        s = new Session(hw(), {4850000, 4500000, limits});
+        s = new Session(hw(), {4850000, 4500000});
         assert(s->probe(true, true));
     }
     ~World() { delete s; }
 
     ep::Facts facts() {
         ep::Facts f;
-        f.battery.known = true; f.battery.mv = cellMv; f.battery.ma = batteryMa(); f.battery.temp = tempDdc;
+        f.battery.known = true; f.battery.mv = cellMv; f.battery.ma = batteryMa(); f.battery.temp = gaugeTemp();
         f.battery.capacity = unsigned(soc * 100); f.battery.cycles = 10; f.battery.qualified = true;
         f.battery.fccKnown = f.battery.fccMaxKnown = f.battery.enableKnown = true;
         f.battery.fccUA = fcc; f.battery.fccMaxUA = 6000000; f.battery.enable = chgEn;
@@ -229,7 +240,7 @@ struct World {
         f.usb.maxKnown = usbMaxUA != 0; f.usb.maxUA = usbMaxUA;
         f.usb.ibusKnown = true; f.usb.ibusUA = buckActive() ? 1200000 : 1000;
         f.usb.cidKnown = true; f.usb.cid = plugged;
-        f.port.known = true; f.port.connected = plugged; f.port.sink = plugged;
+        f.port.known = true; f.port.connected = f.port.sink = plugged && (!ccFromVbus || online());
         if (pd && online()) {
             f.port.pd = true;
             f.port.pdo[f.port.pdos++] = (5000 / 50) << 10 | 300;
@@ -322,7 +333,7 @@ struct World {
     void pumpStep() {
         Input in;
         in.want = m.pumpWant;
-        in.gauge = {true, soc, tempDdc, cellMv, batteryMa(), 0};
+        in.gauge = {true, soc, gaugeTemp(), cellMv, batteryMa(), 0};
         const PumpStatus old = st;
         const Output out = s->step(in);
         st = out.status;
@@ -341,7 +352,7 @@ struct World {
     }
     void cutVbus() {
         ev("adapter: link lost, VBUS cut 1150 ms");
-        cutUntil = now + 1150; vbusMv = 5000;
+        cutUntil = now + 1150; vbusMv = 5000; cuts++;
         chip[0].ibusMa = chip[1].ibusMa = 0;
     }
     uint16_t frame(uint8_t rx) {
@@ -359,7 +370,9 @@ struct World {
             as = AIdle; nextFrame = now + 20; return;
         }
         if (armGen != armSeen) {
-            armSeen = armGen; as = AHand; si = 0; nextFrame = now + 100;
+            armSeen = armGen;
+            if (as == ARun || as == ACur || as == AVbus) { cutVbus(); as = AIdle; return; }   // it resets from a raised VBUS
+            as = AHand; si = 0; nextFrame = now + 100;
             vbusMv = 5000;
             chip[0].ibusMa = chip[1].ibusMa = 0;
             return;
@@ -394,14 +407,17 @@ struct World {
         }
         case ACur:
         case ARun: {
-            if (as == ACur || needCur || now >= lastCurAsk + 1000) {
-                curCode = msbFirst(frame(svooc(AskCurrent)));
-                lastCurAsk = now; needCur = false;
+            if (as == ACur) runAt = now;
+            if (quitMs && now >= runAt + quitMs) { nextFrame = now + 50; return; }
+            if (as == ACur || needCur) {
+                const unsigned asked = msbFirst(frame(svooc(AskCurrent)));
+                if (as == ACur || !keepsFirst) curCode = asked;
+                needCur = false;
                 if (as == ACur) ev("adapter: current code %u", curCode);
                 as = ARun;
             } else {
                 const uint16_t r = frame(svooc(GetBattVol));
-                if ((data(r) & 0x7f) == 0x7f) needCur = true;
+                if ((data(r) & 0x7f) == 0x7f) needCur = !asksOnce;
             }
             const int total = int(curCode) * 100;
             const bool s1 = chip[1].on();
@@ -566,8 +582,8 @@ int main(int argc, char **argv) {
                "overlap %llu ms, pump off at %llu, ICL back at %llu, CHG_EN %d, session %d", (unsigned long long)w.overlapMs,
                (unsigned long long)pumpOff, (unsigned long long)iclBack, w.chgEn, w.m.pumpWant.session);
     }
-    if (want("reset")) {   // The adapter drops its link mid-CC (VBUS cut 1.15 s): no backoff, the pump starts again.
-        World w;
+    if (want("reset")) {   // A USB-A brick drops its link mid-CC (VBUS cut 1.15 s): no backoff, the pump starts again.
+        World w; w.ccFromVbus = true;
         w.delivering();
         w.run(2000);
         const uint32_t attachment = w.m.pumpWant.attachment;
@@ -583,6 +599,18 @@ int main(int argc, char **argv) {
                "delivering again %llu ms after the cut, backoff %d, failures %u, attachment +%u, online %d, overlap %llu ms",
                (unsigned long long)back, w.m.supply.pump.backoff, w.m.supply.pump.failures,
                w.m.pumpWant.attachment - attachment, w.m.online, (unsigned long long)w.overlapMs);
+    }
+    // A USB-A brick that goes silent 1 s into every session: its resets do not renew the retries, the pump path backs off.
+    if (want("collapse")) {
+        World w; w.ccFromVbus = true; w.quitMs = 1000;
+        w.delivering();
+        const uint64_t at = w.now;
+        const bool off = w.until([&] { return w.m.supply.pump.backoff; }, 60000);
+        const uint64_t took = w.now - at;
+        w.quitMs = 0;
+        const bool again = w.until([&] { return w.chip[0].on() && w.as == World::ARun && !w.m.supply.pump.backoff; }, 40000);
+        report("collapse", off && w.cuts <= 6 && again, "the backoff after at most 6 resets, then charging again",
+               "backoff %d after %llu ms and %u resets, charging again %d", off, (unsigned long long)took, w.cuts, again);
     }
     if (want("reset_sdp")) {   // Issue #105: VBUS cut 1.56 s returning reclassified as SDP (adapterType 1) re-enters SUPERVOOC.
         World w;
@@ -735,89 +763,6 @@ int main(int argc, char **argv) {
                "full after the tail, the session opens again on recharge, the kept tail result not taken twice",
                "full %d, reopened %d, opens %u, tails %u, cell phase %d, pump end %d", full, reopened, w.opens,
                w.tailsTaken, w.m.cell.phase, w.st.end);
-    }
-    if (want("warm2415")) {   // OPD2415: delivering at 42.0 C battery (43.0 C shell proxy) with the cell at 4050 mV,
-        // then 43.5 C battery: below the curve's own 44.0 C boundary, above 44.0 C on the shell proxy. The pump's
-        // warm-range re-handshake meets the warm entry gate (vbat >= 4000 mV): the session ends Declined, the pumps
-        // stop before the buck input is released and the buck charges; no tail, no reopen while warm. The warm
-        // threshold is now 42.0 C shell (stock VOOC_TEMP_RANGE_THD, assumed 2.0 C): no reopen at 42.5 C shell
-        // (41.5 C battery), a reopen after the backoff at 42.0 C shell.
-        for (const ep::limits::Profile *p : {&ep::limits::kOpd2415, &ep::limits::kOpd2413}) {
-            const bool opd2415 = p == &ep::limits::kOpd2415;
-            World w(p);
-            w.tempDdc = opd2415 ? 420 : 430; w.cellMv = 4050;
-            const bool ok = w.delivering();
-            w.run(3000);
-            const size_t mark = w.events.size();
-            const unsigned opensBefore = w.opens;
-            w.tempDdc = opd2415 ? 435 : 445;
-            const bool stopped = w.until([&] {
-                return !w.pumpOn() && !w.m.supply.pump.open && !w.m.supply.pump.closing && !w.m.supply.suspended; },
-                30000);
-            w.run(5000);
-            const bool buck = w.buckActive();
-            const char *exit = w.s->lastExit ? w.s->lastExit : "-";
-            const char *retry = w.s->lastRetry ? w.s->lastRetry : "-";
-            const bool declined = w.st.end == PumpStatus::Declined && !strcmp(exit, "entry-gate");
-            w.run(120000);
-            const bool stayedOff = w.opens == opensBefore && !w.pumpOn();
-            w.tempDdc = 415;
-            const bool early = w.until([&] { return w.m.pumpWant.session; }, 300000);
-            w.tempDdc = 410;
-            const bool reopened = w.until([&] { return w.m.pumpWant.session; }, 600000);
-            if (verbose) w.dump(mark);
-            if (opd2415)
-                report("warm2415", ok && stopped && buck && declined && !strcmp(retry, "warm-range") && stayedOff &&
-                       !early && reopened && !w.tailsTaken && !w.m.cell.ffc() && !w.overlapMs,
-                       "pumps off and buck charging after the warm-range re-handshake at 43.5 C battery (Declined "
-                       "entry-gate), no tail or FFC, no reopen while warm or at 42.5 C shell, reopened at 42.0 C shell, "
-                       "no overlap",
-                       "delivered %d, stopped %d, buck %d, end %d exit %s retry %s, stayed off %d, reopened at 41.5 C "
-                       "battery %d, at 41.0 C %d, tails %u, overlap %llu ms", ok, stopped, buck, w.st.end, exit, retry,
-                       stayedOff, early, reopened, w.tailsTaken, (unsigned long long)w.overlapMs);
-            else   // OPD2413 has no entry gate: its warm curve ends the session at 4050 mV with the normal tail.
-                report("warm2413", ok && strcmp(exit, "entry-gate") && w.tailsTaken == 1 && !w.overlapMs,
-                       "OPD2413: no entry gate; the session ends on its own warm curve with the tail",
-                       "delivered %d, end %d exit %s, tails %u", ok, w.st.end, exit, w.tailsTaken);
-        }
-    }
-    if (want("warmrise")) {   // OPD2415: the plug-in's warm state reaches a session opened after a VBUS loss. A warm
-        // exit at 43.5 C battery, then VBUS gone for 8 s (longer than the reset hold) with the plug detected: a new
-        // attachment for the pump, the model keeps WarmLowered and sends it in PumpWant::warm. The session reopens
-        // at 42.0 C shell (41.0 C battery) and, with its own warm state cleared on the detach, still re-handshakes
-        // ("warm-range") when the proxy rises to 42.5 C, and ends Declined at the entry gate (4050 mV).
-        World w(&ep::limits::kOpd2415);
-        w.tempDdc = 420; w.cellMv = 4050;
-        const bool ok = w.delivering();
-        w.run(3000);
-        w.tempDdc = 435;
-        const bool exited = w.until([&] {
-            return !w.pumpOn() && !w.m.supply.pump.open && !w.m.supply.pump.closing; }, 30000);
-        w.run(120000);
-        const unsigned attachment = w.m.pumpWant.attachment;
-        w.cutUntil = w.now + 8000; w.run(12000);
-        const bool newAttachment = w.m.pumpWant.attachment == attachment + 1;
-        const bool kept = w.m.supply.pump.warm == ep::limits::WarmLowered;
-        w.tempDdc = 410;
-        const bool reopened = w.until([&] { return w.m.pumpWant.session; }, 600000);
-        const bool on = w.until([&] { return w.pumpOn(); }, 60000);
-        w.run(10000);
-        const size_t mark = w.events.size();
-        const unsigned rehandshakes = w.s->rehandshakes;
-        w.tempDdc = 415;
-        const bool off = w.until([&] { return !w.pumpOn(); }, 60000);
-        w.run(5000);
-        if (verbose) w.dump(mark);
-        const char *exit = w.s->lastExit ? w.s->lastExit : "-";
-        const char *retry = w.s->lastRetry ? w.s->lastRetry : "-";
-        report("warmrise", ok && exited && newAttachment && kept && reopened && on && off &&
-               w.s->rehandshakes == rehandshakes + 1 && !strcmp(retry, "warm-range") &&
-               w.st.end == PumpStatus::Declined && !strcmp(exit, "entry-gate") && !w.overlapMs,
-               "warm state kept across an 8 s VBUS loss with the plug detected, reopened at 42.0 C shell, "
-               "warm-range re-handshake at 42.5 C shell, Declined entry-gate, no overlap",
-               "delivered %d, exited %d, new attachment %d, kept %d, reopened %d, on %d, off %d, rehandshakes +%u, "
-               "retry %s, end %d exit %s, overlap %llu ms", ok, exited, newAttachment, kept, reopened, on, off,
-               w.s->rehandshakes - rehandshakes, retry, w.st.end, exit, (unsigned long long)w.overlapMs);
     }
     // A third-party PD charger with a PPS APDO: no SUPERVOOC answer, then PPS through the pumps. Without what
     // SUPERVOOC needs besides the primary pump (the secondary, the interrupt, the D+/D- switch), PPS at once.
@@ -1021,6 +966,59 @@ int main(int argc, char **argv) {
                    "failed %d at %llu ms, VBUS %d mV, path %d, QC lever %u, backoff %llu ms from the failure", risen,
                    (unsigned long long)at, w.vbusMv, w.m.supply.path, w.m.levers.applied[ep::Qc].value,
                    (unsigned long long)(w.m.supply.backoffUntil - at));
+    }
+    // A USB-A brick at a 20 C cell: the load moves the reading over the 21 C boundary, and the brick's own reset
+    // takes CC down with VBUS. Neither may renegotiate over and over, nor look like an unplug.
+    if (want("cold")) {
+        World w; w.ccFromVbus = w.tempFollowsLoad = true; w.tempDdc = 200; w.soc = 33; w.cellMv = 3900;
+        const bool on = w.delivering();
+        unsigned offline = 0, delivered = 0;
+        bool was = true;
+        for (unsigned i = 0; i < 60000; i++) {
+            w.run(1);
+            offline += was && !w.m.pumpWant.online; was = w.m.pumpWant.online;
+            delivered += w.chip[0].on();
+        }
+        if (verbose) w.dump();
+        report("cold", on && !offline && !w.cuts && delivered == 60000, "one session, the source online throughout",
+               "delivering %d, then in 60 s: offline %u times, %u ms of pump charge, %u resets, last retry %s", on, offline,
+               delivered, w.cuts, w.s->lastRetry ? w.s->lastRetry : "none");
+    }
+    // A brick that keeps a session's first current, at 2 C and at 45 C: over the table's most once in 10 min, for 20 s.
+    for (bool asks : {false, true}) for (const auto &[name, temp, most] : {std::tuple{"keeps2", 20, 38}, std::tuple{"keeps45", 450, 32}}) {
+        if (!want(name)) continue;
+        World w; w.asksOnce = !asks; w.keepsFirst = asks; w.tempDdc = temp; w.soc = 10; w.cellMv = 3700;
+        const bool on = w.delivering();
+        unsigned over = 0, delivered = 0;
+        for (unsigned i = 0; i < 600000; i++) {
+            w.run(1);
+            over += w.pumpOn() && int(w.curCode) > most;
+            delivered += w.chip[0].on();
+        }
+        if (verbose) w.dump();
+        report(name, on && over <= 20000 && delivered > 590000, "at most 20 s over the table, then charging within it",
+               "asks again %d: delivering %d, then in 10 min: %u ms over %d, %u ms of pump charge, %u resets, code %u", asks,
+               on, over, most, delivered, w.cuts, w.curCode);
+    }
+    // The brick loses power for 10 min after the tail, the plug in: nothing of that charge is left when it returns, and a
+    // computer in its place gets no 2 A.
+    for (bool computer : {false, true}) {
+        if (!want("outage")) continue;
+        World w; w.ccFromVbus = true;
+        w.delivering();
+        w.cellMv = 4420;
+        const bool tail = w.until([&] { return w.m.supply.pump.tail; }, 10000);
+        w.run(5000);
+        w.cutVbus(); w.cutUntil = w.now + 600000; w.as = World::AIdle; w.armSeen = w.armGen;
+        w.run(5000);
+        const bool gone = !w.m.online && !w.m.supply.pump.tail;
+        w.soc = 40; w.cellMv = 3800;
+        if (computer) { w.adapterSvooc = false; w.adapterType = 1; }
+        w.run(600000);
+        const bool right = computer ? w.icl != 2000000 && !w.routed && w.m.computerPort(w.facts()) : w.chip[0].on();
+        if (verbose) w.dump();
+        report("outage", tail && gone && right, "offline after 3 s, then the pumps again; a computer keeps its own limit",
+               "computer %d: tail %d, offline %d, pump %d, ICL %u, routed %d", computer, tail, gone, w.chip[0].on(), w.icl, w.routed);
     }
     if (failed) { printf("FAIL: %u scenario(s)\n", failed); return 1; }
     puts("PASS: pump session and charge model through the seam");

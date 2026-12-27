@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests of package/common/Sm8750Irq.h's facts and state machines: the TLMM INTR_CFG encoding (against the words ErhaiTouch
-// and ErhaiKeyboard wrote before it existed), the reserved GPIOs, the PDC map, Backoff, StormGuard, MissGuard and WakeStats.
+// and ErhaiKeyboard wrote before it existed), the reserved GPIOs, the PDC map, StormGuard, MissGuard, Earliest and WakeStats.
 #include "Sm8750Irq.h"
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +50,12 @@ static void testIntrCfg()
   CHECK(reservedCount == 9);
   CHECK(reserved(36) && reserved(39) && !reserved(40) && reserved(48) && reserved(51) && !reserved(52) && reserved(74) && !reserved(75));
   CHECK(!reserved(97) && !reserved(162) && !reserved(80));
+  // Shared TLMM wake-slot resolution: valid wakeSlot shares another slot's gen[]; out-of-range defaults to own slot.
+  CHECK(resolveWakeSlot(3, 8, 8) == 3);
+  CHECK(resolveWakeSlot(4, 3, 8) == 3);
+  CHECK(resolveWakeSlot(4, 0, 8) == 0);
+  CHECK(resolveWakeSlot(4, 7, 8) == 7);
+  CHECK(resolveWakeSlot(4, 99, 8) == 4);
   // Register offsets.
   CHECK(kBase + 162 * kStride + kIntrStatus == 0x0f1a200cull);
   CHECK(kGpios * kStride <= kBytes);
@@ -59,7 +65,6 @@ static void testFacts()
 {
   CHECK(intid(kSpiDwc3) == 165);
   CHECK(intid(kSpiTlmmSummary) == 240);
-  CHECK(gicdIcenabler(165) == 0x180 + 4 * 5 && gicdBit(165) == (1u << 5));
   CHECK(pdcSpi(kPdcSpmiArbiter) == 746);   // the PMIC arbiter's summary
   CHECK(pdcSpi(0) == 745 && pdcSpi(50) == 795 && pdcSpi(51) == 527 && pdcSpi(97) == 573);
   CHECK(pdcSpi(14) == 759 && pdcSpi(15) == 760 && pdcSpi(17) == 762);   // USB dp/dm/ss PHY wake lines
@@ -73,22 +78,6 @@ static void testFacts()
   CHECK(pdcSpi(76) == 552);    // gpio11 (table hall)
   CHECK(kPdcSpiCfg + kPdcSpiCfgBytes == 0x16440154ull && kPdcSpiCfgBytes * 8 == 800);   // one bit per SPI 0..799
   CHECK(pdcIrqCfg(109) == 0x110 + 4 * 109);
-}
-
-static void testBackoff()
-{
-  Backoff b = backoff(1, 10, 250, 200, 2000);
-  CHECK(b.tier(0) == 2 && b.periodMs(5) == 250);   // nothing seen yet: idle
-  b.activity(1000);
-  CHECK(b.periodMs(1000) == 1 && b.periodMs(1199) == 1);
-  CHECK(b.periodMs(1200) == 10 && b.periodMs(3199) == 10);
-  CHECK(b.periodMs(3200) == 250 && b.periodMs(100000) == 250);
-  b.activity(100000);
-  CHECK(b.periodMs(100000) == 1);
-  CHECK(b.periodMs(50) == 1);   // a clock that went backwards counts as now
-  Backoff two = backoff(10, 40, 40, 1000, 0);   // two tiers: mid == idle
-  two.activity(0);
-  CHECK(two.periodMs(999) == 10 && two.periodMs(1000) == 40);
 }
 
 static void testStormGuard()
@@ -114,6 +103,23 @@ static void testMissGuard()
   CHECK(m.miss() && m.dead && m.total == 5);
 }
 
+static void testEarliest()
+{
+  Earliest none{};
+  none.add(0);
+  CHECK(none.waitMs(123) == kLongestWaitMs);
+  Earliest e{};
+  e.add(5000);
+  e.add(0);
+  e.add(3000);
+  e.add(4000);
+  CHECK(e.waitMs(1000) == 2000);
+  CHECK(e.waitMs(3000) == 1 && e.waitMs(9000) == 1);   // due: at once
+  Earliest far{};
+  far.add(~0ull);
+  CHECK(far.waitMs(0) == kLongestWaitMs);
+}
+
 static void testWakeStats()
 {
   WakeStats w = wakeStats(60000);
@@ -136,14 +142,14 @@ int main()
 {
   testIntrCfg();
   testFacts();
-  testBackoff();
   testStormGuard();
   testMissGuard();
+  testEarliest();
   testWakeStats();
   if (gFailures) {
     std::fprintf(stderr, "irq_host: %u failure(s)\n", gFailures);
     return 1;
   }
-  std::printf("irq_host: TLMM INTR_CFG encoding, reserved GPIOs, PDC map, Backoff, StormGuard, MissGuard, WakeStats: ok\n");
+  std::printf("irq_host: TLMM INTR_CFG encoding, reserved GPIOs, PDC map, StormGuard, MissGuard, WakeStats: ok\n");
   return 0;
 }

@@ -379,7 +379,7 @@ inline bool wmiMacUsable(const uint8_t *mac)
 
 // The tablet's Wi-Fi address, en0's and the station's: /chosen/mac-address-wifi0 (CHOSEN, LENGTH bytes), which the loader
 // fills per tablet and writes to NVRAM ROM as well, when it is a usable address; else the build's placeholder, the value
-// boards/erhai/board.toml gives that property (an image booted without the tablet's identity keeps it).
+// board.toml gives that property (an image booted without the tablet's identity keeps it).
 enum class BoardMac { own, placeholder, unusable };
 constexpr uint8_t kBoardPlaceholderMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x01};
 inline BoardMac boardMacFrom(const uint8_t *chosen, uint32_t length, uint8_t *mac)
@@ -1054,7 +1054,24 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
 inline void scanRoundBegin(ScanList &list)
 {
   ++list.round;
+  // A cancelled round can leave this number on its entries. Keep it distinct until now
+  // so a directed probe between full scans can also replace the discarded peak.
+  for (uint32_t i = 0; i < list.count; ++i)
+    if (list.entries[i].heardRound == list.round) --list.entries[i].heardRound;
   list.roundFrames = 0;
+}
+
+inline void scanRoundAbort(ScanList &list)
+{
+  if (!list.round) return;
+  --list.round;
+  list.roundFrames = 0;
+}
+
+inline bool scanCompleted(const WmiScanEvent &event)
+{
+  return (event.type & kWmiScanEvCompleted) && !(event.type & (kWmiScanEvDequeued | kWmiScanEvStartFailed)) &&
+         event.reason == kWmiScanReasonCompleted;
 }
 
 inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect, const uint8_t *keepBssid)

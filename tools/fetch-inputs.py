@@ -5,7 +5,7 @@
 # UniXNU-xiaomipad8pro's tooling/k273/ipsw-members.py (BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang).
 """Fetch the pinned Apple inputs: single members of Apple's restore IPSWs, by HTTP range.
 
-Only the members the build uses are downloaded (about 13 GB of the 27 GB macOS 27.3 IPSW). The lock
+Only the members the build uses are downloaded (about 14 GB of the 26 GB macOS 27.3.1 IPSW). The lock
 (pins/apple.lock.toml) names, for every member, the IPSW URL, the ZIP entry and its geometry (local
 header offset, method, sizes, CRC-32) and the SHA-256 of its content. A member is downloaded in chunks
 over several connections into NAME.part (the chunks done are recorded in NAME.part.json, so an
@@ -37,7 +37,6 @@ import sys
 import threading
 import time
 import tomllib
-import urllib.error
 import urllib.request
 import zlib
 from pathlib import Path
@@ -48,9 +47,7 @@ import apple_aea  # noqa: E402
 HERE = Path(__file__).resolve().parent
 LOCK = HERE.parent / 'pins/apple.lock.toml'
 CHUNK = 32 << 20
-PIECE = 1 << 20
 SMALL = 64 << 20
-RETRIES = 12
 OPENER = urllib.request.build_opener(apple_aea.AppleRedirect()).open
 
 
@@ -75,19 +72,19 @@ def head(url):
 
 
 def get_range(url, start, end, total=None):
-    for attempt in range(RETRIES):
-        try:
-            with request(url, start, end) as response:
-                if response.status != 206 or (total and response.headers.get('Content-Range') != f'bytes {start}-{end}/{total}'):
-                    raise OSError(f'not the requested range ({response.status} {response.headers.get("Content-Range")})')
-                data = response.read()
-            if len(data) != end - start + 1:
-                raise OSError('short range response')
-            return data
-        except (OSError, urllib.error.URLError) as error:
-            if attempt == RETRIES - 1:
-                raise Failed(f'{url} {start}-{end}: {error}') from error
-            time.sleep(min(30, 2 + 2 ** attempt))
+    def get():
+        with request(url, start, end) as response:
+            if response.status != 206 or (total and response.headers.get('Content-Range') != f'bytes {start}-{end}/{total}'):
+                raise OSError(f'not the requested range ({response.status} {response.headers.get("Content-Range")})')
+            data = response.read()
+        if len(data) != end - start + 1:
+            raise OSError('short range response')
+        return data
+
+    try:
+        return apple_aea.persistent(get)
+    except OSError as error:
+        raise Failed(f'{url} {start}-{end}: {error}') from error
 
 
 # --- ZIP --------------------------------------------------------------------------------------------
@@ -301,39 +298,21 @@ def download(source, member, directory, jobs):
         os.replace(temporary, state_path)
 
     def worker():
-        failures = 0
-        while not errors:
-            with lock:
-                if not queue:
-                    return
-                index = queue.pop(0)
-            first = index * CHUNK
-            length = min(CHUNK, total - first)
-            buffer = bytearray()
-            try:
-                with request(source['url'], start + first, start + first + length - 1) as response:
-                    if response.status != 206 or \
-                            response.headers.get('Content-Range') != f'bytes {start + first}-{start + first + length - 1}/{source["bytes"]}':
-                        raise OSError('not the requested range')
-                    while len(buffer) < length:
-                        piece = response.read(min(PIECE, length - len(buffer)))
-                        if not piece:
-                            raise OSError('connection closed')
-                        buffer += piece
-                os.pwrite(fd, buffer, first)
+        try:
+            while not errors:
+                with lock:
+                    if not queue:
+                        return
+                    index = queue.pop(0)
+                first = index * CHUNK
+                length = min(CHUNK, total - first)
+                os.pwrite(fd, get_range(source['url'], start + first, start + first + length - 1, source['bytes']), first)
                 with lock:
                     done.add(index)
                     received[0] += length
                     save()
-                failures = 0
-            except (OSError, urllib.error.URLError) as error:
-                with lock:
-                    queue.append(index)
-                failures += 1
-                if failures > RETRIES:
-                    errors.append(error)
-                    return
-                time.sleep(min(30, 2 ** failures))
+        except (Failed, OSError) as error:
+            errors.append(error)
 
     try:
         os.ftruncate(fd, total)
@@ -556,7 +535,7 @@ def main():
     lock = Lock(args.lock)
     try:
         {'list': command_list, 'pin': command_pin, 'fetch': command_fetch, 'verify': command_verify}[args.command](lock, args)
-    except (Failed, apple_aea.Invalid) as error:
+    except (Failed, apple_aea.Invalid, OSError) as error:
         raise SystemExit(f'fetch-inputs: {error}')
 
 

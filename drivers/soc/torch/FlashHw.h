@@ -64,7 +64,7 @@ constexpr unsigned kTorchStepUa = 5000;              // with the IRESOLUTION bit
 constexpr unsigned kFlashStepUa = 12500;             // with the IRESOLUTION bit clear
 constexpr unsigned kUbuntuTorchMaxMa = 1000;          // led-max-microamp 100000 for the lamp (both channels)
 constexpr unsigned kFactoryTorchMaxMa = 1000;         // Two LED pairs, each rated 500 mA in torch mode.
-constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 10: one step on each channel
+constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 20: one step on each channel
 
 // The two other channels' bits of a register that holds one bit per channel.
 constexpr uint8_t kPair0Mask = 0x09, kPair1Mask = 0x06;

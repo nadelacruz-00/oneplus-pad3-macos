@@ -87,11 +87,8 @@ static struct stage0_sdam_io sim_sdam_io(struct sim_sdam *s, stage0_u8 base)
 
 static void test_layout_invariants(void)
 {
-	CHECK(STAGE0_SDAM_BYTES == 8u, "sdam mailbox 8 B");
+	CHECK(STAGE0_SDAM_BYTES == 2u, "sdam request 2 B");
 	CHECK(STAGE0_SDAM_REQ_OFFSET == 0u, "sdam req +0");
-	CHECK(STAGE0_SDAM_GUARD_OFFSET == 2u, "sdam guard +2");
-	CHECK(STAGE0_SDAM_GUARD_BYTES == 6u, "sdam guard 6 B");
-	CHECK(STAGE0_ATTEMPT_CAP == 15u, "attempt cap 15");
 	CHECK(STAGE0_MAILBOX_BYTES == 4096u, "mailbox 4 KiB");
 	CHECK(STAGE0_HANDOFF_OFFSET == 0x40u, "handoff at +0x40");
 	CHECK(STAGE0_MAILBOX_USED == 0x80u, "mailbox used 128 B");
@@ -104,8 +101,7 @@ static void test_layout_invariants(void)
 	CHECK(offsetof(struct stage0_record, target) == 20u, "target offset 20");
 	CHECK(offsetof(struct stage0_record, keys) == 24u, "keys offset 24");
 	CHECK(offsetof(struct stage0_record, boot_mode) == 28u, "boot_mode offset 28");
-	CHECK(offsetof(struct stage0_record, attempts) == 32u, "attempts offset 32");
-	CHECK(offsetof(struct stage0_record, reserved) == 48u, "reserved offset 48");
+	CHECK(offsetof(struct stage0_record, reserved) == 32u, "reserved offset 32");
 	CHECK(offsetof(struct stage0_record, checksum) == 60u, "checksum offset 60");
 
 	CHECK(sizeof(struct stage0_meta) == 272u, "stage0_meta size 272");
@@ -155,7 +151,7 @@ static void test_request_record(void)
 	sim_sdam_init(&s);
 	io = sim_sdam_io(&s, 0x50u);
 	bad_low = sim_sdam_io(&s, 0x3Fu);
-	bad_high = sim_sdam_io(&s, 0x79u);
+	bad_high = sim_sdam_io(&s, 0x7Fu);
 
 	/* Pair encoding/decoding and edge cases (00,00 / ff,ff / all values / bitflips). */
 	CHECK(stage0_pair_decode(0x00u, 0x00u, &decoded_u8) == 0 && decoded_u8 == 0u, "00,00 unpaired");
@@ -176,20 +172,20 @@ static void test_request_record(void)
 	/* Writer rejects NULL, out-of-range offsets, and invalid targets without touching SDAM. */
 	CHECK(stage0_sdam_request_write(NULL, STAGE0_ID_ANDROID) == -1, "NULL io rejected");
 	CHECK(stage0_sdam_request_write(&bad_low, STAGE0_ID_ANDROID) == -1, "base 0x3F rejected");
-	CHECK(stage0_sdam_request_write(&bad_high, STAGE0_ID_ANDROID) == -1, "base 0x79 rejected");
+	CHECK(stage0_sdam_request_write(&bad_high, STAGE0_ID_ANDROID) == -1, "base 0x7F rejected");
 	CHECK(stage0_sdam_request_write(&io, STAGE0_ID_NONE) == -1, "target 0 rejected");
-	CHECK(stage0_sdam_request_write(&io, 5u) == -1, "target 5 rejected");
+	CHECK(stage0_sdam_request_write(&io, 6u) == -1, "target 6 rejected");
 	CHECK(stage0_sdam_request_write(&io, 0xC1u) == -1, "invalid target 0xC1 rejected");
 	CHECK(s.bytes[0x50] == 0u && s.bytes[0x51] == 0u && s.write_calls == 0u, "rejected writes leave SDAM clean");
 	CHECK(stage0_sdam_request_read(NULL, &got) == 0 && got == STAGE0_ID_NONE, "NULL read safe");
 	CHECK(stage0_sdam_request_read(&io, NULL) == 0, "NULL target_out safe");
 	CHECK(stage0_sdam_request_clear(NULL) == 0, "NULL clear fails");
 
-	/* Seed guard bytes +2..+7 to verify request ops never disturb them. */
-	struct stage0_guard seed_g = { 1u, 2u, 3u, 4u };
-	CHECK(stage0_sdam_guard_write(&io, &seed_g) == 0, "seed guard");
+	/* Seed the bytes after the request to verify request ops never disturb them. */
+	s.bytes[0x52] = 0x5Au;
+	s.bytes[0x55] = 0xA5u;
 
-	for (unsigned id = STAGE0_ID_ANDROID; id <= STAGE0_ID_MENU; ++id) {
+	for (unsigned id = STAGE0_ID_ANDROID; id <= STAGE0_ID_FASTBOOT; ++id) {
 		s.log_len = 0u;
 		CHECK(stage0_sdam_request_write(&io, id) == 0, "write target %u", id);
 		CHECK(s.log_len == 2u && s.log_reg[0] == 0x51u && s.log_reg[1] == 0x50u,
@@ -214,12 +210,7 @@ static void test_request_record(void)
 		      "cleared request reads NONE");
 	}
 
-	/* Guard survived all request writes & clears. */
-	struct stage0_guard after_g;
-	CHECK(stage0_sdam_guard_read(&io, &after_g) == 1 &&
-	      after_g.launcher == 1u && after_g.boot_bin == 2u &&
-	      after_g.macos == 3u && after_g.linux_os == 4u,
-	      "guard survived request ops");
+	CHECK(s.bytes[0x52] == 0x5Au && s.bytes[0x55] == 0xA5u, "neighbouring bytes survived request ops");
 
 	/* Torn write/clear safety: losing power mid-write or mid-clear never leaves a valid pair. */
 	sim_sdam_init(&s);
@@ -233,11 +224,11 @@ static void test_request_record(void)
 	CHECK(stage0_sdam_request_clear(&io) == 0, "torn clear fails");
 	CHECK(stage0_sdam_request_read(&io, &got) == 0 && got == STAGE0_ID_NONE, "torn clear unreadable");
 
-	/* Semantically invalid paired targets (0, 5, 0xFF) rejected cleanly. */
+	/* Semantically invalid paired targets (0, 6, 0xFF) rejected cleanly. */
 	stage0_pair_encode(STAGE0_ID_NONE, pair);
 	assert_invalid_sdam_request_untouched(pair[0], pair[1], "paired target 0");
-	stage0_pair_encode(5u, pair);
-	assert_invalid_sdam_request_untouched(pair[0], pair[1], "paired target 5");
+	stage0_pair_encode(6u, pair);
+	assert_invalid_sdam_request_untouched(pair[0], pair[1], "paired target 6");
 	assert_invalid_sdam_request_untouched(0x00u, 0x00u, "all-zero pair");
 	assert_invalid_sdam_request_untouched(0xFFu, 0xFFu, "all-ones pair");
 }
@@ -256,8 +247,6 @@ static void test_handoff_record(void)
 	in_ho.target = STAGE0_ID_LINUX;
 	in_ho.keys = STAGE0_KEY_VOL_DOWN;
 	in_ho.boot_mode = STAGE0_MODE_NORMAL;
-	in_ho.attempts[0] = 1u;
-	in_ho.attempts[3] = 2u;
 
 	stage0_handoff_write(mailbox, &in_ho);
 	const struct stage0_record *slot1 =
@@ -284,7 +273,7 @@ static void test_handoff_record(void)
 	memset(&out_ho, 0, sizeof(out_ho));
 	CHECK(stage0_handoff_consume(mailbox, &out_ho) == 1, "valid handoff consumed");
 	CHECK(out_ho.request_target == STAGE0_ID_LINUX && out_ho.target == STAGE0_ID_LINUX &&
-	      out_ho.keys == STAGE0_KEY_VOL_DOWN && out_ho.attempts[3] == 2u,
+	      out_ho.keys == STAGE0_KEY_VOL_DOWN,
 	      "consumed handoff fields match");
 	CHECK(slot1->magic == 0ULL, "consume cleared magic at +0x40");
 	CHECK(stage0_handoff_consume(mailbox, &out_ho) == 0, "second consume rejected");
@@ -369,6 +358,18 @@ static void test_named_decisions_and_mailbox_flows(void)
 			STAGE0_HF_HAVE_ANDROID | STAGE0_HF_REQ_CLEAR_ERR
 		},
 		{
+			"one-shot Fastboot cleared -> UEFI target Fastboot",
+			{ 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_FASTBOOT, 0u },
+			1, STAGE0_DEST_UEFI, STAGE0_ID_FASTBOOT, 1,
+			STAGE0_HF_HAVE_ANDROID | STAGE0_HF_REQ_CLEARED
+		},
+		{
+			"one-shot Fastboot clear fails -> UEFI default (no fastboot loop)",
+			{ 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_FASTBOOT, 0u },
+			0, STAGE0_DEST_UEFI, STAGE0_ID_NONE, 1,
+			STAGE0_HF_HAVE_ANDROID | STAGE0_HF_REQ_CLEAR_ERR
+		},
+		{
 			"vol-down held, no request -> UEFI forced menu",
 			{ 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, STAGE0_KEY_VOL_DOWN },
 			0, STAGE0_DEST_UEFI, STAGE0_ID_MENU, 0,
@@ -410,12 +411,11 @@ static void test_named_decisions_and_mailbox_flows(void)
 		      "%s: flags %#x != %#x", cases[i].name, flags, cases[i].want_flags);
 	}
 
-	/* End-to-end SDAM2 + handoff flow: valid request cleared -> handoff records request_target & SDAM2 guard. */
+	/* End-to-end SDAM2 + handoff flow: valid request cleared -> handoff records request_target. */
 	{
 		stage0_u8 mailbox[STAGE0_MAILBOX_BYTES];
 		struct sim_sdam s;
 		struct stage0_sdam_io io;
-		struct stage0_guard g = { 0u, 2u, 1u, 0u }, read_g;
 		struct stage0_record consumed;
 		struct stage0_in in = { 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, 0u };
 		struct stage0_out out;
@@ -425,25 +425,20 @@ static void test_named_decisions_and_mailbox_flows(void)
 		memset(mailbox, 0, sizeof(mailbox));
 		sim_sdam_init(&s);
 		io = sim_sdam_io(&s, 0x50u);
-		CHECK(stage0_sdam_guard_write(&io, &g) == 0, "flow write guard");
 		CHECK(stage0_sdam_request_write(&io, STAGE0_ID_MACOS) == 0, "flow write macOS");
 
 		CHECK(stage0_sdam_request_read(&io, &in.request_target) == 1, "flow read macOS");
-		CHECK(stage0_sdam_guard_read(&io, &read_g) == 1, "flow read guard");
 		stage0_decide(&in, &out);
 		CHECK(out.clear_request == 1 && stage0_sdam_request_clear(&io) == 1, "flow clear macOS");
 		flags = stage0_finalize_decision(&in, &out, 1);
-		stage0_emit_handoff(mailbox, &in, &out, flags, &read_g);
+		stage0_emit_handoff(mailbox, &in, &out, flags);
 
 		CHECK(stage0_sdam_request_read(&io, &pending) == 0, "flow SDAM2 request cleared");
 		CHECK(stage0_handoff_consume(mailbox, &consumed) == 1, "flow +0x40 consumed");
 		CHECK(consumed.request_target == STAGE0_ID_MACOS &&
 		      consumed.target == STAGE0_ID_MACOS &&
-		      consumed.attempts[STAGE0_ATTEMPT_BOOT_BIN] == 2u &&
-		      consumed.attempts[STAGE0_ID_MACOS] == 1u &&
-		      consumed.attempts[STAGE0_ID_LINUX] == 0u &&
 		      (consumed.flags & STAGE0_HF_REQ_CLEARED) != 0u,
-		      "flow handoff carries request_target, target and SDAM2 guard attempts");
+		      "flow handoff carries request_target and target");
 	}
 
 	/* End-to-end SDAM2 + handoff flow: clear failure on Android request falls back to UEFI and logs request_target. */
@@ -451,7 +446,6 @@ static void test_named_decisions_and_mailbox_flows(void)
 		stage0_u8 mailbox[STAGE0_MAILBOX_BYTES];
 		struct sim_sdam s;
 		struct stage0_sdam_io io;
-		struct stage0_guard g;
 		struct stage0_record consumed;
 		struct stage0_in in = { 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, 0u };
 		struct stage0_out out;
@@ -460,7 +454,6 @@ static void test_named_decisions_and_mailbox_flows(void)
 		memset(mailbox, 0, sizeof(mailbox));
 		sim_sdam_init(&s);
 		io = sim_sdam_io(&s, 0x50u);
-		stage0_guard_zero(&g);
 		CHECK(stage0_sdam_request_write(&io, STAGE0_ID_ANDROID) == 0, "flow write Android");
 		CHECK(stage0_sdam_request_read(&io, &in.request_target) == 1, "flow read Android");
 		stage0_decide(&in, &out);
@@ -469,7 +462,7 @@ static void test_named_decisions_and_mailbox_flows(void)
 		flags = stage0_finalize_decision(&in, &out, /*clear_ok=*/0);
 		CHECK(out.dest == STAGE0_DEST_UEFI && out.target == STAGE0_ID_NONE,
 		      "clear failure redirects Android request to default UEFI");
-		stage0_emit_handoff(mailbox, &in, &out, flags, &g);
+		stage0_emit_handoff(mailbox, &in, &out, flags);
 		CHECK(stage0_handoff_consume(mailbox, &consumed) == 1, "clear-fail handoff consumed");
 		CHECK(consumed.request_target == STAGE0_ID_ANDROID &&
 		      consumed.target == STAGE0_ID_NONE &&
@@ -621,104 +614,6 @@ static void test_fdt_bootmode(void)
 	      "NULL FDT is INVALID");
 }
 
-static void test_guard_record_and_attempt_lifecycle(void)
-{
-	stage0_u8 mailbox[STAGE0_MAILBOX_BYTES];
-	struct sim_sdam s;
-	struct stage0_sdam_io io;
-	struct stage0_guard g;
-	struct stage0_record ho;
-	struct stage0_in in_uefi = { 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, 0u };
-	struct stage0_out out_uefi;
-	unsigned pending_req = 0u;
-
-	memset(mailbox, 0, sizeof(mailbox));
-	sim_sdam_init(&s);
-	io = sim_sdam_io(&s, 0x50u);
-	CHECK(stage0_sdam_guard_read(&io, &g) == 0, "empty SDAM2 guard returns 0");
-	CHECK(g.launcher == 0u && g.boot_bin == 0u && g.macos == 0u && g.linux_os == 0u,
-	      "empty guard zeroed");
-
-	/* Launcher increments preserve OS attempts; Linux attempt increments reset launcher. */
-	CHECK(stage0_sdam_guard_note_launcher(&io) == 1u, "launcher attempt 1");
-	CHECK(stage0_sdam_guard_note_launcher(&io) == 2u, "launcher attempt 2");
-	CHECK(stage0_sdam_guard_read(&io, &g) == 1 && g.launcher == 2u, "launcher count read back");
-
-	CHECK(stage0_sdam_guard_note_linux(&io) == 1u, "linux attempt 1");
-	CHECK(stage0_sdam_guard_read(&io, &g) == 1 && g.launcher == 0u && g.linux_os == 1u,
-	      "note_linux resets launcher and increments Linux");
-	CHECK(stage0_sdam_guard_note_launcher(&io) == 1u, "launcher attempt with OS count");
-	CHECK(stage0_sdam_guard_clear_launcher(&io) == 0, "clear launcher only");
-	CHECK(stage0_sdam_guard_read(&io, &g) == 1 && g.launcher == 0u && g.linux_os == 1u,
-	      "clear_launcher preserves OS attempts");
-
-	/* Nibble packing & saturation at 15 for boot_bin and macos. */
-	struct stage0_guard full = { 14u, 25u, 15u, 16u };
-	CHECK(stage0_sdam_guard_write(&io, &full) == 0, "write clamped guard");
-	CHECK(stage0_sdam_guard_read(&io, &g) == 1 &&
-	      g.launcher == 14u && g.boot_bin == 15u && g.macos == 15u && g.linux_os == 15u,
-	      "nibble & cap readback");
-	CHECK(stage0_sdam_guard_note_launcher(&io) == 15u, "launcher saturates at 15");
-	CHECK(stage0_sdam_guard_note_linux(&io) == 15u, "linux saturates at 15");
-
-	/* Every single-bit flip in one guard pair invalidates only that pair; healthy pairs survive. */
-	struct stage0_guard mixed = { 2u, 1u, 3u, 4u };
-	stage0_u8 encoded[STAGE0_SDAM_GUARD_BYTES];
-	stage0_sdam_encode_guard(&mixed, encoded);
-	for (unsigned byte = 0u; byte < STAGE0_SDAM_GUARD_BYTES; ++byte) {
-		for (unsigned bit = 0u; bit < 8u; ++bit) {
-			stage0_u8 raw[STAGE0_SDAM_GUARD_BYTES];
-			struct stage0_guard tmp;
-
-			memcpy(raw, encoded, sizeof(raw));
-			raw[byte] ^= (stage0_u8)(1u << bit);
-			(void)stage0_sdam_decode_guard(raw, &tmp);
-			if (byte < 2u) {
-				CHECK(tmp.launcher == 0u && tmp.boot_bin == 1u && tmp.macos == 3u && tmp.linux_os == 4u,
-				      "launcher bitflip zeroes launcher only");
-			} else if (byte < 4u) {
-				CHECK(tmp.launcher == 2u && tmp.boot_bin == 0u && tmp.macos == 0u && tmp.linux_os == 4u,
-				      "macos/boot_bin bitflip zeroes macos/boot_bin only");
-			} else {
-				CHECK(tmp.launcher == 2u && tmp.boot_bin == 1u && tmp.macos == 3u && tmp.linux_os == 0u,
-				      "linux bitflip zeroes linux only");
-			}
-		}
-	}
-
-	/* Cross-reboot persistence: UEFI consumes DRAM +0x40 (zeroing +0x40 magic),
-	 * OS hangs and resets, next Stage 0 run still reads incremented attempts from SDAM2. */
-	struct stage0_guard reset_g = { 0u, 0u, 0u, 0u };
-	CHECK(stage0_sdam_guard_write(&io, &reset_g) == 0, "reset guard before lifecycle");
-	CHECK(stage0_sdam_guard_note_linux(&io) == 1u, "lifecycle linux attempt 1");
-	stage0_decide(&in_uefi, &out_uefi);
-	stage0_u32 hf_flags = stage0_finalize_decision(&in_uefi, &out_uefi, 1);
-	CHECK(stage0_sdam_guard_read(&io, &g) == 1, "stage0 reads linux=1");
-	stage0_emit_handoff(mailbox, &in_uefi, &out_uefi, hf_flags, &g);
-	CHECK(stage0_handoff_consume(mailbox, &ho) == 1 && ho.attempts[STAGE0_ID_LINUX] == 1u,
-	      "boot 1 UEFI sees Linux attempts=1 and consumes +0x40");
-	CHECK(stage0_handoff_consume(mailbox, &ho) == 0, "+0x40 consumed");
-
-	/* UEFI notes second Linux attempt, OS hangs again -> next Stage 0 run sees attempts=2! */
-	CHECK(stage0_sdam_guard_note_linux(&io) == 2u, "lifecycle linux attempt 2");
-	CHECK(stage0_sdam_guard_read(&io, &g) == 1, "stage0 reads linux=2");
-	stage0_emit_handoff(mailbox, &in_uefi, &out_uefi, hf_flags, &g);
-	CHECK(stage0_handoff_consume(mailbox, &ho) == 1 && ho.attempts[STAGE0_ID_LINUX] == 2u,
-	      "boot 2 UEFI sees Linux attempts=2 after +0x40 was consumed on boot 1");
-
-	/* OS reaches login/desktop -> stage0_sdam_guard_clear zeroes +2..+7 without touching +0..+1 request. */
-	CHECK(stage0_sdam_request_write(&io, STAGE0_ID_MACOS) == 0, "write SDAM2 request");
-	CHECK(stage0_sdam_guard_clear(&io) == 0, "clear guard");
-	CHECK(stage0_sdam_guard_read(&io, &g) == 0, "SDAM2 guard cleared");
-	CHECK(s.bytes[0x62] == 0u && s.bytes[0x63] == 0u &&
-	      s.bytes[0x64] == 0u && s.bytes[0x65] == 0u &&
-	      s.bytes[0x66] == 0u && s.bytes[0x67] == 0u,
-	      "cleared SDAM2 guard bytes are 00");
-	CHECK(stage0_sdam_request_read(&io, &pending_req) == 1 && pending_req == STAGE0_ID_MACOS,
-	      "SDAM2 request untouched by stage0_sdam_guard_clear");
-	CHECK(stage0_sdam_request_clear(&io) == 1, "clear SDAM2 request");
-}
-
 static void test_boot_stage_marker(void)
 {
 	struct sim_sdam s;
@@ -858,7 +753,6 @@ int main(void)
 	test_named_decisions_and_mailbox_flows();
 	test_exhaustive_decisions();
 	test_fdt_bootmode();
-	test_guard_record_and_attempt_lifecycle();
 	test_boot_stage_marker();
 	printf("%s: %d checks, %d failures\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
 	return g_fails != 0;

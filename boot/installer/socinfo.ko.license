@@ -1,4 +1,0 @@
-SPDX-License-Identifier: GPL-2.0-only
-Copyright (c) 2009-2017, The Linux Foundation. All rights reserved.
-Copyright (c) 2017-2019, Linaro Ltd.
-Origin: https://github.com/yzddmr6/linux-sm8750, 923afcd8b90b809a1a2925408b03434fe92df3ce (erhai-v1.0.1), drivers/soc/qcom/socinfo.c; the unmodified module of the released kernel package, see pins/installer.lock.toml.

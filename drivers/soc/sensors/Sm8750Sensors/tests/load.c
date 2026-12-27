@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // SensorsLoad.c over FatVolume.c on a FAT32 image made by mtools as build-esp.py makes the ESP (4096-byte sectors, one per cluster),
-// holding a pack from tools/make-sensor-pack.py at SL_PATH, a damaged copy, a directory and a file too big:
+// holding a pack from the installer's make-erhai-sensor-pack.py at SL_PATH, a damaged copy, a directory and a file too big:
 //   load IMAGE
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE

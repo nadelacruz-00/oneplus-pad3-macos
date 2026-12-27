@@ -23,17 +23,17 @@ Design, hardware facts, boot arguments, test plan and the Mac-side commands: `do
 | `TxFifoPlan.h` | the TX FIFO layout of the IN endpoints in use (with the network function), portable |
 | `HidInput.h` | the input port's line protocol (K/C/P/R/?) and line framing, portable |
 | `SmmuStream.h` | SID 0x40 through a VA64 bypass context bank of the apps SMMU |
-| `UsbIdle.h` | the USB thread's wait tiers (busy / open / configured / no host) and the core interrupt handler's decision, portable (`docs/power-irq.md`) |
+| `UsbIdle.h` | when the USB thread's wait has a timer, and the core interrupt handler's decision, portable |
 | `UsbHandoff.h` | the controller hand-off to Sm8750UsbHost's host mode (`sm8750-usb-handoff=1`, default off): the platform function's asks and states, the USB thread's decision, portable (`docs/drivers/usb-host.md` §6.6) |
 | `UsbCold.h` | the cold start (`sm8750-usb-cold`, default auto): the inherited state read and judged, then GDSC/clocks, stop, the rails (RPMh under Sm8750Gpu's DRV-2 lock), the eUSB2 repeater and the M31 PHY from this driver's own tables; the test hook (`sm8750-usb-cold-sim`) and the link watch, portable (`docs/drivers/usb-device-debug.md` §17) |
 | `Dwc3Regs.h`, `Sm8750UsbHw.h` | register facts, with their sources |
-| `tests/` | host tests: the gadget core (2 and 3 ports, without and with the network function; the ACM-only descriptors against their pre-network bytes), NTB16 and the TX FIFO plan, the SMMU planner, the input parser, the wait tiers, the hand-off decisions, the cold start against a model of the USB hardware (`tests/run.sh`) |
+| `tests/` | host tests: the gadget core (2 and 3 ports, without and with the network function; the ACM-only descriptors against their pre-network bytes), NTB16 and the TX FIFO plan, the SMMU planner, the input parser, the wait's timer, the hand-off decisions, the cold start against a model of the USB hardware (`tests/run.sh`) |
 
 Build: `tooling/k27/build-native-sm8750-dwc3.sh` (host tests, the objects, the import check, the Sm8750UsbNet vtable check). Sm8750Dwc3 is in
 `configs/k27-native-kexts.txt` and inert without `sm8750-usb`. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
-Battery: the USB thread's wait adapts to the link (`sm8750-usb-idle=0`: the old 1 ms loop); `sm8750-usb-irq=1` adds the core's
-interrupt, SPI 133, through `package/common/Sm8750Irq.h` (`docs/drivers/usb-device-debug.md` section 15, `docs/power-irq.md`).
-Host mode: with `sm8750-usb-handoff=1` Sm8750UsbHost (levels 3/4 with `sm8750-usbhost-handoff=5|6`) may ask this driver to release
+Battery: the USB thread sleeps until the core's interrupt (SPI 133) or a producer wakes it. A 1 s timer backs the interrupt up only
+while a host is on the link.
+Host mode: with `sm8750-usb-handoff=1` Sm8750UsbHost may ask this driver to release
 the controller (the device controller stopped, its event interrupt masked, the USB thread parked) and to reclaim it (the clocks
 re-read, the whole takeover again); without it the controller is this driver's for the whole boot. The VBUS/session override store
 re-reads the core's clocks right before it.

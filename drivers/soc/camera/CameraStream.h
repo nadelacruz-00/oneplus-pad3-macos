@@ -18,7 +18,7 @@ struct StreamOptions {
   bool full = false;              // full sensor readout instead of binning
   bool pattern = false;            // the rear's colour bars (0: the scene)
   unsigned timeoutMs = 3000;      // the stream's hard bound from stream-on (500..10000)
-  unsigned firstFrameMs = 1000, frameMs = 200, pollUs = 100, lateMs = 100;
+  unsigned firstFrameMs = 1000, frameMs = 200, lateMs = 100;
   unsigned staleUs = 1000;        // a BUF_DONE this soon after stream-on or the previous frame is stale, not a frame (30 fps: 33 ms)
   unsigned gain = 1024;             // the rear's analogue gain code with its colour bars (32 = 1x)
   int stopAt = 0;                 // power down after this step (300..331; 0: none)
@@ -217,11 +217,11 @@ struct StreamResult {
   uint32_t csidVersion = 0, tfeVersion = 0, phyVersion = 0;
   uint8_t settle = 0;
   unsigned tableWrites = 0, controlWrites = 0, phyWritten = 0, phySkipped = 0;
-  unsigned bufDone = 0, sof = 0, eof = 0, rupDone = 0, lateFrames = 0, polls = 0, staleBufDone = 0;
+  unsigned bufDone = 0, sof = 0, eof = 0, rupDone = 0, lateFrames = 0, passes = 0, staleBufDone = 0;
   unsigned liveTargets = 0, liveDrained = 0;   // live DMA targets used; in-flight BUF_DONEs drained after loop exit
   uint32_t topOr = 0, bufOr = 0, rxOr = 0, rdiOr = 0;
   uint32_t preTop = 0, preBuf = 0, preRx = 0, preRdi = 0;   // the status words just before stream-on (then cleared)
-  // Per frame (up to kFrameLog): the time from stream-on of its SOF, EOF and BUF_DONE (the poll that saw them; 0: not seen), the
+  // Per frame (up to kFrameLog): the time from stream-on of its SOF, EOF and BUF_DONE (the pass that saw them; 0: not seen), the
   // RDI0 and CSI2 RX words seen since the previous frame.
   static constexpr unsigned kFrameLog = 8;
   uint64_t sofUs[kFrameLog] = {}, eofUs[kFrameLog] = {}, bufUs[kFrameLog] = {};
@@ -413,9 +413,9 @@ inline void reportStream(O &ops, const StreamResult &r, bool pattern, unsigned g
              r.aeWrites, aeVerdictName(r.aeVerdict), r.exposure, r.gain);
   ops.note("stream: before stream-on: top %08x buf-done %08x csi2-rx %08x rdi0 %08x (cleared)", r.preTop, r.preBuf, r.preRx, r.preRdi);
   ops.note("stream: %u frame(s) (BUF_DONE) in %llu us: the first after %llu us, the last interval %llu us; SOF %u EOF %u RUP_DONE %u; "
-           "stale BUF_DONE %u; late %u; %u polls",
+           "stale BUF_DONE %u; late %u; %u passes",
            r.bufDone, (unsigned long long)r.streamUs, (unsigned long long)r.firstFrameUs, (unsigned long long)r.lastIntervalUs, r.sof,
-           r.eof, r.rupDone, r.staleBufDone, r.lateFrames, r.polls);
+           r.eof, r.rupDone, r.staleBufDone, r.lateFrames, r.passes);
   for (unsigned i = 0; i < r.bufDone && i < StreamResult::kFrameLog; ++i)
     ops.note("stream: frame %u: SOF +%llu us, EOF +%llu us, BUF_DONE +%llu us; rdi0 %08x csi2-rx %08x since the frame before", i + 1,
              (unsigned long long)r.sofUs[i], (unsigned long long)r.eofUs[i], (unsigned long long)r.bufUs[i], r.frameRdi[i], r.frameRx[i]);
@@ -703,6 +703,7 @@ class Stream {
       ops.note("%s %s: chip ID %#06x (expected %#06x): OK over %s after %u tr%s; MCLK %u Hz", f_->name, f_->part, id.id, f_->idValue, id.bus,
                id.tries, id.tries == 1 ? "y" : "ies", id.mclkHz);
     }
+    if (opt.live && s.viaCci()) ops.lensChanged(s.lens());
     if (!s.ownsTitan()) return fail(kStepL3Sensor, StreamFailure::refused, "TITAN_TOP was already on (someone else's CAMSS)");
     if (stopHere(kStepL3Sensor)) return false;
 
@@ -874,8 +875,9 @@ class Stream {
     put(c + kCsidRdiCfg1, kRdiCfg1Mipi | (opt.liveDiagnostics ? kRdiMeasureEnable : 0), "CSID RDI0 CFG1: MIPI packing");
     put(c + kCsidRdiCtrl, 0, "CSID RDI0 CTRL: 0");
     put(c + kCsidRdiCfg0, ops.rd(c + kCsidRdiCfg0) | kRdiCfg0Enable, "CSID RDI0 CFG0: enable");
-    put(c + kCsidRxMask, 0xffffffffu, "CSID CSI2 RX IRQ mask: all (polled; no interrupt is attached)");
-    put(c + kCsidRdiMask, kRdiMaskL3, "CSID RDI0 IRQ mask: SOF/EOF/RUP_DONE/errors (polled)");
+    put(c + kCsidRxMask, 0, "CSID CSI2 RX IRQ mask: none");
+    put(c + kCsidRdiMask, kRdiStreamIrqs, "CSID RDI0 IRQ mask: SOF");
+    put(c + kCsidTopMask, kCsidStreamIrqs, "CSID TOP_IRQ_MASK: RDI0, BUF_DONE");
     if (opt.live) {
       // Queue exactly one target. Repeating the AUP would permit hardware to
       // write the same address again while CPU consumption is in progress.
@@ -1022,8 +1024,8 @@ class Stream {
   // The exposure loop first when it runs (the scene: exposureLoop), then opt.frames frames (waitFrame).
   void stream()
   {
-    ops.step(kStepL3Stream, "the stream: SOF/EOF/BUF_DONE polled, the write master re-armed after each frame");
-    ops.note("checkpoint step=320 sensor=%u event=poll-start top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x", rear_ ? 1 : 2,
+    ops.step(kStepL3Stream, "the stream: an interrupt at each SOF and BUF_DONE, the write master re-armed after each frame");
+    ops.note("checkpoint step=320 sensor=%u event=wait-start top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x", rear_ ? 1 : 2,
              ops.rd(kCsidLite0 + kCsidTopStatus), ops.rd(kCsidLite0 + kCsidBufStatus),
              ops.rd(kCsidLite0 + kCsidRxStatus), ops.rd(kCsidLite0 + kCsidRdiStatus), ops.rd(kTfeLite0 + kWm0 + kWmCfg));
     t0_ = ops.nowUs();
@@ -1120,7 +1122,9 @@ class Stream {
              r_.wmStopped, blocked, targetPending_, r_.stats.guardFirstBad, guardBadValue_, guardBadTarget_, armed_);
   }
 
-  bool checkLiveDma(int step)
+  // A pass reads only the fault status: the guard is a scan of the arena's tail, and an overrun stays inside it until
+  // the frame's BUF_DONE, where it is checked before the CPU takes the frame.
+  bool checkLiveDma(int step, bool guard = true)
   {
     if (!opt.live || !u_.route || !u_.dma) return true;
     if (ops.rd(kSmmu + plan_.window.cb + iova::kCbFsr) & iova::kFsrFaults) {
@@ -1128,7 +1132,7 @@ class Stream {
       quarantineDma();
       return fail(step, StreamFailure::smmu, "live DMA translation fault; resources quarantined");
     }
-    if (!guardIntact()) {
+    if (guard && !guardIntact()) {
       liveGuardIntact_ = false;
       quarantineDma();
       return fail(step, StreamFailure::guard, "live DMA guard changed; resources quarantined");
@@ -1156,18 +1160,18 @@ class Stream {
         firstSeq = sequence_;
       }
       if (opt.liveDiagnostics && r_.bufDone <= 20) traceLiveFrame();
-      if (opt.liveProbeFrames) {
-        if (r_.bufDone >= opt.liveProbeFrames) break;
-      } else if (sofTicks_ && sequence_ > completedSequence_) {
-        const uint64_t missing = sequence_ - completedSequence_ - 1;
-        ops.cacheInvalidate(frameCpu(), r_.frameBytes);
-        ops.liveFrame(frameCpu(), r_, sequence_, sofTicks_, missing);
+      if (opt.liveProbeFrames && r_.bufDone >= opt.liveProbeFrames) break;
+      const bool deliver = !opt.liveProbeFrames && sofTicks_ && sequence_ > completedSequence_;
+      const bool sample = aeOn() && r_.bufDone >= nextAe;
+      if (deliver || sample) ops.cacheInvalidate(frameCpu(), r_.frameBytes);
+      if (deliver) {
+        ops.liveFrame(frameCpu(), r_, sequence_, sofTicks_, sequence_ - completedSequence_ - 1);
         completedSequence_ = sequence_;
-      } else {
+      } else if (!opt.liveProbeFrames) {
         ops.livePaced(1);
       }
       sofTicks_ = 0;
-      if (aeOn() && r_.bufDone >= nextAe) {
+      if (sample) {
         current = AeStep{};
         current.exposure = r_.exposure;
         current.gain = r_.gain;
@@ -1230,8 +1234,8 @@ class Stream {
 
   // One frame (a BUF_DONE of RDI0 at least opt.staleUs after stream-on and after the previous frame), re-arming the write master
   // with the same buffer after it: `final` frames are the stream's (counted, timed, the last one not re-armed: only it is
-  // analysed); the exposure loop's are counted apart and always re-armed. Every poll reads the four status words (each cleared once
-  // seen), so nothing set between polls is lost. False (and the stream failed) when no frame came in time: the first within
+  // analysed); the exposure loop's are counted apart and always re-armed. Every pass reads the four status words (each cleared once
+  // seen), so nothing set between passes is lost. False (and the stream failed) when no frame came in time: the first within
   // firstFrameMs, each next within frameMs, all within the stream's bound.
   bool waitFrame(bool final)
   {
@@ -1240,8 +1244,15 @@ class Stream {
       // Cancellation revokes future submissions, not the in-flight target.
       // Drain that target to BUF_DONE under the same bounded deadline first.
       if (opt.live && ops.liveCancelled() && !targetPending_) return false;
-      if (!checkLiveDma(kStepL3Stream)) return false;
-      ++r_.polls;
+      if (!checkLiveDma(kStepL3Stream, false)) return false;
+      const uint32_t seen = ops.interrupts();
+      if (unsigned lens; opt.live && !draining_ && ops.lensWanted(lens)) {
+        if (lens != s.lens().position() && s.lens().ready()) {
+          s.moveLens(lens);
+          ops.lensChanged(s.lens());
+        }
+      }
+      ++r_.passes;
       const uint32_t top = ops.rd(c + kCsidTopStatus), buf = ops.rd(c + kCsidBufStatus), rx = ops.rd(c + kCsidRxStatus),
                      rdi = ops.rd(c + kCsidRdiStatus);
       const uint64_t now = ops.nowUs(), at = now - t0_;
@@ -1332,14 +1343,17 @@ class Stream {
           return true;
         }
       }
-      if (now >= frameDeadline_ || ((!opt.live || (opt.liveProbeFrames && !draining_)) && now >= deadline_)) {
+      const bool bounded = !opt.live || (opt.liveProbeFrames && !draining_);
+      const uint64_t until = bounded && deadline_ < frameDeadline_ ? deadline_ : frameDeadline_;
+      if (now >= until) {
         if (opt.live && targetPending_) quarantineDma();
-        ops.note("checkpoint step=320 sensor=%u event=timeout top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x polls=%u", rear_ ? 1 : 2,
-                 top, buf, rx, rdi, ops.rd(wm + kWmCfg), r_.polls);
+        ops.note("checkpoint step=320 sensor=%u event=timeout top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x passes=%u", rear_ ? 1 : 2,
+                 top, buf, rx, rdi, ops.rd(wm + kWmCfg), r_.passes);
         fail(kStepL3Stream, r_.bufDone || r_.aeFrames ? StreamFailure::frameTimeout : StreamFailure::noFrame);
         return false;
       }
-      ops.udelay(opt.pollUs);
+      // An edge: the line rises again only after a pass that found it low.
+      if (!(top & kCsidStreamIrqs)) ops.awaitInterrupt(seen, uint32_t((until - now + 999) / 1000));
     }
   }
 
@@ -1365,7 +1379,6 @@ class Stream {
       if (padded == bpl) return aeStride_ = bpl;
       const uint64_t from = r_.frameBytes > 65536 ? r_.frameBytes - 65536 : 0;
       const uint8_t *frame = frameCpu();
-      ops.cacheInvalidate(frame + from, r_.frameBytes - from);
       uint64_t last = 0;
       for (uint64_t i = r_.frameBytes; i-- > from;)
         if (frame[i]) {
@@ -1377,7 +1390,7 @@ class Stream {
     return aeStride_;
   }
   // Rows in pairs at 64 places down the frame (all four Bayer positions), every pixel of them, from the buffer the last frame was
-  // written to (invalidated from the caches first).
+  // written to (the caller has invalidated the frame from the caches).
   void aeSample(AeStep &st)
   {
     const uint32_t bpl = raw10Bytes(r_.width), stride = aeStride();
@@ -1389,7 +1402,6 @@ class Stream {
         const unsigned y = y0 + dy;
         if (uint64_t(y) * stride + bpl > r_.frameBytes) break;
         const uint8_t *line = frameCpu() + uint64_t(y) * stride;
-        ops.cacheInvalidate(line, bpl);
         for (unsigned x = 0; x + 3 < r_.width; x += 4) {
           const uint8_t *g = line + x / 4 * 5;
           for (unsigned j = 0; j < 4; ++j) {
@@ -1428,6 +1440,7 @@ class Stream {
     for (unsigned k = 0; k < opt.aeSteps; ++k) {
       for (unsigned i = 0; i < wait; ++i)
         if (!waitFrame(false)) return false;
+      ops.cacheInvalidate(frameCpu(), r_.frameBytes);
       AeStep &st = r_.ae[r_.aeCount < StreamResult::kAeLog ? r_.aeCount : StreamResult::kAeLog - 1];
       st = AeStep();
       st.exposure = r_.exposure;

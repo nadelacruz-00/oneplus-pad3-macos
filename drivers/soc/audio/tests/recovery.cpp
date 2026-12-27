@@ -44,11 +44,11 @@ void drive(ArSeq &s, Dsp &d, uint32_t (*status)(const GprPacket &)=nullptr) {
     }
     CHECK(false);
 }
-ArSpeakerPlan plan;
+ArPlaybackPlan plan;
 void speaker(ArSeq &s) {
     ar_speaker_defaults(&plan);
     plan.buffer_phys=0x40000000; plan.buffer_bytes=0x10000;
-    plan.amps_on=ampsOn; plan.amps_off=ampsOff;
+    plan.sink_on=ampsOn; plan.sink_off=ampsOff;
     unsigned n;
     const ArStep *steps=ar_speaker_steps(&n);
     ar_seq_init(&s,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000,&plan);

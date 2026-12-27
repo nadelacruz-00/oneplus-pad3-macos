@@ -12,10 +12,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PATCH = HERE.parent / "unixnu-boot-manager.patch"
-LINKED = [HERE.parent / "ErhaiBootBridge.c", HERE.parent / "UiPicker.c"]
+LINKED = [HERE.parent / "ErhaiBootBridge.c", HERE.parent / "ErhaiTouch.c", HERE.parent / "UiPicker.c"]
 FUNCTION = re.compile(r"^(?:[A-Za-z_][\w ]*[ *])?(\w+) ?\((?!.*;\s*$)")
 MAX_STALL_US = 1000000
 FEEDERS = {"MenuWait", "UniXNUBootEntry"}
+# What Nt36536Protocol.h waits with, NT36536_SETTLE_MS at the longest. Its only start takes about a second with the transfers.
+DELAYS = {"touch_delay_us", "touch_sleep_ms"}
 
 
 def post_image(patch):
@@ -69,7 +71,7 @@ def violations(lines):
         if re.match(r"\s+ErhaiMenuWatchdogKick ?\(", text) and function not in FEEDERS:
             found.append(f"{path}:{number}: {function or '?'} feeds the watchdog outside MenuWait: {text.strip()}")
         stall = re.search(r"\bStall ?\(\s*([^)]*)\)", text)
-        if stall and not (stall.group(1).isdigit() and int(stall.group(1)) <= MAX_STALL_US):
+        if stall and function not in DELAYS and not (stall.group(1).isdigit() and int(stall.group(1)) <= MAX_STALL_US):
             found.append(f"{path}:{number}: {function or '?'} stalls without feeding the watchdog: {text.strip()}")
     return found
 

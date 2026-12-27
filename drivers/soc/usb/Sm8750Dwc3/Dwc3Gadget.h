@@ -159,7 +159,7 @@ public:
     h->barrier();
     h->wr(GEVNTADRLO, uint32_t(ring));
     h->wr(GEVNTADRHI, uint32_t(ring >> 32));
-    h->wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);   // polled: the line stays quiet, events are still written
+    h->wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);   // until the USB thread waits; events are still written
     const uint32_t count = h->rd(GEVNTCOUNT) & 0xffffu;
     if (count) h->wr(GEVNTCOUNT, count);
     ringPos = 0;
@@ -307,7 +307,7 @@ public:
     inEnded[port] = 0;
     return n;
   }
-  // A control transfer past its SETUP (data or status stage): the host is waiting for us (UsbIdle.h keeps the loop fast).
+  // A control transfer past its SETUP (data or status stage): the host is waiting for us.
   bool ep0Active() const { return phase == kData || phase == kWaitStatus || phase == kStatus; }
 
   // Call from the poll loop. EP0 watchdog: a control transfer that has not moved for 1 s (no event for its data or status
@@ -320,7 +320,7 @@ public:
   {
     followPort();
     const uint64_t now = h->nowUs();
-    if (!stats.connects || wedged_) return;
+    if (!hostThere() || wedged_) return;
     if ((phase == kData || phase == kWaitStatus || phase == kStatus) && now - ep0Since > 1000000) {
       ++stats.ep0Timeouts;
       snapshot("EP0 stuck 1 s: stall and SETUP again");
@@ -344,6 +344,21 @@ public:
       snapshot("no request for 10 s and not configured: soft disconnect, connect again");
       reconnect();
     }
+  }
+
+  // A host on the bus: a bus reset or a connection since the last disconnect.
+  bool hostThere() const { return stats.connects && phase != kIdle; }
+  // When tick() has something to do by the clock alone (nowUs()'s time, 0: never): everything else follows an event.
+  uint64_t tickDueUs() const
+  {
+    if (!hostThere() || wedged_) return 0;
+    if (ep0Active()) return ep0Since + 1000001;
+    uint64_t due = 0;
+    const auto earliest = [&due](uint64_t t) { if (!due || t < due) due = t; };
+    if (phase == kSetup && !ep[0].busy) earliest(ep0Since + 100001);
+    if (!configured() && snapshots < 30) earliest(lastSnapshot + 2000001);
+    if (stats.setups && !configured() && phase == kSetup && ep[0].busy && reconnects < 3) earliest(lastSetupUs + 10000001);
+    return due;
   }
 
   // RUN_STOP off, the endpoints and the event buffer set up again, RUN_STOP on (the counters are kept).

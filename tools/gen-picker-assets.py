@@ -53,6 +53,8 @@ UI_STRINGS = [
     ("PICKER_STR_ACT_FASTBOOT", "Fastboot", "Fastboot"),
     ("PICKER_STR_LANG_LABEL", "中文", "EN"),
     ("PICKER_STR_CANCEL", "Cancel", "取消"),
+    ("PICKER_STR_AUTHOR", "yzddmr6", "yzddmr6"),
+    ("PICKER_STR_ENTRY_INSTALLER", "Install and update", "安装与更新"),
 ]
 
 # Exact BootHandoff.h English notice strings -> Simplified Chinese translations.
@@ -63,6 +65,8 @@ NOTICE_MAP = [
     ("Linux failed twice in a row; automatic boot paused", "Linux 连续启动失败两次，已暂停自动启动"),
     ("Boot failed twice in a row; automatic boot paused", "系统连续启动失败两次，已暂停自动启动"),
     ("BOOT.BIN failed twice; loading previous BOOT.BIN", "BOOT.BIN 连续失败两次，正在回退上一版本 BOOT.BIN"),
+    ("macOS failed twice in a row; Install and update selected", "macOS 连续启动失败两次，已选中“安装与更新”"),
+    ("Fastboot request failed", "Fastboot 请求失败"),
 ]
 
 

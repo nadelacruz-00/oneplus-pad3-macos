@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The piano audio DSP (ADSP) client contract: what Sm8750Power offers the other native kexts that talk to the running DSP (Sm8750Audio's
- * adsp_apps, Sm8750Sensors' fastrpcglink-apps-dsp and its sensor QMI client, Sm8750Dp's USB-C port events), and the rules they keep. Include it as
+ * adsp_apps, Sm8750Sensors' fastrpcglink-apps-dsp and its sensor QMI client, Sm8750UsbHost's USB-C port events), and the rules they keep. Include it as
  * <Sm8750AdspContract.h> (tooling/k27/build-native-kext.py puts package/include on every kext's include path); name
  * "org.erhai.driver.Sm8750Power" among the libraries of the client's descriptor and list the client after Sm8750Power in
  * configs/k27-native-kexts.txt, so the KC links these functions by name to Sm8750Power's single copy. docs/drivers/charging.md §9.
@@ -18,6 +18,7 @@
  * Thread context only (not from an interrupt or with a spinlock held); every function returns at once. */
 #ifndef SM8750_ADSP_CONTRACT_H
 #define SM8750_ADSP_CONTRACT_H
+#include <stdbool.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -94,31 +95,19 @@ void sm8750_adsp_health(Sm8750AdspHealth *out);
 /* The charger domain's state (as in the health): 0 unknown, 0x1fffffff up, ...; *ups (optional) its transitions to up. */
 uint32_t sm8750_qrtr_charger_pd(uint32_t *ups);
 
-/* ---- USB-C port events (read only; package/Sm8750Power/PortEvents.c, docs/drivers/displayport.md D2) ----
- * The DSP's port notifications (PMIC GLINK owner 0x800c, opcode 0x16: the Type-C/PD state machine's attach, orientation, mux, alt
- * mode SVID, DP pin assignment and HPD), as Sm8750Power receives them on PMIC_RTR_ADSP_APPS at level 2 after it enabled them. Sm8750Power
- * does not decode them and stays their only owner: it acknowledges every one (the firmware holds its state machine until then); a
- * client only watches (the decoder is the client's: package/Sm8750Dp/DpPort.h). Each notification is handed to every registered client
- * as the bytes that arrived (the GLINK
- * header and payload; 32 bytes for the DisplayPort notifications Linux decodes, pmic_glink_altmode.c), after Sm8750Power queued its
- * acknowledgement. The event() callback runs on Sm8750Power's thread ("sm8750-power", which also runs the charger), no lock held, with
- * rule 2 above: copy, wake your own thread, return (Sm8750Power logs clients that took more than 20 ms). The event pointer is valid
- * during the call only. Nothing is sent to the DSP through this interface. */
-#define SM8750_PORT_EVENT_MAX 32u        /* bytes kept of one notification (a longer one is cut; length says how many came) */
-#define SM8750_PORT_CLIENTS 4u
-typedef struct {
-    uint32_t sequence;                 /* 1, 2, ...: the notifications Sm8750Power received this boot */
-    uint32_t length;                   /* the notification's length as received */
-    uint8_t data[SM8750_PORT_EVENT_MAX];/* its first min(length, 32) bytes: owner, type, opcode (SVID in bits 31:16), payload */
-} Sm8750PortEvent;
-typedef struct {
-    void (*event)(void *context, const Sm8750PortEvent *event);
-} Sm8750PortClient;
-/* Registers a client for the rest of the boot (any time, before or after the DSP is up): its slot (>= 0), -1 all taken, -2 bad
- * arguments. Notifications that came before are not replayed; sm8750_port_seen tells whether any did. */
-int sm8750_port_events(const Sm8750PortClient *client, void *context);
-/* The port notifications Sm8750Power received this boot so far (0 while the DSP is not up, below level 2, or nothing was plugged). */
-uint32_t sm8750_port_seen(void);
+/* ---- the USB-C port's notifications ----
+ * The DSP's port notifications (PMIC GLINK owner 0x800c, opcode 0x16: orientation, mux, alternate mode, DisplayPort's pin assignment and
+ * HPD), as they arrive. The port has one owner. event() runs on the DSP's thread, rule 2 above; the data are valid during the call.
+ * true: the owner has the switches to set first and calls sm8750_port_done() after it; the firmware's port state machine stands until
+ * then. false, or no owner yet: the notification is acknowledged at once. Registered for the rest of the boot. */
+void sm8750_port_events(bool (*event)(void *context, const uint8_t *data, uint32_t length), void *context);
+void sm8750_port_done(void);
+
+/* ---- the battery gauge's authentication ----
+ * Copies at most capacity bytes of SMEM item 418 (SMEM_RESERVED_BOOT_INFO_FOR_APPS), oplus_gauge_auth_info_type, where XBL leaves the
+ * challenge and HMAC the pack's gauge answers it with: the item's size, or -1 when XBL left no such item. Call it after a frame from the
+ * DSP: Sm8750Power maps SMEM before it starts the DSP. Read only. */
+int32_t sm8750_smem_gauge_auth_info(void *out, uint32_t capacity);
 
 #ifdef __cplusplus
 }

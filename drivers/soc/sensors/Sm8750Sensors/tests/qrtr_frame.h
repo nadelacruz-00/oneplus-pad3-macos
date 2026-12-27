@@ -6,7 +6,7 @@
 #define SENSORS_TEST_QRTR_FRAME_H
 #include <stdint.h>
 #include <string.h>
-#include "../../Sm8750Power/QcomQrtr.h"
+#include "QcomQrtr.h"
 
 static uint8_t frame_packet[1100];
 static uint32_t frame_length;

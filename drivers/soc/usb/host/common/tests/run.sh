@@ -4,5 +4,5 @@
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter "$P/tests/irq_host.cpp" -o "$T/irq_host"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P/../../../../common/irq" "$P/tests/irq_host.cpp" -o "$T/irq_host"
 "$T/irq_host"

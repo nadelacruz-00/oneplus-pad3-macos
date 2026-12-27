@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import sys
 
+REPO = Path(__file__).resolve().parents[1]
 root, diag, secpart = map(Path, sys.argv[1:])
 board = root / "Platforms/OnePlus/erhaiPkg"
 sil = root / "Silicon/Silicium/SiliciumPkg"
@@ -45,27 +46,48 @@ fdf.write_text(text.split("  !include Include/APRIORI.inc")[0] + """  APRIORI DX
 
 [FV.FVMAIN_COMPACT]""" + text.split("[FV.FVMAIN_COMPACT]")[1])
 memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
-# The driver's HobLib reads the same physical handoff after SEC enables the MMU.
-edit(memory, "NS_DEVICE}\n};", 'NS_DEVICE},\n  {0}\n};\n#include "DiagnosticMemory.c.inc"')
-edit(memory, '*MemoryDescriptorCount = ARRAY_SIZE (gMemoryDescriptor);', '*MemoryDescriptorCount = mRegionCount;')
-shutil.copyfile(diag.parent / "erhai/DiagnosticMemory.c.inc", memory.with_name("DiagnosticMemory.c.inc"))
+mem_dir = memory.parent
+# SEC builds the dynamic memory map from ABL's live FDT before MMU setup; DXE consumers read the base table.
+edit(memory, "gMemoryDescriptor[] = {", "mBaseMemoryDescriptor[] = {")
+edit(memory, "NS_DEVICE}\n};", 'NS_DEVICE}\n};\n#include "DiagnosticMemory.c.inc"')
+edit(
+    memory,
+    "  *MemoryDescriptor      = gMemoryDescriptor;\n  *MemoryDescriptorCount = ARRAY_SIZE (gMemoryDescriptor);",
+    "  *MemoryDescriptor      = mRegionCount ? gMemoryDescriptor : (EFI_MEMORY_REGION_DESCRIPTOR *)mBaseMemoryDescriptor;\n"
+    "  *MemoryDescriptorCount = mRegionCount ? mRegionCount : (UINT8)ARRAY_SIZE (mBaseMemoryDescriptor);",
+)
+edit(mem_dir / "MemoryMapLib.inf", "  MemoryMapLib.c", "  MemoryMapLib.c\n  ErhaiMemoryFdt.c")
+shutil.copyfile(diag.parent / "erhai/DiagnosticMemory.c.inc", mem_dir / "DiagnosticMemory.c.inc")
+for name in ("ErhaiMemoryFdt.h", "ErhaiMemoryFdt.c"):
+    shutil.copyfile(REPO / "boot/darwin" / name, mem_dir / name)
+
 sec = qcom / "PakalaPkg/Library/PlatformSecLib/PlatformSec.c"
 inf = sec.with_name("PlatformSecLib.inf")
 edit(inf, "  ArmSmmuDetachLib", "  MemoryMapLib")
 trim(sec, "#include <Library/ArmSmmuDetachLib.h>", """#include "Checkpoint.h"
+#include "Handoff.h"
 extern UINT64 gSecEntryArg0;
-BOOLEAN MapDiagnosticMailbox(UINT64 Base, UINT32 Bytes);
+BOOLEAN BuildDynamicMemoryMap(CONST VOID *Fdt, UINT64 Base, UINT32 Bytes);
 
 VOID
 PlatformInitialize (VOID)
 {
   // Preserve the scanout and stream configuration installed by the bootloader.
-  struct mailbox *box = (struct mailbox *)(UINTN)gSecEntryArg0;
-  if (!MapDiagnosticMailbox(box->base, box->size))
+  struct handoff *handoff = (struct handoff *)(UINTN)gSecEntryArg0;
+  struct mailbox *box = &handoff->console;
+  checkpoint(box, "SEC enter\\n");
+  if (!HANDOFF_HAS(handoff, fdt) || handoff->fdt == NULL) {
+    checkpoint(box, "SEC FDT missing\\n");
     system_reset();
+  }
+  if (!BuildDynamicMemoryMap(handoff->fdt, box->base, box->size)) {
+    checkpoint(box, "SEC dynamic memory map failed\\n");
+    system_reset();
+  }
 }
 """)
 shutil.copyfile(diag / "Checkpoint.h", sec.with_name("Checkpoint.h"))
+shutil.copyfile(REPO / "boot/darwin/Handoff.h", sec.with_name("Handoff.h"))
 target = root / "Binaries/erhai/RawFiles/SecParti.cfg"
 target.parent.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(secpart, target)

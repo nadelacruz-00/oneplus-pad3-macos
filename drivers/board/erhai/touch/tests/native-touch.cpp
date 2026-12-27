@@ -15,9 +15,10 @@
 #include <vector>
 
 using namespace erhaitouch;
+using namespace sm8750touch;
 
-static constexpr int32_t kPanelW = int32_t(erhaitouchboard::panel_width);
-static constexpr int32_t kPanelH = int32_t(erhaitouchboard::panel_height);
+static constexpr int32_t kPanelW = int32_t(sm8750touchboard::panel_width);
+static constexpr int32_t kPanelH = int32_t(sm8750touchboard::panel_height);
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
@@ -453,6 +454,27 @@ static void testPalmsAndCancel() {
         rig.lift();
         CHECK(rig.r.downs == 3 && rig.m.overloads == 0);
     }
+    // A pen comes near: the resting hand's touch is cancelled, and stays out after the pen left until it lifts.
+    {
+        Rig rig;
+        rig.frame({{1, false, 1000, 1200}});
+        NativeOut o;
+        nativeHold(rig.r, 1, o);
+        rig.take(o);
+        CHECK(rig.count(NativeNoteKind::cancel) == 1 && !rig.events.back().children[0].touch);
+        nativeHold(rig.r, 2, o);
+        CHECK(o.count == 0);
+        rig.frame({{1, false, 1010, 1200}, {2, false, 1400, 1200}});
+        CHECK(rig.r.downs == 1);
+        rig.lift();
+        rig.frame({{1, false, 1000, 1200}});
+        CHECK(rig.r.downs == 2);
+        // The hand lifted while the pen was near: the first finger after it counts.
+        nativeHold(rig.r, 0, o);
+        rig.take(o);
+        rig.frame({{1, false, 1000, 1200}});
+        CHECK(rig.r.downs == 3);
+    }
     // ESD / mode-switch nativeCancel releases active contacts cleanly and is a no-op when idle.
     {
         Rig rig;
@@ -494,6 +516,16 @@ static void testInjectParserAndPlayback() {
     CHECK(injectParse("100:-1,100", 10, kPanelW, kPanelH, sc) != 0);     // negative x
     CHECK(injectParse("10001:100,100", 13, kPanelW, kPanelH, sc) != 0);  // duration > max
     CHECK(injectParse("100:100,100,0", 13, kPanelW, kPanelH, sc) != 0);  // area < 1
+
+    CHECK(injectParse("100:p100,100,16385", 18, kPanelW, kPanelH, sc) != 0);  // pressure beyond the pen's range
+
+    // The pen hovers, then presses, beside a finger.
+    const char *pen = "40:p1000,1200 40:p1000,1200,4000;500,600 40:";
+    InjectPoint p[kInjectMaxContacts];
+    CHECK(injectParse(pen, unsigned(std::strlen(pen)), kPanelW, kPanelH, sc) == 0);
+    CHECK(injectAt(sc, 10, p) == 1 && p[0].pen && !p[0].pressure && !p[0].palm);
+    CHECK(injectAt(sc, 50, p) == 2 && p[0].pen && p[0].pressure == 4000 && !p[0].palm && !p[1].pen && p[1].px == 500);
+    CHECK(injectAt(sc, 100, p) == 0);
 
     // Two-finger spread (pinch zoom) script with clean lift.
     const char *pinch = "80:1400,1200;1992,1200 400:800,1200;2592,1200 80:";

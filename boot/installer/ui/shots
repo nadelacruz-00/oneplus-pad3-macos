@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Render every sample state in samples.jsonl, in Chinese and English, to OUTDIR/shots/*.png at
+3392x2400 with the same code the tablet runs (headless LVGL)."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from PIL import Image
+
+UI = Path(__file__).resolve().parent
+
+
+def main():
+    out = Path(sys.argv[1]).resolve()
+    subprocess.run([UI / 'build', '--host', out], check=True, stdout=subprocess.DEVNULL)
+    shots = out / 'shots'
+    shots.mkdir(exist_ok=True)
+    samples = [json.loads(line) for line in (UI / 'samples.jsonl').read_text().splitlines() if line.strip()]
+    for lang in ('zh', 'en'):
+        feed, names = [], []
+        for i, msg in enumerate(samples):
+            name = shots / f'{i + 1:02d}-{msg["screen"]}-{lang}'
+            feed += [json.dumps(msg, ensure_ascii=False), '{"wait":300}', json.dumps({'shot': f'{name}.ppm'})]
+            names.append(name)
+        subprocess.run([out / 'host/erhai-installer-ui', '--headless', '--lang', lang,
+                        '--font', out / 'inputs/NotoSansCJKsc-Regular.otf'],
+                       input='\n'.join(feed) + '\n', text=True, check=True, stdout=subprocess.DEVNULL)
+        for name in names:
+            ppm = name.with_suffix('.ppm')
+            Image.open(ppm).save(name.with_suffix('.png'), optimize=True)
+            ppm.unlink()
+            print(name.with_suffix('.png'))
+
+
+if __name__ == '__main__':
+    main()

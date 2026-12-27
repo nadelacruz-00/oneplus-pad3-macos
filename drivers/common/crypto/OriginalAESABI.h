@@ -7,7 +7,7 @@
 class IOCryptoAccelerator : public IOService {
   OSDeclareDefaultStructors(IOCryptoAccelerator)
 #if defined(NATIVE_AES_DARWIN26) && NATIVE_AES_DARWIN26
-  // Darwin 26 (26C5035r, 24A446): the parent declares getAlgorithmName (its slot is signed with
+  // Darwin 26 (26C91, 24A446): the parent declares getAlgorithmName (its slot is signed with
   // _ZN19IOCryptoAccelerator16getAlgorithmNameEv); IOAESAccelerator overrides it.
 public:
   virtual const char *getAlgorithmName();

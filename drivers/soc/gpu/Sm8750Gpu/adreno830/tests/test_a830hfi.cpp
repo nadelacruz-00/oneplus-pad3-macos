@@ -1,15 +1,12 @@
 /* SPDX-License-Identifier: MIT */
-/* A830Hfi against a model of the gen80000 GMU firmware's HFI side (ARCHITECTURE 4.7.5-4.7.6, 4.16, 4.17): the firmware reads
- * the queue table it was given, consumes the cmd queue on each doorbell (checking the 0xFAFAFAFA padding), and answers
- * after a scripted number of 100 us sleeps with v5 or classic ACKs, stale ACKs, RECORD-bit echoes, firmware requests
- * (ERR, DEBUG, MEM_ALLOC, CNTR_REGISTER, unknown, oversized), dbg-queue traffic, NMI, CM3 fault and silence. A fake
- * clock makes the 1 s timeout exact. Every host-owned index (cmd write, msg read, dbg read) must only move while the HFI
- * mutex is held. All of that in the design profile; then the annibale profile of A830Profile.h (kernel-sequences 5.2-5.5,
- * 6.1, section 14 rows 2, 24, 26; field-notes 9-1): its 4-entry perf table, no M7, M9 {1, 1, 2}, strict FEATURE_CTRL and
- * short-ACK refusal, the MSGQ|DBGQ poll clear, bus-only votes, the major-version check and the 3 s late drain.
+/* A830Hfi against a model of the gen80000 GMU firmware's HFI side: the firmware reads the queue table it was given, consumes
+ * the cmd queue on each doorbell (checking the 0xFAFAFAFA padding), and answers after a scripted number of 100 us sleeps with
+ * v5 or classic ACKs, stale ACKs, RECORD-bit echoes, firmware requests (ERR, DEBUG, MEM_ALLOC, CNTR_REGISTER, unknown,
+ * oversized), dbg-queue traffic, NMI, CM3 fault and silence. A fake clock makes the 1 s timeout exact. Every host-owned index
+ * (cmd write, msg read, dbg read) must only move while the HFI mutex is held.
  * host-test: A830Hfi.cpp A830Votes.cpp platform/sm8750/Sm8750Rpmh.c platform/sm8750/Sm8750SocInfo.c */
+#include "Sm8750RpmhVote.h"
 #include "A830Hfi.h"
-#include "A830Profile.h"
 #include "Adreno830Status.h"
 #include "Sm8750GpuLevels.h"
 #include <cstdio>
@@ -21,6 +18,7 @@
 #define CHECK(x) do {if(!(x)) {std::fprintf(stderr,"%s:%d: CHECK failed: %s\n",__FILE__,__LINE__,#x);std::abort();} ++checks;} while(0)
 
 static unsigned checks;
+extern "C" int sm8750_rpmh_write_batch(uint32_t,const sm8750_rpmh_cmd *,unsigned) {std::abort();}
 using Words=std::vector<uint32_t>;
 
 constexpr uint64_t Iova=A830_GMU_VA_HFI;
@@ -47,7 +45,6 @@ struct Firmware {
     uint32_t info=0,init=A830_GMU_FW_INIT_READY,version=A830_GMU_HFI_VERSION;
     bool v5=true,consume=true,faulted=false;
     unsigned doorbells=0,msgqClears=0,paddingErrors=0,sizeErrors=0,sleeps=0,versionReads=0;
-    unsigned dbgqClears=0,lateSleeps=0;          /* DBGQ cleared by a poll; 100 ms sleeps of the late drain */
     std::map<uint8_t,uint8_t> ackDwords;         /* answer this id with a truncated ACK of that many dwords */
     uint64_t now=0;
     std::vector<Words> received;
@@ -181,11 +178,9 @@ static void ioWrite(void *,uint32_t dword,uint32_t value)
     switch(dword) {
     case A8XX_GMUCX_HOST2GMU_INTR_SET:CHECK(value==A830_HOST2GMU_HFI_DOORBELL);fwDoorbell();break;
     case A8XX_GMUCX_GMU2HOST_INTR_CLR:
-        /* The design clears the message bit alone; annibale's poll clears messages and the debug queue (bits 0 and 2). */
-        CHECK(value && !(value&~(A830_GMU2HOST_MSGQ|A830_GMU2HOST_DBGQ)) && (adreno830_annibale() || value==A830_GMU2HOST_MSGQ));
+        CHECK(value==A830_GMU2HOST_MSGQ);
         fw.info&=~value;
         if(value&A830_GMU2HOST_MSGQ)++fw.msgqClears;
-        if(value&A830_GMU2HOST_DBGQ)++fw.dbgqClears;
         break;
     default:std::fprintf(stderr,"unexpected write of dword %#x\n",dword);std::abort();
     }
@@ -194,9 +189,9 @@ static void ioWrite(void *,uint32_t dword,uint32_t value)
 static void ioSleep(void *,uint32_t microseconds)
 {
     observe();
-    CHECK(microseconds==A830_POLL_STEP_US || (adreno830_annibale() && microseconds==A830HfiLateDrainStepUs));
+    CHECK(microseconds==A830_POLL_STEP_US);
     fw.now+=microseconds;
-    if(microseconds==A830HfiLateDrainStepUs)++fw.lateSleeps;else ++fw.sleeps;
+    ++fw.sleeps;
     fwTick();
 }
 
@@ -209,7 +204,7 @@ static const A830HfiIo io={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,
 
 /* ---- vote tables from the PKX110 levels and a plausible cmd-db ---------------------------------------------------- */
 
-static A830VoteTables tables,annibaleTables;   /* the same inputs in the two profiles */
+static A830VoteTables tables;
 
 static void arc(Sm8750RpmhArc &a,uint32_t addr,const std::vector<uint16_t> &levels)
 {
@@ -233,13 +228,8 @@ static void makeTables()
     board.gmu_khz[0]=500000;board.gmu_khz[1]=650000;board.gmu_vlvl[0]=0x40;board.gmu_vlvl[1]=0x80;
     Sm8750GpuLevelTable levels;
     CHECK(Sm8750GpuLevelsSelect(Sm8750DtGpuBins,6,A830VotesNoFuse,0,0,&levels)==Sm8750SocInfoOk);
-    adreno830_profile_value=A830ProfileDesign;
     CHECK(A830Votes::build(res,board,levels,0,&tables)==kIOReturnSuccess);
     CHECK(tables.perf_dwords==49 && tables.gx_count==12 && tables.acd_levels==8 && tables.acd_mask==0x0FF0);
-    adreno830_profile_value=A830ProfileAnnibale;
-    CHECK(A830Votes::build(res,board,levels,0,&annibaleTables)==kIOReturnSuccess);
-    CHECK(annibaleTables.perf_dwords==25 && annibaleTables.gx_count==4 && annibaleTables.acd_levels==0 && annibaleTables.initial==1);
-    adreno830_profile_value=A830ProfileDesign;
 }
 
 /* ---- helpers -------------------------------------------------------------------------------------------------------- */
@@ -307,7 +297,7 @@ static void testInitLayouts()
     CHECK(bare.getValue(1,0,&value)==kIOReturnNotReady && bare.drainDebug()==kIOReturnNotReady);
 }
 
-/* P0: M1, M2, M5 {9,0,0}, M6, M7, M8, M9, headers with sequence 1..7 (ARCHITECTURE 4.7.6). */
+/* P0: M1, M2, M5 {9,0,0}, M6, M7, M8, M9, headers with sequence 1..7. */
 static void testStartP0(A830HfiLayout layout)
 {
     A830Hfi hfi;
@@ -447,7 +437,7 @@ static void testFailures()
     CHECK(hfi.start(tables,2,2)==kIOReturnIOError && hfi.failure().reason==A830ReasonF2hError && hfi.failure().step==0x12);
     CHECK(hfi.failure().f2h_id==100 && hfi.failure().f2h_code==0x00030004 && hfi.failure().f2h_data[15]==0x4142430F);
     CHECK(hfi.stats().f2h_err==1 && hfi.stats().last_err[1]==0x00030004);
-    /* MEM_ALLOC (20) after START, the way the same firmware asked annibale: reason 22 at once, not after 1 s. */
+    /* MEM_ALLOC (20) after START: reason 22 at once, not after 1 s. */
     for(uint8_t request:{uint8_t(A830_HFI_F2H_MEM_ALLOC),uint8_t(A830_HFI_F2H_GMU_CNTR_REGISTER)}) {
         boot(hfi);
         fw.scripts[A830_HFI_H2F_START]={true,1,{{A830_HFI_HDR(request,0,4,0),1,0x1000,0x60010000}},{},0,0,false,false,0,0};
@@ -670,7 +660,7 @@ static void testDebugQueue()
     CHECK(lockState.violations==0 && !lockState.held);
 }
 
-/* Knob mapping (ARCHITECTURE 3.6) and the gmu-window binding (byte offset = 4 * dword - 0x37000). */
+/* Knob mapping and the gmu-window binding (byte offset = 4 * dword - 0x37000). */
 static void testHelpers()
 {
     Adreno830Board board={};
@@ -695,184 +685,9 @@ static void testHelpers()
     A830HfiBindGmuWindow(nullptr,nullptr);
 }
 
-/* ---- the annibale profile ------------------------------------------------------------------------------------------ */
-
-/* M1 (4 entries, 24 payload dwords), M2 (x = 0 rows), M5 {9,0,0}, M6, M8, M9 {1,1,2}: no M7 although the default flags ask
- * for it, and no AB afterwards (kernel-sequences 5.4-5.5, 6.1). */
-static void testAnnibaleStart(A830HfiLayout layout)
-{
-    A830Hfi hfi;
-    boot(hfi,layout);
-    fw.scripts[A830_HFI_H2F_GET_VALUE].value=1;   /* would turn AB votes on if it were asked */
-    const A830HfiStartOptions options={A830HfiStartDefault,1,2,0x1680,0};
-    CHECK(hfi.start(annibaleTables,options)==kIOReturnSuccess);
-    CHECK(hfi.started() && !hfi.abSupported() && hfi.firstAckSeen() && hfi.version()==0x20070001 && fw.versionReads==1);
-    CHECK(fw.received.size()==6 && fw.doorbells==6 && !fw.paddingErrors && !fw.sizeErrors);
-    expectCommand(0,0x0010190F,payloadOf(annibaleTables.perf,25));
-    expectCommand(1,0x0020A003,payloadOf(annibaleTables.bw,160));
-    expectCommand(2,0x0030040B,{9,0,0});
-    expectCommand(3,0x0040020E,{0});
-    expectCommand(4,0x0050010A,{});
-    expectCommand(5,0x0060041E,{1,1,2});
-    const Words &perf=fw.received[0];
-    CHECK(perf[1]==0 && perf[2]==1 && perf[3]==4 && perf[4]==3 && perf[5]==0 && perf[6]==0xFFFFFFFFu && perf[7]==0);
-    CHECK(perf[10]==160000 && perf[13]==222000 && perf[16]==342000 && perf[17]==3 && perf[18]==2 && perf[24]==650000);
-    for(unsigned i=1;i<12;++i)for(unsigned j=0;j<2;++j)CHECK(((fw.received[1][A830BwDdrData+i*8+j]>>14)&0x3fff)==0);
-    const unsigned sent[]={1,2,5,6,8,9};
-    for(unsigned m:sent)CHECK(hfi.status(m)==0);
-    CHECK(hfi.status(7)==A830HfiStatusNone && hfi.header(7)==0 && hfi.header(9)==0x0060041E);
-    CHECK(hfi.currentLevel()==1 && hfi.currentBus()==2 && hfi.stats().late_drains==0 && fw.lateSleeps==0);
-    CHECK(lockState.violations==0 && !lockState.held && lockState.locks==lockState.unlocks);
-}
-
-/* FEATURE_CTRL needs data 0 and error 0, in 4 dwords; any ACK needs 3 (K/adreno8_hfi.c:193-220). The design takes them. */
-static void testAnnibaleStrict()
-{
-    A830Hfi hfi;
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_FEATURE_CTRL].value=1;
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && !hfi.started() && fw.received.size()==3);
-    CHECK(hfi.failure().step==0x15 && hfi.failure().reason==A830ReasonHfiStatus && hfi.failure().value==1 &&
-          hfi.failure().hdr==0x0030040B && hfi.status(5)==1);
-    CHECK(hfi.stats().late_drains==1 && hfi.stats().late_rounds==31 && fw.lateSleeps==30);   /* then the late drain */
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_FEATURE_CTRL].status=A830_HFI_V5_ERROR_NO_ENTRY;
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && hfi.failure().value==8 && hfi.status(5)==8);
-    boot(hfi);
-    fw.ackDwords[A830_HFI_H2F_FEATURE_CTRL]=3;
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && hfi.failure().step==0x15 && hfi.failure().value==3 &&
-          hfi.failure().expect==4 && hfi.status(5)==A830HfiStatusNone);
-    boot(hfi);
-    fw.ackDwords[A830_HFI_H2F_TABLE]=2;
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && hfi.failure().step==0x11 && hfi.failure().value==2 &&
-          hfi.failure().expect==3 && fw.received.size()==1);
-    adreno830_profile_value=A830ProfileDesign;
-    boot(hfi);
-    fw.ackDwords[A830_HFI_H2F_FEATURE_CTRL]=3;
-    fw.ackDwords[A830_HFI_H2F_TABLE]=2;
-    fw.scripts[A830_HFI_H2F_FEATURE_CTRL].value=0;
-    CHECK(hfi.start(tables,2,2)==kIOReturnSuccess && hfi.status(1)==0 && hfi.status(5)==0 && hfi.stats().late_drains==0);
-    adreno830_profile_value=A830ProfileAnnibale;
-    /* The version must also be major 2 (5.2 step 5); the design looks at the minimum only. Nothing is sent, nothing drained. */
-    boot(hfi);
-    fw.version=0x30070001;
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnUnsupported && fw.received.empty() && hfi.stats().late_drains==0);
-    adreno830_profile_value=A830ProfileDesign;
-    boot(hfi);
-    fw.version=0x30070001;
-    CHECK(hfi.start(tables,2,2)==kIOReturnSuccess);
-    adreno830_profile_value=A830ProfileAnnibale;
-    /* Arguments refused before anything is queued: no drain either. */
-    boot(hfi);
-    CHECK(hfi.start(annibaleTables,0,2)==kIOReturnBadArgument && hfi.start(annibaleTables,4,2)==kIOReturnBadArgument);
-    CHECK(fw.received.empty() && hfi.stats().late_drains==0 && fw.now==0);
-}
-
-/* GX_BW_PERF_VOTE carries the bus alone in bw; the GMU levels are annibale's 1..3. */
-static void testAnnibaleVotes()
-{
-    A830Hfi hfi;
-    boot(hfi);
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnSuccess);
-    uint32_t n=uint32_t(fw.received.size());
-    auto vote=[&n](const Words &payload) {expectCommand(n,A830_HFI_HDR(A830_HFI_H2F_GX_BW_PERF_VOTE,0,4,n+1),payload);++n;};
-    CHECK(hfi.perfVote(3,3)==kIOReturnSuccess);vote({1,3,3});
-    CHECK(hfi.perfVote(2,0)==kIOReturnSuccess);vote({1,2,0xFF});
-    CHECK(hfi.perfVote(A830HfiNoVote,12)==kIOReturnSuccess && fw.received.size()==n);   /* both unchanged */
-    CHECK(hfi.perfVote(A830HfiNoVote,2)==kIOReturnSuccess);vote({1,0xFF,2});
-    CHECK(hfi.perfVote(2,2,5000000)==kIOReturnSuccess);vote({1,2,2});                 /* no AB without M7 */
-    CHECK(hfi.perfVoteBw(3,0xFFFF0002u)==kIOReturnSuccess);vote({1,3,2});               /* the KGSL high half dropped */
-    CHECK(hfi.perfVoteBw(3,A830Votes::bwWord(3,false,0,0))==kIOReturnSuccess);vote({1,3,3});
-    CHECK(hfi.perfVoteBw(A830HfiNoVote,A830_HFI_BW_UNCHANGED)==kIOReturnSuccess && fw.received.size()==n);
-    CHECK(hfi.perfVoteBw(A830HfiNoVote,0xFFu)==kIOReturnSuccess && fw.received.size()==n);
-    CHECK(hfi.perfVote(4,2)==kIOReturnBadArgument && fw.received.size()==n);
-    CHECK(hfi.currentLevel()==3 && hfi.currentBus()==3 && hfi.stats().votes==7 && hfi.stats().late_drains==0);
-    /* A vote the GMU refuses: counted, then the late drain (3 s). */
-    fw.scripts[A830_HFI_H2F_GX_BW_PERF_VOTE].status=1;
-    CHECK(hfi.perfVote(1,2)==kIOReturnIOError && hfi.stats().vote_failures==1 && hfi.stats().late_drains==1 && fw.lateSleeps==30);
-    CHECK(lockState.violations==0);
-}
-
-/* The poll clears GMU2HOST bits 0 and 2 (K/adreno8_hfi.c:124); the design leaves bit 2 to the 336 handler. */
-static void testAnnibaleClear()
-{
-    A830Hfi hfi;
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_TABLE].dbg={{A830_HFI_HDR(A830_HFI_F2H_DEBUG,0,4,0),1,2,3}};
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnSuccess && fw.dbgqClears>=1 && !(fw.info&A830_GMU2HOST_DBGQ));
-    CHECK(hfi.stats().dbg_messages==1);
-    adreno830_profile_value=A830ProfileDesign;
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_TABLE].dbg={{A830_HFI_HDR(A830_HFI_F2H_DEBUG,0,4,0),1,2,3}};
-    CHECK(hfi.start(tables,2,2)==kIOReturnSuccess && fw.dbgqClears==0 && (fw.info&A830_GMU2HOST_DBGQ));
-    adreno830_profile_value=A830ProfileAnnibale;
-}
-
-/* After a failure the queues are read every 100 ms for 3 s (field-notes 9-1); what comes is recorded, failure() stays. */
-static void testLateDrain()
-{
-    A830Hfi hfi;
-    /* M1 answered too late, an F2H_MSG_ERR ahead of the ACK: both arrive with the second 100 ms step and end the drain. */
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_TABLE].delay=10002;
-    fw.scripts[A830_HFI_H2F_TABLE].before={{A830_HFI_HDR(A830_HFI_F2H_ERR,0,4,0),0x77,1,2}};
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnTimeout);
-    CHECK(hfi.failure().reason==A830ReasonTimeout && hfi.failure().step==0x11 && hfi.failure().f2h_id==0);
-    const A830HfiStats &st=hfi.stats();
-    CHECK(st.late_drains==1 && st.late_rounds==3 && st.late_messages==2 && st.late_acks==1 && st.late_errors==1);
-    CHECK(st.late_err[0]==A830_HFI_HDR(A830_HFI_F2H_ERR,0,4,0) && st.late_err[1]==0x77 && st.late_err[3]==2 && st.f2h_err==0);
-    CHECK(fw.now==A830_T_HFI_ACK_US+2*A830HfiLateDrainStepUs && fw.lateSleeps==2 && hfi.firstAckSeen());
-    CHECK(hfi.drainLate()==0 && st.late_drains==1 && st.late_rounds==3);   /* that failure is drained already */
-    /* Nothing comes: the whole 3 s, 31 rounds. */
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_TABLE].drop=true;
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnTimeout && !hfi.firstAckSeen());
-    CHECK(hfi.stats().late_rounds==31 && hfi.stats().late_messages==0 && fw.now==A830_T_HFI_ACK_US+A830HfiLateDrainUs);
-    /* A CM3 fault or an NMI: the GMU is gone, one round. */
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_CORE_FW_START]={true,3,{},{},0,0,false,false,A830_GMU2HOST_CM3_FAULT,0};
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && hfi.failure().reason==A830ReasonGmuFault);
-    CHECK(hfi.stats().late_drains==1 && hfi.stats().late_rounds==1 && fw.lateSleeps==0);
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_BW_VOTE_TBL]={true,5,{},{},0,0,false,false,0,0x200};
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && hfi.failure().reason==A830ReasonGmuNmi);
-    CHECK(hfi.stats().late_rounds==1 && fw.lateSleeps==0);
-    /* A host resource request (reason 22) fails at once and is drained as well. */
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_START]={true,1,{{A830_HFI_HDR(A830_HFI_F2H_MEM_ALLOC,0,4,0),1,0x1000,0x60010000}},{},0,0,false,false,0,0};
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnUnsupported && hfi.failure().reason==A830ReasonGmuHostResource);
-    CHECK(hfi.stats().late_drains==1 && hfi.stats().late_rounds==31);
-    /* drainLate() for the caller's own failures (a hang verdict, S6-S8): ends at an F2H_MSG_ERR, once until the next
-     * command, and takes the HFI mutex. */
-    boot(hfi);
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnSuccess);
-    fwPush(A830_HFI_QUEUE_ID_MSG,{A830_HFI_HDR(A830_HFI_F2H_DEBUG,0,4,0),1,2,3});
-    fwPush(A830_HFI_QUEUE_ID_DBG,{A830_HFI_HDR(A830_HFI_F2H_DEBUG,0,4,0),4,5,6});
-    fwPush(A830_HFI_QUEUE_ID_DBG,{A830_HFI_HDR(A830_HFI_F2H_ERR,0,3,0),0x99,0});
-    hostIndexes(lockState.snapshot);
-    const uint64_t before=fw.now;
-    const unsigned locks=lockState.locks;
-    CHECK(hfi.drainLate()==3 && hfi.stats().late_rounds==1 && hfi.stats().late_errors==1 && hfi.stats().late_err[1]==0x99);
-    CHECK(fw.now==before && lockState.locks==locks+1 && hfi.failure().reason==0);
-    CHECK(hfi.drainLate()==0 && lockState.locks==locks+2);
-    CHECK(hfi.perfVote(2,2)==kIOReturnSuccess);
-    const uint64_t later=fw.now;
-    CHECK(hfi.drainLate(2*A830HfiLateDrainStepUs)==0 && hfi.stats().late_rounds==4 && fw.now==later+2*A830HfiLateDrainStepUs);
-    CHECK(lockState.violations==0 && !lockState.held);
-    /* The design: no drain, ever. */
-    adreno830_profile_value=A830ProfileDesign;
-    boot(hfi);
-    fw.scripts[A830_HFI_H2F_TABLE].drop=true;
-    CHECK(hfi.start(tables,2,2)==kIOReturnTimeout && fw.now==A830_T_HFI_ACK_US && hfi.stats().late_drains==0);
-    CHECK(hfi.drainLate()==0 && fw.now==A830_T_HFI_ACK_US && hfi.stats().late_rounds==0 && fw.lateSleeps==0);
-    adreno830_profile_value=A830ProfileAnnibale;
-}
-
 int main()
 {
     makeTables();
-    /* The design profile (ARCHITECTURE 4.7.5-4.7.6 as written). */
-    adreno830_profile_value=A830ProfileDesign;
     testHelpers();
     testInitLayouts();
     testStartP0(A830HfiLayoutLinux);
@@ -886,71 +701,8 @@ int main()
     testPerfVote();
     testWrap();
     testDebugQueue();
-    /* The annibale profile. */
-    adreno830_profile_value=A830ProfileAnnibale;
-    testAnnibaleStart(A830HfiLayoutLinux);
-    testAnnibaleStart(A830HfiLayoutKgsl);
-    testAnnibaleStrict();
-    testAnnibaleVotes();
-    testAnnibaleClear();
-    testLateDrain();
-    // C5: real queue/doorbell and real matching ACK consumed, then the unmodified timeout path. No pre-queue fake.
-    {
-        A830Hfi h;boot(h);CHECK(h.start(annibaleTables,1,2)==0);h.qualification(true);
-        CHECK(h.armDropAck());const uint64_t at=fw.now;const size_t sent=fw.received.size();
-        CHECK(h.perfVote(3,3)==kIOReturnTimeout);
-        CHECK(fw.received.size()==sent+1 && fw.received.back()[1]==1 && fw.received.back()[2]==3 && fw.received.back()[3]==3);
-        CHECK(fw.now-at==1000000 && h.stats().dropped_acks==1 && h.stats().timeouts==1 && h.stats().late_drains==0);
-        const uint32_t dropped=h.stats().drop_header;CHECK(dropped==fw.received.back()[0] && !h.armDropAck());
-        // A duplicate from the old sequence cannot acknowledge a different runtime request.
-        fw.scripts[30].before={{A830_HFI_HDR(30,A830_HFI_MSG_ACK,3,0),dropped,0}};
-        CHECK(h.perfVote(2,2)==0 && h.stats().stale_acks==1);
-        h.stop();CHECK(h.resetQueues()==0 && h.start(annibaleTables,1,2)==0 && h.status(A830HfiM9Vote)==0);
-        CHECK(!h.armDropAck());
-        // Late, short and failed-status ACKs all reject; none can add the legacy 3-second runtime drain.
-        for(unsigned kind=0;kind<3;++kind) {
-            boot(h);CHECK(h.start(annibaleTables,1,2)==0);h.qualification(true);
-            if(kind==0)fw.scripts[30].delay=11000;
-            if(kind==1)fw.ackDwords[30]=2;
-            if(kind==2)fw.scripts[30].status=1;
-            CHECK(h.perfVote(3,3)!=0 && h.stats().late_drains==0);
-        }
-    }
-    // R3b: the limiter executes under the HFI lock, after bootstrap, immediately before the real M9/runtime queue write.
-    {
-        A830Hfi h;boot(h);uint8_t cap=1;
-        h.qualificationLimiter([](void *p,uint8_t &l,uint8_t &b) {
-            const uint8_t c=*static_cast<uint8_t *>(p);if(l>c) {l=c;b=c==3?3:2;}
-        },&cap);
-        fw.scripts[A830_HFI_H2F_TABLE].delay=100;
-        CHECK(h.start(annibaleTables,3,3)==0 && h.currentLevel()==1 && h.currentBus()==2);
-        CHECK(fw.received.back()[2]==1 && fw.received.back()[3]==2 && h.stats().level_acks[1]==1);
-        cap=2;CHECK(h.perfVote(3,3)==0 && h.currentLevel()==2 && h.currentBus()==2);
-        CHECK(fw.received.back()[2]==2 && fw.received.back()[3]==2 && h.stats().level_acks[2]==1);
-    }
-    for(unsigned scenario=0;scenario<7;++scenario) {
-        A830Hfi h;boot(h);CHECK(h.start(annibaleTables,1,2)==0);h.qualification(true);
-        const uint32_t oldAck=h.stats().last_ack;
-        const size_t sent=fw.received.size();
-        fw.scripts[30].before={{A830_HFI_HDR(30,A830_HFI_MSG_ACK,3,0),oldAck,0}};
-        if(scenario==1)fw.scripts[30].delay=200;
-        if(scenario==2)fw.scripts[30].delay=1100;
-        if(scenario==3)fw.scripts[30].drop=true;
-        if(scenario==4)fw.scripts[30].status=1;
-        if(scenario==6)h.stop();
-        const uint64_t at=fw.now;
-        CHECK((h.confirmThermalExit(scenario==5)==kIOReturnSuccess)==(scenario<2));
-        if(scenario==6) {CHECK(fw.received.size()==sent && !h.pending(nullptr,nullptr));continue;}
-        CHECK(fw.received.size()==sent+1 && fw.received.back()[2]==1 && fw.received.back()[3]==2);
-        const uint32_t request=fw.received.back()[0];
-        CHECK(h.stats().last_request==request && request!=oldAck);
-        CHECK(h.stats().last_ack==(scenario<2?request:oldAck));
-        CHECK(fw.now-at<=100000 && !h.stats().late_drains);
-        if(scenario==5)CHECK(h.stats().dropped_acks==1 && h.stats().drop_header==request);
-    }
     std::printf("PASS: A830Hfi queues, wrap and 0xFAFAFAFA padding, whole-header ACK match, v5 answers, F2H handling (reason "
                 "16/22), 1 s timeout, NMI and CM3 exits, M1-M9 encodings, perf/slumber votes, dbg drain under the lock "
-                "(design); 4-entry perf table, no M7, M9 {1,1,2}, strict FEATURE_CTRL and short ACKs, bit 0/2 poll clear, "
-                "bus-only votes, major version, 3 s late drain (annibale) (%u checks)\n",checks);
+                "(%u checks)\n",checks);
     return 0;
 }

@@ -3,12 +3,10 @@
 """Build the host tools, SDK overlay, platform archives and native kernel."""
 import hashlib
 import json
-import lzma
 import os
 from pathlib import Path
 import runpy
 import shutil
-import struct
 import sys
 import subprocess
 import tomllib
@@ -18,69 +16,202 @@ WORK = Path.cwd()
 FILES = Path('/build/downloads')
 X = WORK / 'out/x12377'
 LINUX = WORK / 'toolchains/linux'
+APPLE_TC = Path('/opt/apple-toolchain')
+IOS_SDK = Path(os.environ.get('IOS_SDK', '/ios-sdk'))
 PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
 ENV = runpy.run_path(str(WORK / 'scripts/setup-env.py'))
 LOCK = ENV['LOCK']
 JOBS = os.environ['JOBS']
+
+# OSKextGrabPgoDataLocked() (libkern/c++/OSKext.cpp) references these symbols for PGO-instrumented kexts only.
+PGO_STUB_SOURCE = """/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include <stddef.h>
+#include <stdint.h>
+
+uint64_t __llvm_profile_get_size_for_buffer_internal(
+    const char *data_begin, const char *data_end,
+    const char *counters_begin, const char *counters_end,
+    const char *bitmap_begin, const char *bitmap_end,
+    const char *names_begin, const char *names_end,
+    const char *vtable_begin, const char *vtable_end,
+    const char *vnames_begin, const char *vnames_end) {
+  (void)data_begin; (void)data_end; (void)counters_begin; (void)counters_end;
+  (void)bitmap_begin; (void)bitmap_end; (void)names_begin; (void)names_end;
+  (void)vtable_begin; (void)vtable_end; (void)vnames_begin; (void)vnames_end;
+  return 0;
+}
+
+int __llvm_profile_write_buffer_internal(
+    char *buffer,
+    const char *data_begin, const char *data_end,
+    const char *counters_begin, const char *counters_end,
+    const char *bitmap_begin, const char *bitmap_end,
+    const char *names_begin, const char *names_end) {
+  (void)buffer; (void)data_begin; (void)data_end; (void)counters_begin;
+  (void)counters_end; (void)bitmap_begin; (void)bitmap_end;
+  (void)names_begin; (void)names_end;
+  return -1;
+}
+"""
 
 
 def run(*args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
-def install_runtime():
-    apple = PIN['cltools']
-    package = json.loads((WORK / 'compat/xnu-linux/linux/appleclang-sources.json').read_text())['apple']
-    target = LINUX / 'appleclang/apple-tools'
-    target.mkdir(parents=True)
-    with (FILES / apple['filename']).open('rb') as stream:
-        stream.seek(package['payload_offset'])
-        if stream.read(4) != b'pbzx':
-            raise ValueError('Unexpected CLTools payload')
-        flags, = struct.unpack('>Q', stream.read(8))
-        with subprocess.Popen(['cpio', '-id', '--quiet', apple['runtime'], './' + apple['runtime']],
-                              cwd=target, stdin=subprocess.PIPE) as unpack:
-            while flags & 0x1000000:
-                flags, length = struct.unpack('>QQ', stream.read(16))
-                data = stream.read(length)
-                unpack.stdin.write(lzma.decompress(data) if data.startswith(b'\xfd7zXZ\x00') else data)
-            unpack.stdin.close()
-            if unpack.wait():
-                raise RuntimeError('CLTools extraction failed')
-    with (target / apple['runtime']).open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != apple['runtime_sha256']:
-            raise ValueError('Unexpected CLTools kernel runtime')
+def _symlink_overlay(dst, src, mutable):
+    """Build a shallow symlink tree of src at dst, leaving relative paths in mutable writable."""
+    dst.mkdir(parents=True, exist_ok=True)
+    recurse = {parts[0] for parts in mutable if len(parts) > 1}
+    skip = {parts[0] for parts in mutable if len(parts) == 1}
+    for entry in src.iterdir():
+        name = entry.name
+        child = dst / name
+        if name in skip:
+            if child.is_symlink():
+                child.unlink()
+            if not child.exists() and entry.is_file():
+                shutil.copyfile(entry, child)
+            continue
+        if name in recurse and entry.is_dir():
+            sub = [parts[1:] for parts in mutable if parts[0] == name and len(parts) > 1]
+            _symlink_overlay(child, entry, sub)
+        elif not child.is_symlink() or os.readlink(child) != str(entry):
+            if child.is_symlink() or child.is_file():
+                child.unlink()
+            elif child.is_dir():
+                shutil.rmtree(child)
+            child.symlink_to(entry)
+    for parts in mutable:
+        if len(parts) > 1 and not (dst / Path(*parts[:-1])).exists():
+            (dst / Path(*parts[:-1])).mkdir(parents=True, exist_ok=True)
+
+
+def stage_ios_sdk(target):
+    """Stage the read-only /ios-sdk mount with writable slots for AvailabilityVersions."""
+    if not (IOS_SDK / 'SDKSettings.json').is_file():
+        raise FileNotFoundError(f'Missing read-only iPhoneOS SDK mount at {IOS_SDK}')
+    _symlink_overlay(target, IOS_SDK, [
+        ('usr', 'include', 'AvailabilityVersions.h'),
+        ('usr', 'local', 'libexec', 'availability.pl'),
+    ])
+
+
+def build_pgo_stub(archive):
+    """Build a freestanding PGO stub archive replacing Apple's closed-source kext runtime."""
+    source = archive.with_suffix('.c')
+    obj = archive.with_suffix('.o')
+    if not source.is_file() or source.read_text() != PGO_STUB_SOURCE:
+        source.write_text(PGO_STUB_SOURCE)
+    run('/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios26.0', '-ffreestanding',
+        '-fno-stack-protector', '-mno-implicit-float', '-O2', '-Wall', '-Wextra', '-Werror',
+        '-c', source, '-o', obj)
+    archive.unlink(missing_ok=True)
+    run(APPLE_TC / 'bin/aarch64-apple-darwin-ar', 'rcs', archive, obj)
+
+
+def write_gunyah_mk():
+    """Generate gunyah-linux.mk and point host tools and kernel runtime at /opt/apple-toolchain."""
+    ENV['gunyah_mk']()
+    mk = X / 'gunyah-linux.mk'
+    cctools = APPLE_TC / 'cctools-dev'
+    tc_bin = APPLE_TC / 'bin'
+    overrides = {
+        'LINUX_HOST_CFLAGS': (f'-I{WORK}/compat/xnu-linux/linux -I{cctools}/include '
+                              f'-idirafter {cctools}/include/foreign -include bsd/stdlib.h '
+                              '-include bsd/unistd.h -D__private_extern__=extern'),
+        'LINUX_HOST_LIBS': (f'{cctools}/lib/libmacho.a {cctools}/lib/libstuff.a '
+                            '/usr/lib/x86_64-linux-gnu/libbsd.a /usr/lib/x86_64-linux-gnu/libmd.a -luuid'),
+        'LD_KERNEL_LIBS': str(LINUX / 'libkext_pgo_stub.a'),
+        'MIG': str(tc_bin / 'mig'),
+        'MIGCOM': str(tc_bin / 'migcom'),
+        'STRIP': str(tc_bin / 'aarch64-apple-darwin-strip'),
+        'LIPO': str(tc_bin / 'aarch64-apple-darwin-lipo'),
+        'LIBTOOL': str(tc_bin / 'aarch64-apple-darwin-libtool'),
+        'OTOOL': str(tc_bin / 'aarch64-apple-darwin-otool'),
+        'NM': str(tc_bin / 'aarch64-apple-darwin-nm'),
+        'NMEDIT': str(tc_bin / 'aarch64-apple-darwin-nmedit'),
+    }
+    seen = set()
+    lines = []
+    for line in mk.read_text().splitlines():
+        if line.startswith('override ') and ' :=' in line:
+            key = line.split(' ', 1)[1].split(' :=', 1)[0].strip()
+            if key in overrides:
+                line = f'override {key} := {overrides[key]}'
+                seen.add(key)
+        lines.append(line)
+    missing = set(overrides) - seen
+    if missing:
+        raise ValueError(f'gunyah-linux.mk missing expected overrides: {sorted(missing)}')
+    mk.write_text('\n'.join(lines) + '\n')
 
 
 def build_tools():
-    cctools = LINUX / 'cctools-work/cctools'
-    if ((LINUX / 'bin26/linux-toolchain.json').is_file()
-            and (LINUX / 'appleclang/apple-tools' / PIN['cltools']['runtime']).is_file()
-            and (cctools / 'include/foreign/libc.h').is_file()
-            and (cctools / 'libmacho/.libs/libmacho.a').is_file()
-            and (cctools / 'libstuff/.libs/libstuff.a').is_file()):
-        return
     sdk = WORK / LOCK['toolchain']['sdk']
+    stage_ios_sdk(sdk)
     LINUX.mkdir(parents=True, exist_ok=True)
-    # setup-linux.py installs the openstep_parser wheel it finds here after checking its SHA-256.
-    wheel = PROJECT / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl'
-    shutil.copyfile(wheel, LINUX / wheel.name)
-    tool_env = dict(os.environ, PATH='/usr/lib/ccache:' + os.environ.get('PATH', ''))
-    run('python3', WORK / 'compat/xnu-linux/scripts/setup-linux.py', 'build',
-        '--sources', WORK / 'toolchains/linux-sources', '--output', LINUX, '--sdk', sdk,
-        '--llvm-bin', '/usr/lib/llvm-21/bin', '--jobs', JOBS, env=tool_env)
-    config = json.loads((LINUX / 'bin/linux-toolchain.json').read_text())
-    config.update(LOCK['toolchain']['bin26'])
+    pgo_stub = LINUX / 'libkext_pgo_stub.a'
+    if not pgo_stub.is_file():
+        build_pgo_stub(pgo_stub)
+    py_deps = LINUX / 'python-deps'
+    if not py_deps.is_symlink() or os.readlink(py_deps) != str(APPLE_TC / 'python-deps'):
+        if py_deps.is_symlink() or py_deps.is_file():
+            py_deps.unlink()
+        elif py_deps.is_dir():
+            shutil.rmtree(py_deps)
+        py_deps.symlink_to(APPLE_TC / 'python-deps')
+    settings_path = sdk / 'SDKSettings.json'
+    settings = json.loads(settings_path.read_text())
+    if 'iphoneos' not in settings.get('SupportedTargets', {}) or int(settings['Version'].split('.')[0]) < 17:
+        raise ValueError('XNU build requires an iPhoneOS 17 or later SDK')
+    for rel in ('usr/include/TargetConditionals.h', 'usr/include/mach/mach_types.h', 'usr/include/sys/cdefs.h'):
+        if not (sdk / rel).is_file():
+            raise ValueError(f'Incomplete iPhoneOS SDK: {rel}')
     bin26 = LINUX / 'bin26'
-    bin26.mkdir()
+    bin26.mkdir(exist_ok=True)
+    adapter = WORK / 'compat/xnu-linux/linux/darwin-tool.py'
     for name in ('xcrun', 'target-clang', 'target-clang++', 'target-iig', 'plutil', 'ditto'):
-        (bin26 / name).symlink_to(WORK / 'compat/xnu-linux/linux/darwin-tool.py')
-    (bin26 / 'linux-toolchain.json').write_text(json.dumps(config))
-    install_runtime()
+        link = bin26 / name
+        if not link.is_symlink() or os.readlink(link) != str(adapter):
+            link.unlink(missing_ok=True)
+            link.symlink_to(adapter)
+    tc_bin = APPLE_TC / 'bin'
+    llvm_bin = Path('/usr/lib/llvm-21/bin')
+    tools = {
+        'clang': str(bin26 / 'target-clang'),
+        'clang++': str(bin26 / 'target-clang++'),
+        'mig': str(tc_bin / 'mig'),
+        'migcom': str(tc_bin / 'migcom'),
+        'git': '/usr/bin/git',
+        'cmake': '/usr/bin/cmake',
+        'ninja': '/usr/bin/ninja',
+        'unifdef': '/usr/bin/unifdef',
+        'python3': '/usr/bin/python3',
+        'dsymutil': str(llvm_bin / 'dsymutil'),
+    }
+    for name in ('ar', 'nm', 'lipo', 'libtool', 'otool', 'strip', 'nmedit'):
+        tools[name] = str(tc_bin / ('aarch64-apple-darwin-' + name))
+    config = {
+        'sdk': str(sdk),
+        'sdk_version': settings['Version'],
+        'clang': str(llvm_bin / 'clang'),
+        'clangxx': str(llvm_bin / 'clang++'),
+        'ld': str(tc_bin / 'aarch64-apple-darwin-ld'),
+        'tools': tools,
+        'python_deps': str(APPLE_TC / 'python-deps'),
+        'sdk_settings_sha256': hashlib.sha256(settings_path.read_bytes()).hexdigest(),
+        'xnu_build_verified': False,
+    }
+    config.update(LOCK['toolchain']['bin26'])
+    for binary in (config['clang'], config['clangxx'], config['ld'], *tools.values()):
+        if not os.access(binary, os.X_OK):
+            raise ValueError(f'Missing executable {binary}')
+    (bin26 / 'linux-toolchain.json').write_text(json.dumps(config, indent=2) + '\n')
 
 
 def build_headers():
-    ENV['gunyah_mk']()
+    write_gunyah_mk()
     ENV['fakeroot'](X / 'fakeroot', int(JOBS))
     if (X / 'kdk').is_dir() and any((X / 'kdk').rglob('*.h')):
         return
@@ -92,7 +223,7 @@ def build_headers():
 
 def refresh_fakeroot_headers():
     """Incrementally run XNU installhdrs and update only changed header files in fakeroot."""
-    ENV['gunyah_mk']()
+    write_gunyah_mk()
     hdrs_obj = X / 'build/xnu/hdrs-obj'
     hdrs_dst = X / 'build/xnu/hdrs-dst'
     fakeroot = X / 'fakeroot'
@@ -178,9 +309,8 @@ def build_kernel(incremental=False):
     # The native Mach-O segments fit the gaps in the mac17j collection.
     offsets = PIN['mac17j_segments']
     layout = ' '.join(f'-Wl,-segaddr,{name},{0xfffffff007004000 + offset:#x}' for name, offset in offsets.items())
-    sleep_cfg = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['sleep']
-    sdam_off = sleep_cfg['sdam_poll_offset']
-    if not (0x40 <= sdam_off <= 0x78):
+    sdam_off = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG'].get('sleep', {}).get('sdam_poll_offset', 0)   # 0: no record
+    if sdam_off and not 0x40 <= sdam_off <= 0x78:
         raise ValueError(f'sleep.sdam_poll_offset {sdam_off:#x} outside SDAM2 nvmem window 0x40..0x78')
     cflags = ('-DXNU_NATIVE_CS_HASH_CACHE=1 -DXNU_VM_GUEST=0 '
               '-DXNU_OWNER_DATA_MOUNT=1 -DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_CACHE_MOUNT=1 '
@@ -246,6 +376,9 @@ if __name__ == '__main__':
         if not incremental:
             build_tools()
             build_headers()
-        elif refresh_headers:
-            refresh_fakeroot_headers()
+        else:
+            if IOS_SDK.is_dir():
+                stage_ios_sdk(WORK / LOCK['toolchain']['sdk'])
+            if refresh_headers:
+                refresh_fakeroot_headers()
         build_kernel(incremental)

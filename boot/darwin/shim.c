@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Handoff.h"
-#include "../../boards/erhai/PanelReset.h"
 
 extern void enter_fd(struct handoff *) __attribute__((noreturn));
 __attribute__((visibility("hidden"))) extern const diag_u8 payload[];
@@ -19,7 +18,7 @@ void diagnostic(diag_u64 armed_at, const void *fdt)
     const diag_u64 image_bytes = *(const diag_u64 *)(_start + 16);
     const diag_u64 preamble = (diag_u64)(payload + FD_BYTES) - (diag_u64)_start;
     handoff.bundle = image_bytes > preamble ? payload + FD_BYTES : 0;
-    handoff.panel_gpio = (const volatile diag_u32 *)ERHAI_PANEL_GPIO_CFG;
+    handoff.panel_gpio = (const volatile diag_u32 *)PANEL_GPIO_CFG;
     checkpoint(&handoff.console, "UEFI SHIM armed\n");
     panel_reset_checkpoint(&handoff);
     checkpoint(&handoff.console, "FD enter\n");

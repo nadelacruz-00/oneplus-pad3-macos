@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The numbers and layouts macOS 26C5035r's libsystem passes to kernel operations the open-source
+// The numbers and layouts macOS 26C91's libsystem passes to kernel operations the open-source
 // kernel leaves out. work_interval_instance_{start,update,finish} pass 0x60 bytes with operations
 // 6, 7 and 8; work_interval_instance_alloc() and the setters store at the offsets below.
 // kpersona_pidinfo_audit_token() is persona operation 10.

@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NATIVE_ADRENO_GMU_MEMORY_H
 #define NATIVE_ADRENO_GMU_MEMORY_H
-#include "NativeAdrenoMemory.h"
-#include "NativeAdrenoVm.h"
+#include "GpuSpace.h"
 
 /* Backing store of the A830 GMU's own address space (context bank 2 through SID 5, ARCHITECTURE 4.7.2), driven by the
  * PREALLOC metadata of gen80000_gmu.bin (4.7.1) the way KGSL gen8_gmu_process_prealloc reserves it, instead of the
@@ -68,13 +67,12 @@ struct NativeAdrenoGmuMemoryLayout {
     uint32_t cache_bytes,regions;
 };
 class NativeAdrenoGmuMemory final {
-    NativeAdrenoMemory region_[NativeAdrenoGmuMaxRegions],tables_;
+    GpuMemory region_[NativeAdrenoGmuMaxRegions],tables_;
     NativeAdrenoGmuPlan plan_{};
     NativeAdrenoGmuMemoryLayout layout_{};
-    uint64_t handles_[NativeAdrenoGmuMaxRegions]{};
-    uint32_t scattered_=0;
+    GpuRange range_[NativeAdrenoGmuMaxRegions]{};
     bool ready_=false;
-    IOReturn releaseAll();
+    void releaseAll();
     int indexOf(uint32_t kind) const;
 public:
     NativeAdrenoGmuMemory()=default;
@@ -82,69 +80,39 @@ public:
     NativeAdrenoGmuMemory(const NativeAdrenoGmuMemory &)=delete;
     NativeAdrenoGmuMemory &operator=(const NativeAdrenoGmuMemory &)=delete;
     /* Allocates every region of the plan below 2^address_bits (the SMMU output size, ID2.OAS) and the table pool when the plan
-     * has one (physically contiguous). A region is tried physically contiguous first and then as scattered pages; scatteredRegions() counts the
-     * second kind (each scattered page is one more VM span). kIOReturnBusy when already allocated. */
+     * has one (physically contiguous). kIOReturnBusy when already allocated. */
     IOReturn allocate(const NativeAdrenoGmuPlan &plan,unsigned address_bits=40);
-    /* Maps every region into the VM's lower region at its GMU address (the VM must already be attached with a lower arena
-     * covering the regions), GMU-side non-cacheable (writeback 0, MAIR index 0), outer shareable, privileged. Handles are
-     * retained for unmapFrom. Defined here, so code that never maps (the firmware loader, the boot sequence) does not link
-     * the VM. */
-    IOReturn mapInto(NativeAdrenoVm *vm)
+    /* Maps every region at its GMU address: GMU-side non-cacheable, outer shareable, privileged. */
+    IOReturn mapInto(GpuSpace *space)
     {
-        if(!ready_ || !vm)return kIOReturnBadArgument;
-        for(uint64_t mapped:handles_)if(mapped)return kIOReturnBusy;
-        /* The table pool is never mapped: its pages are the translation storage and the VM refuses such an overlap. */
-        for(uint32_t i=0;i<plan_.count;++i) {
+        for(uint32_t i=0;ready_ && i<plan_.count;++i) {
             const NativeAdrenoGmuRegion &r=plan_.region[i];
-            const IOReturn status=vm->map(&region_[i],0,r.iova,r.permissions,0,2,&handles_[i]);
-            if(status!=kIOReturnSuccess) {
-                for(uint32_t previous=i;previous--;)
-                    if(handles_[previous] && vm->unmap(handles_[previous])==kIOReturnSuccess)handles_[previous]=0;
-                handles_[i]=0;
-                return status;
-            }
+            IOReturn status=space->reserveAt(&range_[i],r.iova,r.bytes);
+            if(!status)status=space->map(&range_[i],region_[i],{r.permissions,false});
+            if(status)return status;
         }
-        return kIOReturnSuccess;
+        return ready_?kIOReturnSuccess:kIOReturnBadArgument;
     }
-    /* Reverse order unmap; refuses while a mapping has outstanding jobs. */
-    IOReturn unmapFrom(NativeAdrenoVm *vm)
-    {
-        if(!vm)return kIOReturnBadArgument;
-        IOReturn status=kIOReturnSuccess;
-        for(size_t index=NativeAdrenoGmuMaxRegions;index--;)if(handles_[index]) {
-            const IOReturn unmapped=vm->unmap(handles_[index]);
-            if(unmapped)status=unmapped;else handles_[index]=0;
-        }
-        return status;
-    }
-    /* Only when every object has been released; on any refusal nothing is destroyed and the caller keeps the quarantined
-     * objects alive. */
-    IOReturn release();
     bool ready() const {return ready_;}
     const NativeAdrenoGmuMemoryLayout &layout() const {return layout_;}
     const NativeAdrenoGmuPlan &plan() const {return plan_;}
     size_t regionCount() const {return ready_?plan_.count:0;}
-    uint32_t scatteredRegions() const {return scattered_;}
     /* Region `index` (plan order) and its backing object; null past the end or before allocation. */
     const NativeAdrenoGmuRegion *region(size_t index) const {return index<regionCount()?&plan_.region[index]:nullptr;}
-    NativeAdrenoMemory *memory(size_t index) {return index<regionCount()?&region_[index]:nullptr;}
-    const NativeAdrenoMemory *memory(size_t index) const {return index<regionCount()?&region_[index]:nullptr;}
-    /* VM handle of region `index` while mapped by mapInto, else 0. */
-    uint64_t handle(size_t index) const {return index<NativeAdrenoGmuMaxRegions?handles_[index]:0;}
+    GpuMemory *memory(size_t index) {return index<regionCount()?&region_[index]:nullptr;}
+    const GpuMemory *memory(size_t index) const {return index<regionCount()?&region_[index]:nullptr;}
     /* Index of the region holding all of [iova, iova + bytes) (bytes > 0), or -1. */
     int find(uint64_t iova,uint64_t bytes) const;
     /* Write-combined CPU address of GMU address `iova` when [iova, iova + bytes) lies inside one region, else null. */
     void *cpu(uint64_t iova,uint64_t bytes) const;
     /* The fixed regions; null before allocation. */
-    NativeAdrenoMemory *persist() {const int i=indexOf(NativeAdrenoGmuRegionPersist);return i<0?nullptr:&region_[i];}
-    NativeAdrenoMemory *log() {const int i=indexOf(NativeAdrenoGmuRegionLog);return i<0?nullptr:&region_[i];}
-    NativeAdrenoMemory *hfi() {const int i=indexOf(NativeAdrenoGmuRegionHfi);return i<0?nullptr:&region_[i];}
-    NativeAdrenoMemory &tables() {return tables_;}
-    const NativeAdrenoMemory &tables() const {return tables_;}
+    GpuMemory *persist() {const int i=indexOf(NativeAdrenoGmuRegionPersist);return i<0?nullptr:&region_[i];}
+    GpuMemory *log() {const int i=indexOf(NativeAdrenoGmuRegionLog);return i<0?nullptr:&region_[i];}
+    GpuMemory *hfi() {const int i=indexOf(NativeAdrenoGmuRegionHfi);return i<0?nullptr:&region_[i];}
+    GpuMemory &tables() {return tables_;}
+    const GpuMemory &tables() const {return tables_;}
     /* Zeroes every region whose kind bit (1u << NativeAdrenoGmuRegionKind) is set, then completes the stores (dsb sy).
      * Allocation already zeroes everything once; the persistent region is never cleared again by the driver. */
     IOReturn clear(uint32_t kinds);
 };
-/* Former name of the class, kept for the GMU SMMU context (NativeAdrenoGmuContext). */
-using NativeAdrenoGmuAllocator=NativeAdrenoGmuMemory;
 #endif

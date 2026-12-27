@@ -3,15 +3,10 @@
 // 658c139dd9f3f51acd019545febb65f7a7956be2. GPIO SPI uses the SE4 pins in mode 0.
 #pragma once
 #include <stdint.h>
+#include "TouchBoard.h"
 namespace erhai {
-constexpr uint32_t tlmm = 0xf100000, stride = 0x1000;
-constexpr unsigned miso = 48, mosi = 49, clk = 50, cs = 51, irq = 162;
-constexpr unsigned panelReset = 98, spiMaxHz = 12000000;
+using sm8750touchboard::miso, sm8750touchboard::mosi, sm8750touchboard::clk, sm8750touchboard::cs, sm8750touchboard::irq,
+    sm8750touchboard::spiMaxHz;
+constexpr unsigned panelReset = 98;
 constexpr int width = 2400, height = 3392;
-constexpr char firmwarePath[] = "/Library/Firmware/novatek/nt36536-xn242.bin";
-constexpr unsigned imageSize = 258048;
-constexpr uint8_t digest[] = {
-    0x3e,0x35,0x96,0x89,0x59,0x75,0xb2,0x84,0x59,0xb1,0x93,0x7e,0xa3,0x5c,0x81,0x9b,
-    0x96,0x38,0x6b,0x82,0xcb,0xdc,0xc9,0xc6,0x15,0x92,0xaf,0x84,0x88,0xdb,0x70,0x2b
-};
 }

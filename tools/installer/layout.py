@@ -5,18 +5,23 @@
 """Read sgdisk reports and plan the supported board layouts. No device IO."""
 import re
 import runpy
-import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-CFG = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['installer']
+BOARD = runpy.run_path(str(REPO / 'tools/board.py'))['CONFIG']
+CFG = BOARD['installer']
+VARIANTS = {v['name']: v for v in BOARD['variants']}
+DEFAULT_MODEL = BOARD['variants'][0]['name']
 SECTOR = CFG['sector_bytes']
 MIB = 1024 ** 2
 GIB = 1024 ** 3
 ALIGN = CFG['alignment_bytes'] // SECTOR
 MIN_DISK_SECTORS = 180 * GIB // SECTOR
-DISK_PRESETS = {256: 60817408, 512: CFG['disk_sectors']}
+# The disks the board is sold with, by their nominal size in GB: the power of two above the real one.
+DISK_PRESETS = {1 << (sectors * SECTOR // 10 ** 9).bit_length(): sectors
+                for sectors in (CFG['disk_sectors'], *CFG.get('other_disk_sectors', []))}
+DEFAULT_DISK = next(iter(DISK_PRESETS))
 APFS = '7C3457EF-0000-11AA-AA11-00306543ECAC'
 EFI = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
 LINUX = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
@@ -29,11 +34,10 @@ LINUX_ROOTFS_NAME = 'linux_rootfs'
 MACOS_NAME = 'macos'
 LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
-# The layouts before the system disk keep macOS in a system volume partition and a Data overlay partition. They are recognized
-# so that an installation replaces them and an update says to install anew.
-OLD_MACOS = ['macos_root', 'macos_data']
+PARTITIONS = {'android': ['userdata'], 'linux': [LINUX_ROOTFS_NAME, 'linux_data'], 'macos': [MACOS_NAME]}
+LEAST_GIB = {'android': CFG['android_gib'], 'linux': CFG['linux_root_gib'] + 1, 'macos': CFG['macos_gib']}
 TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
-         ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS, **{name: APFS for name in OLD_MACOS}}
+         ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS}
 
 
 def need(condition, message):
@@ -43,6 +47,41 @@ def need(condition, message):
 
 def align(n):
     return (n + ALIGN - 1) // ALIGN * ALIGN
+
+
+def protected(model):
+    """The fourteen partitions before userdata on MODEL; userdata starts on the sector after the last."""
+    super_last = VARIANTS[model]['super_last_lba']
+    return [dict(p, last=super_last) if p['name'] == 'super' else p for p in CFG['protected']]
+
+
+def _prefix_differs(parts, fixed):
+    """The number of the first of PARTS that differs from FIXED, None when none does. The two partitions of an A/B pair
+    may carry their type GUIDs in either order."""
+    want = [(f['number'], f['first'], f['last'], f['name'], f['type']) for f in fixed]
+    have = [(p.number, p.first, p.last, p.name, p.kind) for p in parts[:len(want)]]
+    for i in range(len(want) - 1):
+        a, b = want[i], want[i + 1]
+        if a[3].endswith('_a') and b[3] == a[3][:-2] + '_b' and [h[4] for h in have[i:i + 2]] == [b[4], a[4]]:
+            want[i], want[i + 1] = (*a[:4], b[4]), (*b[:4], a[4])
+    return next((w[0] for w, h in zip(want, have) if w != h), None)
+
+
+def identify(table):
+    """The model whose stock GPT TABLE carries before userdata."""
+    need(len(table.parts) >= 15, 'Missing userdata')
+    for name in VARIANTS:
+        if _prefix_differs(table.parts, protected(name)) is None:
+            return VARIANTS[name]
+    first = _prefix_differs(table.parts, protected(DEFAULT_MODEL))
+    super_ = table.parts[13]
+    fixed = CFG['protected'][13]
+    need(first == 14 and (super_.number, super_.first, super_.name, super_.kind) ==
+         (fixed['number'], fixed['first'], fixed['name'], fixed['type']),
+         f'Protected partition {first} differs from the supported layout')
+    known = ', '.join(f'{v["product"]} {v["super_last_lba"]}' for v in VARIANTS.values())
+    raise ValueError(f'The GPT matches no supported model: super ends at sector {super_.last} ({known}); '
+                     'nothing was written')
 
 
 @dataclass(frozen=True)
@@ -73,6 +112,10 @@ class Table:
         return found[0]
 
 
+def geometry(sectors, sector, last):
+    return f'{sectors} sectors of {sector} bytes, the last usable one {last}'
+
+
 def parse(text):
     """Accept print + info records, optionally followed by a lsblk capture."""
     def field(pattern, source=text):
@@ -81,8 +124,8 @@ def parse(text):
         return match[1]
     sectors = int(field(r'Disk \S+: (\d+) sectors'))
     sector = int(field(r'Sector size \(logical/physical\): (\d+)/'))
-    need(sector == SECTOR, 'Expected 4096-byte logical sectors')
     last = int(field(r'last usable sector is (\d+)'))
+    need(sector == SECTOR, f'Expected {SECTOR}-byte logical sectors; the disk has {geometry(sectors, sector, last)}')
     guid = field(r'Disk identifier \(GUID\): ([A-Fa-f0-9-]+)').upper()
     rows = re.findall(r'^\s*(\d+)\s+(\d+)\s+(\d+)\s+.*?\s+[0-9A-Fa-f]{4}\s+(\S+)\s*$', text, re.M)
     infos = {}
@@ -105,57 +148,34 @@ def parse(text):
 
 
 def validate(table):
+    """The kind of layout TABLE has. Its partitions may have been resized since plan() made them: whole GiB, alignment
+    and adjacency are plan()'s, not asked here."""
     need(table.sectors >= MIN_DISK_SECTORS and table.last == table.sectors - 6,
-         'Only supported UFS disk geometries (>= 256 GB) are accepted')
+         'Only supported UFS disk geometries (>= 256 GB) are accepted; the disk has '
+         + geometry(table.sectors, SECTOR, table.last))
     need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
     need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
-    for part, fixed in zip(table.parts, CFG['protected']):
-        need((part.number, part.first, part.last, part.name, part.kind) ==
-             (fixed['number'], fixed['first'], fixed['last'], fixed['name'], fixed['type']),
-             f'Protected partition {part.number} differs from the supported layout')
-    need(len(table.parts) >= 15, 'Missing userdata')
+    model = identify(table)
     data = table.part('userdata')
-    need(data.number == 15 and data.first == CFG['userdata_first_lba'] and data.kind == ANDROID,
+    need(data.number == 15 and data.first == model['super_last_lba'] + 1 and data.kind == ANDROID,
          'userdata identity or start differs')
     for a, b in zip(table.parts, table.parts[1:]):
         need(a.first <= a.last < b.first, 'Overlapping or out-of-order partitions')
-    need(table.parts[-1].last <= table.last, 'Partition exceeds the disk')
+    last = table.parts[-1]
+    need(last.first <= last.last, 'Overlapping or out-of-order partitions')
+    need(last.last <= table.last, 'Partition exceeds the disk')
     tail = table.parts[15:]
-    names = [p.name for p in tail]
-    if not tail:
-        need(data.last == table.last, 'Unrecognized stock userdata length')
-        return 'stock'
-    macos = [[ESP_NAME, NVRAM_NAME, MACOS_NAME], [ESP_NAME, *OLD_MACOS], [ESP_NAME, NVRAM_NAME, *OLD_MACOS]]
-    need(names in [['linux_rootfs', 'linux_data'], *macos, *(['linux_rootfs', 'linux_data', *m] for m in macos)],
-         'Unrecognized partition layout')
-    need(data.size % GIB == 0 and CFG['android_gib'] * GIB <= data.size,
-         'Unrecognized Android allocation')
-    need(tail[0].first == align(data.last + 1) and tail[-1].last == table.last,
-         'Unrecognized layout endpoints')
-    for i, part in enumerate(tail):
+    linux, macos = ['linux_rootfs', 'linux_data'], [ESP_NAME, NVRAM_NAME, MACOS_NAME]
+    kinds = {(): 'stock', tuple(linux): 'linux', tuple(macos): 'macos', (*linux, *macos): 'linux-macos'}
+    kind = kinds.get(tuple(p.name for p in tail))
+    need(kind, 'Unrecognized partition layout')
+    for part in tail:
         need(part.kind == TYPES[part.name], f'Wrong type for {part.name}')
-        need(part.first % ALIGN == 0, f'Unaligned {part.name}')
-        if i:
-            need(part.first == tail[i-1].last + 1, 'Gaps in system allocation')
-    if names[0] == 'linux_rootfs':
-        need(tail[0].size == CFG['linux_root_gib'] * GIB, 'Unexpected Linux root size')
-    if 'macos_esp' in names:
-        need(table.part('macos_esp').size == GIB, 'Unexpected ESP size')
-        if NVRAM_NAME in names:
-            need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
-        if MACOS_NAME in names:
-            need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
-    if names == ['linux_rootfs', 'linux_data']:
-        return 'linux'
-    if names[0] == 'linux_rootfs':
-        need(table.part('linux_data').size >= ALIGN * SECTOR, 'Unrecognized three-system allocation')
-        return 'linux-macos'
-    return 'macos'
-
-
-def earlier_macos(table):
-    """macOS is installed in the layout before the system disk (macos_root and macos_data)."""
-    return [p.name for p in table.parts[-2:]] == OLD_MACOS
+    if kind.endswith('macos'):
+        need(table.part(ESP_NAME).size >= GIB, 'Unexpected ESP size')
+        need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
+        need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
+    return kind
 
 
 def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
@@ -167,7 +187,7 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     android_gib = CFG['android_gib'] if android_gib is None else android_gib
     need(isinstance(android_gib, int) and android_gib >= CFG['android_gib'],
          f'android-gib must be at least {CFG["android_gib"]} GiB')
-    user_last = CFG['userdata_first_lba'] + android_gib * GIB // SECTOR - 1
+    user_last = table.part('userdata').first + android_gib * GIB // SECTOR - 1
     need(user_last < table.last, 'Android allocation exceeds disk')
     user = replace(table.part('userdata'), last=user_last)
     cursor = align(user.last + 1)
@@ -180,8 +200,8 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     if 'linux' in LAYOUT_SYSTEMS[layout]:
         root_blocks = CFG['linux_root_gib'] * GIB // SECTOR
         if linux_gib is not None:
-            need(isinstance(linux_gib, int) and linux_gib >= CFG['linux_root_gib'] + 8,
-                 f'linux-gib must be at least {CFG["linux_root_gib"] + 8} GiB')
+            need(isinstance(linux_gib, int) and linux_gib > CFG['linux_root_gib'],
+                 f'linux-gib must be more than the {CFG["linux_root_gib"]} GiB of linux_rootfs')
             linux_blocks = align(linux_gib * GIB // SECTOR)
         else:
             linux_blocks = ((table.last + 1 - cursor + ALIGN) // (2 * ALIGN)) * ALIGN
@@ -199,28 +219,35 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     return Table(table.sectors, table.last, table.guid, parts)
 
 
+def shares(table, layout):
+    """The whole GiB each system of LAYOUT has in TABLE, in the order of their partitions."""
+    return {system: sum(table.part(name).size for name in names) // GIB
+            for system, names in PARTITIONS.items() if system in LAYOUT_SYSTEMS[layout]}
+
+
+def stock(table):
+    """TABLE as a tablet leaves the factory: userdata last, to the end of the disk."""
+    return replace(table, parts=table.parts[:14] + [replace(table.part('userdata'), last=table.last)])
+
+
 def keep_partitions(old, new):
-    """NEW for an installation that keeps Android and Linux: every partition of OLD that NEW leaves in place stays as it
-    is, unique GUID and attributes included, and only the macos partition may be new. On the earlier layout that
-    replaces macos_root and macos_data with one macos partition over both; on this layout nothing changes."""
+    """NEW for an installation that keeps Android and Linux: OLD as it is, unique GUIDs and attributes included; refused
+    when NEW would move or change any partition."""
     where = lambda p: (p.number, p.first, p.last, p.name, p.kind)
     parts = []
     for p in new.parts:
         o = old.parts[p.number - 1] if p.number <= len(old.parts) else None
-        if o and where(o) == where(p):
-            parts.append(o)
-            continue
-        need(p.name == MACOS_NAME,
+        need(o and where(o) == where(p),
              f'Keeping Android and Linux needs partition {p.number} ({p.name}) at {p.first}-{p.last}, where this tablet '
              f'has {f"{o.name} at {o.first}-{o.last}" if o else "none"}; pass the --android-gib and --linux-gib of its '
              'installation with a bundle built for them, or install without --keep-android-linux')
-        parts.append(p)
+        parts.append(o)
     return replace(new, parts=parts)
 
 
 def commands(old, new):
     """Use the distribution GPT writer; rewrite the entries from the first one after the protected fourteen that
-    changes, and preserve userdata identity and flags. None when the table stays as it is."""
+    changes, with the identity and flags NEW gives them. None when the table stays as it is."""
     same = 14
     while same < min(len(old.parts), len(new.parts)) and old.parts[same] == new.parts[same]:
         same += 1
@@ -230,11 +257,9 @@ def commands(old, new):
     cmd += [f'--delete={p.number}' for p in old.parts[same:]]
     for p in new.parts[same:]:
         cmd += [f'--new={p.number}:{p.first}:{p.last}', f'--typecode={p.number}:{p.kind}',
-                f'--change-name={p.number}:{p.name}']
+                f'--change-name={p.number}:{p.name}', f'--attributes={p.number}:=:0x{p.flags}']
         if p.guid:
             cmd += [f'--partition-guid={p.number}:{p.guid}']
-        if p.name == 'userdata':
-            cmd += [f'--attributes={p.number}:=:0x{p.flags}']
     return cmd + [CFG['disk']]
 
 
@@ -244,13 +269,19 @@ def show(table):
         print(f'{p.number:6}  {p.first:13}  {p.last:13}  {p.size:14}  {p.name}')
 
 
-def macos_bytes(layout, *, disk_sectors=None, last_usable_lba=None, android_gib=None, linux_gib=None):
-    """The size of the macos partition an install layout gives a disk of DISK_SECTORS, in bytes."""
+def mkfs_esp(first, device):
+    """The command that makes a fresh macos_esp on DEVICE, the partition starting at sector FIRST."""
+    return ['mkfs.fat', '-F', '32', '-S', str(SECTOR), '-s', '1', '-g', '1/1', '-h', str(first), '-n', 'MACOS_ESP',
+            str(device)]
+
+
+def macos_bytes(layout, *, model=DEFAULT_MODEL, disk_sectors=None, last_usable_lba=None, android_gib=None, linux_gib=None):
+    """The size of the macos partition an install layout gives MODEL with a disk of DISK_SECTORS, in bytes."""
+    need(model in VARIANTS, f'Unknown model {model}; known: {", ".join(VARIANTS)}')
     sectors = CFG['disk_sectors'] if disk_sectors is None else disk_sectors
     last = (CFG['last_usable_lba'] if disk_sectors is None else sectors - 6) if last_usable_lba is None else last_usable_lba
-    parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '')
-             for p in CFG['protected']]
-    parts.append(Partition(15, CFG['userdata_first_lba'], last, 'userdata', ANDROID, ''))
+    parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '') for p in protected(model)]
+    parts.append(Partition(15, parts[-1].last + 1, last, 'userdata', ANDROID, ''))
     table = Table(sectors, last, '', parts)
     return plan(table, layout, 0, android_gib=android_gib, linux_gib=linux_gib).part(MACOS_NAME).size
 

@@ -184,11 +184,11 @@ struct Rail {
 constexpr Rail kRails[] = {
  ERHAI_CAMERA_RAIL_0, ERHAI_CAMERA_RAIL_1, ERHAI_CAMERA_RAIL_2,
  ERHAI_CAMERA_RAIL_3, ERHAI_CAMERA_RAIL_4, ERHAI_CAMERA_RAIL_5,
- ERHAI_CAMERA_RAIL_6, ERHAI_CAMERA_RAIL_7, ERHAI_CAMERA_RAIL_8,
+ ERHAI_CAMERA_RAIL_6, ERHAI_CAMERA_RAIL_7, ERHAI_CAMERA_RAIL_8, ERHAI_CAMERA_RAIL_9,
 };
 constexpr unsigned kRailCount = sizeof kRails / sizeof kRails[0];
 enum : unsigned { kRailRearVddd, kRailRearVddio, kRailRearAfvdd, kRailFrontVddio, kRailFrontDvdd, kRailFrontAvdd,
- kRailCsiphy1p2, kRailL1f, kRailL3i };
+ kRailRearLens, kRailCsiphy1p2, kRailL1f, kRailL3i };
 constexpr bool sharedRail(unsigned i) { return i >= kRailCsiphy1p2; }
 constexpr uint8_t ldoPage(unsigned n) { return uint8_t(0xc0 + n); }
 constexpr uint8_t ldoPageAlt(unsigned n) { return uint8_t(0x40 + n - 1); }
@@ -353,7 +353,7 @@ inline uint8_t csiphySettle(uint64_t linkHz, uint64_t timerHz)
 
 // --- CSID-lite (CSID980; lite offsets): RST_CFG 0xc (RST_MODE bit 0, RST_LOCATION bit 4), RST_CMD 0x10 (HW reset bit 0, IRQ reset
 // bit 2), IRQ_CMD 0x14 (bit 0 clear), RUP_AUP_CMD 0x18 (RUP of RDI n bit 4 + n, AUP bit 20 + n: kept as one register value that
-// accumulates, as the driver does), TOP_IRQ status/mask/clear 0x7c/0x80/0x84 (bit 0 RST_DONE, bit 13 BUF_DONE), BUF_DONE status/mask/
+// accumulates, as the driver does), TOP_IRQ status/mask/clear 0x7c/0x80/0x84 (bit 0 RST_DONE, bit 8 RDI0, bit 13 BUF_DONE), BUF_DONE status/mask/
 // clear 0x8c/0x90/0x94 (RDI n at bit 1 + n), CSI2 RX status/mask/clear 0x9c/0xa0/0xa4, RX_CFG0 0x200 (lanes - 1, PHY index + 1 at 20,
 // the lane map 0x3210 at 4), RX_CFG1 0x204 (bit 0 ECC correction), RDI0 CFG0 0x500 (5 RETIME_BS, 6 TIMESTAMP_EN, 8 TIMESTAMP_STB_SEL,
 // 15:12 decode format 0xf "payload only", 21:16 data type, 26:22 VC, 28:27 DT_ID, 31 enable), RDI0 CTRL 0x504 (bit 0 start), RDI0 CFG1
@@ -371,13 +371,15 @@ constexpr uint32_t kCsidRdiCfg0 = 0x500, kCsidRdiCtrl = 0x504, kCsidRdiCfg1 = 0x
 constexpr uint32_t kCsidRdiBytesPing = 0x520, kCsidRdiBytesPong = 0x524, kCsidRdiMeasureCtrl = 0x580, kCsidRdiMeasure0 = 0x588;
 constexpr uint32_t kRdiMeasureEnable = 1u << 3, kRdiMeasureCompare = 3u;
 constexpr uint32_t kCsidRdiStatus = 0xec, kCsidRdiMask = 0xf0, kCsidRdiClear = 0xf4;
-constexpr uint32_t kCsidRstDone = 1u << 0, kCsidTopBufDone = 1u << 13, kCsidBufRdi0 = 1u << 1;
+constexpr uint32_t kCsidRstDone = 1u << 0, kCsidTopRdi0 = 1u << 8, kCsidTopBufDone = 1u << 13, kCsidBufRdi0 = 1u << 1;
+constexpr uint32_t kCsidLite0Spi = 605;   // sm8750.dtsi camss "csid_lite0", rising edge
 constexpr uint32_t kCsidRstValue = 1u << 4 | 1u << 0, kCsidRstCmdValue = 1u << 0 | 1u << 2;
 constexpr uint32_t kCsidRupRdi0 = 1u << 4, kCsidAupRdi0 = 1u << 20;
 constexpr uint32_t kRdiRupDone = 1u << 23, kRdiInputSof = 1u << 12, kRdiInputEof = 1u << 9, kRdiCamifSof = 1u << 4,
                    kRdiCamifEof = 1u << 3, kRdiFifoOverflow = 1u << 2;
 constexpr uint32_t kRdiErrors = 1u << 2 | 1u << 13 | 1u << 14 | 1u << 18 | 1u << 19 | 1u << 26 | 1u << 27;
-constexpr uint32_t kRdiMaskL3 = kRdiRupDone | kRdiInputSof | kRdiInputEof | kRdiCamifSof | kRdiCamifEof | kRdiErrors;
+// What interrupts while a stream runs. The status words also hold what the masks leave out.
+constexpr uint32_t kCsidStreamIrqs = kCsidTopRdi0 | kCsidTopBufDone, kRdiStreamIrqs = kRdiInputSof;
 constexpr unsigned kCsidResetMs = 500;
 constexpr uint32_t kMipiRaw10 = 0x2b, kDecodePayloadOnly = 0xf;
 constexpr uint32_t kRdiCfg0Base = 1u << 5 | 1u << 6 | 1u << 8 | kDecodePayloadOnly << 12 | kMipiRaw10 << 16;   // VC 0, DT_ID 0

@@ -21,7 +21,6 @@ extern "C" {
 #define PS_TYPE_ACCEL "accel"
 #define PS_TYPE_GYRO "gyro"
 #define PS_TYPE_MAG "mag"
-#define PS_TYPE_LIGHT "ambient_light"
 #define PS_TYPE_PROXIMITY "proximity"
 #define PS_TYPE_REGISTRY "registry"
 

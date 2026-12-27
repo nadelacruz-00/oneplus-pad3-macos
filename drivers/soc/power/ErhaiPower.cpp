@@ -5,7 +5,6 @@
 #include "ErhaiPowerBoard.h"
 #include "Sm8750AdspContract.h"
 #include "UsbcObservation.h"
-#include "PortEvents.h"
 #include "UsbcPan.h"
 #include "ChargeModel.h"
 #include "ChargeControls.h"
@@ -14,9 +13,13 @@
 #include "PumpLink.h"
 #include "PenLink.h"
 #include "UsbcWake.h"
+#include <Sm8750PowerContract.h>
+#include "ErhaiGauge.h"
+#include "Sm8750TlmmPins.h"
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
@@ -40,14 +43,12 @@ struct Runtime {
     Frame inbox[slots];
 };
 static Runtime runtime;
-static bool portEvents;
 // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
 // keeps the SMC pair in one snapshot.
 static uint64_t chargeState;
 static bool inputSuspend;
 static bool pdStop;
 static bool refreshNow;
-static uint64_t asleep;            // s2idle time; the charge model runs on awake time
 static IOPMDriverAssertionID awake; // held while the AP supervises a charge
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
 static uint32_t relinks;
@@ -66,6 +67,7 @@ struct PumpLinkState {
     PumpFeed feed;                 // what the pump gets back
     uint64_t gaugeAt;              // when the oldest of the feed's gauge values was read
     PumpPower power;
+    uint32_t powerSeen;             // status and power arrive separately on the same pump thread
 };
 static PumpLinkState pumpLink;
 // The pen charger driver's side (PenLink.h). Wake callback uses lock-free atomics like pumpLink;
@@ -79,9 +81,19 @@ struct PenLinkState {
 static PenLinkState penLink;
 static erhaipower::UsbcWakeSlot usbcWake;
 static erhaipower::UsbcWakeTracker usbcWakeTracker;
+// The fuel gauge the AP reads itself (ErhaiGauge.h), at the I2C address DarwinLoader found in the live device tree;
+// 0 where the charger firmware reads the gauge. Only the worker uses the bus once start() has taken it.
+static uint8_t gaugeAddress;
+static bool gaugeReady;
+static erhaipower::GaugeRate gaugeRate;
+static sm8750tlmm::I2cBus gaugeBus;
+static erhaipower::GaugeAuth gaugeAuth;   // OPLUS battery properties 30 and 40 (ErhaiGauge.h)
 // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
 // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
 constexpr uint64_t pumpPeriodMs = 250;
+// A notification brings the next read forward, to no sooner than this after the last one: the firmware sends one for
+// every change of the input, over 40 a second on a weak source (#618).
+constexpr uint64_t notifiedPeriodMs = 250;
 
 extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
@@ -139,6 +151,17 @@ static uint64_t uptimeMs() {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000;
 }
+// Time asleep since the last call. uptimeMs() stands still meanwhile, so no deadline or time stamp moves.
+static uint64_t sleptMs() {
+    static uint64_t seen;
+    const uint64_t awakeFor = mach_absolute_time();
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_continuous_time() - awakeFor, &ns);
+    const uint64_t total = ns / 1000000, slept = total - seen;
+    if (slept < 100) return 0;   // the clocks are read one after the other
+    seen = total;
+    return slept;
+}
 static void signal() {
     runtime.wake = true;
     IOLockWakeup(runtime.lock, &runtime.wake, true);
@@ -193,6 +216,7 @@ extern "C" void erhai_power_pump_power(const PumpPower *power) {
     if (!lock) return;
     IOLockLock(lock);
     pumpLink.power = *power;
+    pumpLink.powerSeen = pumpLink.status.seen;
     IOLockUnlock(lock);
 }
 extern "C" uint32_t erhai_power_pen_hboost_request(uint8_t code) {
@@ -212,6 +236,22 @@ extern "C" void erhai_power_pen_hboost_state(PenHboostState *out) {
     *out = penLink.bridge.snapshot();
     IOLockUnlock(lock);
 }
+// The USB-C port's owner (Sm8750AdspContract.h).
+static struct {
+    bool (*event)(void *context, const uint8_t *data, uint32_t length);
+    void *context;
+    bool done;
+} portOwner;
+extern "C" void sm8750_port_events(bool (*event)(void *context, const uint8_t *data, uint32_t length), void *context) {
+    portOwner.context = context;
+    __atomic_store_n(&portOwner.event, event, __ATOMIC_RELEASE);
+}
+extern "C" void sm8750_port_done(void) {
+    __atomic_store_n(&portOwner.done, true, __ATOMIC_RELEASE);
+    IOLockLock(runtime.lock);
+    signal();
+    IOLockUnlock(runtime.lock);
+}
 static void link(void *, int up) {
     IOLockLock(runtime.lock);
     if (runtime.up != bool(up)) { runtime.up = up; ++runtime.epoch; }
@@ -222,7 +262,7 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
     if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
     uint32_t owner = pbat_le32(bytes), generation;
     if ((owner != PBM_OWNER && owner != SM8750_CONTRACT_OWNER &&
-         !(portEvents && owner == USBC_PAN_OWNER) && owner != kPenHboostOwner) ||
+         owner != USBC_PAN_OWNER && owner != kPenHboostOwner) ||
         sm8750_qrtr_charger_pd(&generation) != pdUp) return;
     IOLockLock(runtime.lock);
     if (runtime.up && runtime.count < slots) {
@@ -239,12 +279,13 @@ struct Session {
     // The slow fields are read once a minute; the last good value stands.
     bool cyclesKnown, authKnown;
     int32_t cycles, auth, hmac;
-    bool ready, subscribe, awaitingSubscription, readingPdos, attemptedPdos, firstQuery;
-    uint64_t deadline, refresh, slowRefresh, contractRefresh;
+    uint32_t offerUA;              // of the source now attached, as its last fresh connector status had it
+    bool ready, subscribe, awaitingSubscription, readingPdos, attemptedPdos, firstQuery, notified;
+    uint64_t deadline, refreshed, refresh, slowRefresh, contractRefresh;
     uint64_t readAt[PbmFields];    // when each battery manager field was last answered
     PbmState battery;
     Sm8750ChargeContract contract;
-    UsbcPanState port;
+    UsbcPan port;
     ChargeModel model;
 };
 static Session session;
@@ -270,11 +311,14 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     relinkAt = 0;
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     erhai_battery_init(&session.battery);
+    session.battery.external = gaugeAddress ? gaugeFields() : 0;
+    if (gaugeAddress) session.battery.external |= gaugeAuthFields();
+    gaugeAuth.publish(session.battery);
     sm8750_contract_init(&session.contract);
     sm8750_contract_allow_firmware_pdos(&session.contract, 1);
     sm8750_contract_link(&session.contract, ready);
     session.contract.connector = ERHAI_UCSI_CONNECTOR;
-    session.port.enable = ready && portEvents;
+    session.port.enable = ready;
     ++observationGeneration;
     session.subscribe = ready; session.firstQuery = true;
     flag("ChargerServiceReady", ready);
@@ -315,6 +359,7 @@ static const struct { const char *name; int id; bool signedValue; } measurements
     {"USBType", PbmUsbType, false},
     {"USBAdapterType", PbmUsbAdapter, false},
     {"USBRealType", PbmUsbRealType, false},
+    {"USBPlugDetected", PbmUsbCid, false},
     {"FirmwareChargeLimitUA", PbmChargeLimit, false},
     {"PPSStatusRaw", PbmUsbPpsStatus, false},
     {"PPSGrantMA", PbmUsbPpsMax, false},
@@ -375,12 +420,11 @@ static void sample(uint64_t now) {
     connector(now);
     const ChargeModel &m = session.model;
     const Levers::Applied &enable = m.levers.applied[ChgEn];
-    const uint64_t clock = now - asleep;
     ChargeView view;
-    // A source the model holds through its reset stays online until it has been without power for 3 s.
+    // The model holds a source online through its own reset, for 3 s.
     view.modelKnown = usbDecided;
-    view.online = m.online && !m.unpowered(clock);
-    view.holding = m.holdSince && !m.unpowered(clock);
+    view.online = m.online;
+    view.holding = m.holdSince;
     view.limitHeld = m.held;
     static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
                   uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
@@ -423,9 +467,10 @@ static void dispatch(const Frame &f, uint64_t now) {
     }
     Sm8750ChargeContract &c = session.contract;
     if (pbat_le32(f.bytes) == USBC_PAN_OWNER) {
-        if (usbc_pan_receive(&session.port, f.bytes, f.size) == UsbcPanNotified) {
+        if (session.port.receive(f.bytes, f.size)) {
             sm8750_contract_refresh(&c);
-            sm8750_port_publish(f.bytes, f.size);
+            const auto event = __atomic_load_n(&portOwner.event, __ATOMIC_ACQUIRE);
+            if (!event || !event(portOwner.context, f.bytes, f.size)) session.port.acknowledge(f.bytes[12]);
         }
         return;
     }
@@ -447,6 +492,7 @@ static void dispatch(const Frame &f, uint64_t now) {
         int result = erhai_battery_receive(&b, f.bytes, f.size);
         if (asked < PbmFields && (result == PbmAnswer || result == PbmCycleDone) && pagani_bm_has(&b, asked))
             session.readAt[asked] = now;
+        if (result == PbmNotified) session.notified = true;
         if (result == PbmEnabled) session.awaitingSubscription = false;
         // A sink on the port wants VBUS, or it is gone (qcom_battmgr notification 0x50/0x51).
         if (result == PbmNotified && (b.last_notification == PBM_NOTIFY_OTG_ENABLE || b.last_notification == PBM_NOTIFY_OTG_DISABLE))
@@ -495,13 +541,20 @@ static Facts facts(uint64_t now) {
     f.usb.ppsMaxMa = v[PbmUsbPpsMax] > 0 ? uint32_t(v[PbmUsbPpsMax]) : 0;
     IOLockLock(runtime.lock);
     f.pump = pumpLink.status;
+    f.pumpInput = {pumpLink.powerSeen, pumpLink.power.vbusMv, pumpLink.power.ibusMa};
     IOLockUnlock(runtime.lock);
     f.port.known = sm8750_contract_status_fresh(&c, now);
     if (f.port.known) {
         f.port.connected = c.connected; f.port.sink = c.sink; f.port.pd = c.pd;
+        const unsigned partner = c.status_raw[3] >> 5;   // UCSI: 2 a UFP, 4 a powered cable and a UFP
+        f.port.peripheral = partner == 2 || partner == 4;
+        const unsigned mode = c.status_flags >> 16 & 7;  // UCSI's power operation mode: 4 USB-C at 1.5 A, 5 at 3 A
+        s.offerUA = mode == 5 ? 3000000 : mode == 4 ? 1500000 : 0;
         f.port.pdos = c.pdos < 7 ? c.pdos : 7;
         for (unsigned i = 0; i < f.port.pdos; ++i) f.port.pdo[i] = c.source_pdo[i];
     }
+    if (!f.usb.online) s.offerUA = 0;
+    f.usb.offerUA = s.offerUA;
     f.limit = chargeLimitNow();
     f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
     f.inputSuspend = __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
@@ -512,6 +565,35 @@ static void applied(OSDictionary *d, const char *key, Lever lever) {
     const Levers::Applied &a = session.model.levers.applied[lever];
     if (!a.known) return;
     if (OSNumber *n = OSNumber::withNumber(a.value, 32)) { d->setObject(key, n); n->release(); }
+}
+static void publishLastCharge(const ChargeSummary &c) {
+    // Eight hex digits and a separator per PDO, within one serial console line.
+    constexpr unsigned width = sizeof("00000000,") - 1;
+    char pdos[sizeof(c.pdo) / sizeof(c.pdo[0]) * width + 1] = {};
+    for (unsigned i = 0; i < c.pdos; ++i)
+        snprintf(pdos + i * width, width + 1, "%08x%s", c.pdo[i], i + 1 < c.pdos ? "," : "");
+    IOLog("ErhaiPower: LastCharge Path=%u PathReason=%u PeakMW=%llu DurationMS=%llu "
+          "PPSMinMV=%u PPSMaxMV=%u PPSLimitMA=%u PPSMV=%u PPSMA=%u SourcePDOs=[%s]\n",
+          unsigned(c.path), unsigned(c.reason), (unsigned long long)c.peakMw, (unsigned long long)c.durationMs,
+          c.ppsMinMv, c.ppsMaxMv, c.ppsLimitMa, c.ppsMv, c.ppsMa, pdos);
+
+    OSDictionary *d = OSDictionary::withCapacity(10);
+    if (!d) return;
+    auto put = [&](const char *key, uint64_t value) {
+        OSNumber *n = OSNumber::withNumber(value, 64);
+        if (!n) return false;
+        const bool ok = d->setObject(key, n);
+        n->release();
+        return ok;
+    };
+    OSData *data = OSData::withBytes(c.pdo, c.pdos * sizeof(c.pdo[0]));
+    if (data && d->setObject("SourcePDOs", data) &&
+        put("Path", c.path) && put("PathReason", c.reason) && put("PeakMW", c.peakMw) &&
+        put("DurationMS", c.durationMs) && put("PPSMinMV", c.ppsMinMv) && put("PPSMaxMV", c.ppsMaxMv) &&
+        put("PPSLimitMA", c.ppsLimitMa) && put("PPSMV", c.ppsMv) && put("PPSMA", c.ppsMa))
+        runtime.service->setProperty("LastCharge", d);
+    if (data) data->release();
+    d->release();
 }
 static void telemetry(uint64_t clock) {
     const ChargeModel &m = session.model;
@@ -537,8 +619,6 @@ static void telemetry(uint64_t clock) {
     }
     put("BackoffMS", m.supply.backoffUntil > clock ? m.supply.backoffUntil - clock : 0);
     put("Rearms", m.cell.rearms);
-    put("StallStrikes", m.cell.stallStrikes);
-    put("PumpWarm", m.supply.pump.warm);
     put("PumpOpenTimeouts", m.pumpOpenTimeouts);
     put("PumpCloseTimeouts", m.pumpCloseTimeouts);
     put("PPSRevertRefusals", m.ppsRevertRefusals);
@@ -577,28 +657,50 @@ static void charge(uint64_t now) {
     Session &s = session;
     PbmState &b = s.battery;
     ChargeModel &m = s.model;
-    const uint64_t clock = now - asleep;
     if (b.last_set_done != s.setDone) {
         s.setDone = b.last_set_done;
         const PbmSet &w = b.last_set;
         const LeverAddress &a = leverAddress[m.levers.pending.lever];
         const bool ours = m.levers.inFlight && w.tag == m.levers.pending.lever + 1 &&
             w.opcode == a.opcode && w.property == a.property && w.value == m.levers.pending.value;
-        if (ours) m.ack(b.last_set_result, clock);
+        if (ours) m.ack(b.last_set_result, now);
         s.decideAfter = b.cycles_done + (b.refresh_wanted ? 2 : 1);
     }
     if (m.levers.inFlight || b.queued || b.set_in_flight || s.readingPdos ||
         b.cycles_done == s.decided || b.cycles_done < s.decideAfter) return;
     s.decided = b.cycles_done;
     const Facts f = facts(now);
-    const Write w = m.decide(f, clock);
+    const bool wasOnline = m.online;
+    const Write w = m.decide(f, now);
     if (f.usb.known) usbDecided = true;
     if (w.valid) {
         const LeverAddress &a = leverAddress[w.lever];
-        if (pagani_bm_set(&b, a.opcode, a.property, w.value, w.lever + 1u)) m.ack(-1, clock);
+        if (pagani_bm_set(&b, a.opcode, a.property, w.value, w.lever + 1u)) m.ack(-1, now);
     }
-    keepAwake(!f.stop && !f.inputSuspend && m.online && !m.unpowered(clock) && !m.computerPort(f) && !m.full() && !m.held);
-    telemetry(clock);
+    keepAwake(!f.stop && !f.inputSuspend && m.online && !m.computerPort(f) && !m.full() && !m.held);
+    if (wasOnline && !m.online) publishLastCharge(m.lastCharge);
+    telemetry(now);
+}
+
+static void authenticateGauge() {
+    uint8_t item[kGaugeAuthAt + 2 * kGaugeAuthBytes];
+    const int32_t size = sm8750_smem_gauge_auth_info(item, sizeof item);
+    gaugeAuthenticate(gaugeAuth, gaugeReady ? &gaugeBus : nullptr, gaugeAddress, item, size,
+                      [](uint32_t ms) { IOSleep(ms); });
+    number("BatteryGaugeAuthItemBytes", size > 0 ? uint32_t(size) : 0);
+    number("BatteryGaugeAuth", uint32_t(gaugeAuth.auth));
+    number("BatteryGaugeHmac", uint32_t(gaugeAuth.hmac));
+}
+
+// Before the decision on a finished battery manager cycle (ErhaiGauge.h).
+static void readGauge(uint64_t now) {
+    if (!gaugeRate.due(now)) return;
+    gaugeSweep(gaugeReady ? &gaugeBus : nullptr, gaugeAddress, session.battery,
+               [now](int field) { session.readAt[field] = now; });
+    PbmState &b = session.battery;
+    if (gaugeAuth.due(pagani_bm_has(&b, PbmUsbOnline) && b.value[PbmUsbOnline])) authenticateGauge();
+    gaugeAuth.publish(b);
+    number("BatteryGaugeErrors", gaugeBus.errors);
 }
 
 static void pump(uint64_t now) {
@@ -612,17 +714,11 @@ static void pump(uint64_t now) {
     pumpLink.recheck = false;
     refreshNow = false;
     IOLockUnlock(runtime.lock);
+    if (s.notified && s.refreshed + notifiedPeriodMs < s.refresh) s.refresh = s.refreshed + notifiedPeriodMs;
+    s.notified = false;
     if (recheck) s.refresh = 0;
-    if (portEvents) {
-        uint8_t pending = s.port.pending;
-        uint8_t enable = s.port.enable;
-        unsigned n = usbc_pan_next(&s.port, bytes);
-        if (n && sm8750_adsp_send(runtime.channel, bytes, n)) {
-            s.port.in_flight = 0;
-            s.port.pending = pending;
-            s.port.enable = enable;
-        }
-    }
+    if (__atomic_exchange_n(&portOwner.done, false, __ATOMIC_ACQ_REL)) s.port.acknowledge(0);
+    if (s.port.next(now, bytes) && sm8750_adsp_send(runtime.channel, bytes, UsbcPan::kRequestBytes)) s.port.unsent();
     if (s.subscribe) {
         unsigned size = pagani_bm_enable_request(bytes);
         if (sm8750_adsp_send(runtime.channel, bytes, size)) return;
@@ -632,11 +728,15 @@ static void pump(uint64_t now) {
         if (now < s.deadline) return;
         s.awaitingSubscription = false;
     }
-    if (now >= s.refresh || !pagani_bm_has(&b, PbmDesign) || !pagani_bm_has(&b, PbmFull)) {
-        bool slow = now >= s.slowRefresh || !pagani_bm_has(&b, PbmDesign) || !pagani_bm_has(&b, PbmFull) || !s.cyclesKnown;
+    // The firmware's capacities are read every pass until known; the gauge's are not the firmware's to read.
+    const uint64_t capacities = (pagani_bm_bit(PbmDesign) | pagani_bm_bit(PbmFull)) & ~b.external;
+    const bool unread = (b.valid & capacities) != capacities;
+    if (now >= s.refresh || unread) {
+        bool slow = now >= s.slowRefresh || unread || !s.cyclesKnown;
         pagani_bm_refresh(&b, slow);
         // Online, the cell supervisor counts in the vendor's COUNT_TIMELIMIT.
         const bool online = pagani_bm_has(&b, PbmUsbOnline) && b.value[PbmUsbOnline];
+        s.refreshed = now;
         // Waiting for VBUS after the 9 V request, look every second.
         s.refresh = now + (pumping ? pumpPeriodMs : s.model.rising(facts(now)) ? 1000 : online ? cellPeriodMs : 5000);
         if (slow) s.slowRefresh = now + 60000;
@@ -665,6 +765,7 @@ static void pump(uint64_t now) {
     // Decide first, so what is published is what was decided on this cycle.
     const bool completed = b.cycles_done != s.completed;
     s.completed = b.cycles_done;
+    if (completed && gaugeAddress) readGauge(now);
     charge(now);
     if (completed) sample(now);
     /* If UCSI lacks GET_PDOS, read the board's source objects between two
@@ -731,17 +832,17 @@ static void feedPump(uint64_t now) {
 // The port for Sm8750Dwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
 // indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
 static void publishPresence() {
-    static uint32_t *word;
-    if (!word) {
-        const uint32_t unknown = 0;
+    static UsbcPort *port;
+    if (!port) {
+        const UsbcPort unknown = {};
         OSData *d = OSData::withBytes(&unknown, sizeof unknown);
         if (!d) return;
-        word = static_cast<uint32_t *>(const_cast<void *>(d->getBytesNoCopy()));
+        port = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
         IOService::publishResource(UsbcPresence::kResource, d);
         d->release();
     }
     const Sm8750ChargeContract &c = session.contract;
-    __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
+    port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
 }
 
 static void pumpPen(bool ready, uint64_t now) {
@@ -805,7 +906,7 @@ static void worker(void *, wait_result_t) {
         publishPresence();
         IOLockLock(runtime.lock);
         bool notifyUsbc = false;
-        if (portEvents && runtime.epoch == session.epoch) {
+        if (runtime.epoch == session.epoch) {
             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
             observationPD = session.pd;
@@ -827,16 +928,16 @@ static void worker(void *, wait_result_t) {
             usbcWake.notify();
             IOLockLock(runtime.lock);
         }
+        bool plugged = false;
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
             if (penWait && penWait < delay) delay = penWait;
             const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
-            // A pump session's refresh comes on time, without DarkWake timer coalescing (timer_call.c).
-            if (pumping && session.refresh > now && session.refresh - now < delay)
+            // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).
+            if (session.refresh > now && session.refresh - now < delay)
                 delay = unsigned(session.refresh - now);
-            uint64_t sleepStart = uptimeMs();
             clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
             if (pumping || penWait) {
                 assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&runtime.wake), THREAD_UNINT,
@@ -847,21 +948,9 @@ static void worker(void *, wait_result_t) {
             } else {
                 IOLockSleepDeadline(runtime.lock, &runtime.wake, deadline, THREAD_UNINT);
             }
-            uint64_t wokeAt = uptimeMs();
-            if (wokeAt > sleepStart + delay + 1500) {
-                // mach_absolute_time advances across s2idle retention; shift active
-                // command timestamps by the suspended interval so neither UCSI nor
-                // battery queries falsely time out or quarantine across sleep.
-                uint64_t slept = wokeAt - sleepStart;
-                if (session.deadline) session.deadline += slept;
-                asleep += slept;
+            if (const uint64_t slept = sleptMs()) {
                 session.model.wake(slept);
                 Sm8750ChargeContract &c = session.contract;
-                if (c.sent_ms) c.sent_ms += slept;
-                if (c.command_ms) c.command_ms += slept;
-                if (c.poll_ms) c.poll_ms += slept;
-                if (c.notify_ms) c.notify_ms += slept;
-                if (c.reset_ms) c.reset_ms += slept;
                 if (ready && c.quarantined) {
                     sm8750_contract_link(&c, true);
                     c.connector = ERHAI_UCSI_CONNECTOR;
@@ -869,36 +958,46 @@ static void worker(void *, wait_result_t) {
                 session.refresh = 0;
                 session.slowRefresh = 0;
                 session.contractRefresh = 0;
+                plugged = !strcmp(sm8750_s2idle_reason_name(sm8750_s2idle_last_reason()), "usb");
             }
         }
         runtime.wake = false;
         IOLockUnlock(runtime.lock);
+        // A charger plugged in asleep woke the tablet, maybe with its cover closed: no sleep before charge() has decided about it.
+        if (plugged) keepAwake(true);
         if (dropped) number("DroppedMessages", dropped);
     }
+}
+// A board whose live device tree has the gauge: DarwinLoader's /chosen/erhai-battery-gauge, its 7-bit address. Its
+// fields are the gauge's from then on, unknown when the bus cannot be taken.
+static void gaugeStart() {
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    OSData *d = chosen ? OSDynamicCast(OSData, chosen->getProperty("erhai-battery-gauge")) : nullptr;
+    uint32_t address = 0;
+    if (d && d->getLength() == sizeof address) memcpy(&address, d->getBytesNoCopy(), sizeof address);
+    OSSafeReleaseNULL(chosen);
+    if (!address) return;
+    static const unsigned pins[2] = ERHAI_GAUGE_PINS;
+    gaugeAddress = uint8_t(address);
+    gaugeReady = gaugeBus.map(ERHAI_GAUGE_TLMM, pins);
+    // qupv3_hub_i2c1 qcom,clk-freq-out = 100000.
+    if (gaugeReady) gaugeBus.take(sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs, kGaugeStretchNs));
+    else IOLog("ErhaiPower: battery gauge at %#x: the I2C pins do not map; the battery stays unknown\n", address);
+    number("BatteryGaugeAddress", address);
 }
 static bool start(IOService *service) {
     if (runtime.service) return false;
     runtime.lock = IOLockAlloc();
     if (!runtime.lock) return false;
-    uint32_t events = 1;
-    PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
-    portEvents = events != 0;
     unsigned bootLimit = 0;
     PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
     chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
     runtime.service = service;
+    gaugeStart();
     session.model.fixedMv = ERHAI_FIXED_PD_MV;
     session.model.maxInputUA = ERHAI_PD_INPUT_MAX_UA;
     session.model.pumpSourceUA = ERHAI_PUMP_SOURCE_5V_UA;
     session.model.otgBoostMa = ERHAI_OTG_BOOST_MA;
-    // The project's fast-path limits; an unknown project or OPD2415 variant gets no pump session (the buck still
-    // charges).
-    session.model.profile = limits::forProject(ERHAI_PROJECT_ID, ERHAI_STOCK_VARIANT);
-    // The buck's stall re-arm cap is per project, also without a declared variant.
-    session.model.stallRearms = limits::stallRearmsFor(ERHAI_PROJECT_ID);
-    number("ChargeProject", ERHAI_PROJECT_ID);
-    number("ChargeVariant", ERHAI_STOCK_VARIANT);
-    flag("FastPathLimits", session.model.profile != nullptr);
     flag("ChargerServiceReady", false); flag("TelemetryValid", false); flag("PMICChannelUp", false);
     thread_t th;
     if (kernel_thread_start(worker, nullptr, &th) != KERN_SUCCESS) {

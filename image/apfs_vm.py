@@ -15,7 +15,9 @@ Host needs: qemu-system-x86_64 with /dev/kvm, busybox-static, git, make and the 
 headers. The build entry point extracts the pinned kernel and headers into its output directory.
 """
 import hashlib
+import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -50,18 +52,44 @@ class Tools:
         self.release = release or self.lock['guest']['release']
         self.kernel_image = Path(kernel) if kernel else Path(f'/boot/vmlinuz-{self.release}')
         self.headers = Path(f'/lib/modules/{self.release}/build')
+        self.prebuilt = Path(os.environ['APFS_PREBUILT_DIR']) if os.environ.get('APFS_PREBUILT_DIR') else None
+        self._prebuilt_meta = None
         if not release and not kernel and os.environ.get('APFS_GUEST_ROOT'):
             root = Path(os.environ['APFS_GUEST_ROOT'])
             self.kernel_image = root / 'boot' / ('vmlinuz-' + self.release)
             self.headers = root / 'usr/src' / ('linux-headers-' + self.release)
+
+    def _pin_identity(self, name):
+        pin = self.lock[name]
+        patch_ids = [sha256_file(HERE / p) for p in pin.get('patches', [])]
+        return '\n'.join([pin['commit'], *patch_ids])
+
+    def _prebuilt_tool(self, filename, component, *, check_release=False):
+        if self.prebuilt is None:
+            return None
+        if self._prebuilt_meta is None:
+            meta_path = self.prebuilt / 'host-tools.json'
+            if not meta_path.is_file():
+                raise Failed(f'Prebuilt APFS tools directory missing host-tools.json: {self.prebuilt}')
+            self._prebuilt_meta = json.loads(meta_path.read_text())
+        meta = self._prebuilt_meta
+        if check_release and meta.get('guest_release') != self.release:
+            raise Failed(f'Prebuilt APFS module release {meta.get("guest_release")!r} does not match {self.release!r}')
+        key = component.replace('-', '_') + '_identity'
+        if meta.get(key) != self._pin_identity(component):
+            raise Failed(f'Prebuilt {filename} does not match pinned {component} commit/patches')
+        expected = meta.get('files', {}).get(filename)
+        path = self.prebuilt / filename
+        if not expected or not path.is_file() or sha256_file(path) != expected:
+            raise Failed(f'Prebuilt {filename} missing or digest mismatch in {self.prebuilt}')
+        return path
 
     def source(self, name):
         """A clean checkout of the pinned commit with the pinned patches applied."""
         pin = self.lock[name]
         tree = self.work / f'{name}-{pin["commit"][:8]}'
         stamp = tree / '.pinned'
-        patch_ids = [sha256_file(HERE / p) for p in pin.get('patches', [])]
-        identity = '\n'.join([pin['commit'], *patch_ids])
+        identity = self._pin_identity(name)
         if stamp.is_file() and stamp.read_text() == identity:
             return tree
         if tree.exists():
@@ -87,6 +115,9 @@ class Tools:
         return tree
 
     def mkapfs(self):
+        prebuilt = self._prebuilt_tool('mkapfs', 'apfsprogs')
+        if prebuilt is not None:
+            return prebuilt
         tree = self.source('apfsprogs')
         binary = tree / 'mkapfs/mkapfs'
         if not binary.is_file():
@@ -94,6 +125,9 @@ class Tools:
         return binary
 
     def apfsck(self):
+        prebuilt = self._prebuilt_tool('apfsck', 'apfsprogs')
+        if prebuilt is not None:
+            return prebuilt
         tree = self.source('apfsprogs')
         binary = tree / 'apfsck/apfsck'
         if not binary.is_file():
@@ -101,6 +135,9 @@ class Tools:
         return binary
 
     def module(self):
+        prebuilt = self._prebuilt_tool(f'apfs-{self.release}.ko', 'linux-apfs-rw', check_release=True)
+        if prebuilt is not None:
+            return prebuilt
         tree = self.source('linux-apfs-rw')
         built = tree / f'apfs-{self.release}.ko'
         if built.is_file():
@@ -117,6 +154,27 @@ class Tools:
         if not os.access(self.kernel_image, os.R_OK):
             raise Failed(f'supply a readable guest kernel for {self.release}')
         return self.kernel_image
+
+
+class Local(Tools):
+    """The same jobs on the Linux this runs on, as root: apfs.ko (built for this kernel) loaded here and the disks attached as
+    loop devices. For an installation environment whose kernel the module was built for and in which nothing else uses the
+    disks; PROGRAMS holds mkapfs and apfsck built for this machine."""
+
+    def __init__(self, work, module, programs):
+        self.work = Path(work) / 'tools'
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.lock = tomllib.loads(LOCK.read_text())
+        self._module, self.programs = Path(module), Path(programs)
+
+    def module(self):
+        return self._module
+
+    def mkapfs(self):
+        return self.programs / 'mkapfs'
+
+    def apfsck(self):
+        return self.programs / 'apfsck'
 
 
 def _binaries():
@@ -165,6 +223,7 @@ def initramfs(tools, script, path, binaries=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, target)
     for guest, program in (binaries or {}).items():
+        (root / guest.lstrip('/')).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(program, root / guest.lstrip('/'))
     shutil.copy2(tools.module(), root / 'apfs.ko')
     (root / 'init').write_text(INIT)
@@ -181,8 +240,11 @@ def initramfs(tools, script, path, binaries=None):
 def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, ranges=None, binaries=None):
     """Run SCRIPT with DISKS [(path, writable)] as /dev/vda...; console goes to LOG.
 
-    RANGES optionally maps a disk index to an (offset, size) byte window. BINARIES as for initramfs.
+    RANGES optionally maps a disk index to an (offset, size) byte window. BINARIES as for initramfs: a script runs them by the
+    path they have on the host. TOOLS decides where: a Tools runs a guest, a Local this Linux.
     """
+    if isinstance(tools, Local):
+        return local_job(tools, name, script, disks, log, timeout, ranges)
     work = tools.work.parent
     image = initramfs(tools, script, work / f'{name}.initramfs', binaries)
     command = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', str(memory_mib), '-smp', str(cpus),
@@ -210,31 +272,69 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, 
     return text
 
 
+def local_job(tools, name, script, disks, log, timeout, ranges):
+    """job on this Linux: each /dev/vdX of SCRIPT becomes a loop device of the disk, and the script runs in a mount namespace
+    of its own, so a mount it leaves behind goes with it."""
+    if not Path('/sys/module/apfs').is_dir():
+        run(['insmod', tools.module()])
+    loops = []
+    print(f'local {name}: ' + ' '.join(f'{Path(p).name}{"" if w else "(ro)"}' for p, w in disks), flush=True)
+    try:
+        for index, (path, writable) in enumerate(disks):
+            window = ['--offset', str(ranges[index][0]), '--sizelimit', str(ranges[index][1])] \
+                if ranges and index in ranges else []
+            loops.append(subprocess.check_output(['losetup', '--find', '--show', *([] if writable else ['--read-only']),
+                                                  *window, str(path)], text=True).strip())
+        body = re.sub(r'/dev/vd([a-z])\b', lambda m: loops[ord(m[1]) - ord('a')], script)
+        path = tools.work / f'{name}.sh'
+        path.write_text('mkdir -p /m\n' + body)
+        with open(log, 'w') as out:
+            try:
+                shell = [shutil.which('busybox'), 'sh'] if shutil.which('busybox') else ['sh']   # the guest's shell
+                result = subprocess.run(['unshare', '--mount', '--propagation', 'private', *shell, '-e', str(path)],
+                                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=timeout, cwd='/')
+            except subprocess.TimeoutExpired:
+                raise Failed(f'local {name}: no result in {timeout} s (log {log})')
+    finally:
+        for loop in reversed(loops):
+            subprocess.run(['losetup', '--detach', loop], check=False)
+    text = Path(log).read_text(errors='replace')
+    if result.returncode:
+        tail = '\n'.join(text.splitlines()[-25:])
+        raise Failed(f'local {name} failed with {result.returncode} (log {log}):\n{tail}')
+    return text + OK + '\n'
+
+
 def volume_job(tools, name, container, volume, script, log, inputs=None, env=None, writable=True, **options):
     """The one way the build puts files into a volume, or reads them out: mount volume VOLUME (its index in the container) of
     CONTAINER (an image path, or (path, offset, size): a container inside a disk image) at /m, read-write when WRITABLE, and run
     SCRIPT there (the working directory) with ENV {name: value} exported.
 
     INPUTS {name: (path, kind)}: kind 'apfs' mounts the first volume of that image read-only at /in/NAME; 'file' exports $NAME,
-    a path the file's bytes are read from; 'output' as 'file' but written. Laying out a container (its size, its volumes, their
-    roles and groups) is not done here but on the image file itself (system_disk.py)."""
+    a path the file's bytes are read from; 'output' as 'file' but written; 'volume' mounts the volume of CONTAINER whose index
+    is given as the path read-only at /in/NAME (after VOLUME, whose mount decides that the container is writable). Laying out a
+    container (its size, its volumes, their roles and groups) is not done here but on the image file itself (system_disk.py)."""
     path, window = (container, None) if isinstance(container, (str, Path)) else (container[0], container[1:])
     disks, lines = [(path, writable)], ['set -eu', 'set -o pipefail']
     for key, value in (env or {}).items():
         lines.append(f'export {key}={q(value)}')
-    mounts = []
-    for index, (key, (file, kind)) in enumerate((inputs or {}).items(), 1):
-        if not key.isidentifier() or kind not in ('apfs', 'file', 'output'):
+    mounts, own = [], []
+    for key, (file, kind) in (inputs or {}).items():
+        if not key.isidentifier() or kind not in ('apfs', 'file', 'output', 'volume'):
             raise ValueError(f'invalid input {key}: {kind}')
-        device = f'/dev/vd{chr(ord("a") + index)}'
+        if kind == 'volume':
+            own += [f'mkdir -p /in/{key}', f'mount -t apfs -o ro,vol={int(file)} /dev/vda /in/{key}']
+            mounts.append(f'/in/{key}')
+            continue
+        device = f'/dev/vd{chr(ord("a") + len(disks))}'
         disks.append((file, kind == 'output'))
         if kind == 'apfs':
             lines += [f'mkdir -p /in/{key}', f'mount -t apfs -o ro {device} /in/{key}']
             mounts.append(f'/in/{key}')
         else:
             lines.append(f'export {key}={device}')
-    lines += [f'mount -t apfs -o {"readwrite" if writable else "ro"},vol={int(volume)} /dev/vda /m', 'cd /m', '(', script, ')',
-              'cd /', 'umount /m', *(f'umount {m}' for m in mounts)]
+    lines += [f'mount -t apfs -o {"readwrite" if writable else "ro"},vol={int(volume)} /dev/vda /m', *own, 'cd /m', '(', script,
+              ')', 'cd /', *(f'umount {m}' for m in reversed(mounts)), 'umount /m']
     return job(tools, name, '\n'.join(lines) + '\n', disks, log, ranges={0: window} if window else None, **options)
 
 

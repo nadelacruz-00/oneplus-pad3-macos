@@ -16,11 +16,14 @@ import ctypes
 import ctypes.util
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import struct
 import sys
 import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +36,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 PROFILE_SYMMETRIC = 1
 CHECKSUM_BYTES = {0: 0, 1: 8, 2: 32}
 ZERO_BLOCK = 64 * 1024
+RETRIES = 12
 
 
 class Invalid(ValueError):
@@ -55,6 +59,22 @@ class AppleRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         official(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def persistent(get):
+    """GET(), called again while the network fails it: a reset or lost connection, a server error. The last failure is
+    raised, as an OSError; a refusal at once."""
+    for attempt in range(1, RETRIES + 1):
+        try:
+            return get()
+        except (OSError, http.client.HTTPException) as error:
+            refused = isinstance(error, urllib.error.HTTPError) and error.code < 500
+            if attempt < RETRIES and not refused:
+                time.sleep(min(30, 1 + 2 ** attempt))
+            elif isinstance(error, OSError):
+                raise
+            else:
+                raise OSError(f"{type(error).__name__}: {error}") from error
 
 
 def _extract(salt, ikm):
@@ -181,10 +201,19 @@ def fcs_key_pem(values, opener=None):
     """The PEM of the FCS private key the archive's metadata names (fetched from Apple)."""
     url = official(values["com.apple.wkms.fcs-key-url"].decode())
     opener = opener or urllib.request.build_opener(AppleRedirect()).open
-    with opener(urllib.request.Request(url, headers={"Accept-Encoding": "identity"}),
-                timeout=60) as reply:
-        official(reply.geturl())
-        return reply.read(1 << 16)
+
+    def get():
+        with opener(urllib.request.Request(url, headers={"Accept-Encoding": "identity"}),
+                    timeout=60) as reply:
+            official(reply.geturl())
+            return reply.read(1 << 16)
+
+    try:
+        return persistent(get)
+    except OSError as error:
+        raise OSError(f"cannot download the decryption key of Apple's system image from "
+                      f"{urllib.parse.urlsplit(url).hostname}: {error}. The image itself is kept; check that this "
+                      f"network reaches the server, or set a proxy, and try again") from error
 
 
 def archive_key(values, pem):

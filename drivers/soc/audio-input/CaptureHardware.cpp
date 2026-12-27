@@ -5,7 +5,7 @@
 #include "CaptureHardware.h"
 #include "Wcd9390.h"
 #include "ErhaiMicBoard.h"
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 
 extern "C" int erhai_adsp_vrm_enable(const char *resource, uint32_t millivolts);
 
@@ -137,21 +137,21 @@ unsigned observeCodecLdos(uint32_t *levels) {
     if (!levels) return 0;
     Mmio maps[3] = {};
     unsigned valid = 0;
-    if (maps[0].open(sm8750power::kSpmiCore, sm8750power::kSpmiCoreBytes) &&
-        maps[1].open(sm8750power::kSpmiCnfg, sm8750power::kSpmiCnfgBytes) &&
-        maps[2].open(sm8750power::kSpmiObsv, sm8750power::kSpmiObsvBytes)) {
-        sm8750power::Io io = {maps,
-            [](void *p, sm8750power::Window w, uint32_t off) { return static_cast<Mmio *>(p)[unsigned(w)].read(off); },
-            [](void *p, sm8750power::Window w, uint32_t off, uint32_t v) { static_cast<Mmio *>(p)[unsigned(w)].write(off, v); },
+    if (maps[0].open(sm8750spmi::kSpmiCore, sm8750spmi::kSpmiCoreBytes) &&
+        maps[1].open(sm8750spmi::kSpmiCnfg, sm8750spmi::kSpmiCnfgBytes) &&
+        maps[2].open(sm8750spmi::kSpmiObsv, sm8750spmi::kSpmiObsvBytes)) {
+        sm8750spmi::Io io = {maps,
+            [](void *p, sm8750spmi::Window w, uint32_t off) { return static_cast<Mmio *>(p)[unsigned(w)].read(off); },
+            [](void *p, sm8750spmi::Window w, uint32_t off, uint32_t v) { static_cast<Mmio *>(p)[unsigned(w)].write(off, v); },
             [](void *, unsigned us) { IODelay(us); }};
-        const auto arb = sm8750power::spmiArbiter(io);
+        const auto arb = sm8750spmi::spmiArbiter(io);
         for (unsigned i = 0; arb.v7 && i < sizeof(micboard::ldo_ppids) / sizeof(*micboard::ldo_ppids); ++i) {
             const unsigned rail = i / 2;
             if (valid & (1u << rail)) continue;
-            const auto apid = sm8750power::spmiFindApid(io, arb, micboard::ldo_ppids[i]).apid;
+            const auto apid = sm8750spmi::spmiFindApid(io, arb, micboard::ldo_ppids[i]).apid;
             uint8_t type, mv[2], enable, status;
             auto read = [&](uint8_t reg, uint8_t *dest, unsigned n) {
-                return sm8750power::spmiReadOnce(io, apid, reg, dest, n) == sm8750power::ReadResult::ok;
+                return sm8750spmi::spmiReadOnce(io, apid, reg, dest, n) == sm8750spmi::ReadResult::ok;
             };
             if (!read(4, &type, 1) || type != 4 || !read(0x40, mv, 2) ||
                 !read(0x46, &enable, 1) || !read(0x08, &status, 1)) continue;

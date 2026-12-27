@@ -13,7 +13,7 @@ Licences
   kernel/patches (XNU-derived)     APSL-2.0
   IONetworkingFamily headers       APSL-1.1
   Code from Linux and VoodooInput  GPL-2.0-only
-  Mesa and Turnip patches          MIT
+  Mesa patches                     MIT
   Boot picker bitmap font subset   OFL-1.1
   Bundled stock firmware           LicenseRef-OnePlus-C34-Stock and
                                    LicenseRef-LICENSE.qcom
@@ -33,11 +33,13 @@ Source only; build outputs must not be distributed
   PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h,
   BleContacts.h, BleReports.h),
   drivers/soc/audio/Aw88261.cpp and AwRegisters.h,
-  drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/Wcd9390.h
-  and qmp-sm8750-dp.tbl, drivers/soc/camera/SmartSens.h, SmartSensTables.h
+  drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/qmp-sm8750-dp.tbl,
+  DpSource.h and DpStreamMath.h, drivers/soc/camera/SmartSens.h, SmartSensTables.h
   and CameraTables.h, drivers/soc/thermal/Thermistor.h,
-  drivers/soc/power/ChargeCell.h and ChargeEnvelope.h,
-  drivers/soc/power/pump/PumpRegisters.h, PumpSession.h and UsbssSwitch.h,
+  drivers/soc/power/ChargeCell.h,
+  drivers/board/erhai/charge/ChargeEnvelope.h,
+  drivers/board/erhai/pump/PumpRegisters.h, PumpSession.h,
+  drivers/common/usbss/UsbssSwitch.h,
   drivers/soc/video/VideoGeometry.h and
   the backlight register table in drivers/board/erhai/backlight/vendor.
   The build outputs (BOOT.BIN, the kernel collection, the system volumes and
@@ -96,14 +98,10 @@ UniXNU contributors, revision 8542980, BSD-2-Clause-Patent
 UniXNU contributors, revision c1ecc5b74c9dc4ced13bcfbd81a2c3998025a5e5,
 BSD-2-Clause-Patent
   boot/adt/unixnu holds __init__.py, config.py, devicetree.py, profiles.py
-  and util.py of scripts/unixnu at that revision, unchanged; the Apple device
-  tree generator imports them. The revision is no longer on the upstream
-  main branch.
-  boot/patches/unixnu-chosen-children.patch extracts the /chosen child-node
-  serialization in scripts/unixnu/devicetree.py of UniXNU/UniXNU
-  8542980d02b4d2cc5c32ee3542de1760b2562aac and adapts its context to
-  c1ecc5b. The build applies it and adt-memory-banks.patch to temporary
-  copies of the modules.
+  and util.py of scripts/unixnu at that revision, with /chosen child-node
+  serialization (from UniXNU/UniXNU 8542980d02b4d2cc5c32ee3542de1760b2562aac)
+  and multi-bank DRAM handling applied directly to devicetree.py. The
+  revision is no longer on the upstream main branch.
 
 zenkernelsam/UniXNU_elden, revision 689e6e6e657423b869511c095f7f3ecf9be8a0eb,
 BSD-3-Clause per its SPDX tag
@@ -143,6 +141,10 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   lenzhang/UniXNU-xiaomipad8pro e6b679160c2bb81d7886ca931bb0d906323fd80b.
   The orderly reboot restart-reason policy adapts patches/k27/0080 from
   the same revision.
+  local/vm-preserve-transient-shared-cache-page-faults.patch adapts 绫猫's
+  change to patches/xnu-12377/native-4k-shared-region-slide.patch in
+  GuangYiDing/UniXNU at 67d811218f8a00908b60cd2ec7c14b3cbdbcc68e
+  (APSL-2.0, as changes to XNU).
   The DEVELOPMENT sanitizer/debug-tracking strip and 4 KiB macOS free-page
   reserve scaling follow UniXNU/UniXNU 4e9ef649 and 4a4dbb03 (APSL-2.0).
   local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c,
@@ -154,14 +156,18 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
-  and invokes its Linux XNU build tools, platform patches and fileset linker
-  in the external build directory. That revision has no top-level licence
-  file; its files are used in the external build directory and are not
-  redistributed. tools/build-support/Dockerfile, the compiler container
-  recipe (GPL-2.0-only, yzddMr6), is third_party/macos/kit/Dockerfile of
-  yzddMr6/GunyahVM a90a5b4c23aebd424a610b21885f22680b2b2695, unchanged.
-  The upstream trees and the container images built from them are external
-  inputs.
+  and invokes its Linux XNU build recipes and platform patches in the
+  external build directory. That revision has no top-level licence file; its
+  files are used in the external build directory and are not redistributed.
+  tools/build-support/Dockerfile (adapted from third_party/macos/kit/Dockerfile
+  of yzddMr6/GunyahVM a90a5b4c23aebd424a610b21885f22680b2b2695, GPL-2.0-only)
+  builds the self-contained Linux container image with LLVM 21, GCC 13,
+  liblzfse1, dtc, python3-cryptography, apple-libtapi 1600.0.11.8 (Apache-2.0
+  with LLVM exception), apple-libdispatch (Apache-2.0), cctools-port
+  1035.1.102-ld64-957.1 (APSL-2.0), markmentovai/bootstrap_cmds mig (APSL-2.0),
+  apple-codesign rcodesign 0.29.0 (MPL-2.0) and openstep_parser 2.0.3
+  (MIT/BSD-2-Clause). The upstream trees and the container image built from
+  them are external inputs.
 
   boot/darwin/DarwinBoot holds Entry.S, BootArgs.h, WindowSize.h and
   DarwinBoot.c of DarwinBootPkg/Driver at UniXNU/DarwinBoot
@@ -173,10 +179,7 @@ Native build inputs
   none24smu/UniXNU 42adb3b4a15b494cad71908c6a91b6347afebf37, unchanged
   (BSD-2-Clause-Patent, the repository licence; Copyright (c) 2026, UniXNU
   contributors). It extracts the headers XNU needs from the Kernel Debug
-  Kit. The builder's Linux toolchain setup installs
-  tools/build-support/openstep_parser-2.0.3-py3-none-any.whl, the PyPI
-  release of openstep_parser 2.0.3 by Ignacio Calderon, unchanged; its
-  metadata declares MIT and the LICENSE it carries is BSD-2-Clause.
+  Kit.
 
   UniXNU-xiaomipad8pro (Leo Zhang), 2438556c77c90c22c7b76e57eb8b40c44b35f1af:
   drivers/soc/usb holds package/PianoDwc3, package/PianoUsbHost/SmmuIdentity.h,
@@ -209,98 +212,28 @@ Native build inputs
   Copyright (c) 1998-2008, 2021 Apple Inc.; section 7 of that licence also
   permits use under APSL-2.0).
 
-  The Metal patch metal-render-state-dedup ports UniXNU/AdrenoMetal (MIT)
-  1ec39241a3648ed18024d6434dc8797c32e93d82.
+  The Metal driver's backend and shader compiler build Mesa (MIT)
+  410402205e4a54f6b596f30afbfa48903b2a574b from
+  https://gitlab.freedesktop.org/mesa/mesa (pins/mesa.lock.toml) with the
+  series in userland/metal/mesa (MIT, as the Mesa files). Three of its
+  patches take changes, each with an Origin: line naming its source: 0006
+  from lenzhang/UniXNU-xiaomipad8pro
+  2438556c77c90c22c7b76e57eb8b40c44b35f1af (Leo Zhang), 0007 and 0010 from
+  Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 (HuJK), and 0007
+  also from Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a12387c5
+  (Thxsry).
+  The shader compiler contains the bitcode reader of LLVM 21.1.8
+  (Apache-2.0 WITH LLVM-exception), built unchanged from the release
+  archives in pins/metal-compiler.lock.toml.
 
-  The host builds the Metal frontend and bridge using Droid-VM/NativeMetal
-  7e5c5210c5b17d9f41bf0063b7ec5f4cb71d42f5 and steelbrain/metal2vulkan
-  46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71 (pinned in
-  pins/metal2vulkan.lock.toml). The translator's patch series,
-  userland/metal/patches (MIT), begins with AdrenoMetal's translator from
-  that NativeMetal revision (bridge/patches/0063; NativeMetal contributors)
-  and the eight metal2vulkan patches of Droid-VM/macOS-DroidVM
-  854aac22da246ae8ddacf253e19ad9b04c37d2dd (patches/metal2vulkan-macos;
-  lateautumn233). userland/metal/NativeMetal holds the frontend and bridge
-  sources of that NativeMetal revision (MIT, NativeMetal contributors) and
-  userland/metal/macOS-DroidVM the plugin source
-  overlay/metal/NativeAdrenoMetalPlugin.mm of that macOS-DroidVM revision
-  (BSD-2-Clause-Patent), each at its upstream path and named in its
-  ORIGIN.toml; the Metal patches named here that changed them were
-  applied there and remain in the repository history. The Metal patches
-  metal-command-buffer-monitor-deadlock, metal-compositor-worker-scheduling
-  and metal-runtime-worker-start port UniXNU/AdrenoMetal (MIT)
-  545f65bf3395ad80407faffc13aec7bf98e458d9 and
-  bfb49d4e7230e03898a51dea0d51c2ba79e69645; metal-compositor-worker-adapt
-  fits them to the pinned metal2vulkan. The Metal patch
-  metal-purgeable-placement-arc ports UniXNU/AdrenoMetal (MIT)
-  b077ca6e4ea58119f12c3a5ace4075f52132b988. The Metal patch
-  metal-device-query-abi ports EnglandLobster's UniXNU/AdrenoMetal change
-  c50c839a17cfb0c6a003210a14772f7d54c27a14 (MIT). The native Turnip tree is
-  Mesa (MIT) 6faf5977d56fb4d7b859a6047590e30b2573f811 from
-  https://gitlab.freedesktop.org/mesa/mesa with the series in
-  userland/turnip/patches (MIT, as the Mesa files). The series imports the
-  Turnip darwin backend and its fixes from Droid-VM/UniXNU
-  527b8b7a31192df14b96d10a70c339845ed2cd12 (patches/mesa; bluseliu50, rpone,
-  HuJK), Droid-VM/macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
-  (patches/mesa-macos; lateautumn233) and lenzhang/UniXNU-xiaomipad8pro
-  2438556c77c90c22c7b76e57eb8b40c44b35f1af (tooling/metal/turnip-a830/mesa;
-  Leo Zhang), rebased onto that Mesa commit, followed by this project's own
-  patches, then four later darwin fixes from Droid-VM/UniXNU
-  8789b8d36e85a3fe543446b911ef338598319ebf (patches/mesa; HuJK), the
-  autotune attachment-key fix from Thxsry/unixnu-elden
-  07f558214c57ed651e75227e763ea5b6a12387c5 (turnip-r40; Thxsry), and the
-  timeline wait-many watcher and fence-watcher QoS from UniXNU/UniXNU
-  2fb08828e6dcc0d1a5ac95dae74bc5cea7f61a7e and
-  9051705b8d56da1faedb04f16baf6c4b7cfc8223 (patches/mesa; Jelly10086,
-  allenwdk), and capacity recovery, fence rollover preservation, transport
-  error handling, VA tree teardown and tu_cs_add_bo guards from
-  lenzhang/UniXNU-xiaomipad8pro 1bcbbfaa, e6b67916 and f51637c9
-  (tooling/metal/turnip-a830/mesa). Each patch names its origin, authors
-  and what the rebase changed.
-  The render-area tile culling patch 0053 uses the T1 design from
-  Thxsry/unixnu-elden f1609a8417ad34aabbedb9244040832be232663d
-  (turnip-r41-p4-tile-cull-load-store-pred; MIT; Thxsry) as a reference
-  for reusing Mesa's geometric visibility test.
-  Patch 0057 backports Mesa e9532f4a (Danylo Piliaiev; MIT), the A830
-  degenerate-primitive quirk.
-
-  Graphics linking uses the Apple Command Line Tools package locally with
-  Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the
-  builder's compat/xnu-linux/linux/appleclang-sources.json), using the
-  pinned builder's runtime recipe; the Darling release archive is pinned in
-  pins/kernel-build.lock.toml and its packages keep their copyright files.
+  Graphics and userland arm64e linking runs natively on Linux inside the
+  container using cctools-port ld64-957.1 and apple-libtapi 1600.0.11.8.
   Bundle sealing uses the apple-platform-rs/apple-codesign 0.29.0 release
   binary (2312b1e5bd77322c019613e0ca624e222c6c6e08, MPL-2.0; its COPYING
   lists the licences of the bundled crates).
   Desktop trust cache assembly inventories the final APFS files using
   image/macho_inventory.c and image/trust_gate.py.
-  The Metal patches metal-encode-thread-handshake, metal-compiler-arguments,
-  and metal-function-reflection (with AirSignature.h)
-  port frontend patches 0008-0011 of lenzhang/UniXNU-xiaomipad8pro
-  5ba8df86d8957842d5f6e7a26b22b492b1e2746e (tooling/metal/turnip-a830/frontend;
-  MIT, Copyright (c) 2026, Leo Zhang) to this frontend.
-  The Metal patch metal-oop-compiler-xpc (with OopCompilerHelpers.h)
-  ports frontend patch 0021 of lenzhang/UniXNU-xiaomipad8pro
-  223b22cc92e5acff648c715b906cb41df5c450a1 (tooling/metal/turnip-a830/frontend,
-  commits 5fb214a6 and 5c12fd4b; MIT, Copyright (c) 2026, Leo Zhang) so shader
-  compilation goes over com.apple.MTLCompilerService XPC out of process.
-  The Metal patch metal-app-compat (with AppCompatHelpers.h) ports
-  frontend patches 0013, 0016 and 0019 of lenzhang/UniXNU-xiaomipad8pro
-  223b22cc92e5acff648c715b906cb41df5c450a1 (tooling/metal/turnip-a830/frontend,
-  commits a3cd6e5a, f5c5de0f and 1175c1ee; MIT, Copyright (c) 2026, Leo Zhang)
-  for SPI device answers,
-  MTLTargetDeviceArchitecture and 0xCAFEBABE fat AIR slice loading.
-  The Metal patches metal-failed-cb-runtime and metal-failed-cb-frontend
-  (with CommandBufferContract.h) port drawable presentation completion gating
-  and failed command-buffer signal and callback completion from
-  lenzhang/UniXNU-xiaomipad8pro e6b67916 and 1bcbbfaa
-  (tooling/metal/turnip-a830; MIT, Copyright (c) 2026, Leo Zhang).
-  The Metal patch metal-device-startup updates
-  NativeAdrenoMetalPlugin.mm (with MetalCacheDir.h) to probe
-  com.apple.metal/<owner>/m2v at m2v/v1 depth, following
-  lenzhang/UniXNU-xiaomipad8pro 8095f0469ac073656d3fe86055a37d5a7a3373e3.
-  The Metal bundle metadata follows the pinned macOS-DroidVM
-  scripts/build-metal-plugin.sh. Model-wide stock GPU firmware is bundled under firmware/vendor/erhai.
+  Model-wide stock GPU firmware is bundled under firmware/vendor/erhai.
 
 Native storage, input and thermal adaptations
   UniXNU-xiaomipad8pro (Leo Zhang), 2438556c77c90c22c7b76e57eb8b40c44b35f1af,
@@ -317,15 +250,16 @@ Native storage, input and thermal adaptations
   db63836a (BSD-2-Clause-Patent).
   GPU input tables follow this revision's generator; stock firmware is bundled.
   UniXNU-xiaomipad8pro (Leo Zhang), ba3f4c833e93e47a319d8a6668f6b2baf06d4311,
-  BSD-2-Clause-Patent: drivers/board/erhai/touch/TouchScreenHid.h,
-  TouchNative.h and TouchInject.h adapt package/PianoTouch/{TouchScreenHid.h,
-  TouchNative.h,TouchInject.h} to the Erhai panel geometry from
-  boards/erhai/board.toml, ErhaiTouchScreenHID and direct landscape contact
-  coordinates; drivers/board/erhai/touch/Nt36536.cpp and ErhaiTouch.json adapt
-  the native touch screen IOHIDDevice publication, displayUUID forwarding,
-  read-only machdep.erhai_touch_native status and dev-only
-  machdep.erhai_touch_inject playback from
-  package/PianoTouch/PianoTouch.cpp and tooling/k27/kext/PianoTouch.json.
+  BSD-2-Clause-Patent: drivers/common/touch/TouchScreenHid.h and
+  TouchNative.h and drivers/board/erhai/touch/TouchInject.h adapt
+  package/PianoTouch/{TouchScreenHid.h,TouchNative.h,TouchInject.h} to panel
+  geometry from board.toml and contact coordinates in the panel's own axes;
+  drivers/common/touch/TouchScreen.cpp and TouchScreen.h adapt the native
+  touch screen IOHIDDevice publication and displayUUID forwarding, and
+  drivers/board/erhai/touch/Nt36536.cpp and ErhaiTouch.json the read-only
+  machdep.erhai_touch_native status and dev-only machdep.erhai_touch_inject
+  playback, of package/PianoTouch/PianoTouch.cpp and
+  tooling/k27/kext/PianoTouch.json.
   drivers/board/erhai/touch/tests/native-touch.cpp adapts the HID descriptor,
   router and injection host tests of package/PianoTouch/tests/touch_native_host.cpp.
   xuqian-git/UniXNU-erhai (qian), c18858bb442308cd6ed5dcf8539fb82e8ecb8fb1,
@@ -373,7 +307,7 @@ UEFI firmware build inputs
   Resources/Configs/erhai.toml. Its files carry
   Project Mu BSD-2-Clause-Patent headers where they have one; the
   repository has no separate licence file and states that its components
-  keep their original licences. drivers/board/erhai/touch/Nt36536.cpp also
+  keep their original licences. drivers/board/erhai/touch/Nt36536Protocol.h
   follows the XN242 cascade SRAM layout at that revision.
 
 Project-SunUEFI (slwyts), e195e1c7f11a2beb89648abf5c74b72d9071a66d,
@@ -384,16 +318,25 @@ BSD-2-Clause-Patent
   supplies the Erhai DMA mapping, read-only ESP window and Darwin bundle handoff.
 
 Ubuntu kernel
-  The RAM installer runs the Linux kernel and device tree of
-  ubuntu-pad2pro-v1.0.1-setup-boot.img, a release asset of
+  The installation environment runs the Linux kernel, device tree and
+  firmware of ubuntu-pad2pro-v1.0.2-setup-boot.img, a release asset of
   yzddmr6/onepluspad-2pro-mainline built from yzddmr6/linux-sm8750
-  923afcd8b90b809a1a2925408b03434fe92df3ce (GPL-2.0-only), and the macOS
-  boot images use that device tree as their bootloader device tree. The
-  build downloads the image from the URL and hash in
-  pins/kernel-build.lock.toml and does not modify the kernel; the macOS boot
+  e87020348141086978e542fcd9661fbf4359e82a (tag erhai-v1.0.2,
+  GPL-2.0-only), and the macOS boot images use that device tree as their
+  bootloader device tree. The build downloads the image from the URL and
+  hash in pins/kernel-build.lock.toml ([linux_boot]) and does not modify
+  the kernel or the firmware. The environment's kernel modules (socinfo
+  and linux-apfs-rw) are built from the source of that same
+  commit; the macOS boot
   images name the device tree's splash framebuffer reservation
   splash_region. Multi-boot entries are launched by UniXNU.efi from
   linux_rootfs without rewriting boot_a.
+
+ErhaiStatus
+  The menu bar app is a release of yzddmr6/ErhaiStatus
+  (BSD-2-Clause-Patent). The build downloads it from the URL and hash in
+  pins/erhaistatus.lock.toml and re-signs the app to add the Accessibility
+  entitlement; the app is otherwise unchanged.
 
 WCN7860 Wi-Fi and macOS network services
   lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent:
@@ -427,6 +370,9 @@ OnePlus stock firmware and configuration
   the same way in pins/sensors.lock.toml; the installer combines them with
   each tablet's own persist registry into its sensor pack. Original vendor
   terms apply to the stock files.
+  drivers/soc/display/Sm8750Dpu/DpuScaleLut.h holds the scaler coefficient
+  table sep1DLUTs of vendor.img /lib64/libqseed3.so from the same update,
+  recorded in pins/stock-license-status.lock.toml.
   No separate license text was identified for members labeled
   LicenseRef-OnePlus-C34-Stock. The byte-identical linux-firmware GMU image
   is also distributed under LICENSE.qcom, accompanied by NOTICE.qcom.
@@ -476,7 +422,8 @@ Linux SM8750, revision 658c139dd9f3f51acd019545febb65f7a7956be2, GPL-2.0-only
   amplifier power sequencing of sound/soc/codecs/aw88261.c to the board's
   stock ACF profiles.
   Original codec authors: Jimmy Zhang and Weidong Wang (Awinic).
-  drivers/soc/power/ChargeCell.h and ChargeEnvelope.h adapt
+  drivers/soc/power/ChargeCell.h and
+  drivers/board/erhai/charge/ChargeEnvelope.h adapt
   drivers/power/supply/erhai_buck.h, erhai_cell_envelope.h and
   erhai_charge_curve.h at revision
   923afcd8b90b809a1a2925408b03434fe92df3ce (yzddmr6): the cell supervision
@@ -484,7 +431,7 @@ Linux SM8750, revision 658c139dd9f3f51acd019545febb65f7a7956be2, GPL-2.0-only
   ChargeEnvelope.h also takes the SUPERVOOC low-current full table of
   erhai_svooc_lcf.h and the battery curve sent to the adapter from
   sc8547a.c at that revision.
-  drivers/soc/power/pump/PumpSession.h adapts the SUPERVOOC session of
+  drivers/board/erhai/pump/PumpSession.h adapts the SUPERVOOC session of
   drivers/power/supply/sc8547a.c at that revision (Copyright (C) 2020-2023
   Oplus; ported to Linux from oplus_sc8547a.c and oplus_ap_voocphy.c in
   OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
@@ -502,10 +449,11 @@ Linux SM8750, revision 658c139dd9f3f51acd019545febb65f7a7956be2, GPL-2.0-only
   OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
   cc463675855afb8702a263f415330a240f5cd919 (Copyright (C) 2018-2024 Oplus,
   GPL-2.0-only).
-  drivers/soc/power/pump/PumpRegisters.h takes the SC8547A registers, device
-  id and ADC scales from drivers/power/supply/sc8547a.c (Oplus) and the
-  D+/D- switch registers from drivers/usb/typec/mux/wcd939x-usbss.c
-  (Qualcomm Innovation Center, Inc.; Linaro Ltd.) at the same revision; the
+  drivers/board/erhai/pump/PumpRegisters.h takes the SC8547A registers, device
+  id and ADC scales from drivers/power/supply/sc8547a.c (Oplus) and
+  drivers/common/usbss/UsbssSwitch.h the switch registers and sequence from
+  drivers/usb/typec/mux/wcd939x-usbss.c (Qualcomm Innovation Center, Inc.;
+  Linaro Ltd.) at the same revision; the
   die temperature register and the ADC high-byte masks follow
   vendor/oplus/kernel/charger/v2/voocphy/phy/oplus_sc8547.h in OnePlusOSS
   android_kernel_modules_and_devicetree_oneplus_sm8750
@@ -610,12 +558,12 @@ Erhai built-in microphone
   and input frontend come from drivers/soc/audio/PianoAudio.
 
 Erhai physical buttons (PianoInput)
-  drivers/board/erhai/input adapts Leo Zhang's PianoInput (package/PianoInput,
+  drivers/soc/input adapts Leo Zhang's PianoInput (package/PianoInput,
   BSD-2-Clause-Patent) at the pinned native driver revision to read the board's
   PON (KPDPWR/RESIN) and PM8550 GPIO6 button mapping from boards/erhai/board.toml.
-  drivers/board/erhai/input holds package/PianoInput and
+  drivers/soc/input holds package/PianoInput and
   package/common/PianoIrq.h unchanged without the package/ prefix
-  (drivers/board/erhai/input/ORIGIN.toml); the three package/include headers
+  (drivers/soc/input/ORIGIN.toml); the three package/include headers
   it uses are those of drivers/soc/power, the same files.
 
 Native DPU and display interface
@@ -667,7 +615,7 @@ USB host controller and Type-C observations
   matching rules of the later revision
   8fa8179666fd38049727f390d1f693808b3cbe77. See the
   original PianoUsbHost/UPSTREAM and PianoXhciHost/UPSTREAM for credits.
-  The power provider uses PortEvents, the PAN codec and UsbcObservation from
+  The power provider uses the PAN codec and UsbcObservation from
   the existing audio/power source at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
 
 SM8750 Iris video decoding
@@ -717,11 +665,19 @@ Native peripheral and display integration:
 - https://github.com/yzddmr6/linux-sm8750,
   658c139dd9f3f51acd019545febb65f7a7956be2 and
   91cf63eb6f80c6dec942f7bdc95cb6b031677387, GPL-2.0-only:
-  drivers/soc/dp/Wcd9390.h and qmp-sm8750-dp.tbl (from
+  drivers/soc/dp/qmp-sm8750-dp.tbl (from
   drivers/phy/qualcomm/phy-qcom-qmp-combo.c, phy-qcom-qmp-dp-phy.h,
   phy-qcom-qmp-dp-phy-v6.h, phy-qcom-qmp-qserdes-com-v6.h,
   phy-qcom-qmp-qserdes-txrx-v6.h and phy-qcom-qmp-qserdes-txrx-v8.h, and the
   DisplayPort nodes of sm8750-erhai.dts and sm8750.dtsi);
+  drivers/soc/dp/DpSource.h and DpStreamMath.h (from
+  drivers/gpu/drm/msm/dp/dp_ctrl.c, dp_aux.c and dp_panel.c, copyright
+  2012-2020 The Linux Foundation, drivers/phy/qualcomm/phy-qcom-qmp-combo.c,
+  include/drm/drm_fixed.h, copyright 2009 Red Hat Inc., MIT, and
+  lib/math/rational.c, copyright 2009 emlix GmbH and 2019 Trent Piepho, at
+  e87020348141086978e542fcd9661fbf4359e82a; DpSource.h's first form is
+  hvp4cjj6yj's DpBridge, https://github.com/yzddmr6/onepluspad-2pro-macos
+  pull request 533);
   drivers/soc/camera/SmartSens.h and SmartSensTables.h,
   adapted sc1300cs.c/sc820cs.c register sequences with the original
   MediaTek gain encoding attribution retained in the source files. The gain
@@ -790,7 +746,7 @@ Board device tree
   (BSD-3-Clause). LICENSES/BSD-3-Clause.txt provides the license terms;
   copyright and attribution remain with each source file and its origin.
 
-Standalone host installer and RAM environment
+Installer and installation environment
   Origin: https://github.com/yzddmr6/onepluspad-2pro-mainline,
   0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, by yzddmr6.
   tools/installer/layout.py adapts tools/prepare-dualboot.py; the host transaction
@@ -798,15 +754,34 @@ Standalone host installer and RAM environment
   adapts initramfs/init and initramfs/usb-acm. These adaptations are GPL-2.0-only;
   the standalone transport, sparse encoder and packaging helpers are original
   BSD-2-Clause-Patent code.
-  The generated RAM image includes unmodified Ubuntu arm64 BusyBox, GPT fdisk
-  and their runtime libraries, downloaded from the URLs and hashes in
-  pins/installer.lock.toml.
+  The generated installation environment includes unmodified Ubuntu arm64
+  packages (BusyBox, GPT fdisk, e2fsprogs, dosfstools, util-linux,
+  GNU tar, wpa_supplicant, CA certificates, Python 3.12,
+  python3-cryptography, liblzfse and their runtime libraries), downloaded
+  from the URLs and hashes in pins/installer.lock.toml.
   It preserves each distribution package's copyright/license notices under
   usr/share/doc. Binaries are generated build outputs, not source-tree files.
-  It also carries boot/installer/socinfo.ko (GPL-2.0-only), the unmodified
-  socinfo module of the erhai-kernel 1.0.1 package built from
-  yzddmr6/linux-sm8750 923afcd8b90b809a1a2925408b03434fe92df3ce and pinned
-  in pins/installer.lock.toml, to read the SoC identity for the sensor pack.
+  Its kernel module socinfo (GPL-2.0-only) is built unmodified
+  from yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a; socinfo
+  reads the SoC identity for the sensor pack. Its apfs.ko is
+  linux-apfs/linux-apfs-rw 03187127cd2e62cf78321cdb942eb3a7b17981f9
+  (GPL-2.0-only) with the patches in image/patches and
+  boot/installer/patches/linux-apfs-rw-linux-7.4.patch, which adapts it to
+  the 7.4 kernel; its b_folio change follows upstream linux-apfs-rw ddaa3d8.
+  It also carries static mkapfs and apfsck from the pinned apfsprogs (see
+  Disk image tools).
+  The touch interface boot/installer/ui (original, BSD-2-Clause-Patent) is
+  linked with, and the environment carries, inputs pinned in
+  pins/installer-ui.lock.toml and downloaded at build time, unmodified:
+  LVGL 9.6.1 (lvgl/lvgl a57f5f6880774798fed780267f0c7f7ed28e4973, release
+  asset lvgl-v9.6.1-lite.zip; MIT, LVGL LLC), including its fbdev and evdev
+  drivers and tiny_ttf (stb_truetype); cJSON.c and cJSON.h of
+  DaveGamble/cJSON c859b25da02955fef659d658b8f324b5cde87be3 (MIT, Dave
+  Gamble and cJSON contributors); and Noto Sans CJK SC Regular of
+  notofonts/noto-cjk 523d033d6cb47f4a80c58a35753646f5c3608a78
+  (Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf; OFL-1.1, Adobe and
+  Google). Their licence texts are under usr/share/doc/erhai-installer-ui in
+  the environment.
   tools/installer/sensors.py (GPL-2.0-only) takes the hw_platform and
   platform_subtype names and the soc0 attribute formats from Qualcomm's Android
   socinfo driver (The Linux Foundation, Linaro Ltd., Qualcomm Innovation
@@ -853,8 +828,8 @@ Boot picker bitmap font subset (OFL-1.1)
 Apple inputs (never included)
   The build reads Apple files that each user obtains from Apple under
   Apple's terms: members of the macOS restore images in
-  pins/apple.lock.toml, the Kernel Debug Kit 26.5.2, the Command Line Tools
-  package and the iPhoneOS 26.5 and MacOSX 26.1 SDKs from Xcode
+  pins/apple.lock.toml, and for full source builds the Kernel Debug Kit
+  26.5.2 and the iPhoneOS 26.5 and MacOSX 26.1 SDKs from Xcode
   (pins/kernel-build.lock.toml). They stay in the external cache and build
   directories. Only their names, download locations and digests are
   recorded in this repository.

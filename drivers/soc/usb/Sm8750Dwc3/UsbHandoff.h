@@ -30,6 +30,16 @@ enum HandoffState : uint32_t {
   kHoFailed = 4,     // a takeover failed: idle; not permission for a host to borrow
   kHoReleasing = 7,  // the USB thread took a release: released or unsafe next
 };
+// SPI 133 takes one handler a boot (ArmCpu has no detach): Sm8750Dwc3's. While the controller is released,
+//     callPlatformFunction("sm8750-usb-line", false, (CoreLine *)borrower, nullptr, nullptr, nullptr)
+// sends the line's entries to the borrower, which enables and disables it at the GIC; the reclaim takes it back, disabled.
+// kIOReturnNotReady outside a loan.
+constexpr const char *kLineFunction = "sm8750-usb-line";
+struct CoreLine {
+  void (*handler)(void *);
+  void *context;
+};
+
 inline const char *handoffStateName(uint32_t s)
 {
   switch (s) {

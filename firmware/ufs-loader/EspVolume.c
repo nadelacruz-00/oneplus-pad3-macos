@@ -13,6 +13,7 @@
 #include <Protocol/PartitionInfo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include "BoardPartition.h"
+#include "boot_guard.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 
@@ -36,7 +37,9 @@ typedef struct {
     UFS_WINDOW_PATH Path;
 } UFS_WINDOW;
 
-static UFS_WINDOW mWindows[2] = {
+// The ESP, the Linux rootfs and macos_nvram. Only macos_nvram, which holds the boot guard counters, is writable.
+#define NVRAM_WINDOW (&mWindows[2])
+static UFS_WINDOW mWindows[3] = {
     {
         .Path = {
             { { HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { sizeof(VENDOR_DEVICE_PATH), 0 } },
@@ -50,14 +53,24 @@ static UFS_WINDOW mWindows[2] = {
               { 0x1cd99ec5, 0xdaa0, 0x4467, { 0xa6, 0x87, 0xb0, 0x05, 0xf4, 0xe4, 0xa3, 0x31 } } },
             { END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { sizeof(EFI_DEVICE_PATH_PROTOCOL), 0 } }
         }
+    },
+    {
+        .Path = {
+            { { HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { sizeof(VENDOR_DEVICE_PATH), 0 } },
+              { 0x1cd99ec6, 0xdaa0, 0x4467, { 0xa6, 0x87, 0xb0, 0x05, 0xf4, 0xe4, 0xa3, 0x31 } } },
+            { END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { sizeof(EFI_DEVICE_PATH_PROTOCOL), 0 } }
+        }
     }
 };
 
-static EFI_STATUS EFIAPI ReadBlocks(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba, UINTN Bytes, VOID *Buffer)
+static EFI_STATUS Transfer(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba, UINTN Bytes, VOID *Buffer, BOOLEAN Write)
 {
-    UFS_WINDOW *win = (This == &mWindows[0].Block) ? &mWindows[0] :
-                      (This == &mWindows[1].Block) ? &mWindows[1] : NULL;
+    UFS_WINDOW *win = NULL;
+    for (UINTN i = 0; i < ARRAY_SIZE(mWindows); ++i) {
+        if (This == &mWindows[i].Block) win = &mWindows[i];
+    }
     if (!win || !Buffer) return EFI_INVALID_PARAMETER;
+    if (Write && win != NVRAM_WINDOW) return EFI_WRITE_PROTECTED;
     if (!win->Media.MediaPresent) return EFI_NO_MEDIA;
     if (MediaId != win->Media.MediaId) return EFI_MEDIA_CHANGED;
     if (Bytes % win->Media.BlockSize) return EFI_BAD_BUFFER_SIZE;
@@ -67,7 +80,8 @@ static EFI_STATUS EFIAPI ReadBlocks(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
     UINT8 *next = Buffer;
     while (blocks) {
         UINT16 count = (UINT16)MIN(blocks, UFS_DATA_BYTES / win->Media.BlockSize);
-        EFI_STATUS status = UfsRead((UINT32)(win->First + Lba), count, next);
+        EFI_STATUS status = Write ? UfsWrite((UINT32)(win->First + Lba), count, next) :
+                                    UfsRead((UINT32)(win->First + Lba), count, next);
         if (EFI_ERROR(status)) return status;
         blocks -= count;
         Lba += count;
@@ -75,9 +89,14 @@ static EFI_STATUS EFIAPI ReadBlocks(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
     }
     return EFI_SUCCESS;
 }
+static EFI_STATUS EFIAPI ReadBlocks(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba, UINTN Bytes, VOID *Buffer)
+{
+    return Transfer(This, MediaId, Lba, Bytes, Buffer, FALSE);
+}
+// Every write is forced unit access, so Flush has nothing to do.
 static EFI_STATUS EFIAPI WriteBlocks(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba, UINTN Bytes, VOID *Buffer)
 {
-    return EFI_WRITE_PROTECTED;
+    return Transfer(This, MediaId, Lba, Bytes, Buffer, TRUE);
 }
 static EFI_STATUS EFIAPI Flush(EFI_BLOCK_IO_PROTOCOL *This) { return EFI_SUCCESS; }
 static EFI_STATUS EFIAPI Reset(EFI_BLOCK_IO_PROTOCOL *This, BOOLEAN Extended) { return EFI_SUCCESS; }
@@ -94,10 +113,16 @@ static VOID RecordMatch(UFS_WINDOW *Win, CONST EFI_PARTITION_ENTRY *Part)
     CopyMem(&Win->Partition.Info.Gpt, Part, sizeof(Win->Partition.Info.Gpt));
 }
 
+static BOOLEAN NameIs(CONST CHAR16 *Name, CONST CHAR8 *Wanted)
+{
+    UINTN i = 0;
+    while (Wanted[i] && i < 36 && Name[i] == (CHAR16)Wanted[i]) ++i;
+    return !Wanted[i] && (i == 36 || !Name[i]);
+}
+
 static EFI_STATUS FindPartitions(UINT64 Last, UINT32 BlockBytes)
 {
-    mWindows[0].Found = mWindows[0].Invalid = FALSE;
-    mWindows[1].Found = mWindows[1].Invalid = FALSE;
+    for (UINTN i = 0; i < ARRAY_SIZE(mWindows); ++i) mWindows[i].Found = mWindows[i].Invalid = FALSE;
     UINT8 *sector = AllocatePool(BlockBytes);
     if (!sector) return EFI_OUT_OF_RESOURCES;
     UFS_GPT_HEADER header;
@@ -117,8 +142,10 @@ static EFI_STATUS FindPartitions(UINT64 Last, UINT32 BlockBytes)
         STATIC CONST EFI_GUID LinuxDataType = {
             0x0fc63daf, 0x8483, 0x4772, { 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 }
         };
+        STATIC CONST UINT8 NvramType[16] = BOOT_GUARD_PART_TYPE_GPT;
         STATIC CONST CHAR16 wantedEsp[] = UFS_ESP_NAME;
         STATIC CONST CHAR16 wantedLinux[] = UFS_LINUX_ROOTFS_NAME;
+        STATIC CONST CHAR8 wantedNvram[] = BOOT_GUARD_PART_NAME;
         for (UINTN i = 0; i < header.Entries; ++i) {
             EFI_PARTITION_ENTRY *part = (VOID *)(entries + i * header.EntryBytes);
             if (CompareGuid(&part->PartitionTypeGUID, &EspType) &&
@@ -129,6 +156,9 @@ static EFI_STATUS FindPartitions(UINT64 Last, UINT32 BlockBytes)
                        sizeof(wantedLinux) <= sizeof(part->PartitionName) &&
                        !CompareMem(part->PartitionName, wantedLinux, sizeof(wantedLinux))) {
                 RecordMatch(&mWindows[1], part);
+            } else if (!CompareMem(&part->PartitionTypeGUID, NvramType, sizeof(NvramType)) &&
+                       NameIs(part->PartitionName, wantedNvram)) {
+                RecordMatch(NVRAM_WINDOW, part);
             }
         }
         if (mWindows[0].Invalid) {
@@ -146,7 +176,7 @@ static EFI_STATUS PublishWindow(UFS_WINDOW *Win, UINT32 MediaId, UINT8 IsSystem,
     Win->Media.MediaId = MediaId;
     Win->Media.MediaPresent = TRUE;
     Win->Media.LogicalPartition = TRUE;
-    Win->Media.ReadOnly = TRUE;
+    Win->Media.ReadOnly = Win != NVRAM_WINDOW;
     Win->Media.BlockSize = BlockBytes;
     Win->Media.LastBlock = Win->Last - Win->First;
     Win->Block = (EFI_BLOCK_IO_PROTOCOL){EFI_BLOCK_IO_PROTOCOL_REVISION, &Win->Media, Reset, ReadBlocks, WriteBlocks, Flush};
@@ -181,6 +211,12 @@ EFI_STATUS UfsOpenEsp(struct mailbox *box, ESP_VOLUME *volume)
             checkpoint(box, "Linux rootfs window\n");
         }
     }
+    if (NVRAM_WINDOW->Found && !NVRAM_WINDOW->Invalid) {
+        NVRAM_WINDOW->Handle = NULL;
+        if (!EFI_ERROR(PublishWindow(NVRAM_WINDOW, 3, 0, volume->BlockBytes, &NVRAM_WINDOW->Handle))) {
+            checkpoint(box, "NVRAM window\n");
+        }
+    }
     gBS->ConnectController(volume->Handle, NULL, NULL, TRUE);
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs;
     volume->FsStatus = gBS->HandleProtocol(volume->Handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&fs);
@@ -197,9 +233,8 @@ EFI_STATUS UfsCloseEsp(struct mailbox *box, ESP_VOLUME *volume)
         status = volume->Root->Close(volume->Root);
         checkpoint(box, "ESP root closed\n");
     }
-    // Read-only volumes remain bound until ExitBootServices. Stop only the hardware we own.
-    mWindows[0].Media.MediaPresent = FALSE;
-    mWindows[1].Media.MediaPresent = FALSE;
+    // The volumes remain bound until ExitBootServices. Stop only the hardware we own.
+    for (UINTN i = 0; i < ARRAY_SIZE(mWindows); ++i) mWindows[i].Media.MediaPresent = FALSE;
     EFI_STATUS stopped = UfsStop(box);
     return EFI_ERROR(status) ? status : stopped;
 }

@@ -42,6 +42,7 @@ IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
   return kIOReturnSuccess;
 }
 
+#include "../../../../boot/guard/boot_guard.h"
 #include "RootLayout.h"
 
 uint32_t crc32 (const uint8_t *data, size_t bytes)
@@ -74,6 +75,7 @@ void putGuid (uint8_t *at, const char *text)
 constexpr const char *kApfs = "7C3457EF-0000-11AA-AA11-00306543ECAC";
 constexpr const char *kLinux = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 constexpr const char *kEsp = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+constexpr const char *kNvram = BOOT_GUARD_PART_TYPE;
 constexpr const char *kUnused = "00000000-0000-0000-0000-000000000000";
 
 struct Part { const char *type; uint64_t first, last; const char *name; };
@@ -87,7 +89,7 @@ struct Gpt {
                              {kLinux, 56047616, 71776255, "linux_rootfs"},
                              {kLinux, 71776256, 97990655, "linux_data"},
                              {kEsp, 97990656, 98252799, "macos_esp"},
-                             {kApfs, 98252800, 98254847, "macos_nvram"},
+                             {kNvram, 98252800, 98254847, "macos_nvram"},
                              {kApfs, 98254848, 124196858, "macos"}};
   size_t lastSlot = 0;  // when set, the last partition's entry index
   bool breakHeaderCrc = false, breakEntriesCrc = false;
@@ -150,6 +152,7 @@ void testTabletLayout ()
   assert (found.ok);
   assert (gLogLines - lines == gpt.parts.size ());  // one console line per used entry
   assert (found.layout.macos.first == 98254848 && found.layout.macos.last == 124196858);
+  assert (found.layout.nvram.first == 98252800 && found.layout.nvram.last == 98254847);
   assert (gRootDiagnostic.first == 98254848 && gRootDiagnostic.last == 124196858);
   // The persistent store compares these GPT facts before and after it writes.
   assert (found.layout.gptEntriesLba == 2 && found.layout.gptEntryCount == 128);
@@ -164,6 +167,25 @@ void testTabletLayout ()
   gpt.parts = {{kLinux, 6, 3617585, "android"}, {kApfs, 66269184, 124196858, "macos"}};
   found = find (gpt);
   assert (found.ok && found.layout.macos.first == 66269184 && found.layout.macos.last == 124196858);
+  assert (!found.layout.nvram.first);
+}
+
+void testNvram ()
+{
+  // The boot guard partition is optional and must be unique by type and name; the system disk is found either way.
+  Gpt gpt;
+  gpt.parts[5].type = kApfs;
+  Found found = find (gpt);
+  assert (found.ok && !found.layout.nvram.first);
+  gpt = {};
+  gpt.parts[5].name = "macos_nvram2";
+  found = find (gpt);
+  assert (found.ok && !found.layout.nvram.first);
+  gpt = {};
+  gpt.parts[5].last = 98253823;
+  gpt.parts.insert (gpt.parts.begin () + 6, {kNvram, 98253824, 98254847, "macos_nvram"});
+  found = find (gpt);
+  assert (found.ok && !found.layout.nvram.first && found.layout.macos.first == 98254848);
 }
 
 void testNoSystemDisk ()
@@ -311,6 +333,7 @@ int main ()
   testNoSystemDisk ();
   testEntryCount ();
   testDuplicate ();
+  testNvram ();
   testPartitionChecks ();
   testHeaderChecks ();
   testReadFailures ();

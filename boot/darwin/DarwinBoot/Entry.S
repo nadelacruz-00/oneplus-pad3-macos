@@ -5,24 +5,9 @@ ASM_FUNC(DarwinCurrentEl)
   mrs x0, CurrentEL
   ret
 
-// x0=boot_args PA, x1=entry PA, x2=owned PA, x3=owned size, x4=frame buffer
-// PA (0 for none), x5=its size in bytes. EL1 only.
+// x0=boot_args PA, x1=entry PA, x2=owned PA, x3=owned size. EL1 only.
 ASM_FUNC(DarwinEnter)
   msr daifset, #15
-  // Paint the top 1/16 of the framebuffer green (BGRA 0xFF00FF00)
-  // before cache maintenance, MMU shutdown and the branch to the kernel.
-  cbz x4, 2f
-  lsr x9, x5, #4
-  bic x9, x9, #7
-  mov w10, #0xFF00
-  movk w10, #0xFF00, lsl #16
-  mov x11, x4
-3:
-  stp w10, w10, [x11], #8
-  subs x9, x9, #8
-  b.hi 3b
-  dsb sy
-2:
   add x5, x2, x3
   mrs x6, ctr_el0
   ubfx x6, x6, #16, #4

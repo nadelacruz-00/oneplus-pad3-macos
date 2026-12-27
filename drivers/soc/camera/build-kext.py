@@ -29,7 +29,7 @@ def build(recipe, package, glue, generated, output):
                 if not value.startswith('-W'): command += [arg,value]
             elif arg not in ('-MD','-MMD','-MP','-g') and not arg.startswith('-W'): command.append(arg)
         for include in (source, generated, source.parents[1]/'common/include', package/'Sm8750Power',
-                        source.parents[1]/'common/rpmh', source.parents[1]/'common/smmu', source.parents[1]/'common/log'):
+                        source.parents[1]/'common/rpmh', source.parents[1]/'common/smmu', source.parents[1]/'common/irq', source.parents[1]/'common/log'):
             command += ['-I',str(include)]
         command += ['-DSM8750_KEXT_NAME="Camera"','-UTARGET_OS_OSX','-DTARGET_OS_OSX=1',
                     '-Wno-c99-designator','-Wno-reorder-init-list','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-missing-designated-field-initializers',

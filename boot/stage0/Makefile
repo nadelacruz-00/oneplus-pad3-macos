@@ -26,7 +26,7 @@ endif
 CFLAGS := $(TARGET_FLAGS) -O2 -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-pic -fno-pie -fno-jump-tables \
 	-fno-zero-initialized-in-bss -mgeneral-regs-only -mstrict-align -mcmodel=tiny \
-	-Wall -Wextra -Werror
+	-Wall -Wextra -Werror $(BOARD_FLAGS)
 
 all: $(OUT)/stage0.bin
 

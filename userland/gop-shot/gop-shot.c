@@ -11,6 +11,8 @@
 
 #include "Pixels.h"
 
+int gop_shot_decompress(const GopShotHeader *raw, size_t bytes, GopShotHeader **plain, size_t *plain_bytes);
+
 static CFDataRef encode_png(const uint8_t *pixels, uint32_t width, uint32_t height)
 {
     const size_t row_bytes = (size_t)width * 4u;
@@ -84,8 +86,16 @@ static int read_frame(GopShotHeader **out_frame, GopShotLayout override_layout, 
         *alloc_failed = true;
         return ENOMEM;
     }
-    const int error = sysctlbyname(GOP_SHOT_SYSCTL, frame, &size, NULL, 0) != 0 ? errno :
-        gop_shot_decode_reply(frame, size, override_layout, layout);
+    memset(frame, 0, size);   // its pages now, not while the kernel holds the frame on the panel for the copy
+    int error = sysctlbyname(GOP_SHOT_SYSCTL, frame, &size, NULL, 0) != 0 ? errno : 0;
+    if (!error && size > sizeof *frame && frame->format == GOP_SHOT_UBWC) {
+        GopShotHeader *plain = NULL;
+        error = gop_shot_decompress(frame, size, &plain, &size);
+        free(frame);
+        frame = plain;
+    }
+    if (!error)
+        error = gop_shot_decode_reply(frame, size, override_layout, layout);
     if (error)
         free(frame);
     else
@@ -146,7 +156,7 @@ int main(int argc, char **argv)
     }
     const int flipped = (flags & GOP_SHOT_FLAG_FLIPPED) != 0;
     if (flipped)
-        fputs("gop-shot: scanout flipped during copy (frame may mix adjacent frames)\n", stderr);
+        fputs("gop-shot: the boot framebuffer was drawn into during the copy (may mix two frames)\n", stderr);
     fprintf(to_stdout ? stderr : stdout, "source=%s size=%ux%u format=%c%c%c%c layout=%s flipped=%d\n",
             source == GOP_SHOT_FLIP ? "flip" : "boot", width, height, (uint8_t)(format >> 24),
             (uint8_t)(format >> 16), (uint8_t)(format >> 8), (uint8_t)format,

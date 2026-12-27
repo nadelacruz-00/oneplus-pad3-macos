@@ -3,12 +3,16 @@
 // Clock, bus and power sequencing; SmartSens owns sensor rails and reset.
 #pragma once
 #include <stdint.h>
-#include "BitI2c.h"
+#include "Sm8750BitI2c.h"
 #include "CameraHw.h"
 #include "CameraSurvey.h"
 #include "CciMaster.h"
+#include "LensMotor.h"
 
 namespace sm8750camera {
+using sm8750i2c::BitI2c;
+using sm8750i2c::I2c;
+using sm8750i2c::LineIo;
 
 struct VrmCmd {
   uint32_t reg, value;
@@ -35,7 +39,7 @@ struct PowerOptions {
 
 enum : int {
   kStepGcc = 201, kStepResurvey = 202, kStepRefusals = 203, kStepBus = 205, kStepPins = 210, kStepRailFirst = 211, kStepAvdd = 212,
-  kStepRails = 213, kStepMclk = 214, kStepReset = 215, kStepId = 230, kStepDown = 240,
+  kStepRails = 213, kStepMclk = 214, kStepController = 215, kStepReset = 216, kStepId = 230, kStepDown = 240,
 };
 
 enum class Failure : uint8_t {
@@ -139,6 +143,7 @@ class Session {
   }
   void end() { powerDown(); }
   const SensorResult &result() const { return r_; }
+  const auto &lens() const { return lens_; }
   bool viaCci() const { return rear_ && opt.rearCci; }
   bool ownsTitan() const { return u_.titan; }   // TITAN_TOP was found collapsed and powered by this session
   void assertReset()
@@ -180,6 +185,8 @@ class Session {
     if (rear_) exposure &= ~1u;
     return sensorConstructed_ && device().controls(exposure, gain);
   }
+  // The rear lens (0..kLensMax). Its failure is the lens's alone: neither the session nor its result shows it.
+  bool moveLens(unsigned position) { return lens_.move(position); }
   bool startSensor() { return sensorConstructed_ && device().start(); }
   bool stopSensor() { return !sensorConstructed_ || device().stop(); }
   // ------------------------------------------------------------------------------------------------------ the allowlist
@@ -363,26 +370,31 @@ class Session {
   // ------------------------------------------------------------------------------------------------------------ rails
   bool railOn(unsigned i, int step)
   {
+    const Failure f = railUp(i);
+    return f == Failure::none || fail(step, f);
+  }
+  Failure railUp(unsigned i)
+  {
     RailRecord &rec = r_.rails[i];
     rec.found = found_.rails[i];
     if (rec.found.enabled() && rec.found.ready() && rec.found.mv >= kRails[i].mv) {
       ops.note("rail %s (%s): already on at %u mV: used as it is, not voted", kRails[i].supply, kRails[i].cmdDb, rec.found.mv);
       rec.on = rec.found;
-      return true;
+      return Failure::none;
     }
     const VrmCmd cmds[3] = {{kVrmMode, kVrmModeHpm}, {kVrmVoltage, kRails[i].mv}, {kVrmEnable, 1}};
     rec.voted = true;
     rec.ours = true;
     u_.rail[i] = !sharedRail(i);
-    if (ops.vrm(i, cmds, 3)) return fail(step, Failure::rail);
+    if (ops.vrm(i, cmds, 3)) return Failure::rail;
     ops.msleep(1);
     RailState now;
     const int rc = ops.pmic(i, now);
     rec.on = now;
-    if (rc || !now.read) return opt.blind ? true : fail(step, Failure::rail);
-    if (!now.enabled() || !now.ready()) return fail(step, Failure::rail);
-    if (now.mv + 8 < kRails[i].mv || (!sharedRail(i) && now.mv > kRails[i].mv + 8)) return fail(step, Failure::railVoltage);
-    return true;
+    if (rc || !now.read) return opt.blind ? Failure::none : Failure::rail;
+    if (!now.enabled() || !now.ready()) return Failure::rail;
+    if (now.mv + 8 < kRails[i].mv || (!sharedRail(i) && now.mv > kRails[i].mv + 8)) return Failure::railVoltage;
+    return Failure::none;
   }
   void railOff(unsigned i)
   {
@@ -595,10 +607,18 @@ class Session {
   }
   static void lineDelay(void *c, unsigned us) { static_cast<Session *>(c)->ops.udelay(us); }
 
+  bool busClocksOn(int step)
+  {
+    if (viaCci()) return titanOn(step) && cciClocksOn(step);
+    return !opt.camss || (titanOn(step) && cciClocksOn(step, false));   // level 3: CAMSS without CCI0
+  }
+  void busNote(const char *who, unsigned reg, CciResult rc)
+  {
+    ops.note("%s: register %#x: %s; SDA %u SCL %u", who, reg, cciName(rc), sdaRead(this), sclRead(this));
+  }
   bool busUp(int step)
   {
-    if (rear_ && opt.rearCci) {
-      if (!titanOn(step) || !cciClocksOn(step)) return false;
+    if (viaCci()) {
       if (!pinFunc(kPinCciSda, "CCI SDA: cci_i2c_sda, 2 mA, pull-up") || !pinFunc(kPinCciScl, "CCI SCL: cci_i2c_scl, 2 mA, pull-up"))
         return fail(step, Failure::allowlist);
       u_.cciIrqMask = ops.rd(kCci0 + kCciIrqMask);
@@ -610,7 +630,6 @@ class Session {
       if (rc != CciResult::ok) return fail(step, Failure::cci);
       return true;
     }
-    if (opt.camss && (!titanOn(step) || !cciClocksOn(step, false))) return false;   // level 3: CAMSS without CCI0
     if (!pinOpenDrain(sdaPin(), "I2C SDA: GPIO, open drain (released)") || !pinOpenDrain(sclPin(), "I2C SCL: GPIO, open drain (released)"))
       return fail(step, Failure::allowlist);
     bit_.configure(LineIo{this, sdaLine, sclLine, sdaRead, sclRead, lineDelay}, opt.bitHalfUs, 20000);
@@ -660,10 +679,8 @@ class Session {
       return fail(kStepRefusals, Failure::refused);
     }
     if (stopHere(kStepRefusals)) return false;
-    // The bus first, as in Linux (the controller and its pins are up from its probe, before any sensor is powered).
-    ops.step(kStepBus, rear_ && opt.rearCci ? "the bus: TITAN_TOP, CCI0's clocks from the XO, its pins, the controller"
-                                            : "the bus: software I2C pins (GPIO, released)");
-    if (!busUp(kStepBus)) return false;
+    ops.step(kStepBus, viaCci() ? "TITAN_TOP, CCI0's clocks from the XO" : "TITAN_TOP, the camera AHB");
+    if (!busClocksOn(kStepBus)) return false;
     if (stopHere(kStepBus)) return false;
     const unsigned mclkPin = rear_ ? kPinRearMclk : kPinFrontMclk;
     if (!pinFunc(mclkPin, "MCLK pin")) return fail(kStepPins, Failure::allowlist);
@@ -671,8 +688,19 @@ class Session {
     new (sensorStorage_) erhaicamera::SmartSens<Adapter>(adapter_, kSensorBoards[rear_ ? 0 : 1],
         rear_ ? erhaicamera::Sensor::rear : erhaicamera::Sensor::front);
     sensorConstructed_ = true;
-    if (!device().powerOn()) return fail(kStepId, r_.id && r_.id != f_->idValue ? Failure::idMismatch : Failure::idRead);
+    if (!device().powerOn()) return fail(kStepRails, Failure::rail);
+    // Everything on the bus has power before its lines are pulled up and the controller is reset, as in the stock driver
+    // (cam_sensor_power_up: the supplies, then camera_io_init). With the motor's supply coming up on the live bus, its first
+    // write hung the controller's queue in 3 of 15 streams.
+    if (viaCci()) lens_.powerOn();
+    ops.step(kStepController, viaCci() ? "the bus: CCI0's pins, the controller" : "the bus: software I2C pins (GPIO, released)");
+    if (!busUp(kStepController) || stopHere(kStepController)) return false;
+    if (!device().identify()) {
+      if (viaCci()) busNote("sensor", 0x3107, r_.cci);
+      return fail(kStepId, r_.id && r_.id != f_->idValue ? Failure::idMismatch : Failure::idRead);
+    }
     r_.idOk = true;
+    lens_.start();
     if (opt.holdMs) ops.msleep(opt.holdMs);
     return !stopHere(kStepId);
   }
@@ -680,6 +708,7 @@ class Session {
   void powerDown()
   {
     ops.step(kStepDown, "power down (reverse order, only what this level changed)");
+    lens_.off();
     if (sensorConstructed_) {
       if (!device().powerOff()) ++r_.offWarnings;
       device().~SmartSens();
@@ -747,6 +776,39 @@ class Session {
     }
     bool write(unsigned, unsigned reg, unsigned bytes, unsigned value) { return session->sensorWrite(reg,bytes,value); }
   } adapter_{this};
+  struct LensIo {
+    Session *session;
+    bool rail(bool on)
+    {
+      if (on) {
+        const char *why = railRefusal(session->found_, kRailRearLens, session->opt.blind);
+        if (why) session->ops.note("rail %s: %s", kRails[kRailRearLens].supply, why);
+        return !why && session->railUp(kRailRearLens) == Failure::none;
+      }
+      const unsigned warnings = session->r_.offWarnings;
+      session->railOff(kRailRearLens);
+      session->r_.offWarnings = warnings;   // they would mark the sensor's power-down unsafe
+      return true;
+    }
+    bool write(const uint8_t *bytes, unsigned count)
+    {
+      session->quietBus_ = true;
+      const CciResult result = session->cci_.write(ERHAI_CAMERA_REAR_LENS_ADDRESS, bytes, count);
+      session->quietBus_ = false;
+      if (result != CciResult::ok) session->busNote("lens", bytes[0], result);
+      return result == CciResult::ok;
+    }
+    bool stored(uint16_t offset, uint8_t *out, unsigned count)
+    {
+      session->quietBus_ = true;
+      const bool ok = session->cci_.readReg(ERHAI_CAMERA_REAR_EEPROM_ADDRESS, offset, 2, out, count) == CciResult::ok;
+      session->quietBus_ = false;
+      return ok;
+    }
+    void delay(unsigned us) { session->ops.udelay(us); }
+    uint64_t nowUs() { return session->ops.nowUs(); }
+  };
+  LensMotor<LensIo> lens_{LensIo{this}};
   alignas(erhaicamera::SmartSens<Adapter>) unsigned char sensorStorage_[sizeof(erhaicamera::SmartSens<Adapter>)];
   bool sensorConstructed_ = false;
   erhaicamera::SmartSens<Adapter> &device() { return *reinterpret_cast<erhaicamera::SmartSens<Adapter> *>(sensorStorage_); }

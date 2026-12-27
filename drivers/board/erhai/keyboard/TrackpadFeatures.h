@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Origin: acidanthera/VoodooInput d897813718c2ef9ad143b6a86240fe52dcb1693e (GPL-2.0-only),
 // VoodooInputSimulatorDevice.cpp, Copyright 2018 Alexandre Daoud and Kishor Prins.
-// Report 01 is the five-byte report-info header consumed by 26C5035r.
+// Report 01 is the five-byte report-info header consumed by 26C91.
 #pragma once
 #include "TrackpadMT.h"
 
@@ -85,7 +85,7 @@ struct Features {
                                {geometry,sizeof(geometry)}, {calibration,sizeof(calibration)}};
         r.bytes[0] = id;
         unsigned n = 1;
-        // 26C5035r HIDEventDriverV2::start reads ID 00; getMultitouchReport
+        // 26C91 HIDEventDriverV2::start reads ID 00; getMultitouchReport
         // requests payload length + 1 and copies from offset 1 even for ID 00.
         // C8 is the one-byte profile page in VoodooInputSimulatorDevice::getReport.
         if (id == 0 || id == 2 || id == 0xc8) {

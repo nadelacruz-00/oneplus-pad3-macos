@@ -15,15 +15,15 @@ int main()
   CHECK(snapshotLength(4, 4, true) == 0 && snapshotLength(5, 4) == 0);
 
   A830RecoveryStats s{};
-  s.recoveries = s.replayRecoveries = s.jobsReplayed = s.jobsFailed = s.failures = s.reports = UINT32_MAX;
+  s.recoveries = s.jobsReplayed = s.jobsFailed = s.failures = s.reports = UINT32_MAX;
   s.coalesced = s.watchdogHangs = s.lastUs = s.maxUs = UINT32_MAX;
   s.lastCause = s.lostCause = UINT8_MAX;
   char line[kRecoverySnapshotBytes];
-  const size_t bytes = recoverySnapshot(line, 1, s, UINT32_MAX);
+  const size_t bytes = recoverySnapshot(line, s);
   const char expected[] =
-      "replay 1 recoveries 4294967295 replay_recoveries 4294967295 jobs_replayed 4294967295 jobs_failed 4294967295 "
+      "lost 1 recoveries 4294967295 jobs_replayed 4294967295 jobs_failed 4294967295 "
       "failures 4294967295 reports 4294967295 coalesced 4294967295 watchdog 4294967295 last_us 4294967295 "
-      "max_us 4294967295 last_cause 255 lost_cause 255 holds 4294967295\n";
+      "max_us 4294967295 last_cause 255 lost_cause 255\n";
   CHECK(bytes == sizeof expected && !std::memcmp(line, expected, bytes));
   std::puts("PASS: structured GPU sysctl bounds and complete maximum-width recovery counters");
 }

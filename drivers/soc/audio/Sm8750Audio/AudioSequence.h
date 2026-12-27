@@ -3,7 +3,7 @@
  * it natively): one command at a time, each answer checked; at the first error (an answer with a non-zero status, a missing answer, the
  * DSP going down, the owner's abort, e.g. its watchdog) the steps already done are undone in reverse order, and the amplifiers are
  * powered down whatever else fails. Steps are DSP commands (a packet builder and the answer it waits for) or local actions the owner
- * runs (the amplifiers' power). Then the speaker plan of piano built from it, and the period pump of a running stream.
+ * runs (the amplifiers' power). Then the plans of the two playbacks built from it, and the period pump of a running stream.
  * Pure logic, new code for Sm8750Audio: no I/O, no clock, no waits; the owner sends what ar_seq_next returns, feeds back the packets
  * that arrive and its timer, and runs the steps' local actions through the callbacks. */
 #ifndef SM8750_AUDIO_SEQUENCE_H
@@ -78,25 +78,29 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
                          void *context, uint32_t handle);
 const char *ar_seq_step_name(const ArSeq *s, int step);
 
-/* ---- piano's speaker plan: the TDM bit clock (PRM), the device graph (LOG, MFC, TDM sink) and the stream graph (WR_SH, DEC, CNV,
- * LOG) opened and configured, the period buffer mapped, both prepared and started, then the amplifiers powered up with the bit clock
- * running; undone in reverse (the amplifiers first, while the clock still runs). */
+/* ---- a playback's plan: the device graph (LOG, MFC, sink) and the stream graph (WR_SH, DEC, CNV, LOG) opened and configured, the period
+ * buffer mapped, both prepared and started; undone in reverse. The speaker's has the TDM bit clock (PRM) before all of it and the
+ * amplifiers powered up last, with the bit clock running. The external display's link carries sound before its graphs start, as Linux
+ * prepares the codec before it triggers the stream. */
 typedef struct {
-    ArTdm tdm;
-    ArFormat stream;         /* what the kernel writes: 48000, 16, 4 (FL FR LS RS) */
-    ArFormat slots;          /* the TDM slots: 48000, 32, 4 */
+    const ArPlayback *graph;
+    ArTdm tdm;               /* the speaker's */
+    ArFormat stream;         /* what the kernel writes: 48000, and 16, 4 (FL FR LS RS) for the speaker or 24, 2 for the display */
+    ArFormat device;         /* the TDM slots: 48000, 32, 4; the display as the stream */
     uint64_t buffer_phys;    /* the period buffer: physical address (below 4 GiB, 4 KiB aligned) and size; mapped for the DSP as */
     uint32_t buffer_bytes;   /* ar_dsp_address(buffer_phys, stream_id) */
     uint32_t stream_id;      /* the DSP's SMMU stream for PCM buffers: 0x1001 */
     void *owner;
-    int (*amps_on)(void *owner);    /* start the four amplifiers (the bit clock runs); 0 or an error */
-    int (*amps_off)(void *owner);   /* shut them down; must not fail silently: its error is counted, never stops the unwinding */
-} ArSpeakerPlan;
-/* The speaker plan's steps (static, ArSpeakerPlan as the sequence's context) and their number. */
+    int (*sink_on)(void *owner);    /* the amplifiers or the link's sound; 0, an error or ArLocalPending */
+    int (*sink_off)(void *owner);   /* must not fail silently: its error is counted, never stops the unwinding */
+} ArPlaybackPlan;
+/* The plans' steps (static, ArPlaybackPlan as the sequence's context) and their number. */
 const ArStep *ar_speaker_steps(unsigned *count);
 /* clock_already_on: held from an earlier session, released at this close unless keep_clock_on. */
 const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, unsigned *count);
-void ar_speaker_defaults(ArSpeakerPlan *p);
+const ArStep *ar_display_steps(unsigned *count);
+void ar_speaker_defaults(ArPlaybackPlan *p);
+void ar_display_defaults(ArPlaybackPlan *p);
 
 /* ---- the capture plans: the VA clocks (the LPASS macro and digital codec votes, then the mclk, in the order Ubuntu's VA macro
  * enables them) and the RX core mclk; then the mic device graph and the capture stream opened, configured, mapped, prepared and
@@ -123,6 +127,7 @@ const ArStep *ar_capture_graph_steps(unsigned *count);
 typedef struct {
     uint64_t base;           /* the buffer's DSP address */
     uint32_t handle, port, token_base;
+    uint32_t shmem;          /* the playback's endpoint the WRITEs go to */
     uint32_t slots, period_bytes, depth, late_ms;
     int capture;             /* READs (the capture stream) instead of WRITEs */
     uint32_t next;           /* the slot the next WRITE uses */
@@ -136,7 +141,7 @@ typedef struct {
     uint64_t returned_bytes;
 } ArPump;
 /* 0, or -1 for a geometry that does not fit (slots 2..16, depth 1..slots, period > 0). */
-int ar_pump_init(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
+int ar_pump_init(ArPump *p, uint32_t shmem, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
                  uint32_t late_ms);
 /* The capture pump: the same geometry, READs (tokens from 0x5000). */
 int ar_pump_init_capture(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,

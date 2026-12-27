@@ -55,7 +55,7 @@ typedef struct {
     unsigned output_bits;           /* 32, 36, 40, 42, 44, 48 */
     uint64_t iova_start,iova_end;   /* this space's own mappings stay inside [start, end); 0, 0: the whole input range */
 } ArmSmmu4KPagedConfig;
-typedef struct {unsigned permissions,writeback,shareability;} ArmSmmu4KPagedAttrs;   /* as ArmSmmu4KRange's */
+typedef struct {unsigned permissions,writeback,shareability;} ArmSmmu4KPagedAttrs;   /* ArmSmmu4KRead...; 1 write-back; 2 outer, 3 inner */
 typedef struct {
     void *cookie;
     /* The physically contiguous run at byte offset `offset` of the object, called with ascending offsets: its start and length (4 KiB
@@ -106,7 +106,7 @@ typedef struct {
     uint64_t iova;              /* where the first finding is (the table's first address for a table finding) */
 } ArmSmmu4KPagedAuditResult;
 
-/* The leaf descriptor of ArmSmmu4KBuild/the live kit for a page at physical (AF, nG, PXN/UXN unless Execute, AP[1] unless
+/* The leaf descriptor for a page at physical (AF, nG, PXN/UXN unless Execute, AP[1] unless
  * Privileged, AP[2] unless Write, SH, AttrIndx 1 for write-back). Attributes are not validated here. */
 uint64_t ArmSmmu4KPagedLeaf(const ArmSmmu4KPagedAttrs *,uint64_t physical);
 /* An empty space: one zeroed, published root page. The space must be zero-initialized. Capacity when the allocator refuses. */

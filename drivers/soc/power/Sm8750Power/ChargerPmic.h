@@ -8,9 +8,10 @@
 #ifndef SM8750_POWER_CHARGER_PMIC_H
 #define SM8750_POWER_CHARGER_PMIC_H
 #include <stdint.h>
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 
 namespace sm8750power {
+using namespace sm8750spmi;
 
 constexpr uint8_t kChargerSid = 7;
 constexpr uint16_t kRevid = 0x100;

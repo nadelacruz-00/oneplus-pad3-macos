@@ -163,8 +163,6 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
 bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
     if (!super::start(provider)) return false;
     droidvm_vtpv_opens = droidvm_vtpv_opens + 1;
-    IOLog("Sm8750Video: vt user client opened by pid %d (count %u)\n", ownerPid, droidvm_vtpv_opens);
-    IOLog("Sm8750VideoVT V9c: owner pid %d name %s source owning-task\n",ownerPid,ownerName);
     host = droidvm_vthost_client_open(this, sendToGuest, owner, ownerPid);
     return host != nullptr;
 }
@@ -224,7 +222,6 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     out[0] = capacity;
     out[1] = sendMap->getAddress();
     out[2] = queueMap->getAddress();
-    IOLog("Sm8750VideoVT V5a: selector0 pid %d capacity %llu shared-send-and-queue 1\n", ownerPid, capacity);
     return kIOReturnSuccess;
 }
 
@@ -353,7 +350,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
     }
     IOLockUnlock(lock);
     droidvm_vtpv_notify_result = uint32_t(result);
-    IOLog("Sm8750VideoVT V5a: notification type %u pid %d status %08x\n", type, ownerPid, result);
+    if(result)IOLog("Sm8750VideoVT V5a: notification type %u pid %d status %08x\n", type, ownerPid, result);
     return result;
 }
 

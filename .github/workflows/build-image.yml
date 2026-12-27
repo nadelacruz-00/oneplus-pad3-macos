@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Publish the build container to GHCR under the tag pins/kernel-build.lock.toml pins, when its recipe changes. The tag
+# is the recipe's digest (tools/pr-check holds every commit to that), so one tag is never rebuilt.
+name: build-image
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - tools/build-support/Dockerfile
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Read the pinned tag
+        id: pin
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import tomllib
+          pin = tomllib.load(open('pins/kernel-build.lock.toml', 'rb'))['container']
+          print(f"image={pin['registry']}:{pin['image'].split(':', 1)[1]}")
+          PY
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push
+        env:
+          IMAGE: ${{ steps.pin.outputs.image }}
+        run: |
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "$IMAGE is already published"
+            exit 0
+          fi
+          docker build --platform linux/amd64 -t "$IMAGE" - < tools/build-support/Dockerfile
+          docker push "$IMAGE"

@@ -3,6 +3,16 @@
 /* The sensor pack on the ESP: see SensorsLoad.h. */
 #include "SensorsLoad.h"
 
+static int sl_check(const uint8_t *buf, uint32_t size, SspPack *pack)
+{
+    SspHeader h;
+    if (size > SL_MAX_BYTES) return SL_TOO_BIG;
+    if (!buf || size < SSP_HEADER || ssp_header(buf, size, &h) || h.total != size) return SL_INVALID;
+    const uint32_t table = ssp_table_bytes(&h);
+    if (table > size - SSP_HEADER || ssp_open(pack, &h, buf + SSP_HEADER)) return SL_INVALID;
+    return SL_OK;
+}
+
 int sl_load(FatVolume *v, const char *path, uint8_t *buf, uint32_t cap, uint32_t *size, SspPack *pack)
 {
     FatFile f;
@@ -16,16 +26,6 @@ int sl_load(FatVolume *v, const char *path, uint8_t *buf, uint32_t cap, uint32_t
     const int checked = sl_check(buf, f.size, pack);
     if (checked == SL_OK) *size = f.size;
     return checked;
-}
-
-int sl_check(const uint8_t *buf, uint32_t size, SspPack *pack)
-{
-    SspHeader h;
-    if (size > SL_MAX_BYTES) return SL_TOO_BIG;
-    if (!buf || size < SSP_HEADER || ssp_header(buf, size, &h) || h.total != size) return SL_INVALID;
-    const uint32_t table = ssp_table_bytes(&h);
-    if (table > size - SSP_HEADER || ssp_open(pack, &h, buf + SSP_HEADER)) return SL_INVALID;
-    return SL_OK;
 }
 
 const char *sl_error_name(int error)

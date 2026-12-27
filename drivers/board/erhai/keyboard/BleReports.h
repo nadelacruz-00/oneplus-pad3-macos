@@ -38,6 +38,12 @@ inline bool applyKeys(erhaiwire::KeyState &state, const uint8_t *report) {
     state.consumer(usages);
     return true;
 }
+// Whether a report has a key down.
+inline bool typed(const uint8_t *report) {
+    const unsigned n = report[0] == 1 ? 9 : report[0] == 2 ? 3 : 0;
+    for (unsigned i = 1; i < n; ++i) if (report[i]) return true;
+    return false;
+}
 // Lengths include the Report ID. Keyboard is an eight-byte boot report,
 // consumer control has nine bits in two bytes, touch is five records plus trailer.
 constexpr unsigned reportSize(unsigned id) {

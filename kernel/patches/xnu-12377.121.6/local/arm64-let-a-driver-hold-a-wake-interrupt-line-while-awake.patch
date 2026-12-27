@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:18:07 +0800
+Subject: [PATCH] arm64: let a driver hold a wake interrupt line while awake
+
+ArmCpu gives an interrupt line one handler for the boot. The first suspend
+attached the PMIC arbiter's line and, had a driver taken it before, would have
+gone on without the power key's and the RTC's interrupts. A suspend enables the
+line itself and takes its interrupts by hand, so whose handler is attached does
+not matter to it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 8e9d4be..8a9b514 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -64,6 +64,7 @@
+ #include <console/serial_protos.h>
+ #include <arm64/sm8750_rpmh.h>
+ #include <arm64/sm8750_pdc.h>
++#include <IOKit/IOReturn.h>
+ #include <arm64/sm8750_ipcc.h>
+ #include <arm64/erhai_reset_cause.h>   /* the wake-reason byte's high half */
+ 
+@@ -1868,6 +1869,21 @@ sm8750_typec_find(void)
+ 	return sm8750_spmi_apid((7u << 8) | (typec >> 8));
+ }
+ 
++/*
++ * A driver's handler may have the line while the system is awake (ErhaiButtons: the PMIC arbiter's). A suspend enables the line
++ * itself and takes its interrupts by hand, whoever attached it; the driver sets it up again at its wake.
++ */
++static bool
++sm8750_pdc_line_take(uint32_t intid, bool edge)
++{
++	const kern_return_t kr = armcpu_spi_attach(intid, edge, sm8750_pdc_spi_handler, NULL, NULL, NULL);
++	if (kr != KERN_SUCCESS && kr != kIOReturnExclusiveAccess) {
++		return false;
++	}
++	(void)armcpu_spi_set_enabled(intid, false);
++	return true;
++}
++
+ static void
+ sm8750_sleep_hw_setup(void)
+ {
+@@ -1908,16 +1924,10 @@ sm8750_sleep_hw_setup(void)
+ 	if (sm8750_pdc_ok) {
+ 		uint32_t hall_pin = sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_hall);
+ 		if (hall_pin != 0u && sm8750_pdc_pin_to_intid(hall_pin) == SM8750_PDC_HALL_INTID && erhai_hall != NULL) {
+-			if (armcpu_spi_attach(SM8750_PDC_HALL_INTID, true, sm8750_pdc_spi_handler, NULL, NULL, NULL) == KERN_SUCCESS) {
+-				(void)armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, false);
+-				sm8750_pdc_hall_attached = true;
+-			}
++			sm8750_pdc_hall_attached = sm8750_pdc_line_take(SM8750_PDC_HALL_INTID, true);
+ 		}
+ 		if (sm8750_spmi_intr != NULL && sm8750_pdc_pin_to_intid(SM8750_PDC_SPMI_PIN) == SM8750_PDC_SPMI_INTID) {
+-			if (armcpu_spi_attach(SM8750_PDC_SPMI_INTID, false, sm8750_pdc_spi_handler, NULL, NULL, NULL) == KERN_SUCCESS) {
+-				(void)armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, false);
+-				sm8750_pdc_spmi_attached = true;
+-			}
++			sm8750_pdc_spmi_attached = sm8750_pdc_line_take(SM8750_PDC_SPMI_INTID, false);
+ 		}
+ 	}
+ 	/* Pre-map SPMI SDAM2 channel while VM/MMU allocation is still legal (before s2idle masks IRQs). */

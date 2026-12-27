@@ -6,12 +6,13 @@
 #ifdef KERNEL
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSData.h>
+#include <kern/sched_prim.h>
 #endif
 
 namespace erhaipower {
 
-// The port as UCSI last confirmed it, in one word ErhaiPower's worker alone writes (on IOResources as kResource): bits 1:0 the
-// state, bits 31:2 the detaches, each a port read empty after a partner or after not knowing. Known: a committed connector status
+// The port as UCSI last confirmed it, in one word ErhaiPower's worker alone writes (UsbcPort, on IOResources as kResource): bits 1:0
+// the state, bits 31:2 the detaches, each a port read empty after a partner or after not knowing. Known: a committed connector status
 // stands (no failure, link change or change indication since). Sm8750Dwc3 ends its session at a detach, as Linux's dwc3-qcom does
 // when the role leaves device; a refresh or a repeated status changes nothing.
 struct UsbcPresence {
@@ -25,17 +26,34 @@ struct UsbcPresence {
     }
     static uint32_t detaches(uint32_t word) { return word >> 2; }
     static bool empty(uint32_t word) { return (word & 3u) == kEmpty; }
+};
+
+struct UsbcPort {
+    volatile uint32_t word;               // UsbcPresence
+    volatile uint32_t *volatile waiter;   // Sm8750Dwc3's wake-up word: moved and woken after each change of `word`
+
 #ifdef KERNEL
-    // A reader's copy of the word: found on IOResources once ErhaiPower's worker has published it (it stays for the boot), read
-    // with acquire against the worker's release store. False and 0 until then, and without ErhaiPower.
-    static bool read(uint32_t *word)
+    // Published once ErhaiPower's worker runs, for the rest of the boot; null until then, and without ErhaiPower.
+    static UsbcPort *find()
     {
-        static const volatile uint32_t *published;
+        static UsbcPort *published;
         if (!published)
-            if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(kResource)))
-                if (d->getLength() == sizeof(uint32_t)) published = static_cast<const volatile uint32_t *>(d->getBytesNoCopy());
-        *word = published ? __atomic_load_n(published, __ATOMIC_ACQUIRE) : 0;
-        return published != nullptr;
+            if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(UsbcPresence::kResource)))
+                if (d->getLength() == sizeof(UsbcPort))
+                    published = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
+        return published;
+    }
+    uint32_t read() const { return __atomic_load_n(&word, __ATOMIC_ACQUIRE); }
+    // The reader that sleeps: with its word registered before it reads, no change goes unseen.
+    void follow(volatile uint32_t *wake) { __atomic_store_n(&waiter, wake, __ATOMIC_SEQ_CST); }
+    void publish(uint32_t next)
+    {
+        if (next == word) return;
+        __atomic_store_n(&word, next, __ATOMIC_SEQ_CST);
+        if (volatile uint32_t *wake = __atomic_load_n(&waiter, __ATOMIC_SEQ_CST)) {
+            __atomic_add_fetch(wake, 1, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)(uintptr_t)wake);
+        }
     }
 #endif
 };

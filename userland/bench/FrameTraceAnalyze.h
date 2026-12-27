@@ -27,13 +27,17 @@ typedef struct ErhaiTraceSummary {
     uint64_t flipped_frames;
     uint64_t copied_frames;
     uint64_t long_frames;
+    uint64_t pointer_updates;
     double long_frame_pct;
     double long_frame_threshold_ms;
     uint64_t gpu_retire_irq;
     uint64_t gpu_retire_polled;
     ErhaiDist frame_ms;
+    ErhaiDist pointer_ms;
     ErhaiDist submit_to_program_ms;
     ErhaiDist gpu_render_ms;
+    ErhaiDist gpu_prior_overlap_ms;
+    ErhaiDist gpu_final_tail_ms;
     ErhaiDist fence_wait_ms;
     ErhaiDist fence_to_flip_ms;
     ErhaiDist flip_latch_ms;
@@ -194,6 +198,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     if (refresh_hz <= 0.0) refresh_hz = 120.0;
     out->long_frame_threshold_ms = (2000.0 / refresh_hz);
 
+    ErhaiVec v_prior = {0}, v_tail = {0}, v_pointer = {0};
     ErhaiVec v_frame = {0}, v_s2p = {0}, v_gpu = {0}, v_fwait = {0};
     ErhaiVec v_f2f = {0}, v_flip = {0}, v_latch_us = {0}, v_p2s = {0}, v_s2s = {0}, v_gfreq = {0};
 
@@ -239,7 +244,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     memset(contents, 0, sizeof(contents));
     size_t swap_cursor = 0, content_cursor = 0;
 
-    uint64_t first_shown_t = 0, last_shown_t = 0;
+    uint64_t first_shown_t = 0, last_shown_t = 0, last_pointer_t = 0;
     for (size_t i = 0; i < n_disp; ++i) {
         const ErhaiTraceEntry *e = &disp[i];
         if (e->kind == kErhaiTraceSwapSubmit) {
@@ -280,8 +285,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
             if (e->kind == kErhaiTraceFenceDone && c && !c->has_fence_done && e->t >= c->program_t) {
                 c->fence_done_t = e->t;
                 c->has_fence_done = 1;
-                // A DisplayHold job learns its fence only here (b); c bit 0 = retired, bit 2 = fenced.
-                if (c->fence == 0 && e->b != 0 && (e->c & 5u) == 5u) c->fence = e->b;
+                if (e->b != 0 && (e->c & 5u) == 5u) c->fence = e->b;
             } else if (e->kind == kErhaiTraceFlipRequest && c) {
                 c->flip_req_t = e->t;
                 c->has_flip_req = 1;
@@ -293,8 +297,14 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                     c->has_latch_us = 1;
                 }
             } else if (e->kind == kErhaiTraceShown) {
+                if (e->b & 4u) {
+                    ++out->pointer_updates;
+                    if (last_pointer_t) erhaiVecPush(&v_pointer, erhaiTicksToMs(e->t - last_pointer_t, numer, denom));
+                    last_pointer_t = e->t;
+                }
+                if (!(e->b & 2u)) continue;   // the pointer alone: no frame
                 ++out->shown_frames;
-                if (e->b) ++out->flipped_frames; else ++out->copied_frames;
+                if (e->b & 1u) ++out->flipped_frames; else ++out->copied_frames;
                 if (last_shown_t && e->t >= last_shown_t) {
                     double dt_ms = erhaiTicksToMs(e->t - last_shown_t, numer, denom);
                     erhaiVecPush(&v_frame, dt_ms);
@@ -330,10 +340,22 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                         }
                         if (found_sub) {
                             for (size_t r = 0; r < n_ret; ++r) {
-                                if (rets[r].t >= gsub_t && (int32_t)(rets[r].done - c->fence) >= 0) {
-                                    erhaiVecPush(&v_gpu, erhaiTicksToMs(rets[r].t - gsub_t, numer, denom));
-                                    break;
+                                const GpuRet *ret = &rets[r];
+                                // A830Fence::queuePass reports (prev, done], excluding recovery skips.
+                                if (ret->t < gsub_t || (int32_t)(c->fence - ret->prev) <= 0 ||
+                                    (int32_t)(ret->done - c->fence) < 0)
+                                    continue;
+                                erhaiVecPush(&v_gpu, erhaiTicksToMs(ret->t - gsub_t, numer, denom));
+                                // Only an isolated retirement with an observed predecessor has a split point.
+                                // The ring's numbers skip zero at rollover.
+                                uint32_t next = ret->prev == UINT32_MAX ? 1 : ret->prev + 1;
+                                if (r && rets[r - 1].done == ret->prev && ret->done == next) {
+                                    uint64_t prior = rets[r - 1].t;
+                                    uint64_t split = prior > gsub_t ? prior : gsub_t;
+                                    erhaiVecPush(&v_prior, erhaiTicksToMs(split - gsub_t, numer, denom));
+                                    erhaiVecPush(&v_tail, erhaiTicksToMs(ret->t - split, numer, denom));
                                 }
+                                break;
                             }
                         }
                     }
@@ -349,8 +371,11 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     if (v_frame.len > 0) out->long_frame_pct = 100.0 * (double)out->long_frames / (double)v_frame.len;
 
     erhaiComputeDist(v_frame.data, v_frame.len, &out->frame_ms);
+    erhaiComputeDist(v_pointer.data, v_pointer.len, &out->pointer_ms);
     erhaiComputeDist(v_s2p.data, v_s2p.len, &out->submit_to_program_ms);
     erhaiComputeDist(v_gpu.data, v_gpu.len, &out->gpu_render_ms);
+    erhaiComputeDist(v_prior.data, v_prior.len, &out->gpu_prior_overlap_ms);
+    erhaiComputeDist(v_tail.data, v_tail.len, &out->gpu_final_tail_ms);
     erhaiComputeDist(v_fwait.data, v_fwait.len, &out->fence_wait_ms);
     erhaiComputeDist(v_f2f.data, v_f2f.len, &out->fence_to_flip_ms);
     erhaiComputeDist(v_flip.data, v_flip.len, &out->flip_latch_ms);
@@ -360,6 +385,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     erhaiComputeDist(v_gfreq.data, v_gfreq.len, &out->gpu_freq_mhz);
 
     free(subs); free(rets);
+    erhaiVecFree(&v_prior); erhaiVecFree(&v_tail); erhaiVecFree(&v_pointer);
     erhaiVecFree(&v_frame); erhaiVecFree(&v_s2p); erhaiVecFree(&v_gpu); erhaiVecFree(&v_fwait);
     erhaiVecFree(&v_f2f); erhaiVecFree(&v_flip); erhaiVecFree(&v_latch_us);
     erhaiVecFree(&v_p2s); erhaiVecFree(&v_s2s); erhaiVecFree(&v_gfreq);
@@ -382,13 +408,17 @@ static inline void erhaiPrintTraceSummaryJson(FILE *fp, const ErhaiTraceSummary 
             (unsigned long long)s->shown_frames, (unsigned long long)s->flipped_frames, (unsigned long long)s->copied_frames);
     fprintf(fp, "  \"long_frames\": %llu, \"long_frame_pct\": %.3f, \"long_frame_threshold_ms\": %.3f,\n",
             (unsigned long long)s->long_frames, s->long_frame_pct, s->long_frame_threshold_ms);
+    fprintf(fp, "  \"pointer_updates\": %llu,\n", (unsigned long long)s->pointer_updates);
     fprintf(fp, "  \"gpu_retire_irq\": %llu, \"gpu_retire_polled\": %llu,\n",
             (unsigned long long)s->gpu_retire_irq, (unsigned long long)s->gpu_retire_polled);
     fprintf(fp, "  \"gpu_avg_busy_permille\": %.1f, \"gpu_freq_samples\": %llu,\n",
             s->gpu_avg_busy_permille, (unsigned long long)s->gpu_freq_samples);
     erhaiPrintDistJson(fp, "frame_ms", &s->frame_ms, 1);
+    erhaiPrintDistJson(fp, "pointer_ms", &s->pointer_ms, 1);
     erhaiPrintDistJson(fp, "submit_to_program_ms", &s->submit_to_program_ms, 1);
     erhaiPrintDistJson(fp, "gpu_render_ms", &s->gpu_render_ms, 1);
+    erhaiPrintDistJson(fp, "gpu_prior_overlap_ms", &s->gpu_prior_overlap_ms, 1);
+    erhaiPrintDistJson(fp, "gpu_final_tail_ms", &s->gpu_final_tail_ms, 1);
     erhaiPrintDistJson(fp, "fence_wait_ms", &s->fence_wait_ms, 1);
     erhaiPrintDistJson(fp, "fence_to_flip_ms", &s->fence_to_flip_ms, 1);
     erhaiPrintDistJson(fp, "flip_latch_ms", &s->flip_latch_ms, 1);

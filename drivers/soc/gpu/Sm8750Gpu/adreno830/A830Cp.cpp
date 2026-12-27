@@ -34,7 +34,6 @@ A830HwInitConfig A830HwInitDefaults()
     A830HwInitConfig config{};
     config.ubwc_mode=A830_UBWC_VERSION;config.highest_bank_bit=A830_HIGHEST_BANK_BIT;
     config.min_access_length=A830_MIN_ACCESS_LENGTH;config.gmem_base=A830_GMEM_BASE;config.uche_trap_base=A830_UCHE_TRAP_ADDR;
-    config.llcc_scid=0;
     return config;
 }
 
@@ -116,7 +115,7 @@ IOReturn A830Cp::attach(const A830CpIo *io,NativeAdrenoRing *ring,const A830CpSm
     attached_=true;
     return kIOReturnSuccess;
 }
-/* ARCHITECTURE 4.8, steps 1-17 (Linux hw_init order, KGSL gen8_start values). Step 9a only with config.llcc_scid. */
+/* ARCHITECTURE 4.8, steps 1-17 (Linux hw_init order, KGSL gen8_start values). */
 IOReturn A830Cp::initLocked(const A830HwInitConfig &config)
 {
     IOReturn s=kIOReturnSuccess;
@@ -175,24 +174,9 @@ IOReturn A830Cp::initLocked(const A830HwInitConfig &config)
         A830_TRY(write(A830CpStepBicubic,A8XX_TPL1_BICUBIC_WEIGHTS_TABLE(i),A830HwInitBicubic[i]));
     /* 9. UCHE client prefetch. */
     A830_TRY(write(A830CpStepClientPf,A8XX_UCHE_CLIENT_PF,A830_UCHE_CLIENT_PF_VALUE));
-    /* 9a. Program the GPU route after both slices are active. Confirm both GBIF words before starting the CP. */
-    if(config.llcc_scid) {
-        const uint32_t want1=A8XX_GBIF_SCACHE_CNTL1_SCID(config.llcc_scid);
-        const uint32_t want0=A8XX_GBIF_SCACHE_CNTL0_SCID(config.llcc_scid);
-        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,want1));
-        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,want0));
-        A830_TRY(barrier(A830CpStepScache));
-        const IOReturn read1=read(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,&record_.scache_cntl1);
-        const A830CpFailure first=failure_;
-        const IOReturn read0=read(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,&record_.scache_cntl0);
-        record_.scache_valid=(read1?0u:2u)|(read0?0u:1u);
-        if(read1) {failure_=first;return read1;}
-        if(read0)return read0;
-        if(record_.scache_cntl1!=want1)
-            return fail(A830CpStepScache,A830ReasonReadback,A8XX_GBIF_SCACHE_CNTL1,record_.scache_cntl1,want1,kIOReturnIOError);
-        if(record_.scache_cntl0!=want0)
-            return fail(A830CpStepScache,A830ReasonReadback,A8XX_GBIF_SCACHE_CNTL0,record_.scache_cntl0,want0,kIOReturnIOError);
-    }
+    /* 9a. The GPU's slice of the system cache (a8xx_llc_activate). The kernel activates it before the ADSP starts (sm8750_pm.c). */
+    A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,A830_GBIF_SCACHE_CNTL1_SCID9));
+    A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,A830_GBIF_SCACHE_CNTL0_SCID9));
     /* 10. The non-context table pipe by pipe: PIPE_NONE entries with the aperture at 0, then BR, BV, AQE0/1, DDE_BR/BV. */
     for(uint32_t pipe=A8XX_PIPE_NONE;pipe<=A8XX_PIPE_DDE_BV;++pipe) {
         if(!hwInitPipe(pipe))continue;
@@ -248,11 +232,10 @@ IOReturn A830Cp::hwInit(const A830HwInitConfig &config)
     if(!attached_)return kIOReturnNotReady;
     if(config.highest_bank_bit<13 || config.highest_bank_bit>20 ||
         (config.min_access_length!=32 && config.min_access_length!=64) || !config.gmem_base || (config.gmem_base&0xfff) ||
-        (config.uche_trap_base&0xfff) || config.llcc_scid>0x3f)
+        (config.uche_trap_base&0xfff))
         return fail(A830CpStepClearHalt,A830ReasonArgument,0,config.highest_bank_bit,A830_HIGHEST_BANK_BIT,kIOReturnBadArgument);
     io_error_=false;
     lock();
-    record_.scache_cntl1=record_.scache_cntl0=record_.scache_valid=0;
     IOReturn status=initLocked(config);
     if(status) {
         const A830CpFailure first=failure_;
@@ -324,7 +307,7 @@ IOReturn A830Cp::startRing(uint64_t ring_iova,uint64_t ring_bytes,uint64_t mempt
     if(!s)s=write(A830CpStepRing,regs.cntl,cntl);
     if(!s)s=write64(A830CpStepRing,regs.base,ring_iova);
     if(!s)s=barrier(A830CpStepRing);
-    if(!s)s=read(A830CpStepRing,regs.rptr,&record_.rptr_at_start);
+    if(!s)s=read(A830CpStepRing,A8XX_CP_RB_RPTR,&record_.rptr_at_start);
     if(!s)s=read(A830CpStepRing,regs.wptr,&record_.wptr_at_start);
     return s;
 }
@@ -567,8 +550,10 @@ IOReturn A830Cp::finishSecure(void *pwrup_page,uint32_t timeout_us)
     IOReturn s=exitSecure(timeout_us);
     if(!s)s=programGmemProtect();
     if(!s && pwrup_page && !pwrup_patched_)s=patchPwrup(pwrup_page);
+    if(!s)s=enableHwcg();   /* step 11 */
     if(s)return s;
-    return enableHwcg();   /* step 11 */
+    if((s=ring_->begin()))return fail(A830CpStepSwitching,A830ReasonUnexpectedState,A8XX_CP_RB_WPTR,ring_->writeIndex(),0,s);
+    return idle(timeout_us,A830CpStepSwitching);
 }
 IOReturn A830Cp::haltSqe()
 {

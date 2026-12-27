@@ -9,8 +9,7 @@
 //   +2 the PMIC PON log's push position when the loan began (ponPosition, 0xff: not read). The PMIC pushes records for every
 //      reset sequence it runs, an orderly restart and a reboot to fastboot included, and for its faults: the records after this
 //      position, oldest first, begin with the reset that ended the loan; the boots before the next macOS one push more
-//   +3 bits 0..1 the power direction at the begin (0 unknown, 1 sink, 2 source), bit 2 a diagnostic loan, bits 3..7 the loans of
-//      this boot (saturating)
+//   +3 bits 0..1 the power direction at the begin (0 unknown, 1 sink, 2 source), bits 2..7 the loans of this boot (saturating)
 // The next boot reports the bytes and clears them. A loan that ends with the controller back in device mode clears them too, byte 0
 // first: step 0 is what "no loan outstanding" reads, the other three bytes describe a loan that has not come back.
 // Portable: tests/host_trace.cpp.
@@ -30,15 +29,13 @@ enum Step : uint8_t {
   kRelease = 2,       // Sm8750Dwc3 asked to release: the gadget halted, the eUSB2 repeater set to host mode over SPMI
   kReleased = 3,      // the controller free
   kSwitch = 4,        // the DWC3 host switch: GDSC and clocks re-read on, glue override, soft resets, PRTCAPDIR
-  kProbe = 5,         // our xHCI probe: HCRST, rings, run, No-Op
-  kProbeStopped = 6,  // our probe halted and reset
-  kApple = 7,         // Apple's xHCI starting on the nub
-  kAppleUp = 8,       // Apple's xHCI running with its root ports powered and its DMA pointers inside the map
-  kPortConnect = 9,   // a root port reads a device connected (sampled from Apple's start on)
-  kPortReset = 10,    // a root port in reset
-  kPortEnabled = 11,  // a root port enabled after its reset
-  kDevice = 12,       // a USB device enumerated
-  kReturn = 13,       // the loan ending: Apple's stop, then device mode
+  kApple = 5,         // Apple's xHCI starting on the nub
+  kAppleUp = 6,       // Apple's xHCI running with its root ports powered
+  kPortConnect = 7,   // a root port reads a device connected (sampled from Apple's start on)
+  kPortReset = 8,     // a root port in reset
+  kPortEnabled = 9,   // a root port enabled after its reset
+  kDevice = 10,       // a USB device enumerated
+  kReturn = 11,       // the loan ending: Apple's stop, then device mode
 };
 constexpr uint8_t kStepMask = 0x3f, kHalted = 0x40, kPanicked = 0x80;
 constexpr unsigned kBytes = 4, kTickMs = 500;
@@ -49,19 +46,19 @@ constexpr size_t kLineMax = 254 - 15;
 inline const char *stepName(uint8_t step)
 {
   static const char *const names[] = {
-      "idle", "loan begun", "gadget release asked", "controller released", "DWC3 host switch", "our xHCI probe",
-      "our probe stopped", "Apple xHCI starting", "Apple xHCI running", "root port connected", "root port in reset",
-      "root port enabled", "device enumerated", "loan returning",
+      "idle", "loan begun", "gadget release asked", "controller released", "DWC3 host switch",
+      "Apple xHCI starting", "Apple xHCI running", "root port connected", "root port in reset", "root port enabled",
+      "device enumerated", "loan returning",
   };
   step &= kStepMask;
   return step < sizeof names / sizeof names[0] ? names[step] : "?";
 }
 
 inline uint8_t tenths(uint64_t ms) { return ms / 100 >= 255 ? 255 : uint8_t(ms / 100); }
-inline uint8_t flags(int vbus, bool diagnostic, unsigned loans)
+inline uint8_t flags(int vbus, unsigned loans)
 {
   const uint8_t dir = vbus == 1 ? 2 : vbus == 0 ? 1 : 0;
-  return uint8_t(dir | (diagnostic ? 4 : 0) | (loans > 31 ? 31 : loans) << 3);
+  return uint8_t(dir | (loans > 63 ? 63 : loans) << 2);
 }
 
 // The writer: write(offset, value) stores one byte of the trace. One thread runs the loan (begin, advance, end); the timer calls
@@ -73,13 +70,13 @@ template <class Write> struct Writer {
   uint64_t beginMs = 0;
   uint32_t reachedMs[kReturn + 1];   // this loan's first arrival at each step, ms after the begin (kept after the end)
 
-  void begin(uint64_t now, int vbus, bool diagnostic, uint8_t ponPos)
+  void begin(uint64_t now, int vbus, uint8_t ponPos)
   {
     if (loans < 255) ++loans;
     beginMs = now;
     for (uint32_t &t : reachedMs) t = kNotReached;
     write(2, ponPos);
-    write(3, flags(vbus, diagnostic, loans));
+    write(3, flags(vbus, loans));
     store(kBegin, now);
   }
   // Steps only move forward within a loan, except the return.
@@ -195,10 +192,10 @@ inline size_t describe(char *buf, size_t size, const Previous &p)
   } else {
     const uint8_t f = p.bytes[3];
     static const char *const dirs[] = {"power direction unknown", "we sink", "we source VBUS", "?"};
-    w = snprintf(buf, size, "step %u (%s) at +%u.%u s%s, %s, %s, %s, loan %u of that boot%s", p.step(), stepName(p.step()),
+    w = snprintf(buf, size, "step %u (%s) at +%u.%u s%s, %s, %s, %s, loan %u of that boot", p.step(), stepName(p.step()),
                  p.bytes[1] / 10, p.bytes[1] % 10, p.bytes[1] == 255 ? " or later" : "",
                  p.panicked() ? "kernel panic" : "no kernel panic", p.halted() ? "an orderly halt or restart" : "no orderly restart",
-                 dirs[f & 3], f >> 3, f & 4 ? " (diagnostic)" : "");
+                 dirs[f & 3], f >> 2);
   }
   return w < 0 ? 0 : size_t(w) < size ? size_t(w) : size - 1;
 }

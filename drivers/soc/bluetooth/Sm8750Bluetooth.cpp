@@ -29,6 +29,7 @@ void *operator new(size_t, void *) noexcept;
 #endif
 #include <Sm8750PowerContract.h>
 #define SM8750_WCN_RAILS_KERNEL
+#include <Sm8750RpmhVote.h>
 #include <Sm8750WcnRails.h>
 #include "BtBringup.h"
 #include "Address.h"
@@ -41,10 +42,10 @@ void *operator new(size_t, void *) noexcept;
 #include "GeniUart.h"
 #include "HciH4.h"
 #include "QcaCodec.h"
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 
 using namespace sm8750bt;
-using sm8750power::Window;
+using sm8750spmi::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
@@ -180,12 +181,12 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
   wr32(windowBase(w) + offset, value);
 }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-sm8750power::Arbiter gArbiter;
+const sm8750spmi::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+sm8750spmi::Arbiter gArbiter;
 
 bool mapSpmi()
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes))
     return false;
@@ -205,7 +206,7 @@ BtEn gBtEn;
 
 BtEn readBtEn()
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   BtEn b;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
@@ -465,8 +466,6 @@ void hwStep(void *, int step, const char *what)
 extern "C" {
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
-struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 }
 constexpr uint32_t kTag = Sm8750WcnTagBt;   // "BTH1" in every lock word
 constexpr unsigned kLockStepUs = 10;
@@ -578,7 +577,7 @@ int wcnVrm(void *, const char *resource, const Sm8750WcnVrmCmd *cmds, unsigned c
 
 int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts)
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (!mapSpmi()) return -19;
   const Apid found = spmiFindApid(gIo, gArbiter, ppid);
   if (found.apid < 0) return -19;
@@ -593,7 +592,7 @@ int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mo
 
 int wcnPmicType(void *, uint16_t ppid, uint8_t *type)
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (!mapSpmi()) return -19;
   const Apid found = spmiFindApid(gIo, gArbiter, ppid);
   if (found.apid < 0) return -19;
@@ -631,7 +630,7 @@ int hwBtEnInfo(void *, BtEnInfo *out)
 
 int hwPmicRead(void *, uint8_t reg, uint8_t *value, unsigned bytes)
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (!gBtEn.found || !mapSpmi()) return -19;
   return spmiRead(gIo, gBtEn.apid, reg, value, bytes) == ReadResult::ok ? 0 : -5;
 }
@@ -1071,10 +1070,15 @@ void Sm8750Bluetooth::linkEvent(const uint8_t *ev, size_t bytes)
     status = ev[2];
     handle = le16(ev + 3) & 0xfffu;
     extra = ev[5];   // reason
+  } else if (bytes >= 19 && ev[0] == 0x2c) {
+    what = "voice link complete";
+    status = ev[2];
+    handle = le16(ev + 3) & 0xfffu;
+    extra = ev[18];   // Air_Mode: 2 CVSD, 3 transparent, which is what mSBC is on the air
   }
-  if (what && ++fLinkEventsLogged <= 32)
+  if (what && (ev[0] == 0x2c || ++fLinkEventsLogged <= 32))
     note("bt-lemask1: %s status=%02x handle=%03x %s=%u", what, status, handle,
-         ev[0] == 0x05 ? "reason" : ev[2] == 0x07 ? "tx-octets" : ev[2] == 0x0c ? "tx-phy" : "role", extra);
+         ev[0] == 0x2c ? "air-mode" : ev[0] == 0x05 ? "reason" : ev[2] == 0x07 ? "tx-octets" : ev[2] == 0x0c ? "tx-phy" : "role", extra);
 }
 
 void Sm8750Bluetooth::pump()
@@ -1094,10 +1098,12 @@ void Sm8750Bluetooth::pump()
     if (fShim->rxFramer.pos != 0 || !fShim->rxAvailable()) return;
     (void)fShim->drainRx(deliverToTty);
   };
-  auto flush = [&]() {
+  // False when the radio went down with the controller. The host opens the endpoint again, which brings both up from the start.
+  auto flush = [&]() -> bool {
     (void)fShim->drainHeldRx(deliverToTty);
     drainShimRx();
     if (p.rawHave > fObserved) {
+      bool failed = false;
       fRxDecoder.feed(gStream + fObserved, p.rawHave - fObserved, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
         if (!packet) return;
         ++fRxPackets;
@@ -1107,9 +1113,17 @@ void Sm8750Bluetooth::pump()
             note("bt-path1: command complete opcode=%04x status=%02x", le16(packet + 3), bytes > 5 ? packet[5] : 255);
         }
         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
-        if (type == kH4Event) linkEvent(packet, bytes);
+        if (type == kH4Event) {
+          linkEvent(packet, bytes);
+          failed |= controllerFailed(packet, bytes);
+        }
       });
       fObserved = p.rawHave;
+      if (failed || fRxDecoder.lost()) {
+        note("bt-path1: the controller %s; the radio goes down", failed ? "says that it failed" : "sent what is no packet");
+        tearDownRadio(EIO);
+        return false;
+      }
     }
     while (p.rawHave && !(fShim->rxFramer.pos == 0 && fShim->rxAvailable())) {
       const size_t taken = fShim->forwardRealRx(gStream, p.rawHave, [](const uint8_t *buf, size_t len) -> size_t {
@@ -1121,10 +1135,11 @@ void Sm8750Bluetooth::pump()
       fObserved -= taken;
       drainShimRx();
     }
+    return true;
   };
-  flush();
+  if (!flush()) return;
   (void)portPoll(p);
-  flush();
+  if (!flush()) return;
   if (!attached) {
     qbt_transport_finish_close();
   } else {
@@ -1147,28 +1162,18 @@ void Sm8750Bluetooth::pump()
       if (fShim->sawLeMaskThisFrame && fShim->leMaskCount <= 16)
         note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
              (unsigned long long)fShim->lastLeMaskTo);
-      ++fTxPackets;
       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
       const int rc = portSend(p, fShim->txBuf, n, 1000);
-      fShim->consumeForwarded();
-      if (rc && rc != kBtCancelled) {
-        fBootError = EIO;
+      if (rc == kBtCancelled) break;                   // the frame goes after the sleep
+      if (rc) {
         note("bt-path1: H4 TX failed (%d); endpoint unavailable", rc);
-        fUartIrq.mask(true);
-        safeOff(gB, gHw, bringupOptions(4, false));
-        gB.port.raw = nullptr;
-        gB.port.rawHave = 0;
-        fObserved = 0;
-        fRxDecoder.reset();
-        fShim->resetController();
-        fSessionActive = false;
-        qbt_transport_power_result(false, EIO, nullptr, kOperBaud);
-        qbt_transport_finish_close();
-        setProperty("sm8750-bt-host-ready", false);
+        tearDownRadio(EIO);
         return;
       }
+      ++fTxPackets;
+      fShim->consumeForwarded();
       (void)portPoll(p);
-      flush();
+      if (!flush()) return;
     }
     if (__atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE)) {
       const bool wireIdle = !fShim->txPending() &&
@@ -1384,7 +1389,7 @@ void Sm8750Bluetooth::run()
       const uint32_t obs = fUartIrq.wake.load();
       const uint64_t rxBefore = gB.port.rxBytes, txBefore = fTxPackets, shimBefore = fShimRxDelivered;
       pump();
-      const bool rxPending = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+      const bool rxPending = !fBootError && (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
       const bool attached = qbt_transport_active();
       const bool txWork = attached && fShim->hasTxWork();

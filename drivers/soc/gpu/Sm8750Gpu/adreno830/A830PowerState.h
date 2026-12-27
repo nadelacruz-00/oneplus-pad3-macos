@@ -95,9 +95,8 @@ struct A830PowerOps {
     void (*oobClear)(void *context);                                  /* A830Gmu::oobClear (a reference with none held: no-op) */
     /* A830Hfi::send: one H2F command (payload without the header) and its acknowledgement. */
     IOReturn (*hfiSend)(void *context,uint8_t id,const uint32_t *payload,uint8_t dwords);
-    /* S6: A830Cp::hwInit + startCp. The ring restarts empty (software RPTR/WPTR 0, ring page cleared) and the memptrs
-     * fence word is `fence` once it returns (written after any memptrs clearing), so no waiter sees it go back. */
-    IOReturn (*cpStart)(void *context,uint32_t fence,uint16_t *step);
+    /* S6: A830Cp::hwInit + startCp. Both rings restart empty, and the CP with the desktop's; what they issued counts as retired. */
+    IOReturn (*cpStart)(void *context,uint16_t *step);
     /* S7 without PAS (the ZAP stays resident): CP_SET_SECURE_MODE 0, RB_GC_GMEM_PROTECT, pwrup list, HWCG,
      * OOB_GPU clear (A830Cp::exitSecure, resume form). */
     IOReturn (*secureResume)(void *context,uint16_t *step);
@@ -129,24 +128,20 @@ enum A830PowerPhase : uint8_t {
     A830PowerLost,          /* permanent device loss */
 };
 enum A830SlumberMode : uint8_t {A830SlumberOff,A830SlumberFull,A830SlumberCxKeep};
-#ifdef ADRENO830_MACOS
 /* UniXNU-piano (A830Suspend.h): A830WakeSuspend is the system suspend's own wake (a CX-keeping slumber on its way to the full one),
  * the only one a shut suspend gate lets through. */
 enum A830WakeReason : uint8_t {A830WakeSubmit,A830WakeTouch,A830WakeIfpc,A830WakeExplicit,A830WakeScreen,A830WakeSuspend};
-#else
-enum A830WakeReason : uint8_t {A830WakeSubmit,A830WakeTouch,A830WakeIfpc,A830WakeExplicit,A830WakeScreen};
-#endif
 
 /* Fault causes reported to A830Recovery (also the step of a "GPU LOST S15.<cause>" row). */
 enum A830FaultCause : uint8_t {
     A830FaultNone,
     A830FaultHang,          /* RBBM_INT_0_STATUS HANG_DETECT (bit 23) */
     A830FaultCpHwError,     /* RBBM_INT_0_STATUS CP_HW_ERROR (bit 9) */
-    A830FaultWatchdog,      /* software watchdog: 2 s without progress with work in flight */
+    A830FaultWatchdog,      /* the CP stands still with work in flight, or does not make room for another ring */
     A830FaultGmu,           /* GMU2HOST CM3 fault (bit 15), NMI, F2H error */
     A830FaultGmuWatchdog,   /* GMU AO WDOG_BITE (bit 0) */
     A830FaultWptrFence,     /* WPTR fenced write dropped 200 times (4.13.2) */
-    A830FaultSelfTest,      /* S8 V9b/V9c timeout (pagani-gpu-cohtest=1) */
+    A830FaultSelfTest,
     A830FaultSlumber,       /* slumber entry failed after the GPU interrupts were masked */
     A830FaultWake,          /* wake from slumber failed */
     A830FaultHfi,           /* an HFI exchange of a power transition failed */
@@ -176,11 +171,9 @@ struct A830PowerConfig {
      * again. Off: the screen state is not looked at. */
     uint8_t screenSlumber=A830SlumberOff;
     uint32_t screenIdleMs=1000;
-#ifdef ADRENO830_MACOS
     /* UniXNU-piano (A830Suspend.h): a submission that finds the system suspend's gate shut waits this long (awake time: the
      * suspend itself does not count) for the resume, then fails as a transition in progress does (the submit path retries). */
     uint32_t suspendWaitMs=5000;
-#endif
 };
 
 struct A830PowerStats {
@@ -227,7 +220,6 @@ public:
     bool screenOff() const {return __atomic_load_n(&screenOff_,__ATOMIC_ACQUIRE);}
     bool screenSlept() const {return __atomic_load_n(&screenSlept_,__ATOMIC_ACQUIRE);}
     IOReturn wake(A830WakeReason reason);   /* takes the mutex; no-op when Active */
-#ifdef ADRENO830_MACOS
     /* The system suspend (A830Suspend.h). suspend() shuts the gate (acquire() then waits for resume() instead of waking the GPU; no
      * touch, screen or IFPC wake; tick() does nothing), waits for the GPU to be quiet (no holder, everything in flight retired or
      * failed by a recovery: a hang is the hang detection's and the recovery's, which end it) and enters the full slumber, from a
@@ -239,7 +231,6 @@ public:
     IOReturn suspend(SuspendInfo *info);
     IOReturn resume(bool wakeNow,uint32_t *wakeUs);
     bool suspended() const {return __atomic_load_n(&suspended_,__ATOMIC_SEQ_CST);}
-#endif
     IOReturn enterSlumber(uint8_t mode);    /* takes the mutex; S1..S10 (Full) or S1..S9 (CxKeep) */
     void setIfpc(bool enable);              /* applied by the next idle power cycle (the GMU must restart) */
 
@@ -257,6 +248,9 @@ public:
     void noteRetired() {changed();}
     /* Until the phase is Active or Lost (a recovery or transition in progress ends), thread context. */
     void waitSettled();
+    /* After accessBegin was refused, thread context: whether no job runs before the next acquire. Waits out what begins with a job that may
+     * still run: a slumber entry (it may give up) and a recovery. */
+    bool waitStill();
     /* Where slumber/wake failures go (A830Recovery::report). */
     void setFaultSink(void (*sink)(void *context,uint8_t cause,uint64_t detail),void *context);
 
@@ -294,17 +288,14 @@ public:
     /* The GPU bring-up shared with the recovery (mutex held): optional CX power-on, SMMU/timer restore after a
      * collapse, GMU start (S4/S5), CP start (S6, memptrs fence = last submitted), secure resume (S7), interrupt lines.
      * Leaves the phase alone. *step is the A830WakeStep* reached (the failing one on error), *subStep the operation's
-     * own step; progress (may be null) is called as each step begins. UniXNU-piano (2026-11-22): restart (optional; the recovery's
-     * replay plan) is the memptrs fence S6 restarts at instead of the last submitted one. */
+     * own step; progress (may be null) is called as each step begins. */
     IOReturn bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t *step,uint16_t *subStep,
-                     void (*progress)(void *context,uint16_t step),void *progressContext,const uint32_t *restart=nullptr);
+                     void (*progress)(void *context,uint16_t step),void *progressContext);
 
 private:
     IOReturn wakeLocked(A830WakeReason reason);
     IOReturn enterLocked(uint8_t mode,uint64_t now);
-#ifdef ADRENO830_MACOS
     IOReturn suspendLocked(SuspendInfo *info);   /* UniXNU-piano: one attempt at the full slumber, mutex held */
-#endif
     bool drain(uint32_t us);
     /* The state waiters look at (phase, holders, the suspend gate, the work in flight) changed: wake them. */
     void changed() const {if(__atomic_load_n(&waiters_,__ATOMIC_SEQ_CST))env_.wakeEvent(env_.context,&waiters_);}
@@ -336,9 +327,7 @@ private:
     /* the screen rule (config.screenSlumber) */
     bool screenOff_=false,screenSlept_=false,screenEntering_=false;
     uint64_t screenOffAt_=0;
-#ifdef ADRENO830_MACOS
     bool suspended_=false;   /* UniXNU-piano: the system suspend's gate (A830Suspend.h) */
-#endif
 };
 
 /* The 8.3 stage (A830Stage) an A830WakeStep* belongs to: S1 power, S3 SMMU, S4 timer, S5 GMU, S6 CP, S7 secure, S8 irq. */
@@ -348,7 +337,7 @@ extern "C" {
 /* Kernel services (IOLock, IOSleep/IODelay, assert_wait_deadline/thread_block, thread_wakeup) for one service thread.
  * Returns a static environment; nullptr when the mutex cannot be allocated. Not built in host tests. */
 const A830PowerEnv *a830_kernel_power_env(void);
-/* The power state the rest of the driver consults (NativeAdrenoTimer: accessBegin(false) before reading the GMU AO
+/* The power state the rest of the driver consults (accessBegin(false) before reading a GMU
  * counter, which is unreadable once CX collapsed; A830Irq: ifpcActive() for the KEEPALIVE of P2). Set by
  * A830PowerState::start(); nullptr before. */
 A830PowerState *adreno830_power_state(void);

@@ -62,7 +62,7 @@ uint64_t a830Now(void) {return uint64_t(std::chrono::duration_cast<std::chrono::
 uint64_t a830NsToAbs(uint64_t ns) {return ns;}
 uint64_t a830AbsToNs(uint64_t abs) {return abs;}
 
-int a830AssertWait(void *event,uint64_t deadline)
+int a830AssertWait(void *event,uint64_t deadline,bool)
 {
     Waiter &w=self();
     std::lock_guard<std::mutex> g(lock());

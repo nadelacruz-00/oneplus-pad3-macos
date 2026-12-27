@@ -178,19 +178,6 @@ struct WlfwEvent {
   const char *file = nullptr;   // the file of that download
 };
 
-// The file the board-file step sends for a board identifier, and why (for the log). The stock image carries one board file for this
-// tablet's region and no board-2 container, so every identifier gets it; 0xff is the identifier of a chip whose OTP names no board,
-// for which the chip's own driver takes its API-1 default board file, which is this one.
-inline const char *wlfwBoardFile(uint32_t boardId, const char **why)
-{
-  if (why)
-    *why = boardId == kBoardIdDefault
-             ? "the chip names no board (0xff: its OTP carries no board identifier), so the stock API-1 default board file, as the "
-               "chip's own driver chooses with no board-2 container (the stock image has none)"
-             : "the stock image's only board file for this tablet's region (no board-2 container to choose a variant from)";
-  return kBoardName;
-}
-
 struct WlfwIo {
   void *ctx = nullptr;
   // A transport buffer to build the next message in, and its capacity; null when none is free.
@@ -245,6 +232,20 @@ struct WlfwClient {
   uint32_t shadowCount = 0;
   uint32_t shadowRegisters[kShadowRegisters] = {};
 };
+
+// The file the board-file step sends, and why (for the log). The stock images carry no board-2 container, so every board identifier
+// gets the same file; 0xff is a chip whose OTP names no board, for which the chip's own driver takes its default file, this one too.
+// A chip of the second foundry has its own copy where the board ships one (cnss2 qmi.c cnss_get_bdf_file_name, CHIP_ID_GF_MASK).
+inline const char *wlfwBoardFile(const WlfwClient &c, const char **why)
+{
+  const bool second = (c.chipId & kChipIdSecondFoundry) && c.io.file_size && c.io.file_size(c.io.ctx, kBoardNameSecondFoundry);
+  if (why)
+    *why = second ? "the chip is of the second foundry"
+           : c.boardId == kBoardIdDefault
+             ? "the chip names no board (0xff: its OTP carries no board identifier), so the default board file"
+             : "the stock image's only board file (no board-2 container to choose a variant from)";
+  return second ? kBoardNameSecondFoundry : kBoardName;
+}
 
 namespace wlfwdetail {
 
@@ -497,7 +498,7 @@ inline bool wlfwEnter(WlfwClient &c, int step)
   case kWlfwStepBoard: {
     // The kind is the file's own: an ELF board file (the stock one is) is kind 1, anything else the binary kind 0, as the chip's
     // own driver tells them apart by the first four bytes.
-    const char *name = wlfwBoardFile(c.boardId, nullptr);
+    const char *name = wlfwBoardFile(c, nullptr);
     uint8_t magic[4] = {};
     const bool elf = c.io.file_read && c.io.file_size && c.io.file_size(c.io.ctx, name) >= sizeof magic &&
                      !c.io.file_read(c.io.ctx, name, 0, magic, sizeof magic) && magic[0] == 0x7f && magic[1] == 'E' &&

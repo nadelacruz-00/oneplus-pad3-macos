@@ -47,7 +47,7 @@ int main(void)
     GprPacket p;
 
     /* ---- the speaker device graph: LOG -> MFC -> TDM sink; subgraph TX, playback, low latency; container at the stream position. */
-    uint32_t n = ar_open_speaker_device(b, sizeof b, AR_PORT_APM, 7);
+    uint32_t n = ar_open_playback_device(b, sizeof b, AR_PORT_APM, 7, &ar_speaker);
     CHECK(n && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_GRAPH_OPEN && p.dst_port == AR_APM_IID && p.src_port == 1 && p.token == 7);
     CHECK(p.dst_domain == GPR_DOMAIN_ADSP && p.src_domain == GPR_DOMAIN_APPS);
     CHECK(blocks(b, n, iid, id, off, sz, 8) == 5);
@@ -67,7 +67,7 @@ int main(void)
     link_at(b, off[4], 1, AR_IID_SPK_MFC, AR_IID_SPK_TDM);
 
     /* ---- the playback stream graph: WR_SH (no input, output port 1) -> DEC -> CNV -> LOG, and the link into the device's logger. */
-    n = ar_open_playback_stream(b, sizeof b, AR_PORT_APM, 8);
+    n = ar_open_playback_stream(b, sizeof b, AR_PORT_APM, 8, &ar_speaker);
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5);
     CHECK(le32(b + off[0] + 4) == AR_SG_PLAY && le32(b + off[0] + 32) == 2);     /* direction RX */
     CHECK(le32(b + off[2] + 12) == 4 && le32(b + off[2] + 16) == AR_MOD_WR_SHMEM && le32(b + off[2] + 40) == AR_MOD_LOG);
@@ -100,21 +100,21 @@ int main(void)
     CHECK(ar_config_speaker_tdm(b, sizeof b, AR_PORT_APM, 9, &three, &slots) == 0);
 
     /* ---- the MFC: the slots' format and channel types, then board.toml's mix of the stream into the slots. */
-    n = ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &slots);
+    n = ar_config_playback_mfc(b, sizeof b, AR_PORT_APM, 10, &ar_speaker, &slots);
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 2 && iid[0] == AR_IID_SPK_MFC && id[0] == 0x08001024 && sz[0] == 24);
     CHECK(le32(b + off[0]) == 48000 && le16(b + off[0] + 4) == 32 && le16(b + off[0] + 6) == 8);
     static const uint16_t types8[8] = {1, 2, 6, 3, 4, 5, 8, 9};
     for (unsigned i = 0; i < 8; ++i) CHECK(le16(b + off[0] + 8 + 2 * i) == types8[i]);
     CHECK(iid[1] == AR_IID_SPK_MFC && id[1] == 0x0800101f && sz[1] == sizeof erhai_speaker_mix);
     for (unsigned i = 0; i < sizeof erhai_speaker_mix / sizeof *erhai_speaker_mix; ++i) CHECK(le32(b + off[1] + 4 * i) == erhai_speaker_mix[i]);
-    const ArFormat bad = {48000, 24, 4}, three_ch = {48000, 16, 3};
-    CHECK(ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &bad) == 0 && ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &three_ch) == 0);
+    const ArFormat bad = {48000, 20, 4}, three_ch = {48000, 16, 3};
+    CHECK(ar_config_playback_mfc(b, sizeof b, AR_PORT_APM, 10, &ar_speaker, &bad) == 0 && ar_config_playback_mfc(b, sizeof b, AR_PORT_APM, 10, &ar_speaker, &three_ch) == 0);
 
     /* ---- the loggers: exact 12-byte bodies, the topology's codes, tap point 1, mode 0. */
-    n = ar_config_speaker_logger(b, sizeof b, AR_PORT_APM, 11);
+    n = ar_config_device_logger(b, sizeof b, AR_PORT_APM, 11, &ar_speaker);
     CHECK(n == 24 + 16 + 16 + 12 && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_SPK_LOG && id[0] == 0x08001031 && sz[0] == 12);
     CHECK(le32(b + off[0]) == 0x19ab && le32(b + off[0] + 4) == 1 && le32(b + off[0] + 8) == 0);
-    n = ar_config_playback_logger(b, sizeof b, AR_PORT_APM, 12);
+    n = ar_config_playback_logger(b, sizeof b, AR_PORT_APM, 12, &ar_speaker);
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_PLAY_LOG && le32(b + off[0]) == 0x19af);
     n = ar_config_mic_logger(b, sizeof b, AR_PORT_APM, 12);
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_MIC_LOG && le32(b + off[0]) == 0x19ab);
@@ -122,7 +122,7 @@ int main(void)
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_CAP_LOG && le32(b + off[0]) == 0x19af);
 
     /* ---- decoder and converter output formats of the four-channel stream. */
-    n = ar_config_playback_stream(b, sizeof b, AR_PORT_APM, 13, &stream4);
+    n = ar_config_playback_stream(b, sizeof b, AR_PORT_APM, 13, &ar_speaker, &stream4);
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 2);
     CHECK(iid[0] == AR_IID_PLAY_DEC && iid[1] == AR_IID_PLAY_CNV && id[0] == 0x08001008 && sz[0] == 32);
     CHECK(le32(b + off[0]) == 1 && le32(b + off[0] + 4) == 0x09001000 && le32(b + off[0] + 8) == 20);
@@ -132,10 +132,40 @@ int main(void)
     CHECK(le16(b + off[1] + 22) == 3 && le16(b + off[1] + 26) == 4 && b[off[1] + 30] == 4);
 
     /* ---- the shared memory endpoint's media format goes to the endpoint's own port. */
-    n = ar_config_playback_shmem(b, sizeof b, AR_PORT_APM, 14, &stream4);
+    n = ar_config_playback_shmem(b, sizeof b, AR_PORT_APM, 14, &ar_speaker, &stream4);
     CHECK(n && gpr_decode(b, n, &p) == GprOk && p.dst_port == AR_IID_PLAY_SHMEM && blocks(b, n, iid, id, off, sz, 8) == 1);
     CHECK(id[0] == 0x0800100C && sz[0] == 32 && le32(b + off[0] + 8) == 36 && le32(b + off[0] + 12) == 48000);
     CHECK(le16(b + off[0] + 26) == 4 && b[off[0] + 28] == 1 && b[off[0] + 29] == 2 && b[off[0] + 30] == 4 && b[off[0] + 31] == 5);
+
+    /* ---- the external display: the same graphs under other ids into the DisplayPort sink, 24 bits in the low part of 32 (Linux
+     * audioreach.c, audioreach_display_port_set_media_format). */
+    const ArFormat display = {48000, 24, 2};
+    n = ar_open_playback_device(b, sizeof b, AR_PORT_APM, 20, &ar_display);
+    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5 && le32(b + off[0] + 4) == 0x4011 && le32(b + off[1] + 4) == 0x4011);
+    CHECK(le32(b + off[2] + 32) == 0x07001069 && le32(b + off[2] + 36) == 0x6121);
+    link_at(b, off[4], 0, 0x6120, 0x6122);
+    link_at(b, off[4], 1, 0x6122, 0x6121);
+    n = ar_open_playback_stream(b, sizeof b, AR_PORT_APM, 21, &ar_display);
+    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5 && le32(b + off[0] + 4) == 0x4002 && le32(b + off[4]) == 4);
+    link_at(b, off[4], 0, 0x6030, 0x6031);
+    link_at(b, off[4], 3, 0x6035, 0x6120);
+    const uint8_t sink_wire[] = {
+        0x60,0x80,0,0, 2,3,0,0, 1,0,0,0, 1,0,0,0, 22,0,0,0, 6,0x10,0,1,
+        0,0,0,0, 0,0,0,0, 0,0,0,0, 0x58,0,0,0,
+        0x21,0x61,0,0, 0x17,0x10,0,8, 16,0,0,0, 0,0,0,0, 0x80,0xbb,0,0, 24,0,2,0, 1,0,0,0, 0,0,0,0,
+        0x21,0x61,0,0, 0x18,0x10,0,8, 8,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0,
+        0x21,0x61,0,0, 0x54,0x11,0,8, 16,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0
+    };
+    n = ar_config_display_sink(b, sizeof b, AR_PORT_APM, 22, &display);
+    CHECK(n == sizeof sink_wire && !memcmp(b, sink_wire, n) && ar_config_display_sink(b, sizeof b, AR_PORT_APM, 22, &slots) == 0);
+    n = ar_config_playback_mfc(b, sizeof b, AR_PORT_APM, 23, &ar_display, &display);
+    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == 0x6122 && sz[0] == 12 && le32(b + off[0] + 4) == (2u << 16 | 24));
+    n = ar_config_playback_stream(b, sizeof b, AR_PORT_APM, 24, &ar_display, &display);
+    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 2 && iid[0] == 0x6031 && iid[1] == 0x6032);
+    for (int i = 0; i < 2; ++i) CHECK(le32(b + off[i] + 12) == (1u << 16 | 24) && le32(b + off[i] + 16) == (23u << 16 | 32));
+    n = ar_config_playback_shmem(b, sizeof b, AR_PORT_APM, 25, &ar_display, &display);
+    CHECK(n && gpr_decode(b, n, &p) == GprOk && p.dst_port == 0x6030 && blocks(b, n, iid, id, off, sz, 8) == 1);
+    CHECK(le32(b + off[0] + 16) == (1u << 16 | 24) && le32(b + off[0] + 20) == (23u << 16 | 32) && le16(b + off[0] + 26) == 2);
 
     /* ---- the microphones: codec DMA source on VA TX0 (LPAIF type 3, index 1) -> LOG, then the capture stream's five modules. */
     n = ar_open_mic_device(b, sizeof b, AR_PORT_APM, 15);
@@ -184,7 +214,7 @@ int main(void)
     CHECK(ar_map(b, sizeof b, AR_PORT_APM, 13, 0x19f000000ull, 0) == 0);
     n = ar_unmap(b, sizeof b, AR_PORT_APM, 14, 0x55);
     CHECK(n == 24 + 4 + 16 && le32(b + 24) == 0x55);
-    n = ar_write(b, sizeof b, AR_PORT_DATA, 14, 0x19f000000ull, 0x55, 3840);
+    n = ar_write(b, sizeof b, AR_PORT_DATA, 14, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x55, 3840);
     CHECK(n == 24 + 44 && gpr_decode(b, n, &p) == GprOk && p.dst_port == AR_IID_PLAY_SHMEM && p.src_port == AR_PORT_DATA);
     CHECK(le32(b + 24) == 0x9f000000 && le32(b + 28) == 1 && le32(b + 32) == 0x55 && le32(b + 36) == 3840);
     n = ar_read(b, sizeof b, AR_PORT_DATA, 19, 0x19f001000ull, 0x56, 1920);
@@ -209,8 +239,8 @@ int main(void)
     }
 
     /* ---- every builder refuses a buffer that is too small, and stays within one intent. */
-    CHECK(ar_open_playback_stream(b, 100, 1, 1) == 0 && ar_open_capture_stream(b, 400, 1, 1) == 0 && ar_config_speaker_tdm(b, 60, 1, 1, &t, &slots) == 0);
-    CHECK(ar_open_capture_stream(b, sizeof b, 1, 1) <= GPR_MAX_PACKET && ar_open_playback_stream(b, sizeof b, 1, 1) <= GPR_MAX_PACKET);
+    CHECK(ar_open_playback_stream(b, 100, 1, 1, &ar_speaker) == 0 && ar_open_capture_stream(b, 400, 1, 1) == 0 && ar_config_speaker_tdm(b, 60, 1, 1, &t, &slots) == 0);
+    CHECK(ar_open_capture_stream(b, sizeof b, 1, 1) <= GPR_MAX_PACKET && ar_open_playback_stream(b, sizeof b, 1, 1, &ar_speaker) <= GPR_MAX_PACKET);
     uint8_t map[8];
     CHECK(ar_channel_map(1, map) == 1 && map[0] == 1 && ar_channel_map(2, map) == 2 && map[1] == 2 && ar_channel_map(3, map) == 0);
     CHECK(ar_channel_map(8, map) == 8 && map[2] == 6 && map[7] == 9);

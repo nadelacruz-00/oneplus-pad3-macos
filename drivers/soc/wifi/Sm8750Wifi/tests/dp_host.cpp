@@ -13,6 +13,7 @@
 #include <vector>
 
 using namespace sm8750wifi;
+static constexpr uint64_t kMsiAddress = 0x120c01000ull;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
@@ -127,8 +128,19 @@ int main()
   ChipIo io{&chip, chipRead, chipWrite};
   chip.regs[kDpReoMiscCtrl] = 0xffffffffu;   // what is there already: only the fragment and BAR fields change
   chip.regs[kDpReoGenEnable] = 0x1;
-  dpProgram(dp, io);
+  dpProgram(dp, io, kMsiAddress);
   CHECK(dp.programmed);
+  // The rings the chip produces into interrupt, with ath12k's thresholds (an entry is eight words; the timer counts 8 us).
+  const struct { uint32_t r0, entries, us; } interrupts[] = {
+      {kDpReo2Sw1R0, 128, 500}, {kDpWbm2Sw0R0, 256, 1000}, {kDpReo2Sw0R0, 1, 256}, {kDpWbm2Sw0R0 + 3 * kDpWbm2SwR0Stride, 1, 256}};
+  for (const auto &want : interrupts) {
+    CHECK(chip.regs[want.r0 + kDstRingProducerInt] == (want.us / 8 << 16 | want.entries * 8));
+    CHECK(chip.regs[want.r0 + kRingMsiAddrLo] == uint32_t(kMsiAddress));
+    CHECK(chip.regs[want.r0 + kRingMsiAddrHi] == (uint32_t(kMsiAddress >> 32) | 1u << 8));
+    CHECK(chip.regs[want.r0 + kRingMsiData] == kMsiVectorDp);
+  }
+  for (const uint32_t r0 : {kDpTcl1R0, kDpIdleLinkR0, kDpSw2Wbm0R0})   // the host's own rings: none, their registers left alone
+    CHECK(!written(chip, r0 + kRingMsiAddrLo) && !written(chip, r0 + kRingMsiAddrHi) && !written(chip, r0 + kRingMsiData));
 
   // ---- the rings' registers
   // the transmit ring (host -> TCL): base, size in words, entry size, no ring identifier, the tail pointer's address
@@ -421,7 +433,7 @@ int main()
     *dp.reoExc.theirs = 6 * dp.reoExc.words;
     const uint32_t postedFull = rx.refillPosted;
     const uint32_t excEntriesBefore = dp.st.excEntries;
-    CHECK(!dpTrafficPending(dp));
+    CHECK(!dpTrafficPending(dp) && dpWaitsForRoom(dp));   // nothing for a turn now, but no interrupt will say when there is
     CHECK(dpPoll(dp, io, deliver) == 0);
     CHECK(dp.reoExc.ours == 5 && dp.st.excEntries == excEntriesBefore && dp.st.excLinkReturnFull == 1);
     CHECK(dp.st.excLinksReturned == 1 && rx.refillPosted == postedFull);
@@ -434,7 +446,7 @@ int main()
     *dp.linkReturn.theirs = dp.linkReturn.words;
     CHECK(dpTrafficPending(dp));
     CHECK(dpPoll(dp, io, deliver) == 1);
-    CHECK(!dpTrafficPending(dp) && dp.reoExc.ours == 6 && dp.st.excEntries == excEntriesBefore + 1);
+    CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp) && dp.reoExc.ours == 6 && dp.st.excEntries == excEntriesBefore + 1);
     CHECK(dp.st.excLinks == 2 && dp.st.excLinksReturned == 2 && rx.refillPosted == postedFull + 1);
     CHECK(dp.linkReturn.ours == 0 && chip.regs[kDpSw2Wbm0R2] == 0);
     CHECK(get32(slotLast + 0) == uint32_t(bus2));
@@ -854,7 +866,7 @@ int main()
     Chip c2;
     ChipIo io2{&c2, chipRead, chipWrite};
     std::vector<std::pair<uint32_t, size_t>> traced;   // block, accesses before it
-    dpProgramBlocks(d2, io2, kDpBlockReo, [&](uint32_t block) { traced.push_back({block, c2.writes.size()}); });
+    dpProgramBlocks(d2, io2, kMsiAddress, kDpBlockReo, [&](uint32_t block) { traced.push_back({block, c2.writes.size()}); });
     CHECK(traced.size() == 4 && traced[0].first == kDpBlockProbe && traced[3].first == kDpBlockReo);
     CHECK(traced[0].second == 0 && traced[1].second == 0);   // block 0 only reads
     CHECK(!d2.programmed && d2.blocksDone == 4);
@@ -871,7 +883,7 @@ int main()
     Chip c3;
     ChipIo io3{&c3, chipRead, chipWrite};
     uint32_t calls = 0;
-    dpProgramBlocks(d3, io3, kDpBlocks - 1, [&](uint32_t) { ++calls; });
+    dpProgramBlocks(d3, io3, kMsiAddress, kDpBlocks - 1, [&](uint32_t) { ++calls; });
     CHECK(calls == kDpBlocks && d3.programmed && d3.blocksDone == kDpBlocks && c3.regs[kDpReoDestIx3] == 0x11111111u);
     for (uint32_t b = 0; b < kDpBlocks; ++b) CHECK(dpBlockName(b)[0] != '?');
     std::free(w2);
@@ -890,7 +902,7 @@ int main()
     arena.used = 0;
     CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
     httFill(rx);
-    dpProgram(dp, io);
+    dpProgram(dp, io, kMsiAddress);
     HttRing &burstRefill = rx.ring[kHttRefill];
     burstRefill.announced = true;
     uint32_t produced = 0, delivered = 0;
@@ -924,9 +936,9 @@ int main()
     }
     // Deferred refill credit also wakes dpTrafficPending once firmware advances tail.
     *burstRefill.tail = ((burstRefill.ours + 1) % burstRefill.entries) * burstRefill.entryWords;
-    CHECK(httRefillReturn(rx, 0, rx.refillBus[0]) && !dpTrafficPending(dp));
+    CHECK(httRefillReturn(rx, 0, rx.refillBus[0]) && !dpTrafficPending(dp) && dpWaitsForRoom(dp));
     *burstRefill.tail = burstRefill.ours * burstRefill.entryWords;
-    CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp));
+    CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp) && !dpWaitsForRoom(dp));
   }
 
   std::free(window);

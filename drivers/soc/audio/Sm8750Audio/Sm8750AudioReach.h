@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The DSP's APM and PRM commands as GPR packets, each within one GLINK intent (packet writer and layouts: UniXNU-sheng, UPSTREAM).
- * Graphs: speaker device 0x4010 (LOG, MFC, TDM sink), playback stream 0x4001, mic device 0x4009 (codec DMA TX3, LOG), capture 0x4003. */
+ * Graphs: speaker device 0x4010 (LOG, MFC, TDM sink) and its stream 0x4001, external display 0x4011 (LOG, MFC, DisplayPort sink) and its
+ * stream 0x4002, mic device 0x4009 (codec DMA TX3, LOG), capture 0x4003. */
 #ifndef SM8750_AUDIOREACH_H
 #define SM8750_AUDIOREACH_H
 #include <stdint.h>
@@ -44,6 +45,7 @@ extern "C" {
 #define AR_MOD_MFC 0x07001015u
 #define AR_MOD_LOG 0x0700101Au
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
+#define AR_MOD_DP_SINK 0x07001069u
 
 /* piano's subgraphs and the instance ids the topology gives their modules. */
 #define AR_SG_PLAY 0x4001u
@@ -73,9 +75,17 @@ extern "C" {
 #define AR_CH_LS 4u
 #define AR_CH_RS 5u
 
+/* One playback as the topology numbers it: the stream's subgraph with its shared memory endpoint, decoder, converter and logger, and the
+ * device's with its logger, MFC and sink. */
+typedef struct {
+    uint32_t stream, shmem, dec, cnv, stream_log;
+    uint32_t device, device_log, mfc, sink, sink_module;
+} ArPlayback;
+extern const ArPlayback ar_speaker, ar_display;
+
 typedef struct {
     uint32_t rate;           /* Hz */
-    uint16_t bits;           /* 16 (streams) or 32 (the TDM slots) */
+    uint16_t bits;           /* 16, 24 (in the low bits of 32) or 32 */
     uint16_t channels;       /* 1, 2 or 4 */
 } ArFormat;
 
@@ -99,24 +109,20 @@ unsigned ar_channel_map(unsigned channels, uint8_t map[8]);
 
 /* Each builder writes one complete GPR packet into out (capacity bytes) and returns its size, or 0 when it does not fit.
  * port: the GPR port the answers come back to; token: echoed in the answer. */
-uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-uint32_t ar_config_speaker_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-/* f: the slots' format (48000, 32, 4); the MFC's output channel map is the default map of f->channels. */
-uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+uint32_t ar_open_playback_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
+uint32_t ar_config_device_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
+/* f: the device's format (the speaker's slots: 48000, 32, 4); the MFC's output channel map is the default map of f->channels. The
+ * speaker's has the board's mix too. */
+uint32_t ar_config_playback_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f);
 /* The TDM interface, the hardware endpoint's media format (f) and its frame size factor, in one packet. */
 uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArTdm *t, const ArFormat *f);
-uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-/* The same stream subgraph, its last module linked to input port 2 of downstream_iid (the passthrough device's logger AR_IID_SPK_LOG,
- * or the speaker-protection device graph's MFC). */
-uint32_t ar_open_playback_stream_to(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t downstream_iid);
-/* The same, linked to input port downstream_port (even, >= 2) of downstream_iid: the MIPLAY subgraph's SYNC takes the deep-buffer
- * stream on its port 6. */
-uint32_t ar_open_playback_stream_to_port(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t downstream_iid,
-                                         uint32_t downstream_port);
+/* The DisplayPort sink on the link's one stream, its endpoint's media format (f, two channels) and frame size factor, in one packet. */
+uint32_t ar_config_display_sink(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
 /* The decoder's (interleaved) and the converter's (deinterleaved unpacked) output formats. */
-uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
-uint32_t ar_config_playback_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f);
+uint32_t ar_config_playback_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
+uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f);
 uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 /* channel_mask: VA TX0's codec DMA channels in use (bit 0 first channel). */
 uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, uint32_t channel_mask);
@@ -131,8 +137,8 @@ uint32_t ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32
  * address: a DSP address (ar_dsp_address). */
 uint32_t ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t bytes);
 uint32_t ar_unmap(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t handle);
-/* One buffer for the playback shared memory endpoint; the answer is AR_OP_WRITE_DONE with the same token. */
-uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
+/* One buffer for the playback shared memory endpoint shmem; the answer is AR_OP_WRITE_DONE with the same token. */
+uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t shmem, uint64_t address, uint32_t handle, uint32_t bytes);
 /* One empty buffer for the capture shared memory endpoint; the answer is AR_OP_READ_DONE. */
 uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
 

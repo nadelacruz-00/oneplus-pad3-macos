@@ -68,8 +68,6 @@ constexpr uint32_t kPdPoweredOff = kPdPsr;
 // The bring-up polls (qmp_v456_configure_dp_phy): C_READY_STATUS bit 0, CMN_STATUS bit 0 then bit 1, DP_PHY STATUS bit 0 (and bit 1
 // once the lanes are configured, qmp_v4_configure_dp_phy).
 constexpr uint32_t kCReady = 1u << 0, kCmnFreqDone = 1u << 0, kCmnPllLocked = 1u << 1, kPhyTsyncDone = 1u << 0, kPhyReady = 1u << 1;
-// DP_COM (UsbHostHw.h offsets): RESET_OVRD_CTRL bits (qmp): DP PHY reset 0, its mux 1, USB3 PHY reset 2, its mux 3.
-constexpr uint32_t kOvrdDpReset = 1u << 0, kOvrdDpResetMux = 1u << 1, kOvrdUsbReset = 1u << 2, kOvrdUsbResetMux = 1u << 3;
 
 // --------------------------------------------------------------------------- the DPU's DP interfaces (msm catalog, dpu_kms.c)
 // INTF0 (+0x34000) is DP controller 0's stream interface, INTF3 (+0x37000) its MST pair; TOP0 interrupt bits 24/25 (INTF0 underrun /
@@ -77,18 +75,6 @@ constexpr uint32_t kOvrdDpReset = 1u << 0, kOvrdDpResetMux = 1u << 1, kOvrdUsbRe
 // (dpu_kms_mdp_snapshot) reads every CTL, DSPP, INTF and LM with only the MDSS clocks on: the INTF0/INTF3 words are read under
 // Sm8750Dpu's MDSS gate. TOP DP_PHY_INTF_SEL +0x460: which INTF feeds which DP PHY (dpu_hw_dp_phy_intf_sel).
 constexpr unsigned kIntfDp = 0, kIntfDpMst = 3;
-
-// ------------------------------------------------------------------------------------------ the port notification (glink)
-// PMIC GLINK owner 0x800c, opcode word: bits 7:0 0x16 (USBC_NOTIFY_IND), bits 31:16 the SVID. struct usbc_notify: the 12-byte header,
-// then port_idx @12, orientation @13 (0 normal, 1 reverse, else none), mux_ctrl @14 (0 no connection, 1 USB3 only, 2 DP 4 lanes, 3 USB3
-// + DP, 4 tunnelling), res @15, vid @16 (le16), svid @18 (le16), the extended data @20 (DP: 5:0 pin assignment 0 HPD_OUT, 1 A .. 6 F,
-// bit 6 HPD state, bit 7 IRQ_HPD; tunnelling: 2:0 USB speed, 5:3 cable type, 6 rounded, 7 power limited), reserved @28: 32 bytes,
-// and Linux takes only exactly 32. Three ports (PMIC_GLINK_MAX_PORTS); the tablet's one connector is port 0. Linux's worker: orientation to the switch; SVID DP with mux "no connection" = the safe state (an HPD-low report),
-// else the pin assignment (mode = pin - 1, at most F) to the mux and the HPD state to the DRM bridge; other SVIDs by mux: tunnelling
-// TBT/USB4, USB3 only, none = safe; then the acknowledgement.
-constexpr uint32_t kPanOwner = 0x800c, kPanNotify = 0x16, kNotifyBytes = 32, kPorts = 3;
-constexpr uint16_t kSvidDp = 0xff01;
-enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kMuxTunnel = 4 };
 
 // Board DP endpoint permits RBR, HBR, HBR2 and HBR3 (sm8750-erhai.dts).
 // 8b/10b: a lane carries rate x 8 / 10 of payload.

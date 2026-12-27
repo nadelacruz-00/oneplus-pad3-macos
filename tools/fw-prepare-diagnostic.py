@@ -4,7 +4,7 @@
 import argparse
 import hashlib
 from pathlib import Path
-import re
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -12,21 +12,6 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-
-def board_memory(config, layout=None):
-    """Render the hardware DTS and return the matching UEFI physical window."""
-    template = (ROOT / "boards/erhai/erhai.dts").read_text()
-    marker = "/* XNU_RAM_REG */"
-    node = re.search(r'\bmemory@([\da-fA-F]+)\s*\{[^}]*?' + re.escape(marker), template)
-    if node is None or template.count(marker) != 1:
-        raise ValueError("Expected one XNU_RAM_REG marker in the board memory node")
-    if layout is None:
-        raise ValueError('Supply the target memory map from tools/erhai-memory.py')
-    base = layout['main'][0][0]
-    size = layout['main'][-1][1] - base
-    cells = ' '.join(f'{a >> 32:#x} {a & 0xffffffff:#x} {(b-a)>>32:#x} {(b-a)&0xffffffff:#x}' for a,b in layout['banks'])
-    return base, size, template.replace('memory@' + node[1], f'memory@{layout["banks"][0][0]:x}').replace(marker, f'reg = <{cells}>;')
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -36,8 +21,8 @@ def main():
     parser.add_argument("--ext4", type=Path, help="edk2-platforms checkout for Features/Ext4Pkg/Ext4Dxe")
     args = parser.parse_args()
     pins = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())
-    # linux0922/UniXNU-erhai's board package (see NOTICE).
-    patch = (ROOT / "firmware/erhai/uefi-erhai.patch").read_bytes()
+    # linux0922/UniXNU-erhai's board package (see NOTICE), and what the board changes in it.
+    patches = runpy.run_path(str(ROOT / "tools/board.py"))["UEFI_PATCHES"]
     args.output.mkdir(parents=True, exist_ok=False)
     for tree in pins["tree"]:
         path = tree["path"]
@@ -49,7 +34,7 @@ def main():
             archive.seek(0)
             with tarfile.open(fileobj=archive, mode="r:") as tar:
                 tar.extractall(destination, filter="data")
-    for directory, diff in [(args.output, patch)] + [
+    for directory, diff in [(args.output, path.read_bytes()) for path in patches] + [
         (args.output / "Mu_Basecore", path.read_bytes()) for path in sorted(
             (args.output / "Resources/MuPatches").glob("*.patch"))]:
         subprocess.run(["patch", "--batch", "--forward", "--binary", "-s", "-p1"], cwd=directory, input=diff, check=True)

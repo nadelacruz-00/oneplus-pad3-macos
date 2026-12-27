@@ -3,6 +3,7 @@
 """Host unit tests for tools/boot-switch (config.py delegation, lsblk ESP gate, request write/readback and clear-attempts)."""
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -25,7 +26,8 @@ MAILBOX_HELPER_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "handoff.h"
+#include "stage0/handoff.h"
+#include "guard/boot_guard.h"
 
 #define SDAM_FIXTURE_BYTES 128u
 
@@ -45,22 +47,34 @@ static int buf_write8(void *ctx, stage0_u8 reg, stage0_u8 val)
     return 0;
 }
 
+static int file_read(void *ctx, unsigned slot, boot_guard_u8 record[BOOT_GUARD_RECORD_BYTES])
+{
+    FILE *fp = ctx;
+    if (fseek(fp, (long)slot * BOOT_GUARD_SLOT_BYTES, SEEK_SET) != 0) return -1;
+    return fread(record, 1, BOOT_GUARD_RECORD_BYTES, fp) == BOOT_GUARD_RECORD_BYTES ? 0 : -1;
+}
+
+static int file_write(void *ctx, unsigned slot, const boot_guard_u8 record[BOOT_GUARD_RECORD_BYTES])
+{
+    FILE *fp = ctx;
+    boot_guard_u8 block[BOOT_GUARD_SLOT_BYTES] = { 0 };
+    memcpy(block, record, BOOT_GUARD_RECORD_BYTES);
+    if (fseek(fp, (long)slot * BOOT_GUARD_SLOT_BYTES, SEEK_SET) != 0) return -1;
+    return fwrite(block, 1, sizeof(block), fp) == sizeof(block) ? 0 : -1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "seed-guard") == 0) {
         FILE *fp = fopen(argv[2], "r+b");
         if (!fp) return 2;
-        stage0_u8 buf[SDAM_FIXTURE_BYTES];
-        if (fread(buf, 1, sizeof(buf), fp) != sizeof(buf)) { fclose(fp); return 2; }
-        struct stage0_sdam_io io = { buf_read8, buf_write8, buf, SDAM_BASE };
-        struct stage0_guard g = { 1u, 1u, 2u, 3u };
-        if (stage0_sdam_guard_write(&io, &g) != 0) { fclose(fp); return 2; }
-        fseek(fp, 0, SEEK_SET);
-        fwrite(buf, 1, sizeof(buf), fp);
+        struct boot_guard_io io = { file_read, file_write, fp };
+        struct boot_guard g = { 1u, 1u, 2u, 3u };
+        int rc = boot_guard_write(&io, &g);
         fclose(fp);
-        return 0;
+        return rc == 0 ? 0 : 2;
     }
-    if (argc == 3 && strcmp(argv[1], "read") == 0) {
+    if (argc == 4 && strcmp(argv[1], "read") == 0) {
         FILE *fp = fopen(argv[2], "rb");
         if (!fp) return 2;
         stage0_u8 buf[SDAM_FIXTURE_BYTES];
@@ -69,10 +83,13 @@ int main(int argc, char **argv)
         struct stage0_sdam_io io = { buf_read8, buf_write8, buf, SDAM_BASE };
         unsigned req = 0;
         int has_req = stage0_sdam_request_read(&io, &req);
-        struct stage0_guard g;
-        int has_guard = stage0_sdam_guard_read(&io, &g);
-        printf("req=%d:%u guard=%d:%u/%u/%u/%u\n",
-               has_req, req, has_guard, g.launcher, g.boot_bin, g.macos, g.linux_os);
+        fp = fopen(argv[3], "rb");
+        if (!fp) return 2;
+        struct boot_guard_io gio = { file_read, NULL, fp };
+        struct boot_guard g;
+        boot_guard_read(&gio, &g);
+        fclose(fp);
+        printf("req=%d:%u guard=%u/%u/%u/%u\n", has_req, req, g.launcher, g.boot_bin, g.macos, g.linux_os);
         return 0;
     }
     if (argc == 4 && strcmp(argv[1], "write-stage") == 0) {
@@ -112,7 +129,7 @@ class BootSwitchTests(unittest.TestCase):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
              f"-DSDAM_BASE={SDAM_OFFSET:#x}u",
              f"-DSDAM_STAGE_BASE={SDAM_STAGE_OFFSET:#x}u",
-             f"-I{REPO / 'boot/stage0'}", str(helper_src), "-o", str(cls.helper)],
+             f"-I{REPO / 'boot'}", str(helper_src), "-o", str(cls.helper)],
             check=True,
         )
 
@@ -120,7 +137,14 @@ class BootSwitchTests(unittest.TestCase):
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
+    def setUp(self):
+        self.nv = self.work / f"{self._testMethodName}.nvram"
+        self.nv.write_bytes(bytes(2 * 4096))
+
     def run_switch(self, *args, extra_env=None, check: bool = True):
+        # The boot guard goes to this test's macos_nvram image unless the test names one.
+        if args and args[0] in ("next", "clear-attempts", "dump") and "--nvram-file" not in args:
+            args = (*args, "--nvram-file", str(self.nv))
         env = dict(os.environ, BOOT_SWITCH_CONFIG_PY=str(REPO / "boot/menu/config.py"))
         if extra_env:
             env.update(extra_env)
@@ -143,6 +167,21 @@ class BootSwitchTests(unittest.TestCase):
         single = self.work / "single.toml"
         single.write_text(menu_config.generate_unixnu_toml(("macos",), title="Pad"), encoding="utf-8")
         self.assertNotEqual(self.run_switch("default", "android", "--config", str(single), check=False).returncode, 0)
+        self.assertNotEqual(self.run_switch("default", "fastboot", "--config", str(cfg), check=False).returncode, 0)
+
+    def test_debug_via_config_py(self):
+        cfg = self.work / "debug-unixnu.toml"
+        plain = menu_config.generate_unixnu_toml(("macos", "linux"), title="Pad")
+        cfg.write_text(plain, encoding="utf-8")
+        self.assertEqual(self.run_switch("debug", "status", "--config", str(cfg)).stdout, "off\n")
+        self.run_switch("debug", "on", "--config", str(cfg))
+        self.assertTrue(menu_config.debug_channel(cfg.read_text(encoding="utf-8")))
+        self.assertEqual(self.run_switch("debug", "status", "--config", str(cfg)).stdout, "on\n")
+        self.run_switch("debug", "off", "--config", str(cfg))
+        self.assertEqual(cfg.read_text(encoding="utf-8"), plain)
+        for args in (("debug", "maybe", "--config", str(cfg)), ("debug",)):
+            self.assertEqual(self.run_switch(*args, check=False).returncode, 2)
+        self.assertEqual(cfg.read_text(encoding="utf-8"), plain)
 
     @staticmethod
     def _make_sdam_blob(periph_type=SDAM_HEADER_VALUE):
@@ -154,29 +193,30 @@ class BootSwitchTests(unittest.TestCase):
         mb = self.work / "sdam2.bin"
         mb.write_bytes(self._make_sdam_blob())
 
-        subprocess.run([str(self.helper), "seed-guard", str(mb)], check=True)
+        subprocess.run([str(self.helper), "seed-guard", str(self.nv)], check=True)
         self.assertEqual(
-            subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-            "req=0:0 guard=1:1/1/2/3",
+            subprocess.check_output([str(self.helper), "read", str(mb), str(self.nv)], text=True).strip(),
+            "req=0:0 guard=1/1/2/3",
         )
 
-        for name, expected_id in (("android", 1), ("ubuntu", 3), ("macos", 2), ("menu", 4)):
+        for name, expected_id in (("android", 1), ("ubuntu", 3), ("macos", 2), ("menu", 4), ("fastboot", 5)):
             self.run_switch("next", name, "--no-reboot", "--mailbox-file", str(mb))
             self.assertEqual(
-                subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-                f"req=1:{expected_id} guard=0:0/0/0/0",
+                subprocess.check_output([str(self.helper), "read", str(mb), str(self.nv)], text=True).strip(),
+                f"req=1:{expected_id} guard=0/0/0/0",
             )
 
         dumped = self.run_switch("dump", "--mailbox-file", str(mb)).stdout
         self.assertIn(f"offset=0x{SDAM_OFFSET:02x}\n", dumped)
-        self.assertIn("mailbox=04fb000000000000\n", dumped)
+        self.assertIn("mailbox=05fa\n", dumped)
+        self.assertIn("guard=launcher:0 boot_bin:0 macos:0 linux:0 slot:1 sequence:2\n", dumped)
         self.assertRegex(dumped, r"(?m)^sdam=[0-9a-f]{128}$")
 
-        subprocess.run([str(self.helper), "seed-guard", str(mb)], check=True)
+        subprocess.run([str(self.helper), "seed-guard", str(self.nv)], check=True)
         self.run_switch("clear-attempts", "--mailbox-file", str(mb))
         self.assertEqual(
-            subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-            "req=1:4 guard=0:0/0/0/0",
+            subprocess.check_output([str(self.helper), "read", str(mb), str(self.nv)], text=True).strip(),
+            "req=1:5 guard=0/0/0/0",
         )
 
         bad_type = self.work / "not-sdam.bin"
@@ -215,20 +255,20 @@ class BootSwitchTests(unittest.TestCase):
         wrong_hdr = add_sdam(2, f"alt/{SDAM_OF_SUFFIX}", periph_type=0x02)
         good_sdam = add_sdam(3, SDAM_OF_SUFFIX)
 
-        subprocess.run([str(self.helper), "seed-guard", str(good_sdam)], check=True)
+        subprocess.run([str(self.helper), "seed-guard", str(self.nv)], check=True)
         self.run_switch("next", "linux", "--no-reboot", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)})
         self.assertEqual(
-            subprocess.check_output([str(self.helper), "read", str(good_sdam)], text=True).strip(),
-            "req=1:3 guard=0:0/0/0/0",
+            subprocess.check_output([str(self.helper), "read", str(good_sdam), str(self.nv)], text=True).strip(),
+            "req=1:3 guard=0/0/0/0",
         )
         dumped = self.run_switch("dump", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)}).stdout
-        self.assertIn("mailbox=03fc000000000000\n", dumped)
+        self.assertIn("mailbox=03fc\n", dumped)
 
-        subprocess.run([str(self.helper), "seed-guard", str(good_sdam)], check=True)
+        subprocess.run([str(self.helper), "seed-guard", str(self.nv)], check=True)
         self.run_switch("clear-attempts", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)})
         self.assertEqual(
-            subprocess.check_output([str(self.helper), "read", str(good_sdam)], text=True).strip(),
-            "req=1:3 guard=0:0/0/0/0",
+            subprocess.check_output([str(self.helper), "read", str(good_sdam), str(self.nv)], text=True).strip(),
+            "req=1:3 guard=0/0/0/0",
         )
         self.assertEqual(wrong_pmic.read_bytes(), self._make_sdam_blob())
         self.assertEqual(wrong_sdam.read_bytes(), self._make_sdam_blob())
@@ -280,7 +320,25 @@ class BootSwitchTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("failed lsblk EFI System Partition", res.stderr)
+            self.assertIn("failed lsblk type c12a7328-f81f-11d2-ba4b-00a0c93ec93b", res.stderr)
+
+        # The boot guard is written only to a partition named macos_nvram with the project's NVRAM type GUID.
+        fake_nvram = self.work / "fake-nvram"
+        fake_nvram.write_bytes(bytes(2 * 4096))
+        for line in (
+            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b macos_nvram",
+            "7e0056a9-c6bc-4a77-bdba-d5535f1c827b macos_esp",
+            "",
+        ):
+            fake_lsblk.write_text(f"#!/bin/sh\nprintf '%s\\n' '{line}'\n", encoding="utf-8")
+            res = subprocess.run(
+                [str(self.bin), "clear-attempts"],
+                env=dict(os.environ, BOOT_SWITCH_NVRAM_LINK=str(fake_nvram), PATH=f"{fake_bin}:{os.environ['PATH']}"),
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("failed lsblk type 7e0056a9-c6bc-4a77-bdba-d5535f1c827b / 'macos_nvram' check", res.stderr)
+        self.assertEqual(fake_nvram.read_bytes(), bytes(2 * 4096))
 
     def test_boot_stage_read_rotation_and_foreign_guard(self):
         mb = self.work / "stage-sdam2.bin"
@@ -398,20 +456,20 @@ class BootSwitchTests(unittest.TestCase):
         self.assertNotEqual(rej_next.returncode, 0)
         self.assertIn("not installed", rej_next.stderr)
         self.assertEqual(
-            subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-            "req=0:0 guard=0:0/0/0/0",
+            subprocess.check_output([str(self.helper), "read", str(mb), str(self.nv)], text=True).strip(),
+            "req=0:0 guard=0/0/0/0",
         )
 
         # Installed OS and `menu` are accepted by `next`.
         self.run_switch("next", "macos", "--no-reboot", "--mailbox-file", str(mb), extra_env=env)
         self.assertEqual(
-            subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-            "req=1:2 guard=0:0/0/0/0",
+            subprocess.check_output([str(self.helper), "read", str(mb), str(self.nv)], text=True).strip(),
+            "req=1:2 guard=0/0/0/0",
         )
         self.run_switch("next", "menu", "--no-reboot", "--mailbox-file", str(mb), extra_env=env)
         self.assertEqual(
-            subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-            "req=1:4 guard=0:0/0/0/0",
+            subprocess.check_output([str(self.helper), "read", str(mb), str(self.nv)], text=True).strip(),
+            "req=1:4 guard=0/0/0/0",
         )
 
         # Empty mask (0): list omits all OS entries; next rejects macos/linux/android.
@@ -503,6 +561,67 @@ class BootSwitchTests(unittest.TestCase):
         for path in installed_files:
             self.assertFalse(path.exists(), f"file remained after uninstall: {path}")
         self.assertFalse((destdir / "usr/lib/erhai/switch/ubuntu-set.d/50-erhai-uefi").is_symlink())
+
+    def test_linux_install_requires_dpkg_divert_for_dpkg_destdir(self):
+        install_script = REPO / "tools/boot-switch/linux/install"
+        destdir = self.work / "install-missing-divert-destdir"
+        (destdir / "var/lib/dpkg").mkdir(parents=True)
+        legacy = destdir / "usr/share/applications/erhai-switch-to-android.desktop"
+        content = "[Desktop Entry]\nName=Switch to Android\n"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(content, encoding="utf-8")
+
+        no_divert_bin = self.work / "no-divert-bin"
+        no_divert_bin.mkdir()
+        for tool in ("dirname", "mkdir", "install", "ln", "rm", "python3", "readlink", "cp", "mv", "sync"):
+            found = shutil.which(tool)
+            if found:
+                (no_divert_bin / tool).symlink_to(found)
+        sh_path = shutil.which("sh")
+        env = dict(os.environ, DESTDIR=str(destdir), BOOT_SWITCH_BIN=str(self.bin), PATH=str(no_divert_bin))
+
+        for extra_args in ((), ("--uninstall",)):
+            res = subprocess.run([sh_path, str(install_script), *extra_args], env=env, text=True, capture_output=True)
+            self.assertNotEqual(res.returncode, 0, f"expected failure without dpkg-divert for {extra_args or 'install'}")
+            self.assertIn("dpkg-divert", res.stderr)
+            self.assertEqual(legacy.read_text(encoding="utf-8"), content)
+            self.assertFalse((destdir / "usr/bin/boot-switch").exists(), "install mutated DESTDIR before preflight failed")
+
+    def test_linux_install_diverts_legacy_android_desktop_in_destdir(self):
+        if shutil.which("dpkg-divert") is None:
+            self.skipTest("dpkg-divert not available on host")
+        install_script = REPO / "tools/boot-switch/linux/install"
+        destdir = self.work / "install-divert-destdir"
+        (destdir / "var/lib/dpkg").mkdir(parents=True)
+        legacy = destdir / "usr/share/applications/erhai-switch-to-android.desktop"
+        diverted = destdir / "usr/share/applications/erhai-switch-to-android.desktop.distrib"
+        diversions_file = destdir / "var/lib/dpkg/diversions"
+        content = "[Desktop Entry]\nName=Switch to Android\n"
+        expected_stanza = [
+            "/usr/share/applications/erhai-switch-to-android.desktop",
+            "/usr/share/applications/erhai-switch-to-android.desktop.distrib",
+            "erhai-boot-switch",
+        ]
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(content, encoding="utf-8")
+
+        env = dict(os.environ, DESTDIR=str(destdir), BOOT_SWITCH_BIN=str(self.bin))
+        subprocess.run(["sh", str(install_script)], env=env, check=True)
+        self.assertFalse(legacy.exists(), "legacy Android desktop entry was not diverted")
+        self.assertEqual(diverted.read_text(encoding="utf-8"), content)
+        self.assertEqual(diversions_file.read_text(encoding="utf-8").splitlines(), expected_stanza)
+
+        # Re-running install must be idempotent without duplicating the diversion stanza.
+        subprocess.run(["sh", str(install_script)], env=env, check=True)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(diverted.read_text(encoding="utf-8"), content)
+        self.assertEqual(diversions_file.read_text(encoding="utf-8").splitlines(), expected_stanza)
+
+        # --uninstall restores the original file and removes the diversion.
+        subprocess.run(["sh", str(install_script), "--uninstall"], env=env, check=True)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), content)
+        self.assertFalse(diverted.exists(), "diverted .distrib file remained after uninstall")
+        self.assertEqual(diversions_file.read_text(encoding="utf-8").splitlines(), [])
 
 
 if __name__ == "__main__":

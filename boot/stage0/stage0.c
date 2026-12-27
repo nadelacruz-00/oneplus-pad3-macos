@@ -251,6 +251,21 @@ static int spmi_write8(const struct stage0_meta *m, int apid, stage0_u8 reg, sta
 	return rb == val ? 0 : -1;
 }
 
+#ifdef STAGE0_REBOOT_MODE
+/* A board without a disk of its own keeps no log across an Android start: send every reset from here on to the bootloader. */
+static void reboot_to_bootloader(const struct stage0_meta *m)
+{
+	int apid = spmi_find_ee0(m, STAGE0_REBOOT_PPID);
+	stage0_u8 old, mode;
+
+	if (spmi_read8(m, apid, STAGE0_REBOOT_OFFSET, &old))
+		return;
+	mode = (stage0_u8)((old & ((1u << STAGE0_REBOOT_SHIFT) - 1u)) | (STAGE0_REBOOT_MODE << STAGE0_REBOOT_SHIFT));
+	if (mode != old)
+		(void)spmi_write8(m, apid, STAGE0_REBOOT_OFFSET, mode);
+}
+#endif
+
 struct s0_sdam_ctx {
 	const struct stage0_meta *m;
 	int apid;
@@ -333,7 +348,6 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 {
 	struct stage0_in in;
 	struct stage0_out out;
-	struct stage0_guard guard;
 	struct s0_sdam_ctx sdam_ctx;
 	struct stage0_sdam_io sdam_io;
 	int sdam = -1;
@@ -346,7 +360,6 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 	in.boot_mode = STAGE0_MODE_NORMAL;
 	in.request_target = STAGE0_ID_NONE;
 	in.keys = 0u;
-	stage0_guard_zero(&guard);
 
 	sdam_ctx.m = m;
 	sdam_ctx.apid = -1;
@@ -355,6 +368,10 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 	sdam_io.ctx = &sdam_ctx;
 	sdam_io.base = m->sdam_offset;
 
+#ifdef STAGE0_REBOOT_MODE
+	if (in.can_run && spmi_ready(m))
+		reboot_to_bootloader(m);
+#endif
 	if (in.can_run) {
 		in.boot_mode = stage0_fdt_bootmode(
 			(const stage0_u8 *)fdt, STAGE0_FDT_MAX,
@@ -370,10 +387,8 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 			sdam_ctx.apid = sdam;
 			if (sdam >= 0 && m->sdam_stage_offset)
 				(void)stage0_sdam_stage_write(&sdam_io, m->sdam_stage_offset, STAGE0_BOOT_STAGE_STAGE0);
-			if (sdam >= 0 && m->sdam_offset) {
+			if (sdam >= 0 && m->sdam_offset)
 				(void)stage0_sdam_request_read(&sdam_io, &in.request_target);
-				(void)stage0_sdam_guard_read(&sdam_io, &guard);
-			}
 			in.keys = read_keys(m, pon, gpio);
 		}
 	}
@@ -387,7 +402,7 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 		cache_clean_inval(m->splash_base, m->splash_size);
 		if (m->mailbox_base) {
 			cache_clean_inval(m->mailbox_base, STAGE0_MAILBOX_USED);
-			stage0_emit_handoff((volatile void *)m->mailbox_base, &in, &out, hf_flags, &guard);
+			stage0_emit_handoff((volatile void *)m->mailbox_base, &in, &out, hf_flags);
 			cache_clean_inval(m->mailbox_base + STAGE0_HANDOFF_OFFSET, STAGE0_RECORD_BYTES);
 		}
 		return 1;

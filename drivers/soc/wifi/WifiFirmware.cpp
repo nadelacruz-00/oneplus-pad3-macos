@@ -14,6 +14,16 @@ struct FirmwareFile {
     uint8_t digest[32];
 };
 constexpr FirmwareFile files[] = {ERHAI_WIFI_IMAGES};
+// A model's own files (board.toml [[variants.wifi_firmware]]), installed under the name of the one they replace.
+constexpr FirmwareFile modelFiles[] = {ERHAI_WIFI_MODEL_IMAGES};
+
+bool pinned(const FirmwareFile &file, const uint8_t digest[32])
+{
+    if (sm8750wifi::sha256Same(digest, file.digest)) return true;
+    for (const auto &own : modelFiles)
+        if (!strcmp(own.name, file.name) && sm8750wifi::sha256Same(digest, own.digest)) return true;
+    return false;
+}
 // The worker only sees the validated collection. It retains it across power cycles.
 OSDictionary *images;
 }
@@ -76,7 +86,8 @@ IOReturn erhai_wifi_accept_firmware(OSData *&upload, OSDictionary *input, uint64
         uint8_t result[32];
         sm8750wifi::sha256Update(hash, data->getBytesNoCopy(), f.size);
         sm8750wifi::sha256Final(hash, result);
-        if (!sm8750wifi::sha256Same(result, f.digest)) {
+        if (!pinned(f, result)) {
+            IOLog("Sm8750Wifi: firmware member %s is not one this driver pins\n", f.name);
             assembled->release();
             return kIOReturnBadMedia;
         }

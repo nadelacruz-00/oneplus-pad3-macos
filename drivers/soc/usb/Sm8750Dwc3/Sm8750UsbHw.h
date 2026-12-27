@@ -19,7 +19,7 @@ constexpr uint32_t kQsGeneralCfg = 0x08, kQsHsPhyCtrl = 0x10, kQsSsPhyCtrl = 0x3
 constexpr uint32_t kQsPipeUtmiClkSel = 1u << 0, kQsPipe3PhystatusSw = 1u << 3, kQsPipeUtmiClkDis = 1u << 8;   // GENERAL_CFG
 constexpr uint32_t kQsUtmiOtgVbusValid = 1u << 20, kQsSwSessvldSel = 1u << 28;                              // HS_PHY_CTRL
 constexpr uint32_t kQsLane0PwrPresent = 1u << 24;                                                           // SS_PHY_CTRL
-// Interrupts (DT): dwc_usb3 GIC SPI 133 level-high; not used (Sm8750Dwc3 polls; GEVNTSIZ.INTMASK keeps the line quiet)
+// Interrupts (DT): dwc_usb3 GIC SPI 133 level-high; the event buffer (GEVNTSIZ.INTMASK drops the line)
 constexpr uint32_t kDwc3Spi = 133;
 // SMMU (DT iommus = <&apps_smmu 0x40 0x0>; apps SMMU 0x15000000 + 1 MiB, qcom,sm8750-smmu-500)
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;
@@ -78,7 +78,7 @@ constexpr uint32_t kRcgMasterCfg = 0x105, kRcgMockUtmiCfg = 0x001;
 // TLMM (DT pinctrl@f100000): GPIO n configuration at 0xf100000 + n * 0x1000, its level at +4 (input bit 0). GPIO61 is the Type-C
 // orientation input of pmic-glink (input, pull-down; Ubuntu's ucsi_glink: high = reverse, low = normal), driven by the PMIC: read
 // only, no DSP needed (the same fact as package/Sm8750UsbHost/UsbHostHw.h).
-constexpr uint64_t kTlmmGpio61 = 0x0f100000 + 61u * 0x1000u;
+constexpr uint64_t kTlmm = 0x0f100000, kTlmmGpio61 = kTlmm + 61u * 0x1000u;
 // eUSB2 repeater registers (pmih0108 SID 7 @0xfd00; Linux phy-qcom-eusb2-repeater.c read as the specification): status 0x08 (b7
 // repeater OK), EN_CTL1 0x46 (b7 enable), FORCE_EN_5 0xe8 / FORCE_VAL_5 0xed (b6 the 19.2 MHz clock forced: host mode; 0 in
 // device mode), tuning 0x50..0x5b (0x51 IUSB2 amplitude, 0x52 RES_FSDIF, 0x53 HSDISC threshold, 0x54 SQUELCH_U, 0x57 USB2 PREEM).

@@ -1,12 +1,4 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-[erhai]
-base = 0xA7000000
-size = 0x2A8000
-ramoops_base = 0xAFFF00000
-console_offset = 0xA0000
-console_size = 0x40000
-secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
-
 [unixnu]
 url = "https://github.com/UniXNU/UniXNU.git"
 commit = "47657585ad2b357de7d544e7bd94057d0cef6c13"

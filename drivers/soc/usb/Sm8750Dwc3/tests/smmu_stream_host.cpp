@@ -2,11 +2,11 @@
 // Host test of SmmuStream.h on an SMMU register model shaped like piano's apps SMMU after NativeUfs (IDR1 0x60000053:
 // 83 banks, 128 pages; SID 0x60 on bank 82, as logs/native-runs/20261111-004859-loop recorded).
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. smmu_stream_host.cpp -o /tmp/smmu_stream_host && /tmp/smmu_stream_host
-#include "SmmuStream.h"
+#include "Sm8750SmmuStream.h"
 #include <cstdio>
 #include <map>
 
-using namespace sm8750usb;
+using namespace sm8750smmu;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 

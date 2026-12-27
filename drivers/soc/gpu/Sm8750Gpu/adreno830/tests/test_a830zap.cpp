@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830Zap.cpp Adreno830Status.cpp NativeAdrenoSha256.cpp platform/sm8750/Sm8750Scm.c */
+/* host-test: A830Zap.cpp Adreno830Status.cpp NativeAdrenoSha256.cpp drivers/common/scm/Sm8750Scm.c */
 /* A830Zap against a model of the secure world behind SMC #0 and a model of the memory it uses. The model checks every
  * register of every SMC, the order of the whole sequence (metadata written and pushed out before PAS_INIT_IMAGE, the
  * region mapped only after PAS_MEM_SETUP and unmapped right after PAS_AUTH_AND_RESET, the metadata page freed only after

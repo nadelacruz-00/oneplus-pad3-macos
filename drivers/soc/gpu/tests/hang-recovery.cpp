@@ -1,829 +1,296 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "XnuMemoryFixture.h"
-#include "A830Fence.h"
-#include "A830HostSched.h"
-#include "A830Irq.h"
-#include "A830PowerState.h"
-#include "A830Recovery.h"
-#include "A830Regs.h"
-#include "Adreno830Status.h"
-#include "AdrenoPM4.h"
-#include "NativeAdrenoKopt.h"
-#include "NativeAdrenoMeter.h"
-#include "NativeAdrenoPoolBypass.h"
-#include "NativeAdrenoPublish.h"
-#include "NativeAdrenoUserClient.h"
-#include "Sm8750GpuPower.h"
+/* SPDX-License-Identifier: MIT */
+/* The recovery (A830Recovery.h) and its software watchdog against a register model: what a hang costs, in which order the GPU comes
+ * back, which failures are final, and that a long computation is no hang. */
+#include "A830PowerFakes.h"
 
-#include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <thread>
-#include <vector>
+static A830PowerState gPower;
+static A830Recovery gRecovery;
 
-#define CHECK(x) do { \
-    if (!(x)) { \
-        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-        std::exit(1); \
-    } \
-} while (0)
-
-extern "C" {
-volatile uint32_t native_adreno_kopt = 0;
-volatile uint32_t native_adreno_trace_stage = 0;
-int proc_selfpid(void) { return 1001; }
-}
-
-volatile uint32_t native_adreno_meter_waits[Adreno830WaitKinds]{};
-volatile uint32_t native_adreno_meter_zero[2]{};
-volatile uint32_t native_adreno_meter_contig[3]{};
-volatile uint32_t native_adreno_pool_bypass = 0;
-uint64_t (*native_adreno_p0b_now_us)(void) = nullptr;
-volatile uint64_t native_adreno_p0b_alloc[NativeAdrenoPaths][5]{};
-volatile uint64_t native_adreno_p0b_alloc_us[NativeAdrenoPaths][NativeAdrenoP0bTimeWords]{};
-volatile uint64_t native_adreno_p0b_map_us[NativeAdrenoP0bMapKinds][NativeAdrenoP0bTimeWords]{};
-volatile uint64_t native_adreno_p0b_map_pages[NativeAdrenoP0bMapKinds]{};
-volatile uint64_t native_adreno_p0b_tlbi[4]{};
-volatile uint64_t native_adreno_p0b_submit[3]{};
-
-IOReturn NativeAdrenoMemory::allocate(size_t bytes, unsigned bits, bool, size_t budget, bool pooled)
+static void boot(const A830RecoveryConfig &config=A830RecoveryConfig{},const A830PowerConfig &power=A830PowerConfig{})
 {
-    if (descriptor_ || spans_ || quarantined_) return kIOReturnBusy;
-    if (!bytes || (bytes & 4095) || bits < 12 || (budget && bytes > budget)) return kIOReturnBadArgument;
-    uint64_t mask = (bits >= 64) ? ~UINT64_C(0) : ((UINT64_C(1) << bits) - 1u);
-    auto *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone, bytes, mask);
-    if (!desc) return kIOReturnNoMemory;
-    if (desc->prepare() != kIOReturnSuccess) { desc->release(); return kIOReturnNoMemory; }
-    auto *spans = static_cast<NativeAdrenoPhysicalSpan *>(std::calloc(1, sizeof(NativeAdrenoPhysicalSpan)));
-    if (!spans) { desc->complete(); desc->release(); return kIOReturnNoMemory; }
-    void *va = desc->getBytesNoCopy();
-    std::memset(va, 0, bytes);
-    size_t segLen = 0;
-    spans[0] = {0, desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone), bytes};
-    descriptor_ = desc;
-    mapping_ = va;
-    spans_ = spans;
-    bytes_ = bytes;
-    span_count_ = 1;
-    span_capacity_ = 1;
-    prepared_ = true;
-    pooled_ = pooled;
-    return kIOReturnSuccess;
+    resetAll();
+    CHECK(gPower.init(power,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    CHECK(gRecovery.init(config,gIo,gPowerEnv,gPowerOps,gRecoveryOps,&gPower)==kIOReturnSuccess);
+    gPower.start(4,3);
+    gOps.lastSubmitted=120;gOps.retired=117;gOps.jobs=2;
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0x00800004u;
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_STATUS))=A8XX_RBBM_INT_0_HANG_DETECT;
+    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=0x140;
+    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_WPTR))=0x1c0;
+    gPipeRegs[A8XX_CP_IB1_BASE]=0x20004000;gPipeRegs[A8XX_CP_IB1_BASE_HI]=0;gPipeRegs[A8XX_CP_IB1_REM_SIZE]=0x30;
 }
-IOReturn NativeAdrenoMemory::allocateBacking(size_t b, unsigned bits, bool c, size_t bud, bool p, bool, bool)
+
+static void testInit()
 {
-    return allocate(b, bits, c, bud, p);
-}
-IOReturn NativeAdrenoMemory::allocatePooled(size_t, unsigned, bool) { return kIOReturnNoResources; }
-IOReturn NativeAdrenoMemory::finishPooled() { return kIOReturnSuccess; }
-void NativeAdrenoMemory::noteTierRequest(NativeAdrenoTierRequest) {}
-bool NativeAdrenoMemory::tierEligible(size_t) { return false; }
-IOReturn NativeAdrenoMemory::allocateTier(size_t, unsigned) { return kIOReturnUnsupported; }
-size_t NativeAdrenoMemory::poolBytes() { return 0; }
-size_t NativeAdrenoMemory::poolFreeBytes() { return 0; }
-uint64_t NativeAdrenoMemory::poolPhysical() { return 0; }
-IOReturn NativeAdrenoMemory::importTask(void *, uint64_t, size_t, unsigned, size_t) { return kIOReturnUnsupported; }
-IOReturn NativeAdrenoMemory::importDevice(IOMemoryDescriptor *, uint64_t, size_t) { return kIOReturnUnsupported; }
-IOReturn NativeAdrenoMemory::makeWriteCombined() { write_combined_ = true; return kIOReturnSuccess; }
-IOReturn NativeAdrenoMemory::release()
-{
-    if (device_references_ || quarantined_) return kIOReturnBusy;
-    if (descriptor_) {
-        if (prepared_) descriptor_->complete();
-        descriptor_->release();
-        descriptor_ = nullptr;
-    }
-    std::free(spans_);
-    spans_ = nullptr;
-    mapping_ = nullptr;
-    bytes_ = span_count_ = span_capacity_ = 0;
-    prepared_ = pooled_ = write_combined_ = false;
-    return kIOReturnSuccess;
-}
-IOReturn NativeAdrenoMemory::holdForDevice()
-{
-    if (!spans_ || quarantined_) return kIOReturnNotReady;
-    ++device_references_;
-    return kIOReturnSuccess;
-}
-IOReturn NativeAdrenoMemory::retireAfterQuiescence()
-{
-    if (!device_references_) return kIOReturnNotReady;
-    --device_references_;
-    return kIOReturnSuccess;
-}
-IOReturn NativeAdrenoMemory::publishForDevice(size_t, size_t, bool, bool) { return kIOReturnSuccess; }
-IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t, size_t) { return kIOReturnSuccess; }
-bool NativeAdrenoMemory::unmappedUser() { return false; }
-
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
-{
-    CHECK(out);
-    *out = {};
-    return kIOReturnSuccess;
-}
-
-IOReturn NativeAdrenoMaintainOwnedPages(void *mapping, size_t bytes, NativeAdrenoCacheOperation op)
-{
-    CHECK(mapping && bytes && !(((uintptr_t)mapping | bytes) & 4095));
-    CHECK(op == NativeAdrenoClean || op == NativeAdrenoCleanInvalidate || op == NativeAdrenoInvalidate);
-    return kIOReturnSuccess;
-}
-
-IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans, size_t count, bool)
-{
-    return spans && count ? kIOReturnSuccess : kIOReturnBadArgument;
-}
-
-IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans, size_t count, uint32_t *reset)
-{
-    return spans && count && reset ? kIOReturnSuccess : kIOReturnBadArgument;
-}
-
-IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical, size_t bytes, NativeAdrenoCacheOperation op)
-{
-    if (!physical || !bytes || ((physical | bytes) & 4095) || op > NativeAdrenoInvalidate)
-        std::abort();
-    return kIOReturnSuccess;
-}
-
-namespace {
-
-constexpr size_t kSmmuBytes = 0x40000;
-constexpr size_t kContextBank = 0x22000;
-constexpr uint64_t kRingIova = 0x100000;
-constexpr uint64_t kMemptrsIova = 0x108000;
-constexpr uint64_t kWin0Base = 0x800000;
-constexpr uint64_t kWin1Base = 0x808000;
-constexpr uint64_t kWinSize = 0x8000;
-
-uint32_t gSmmuMmio[kSmmuBytes / 4];
-int gSmmuCookie;
-ArmSmmu4KStream gRoutes[2] = {{2, 0}, {4, 1}};
-
-int smmuRead32(void *c, size_t at, uint32_t *v)
-{
-    CHECK(c == &gSmmuCookie && !(at & 3) && at <= kSmmuBytes - 4);
-    *v = gSmmuMmio[at / 4];
-    return 0;
-}
-
-int smmuRead64(void *c, size_t at, uint64_t *v)
-{
-    CHECK(c == &gSmmuCookie && !(at & 7) && at <= kSmmuBytes - 8);
-    std::memcpy(v, gSmmuMmio + at / 4, 8);
-    return 0;
-}
-
-int smmuWrite32(void *c, size_t at, uint32_t v)
-{
-    CHECK(c == &gSmmuCookie && !(at & 3) && at <= kSmmuBytes - 4);
-    gSmmuMmio[at / 4] = v;
-    return 0;
-}
-
-int smmuWrite64(void *c, size_t at, uint64_t v)
-{
-    CHECK(c == &gSmmuCookie && !(at & 7) && at <= kSmmuBytes - 8);
-    std::memcpy(gSmmuMmio + at / 4, &v, 8);
-    return 0;
-}
-
-int smmuBarrier(void *c)
-{
-    CHECK(c == &gSmmuCookie);
-    return 0;
-}
-
-struct CpPeer {
-    std::vector<uint32_t> regs;
-    CpPeer() : regs(0x10000, 0) {}
-};
-
-CpPeer gCp;
-uint64_t gClockUs;
-
-int cpWrite(void *c, uint32_t reg, uint32_t v)
-{
-    CHECK(c == &gCp && reg < gCp.regs.size());
-    gCp.regs[reg] = v;
-    return 0;
-}
-
-int cpRead(void *c, uint32_t reg, uint32_t *v)
-{
-    CHECK(c == &gCp && v && reg < gCp.regs.size());
-    *v = gCp.regs[reg];
-    return 0;
-}
-
-int cpBarrier(void *c) { CHECK(c == &gCp); return 0; }
-int cpPublish(void *c, const volatile uint32_t *w, size_t bytes)
-{
-    CHECK(c == &gCp && w && bytes && bytes <= 32768 && !(bytes & 3));
-    return 0;
-}
-int cpAcquire(void *c, volatile uint32_t *w, size_t bytes)
-{
-    CHECK(c == &gCp && w && bytes >= 8 && bytes <= 4096);
-    return 0;
-}
-uint64_t clkNowUs(void *c) { CHECK(c == &gCp); return gClockUs; }
-int clkIdle(void *c) { CHECK(c == &gCp); gClockUs += 1000; return 0; }
-
-struct Rig {
-    NativeAdrenoMemory tables, ringBuf, memptrsBuf;
-    ArmSmmu4KLiveArena arena{};
-    ArmSmmu4KLiveState smmuState{};
-    ArmSmmu4KLiveVisibility vis{};
-    ArmSmmu4KIo smmuIo{};
-    ArmSmmu4KStreamState streams{};
-    ArmSmmu4KStreamResult routeResult{};
-    ArmSmmu4KContextConfig ctxCfg{};
-    ArmSmmu4KContextImage ctxImg{};
-    NativeAdrenoVm vm;
-    NativeAdrenoRing ring;
-    NativeAdrenoSubmit submit;
-    uint32_t ringMem[8192]{};
-    uint32_t memptrs[1024]{};
-    uint32_t replayStore[NativeAdrenoSubmitReplayStoreWords]{};
-    NativeAdrenoRingIo ringIo{&gCp, cpWrite, cpRead, cpBarrier, nullptr, nullptr, nullptr};
-    NativeAdrenoRingCache ringCache{&gCp, cpPublish, cpAcquire};
-    NativeAdrenoRingClock ringClock{&gCp, clkNowUs, clkIdle};
-};
-
-void setupRig(Rig &r)
-{
-    std::memset(gSmmuMmio, 0, sizeof(gSmmuMmio));
-    r.smmuIo = ArmSmmu4KIo{&gSmmuCookie, kSmmuBytes, smmuRead32, smmuRead64, smmuWrite32, smmuWrite64, smmuBarrier};
-    gSmmuMmio[0x20 / 4] = (1u << 30) | (1u << 27) | (4u << 9) | 8;
-    gSmmuMmio[0x24 / 4] = 0x40000010;
-    gSmmuMmio[0x28 / 4] = 0x1433;
-    gSmmuMmio[0] = 0x436;
-    for (unsigned i = 0; i < 8; ++i)
-        gSmmuMmio[(0xc00 + 4 * i) / 4] = 0x20000;
-    gSmmuMmio[0x800 / 4] = (1u << 31) | 9;
-    gSmmuMmio[0xc00 / 4] = 3;
-    gCp = CpPeer{};
-    gClockUs = 0;
-
-    CHECK(r.tables.allocate(32 * 4096, 40, true, 32 * 4096) == kIOReturnSuccess);
-    CHECK(NativeAdrenoPrepareSmmuMemory(&r.tables, 32, 40, 0x800000, 65536, 0, 16, &r.arena, &r.smmuState, &r.vis) == kIOReturnSuccess);
-    r.ctxCfg = ArmSmmu4KContextConfig{};
-    r.ctxCfg.lower = &r.arena.config;
-    r.ctxCfg.lower_tables = &r.smmuState.tables;
-    r.ctxCfg.id0 = gSmmuMmio[0x20 / 4];
-    r.ctxCfg.id2 = gSmmuMmio[0x28 / 4];
-    r.ctxCfg.asid = 1;
-    r.ctxCfg.coherent_walk = 1;
-    r.ctxCfg.continue_after_fault = 1;
-    ArmSmmu4KContextConfig actual = r.ctxCfg;
-    CHECK(ArmSmmu4KEncodeContext(&actual, &r.ctxImg) == ArmSmmu4KSuccess);
-    gSmmuMmio[0x1008 / 4] = r.ctxImg.cbar;
-    gSmmuMmio[0x1808 / 4] = r.ctxImg.cba2r;
-    gSmmuMmio[kContextBank / 4] = r.ctxImg.sctlr;
-    gSmmuMmio[(kContextBank + 0x10) / 4] = r.ctxImg.tcr2;
-    gSmmuMmio[(kContextBank + 0x30) / 4] = r.ctxImg.tcr;
-    std::memcpy(gSmmuMmio + (kContextBank + 0x20) / 4, &r.ctxImg.ttbr0, 8);
-    std::memcpy(gSmmuMmio + (kContextBank + 0x28) / 4, &r.ctxImg.ttbr1, 8);
-    gSmmuMmio[(kContextBank + 0x38) / 4] = r.ctxImg.mair0;
-    CHECK(ArmSmmu4KAttachStreams(&r.smmuIo, &r.streams, gRoutes, 2, 2, &r.ctxCfg, &r.routeResult) == ArmSmmu4KSuccess);
-
-    NativeAdrenoVmRegion lower = {&r.tables, &r.arena, &r.smmuState};
-    CHECK(r.vm.attach(&r.smmuIo, &r.ctxCfg, &r.streams, &lower, nullptr, 32, 1000) == kIOReturnSuccess);
-    r.vm.setFenceSource(&r.memptrs[1]);
-
-    CHECK(r.ring.attach(&r.ringIo, &r.ringCache, r.ringMem, sizeof(r.ringMem), kRingIova,
-                        r.memptrs, sizeof(r.memptrs), kMemptrsIova) == kIOReturnSuccess);
-    CHECK(r.submit.attach(&r.vm, &r.ring) == kIOReturnSuccess);
-    CHECK(r.submit.attachReplayStore(r.replayStore, sizeof(r.replayStore) / sizeof(r.replayStore[0])) == kIOReturnSuccess);
-}
-
-uint64_t allocAndMap(NativeAdrenoUserClient &uc, uint64_t iova)
-{
-    NativeAdrenoAbiBoAlloc alloc{4096, 12, 0};
-    NativeAdrenoAbiBoAllocReply ar{};
-    CHECK(uc.allocBo(&alloc, &ar) == kIOReturnSuccess);
-    NativeAdrenoAbiBoMap map{ar.handle, iova, 3, 0, 2, 0};
-    NativeAdrenoAbiBoMapReply mr{};
-    CHECK(uc.mapBo(&map, &mr) == kIOReturnSuccess);
-    return ar.handle;
-}
-
-uint32_t submitBo(NativeAdrenoUserClient &uc, uint64_t handle, uint64_t iova)
-{
-    NativeAdrenoAbiSubmit req{};
-    req.buffer_count = 1;
-    req.buffers[0] = {handle, iova, 64};
-    NativeAdrenoAbiSubmitReply rep{};
-    CHECK(uc.submit(&req, &rep, nullptr) == kIOReturnSuccess);
-    return uint32_t(rep.fence);
-}
-
-/* The words the replay wrote: an IB to iova, and a CP_NOP fence marker (a cancelled job). */
-void scanRing(const Rig &r, uint64_t iova, bool *sawIb, bool *sawNop)
-{
-    const uint32_t nopHeader = 0x70000000u | (A8XX_PM4_CP_NOP << 16) | 1u;
-    *sawIb = *sawNop = false;
-    for (uint32_t i = 0; i + 1 < sizeof(r.ringMem) / 4; ++i) {
-        if (r.ringMem[i] == uint32_t(iova) && r.ringMem[i + 1] == uint32_t(iova >> 32))
-            *sawIb = true;
-        if ((r.ringMem[i] & 0xfff00000u) == (nopHeader & 0xfff00000u) && (r.ringMem[i] & 0x7fffu) == 1u)
-            *sawNop = true;
-    }
-}
-
-void restartAndReplay(Rig &r, const NativeAdrenoSubmitPlan &plan, uint32_t expected)
-{
-    std::memset(r.ringMem, 0, sizeof(r.ringMem));
-    uint32_t last = 0, restart = plan.restart;
-    CHECK(r.ring.recover(&last, &restart) == kIOReturnSuccess);
-    r.memptrs[1] = restart;
-    r.memptrs[3] = restart;
-    uint32_t replayed = 0;
-    CHECK(r.submit.replay(&replayed) == kIOReturnSuccess);
-    CHECK(replayed == expected);
-    r.submit.resume();
-}
-
-void complete(Rig &r, uint32_t fence)
-{
-    r.memptrs[1] = fence;
-    r.memptrs[3] = fence;
-}
-
-/* A hang skips the culprit's job only: its connection keeps its context (as Metal fails that command buffer only), its later job replays,
- * and it submits and completes again after the recovery; the innocent's job replays. A closing client's job becomes a CP_NOP marker. */
-void testCulpritKeepsItsConnection()
-{
-    auto r = std::make_unique<Rig>();
-    setupRig(*r);
-
-    NativeAdrenoUserClient culprit, innocent;
-    NativeAdrenoStatus culpritStatus, innocentStatus;
-    CHECK(culprit.open(NativeAdrenoAbiVersion, &r->vm, &r->submit, &r->ring, 32, 36) == kIOReturnSuccess);
-    CHECK(culprit.attachStatus(&culpritStatus) == kIOReturnSuccess);
-    CHECK(culprit.setScope(0, kWin0Base, kWinSize) == kIOReturnSuccess);
-    CHECK(innocent.open(NativeAdrenoAbiVersion, &r->vm, &r->submit, &r->ring, 32, 36) == kIOReturnSuccess);
-    CHECK(innocent.attachStatus(&innocentStatus) == kIOReturnSuccess);
-    /* Shared queue range 0 with distinct context token and VA window. */
-    CHECK(innocent.setScope(0, kWin1Base, kWinSize) == kIOReturnSuccess);
-    CHECK(culprit.context() != innocent.context());
-
-    const uint64_t h1 = allocAndMap(culprit, kWin0Base);
-    const uint64_t h2 = allocAndMap(innocent, kWin1Base);
-    const uint64_t h3 = allocAndMap(culprit, kWin0Base + 0x4000);
-    const uint32_t f1 = submitBo(culprit, h1, kWin0Base);
-    const uint32_t f2 = submitBo(innocent, h2, kWin1Base);
-    const uint32_t f3 = submitBo(culprit, h3, kWin0Base + 0x4000);
-    CHECK(f1 == 1 && f2 == 2 && f3 == 3);
-
-    NativeAdrenoRangeMask ranges = 0;
-    uint32_t oldest = UINT32_MAX;
-    CHECK(r->submit.halt(&ranges, &oldest) == kIOReturnSuccess);
-    NativeAdrenoSubmitPlan plan{};
-    CHECK(r->submit.plan(true, &plan) == kIOReturnSuccess);
-    CHECK(plan.mode == NativeAdrenoSubmitPlanReplay);
-    CHECK(plan.culprit_fence == f1 && plan.culprit_context == culprit.context() && plan.restart == f1);
-    CHECK(plan.failed == 1 && plan.replay_jobs == 2);
-    CHECK(plan.first_replay == f2 && plan.last_replay == f3);
-
-    restartAndReplay(*r, plan, 2);
-    bool sawIb = false, sawNop = false;
-    scanRing(*r, kWin0Base + 0x4000, &sawIb, &sawNop);
-    CHECK(sawIb);
-    scanRing(*r, kWin1Base, &sawIb, &sawNop);
-    CHECK(sawIb);
-
-    /* The skipped job's fence counts as completed; the replayed ones complete; nobody's context is lost. */
-    NativeAdrenoAbiWaitFence waitSkipped{f1, 0};
-    CHECK(culprit.waitFence(&waitSkipped, &r->ringClock) == kIOReturnSuccess);
-    complete(*r, f3);
-    NativeAdrenoAbiWaitFence waitInnocent{f2, 1000000}, waitFollow{f3, 1000000};
-    CHECK(innocent.waitFence(&waitInnocent, &r->ringClock) == kIOReturnSuccess);
-    CHECK(culprit.waitFence(&waitFollow, &r->ringClock) == kIOReturnSuccess);
-    CHECK(!culpritStatus.contextLost() && culpritStatus.faults() == 0);
-    CHECK(!innocentStatus.contextLost() && innocentStatus.faults() == 0);
-
-    /* The culprit's next command buffer runs as any other. */
-    const uint32_t f4 = submitBo(culprit, h1, kWin0Base);
-    CHECK(f4 == 4);
-    complete(*r, f4);
-    NativeAdrenoAbiWaitFence waitNext{f4, 1000000};
-    CHECK(culprit.waitFence(&waitNext, &r->ringClock) == kIOReturnSuccess);
-
-    /* A closing client's job in flight at a recovery keeps its fence as a CP_NOP marker, never its IB. */
-    const uint32_t f5 = submitBo(innocent, h2, kWin1Base);
-    CHECK(f5 == 5 && innocent.cancelJobs());
-    CHECK(r->submit.halt(&ranges, &oldest) == kIOReturnSuccess);
-    CHECK(r->submit.plan(false, &plan) == kIOReturnSuccess);
-    CHECK(plan.mode == NativeAdrenoSubmitPlanReplay && !plan.culprit_fence && plan.restart == f4 && plan.failed == 1);
-    restartAndReplay(*r, plan, 0);
-    scanRing(*r, kWin1Base, &sawIb, &sawNop);
-    CHECK(!sawIb && sawNop);
-    complete(*r, f5);
-
-    CHECK(culprit.releaseAll(&r->ringClock, 0) == kIOReturnSuccess);
-    CHECK(innocent.releaseAll(&r->ringClock, 0) == kIOReturnSuccess);
-    CHECK(r->vm.objectCount() == 0);
-    std::puts("PASS: hang skips the culprit's job only; its connection submits and completes after the recovery; close -> CP_NOP");
-}
-
-void testRecoveringWaiterWakeup()
-{
-    uint32_t memptrs[1024]{};
-    memptrs[1] = 9;
-    A830Fence fence;
-    A830FenceConfig fc{};
-    fc.memptrs = memptrs;
-    fc.watchdog_period_ms = 0;
-    fc.hang_ms = 2000;
-    fc.slice_ms = 16;
-    CHECK(fence.start(fc) == kIOReturnSuccess);
-    fence.submitted(11);
-
-    volatile uint32_t closing = 0, recovering = 0;
-    std::atomic<IOReturn> waited{kIOReturnIOError};
-    std::thread t([&] { waited = fence.waitNs(11, UINT64_MAX, nullptr, &closing, &recovering); });
-    for (unsigned i = 0; i < 5000 && !a830HostWaiting(fence.event()); ++i)
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
-    CHECK(a830HostWaiting(fence.event()) == 1);
-
-    __atomic_store_n(&recovering, 1u, __ATOMIC_RELEASE);
-    fence.wakeAll();
-    t.join();
-    CHECK(waited == kIOReturnTimeout);
-
-    fence.forceComplete(10);
-    CHECK(fence.waitNs(11, 0, nullptr, &closing, &recovering) == kIOReturnTimeout);
-    __atomic_store_n(&recovering, 0u, __ATOMIC_RELEASE);
-    memptrs[1] = 11;
-    CHECK(fence.waitNs(11, 0, nullptr, &closing, &recovering) == kIOReturnSuccess);
-    fence.stopWatchdog();   /* its thread call reads this stack frame */
-    std::puts("PASS: recovering wakes sleeping fence waiter with kIOReturnTimeout for retry");
-}
-
-struct RecoveryHarness {
+    resetAll();
     A830PowerState power;
-    A830Recovery rec;
-    uint32_t regs[0x40000]{};
-    uint64_t nowNs = 1000000;
-    uint32_t planResult = 0;
-    uint32_t failInflightResult = 3;
-    unsigned gateCalls = 0, failCalls = 0, cpStarts = 0;
-    IOReturn cpResult = kIOReturnSuccess;
-    uint8_t lastGate = 0xff, stateAtGate = 0xff;
-    std::vector<uint8_t> gateStates;
+    CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    A830Recovery r;
+    CHECK(r.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,nullptr)==kIOReturnBadArgument);
+    A830PowerOps ops=gPowerOps;ops.gmuForceOff=nullptr;
+    CHECK(r.init(A830RecoveryConfig{},gIo,gPowerEnv,ops,gRecoveryOps,&power)==kIOReturnBadArgument);
+    A830RecoveryOps rops=gRecoveryOps;rops.gate=nullptr;
+    CHECK(r.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,rops,&power)==kIOReturnBadArgument);
+    A830RecoveryConfig c;c.stuckMs=100;
+    CHECK(r.init(c,gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnBadArgument);
+    rops.gate=gRecoveryOps.gate;rops.readPipe=nullptr;rops.snapshot=nullptr;rops.irqRestore=nullptr;
+    CHECK(r.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,rops,&power)==kIOReturnSuccess);
+}
 
-    void setup()
-    {
-        std::memset(regs, 0, sizeof(regs));
-        nowNs = 1000000;
-        adreno830_status = Adreno830Status{};
-        gateCalls = failCalls = cpStarts = 0;
-        cpResult = kIOReturnSuccess;
-        lastGate = 0xff;
-        gateStates.clear();
+static void testMinimalRecovery()
+{
+    boot();
+    gPipeRegs[A8XX_CP_HW_FAULT_STATUS_PIPE]=0x11;
+    gPipeRegs[A8XX_CP_INTERRUPT_STATUS_PIPE]=0x22;
+    gPipeRegs[A8XX_CP_PIPE_STATUS_PIPE]=0x33;
+    gPipeRegs[A8XX_CP_PROTECT_STATUS_PIPE]=0x44;
+    const size_t before=gHw.log.size();
+    CHECK(gRecovery.recover(A830FaultHang,0x800000)==kIOReturnSuccess);
+    /* Operation order. */
+    const std::vector<std::string> expected={"gate:1","snapshot","gmuForceOff","plan","gmuStart","cpStart",
+                                             "secureResume","irq:3f:on","irqRestore","gate:0"};
+    std::vector<std::string> ops;
+    for(const auto &c:gOps.calls)if(c!="readPipe")ops.push_back(c);
+    CHECK(ops==expected);
+    CHECK(gOps.count("cxTimerSeed")==0 && gOps.count("smmuRestore")==0 && gOps.count("cxPowerOn")==0 &&
+          gOps.count("cxPowerOff")==0);
+    /* GMU started at the DCVS target (here the start level), after the RSCC sleep of forceOff; CX stayed up. */
+    CHECK(gOps.lastArgs.level==4 && gOps.lastArgs.bus==3 && gOps.lastArgs.rsccWake && !gOps.lastArgs.cxLost);
+    /* Registers: mask 0 before the GBIF halt, the halt order, RBBM_GBIF_HALT not released (hw_init does it). */
+    const long mask=gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0,before);
+    const long gx=gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_GBIF_HALT),A8XX_RBBM_GBIF_HALT_GX,before);
+    const long client=gHw.writeAt(A830PowerWinGpu,G(A8XX_GBIF_HALT),A8XX_GBIF_HALT_CLIENT,before);
+    const long arb=gHw.writeAt(A830PowerWinGpu,G(A8XX_GBIF_HALT),A8XX_GBIF_HALT_ARB,before);
+    const long release=gHw.writeAt(A830PowerWinGpu,G(A8XX_GBIF_HALT),0,before);
+    CHECK(mask>=0 && gx>mask && client>gx && arb>client && release>arb);
+    CHECK(gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_GBIF_HALT),0,before)<0);
+    /* Snapshot. */
+    const A830HangSnapshot &s=gRecovery.snapshot();
+    CHECK(s.cause==A830FaultHang && s.detail==0x800000 && s.cxOn && s.gxOn && s.rbbmStatus==0x00800004u);
+    CHECK(s.int0Status==A8XX_RBBM_INT_0_HANG_DETECT && s.cpRptr==0x140 && s.cpWptr==0x1c0 && s.ib1Base==0x20004000 &&
+          s.ib1Rem==0x30 && s.fence==117 && s.lastSubmitted==120 && s.smmuFsr[0]==2);
+    CHECK(s.pipeHwFault[0]==0x11 && s.pipeIntStatus[0]==0x22 && s.pipeStatus[0]==0x33 && s.pipeProtect[0]==0x44);
+    CHECK(adreno830_status.reg==A830_GPU_REG_PHYS(A8XX_RBBM_STATUS) && adreno830_status.expect==(uint64_t(120)<<32|117));
+    /* Status: RECOVER S5/S6/S7, RUN; counters. */
+    CHECK(gStatus.lost.empty());
+    bool s5=false,s6=false,s7=false;
+    for(const auto &r:gStatus.recovering) {s5|=r[0]==A830SGmu;s6|=r[0]==A830SCp;s7|=r[0]==A830SZap;}
+    CHECK(s5 && s6 && s7 && gStatus.running==1 && adreno830_status.state==A830Done);
+    CHECK(adreno830_status.recoveries==1 && adreno830_status.hangs==1 && adreno830_status.faults==1);
+    CHECK(gRecovery.stats().recoveries==1 && gRecovery.stats().jobsFailed==1 && gRecovery.stats().jobsReplayed==2 && !gRecovery.lost());
+    CHECK(gPower.phase()==A830PowerActive && gPower.votedLevel()==4 && !gPower.rsccSlept() && gOps.oobDepth==0);
+}
 
-        A830PowerIo io{this,
-            [](void *c, uint8_t, uint32_t off) { return static_cast<RecoveryHarness *>(c)->regs[off & 0x3ffffu]; },
-            [](void *c, uint8_t, uint32_t off, uint32_t v) { static_cast<RecoveryHarness *>(c)->regs[off & 0x3ffffu] = v; },
-            [](void *) {}};
-        A830PowerEnv env{this,
-            [](void *c) { return static_cast<RecoveryHarness *>(c)->nowNs; },
-            [](void *c, uint32_t us) { static_cast<RecoveryHarness *>(c)->nowNs += uint64_t(us) * 1000; },
-            [](void *c, uint32_t us) { static_cast<RecoveryHarness *>(c)->nowNs += uint64_t(us) * 1000; },
-            [](void *) {}, [](void *) {},
-            [](void *, uint64_t) {},
-            [](void *) {},
-            [](void *, void (*)(void *), void *) -> IOReturn { return kIOReturnSuccess; },
-            [](void *c, const void *, bool (*ready)(void *), void *a, uint64_t deadline) {
-                auto *h = static_cast<RecoveryHarness *>(c);
-                if (!ready(a) && deadline > h->nowNs) h->nowNs = deadline;
-            },
-            [](void *, const void *) {}};
-        A830PowerOps pops{};
-        pops.context = this;
-        pops.cxPowerOn = [](void *) -> IOReturn { return kIOReturnSuccess; };
-        pops.cxPowerOff = [](void *, uint32_t *w) -> IOReturn { *w = 0; return kIOReturnSuccess; };
-        pops.smmuRestore = [](void *) -> IOReturn { return kIOReturnSuccess; };
-        pops.cxTimerSeed = [](void *) {};
-        pops.gmuStart = [](void *, const A830GmuStartArgs *, uint16_t *) -> IOReturn { return kIOReturnSuccess; };
-        pops.gmuForceOff = [](void *) -> IOReturn { return kIOReturnSuccess; };
-        pops.rsccSleep = [](void *) -> IOReturn { return kIOReturnSuccess; };
-        pops.oobSet = [](void *) -> IOReturn { return kIOReturnSuccess; };
-        pops.oobClear = [](void *) {};
-        pops.hfiSend = [](void *, uint8_t, const uint32_t *, uint8_t) -> IOReturn { return kIOReturnSuccess; };
-        pops.cpStart = [](void *c, uint32_t, uint16_t *) -> IOReturn {
-            ++static_cast<RecoveryHarness *>(c)->cpStarts;
-            return static_cast<RecoveryHarness *>(c)->cpResult;
-        };
-        pops.secureResume = [](void *, uint16_t *) -> IOReturn { return kIOReturnSuccess; };
-        pops.irqEnable = [](void *, uint32_t, bool) {};
-        pops.lastSubmitted = [](void *) -> uint32_t { return 10; };
-        pops.retired = [](void *) -> uint32_t { return 9; };
+static void testGxOff()
+{
+    /* GX already collapsed: no GX register is touched (synchronous external abort), GBIF halt skips the GX side. */
+    boot();
+    gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
+    const size_t before=gHw.log.size();
+    bool gxTouched=false;
+    gHw.readHook=[&](uint8_t window,uint32_t offset,uint32_t *) {
+        if(window==A830PowerWinGpu && offset<G(0x3C00))gxTouched=true;   /* RBBM/CP (GX); GBIF (0x3C00+) is CX */
+        return false;
+    };
+    gOps.during=[&](const std::string &name) {if(name=="gmuStart")gHw.readHook=nullptr;};
+    CHECK(gRecovery.recover(A830FaultGmuWatchdog,0)==kIOReturnSuccess);
+    CHECK(!gxTouched && !gRecovery.snapshot().gxOn && gRecovery.snapshot().rbbmStatus==0);
+    CHECK(gOps.count("readPipe")==0 && gRecovery.snapshot().pipeHwFault[0]==0 && gRecovery.snapshot().pipeStatus[0]==0);
+    CHECK(gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_GBIF_HALT),A8XX_RBBM_GBIF_HALT_GX,before)<0);
+    CHECK(gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0,before)<0);
+    CHECK(adreno830_status.hangs==0);
+}
 
-        A830RecoveryOps rops{};
-        rops.context = this;
-        rops.failInflight = [](void *c) -> uint32_t {
-            auto *h = static_cast<RecoveryHarness *>(c);
-            ++h->failCalls;
-            return h->failInflightResult;
-        };
-        rops.gate = [](void *c, uint8_t g, uint8_t) {
-            auto *h = static_cast<RecoveryHarness *>(c);
-            ++h->gateCalls;
-            h->lastGate = g;
-            h->gateStates.push_back(adreno830_status.state);
-        };
-        rops.fenceSignal = [](void *) {};
-        rops.irqRestore = [](void *) {};
-        rops.plan = [](void *c, uint8_t, uint32_t *restart) -> uint32_t {
-            auto *h = static_cast<RecoveryHarness *>(c);
-            *restart = 10;
-            return h->planResult;
-        };
-        rops.replay = [](void *, uint32_t *n) -> IOReturn { *n = 0; return kIOReturnSuccess; };
-
-        A830RecoveryConfig rc{};
-        CHECK(power.init(A830PowerConfig{}, io, env, pops) == kIOReturnSuccess);
-        CHECK(rec.init(rc, io, env, pops, rops, &power) == kIOReturnSuccess);
-        power.start(2, 2);
+static void testManyHangs()
+{
+    /* How often the GPU hung is no reason to give it up. */
+    boot();
+    for(unsigned i=0;i<150;++i) {
+        CHECK(gRecovery.recover(A830FaultHang,i)==kIOReturnSuccess);
+        gEnv.now+=1000000000ull;
     }
-};
-
-void testPlanUnavailable()
-{
-    RecoveryHarness h;
-
-    /* 1. Recoverable report stays faultPending until gate closes and never marks A830Lost on status block. */
-    h.setup();
-    h.planResult = 0;
-    h.rec.report(A830FaultHang, 42);
-    CHECK(h.rec.faultPending() && adreno830_recovery_report_pending());
-    CHECK(h.rec.runPending() == kIOReturnSuccess);
-    CHECK(!h.rec.faultPending() && !h.rec.lost());
-    CHECK(adreno830_status.state == A830Done && h.gateStates.size() == 2);
-    CHECK(h.gateStates.back() != A830Lost);
-
-    /* 2. A830RecoveryPlanUnavailable transitions cleanly to final loss without restarting CP. */
-    h.setup();
-    h.planResult = A830RecoveryPlanUnavailable;
-    CHECK(h.rec.recover(A830FaultHang, 99) == kIOReturnNotReady);
-    CHECK(h.rec.lost() && h.failCalls == 1 && h.cpStarts == 0);
-    CHECK(h.lastGate == A830GateLost && adreno830_status.state == A830Lost);
-
-    /* 3. Every recovery replays: the plan and the replay run, never a discard of every job in flight. */
-    h.setup();
-    h.planResult = 0;
-    CHECK(h.rec.recover(A830FaultHang, 1) == kIOReturnSuccess);
-    CHECK(!h.rec.lost() && h.lastGate == A830GateOpen && h.rec.stats().replayRecoveries == 1);
-
-    std::puts("PASS: PlanUnavailable forces final loss; recoverable path never publishes A830Lost");
+    CHECK(gRecovery.stats().recoveries==150 && !gRecovery.lost() && gPower.phase()==A830PowerActive);
 }
 
-/* How often the GPU hangs is no reason to give it up: hangs 1 s apart all recover (Linux recover_worker has no global limit);
- * only a recovery step that fails (here the CP restart) is final. */
-void testRepeatedHangsRecoverAndOnlyStepFailureLoses()
+static void testCauseMatrix()
 {
-    RecoveryHarness h;
-    h.setup();
-    for (unsigned i = 0; i < 6; ++i) {
-        h.nowNs += 1000000000ull;
-        h.rec.report(A830FaultHang, i);
-        CHECK(h.rec.runPending() == kIOReturnSuccess);
-        CHECK(!h.rec.lost() && h.lastGate == A830GateOpen && adreno830_status.state != A830Lost);
+    /* Only a hang a client's job can produce (the hang detector, CP_HW_ERROR, the watchdog with shaders at work) costs one its job. */
+    struct Case {uint8_t cause;bool hang,blame;};
+    const Case cases[]={{A830FaultHang,true,true},{A830FaultCpHwError,false,true},
+                        {A830FaultWatchdog,true,true},{A830FaultGmu,false,false},
+                        {A830FaultGmuWatchdog,false,false},{A830FaultWptrFence,false,false},
+                        {A830FaultSelfTest,true,false},{A830FaultSlumber,false,false},
+                        {A830FaultWake,false,false},{A830FaultHfi,false,false}};
+    static_assert(sizeof cases/sizeof cases[0]==A830FaultCount-1,"every cause");
+    for(const Case &c:cases) {
+        boot();
+        gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
+        CHECK(gRecovery.recover(c.cause,7)==kIOReturnSuccess && !gRecovery.lost());
+        CHECK(adreno830_status.hangs==(c.hang?1u:0u) && adreno830_status.recoveries==1 && gStatus.running==1);
+        CHECK(gOps.gates.front()==A830GateRecovering && gOps.gates.back()==A830GateOpen);
+        CHECK(gOps.blamed==c.blame && gRecovery.stats().jobsFailed==(c.blame?1u:0u));
     }
-    CHECK(h.rec.stats().recoveries == 6 && h.rec.stats().failures == 0 && h.cpStarts == 6);
-    h.cpResult = kIOReturnTimeout;
-    h.nowNs += 1000000000ull;
-    h.rec.report(A830FaultWatchdog, 7);
-    CHECK(h.rec.runPending() != kIOReturnSuccess);
-    CHECK(h.rec.lost() && h.lastGate == A830GateLost && h.rec.stats().failures == 1);
-    std::puts("PASS: six hangs in 6 s all recover; only a failed recovery step (CP restart) loses the GPU");
+    CHECK(!A830FaultBlamesClient(A830FaultNone) && !A830FaultBlamesClient(A830FaultCount));
+    boot();
+    CHECK(gRecovery.recover(A830FaultNone,0)==kIOReturnBadArgument && gRecovery.recover(A830FaultCount,0)==kIOReturnBadArgument);
 }
 
-void testOrphanReclaimMountAndContextScopedClose()
+static void testFailedRecovery()
 {
-    /* NativeAdrenoRecoveryGate reopen clears lost/recovering and invokes reap. */
-    NativeAdrenoRecoveryGate gate{A830ReasonHang, 1u};
-    bool fenceCleared = false;
-    unsigned reapCalls = 0;
-    CHECK(gate.closed() && gate.deviceLost());
-    const unsigned reaped = gate.reopen([&] { fenceCleared = true; }, [&] { ++reapCalls; return 2u; });
-    CHECK(fenceCleared && reapCalls == 1 && reaped == 2u);
-    CHECK(!gate.closed() && !gate.deviceLost());
-
-    /* NativeAdrenoPrepareMount sweeps and waits for post-reset slot-0 orphan teardown. */
-    NativeAdrenoStatus oldOrphan;
-    oldOrphan.noteSuspend();
-    bool orphanPresent = true, orphanBusy = false;
-    unsigned sleeps = 0, sweeps = 0;
-    const char *why = "";
-    CHECK(NativeAdrenoPrepareMount([] { return false; }, [] { return kIOReturnSuccess; },
-        [&] { ++sweeps; if (sleeps) orphanPresent = false; },
-        [&]() -> const NativeAdrenoStatus * { return orphanPresent ? &oldOrphan : nullptr; },
-        [&] { ++sleeps; return true; }, why, orphanBusy) == kIOReturnSuccess);
-    CHECK(sleeps == 1 && sweeps == 2 && !orphanBusy);
-
-    /* Context-scoped ownRangeOutstanding & releaseAll across two contexts sharing queue range 0. */
-    auto r = std::make_unique<Rig>();
-    setupRig(*r);
-    NativeAdrenoUserClient a, b;
-    CHECK(a.open(NativeAdrenoAbiVersion, &r->vm, &r->submit, &r->ring, 32, 36) == kIOReturnSuccess);
-    CHECK(a.setScope(0, kWin0Base, kWinSize) == kIOReturnSuccess);
-    CHECK(b.open(NativeAdrenoAbiVersion, &r->vm, &r->submit, &r->ring, 32, 36) == kIOReturnSuccess);
-    CHECK(b.setScope(0, kWin1Base, kWinSize) == kIOReturnSuccess);
-    const uint64_t ha = allocAndMap(a, kWin0Base);
-    (void)submitBo(a, ha, kWin0Base);
-    CHECK(a.ownRangeOutstanding() && !b.ownRangeOutstanding());
-    CHECK(b.releaseAll(&r->ringClock, 0) == kIOReturnSuccess);
-    CHECK(a.cancelJobs());
-    r->memptrs[1] = 1;
-    CHECK(a.releaseAll(&r->ringClock, 0) == kIOReturnSuccess);
-
-    std::puts("PASS: orphan reclaim on reopen, PrepareMount wait/reap, and context-scoped releaseAll");
+    struct Case {const char *op;uint8_t stage;};
+    const Case cases[]={{"gmuStart",A830SGmu},{"cpStart",A830SCp},{"secureResume",A830SZap}};
+    for(const Case &c:cases) {
+        boot();
+        gOps.fail[c.op]=kIOReturnTimeout;
+        gOps.failStep=0x41;
+        CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnTimeout);
+        CHECK(gRecovery.lost() && gPower.phase()==A830PowerLost && gOps.gates.back()==A830GateLost);
+        CHECK(gStatus.lost.back()[0]==c.stage && gStatus.lost.back()[1]==0x41 && gStatus.lost.back()[3]==uint32_t(kIOReturnTimeout));
+        CHECK(gOps.count("gate:0")==0 && gRecovery.stats().failures==1);
+    }
+    /* GBIF timeouts are recorded and the restart goes on. */
+    boot();
+    gHw.gbifAck=false;gHw.rbbmGbifAck=false;
+    CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnSuccess && gRecovery.stats().gbifTimeouts==3);
+    /* Lost is final: reports and recover() do nothing. */
+    boot();
+    gOps.fail["cpStart"]=kIOReturnTimeout;
+    CHECK(gRecovery.recover(A830FaultHang,0)!=kIOReturnSuccess);
+    gOps.calls.clear();
+    gRecovery.report(A830FaultHang,4);
+    CHECK(!gRecovery.pending() && gRecovery.recover(A830FaultHang,4)==A830ReturnNotResponding && gOps.calls.empty());
+    CHECK(gPower.acquire()==A830ReturnNotResponding);
 }
 
-void testSlumberCxMiscMaskAndRestore()
+static void testReports()
 {
-    struct CxRig {
-        uint32_t gpuRegs[0x10000]{};
-        uint32_t gmuRegs[0x10000]{};
-        uint32_t cxMask = 0x12345678u;
-        uint32_t cxStatus = 0x00300000u;
-        uint32_t cxClears = 0;
-        uint32_t cxMaskReads = 0;
-        bool line112Enabled = false;
-        uint64_t nowNs = 1000000;
-        A830Irq irq;
-        A830PowerState power;
-    };
-    auto r = std::make_unique<CxRig>();
-    adreno830_status = Adreno830Status{};
-
-    static CxRig *activeRig = nullptr;
-    activeRig = r.get();
-    static const A830IrqPlatform kPlat = {
-        [](uint32_t intid, bool edge, void (*)(void *), void *, uint32_t *rb, uint64_t *router) -> IOReturn {
-            if (intid == 112) activeRig->line112Enabled = true;
-            if (rb) *rb = edge ? A830IrqReadbackEdge : A830IrqReadbackLevel;
-            if (router) *router = 0;
-            return kIOReturnSuccess;
-        },
-        [](uint32_t intid) -> IOReturn {
-            if (intid == 112) activeRig->line112Enabled = false;
-            return kIOReturnSuccess;
-        },
-        [](uint32_t intid) -> IOReturn {
-            if (intid == 112) activeRig->line112Enabled = true;
-            return kIOReturnSuccess;
-        },
-        [](uint32_t) -> uint64_t { return 0; }
-    };
-
-    A830IrqConfig icfg{};
-    icfg.gpu = {r.get(),
-        [](void *c, uint32_t off) -> uint32_t { return static_cast<CxRig *>(c)->gpuRegs[(off >> 2) & 0xffffu]; },
-        [](void *c, uint32_t off, uint32_t v) { static_cast<CxRig *>(c)->gpuRegs[(off >> 2) & 0xffffu] = v; }};
-    icfg.cx_misc = {r.get(),
-        [](void *c, uint32_t off) -> uint32_t {
-            auto *x = static_cast<CxRig *>(c);
-            if (off == A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK)) { ++x->cxMaskReads; return x->cxMask; }
-            if (off == A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_STATUS)) return x->cxStatus;
-            return 0;
-        },
-        [](void *c, uint32_t off, uint32_t v) {
-            auto *x = static_cast<CxRig *>(c);
-            if (off == A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK)) x->cxMask = v;
-            else if (off == A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_CLEAR_CMD)) {
-                ++x->cxClears;
-                x->cxStatus &= ~v;
-            }
-        }};
-    icfg.platform = &kPlat;
-    CHECK(r->irq.start(icfg) == kIOReturnSuccess);
-    CHECK(r->irq.attachCxHost(112) == kIOReturnSuccess);
-    CHECK(r->cxStatus == 0 && r->cxMask == A8XX_CX_MISC_INT_GPU_CC_IRQ && r->line112Enabled);
-
-    A830PowerIo pio{r.get(),
-        [](void *c, uint8_t win, uint32_t off) -> uint32_t {
-            auto *x = static_cast<CxRig *>(c);
-            if (win == A830PowerWinGpu && off == A830_GPU_REG_BYTE(A8XX_GBIF_HALT_ACK))
-                return x->gpuRegs[A8XX_GBIF_HALT & 0xffffu];
-            if (win == A830PowerWinCxMisc) {
-                if (off == A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK)) return x->cxMask;
-                if (off == A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_STATUS)) return x->cxStatus;
-                return 0;
-            }
-            if (win == A830PowerWinRscc) return A8XX_RSCC_TCS_IDLE;
-            if (win == A830PowerWinGmu) {
-                if (off == A830_GMU_REG_BYTE(A8XX_GMUCX_RPMH_POWER_STATE))
-                    return A830_GMU_RPMH_POWER_STATE_ACTIVE;
-                return x->gmuRegs[(off >> 2) & 0xffffu];
-            }
-            return x->gpuRegs[(off >> 2) & 0xffffu];
-        },
-        [](void *c, uint8_t win, uint32_t off, uint32_t v) {
-            auto *x = static_cast<CxRig *>(c);
-            if (win == A830PowerWinCxMisc) {
-                if (off == A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_MASK)) x->cxMask = v;
-                else if (off == A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_CLEAR_CMD)) {
-                    ++x->cxClears;
-                    x->cxStatus &= ~v;
-                }
-            } else if (win == A830PowerWinGmu) {
-                x->gmuRegs[(off >> 2) & 0xffffu] = v;
-            } else if (win == A830PowerWinGpu) {
-                x->gpuRegs[(off >> 2) & 0xffffu] = v;
-            }
-        },
-        [](void *) {}};
-    A830PowerEnv env{r.get(),
-        [](void *c) { return static_cast<CxRig *>(c)->nowNs; },
-        [](void *c, uint32_t us) { static_cast<CxRig *>(c)->nowNs += uint64_t(us) * 1000; },
-        [](void *c, uint32_t us) { static_cast<CxRig *>(c)->nowNs += uint64_t(us) * 1000; },
-        [](void *) {}, [](void *) {}, [](void *, uint64_t) {}, [](void *) {},
-        [](void *, void (*)(void *), void *) -> IOReturn { return kIOReturnSuccess; },
-        [](void *c, const void *, bool (*ready)(void *), void *a, uint64_t deadline) {
-            auto *x = static_cast<CxRig *>(c);
-            if (!ready(a) && deadline > x->nowNs) x->nowNs = deadline;
-        },
-        [](void *, const void *) {}};
-    A830PowerOps pops{};
-    pops.context = r.get();
-    pops.cxPowerOn = [](void *) -> IOReturn { return kIOReturnSuccess; };
-    pops.cxPowerOff = [](void *, uint32_t *w) -> IOReturn { *w = Sm8750GpuOffCxStillOn; return kIOReturnSuccess; };
-    pops.smmuRestore = [](void *) -> IOReturn { return kIOReturnSuccess; };
-    pops.cxTimerSeed = [](void *) {};
-    pops.gmuStart = [](void *, const A830GmuStartArgs *, uint16_t *) -> IOReturn { return kIOReturnSuccess; };
-    pops.rsccSleep = [](void *) -> IOReturn { return kIOReturnSuccess; };
-    pops.oobSet = [](void *) -> IOReturn { return kIOReturnSuccess; };
-    pops.oobClear = [](void *) {};
-    pops.hfiSend = [](void *, uint8_t, const uint32_t *, uint8_t) -> IOReturn { return kIOReturnSuccess; };
-    pops.cpStart = [](void *, uint32_t, uint16_t *) -> IOReturn { return kIOReturnSuccess; };
-    pops.secureResume = [](void *, uint16_t *) -> IOReturn { return kIOReturnSuccess; };
-    pops.irqEnable = [](void *c, uint32_t lines, bool enable) {
-        auto *x = static_cast<CxRig *>(c);
-        if (lines & A830PowerIrqGpu) {
-            if (enable) x->irq.restore();
-            else x->irq.quiesce(true);
-        }
-        if (lines & A830PowerIrqCxHost) {
-            if (enable) x->irq.cxGuard().resume();
-            else x->irq.cxGuard().suspend();
-        }
-    };
-    pops.lastSubmitted = [](void *) -> uint32_t { return 10; };
-    pops.retired = [](void *) -> uint32_t { return 10; };
-
-    A830PowerConfig pcfg{};
-    pcfg.slumber = A830SlumberFull;
-    pcfg.idleMs = 250;
-    CHECK(r->power.init(pcfg, pio, env, pops) == kIOReturnSuccess);
-    r->power.start(2, 2);
-
-    /* Advance past idleMs to enter slumber: CX_MISC_INT_0_MASK must be masked to 0 (not 0xffffffff). */
-    r->power.tick(r->nowNs);
-    r->nowNs += 300ull * 1000000ull;
-    r->power.tick(r->nowNs);
-    CHECK(r->power.phase() == A830PowerSlumber);
-    CHECK(r->cxMask == 0u && !r->line112Enabled && !r->irq.cxGuard().off());
-
-    /* Simulate pending non-GPU_CC CX_MISC status bits while asleep; wake must clear them, restore bit31 only,
-     * and read back CX_MISC_INT_0_MASK to flush the posted write before re-enabling INTID 112. */
-    const uint32_t readsBeforeWake = r->cxMaskReads;
-    r->cxStatus = 0x00300000u;
-    CHECK(r->power.acquire() == kIOReturnSuccess);
-    CHECK(r->power.phase() == A830PowerActive);
-    CHECK(r->cxStatus == 0u && r->cxMask == A8XX_CX_MISC_INT_GPU_CC_IRQ && r->line112Enabled);
-    CHECK(r->cxMaskReads > readsBeforeWake);
-    r->power.release();
-
-    /* Also verify storm-tripped cxGuard is rearmed with bit31 restored and read-back flushed on restore(). */
-    r->irq.cxGuard().trip();
-    CHECK(r->irq.cxGuard().off() && r->cxMask == 0u && !r->line112Enabled);
-    const uint32_t readsBeforeRearm = r->cxMaskReads;
-    r->cxStatus = 0x00300000u;
-    CHECK(r->irq.restore() == kIOReturnSuccess);
-    CHECK(!r->irq.cxGuard().off() && r->cxStatus == 0u && r->cxMask == A8XX_CX_MISC_INT_GPU_CC_IRQ && r->line112Enabled);
-    CHECK(r->cxMaskReads > readsBeforeRearm);
-    activeRig = nullptr;
-    std::puts("PASS: slumber masks CX_MISC_INT_0_MASK to 0 and wake restores GPU_CC bit31 only");
+    boot();
+    gRecovery.report(A830FaultNone,0);
+    gRecovery.report(A830FaultCount,0);
+    CHECK(!gRecovery.pending() && gEnv.wakes==0);
+    adreno830_recovery_report(A830FaultCpHwError,0x200);
+    CHECK(gRecovery.pending() && gEnv.wakes==1);
+    gRecovery.report(A830FaultHang,0x800000);
+    CHECK(gRecovery.stats().coalesced==1 && gEnv.wakes==1);
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.pending());
+    CHECK(gRecovery.snapshot().cause==A830FaultCpHwError && gRecovery.snapshot().detail==0x200);
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && gRecovery.stats().recoveries==1);
+    /* A report from inside a running recovery is coalesced into it. */
+    gOps.during=[&](const std::string &name) {if(name=="cpStart")gRecovery.report(A830FaultWptrFence,0);};
+    gEnv.now+=61ull*1000000000;
+    CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnSuccess && !gRecovery.pending() && gRecovery.stats().coalesced==2);
+    gOps.during=nullptr;
+    /* declareLost: final without an attempt. */
+    boot();
+    gRecovery.declareLost(A830FaultWptrFence,0,kIOReturnTimeout);
+    CHECK(gRecovery.lost() && gOps.count("gmuStart")==0 && gOps.gates.back()==A830GateLost);
+    CHECK(gStatus.lost.back()[2]==A830ReasonTimeout && gStatus.lost.back()[3]==uint32_t(kIOReturnTimeout));
 }
 
-} // namespace
+static void testWatchdog()
+{
+    boot();
+    /* Nothing in flight: never fires. */
+    gOps.retired=gOps.lastSubmitted;
+    for(unsigned i=0;i<20;++i) {CHECK(!gRecovery.watchdogTick(gEnv.now));gEnv.now+=500000000ull;}
+    /* In flight with progress every check: never fires. */
+    gOps.retired=110;
+    for(unsigned i=0;i<20;++i) {
+        gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=0x100+i*4;
+        CHECK(!gRecovery.watchdogTick(gEnv.now));
+        gEnv.now+=500000000ull;
+    }
+    /* Progress only in IB1_REM: still progress. */
+    for(unsigned i=0;i<10;++i) {
+        gPipeRegs[A8XX_CP_IB1_REM_SIZE]=0x400-i;
+        CHECK(!gRecovery.watchdogTick(gEnv.now));
+        gEnv.now+=500000000ull;
+    }
+    /* The CP stands still and nothing behind it works: a hang after half a second. */
+    const auto ticksUntilHang=[](unsigned limit) {
+        unsigned ticks=0;
+        while(ticks<limit && !gRecovery.watchdogTick(gEnv.now)) {++ticks;gEnv.now+=250000000ull;}
+        return ticks;
+    };
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_CP_BUSY;
+    CHECK(ticksUntilHang(100)<=3 && gRecovery.pending());
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && gRecovery.stats().watchdogHangs==1 && adreno830_status.hangs==1);
+    CHECK(!gOps.blamed);                               /* it may be the driver's fault */
+    /* The CP stands still because a dispatch runs (the status of a long computation on the tablet): that is no hang, however long. */
+    gOps.retired=110;
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0x00fe1507;
+    CHECK(ticksUntilHang(400)==400 && !gRecovery.pending());
+    /* A pause between two dispatches of it, seen by chance, neither. */
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_CP_BUSY;
+    CHECK(!gRecovery.watchdogTick(gEnv.now));
+    /* Not active (slumber or recovering): no register is read. */
+    A830PowerConfig full;full.slumber=A830SlumberFull;
+    boot(A830RecoveryConfig{},full);
+    gPower.markLost();
+    const size_t logged=gHw.log.size();
+    CHECK(!gRecovery.watchdogTick(gEnv.now) && gHw.log.size()==logged);
+}
+
+/* An idle GPU: no pending interrupt, RBBM_STATUS idle, everything retired. */
+static void quiet()
+{
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_STATUS))=0;
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0;
+    gOps.retired=gOps.lastSubmitted;
+}
+
+static void testSlumberInteraction()
+{
+    /* A wake failure goes to the recovery through the fault sink; CX is off, so the recovery powers it up, restores
+     * the SMMU and re-seeds the CX timer before the GMU, and starts at the DCVS target. */
+    A830PowerConfig full;full.slumber=A830SlumberFull;
+    boot(A830RecoveryConfig{},full);
+    quiet();
+    CHECK(!gPower.waitStill());                        /* up: what was unmapped leaves the TLB now */
+    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnSuccess && !gPower.cxOn() && gPower.cxLost());
+    CHECK(gPower.waitStill());
+    gPower.setTarget(1,2);
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    CHECK(gPower.acquire()==A830ReturnNotResponding && gRecovery.pending() && gPower.phase()==A830PowerRecovering);
+    /* The wake had powered CX up before the GMU failed: the recovery sees CX on and does the minimal path. */
+    gOps.calls.clear();
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && gPower.phase()==A830PowerActive);
+    CHECK(gOps.count("gmuForceOff")==1 && gOps.lastArgs.level==1 && gRecovery.snapshot().cause==A830FaultWake);
+    CHECK(gOps.count("smmuRestore")==0 && gOps.count("cxTimerSeed")==0 && gOps.count("cxPowerOn")==0);   /* done by the wake */
+    CHECK(gOps.lastArgs.cxLost);   /* but the GMU start after the collapse still reloads the whole firmware */
+    CHECK(gPower.acquire()==kIOReturnSuccess);
+    gPower.release();
+    /* CX power-up itself failed during the wake: the recovery powers up, restores SMMU and timer (CX was lost). */
+    boot(A830RecoveryConfig{},full);
+    quiet();
+    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+    gOps.fail["cxPowerOn"]=kIOReturnTimeout;
+    CHECK(gPower.acquire()==A830ReturnNotResponding && gRecovery.pending());
+    gOps.calls.clear();
+    CHECK(gRecovery.runPending()==kIOReturnSuccess);
+    const size_t on=gOps.index("cxPowerOn"),smmu=gOps.index("smmuRestore"),timer=gOps.index("cxTimerSeed"),gmu=gOps.index("gmuStart");
+    CHECK(on<smmu && smmu<timer && timer<gmu && gOps.count("gmuForceOff")==0 && gOps.lastArgs.cxLost);
+    CHECK(gPower.cxOn() && !gPower.cxLost());
+    /* A slumber entry failure (S6) also recovers. */
+    boot(A830RecoveryConfig{},full);
+    quiet();
+    gHw.at(A830PowerWinGmu,M(A8XX_GMUAO_GPU_CX_BUSY_STATUS))=A830_GMU_CX_BUSY_KGSL;
+    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnTimeout && gRecovery.pending());
+    gHw.at(A830PowerWinGmu,M(A8XX_GMUAO_GPU_CX_BUSY_STATUS))=0;
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && gPower.phase()==A830PowerActive && gRecovery.snapshot().cause==A830FaultSlumber);
+}
 
 int main()
 {
-    testCulpritKeepsItsConnection();
-    testRecoveringWaiterWakeup();
-    testPlanUnavailable();
-    testRepeatedHangsRecoverAndOnlyStepFailureLoses();
-    testOrphanReclaimMountAndContextScopedClose();
-    testSlumberCxMiscMaskAndRestore();
-    a830HostShutdown();
+    testInit();
+    testMinimalRecovery();
+    testGxOff();
+    testManyHangs();
+    testCauseMatrix();
+    testFailedRecovery();
+    testReports();
+    testWatchdog();
+    testSlumberInteraction();
+    std::printf("hang recovery: ok (%u checks)\n",gChecks);
     return 0;
 }

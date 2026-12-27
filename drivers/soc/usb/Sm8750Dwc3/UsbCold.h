@@ -997,6 +997,7 @@ struct Watch {
     armed = ms != 0 && !hostSeen;
     sinceMs = nowMs;
   }
+  uint64_t dueMs() const { return armed ? sinceMs + waitMs : 0; }
   void restarted(uint64_t nowMs) { sinceMs = nowMs; }
   void disarm() { armed = false; }
   WatchDo step(uint64_t nowMs, bool host)

@@ -11,7 +11,6 @@
 #include <kern/clock.h>
 #include "Sm8750VideoVTWire.h"
 #include "Sm8750VideoVTContract.h"
-#include "Sm8750VideoHevcRandomAccess.h"
 #include "Sm8750VideoVTEncHost.h"
 #include "Sm8750VideoVTSurface.h"
 #include "Sm8750VideoVTCallerSurface.h"
@@ -35,6 +34,7 @@ namespace {
 constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
 // kVTVideoDecoderNotAvailableNowErr: the core's budget is spent; VideoToolbox's callers fall back to software for this stream.
 constexpr int kNotAvailableNow = -12913, kEncoderNotAvailableNow = -12915;
+constexpr int kPropNotSupported = -12900;   // the name VideoToolbox gives -12900, as the encoder host does
 struct Client;
 struct Session {
   Client *client = nullptr;
@@ -43,12 +43,10 @@ struct Session {
   IOLock *lock = nullptr;
   bool started=false, stopping=false, invalidating=false, workerRunning=false;
   sm8750video::codec::Config config;
-  sm8750video::hevcra::State hevcAccess{true};
-  sm8750video::hevc::PocTracker hevcPoc;
-  uint64_t hevcDecodeOrder = 0;
+  sm8750video::hevc::Entry entry;
   bool nativeInputSubmitted = false;
   sm8750video::stream::Ledger frames;
-  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, allocBytes=0; uint64_t reply=0, deadline=0; bool dropNoOutput=false; } inputs[sm8750video::stream::Credits];
+  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, allocBytes=0; uint64_t reply=0, deadline=0; bool dropNoOutput=false, shown=true; } inputs[sm8750video::stream::Credits];
   contract::RejectedFrames rejected;
   bool finishWanted=false;
   uint64_t finishRequest=0;
@@ -64,10 +62,10 @@ struct Session {
   bool replyHasSurface=false;
   int replyError=0;
   uint8_t replyUuid[16]={};
-  unsigned surfaceLookups=0,surfaceRefusals=0;
+  unsigned surfaceRefusals=0;
   uint64_t copyFrames=0,copyTotalUs=0,copyMaxUs=0,workerWakeups=0,irqMissed=0;
   Frame frame;
-  bool zcReady = false, zcLoggedBound = false, zcDbufPending = false;
+  bool zcReady = false, zcDbufPending = false;
   uint32_t dpbaExtRight = 0, dpbaExtBottom = 0;
   uint64_t zcDbufToken = 0, zcFrames = 0, zcRefused = 0;
   const char *zcLastRefusal = "none";
@@ -81,6 +79,7 @@ struct Session {
     sm8750video::vtsurface::Caller surface;   // held from its Dbuf reply until the frame is emitted
   } zcRaw[sm8750video::stream::Raws];
   bool frameDbufSent[sm8750video::stream::Credits] = {};
+  unsigned spareSurfaces = 0; // surfaces the firmware holds beyond one for each frame: a frame that asked for one had no picture
   uint64_t currentToken=0;
   bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
   int currentError=0;
@@ -112,7 +111,13 @@ bool send(Client *c, const Writer &w, const uint8_t *b) {
 }
 bool status(Client *c, const Header &h, int error) {
   uint8_t b[128]; Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),error);
-  if (error || h.type == cc("dsta") || h.type == cc("dinv"))
+  // A successful start or invalidate, and the "finished" answer to a second finish request, are the steps of every
+  // session's close, which has its own lines. So are "not
+  // supported" and "not available now", which a caller gets while it probes the decoder or the core is busy.
+  const bool routine = !error || error == kPropNotSupported || error == kUnsupported || error == kNotAvailableNow ||
+                       error == kEncoderNotAvailableNow ||
+                       (error == kBadState && h.type == cc("dfin"));
+  if (!routine)
     IOLog("Sm8750VideoVT V5a: reply %c%c%c%c request %llu status %d\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error);
   return send(c,w,b);
 }
@@ -122,7 +127,6 @@ bool lookupSurface(Session *s,uint32_t id,sm8750video::vtsurface::Caller &c){
     if(!s->surfaceRefusals++)IOLog("Sm8750VideoVT: surface %u refused to pid %d session %u\n",id,s->client->pid,s->native);
     failure(s,42,kBadData);return false;
   }
-  ++s->surfaceLookups;
   if(contract::surface(c.layout,s->config.s.width,s->config.s.height,s->config.pixelFormat()))return true;
   sm8750video::vtsurface::release(c);failure(s,42,kBadData);return false;
 }
@@ -388,10 +392,6 @@ void worker(void *arg,wait_result_t){
               auto &zr=s->zcRaw[freeIdx];
               zr.active=true;zr.direct=true;zr.iova=zcIova;zr.slot=zcSlot;zr.surfaceID=surfaceID;
               memcpy(zr.uuid,uuid,16);zr.surface=c;
-              if(!s->zcLoggedBound){
-                s->zcLoggedBound=true;
-                IOLog("Sm8750VideoVT: zerocopy bound session %u slot %d iova %08x bytes %u\n",s->native,zcSlot,zcIova,l.bytes);
-              }
             }else{
               const contract::Surface &v=c.layout;
               ++s->zcRefused;
@@ -451,6 +451,7 @@ void worker(void *arg,wait_result_t){
           }else if(s->frame.zeroCopySlot>=0){failure(s,75,kBadData);break;}
           const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,nextIova,nextSlot,requeue);
           if(released){failure(s,74,released);break;}
+          if(!(flags&2)&&!s->tiles&&s->frameDbufSent[fIdx])++s->spareSurfaces;
           if(s->tiles)emitTile(s,unsigned(fIdx),0,false);else emitFrame(s,0);
         }else if(s->frame.index<sm8750video::stream::Raws&&s->zcRaw[s->frame.index].active){
           auto &zr=s->zcRaw[s->frame.index];
@@ -494,7 +495,6 @@ void worker(void *arg,wait_result_t){
           if(fIdx>=0&&!s->frameDbufSent[fIdx]){
             s->frameDbufSent[fIdx]=true;
           }else{
-            dbufTok=0;
             int bestIdx=-1;uint64_t bestSerial=UINT64_MAX;
             for(unsigned i=0;i<sm8750video::stream::Credits;++i){
               const auto &lf=s->frames.frames[i];
@@ -505,19 +505,16 @@ void worker(void *arg,wait_result_t){
               }
             }
             if(bestIdx>=0){s->frameDbufSent[bestIdx]=true;dbufTok=s->frames.frames[bestIdx].token;}
+            else{dbufTok=s->currentToken;++s->spareSurfaces;}
           }
           IOLockUnlock(s->lock);
-          if(dbufTok){
-            sendDbuf(s,dbufTok);
-          }else{
-            failure(s,75,kBadState);break;
-          }
+          sendDbuf(s,dbufTok);
         }
       }
     }
     if(s->zcReady&&!s->current&&!s->zcDbufPending&&!s->frame.hasFrame()){
       const int freeIdx=sm8750_video_native_raw_free_index(s->native);
-      if(freeIdx>=0){
+      if(freeIdx>=0||s->spareSurfaces){
         IOLockLock(s->lock);
         int pickIdx=-1;uint64_t pickSerial=UINT64_MAX,pickTok=0;bool pickNoOut=false;
         for(unsigned i=0;i<sm8750video::stream::Credits;++i){
@@ -527,13 +524,17 @@ void worker(void *arg,wait_result_t){
             pickSerial=f.serial;pickIdx=int(i);pickTok=f.token;pickNoOut=(f.flags&2)!=0||s->tiles; // a tile's place is known: no Dbuf
           }
         }
+        const bool spare=pickIdx>=0&&!pickNoOut&&s->spareSurfaces;
+        if(freeIdx<0&&!spare)pickIdx=-1;
         if(pickIdx>=0){
           s->frameDbufSent[pickIdx]=true;
-          if(!pickNoOut){s->zcDbufPending=true;s->zcDbufToken=pickTok;s->zcDbufFrameIdx=pickIdx;}
+          if(spare)--s->spareSurfaces;
+          else if(!pickNoOut){s->zcDbufPending=true;s->zcDbufToken=pickTok;s->zcDbufFrameIdx=pickIdx;}
         }
         IOLockUnlock(s->lock);
         if(pickIdx>=0){
           progress=true;
+          if(spare)continue;
           if(pickNoOut){
             const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),0,-1);
             if(rrc){failure(s,74,rrc);break;}
@@ -568,7 +569,7 @@ void worker(void *arg,wait_result_t){
       if(s->tiles)emitTile(s,unsigned(chosen),0,false);else emitFrame(s,0);
     }else if(chosen>=0){
       auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
-      const int rc=sm8750_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config);
+      const int rc=sm8750_video_native_submit(s->native,in.bytes,in.size,record.token,in.shown);
       if(rc<0){failure(s,70,rc);break;}
       if(!rc){
         progress=true;
@@ -685,13 +686,11 @@ void worker(void *arg,wait_result_t){
   if(s->frame.hasFrame())sm8750_video_native_frame_release(s->native,&s->frame);
   s->closeError=sm8750_video_native_close(s->native);
   releaseSurfaces(s);
-  IOLog("Sm8750VideoVT: surface final lookups %u refused %u\n",s->surfaceLookups,s->surfaceRefusals);
   s->zcReady=false;s->zcDbufPending=false;s->zcDbufToken=0;s->zcDbufFrameIdx=-1;
   for(unsigned i=0;i<sm8750video::stream::Credits;++i)s->frameDbufSent[i]=false;
+  s->spareSurfaces=0;
   for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,in.allocBytes);in={};}
   if(finish){Header h;h.type=s->finishType;h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
-  IOLog("Sm8750VideoVT V6: worker close session %u status %d pending0 cancelled %u high-water %u worker-joined-next 1\n",
-        s->native,s->closeError,s->frames.cancelled,s->frames.highWater);
   const uint64_t sessionIrqs=sm8750_video_native_irq_count()-irqStart;
   erhai_log::logf("Sm8750VideoVT: ",
         "copy stats session %u frames %llu total-us %llu max-us %llu irqs %llu wakeups %llu zc-frames %llu zc-refused %llu last-refusal %s",
@@ -709,7 +708,6 @@ void teardown(Session *s) {
   s->frag.reset([](void *p,uint32_t sz){IOFree(p,sz);});
   if(s->native){s->closeError=sm8750_video_native_close(s->native);s->native=0;}
   releaseSurfaces(s);
-  IOLog("Sm8750VideoVT V5a: invalidate safe worker-joined 1 surfaces-released 1 close-status %d\n",s->closeError);
 }
 void destroy(Session *s){if(!s)return;teardown(s);IOLockFree(s->lock);delete s;}
 Session *find(Client *c, const uint8_t uuid[16]) {
@@ -718,7 +716,7 @@ Session *find(Client *c, const uint8_t uuid[16]) {
 }
 bool descriptor(Client *c,const Header &h,const uint8_t *m,uint32_t n,contract::FormatReport &r,sm8750video::codec::Config *config) {
   const bool valid=contract::formatRequest(m,n,r,config);
-  erhai_log::logf("Sm8750VideoVT V5b: ",
+  if(!valid)erhai_log::logf("Sm8750VideoVT V5b: ",
     "format %c%c%c%c request %llu pid %d fds-type %08x bytes %u declared %u codec %08x size %ux%u extensions %u atoms %u terminal-zero4 %u avcC %u decision %s",
     int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,c->pid,
     r.parameterType,r.bytes,r.declared,r.codec,r.width,r.height,r.extensionBytes,r.atomBytes,unsigned(r.terminalZero),r.avcBytes,r.decision);
@@ -734,22 +732,17 @@ void attributes(Session *s,uint32_t codedW,uint32_t codedH) {
   const auto a=sm8750video::zerocopy::directAttributes(s->config.s.width,s->config.s.height,codedW,codedH,s->config.depth);
   s->dpbaExtRight=a.extendedPixelsRight;
   s->dpbaExtBottom=a.extendedPixelsBottom;
-  IOLog("Sm8750VideoVT V12: Dpba active %ux%u coded %ux%u codec %08x format %08x depth %u bprAlign %u planeAlign %u extBottom %u extRight %u\n",
-        s->config.s.width,s->config.s.height,codedW,codedH,s->config.format(),s->config.pixelFormat(),s->config.depth,
-        a.bytesPerRowAlignment,a.planeAlignment,a.extendedPixelsBottom,a.extendedPixelsRight);
 }
 // dsta, or dsts for a tile session, which first tells the guest (TDsr, one way as 26C5035r's host 0x1972097c4 sends it)
 // the canvas it writes and the tiles it takes.
 int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
   IOLockLock(s->lock);const bool started=s->started||s->stopping;IOLockUnlock(s->lock);if(started)return kBadState;
   contract::FormatReport r;if(!descriptor(s->client,h,m,n,r,&s->config)||s->config.format()!=s->selectedCodec)return kUnsupported;
-  uint8_t requirements[1024];Writer w(requirements,sizeof requirements);
+  uint8_t requirements[contract::kTileStartBytes];Writer w(requirements,sizeof requirements);
   if(tiles){
     Plist *p=new Plist();if(!p)return kNoMemory;
-    const int cba=contract::canvasAttributes(*p,s->config.pixelFormat());
-    const int tdr=contract::tileRequirements(*p,*sm8750video::caps::findById(s->config.codec()));
-    w.header(cc("TDsr"),0,s->uuid,0);w.plist(cc(",cba"),*p,cba);w.plist(cc(",tdr"),*p,tdr);delete p;
-    if(!w.ok())return kNoMemory;
+    const bool fits=contract::tileStart(w,s->uuid,s->config.pixelFormat(),*sm8750video::caps::findById(s->config.codec()),*p);delete p;
+    if(!fits)return kNoMemory;
   }
   const int rc=sm8750_video_native_open(&s->native);if(rc)return rc==-16?kNotAvailableNow:kDecodeError;
   if(const int prc=sm8750_video_native_prepare(s->native,&s->config)){
@@ -764,7 +757,7 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
   thread_deallocate(t);
   if(tiles)send(s->client,w,requirements);else attributes(s,s->config.s.codedWidth,s->config.s.codedHeight);
   IOLog("Sm8750VideoVT V11: %s native session %u %ux%u codec %08x profile %u level %u depth %u\n",tiles?"dsts tile":"dsta",
-        s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth);
+        s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.hfiLevel(),s->config.depth);
   return 0;
 }
 int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsurface::Caller &canvas){
@@ -772,29 +765,14 @@ int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsu
   if(!s->started||s->stopping||s->firstError||s->finishWanted||s->frames.pending==sm8750video::stream::Credits||s->frames.find(uint64_t(r.token))){
     IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
   }
-  bool dropNoOutput=false;
-  uint32_t hevcType=0;
-  int32_t hevcPoc=0;
-  auto nextHevcPoc=s->hevcPoc;
-  uint64_t nextDecodeOrder=s->hevcDecodeOrder;
+  bool dropNoOutput=false,craRestart=false;
+  auto entry=s->entry;
   if(s->config.isHevc()){
-    if(!r.picture.hasPoc){IOLockUnlock(s->lock);r.decision="hevc-poc-invalid";return kBadData;}
-    hevcType=r.picture.nalType;
-    const bool irap=hevcType>=16&&hevcType<=21;
-    const bool firstIrap=s->hevcAccess.phase()==sm8750video::hevcra::Phase::WaitingFirstIrap;
-    const bool resetMsb=irap&&(firstIrap||hevcType!=21);
-    bool pocOk=false;
-    hevcPoc=nextHevcPoc.compute(r.picture.pocLsb,r.picture.pocBits,resetMsb,&pocOk);
-    if(!pocOk){IOLockUnlock(s->lock);r.decision="hevc-poc-overflow";return kBadData;}
-    const uint64_t decodeOrder=nextDecodeOrder+1;
-    auto previewAccess=s->hevcAccess;
-    const auto decision=previewAccess.admit({hevcType,hevcPoc,decodeOrder});
-    if(decision==sm8750video::hevcra::Decision::Reject){
-      IOLockUnlock(s->lock);r.decision="hevc-random-access";return kBadData;
-    }
-    nextHevcPoc.commit(hevcType,r.picture.temporalId,r.picture.pocLsb,hevcPoc);
-    nextDecodeOrder=decodeOrder;
-    dropNoOutput=(decision==sm8750video::hevcra::Decision::DropNoOutput);
+    // After a jump a CRA starts a new sequence, as at the start of a session: its RASL pictures have no references.
+    craRestart=r.restart&&r.picture.nalType==sm8750video::hevc::Cra;
+    const auto admission=entry.admit(craRestart?sm8750video::hevc::BlaWithLeading:r.picture.nalType);
+    if(admission==sm8750video::hevc::Admission::Refuse){IOLockUnlock(s->lock);r.decision="hevc-random-access";return kBadData;}
+    dropNoOutput=admission==sm8750video::hevc::Admission::Skip;
   }
   const bool first=!dropNoOutput&&!s->nativeInputSubmitted;
   const uint32_t extra = first ? s->config.parameterBytes() : 0u;
@@ -806,19 +784,15 @@ int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsu
     allocSize = r.bytes + extra;
     input=static_cast<uint8_t *>(IOMalloc(allocSize));
     if(!input){IOLockUnlock(s->lock);r.decision="no-memory";return kNoMemory;}
-    normalized = contract::normalize(r.data, r.bytes, input, allocSize, s->config, first);
+    normalized = sm8750video::codec::normalize(r.data, r.bytes, input, allocSize, s->config, first, craRestart);
     if(!normalized){IOLockUnlock(s->lock);IOFree(input,allocSize);r.decision="normalize-failed";return kBadData;}
   }
   auto *record=s->frames.accept(uint64_t(r.token),r.flags,false);
   if(!record){IOLockUnlock(s->lock);if(input)IOFree(input,allocSize);r.decision="credit-or-duplicate";return kBadState;}
-  if(s->config.isHevc()){
-    (void)s->hevcAccess.admit({hevcType,hevcPoc,nextDecodeOrder});
-    s->hevcPoc=nextHevcPoc;
-    s->hevcDecodeOrder=nextDecodeOrder;
-  }
+  s->entry=entry;
   if(!dropNoOutput)s->nativeInputSubmitted=true;
   record->completion.begin(r.flags,request,nowMs());
-  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0,dropNoOutput};
+  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0,dropNoOutput,r.picture.showFrame};
   s->frameDbufSent[index]=false;
   if(s->tiles){s->tile[index].at=r.at;memcpy(s->tile[index].canvas,r.canvas,16);s->tile[index].surface=canvas;canvas={};}
   // Successful admission keeps the session lock through reply publication so a worker failure cannot
@@ -827,7 +801,7 @@ int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsu
 }
 // A dfrm, or in a tile session a dtil with its canvas, the one surface the message carries.
 int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::InputReport &r,bool tile,const uint32_t *ids,unsigned surfaces){
-  if(tile!=s->tiles||!contract::inputRequest(m,n,r,&s->config,tile))return kBadData;
+  if(tile!=s->tiles||!contract::inputRequest(m,n,r,s->config,tile))return kBadData;
   sm8750video::vtsurface::Caller canvas;
   if(tile&&(surfaces!=1||!ids||!sm8750video::vtsurface::resolve(s->client->task,ids[0],canvas)||
             !contract::placement(canvas.layout,s->config.pixelFormat(),s->config.s.width,s->config.s.height,r.at))){
@@ -835,11 +809,6 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
   }
   const int rc=admit(s,request,r,canvas);
   sm8750video::vtsurface::release(canvas);
-  if(!rc&&tile&&s->frames.accepted==1){
-    const auto &v=s->tile[unsigned(s->frames.find(uint64_t(r.token))-s->frames.frames)].surface.layout;
-    IOLog("Sm8750VideoVT: dtil first canvas session %u format %08x %llux%llu bytes %llu crop %ux%u at %u,%u\n",s->native,v.format,
-          (unsigned long long)v.plane[0].width,(unsigned long long)v.plane[0].height,(unsigned long long)v.size,r.at.width,r.at.height,r.at.dx,r.at.dy);
-  }
   return rc;
 }
 void inventory(Client *c,const Header &h) {
@@ -854,7 +823,6 @@ void inventory(Client *c,const Header &h) {
   }
   const int list=p->array(entries,n);
   Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
-  IOLog("Sm8750VideoVT V11: inventory version6 avc1 hvc1 vp09 av01 ready %u count %u rating400 (pid %d)\n",unsigned(ready),n,c->pid);
 }
 void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   int32_t codec=0,version=0;
@@ -864,8 +832,6 @@ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[2048];
   const int root=contract::capabilities(*p,*ccaps);Writer w(b,sizeof b);
   w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,b);delete p;
-  IOLog("Sm8750VideoVT V11: dcap codec %08x version6 maxLevel %u maxBits %u (pid %d)\n",
-        uint32_t(codec),ccaps->maxLevel,ccaps->maxBitDepth,c->pid);
 }
 void properties(Client *c,const Header &h,bool value) {
   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[512];int root;
@@ -891,7 +857,6 @@ void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(hos
 int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t *ids,unsigned surfaces) {
   Client *c=static_cast<Client *>(host);Header h;if(!c||!m||n>contract::kMaxMessageBytes||!header(m,n,h))return -1;
   if(h.type==cc("dcan")){
-    IOLog("Sm8750VideoVT V5b: dcan received request %llu pid %d bytes %u flags %u\n",h.request,c->pid,n,h.flags);
     if(h.flags!=FlagRequest&&h.flags!=0){
       IOLog("Sm8750VideoVT V5b: dcan request %llu pid %d decision message-flags status -1 transport-rejected 1 no-answer 1\n",h.request,c->pid);
       return -1;
@@ -959,9 +924,6 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
           uint8_t b[320];const int key=p->string("VTHostBuildVersion"),value=p->string("Sm8750Video native V11 AVC HEVC VP9 AV1");const int info=p->dict(&key,&value,1);
           Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",hin"),*p,info);send(c,w,b);delete p;
         }
-        IOLog("Sm8750VideoVT V11: +dec selected %s codec %08x pid %d\n",ccaps->vtId,uint32_t(codec),c->pid);
-        IOLog("Sm8750VideoVT V6p: session-client per-copy invalidate56 release1 no-address-cache\n");
-        IOLog("Sm8750VideoVT V7e: reply-window4 credits8 software-finish no-EOS\n");
       }
     }
   }else if(!owned){
@@ -980,9 +942,8 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
       contract::FormatReport r;const bool valid=candidate&&descriptor(c,h,m,n,r,candidate);
       IOLockLock(s->lock);const bool active=s->started&&!s->stopping;IOLockUnlock(s->lock);
       const bool can=active&&valid&&s->config.sameFormat(*candidate);delete candidate;uint8_t b[128];Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.s32(cc(",can"),can?1:0);
-      const bool sent=send(c,w,b);
-      IOLog("Sm8750VideoVT V5b: dcan request %llu pid %d active %u decision %s status 0 ,can %u transport %u side-effect-free 1\n",h.request,c->pid,unsigned(active),active?r.decision:"inactive-session",unsigned(can),unsigned(sent));
-      IOLog("Sm8750VideoVT V5a: dcan ,can %u side-effect-free 1\n",unsigned(can));break;
+      send(c,w,b);
+      break;
     }
     case cc("dfrm"):case cc("dtil"):{
       auto allocFn=[](uint32_t sz)->void*{return IOMalloc(sz);};
@@ -1059,8 +1020,11 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
     case cc("-dec"):for(Session *&e:c->sessions)if(e==s)e=nullptr;destroy(s);break;
     case cc("dsup"):properties(c,h,false);break;
     case cc("dcop"):{Param p;char key[96]="";if(param(m,n,cc(",key"),p)&&plistString(p.value,p.size,key,sizeof key)&&!strcmp(key,"UsingHardwareAcceleratedVideoDecoder"))properties(c,h,true);else status(c,h,-12900);break;}
-    case cc("dset"):case cc("dmul"):status(c,h,-12900);break;
-    default:droidvm_vthost_unknown=droidvm_vthost_unknown+1;droidvm_vthost_last_unknown=h.type;if(h.flags&FlagRequest)status(c,h,-12900);break;
+    case cc("dset"):case cc("dmul"):status(c,h,kPropNotSupported);break;
+    default:
+      droidvm_vthost_unknown=droidvm_vthost_unknown+1;droidvm_vthost_last_unknown=h.type;
+      IOLog("Sm8750VideoVT: request %c%c%c%c not known, refused\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255));
+      if(h.flags&FlagRequest)status(c,h,kPropNotSupported);break;
   }
   IOLockUnlock(c->lock);return 0;
 }

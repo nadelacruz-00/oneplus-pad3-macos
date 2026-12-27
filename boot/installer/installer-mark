@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Mark session activity: init's idle deadline counts from the latest mark.
+{ read -r up _ </proc/uptime && echo "${up%.*}" >/run/installer-active; } 2>/dev/null

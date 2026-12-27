@@ -1,6 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// D0 single-sink, 8b/10b DisplayPort link training and stream arithmetic.
+// D0 single-sink, 8b/10b DisplayPort link training.
 #pragma once
 #include "DpEdid.h"
 
@@ -176,7 +176,7 @@ struct TrainAttempt {
 
   bool setDrive()
   {
-    return io.setPhy(result.link.rateKhz, result.link.lanes, drive.swing, drive.preemphasis);
+    return io.setPhy(result.link.rateKhz, result.link.lanes, caps.enhancedFraming, drive.swing, drive.preemphasis);
   }
 
   DpTrainStatus adjustDrive(DpDrive next)
@@ -274,7 +274,7 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
 } // namespace dp_train_detail
 
 // Io supplies auxRead/auxWrite(addr, buf, len) returning DpAuxStatus (Ack means
-// the full length), setPhy(rateKhz, lanes, swing, preemphasis) returning bool,
+// the full length), setPhy(rateKhz, lanes, enhanced, swing, preemphasis) returning bool,
 // setPattern(DpTrainingPattern) and delayUs(us). The adapter owns power and timing
 // prerequisites. The model trains one upstream link up to the board's HBR3.
 template <typename Io>
@@ -288,53 +288,6 @@ DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
     return result;
   }
   return dp_train_detail::trainWithCaps(io, pinLanes, caps);
-}
-
-struct DpMsaTu {
-  uint16_t hTotal = 0, hStart = 0, hActive = 0, hBlank = 0, hSyncWidth = 0;
-  uint16_t vTotal = 0, vStart = 0, vActive = 0, vBlank = 0, vSyncWidth = 0;
-  bool hSyncPositive = false, vSyncPositive = false;
-  uint8_t misc0 = 0, misc1 = 0;
-  uint32_t mvid = 0, nvid = 0;
-  uint8_t tuSize = 0, validSymbols = 0;
-  // Exact average per lane = validSymbolsFloor + numerator / denominator.
-  uint8_t validSymbolsFloor = 0;
-  uint32_t validSymbolsNumerator = 0, validSymbolsDenominator = 0;
-};
-
-// Progressive RGB 8 bpc SST, asynchronous stream clock. The exact TU ratio
-// lets a later controller adapter choose a fractional stuffing schedule.
-constexpr bool computeDpMsaTu(const DpTiming &mode, DpLink link, DpMsaTu &out)
-{
-  out = {};
-  if (!dpStreamFits(mode, link)) return false;
-
-  const uint64_t mvid = (uint64_t(mode.pixelKhz) * kDpNvid + link.rateKhz / 2) / link.rateKhz;
-  const uint64_t tuNumerator = uint64_t(mode.pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize;
-  const uint32_t tuDenominator = dpLinkPayloadKbps(link);
-  const uint64_t validSymbols = (tuNumerator + tuDenominator - 1) / tuDenominator;
-
-  out.hTotal = uint16_t(mode.hActive + mode.hBlank);
-  out.vTotal = uint16_t(mode.vActive + mode.vBlank);
-  out.hStart = uint16_t(mode.hBlank - mode.hSyncOffset);
-  out.vStart = uint16_t(mode.vBlank - mode.vSyncOffset);
-  out.hActive = mode.hActive;
-  out.vActive = mode.vActive;
-  out.hBlank = mode.hBlank;
-  out.vBlank = mode.vBlank;
-  out.hSyncWidth = mode.hSyncWidth;
-  out.vSyncWidth = mode.vSyncWidth;
-  out.hSyncPositive = mode.hSyncPositive;
-  out.vSyncPositive = mode.vSyncPositive;
-  out.misc0 = 0x20;  // 8 bpc, RGB, asynchronous clock
-  out.mvid = uint32_t(mvid);
-  out.nvid = kDpNvid;
-  out.tuSize = kDpTuSize;
-  out.validSymbols = uint8_t(validSymbols);
-  out.validSymbolsFloor = uint8_t(tuNumerator / tuDenominator);
-  out.validSymbolsNumerator = uint32_t(tuNumerator % tuDenominator);
-  out.validSymbolsDenominator = tuDenominator;
-  return true;
 }
 
 } // namespace sm8750dp

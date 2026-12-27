@@ -5,9 +5,9 @@ Subject: [PATCH] arm64: harden s2idle PON/keyboard wake and lid reopen cancel
 
 Keep PMK8550 PON wake sources armed until a valid baseline sample arrives,
 clear SM8750 TLMM keyboard wake INTR_STATUS latches before suspend entry
-instead of disarming keyboard wake, tag AC lid demand sleep via bit 19,
-and cancel lid-triggered sleep attempts on debounced cover reopen or an
-open raw Hall baseline even when optional driver vetoes are disabled.
+instead of disarming keyboard wake, and cancel lid-triggered sleep
+attempts on debounced cover reopen or an open raw Hall baseline even
+when optional driver vetoes are disabled.
 
 Based on lenzhang/UniXNU-xiaomipad8pro e6b67916.
 
@@ -61,23 +61,7 @@ index 885b969..16fa218 100644
  #endif
  		notifierThread = current_thread();
  
-@@ -8958,7 +8962,14 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
- 	 * Sleep Now!
- 	 */
- 	if (msg & kIOPMSleepNow) {
--		privateSleepSystem(kIOPMSleepReasonSoftware);
-+		uint32_t reason = kIOPMSleepReasonSoftware;
-+#if defined(XNU_VM_GUEST) && defined(__arm64__)
-+		/* Sm8750Policy::kLidSleepNow (bit 19) tags AC lid demand sleep without altering reported AC state. */
-+		if (sm8750_sleep_enabled() && (msg & (1u << 19))) {
-+			reason = kIOPMSleepReasonClamshell;
-+		}
-+#endif
-+		privateSleepSystem(reason);
- 	}
- 
- 	/*
-@@ -8999,6 +9010,9 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+@@ -8999,6 +9003,9 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
  		// Update our internal state and tell general interest clients
  		clamshellClosed = false;
  		clamshellExists = true;
@@ -87,7 +71,7 @@ index 885b969..16fa218 100644
  
  		// Don't issue a hid tickle when lid is open and polled on wake
  		if (msg & kIOPMSetValue) {
-@@ -9333,6 +9347,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
+@@ -9333,6 +9340,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
  
  	case kStimulusDemandSystemSleep:
  		DLOG("evaluatePolicy( %d, 0x%x )\n", stimulus, arg);

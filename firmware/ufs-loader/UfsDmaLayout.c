@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Exact little-endian UTRD and big-endian UPIU wire layouts. Constructors expose
-// NOP, read queries/SCSI and no-data resume; no block write or write queries.
+// NOP, read queries/SCSI, no-data resume and WRITE(10) with forced unit access;
+// no write queries. The WRITE(10) layout follows Project-SunUEFI
+// cd35a262de254850a2b23a34f56de0cdd3697795, uefi/core/storage/PianoUfsBoundedLayout.c PianoUfsBoundedBuildWrite10.
 #include "UfsDmaLayout.h"
 #include <Library/BaseMemoryLib.h>
 #define PRDT_OFFSET 256U
@@ -107,6 +109,19 @@ EFI_STATUS UfsParseCapacity(CONST VOID *Data,UINTN Bytes,UINT64 *LastLba,UINT32 
   if(*LastLba==MAX_UINT64 || *LastLba<1 || (*BlockBytes!=512 && *BlockBytes!=4096))return EFI_UNSUPPORTED;
   return EFI_SUCCESS;
 }
+STATIC VOID Prdt(UINT8 *T,UINT8 *R,UINT64 DataIova,UINT32 DataBytes) {
+  UINT32 Entries=1+(DataBytes-1)/UFS_PRDT_MAX_DATA_BYTES;
+  Le32(T+28,Entries|((PRDT_OFFSET/4)<<16));
+  UINT8 *Entry=R+PRDT_OFFSET;
+  for(UINT32 At=0;At<DataBytes;Entry+=PRDT_ENTRY_BYTES){
+    UINT32 Bytes=MIN(DataBytes-At,UFS_PRDT_MAX_DATA_BYTES);
+    UINT64 Address=DataIova+At;
+    Le32(Entry,(UINT32)Address);
+    Le32(Entry+4,(UINT32)(Address>>32));
+    Le32(Entry+12,Bytes-1);
+    At+=Bytes;
+  }
+}
 EFI_STATUS UfsBuildReadCommand(VOID *Trd,UINTN TrdBytes,VOID *Ucd,UINTN UcdBytes,
                                UINT64 UcdIova,UINT64 DataIova,UINT32 DataBytes,
                                UINT8 Tag,UINT8 Lun,UFS_READ_COMMAND Cmd,UINT32 Lba,UINT16 Blocks) {
@@ -119,23 +134,26 @@ EFI_STATUS UfsBuildReadCommand(VOID *Trd,UINTN TrdBytes,VOID *Ucd,UINTN UcdBytes
     return EFI_INVALID_PARAMETER;
   EFI_STATUS Status=Init(Trd,TrdBytes,Ucd,UcdBytes,UcdIova,64);if(EFI_ERROR(Status))return Status;
   UINT8 *T=Trd,*R=Ucd;Le32(T,0x15000000); // READ from device, CT=1, INT=1.
-  UINT32 Entries=1+(DataBytes-1)/UFS_PRDT_MAX_DATA_BYTES;
-  Le32(T+28,Entries|((PRDT_OFFSET/4)<<16));
   R[0]=1;R[1]=0x40;R[2]=Lun;R[3]=Tag;Be32(R+12,DataBytes);
   UINT8 *Cdb=R+16;
   if(Cmd==UfsReportLuns){Cdb[0]=0xA0;Be32(Cdb+6,DataBytes);}
   else if(Cmd==UfsReadCapacity16){Cdb[0]=0x9E;Cdb[1]=0x10;Be32(Cdb+10,32);}
   else if(Cmd==UfsModeSense10){Cdb[0]=0x5A;Cdb[1]=0x08;Cdb[2]=0x08;Be16(Cdb+7,(UINT16)DataBytes);}
   else {Cdb[0]=0x28;Be32(Cdb+2,Lba);Be16(Cdb+7,Blocks);}
-  UINT8 *Entry=R+PRDT_OFFSET;
-  for(UINT32 At=0;At<DataBytes;Entry+=PRDT_ENTRY_BYTES){
-    UINT32 Bytes=MIN(DataBytes-At,UFS_PRDT_MAX_DATA_BYTES);
-    UINT64 Address=DataIova+At;
-    Le32(Entry,(UINT32)Address);
-    Le32(Entry+4,(UINT32)(Address>>32));
-    Le32(Entry+12,Bytes-1);
-    At+=Bytes;
-  }
+  Prdt(T,R,DataIova,DataBytes);
+  return EFI_SUCCESS;
+}
+EFI_STATUS UfsBuildWrite10(VOID *Trd,UINTN TrdBytes,VOID *Ucd,UINTN UcdBytes,
+                           UINT64 UcdIova,UINT64 DataIova,UINT32 DataBytes,
+                           UINT8 Tag,UINT8 Lun,UINT32 Lba,UINT16 Blocks) {
+  if((DataIova&3) || !DataBytes || DataBytes>UFS_MAX_TRANSFER_BYTES || DataIova>MAX_UINT64-DataBytes || Lun>7 ||
+     !Blocks || (UINT32)(Blocks-1)>MAX_UINT32-Lba || (DataBytes!=512U*Blocks && DataBytes!=4096U*Blocks))
+    return EFI_INVALID_PARAMETER;
+  EFI_STATUS Status=Init(Trd,TrdBytes,Ucd,UcdBytes,UcdIova,64);if(EFI_ERROR(Status))return Status;
+  UINT8 *T=Trd,*R=Ucd;Le32(T,0x13000000); // WRITE to device, CT=1, INT=1.
+  R[0]=1;R[1]=0x20;R[2]=Lun;R[3]=Tag;Be32(R+12,DataBytes);
+  UINT8 *Cdb=R+16;Cdb[0]=0x2A;Cdb[1]=0x08;Be32(Cdb+2,Lba);Be16(Cdb+7,Blocks); // FUA
+  Prdt(T,R,DataIova,DataBytes);
   return EFI_SUCCESS;
 }
 BOOLEAN UfsDataLayoutMatches(CONST VOID *Trd,CONST VOID *Ucd,UINT64 DataIova,UINT32 DataBytes){

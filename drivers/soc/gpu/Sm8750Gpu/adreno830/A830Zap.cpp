@@ -329,32 +329,30 @@ void A830Zap::noteStatus() const
 }
 
 #ifndef ADRENO830_HOST_TEST
-#include "NativeAdrenoMemory.h"
+#include "GpuMemory.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 
 namespace {
-NativeAdrenoMemory zapMetadata;   /* one page per boot; kept for good when a PAS call failed */
+GpuMemory zapMetadata;   /* one page per boot; kept for good when a PAS call failed */
 struct RegionMapping {IOMemoryDescriptor *descriptor;IOMemoryMap *map;} zapRegion;
 
 IOReturn kernelMetadataAlloc(void *,size_t bytes,void **cpu,uint64_t *phys,void **handle)
 {
     if(!cpu || !phys || !handle || !bytes || bytes>A830ZapPageBytes)return kIOReturnBadArgument;
-    if(zapMetadata.backed())return kIOReturnBusy;
     /* 40 output bits: any DRAM page of this SoC; XNU's DRAM starts at 0x9_8000_0000. */
-    IOReturn status=zapMetadata.allocate(A830ZapPageBytes,40,true,A830ZapPageBytes);
+    IOReturn status=zapMetadata.allocate(A830ZapPageBytes,40,true);
     if(status!=kIOReturnSuccess)return status;
-    if(zapMetadata.spanCount()!=1 || !zapMetadata.mapping()) {(void)zapMetadata.release();return kIOReturnUnsupported;}
     /* Cleaned, invalidated and remapped write-combined: no dirty line of the page can be written back once TZ owns it. */
     status=zapMetadata.makeWriteCombined();
-    if(status!=kIOReturnSuccess) {(void)zapMetadata.release();return status;}
+    if(status!=kIOReturnSuccess) {zapMetadata.release();return status;}
     *cpu=zapMetadata.mapping();*phys=zapMetadata.spans()[0].physical;*handle=&zapMetadata;
     return kIOReturnSuccess;
 }
 
 void kernelMetadataFree(void *,void *handle)
 {
-    if(handle==&zapMetadata)(void)zapMetadata.release();
+    if(handle==&zapMetadata)zapMetadata.release();
 }
 
 IOReturn kernelRegionMap(void *,uint64_t phys,uint64_t bytes,void **cpu,void **handle)

@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Prepare a private installation bundle; the receiving host needs only Python and fastboot."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,13 +13,15 @@ import sys
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'tools/installer'))
-from main import UPDATE_FORMAT, digest, memory_identity, update_files
-from layout import DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, MIB, SECTOR, need, disk_capacity_mib, macos_bytes
+from main import SCAN, SCAN_FILES, UPDATE_FORMAT, digest, update_files
+from layout import (DEFAULT_DISK, DEFAULT_MODEL, DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, MIB, SECTOR, VARIANTS, need, disk_capacity_mib,
+                    macos_bytes)
 sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config
 sys.path.insert(0, str(REPO / 'image'))
 from packed_ramdisk import split
-from root_inputs import STAMP, disk_stat, recorded
+from root_inputs import disk_stat
+import macos_release
 import system_disk
 
 
@@ -40,49 +41,31 @@ def seed_bytes(seed):
     return logical if (magic, version, page, count) == (b'DBRDISK1', 1, 4096, 0) else 0
 
 
-def root_code(disk):
-    """Code identity of the system: the Mach-O records (path, architecture, code directory hash) the build's trust
-    cache covers, from the root-inventory.json beside disk.img. A boot payload fits an installed system when these
-    match; the APFS image bytes differ between otherwise identical builds."""
-    inventory = json.loads((disk.parent / 'root-inventory.json').read_text())
-    if sys.platform == 'darwin':
-        import trust_gate
-        matches = trust_gate.root_matches(inventory, disk)
-    else:
-        matches = inventory['root_stat'] == disk_stat(disk)
-    need(matches, f'{disk.parent / "root-inventory.json"} does not describe this disk.img; rebuild the volumes')
-    records = sorted(inventory['records'], key=lambda r: (r['path'], r['cpu'], r['subtype']))
-    return hashlib.sha256(json.dumps(records, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
-def recorded_inputs(stamp, disk):
-    """The input identity the desktop build recorded for disk.img, checked to be this file's."""
-    record = recorded(stamp)
-    need(record, f'No {STAMP} beside disk.img; rebuild the desktop volumes')
-    need(record['disk_stat'] == disk_stat(disk), f'The {STAMP} beside disk.img describes another file; rebuild the desktop volumes')
-    return record['root_inputs_sha256']
+def inventory(disk):
+    """The Mach-O records of the system disk, from the root-inventory.json the build wrote beside it."""
+    found = json.loads((disk.parent / 'root-inventory.json').read_text())
+    need(found['root_stat'] == disk_stat(disk),
+         f'{disk.parent / "root-inventory.json"} does not describe this disk.img; rebuild the volumes')
+    return found['records']
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--inputs', type=Path, help='Pinned tool download cache')
     p.add_argument('--update-only', action='store_true', help='Package for tools/install update')
-    p.add_argument('--native', action='store_true', help=argparse.SUPPRESS)
-    p.add_argument('--root-code-sha256', help=argparse.SUPPRESS)
-    p.add_argument('--root-inputs-sha256', help=argparse.SUPPRESS)
     p.add_argument('--installer-image', type=Path)
     p.add_argument('--disk', type=Path, help='The system disk (disk.img) the desktop build made for this layout')
     p.add_argument('--payload', type=Path, help='Matching persistent-data BOOT.BIN')
     p.add_argument('--esp-files', type=Path, help="Additional ESP file tree shared by every tablet (EFI/UniXNU/UniXNU.efi and optional Ext4Dxe.efi)")
     p.add_argument('--stage0', type=Path, help='Stage 0 flat binary (stage0.bin)')
     p.add_argument('--uefi-esp', type=Path, help='ESP-loader v2 image carrying BootShim, erhai-esp.fd and splash DTB')
-    p.add_argument('--memory-map', type=Path, help='The memory map BOOT.BIN and the boot images were built with')
     p.add_argument('--version')
     p.add_argument('--output', type=Path)
     p.add_argument('--layout', choices=LAYOUTS, required=True,
                    help='Target layout; build a separate full-capacity payload for each layout')
-    p.add_argument('--disk-gib', type=int, choices=sorted(DISK_PRESETS), default=512,
-                   help='Target UFS SKU in GB for data sizing (256 or 512, default: 512)')
+    p.add_argument('--model', choices=VARIANTS, default=DEFAULT_MODEL,
+                   help=f'Tablet model (default: {DEFAULT_MODEL})')
+    p.add_argument('--disk-gib', type=int, choices=sorted(DISK_PRESETS), default=DEFAULT_DISK,
+                   help='Target UFS SKU in GB for data sizing (default: %(default)s)')
     p.add_argument('--disk-sectors', type=int,
                    help='Exact 4096-byte disk sectors from target GPT (overrides --disk-gib)')
     p.add_argument('--android-gib', type=int,
@@ -92,13 +75,13 @@ def main():
     p.add_argument('--print-disk-size-mib', action='store_true',
                    help='Print the system disk size for --layout, without packaging')
     args = p.parse_args()
-    sizes = dict(disk_sectors=args.disk_sectors or DISK_PRESETS[args.disk_gib], android_gib=args.android_gib,
-                 linux_gib=args.linux_gib)
+    sizes = dict(model=args.model, disk_sectors=args.disk_sectors or DISK_PRESETS[args.disk_gib],
+                 android_gib=args.android_gib, linux_gib=args.linux_gib)
     capacity = disk_capacity_mib(args.layout, **sizes)
     if args.print_disk_size_mib:
         print(capacity)
         return
-    for key in ('inputs', 'installer_image', 'disk', 'payload', 'stage0', 'uefi_esp', 'esp_files', 'memory_map', 'version', 'output'):
+    for key in ('installer_image', 'disk', 'payload', 'stage0', 'uefi_esp', 'esp_files', 'version', 'output'):
         if getattr(args, key) is None:
             p.error('--' + key.replace('_', '-') + ' is required for packaging')
     need((args.esp_files / 'EFI/UniXNU/UniXNU.efi').is_file(), 'Missing EFI/UniXNU/UniXNU.efi in --esp-files')
@@ -112,44 +95,20 @@ def main():
          'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
     os.umask(0o077)
     out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=args.native)
-    if not args.native:
-        build = runpy.run_path(str(REPO / 'tools/build'))
-        container = build['container_image'](args.inputs.resolve(), out)
-        cpus = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
-        command = ['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
-                   '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
-                   '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1']
-        # The inventory and the recorded identity name disk.img by device, inode, size and mtime: check them here,
-        # outside the container, and hand their values in.
-        disk = args.disk.resolve()
-        native_args = ['--root-code-sha256', root_code(disk), '--root-inputs-sha256', recorded_inputs(disk.parent / STAMP, disk),
-                       '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
-                       '--layout', args.layout, '--disk-sectors', str(sizes['disk_sectors'])]
-        if args.update_only:
-            native_args.append('--update-only')
-        if args.android_gib is not None:
-            native_args += ['--android-gib', str(args.android_gib)]
-        if args.linux_gib is not None:
-            native_args += ['--linux-gib', str(args.linux_gib)]
-        for key in ('installer_image', 'disk', 'payload', 'esp_files', 'stage0', 'uefi_esp', 'memory_map'):
-            command += ['-v', f'{getattr(args, key).resolve()}:/input/{key}:ro']
-            native_args += ['--' + key.replace('_', '-'), '/input/' + key]
-        subprocess.run([*command, container, 'python3', '/project/tools/installer-pack', *native_args], check=True)
-        print(out / 'install.json')
-        return
+    out.mkdir(parents=True, exist_ok=True)
     files = {}
     names = update_files(args.layout)
     def add(role, path):
         destination = names.get(role, path.name)
         target = out / destination
-        if path != target:
+        if not (target.exists() and target.samefile(path)):
             shutil.copyfile(path, target)
         files[role] = dict(name=destination, bytes=target.stat().st_size, sha256=digest(target))
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
     hook['validate_stage0_template'](args.stage0.read_bytes())
     uefi_info = hook['read_uefi_input'](args.uefi_esp.read_bytes())
-    need(bool(uefi_info['dtb']), '--uefi-esp must carry the ABL splash handoff DTB')
+    if hook['load_board_config'](hook['DEFAULT_BOARD'])['device_tree']:
+        need(bool(uefi_info['dtb']), '--uefi-esp must carry the ABL splash handoff DTB')
     add('payload', args.payload)
     with args.installer_image.open('rb') as stream:
         stream.seek(-64, os.SEEK_END)
@@ -161,16 +120,18 @@ def main():
     if 'linux' in LAYOUT_SYSTEMS[args.layout]:
         add('ext4_dxe', args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi')
     store_bytes = macos_bytes(args.layout, **sizes)
-    # The installer refuses a tablet whose memory map differs, and an update over a system of other code or inputs.
-    version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk),
-                   root_inputs_sha256=args.root_inputs_sha256 or recorded_inputs(args.disk.parent / STAMP, args.disk),
-                   memory_sha256=memory_identity(json.loads(args.memory_map.read_text())))
     # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
-    disks = payload_disks(args.payload)
-    if len(disks) == 2:
-        version['project_sha256'] = hashlib.sha256(disks[1]).hexdigest()
+    records = inventory(args.disk)
+    version = macos_release.version_record(args.version, records, disk_bytes, *payload_disks(args.payload)[1:])
     (out / 'VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')
     add('version', out / 'VERSION')
+    # The scan of this system, for a later update on the tablet: without the build's own binding, which would differ each time.
+    add('scan_disk', args.disk.with_name('disk.json'))
+    (out / 'root-inventory.json').write_text(json.dumps(dict(records=records)) + '\n')
+    add('scan_inventory', out / 'root-inventory.json')
+    add('scan_trust', args.disk.with_name('apple.trustcache'))
+    desktop = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
+    add('scan_region', desktop['region_recipe'](args.disk.parent.parent / 'desktop.toml', out / 'recipe.toml'))
     if not args.update_only:
         toml_text = menu_config.generate_unixnu_toml(LAYOUT_SYSTEMS[args.layout])
         (out / 'unixnu.toml').write_text(toml_text, encoding='utf-8')
@@ -185,7 +146,7 @@ def main():
         subprocess.run(['mformat', '-i', image, '-C', '-F', '-S', '5', '-M', '4096',
                         '-T', str(GIB // SECTOR), '-h', '1', '-s', '1', '-c', '1', '-H', '0',
                         '-v', 'MACOS_ESP', '::'], check=True)
-        for directory in ('::/EFI', '::/EFI/DARWIN', '::/EFI/UniXNU'):
+        for directory in ('::/EFI', '::/EFI/DARWIN', '::/' + SCAN, '::/EFI/UniXNU'):
             subprocess.run(['mmd', '-i', image, directory], check=True)
         if args.esp_files:
             for entry in sorted(args.esp_files.iterdir()):
@@ -193,8 +154,9 @@ def main():
         subprocess.run(['mcopy', '-i', image, '-o', out / 'unixnu.toml', '::/EFI/UniXNU/unixnu.toml'], check=True)
         for name in ('BOOT.BIN', 'VERSION'):
             subprocess.run(['mcopy', '-i', image, '-o', out / name, '::/EFI/DARWIN/' + name], check=True)
+        subprocess.run(['mcopy', '-i', image, *(out / name for name in SCAN_FILES.values()), '::/' + SCAN], check=True)
         add('esp', image)
-    manifest = dict(format=UPDATE_FORMAT if args.update_only else 2, layout=args.layout, **version,
+    manifest = dict(format=UPDATE_FORMAT if args.update_only else 2, layout=args.layout, model=args.model, **version,
                     store_bytes=store_bytes, files=files)
     (out / 'install.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(out / 'install.json')

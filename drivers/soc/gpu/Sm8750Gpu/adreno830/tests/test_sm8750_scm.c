@@ -4,7 +4,7 @@
  * also checks the lock discipline (yielding SMCs and WAITQ waits under the lock, EBUSY sleeps outside),
  * can deliver the TZ wait-queue interrupt while the caller is parked (or never deliver it), and can
  * refuse to issue an SMC. */
-#include "../platform/sm8750/Sm8750Scm.h"
+#include "Sm8750Scm.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

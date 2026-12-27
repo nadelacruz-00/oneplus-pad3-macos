@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Four-queue / two-pool Skywalk datapath for Sm8750AirLink (macOS 27.3 / 26C5035r).
+// Four-queue / two-pool Skywalk datapath for Sm8750AirLink (macOS 27.3.1 / 26C91).
 #include "Sm8750SkywalkQueues.h"
 
 #include <IOKit/IOEventSource.h>
@@ -12,7 +12,7 @@ class IOSkywalkTxCompletionQueue;
 
 namespace {
 
-// 32-byte IOSkywalkPacketBufferPool::PoolOptions layout (26C5035r).
+// 32-byte IOSkywalkPacketBufferPool::PoolOptions layout (26C91).
 struct PoolOptions {
   uint32_t packets;
   uint32_t buffers;
@@ -22,14 +22,14 @@ struct PoolOptions {
   uint32_t flags;
   uint64_t reserved;
 };
-static_assert(sizeof(PoolOptions) == 32u, "26C5035r PoolOptions size");
+static_assert(sizeof(PoolOptions) == 32u, "26C91 PoolOptions size");
 
 using SubmitAction = uint32_t (*)(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *, uint32_t, void *);
 using SupplyAction = uint32_t (*)(OSObject *, IOSkywalkRxSubmissionQueue *, IOSkywalkPacket *const *, uint32_t, void *);
 using TxCompletionAction = uint32_t (*)(OSObject *, IOSkywalkTxCompletionQueue *, IOSkywalkPacket **, uint32_t, void *);
 using RxCompletionAction = uint32_t (*)(OSObject *, IOSkywalkRxCompletionQueue *, IOSkywalkPacket **, uint32_t, void *);
 
-// Non-virtual exported IOSkywalkFamily entry points (verified in 26C5035r-mac17j.json).
+// Non-virtual exported IOSkywalkFamily entry points (verified in 26C91-mac17j.json).
 extern "C" IOSkywalkPacketBufferPool *skywalkMakePool(const char *, OSObject *, uint32_t, const PoolOptions *)
     __asm__("__ZN25IOSkywalkPacketBufferPool8withNameEPKcP8OSObjectjPKNS_11PoolOptionsE");
 extern "C" IOEventSource *skywalkMakeTxSubmit(IOSkywalkPacketBufferPool *, uint32_t, uint32_t, OSObject *,
@@ -181,7 +181,6 @@ IOReturn Sm8750SkywalkQueues::close()
         txDone_[i] = nullptr;
       }
       txDoneCount_ = 0u;
-      __atomic_store_n(&txPending_, 0u, __ATOMIC_RELEASE);
     }
     releaseResources();
   }
@@ -194,6 +193,8 @@ void Sm8750SkywalkQueues::enableQueues()
   for (uint32_t i = kQueues; i-- > 0u;) {
     if (queues_[i]) queues_[i]->enable();
   }
+  // Drain any TX completions deferred while kTxComplete was disabled/disconnected.
+  if (txDoneCount_ > 0u && __atomic_load_n(&open_, __ATOMIC_ACQUIRE) && events_) events_->wake();
 }
 
 void Sm8750SkywalkQueues::disableQueues()
@@ -201,13 +202,6 @@ void Sm8750SkywalkQueues::disableQueues()
   // Stop TX submission first, then completions and RX (0 -> 1 -> 2 -> 3).
   for (uint32_t i = 0u; i < kQueues; ++i) {
     if (queues_[i]) queues_[i]->disable();
-  }
-}
-
-void Sm8750SkywalkQueues::pokeTransmit()
-{
-  if (__atomic_load_n(&open_, __ATOMIC_ACQUIRE) && events_ && hasPendingTransmit()) {
-    events_->wake();
   }
 }
 
@@ -233,7 +227,6 @@ void Sm8750SkywalkQueues::releaseResources()
   rxHead_ = 0u;
   rxCount_ = 0u;
   txDoneCount_ = 0u;
-  __atomic_store_n(&txPending_, 0u, __ATOMIC_RELEASE);
   if (loop_) {
     loop_->release();
     loop_ = nullptr;
@@ -283,7 +276,6 @@ uint32_t Sm8750SkywalkQueues::submit(OSObject *, IOSkywalkTxSubmissionQueue *,
 
   if (sentOk) __atomic_add_fetch(&port.txAccepted_, sentOk, __ATOMIC_RELAXED);
   if (dropped) __atomic_add_fetch(&port.txDropped_, dropped, __ATOMIC_RELAXED);
-  __atomic_store_n(&port.txPending_, port.txDoneCount_, __ATOMIC_RELEASE);
   if (accepted || port.txDoneCount_) {
     // Queue releases ownership of the accepted prefix only after submit() returns.
     port.events_->wake();
@@ -308,7 +300,9 @@ bool Sm8750SkywalkQueues::flushTransmit()
       rc = skywalkEnqueueTx(queues_[kTxComplete], txDone_, batch, 0u);
     }
     if (rc != kIOReturnSuccess) {
-      __atomic_store_n(&txPending_, txDoneCount_, __ATOMIC_RELEASE);
+      // Push-mode IOSkywalkTxCompletionQueue::enqueuePackets() has no bounded ring; for valid
+      // batches (< kDepth) it fails only while disabled/disconnected, so enableQueues() or close()
+      // drains txDone_[] without a retry timer.
       return false;
     }
     txDoneCount_ -= batch;
@@ -317,7 +311,6 @@ bool Sm8750SkywalkQueues::flushTransmit()
     }
     __atomic_add_fetch(&txCompleted_, batch, __ATOMIC_RELAXED);
   }
-  __atomic_store_n(&txPending_, 0u, __ATOMIC_RELEASE);
   return true;
 }
 

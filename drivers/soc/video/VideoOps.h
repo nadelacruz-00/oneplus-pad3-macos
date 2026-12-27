@@ -2,15 +2,16 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Sm8750Video levels 2-4 (the ladder's V1-V3): the one path every register access of the bring-up takes. Portable (host tests in
 // tests/bringup_host.cpp): the owner's Hw does the access itself; this layer
-//   - logs every register write once: the first time an (address, value) pair is written, one line "write <block>+<offset> = <value>
-//     (<what>)"; later writes of the same pair (the next power cycle, a retry loop) are only counted, so twenty power cycles log the
-//     sequence of the first one and a count;
+//   - at the ladder's levels, logs every register write once: the first time an (address, value) pair is written, one line
+//     "write <block>+<offset> = <value> (<what>)"; later writes of the same pair (the next power cycle, a retry loop) are only
+//     counted, so twenty power cycles log the sequence of the first one and a count;
 //   - does the read-modify-writes the way Linux's regmap_update_bits does (no write when nothing changes);
 //   - bounds every wait: a poll reads at most timeout / step + 1 times, with the owner's delay between reads, and reports the last
 //     value it read; nothing here waits without a bound.
 // The Hw (a duck type; tests/bringup_host.cpp has the model, Sm8750Video.cpp the kernel's):
 //   uint32_t rd(uint64_t pa); void wr(uint64_t pa, uint32_t v); void delayUs(uint32_t us); void sleepMs(uint32_t ms);
-//   uint64_t nowUs(); void note(const char *fmt, ...) (one log line, printf format); void stage(int step, const char *what).
+//   uint64_t nowUs(); void note(const char *fmt, ...) (one log line, printf format); void stage(int step, const char *what);
+//   bool ladder() (true at the bring-up levels sm8750-video=1..5, whose output is the log; false at 6, the running system).
 #pragma once
 #include <stdint.h>
 #include "VideoHw.h"
@@ -79,7 +80,7 @@ class Ops {
       ++log.logged;
       uint32_t off = 0;
       const char *b = blockOf(pa, &off);
-      hw.note("write %s+%#x = %08x (%s)", b, off, v, what);
+      if (hw.ladder()) hw.note("write %s+%#x = %08x (%s)", b, off, v, what);
     } else {
       ++log.repeats;
     }

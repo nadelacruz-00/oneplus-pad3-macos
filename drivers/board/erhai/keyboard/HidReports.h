@@ -17,9 +17,12 @@ constexpr uint8_t kKeyboardDescriptor[] = {
   0x75, 0x01,         //   Report Size (1)
   0x95, 0x08,         //   Report Count (8)
   0x81, 0x02,         //   Input (Data, Variable, Absolute): the modifiers
-  0x75, 0x08,         //   Report Size (8)
+  0x06, 0xff, 0x00,   //   Usage Page (Apple Vendor Top Case)
+  0x09, 0x03,         //   Usage (Keyboard Fn)
   0x95, 0x01,         //   Report Count (1)
-  0x81, 0x01,         //   Input (Constant): reserved
+  0x81, 0x02,         //   Input (Data, Variable, Absolute): fn, the Globe key
+  0x75, 0x07,         //   Report Size (7)
+  0x81, 0x01,         //   Input (Constant): the rest of the boot report's reserved byte
   0x05, 0x08,         //   Usage Page (LEDs)
   0x19, 0x01,         //   Usage Minimum (Num Lock)
   0x29, 0x05,         //   Usage Maximum (Kana)

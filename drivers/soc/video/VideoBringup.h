@@ -154,14 +154,20 @@ class Bringup {
   IovaSpace<vsmmu::kZeroCopyBase, vsmmu::kZeroCopyEnd> zcIova;
   Lease ladder;   // level 5's one self-test session
   unsigned doorbells = 0, txEvents = 0, rxEvents = 0, dbgChecks = 0, dbgErrors = 0, msgDrops = 0, watchdogSamples = 0;
+  // The firmware's last debug-queue lines. At level 6 they are not logged as they arrive (Linux: dev_dbg()) and are written with
+  // a failure; the ladder logs each as it arrives, the first 32 as they come. A line is as long as drainDebug()'s buffer.
+  static constexpr unsigned kFwLines = 32, kFwLineBytes = 120;
+  char fwLines[kFwLines][kFwLineBytes] = {};
+  unsigned fwLineCount = 0;
   uint32_t watchdogSeen = 0;
   int teardownRc = kOk;
-  int quarantineReason = kOk; // native safety latch; dependencies live until boot reset
+  int failure = kOk;   // level 6: no session until teardown() has turned the core off
   bool firstHfi = false;
   bool residentCollapsed = false;
   session::Result v4;
   unsigned lifecycleEvent = 0;
-  void phase(const char *name, int rc) { hw.note("V3 lifecycle %u %s result %d", ++lifecycleEvent, name, rc); }
+  // Levels 1-5 are the ladder and their log is its output; level 6, the running system, writes a line only when something fails.
+  void phase(const char *name, int rc) { ++lifecycleEvent; if (opt.level != 6) hw.note("V3 lifecycle %u %s result %d", lifecycleEvent, name, rc); }
   bool domainPowerReady() const { return pst.on && pst.railsUp && pst.busOn && pst.axi0 && power.codecReadable(); }
   void powerTrace()
   {
@@ -218,6 +224,7 @@ class Bringup {
       hw.note("V9c core %s watchdog observed irq %08x no-further-trace-MMIO 1",when,irq);
       return;
     }
+    if (opt.level == 6) return;   // the readback line is the ladder's
     hw.note("V3 core %s us %llu ctrl %08x tz %08x irq %08x mask %08x watchdog %u cpu-noc %08x/%08x video-noc %08x/%08x", when,
             (unsigned long long)hw.nowUs(), ops.rd(kIris + kCtrlStatus), ops.rd(kIris + kTzCpuStatus), irq,
             ops.rd(kIris + kWrapperIntrMask), unsigned(watchdogSeen != 0), ops.rd(kIris + kCpuNocLpiCtl),
@@ -286,7 +293,7 @@ class Bringup {
       hw.note("rpmh: cmd-db %s: %s (error %d): nothing powered", db ? "read" : "not readable", res.missing ? res.missing : "-", res.error);
       return finish(kStepRails, kErrRpmh);
     }
-    hw.note("rpmh: mxc.lvl %#x (%u levels, top vlvl %#x), mmcx.lvl %#x (%u levels), MM1 %#x; MMCX floor %#x", res.mxc.addr,
+    if (opt.level != 6) hw.note("rpmh: mxc.lvl %#x (%u levels, top vlvl %#x), mmcx.lvl %#x (%u levels), MM1 %#x; MMCX floor %#x", res.mxc.addr,
             res.mxc.count, res.mxc.vlvl[res.mxc.count - 1], res.mmcx.addr, res.mmcx.count, res.mm1, votes.floorVlvl);
     const int rc = o.level == 2 ? v1() : o.level == 3 ? v2() : v3();
     return finish(rc ? failedStep() : kStepDone, rc);
@@ -333,7 +340,7 @@ class Bringup {
   // ------------------------------------------------------------------------------------------------------------ V1 pieces
   int on()
   {
-    hw.note("V9c power-on reason level-%u lifecycle %u already-on %u",opt.level,lifecycleEvent,unsigned(pst.on));
+    if (opt.level != 6) hw.note("V9c power-on reason level-%u lifecycle %u already-on %u",opt.level,lifecycleEvent,unsigned(pst.on));
     const uint64_t t0 = hw.nowUs();
     const int rc = power.on();
     const uint64_t us = hw.nowUs() - t0;
@@ -342,7 +349,7 @@ class Bringup {
   }
   int off()
   {
-    hw.note("V9c power-off reason level-%u lifecycle %u watchdog %u",opt.level,lifecycleEvent,unsigned(watchdogSeen != 0));
+    if (opt.level != 6) hw.note("V9c power-off reason level-%u lifecycle %u watchdog %u",opt.level,lifecycleEvent,unsigned(watchdogSeen != 0));
     const uint64_t t0 = hw.nowUs();
     const int rc = power.off();
     const uint64_t us = hw.nowUs() - t0;
@@ -477,8 +484,9 @@ class Bringup {
   }
 
   // ----------------------------------------------------------------------------------------------------------------- V3
-  // Domain lifetime: resume a collapsed firmware for PAS shutdown, stop DMA, detach with the c5 dependencies still held,
-  // synchronize, then drop power and free memory. A failure retains DMA (and any available dependencies), never reports unloaded.
+  // Domain lifetime: resume a collapsed firmware for PAS shutdown, stop DMA, detach with the c5 dependencies still held, synchronize, then
+  // drop power. A failure retains DMA (and any available dependencies), never reports unloaded. At level 6 this is also the way out of a
+  // failure, as Linux's iris_sys_error_handler: the memory stays for the next run(), which starts the core from cold.
   template<class F, class T>
   T withSmmuLock(F operation, T busy)
   {
@@ -493,17 +501,6 @@ class Bringup {
 
   int teardown(bool smmuLockHeld = false)
   {
-    // A native firmware/session failure is not an ordinary idle transition.
-    // Do not touch failed hardware again (including diagnostic MMIO), collapse
-    // a NoC with unconfirmed work, or free its DMA on this path.
-    if (opt.level == 6 && (quarantineReason || watchdogSeen || rep.fsr)) {
-      teardownRc = quarantineReason ? quarantineReason : watchdogSeen ? kErrWatchdog : kErrFault;
-      quarantineReason = teardownRc;
-      hw.note("V9c quarantine reason %d watchdog %u fault %08x dma-held %u power-held %u no-cleanup-MMIO 1 reboot-required 1",
-              teardownRc,unsigned(watchdogSeen != 0),rep.fsr,unsigned(dmaHeld),unsigned(pst.on));
-      phase("native-quarantine",teardownRc);
-      return teardownRc;
-    }
     phase("release-begin", kOk);
     int un = kOk, faultRc = kOk, offRc = kOk;
     const bool hadPas = fst.loaded || fst.initDone;
@@ -513,18 +510,12 @@ class Bringup {
       if (!un) un = hw.scmRemoteState(kRemoteStateResume) ? kErrScm : kOk;
       phase("release-resume", un);
     }
-    coreTrace("before-teardown");
-    if (opt.level == 6 && watchdogSeen) {
-      quarantineReason = kErrWatchdog;
-      return teardown(smmuLockHeld);
+    if (opt.level != 6) {
+      coreTrace("before-teardown");
+      queueTrace("before-teardown");
     }
-    queueTrace("before-teardown");
     sfrTrace("before-teardown");
     if (routed.bank) faultRc = checkFault();
-    if (opt.level == 6 && faultRc) {
-      quarantineReason = faultRc;
-      return teardown(smmuLockHeld); // the guard above logs without further hardware access
-    }
     if (!un && hadPas) {
       if (domainPowerReady()) {
         un = firmware.unload();
@@ -548,11 +539,10 @@ class Bringup {
     if (!un && detached) {
       offRc = off();
       if (!offRc) residentCollapsed = false;
-      if (opt.level == 6 && !offRc && pst.offWarnings) offRc = kErrOffCheck;
       phase("power-off", offRc);
       hw.note("V3 teardown power result %d warnings %u rails %u bus %u controller %u codec %u", offRc, pst.offWarnings,
               unsigned(pst.railsUp), unsigned(pst.busOn), unsigned(pst.ctrlGdsc), unsigned(pst.codecGdsc));
-      if (!offRc && dmaHeld) {
+      if (!offRc && dmaHeld && opt.level != 6) {
         (void)unmapArena(ladder, false);   // the bank is detached and the core off
         hw.dmaFree(dma);
         dmaHeld = false;
@@ -564,6 +554,16 @@ class Bringup {
     hw.note("V3 teardown result %d PAS %d power %d smmu %u dma-held %u watchdog %u samples %u", teardownRc, un, offRc,
             unsigned(detached), unsigned(dmaHeld), unsigned(watchdogSeen != 0), watchdogSamples);
     phase("release-end", teardownRc);
+    if (opt.level == 6) {
+      failure = un ? un : !detached ? int(kErrSmmu) : offRc;
+      if (!failure) {
+        firstHfi = false;
+        watchdogSeen = 0;
+        rep.fsr = 0;
+        rep.error = kOk;
+      }
+      return failure;
+    }
     return teardownRc;
   }
   int v3fail(int stepNo, int rc, bool smmuLockHeld = false)
@@ -573,12 +573,13 @@ class Bringup {
     queueTrace("failure");
     bankTrace("failure");
     sfrTrace("failure");
+    printFwLines(hw);
     if (routed.bank) checkFault();   // a fault on the video bank says why the firmware did not answer
     hw.note("V3: %s at step %d: powering everything down", errorName(rc), stepNo);
     hw.note("V3 evidence: first-HFI %s version %u teardown pending; error %d step %d", firstHfi ? "passed" : "not passed",
             unsigned(rep.version), rc, stepNo);
     hw.note("V3 version error %d stage %d received %u (see CTRL/RX/SFR evidence)", rc, stepNo, unsigned(rep.version));
-    if (opt.level == 6) quarantineReason = rc;
+    if (opt.level == 6) failure = rc;
     teardown(smmuLockHeld);
     hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
             teardownRc, unsigned(dmaHeld));
@@ -612,8 +613,9 @@ class Bringup {
     }
     unsigned mapped = 0;
     for (unsigned i = 0; i < span / 4096; ++i) mapped += l.layout.mapped(i);
-    hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
-            iova, iova + span, l.layout.bytes, mapped, span / 4096 - mapped, tables.usedPages);
+    if (opt.level != 6)
+      hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
+              iova, iova + span, l.layout.bytes, mapped, span / 4096 - mapped, tables.usedPages);
     return true;
   }
   int unmapArena(Lease &l, bool synchronize)
@@ -621,8 +623,8 @@ class Bringup {
     if (!l.arena.cpu) return kOk;
     session::clearArena(tables, l.layout, l.arena.bytes);
     hw.barrier();
-    if (synchronize && !vsmmu::tlbSync(ops, plan.cb())) {
-      quarantineReason = kErrSmmu;
+    if (synchronize && routed.bank && !vsmmu::tlbSync(ops, plan.cb())) {
+      failure = kErrSmmu;
       return kErrSmmu;
     }
     arenaIova.give(l.layout.iovaBase, l.arena.bytes);
@@ -647,15 +649,16 @@ class Bringup {
         zcIova.give(base, uint32_t(bytes));
         return false;
       }
-      hw.note("zc: window [%08x,%08x) stride %u slots %u frameBytes %u", l.extSlots.window.base,
-              l.extSlots.window.base + l.extSlots.window.size, l.extSlots.window.stride, l.extSlots.window.count, bufferBytes);
+      if (opt.level != 6)
+        hw.note("zc: window [%08x,%08x) stride %u slots %u frameBytes %u", l.extSlots.window.base,
+                l.extSlots.window.base + l.extSlots.window.size, l.extSlots.window.stride, l.extSlots.window.count, bufferBytes);
       return true;
     }
     return false;
   }
   int tryExternalBufferHit(Lease &l, const void *md, uint64_t offset, uint32_t bytes, uint32_t *outIova, int *outSlot)
   {
-    if (quarantineReason) return quarantineReason;
+    if (failure) return failure;
     if (!outIova || !outSlot || opt.level != 6 || !firstHfi || !dmaHeld)
       return kErrArgument;
     uint32_t iova = 0;
@@ -673,7 +676,7 @@ class Bringup {
   {
     zerocopy::Slots &extSlots = l.extSlots;
     if (handleOwned) *handleOwned = false;
-    if (quarantineReason) return quarantineReason;
+    if (failure) return failure;
     if (opt.level != 6 || !firstHfi || !dmaHeld || !domainPowerReady() ||
         !md || !bytes || (bytes & 4095u) || !pages || !pageCount ||
         uint64_t(pageCount) * 4096ull != bytes || !outIova || !outSlot)
@@ -691,7 +694,7 @@ class Bringup {
       hw.barrier();
       if (!vsmmu::tlbSync(ops, plan.cb())) {
         ++extSlots.tlbFailures;
-        quarantineReason = kErrSmmu;
+        failure = kErrSmmu;
         return kErrSmmu;
       }
       extSlots.clearSlot(unsigned(res.slot));
@@ -714,11 +717,11 @@ class Bringup {
       if (vsmmu::walk(tables, slotIova + 4096u * i) != pages[i]) walkOk = false;
     hw.barrier();
     if (!mappedOk || !walkOk || !vsmmu::tlbSync(ops, plan.cb())) {
-      // PTEs were written before map/walk/TLB sync failed; keep descriptor pinned under quarantine.
+      // PTEs were written before map/walk/TLB sync failed; the descriptor stays pinned until the core is off.
       if (mappedOk && walkOk) ++extSlots.tlbFailures;
       extSlots.commit(unsigned(res.slot), md, offset, bytes, mappedCount, handle);
       if (handleOwned) *handleOwned = true;
-      quarantineReason = kErrSmmu;
+      failure = kErrSmmu;
       return kErrSmmu;
     }
     extSlots.commit(unsigned(res.slot), md, offset, bytes, pageCount, handle);
@@ -741,7 +744,7 @@ class Bringup {
     hw.barrier();
     if (domainPowerReady() && !vsmmu::tlbSync(ops, plan.cb())) {
       ++extSlots.tlbFailures;
-      quarantineReason = kErrSmmu;
+      failure = kErrSmmu;
       return kErrSmmu;
     }
     extSlots.clearSlot(unsigned(slot));
@@ -756,9 +759,9 @@ class Bringup {
     zerocopy::Slots &extSlots = l.extSlots;
     const unsigned active = extSlots.activeCount();
     if (!active) return kOk;
-    if (quarantineReason && pst.on) {
+    if (failure && pst.on) {
       extSlots.leaked += active;
-      return quarantineReason;
+      return failure;
     }
     if (!firmwareQuiesced && extSlots.anyInFlight()) return kErrArgument;
     if (firmwareQuiesced) extSlots.markAllIdle();
@@ -770,7 +773,7 @@ class Bringup {
     if (domainPowerReady() && !vsmmu::tlbSync(ops, plan.cb())) {
       ++extSlots.tlbFailures;
       extSlots.leaked += active;
-      quarantineReason = kErrSmmu;
+      failure = kErrSmmu;
       return kErrSmmu;
     }
     for (unsigned i = 0; i < extSlots.window.count && i < zerocopy::kMaxSlots; ++i) {
@@ -829,7 +832,7 @@ class Bringup {
   }
   int setOpp(unsigned opp)
   {
-    if (quarantineReason) return quarantineReason;
+    if (failure) return failure;
     if (!domainPowerReady()) return kErrArgument;
     return power.setOpp(opp);
   }
@@ -875,9 +878,9 @@ class Bringup {
         return smmuFail(kStepSmmuTables, kErrSmmu);
       }
     }
-    hw.note("smmu: table at %#llx maps IOVA %#x + %#x (%u pages of the UC region, the rest on scratch %#llx)",
+    if (opt.level != 6) hw.note("smmu: table at %#llx maps IOVA %#x + %#x (%u pages of the UC region, the rest on scratch %#llx)",
             (unsigned long long)tables.pa, kIovaBase, kUcRegionBytes, vsmmu::kUcPages, (unsigned long long)dma.scratch);
-    hw.note("V3 memory: walk %u/%u ok UC physical first %#llx last %#llx table [%#llx,%#llx) scratch %#llx alias [%#x,%#x)",
+    if (opt.level != 6) hw.note("V3 memory: walk %u/%u ok UC physical first %#llx last %#llx table [%#llx,%#llx) scratch %#llx alias [%#x,%#x)",
             vsmmu::kWindowPages, vsmmu::kWindowPages, (unsigned long long)dma.pages[0],
             (unsigned long long)dma.pages[vsmmu::kUcPages - 1], (unsigned long long)tables.pa,
             (unsigned long long)(tables.pa + vsmmu::kTablePages * 4096), (unsigned long long)dma.scratch,
@@ -888,18 +891,18 @@ class Bringup {
     mem.iova = kIovaBase;
     hfi::initQueues(mem);
     hw.barrier();
-    hw.note("V3 layout: version %u table %u qhdr0 %u qhdr-size %u queues %u active %u cookie %08x%08x name iris-hfi-queues",
+    if (opt.level != 6) hw.note("V3 layout: version %u table %u qhdr0 %u qhdr-size %u queues %u active %u cookie %08x%08x name iris-hfi-queues",
             mem.ld(hfi::kTblVersion), mem.ld(hfi::kTblSize), mem.ld(hfi::kTblQhdr0Offset), mem.ld(hfi::kTblQhdrSize),
             mem.ld(hfi::kTblNumQ), mem.ld(hfi::kTblNumActiveQ), mem.ld(hfi::kTblDeviceAddr + 4), mem.ld(hfi::kTblDeviceAddr));
     for (unsigned q = 0; q < hfi::kNumQ; ++q) {
       const uint32_t h = hfi::qhdr(q);
-      hw.note("V3 layout: q%u [%#x,%#x) status %u type %08x size-words %u packet %u drop %u wm %u/%u req %u/%u irq %u/%u read %u write %u",
+      if (opt.level != 6) hw.note("V3 layout: q%u [%#x,%#x) status %u type %08x size-words %u packet %u drop %u wm %u/%u req %u/%u irq %u/%u read %u write %u",
               q, mem.ld(h + hfi::kQStart), mem.ld(h + hfi::kQStart) + kHfiQueueBytes, mem.ld(h + hfi::kQStatus), mem.ld(h + hfi::kQType),
               mem.ld(h + hfi::kQSize), mem.ld(h + hfi::kQPktSize), mem.ld(h + hfi::kQDrop), mem.ld(h + hfi::kQRxWm), mem.ld(h + hfi::kQTxWm),
               mem.ld(h + hfi::kQRxReq), mem.ld(h + hfi::kQTxReq), mem.ld(h + hfi::kQRxIrq), mem.ld(h + hfi::kQTxIrq),
               mem.ld(h + hfi::kQRead), mem.ld(h + hfi::kQWrite));
     }
-    hw.note("V3 layout: SFR [%#x,%#x) size %u valid-pages %u padding-alias-pages %u", kIovaBase + kSfrOffset,
+    if (opt.level != 6) hw.note("V3 layout: SFR [%#x,%#x) size %u valid-pages %u padding-alias-pages %u", kIovaBase + kSfrOffset,
             kIovaBase + kSfrOffset + kSfrBytes, mem.ld(kSfrOffset), vsmmu::kUcPages, vsmmu::kWindowPages - vsmmu::kUcPages);
     return kOk;
   }
@@ -910,17 +913,17 @@ class Bringup {
     if (!domainPowerReady()) return smmuFail(kStepSmmuRoute, kErrSmmu);
     hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
     plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
-    hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
+    if (plan.error || opt.level != 6) hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
             plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
             int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
     if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
     hw.stage(kStepSmmuRoute, "SMMU: the bank, then the two streams through it");
-    bankTrace("before-apply");
+    if (opt.level != 6) bankTrace("before-apply");
     if (const char *why = vsmmu::apply(plan, tables.pa, ops, routed)) {
       hw.note("smmu: %s", why);
       return smmuFail(kStepSmmuRoute, kErrSmmu);
     }
-    bankTrace("applied");
+    if (opt.level != 6) bankTrace("applied");
     if (checkFault()) return smmuFail(kStepSmmuRoute, kErrFault);
     if (opt.stop == kStepSmmuRoute) return smmuFail(kStepSmmuRoute, kErrStopped);
     phase("routes-effective", kOk);
@@ -960,7 +963,12 @@ class Bringup {
         hw.note("V3 DBG read result %d bytes %u size %u level %08x", rc, bytes, bytes >= 4 ? rx[0] : 0, bytes >= 8 ? rx[1] : 0);
       if (rc || !hfi::debugText(rx, bytes, line, sizeof line)) { ++dbgErrors; continue; }
       ++rep.debugLines;
-      if (rep.debugLines <= 32 || rep.debugLines % 64 == 0) hw.note("fw: %s", line);
+      if (opt.level == 6) {
+        char *kept = fwLines[fwLineCount++ % kFwLines];
+        for (unsigned i = 0; i < kFwLineBytes && (kept[i] = line[i]); ++i) {}
+      } else if (rep.debugLines <= 32 || rep.debugLines % 64 == 0) {
+        hw.note("fw: %s", line);
+      }
     }
   }
   // Keep partial INIT/version evidence even when the other answer never arrives.
@@ -980,9 +988,11 @@ class Bringup {
         if (rc == 1) break;
         if (!seenReply) {
           seenReply = true;
-          hw.note("V3 RX first elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
+          if (opt.level != 6) hw.note("V3 RX first elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
         }
-        hw.note("V3 RX %u result %d bytes %u msg read %u->%u write %u->%u", ++rxEvents, rc, bytes, beforeR,
+        ++rxEvents;
+        if (rc || opt.level != 6)   // a read that failed is written at every level
+          hw.note("V3 RX %u result %d bytes %u msg read %u->%u write %u->%u", rxEvents, rc, bytes, beforeR,
                 mem.ld(h + hfi::kQRead), beforeW, mem.ld(h + hfi::kQWrite));
         if (rc == -2) { ++msgDrops; continue; }
         if (!rc) packetTrace("RX", rxEvents, rx, bytes);
@@ -993,11 +1003,11 @@ class Bringup {
         }
         if (r.initDone && !seenInit) {
           seenInit = true;
-          hw.note("V3 INIT success elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
+          if (opt.level != 6) hw.note("V3 INIT success elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
         }
         if (r.version && !seenVersion) {
           seenVersion = true;
-          hw.note("V3 version received elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
+          if (opt.level != 6) hw.note("V3 version received elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
           noteVersion(r);
         }
       }
@@ -1018,15 +1028,23 @@ class Bringup {
       if (hw.nowUs() - start >= uint64_t(ms) * 1000) break;
       hw.sleepMs(1);
     }
-    hw.note("V3 wait result %d elapsed %llu us checks %u init %u init-failed %u version %u headers %u packets %u session %u malformed %u drops %u",
+    if (result || opt.level != 6) hw.note("V3 wait result %d elapsed %llu us checks %u init %u init-failed %u version %u headers %u packets %u session %u malformed %u drops %u",
             result, (unsigned long long)(hw.nowUs() - start), checks, unsigned(r.initDone), unsigned(r.initFailed), unsigned(r.version),
             r.headers, r.packets, r.sessionHeaders, r.malformed, msgDrops);
-    hw.note("V3 DBG summary checks %u lines %u errors %u watchdog %u samples %u", dbgChecks, rep.debugLines, dbgErrors,
-            unsigned(watchdogSeen != 0), watchdogSamples);
-    queueTrace("after-wait");
-    coreTrace("after-wait");
-    sfrTrace("after-wait");
+    if (dbgErrors || watchdogSeen || opt.level != 6)
+      hw.note("V3 DBG summary checks %u lines %u errors %u watchdog %u samples %u", dbgChecks, rep.debugLines, dbgErrors,
+              unsigned(watchdogSeen != 0), watchdogSamples);
+    if (opt.level != 6) queueTrace("after-wait");
+    coreTrace("after-wait");   // samples the watchdog bit
+    if (opt.level != 6) sfrTrace("after-wait");
     return result;
+  }
+  // The firmware's debug lines of the time before a failure, oldest first: the first `count` slots until the ring wraps,
+  // then the `count` lines before the newest.
+  template <class Log> void printFwLines(Log &log) const
+  {
+    const unsigned count = fwLineCount < kFwLines ? fwLineCount : kFwLines;
+    for (unsigned i = 0; i < count; ++i) log.note("fw: %s", fwLines[(fwLineCount - count + i) % kFwLines]);
   }
   void noteVersion(const hfi::Reply &r)
   {
@@ -1038,7 +1056,7 @@ class Bringup {
     while (n && rep.versionText[n - 1] == ' ') --n;
     rep.versionText[n] = 0;
     rep.version = true;
-    hw.note("hfi: firmware version: %s", rep.versionText);
+    if (opt.level != 6) hw.note("hfi: firmware version: %s", rep.versionText);
   }
   int checkFault()
   {
@@ -1060,7 +1078,7 @@ class Bringup {
     const int rc = hfi::boot(ops, kIovaBase, &status);
     hw.stage(kStepCtrlStatus, "CTRL_STATUS");
     rep.ctrlStatus = status;
-    hw.note("hfi: CTRL_STATUS %08x: %s", status,
+    if (rc || opt.level != 6) hw.note("hfi: CTRL_STATUS %08x: %s", status,
             rc == kOk ? "init done"
             : (status & kCtrlStatusErrorMask) == kCtrlStatusErrorUcRegion ? "error 0x4: the UC region is refused"
             : status ? "nonzero status failed the init/error rule" : "no answer in the bounded 100 ms poll");
@@ -1069,7 +1087,7 @@ class Bringup {
     hw.stage(kStepHwMode, "MVS0 GDSC to hardware mode");
     power.hardwareMode();
     const uint32_t gdsc = ops.rd(kVideoCc + kCcMvs0Gdsc);
-    hw.note("V3 hardware-mode result %u mvs0-gdsc %08x", unsigned((gdsc & kGdscHwControl) != 0), gdsc);
+    if (opt.level != 6) hw.note("V3 hardware-mode result %u mvs0-gdsc %08x", unsigned((gdsc & kGdscHwControl) != 0), gdsc);
     if (!(gdsc & kGdscHwControl)) return kErrGdsc;
     return checkFault();
   }
@@ -1081,7 +1099,7 @@ class Bringup {
     for (unsigned attempt = 0; attempt < 10 && !ready; ++attempt) {
       const uint32_t s = ops.rd(kIris + kCtrlStatus);
       const uint32_t wfi = ops.rd(kIris + kTzCpuStatus) & 1u;
-      hw.note("V3 PC attempt %u ctrl %08x PC_READY %u WFI %u", attempt + 1, s, unsigned((s & kCtrlStatusPcReady) != 0), wfi);
+      if (opt.level != 6) hw.note("V3 PC attempt %u ctrl %08x PC_READY %u WFI %u", attempt + 1, s, unsigned((s & kCtrlStatusPcReady) != 0), wfi);
       if (s & kCtrlStatusPcReady) {
         ready = true;
         break;
@@ -1097,13 +1115,14 @@ class Bringup {
       const bool pc = ops.poll(kIris + kCtrlStatus, kCtrlStatusPcReady, kCtrlStatusPcReady, kPcPollUs, kPcStepUs, &ctrl);
       const bool asleep = pc && ops.poll(kIris + kTzCpuStatus, 1, 1, kPcPollUs, kPcStepUs, &tz);
       ready = pc && asleep;
-      hw.note("V3 PC poll result %u PC_READY %u WFI %u ctrl %08x tz %08x elapsed %llu us", unsigned(ready), unsigned(pc),
+      // The register values of a collapse the firmware did not get ready for are the evidence of kErrPc.
+      if (!ready || opt.level != 6) hw.note("V3 PC poll result %u PC_READY %u WFI %u ctrl %08x tz %08x elapsed %llu us", unsigned(ready), unsigned(pc),
               unsigned(asleep), ctrl, tz, (unsigned long long)(hw.nowUs() - start));
       if (!ready) break;
     }
     if (!ready) return kErrPc;
-    coreTrace("PC-ready");
-    queueTrace("PC-ready");
+    coreTrace("PC-ready");   // samples the watchdog bit
+    if (opt.level != 6) queueTrace("PC-ready");
     if (const int rc = checkFault()) return rc;
     if (watchdogSeen) return kErrWatchdog;
     if (opt.stop == kStepPcPrep) return kErrStopped;
@@ -1113,14 +1132,14 @@ class Bringup {
     const int rc = off();
     if (rc) return rc;
     ++rep.collapses;
-    hw.note("V3: collapsed after %u ms idle (collapse %u); the firmware kept", opt.idleMs, rep.collapses);
+    if (opt.level != 6) hw.note("V3: collapsed after %u ms idle (collapse %u); the firmware kept", opt.idleMs, rep.collapses);
     return checkFault();
   }
   // iris_hfi_pm_resume: on, SET_REMOTE_STATE(1), the boot words, hardware mode, interframe power collapse; then a version ping.
   int resume(bool ping)
   {
-    hw.note("V3 resume begin cycle %u ping %u", rep.resumesOk + 1, unsigned(ping));
-    queueTrace("before-resume");
+    if (opt.level != 6) hw.note("V3 resume begin cycle %u ping %u", rep.resumesOk + 1, unsigned(ping));
+    if (opt.level != 6) queueTrace("before-resume");
     hw.stage(kStepResume, "resume: power on");
     int rc = on();
     if (rc) return rc;
@@ -1135,14 +1154,14 @@ class Bringup {
     hfi::Reply r;
     if ((rc = waitFor(false, true, r, kHfiResponseMs))) return rc;
     if ((rc = checkFault())) return rc;
-    hw.note("V3 resume ping PASS cycle %u version %u", rep.resumesOk + 1, unsigned(r.version));
+    if (opt.level != 6) hw.note("V3 resume ping PASS cycle %u version %u", rep.resumesOk + 1, unsigned(r.version));
     return kOk;
   }
   // Linux iris_vpu_prepare_pc + SET_REMOTE_STATE(0) + iris_vpu_power_off: collapse idle resident VPU on system sleep.
   template <class ReleaseFn>
   int suspendResident(ReleaseFn &&releaseHandle)
   {
-    if (opt.level != 6 || !firstHfi || !fst.loaded || residentCollapsed || quarantineReason) return kOk;
+    if (opt.level != 6 || !firstHfi || !fst.loaded || residentCollapsed || failure) return kOk;
     // Never unmap L1[1] or power off VPU while firmware still holds an external buffer.
     for (Lease *l : leases)
       if (l && l->extSlots.anyInFlight()) return kErrPc;
@@ -1156,17 +1175,17 @@ class Bringup {
     }
     // Busy (!WFI / !IDLE -> kErrPc) before SET_REMOTE_STATE/off leaves power untouched (Linux -EAGAIN).
     if (rc == kErrPc) return rc;
-    quarantineReason = rc;
+    failure = rc;
     return rc;
   }
   int suspendResident() { return suspendResident([](void *) {}); }
   int resumeResident()
   {
     if (!residentCollapsed) return kOk;
-    if (quarantineReason) return quarantineReason;
+    if (failure) return failure;
     for (const Lease *l : leases)
       if (l && l->extSlots.activeCount()) {
-        quarantineReason = kErrSmmu;
+        failure = kErrSmmu;
         return kErrSmmu;
       }
     const int rc = resume(false);
@@ -1174,13 +1193,13 @@ class Bringup {
       // Invalidate context-bank TLB on wake so no stale L1[1] mappings survive power collapse.
       hw.barrier();
       if (!vsmmu::tlbSync(ops, plan.cb())) {
-        quarantineReason = kErrSmmu;
+        failure = kErrSmmu;
         return kErrSmmu;
       }
       residentCollapsed = false;
       return retune();
     }
-    quarantineReason = rc;
+    failure = rc;
     return rc;
   }
   void waitIdle()
@@ -1196,9 +1215,11 @@ class Bringup {
   int v3()
   {
     if (opt.level == 5) hw.note("V4 image contract vid-v4a: same-bank one-AU bounded kernel self-test");
-    hw.note("V3: prepare UC, power on, SMMU bank/routes, PAS 9, HFI boot and handshake; collapse after %u ms idle; %u resume(s)%s", opt.idleMs,
-            opt.resumes, opt.unload ? "; then unload" : "");
-    hw.note("V3 evidence contract vid-v3b: S1 lifecycle; c5 power/PAS and HFI unchanged");
+    if (opt.level != 6) {
+      hw.note("V3: prepare UC, power on, SMMU bank/routes, PAS 9, HFI boot and handshake; collapse after %u ms idle; %u resume(s)%s", opt.idleMs,
+              opt.resumes, opt.unload ? "; then unload" : "");
+      hw.note("V3 evidence contract vid-v3b: S1 lifecycle; c5 power/PAS and HFI unchanged");
+    }
     power.traceOff = true;
     ++rep.cycles;
     int rc = smmuSetup();
@@ -1206,7 +1227,7 @@ class Bringup {
     if (rc) return v3fail(rep.failedStep, rc);
     rc = on();
     phase("power-on", rc);
-    powerTrace();
+    if (opt.level != 6) powerTrace();
     if (rc) return v3fail(pst.failedStep, rc);
     coreTrace("after-power");
     // A bank found before DMA or power setup could already be owned by another driver.
@@ -1235,17 +1256,18 @@ class Bringup {
     hfi::Reply r;
     if ((rc = waitFor(true, true, r, kHfiResponseMs))) return v3fail(kStepHfiWait, rc);
     rep.handshakeUs = hw.nowUs() - t0;
-    hw.note("hfi: INIT answered with success after %llu us (%u messages, %u packets)", (unsigned long long)rep.handshakeUs, r.headers,
+    if (opt.level != 6) hw.note("hfi: INIT answered with success after %llu us (%u messages, %u packets)", (unsigned long long)rep.handshakeUs, r.headers,
             r.packets);
     if ((rc = checkFault())) return v3fail(kStepHfiWait, rc);
     if (opt.stop == kStepHfiWait) return v3fail(kStepHfiWait, kErrStopped);
     firstHfi = true;
-    hw.note("V3 first-HFI PASS: INIT success version received cmd-consumed %u doorbells %u fsr %08x watchdog %u",
-            mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead), doorbells, rep.fsr, unsigned(watchdogSeen != 0));
     if (opt.level == 6) {
-      hw.note("V5 native core ready INIT/version 1 exclusive 1 no-autonomous-ETB 1");
+      // The event: the core is ready, with the firmware's version.
+      hw.note("V5 native core ready: firmware %s", rep.versionText);
       return kOk;
     }
+    hw.note("V3 first-HFI PASS: INIT success version received cmd-consumed %u doorbells %u fsr %08x watchdog %u",
+            mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead), doorbells, rep.fsr, unsigned(watchdogSeen != 0));
     if (opt.level == 5) {
       session::SelfTest<Bringup<Hw>> test(*this, ladder.layout);
       rc = test.run();

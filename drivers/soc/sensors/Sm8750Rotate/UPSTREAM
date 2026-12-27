@@ -1,9 +1,8 @@
 PianoAuto is UniXNU-piano's own code (BSD-2-Clause-Patent, LICENSE), written for this repository. Nothing is copied from elsewhere.
 
 Uses, unchanged and from their own package (compiled from package/PianoSensors, not copied): SensorsPolicy.c/.h (ps_rotation_step,
-ps_rotation_defaults, the edges; ps_als_step, ps_als_curve: the light policy), SensorsOrient.c/.h and SensorsFixed.c/.h (which
-SensorsPolicy.c needs; sfx_milli), tests/check.h (the CHECK macro). The host test tests/ambient_host.cpp includes
-package/PianoBacklight/Ktz8866.h, unchanged and read only, to check that AmbientBacklight.h's shift is PianoBacklight's own step ladder.
+ps_rotation_defaults, the edges), SensorsOrient.c/.h and SensorsFixed.c/.h (which
+SensorsPolicy.c needs; sfx_milli), tests/check.h (the CHECK macro).
 
 Facts, from public headers of the macOS SDK only:
   CoreGraphics CGDisplayConfiguration.h: CGDisplayRotation ("the rotation angle of a display in degrees clockwise. A display rotation of

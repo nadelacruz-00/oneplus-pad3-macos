@@ -2,23 +2,26 @@
 #include "Adreno830Status.h"
 #include <string.h>
 
+namespace {
+constexpr Adreno830Status initialStatus()
+{
+    Adreno830Status s{};
+    s.magic=Adreno830StatusMagic;
+    s.version=Adreno830StatusVersion;
+    s.bytes=uint16_t(sizeof(Adreno830Status));
+    return s;
+}
+}
+
 extern "C" {
-Adreno830Status adreno830_status={.magic=Adreno830StatusMagic,.version=Adreno830StatusVersion,.bytes=uint16_t(sizeof(Adreno830Status))};
-/* Weak empty defaults for boards without the boot overlay or before the publish shell provides the registry property and
- * the user-space report page; PD/drivers/BootProgress and NativeAdrenoPublish.cpp supply the strong definitions. A
- * statically linked kernel refuses undefined weak references, so the defaults are definitions, not weak imports. */
+Adreno830Status adreno830_status=initialStatus();
+/* Weak empty defaults for a build without the board (the host tests). */
 __attribute__((weak)) void boot_progress_gpu_rows(const char (*)[Adreno830StatusRowBytes],unsigned) {}
 __attribute__((weak)) void boot_progress_display_status(const char *,uint64_t) {}
 __attribute__((weak)) void boot_progress_trace(const char *) {}
 __attribute__((weak)) int boot_progress_trace_enabled(void) {return 0;}
-__attribute__((weak)) void native_adreno_publish_status(const Adreno830Status *) {}
-__attribute__((weak)) unsigned native_adreno_report_rows(char (*)[Adreno830StatusRowBytes]) {return 0;}
-__attribute__((weak)) unsigned native_adreno_client_tick(Adreno830StatusClients *) {return 0;}
-#ifdef ADRENO830_MACOS
-/* UniXNU-piano (macOS 27): the board glue's (board/Sm8750Gpu.cpp) event line and watchdog time; no line, the watchdogs' own 2 s. */
+__attribute__((weak)) void adreno830_board_status(const Adreno830Status *) {}
 __attribute__((weak)) void boot_progress_gpu_event(const char *) {}
-__attribute__((weak)) uint32_t adreno830_board_hang_ms(void) {return 0;}
-#endif
 }
 
 namespace {
@@ -26,48 +29,23 @@ const char *const stageNames[A830StageCount]={"INPUTS","POWER","SECCX","SMMU","F
 const char *const stageTitles[A830StageCount]={"GPU board inputs","GPU power","GPU secure CX","GPU SMMU","GPU firmware memory",
     "GPU GMU HFI","GPU command processor","GPU ZAP secure exit","GPU memory fence","GPU Metal service","GPU DCVS"};
 unsigned overlayMode=1;
-bool diagLines=false;
 unsigned publishedCount;
 bool published;
 uint32_t publishLock;
 uint64_t runKnobs;   /* A830StatusKnobs of the knobs S0 accepted; ORed into the run page's aux[0] by adreno830_status_dcvs */
 uint64_t runTemp;    /* A830StatusTemp of the DCVS thread's last valid reading; ORed in the same way */
-uint64_t runVm;      /* MiB mapped in the GPU VM << 49, ORed into the run page's aux[4] by adreno830_status_memory */
-/* The ring's queue period the DCVS thread stored last (adreno830_status_queue): not in the block, laid out on row 3 of the run
- * page by every publish. Both under the publish lock. */
-Adreno830StatusQueue runQueue;
-bool runQueueSet;
-/* The GPU clients the DCVS thread stored last (adreno830_status_clients): not in the block either, laid out at the end of the run
- * page's MEM row. Under the publish lock. */
-Adreno830StatusClients runClients;
-bool runClientsSet;
-/* The render server's frontend since the last per-second line (adreno830_status_frontend). Under the publish lock. */
-Adreno830StatusFrontend runFrontend;
-/* The ramoops meter line (adreno830_status_meter, M14 P0): the queue periods folded since the last line (polled: those whose
- * completions were seen without the fence interrupt), the last line written ("": none yet) and the CP_SMMU_APERTURE outcome S3 stored
- * (state + 1; 0: none). Under the publish lock. */
-struct MeterWindow {
-    uint32_t periods,polled,rs_jobs,rs_max_us,fw_jobs,fw_max_us,fw_over4,ext_jobs,contexts,contexts_max;
-    uint64_t rs_us,fw_us,ext_us;
-    /* The calls (Adreno830StatusCalls): the longest of the window, the sums of the rest. */
-    uint32_t call_max_us[Adreno830CallKinds],wait_max_us[Adreno830WaitKinds];
-    uint64_t import_maps,shared_maps,shared_us,map_us,unmap_us,zero_kib,zero_us,contig_tries,contig_fails,outside_bos;
-};
-MeterWindow meterWindow;
-char meterLast[Adreno830StatusMeterBytes];
-uint32_t runAperture;
 
-/* One overlay row: appends never pass Adreno830StatusRowMax characters (or the limit given: the meter line's) and the text stays
+/* One overlay row: appends never pass Adreno830StatusRowMax characters and the text stays
  * NUL terminated. The layouts below are sized so that no field is ever cut (tests/test_status.cpp checks the worst cases); the
  * fields that may not fit (the DCVS residency, the client figures, sw) check room() first. */
 class Row {
     char *text_;
-    unsigned used_=0,limit_;
+    unsigned used_=0;
 public:
-    explicit Row(char *text,unsigned limit=Adreno830StatusRowMax):text_(text),limit_(limit) {text_[0]=0;}
-    unsigned room() const {return limit_-used_;}
+    explicit Row(char *text):text_(text) {text_[0]=0;}
+    unsigned room() const {return Adreno830StatusRowMax-used_;}
     unsigned used() const {return used_;}
-    Row &put(char c) {if(used_<limit_){text_[used_++]=c;text_[used_]=0;}return *this;}
+    Row &put(char c) {if(used_<Adreno830StatusRowMax){text_[used_++]=c;text_[used_]=0;}return *this;}
     Row &str(const char *s) {while(s && *s)put(*s++);return *this;}
     Row &dec(uint64_t value) {
         char digits[20];unsigned n=0;
@@ -290,65 +268,10 @@ void fencePage(const Adreno830Status *s,Rows rows)
         .hex(lo(s->aux[4]),8);
 }
 
-unsigned digitsOf(uint64_t value) {unsigned n=1;while(value>=10) {value/=10;++n;}return n;}
 
-/* The ring's queue period at the end of row 3 (25 characters at most): " | q <avg>/<max>ms d<depth> s<slow>", "q~" when the
- * completions were seen without the fence interrupt (upper bounds), " | q -" for a period without any submission or
- * completion, "-/-" when work was submitted but nothing completed. avg rounds to the nearest ms, max up. Then " sw<n>", the
- * context entries (client switches) of the period, when there were any and the row has room for the field whole (M14 P0). */
-void queueTail(Row &r,const Adreno830StatusQueue &q)
-{
-    r.str(" | q");
-    if(!q.submitted && !q.completed && !q.missed) {r.str(" -");return;}
-    r.put(q.polled?'~':' ');
-    if(q.completed)r.dec(clamp((uint64_t(q.avg_us)+500)/1000,999)).put('/').dec(clamp((uint64_t(q.max_us)+999)/1000,9999));
-    else r.str("-/-");
-    r.str("ms d").dec(clamp(q.depth,999)).str(" s").dec(clamp(q.slow,999));
-    const uint64_t contexts=clamp(q.contexts,9999);
-    if(contexts && r.room()>=3u+digitsOf(contexts))r.str(" sw").dec(contexts);
-}
-
-/* The MEM row's job attribution (preemption phase 0, ARCHITECTURE 4.17): " fw<max>ms/<n4>", the longest external service time ahead
- * of a render-server job in the period (rounded up to the ms, at most 9999) and how many of those times exceeded 4 ms (at most 999),
- * while that longest time is not 0: 13 characters at most, before the client figures, which take what room is left. */
-void attributionTail(Row &r,const Adreno830StatusQueue &q)
-{
-    if(!q.fw_jobs || !q.fw_max_us)return;
-    r.str(" fw").dec(clamp((uint64_t(q.fw_max_us)+999)/1000,9999)).str("ms/").dec(clamp(q.fw_over4,999));
-}
-
-/* The MEM row's client figures (adreno830_status_clients, ARCHITECTURE 8.4): " sc<MiB>" while own BOs live outside the BO pool (and
- * the field fits whole: after a job attribution field it may not), then the client holding the most GPU memory as
- * " <name>:<own>+<imports>" when it holds imports and that leaves six characters of its name (or all of a shorter one), else
- * " <name>:<MiB>" with at least three; "~" before the name for an orphan. The name is cut to the room left; with less room the field
- * is left out whole. Every number is at most 99999. */
-void clientTail(Row &r,const Adreno830StatusClients &c)
-{
-    const uint64_t fallback=clamp(c.fallback_mib,99999);
-    if(fallback && r.room()>=3u+digitsOf(fallback))r.str(" sc").dec(fallback);
-    if(!c.top[0] || !c.top_mib)return;
-    const uint64_t total=clamp(c.top_mib,99999),imported=clamp(c.top_import_mib<c.top_mib?c.top_import_mib:c.top_mib,99999);
-    const uint64_t own=clamp(c.top_mib-(c.top_import_mib<c.top_mib?c.top_import_mib:c.top_mib),99999);
-    const unsigned head=1+(c.top_orphan?1u:0u)+1;   /* " ", "~", ":" */
-    unsigned length=0;
-    while(length<sizeof c.top && c.top[length])++length;
-    const unsigned splitName=length<6?length:6,totalName=length<3?length:3;
-    const bool split=imported && r.room()>=head+digitsOf(own)+1+digitsOf(imported)+splitName;
-    const unsigned numbers=split?digitsOf(own)+1+digitsOf(imported):digitsOf(total);
-    if(r.room()<head+numbers+(split?splitName:totalName))return;
-    const unsigned keep=length<r.room()-head-numbers?length:r.room()-head-numbers;
-    r.put(' ');
-    if(c.top_orphan)r.put('~');
-    for(unsigned i=0;i<keep;++i)r.put(c.top[i]>' ' && c.top[i]<0x7f?c.top[i]:'?');
-    r.put(':');
-    if(split)r.dec(own).put('+').dec(imported);
-    else r.dec(total);
-}
-
-/* Run page (S10 and Running): "DCVS <min>-<max> t<permille>/<permille>...", "MEM pool <MiB> used <MiB> imp <n> coh <c>",
- * "IRQ <n> wait <n> to <n> late <n> wptr <n>", or with the ring's queue period "IRQ <n> wait <n> to <n> late <n> | q ...". The
+/* Run page (S10 and Running): "DCVS <min>-<max> t<permille>/<permille>...", "MEM <MiB> of <MiB>", "IRQ <n> fence <n> wptr <n>". The
  * residency is cut with '+' when the row is full. */
-void runPage(const Adreno830Status *s,Rows rows,const Adreno830StatusQueue *queue,const Adreno830StatusClients *clients)
+void runPage(const Adreno830Status *s,Rows rows)
 {
     Row d(rows[1]);
     d.str("DCVS ").dec(s->aux[0]&0xffff).put('-').dec((s->aux[0]>>16)&0xffff);
@@ -360,24 +283,9 @@ void runPage(const Adreno830Status *s,Rows rows,const Adreno830StatusQueue *queu
         if(i)d.put('/');
         d.dec(permille);
     }
-    const uint64_t m=s->aux[4];
-    Row mem(rows[2]);
-    mem.str("MEM pool ").dec(m&0xffff).str(" used ").dec((m>>16)&0xffff).str(" imp ").dec((m>>34)&0x7fff)
-       .str(" coh ").dec((m>>32)&3);
-    if(m>>49)mem.str(" vm ").dec(m>>49);
-    if(queue)attributionTail(mem,*queue);
-    if(clients)clientTail(mem,*clients);
-    Row irq(rows[3]);
-    if(!queue) {
-        irq.str("IRQ ").dec(clamp(s->irqs,99999999)).str(" wait ").dec(clamp(s->waits,99999999)).str(" to ")
-           .dec(clamp(s->wait_timeouts,9999999)).str(" late ").dec(clamp(s->late_wakeups,9999999)).str(" wptr ")
-           .dec(clamp(s->wptr_retries,9999999));
-        return;
-    }
-    /* 41 characters at most, the queue tail 25: exactly 66 at worst. */
-    irq.str("IRQ ").count(s->irqs,6).str(" wait ").count(s->waits,6).str(" to ").count(s->wait_timeouts,5).str(" late ")
-       .count(s->late_wakeups,4);
-    queueTail(irq,*queue);
+    Row(rows[2]).str("MEM ").dec(lo(s->aux[4])).str(" of ").dec(hi(s->aux[4])).str(" MiB");
+    Row(rows[3]).str("IRQ ").dec(clamp(s->irqs,999999999999ull)).str(" fence ").dec(clamp(s->fence_irqs,999999999999ull)).str(" wptr ")
+        .dec(clamp(s->wptr_retries,9999999));
 }
 
 /* Stages without a page of their own (S9) show the stage words: the six aux words. */
@@ -403,7 +311,7 @@ unsigned pageOf(uint8_t stage)
     }
 }
 
-void page(const Adreno830Status *s,Rows rows,const Adreno830StatusQueue *queue,const Adreno830StatusClients *clients)
+void page(const Adreno830Status *s,Rows rows)
 {
     switch(pageOf(s->stage)) {
     case 0: inputsPage(s,rows);break;
@@ -413,7 +321,7 @@ void page(const Adreno830Status *s,Rows rows,const Adreno830StatusQueue *queue,c
     case 4: gmuPage(s,rows);break;
     case 5: cpPage(s,rows);break;
     case 6: fencePage(s,rows);break;
-    case 8: runPage(s,rows,queue,clients);break;
+    case 8: runPage(s,rows);break;
     default: genericPage(s,rows);break;
     }
 }
@@ -426,36 +334,18 @@ void unlock() {__atomic_store_n(&publishLock,0u,__ATOMIC_RELEASE);}
 const char *adreno830_stage_name(uint8_t stage) {return stage<A830StageCount?stageNames[stage]:stage==A830SRunning?"RUN":"?";}
 const char *adreno830_stage_title(uint8_t stage) {return stage<A830StageCount?stageTitles[stage]:"GPU";}
 
-unsigned adreno830_status_format(const Adreno830Status *status,char rows[Adreno830StatusRows][Adreno830StatusRowBytes],unsigned mode,
-                                 const Adreno830StatusQueue *queue,const Adreno830StatusClients *clients)
+unsigned adreno830_status_format(const Adreno830Status *status,char rows[Adreno830StatusRows][Adreno830StatusRowBytes],unsigned mode)
 {
     if(!rows)return 0;
     memset(rows,0,Adreno830StatusRows*Adreno830StatusRowBytes);
     if(!status)return 0;
     row0(status,Row(rows[0]));
-    page(status,rows,queue,clients);
-    return mode==0?0:mode==1?1:Adreno830StatusRows;
+    page(status,rows);
+    return mode==0?0:mode==1?1:unsigned(Adreno830StatusRows);
 }
 
-unsigned adreno830_status_format(const Adreno830Status *status,char rows[Adreno830StatusRows][Adreno830StatusRowBytes],unsigned mode,
-                                 const Adreno830StatusQueue *queue)
-{
-    return adreno830_status_format(status,rows,mode,queue,nullptr);
-}
-
-unsigned adreno830_status_format(const Adreno830Status *status,char rows[Adreno830StatusRows][Adreno830StatusRowBytes],unsigned mode)
-{
-    return adreno830_status_format(status,rows,mode,nullptr);
-}
-
-void adreno830_status_mode(unsigned mode) {__atomic_store_n(&overlayMode,mode>3?3:mode,__ATOMIC_RELAXED);}
+void adreno830_status_mode(unsigned mode) {__atomic_store_n(&overlayMode,mode>2?2:mode,__ATOMIC_RELAXED);}
 unsigned adreno830_status_current_mode(void) {return __atomic_load_n(&overlayMode,__ATOMIC_RELAXED);}
-void adreno830_status_diag(bool on) {__atomic_store_n(&diagLines,on,__ATOMIC_RELAXED);}
-bool adreno830_status_current_diag(void) {return __atomic_load_n(&diagLines,__ATOMIC_RELAXED);}
-bool adreno830_status_diag_lines(void)
-{
-    return adreno830_status_current_diag() && adreno830_status_current_mode()>=2 && boot_progress_trace_enabled()!=0;
-}
 
 void adreno830_status_reset(void)
 {
@@ -468,192 +358,7 @@ void adreno830_status_reset(void)
     published=false;publishedCount=0;
     __atomic_store_n(&runKnobs,uint64_t(0),__ATOMIC_RELAXED);
     __atomic_store_n(&runTemp,uint64_t(0),__ATOMIC_RELAXED);
-    __atomic_store_n(&runVm,uint64_t(0),__ATOMIC_RELAXED);
-    runQueueSet=false;
-    runClientsSet=false;
-    runFrontend={};
-    meterWindow={};meterLast[0]=0;runAperture=0;
     unlock();
-}
-
-void adreno830_status_queue(const Adreno830StatusQueue *queue)
-{
-    lock();
-    if(queue)runQueue=*queue;
-    runQueueSet=queue!=nullptr;
-    unlock();
-}
-
-namespace {
-/* One tick's calls into the meter line's window, once: the status block keeps only the last tick's clients. */
-void foldCalls(MeterWindow &w,const Adreno830StatusCalls &c)
-{
-    for(unsigned i=0;i<Adreno830CallKinds;++i)if(c.max_us[i]>w.call_max_us[i])w.call_max_us[i]=c.max_us[i];
-    for(unsigned i=0;i<Adreno830WaitKinds;++i)if(c.wait_us[i]>w.wait_max_us[i])w.wait_max_us[i]=c.wait_us[i];
-    w.import_maps+=c.import_maps;w.shared_maps+=c.shared_maps;w.shared_us+=c.shared_us;w.map_us+=c.map_us;w.unmap_us+=c.unmap_us;
-    w.zero_kib+=c.zero_kib;w.zero_us+=c.zero_us;w.contig_tries+=c.contig_tries;w.contig_fails+=c.contig_fails;w.outside_bos+=c.outside_bos;
-}
-}
-
-void adreno830_status_clients(const Adreno830StatusClients *clients)
-{
-    lock();
-    if(clients) {runClients=*clients;runClients.top[sizeof runClients.top-1]=0;foldCalls(meterWindow,clients->calls);}
-    runClientsSet=clients!=nullptr;
-    unlock();
-}
-
-void adreno830_status_frontend(const Adreno830StatusFrontend *frontend)
-{
-    if(!frontend)return;
-    const auto add=[](uint32_t &sum,uint32_t n) {sum=n<UINT32_MAX-sum?sum+n:UINT32_MAX;};
-    const auto longest=[](uint32_t &most,uint32_t n) {if(n>most)most=n;};
-    lock();
-    Adreno830StatusFrontend &f=runFrontend;
-    add(f.states,frontend->states);add(f.state_us,frontend->state_us);longest(f.state_max_us,frontend->state_max_us);
-    add(f.makings,frontend->makings);add(f.making_us,frontend->making_us);longest(f.making_max_us,frontend->making_max_us);
-    add(f.clean_us,frontend->clean_us);longest(f.clean_max_us,frontend->clean_max_us);
-    unlock();
-}
-
-void adreno830_status_aperture(uint32_t state)
-{
-    lock();
-    runAperture=(state<3?state:3)+1;
-    unlock();
-}
-
-namespace {
-/* Milliseconds with one decimal from microseconds: averages to the nearest 0.1 ms, maxima up; at most 9999.9. */
-void tenths(Row &r,uint64_t us,bool up)
-{
-    const uint64_t t=clamp((us+(up?99:50))/100,99999);
-    r.dec(t/10).put('.').dec(t%10);
-}
-/* Whole milliseconds, up: a call figure of the meter line. */
-uint64_t wholeMs(uint64_t us,uint64_t limit) {return clamp((us+999)/1000,limit);}
-/* The call figures of the meter line (Adreno830StatusCalls, ARCHITECTURE 8.8), each bracket left out while it is all 0: at most 123
- * characters, every longest-so-far 9999 ms and every sum 99999 at most. */
-void meterCalls(Row &r,const MeterWindow &w)
-{
-    const auto longest=[&r](const char *name,const uint32_t *us,unsigned count) {
-        uint32_t any=0;
-        for(unsigned i=0;i<count;++i)any|=us[i];
-        if(!any)return;
-        r.str(name);
-        for(unsigned i=0;i<count;++i) {
-            if(i)r.put('/');
-            r.dec(wholeMs(us[i],9999));
-        }
-    };
-    longest(" ca ",w.call_max_us,Adreno830CallKinds);
-    longest(" lk ",w.wait_max_us,Adreno830WaitKinds);
-    if(w.import_maps)r.str(" im ").dec(clamp(w.import_maps,99999)).put('/').dec(clamp(w.shared_maps,99999)).put('/').dec(wholeMs(w.shared_us,99999));
-    if(w.map_us || w.unmap_us)r.str(" vt ").dec(wholeMs(w.map_us,99999)).put('/').dec(wholeMs(w.unmap_us,99999));
-    if(w.zero_kib || w.zero_us)r.str(" zf ").dec(clamp((w.zero_kib+1023)/1024,99999)).put('/').dec(wholeMs(w.zero_us,99999));
-    if(w.contig_tries || w.outside_bos)
-        r.str(" cs ").dec(clamp(w.contig_tries,99999)).put('/').dec(clamp(w.contig_fails,99999)).put('/').dec(clamp(w.outside_bos,99999));
-}
-/* "gpu sec ..." (adreno830_status_meter, one second's figures; the format is in Adreno830Status.h): the process name cut to 12 characters,
- * every field whole: at most 315 characters. */
-void secondLine(const Adreno830StatusQueue &q,const Adreno830StatusClients *c,const Adreno830StatusFrontend &f,char *line)
-{
-    Row r(line,Adreno830StatusMeterBytes-1);
-    const auto longest=[&r](uint64_t us) {r.put(' ');tenths(r,us,true);r.str("ms");};
-    r.str("gpu sec rs ").dec(clamp(q.rs_jobs,99999));
-    if(q.rs_jobs)longest(q.rs_max_us);
-    r.str(" ext ").dec(clamp(q.ext_jobs,99999));
-    if(q.ext_jobs)longest(q.ext_max_us);
-    if(q.completed) {r.str(" q");longest(q.max_us);r.str(" d").dec(clamp(q.depth,999));}
-    if(q.fw_max_us) {r.str(" fw");longest(q.fw_max_us);}
-    if(!c)return;
-    if(c->calls.fence_us) {r.str(" wf");longest(c->calls.fence_us);}
-    r.str(" cl ").dec(clamp(c->second_calls,99999999));
-    uint32_t any=0;
-    for(const uint32_t us:c->calls.max_us)any|=us;
-    if(any) {
-        r.str(" ca ");
-        for(unsigned i=0;i<Adreno830CallKinds;++i) {
-            if(i)r.put('/');
-            r.dec(wholeMs(c->calls.max_us[i],9999));
-        }
-    }
-    if(c->calls.map_us || c->calls.unmap_us)r.str(" vt ").dec(wholeMs(c->calls.map_us,99999)).put('/').dec(wholeMs(c->calls.unmap_us,99999));
-    if(c->calls.import_maps)r.str(" im ").dec(clamp(c->calls.import_maps,99999));
-    const auto spent=[&r](uint64_t us,uint64_t most) {r.dec(wholeMs(us,99999)).put('/').dec(wholeMs(most,9999));};
-    if(f.states || f.state_us) {r.str(" pl ").dec(clamp(f.states,9999)).put(' ');spent(f.state_us,f.state_max_us);}
-    if(f.makings || f.making_us) {r.str(" vk ").dec(clamp(f.makings,9999)).put(' ');spent(f.making_us,f.making_max_us);}
-    if(f.clean_us || f.clean_max_us) {r.str(" cln ");spent(f.clean_us,f.clean_max_us);}
-    if(!c->second_top[0] || !c->second_top_calls)return;
-    r.str(" top ");
-    for(unsigned i=0;i<12 && c->second_top[i];++i)r.put(c->second_top[i]>' ' && c->second_top[i]<0x7f?c->second_top[i]:'?');
-    r.put(' ').dec(clamp(c->second_top_calls,99999999));
-    static const char classes[Adreno830CallClasses][3]={"al","mp","fr","im","su","wf","cp","ot"};
-    for(unsigned i=0;i<Adreno830CallClasses;++i)
-        if(c->second_classes[i])r.put(' ').str(classes[i]).dec(clamp(c->second_classes[i],99999999));
-}
-/* "gpu meter ..." (adreno830_status_meter): every count at most 99999 (the fault counts 9999, connections 99, polled periods 99), so
- * the widest line without call figures is 186 characters, one ramoops record, and with them 309 (past 200, a '+' record). */
-unsigned meterLine(const MeterWindow &w,const Adreno830StatusClients *c,uint32_t aperture,char *line)
-{
-    Row r(line,Adreno830StatusMeterBytes-1);
-    r.str("gpu meter rs ").dec(clamp(w.rs_jobs,99999));
-    if(w.rs_jobs) {r.put(' ');tenths(r,w.rs_us/w.rs_jobs,false);r.put('/');tenths(r,w.rs_max_us,true);r.str("ms");}
-    r.str(" fw ").dec(clamp(w.fw_jobs,99999));
-    if(w.fw_jobs) {r.put(' ');tenths(r,w.fw_us/w.fw_jobs,false);r.put('/');tenths(r,w.fw_max_us,true);r.str("ms");}
-    r.str(" n4 ").dec(clamp(w.fw_over4,99999)).str(" ext ").dec(clamp(w.ext_jobs,99999)).put(' ');
-    tenths(r,w.ext_us,false);
-    r.str("ms ctx ").dec(clamp(w.contexts,99999)).put(' ').dec(clamp(w.contexts_max,9999)).str("/s poll ").dec(clamp(w.polled,99));
-    if(c)
-        r.str(" conn ").dec(clamp(c->clients,99)).put('/').dec(clamp(c->peak_clients,99)).str(" nos ").dec(clamp(c->slot_refusals,99999))
-         .str(" ovf ").dec(clamp(c->window_overflows,99999)).str(" vmr ").dec(clamp(c->reserve_objects,99999)).put('/').dec(clamp(c->reserve_spans,99999)).str(" pf ")
-         .dec(clamp(c->faults_alike,9999)).put('/').dec(clamp(c->faults_apart,9999)).put('/').dec(clamp(c->faults_undecided,9999))
-         .put('/').dec(clamp(c->faults_polled,9999));
-    meterCalls(r,w);
-    r.str(" ap");
-    if(aperture)r.dec(aperture-1);
-    else r.put('-');
-    return r.used();
-}
-}
-
-void adreno830_status_meter(void)
-{
-    char line[Adreno830StatusMeterBytes],second[Adreno830StatusMeterBytes];
-    bool write=false,writeSecond=false;
-    /* The diagnostic pages only (pagani-gpu-status 2 or 3, what the test images run): the default log stays as it was. */
-    const bool logging=adreno830_status_current_mode()>=2 && boot_progress_trace_enabled()!=0;
-    lock();
-    if(runQueueSet) {
-        const Adreno830StatusQueue &q=runQueue;
-        MeterWindow &w=meterWindow;
-        w.rs_jobs+=q.rs_jobs;w.rs_us+=uint64_t(q.rs_avg_us)*q.rs_jobs;
-        if(q.rs_max_us>w.rs_max_us)w.rs_max_us=q.rs_max_us;
-        w.fw_jobs+=q.fw_jobs;w.fw_us+=uint64_t(q.fw_avg_us)*q.fw_jobs;w.fw_over4+=q.fw_over4;
-        if(q.fw_max_us>w.fw_max_us)w.fw_max_us=q.fw_max_us;
-        w.ext_jobs+=q.ext_jobs;w.ext_us+=q.ext_busy_us;
-        w.contexts+=q.contexts;
-        if(q.contexts>w.contexts_max)w.contexts_max=q.contexts;
-        if(q.polled)++w.polled;
-        const uint32_t calls=runClientsSet?runClients.second_calls:0;
-        writeSecond=adreno830_status_diag_lines() && (q.submitted || q.completed || calls>=Adreno830StatusSecondBurst);
-        if(writeSecond) {
-            secondLine(q,runClientsSet?&runClients:nullptr,runFrontend,second);
-            if(runClientsSet)runFrontend={};   /* a line without the clients has no place for them */
-        }
-    }
-    /* One line per window at most, and only a changed one: an idle GPU writes nothing after its first. */
-    if(++meterWindow.periods>=Adreno830StatusMeterPeriods) {
-        if(logging) {
-            meterLine(meterWindow,runClientsSet?&runClients:nullptr,runAperture,line);
-            write=strcmp(line,meterLast)!=0;
-            if(write)memcpy(meterLast,line,sizeof meterLast);
-        }
-        meterWindow={};
-    }
-    unlock();
-    if(writeSecond)boot_progress_trace(second);
-    if(write)boot_progress_trace(line);
 }
 
 void adreno830_status_knobs(uint32_t irq)
@@ -666,27 +371,12 @@ void adreno830_status_temperature(int32_t deci)
     __atomic_store_n(&runTemp,A830StatusTemp(deci),__ATOMIC_RELAXED);
 }
 
-void adreno830_status_vm(uint64_t bytes)
-{
-    const uint64_t mib=(bytes+(1u<<20)-1)>>20;
-    __atomic_store_n(&runVm,(mib<0x7fff?mib:0x7fff)<<49,__ATOMIC_RELAXED);
-}
-
 void adreno830_status_publish(void)
 {
     const unsigned mode=__atomic_load_n(&overlayMode,__ATOMIC_RELAXED);
     char rows[Adreno830StatusRows][Adreno830StatusRowBytes];
-    /* The user-space report page replaces the diagnostic page once the plugin reported something (mode 3). */
-    char report[3][Adreno830StatusRowBytes]={};
-    const unsigned reported=mode==3?native_adreno_report_rows(report):0;
     lock();
-    unsigned count=adreno830_status_format(&adreno830_status,rows,mode,runQueueSet?&runQueue:nullptr,
-                                           runClientsSet?&runClients:nullptr);
-    for(unsigned i=0;i<reported && i<3;++i) {
-        report[i][Adreno830StatusRowMax]=0;
-        memset(rows[1+i],0,Adreno830StatusRowBytes);
-        strncpy(rows[1+i],report[i],Adreno830StatusRowMax);
-    }
+    const unsigned count=adreno830_status_format(&adreno830_status,rows,mode);
     bool changed=false;
     if(!published || count!=publishedCount || memcmp(rows,adreno830_status.rows,sizeof rows)) {
         memcpy(adreno830_status.rows,rows,sizeof rows);
@@ -696,7 +386,7 @@ void adreno830_status_publish(void)
     }
     unlock();
     /* The registry property allocates; outside the lock. */
-    if(changed)native_adreno_publish_status(&adreno830_status);
+    if(changed)adreno830_board_status(&adreno830_status);
 }
 
 void adreno830_status_begin(uint8_t stage)
@@ -792,11 +482,9 @@ void adreno830_status_dcvs(uint32_t mhz,uint32_t busy_permille,uint32_t gmu_leve
     adreno830_status_publish();
 }
 
-void adreno830_status_memory(uint32_t pool_mib,uint32_t used_mib,uint32_t imports,uint32_t coherent)
+void adreno830_status_memory(uint32_t wired_mib,uint32_t budget_mib)
 {
     Adreno830Status *s=&adreno830_status;
-    if(pageOf(s->stage)==pageOf(A830SRunning))
-        s->aux[4]=clamp(pool_mib,0xffff)|clamp(used_mib,0xffff)<<16|uint64_t(coherent&3)<<32|clamp(imports,0x7fff)<<34|
-                  __atomic_load_n(&runVm,__ATOMIC_RELAXED);
+    if(pageOf(s->stage)==pageOf(A830SRunning))s->aux[4]=wired_mib|uint64_t(budget_mib)<<32;
     adreno830_status_publish();
 }

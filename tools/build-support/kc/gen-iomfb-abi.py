@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Generate the C++ declarations of IOMobileFramebuffer and IOMobileFramebufferLegacy (IOMobileGraphicsFamily) from a kernelcache,
-so a display driver can derive from IOMobileFramebufferLegacy as AppleParavirtDisplay does.
+so NativeGopDisplay can derive from IOMobileFramebufferLegacy with exact arm64e PAC vtable discriminators.
 
     gen-iomfb-abi.py KC OUTPUT.h
 
 Every virtual slot is declared in the class that introduces it. The arm64e PAC diversity of a slot in a derived class's vtable is
 the string discriminator (scripts/ptrauth_disc.py) of the introducing declaration's mangled name, so each slot's declaration is the
-method of the collection's symbol tables (IOMobileGraphicsFamily, AppleParavirtGPU) that, qualified by the introducing class,
-hashes to the diversity AppleParavirtDisplay's vtable has there: the name and parameter types are checked, not guessed, and
+method of IOMobileGraphicsFamily's symbol table that, qualified by the introducing class,
+hashes to the diversity the vtable has there: the name and parameter types are checked, not guessed, and
 identical-code-folded aliases do not mislead it. The vtable a derived class emits names the base class's functions, which the
 kext linker resolves in IOMobileGraphicsFamily. Mangled names carry no return type: a slot returns
 IOReturn unless RETURNS says otherwise, which matters only for the slots a driver overrides or calls. The instance sizes come
 from the classes' OSMetaClass constructors.
 """
 import argparse
+from collections import defaultdict
+from functools import cache
 import re
 import subprocess
 import sys
@@ -27,6 +29,20 @@ from ptrauth_disc import discriminator  # noqa: E402
 KEXT = 'com.apple.iokit.IOMobileGraphicsFamily'
 IOSERVICE_SLOTS = 272
 CLASSES = ('IOMobileFramebuffer', 'IOMobileFramebufferLegacy')
+# Pure-virtual slots in IOMobileFramebuffer/IOMobileFramebufferLegacy whose overrides are not
+# present in mac17j's IOMobileGraphicsFamily symbol table. Each candidate is still verified against
+# the live mac17j vtable PAC discriminator before it can be emitted.
+PURE_VIRTUAL_CANDIDATES = (
+    '__ZN19IOMobileFramebuffer25set_notify_tag_mask_gatedE22IOMFB_NotificationTypeP18IOMFBNotifyRequestj',
+    '__ZN19IOMobileFramebuffer20supported_frame_infoEjPjPA64_cS0_',
+    '__ZN19IOMobileFramebuffer14factory_portalEPvP4task',
+    '__ZN19IOMobileFramebuffer34executeFactoryConfigurations_gatedEv',
+    '__ZN25IOMobileFramebufferLegacy39set_frame_info_notification_state_gatedEP18IOMFBNotifyRequestb',
+    '__ZN25IOMobileFramebufferLegacy25do_swap_info_notify_gatedEP18IOMFBNotifyRequestPKNS_12SwapInfoBlobE',
+    '__ZN25IOMobileFramebufferLegacy22notify_swap_done_gatedEjP12SwapInfoBlobPjj',
+    '__ZN25IOMobileFramebufferLegacy22notify_crc_ready_gatedEj',
+    '__ZNK25IOMobileFramebufferLegacy19are_timings_enabledEv',
+)
 # Return types of the slots a driver overrides or calls (from AppleParavirtDisplay's and IOMobileFramebufferLegacy's code).
 RETURNS = {
     'has_multiple_dcp': 'void', 'supports_write_debug_info': 'bool', 'is_main_display': 'bool', 'display_width': 'uint32_t',
@@ -53,6 +69,7 @@ KNOWN = {'IOService', 'IOUserClient', 'OSDictionary', 'OSObject', 'IOMemoryMap',
          'IOSurface', 'OSArray', 'OSNumber', 'OSSymbol', 'IOWorkLoop', 'IOCommandGate'}
 
 
+@cache
 def demangle(name):
     return subprocess.run(['llvm-cxxfilt', '-n', name], capture_output=True, text=True, check=True).stdout.strip()
 
@@ -96,22 +113,28 @@ def main():
     legacy = slots(args.kc, 'IOMobileFramebufferLegacy')
     sizes = {cls: instance_size(kc, cls) for cls in CLASSES}
     bodies, used, comments = {cls: [] for cls in CLASSES}, set(), []
-    derived = slots(args.kc, 'AppleParavirtDisplay')
-    tails = {}   # method name + parameters of every member function of the two kexts, by its own mangling tail
-    for entry in (KEXT, 'com.apple.driver.AppleParavirtGPUIOGPUFamily'):
-        for name, *_ in kc.symbols(kc.macho(entry)):
-            m = re.match(r'^__ZN(K?)(\d+)(\w+)$', name)
-            if m and len(m.group(3)) > int(m.group(2)) and m.group(3)[:int(m.group(2))] in CLASSES + ('AppleParavirtDisplay',):
-                tails.setdefault(m.group(1) + '|' + m.group(3)[int(m.group(2)):], name)
+    tails = {}
+    for name, *_ in kc.symbols(kc.macho(KEXT)):
+        m = re.match(r'^__ZN(K?)(\d+)(\w+)$', name)
+        if m and len(m.group(3)) > int(m.group(2)) and m.group(3)[:int(m.group(2))].startswith('IOMobileFramebuffer'):
+            tails.setdefault(m.group(1) + '|' + m.group(3)[int(m.group(2)):], name)
+    for name in PURE_VIRTUAL_CANDIDATES:
+        m = re.match(r'^__ZN(K?)(\d+)(\w+)$', name)
+        assert m and len(m.group(3)) > int(m.group(2))
+        tails.setdefault(m.group(1) + '|' + m.group(3)[int(m.group(2)):], name)
+    by_owner = {}
+    for owner in CLASSES:
+        table = defaultdict(list)
+        for key, name in tails.items():
+            const, tail = key.split('|')
+            mangled = f'_ZN{const}{len(owner)}{owner}' + tail.replace(f'N{len(owner)}{owner}', 'NS_')
+            table[discriminator(mangled)].append(name)
+        by_owner[owner] = table
     picked = []
     for slot, diversity, _ in legacy[IOSERVICE_SLOTS:]:
         owner = 'IOMobileFramebuffer' if slot < len(base) else 'IOMobileFramebufferLegacy'
-        want = derived[slot][1]
-        def mangled(key):
-            const, tail = key.split('|')
-            # a parameter type nested in the owner class: once the owner qualifies the method, it is the first substitution
-            return f'_ZN{const}{len(owner)}{owner}' + tail.replace(f'N{len(owner)}{owner}', 'NS_')
-        match = [name for key, name in tails.items() if discriminator(mangled(key)) == want]
+        want = base[slot][1] if slot < len(base) else diversity
+        match = by_owner[owner].get(want, [])
         if len(match) != 1:
             sys.exit(f'slot {slot} ({owner}, diversity {want:#06x}): {len(match)} methods hash to it: {match[:4]}')
         picked.append((slot, want, match[0], owner))
@@ -147,7 +170,7 @@ def main():
         used.update(re.findall(r'[A-Za-z_][\w:]*', params))
     types = sorted(t for t in used if t.split('::')[0] not in BUILTIN | KNOWN and t not in BUILTIN and not t.startswith('IOMobileFramebufferLegacy::'))
     nested = sorted({t.split('::', 1)[1] for t in used if t.startswith('IOMobileFramebufferLegacy::')})
-    lines = ['// Generated by scripts/gen-iomfb-abi.py from the IOMobileFramebuffer classes of the macOS 26.5 kernelcache (vma2). Do not edit.',
+    lines = ['// Generated by gen-iomfb-abi.py from the IOMobileFramebuffer classes of desktop_collection (mac17j). Do not edit.',
              '// Slot numbers and PAC diversities are the kernelcache\'s; return types are IOReturn where the mangled name says nothing.',
              '#pragma once', '#include <IOKit/IOService.h>', '#include <IOKit/IOUserClient.h>', '#include <IOKit/IOMemoryDescriptor.h>',
              '#include <stdint.h>', '', 'class IOSurface;']

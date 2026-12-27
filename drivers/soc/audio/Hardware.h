@@ -34,9 +34,9 @@ inline uint64_t nowNs() {
 inline uint64_t nowMs() {
     return nowNs() / 1000000;
 }
-constexpr unsigned pcmBytes = 128 * 1024, pcmIova = 0x40000000;
-constexpr unsigned pcmDirectionBytes = pcmBytes / 2;
-// Both halves share one device-lifetime physical allocation and SMMU domain.
+constexpr unsigned pcmDirectionBytes = 64 * 1024, pcmIova = 0x40000000;
+constexpr unsigned pcmBytes = 3 * pcmDirectionBytes;   // the speaker, the microphones, the external display
+// They share one device-lifetime physical allocation and SMMU domain.
 bool preparePcmWindow();
 bool preparePlaybackHardware();
 void releasePlaybackHardware();

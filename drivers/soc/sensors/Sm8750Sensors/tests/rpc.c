@@ -9,8 +9,7 @@
 // what the service answered. Covered: the bring-up's order and bytes, refused and unanswered attaches, every apps_std call, exact out
 // lengths and the alignment, unaligned length words, a call beyond any buffer, bad descriptors, write refusals, an unknown interface,
 // apps_mem's nested mmap, next2 failing, the link going away and coming back, a fuzz of the DSP's blobs under ASan with the arena
-// allocated exactly, and the pack: paths, lookups, directory listings, corrupted tables. With an argument: a pack made by
-// scripts/make-sensor-pack.py, read back through the service.
+// allocated exactly, and the pack: paths, lookups, directory listings, corrupted tables.
 #include <pthread.h>
 #include "check.h"
 #include "../SensorsRpc.h"
@@ -67,6 +66,7 @@ static void op_trace(void *x, const char *line)
     CHECK(!strncmp(line, "[sensors] ", 10) && n < 240);
     pthread_mutex_lock(&lock);
     if (logused + n + 2 < sizeof logbuf) {memcpy(logbuf + logused, line, n); logused += n; logbuf[logused++] = '\n'; logbuf[logused] = 0;}
+    pthread_cond_broadcast(&turn);
     pthread_mutex_unlock(&lock);
 }
 static void dump_log(void) {fprintf(stderr, "---- log (end) ----\n%s", logused > 4000 ? logbuf + logused - 4000 : logbuf);}
@@ -101,12 +101,16 @@ static void *op_alloc(void *x, uint32_t bytes) {
 }
 
 /* The clock runs on while the service waits for something that is no next2; a next2 waits for the DSP's turn. */
+static int parked;                     /* the service sleeps in a next2: it has read the clock */
 static void op_wait(void *x, uint32_t ms)
 {
     (void)x;
     pthread_mutex_lock(&lock);
     if (dsp.waiting) {
+        parked = 1;
+        pthread_cond_broadcast(&turn);
         pthread_cond_wait(&turn, &lock);
+        parked = 0;
     } else {
         __atomic_fetch_add(&now_ms, (uint64_t)ms, __ATOMIC_RELEASE);
     }
@@ -926,15 +930,12 @@ static void rationing(void)
     }
     CHECK(count_lines("rpc open /sys") == 32 && count_lines("rpc missing /no") == 64 && core.status.opens == 200 && core.status.missing == 200);
     CHECK(!logged("rpc quiet"));
-    __atomic_fetch_add(&now_ms, 11000, __ATOMIC_RELEASE);
     pthread_mutex_lock(&lock);
+    while (!parked) pthread_cond_wait(&turn, &lock);
+    __atomic_fetch_add(&now_ms, 11000, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&turn);
+    while (!strstr(logbuf, "rpc quiet")) pthread_cond_wait(&turn, &lock);
     pthread_mutex_unlock(&lock);
-    while (!logged("rpc quiet")) {
-        pthread_mutex_lock(&lock);
-        pthread_cond_broadcast(&turn);
-        pthread_mutex_unlock(&lock);
-    }
     CHECK(logged("rpc quiet calls=") && logged("opens=200 missing=200"));
     finish(thread);
 }
@@ -1092,37 +1093,7 @@ static void pack_tables(void)
     CHECK(!ssp_header(q, k, &h) && ssp_open(&pack, &h, q + SSP_HEADER) == -1);
 }
 
-/* A pack from scripts/make-sensor-pack.py, as the runner's dump made it (the same contents every time). */
-static void tool_pack(const char *path)
-{
-    pthread_t thread;
-    static uint8_t bytes[1 << 22];
-    FILE *f = fopen(path, "rb");
-    CHECK(f);
-    const size_t n = fread(bytes, 1, sizeof bytes, f);
-    fclose(f);
-    CHECK(n > SSP_HEADER && n < sizeof bytes);
-    start(0);
-    pack_bytes = bytes;
-    pack_length = (uint32_t)n;
-    pack_answer = SsrPackOk;
-    pthread_create(&thread, 0, service, 0);
-    ssr_core_channel(&core, 1);
-    CHECK(await_next2() && logged("pack entries=") && logged("libraries=/vendor/dsp/sensors;/x"));
-    uint32_t fd = 0, got = 0, eof = 0;
-    CHECK(std_fopen("/vendor/etc/sensors/sns_reg_config", "r", &fd) == 0 && std_fread(fd, 64, &got, &eof) == 0 && got == 10);
-    CHECK(!memcmp(reply.out[1], "version=1\n", 10));
-    CHECK(std_fopen("/vendor/etc/sensors/alias.json", "r", &fd) == 0 && std_fread(fd, 64, &got, &eof) == 0 && got == 2);
-    CHECK(!memcmp(reply.out[1], "{}", 2));
-    CHECK(std_fopen("/mnt/vendor/persist/sensors/registry/registry/sensors_registry", "r", &fd) == 0);
-    CHECK(std_fread(fd, 64, &got, &eof) == 0 && got == 5 && !memcmp(reply.out[1], "calib", 5));
-    CHECK(std_fopen("/sys/devices/soc0/soc_id", "r", &fd) == 0 && std_fread(fd, 64, &got, &eof) == 0 && got == 4 && !memcmp(reply.out[1], "618\n", 4));
-    CHECK(std_fopen("/vendor/extra/added", "r", &fd) == 0 && std_fread(fd, 64, &got, &eof) == 0 && got == 3 && !memcmp(reply.out[1], "add", 3));
-    CHECK(std_fopen("/vendor/etc/sensors/escape", "r", &fd) == SSR_EFAILED);
-    finish(thread);
-}
-
-int main(int argc, char **argv)
+int main(void)
 {
     arena = malloc(SSR_ARENA_BYTES);
     CHECK(arena);
@@ -1132,7 +1103,6 @@ int main(int argc, char **argv)
     failures();
     rationing();
     fuzz();
-    if (argc > 1) tool_pack(argv[1]);
     free(arena);
     printf("PASS FastRPC file service against a simulated DSP, the pack: %u checks\n", checks);
     return 0;

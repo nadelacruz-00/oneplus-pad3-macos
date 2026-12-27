@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The Sm8750Torch service's interface, header only (no link dependency): the names other code uses to reach it.
 //
-// From macOS (an administrator, IORegistryEntrySetCFProperties on the service of class "Sm8750Torch"; erhai-torch):
+// From macOS (root or the console user, IORegistryEntrySetCFProperties on the service of class "Sm8750Torch"; erhai-torch, the
+// status panel):
 //   "sm8750-torch-set"      a number: the lamp current in mA (0 = off; clamped to the 1000 mA rating), or a boolean (true = on at
 //                           the rating, false = off)
 //   "sm8750-torch-seconds"  optional, with an on: the auto-off time in seconds (none by default, 32-bit seconds)
 // Published on the service: "sm8750-torch" (the level), "sm8750-torch-survey" (level 1's summary line), "sm8750-torch-state" (one line:
 // "on 50 mA (2 x 25 mA, itarget 4), off in 287 s", "off (the time limit)", or "unavailable: <why>"), "sm8750-torch-lit" (boolean),
-// "sm8750-torch-ma" (the lamp current now, 0 when off).
+// "sm8750-torch-ma" (the lamp current now, 0 when off; kIOMessageServicePropertyChange with this name on each change).
 //
 // From another driver (IOService::callPlatformFunction on the service, found by class name; never blocks on the PMIC):
 //   "Sm8750TorchSet"     param1 = mA (uintptr_t; 0 = off), param2 = seconds (0 = the default), param3 = the caller's name (a

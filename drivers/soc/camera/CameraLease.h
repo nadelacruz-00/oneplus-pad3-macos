@@ -20,10 +20,11 @@ inline bool releaseLease(LiveSlotState *state, const Sm8750CameraLiveFrame *fram
     return true;
 }
 static_assert(kSm8750CameraLiveStart==2 && kSm8750CameraLiveStop==3 && kSm8750CameraLiveInfo==4 &&
-              kSm8750CameraLiveWait==5 && kSm8750CameraLiveRelease==6, "UserClient method ABI");
+              kSm8750CameraLiveWait==5 && kSm8750CameraLiveRelease==6 && kSm8750CameraLiveLens==7, "UserClient method ABI");
 static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveReleaseArgs)==16, "Request ABI");
 static_assert(sizeof(Sm8750CameraLiveFrame)==72 && offsetof(Sm8750CameraLiveFrame,sequence)==48, "Frame ABI");
 static_assert(sizeof(Sm8750CameraLiveStatus)==56, "Status ABI");
+static_assert(sizeof(Sm8750CameraLiveLensArgs)==8 && sizeof(Sm8750CameraLiveLensState)==32, "Lens ABI");
 }
 
 namespace sm8750camera {

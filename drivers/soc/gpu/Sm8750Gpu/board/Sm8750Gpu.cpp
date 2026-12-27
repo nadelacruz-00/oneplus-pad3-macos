@@ -8,8 +8,8 @@
 //    kernel thread of their own, never in matching.
 //  - AGXAccelerator: the macOS accelerator, an ordinary IOAccelerator subclass of IOGraphicsFamily. Its personality matches the
 //    NativeAdrenoGpuPublished service the driver's S9 registers (only after S0..S8 passed) and carries MetalPluginName
-//    NativeAdrenoMetal / MetalPluginClassName NativeAdrenoMetalDevice, the VM's plugin contract; opens go to the driver's
-//    AGXDeviceUserClient (NativeAdrenoABI.h v2, open type 0x4147). Without a starter class or virtio-gpu paths (provenance:
+//    TurnipMetal / MetalPluginClassName TurnipMetalDevice, the VM's plugin contract; opens go to
+//    core/GpuUserClient.cpp. Without a starter class or virtio-gpu paths (provenance:
 //    ../UPSTREAM).
 //  - The BootProgress hooks the driver calls (strong definitions; tooling/k27/coalesce-weak.py drops the driver's weak defaults):
 //    status rows and stage results, the bring-up register trace (sm8750-gpu-trace) as "Sm8750Gpu: t ..." lines, all through a line
@@ -17,12 +17,10 @@
 //    synchronously instead, from the thread that makes the access, before it (see "the synchronous trace" below).
 //  sm8750-gpu-delay=<s> (default 0): the survey or bring-up thread waits that long first (after the root is up, say), so a hang there
 //  does not also stop the boot.
-//  sm8750-gpu-hang-ms=<ms> (default 0: 2000): the time without progress the fence and recovery watchdogs call a hang (1000..60000).
-//  The session's GPU events (NativeAdrenoPublish.cpp: failed calls, refused opens, recoveries and their snapshot, page faults, the
-//  device lost, the clients) are printed as "Sm8750Gpu: gpu ..." through the same ring, whatever sm8750-gpu-trace says.
+//  The GPU's events (recoveries and their snapshot, page faults) are printed as "Sm8750Gpu: gpu ..." through the same ring, whatever
+//  sm8750-gpu-trace says.
 //  2026-11-11 (docs/drivers/gpu.md "System suspend", "The LLCC island", "Ceiling slots"):
-//  - the LLCC ISLAND1 slice (Sm8750LlccIsland.h): read at the start of every GPU boot (read only), programmed with
-//    sm8750-llcc-island=1 at sm8750-gpu=2, asked through "sm8750-llcc-island-ready" / sm8750_a830_llcc_island_ready();
+//  - "sm8750-llcc-island-ready": whether the ADSP's slice of the system cache is reserved;
 //  - sm8750-gpu-suspend=1 (A830Suspend.h): in the power tree once the GPU runs; kOff powers it down (the full slumber), the platform
 //    sleep action lowers its host votes, the wake action puts them back, kOn wakes it;
 //  - "sm8750-gpu-ceiling" with one slot per caller (Sm8750GpuCeiling.h), the lowest wins; sm8750-gpu-ceiling-clients.
@@ -49,7 +47,6 @@ extern "C" uint32_t erhai_gpu_max_mhz(void);
 extern "C" uint32_t erhai_gpu_irq_control(int);
 extern "C" uint32_t erhai_gpu_irq_active(void);
 extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned);
-extern "C" { bool erhai_gpu_diagnostics = false; }
 #include "Sm8750Gpu.h"
 #include "VendorFirmware.h"
 #include "Sm8750GpuRows.h"
@@ -58,14 +55,10 @@ extern "C" { bool erhai_gpu_diagnostics = false; }
 #include "Adreno830Status.h"
 #include "Adreno830Device.h"
 #include "A830Recovery.h"
-#include "NativeAdrenoPublish.h"
-#include "NativeAdrenoMemory.h"
-#include "A830GpuTier.h"
+#include "GpuFrame.h"
+#include "GpuUserClient.h"
+#include "Sm8750BandwidthVotes.h"
 #include <IOKit/IODeviceTreeSupport.h>
-#include "NativeAdrenoPoolBypass.h"   // GPU-PAGED P0b: machdep.sm8750_gpu_pool_bypass, machdep.sm8750_gpu_paged
-#include "NativeAdrenoGpuContext.h"   // GPU-PAGED P1: NativeAdrenoGpuContextVm
-#include "NativeAdrenoPagedLine.h"    // GPU-PAGED P1: machdep.sm8750_gpu_pt
-#include "DisplayHold.h"
 #include "FrameTrace.h"               // erhai: machdep.erhai_trace_gpu_on, the frame timeline ring (off by default)
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 ErhaiTraceRing erhai_trace_gpu={0,32768,0,nullptr};
@@ -74,17 +67,13 @@ ErhaiTraceRing erhai_trace_gpu={0,32768,0,nullptr};
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <sys/errno.h>
-#include <sys/kauth.h>
 #include <sys/sysctl.h>
 #define SM8750_SCM_LOCK_KERNEL 1
 #include <Sm8750ScmLock.h>
-#include <Sm8750Spmi.h>   // the SPMI lock's words (Sm8750SpmiWords), defined below
 #include <Sm8750PowerContract.h>
 #include "A830Suspend.h"
 #include "A830RsccSnap.h"
 #include "A830PowerState.h"
-#include "Sm8750LlccAudit.h"
-#include "Sm8750LlccIsland.h"
 #include "Sm8750GpuCeiling.h"
 #include "Sm8750GpuIdle.h"
 #include "Sm8750GpuSysctl.h"
@@ -96,10 +85,6 @@ SYSCTL_DECL(_machdep);
 
 extern "C" const Adreno830Board *sm8750_a830_board(void);
 
-extern "C" void proc_selfname(char *, int);
-extern "C" int proc_selfpid(void);
-extern "C" IOReturn native_adreno_new_user_client(IOService *, task_t, void *, uint32_t, OSDictionary *, IOUserClient **);
-extern "C" void native_adreno_note_property_read(const char *);
 extern "C" int vsnprintf(char *, size_t, const char *, va_list) __attribute__((format(printf, 3, 0)));
 extern "C" int get_preemption_level(void);
 
@@ -521,18 +506,29 @@ void flushHeldRows()
 }
 }  // namespace
 
-// UniXNU-piano's event lines (NativeAdrenoPublish.cpp, Adreno830Status.h): whatever sm8750-gpu-trace and sm8750-gpu-status say.
+// The GPU's event lines (Adreno830Status.h): whatever sm8750-gpu-trace and sm8750-gpu-status say.
 extern "C" void boot_progress_gpu_event(const char *text)
 {
   if (text) ringPush("gpu ", text, RingBytes);
 }
-// sm8750-gpu-hang-ms=<ms>: the time without progress (fence, ring read pointer, BR's IB1) the fence and recovery watchdogs call a hang;
-// absent or 0: their 500 ms default (Linux msm hangcheck). Kept in 250..60000.
-extern "C" uint32_t adreno830_board_hang_ms(void)
+// The hang verdict's snapshot (A830Recovery): what a hang after login has to be read from.
+extern "C" void adreno830_board_hang_snapshot(const A830HangSnapshot *s)
 {
-  const uint32_t ms = bootArg("sm8750-gpu-hang-ms", 0);
-  if (!ms) return 0;
-  return ms < 250 ? 250 : ms > 60000 ? 60000 : ms;
+  static const char *const causes[] = {"none", "hang detect", "CP HW error", "watchdog: no progress", "GMU fault", "GMU watchdog",
+                                       "WPTR fence", "self-test", "slumber", "wake", "HFI"};
+  using u64 = unsigned long long;
+  char line[176];
+  snprintf(line, sizeof line, "hang snapshot 1/3: %s (detail %#llx), fence %u of %u submitted, RBBM %08x/%08x INT0 %08x, CX %s GX %s",
+           s->cause < sizeof causes / sizeof causes[0] ? causes[s->cause] : "?", u64(s->detail), s->fence, s->lastSubmitted,
+           s->rbbmStatus, s->rbbmStatus1, s->int0Status, s->cxOn ? "on" : "off", s->gxOn ? "on" : "off");
+  boot_progress_gpu_event(line);
+  snprintf(line, sizeof line, "hang snapshot 2/3: RPTR %u WPTR %u, BR IB1 %#llx+%u IB2 %#llx+%u, RL error %08x %08x", s->cpRptr, s->cpWptr,
+           u64(s->ib1Base), s->ib1Rem, u64(s->ib2Base), s->ib2Rem, s->cpRlError[0], s->cpRlError[1]);
+  boot_progress_gpu_event(line);
+  snprintf(line, sizeof line, "hang snapshot 3/3: BR hw %08x int %08x pipe %08x prot %08x, BV hw %08x int %08x, GPU bank FSR %08x FAR %#llx"
+           " UCHE client %u", s->pipeHwFault[0], s->pipeIntStatus[0], s->pipeStatus[0], s->pipeProtect[0], s->pipeHwFault[1],
+           s->pipeIntStatus[1], s->smmuFsr[0], u64(s->smmuFar[0]), s->ucheClientPf);
+  boot_progress_gpu_event(line);
 }
 
 // The kernel-wide secure-call lock (package/include/Sm8750ScmLock.h, docs/scm-lock.md). Sm8750Gpu owns the word, as it owns the DRV-2
@@ -566,13 +562,6 @@ volatile uint32_t sm8750_mm_votes_owner = 0;
 extern "C" volatile uint32_t sm8750_mm_votes[32];
 volatile uint32_t sm8750_mm_votes[32] = {};
 
-// The SPMI transaction lock (package/include/Sm8750Spmi.h, docs/spmi-lock.md): one transaction at a time on the PMIC arbiter across
-// every kext that drives it (Sm8750Power, Sm8750Thermal, Sm8750Wifi, Sm8750Bluetooth, Sm8750Camera, Sm8750Dwc3, Sm8750Torch, ErhaiButtons,
-// Sm8750UsbHost): the owner word, the holder, the nesting and every kext's counts, kept here for the same reason as the words above.
-// Sm8750Gpu itself never touches the arbiter.
-extern "C" Sm8750SpmiWords sm8750_spmi_words;
-Sm8750SpmiWords sm8750_spmi_words = {};
-
 namespace {
 __attribute__((format(printf, 1, 2))) void gpuLine(const char *format, ...)
 {
@@ -585,81 +574,34 @@ __attribute__((format(printf, 1, 2))) void gpuLine(const char *format, ...)
 }
 }  // namespace
 
-// The display's DDR floor level as the idle policy computed it (5 on piano): the suspend keeps it while the panel still scans.
-namespace {
-uint8_t gDisplayFloorLevel = 5;
-}  // namespace
-
-// The GPU's idle policy (adreno830/A830Idle.h):
-//   sm8750-gpu-idle=0|1|2 (default 1): 0 as before; 1 the DCVS floor (no wake boost, the idle window); 2 + the idle votes and slumber;
-//   sm8750-gpu-idle-ms=<ms> (4000, 100..60000): quiet this long -> the idle votes and slumber;
-//   sm8750-gpu-idle-slumber=0|1 (1): with 2, also P1's full slumber (0: the votes alone);
-//   sm8750-gpu-idle-ddr=<level> (the scanout's: twice the panel's read rate at 120 Hz, from the boot framebuffer): the host DDR bus level
-//       while idle, never above the level held;
-//   sm8750-gpu-idle-rails=<vlvl> (0x140, RPMh NOM_L1: the lit panel's CX through MMCX; 0 keeps them): the host CX/MX level while
-//       idle, never above the level held.
+// The idle GPU (adreno830/A830Idle.h): sm8750-gpu-idle-ms=<ms> (4000, 100..60000): quiet this long -> slumber.
 extern "C" void adreno830_board_idle(A830IdleConfig *config)
 {
   if (!config) return;
-  config->mode = uint8_t(bootArg("sm8750-gpu-idle", 1) > 2 ? 2 : bootArg("sm8750-gpu-idle", 1));
   // 4 s quiet window avoids slumber/wake churn between interactive taps while still slumbering before idle_power's 5 s settle (A830Idle.h).
   const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 4000);
   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
-  config->slumber = bootArg("sm8750-gpu-idle-slumber", 1) != 0;
-  config->railVlvl = bootArg("sm8750-gpu-idle-rails", 0x140);
-  // The scanout: the GOP framebuffer the panel reads from DDR at ABL's 120 Hz (NativeGopDisplay copies frames into it).
-  const Adreno830Board *board = sm8750_a830_board();
-  PE_Video video = {};
-  uint32_t width = 3200, height = 2136, scanout = 0;
-  if (IOService::getPlatform() && IOService::getPlatform()->getConsoleInfo(&video) == kIOReturnSuccess && video.v_width && video.v_height) {
-    width = uint32_t(video.v_width);
-    height = uint32_t(video.v_height);
-  }
-  uint8_t floor = board && board->ddr_kbps ? A830IdleScanoutLevel(board->ddr_kbps, board->ddr_levels, width, height, 4, 120, 2000, &scanout) : 5;
-  const uint32_t asked = bootArg("sm8750-gpu-idle-ddr", 0xff);
-  if (asked != 0xff && board && asked < board->ddr_levels) floor = uint8_t(asked);
-  config->ddrLevel = floor;
-  gDisplayFloorLevel = floor;   // the system suspend's display floor too (A830Suspend.h)
-  gpuLine("idle: sm8750-gpu-idle=%u (slumber %u, after %u ms); idle DDR level %u (%u MB/s; %ux%u scanout %u MB/s at 120 Hz), "
-          "rails vlvl %#x", config->mode, config->mode >= 2 && config->slumber ? 1u : 0u, config->idleMs, floor,
-          board && board->ddr_kbps && floor < board->ddr_levels ? board->ddr_kbps[floor] / 1000 : 0, width, height, scanout / 1000,
-          config->railVlvl);
+  gpuLine("idle: slumber after %u ms", config->idleMs);
 }
 
 extern "C" void adreno830_board_idle_event(const A830IdleEvent *e)
 {
   if (!e) return;
   switch (e->kind) {
-  case A830IdleEventDown:
-    gpuLine("idle: votes down after %llu ms quiet (#%u): DDR level %u (%u MB/s), CX %#x MX %#x", (unsigned long long)e->ms, e->count,
-            e->ddrLevel, e->ddrKbps / 1000, e->cxVlvl, e->mxVlvl);
-    break;
-  case A830IdleEventUp:
-    gpuLine("idle: votes up after %llu ms down (#%u): DDR level %u (%u MB/s), CX %#x MX %#x", (unsigned long long)e->ms, e->count,
-            e->ddrLevel, e->ddrKbps / 1000, e->cxVlvl, e->mxVlvl);
-    break;
   case A830IdleEventSlumber:
-    gpuLine("idle -> slumber after %llu ms quiet (#%u, entry %u us); votes CX %#x MX %#x DDR level %u (%u MB/s)",
-            (unsigned long long)e->ms, e->count, e->us, e->cxVlvl, e->mxVlvl, e->ddrLevel, e->ddrKbps / 1000);
+    gpuLine("idle -> slumber after %llu ms quiet (#%u, entry %u us); votes CX %#x MX %#x DDR %u MB/s, %u in each channel",
+            (unsigned long long)e->ms, e->count, e->us, e->cxVlvl, e->mxVlvl, e->ddrAverage / 1000, e->ddrPeak / 1000);
     break;
   case A830IdleEventWake:
     gpuLine("wake after %llu ms asleep (#%u): the wake took %u.%03u ms (what the first submission waited)", (unsigned long long)e->ms,
             e->count, e->us / 1000, e->us % 1000);
     break;
-  case A830IdleEventFailed:
-    gpuLine("idle: a host vote failed (rpmh %d, #%u): tried again after the next activity; DDR level %u CX %#x MX %#x", e->result,
-            e->count, e->ddrLevel, e->cxVlvl, e->mxVlvl);
-    break;
   case A830IdleEventFloor:
-    if (!e->result)
-      gpuLine("idle: the boot DDR vote went to the display's floor, level %u (%u MB/s); the GMU votes the GPU's own", e->ddrLevel,
-              e->ddrKbps / 1000);
-    else
-      gpuLine("idle: the boot DDR vote could not drop (rpmh %d): level %u (%u MB/s) stays", e->result, e->ddrLevel, e->ddrKbps / 1000);
+    gpuLine("idle: the boot's votes %s (rpmh %d): DDR %u MB/s, %u in each channel, CX %#x MX %#x; the GMU votes the GPU's own",
+            e->result ? "could not drop" : "went to what is needed", e->result, e->ddrAverage / 1000, e->ddrPeak / 1000, e->cxVlvl, e->mxVlvl);
     break;
   case A830IdleEventSummary:
-    gpuLine("idle last %llu s: votes down %u, up %u, down %u.%u %% of the time; slumbers %u, wakes %u, longest wake %u.%03u ms",
-            (unsigned long long)(e->ms / 1000), e->downs, e->ups, e->downPermille / 10, e->downPermille % 10, e->slumbers, e->wakes,
+    gpuLine("idle last %llu s: slumbers %u, wakes %u, longest wake %u.%03u ms", (unsigned long long)(e->ms / 1000), e->slumbers, e->wakes,
             e->maxWakeUs / 1000, e->maxWakeUs % 1000);
     break;
   default:
@@ -696,376 +638,70 @@ extern "C" void sm8750_a830_report(IOReturn result)
     if (s.rows[i][0]) sm8750_a830_note("row%u %.*s", i, int(Adreno830StatusRowBytes), s.rows[i]);
 }
 
-// ---- the LLCC island slice (Sm8750LlccIsland.h) -------------------------------------------------------------------------------------
-// Read at the start of every GPU boot (read only), programmed with sm8750-llcc-island=1 at sm8750-gpu=2, asked by others through
-// "sm8750-llcc-island-ready" (Sm8750PowerContract.h sm8750power::llccIslandReady) and sm8750_a830_llcc_island_ready(). One uncached page per
-// register group, mapped by the starter thread only; the ready query maps nothing (it reads through the ATTR page or answers false).
+// ---- the LLCC island slice --------------------------------------------------------------------------------------------------------
+// ISLAND1 (SCID 12), the ADSP's island cache: the kernel reserves its ways before the ADSP starts (sm8750_pm.c), and a write after that
+// is an SError. Read only here, for "sm8750-llcc-island-ready" (Sm8750PowerContract.h sm8750power::llccIslandReady).
 namespace {
-struct LlccPage {
-  uint64_t phys;
-  IOMemoryMap *map;
-  uintptr_t va;
-};
-LlccPage gLlccPages[6];
-uint32_t gLlccArmed;       // the ATTR page is mapped and its first reading done (release/acquire)
-uint8_t gIslandState;      // sm8750llcc::State of the last reading
-bool gIslandProgrammed;
+constexpr uint64_t kIslandAttr0 = 0x26800000 + 0x41000 + 64 * 12;   // llcc-qcom.c LLCC_V6_TRP_ATTR0_CFGn; ATTR1 at +8
+volatile const uint32_t *gIsland;
 
-uintptr_t llccVa(uint64_t phys, bool mayMap)
+bool islandReady()
 {
-  const uint64_t page = phys & ~0xfffull;
-  for (const LlccPage &p : gLlccPages)
-    if (p.va && p.phys == page) return p.va + uintptr_t(phys & 0xfff);
-  if (!mayMap) return 0;
-  for (LlccPage &p : gLlccPages)
-    if (!p.va) {
-      IODeviceMemory *memory = IODeviceMemory::withRange(page, 0x1000);
-      IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-      if (memory) memory->release();
-      if (!map) return 0;
-      p = {page, map, uintptr_t(map->getVirtualAddress())};
-      return p.va + uintptr_t(phys & 0xfff);
-    }
-  return 0;
-}
-// context: non-null = the starter thread (may map); null = any context (mapped pages only).
-bool llccRead(void *context, sm8750llcc::Block block, uint32_t offset, uint32_t *value)
-{
-  const uintptr_t va = llccVa(sm8750llcc::kBlockPhys[block] + offset, context != nullptr);
-  if (!va) return false;
-  uint32_t v;
-  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(va) : "memory");
-  *value = v;
-  return true;
-}
-bool llccWrite(void *context, sm8750llcc::Block block, uint32_t offset, uint32_t value)
-{
-  const uintptr_t va = llccVa(sm8750llcc::kBlockPhys[block] + offset, context != nullptr);
-  if (!va) return false;
-  __asm__ volatile("str %w0, [%1]\n\tdsb sy" : : "r"(value), "r"(va) : "memory");
-  return true;
-}
-int gMayMap;
-const sm8750llcc::Io kLlccThread = {&gMayMap, llccRead, llccWrite};
-const sm8750llcc::Io kLlccAny = {nullptr, llccRead, llccWrite};
-
-IOLock *gLlccAuditLock;
-int gLlccAuditGeneration;
-unsigned gLlccAuditIndex;
-bool gLlccAuditPrepared;
-enum class LlccAuditState { waiting, complete, stopped };
-LlccAuditState gLlccAuditState;
-bool gLlccIsland3;
-struct LlccIslandReadback {
-  uint32_t before[5], after[5];  // ATTR0..3, ALLOC3
-  unsigned beforeSeen, afterSeen;
-};
-LlccIslandReadback gLlccIsland3Readback;
-const char *gLlccIsland3Result;
-
-void finishLlccAudit(LlccAuditState state)
-{
-  gLlccAuditState = state;
-  IOLockWakeup(gLlccAuditLock, &gLlccAuditState, true);
+  const volatile uint32_t *attr = __atomic_load_n(&gIsland, __ATOMIC_ACQUIRE);
+  return attr && attr[0] == 0x7fffffff && attr[2] == 0;   // every way reserved, none a bonus way
 }
 
-int llccAuditCommand(int command, int token)
+void islandStart()
 {
-  if (gLlccAuditState != LlccAuditState::waiting) return ECANCELED;
-  if (gLlccAuditIndex == sm8750llcc::kAuditCount) {
-    if (command != token) return EINVAL;
-    IOLog("Sm8750Gpu: sens-trace29 RELEASE token=%d reads=%u\n", token, gLlccAuditIndex);
-    finishLlccAudit(LlccAuditState::complete);
-    return 0;
-  }
-
-  const auto &read = sm8750llcc::kAuditReads[gLlccAuditIndex];
-  const auto physical = static_cast<unsigned long long>(read.physical());
-  if (command == token && !gLlccAuditPrepared) {
-    IOLog("Sm8750Gpu: sens-trace29 PRE token=%d seq=%u op=load pa=0x%08llx\n", token, gLlccAuditIndex + 1, physical);
-    gLlccAuditPrepared = true;
-    return 0;
-  }
-  if (command != -token || !gLlccAuditPrepared) return EINVAL;
-  gLlccAuditPrepared = false;
-  uint32_t value = 0;
-  const bool answered = llccRead(&gMayMap, read.view, read.offset, &value);
-  const bool ok = answered && read.accepts(value);
-  ++gLlccAuditIndex;
-  IOLog("Sm8750Gpu: sens-trace29 POST token=%d seq=%u op=load pa=0x%08llx value=0x%08x bit12=%u status=%s next=%s\n",
-        token, gLlccAuditIndex, physical, value, (value >> sm8750llcc::kScid) & 1u,
-        !answered ? "access-failed" : !ok ? "unexpected" : "ok",
-        !ok ? "stop" : gLlccAuditIndex == sm8750llcc::kAuditCount ? "release" : "step");
-  if (!ok) {
-    finishLlccAudit(LlccAuditState::stopped);
-    return EIO;
-  }
-  return 0;
-}
-
-bool llccIslandSkip(unsigned index, const LlccIslandReadback &readback)
-{
-  using namespace sm8750llcc;
-  return kIsland3Accesses[index].seq == 20 && !(readback.before[4] & kIsland3Bit);
-}
-
-enum class LlccIslandResult { ok, accessFailed, unexpected, readbackFailed };
-
-// Both modes use the same single-access path and stop at the same failing row.
-LlccIslandResult llccIslandAccess(unsigned index, LlccIslandReadback &readback, uint32_t &value)
-{
-  using namespace sm8750llcc;
-  const auto &access = kIsland3Accesses[index];
-  const bool alloc3 = access.offset == kIsland3Alloc3;
-  const uint32_t expected = alloc3 ? readback.before[4] & ~kIsland3Bit : access.expected;
-  value = access.store ? expected : 0;
-  const bool answered = access.store ? llccWrite(&gMayMap, access.view, access.offset, value)
-                                     : llccRead(&gMayMap, access.view, access.offset, &value);
-  if (!answered) return LlccIslandResult::accessFailed;
-
-  if (access.seq == 4 || access.seq == 19) {
-    const unsigned slot = alloc3 ? 4 : index - 3;
-    readback.before[slot] = value;
-    readback.beforeSeen |= 1u << slot;
-  } else if (access.seq == 21) {
-    const unsigned slot = index - (kIsland3Count - 5);
-    readback.after[slot] = value;
-    readback.afterSeen |= 1u << slot;
-  }
-  if (access.store || (value & access.mask) == (expected & access.mask)) return LlccIslandResult::ok;
-  return access.seq == 21 ? LlccIslandResult::readbackFailed : LlccIslandResult::unexpected;
-}
-
-const char *llccIslandResultName(LlccIslandResult result)
-{
-  switch (result) {
-  case LlccIslandResult::ok: return "ok";
-  case LlccIslandResult::accessFailed: return "access-failed";
-  case LlccIslandResult::readbackFailed: return "write not accepted";
-  case LlccIslandResult::unexpected: return "unexpected";
-  }
-  return "unexpected";
-}
-
-int llccIsland3Command(int command, int token)
-{
-  using namespace sm8750llcc;
-  if (gLlccAuditState != LlccAuditState::waiting) return ECANCELED;
-  if (gLlccAuditIndex == kIsland3Count) {
-    if (command != token) return EINVAL;
-    gLlccIsland3Result = "ok";
-    finishLlccAudit(LlccAuditState::complete);
-    return 0;
-  }
-
-  const auto &access = kIsland3Accesses[gLlccAuditIndex];
-  const auto physical = static_cast<unsigned long long>(access.physical());
-  const char *op = access.store ? "store" : "load";
-  if (command == token && !gLlccAuditPrepared) {
-    if (llccIslandSkip(gLlccAuditIndex, gLlccIsland3Readback)) {
-      IOLog("Sm8750Gpu: sens-island3 SKIP token=%d seq=20 pa=0x%08llx bit12=0\n", token, physical);
-      ++gLlccAuditIndex;
-      return 0;
-    }
-    IOLog("Sm8750Gpu: sens-island3 PRE token=%d seq=%u op=%s pa=0x%08llx\n", token, access.seq, op, physical);
-    gLlccAuditPrepared = true;
-    return 0;
-  }
-  if (command != -token || !gLlccAuditPrepared) return EINVAL;
-  gLlccAuditPrepared = false;
-
-  uint32_t value;
-  const auto result = llccIslandAccess(gLlccAuditIndex, gLlccIsland3Readback, value);
-  const bool ok = result == LlccIslandResult::ok;
-  ++gLlccAuditIndex;
-  IOLog("Sm8750Gpu: sens-island3 POST token=%d seq=%u op=%s pa=0x%08llx value=0x%08x status=%s next=%s\n",
-        token, access.seq, op, physical, value,
-        llccIslandResultName(result == LlccIslandResult::readbackFailed ? LlccIslandResult::unexpected : result),
-        !ok ? "stop" : gLlccAuditIndex == kIsland3Count ? "release" : "step");
-  if (!ok) {
-    gLlccIsland3Result = llccIslandResultName(result);
-    finishLlccAudit(LlccAuditState::stopped);
-    return EIO;
-  }
-  return 0;
-}
-
-void llccIslandSummary(const char *mode, const char *result, const LlccIslandReadback &readback)
-{
-  const auto &b = readback.before;
-  const auto &a = readback.after;
-  erhai_log::logf("Sm8750Gpu: ",
-                  "%s SUMMARY result=%s ATTR before=%08x/%08x/%08x/%08x after=%08x/%08x/%08x/%08x "
-                  "ALLOC3 before=%08x after=%08x valid=%02x/%02x",
-                  mode, result, b[0], b[1], b[2], b[3], a[0], a[1], a[2], a[3], b[4], a[4],
-                  readback.beforeSeen, readback.afterSeen);
-}
-
-int sysctlLlccAudit(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
-{
-  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-  IOLockLock(gLlccAuditLock);
-  const int token = gLlccAuditGeneration + int(gLlccAuditIndex) + 1;
-  int command = gLlccAuditState == LlccAuditState::waiting ? token : gLlccAuditState == LlccAuditState::complete ? 0 : -1;
-  int error = sysctl_handle_int(oid, &command, 0, req);
-  if (!error && req->newptr) error = gLlccIsland3 ? llccIsland3Command(command, token) : llccAuditCommand(command, token);
-  IOLockUnlock(gLlccAuditLock);
-  return error;
-}
-
-void islandLine(const char *what, const sm8750llcc::Reading &r, sm8750llcc::State state)
-{
-  sm8750_a830_note("llcc: ISLAND1 (SCID 12) %s: ATTR0 %#x (0x26841300, expect 0x7fffffff) ATTR1 %#x (0x26841308, expect 0) ATTR2 %#x "
-                  "ATTR3 %#x; TRP_STATUS %#x (%s); hw-info %#x: %s", what, r.attr[0], r.attr[1], r.attr[2], r.attr[3], r.status,
-                  r.status & sm8750llcc::kActive ? "active" : "not active", r.hwInfo, sm8750llcc::stateName(state));
-}
-
-void islandPublish(IOService *service)
-{
-  if (!service) return;
-  const sm8750llcc::State s = sm8750llcc::State(gIslandState);
-  char text[64];
-  snprintf(text, sizeof text, "%s%s", sm8750llcc::stateName(s), gIslandProgrammed ? " (programmed by Sm8750Gpu)" : "");
-  service->setProperty("sm8750-llcc-island", text);
-}
-
-// The starter thread, after sm8750-gpu-delay and before the survey or the bring-up: the read-only line, then with
-// sm8750-llcc-island=1 (sm8750-gpu=2) the programming.
-void islandStart(IOService *service, unsigned level)
-{
-  const uint32_t want = bootArg("sm8750-llcc-island", 0xffffffffu);
-  if (bootArg("sm8750-llcc-audit", 0) == 1 || want == 3 || want == 4) return;
-  // Opt-in until a tablet boot has shown the reads are safe under Gunyah: without sm8750-llcc-island (0 = read only,
-  // 1 = read and program) the GPU boot does not touch the LLCC at all and the island stays "unknown".
-  if (want == 0xffffffffu) {
-    sm8750_a830_note("llcc: ISLAND1 not read (sm8750-llcc-island=0 reads it, =1 programs it)");
-    return;
-  }
-  sm8750_a830_note("llcc: reading the ISLAND1 slice, read only (0x26864000 hw-info, 0x26841300..0x26841314 ATTR0..3, 0x2680c004 status)");
-  const sm8750llcc::Reading r = sm8750llcc::read(kLlccThread);
-  sm8750llcc::State state = sm8750llcc::judge(r);
-  islandLine("as found", r, state);
-  gIslandState = uint8_t(state);
-  __atomic_store_n(&gLlccArmed, 1u, __ATOMIC_RELEASE);
-  if (want == 1 && level < 2) sm8750_a830_note("llcc: sm8750-llcc-island=1 needs sm8750-gpu=2 (sm8750-gpu=1 writes nothing): not programmed");
-  if (want == 1 && level >= 2) {
-    sm8750_a830_note("llcc: sm8750-llcc-island=1: reserving ISLAND1's ways (ATTR0 0x7fffffff, ATTR1 0; ATTR2/ATTR3 only where 0)");
-    const sm8750llcc::Program p = sm8750llcc::program(kLlccThread);
-    state = sm8750llcc::judge(p.after);
-    if (p.outcome == sm8750llcc::Outcome::programmed) gIslandProgrammed = true;
-    sm8750_a830_note("llcc: sm8750-llcc-island=1: %s; ATTR0 %#x (AND view %#x) ATTR1 %#x ATTR2 %#x%s ATTR3 %#x%s; %u writes, %u banks%s",
-                    sm8750llcc::outcomeName(p.outcome), p.after.attr[0], p.andAttr0, p.after.attr[1], p.after.attr[2],
-                    p.wroteAttr2 ? " (written)" : "", p.after.attr[3], p.wroteAttr3 ? " (written)" : "", p.writes, p.banks,
-                    p.outcome == sm8750llcc::Outcome::readbackFailed ? (p.restored ? "; restored as found" : "; NOT restored") : "");
-    if (p.outcome == sm8750llcc::Outcome::readbackFailed)
-      sm8750_a830_note("llcc: the first mismatch: +%#x read %#x, expected %#x (LLCC writes do not reach the slice here)", p.badOffset,
-                      p.badValue, p.badExpect);
-    gIslandState = uint8_t(state);
-  } else if (want > 1) {
-    sm8750_a830_note("llcc: sm8750-llcc-island=%u: unknown (1 programs); nothing written", want);
-  }
-  sm8750_a830_note("llcc: island %s", state == sm8750llcc::State::reserved ? "ready (reserved ways 0x7fffffff, no bonus ways)"
-                                                                         : "NOT ready: CX-off sleep must stay off (docs/power.md §3.6)");
-  islandPublish(service);
+  IODeviceMemory *memory = IODeviceMemory::withRange(kIslandAttr0 & ~0xfffull, 0x1000);
+  IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+  OSSafeReleaseNULL(memory);
+  if (!map) return;
+  __atomic_store_n(&gIsland, reinterpret_cast<volatile const uint32_t *>(map->getVirtualAddress() + (kIslandAttr0 & 0xfff)), __ATOMIC_RELEASE);
+  sm8750_a830_note("llcc: island %s", islandReady() ? "reserved" : "NOT reserved: the audio driver keeps the ADSP's clock votes");
 }
 }  // namespace
 
-// The shared ADSP starter calls this once before firmware/PAS. Keep the legacy
-// GPU readiness path unarmed so it cannot issue extra LLCC reads.
-extern "C" void sm8750_a830_llcc_island4_run(bool ownsStart)
-{
-  LlccIslandReadback readback{};
-  auto result = LlccIslandResult::ok;
-  for (unsigned index = 0; ownsStart && result == LlccIslandResult::ok && index < sm8750llcc::kIsland3Count; ++index) {
-    if (llccIslandSkip(index, readback)) continue;
-    uint32_t value;
-    result = llccIslandAccess(index, readback, value);
-  }
-  llccIslandSummary("sens-island4", ownsStart ? llccIslandResultName(result) : "ownership-unproven", readback);
-}
-
-// Called once by the normal shared ADSP owner before firmware/PAS. Only the
-// root sysctl's acknowledged access command can reach the LLCC while it waits.
-extern "C" void sm8750_a830_llcc_audit_wait(bool island3)
-{
-  gLlccIsland3 = island3;
-  gLlccAuditLock = IOLockAlloc();
-  if (!gLlccAuditLock) {
-    if (island3) llccIslandSummary("sens-island3", "lock-failed", gLlccIsland3Readback);
-    else IOLog("Sm8750Gpu: sens-trace29 STOP lock allocation failed\n");
-    return;
-  }
-  IOLockLock(gLlccAuditLock);
-  gLlccAuditGeneration = int((mach_absolute_time() & 0x7fffffull) << 8);
-  static struct sysctl_oid oid;
-  oid.oid_parent = &sysctl__machdep_children;
-  oid.oid_number = OID_AUTO;
-  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  oid.oid_name = "sm8750_llcc_diag";
-  oid.oid_handler = sysctlLlccAudit;
-  oid.oid_fmt = "I";
-  oid.oid_descr = island3 ? "Root-only, host-acknowledged LLCC SCID12 access" : "Root-only, host-acknowledged LLCC audit read";
-  oid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&oid);
-  if (island3)
-    IOLog("Sm8750Gpu: sens-island3 READY token=%d steps=%u awaiting host\n", gLlccAuditGeneration + 1, sm8750llcc::kIsland3Count);
-  else
-    IOLog("Sm8750Gpu: sens-trace29 READY token=%d steps=%u awaiting host\n", gLlccAuditGeneration + 1, sm8750llcc::kAuditCount);
-  uint64_t deadline;
-  clock_interval_to_deadline(330, kSecondScale, &deadline);
-  while (gLlccAuditState == LlccAuditState::waiting) {
-    if (IOLockSleepDeadline(gLlccAuditLock, &gLlccAuditState, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
-        gLlccAuditState == LlccAuditState::waiting) {
-      gLlccAuditState = LlccAuditState::stopped;
-      if (island3) gLlccIsland3Result = "host-timeout";
-      else IOLog("Sm8750Gpu: sens-trace29 STOP host handshake timed out\n");
-    }
-  }
-  if (island3) {
-    llccIslandSummary("sens-island3", gLlccIsland3Result, gLlccIsland3Readback);
-    IOLog("Sm8750Gpu: sens-island3 RELEASE seq=22\n");
-  }
-  IOLockUnlock(gLlccAuditLock);
-}
-
-// For kexts linked after Sm8750Gpu (their descriptors name it as a library) and the platform function: the two words read again.
-extern "C" bool sm8750_a830_llcc_island_ready(void)
-{
-  if (!__atomic_load_n(&gLlccArmed, __ATOMIC_ACQUIRE)) return false;
-  return sm8750llcc::ready(kLlccAny);
-}
-
-// Read-only first capacity-refusal snapshots survive process exit and bypass IOLog format-address decoding.
+// machdep.sm8750_gpu_memory: what the GPU holds and for whom (GpuDevice::describe).
 namespace {
-int sysctlGpuRefusals(struct sysctl_oid *,void *,int,struct sysctl_req *req)
+int sysctlGpuMemory(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
-  bool any=false;
-  for(unsigned entry=0;entry<NativeAdrenoFailureEntries;++entry) {
-    for(unsigned row=0;row<NativeAdrenoFailureRows;++row) {
-      char line[160];
-      const int count=native_adreno_failure_line(entry,row,line,sizeof(line)-1);
-      if(count<=0)break;
-      const size_t bytes=size_t(count)<sizeof(line)-1?size_t(count):sizeof(line)-2;
-      line[bytes]='\n';
-      const int error=SYSCTL_OUT(req,line,bytes+1);
-      if(error)return error;
-      any=true;
-    }
+  GpuDevice *device=GpuPublished();
+  if(!device)return SYSCTL_OUT(req,"none\n",6);
+  constexpr size_t kBytes=8192;
+  char *text=static_cast<char *>(IOMallocData(kBytes));
+  if(!text)return ENOMEM;
+  const int error=SYSCTL_OUT(req,text,device->describe(text,kBytes)+1);
+  IOFreeData(text,kBytes);
+  return error;
+}
+// machdep.sm8750_bandwidth: who needs how much of the DRAM and what is voted for it (Sm8750Bandwidth.h), and the rails' votes.
+int sysctlBandwidth(struct sysctl_oid *,void *,int,struct sysctl_req *req)
+{
+  if(req->newptr)return EPERM;
+  static const char *const names[SM8750_BANDWIDTH_USERS]={"display","external display","storage","cpu0","cpu1"};
+  Sm8750BandwidthVotes &votes=Sm8750Bandwidth();
+  const Sm8750BandwidthVotes::Report r=votes.report();
+  uint32_t cx=0,mx=0;
+  adreno830_host_votes(&cx,&mx);
+  char text[400];
+  int used=snprintf(text,sizeof text,"voted %u MB/s, %u in each channel%s; raised %u, lowered %u, failed %u; CX %#x MX %#x\n",r.sent.average/1000,
+                    r.sent.peak/1000,r.parked?" (asleep)":"",r.raised,r.lowered,r.failed,cx,mx);
+  for(unsigned user=0;user<SM8750_BANDWIDTH_USERS;++user) {
+    const Sm8750BandwidthRate need=votes.needOf(user);
+    used+=snprintf(text+used,sizeof text-size_t(used),"%s %u MB/s, %u in each channel\n",names[user],need.average/1000,need.peak/1000);
   }
-  for(unsigned slot=0;slot<NativeAdrenoMaxClients;++slot) {
-    for(unsigned closed=0;closed<2;++closed) {
-      char line[NativeAdrenoResidencyLineBytes];
-      const int count=native_adreno_residency_line(slot,closed!=0,line,sizeof(line)-1);
-      if(count<=0)continue;
-      const size_t bytes=size_t(count)<sizeof(line)-1?size_t(count):sizeof(line)-2;
-      line[bytes]='\n';
-      const int error=SYSCTL_OUT(req,line,bytes+1);
-      if(error)return error;
-      any=true;
-    }
-  }
-  return any?SYSCTL_OUT(req,"",1):SYSCTL_OUT(req,"none\n",6);
+  return SYSCTL_OUT(req,text,size_t(used)+1);
+}
+void registerBandwidth()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
+  oid.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid.oid_name="sm8750_bandwidth";oid.oid_handler=sysctlBandwidth;oid.oid_fmt="A";
+  oid.oid_descr="who needs how much of the DRAM, and the votes for it";
+  oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
 // ---- the boost floor (sm8750-gpu-boost, machdep.sm8750_gpu_boost) ----------------------------------------------------------------
 volatile uint32_t gBoostEnabled;   // sm8750-gpu-boost=1 at start; machdep.sm8750_gpu_boost 0/1 at run time
@@ -1110,14 +746,19 @@ void registerGpuBoost()
 int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
-  uint64_t v[5];
-  if(adreno830_dcvs_busy(v))return SYSCTL_OUT(req,"none\n",6);
-  char line[192];
-  const int n=snprintf(line,sizeof line,"busy_us %llu low_busy_us %llu submits %llu bursts %llu low_submits %llu\n",
-                       (unsigned long long)(v[0]/1000),(unsigned long long)(v[1]/1000),(unsigned long long)v[2],(unsigned long long)v[3],
-                       (unsigned long long)v[4]);
-  if(n<=0)return EIO;
-  return SYSCTL_OUT(req,line,size_t(n)<sizeof line?size_t(n)+1:sizeof line);
+  A830DcvsBusy v;
+  if(!adreno830_dcvs_busy(&v))return SYSCTL_OUT(req,"none\n",6);
+  char line[640];
+  size_t used=0;
+  const auto add=[&](const char *format,auto... values) {
+    const int n=snprintf(line+used,sizeof line-used,format,values...);
+    if(n>0)used+=size_t(n)<sizeof line-used?size_t(n):sizeof line-used-1;
+  };
+  add("busy_us %llu low_busy_us %llu submits %u bursts %u low_submits %u ms_at_mhz",(unsigned long long)(v.busyNs/1000),
+      (unsigned long long)(v.lowBusyNs/1000),v.submits,v.bursts,v.lowSubmits);
+  for(unsigned i=0;i<v.levels;++i)add(" %u:%llu",v.level[i].mhz,(unsigned long long)(v.level[i].ns/1000000));
+  add("%s","\n");
+  return SYSCTL_OUT(req,line,used+1);
 }
 void registerGpuBusy()
 {
@@ -1125,23 +766,23 @@ void registerGpuBusy()
   oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
   oid.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
   oid.oid_name="sm8750_gpu_busy";oid.oid_handler=sysctlGpuBusy;oid.oid_fmt="A";
-  oid.oid_descr="GPU busy time (all, at the lowest level), submissions, bursts, burst submissions at the lowest level";
+  oid.oid_descr="GPU busy time (all, at the lowest level), submissions, bursts, burst submissions at the lowest level, time at each clock (0: asleep)";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
-void registerGpuRefusals()
+void registerGpuMemory()
 {
   static struct sysctl_oid oid;
   oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
   oid.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  oid.oid_name="sm8750_gpu_refusals";oid.oid_handler=sysctlGpuRefusals;oid.oid_fmt="A";
-  oid.oid_descr="First GPU capacity refusals and per-connection residency high water";
+  oid.oid_name="sm8750_gpu_memory";oid.oid_handler=sysctlGpuMemory;oid.oid_fmt="A";
+  oid.oid_descr="GPU memory held, surfaces, page faults and every client's bytes and unfinished jobs";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
 // ---- test-only GPU fault injection (sm8750-gpu-fault-test=1, machdep.sm8750_gpu_fault_test; gpu-daily3, from gpu/daily3c 6b890883) ------
 // Inert without the boot argument: the sysctl is then not registered. Root writes 1 (a software-watchdog hang, the class of the
 // gpu-daily1 iconservicesagent hang) or 2 (a CP hang) and the fault is reported to A830Recovery exactly as the fence watchdog or the
 // hang interrupt would report it; the recovery that follows is the real one (on the daily line: the daily recovery, no strict). Nothing
-// stops the GPU: whoever's job happens to be in flight is the "culprit" (machdep.sm8750_gpu_fault_hold below gives a real one). Read:
+// stops the GPU: whoever's job happens to be in flight is the "culprit". Read:
 // injections so far.
 uint32_t gFaultTests;
 int sysctlGpuFaultTest(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
@@ -1165,36 +806,6 @@ void registerGpuFaultTest()
   oid.oid_descr="Test only (sm8750-gpu-fault-test=1): 1 reports a watchdog hang, 2 a CP hang to the GPU recovery";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
-// ---- test-only real GPU hang with a known culprit (sm8750-gpu-fault-test=1, machdep.sm8750_gpu_fault_hold; gpu-recover2) --------------
-// Root writes a pid: the next submission of that process's GPU connections starts with a wait nothing ever satisfies
-// (NativeAdrenoSubmit::armHold), so the CP stops inside that process's job and every later job (WindowServer's frames included) queues
-// behind it, in flight. The fence watchdog finds the hang after sm8750-gpu-hang-ms (2 s) and the recovery runs: with the replay
-// only that process's connection is faulted, the others' jobs are replayed. ESRCH: no live GPU connection of that pid. Read: holds armed
-// so far.
-uint32_t gFaultHolds;
-int sysctlGpuFaultHold(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
-{
-  int value=int(__atomic_load_n(&gFaultHolds,__ATOMIC_ACQUIRE));
-  const int err=sysctl_handle_int(oidp,&value,0,req);
-  if(err || !req->newptr)return err;
-  if(value<=1)return EINVAL;
-  char name[20]={};
-  const unsigned connections=native_adreno_fault_hold(value,name);
-  if(!connections)return ESRCH;
-  const uint32_t n=__atomic_add_fetch(&gFaultHolds,1u,__ATOMIC_ACQ_REL);
-  gpuLine("fault hold #%u: pid %d %s (%u connection%s): its next submission stops the CP (a real hang, culprit known)",n,
-          value,name,connections,connections==1?"":"s");
-  return 0;
-}
-void registerGpuFaultHold()
-{
-  static struct sysctl_oid oid;
-  oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
-  oid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  oid.oid_name="sm8750_gpu_fault_hold";oid.oid_handler=sysctlGpuFaultHold;oid.oid_fmt="I";
-  oid.oid_descr="Test only (sm8750-gpu-fault-test=1): a pid whose next GPU submission stops the CP (a real hang)";
-  oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
-}
 // ---- the recovery's counters: machdep.sm8750_gpu_recovery (read only) ------------------------------------------------------------------
 int sysctlGpuRecovery(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
@@ -1202,8 +813,7 @@ int sysctlGpuRecovery(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   A830RecoveryStats s{};
   if(!adreno830_recovery_stats(&s))return SYSCTL_OUT(req,"none\n",6);
   char line[sm8750gpu::kRecoverySnapshotBytes];
-  const size_t bytes=sm8750gpu::recoverySnapshot(line,adreno830_recovery_gate()==A830GateLost,s,
-                                              __atomic_load_n(&gFaultHolds,__ATOMIC_ACQUIRE));
+  const size_t bytes=sm8750gpu::recoverySnapshot(line,s);
   return bytes?SYSCTL_OUT(req,line,bytes):EIO;
 }
 void registerGpuRecovery()
@@ -1215,209 +825,6 @@ void registerGpuRecovery()
   stats.oid_descr="GPU recovery counters: lost, recoveries, replays, jobs replayed and failed, step failures, last and longest gate-to-open time (us), "
                   "the lost cause";
   stats.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&stats);
-}
-// ---- GPU-PAGED P0b (adreno830/NativeAdrenoPoolBypass.h; private analysis DESIGN.md section 4 and its gate) -------------------------
-// machdep.sm8750_gpu_pool_bypass (root, 0/1; sm8750-gpu-pool-bypass=1 at start): 1 sends every NEW BoAlloc past the BO pool to the path
-// outside it (with sm8750-gpu-user-vm=1 the pageable named entry, 4 KiB pages wired by prepare()); BOs already allocated keep their
-// backing. 0, the default, is today's behaviour. One boot can then run the same workload pooled and scattered.
-int sysctlGpuPoolBypass(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
-{
-  int value=int(__atomic_load_n(&native_adreno_pool_bypass,__ATOMIC_ACQUIRE));
-  const int err=sysctl_handle_int(oidp,&value,0,req);
-  if(err || !req->newptr)return err;
-  if(value!=0 && value!=1)return EINVAL;
-  const uint32_t before=__atomic_exchange_n(&native_adreno_pool_bypass,uint32_t(value),__ATOMIC_ACQ_REL);
-  if(before!=uint32_t(value))__atomic_fetch_add(&native_adreno_pool_bypass_flips,1u,__ATOMIC_RELAXED);
-  uint32_t poolMib=0,usedMib=0;
-  NativeAdrenoMemory::usage(&poolMib,&usedMib,nullptr);
-  gpuLine("pool bypass %s (machdep.sm8750_gpu_pool_bypass, GPU-PAGED P0b): new BOs %s; pool %u/%u MiB in use, flip #%u",
-          value?"on":"off",value?"skip the BO pool":"use the BO pool as before",usedMib,poolMib,
-          unsigned(__atomic_load_n(&native_adreno_pool_bypass_flips,__ATOMIC_RELAXED)));
-  return 0;
-}
-// machdep.sm8750_gpu_paged (read-only): the P0b figures, one row per line (NativeAdrenoPoolBypassLine): BoAllocs by path with bytes,
-// failures and a latency histogram, the wiring and physical lookups of allocateBacking, GPU map time by backing, TLB invalidations,
-// the per-submission maintenance walk. Cumulative since boot: an A/B diffs two reads.
-int sysctlGpuPaged(struct sysctl_oid *,void *,int,struct sysctl_req *req)
-{
-  if(req->newptr)return EPERM;
-  for(unsigned row=0;;++row) {
-    char line[NativeAdrenoP0bLineBytes];
-    const int count=NativeAdrenoPoolBypassLine(row,line,sizeof(line)-1);
-    if(count<=0)break;
-    const size_t bytes=size_t(count)<sizeof(line)-1?size_t(count):sizeof(line)-2;
-    line[bytes]='\n';
-    const int error=SYSCTL_OUT(req,line,bytes+1);
-    if(error)return error;
-  }
-  return SYSCTL_OUT(req,"",1);
-}
-// ---- GPU-PAGED P1 (adreno830/NativeAdrenoVm.h paged mode; private P1-GATE.md) ----------------------------------------------------
-// sm8750-gpu-mem=paged (read at probe, before S3): no BO pool, tables on demand, one record per mapping; sm8750-gpu-mem-cap-mib and
-// sm8750-gpu-mem-ws-reserve-mib (0: 7168 / 1536); sm8750-gpu-pt-audit=N (the tick audits every N s; 0: only on request).
-// machdep.sm8750_gpu_pt (read-only): the mode, then the paged VM's figures (NativeAdrenoPagedLine rows 1-3).
-// machdep.sm8750_gpu_pt_audit (root, write 1): the whole table tree audited now against the records (EIO when it finds a fault).
-bool gpuMemPagedArg()
-{
-  char value[16] = {};
-  if (!PE_parse_boot_argn("sm8750-gpu-mem", value, sizeof value - 1)) return false;
-  return !strncmp(value, "paged", sizeof value);
-}
-int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
-{
-  if(req->newptr)return EPERM;
-  NativeAdrenoVmPagedStats s{};
-  if(NativeAdrenoVm *vm=NativeAdrenoGpuContextVm())vm->pagedStats(&s);
-  for(unsigned row=0;row<4;++row) {
-    char line[200];
-    const int count=NativeAdrenoPagedLine(row,s,line,sizeof(line)-1);
-    if(count<=0)break;
-    const size_t bytes=size_t(count)<sizeof(line)-1?size_t(count):sizeof(line)-2;
-    line[bytes]='\n';
-    const int error=SYSCTL_OUT(req,line,bytes+1);
-    if(error)return error;
-  }
-  return SYSCTL_OUT(req,"",1);
-}
-int sysctlGpuPtAudit(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
-{
-  int value=0;
-  const int err=sysctl_handle_int(oidp,&value,0,req);
-  if(err || !req->newptr)return err;
-  if(value!=1)return EINVAL;
-  NativeAdrenoVm *vm=NativeAdrenoGpuContextVm();
-  if(!vm || !vm->paged())return ENODEV;
-  ArmSmmu4KPagedAuditResult r{};
-  const IOReturn status=vm->auditTables(&r);
-  gpuLine("pt audit (machdep.sm8750_gpu_pt_audit): %s: why %u at %#llx, %llu tables, %llu leaves, %llu descriptors read",
-          status==kIOReturnSuccess?"ok":"FAILED",unsigned(r.why),(unsigned long long)r.iova,(unsigned long long)r.tables,
-          (unsigned long long)r.leaves,(unsigned long long)r.descriptor_reads);
-  return status==kIOReturnSuccess?0:EIO;
-}
-// GPU-PAGED P1b: machdep.sm8750_gpu_wire_workers (root, 0..7; sm8750-gpu-wire-workers at start): kernel threads that wire the parts of a
-// user BO of >= 1 MiB at the same time as the BoAlloc thread (0: one named entry wired by that thread, as before); machdep.sm8750_gpu_wire
-// (read-only): BOs split, their parts, BOs wired whole for want of workers, failed splits, threads started, parts the workers wired.
-int sysctlGpuWireWorkers(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
-{
-  int value=int(__atomic_load_n(&native_adreno_wire_workers,__ATOMIC_ACQUIRE));
-  const int err=sysctl_handle_int(oidp,&value,0,req);
-  if(err || !req->newptr)return err;
-  if(value<0 || value>int(NativeAdrenoWireMaxWorkers))return EINVAL;
-  __atomic_store_n(&native_adreno_wire_workers,uint32_t(value),__ATOMIC_RELEASE);
-  gpuLine("wire workers %d (machdep.sm8750_gpu_wire_workers, GPU-PAGED P1b): user BOs of >= 1 MiB %s",value,
-          value?"are wired as parts at the same time":"are wired whole by the BoAlloc thread");
-  return 0;
-}
-// GPU-PAGED P1d: machdep.sm8750_gpu_wire_priority (root; sm8750-gpu-wire-priority at start, default 47): the priority the workers wire
-// at (0 or 81: kernel_thread_start's BASEPRI_KERNEL, gpu-p1b/p1c's, above WindowServer's compositing threads); applied before a worker's
-// next part.
-int sysctlGpuWirePriority(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
-{
-  int value=int(__atomic_load_n(&native_adreno_wire_priority,__ATOMIC_ACQUIRE));
-  const int err=sysctl_handle_int(oidp,&value,0,req);
-  if(err || !req->newptr)return err;
-  if(value<0 || value>int(NativeAdrenoWirePriorityKernel))return EINVAL;
-  __atomic_store_n(&native_adreno_wire_priority,uint32_t(value),__ATOMIC_RELEASE);
-  gpuLine("wire priority %d (machdep.sm8750_gpu_wire_priority, GPU-PAGED P1d)",value?value:int(NativeAdrenoWirePriorityKernel));
-  return 0;
-}
-int sysctlGpuWire(struct sysctl_oid *,void *,int,struct sysctl_req *req)
-{
-  if(req->newptr)return EPERM;
-  char line[200];
-  unsigned long long stats[6];
-  for(unsigned i=0;i<6;++i)stats[i]=__atomic_load_n(&native_adreno_wire_stats[i],__ATOMIC_RELAXED);
-  const int n=snprintf(line,sizeof line,"wire workers=%u split=%llu parts=%llu whole=%llu failed=%llu threads=%llu worker-parts=%llu priority=%u\n",
-                       unsigned(__atomic_load_n(&native_adreno_wire_workers,__ATOMIC_ACQUIRE)),stats[0],stats[1],stats[2],stats[3],stats[4],stats[5],
-                       unsigned(__atomic_load_n(&native_adreno_wire_priority,__ATOMIC_ACQUIRE)));
-  const size_t bytes=sm8750gpu::snapshotLength(n,sizeof line,true);
-  return bytes?SYSCTL_OUT(req,line,bytes):EIO;
-}
-void registerGpuPt()
-{
-  static struct sysctl_oid pt,audit,workers,wire,wirePriority;
-  wirePriority.oid_parent=&sysctl__machdep_children;wirePriority.oid_number=OID_AUTO;
-  wirePriority.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  wirePriority.oid_name="sm8750_gpu_wire_priority";wirePriority.oid_handler=sysctlGpuWirePriority;wirePriority.oid_fmt="I";
-  wirePriority.oid_descr="GPU-PAGED P1d: the priority the wiring workers run at (0/81: the kernel's, above the compositor; default 47)";
-  wirePriority.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&wirePriority);
-  workers.oid_parent=&sysctl__machdep_children;workers.oid_number=OID_AUTO;
-  workers.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  workers.oid_name="sm8750_gpu_wire_workers";workers.oid_handler=sysctlGpuWireWorkers;workers.oid_fmt="I";
-  workers.oid_descr="GPU-PAGED P1b: kernel threads wiring the parts of a large user BO at the same time (0: serial, as before)";
-  workers.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&workers);
-  wire.oid_parent=&sysctl__machdep_children;wire.oid_number=OID_AUTO;
-  wire.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  wire.oid_name="sm8750_gpu_wire";wire.oid_handler=sysctlGpuWire;wire.oid_fmt="A";
-  wire.oid_descr="GPU-PAGED P1b: user BOs split into parts, parts, BOs wired whole, failures, worker threads, parts the workers wired";
-  wire.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&wire);
-  pt.oid_parent=&sysctl__machdep_children;pt.oid_number=OID_AUTO;
-  pt.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  pt.oid_name="sm8750_gpu_pt";pt.oid_handler=sysctlGpuPt;pt.oid_fmt="A";
-  pt.oid_descr="GPU-PAGED P1: the GPU VM's mode and, paged, its on-demand page tables, records, cap, trims and refusals";
-  pt.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&pt);
-  audit.oid_parent=&sysctl__machdep_children;audit.oid_number=OID_AUTO;
-  audit.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  audit.oid_name="sm8750_gpu_pt_audit";audit.oid_handler=sysctlGpuPtAudit;audit.oid_fmt="I";
-  audit.oid_descr="GPU-PAGED P1: write 1 to audit the paged GPU page tables against the mappings now (EIO on a finding)";
-  audit.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&audit);
-}
-int sysctlGpuTier(struct sysctl_oid *,void *,int,struct sysctl_req *req)
-{
-  if(req->newptr)return EPERM;
-  const auto tier=NativeAdrenoMemory::tierStats();
-  char line[640];
-  const int n=snprintf(line,sizeof line,
-      "mode=%u state=%s runs=%u checked=%u pass=%u fail=%u pass-mask=%#x free-mib=%llu used-mib=%llu refusals=%llu allocs=%llu "
-      "legacy-small=%llu legacy-large=%llu contiguous=%llu private-req=%llu host-import=%llu scanout-import=%llu "
-      "cpu-maps=%llu tier-import-denied=%llu tier-cpu-map-denied=%llu",
-      tier.mode,tier.state,tier.runs,tier.tested,tier.passed,tier.tested-tier.passed,tier.pass_mask,
-      (unsigned long long)(tier.free_bytes>>20),(unsigned long long)(tier.used_bytes>>20),
-      (unsigned long long)tier.refusals,(unsigned long long)tier.allocations,
-      (unsigned long long)tier.requests[NativeAdrenoTierLegacySmall],(unsigned long long)tier.requests[NativeAdrenoTierLegacyLarge],
-      (unsigned long long)tier.requests[NativeAdrenoTierContiguous],(unsigned long long)tier.requests[NativeAdrenoTierPrivate],
-      (unsigned long long)tier.requests[NativeAdrenoTierHostImport],(unsigned long long)tier.requests[NativeAdrenoTierScanoutImport],
-      (unsigned long long)tier.requests[NativeAdrenoTierCpuMap],(unsigned long long)tier.requests[NativeAdrenoTierImportDenied],
-      (unsigned long long)tier.requests[NativeAdrenoTierCpuMapDenied]);
-  if(n<0 || size_t(n)>=sizeof line)return EIO;
-  return SYSCTL_OUT(req,line,size_t(n)+1);
-}
-void registerGpuTier()
-{
-  static struct sysctl_oid tier;
-  tier.oid_parent=&sysctl__machdep_children;tier.oid_number=OID_AUTO;
-  tier.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  tier.oid_name="sm8750_gpu_tier";tier.oid_handler=sysctlGpuTier;tier.oid_fmt="A";
-  tier.oid_descr="RAM16G R1: region1 GPU tier state, per-run qualification mask, capacity and allocation counters";
-  tier.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&tier);
-}
-void configureGpuTier()
-{
-  const unsigned mode=a830tier::bootArgMode(PE_boot_args());
-  if(!mode)return;
-  IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
-  OSData *property=chosen?OSDynamicCast(OSData,chosen->getProperty("sm8750-extra-ram")):nullptr;
-  const uint64_t windowBase=gPhysBase<gDramBase?gPhysBase:gDramBase;
-  NativeAdrenoMemory::configureTier(mode,property?static_cast<const uint8_t *>(property->getBytesNoCopy()):nullptr,
-                                 property?property->getLength():0,windowBase,gPhysSize);
-  if(chosen)chosen->release();
-  const auto tier=NativeAdrenoMemory::tierStats();
-  sm8750_a830_note("gpu tier: mode=%u state=%s runs=%u",mode,tier.mode?tier.state:"no-lock",tier.runs);
-}
-
-void registerGpuPaged()
-{
-  static struct sysctl_oid bypass,paged;
-  bypass.oid_parent=&sysctl__machdep_children;bypass.oid_number=OID_AUTO;
-  bypass.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  bypass.oid_name="sm8750_gpu_pool_bypass";bypass.oid_handler=sysctlGpuPoolBypass;bypass.oid_fmt="I";
-  bypass.oid_descr="GPU-PAGED P0b: 1 = new GPU BOs skip the BO pool (the scattered per-page path), 0 = the pool as before";
-  bypass.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&bypass);
-  paged.oid_parent=&sysctl__machdep_children;paged.oid_number=OID_AUTO;
-  paged.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  paged.oid_name="sm8750_gpu_paged";paged.oid_handler=sysctlGpuPaged;paged.oid_fmt="A";
-  paged.oid_descr="GPU-PAGED P0b figures: BoAlloc by path, wiring, physical lookups, map time by backing, TLB invalidations, submissions";
-  paged.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&paged);
 }
 } // namespace
 
@@ -1451,13 +858,10 @@ IOReturn ceilingSet(uintptr_t client, uintptr_t khz)
 }  // namespace
 
 namespace {
-// erhai: the last one, sm8750_gpu_diagnostics, switches the address-space and per-client lines (va/map, va/sizes, clients and the
-// periodic pt lines) at run time.
-enum : unsigned {kGpuControlDiagnostics=13};
-struct sysctl_oid gGpuControls[14];
+struct sysctl_oid gGpuControls[12];
 int gpuControl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req)
 {
-  if(which>=4 && which!=int(kGpuControlDiagnostics)) {
+  if(which>=4) {
     uint64_t value=erhai_gpu_irq_diagnostic(unsigned(which-4));
     return sysctl_handle_quad(oid,&value,0,req);
   }
@@ -1468,18 +872,12 @@ int gpuControl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req)
     IOLockUnlock(gCeilingLock);
   } else if(which==1)value=int(erhai_gpu_max_mhz());
   else if(which==2)value=int(erhai_gpu_irq_control(-1));
-  else if(which==int(kGpuControlDiagnostics))value=erhai_gpu_diagnostics?1:0;
   else value=int(erhai_gpu_irq_active());
   const int error=sysctl_handle_int(oid,&value,0,req);
   if(error || !req->newptr)return error;
   if(which==0) {
     if(value<0 || uint32_t(value)>erhai_gpu_max_mhz())return EINVAL;
     return ceilingSet(2,uint32_t(value)*1000)==kIOReturnSuccess?0:EIO;
-  }
-  if(which==int(kGpuControlDiagnostics)) {
-    if(value!=0 && value!=1)return EINVAL;
-    erhai_gpu_diagnostics=value!=0;   // read by the status tick once a second
-    return 0;
   }
   if(which!=2)return EPERM;
   if(value!=0 && value!=1)return EINVAL;
@@ -1492,16 +890,15 @@ void registerGpuControls()
   const char *names[]={"sm8750_gpu_max_mhz","sm8750_gpu_max_available_mhz","sm8750_gpu_irq","sm8750_gpu_irq_active",
       "sm8750_gpu_irq_attached","sm8750_gpu_irq_off","sm8750_gpu_irq_polled","sm8750_gpu_irq_count",
       "sm8750_gpu_fence_irqs","sm8750_gpu_fence_signals","sm8750_gpu_irq_attach_result",
-      "sm8750_gpu_fence_irq_wakes","sm8750_gpu_fence_late_wakes","sm8750_gpu_diagnostics"};
+      "sm8750_gpu_fence_late_wakes"};
   const char *descriptions[]={"GPU user ceiling MHz (0: none)","GPU highest available MHz (the table top, or the fastest level without ACD when ACD is off)",
       "GPU fence interrupts requested (0/1)","GPU fence interrupts active (0: polling fallback)",
       "GPU SPI attached", "GPU storm guard off", "GPU polling selected", "GIC GPU SPI dispatches",
       "GPU cache flush timestamp interrupts", "Fence interrupt signals to waiters", "Boot GPU SPI attach IOReturn",
-      "Successful fence waits after an interrupt wake", "Fence completions after polling deadlines",
-      "GPU address-space and per-client log lines (0/1; sm8750-gpu-diagnostics at boot)"};
-  for(unsigned i=0;i<=kGpuControlDiagnostics;++i) {
+      "Fence completions after polling deadlines"};
+  for(unsigned i=0;i<sizeof names/sizeof names[0];++i) {
     auto &o=gGpuControls[i];
-    const bool quad=i>=4 && i!=kGpuControlDiagnostics,writable=i==0 || i==2 || i==kGpuControlDiagnostics;
+    const bool quad=i>=4,writable=i==0 || i==2;
     o.oid_parent=&sysctl__machdep_children;o.oid_number=OID_AUTO;
     o.oid_kind=int((quad?CTLTYPE_QUAD:CTLTYPE_INT)|CTLFLAG_LOCKED|CTLFLAG_OID2|(writable?CTLFLAG_RW:CTLFLAG_RD));
     o.oid_name=names[i];o.oid_handler=gpuControl;o.oid_arg2=int(i);o.oid_fmt=quad?"QU":"I";
@@ -1561,7 +958,9 @@ void suspendGpu()
     return;
   }
   if (gDpu) gDpu->release();
-  gDpu = IOService::copyMatchingService(IOService::serviceMatching("Sm8750Dpu"));
+  OSDictionary *matching = IOService::serviceMatching("Sm8750Dpu");
+  gDpu = matching ? IOService::copyMatchingService(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
   A830SuspendReport r{};
   // sm8750-gpu-suspend-fail-test=N (a test hook, default 0): suspend N counts as a failed entry without touching the GPU.
   const bool failTest = gSuspendConfig.failTest && n == gSuspendConfig.failTest;
@@ -1620,7 +1019,7 @@ void votesDown()
   if (result == kIOReturnSuccess)
     sm8750_a830_note("gpu suspend: votes down in %u us (scanout %s%s): DDR %u -> %u MB/s%s, CX %#x -> %#x, MX %#x -> %#x%s", r.votesUs,
                     scanoutName(scanout), waited ? " after waiting for the panel" : "", r.ddrBefore / 1000, r.ddrAfter / 1000,
-                    r.ddrAfter ? " (the display's floor)" : " (keepalive minimum)", r.cxBefore, r.cxAfter, r.mxBefore, r.mxAfter,
+                    r.ddrAfter ? " (the display's)" : " (keepalive minimum)", r.cxBefore, r.cxAfter, r.mxBefore, r.mxAfter,
                     r.cxAfter ? "" : " (the rails' votes gone)");
   else
     sm8750_a830_note("gpu suspend: votes NOT lowered (rpmh %d, %#x): put back as they were; the GPU stays down", r.rpmh, unsigned(result));
@@ -1747,7 +1146,7 @@ void suspendConfigure(unsigned level)
   A830SuspendConfig &c = gSuspendConfig;
   c = A830SuspendConfig{};
   c.enabled = level >= 2 && bootArg("sm8750-gpu-suspend", 0) == 1;
-  // Default 0 when scanout is verified stopped (A830SuspendRailVlvl still enforces NOM_L1 0x140 while scanout runs/unknown).
+  // 0 once the scanout is known stopped (A830SuspendRailVlvl).
   c.railVlvl = bootArg("sm8750-gpu-suspend-rails", 0);
   c.eagerWake = bootArg("sm8750-gpu-suspend-wake", 1) != 0;
   const uint32_t bound = bootArg("sm8750-gpu-suspend-wake-ms", 100);
@@ -1763,15 +1162,14 @@ void suspendJoin()
 {
   if (!gSuspendConfig.enabled || !gService || gJoined) return;
   while (!__atomic_load_n(&gStartDone, __ATOMIC_ACQUIRE)) IOSleep(10);   // start() always ends with it set
-  gSuspendConfig.ddrFloorLevel = gDisplayFloorLevel;
   gPmCall = thread_call_allocate_with_options(pmWork, nullptr, THREAD_CALL_PRIORITY_KERNEL_HIGH, 0);
   gJoined = true;
   const IOReturn r = sm8750power::join(gService);
   sm8750_a830_note("gpu suspend: sm8750-gpu-suspend=1: %s the power tree (%#x): kOff waits for the GPU to be quiet, then the full slumber; "
-                  "PreSleep: DDR to the keepalive minimum (the display's floor, level %u, while it scans), CX/MX to %#x%s; PostResume "
+                  "PreSleep: DDR to the keepalive minimum (the display's need while it scans), CX/MX to %#x%s; PostResume "
                   "puts them back; kOn %s (bound %u ms)", r == kIOReturnSuccess ? "joined" : "COULD NOT JOIN", unsigned(r),
-                  gSuspendConfig.ddrFloorLevel, gSuspendConfig.railVlvl,
-                  gSuspendConfig.railVlvl ? " (at least NOM_L1 while the panel scans)" : " (the votes gone; NOM_L1 while the panel scans)",
+                  gSuspendConfig.railVlvl,
+                  gSuspendConfig.railVlvl ? " (at least the panel's while it scans)" : " (the votes gone; the panel's while it scans)",
                   gSuspendConfig.eagerWake ? "wakes the GPU" : "opens the gate (the first submission wakes it)", gSuspendConfig.wakeBoundMs);
   if (r != kIOReturnSuccess) gJoined = false;
   suspendPublish();
@@ -1790,9 +1188,7 @@ void run(void *, wait_result_t)
     sm8750_a830_note("sm8750-gpu-delay=%u: waiting %u s before the %s", delay, delay, gLevel == 1 ? "survey" : "bring-up");
     IOSleep(delay * 1000);
   }
-  // The LLCC island first (read only at any GPU boot; sm8750-llcc-island=1 programs it at sm8750-gpu=2), after the delay like
-  // everything of the GPU's, so a fault there does not stop the boot before its root.
-  islandStart(gService, gLevel);
+  islandStart();
   const uint32_t defaultMask = gLevel == 1 ? uint32_t(Sm8750GpuSurveyDefault) : 0u;
   const uint32_t mask = bootArg("sm8750-gpu-survey", defaultMask);
   if (gLevel == 1) {
@@ -1831,7 +1227,7 @@ void run(void *, wait_result_t)
       runPhase(RunWait);
       IOSleep(60000);
       runPhase(RunRoutes);
-      // By now the GPU may sleep (sm8750-gpu-idle=2's slumber, a system suspend's full slumber): read only while it is up, holding it
+      // By now the GPU may sleep (its idle slumber, a system suspend's): read only while it is up, holding it
       // so (a slumber entry waits for the reader).
       A830PowerState *power = adreno830_power_state();
       if (!power || power->accessBegin(false)) {
@@ -1843,34 +1239,6 @@ void run(void *, wait_result_t)
     }
   }
   runPhase(RunDone);
-}
-}  // namespace
-
-// The display's fence rule without a link dependency either way (the KC resolves a native kext's imports only from the natives linked
-// before it, and NativeGopDisplay comes first): NativeGopDisplay finds this registered service by class (serviceMatching("Sm8750Gpu"))
-// and calls callPlatformFunction("native-adreno-fences", false, uint32_t *submitted, uint32_t *retired), which answers with
-// native_adreno_fences() (NativeAdrenoPublish.cpp): kIOReturnSuccess with both, kIOReturnNotReady before S9 or after a device loss.
-// Lock-free, any thread context.
-extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
-
-namespace {
-int sysctlGpuDeadlineBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
-{
-  int value = int(adreno830_dcvs_deadline_boost_enabled());
-  const int err = sysctl_handle_int(oidp, &value, 0, req);
-  if (err || !req->newptr) return err;
-  if (value != 0 && value != 1) return EINVAL;
-  adreno830_dcvs_set_deadline_boost(uint32_t(value));
-  return 0;
-}
-void registerGpuDeadlineBoost()
-{
-  static struct sysctl_oid oid;
-  oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
-  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  oid.oid_name = "sm8750_gpu_deadline_boost"; oid.oid_handler = sysctlGpuDeadlineBoost; oid.oid_fmt = "I";
-  oid.oid_descr = "Display fence deadline GPU clock and bus boost (0/1)";
-  oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
 }
 }  // namespace
 
@@ -1891,36 +1259,18 @@ OSDefineMetaClassAndStructors(Sm8750Gpu, IOService)
 IOService *Sm8750Gpu::probe(IOService *provider, SInt32 *score)
 {
   gLevel = bootArg("sm8750-gpu", 0);
-  NativeAdrenoMemory::setUnmappedUser(bootArg("sm8750-gpu-user-vm", 0) == 1);
-  // GPU-PAGED P1: the VM's mode and its limits, before the bring-up thread reaches S3
-  __atomic_store_n(&native_adreno_gpu_mem_paged, gpuMemPagedArg() ? 1u : 0u, __ATOMIC_RELEASE);
-  const uint32_t capMib = bootArg("sm8750-gpu-mem-cap-mib", 0);
-  __atomic_store_n(&native_adreno_gpu_mem_cap_mib,
-                   capMib ? capMib : sm8750_a830_paged_cap_default(max_mem), __ATOMIC_RELEASE);
-  __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("sm8750-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
-  __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("sm8750-gpu-pt-audit", 0), __ATOMIC_RELEASE);
-  {  // GPU-PAGED P1b: the parallel wiring of large user BOs
-    uint32_t workers = bootArg("sm8750-gpu-wire-workers", 0);
-    if (workers > NativeAdrenoWireMaxWorkers) workers = NativeAdrenoWireMaxWorkers;
-    __atomic_store_n(&native_adreno_wire_workers, workers, __ATOMIC_RELEASE);
-    uint32_t priority = bootArg("sm8750-gpu-wire-priority", NativeAdrenoWirePriorityDefault);
-    if (priority > NativeAdrenoWirePriorityKernel) priority = NativeAdrenoWirePriorityKernel;
-    __atomic_store_n(&native_adreno_wire_priority, priority, __ATOMIC_RELEASE);
-  }
   if (!gLevel || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
 // The panel's display power (NativeGopDisplay's sm8750-display-power, followed through its messages: package/include/Sm8750DisplayFollow.h),
-// 2026-11-12: the mailbox server's display-off wait (board/Sm8750GpuIdle.h) and the DCVS screen rule's word (pagani_screen_state: read
-// only with sm8750-screenoff bit 1, so nothing else changes without it). The callback runs in NativeGopDisplay's gated power change:
-// it records, and at most wakes the mailbox server.
+// for the DCVS screen rule's word (pagani_screen_state: read only with sm8750-screenoff bit 1). The callback runs in NativeGopDisplay's
+// gated power change.
 namespace {
 sm8750display::Follow gDisplayFollow;
 void displayChanged(void *, int state)
 {
   const bool off = state == sm8750display::kOff;
-  native_adreno_mailbox_display(off);
   const uint32_t before = __atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE);
   __atomic_store_n(&pagani_screen_state, sm8750gpu::screenWord(before, off), __ATOMIC_RELEASE);
 }
@@ -1946,9 +1296,6 @@ IOReturn Sm8750Gpu::setProperties(OSObject *properties)
 
 bool Sm8750Gpu::start(IOService *provider)
 {
-  uint32_t diagnostics = 0;
-  PE_parse_boot_argn("sm8750-gpu-diagnostics", &diagnostics, sizeof diagnostics);
-  erhai_gpu_diagnostics = diagnostics != 0;
   if (!IOService::start(provider)) return false;
   static bool started;
   if (started) return true;
@@ -1962,21 +1309,13 @@ bool Sm8750Gpu::start(IOService *provider)
   gTraceSync = gLevel >= 2 && traceArg == 3;   // the driver gets 1 (Sm8750GpuBoard.cpp)
   gLoggerPollMs = bootArg("sm8750-gpu-logger-ms", 0);
   if (gLoggerPollMs > 1000) gLoggerPollMs = 1000;
-  const bool mailboxPoll = bootArg("sm8750-gpu-mailbox-poll", 0) == 1;
-  const uint32_t mailboxDarkMs = sm8750gpu::clampDarkMs(bootArg("sm8750-gpu-mailbox-dark-ms", sm8750gpu::kMailboxDarkMsDefault));
-  native_adreno_mailbox_pace(mailboxPoll, mailboxDarkMs);
   nanoseconds_to_absolutetime(10ull * 1000000000ull, &gRowEvery);
   setProperty("sm8750-gpu", gLevel, 32);
   gService = this;
-  registerGpuRefusals();
+  registerGpuMemory();
   registerGpuBoost();
+  registerBandwidth();
   registerGpuBusy();
-  // GPU-PAGED P0b: the pool bypass switch, off unless sm8750-gpu-pool-bypass=1 (machdep.sm8750_gpu_pool_bypass switches it at run time)
-  __atomic_store_n(&native_adreno_pool_bypass, bootArg("sm8750-gpu-pool-bypass", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
-  registerGpuPaged();
-  registerGpuPt();   // GPU-PAGED P1
-  configureGpuTier();
-  registerGpuTier();
   gBoostArg = bootArg("sm8750-gpu-boost", 0) == 1 ? 1u : 0u;
   __atomic_store_n(&gBoostEnabled, gBoostArg, __ATOMIC_RELEASE);
   // sm8750_a830_note: start() runs before the line ring exists (gpu-boost342a lost these two through gpuLine).
@@ -1985,13 +1324,10 @@ bool Sm8750Gpu::start(IOService *provider)
   registerGpuRecovery();
   if (bootArg("sm8750-gpu-fault-test", 0) == 1) {
     registerGpuFaultTest();
-    registerGpuFaultHold();
-    sm8750_a830_note("fault test: sm8750-gpu-fault-test=1: machdep.sm8750_gpu_fault_test (root, test only) reports a hang to the recovery; "
-                    "machdep.sm8750_gpu_fault_hold (root, a pid) stops the CP in that process's next job");
+    sm8750_a830_note("fault test: machdep.sm8750_gpu_fault_test (root, test only) reports a hang to the recovery");
   }
   gCeilingLock = IOLockAlloc();
   registerGpuControls();
-  registerGpuDeadlineBoost();
   setProperty("sm8750-gpu-ceiling-clients", sm8750gpu::kCeilingClients, 32);   // docs/policy.md §5.3: one slot per caller
   suspendConfigure(gLevel);
   if (gSuspendConfig.enabled) {
@@ -2000,21 +1336,6 @@ bool Sm8750Gpu::start(IOService *provider)
     setProperty("IOPlatformWakeAction", kActionPriority, 32);
   }
   // The async line ring is not allocated yet: use the direct startup IOLog channel.
-  sm8750_a830_note("gpu bo backing: user fallback=%s; kernel objects=mapped; pool=unchanged; gpuoom-vm1",
-          NativeAdrenoMemory::unmappedUser() ? "unmapped-vm" : "mapped-control");
-  sm8750_a830_note("pool bypass: sm8750-gpu-pool-bypass=%u at start (GPU-PAGED P0b; machdep.sm8750_gpu_pool_bypass switches it, "
-          "machdep.sm8750_gpu_paged has the per-path figures)", unsigned(__atomic_load_n(&native_adreno_pool_bypass, __ATOMIC_ACQUIRE)));
-  sm8750_a830_note("gpu mem: sm8750-gpu-mem=%s (GPU-PAGED P1): %s; cap %u MiB, render-server reserve %u MiB, audit every %u s "
-          "(machdep.sm8750_gpu_pt, machdep.sm8750_gpu_pt_audit)",
-          __atomic_load_n(&native_adreno_gpu_mem_paged, __ATOMIC_ACQUIRE) ? "paged" : "pool",
-          __atomic_load_n(&native_adreno_gpu_mem_paged, __ATOMIC_ACQUIRE) ?
-            "no BO pool, page tables on demand, one record per mapping" : "the BO pool and the preallocated tables as before",
-          unsigned(native_adreno_gpu_mem_cap_mib ? native_adreno_gpu_mem_cap_mib : uint32_t(NativeAdrenoVmPagedCapDefault >> 20)),
-          unsigned(native_adreno_gpu_mem_reserve_mib ? native_adreno_gpu_mem_reserve_mib : uint32_t(NativeAdrenoVmPagedReserveDefault >> 20)),
-          unsigned(native_adreno_gpu_pt_audit_s));
-  sm8750_a830_note("wire workers: sm8750-gpu-wire-workers=%u (GPU-PAGED P1b): user BOs of >= 1 MiB %s (machdep.sm8750_gpu_wire_workers, "
-          "machdep.sm8750_gpu_wire)", unsigned(__atomic_load_n(&native_adreno_wire_workers, __ATOMIC_ACQUIRE)),
-          __atomic_load_n(&native_adreno_wire_workers, __ATOMIC_ACQUIRE) ? "are wired as parts at the same time" : "are wired whole, as before");
   sm8750_a830_note("start: sm8750-gpu=%u (A830 chip %#x, k27 native kext, polled)", gLevel, 0x44050001u);
   if (gTraceSync) {
     gRing.stamp = static_cast<uint64_t *>(IOMallocZero(size_t(RingLines) * sizeof(uint64_t)));
@@ -2043,16 +1364,9 @@ bool Sm8750Gpu::start(IOService *provider)
                     gTraceSync ? "; sm8750-gpu-trace=3: each trace line printed before its access by the thread making it" : "");
   }
   const bool following = gDisplayFollow.start(displayChanged, nullptr);
-  sm8750_a830_note("display power: %s; display off: the mailbox looked at every %u ms (sm8750-gpu-mailbox-dark-ms, 0: as lit)",
-                  following ? "following NativeGopDisplay's messages" : "NOT followed (no notification)", mailboxPoll ? 0u : mailboxDarkMs);
-  if (mailboxPoll) {
-    sm8750_a830_note("mailbox: polled as before (sm8750-gpu-mailbox-poll=1: 1 ms for a second after a request, else 16 ms)");
-  } else {
-    sm8750_a830_note("mailbox: a look every %u ms while its doorbell rings for the requests, else polled as before",
-                     sm8750gpu::kTrustedMs);
-  }
-  // For the display's fence lookup, the thermal and power-profile ceilings and the LLCC island query (callPlatformFunction below).
-  // At sm8750-gpu=1 too since 2026-11-11 (the island query): the fences answer NotReady and a ceiling waits for a DCVS that never starts.
+  sm8750_a830_note("display power: %s", following ? "following NativeGopDisplay's messages" : "NOT followed (no notification)");
+  // For the display's frames, the thermal and power-profile ceilings and the LLCC island query (callPlatformFunction below).
+  // At sm8750-gpu=1 too since 2026-11-11 (the island query): the frames answer NotReady and a ceiling waits for a DCVS that never starts.
   registerService();
   __atomic_store_n(&gStartDone, 1u, __ATOMIC_RELEASE);
   return true;
@@ -2073,58 +1387,27 @@ IOReturn Sm8750Gpu::setPowerState(unsigned long state, IOService *)
   return sm8750power::kAckNow;
 }
 
+extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
+{
+  GpuDevice *device = GpuPublished();
+  if (!device) return kIOReturnNotReady;
+  GpuRun run{};
+  IOReturn status = kIOReturnSuccess;
+  for (const void *surface : frame->surfaces)
+    if (surface && status == kIOReturnSuccess) status = device->waitSurface(surface, frame->deadline, &run);
+  frame->fence = run.seq;
+  frame->done = run.done;
+  if (status == kIOReturnSuccess && frame->wanted && run.done)
+    adreno830_dcvs_frame(a830AbsToNs(run.since), a830AbsToNs(run.done), a830AbsToNs(frame->wanted), a830AbsToNs(frame->period));
+  return status == kIOReturnAborted ? kIOReturnNotResponding : status;
+}
+
 IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                          void *param4)
 {
-  if (functionName && functionName->isEqualTo("native-adreno-display-hold")) {
-    const uintptr_t op = reinterpret_cast<uintptr_t>(param1);
-    if (op == 0) {
-      auto *snap = static_cast<DisplayHoldSnapshot *>(param2);
-      if (!snap) return kIOReturnBadArgument;
-      return native_adreno_display_hold_snapshot(snap) ? kIOReturnSuccess : kIOReturnNotReady;
-    }
-    if (op == 1) {
-      auto *res = static_cast<DisplayHoldWaitResult *>(param4);
-      return native_adreno_display_hold_wait(uint64_t(uintptr_t(param2)), uint32_t(uintptr_t(param3)), res);
-    }
-    return kIOReturnBadArgument;
-  }
-  if (functionName && functionName->isEqualTo("native-adreno-fences")) {
-    if (!param1 || !param2) return kIOReturnBadArgument;
-    return native_adreno_fences(static_cast<uint32_t *>(param1), static_cast<uint32_t *>(param2)) ? kIOReturnSuccess : kIOReturnNotReady;
-  }
-  // Display fence timeout escalation: NativeGopDisplay reports Verdict::Unfinished on a swap after fGpuFenceWaitMs;
-  // route an unretired fence into the GPU fault/recovery path alongside hardware hang detection.
-  if (functionName && functionName->isEqualTo("sm8750-gpu-fence-timeout")) {
-    const uint32_t fence = uint32_t(uintptr_t(param1));
-    const uint32_t waitMs = uint32_t(uintptr_t(param2));
-    uint32_t submitted = 0, retired = 0;
-    if (native_adreno_fences(&submitted, &retired) && static_cast<int32_t>(retired - fence) < 0) {
-      gpuLine("display fence timeout: fence %u of %u submitted (retired %u) after %u ms",
-              fence, submitted, retired, waitMs);
-      adreno830_recovery_report(A830FaultWatchdog, (uint64_t(waitMs) << 32) | fence);
-    }
-    return kIOReturnSuccess;
-  }
-  // The display's wait for a GPU fence (adreno830_fence_wait): param1 = the fence, param2 = a mach absolute deadline (0 none),
-  // param3 = IOReturn * for Success, NotResponding (lost), Timeout or NotReady. Blocks; thread context.
-  if (functionName && functionName->isEqualTo("sm8750-gpu-fence-wait")) {
-    if (!param3) return kIOReturnBadArgument;
-    *static_cast<IOReturn *>(param3) = adreno830_fence_wait(uint32_t(uintptr_t(param1)), uint64_t(uintptr_t(param2)));
-    return kIOReturnSuccess;
-  }
-  // Display fence deadline boost (Linux msm dma_fence_set_deadline -> msm_devfreq_boost): param1 = GPU fence seqno,
-  // param2 = target deadline in mach absolute time. Non-blocking; callable from the display workloop or copy thread.
-  if (functionName && functionName->isEqualTo("sm8750-gpu-fence-deadline")) {
-    const uint32_t fence = uint32_t(uintptr_t(param1));
-    const uint64_t deadlineAbs = uint64_t(uintptr_t(param2));
-    if (!fence) return kIOReturnSuccess;
-    if (!deadlineAbs) return kIOReturnBadArgument;
-    if (!adreno830_dcvs_deadline_boost_enabled()) return kIOReturnSuccess;
-    uint64_t deadlineNs = 0;
-    absolutetime_to_nanoseconds(deadlineAbs, &deadlineNs);
-    adreno830_dcvs_fence_deadline(fence, deadlineNs);
-    return kIOReturnSuccess;
+  // The readers of the GPU's frames (GpuFrame.h). The display is linked before this kext, so it finds the service by class and calls here.
+  if (functionName && functionName->isEqualTo(kGpuFrameFunction)) {
+    return param1 ? sm8750_gpu_frame_wait(static_cast<GpuFrame *>(param1)) : kIOReturnBadArgument;
   }
   // Sm8750Thermal's passive trip (docs/drivers/thermal.md §10.5) and the power profile (Sm8750Policy, docs/policy.md §5.3): a reversible
   // DCVS ceiling, param1 = kHz (0 clears), param2 = the caller's slot (null: 0, thermal; 1 the power profile; 2..3 free). The lowest
@@ -2137,11 +1420,9 @@ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool wait
   // sm8750-gpu-boost=1 (machdep.sm8750_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.
   if (functionName && functionName->isEqualTo("sm8750-gpu-boost"))
     return gpuBoost(uintptr_t(param1), uintptr_t(param2), uintptr_t(param4));
-  // The LLCC island (Sm8750PowerContract.h sm8750power::llccIslandReady): param1 = bool *, the two words read again. Any thread.
   if (functionName && functionName->isEqualTo("sm8750-llcc-island-ready")) {
     if (!param1) return kIOReturnBadArgument;
-    if (!__atomic_load_n(&gLlccArmed, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
-    *static_cast<bool *>(param1) = sm8750_a830_llcc_island_ready();
+    *static_cast<bool *>(param1) = islandReady();
     return kIOReturnSuccess;
   }
   // The system suspend's host votes (sm8750-gpu-suspend=1): IOCPUSleepKernel's PreSleep and PostResume platform actions.
@@ -2166,9 +1447,6 @@ class AGXAccelerator : public IOAccelerator {
 public:
   bool start(IOService *provider) override;
   IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
-  OSObject *copyProperty(const OSSymbol *key) const override;
-  OSObject *copyProperty(const OSString *key) const override;
-  OSObject *copyProperty(const char *key) const override;
 };
 
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
@@ -2176,44 +1454,12 @@ OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 bool AGXAccelerator::start(IOService *provider)
 {
   if (!IOAccelerator::start(provider)) return false;
-  // The processes an XNU sandbox-grant patch would let open the user client (inert without one; NativeAdrenoPublish.h, macOS list).
   registerService();
-  sm8750_a830_note("Metal accelerator AGXAccelerator on %s (MetalPluginName NativeAdrenoMetal)", provider->getName());
+  sm8750_a830_note("Metal accelerator AGXAccelerator on %s (MetalPluginName TurnipMetal)", provider->getName());
   return true;
 }
 
 IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler)
 {
-  return native_adreno_new_user_client(this, owningTask, securityID, type, properties, handler);
-}
-
-static OSObject *notePropertyRead(const char *key, OSObject *value)
-{
-  native_adreno_note_property_read(key);
-  static unsigned logged;
-  if (key && (!strcmp(key, "MetalPluginName") || !strcmp(key, "MetalPluginClassName") ||
-              !strcmp(key, "SafeEjectRequested") || !strcmp(key, "Removable")) &&
-      __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 160) {
-    char name[32] = {};
-    proc_selfname(name, sizeof name);
-    const OSString *string = OSDynamicCast(OSString, value);
-    const char *description = string ? string->getCStringNoCopy() : (value ? "present" : "absent");
-    sm8750_a830_note("%s reads %s = %s (pid %d)", name, key, description, proc_selfpid());
-  }
-  return value;
-}
-
-OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
-{
-  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr, IORegistryEntry::copyProperty(key));
-}
-
-OSObject *AGXAccelerator::copyProperty(const OSString *key) const
-{
-  return notePropertyRead(key ? key->getCStringNoCopy() : nullptr, IORegistryEntry::copyProperty(key));
-}
-
-OSObject *AGXAccelerator::copyProperty(const char *key) const
-{
-  return notePropertyRead(key, IORegistryEntry::copyProperty(key));
+  return GpuNewUserClient(this, owningTask, securityID, type, properties, handler);
 }

@@ -209,6 +209,9 @@ struct WifiAwdlBridge {
   bool vdevDeletePending = false;
   bool vdevDeleteStuck = false;  // Latched until resetRadioPass() if firmware never confirmed VDEV_DELETE
   uint8_t rxFilterMask = 0;  // Bit r = 1 while radio r has HTT MD/MO AWDL RX selection active
+  // An AWDL action frame of another station came since the bring-up. Those need no selection (WMI_MGMT_RX) and precede
+  // any data a peer sends; the selection also takes en0's unicast frames past the reorder unit, so it waits for one.
+  bool peerHeard = false;
   bool startRespSeen = false;
   uint32_t startRespStatus = 0;
   bool stopEvtSeen = false;
@@ -275,6 +278,7 @@ struct WifiAwdlBridge {
     vdevDeletePending = false;
     vdevDeleteStuck = false;
     rxFilterMask = 0;
+    peerHeard = false;
     startRespSeen = false;
     stopEvtSeen = false;
     deleteRespSeen = false;
@@ -290,6 +294,7 @@ struct WifiAwdlBridge {
     reoqDma = {};
     reoqSlotIdx = 0;
     for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) mgmtSlots[i] = AwdlMgmtSlot{};
+    dropQueued();
     peers.reset();
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
@@ -424,43 +429,16 @@ struct WifiAwdlBridge {
   // ---- Ladder-side queries & event hooks ----
   bool rxActive() const { return state == AwdlState::Running && vdevUp; }
   bool rxFilterDirty() const { return rxFilterMask != 0u; }
-  bool hasFreeActionSlot() const
+  // Off is left for a bring-up, now or after the back-off.
+  bool bringupDue() const
   {
-    for (uint32_t i = 0; i < kAwdlActionSlotCount; ++i)
-      if (!mgmtSlots[i].busy && mgmtSlots[i].dma.va) return true;
-    return false;
+    return radioReady && dmaReady && desiredEnabled && !shuttingDown && !vdevDeleteStuck &&
+           bringupFailures < kAwdlMaxBringupFailures;
   }
-  bool hasFreeDataSlot() const
-  {
-    for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i)
-      if (!mgmtSlots[i].busy && mgmtSlots[i].dma.va) return true;
-    return false;
-  }
-  bool hasRetryWaitSlot() const
-  {
-    for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i)
-      if (mgmtSlots[i].busy && mgmtSlots[i].retryWait) return true;
-    return false;
-  }
-  bool hasDueRetrySlot(uint64_t nowMs) const
-  {
-    for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i)
-      if (mgmtSlots[i].busy && mgmtSlots[i].retryWait && nowMs >= mgmtSlots[i].retryAtMs) return true;
-    return false;
-  }
-  bool hasReadyTx() const
-  {
-    if (state != AwdlState::Running) return false;
-    if (actionCount > 0 && hasFreeActionSlot()) return true;
-    if (desiredSyncEnabled && mifTemplateLen >= 40 && nextMifTxMs == 0 && hasFreeActionSlot()) return true;
-    if (hasDueRetrySlot(lastStepMs)) return true;
-    if (dataCount > 0 && hasFreeDataSlot()) return true;
-    return false;
-  }
+  // The queues say nothing here: only a running vdev empties them, and step() drops them when none is coming.
   bool needsFastWake() const
   {
-    return state != AwdlState::Off || desiredEnabled || rxFilterMask != 0u || actionCount > 0 || dataCount > 0 ||
-           peerCmdCount > 0 || mgmtInFlight > 0 || dataWmiInFlight > 0 || hasRetryWaitSlot();
+    return state != AwdlState::Off || bringupDue() || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
   }
 
   AwdlRxFilter rxFilter() const
@@ -643,6 +621,7 @@ struct WifiAwdlBridge {
         if (awdlParseActionFrame(rx.frame, rx.bytes, av)) {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
+          peerHeard = true;
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
             meta.freq_mhz = rx.freq;
@@ -700,6 +679,7 @@ struct WifiAwdlBridge {
   void step(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs, const HttRx *htt)
   {
     lastStepMs = nowMs;
+    if (state == AwdlState::Off && !bringupDue()) dropQueued();   // awdl0 may be up, and send, with AWDL off
     if (!radioReady || !dmaReady || !io.sendWmi) return;
 
     // 1. Drain any new HTT peer map/unmap events into our deterministic peer table.
@@ -739,8 +719,7 @@ struct WifiAwdlBridge {
     case AwdlState::Off: {
       // Retry restoring FP-only HTT RX filters per radio if teardown could not send both commands.
       if (rxFilterMask != 0u) syncRxFilter(io, false);
-      if (!desiredEnabled || shuttingDown || vdevDeleteStuck) return;
-      if (bringupFailures >= kAwdlMaxBringupFailures || nowMs < bringupBackoffUntilMs) return;
+      if (!bringupDue() || nowMs < bringupBackoffUntilMs) return;
       uint8_t macOr = 0;
       for (unsigned i = 0; i < 6; ++i) macOr |= desiredSelfMac[i];
       if (!macOr) return;
@@ -876,7 +855,6 @@ struct WifiAwdlBridge {
       refreshPeerCount();
       nextSyncTxMs = nowMs;
       nextMifTxMs = nowMs;
-      syncRxFilter(io, true);
       enterState(AwdlState::Running, nowMs);
       if (io.onChannelChanged) io.onChannelChanged(io.ctx, activeFreq, activeChannel, activeBwMhz);
       break;
@@ -887,7 +865,7 @@ struct WifiAwdlBridge {
         enterState(AwdlState::TeardownPeers, nowMs);
         return;
       }
-      if (rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
+      if (peerHeard && rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
       if (configDirty) {
         configDirty = false;
         const bool macOrBssChanged = !macEquals(activeSelfMac, desiredSelfMac) || !macEquals(activeBssid, desiredBssid);
@@ -1081,6 +1059,13 @@ struct WifiAwdlBridge {
     return nowMs >= stateEnteredMs + limit;
   }
 
+  void dropQueued()
+  {
+    stats.tx_action_err += actionCount;
+    stats.tx_data_drop += dataCount;
+    actionCount = dataCount = peerCmdCount = 0;
+  }
+
   void failBringup(AwdlState teardownState, uint64_t nowMs)
   {
     ++bringupFailures;
@@ -1162,6 +1147,7 @@ struct WifiAwdlBridge {
     activeFreq = 0;
     activeChannel = 0;
     vdevUp = false;
+    peerHeard = false;
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;

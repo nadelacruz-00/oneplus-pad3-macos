@@ -2,6 +2,7 @@
 #pragma once
 #include "BatteryWire.h"
 #include "ChargeContract.h"
+#include "ErhaiPowerBoard.h"
 #include "PowerValues.h"
 namespace erhaipower {
 inline int64_t divRoundSigned(int64_t num, int64_t den) {
@@ -58,7 +59,8 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
         p.designMah >= 4000 && p.designMah <= 20000 && p.rawMah >= 0 &&
         p.rawMah <= p.fullMah + p.fullMah / 20 && p.voltageMv >= 2500 && p.voltageMv <= 5000;
     p.online = view.modelKnown ? view.online : v[PbmUsbOnline] != 0;
-    p.amperageMa = int(-int64_t(v[PbmCurrent]) / 1000);
+    // The gauge's voltage is one cell's and its capacity that of all cells, but the current passes through the cells in series.
+    p.amperageMa = int(-int64_t(v[PbmCurrent]) * kCell.series / 1000);
     p.full = p.online && (view.supervised ? view.full : v[PbmStatus] == 4 || p.percent >= 100);
     p.charging = p.online && !p.full && view.enabled && !view.limitHeld && (view.holding ||
         (-int64_t(v[PbmCurrent]) > 0 && (view.supervised || view.pump || v[PbmStatus] == 1)));

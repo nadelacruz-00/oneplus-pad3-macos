@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The Speaker and the Mic as IOAudio2Devices for coreaudiod's HAL (provenance: UPSTREAM). IOAudio2Family's class names are taken
-// in the kernel collection, so these classes link their metaclasses under the family's (reparent) for matching and conformance.
+// The Speaker, the Mic and the external display as IOAudio2Devices for coreaudiod's HAL (provenance: UPSTREAM). IOAudio2Family's
+// class names are taken in the kernel collection, so these classes link their metaclasses under the family's (reparent) for matching
+// and conformance.
 // The ABI, as 21H461's AudioServerDriverTransports_IOA2 and CoreAudio's HALS_IOA2UCDevice use it:
 //   registry   dictionary keys with spaces ("device UID", "input streams", ...); sample rates are Fixed64 (32.32) SInt64
 //   open       IOServiceOpen type 0, HAL hosts only (AudioDriverHost.h); IOConnectSetNotificationPort type 0 (IOAudio2Notification)
@@ -87,9 +88,10 @@ static uint32_t selectedTimingMode()
 enum : uint32_t {
     Rate = SM8750_AUDIO_RATE,
     OutputChannels = 2, InputChannels = erhai_frontend::inputChannels, StreamID = 1,
-    TransportBuiltIn = 0x626c746e,                        // 'bltn'
+    TransportBuiltIn = 0x626c746e, DisplayPort = 0x64707274,   // 'bltn', 'dprt': its transport and its terminal
     FormatLinearPCM = 0x6c70636d,                         // 'lpcm'
     FlagsS16 = 0x4 | 0x8,                                 // signed integer, packed (little endian)
+    FlagsS24High = 0x4 | 0x10,                            // signed integer, at the top of its 32 bits
     TerminalSpeaker = 0x73706b72, TerminalMicrophone = 0x6d696372,   // 'spkr', 'micr'
     StatusType = 0, StreamMemory = 0x10000000,
     ControlVolume = 1, ControlMute = 2, ControlDataSource = 3,
@@ -106,29 +108,29 @@ constexpr int64_t fixed64(uint32_t hz) { return int64_t(hz) << 32; }
 // Wired kernel memory a client maps: the engine status and the ring.
 const IOOptionBits Shared = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
 
-// One transport for both devices: a start or stop of either must pass both directions' state.
+// One transport for both built-in devices: a start or stop of either must pass both directions' state.
 const Sm8750PcmTransport *gTransport;
 IOLock *gTransportLock;
 bool gOutRunning, gInRunning;
-void transportSet(bool output, bool running) {
-    IOLockLock(gTransportLock);
-    if (output) gOutRunning = running; else gInRunning = running;
-    gTransport->running(gTransport->context, gOutRunning, gInRunning);
-    IOLockUnlock(gTransportLock);
-}
+struct Role {
+    const Sm8750PcmTransport *transport;
+    bool input, display;
+    const char *nub, *uid, *name, *maker;
+};
 }  // namespace
 
 class Sm8750AudioDevice : public IOService {
     OSDeclareDefaultStructors(Sm8750AudioDevice)
     typedef IOService super;
 public:
-    bool isInput;
-    const char *uid;
+    const Sm8750PcmTransport *transport;
+    bool isInput, isDisplay;
+    char uid[24], name[14], maker[8];
     IOBufferMemoryDescriptor *statusMemory, *ring;
     IOLock *lock;
     thread_t engine;
     bool running, stopping;
-    bool pacedOutput = false, starting = false, startCancel = false;
+    bool pacedOutput = false, starting = false, startCancel = false, gone = false;
     int startResult = 0;
     uint64_t startTime;
     uint64_t pacedDone = 0, pacedPeriods = 0, pacedSoundPeriods = 0;
@@ -141,13 +143,17 @@ public:
     uint32_t volumePercent = 100;
     bool masterMute = false;
 
-    bool initRole(bool input, const char *deviceUID);
+    bool initRole(const Role &role);
     void free() override;
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
     EngineStatus *status() { return static_cast<EngineStatus *>(statusMemory->getBytesNoCopy()); }
     uint32_t channels() const { return isInput ? InputChannels : OutputChannels; }
+    uint32_t bits() const { return isDisplay ? 24 : 16; }
+    uint32_t frameBytes() const { return channels() * (isDisplay ? 4 : 2); }
+    void transportRun(bool on);
     IOMemoryDescriptor *memory(uint32_t type);
     IOReturn startIO();
     IOReturn stopIO();
@@ -157,12 +163,12 @@ public:
     IOReturn apply(OSObject *properties, IORegistryEntry *client);
     static void outputReadyThunk(void *ctx, uint64_t hostTime) { static_cast<Sm8750AudioDevice *>(ctx)->outputReady(hostTime); }
     static void outputStoppedThunk(void *ctx, int failed) { static_cast<Sm8750AudioDevice *>(ctx)->outputStopped(failed); }
-    static uint32_t outputPullThunk(void *ctx, int16_t *stereo, uint32_t count, uint64_t hostTime) {
+    static uint32_t outputPullThunk(void *ctx, void *stereo, uint32_t count, uint64_t hostTime) {
         return static_cast<Sm8750AudioDevice *>(ctx)->pullOutput(stereo, count, hostTime);
     }
     void outputReady(uint64_t anchorHostTime);
     void outputStopped(int failed);
-    uint32_t pullOutput(int16_t *stereo, uint32_t count, uint64_t hostTime);
+    uint32_t pullOutput(void *stereo, uint32_t count, uint64_t hostTime);
     static void engineMain(void *, wait_result_t);
     void run();
 };
@@ -202,21 +208,21 @@ void setNumber(IORegistryEntry *e, const char *key, uint64_t value, unsigned bit
     if (OSNumber *n = OSNumber::withNumber(value, bits)) { e->setProperty(key, n); n->release(); }
 }
 void setBool(OSDictionary *d, const char *key, bool value) { d->setObject(key, value ? kOSBooleanTrue : kOSBooleanFalse); }
-OSDictionary *format(uint32_t channels) {
+OSDictionary *format(uint32_t channels, uint32_t bits, uint32_t frameBytes) {
     OSDictionary *f = OSDictionary::withCapacity(8);
     if (!f) return nullptr;
     setNumber(f, "sample rate", uint64_t(fixed64(Rate)), 64);
     setNumber(f, "format ID", FormatLinearPCM);
-    setNumber(f, "format flags", FlagsS16);
-    setNumber(f, "bytes per packet", 2 * channels);
+    setNumber(f, "format flags", bits == 16 ? FlagsS16 : FlagsS24High);
+    setNumber(f, "bytes per packet", frameBytes);
     setNumber(f, "frames per packet", 1);
-    setNumber(f, "bytes per frame", 2 * channels);
+    setNumber(f, "bytes per frame", frameBytes);
     setNumber(f, "channels per frame", channels);
-    setNumber(f, "bits per channel", 16);
+    setNumber(f, "bits per channel", bits);
     return f;
 }
-OSArray *streams(uint32_t id, uint32_t channels, uint32_t terminal) {
-    OSDictionary *stream = OSDictionary::withCapacity(8), *current = format(channels), *range = format(channels);
+OSArray *streams(uint32_t id, uint32_t channels, uint32_t bits, uint32_t frameBytes, uint32_t terminal) {
+    OSDictionary *stream = OSDictionary::withCapacity(8), *current = format(channels, bits, frameBytes), *range = format(channels, bits, frameBytes);
     OSArray *available = OSArray::withCapacity(1), *list = OSArray::withCapacity(1);
     if (stream && current && range && available && list) {
         setNumber(range, "min sample rate", uint64_t(fixed64(Rate)), 64);
@@ -281,14 +287,18 @@ OSDictionary *makeControl(uint32_t id, uint32_t baseClass, uint32_t cls, uint32_
 uint64_t absolute(uint64_t frames) { uint64_t t; nanoseconds_to_absolutetime(frames * 1000000000ULL / Rate, &t); return t; }
 }  // namespace
 
-bool Sm8750AudioDevice::initRole(bool input, const char *deviceUID) {
+bool Sm8750AudioDevice::initRole(const Role &role) {
     if (!super::init(nullptr)) return false;
-    isInput = input;
-    uid = deviceUID;
+    transport = role.transport;
+    isInput = role.input;
+    isDisplay = role.display;
+    strlcpy(uid, role.uid, sizeof uid);
+    strlcpy(name, role.name, sizeof name);
+    strlcpy(maker, role.maker, sizeof maker);
     lock = IOLockAlloc();
     statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, page_size, page_size);
     /* Both batching modes share this fixed ring and the same HAL contract. */
-    ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, SM8750_AUDIO_RING_FRAMES * 2 * channels(), page_size);
+    ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, SM8750_AUDIO_RING_FRAMES * frameBytes(), page_size);
     if (!lock || !statusMemory || !ring) return false;
     bzero(statusMemory->getBytesNoCopy(), page_size);
     bzero(ring->getBytesNoCopy(), ring->getLength());
@@ -302,17 +312,24 @@ void Sm8750AudioDevice::free() {
     super::free();
 }
 
+void Sm8750AudioDevice::transportRun(bool on) {
+    IOLockLock(gTransportLock);
+    if (!isDisplay) (isInput ? gInRunning : gOutRunning) = on;
+    transport->running(transport->context, isDisplay ? on : gOutRunning, !isDisplay && gInRunning);
+    IOLockUnlock(gTransportLock);
+}
+
 // On the device and on each user client: the HAL reads some keys through the service, some through the connection.
 void Sm8750AudioDevice::publish(IORegistryEntry *e) {
     e->setProperty("device UID", uid);
-    e->setProperty("device name", uid);
-    e->setProperty("device manufacturer", "OnePlus");
+    e->setProperty("device name", name);
+    e->setProperty("device manufacturer", maker);
     e->setProperty("model UID", uid);
-    setNumber(e, "transport type", TransportBuiltIn);
-    setNumber(e, "clock domain", 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
+    setNumber(e, "transport type", isDisplay ? DisplayPort : TransportBuiltIn);
+    setNumber(e, "clock domain", isDisplay ? 0 : 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
     const TimingProfile &tp = timingProfile(timingMode);
-    const uint32_t outLatency = tp.latency + (gTransport ? gTransport->output_latency : 0);
-    const uint32_t inLatency = tp.latency + (gTransport ? gTransport->input_latency : 0);
+    const uint32_t outLatency = tp.latency + transport->output_latency;
+    const uint32_t inLatency = tp.latency + transport->input_latency;
     setNumber(e, "output latency", outLatency);
     setNumber(e, "input latency", inLatency);
     setNumber(e, "output safety offset", tp.safetyOffset);
@@ -332,14 +349,16 @@ void Sm8750AudioDevice::publish(IORegistryEntry *e) {
     e->setProperty("can be content default", kOSBooleanTrue);
     e->setProperty("can be default", kOSBooleanTrue);
     const char *key = isInput ? "input streams" : "output streams";
-    if (OSArray *a = streams(StreamID, channels(), isInput ? TerminalMicrophone : TerminalSpeaker)) { e->setProperty(key, a); a->release(); }
+    const uint32_t terminal = isDisplay ? DisplayPort : isInput ? TerminalMicrophone : TerminalSpeaker;
+    if (OSArray *a = streams(StreamID, channels(), bits(), frameBytes(), terminal)) { e->setProperty(key, a); a->release(); }
+    e->setProperty("sm8750-audio-transport", transport->name);
+    e->setProperty("sm8750-audio-timing-contract", tp.contract);
+    e->setProperty("sm8750-audio-ring-contract", SM8750_AUDIO_RING_CONTRACT);
+    if (isDisplay) return;   // its volume is its own, as on a Mac
     if (OSArray *a = controls()) { e->setProperty("controls", a); a->release(); }
-    e->setProperty("sm8750-audio-transport", gTransport->name);
     e->setProperty("sm8750-audio-control-contract", "levl/vlme");
     e->setProperty("sm8750-audio-level-map-contract", isInput ? "range-array:raw0-100:db-fixed32.32:-36-0" : "range-array:raw0-100:db-fixed32.32:-60-0");
     e->setProperty("sm8750-audio-notification-contract", "counted-cval64:raw-integer");
-    e->setProperty("sm8750-audio-timing-contract", tp.contract);
-    e->setProperty("sm8750-audio-ring-contract", SM8750_AUDIO_RING_CONTRACT);
     setNumber(e, sm8750_audio_level_key(isInput), volumePercent);
     e->setProperty(sm8750_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse);
     if (isInput) {
@@ -366,17 +385,27 @@ OSArray *Sm8750AudioDevice::controls() const {
 
 bool Sm8750AudioDevice::start(IOService *provider) {
     if (!super::start(provider)) return false;
-    if (!isInput && gTransport && gTransport->bind_output) {
+    if (!isInput && transport->bind_output) {
         pacedOutput = true;
         wrapPeriodTicks = absolute(SM8750_AUDIO_ZERO_TIME_PERIOD);
         nanoseconds_to_absolutetime(250000ULL, &maxStepTicks);
         const Sm8750OutputSink sink = { this, outputReadyThunk, outputStoppedThunk, outputPullThunk };
-        gTransport->bind_output(gTransport->context, &sink);
+        transport->bind_output(transport->context, &sink);
     }
     publish(this);
     setProperty("IOUserClientClass", "Sm8750AudioUserClient");
     registerService();
     return true;
+}
+
+// The display's, when it went away.
+void Sm8750AudioDevice::stop(IOService *provider) {
+    IOLockLock(lock);
+    gone = true;
+    IOLockUnlock(lock);
+    stopIO();
+    transport->bind_output(transport->context, nullptr);
+    super::stop(provider);
 }
 
 // Refused before a user client exists, as IOAudio2Device::newUserClient refuses (AudioDriverHost.h).
@@ -405,9 +434,9 @@ IOReturn Sm8750AudioDevice::apply(OSObject *properties, IORegistryEntry *client)
         OSBoolean *mute = OSDynamicCast(OSBoolean, d->getObject(sm8750_audio_mute_key(isInput)));
         const int v = volume && volume->unsigned32BitValue() <= 100 ? int(volume->unsigned32BitValue()) : -1;
         const int m = mute ? (mute->isTrue() ? 1 : 0) : -1;
-        if (v >= 0 || m >= 0) {
-            auto control = isInput ? gTransport->input_control : gTransport->control;
-            if (control) control(gTransport->context, v, m);
+        if (!isDisplay && (v >= 0 || m >= 0)) {
+            auto control = isInput ? transport->input_control : transport->control;
+            if (control) control(transport->context, v, m);
             if (v >= 0) { volumePercent = uint32_t(v); setNumber(this, sm8750_audio_level_key(isInput), volumePercent); controlsChanged = true; }
             if (m >= 0) { masterMute = m != 0; setProperty(sm8750_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse); controlsChanged = true; }
         }
@@ -448,14 +477,14 @@ IOReturn Sm8750AudioDevice::startIO() {
             void *ev = starting ? static_cast<void *>(&starting) : static_cast<void *>(&stopping);
             IOLockSleep(lock, ev, THREAD_UNINT);
         }
-        if (running) { IOLockUnlock(lock); return kIOReturnSuccess; }
+        if (running || gone) { IOLockUnlock(lock); return running ? kIOReturnSuccess : kIOReturnNoDevice; }
         startCancel = false; startResult = 0; starting = true;
         timingMode = selectedTimingMode();
         const TimingProfile &tp = timingProfile(timingMode);
-        bzero(ring->getBytesNoCopy(), tp.ringFrames * 2u * channels());
+        bzero(ring->getBytesNoCopy(), tp.ringFrames * frameBytes());
         pacedDone = pacedPeriods = pacedSoundPeriods = 0;
         wrapHasSample = false; wrapMinOffset = 0;
-        transportSet(true, true);
+        transportRun(true);
         uint64_t deadline;
         clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
         while (startResult == 0 && !startCancel) {
@@ -469,7 +498,7 @@ IOReturn Sm8750AudioDevice::startIO() {
                   tp.ringFrames, tp.ioBufferFrames, tp.zeroTimePeriod, tp.safetyOffset, seed);
         } else {
             running = false;
-            transportSet(true, false);
+            transportRun(false);
             IOLog("Sm8750Audio: output paced StartIO failed result %d cancel %d\n", startResult, startCancel ? 1 : 0);
         }
         starting = false;
@@ -482,7 +511,7 @@ IOReturn Sm8750AudioDevice::startIO() {
         /* The HAL cached the ring, safety offset and latency before this selector; only the batching changes here. */
         timingMode = selectedTimingMode();
         const TimingProfile &tp = timingProfile(timingMode);
-        bzero(ring->getBytesNoCopy(), tp.ringFrames * 2u * channels());
+        bzero(ring->getBytesNoCopy(), tp.ringFrames * frameBytes());
         EngineStatus *s = status();
         startTime = mach_absolute_time();
         s->sampleTime = 0; s->hostTime = startTime; s->seed = ++seed; s->writeEnd = 0;
@@ -492,9 +521,9 @@ IOReturn Sm8750AudioDevice::startIO() {
         __asm__ volatile("dmb ish" ::: "memory");
         running = true;
         setProperty("is running", kOSBooleanTrue);
-        transportSet(!isInput, true);
+        transportRun(true);
         if (kernel_thread_start(engineMain, this, &engine) == KERN_SUCCESS) thread_deallocate(engine);
-        else {running = false; transportSet(!isInput, false);}
+        else {running = false; transportRun(false);}
     }
     IOLockUnlock(lock);
     return running ? kIOReturnSuccess : kIOReturnNoResources;
@@ -513,7 +542,7 @@ IOReturn Sm8750AudioDevice::stopIO() {
             setProperty("is running", kOSBooleanFalse);
             const uint64_t periodsSnap = pacedPeriods, soundSnap = pacedSoundPeriods, doneSnap = pacedDone;
             const uint64_t writeEndSnap = status()->writeEnd;
-            transportSet(true, false);
+            transportRun(false);
             IOLockUnlock(lock);
             IOLog("Sm8750Audio: HAL ring read: output paced periods %llu with sound %llu frames %llu write-end %llu\n",
                   (unsigned long long)periodsSnap, (unsigned long long)soundSnap,
@@ -527,15 +556,17 @@ IOReturn Sm8750AudioDevice::stopIO() {
         running = false; stopping = true;
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);   // the engine thread clears it as it leaves
         setProperty("is running", kOSBooleanFalse);
-        transportSet(!isInput, false);
+        transportRun(false);
     }
     IOLockUnlock(lock);
     return kIOReturnSuccess;
 }
 
+// Also of a running device whose stream was rebuilt: the HAL starts over at the new seed.
 void Sm8750AudioDevice::outputReady(uint64_t anchorHostTime) {
     IOLockLock(lock);
-    if (starting && !startCancel) {
+    if (running || (starting && !startCancel)) {
+        bzero(ring->getBytesNoCopy(), ring->getLength());
         startTime = anchorHostTime;
         anchorSample = 0;
         anchorHost = anchorHostTime;
@@ -562,7 +593,7 @@ void Sm8750AudioDevice::outputStopped(int) {
     IOLockUnlock(lock);
 }
 
-uint32_t Sm8750AudioDevice::pullOutput(int16_t *stereo, uint32_t count, uint64_t hostTime) {
+uint32_t Sm8750AudioDevice::pullOutput(void *stereo, uint32_t count, uint64_t hostTime) {
     IOLockLock(lock);
     if (!running) {
         IOLockUnlock(lock);
@@ -570,12 +601,13 @@ uint32_t Sm8750AudioDevice::pullOutput(int16_t *stereo, uint32_t count, uint64_t
     }
     const TimingProfile &tp = timingProfile(timingMode);
     int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
-    const uint32_t ch = OutputChannels;
-    sm8750_audio_copy_from_ring(stereo, buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, ch);
+    auto *to = static_cast<int16_t *>(stereo);
+    const uint32_t words = frameBytes() / sizeof *to;
+    sm8750_audio_copy_from_ring(to, buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, words);
     int any = 0;
-    for (uint32_t i = 0; i < count * ch; ++i) any |= stereo[i];
+    for (uint32_t i = 0; i < count * words; ++i) any |= to[i];
     if (any) ++pacedSoundPeriods;
-    sm8750_audio_zero_ring(buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, ch);
+    sm8750_audio_zero_ring(buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, words);
     const uint64_t before = pacedDone;
     pacedDone += count;
     ++pacedPeriods;
@@ -633,7 +665,7 @@ void Sm8750AudioDevice::run() {
         if (late > maxLate) maxLate = late;
         if (late > absolute(tp.periodFrames)) ++latePeriods;
         if (isInput) {
-            const uint32_t captured = gTransport->capture(gTransport->context, period, tp.periodFrames);
+            const uint32_t captured = transport->capture(transport->context, period, tp.periodFrames);
             if (captured < tp.periodFrames) bzero(period + captured * ch, (tp.periodFrames - captured) * 2 * ch);
             sm8750_audio_copy_to_ring(buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), period, tp.periodFrames, ch);
             inputDelivered += captured;
@@ -643,7 +675,7 @@ void Sm8750AudioDevice::run() {
             int any = 0;
             for (uint32_t i = 0; i < tp.periodFrames * ch; ++i) any |= period[i];
             if (any) ++soundPeriods;
-            gTransport->play(gTransport->context, period, tp.periodFrames);
+            transport->play(transport->context, period, tp.periodFrames);
             sm8750_audio_zero_ring(buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), tp.periodFrames, ch);
         }
         const uint64_t before = done;
@@ -676,8 +708,10 @@ void Sm8750AudioDevice::run() {
 }
 
 bool Sm8750AudioUserClient::start(IOService *provider) {
-    device = OSDynamicCast(Sm8750AudioDevice, provider);
-    if (!device || !super::start(provider)) return false;
+    auto *provided = OSDynamicCast(Sm8750AudioDevice, provider);
+    if (!provided || !super::start(provider)) return false;
+    provided->retain();   // a method can still run once the display's device is withdrawn
+    device = provided;
     device->publish(this);
     return true;
 }
@@ -695,6 +729,7 @@ void Sm8750AudioUserClient::free() {
         notificationPort = MACH_PORT_NULL;
     }
     notificationRefCon = 0;
+    OSSafeReleaseNULL(device);
     super::free();
 }
 
@@ -711,7 +746,7 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
         startedIO = false;
         return device->stopIO();
     case 2: {                                              // SetControlValue: control UCID, integer raw value
-        if (!device || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
+        if (!device || device->isDisplay || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
         const uint32_t id = uint32_t(a->scalarInput[0]);
         const uint64_t raw = a->scalarInput[1];
         OSDictionary *d = OSDictionary::withCapacity(1);
@@ -755,7 +790,7 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
         struct { int64_t rate; uint32_t id, flags, bytesPerPacket, framesPerPacket, bytesPerFrame, channels, bits, reserved; } f;
         if (a->scalarInputCount < 1 || a->structureInputSize != sizeof f) return kIOReturnBadArgument;
         memcpy(&f, a->structureInput, sizeof f);
-        return f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.channels == device->channels() && f.bits == 16
+        return f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.channels == device->channels() && f.bits == device->bits()
             ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     case 6: case 12:                                       // SetStreamActive, SetClientDescription
@@ -817,17 +852,20 @@ static bool reparent(const OSMetaClass *meta, const OSMetaClass *defined, const 
     return true;
 }
 
-static bool publishDevice(IOService *resources, bool input, const char *uid, const char *nubName) {
-    IOService *nub = OSTypeAlloc(IOService);
-    if (!nub || !nub->init()) { OSSafeReleaseNULL(nub); return false; }
-    nub->setName(nubName);
-    nub->setProperty("built-in", kOSBooleanTrue);
-    if (!nub->attach(resources)) { nub->release(); return false; }
+// The registry keeps the device; the caller has the nub.
+static IOService *publishDevice(const Role &role) {
+    IOService *nub = OSTypeAlloc(IOService), *resources = IOService::getResourceService();
+    if (!nub || !resources || !nub->init()) { OSSafeReleaseNULL(nub); return nullptr; }
+    nub->setName(role.nub);
+    if (!role.display) nub->setProperty("built-in", kOSBooleanTrue);
+    if (!nub->attach(resources)) { nub->release(); return nullptr; }
     nub->registerService();
     Sm8750AudioDevice *device = OSTypeAlloc(Sm8750AudioDevice);
-    bool ok = device && device->initRole(input, uid) && device->attach(nub) && device->start(nub);
-    if (!ok && device) { if (device->getProvider()) device->detach(nub); device->release(); }
-    return ok;
+    const bool ok = device && device->initRole(role) && device->attach(nub) && device->start(nub);
+    if (!ok && device && device->getProvider()) device->detach(nub);
+    OSSafeReleaseNULL(device);
+    if (!ok) { nub->terminate(); OSSafeReleaseNULL(nub); }
+    return nub;
 }
 
 extern "C" int sm8750_audio_devices_stage(void) { return gStage; }
@@ -835,8 +873,7 @@ extern "C" int sm8750_audio_devices_stage(void) { return gStage; }
 // Called serialized by ErhaiAudioOutput, once per direction as its transport becomes ready.
 static unsigned gPublishedDirections;
 extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *transport, unsigned mask) {
-    IOService *resources = IOService::getResourceService();
-    if (!resources || !transport || !mask || gStage < 0) return -1;
+    if (!transport || !mask || gStage < 0) return -1;
     if (!gStage) {
         registerSm8750AudioTimingSysctl();
         gTransportLock = IOLockAlloc();
@@ -854,9 +891,25 @@ extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *transpo
     }
     if (gTransport != transport) return -1;
     if ((mask & 1) && !(gPublishedDirections & 1) &&
-        publishDevice(resources, false, "Speaker", "sm8750-audio-out")) gPublishedDirections |= 1;
+        publishDevice({transport, false, false, "sm8750-audio-out", "Speaker", "Speaker", "OnePlus"})) gPublishedDirections |= 1;
     if ((mask & 2) && !(gPublishedDirections & 2) &&
-        publishDevice(resources, true, "Mic", "sm8750-audio-in")) gPublishedDirections |= 2;
+        publishDevice({transport, true, false, "sm8750-audio-in", "Mic", "Mic", "OnePlus"})) gPublishedDirections |= 2;
     if (gPublishedDirections) gStage = 4;
     return int(gPublishedDirections);
+}
+
+// Called serialized as well: a device for the external display that plays sound, for as long as it is there.
+extern "C" void erhai_audio_display(const Sm8750PcmTransport *transport, const Sm8750PcmDisplay *display) {
+    static IOService *nub;
+    static uint32_t shown;
+    if (gStage < 3) return;
+    if (nub && (!transport || display->generation != shown)) {
+        nub->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        OSSafeReleaseNULL(nub);
+    }
+    if (!transport || nub) return;
+    char uid[24];
+    snprintf(uid, sizeof uid, "%s-%04x-%08x", display->vendor, display->product, display->serial);
+    nub = publishDevice({transport, false, true, "sm8750-audio-dp", uid, *display->name ? display->name : "DisplayPort", display->vendor});
+    shown = display->generation;
 }

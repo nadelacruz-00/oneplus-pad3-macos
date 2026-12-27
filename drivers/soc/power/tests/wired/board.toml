@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Not a real board: a battery of three cells in series charged by the PMIC alone, with numbers that differ from each other.
+[power]
+battery_layout = "oplus"
+fixed_pd_mv = 9000
+fixed_pd_max_input_ua = 2500000
+pump_source_5v_input_ua = 2000000
+otg_boost_ma = 0
+glink_channel = "TEST"
+ucsi_connector = 1
+
+[power.cell]
+series = 3
+capacity_mah = 5000
+temp_bounds = [-100, 0, 50, 120, 160, 350, 450, 530]
+fv_mv = [4400, 4401, 4402, 4403, 4404, 4405, 4406, 4100, 4101]
+full_mv = [4350, 4350, 4350, 4350, 4350, 4350, 4350, 4050, 4050]
+recharge_mv = [0, 4300, 4300, 4300, 4300, 4300, 4300, 4000, 0]
+full_ma = 200
+full_count = 7
+unqualified_fv_mv = 3900
+unqualified_full_mv = 3850
+unqualified_recharge_mv = 3600
+unqualified_ma = 700
+overvoltage_mv = 4500
+aged_cycles = [300, 600]
+aged_drop_mv = [10, 30]
+ffc_temp_bounds = [120, 210, 350, 440]
+ffc_skip_mv = 4390
+ffc_fv_mv = 4480
+ffc_ma = [900, 600]
+ffc_full_mv = [[4460, 4450, 4440], [4430, 4420, 4410]]
+ffc_full_ma = [500, 300]
+
+[power.wired]
+gear_mv = 4200
+gear_drop_mv = [100, 100, 100, 100, 100, 50, 50, 50, 50]
+fcc_ma = [
+    [
+        [0, 310, 1000, 1001, 1002, 1003, 1004, 1005, 0],
+        [0, 311, 400, 401, 402, 403, 404, 405, 0],
+        [0, 312, 800, 801, 802, 803, 804, 805, 0],
+        [0, 313, 2000, 2001, 2002, 2003, 2004, 2005, 0],
+    ],
+    [
+        [0, 210, 500, 501, 502, 503, 504, 505, 0],
+        [0, 211, 300, 301, 302, 303, 304, 305, 0],
+        [0, 212, 600, 601, 602, 603, 604, 605, 0],
+        [0, 213, 1500, 1501, 1502, 1503, 1504, 1505, 0],
+    ],
+]

@@ -341,16 +341,33 @@ static BOOLEAN darwin_adt_prop(const UINT8 *t, UINTN n, UINTN pos, UINTN *vl, UI
     return TRUE;
 }
 
-// Inserts or replaces a property on ADT root (/). Apple Silicon publishes both serial-number and mlb-serial-number
-// at root.
-BOOLEAN darwin_adt_set_root_property(UINT8 *t, UINTN *tlen, UINTN cap,
-                                     const CHAR8 *key, const UINT8 *val, UINTN vlen)
+static BOOLEAN darwin_adt_skip_node(const UINT8 *t, UINTN n, UINTN *pos, UINTN depth)
 {
-    UINTN klen = 0, pl, pad, pos = 8U;
+    if (depth > 16U || *pos > n || n - *pos < 8U) return FALSE;
+    UINTN props = darwin_le32(t + *pos);
+    UINTN children = darwin_le32(t + *pos + 4U);
+    *pos += 8U;
+    UINTN pl, pad;
+    for (UINTN i = 0; i < props; ++i) {
+        if (!darwin_adt_prop(t, n, *pos, &pl, &pad)) return FALSE;
+        *pos += 36U + pad;
+    }
+    for (UINTN i = 0; i < children; ++i) {
+        if (!darwin_adt_skip_node(t, n, pos, depth + 1U)) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN darwin_adt_set_node_property(UINT8 *t, UINTN *tlen, UINTN cap, UINTN node_off,
+                                            const CHAR8 *key, const UINT8 *val, UINTN vlen)
+{
+    UINTN klen = 0, pl, pad;
     if (!t || !tlen || !key || (!val && vlen)) return FALSE;
     while (key[klen] && klen < 32U) ++klen;
-    if (!klen || klen >= 32U || *tlen < 8U || *tlen > cap || vlen > cap) return FALSE;
-    UINTN props = darwin_le32(t), np = (vlen + 3U) & ~(UINTN)3U, old_span = 0, new_span = 36U + np;
+    if (!klen || klen >= 32U || *tlen > cap || node_off > *tlen || *tlen - node_off < 8U || vlen > cap)
+        return FALSE;
+    UINTN props = darwin_le32(t + node_off), np = (vlen + 3U) & ~(UINTN)3U;
+    UINTN old_span = 0, new_span = 36U + np, pos = node_off + 8U;
     for (UINTN i = 0; i < props; ++i) {
         if (!darwin_adt_prop(t, *tlen, pos, &pl, &pad)) return FALSE;
         if (!CompareMem(t + pos, key, klen + 1U)) {
@@ -365,9 +382,43 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *t, UINTN *tlen, UINTN cap,
     CopyMem(t + pos, key, klen);
     darwin_put_le32(t + pos + 32U, (UINT32)vlen);
     if (vlen) CopyMem(t + pos + 36U, val, vlen);
-    if (!old_span) darwin_put_le32(t, (UINT32)(props + 1U));
+    if (!old_span) darwin_put_le32(t + node_off, (UINT32)(props + 1U));
     *tlen = *tlen - old_span + new_span;
     return TRUE;
+}
+
+// Inserts or replaces a property on ADT root (/). Apple Silicon publishes both serial-number and mlb-serial-number
+// at root.
+BOOLEAN darwin_adt_set_root_property(UINT8 *t, UINTN *tlen, UINTN cap,
+                                     const CHAR8 *key, const UINT8 *val, UINTN vlen)
+{
+    return darwin_adt_set_node_property(t, tlen, cap, 0U, key, val, vlen);
+}
+
+// Inserts or replaces a property on ADT /chosen (direct child of root whose name is "chosen").
+BOOLEAN darwin_adt_set_chosen_property(UINT8 *t, UINTN *tlen, UINTN cap,
+                                       const CHAR8 *key, const UINT8 *val, UINTN vlen)
+{
+    if (!t || !tlen || *tlen < 8U || *tlen > cap) return FALSE;
+    UINTN props = darwin_le32(t), children = darwin_le32(t + 4U), pos = 8U, pl, pad;
+    for (UINTN i = 0; i < props; ++i) {
+        if (!darwin_adt_prop(t, *tlen, pos, &pl, &pad)) return FALSE;
+        pos += 36U + pad;
+    }
+    for (UINTN c = 0; c < children; ++c) {
+        UINTN child_off = pos;
+        if (*tlen - pos < 8U) return FALSE;
+        UINTN cprops = darwin_le32(t + pos);
+        UINTN scan = pos + 8U;
+        for (UINTN i = 0; i < cprops; ++i) {
+            if (!darwin_adt_prop(t, *tlen, scan, &pl, &pad)) return FALSE;
+            if (!CompareMem(t + scan, "name", 5U) && pl == 7U && !CompareMem(t + scan + 36U, "chosen", 7U))
+                return darwin_adt_set_node_property(t, tlen, cap, child_off, key, val, vlen);
+            scan += 36U + pad;
+        }
+        if (!darwin_adt_skip_node(t, *tlen, &pos, 1U)) return FALSE;
+    }
+    return FALSE;
 }
 
 #ifndef DARWIN_IDENTITY_HOST_TEST

@@ -1,7 +1,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // erhai-torch: the rear torch from the tablet's macOS. Talks to the Sm8750Torch kext through its IORegistry properties; the kext
-// checks the caller is an administrator and does every hardware check itself (limits, read-back, time limit, the module's faults).
+// checks the caller is root or the console user and does every hardware check itself (limits, read-back, time limit, the module's faults).
 //   erhai-torch on [MA [SECONDS]]   on at MA mA (default: the 1000 mA rating) for SECONDS s (default: until turned off)
 //   erhai-torch off
 //   erhai-torch toggle
@@ -98,7 +98,7 @@ int main(int argc, char **argv)
     const kern_return_t r = request(s, want ? args.ma : 0, args.seconds);
     if (r != KERN_SUCCESS) {
       fprintf(stderr, "%s: the kext refused the request: %#x%s\n", prog, r,
-              r == kIOReturnNotPrivileged ? " (not an administrator: use sudo)"
+              r == kIOReturnNotPrivileged ? " (only root and the console user control it)"
               : r == kIOReturnUnsupported ? " (sm8750-torch=1: read-only)"
               : r == kIOReturnNotReady ? " (control is not up: see the status)" : "");
       IOObjectRelease(s);

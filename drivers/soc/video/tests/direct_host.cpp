@@ -34,6 +34,17 @@ static bool containsBytes(const uint8_t *hay, uint32_t hayLen, const char *needl
   return false;
 }
 
+static bool containsBplistInteger(const uint8_t *hay, uint32_t hayLen, uint64_t value)
+{
+  uint8_t needle[9] = {0x13};
+  for (unsigned i = 0; i < 8; ++i)
+    needle[1 + i] = uint8_t(value >> (56u - 8u * i));
+  if (hayLen < sizeof needle) return false;
+  for (uint32_t i = 0; i <= hayLen - sizeof needle; ++i)
+    if (std::memcmp(hay + i, needle, sizeof needle) == 0) return true;
+  return false;
+}
+
 static uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
 
 static native::Layout makeLinearLayout(uint32_t w, uint32_t h, uint32_t codedW, uint32_t codedH,
@@ -81,6 +92,9 @@ static void attributeTests()
   };
   const Case cases[] = {
       {320, 240, 320, 240, 8, 128, 16, 0},
+      {640, 480, 640, 480, 8, 128, 0, 0},
+      {854, 480, 864, 480, 8, 128, 0, 0},
+      {1600, 900, 1600, 912, 8, 128, 28, 0},
       {1280, 720, 1280, 720, 8, 128, 16, 0},
       {1920, 1080, 1920, 1088, 8, 128, 8, 0},
       {1920, 1080, 1920, 1088, 10, 256, 8, 0},
@@ -97,6 +111,9 @@ static void attributeTests()
     CHECK(a.planeAlignment == 4096u);
     CHECK(a.extendedPixelsBottom == c.extB);
     CHECK(a.extendedPixelsRight == c.extR);
+    session::CodecGeometry vpu;
+    CHECK(vpu.configure(c.depth == 10 ? caps::CodecId::Hevc : caps::CodecId::Avc, c.cw, c.ch, c.depth));
+    CHECK(a.allocationBytes == vpu.raw);
   }
 
   vtwire::Plist plist;
@@ -108,6 +125,16 @@ static void attributeTests()
   CHECK(containsBytes(plistBuf, plistLen, "PlaneAlignment"));
   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsBottom"));
   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsRight"));
+
+  // 854x480 ends half way into its last 4 KiB page.
+  const native::Layout l480 = makeLinearLayout(854, 480, 864, 480, 8, vtwire::cc("avc1"));
+  CHECK(l480.stride * l480.scanlines * 3u / 2u == 645120u && l480.bytes == 647168u);
+  vtwire::Plist plist480;
+  const int root480 = vt::pixelBufferAttributes(plist480, 854, 480, 864, 480, vtwire::cc("420v"), 8);
+  uint8_t plistBuf480[512] = {};
+  const uint32_t plistLen480 = root480 >= 0 ? plist480.write(root480, plistBuf480, sizeof plistBuf480) : 0;
+  CHECK(root480 >= 0 && plist480.ok() && containsBytes(plistBuf480, plistLen480, "IOSurfaceAllocSize"));
+  CHECK(containsBplistInteger(plistBuf480, plistLen480, l480.bytes));
 
   vtwire::Plist plistNoExt;
   const int root2 = vt::pixelBufferAttributes(plistNoExt, 2560, 1440, 2560, 1440, vtwire::cc("x420"), 10);
@@ -228,6 +255,8 @@ static void planTests()
 }
 
 struct MiniHw {
+  // This model logs nothing; the ladder's answer keeps the layers' lines as they were.
+  bool ladder() const { return true; }
   uint32_t tlbStatus = 0;
   bool tlbStuck = false;
   unsigned bankSyncs = 0;
@@ -351,7 +380,7 @@ static void smmuAndLifecycleTests()
   bool owned = false;
   CHECK(b.importExternalBuffer(lease, &badMd, 0, kBufBytes, badAlign, kPages, &pins[4], &outIova, &outSlot,
                                releaseCheck, &owned) == kErrArgument);
-  CHECK(!owned && !b.quarantineReason && hw.bankSyncs == 0 && lease.extSlots.activeCount() == 0);
+  CHECK(!owned && !b.failure && hw.bankSyncs == 0 && lease.extSlots.activeCount() == 0);
   CHECK(vsmmu::walk(b.tables, vsmmu::kZeroCopyBase) == 0);
 
   uint64_t badRange[kPages];
@@ -359,7 +388,7 @@ static void smmuAndLifecycleTests()
   badRange[5] = 0x80000000ull; // below dramBase() (kDramBase = 0x880000000)
   CHECK(b.importExternalBuffer(lease, &badMd, 0, kBufBytes, badRange, kPages, &pins[4], &outIova, &outSlot,
                                releaseCheck, &owned) == kErrArgument);
-  CHECK(!owned && !b.quarantineReason && hw.bankSyncs == 0);
+  CHECK(!owned && !b.failure && hw.bankSyncs == 0);
 
   // 2. Valid import -> maps all pages into L1[1], verified by vsmmu::walk().
   int mdA = 10, mdB = 20, mdC = 30, mdD = 40;
@@ -396,7 +425,7 @@ static void smmuAndLifecycleTests()
   // 5. TLB sync timeout during unbindAllExternalBuffers quarantines core and keeps handles pinned.
   hw.tlbStuck = true;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kErrSmmu);
-  CHECK(b.quarantineReason == kErrSmmu && lease.extSlots.tlbFailures == 1 && lease.extSlots.leaked == 3);
+  CHECK(b.failure == kErrSmmu && lease.extSlots.tlbFailures == 1 && lease.extSlots.leaked == 3);
   CHECK(!pins[1].released && !pins[2].released && !pins[3].released);
 
   // Subsequent import under quarantine returns kErrSmmu without unbinding pinned handles.
@@ -406,7 +435,7 @@ static void smmuAndLifecycleTests()
 
   // Clear quarantine in host mock and verify clean close restores all remaining handles and unmaps all L1[1] pages.
   hw.tlbStuck = false;
-  b.quarantineReason = kOk;
+  b.failure = kOk;
   inspectIova = ioB;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk);
   CHECK(pins[1].released && pins[2].released && pins[3].released && pins[1].walkAtRelease == 0);
@@ -423,9 +452,9 @@ static void smmuAndLifecycleTests()
   hw.tlbStuck = true;
   CHECK(b.importExternalBuffer(lease, &mdA, 0, kBufBytes, pagesA, kPages, &qPin, &outIova, &outSlot,
                                releaseCheck, &owned) == kErrSmmu);
-  CHECK(owned && b.quarantineReason == kErrSmmu && lease.extSlots.tlbFailures == tlbFailures + 1 && !qPin.released);
+  CHECK(owned && b.failure == kErrSmmu && lease.extSlots.tlbFailures == tlbFailures + 1 && !qPin.released);
   hw.tlbStuck = false;
-  b.quarantineReason = kOk;
+  b.failure = kOk;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk);
   CHECK(qPin.released);
 
@@ -438,13 +467,13 @@ static void smmuAndLifecycleTests()
   CHECK(b.suspendResident(releaseCheck) == kErrPc && !b.residentCollapsed && !sPin.released);
   CHECK(b.releaseExternalBufferInFlight(lease, outSlot));
   hw.tlbStuck = true;
-  CHECK(b.suspendResident(releaseCheck) == kErrSmmu && b.quarantineReason == kErrSmmu && !b.residentCollapsed && !sPin.released);
+  CHECK(b.suspendResident(releaseCheck) == kErrSmmu && b.failure == kErrSmmu && !b.residentCollapsed && !sPin.released);
   hw.tlbStuck = false;
-  b.quarantineReason = kOk;
+  b.failure = kOk;
   b.residentCollapsed = true;
-  CHECK(b.resumeResident() == kErrSmmu && b.quarantineReason == kErrSmmu);
+  CHECK(b.resumeResident() == kErrSmmu && b.failure == kErrSmmu);
   b.residentCollapsed = false;
-  b.quarantineReason = kOk;
+  b.failure = kOk;
   CHECK(b.unbindAllExternalBuffers(lease, releaseCheck, true) == kOk && sPin.released);
 }
 

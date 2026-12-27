@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for ErhaiCameraIsp.h (RAW10 unpack, 5x5 Malvar-He-Cutler demosaic,
-// row-normalized 3x3 CCM, filmic tone LUT, warm-preserving AWB, 180-deg flip, 420v/BGRA, bounds).
+// row-normalized 3x3 CCM, filmic tone LUT, warm-preserving AWB, 180-deg flip, lens shading, 420v/BGRA, bounds).
+#include "CameraFrame.h"
 #include "ErhaiCameraIsp.h"
 
 #include <assert.h>
@@ -369,7 +370,7 @@ static void test_edge_cases_strides_and_sanitization(void)
   memset(yPad, 0xA5, padStride * dh);
   memset(uvPad, 0x5A, padStride * (dh / 2u));
 
-  ErhaiIspAwbState badAwb = {NAN, -1.0f, INFINITY, 1};
+  ErhaiIspAwbState badAwb = {NAN, -1.0f, INFINITY, 1.0f, 1};
   ErhaiIspDenoiseBuf dn = {0};
   assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 0 /* rotate180=0 */,
                           lin, (size_t)sw * sh, &badAwb, NAN, &dn, 1,
@@ -386,7 +387,7 @@ static void test_edge_cases_strides_and_sanitization(void)
   }
 
   // 2) Padded stride with denoise enabled (high gain), huge finite AWB clamp, and minimum 4x4 output geometry.
-  ErhaiIspAwbState hugeAwb = {1e30f, 1e30f, 1e30f, 1};
+  ErhaiIspAwbState hugeAwb = {1e30f, 1e30f, 1e30f, 1.0f, 1};
   assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 0,
                           lin, (size_t)sw * sh, &hugeAwb, 16.0f, &dn, 1,
                           yPad, padStride, uvPad, padStride, dw, dh) == 0);
@@ -412,6 +413,340 @@ static void test_edge_cases_strides_and_sanitization(void)
   free(lin);
 }
 
+static void test_camera_app_matches_extension_bgra(void)
+{
+  const uint32_t sw = 1632, sh = 1224, stride = 2048;
+  const size_t rawBytes = (size_t)stride * sh;
+  uint8_t *raw = (uint8_t *)calloc(1, rawBytes);
+  uint16_t *linApp = (uint16_t *)calloc((size_t)sw * sh, sizeof(uint16_t));
+  uint16_t *linExt = (uint16_t *)calloc((size_t)sw * sh, sizeof(uint16_t));
+  assert(raw && linApp && linExt);
+
+  // Check default half-resolution geometry for front (1632x1224) and rear (2104x1560).
+  Sm8750CameraLiveFrame f = {0};
+  f.version = kSm8750CameraLiveVersion;
+  f.sensor = kSm8750CameraFront;
+  f.slot = 1u;
+  f.width = sw;
+  f.height = sh;
+  f.stride = stride;
+  f.bayer = kSm8750CameraBGGR;
+  f.black = 64u;
+  f.bytes = (uint32_t)rawBytes;
+  uint32_t defW = 0, defH = 0;
+  assert(erhaiCameraDefaultSize(&f, &defW, &defH) == 0 && defW == 816u && defH == 612u);
+  Sm8750CameraLiveFrame rearF = f;
+  rearF.sensor = kSm8750CameraRear;
+  rearF.width = 2104u;
+  rearF.height = 1560u;
+  assert(erhaiCameraDefaultSize(&rearF, &defW, &defH) == 0 && defW == 1052u && defH == 780u);
+
+  // Feed identical multi-frame sequences (normal 3x gain, high 12x gain, and gainUnit=0 fallback)
+  // at both the app's 816x612 resolution and the extension's 640x480 BGRA format (with padded stride).
+  static const uint32_t dims[2][2] = {{816u, 612u}, {640u, 480u}};
+  static const uint32_t gains[3][2] = {{3072u, 1024u}, {12288u, 1024u}, {2048u, 0u}};
+  static const uint16_t colors[3][3] = {{520u, 340u, 220u}, {320u, 360u, 480u}, {440u, 420u, 380u}};
+
+  for (unsigned d = 0; d < 2u; ++d) {
+    const uint32_t dw = dims[d][0], dh = dims[d][1];
+    const size_t bgraStride = (size_t)dw * 4u + (d == 1u ? 64u : 0u);
+    uint8_t *bgraApp = (uint8_t *)malloc(bgraStride * dh);
+    uint8_t *bgraExt = (uint8_t *)malloc(bgraStride * dh);
+    assert(bgraApp && bgraExt);
+
+    ErhaiIspAwbState awbApp = {0}, awbExt = {0};
+    ErhaiIspDenoiseBuf dnExt = {0};
+    for (unsigned step = 0; step < 3u; ++step) {
+      fill_bggr_color(raw, sw, sh, stride, colors[step][0], colors[step][1], colors[step][2]);
+      f.gain = gains[step][0];
+      f.gainUnit = gains[step][1];
+      memset(bgraApp, 0xA5, bgraStride * dh);
+      memset(bgraExt, 0xA5, bgraStride * dh);
+
+      assert(erhaiCameraRenderBgra(&f, raw, rawBytes, linApp, (size_t)sw * sh, &awbApp,
+                                   bgraApp, bgraStride, dw, dh) == 0);
+      const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
+      assert(erhaiIspRenderSensor(f.sensor, raw, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
+                                  linExt, (size_t)sw * sh, &awbExt, sensorGain, f.exposure, &dnExt,
+                                  0 /* BGRA */, bgraExt, bgraStride, NULL, 0, dw, dh) == 0);
+
+      assert(memcmp(bgraApp, bgraExt, bgraStride * dh) == 0);
+      assert(memcmp(&awbApp, &awbExt, sizeof(awbApp)) == 0);
+    }
+    erhaiIspDenoiseFree(&dnExt);
+    free(bgraApp);
+    free(bgraExt);
+  }
+
+  // Invalid frame descriptors and truncated ring buffers must be rejected before ISP execution.
+  uint8_t tinyBgra[64 * 4];
+  ErhaiIspAwbState awbBad = {0};
+  Sm8750CameraLiveFrame bad = f;
+  bad.version = 1u;
+  assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+  bad = f;
+  bad.slot = kSm8750CameraSlots;
+  assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+  bad = f;
+  bad.height = 4u;
+  assert(erhaiCameraDefaultSize(&bad, &defW, &defH) != 0);
+  assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+  assert(erhaiCameraRenderBgra(&f, raw, rawBytes - 1u, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+
+  free(raw);
+  free(linApp);
+  free(linExt);
+}
+
+static void test_sensor_table_and_rear_formats(void)
+{
+  // Invalid sensor IDs must return NULL and be rejected by erhaiIspRenderSensor / erhaiCameraFrameValid.
+  assert(erhaiIspSensorParams(0u) == NULL);
+  assert(erhaiIspSensorParams(3u) == NULL);
+  assert(erhaiIspSensorParams(UINT32_MAX) == NULL);
+
+  const uint32_t sensors[2] = {kSm8750CameraRear, kSm8750CameraFront};
+  for (unsigned i = 0; i < 2u; ++i) {
+    const ErhaiIspSensorParams *sp = erhaiIspSensorParams(sensors[i]);
+    assert(sp != NULL);
+    assert(sp->rotate180 == 1);
+    for (uint32_t nl = 0u; nl <= 256u; nl += 32u) {
+      ErhaiIspCcm m = erhaiIspAdaptCcm(sp->ccm, nl);
+      assert(m.rr + m.rg + m.rb == 256);
+      assert(m.gr + m.gg + m.gb == 256);
+      assert(m.br + m.bg + m.bb == 256);
+    }
+  }
+
+  // Full-resolution SC1300CS 2x2 binned rear frame (2104x1560, stride 2640, BGGR) with asymmetric
+  // bright red bottom-right quadrant (rotates 180 degrees to top-left).
+  const uint32_t sw = 2104u, sh = 1560u, stride = 2640u;
+  const size_t rawBytes = (size_t)stride * sh;
+  uint8_t *raw = (uint8_t *)calloc(1, rawBytes);
+  uint16_t *lin = (uint16_t *)calloc((size_t)sw * sh, sizeof(uint16_t));
+  assert(raw && lin);
+
+  uint16_t *row = (uint16_t *)malloc((size_t)sw * sizeof(uint16_t));
+  assert(row);
+  for (uint32_t y = 0; y < sh; ++y) {
+    for (uint32_t x = 0; x < sw; ++x) {
+      const int br = (y >= sh / 2u && x >= sw / 2u);
+      uint16_t v = 164u;
+      if (br) {
+        if ((y & 1u) == 1u && (x & 1u) == 1u) v = 700u;      // R in BGGR
+        else if ((y & 1u) == 0u && (x & 1u) == 0u) v = 164u; // B in BGGR
+        else v = 400u;                                       // G in BGGR
+      }
+      row[x] = v;
+    }
+    pack_raw10_row(raw + (size_t)y * stride, row, sw);
+  }
+  free(row);
+
+  static const struct {
+    uint32_t w, h;
+    int is420v;
+  } fmts[4] = {
+      {1280u, 720u, 1},
+      {1280u, 960u, 1},
+      {640u, 480u, 1},
+      {640u, 480u, 0},
+  };
+
+  ErhaiIspDenoiseBuf dn = {0};
+  for (unsigned i = 0; i < 4u; ++i) {
+    const uint32_t dw = fmts[i].w, dh = fmts[i].h;
+    ErhaiIspAwbState awb = {0};
+    if (fmts[i].is420v) {
+      uint8_t *yPlane = (uint8_t *)calloc((size_t)dw * dh, 1);
+      uint8_t *uvPlane = (uint8_t *)calloc((size_t)dw * (dh / 2u), 1);
+      assert(yPlane && uvPlane);
+      assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
+                                  lin, (size_t)sw * sh, &awb, 12.0f, 0u, &dn, 1,
+                                  yPlane, dw, uvPlane, dw, dw, dh) == 0);
+      const uint8_t tlY = yPlane[(dh / 6u) * dw + (dw / 6u)];
+      const uint8_t brY = yPlane[((dh * 5u) / 6u) * dw + ((dw * 5u) / 6u)];
+      const uint8_t tlCr = uvPlane[(dh / 12u) * dw + ((dw / 6u) & ~1u) + 1u];
+      assert(tlY >= 16u && tlY <= 235u && brY >= 16u && brY <= 235u);
+      assert(tlY > brY + 30u);
+      assert(tlCr > 140u && tlCr <= 240u);
+      free(yPlane);
+      free(uvPlane);
+    } else {
+      const size_t bgraStride = (size_t)dw * 4u;
+      uint8_t *bgraSensor = (uint8_t *)calloc(bgraStride * dh, 1);
+      uint8_t *bgraApp = (uint8_t *)calloc(bgraStride * dh, 1);
+      assert(bgraSensor && bgraApp);
+      assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
+                                  lin, (size_t)sw * sh, &awb, 3.0f, 0u, &dn, 0,
+                                  bgraSensor, bgraStride, NULL, 0, dw, dh) == 0);
+      const uint8_t *tl = bgraSensor + ((size_t)(dh / 6u) * dw + (dw / 6u)) * 4u;
+      const uint8_t *br = bgraSensor + ((size_t)((dh * 5u) / 6u) * dw + ((dw * 5u) / 6u)) * 4u;
+      assert(tl[3] == 255u && br[3] == 255u);
+      assert(tl[2] > tl[0] + 60u && tl[2] > br[2] + 50u);
+
+      Sm8750CameraLiveFrame rearF = {0};
+      rearF.version = kSm8750CameraLiveVersion;
+      rearF.sensor = kSm8750CameraRear;
+      rearF.slot = 0u;
+      rearF.width = sw;
+      rearF.height = sh;
+      rearF.stride = stride;
+      rearF.bayer = kSm8750CameraBGGR;
+      rearF.black = 64u;
+      rearF.gain = 3072u;
+      rearF.gainUnit = 1024u;
+      rearF.bytes = (uint32_t)rawBytes;
+      ErhaiIspAwbState awbApp = {0};
+      assert(erhaiCameraFrameValid(&rearF, rawBytes) == 1);
+      assert(erhaiCameraRenderBgra(&rearF, raw, rawBytes, lin, (size_t)sw * sh, &awbApp,
+                                   bgraApp, bgraStride, dw, dh) == 0);
+      assert(memcmp(bgraSensor, bgraApp, bgraStride * dh) == 0);
+
+      // Invalid sensor IDs must be rejected by both helpers.
+      assert(erhaiIspRenderSensor(0u, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
+                                  lin, (size_t)sw * sh, &awbApp, 3.0f, 0u, NULL, 0,
+                                  bgraApp, bgraStride, NULL, 0, dw, dh) != 0);
+      rearF.sensor = 0u;
+      assert(erhaiCameraFrameValid(&rearF, rawBytes) == 0);
+      assert(erhaiCameraRenderBgra(&rearF, raw, rawBytes, lin, (size_t)sw * sh, &awbApp,
+                                   bgraApp, bgraStride, dw, dh) != 0);
+      rearF.sensor = 3u;
+      assert(erhaiCameraFrameValid(&rearF, rawBytes) == 0);
+
+      free(bgraSensor);
+      free(bgraApp);
+    }
+  }
+
+  erhaiIspDenoiseFree(&dn);
+  free(raw);
+  free(lin);
+}
+
+// Natural cubic spline through n points, so that the test field does not share the ISP's interpolation.
+static void spline_fit(const double *y, uint32_t n, double *m)
+{
+  double c[17] = {0}, d[17] = {0};
+  for (uint32_t i = 1; i + 1u < n; ++i) {
+    const double p = 4.0 - c[i - 1u];
+    c[i] = 1.0 / p;
+    d[i] = (6.0 * (y[i + 1u] - 2.0 * y[i] + y[i - 1u]) - d[i - 1u]) / p;
+  }
+  m[n - 1u] = 0.0;
+  for (uint32_t i = n - 1u; i-- > 0u;) m[i] = i ? d[i] - c[i] * m[i + 1u] : 0.0;
+}
+
+static double spline_at(const double *y, const double *m, uint32_t n, double u)
+{
+  uint32_t i = u < 0.0 ? 0u : (uint32_t)u;
+  if (i > n - 2u) i = n - 2u;
+  const double t = u - i, a = 1.0 - t;
+  return a * y[i] + t * y[i + 1u] + ((a * a * a - a) * m[i] + (t * t * t - t) * m[i + 1u]) / 6.0;
+}
+
+// An evenly lit BGGR frame as seen through the lens of this table, whose field covers `field` columns of the readout.
+// gain[] receives the table's gain at each site, in the output's 180-degree orientation.
+static void fill_shaded(const float table[4][13][17], uint32_t w, uint32_t h, uint32_t stride, double field, double level,
+                        uint8_t *raw, float *gain)
+{
+  static const uint32_t kChannel[2][2] = {{3u, 2u}, {1u, 0u}}; // B Gb / Gr R in a table ordered R, Gr, Gb, B
+  uint16_t *row = (uint16_t *)malloc((size_t)w * sizeof(uint16_t));
+  assert(row);
+  static double col[4][17][13], colM[4][17][13];
+  for (uint32_t c = 0; c < 4u; ++c) {
+    for (uint32_t i = 0; i < 17u; ++i) {
+      for (uint32_t j = 0; j < 13u; ++j) col[c][i][j] = table[c][j][i];
+      spline_fit(col[c][i], 13u, colM[c][i]);
+    }
+  }
+  for (uint32_t y = 0; y < h; ++y) {
+    double node[2][17], nodeM[2][17];
+    for (uint32_t k = 0; k < 2u; ++k) {
+      const uint32_t c = kChannel[y & 1u][k];
+      for (uint32_t i = 0; i < 17u; ++i) node[k][i] = spline_at(col[c][i], colM[c][i], 13u, (y + 0.5) * 12.0 / h);
+      spline_fit(node[k], 17u, nodeM[k]);
+    }
+    for (uint32_t x = 0; x < w; ++x) {
+      const double u = (x + 0.5 - (w - field) / 2.0) * 16.0 / field;
+      const double g = spline_at(node[x & 1u], nodeM[x & 1u], 17u, u);
+      row[x] = (uint16_t)(64 + lrint(level / g));
+      gain[(size_t)(h - 1u - y) * w + (w - 1u - x)] = (float)g;
+    }
+    pack_raw10_row(raw + (size_t)y * stride, row, w);
+  }
+  free(row);
+}
+
+static void test_lens_shading(void)
+{
+  // Bright light, where the stock tuning corrects in full; the sensor's highest gain; and a scene too dark even for that.
+  static const struct {
+    const char *name;
+    const float (*table)[13][17];
+    uint32_t sensor, w, h, stride;
+    double field;
+    float gain;
+    uint32_t exposure;
+    ErhaiIspAwbState awb;
+    double keep;
+  } kCases[] = {
+      {"rear", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 1.0f, 500u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 1.0},
+      {"rear dim", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 16.0f, 3195u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 0.416},
+      {"rear dark", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 16.0f, 3195u,
+       {1.0f, 1.0f, 2.0f, 16.0f, 1}, 0.0},
+      {"front", kErhaiShadingFront, kSm8750CameraFront, 1632u, 1224u, 2048u, 1632.0, 1.0f, 1000u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 1.0},
+      {"front warm", kErhaiShadingFrontWarm, kSm8750CameraFront, 1632u, 1224u, 2048u, 1632.0, 1.0f, 1000u,
+       {1.24f, 2.40f, 1.0f, 1.0f, 1}, 1.0},
+  };
+  const uint32_t dw = 1280u, dh = 720u, block = 8u;
+  uint8_t *raw = (uint8_t *)malloc((size_t)2640u * 1560u);
+  uint16_t *lin = (uint16_t *)malloc((size_t)2104u * 1560u * sizeof(uint16_t));
+  float *gain = (float *)malloc((size_t)2104u * 1560u * sizeof(float));
+  uint8_t *yuv = (uint8_t *)malloc((size_t)dw * dh * 3u / 2u);
+  assert(raw && lin && gain && yuv);
+
+  for (unsigned n = 0; n < sizeof(kCases) / sizeof(kCases[0]); ++n) {
+    const uint32_t w = kCases[n].w, h = kCases[n].h;
+    const double level = 800.0;
+    fill_shaded(kCases[n].table, w, h, kCases[n].stride, kCases[n].field, level, raw, gain);
+    ErhaiIspAwbState awb = kCases[n].awb;
+    assert(erhaiIspRenderSensor(kCases[n].sensor, raw, (size_t)kCases[n].stride * h, w, h, kCases[n].stride,
+                                kSm8750CameraBGGR, 64u, lin, (size_t)w * h, &awb, kCases[n].gain, kCases[n].exposure,
+                                NULL, 1, yuv, dw, yuv + (size_t)dw * dh, dw, dw, dh) == 0);
+    double worst = 0.0;
+    for (uint32_t y = 0; y < h; y += block) {
+      for (uint32_t x = 0; x < w; x += block) {
+        double got[4] = {0}, want[4] = {0};
+        for (uint32_t j = y; j < y + block; ++j) {
+          for (uint32_t i = x; i < x + block; ++i) {
+            const uint32_t c = ((j & 1u) << 1) | (i & 1u);
+            const double g = gain[(size_t)j * w + i];
+            got[c] += lin[(size_t)j * w + i];
+            want[c] += level * (1.0 + kCases[n].keep * (g - 1.0)) / g;
+          }
+        }
+        for (unsigned c = 0; c < 4u; ++c) worst = fmax(worst, fabs(got[c] / want[c] - 1.0));
+      }
+    }
+    printf("lens shading, %s: at most %.2f %% off\n", kCases[n].name, worst * 100.0);
+    assert(worst < 0.01);
+  }
+
+  // A clipped site stays at the clipping level, so that a blown highlight in a corner stays white.
+  memset(raw, 0xff, (size_t)2640u * 1560u);
+  ErhaiIspAwbState awb = {0};
+  assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, (size_t)2640u * 1560u, 2104u, 1560u, 2640u, kSm8750CameraBGGR, 64u,
+                              lin, (size_t)2104u * 1560u, &awb, 1.0f, 500u, NULL, 1,
+                              yuv, dw, yuv + (size_t)dw * dh, dw, dw, dh) == 0);
+  for (size_t i = 0; i < (size_t)2104u * 1560u; ++i) assert(lin[i] == 1023u - 64u);
+
+  free(raw);
+  free(lin);
+  free(gain);
+  free(yuv);
+}
+
 int main(void)
 {
   test_ccm_and_tone_lut_invariants();
@@ -420,6 +755,9 @@ int main(void)
   test_warm_awb_and_sc820cs_420v_bounds();
   test_denoise_2d_3d_edge_and_motion();
   test_edge_cases_strides_and_sanitization();
+  test_camera_app_matches_extension_bgra();
+  test_sensor_table_and_rear_formats();
+  test_lens_shading();
   puts("erhai-camera-isp-host: PASS");
   return 0;
 }

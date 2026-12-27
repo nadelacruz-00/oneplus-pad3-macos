@@ -26,11 +26,10 @@ namespace slices {
 // ------------------------------------------------------------------------------------------------- facts the slices add
 // DPU TOP interrupts (msm dpu_hwio.h INTR_EN 0x010 / INTR_STATUS 0x014 / INTR_CLEAR 0x018; the SM8750 catalog's INTF1 underrun is
 // TOP0 bit 26, INTF2's bit 28). The status latches whether or not the interrupt is enabled (msm masks it with the enables itself).
-constexpr uint32_t kTopIntrClear = 0x018;
 constexpr uint32_t kUnderrunBits = (1u << kIntrIntfUnderrun[1]) | (1u << kIntrIntfUnderrun[2]);
 // CTL flush (msm dpu_hw_ctl.c): CTL_FLUSH bit 31 = the INTFs named in CTL_INTF_FLUSH (bit n = INTF n), bit 29 = the DSPPs named in
 // CTL_DSPP_n_FLUSH (bit 4 = PCC). The hardware clears a bit when its registers latched, at the next frame start in video mode.
-constexpr uint32_t kDsiIntfMaster = 1u << 1, kDsiIntfSlave = 1u << 2, kIntfFlushDsi = kDsiIntfMaster | kDsiIntfSlave;
+constexpr uint32_t kDsiIntfMaster = 1u << 1, kDsiIntfSlave = 1u << 2, kIntfFlushDsi = kDsiIntfMaster | (kPanelLinks == 2 ? kDsiIntfSlave : 0);
 constexpr uint32_t kFlushIntf = 1u << 31, kFlushDspp = 1u << 29, kDsppFlushPcc = 1u << 4;
 // INTF (msm dpu_hw_intf.c): INTF_STATUS bit 0 = the timing engine runs (get_status, core >= 5); INTF_CONFIG bit 31 = programmable
 // fetch on (setup_prg_fetch); INTF_FRAME_LINE_COUNT_EN = 3 turns both counters on (setup_timing_engine writes 3).
@@ -55,6 +54,7 @@ constexpr uint32_t kDsiSwReset = 0x118;   // dsi.xml RESET 0x114, with the 6G re
 // SM8750 dynamic force-on clocks during a host reset (Ubuntu v1.4.0 dsi_host.c:2621–2632).
 constexpr uint32_t kDsiResetClocks = 0x23f | (1u << 8) | (1u << 11) | (1u << 21);
 constexpr uint32_t kDsiCmdDmaCtrl = 0x03c, kDsiDmaLength = 0x04c, kDsiAckErr = 0x068, kDsiTrigCtrl = 0x084, kDsiTrigDma = 0x090,
+                   kDsiReadData = 0x06c, kDsiReadCtrl = 0x1d4,   // dsi.xml RDBK_DATA0; RDBK_DATA_CTRL: bit 0 clears, 23:16 bytes
                    kDsiTpgCtrl = 0x15c, kDsiTpgFifo = 0x17c, kDsiDmaCtrl1 = 0x390, kDsiShadow[3] = {0x1e4, 0x1e8, 0x1ec};
 
 // ------------------------------------------------------------------------------------------------------------ the guard
@@ -71,14 +71,15 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, int panelCtl = -1)
   for (unsigned c = 0; c < kCtlCount; ++c)
     if (pa == ctlReg(c, kCtlFlush) || pa == ctlReg(c, kCtlIntfFlush) || (pa >= ctlReg(c, kCtlDspp0Flush) && pa < ctlReg(c, kCtlDspp0Flush + 16)))
       return true;
-  for (unsigned i = 1; i <= 2; ++i) {
+  for (unsigned i = 1; !kPanelCommand && i <= 2; ++i) {
     if (pa == intfReg(i, kIntfEn)) return v <= 1;
     if (pa == intfReg(i, kIntfConfig) || pa == intfReg(i, kIntfProgFetch)) return true;
     if (pa == intfReg(i, kIntfCountEn)) return v == kCountersOn;
   }
   for (unsigned d = 0; d < kDsppCount; ++d)
     if (pa == pccReg(d, 0) || (pa >= pccReg(d, 0x10) && pa <= pccReg(d, 0x30))) return true;
-  for (unsigned l = 0; l < 2; ++l) {
+  for (unsigned l = 0; l < kPanelLinks; ++l) {
+    if (kPanelCommand && pa == dsiReg(l, kDsiReadCtrl)) return v <= 1;
     if (panelCtl >= 0 && unsigned(panelCtl) < kCtlCount) {
       if (pa == dsiReg(l, kDsiSwReset)) return v <= 1;
       if (pa == dsiReg(l, kDsiClkCtrl)) return true;
@@ -94,7 +95,8 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, int panelCtl = -1)
 // ---------------------------------------------------------------------------------------------------- the path, read only
 // What the slices act on, as the hardware is now: the clock gate (DpuSurvey.h's, loads only), the video-mode CTL that drives
 // INTF1+INTF2, its LMs and their DSPPs (LM n -> DSPP n for n < 4, the catalog's wiring), both INTFs' timing words and engine state,
-// both DSI controllers' control and TOTAL words.
+// both DSI controllers' control and TOTAL words. A command-mode panel's path is the CTL that drives INTF1 alone, with its tear check on
+// and DSI0 in command mode; no timing engine runs there.
 struct Link {
   uint32_t en = 0, status = 0, config = 0, hsyncCtl = 0, period = 0, countEn = 0, frame = 0, line = 0;
   uint32_t htotal = 0, vtotal = 0;           // INTF clocks per line, lines per frame (VSYNC_PERIOD_F0 / htotal)
@@ -142,14 +144,14 @@ LivePath readPath(Io &io, bool hwGatedAhb = false, bool allowSlaveRoute = false)
     p.why = p.clocks.why;
     return p;
   }
-  for (unsigned l = 0; l < 2; ++l)
+  for (unsigned l = 0; l < kPanelLinks; ++l)
     if (!branchOn(p.clocks.byte[l]) || !branchOn(p.clocks.pclk[l])) {
       p.why = l ? "DSI1's byte or pixel clock is off: nothing of it is read" : "DSI0's byte or pixel clock is off: nothing of it is read";
       return p;
     }
   for (unsigned c = 0; c < kCtlCount; ++c) {
     const uint32_t active = io.rd(ctlReg(c, kCtlIntfActive)), top = io.rd(ctlReg(c, kCtlTop));
-    if ((top >> 17) & 1u) continue;
+    if (bool((top >> 17) & 1u) != kPanelCommand) continue;
     const bool bonded = (active & kIntfFlushDsi) == kIntfFlushDsi;
     if (!bonded && (!allowSlaveRoute || active != kDsiIntfSlave || p.ctl >= 0)) continue;
     const uint32_t master = io.rd(ctlReg(c, kCtlIntfMaster));
@@ -162,11 +164,20 @@ LivePath readPath(Io &io, bool hwGatedAhb = false, bool allowSlaveRoute = false)
     if (bonded) break;
   }
   if (p.ctl < 0) {
-    p.why = "no video-mode CTL drives INTF1+INTF2 (the dual-DSI panel)";
+    p.why = kPanelCommand ? "no command-mode CTL drives INTF1" : "no video-mode CTL drives INTF1+INTF2 (the dual-DSI panel)";
     return p;
   }
   p.dspps = p.lms & 0xfu;
-  for (unsigned i = 0; i < 2; ++i) readLink(io, i, p.link[i]);
+  for (unsigned i = 0; i < kPanelLinks; ++i) readLink(io, i, p.link[i]);
+  if constexpr (kPanelCommand) {
+    if ((p.link[0].dsiCtrl & 7u) != 5u) p.why = "DSI0 is not enabled in command mode alone";
+    else if (!(io.rd(command::kTearCheckEn) & 1u)) p.why = "INTF1's tear check is off";
+    else {
+      p.ok = true;
+      p.why = "ok";
+    }
+    return p;
+  }
   const Link &a = p.link[0], &b = p.link[1];
   if (p.intfActive == kDsiIntfSlave) p.why = "the bonded CTL is parked on the slave route";
   else if (!a.engine() || !b.engine()) p.why = "an INTF timing engine is off (the panel is not scanned)";

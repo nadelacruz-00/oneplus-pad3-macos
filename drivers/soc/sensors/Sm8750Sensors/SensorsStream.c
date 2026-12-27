@@ -50,6 +50,7 @@ void ss_defaults(SsConfig *c)
     sfx_axes_identity(&mag);
     sfx_axes_parse(PS_ACCEL_AXES, &c->axes, &gyro, &mag);
     pas_defaults(&c->stream);
+    c->light_rgb = PS_LIGHT_RGB;
 }
 
 /* ---- the log: a budget per stream (SS_LOG_BURST lines, one more every SS_LOG_REFILL_MS), the lines left out counted ---- */
@@ -113,35 +114,38 @@ static void set_edge(SsEngine *e, int edge, uint64_t at)
 static void light_sample(SsEngine *e)
 {
     unsigned changed = 0;
+    const SsReading r = e->light.reading;
+    const uint32_t lux = sfx_lux(r.lux, 1000);
     const int fresh = !e->out.light_valid || e->out.light_session != e->light.stream.sessions;
     if (fresh) {
         e->out.light_valid = 1;
         e->out.light_session = e->light.stream.sessions;
         changed |= SS_OUT_LIGHT_STATE;
     }
-    if (fresh || e->light.lux != e->out.lux) {
-        e->out.lux = e->light.lux;
+    if (fresh || lux != e->out.lux) {
+        e->out.lux = lux;
         changed |= SS_OUT_LUX;
     }
+    if (r.kelvin != e->out.light.kelvin) changed |= SS_OUT_COLOUR;
+    e->out.light = r;
     publish(e, changed);
 }
 
-static void light_invalid(SsEngine *e, int fault)
+static void light_invalid(SsEngine *e)
 {
-    const int changed = e->out.light_valid || (fault && !e->out.light_fault);
+    if (!e->out.light_valid) return;
     e->out.light_valid = 0;
-    if (fault) e->out.light_fault = 1;
-    if (changed) publish(e, SS_OUT_LIGHT_STATE);
+    publish(e, SS_OUT_LIGHT_STATE);
 }
 
 /* ---- the conditions -> what each stream wants ---- */
 static void apply(SsEngine *e, uint64_t at)
 {
     const SsConditions *c = &e->cond;
-    const char *held = e->off ? "the guard is off" : e->asleep ? "system sleep" : 0;
+    const char *held = e->asleep ? "system sleep" : 0;
     const int light = !held && ss_light_wanted(c);
     pas_want(&e->light.stream, light, at);
-    if (!e->light.stream.want) light_invalid(e, e->off);
+    if (!e->light.stream.want) light_invalid(e);
     e->ch[SS_LIGHT].why = held ? held : ss_light_blocker(c);
     const int accel = !held && ss_accel_wanted(c);
     pas_want(&e->accel, accel, at);
@@ -153,7 +157,7 @@ static void restart(SsEngine *e, int i, uint64_t at)
 {
     SsChannel *ch = &e->ch[i];
     PasStream *s = stream_of(e, i);
-    if (i == SS_LIGHT) light_invalid(e, 0);
+    if (i == SS_LIGHT) light_invalid(e);
     if (s->sessions || s->outstanding != PAS_ACT_NONE) ch->restarts++;
     pas_init(s, &e->cfg.stream);
     ch->timeouts_seen = 0;
@@ -197,12 +201,11 @@ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config)
 
 void ss_port_opened(SsEngine *e, int i)
 {
-    if (i < 0 || i >= SS_STREAMS || e->off) return;
+    if (i < 0 || i >= SS_STREAMS) return;
     SsChannel *ch = &e->ch[i];
     ch->open = 1;
     ch->up = 0;
     ch->generation = 0;
-    ch->ever_sent = 0;
     ch->has_client = 0;
     restart(e, i, now(e));
 }
@@ -212,7 +215,7 @@ void ss_service(SsEngine *e, int i, int up, uint32_t generation)
     if (i < 0 || i >= SS_STREAMS) return;
     SsChannel *ch = &e->ch[i];
     up = up ? 1 : 0;
-    if (!ch->open || e->off || (up == ch->up && generation == ch->generation)) return;
+    if (!ch->open || (up == ch->up && generation == ch->generation)) return;
     const int was = ch->up;
     ch->up = up;
     ch->generation = generation;
@@ -237,7 +240,7 @@ static void close_port(SsEngine *e, int i)
 
 void ss_sensor(SsEngine *e, int i, int found, const SscSuid *suid, int64_t stream_type, uint32_t lowest_rate_bits)
 {
-    if (i < 0 || i >= SS_STREAMS || e->off) return;
+    if (i < 0 || i >= SS_STREAMS) return;
     SsChannel *ch = &e->ch[i];
     found = found && suid;
     /* the light on change unless its attributes say it streams (then at its lowest rate: the hub's least work); the accelerometer at
@@ -332,7 +335,7 @@ static void observe(SsEngine *e, int i, uint64_t at)
     SsChannel *ch = &e->ch[i];
     PasStream *s = stream_of(e, i);
     SntText t;
-    if (i == SS_LIGHT && (s->dirty || (s->state != PAS_ON && s->state != PAS_ENABLING))) light_invalid(e, 0);
+    if (i == SS_LIGHT && (s->dirty || (s->state != PAS_ON && s->state != PAS_ENABLING))) light_invalid(e);
     if (s->timeouts != ch->timeouts_seen) {
         ch->timeouts += s->timeouts - ch->timeouts_seen;
         ch->timeouts_seen = s->timeouts;
@@ -395,7 +398,6 @@ static void send_due(SsEngine *e, int i, uint64_t at)
         return;
     }
     ch->requests++;
-    ch->ever_sent = 1;
     ch->txn = txn;
     pas_sent(s, action, at);
     if (i == SS_ACCEL && ch->requests == 1) {
@@ -456,23 +458,26 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at)
     PasStream *s = stream_of(e, i);
     SntText t;
     if (i == SS_LIGHT) {
-        if (se->count < 1) {ch->malformed++; return;}
+        const int rgb = e->cfg.light_rgb;
+        if (se->count < (rgb ? SS_RGB_COUNT : 1)) {ch->malformed++; return;}
+        const SsReading r = {se->data[rgb ? SS_RGB_LUX : 0], rgb ? se->data[SS_RGB_KELVIN] : 0};
         ch->sample_status = se->status;
         SsLight *l = &e->light;
-        l->raw_bits = se->data[0];
+        l->raw_bits = r.lux;
         l->sample_ms = at;
-        l->sample_valid = ss_lux_valid(se->data[0]);
+        l->sample_valid = ss_lux_valid(r.lux) && (!rgb || sfx_positive(r.kelvin));
         if (!l->sample_valid) {l->invalid++; ch->dropped++; return;}
         if (pas_event(s, at) == PAS_EV_DROP) {ch->dropped++; return;}
         l->samples++;
         l->valid_ms = at;
-        l->lux = sfx_lux(se->data[0], 1000);
+        l->reading = r;
         ch->samples++;
         if (se->status == 0) ch->unreliable++;
         if (ch->sample_session != s->sessions) {
             ch->sample_session = s->sessions;
             snt_str(line(e, i, &t), "first sample:");
-            snt_kd(&t, "lux", l->lux);
+            snt_kd(&t, "lux", sfx_lux(r.lux, 1000));
+            if (rgb) snt_kd(&t, "kelvin", sfx_lux(r.kelvin, 1000));
             snt_kd(&t, "session", s->sessions);
             emit(e, i, &t, at, 0);
         }
@@ -543,7 +548,7 @@ void ss_receive(SsEngine *e, int i, const uint8_t *data, uint32_t length)
 {
     if (i < 0 || i >= SS_STREAMS) return;
     SsChannel *ch = &e->ch[i];
-    if (e->off || !ch->open) {ch->ignored++; return;}
+    if (!ch->open) {ch->ignored++; return;}
     const uint64_t at = now(e);
     SscQmi m;
     if (ssc_qmi_parse(data, length, &m)) {ch->malformed++; return;}
@@ -564,14 +569,13 @@ void ss_receive(SsEngine *e, int i, const uint8_t *data, uint32_t length)
     if (ssc_events_open(&events, message, n) || !events.has_suid) {ch->malformed++; return;}
     if (!ch->found || !ssc_suid_equal(&events.suid, &ch->suid)) {ch->unexpected++; return;}
     int rc;
-    while ((rc = ssc_events_next(&events, &ev)) == 1 && !e->off) event(e, i, &ev, at);
+    while ((rc = ssc_events_next(&events, &ev)) == 1) event(e, i, &ev, at);
     if (rc < 0) ch->malformed++;
     observe(e, i, at);
 }
 
 void ss_tick(SsEngine *e)
 {
-    if (e->off) return;
     const uint64_t at = now(e);
     for (int i = 0; i < SS_STREAMS; ++i) {
         if (!e->ch[i].open) continue;
@@ -583,7 +587,6 @@ void ss_tick(SsEngine *e)
 
 uint64_t ss_deadline(const SsEngine *e)
 {
-    if (e->off) return 0;
     const uint64_t at = now(e);
     uint64_t best = 0;
     for (int i = 0; i < SS_STREAMS; ++i) {
@@ -600,7 +603,6 @@ uint64_t ss_deadline(const SsEngine *e)
 
 int ss_idle(const SsEngine *e)
 {
-    if (e->off) return 1;
     for (int i = 0; i < SS_STREAMS; ++i) {
         const SsChannel *ch = &e->ch[i];
         const PasStream *s = cstream_of(e, i);
@@ -626,26 +628,6 @@ void ss_force_off(SsEngine *e)
     }
 }
 
-void ss_off(SsEngine *e)
-{
-    if (e->off) return;
-    const uint64_t at = now(e);
-    e->off = 1;
-    apply(e, at);
-    set_edge(e, PS_EDGE_NONE, at);
-    for (int i = 0; i < SS_STREAMS; ++i) {
-        SntText t;
-        snt_str(line(e, i, &t), "the guard is off: nothing more is sent, every packet is ignored, the outputs at rest");
-        emit(e, i, &t, at, 1);
-    }
-}
-
-void ss_close_all(SsEngine *e)
-{
-    for (int i = 0; i < SS_STREAMS; ++i)
-        if (e->ch[i].open && e->ch[i].ever_sent) close_port(e, i);
-}
-
 void ss_status(const SsEngine *e, int i, char *out, uint32_t size)
 {
     SntText t;
@@ -653,8 +635,7 @@ void ss_status(const SsEngine *e, int i, char *out, uint32_t size)
     if (i < 0 || i >= SS_STREAMS) return;
     const SsChannel *ch = &e->ch[i];
     const PasStream *s = cstream_of(e, i);
-    snt_str(&t, e->off ? "off (the guard)" : !ch->open ? "no port" : !ch->up ? "no service" : !ch->found ? "no sensor yet"
-                                                                                               : pas_state_name(s->state));
+    snt_str(&t, !ch->open ? "no port" : !ch->up ? "no service" : !ch->found ? "no sensor yet" : pas_state_name(s->state));
     if (ch->why && s->state == PAS_OFF) {
         snt_str(&t, " (");
         snt_str(&t, ch->why);

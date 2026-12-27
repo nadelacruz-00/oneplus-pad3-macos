@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build the installer's touch front end.
+
+build [--inputs DIR] OUTDIR
+                       arm64 static OUTDIR/erhai-installer-ui, its face and the notices, compiled in
+                       the pinned build container with clang and a sysroot from pinned Ubuntu packages.
+build --host OUTDIR    the same sources for this host, headless only (OUTDIR/host/erhai-installer-ui),
+                       for screenshots and protocol runs.
+Pinned downloads are kept in DIR (default OUTDIR/inputs).
+"""
+import argparse
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tomllib
+import zipfile
+
+UI = Path(__file__).resolve().parent
+REPO = UI.parents[2]
+LOCK = tomllib.loads((REPO / 'pins/installer-ui.lock.toml').read_text())
+LVGL = f'lvgl-v{LOCK["lvgl"]["version"]}-lite'
+FONT = 'NotoSansCJKsc-Regular.otf'
+
+
+def prepare(out, inputs):
+    """Stage every pinned input into inputs and unpack LVGL, cJSON and the sysroot under out."""
+    build = runpy.run_path(str(REPO / 'tools/build'))
+    inputs.mkdir(parents=True, exist_ok=True)
+    pins = [LOCK['lvgl'], *LOCK['cjson'], *LOCK['font'], *LOCK['deb']]
+    for pin in pins:
+        build['stage_file'](pin, inputs, inputs / pin['filename'])
+    src = out / 'src'
+    stamp = src / '.stamp'
+    key = '\n'.join(p['sha256'] for p in pins)
+    if not stamp.is_file() or stamp.read_text() != key:
+        shutil.rmtree(src, ignore_errors=True)
+        src.mkdir(parents=True)
+        with zipfile.ZipFile(inputs / LOCK['lvgl']['filename']) as z:
+            z.extractall(src)
+        (src / 'cjson').mkdir()
+        for name in ('cJSON.c', 'cJSON.h'):
+            shutil.copyfile(inputs / name, src / 'cjson' / name)
+        extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
+        for deb in LOCK['deb']:
+            extract(inputs / deb['filename'], src / 'sysroot')
+        stamp.write_text(key)
+    return build
+
+
+def ninja(obj, src, ui, cc, cflags, ldflags):
+    """Write obj/build.ninja; src and ui are the paths the compiler sees."""
+    lvgl = f'{src}/{LVGL}'
+    local = Path(obj).parent / 'src' / LVGL
+    sources = sorted(f'{lvgl}/{p.relative_to(local).as_posix()}' for p in (local / 'src').rglob('*.c'))
+    sources += [f'{src}/cjson/cJSON.c', f'{ui}/main.c', f'{ui}/ui.c']
+    flags = (f'-std=gnu11 -O2 -g0 -ffunction-sections -fdata-sections -DLV_CONF_INCLUDE_SIMPLE '
+             f'-I{ui} -I{lvgl} -I{src}/cjson {cflags}')
+    lines = [f'rule cc\n  command = {cc} {flags} -MD -MF $out.d -c $in -o $out\n  depfile = $out.d\n',
+             f'rule link\n  command = {cc} -o $out $in {ldflags}\n']
+    objs = []
+    for i, source in enumerate(sources):
+        o = f'o/{i:04d}-{Path(source).stem}.o'
+        objs.append(o)
+        lines.append(f'build {o}: cc {source}\n')
+    lines.append(f'build erhai-installer-ui: link {" ".join(objs)}\n')
+    Path(obj).mkdir(parents=True, exist_ok=True)
+    (Path(obj) / 'build.ninja').write_text(''.join(lines))
+
+
+def device(out, inputs):
+    build = prepare(out, inputs)
+    obj = out / 'obj-arm64'
+    ninja(obj, '/work/src', '/ui', 'clang --target=aarch64-linux-gnu --sysroot=/work/src/sysroot',
+          '-DERHAI_UI_DEVICE -ffile-prefix-map=/work/=  -ffile-prefix-map=/ui/=',
+          '-static -fuse-ld=lld -Wl,--gc-sections -Wl,-s -Wl,--build-id=none -lm -lpthread')
+    image = build['container_image'](inputs, out)
+    jobs = str(max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+    subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64', '--cpus', jobs,
+                    '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{UI}:/ui:ro', '-v', f'{out}:/work',
+                    '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image,
+                    'ninja', '-C', '/work/obj-arm64', '-j', jobs], check=True)
+    shutil.copy2(obj / 'erhai-installer-ui', out / 'erhai-installer-ui')
+    shutil.copyfile(inputs / FONT, out / FONT)
+    notices = out / 'licenses'
+    notices.mkdir(exist_ok=True)
+    shutil.copyfile(out / 'src' / LVGL / 'LICENCE.txt', notices / 'LVGL-LICENCE.txt')
+    shutil.copyfile(inputs / 'cJSON-LICENSE', notices / 'cJSON-LICENSE')
+    shutil.copyfile(inputs / 'NotoSansCJK-LICENSE', notices / 'NotoSansCJK-LICENSE')
+    print(out / 'erhai-installer-ui')
+
+
+def host(out, inputs):
+    prepare(out, inputs)
+    obj = out / 'obj-host'
+    ninja(obj, out / 'src', UI, os.environ.get('CC', 'cc'), '', '-Wl,--gc-sections -lm -lpthread')
+    subprocess.run(['ninja', '-C', str(obj)], check=True)
+    (out / 'host').mkdir(exist_ok=True)
+    shutil.copy2(obj / 'erhai-installer-ui', out / 'host/erhai-installer-ui')
+    print(out / 'host/erhai-installer-ui')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--host', action='store_true')
+    parser.add_argument('--inputs', type=Path)
+    parser.add_argument('outdir', type=Path)
+    args = parser.parse_args()
+    out = args.outdir.resolve()
+    (host if args.host else device)(out, (args.inputs or out / 'inputs').resolve())
+
+
+if __name__ == '__main__':
+    main()

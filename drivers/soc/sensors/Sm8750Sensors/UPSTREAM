@@ -35,13 +35,7 @@ sources (qualcomm/sensinghub, qualcomm/fastrpc), Linux and hexagonrpc read for f
     Test/wire.c (56299949030a17abdddf0541c932e145c7ff4c779abaa3a9f9769c312be62fae) -> tests/wire.c: one include changed; vector 4 (the
       QRTR data packet around an SNS request) is framed by PianoPower's QcomQrtr.c through tests/qrtr_frame.h (new) instead of
       PaganiAdsp's qcom_qrtr_frame, so the vector checks the router piano really uses.
-    scripts/make-sensor-pack.py (b42dbf530f45403ed199f11d0c0ec9e17d96ec9e7e332d38cd78cdcf76e21e2b) -> tools/make-sensor-pack.py: the
-      pack format and archive handling unchanged; added piano's odm-etc-sensors.tar, the soc0 name allowlist (Ubuntu's sensors-prepare
-      list; a serial number is refused), two local sources (--registry-tar: a registry backup's outer directory under any prefix,
-      links refused, never printed; --rom-config: a stock configuration checked file by file against its source.json manifest),
-      --dump made optional, the output allowed only under this repository's out/ or private/, mode 0600, the persist-registry,
-      json.lst and soc0 notes; the Data-seed wording replaced.
-    Test/check-pagani-sensors-host.py (only its build lines and sample dump, re-written) -> tests/run-host-tests.py.
+    Test/check-pagani-sensors-host.py (only its build lines, re-written) -> tests/run-host-tests.py.
   Not taken: SensorsCore.c/.h (the sensor manager: SUID lookups, attributes, streams, retries) and Test/core.c, Test/stack.c: they
     depend on PaganiSensors.h's iOS kinds and PaganiAdsp's router ports. Levels 3 and 4 are written here instead (SensorsClient.c,
     SensorsStream.c) with SensorsCore's shape as the template: one request at a time, lookups then attributes, streams by SUID.
@@ -60,17 +54,11 @@ This repository's own packages, copied because their owners do not change them f
 New here (UniXNU-piano): PianoSensors.cpp (the kext: levels 1-4 on PianoPower's client contract), SensorsGuard.c/.h (the safety
 governor), SensorsHealth.h (PianoPower's health report as the guard's observation), SensorsPolicy.c/.h (piano's facts, the arena check,
 the light curve, the rotation policy), SensorsClient.c/.h (level 3's SNS client: lookups and attributes), SensorsStream.c/.h (level 4's
-streams), SensorsLoad.c/.h (the pack from the ESP), SensorsAddon.c/.h and tools/sensor_addon.py (the pack carried by a RAM test
-image), tests/piano.c, tests/bringup.c, tests/streams.c, tests/load.c and tests/addon.c (their tests and the independent cross-checks),
-tests/qrtr_frame.h, tests/run-host-tests.py.
+streams), SensorsColour.h (a colour temperature as XYZ), SensorsLoad.c/.h (the pack from the ESP), tests/erhai_board.c, tests/bringup.c,
+tests/streams.c and tests/load.c (their tests and the independent cross-checks), tests/qrtr_frame.h, tests/run-host-tests.py.
 
-UniXNU's boot addon, as a format only (no code taken): the container layout of UniXNU's scripts/make-gpu-addon.py ("NGPUADD2", the
-count, the total, per file its path, mode, size, compressed size, the path and the zlib stream padded to 8 bytes) and DarwinBoot's
-handling of Payloads/<kernel>.gpuaddon (DarwinBootPkg/Driver/DarwinBoot.c: the /chosen/memory-map GpuAddon slot, the header checked,
-the file copied into the kernel's memory); the kext inflates the entry with libkern's zlib (inflateInit_, inflate, inflateEnd).
-
-This repository's own code compiled in from its package (not copied): package/PianoAuto/AutoStream.c/.h (a stream's off/on rules) and
-AutoLight.c/.h (the light chain over SensorsPolicy's ps_als_step), linked into the kext for level 4; their tests run before the build.
+This repository's own code compiled in from its package (not copied): package/PianoAuto/AutoStream.c/.h (a stream's off/on rules),
+linked into the kext for level 4.
 
 Specification only, no code or text taken (facts as in docs/drivers/sensors.md sections 3 and 5c): Linux drivers/misc/fastrpc.c and the
 SM8750 devicetree (GPL-2.0, the piano kernel tree v1.1.0); linux-msm/hexagonrpc 598b591a and the Ubuntu project's seven patches to it

@@ -42,6 +42,8 @@ def generate(board):
                   order, r["min_mv"], r["max_mv"], {"lpm": 4, "hpm": 7}[r["initial_mode"]]]
         rows.append("    X(" + ", ".join(map(str, fields)) + ")")
     lines.append("#define ERHAI_WIFI_RAILS(X) " + "\\\n" + " \\\n".join(rows))
+    if "firmware" not in wifi:   # A board whose Wi-Fi is not linked: the other drivers read the pins and rails above.
+        return "\n".join(lines) + "\n"
     files = {f["name"]: f for f in wifi["firmware"]}
     required = {"amss20.bin", "phy_ucode20.elf", "aux_ucode20.elf", "bdwlan.elf", "regdb.bin", "qdss_trace_config_v2.cfg"}
     missing = required.difference(files)
@@ -57,6 +59,13 @@ def generate(board):
     images = ["    {" + f'{json.dumps(n)}, {files[n]["size"]}, {digest(files[n]["sha256"])}' + "},"
               for n in names]
     lines.append("#define ERHAI_WIFI_IMAGES " + "\\\n" + " \\\n".join(images))
+    # One driver serves every model: the files a model replaces, accepted in place of the board's of the same name.
+    own = [f for v in board["variants"] for f in v.get("wifi_firmware", [])]
+    for f in own:
+        if f["name"] not in files or f["name"] == "amss20.bin" or f["size"] != files[f["name"]]["size"]:
+            raise ValueError(f"{f['name']}: a model replaces a board file other than amss20.bin, of the same size")
+    lines.append("#define ERHAI_WIFI_MODEL_IMAGES " + " ".join(
+        "{" + f'{json.dumps(f["name"])}, {f["size"]}, {digest(f["sha256"])}' + "}," for f in own))
     return "\n".join(lines) + "\n"
 
 

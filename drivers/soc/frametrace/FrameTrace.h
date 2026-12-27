@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define ERHAI_TRACE_MAGIC 0x31525445u  // "ETR1"
-#define ERHAI_TRACE_VERSION 1u
+#define ERHAI_TRACE_VERSION 2u
 
 // Event kinds. a/b/c meaning per kind; 0 when unused.
 enum {
@@ -22,19 +22,17 @@ enum {
   kErhaiTraceGpuRetireWork = 5,   // a: completed fence, b: interrupt-to-work us, c: work us
   kErhaiTraceGpuSubmitState = 6,  // a: fence, b: phase | IFPC << 4 | DCVS idle << 5 | woke << 6 | RPMh state << 8 | GX clk << 16 | level << 24,
                                   // c: acquire us [19:0] | wptr retries << 20
-  kErhaiTraceGpuDeadline = 7,     // c[3:0] 0 armed (a: fence, b: us to the deadline, c: us to the trigger << 8),
-                                  // 1 fired (a: fence, b: target MHz, c: old level << 8 | new level << 16 | bus << 24),
-                                  // 2 expired (b: MHz handed back to, c: boost level << 8 | next level << 16)
-  kErhaiTraceGpuIdleExit = 8,     // a: submit-to-vote us, b: idle window ms, c: old level | new level << 8 | bus << 16 | closed window << 24
-  kErhaiTraceGpuDisplayHold = 9,  // a: op (1 take, 2 full, 3 end, 4 abandon, 5 sync), b: ticket or pid, c: count or seqno
-  // 10..15: free for GPU kinds
+  kErhaiTraceGpuFrame = 7,        // a: MHz, b: us the GPU worked on a frame, c: us it had until the display needed the frame
+  // 8..15: free for GPU kinds
   // Display ring (NativeGopDisplay, 16..31)
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
-  kErhaiTraceSwapProgram = 17,  // a: swap id, b: GPU fence the frame waits for (0: none), c: content generation (low 32 bits)
-  kErhaiTraceFenceDone = 18,    // a: content, b: fence, c: bit0 retired, bit1 GPU answered, bit2 fenced, bit3 refresh job
+  kErhaiTraceSwapProgram = 17,  // a: swap id, b: 0, c: content generation (low 32 bits)
+  kErhaiTraceFenceDone = 18,    // a: content, b: the GPU fence of the frame's last job (0: unknown), c: bit0 the GPU finished the frame, bit1 GPU
+                                // answered, bit2 b is a fence, bit3 refresh job
   kErhaiTraceFlipRequest = 19,  // a: content (Sm8750Dpu flip call starts)
   kErhaiTraceFlipDone = 20,     // a: content, b: Sm8750Dpu result | latched << 16, c: flush-to-latch us (the call returned)
-  kErhaiTraceShown = 21,        // a: content, b: 1 flip latched, 0 copy completed, c: signed us delta (+264 cont time - latchAbs; 0x80000000 if 0)
+  kErhaiTraceShown = 21,        // a: content, b: bit0 flip latched (else a completed copy), bit1 a new frame, bit2 the pointer changed,
+                                // c: the refresh period in ticks
   kErhaiTraceSwapStart = 22,    // a: swap id, b: return code, c: kLastCompletedSwap
   kErhaiTraceSwapWait = 23,     // a: swap id, b: (familyRet & 0xffff) | ((ourRet & 0xffff) << 16), c: packed kLastCompletedSwap & options
   kErhaiTraceVsync = 24,        // a: hw vsync seq, b: delta us since previous vsync, c: bit0 erhai_vsync_lock, bit1 hw active

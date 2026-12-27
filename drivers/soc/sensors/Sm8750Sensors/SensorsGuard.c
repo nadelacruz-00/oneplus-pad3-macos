@@ -8,11 +8,8 @@ void sg_defaults(SgConfig *c)
     c->settle_ms = 0;
     c->backoff_first_ms = 1000;
     c->backoff_max_ms = 64000;
-    c->strikes = 6;
-    c->window_ms = 600000;
     c->bucket = 8;
     c->refill_per_s = 4;
-    c->file_calls_per_min = 3000;
 }
 
 void sg_init(SgGuard *g, const SgConfig *config)
@@ -21,20 +18,11 @@ void sg_init(SgGuard *g, const SgConfig *config)
     for (uint32_t i = 0; i < sizeof *g; ++i) p[i] = 0;
     if (config) g->cfg = *config;
     else sg_defaults(&g->cfg);
-    if (g->cfg.strikes < 1) g->cfg.strikes = 1;
-    if (g->cfg.strikes > 16) g->cfg.strikes = 16;
     if (g->cfg.bucket < 1) g->cfg.bucket = 1;
     if (g->cfg.backoff_first_ms < 1) g->cfg.backoff_first_ms = 1;
     if (g->cfg.backoff_max_ms < g->cfg.backoff_first_ms) g->cfg.backoff_max_ms = g->cfg.backoff_first_ms;
     g->state = SG_WAIT;
     g->tokens_milli = g->cfg.bucket * 1000u;
-}
-
-static void off(SgGuard *g, int reason)
-{
-    if (g->state == SG_OFF) return;
-    g->state = SG_OFF;
-    g->reason = reason;
 }
 
 /* RUN or BACKOFF by the clock (only once started). */
@@ -45,7 +33,6 @@ static int running_state(const SgGuard *g, uint64_t now_ms)
 
 int sg_observe(SgGuard *g, const SgDsp *d, uint64_t now_ms)
 {
-    if (g->reason == SG_REASON_DISABLED) return SG_OFF;
     if (g->started && (d->link_generation != g->link0 || d->charger_ups != g->charger_ups0)) {
         SgConfig config = g->cfg;
         sg_init(g, &config);
@@ -98,7 +85,6 @@ int sg_may_request(SgGuard *g, uint64_t now_ms)
 
 void sg_result(SgGuard *g, int ok, uint64_t now_ms)
 {
-    if (g->state == SG_OFF) return;
     if (ok) {g->backoff_ms = 0; return;}
     g->failures++;
     const uint32_t doubled = g->backoff_ms ? g->backoff_ms * 2u : g->cfg.backoff_first_ms;
@@ -107,30 +93,9 @@ void sg_result(SgGuard *g, int ok, uint64_t now_ms)
     if (g->state == SG_RUN) g->state = SG_BACKOFF;
 }
 
-void sg_file_call(SgGuard *g, uint64_t now_ms)
-{
-    g->file_calls++;
-    if (g->state == SG_OFF) return;
-    if (!g->minute_calls || now_ms - g->minute_start >= 60000u) {
-        g->minute_start = now_ms;
-        g->minute_calls = 0;
-    }
-    ++g->minute_calls; /* Telemetry only: file calls must always get a response. */
-}
-
 int sg_serve_files(const SgGuard *g)
 {
-    return g->state != SG_OFF && g->reason == SG_REASON_NONE;
-}
-
-void sg_disable(SgGuard *g)
-{
-    off(g, SG_REASON_DISABLED);
-}
-
-void sg_strike(SgGuard *g, int reason)
-{
-    off(g, reason);
+    return g->reason == SG_REASON_NONE;
 }
 
 const char *sg_state_name(int state)
@@ -139,7 +104,6 @@ const char *sg_state_name(int state)
     case SG_WAIT: return "wait";
     case SG_RUN: return "run";
     case SG_BACKOFF: return "backoff";
-    case SG_OFF: return "off";
     }
     return "?";
 }
@@ -152,10 +116,6 @@ const char *sg_reason_name(int reason)
     case SG_REASON_CRASH: return "a DSP crash reason";
     case SG_REASON_CHARGER: return "the charger domain restarted";
     case SG_REASON_LINK: return "the DSP link went down";
-    case SG_REASON_ERRORS: return "repeated request failures";
-    case SG_REASON_FILE_STORM: return "the DSP asks for files in a loop";
-    case SG_REASON_DISABLED: return "disabled by the owner";
-    case SG_REASON_FILES: return "the file service failed after the attach";
     }
     return "?";
 }

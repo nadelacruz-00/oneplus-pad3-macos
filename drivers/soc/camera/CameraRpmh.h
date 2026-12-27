@@ -13,16 +13,8 @@
 #pragma once
 #include <stdint.h>
 #include "CmdDb.h"
+#include "Sm8750RpmhVote.h"
 #include "CameraPower.h"
-
-struct sm8750_rpmh_cmd {
-  uint32_t addr;
-  uint32_t data;
-  uint32_t wait;
-};
-#ifdef KERNEL
-extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
-#endif
 
 namespace sm8750camera {
 

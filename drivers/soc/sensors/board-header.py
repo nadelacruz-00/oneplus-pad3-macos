@@ -30,9 +30,11 @@ def main(board, output):
                for name, base, size in ranges if name != "cdsp"]
     bank = sensors["context_bank"]
     (sid_a, mask_a), (sid_b, mask_b) = sensors["stream_groups"]
+    light = sensors.get("light", "ambient_light")
     output.write_text("\n".join([
         "// SPDX-License-Identifier: BSD-2-Clause-Patent", "#pragma once",
         f'#define PS_ACCEL_AXES {json.dumps(axis_map(sensors["mount_matrix"]))}',
+        f'#define PS_TYPE_LIGHT {json.dumps(light)}', f'#define PS_LIGHT_RGB {int(light == "rgb")}',
         f'#define SL_PARTITION {json.dumps(sensors["esp_label"])}',
         f'#define SL_PATH {json.dumps(sensors["esp_path"])}',
         f'#define PS_CONTEXT_BANK {bank}u',

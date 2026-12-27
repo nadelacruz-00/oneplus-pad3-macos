@@ -291,7 +291,7 @@ static void testAwdlRx()
   assert(dpPlan(dp, arena, &rx));
   FakeIo fake;
   ChipIo io{&fake, FakeIo::rd, FakeIo::wr};
-  dpProgram(dp, io);
+  dpProgram(dp, io, 0x120c01000ull);
   assert(dp.programmed && !rx.errDstOwnedByDp);
   dpAwdlRx(dp, true);
   assert(rx.errDstOwnedByDp);

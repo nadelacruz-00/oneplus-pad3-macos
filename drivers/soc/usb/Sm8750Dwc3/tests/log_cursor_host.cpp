@@ -153,19 +153,19 @@ static void testRace()
     c.init(cap, r.start, r.size, t);
     c.open(true);
     t += 2000;
-    c.sync(r.start, t);
+    c.sync(r.start, r.size, t);
     h.pump(c, r);
     const Ring::Write a = r.reserve(80), b = r.reserve(120);
     r.copy(b);
     r.header(b);
-    c.sync(r.start, t += 10);
+    c.sync(r.start, r.size, t += 10);
     r.copy(a);
     r.header(a);
-    c.sync(r.start, t += 10);
+    c.sync(r.start, r.size, t += 10);
     CHECK(c.backSteps == 1 && c.written == 1200);
     t += 2000;
-    c.sync(r.start, t);
-    c.sync(r.start, t += 2000);
+    c.sync(r.start, r.size, t);
+    c.sync(r.start, r.size, t += 2000);
     h.pump(c, r);
     CHECK(h.got.size() == 1200 && h.inOrderFrom(0) && c.laps == 0 && c.lost == 0);
   }
@@ -186,11 +186,11 @@ static void testRace()
       for (unsigned k = 0; k < n; ++k) {   // the headers in a random order: steps back included
         const unsigned i = rnd() % n;
         r.header(w[i]);
-        c.sync(r.start, t += 50);
+        c.sync(r.start, r.size, t += 50);
       }
       r.header(w[n - 1]);   // the last reservation's end: where the writers really are
-      c.sync(r.start, t += 1500);
-      c.sync(r.start, t += 1500);
+      c.sync(r.start, r.size, t += 1500);
+      c.sync(r.start, r.size, t += 1500);
       h.pump(c, r);
     }
     CHECK(c.backSteps > 100 && c.laps == 0 && c.lost == 0);
@@ -206,10 +206,10 @@ static void testSettle()
   c.init(r.cap, r.start, r.size, 0);
   c.open(true);
   r.write(100);
-  c.sync(r.start, 100);
+  c.sync(r.start, r.size, 100);
   CHECK(c.readable() == 0 && c.unsettled());   // covered by the header for 100 us only
-  c.sync(r.start, 1200);                       // 1.1 ms: now pending, settled next time
-  c.sync(r.start, 2400);
+  c.sync(r.start, r.size, 1200);                       // 1.1 ms: now pending, settled next time
+  c.sync(r.start, r.size, 2400);
   CHECK(c.readable() == 100 && !c.unsettled());
   h.pump(c, r);
   CHECK(h.got.size() == 100 && h.inOrderFrom(0));
@@ -226,15 +226,15 @@ static void testOverrun()
   c.open(true);
   for (unsigned i = 0; i < 100; ++i) {   // 20 KB while the host reads nothing, synced every write
     r.write(200);
-    c.sync(r.start, t += 2000);
+    c.sync(r.start, r.size, t += 2000);
   }
-  c.sync(r.start, t += 2000);
+  c.sync(r.start, r.size, t += 2000);
   h.pump(c, r);
   const uint64_t from = r.total - (cap - c.margin());
   CHECK(c.laps == 1 && c.lost == from && h.got.size() == cap - c.margin() && h.inOrderFrom(from));
   r.write(300);   // and on from there
-  c.sync(r.start, t += 2000);
-  c.sync(r.start, t += 2000);
+  c.sync(r.start, r.size, t += 2000);
+  c.sync(r.start, r.size, t += 2000);
   h.pump(c, r);
   CHECK(h.got.size() == cap - c.margin() + 300 && h.inOrderFrom(from));
 }
@@ -250,12 +250,12 @@ static void testSessions()
     c.init(cap, r.start, r.size, t);
     CHECK(c.open(true) == LogCursor::Start::replay);
     Host h;
-    c.sync(r.start, t += 2000);
+    c.sync(r.start, r.size, t += 2000);
     h.pump(c, r, 3000);                 // the host took 3000 bytes
     c.close(1000);                      // 1000 of them were still queued or in flight at the close
     r.write(4000);                      // the log goes on while the port is closed
-    c.sync(r.start, t += 2000);
-    c.sync(r.start, t += 2000);
+    c.sync(r.start, r.size, t += 2000);
+    c.sync(r.start, r.size, t += 2000);
     CHECK(c.open(true) == LogCursor::Start::resume && c.sent == 2000);
     Host h2;
     h2.pump(c, r);
@@ -289,9 +289,9 @@ static void testSessions()
     c.close(0);
     for (unsigned i = 0; i < 40; ++i) {
       r.write(2000);
-      c.sync(r.start, t += 2000);
+      c.sync(r.start, r.size, t += 2000);
     }
-    c.sync(r.start, t += 2000);
+    c.sync(r.start, r.size, t += 2000);
     c.open(true);
     Host h;
     h.pump(c, r);
@@ -316,12 +316,62 @@ static void testSessions()
     c.init(cap, r.start, r.size, t);
     c.open(true);
     r.write(100);
-    c.sync(r.start, t += 2000);
-    c.sync(r.start, t += 2000);
+    c.sync(r.start, r.size, t += 2000);
+    c.sync(r.start, r.size, t += 2000);
     Host h;
     h.pump(c, r);
     // the replay started at the oldest safe byte; the 100 written meanwhile overwrote as many of the oldest (counted lost)
     CHECK(h.got.size() == cap - c.margin() && h.inOrderFrom(r.total - (cap - c.margin())) && c.lost == 100);
+  }
+}
+
+// The USB thread slept (no host) while the log went on.
+static void testGap()
+{
+  const uint32_t cap = 65536;
+  constexpr uint64_t kSleep = 60000000;
+  {   // the boot's first open, a minute after the last sync: a move that would read as a step back is the newest log
+    Ring r(cap);
+    r.write(2000);
+    LogCursor c;
+    uint64_t t = 0;
+    c.init(cap, r.start, r.size, t);
+    for (unsigned i = 0; i < 52; ++i) r.write(1000);
+    c.sync(r.start, r.size, t += kSleep);
+    CHECK(c.written == 54000 && c.backSteps == 0);
+    c.open(true);
+    c.sync(r.start, r.size, t += 1500);
+    Host h;
+    h.pump(c, r);
+    CHECK(h.got.size() == 54000 && h.inOrderFrom(0));
+  }
+  {   // several laps unseen: the replay is the whole ring, not only the last lap's part
+    Ring r(cap);
+    r.write(2000);
+    LogCursor c;
+    uint64_t t = 0;
+    c.init(cap, r.start, r.size, t);
+    for (unsigned i = 0; i < 200; ++i) r.write(1000);
+    c.sync(r.start, r.size, t += kSleep);
+    c.open(true);
+    c.sync(r.start, r.size, t += 1500);
+    Host h;
+    h.pump(c, r);
+    CHECK(h.got.size() == cap - c.margin() && h.inOrderFrom(r.total - h.got.size()) && c.lost == 0);
+  }
+  {   // a session that slept with its host: it resumes with the newest log
+    Ring r(cap);
+    r.write(cap + 5000);
+    LogCursor c;
+    uint64_t t = 0;
+    c.init(cap, r.start, r.size, t);
+    c.open(false);
+    for (unsigned i = 0; i < 64; ++i) r.write(1000);
+    c.sync(r.start, r.size, t += kSleep);
+    c.sync(r.start, r.size, t += 1500);
+    Host h;
+    h.pump(c, r);
+    CHECK(h.got.size() == cap - c.margin() && h.inOrderFrom(r.total - h.got.size()) && c.lost == 64000 - h.got.size());
   }
 }
 
@@ -330,15 +380,15 @@ static void testSmallRing()
   LogCursor c;
   c.init(5934, 0, 0, 0);   // pstore-console-size=0x10000: (65536 - 256) / 11
   CHECK(c.backLimit() == 5934 / 4 && c.margin() == 5934 / 8);
-  c.sync(4000, 2000);   // forward by 4000 (within cap - backLimit = 4451)
+  c.sync(4000, 4000, 2000);   // forward by 4000 (within cap - backLimit = 4451)
   CHECK(c.written == 4000 && c.backSteps == 0);
-  c.sync(3900, 4000);   // back by 100
+  c.sync(3900, 4000, 4000);   // back by 100
   CHECK(c.written == 4000 && c.backSteps == 1);
-  c.sync(4000 + 1000, 6000);   // past the furthest again: forward by 1000 from 4000
+  c.sync(4000 + 1000, 5000, 6000);   // past the furthest again: forward by 1000 from 4000
   CHECK(c.written == 5000);
   LogCursor none;
   none.init(0, 0, 0, 0);
-  none.sync(10, 10);
+  none.sync(10, 10, 10);
   CHECK(none.readable() == 0);
 }
 
@@ -348,12 +398,13 @@ int main()
   testSettle();
   testOverrun();
   testSessions();
+  testGap();
   testSmallRing();
   if (failures) {
     std::printf("log_cursor_host: %d FAILED\n", failures);
     return 1;
   }
   std::printf("log_cursor_host: the writers' race (the old reader's lap reproduced; the new one once and in order), the settle, an "
-              "overrun, sessions (replay, resume once, from now, the monitor), small rings: all passed\n");
+              "overrun, sessions (replay, resume once, from now, the monitor), a log nobody followed, small rings: all passed\n");
   return 0;
 }

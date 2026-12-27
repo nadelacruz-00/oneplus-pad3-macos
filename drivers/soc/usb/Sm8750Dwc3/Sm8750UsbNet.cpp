@@ -312,6 +312,7 @@ void counts(char *line, unsigned size)
 
 // Publishes the controller once IOBSD is up (the family's interface needs BSD), then: link changes and received frames to macOS,
 // one line of counts at most every 10 s while they change.
+constexpr uint64_t kReportNs = 10000000000ull;
 void netThread(void *arg, wait_result_t)
 {
   IOService *owner = static_cast<IOService *>(arg);
@@ -320,14 +321,18 @@ void netThread(void *arg, wait_result_t)
     matching->release();
   }
   gNet = publish(owner);
-  bool named = false, first = true;
+  bool named = false, first = true, unreported = false;
   uint64_t reported = 0, last[3] = {};
   for (;;) {
     IOLockLock(gNetLock);
     if (!gFromHost.used() && !gLinkChanged && !(gNet && gTxGate.needsService()) && !first) {
+      const uint64_t now = nowNs();
       uint64_t deadline = 0;
-      clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
-      IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);
+      if (gNet && !named) clock_interval_to_deadline(1000, kMillisecondScale, &deadline);   // the interface's BSD name comes with no event
+      else if (unreported) clock_interval_to_deadline(now - reported < kReportNs ? uint32_t((reported + kReportNs - now) / 1000000 + 1) : 1,
+                                                      kMillisecondScale, &deadline);
+      if (deadline) IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);
+      else IOLockSleep(gNetLock, &gFromHost, THREAD_UNINT);
     }
     const bool changed = gLinkChanged || first, up = gLinkUp;
     const bool serviceTx = gTxGate.needsService();
@@ -355,7 +360,9 @@ void netThread(void *arg, wait_result_t)
     }
     const uint64_t now = nowNs(), sum[3] = {gCount.sent + gCount.sendDrops, gCount.received + gCount.receiveDrops + gCount.notUp,
                                             gGadget ? uint64_t(gGadget->ntbErrors) + gGadget->badDatagrams + gGadget->rxDrops : 0};
-    if ((sum[0] != last[0] || sum[1] != last[1] || sum[2] != last[2]) && now - reported > 10000000000ull) {
+    unreported = sum[0] != last[0] || sum[1] != last[1] || sum[2] != last[2];
+    if (unreported && now - reported > kReportNs) {
+      unreported = false;
       reported = now;
       for (unsigned i = 0; i < 3; ++i) last[i] = sum[i];
       char line[512];

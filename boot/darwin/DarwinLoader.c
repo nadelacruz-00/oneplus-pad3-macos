@@ -6,8 +6,8 @@
 //
 // The bundle comes from the SEC handoff when the boot image embeds one, or
 // else from the entry's volume: EFI/DARWIN/BOOT.BIN by default, falling back
-// to EFI/DARWIN/BOOT.PREV.BIN when BOOT.BIN failed twice in a row (tracked in
-// the retained-memory mailbox) or cannot be read/validated. The firmware's
+// to EFI/DARWIN/BOOT.PREV.BIN when BOOT.BIN failed twice in a row (the boot
+// guard counters in macos_nvram) or cannot be read/validated. The firmware's
 // UFS driver stops the controller at ExitBootServices.
 #include <PiDxe.h>
 #include <Library/BaseLib.h>
@@ -16,13 +16,20 @@
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/MemoryMapHelperLib.h>
+#include <Library/MemoryMapLib.h>
 #include <Library/PcdLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/BlockIo.h>
+#include <Protocol/PartitionInfo.h>
 #include <Protocol/UniXNULoader.h>
 
 #include "BootArgs.h"
 #include "WindowSize.h"
-#include "ErhaiMemory.h"
+#include "ErhaiMemoryFdt.h"
+#include "ErhaiBoardReserved.h"
+
+STATIC UINT64 mExpectedWindowSize;
+
 #include "DarwinReaders.inc"
 #include "MemoryHandoff.inc"
 #include "Handoff.h"
@@ -31,10 +38,11 @@
 #include "../BootManager/ErhaiBootBoard.h"
 #include "../../../../package/UniXNUPkg/Library/UniXNULib/BootHandoff.h"
 #include "../BootManager/ErhaiSdam.h"
+#include "../BootManager/ErhaiGuardStore.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 extern UINT32 ErhaiGetInstalledOs(VOID);
-VOID EFIAPI DarwinEnter(UINT64, UINT64, UINT64, UINT64, UINT64, UINT64);
+VOID EFIAPI DarwinEnter(UINT64, UINT64, UINT64, UINT64);
 
 STATIC EFI_HANDLE       mLoaderImage;
 STATIC EFI_HANDLE       mLoaderHandle;
@@ -144,9 +152,11 @@ DarwinLoaderBoot(
     if (haveSdam) {
         (VOID)stage0_sdam_stage_write(&sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_DARWINBOOT);
     }
-    if (!embedded && haveSdam) {
-        struct stage0_guard guard;
-        (VOID)stage0_sdam_guard_read(&sdam, &guard);
+    struct boot_guard_io guardIo;
+    BOOLEAN haveGuard = !EFI_ERROR(ErhaiGuardInit(&guardIo));
+    if (!embedded && haveGuard) {
+        struct boot_guard guard;
+        boot_guard_read(&guardIo, &guard);
         usedPrev = boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV;
         if (usedPrev) {
             checkpoint(box, "DarwinBoot BOOT.BIN failed twice; loading BOOT.PREV.BIN\n");
@@ -181,16 +191,64 @@ TryBundle:
         goto FailBeforeExit;
     }
 
-    EFI_MEMORY_REGION_DESCRIPTOR ram, display;
-    if (EFI_ERROR(LocateMemoryRegionByName("XNU_RAM", &ram)) ||
-        EFI_ERROR(LocateMemoryRegionByName("Display_Reserved", &display))) {
+    if (!HANDOFF_HAS(mHandoff, fdt) || mHandoff->fdt == NULL) {
+        checkpoint(box, "handoff FDT missing\n");
+        status = EFI_NOT_FOUND;
+        goto FailBeforeExit;
+    }
+
+    struct em_memory_layout memLayout;
+    if (!em_parse_fdt(mHandoff->fdt, EM_MAX_FDT_SIZE, kErhaiBoardReserved, ERHAI_BOARD_RESERVED_COUNT, &memLayout)) {
+        checkpoint(box, "live FDT memory map invalid\n");
+        status = EFI_COMPROMISED_DATA;
+        goto FailBeforeExit;
+    }
+
+    EFI_MEMORY_REGION_DESCRIPTOR *baseDesc = NULL;
+    UINT8 baseCount = 0;
+    GetMemoryMap(&baseDesc, &baseCount);
+    if (baseCount > MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT) {
+        checkpoint(box, "base memory table exceeds descriptor limit\n");
+        status = EFI_BUFFER_TOO_SMALL;
+        goto FailBeforeExit;
+    }
+    struct em_base_region baseRegs[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
+    for (UINT8 i = 0; i < baseCount; ++i) {
+        baseRegs[i].start = baseDesc[i].Address;
+        baseRegs[i].end = baseDesc[i].Address + baseDesc[i].Length;
+        baseRegs[i].base_index = i;
+        if (AsciiStrCmp(baseDesc[i].Name, "DXE_Heap") == 0) {
+            baseRegs[i].kind = EM_BASE_DXE_HEAP;
+        } else if (AsciiStrCmp(baseDesc[i].Name, "Kernel") == 0 ||
+                   AsciiStrCmp(baseDesc[i].Name, "PIL_Reserved") == 0) {
+            baseRegs[i].kind = EM_BASE_SPLIT_BOOT;
+        } else if (baseDesc[i].HobOption == NoHob || baseDesc[i].HobOption == AddDev ||
+                   baseDesc[i].MemoryType == Reserv || baseDesc[i].MemoryType == RtData ||
+                   baseDesc[i].MemoryType == RtCode || baseDesc[i].MemoryType == MmIO) {
+            baseRegs[i].kind = EM_BASE_OTHER_FIXED;
+        } else {
+            baseRegs[i].kind = EM_BASE_OTHER_USABLE;
+        }
+    }
+    struct em_fd_plan fdPlan;
+    if (!em_build_fd_plan(&memLayout, baseRegs, baseCount,
+                          ERHAI_RAMOOPS_BASE, ERHAI_RAMOOPS_BASE + ERHAI_RAMOOPS_SIZE, &fdPlan)) {
+        checkpoint(box, "dynamic memory plan failed\n");
+        status = EFI_COMPROMISED_DATA;
+        goto FailBeforeExit;
+    }
+
+    EFI_MEMORY_REGION_DESCRIPTOR display;
+    if (EFI_ERROR(LocateMemoryRegionByName("Display_Reserved", &display))) {
         checkpoint(box, "board map missing\n");
         status = EFI_NOT_FOUND;
         goto FailBeforeExit;
     }
 
+    UINT64 ram_base = memLayout.main[0].start;
+    UINT64 ram_len  = memLayout.main[0].end - memLayout.main[0].start;
     UINT64 slide_in_block = kernel.Base & (SIZE_2MB - 1);
-    UINT64 address = ram.Address + slide_in_block;
+    UINT64 address = ram_base + slide_in_block;
     UINT64 kernel_span = kernel.End - kernel.Base;
     UINT64 args_pa = ALIGN_VALUE(address + kernel_span, SIZE_16KB);
     UINT8 *tree = (UINT8 *)(UINTN)(args_pa + EFI_PAGE_SIZE);
@@ -199,8 +257,8 @@ TryBundle:
     UINT64 seed_pa = ALIGN_VALUE((UINTN)tree + tree_cap, EFI_PAGE_SIZE);
     UINT64 trust_pa = ALIGN_VALUE(seed_pa + input->seed_bytes, EFI_PAGE_SIZE);
     UINT64 top = ALIGN_VALUE(trust_pa + input->trust_bytes, SIZE_16KB);
-    if (ram.Address != MAIN_BASE || tree_cap < tree_bytes || top < address || top + MAIN_SPAN / 64 < top ||
-        top + MAIN_SPAN / 64 > ram.Address + ram.Length) {
+    if (ram_base != memLayout.main_base || tree_cap < tree_bytes || top < address ||
+        top + memLayout.main_span / 64 < top || top + memLayout.main_span / 64 > ram_base + ram_len) {
         checkpoint(box, "KC window full\n");
         status = EFI_OUT_OF_RESOURCES;
         goto FailBeforeExit;
@@ -216,10 +274,52 @@ TryBundle:
 
     const UINT8 *adt = input->data + input->kernel_bytes;
     CopyMem(tree, adt, input->tree_bytes);
-    UINTN pos = 0, seed = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
+
+    // Populate /chosen memory properties from the live ABL FDT so one BOOT.BIN boots any RAM SKU.
+    struct em_run banks_runs[EM_MAX_BANKS];
+    struct em_run excl_runs[EM_MAX_EXCLUDED];
+    struct em_run outside_runs[EM_MAX_OUTSIDE];
+    ZeroMem(outside_runs, sizeof(outside_runs));
+    for (UINTN i = 0; i < memLayout.bank_count; ++i) {
+        banks_runs[i].base = memLayout.banks[i].start;
+        banks_runs[i].size = memLayout.banks[i].end - memLayout.banks[i].start;
+    }
+    for (UINTN i = 0; i < memLayout.excluded_count; ++i) {
+        excl_runs[i].base = memLayout.excluded[i].start;
+        excl_runs[i].size = memLayout.excluded[i].end - memLayout.excluded[i].start;
+    }
+    for (UINTN i = 0; i < memLayout.outside_count; ++i) {
+        outside_runs[i].base = memLayout.outside[i].start;
+        outside_runs[i].size = memLayout.outside[i].end - memLayout.outside[i].start;
+    }
+    // The fuel gauge the AP reads itself where OPLUS's overlay describes one (its EU boards); ErhaiPower reads it.
+    em_u32 gauge = 0;
+    const BOOLEAN hasGauge = em_find_i2c_device(mHandoff->fdt, EM_MAX_FDT_SIZE, "oplus,bq27z561-battery", &gauge);
+    if (!darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-base",
+                                        (const UINT8 *)&memLayout.dram_base, sizeof(memLayout.dram_base)) ||
+        !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-size",
+                                        (const UINT8 *)&memLayout.dram_size, sizeof(memLayout.dram_size)) ||
+        !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-dram-banks",
+                                        (const UINT8 *)banks_runs, memLayout.bank_count * sizeof(struct em_run)) ||
+        !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-size",
+                                        (const UINT8 *)&memLayout.main_span, sizeof(memLayout.main_span)) ||
+        !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-excluded",
+                                        (const UINT8 *)excl_runs, memLayout.excluded_count * sizeof(struct em_run)) ||
+        !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-outside",
+                                        (const UINT8 *)outside_runs, sizeof(outside_runs)) ||
+        (hasGauge && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "erhai-battery-gauge",
+                                                     (const UINT8 *)&gauge, sizeof(gauge)))) {
+        checkpoint(box, "ADT /chosen update failed\n");
+        status = EFI_COMPROMISED_DATA;
+        goto FailBeforeExit;
+    }
+    if (hasGauge) checkpoint(box, "DarwinBoot battery gauge on I2C\n");
+
+    mExpectedWindowSize = memLayout.main_span;
+    UINTN pos = 0, seed = MAX_UINTN, trust = MAX_UINTN, policy = MAX_UINTN;
     UINT64 owned = 0;
     BOOLEAN packed = FALSE;
-    if (!AdtNode(tree, tree_bytes, &pos, 0, 3, &seed, &trust, &addon,
+    if (!AdtNode(tree, tree_bytes, &pos, 0, 3, &seed, &trust,
                  &policy, &owned, &packed) || pos != tree_bytes) {
         checkpoint(box, "ADT parse failed\n");
         status = EFI_COMPROMISED_DATA;
@@ -236,18 +336,19 @@ TryBundle:
             darwin_nvram_set_var(nvram, nlen, "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM",
                                  identity.WifiMac, DARWIN_ROM_LEN);
         checkpoint(box, nv_ok ? "DarwinBoot NVRAM MLB/ROM applied\n" : "DarwinBoot NVRAM MLB/ROM skipped\n");
+        UINTN before_root = tree_bytes;
         if (darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "serial-number",
                                          (const UINT8 *)identity.Serial, DARWIN_SERIAL_LEN + 1U))
             checkpoint(box, "DarwinBoot serial-number applied\n");
         if (darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "mlb-serial-number",
                                          (const UINT8 *)identity.Mlb, DARWIN_MLB_LEN + 1U))
             checkpoint(box, "DarwinBoot mlb-serial-number applied\n");
-        if (tree_bytes != input->tree_bytes) {
+        if (tree_bytes != before_root) {
             pos = 0;
-            seed = trust = addon = policy = MAX_UINTN;
+            seed = trust = policy = MAX_UINTN;
             owned = 0;
             packed = FALSE;
-            if (!AdtNode(tree, tree_bytes, &pos, 0, 3, &seed, &trust, &addon,
+            if (!AdtNode(tree, tree_bytes, &pos, 0, 3, &seed, &trust,
                          &policy, &owned, &packed) || pos != tree_bytes) {
                 checkpoint(box, "ADT identity update failed\n");
                 status = EFI_COMPROMISED_DATA;
@@ -255,12 +356,10 @@ TryBundle:
             }
         }
     }
-    UINT8 *outside = match_chosen(tree, "darwinboot-memory-outside", OutsideInput, sizeof(OutsideInput),
-                                  128 * sizeof(struct memory_run));
-    if (owned != MAIN_SPAN || !outside ||
-        !match_chosen(tree, "darwinboot-dram-banks", DdrBanks, sizeof(DdrBanks), sizeof(DdrBanks)) ||
-        !match_chosen(tree, "darwinboot-memory-excluded", MainHoles, sizeof(MainHoles), sizeof(MainHoles))) {
-        checkpoint(box, "FD and ADT memory maps differ\n");
+    UINTN opos = 0, olen = 0;
+    UINT8 *outside = chosen_property(tree, &opos, 0, "darwinboot-memory-outside", &olen);
+    if (owned != memLayout.main_span || !outside || olen != sizeof(outside_runs)) {
+        checkpoint(box, "ADT dynamic memory verify failed\n");
         status = EFI_COMPROMISED_DATA;
         goto FailBeforeExit;
     }
@@ -301,12 +400,12 @@ TryBundle:
     DARWIN_BOOT_ARGS *args = (VOID *)(UINTN)args_pa;
     args->Revision = 2;
     args->Version = 2;
-    args->PhysicalBase = ram.Address;
+    args->PhysicalBase = ram_base;
     args->VirtualBase = kernel.Base - slide_in_block;
-    args->MemorySize = MAIN_SPAN;
-    args->MemorySizeActual = MAIN_USABLE;
+    args->MemorySize = memLayout.main_span;
+    args->MemorySizeActual = memLayout.main_usable;
     args->TopOfKernelData = top;
-    args->DeviceTree = args->VirtualBase + (UINTN)tree - ram.Address;
+    args->DeviceTree = args->VirtualBase + (UINTN)tree - ram_base;
     args->DeviceTreeLength = (UINT32)tree_bytes;
     CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
     append_boot_args(args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
@@ -323,11 +422,11 @@ TryBundle:
         allocated = NULL;
     }
 
-    if (haveSdam) {
+    if (haveGuard) {
         if (embedded) {
-            (VOID)stage0_sdam_guard_clear_launcher(&sdam);
+            (VOID)boot_guard_clear_launcher(&guardIo);
         } else {
-            (VOID)boot_darwin_record_attempt(&sdam, usedPrev ? 1 : 0);
+            (VOID)boot_darwin_record_attempt(&guardIo, usedPrev ? 1 : 0);
         }
     }
 
@@ -344,10 +443,10 @@ TryBundle:
         status = gBS->ExitBootServices(mLoaderImage, key);
     } while (status == EFI_INVALID_PARAMETER);
     if (EFI_ERROR(status)) post_exit_failure(box, "ExitBootServices failed\n");
-    if (!finalize_outside(outside, map, size, stride)) post_exit_failure(box, "outside memory map full or invalid\n");
+    if (!finalize_outside(outside, fdPlan.outside_eligible, fdPlan.eligible_count, map, size, stride))
+        post_exit_failure(box, "outside memory map full or invalid\n");
     checkpoint(box, "DarwinBoot XNU entry\n");
-    DarwinEnter(args_pa, address + kernel.Entry - kernel.Base, address, top - address,
-                args->Video[0], args->Video[2] * args->Video[4]);
+    DarwinEnter(args_pa, address + kernel.Entry - kernel.Base, address, top - address);
     system_reset();
 
 FailBeforeExit:

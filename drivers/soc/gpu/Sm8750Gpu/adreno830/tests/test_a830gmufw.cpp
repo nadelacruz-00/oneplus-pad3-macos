@@ -1,33 +1,21 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp NativeAdrenoMemory.cpp
- * gen80000_gmu.bin parsing and loading (ARCHITECTURE 4.7.1-4.7.2): the block table of the PKX110 image read at test time
- * from the stock backup (A830_GMU_FW overrides the path; a synthetic image of the same layout is used when it is absent),
- * its PREALLOC plan, TCM loading through a recording GMU window and DDR loading into the write-combined regions, and every
- * refusal of the parser and the loader. Both profiles of A830Profile.h: the design loads without reading anything back;
- * the annibale profile reads every TCM word back and compares every DDR block (kernel-sequences 4.5, section 14 row 16),
- * and a word that does not stick or cannot be read fails the load. */
-#include "XnuMemoryFixture.h"
+/* host-test: A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp core/GpuMemory.cpp
+ * gen80000_gmu.bin parsing and loading over a synthetic image with the block table of the real one: its PREALLOC plan, TCM
+ * loading through a recording GMU window, DDR loading into the write-combined regions, and every refusal of the parser and the
+ * loader. A830_GMU_FW names a real image to use instead. */
+#include "GpuHost.h"
 #include "A830GmuFirmware.h"
-#include "A830Profile.h"
 #include "A830Regs.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *state)
-{CHECK(state);*state={};return kIOReturnSuccess;}
-IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
-{CHECK(mapping && bytes && op<=NativeAdrenoInvalidate);return kIOReturnSuccess;}
-IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool)
-{return spans && count?kIOReturnSuccess:kIOReturnBadArgument;}
-IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)
-{return spans && count && reset?kIOReturnSuccess:kIOReturnBadArgument;}
-IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)
-{
-    if(!physical || !bytes || ((physical|bytes)&4095) || op>NativeAdrenoInvalidate)std::abort();
-    return kIOReturnSuccess;
-}
+bool GpuCpuPagesFit() {return true;}
+IOReturn GpuCacheMaintain(void *mapping,size_t bytes,GpuCacheOperation) {return mapping && bytes?kIOReturnSuccess:kIOReturnBadArgument;}
+static unsigned write_combined;
+IOReturn GpuCacheSetWriteCombined(const GpuSpan *spans,size_t count,bool on)
+{CHECK(spans && count);on?++write_combined:--write_combined;return kIOReturnSuccess;}
 
 /* The gmu window (0x68000 bytes) as an array; every TCM write is recorded. `stuck` is a byte offset whose writes are
  * dropped (a TCM word that does not take the image), fail_read/fail_write the access number that fails. */
@@ -110,9 +98,7 @@ static void expectLayout(const A830GmuBlocks &b,size_t bytes)
 
 int main()
 {
-    unsigned parses=0,refusals=0,loads=0,verified=0;
-    /* The design profile first: the loader writes and never reads back. */
-    adreno830_profile_value=A830ProfileDesign;
+    unsigned parses=0,refusals=0,loads=0;
     const char *path=std::getenv("A830_GMU_FW");
     if(!path)path="";   /* A830_GMU_FW names the GMU firmware (gen80000_gmu.bin); without it the synthetic image */
     std::vector<uint8_t> real;
@@ -192,15 +178,13 @@ int main()
 
     /* Loading: TCM blocks dword by dword at CM3_ITCM_START/CM3_DTCM_START, the main code copied into the 0x4000 region. */
     A830GmuIo io{&gmu,read32,write32,barrier};
-    NativeAdrenoGmuMemory memory;
+    static NativeAdrenoGmuMemory memory;
     CHECK(A830GmuFirmware::load(blocks,io,memory)==kIOReturnNotReady);++refusals;   /* memory not allocated */
     CHECK(memory.allocate(plan,36)==kIOReturnSuccess);
     std::memset(window,0xcc,sizeof window);gmu={};barriers=0;
-    A830GmuLoadCheck check{};
-    check.tcm_words=99;
-    CHECK(A830GmuFirmware::load(blocks,io,memory,A830GmuLoadAll,&check)==kIOReturnSuccess);++loads;
+    CHECK(A830GmuFirmware::load(blocks,io,memory)==kIOReturnSuccess);++loads;
     CHECK(gmu.writes==(0x1ec+0x28+0x18)/4 && barriers==1 && gmu.other_window==0);
-    CHECK(gmu.reads==0 && check.tcm_words==0 && check.ddr_bytes==0 && !check.mismatch);   /* design: nothing read back */
+    CHECK(gmu.reads==0 && write_combined==memory.regionCount());
     for(uint32_t i=0;i<0x1ec/4;++i)CHECK(window[(0x36000+4*i)/4]==*reinterpret_cast<const uint32_t *>(&image[0xb0+16+4*i]));
     CHECK(window[0x36000/4]==0x10007F80 && window[0x36004/4]==0x105 && window[(0x36000+0x1ec)/4]==0xcccccccc);
     CHECK(window[(0x3a000+0x3f98)/4]==0 && window[(0x3a000+0x3fe0)/4]==0x50010019 && window[(0x3a000+0x3ff0)/4]==0x20070001);
@@ -228,73 +212,21 @@ int main()
     A830GmuIo no_write{&gmu,read32,nullptr,barrier};
     CHECK(A830GmuFirmware::load(blocks,no_write,memory)==kIOReturnBadArgument);++refusals;
     CHECK(A830GmuFirmware::load(blocks,no_write,memory,A830GmuLoadDdr)==kIOReturnSuccess);
-    /* A TCM word that does not take the image goes unnoticed in the design profile (checkItcm sees the first 4 only). */
+    /* A TCM word that does not take the image goes unnoticed (checkItcm sees the first 4 only). */
     std::memset(window,0xcc,sizeof window);gmu={};gmu.stuck=0x36000+0x100;
-    CHECK(A830GmuFirmware::load(blocks,io,memory,A830GmuLoadAll,&check)==kIOReturnSuccess && gmu.reads==0 && !check.mismatch);
+    CHECK(A830GmuFirmware::load(blocks,io,memory)==kIOReturnSuccess && gmu.reads==0);
     CHECK(window[(0x36000+0x100)/4]==0xcccccccc && A830GmuFirmware::checkItcm(blocks,io,words)==kIOReturnSuccess);
 
-    /* The annibale profile (K/adreno8_gmu.c:517-546): each TCM block written, completed and read back word by word, each DDR
-     * block compared after the copy; the check reports what was verified. */
-    adreno830_profile_value=A830ProfileAnnibale;
-    {
-        const uint32_t tcm_words=(0x1ec+0x28+0x18)/4;
-        std::memset(window,0xcc,sizeof window);gmu={};barriers=0;
-        std::memset(memory.cpu(0x4000,0x15824),0,0x15824);
-        CHECK(A830GmuFirmware::load(blocks,io,memory,A830GmuLoadAll,&check)==kIOReturnSuccess);++loads;
-        CHECK(check.tcm_words==tcm_words && check.ddr_bytes==0x15824 && !check.mismatch && !check.read_failed);
-        CHECK(gmu.writes==tcm_words && gmu.reads==tcm_words && barriers==3+1);   /* one per TCM block and the last */
-        CHECK(window[0x36000/4]==0x10007F80 && window[(0x3a000+0x3ff0)/4]==0x20070001);
-        CHECK(std::memcmp(memory.cpu(0x4000,0x15824),&image[blocks.block[12].offset],0x15824)==0);
-        verified+=2;
-        /* DDR only (S4): compared, no register touched; without read32 too (only the TCM read-back needs it). */
-        gmu={};
-        CHECK(A830GmuFirmware::load(blocks,io,memory,A830GmuLoadDdr,&check)==kIOReturnSuccess);++loads;
-        CHECK(check.ddr_bytes==0x15824 && check.tcm_words==0 && gmu.reads==0 && gmu.writes==0);
-        A830GmuIo no_read{&gmu,nullptr,write32,barrier};
-        CHECK(A830GmuFirmware::load(blocks,no_read,memory,A830GmuLoadDdr,&check)==kIOReturnSuccess && check.ddr_bytes==0x15824);
-        CHECK(A830GmuFirmware::load(blocks,no_read,memory,A830GmuLoadAll,&check)==kIOReturnBadArgument);++refusals;
-        CHECK(A830GmuFirmware::load(blocks,no_read,memory,A830GmuLoadTcm,&check)==kIOReturnBadArgument);++refusals;
-        /* A TCM word that does not take the image: the load stops at it with the word read and the image's word; the
-         * blocks after it (the DDR code, the DTCM) are not loaded. The first image word at or above ITCM 0x100 that is not 0
-         * (a dropped write of 0 could not be seen). */
-        uint32_t at=0x100;
-        while(*reinterpret_cast<const uint32_t *>(&image[blocks.block[11].offset+at])==0)at+=4;
-        CHECK(at<0x1ec);
-        const uint32_t expect=*reinterpret_cast<const uint32_t *>(&image[blocks.block[11].offset+at]);
-        std::memset(window,0xcc,sizeof window);gmu={};gmu.stuck=0x36000+at;
-        std::memset(memory.cpu(0x4000,0x15824),0,0x15824);
-        CHECK(A830GmuFirmware::load(blocks,io,memory,A830GmuLoadAll,&check)==kIOReturnIOError);++refusals;
-        CHECK(check.mismatch && !check.read_failed && check.addr==at && check.read==0xcccccccc && check.expect==expect);
-        CHECK(check.tcm_words==at/4 && check.ddr_bytes==0 && gmu.reads==at/4+1);
-        CHECK(window[(0x3a000+0x3ff0)/4]==0xcccccccc && static_cast<uint8_t *>(memory.cpu(0x4000,4))[0]==0);
-        /* A read-back access that fails (the 10th): reported as such, read 0xFFFFFFFF. */
-        gmu={};gmu.fail_read=10;
-        CHECK(A830GmuFirmware::load(blocks,io,memory,A830GmuLoadAll,&check)==kIOReturnIOError);++refusals;
-        CHECK(check.read_failed && !check.mismatch && check.addr==4*9 && check.read==0xffffffffu && check.tcm_words==9);
-        /* A failed TCM write is still a plain write failure (nothing verified). */
-        gmu={};gmu.fail_write=10;
-        CHECK(A830GmuFirmware::load(blocks,io,memory,A830GmuLoadAll,&check)==kIOReturnIOError);++refusals;
-        CHECK(!check.mismatch && !check.read_failed && check.tcm_words==0 && gmu.reads==0);
-        /* The same loads without a check structure. */
-        gmu={};
-        CHECK(A830GmuFirmware::load(blocks,io,memory)==kIOReturnSuccess && gmu.reads==tcm_words);
-        verified+=6;
-    }
-    adreno830_profile_value=A830ProfileDesign;
-    CHECK(memory.release()==kIOReturnSuccess);
     {
         /* A layout without the 0x4000 region: the main code falls in no area, and nothing at all is written. */
         NativeAdrenoGmuRequest requests[2]={{0x100000,0x1000,1},{0x60000000,0x1000,7}};
         NativeAdrenoGmuPlan partial{};
         CHECK(NativeAdrenoGmuPlanRequests(requests,2,0,&partial)==kIOReturnSuccess && partial.count==4);
-        CHECK(memory.allocate(partial)==kIOReturnSuccess);
+        static NativeAdrenoGmuMemory other_layout;
+        CHECK(other_layout.allocate(partial)==kIOReturnSuccess && other_layout.allocate(partial)==kIOReturnBusy);
         gmu={};
-        CHECK(A830GmuFirmware::load(blocks,io,memory)==kIOReturnBadArgument && gmu.writes==0);++refusals;
-        CHECK(memory.release()==kIOReturnSuccess);
+        CHECK(A830GmuFirmware::load(blocks,io,other_layout)==kIOReturnBadArgument && gmu.writes==0);++refusals;
     }
-    CHECK(fixture.live.empty());
     std::printf("PASS: %u parses of %s gen80000_gmu.bin (15 blocks, 11 PREALLOC, 4 data, ends 0x15B40), %u TCM/DDR loads, "
-                "%u parser/plan/loader refusals; design loads read nothing back, annibale loads read every TCM word back and "
-                "compare every DDR block (%u groups of checks)\n",parses,have_real?"the PKX110":"a synthetic",loads,refusals,
-                verified);
+                "%u parser/plan/loader refusals\n",parses,have_real?"the given":"a synthetic",loads,refusals);
 }

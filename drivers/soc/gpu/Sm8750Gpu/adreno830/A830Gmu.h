@@ -32,7 +32,7 @@ struct A830GmuOs {
     uint64_t (*now_us)(void *cookie);              /* monotonic microseconds */
     void (*sleep_us)(void *cookie,uint32_t us);    /* thread context: blocks the calling thread (100 us poll steps) */
     void (*delay_us)(void *cookie,uint32_t us);    /* short wait, legal in any context (1 and 10 us steps) */
-    uint64_t (*counter)(void *cookie);             /* CPU generic timer count, the source of mach_absolute_time */
+    uint64_t (*counter)(void *cookie);             /* CPU generic timer count */
     uintptr_t (*irq_disable)(void *cookie);        /* interrupts off on this CPU; returns what irq_restore needs */
     void (*irq_restore)(void *cookie,uintptr_t state);
 };
@@ -43,8 +43,8 @@ struct A830GmuMmio {volatile uint8_t *base[A830GmuWindows];uint32_t bytes[A830Gm
 IOReturn A830GmuBindMmio(A830GmuMmio *mmio,A830GmuIo *io);
 
 /* CX timer (ARCHITECTURE 4.4.2, KGSL gen8_cx_timer_init): CX_MISC AO_COUNTER_LO/HI (0x3D9E200/204) seeded with the CPU
- * counter plus the measured cost of the write, interrupts off, so GPU timestamps and mach_absolute_time share one time
- * base. Once per boot, at S4 step 1, before the GMU firmware is loaded and CM3 released: a830CxTimerSeed is a no-op while
+ * counter plus the measured cost of the write, interrupts off, as KGSL does (what jobs write is another counter:
+ * A830Clock.h). Once per boot, at S4 step 1, before the GMU firmware is loaded and CM3 released: a830CxTimerSeed is a no-op while
  * `seeded` holds, so recovery (CX stayed up) never reseeds a counter the GMU runs on. Only a wake after CX lost power (P1
  * full power-off) calls a830CxTimerLost first, and the next S4 seeds again before the firmware is reloaded. */
 struct A830CxMisc {

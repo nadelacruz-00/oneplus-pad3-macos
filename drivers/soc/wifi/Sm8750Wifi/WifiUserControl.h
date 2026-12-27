@@ -150,33 +150,4 @@ inline bool WifiBootPower::setPower(WifiUserControl &owner, bool on) const
   owner.setPower(on);
   return true;
 }
-
-// The parked radio thread's wait: it reads epoch() before it looks at the state, and a writer signals after it changes the
-// state, so a change between the look and the wait ends the wait at once.
-struct WifiParkGate {
-  uint32_t gen = 0;
-
-  uint32_t epoch() const { return __atomic_load_n(&gen, __ATOMIC_ACQUIRE); }
-
-  template <class Ops>
-  void signal(Ops &ops) {
-    ops.lock();
-    __atomic_store_n(&gen, gen + 1u, __ATOMIC_RELEASE);
-    ops.wakeAll();
-    ops.unlock();
-  }
-
-  template <class Ops>
-  bool wait(Ops &ops, uint32_t seenEpoch, bool hasDeadline, uint64_t waitMs) {
-    ops.lock();
-    bool slept = false;
-    if (__atomic_load_n(&gen, __ATOMIC_ACQUIRE) == seenEpoch) {
-      slept = true;
-      if (hasDeadline) ops.sleepMs(waitMs);
-      else ops.sleepForever();
-    }
-    ops.unlock();
-    return slept;
-  }
-};
 }

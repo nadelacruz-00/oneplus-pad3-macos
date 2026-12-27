@@ -4,7 +4,7 @@
 // the charger writes, the RTC), Sm8750Thermal (the ADC's conversions), Sm8750Wifi, Sm8750Bluetooth, Sm8750Camera, Sm8750Dwc3 (the eUSB2
 // repeater, the restart reason), Sm8750Torch, ErhaiButtons and Sm8750UsbHost. Include it as <Sm8750Spmi.h> (tooling/k27/build-native-
 // kext.py puts package/include on every kext's include path) or as "../include/Sm8750Spmi.h" from a kext's own header (the host
-// tests of the kexts compile with their own directory only). docs/spmi-lock.md is the reference.
+// tests of the kexts compile with their own directory only).
 //
 // Why (2026-11-12/13, RAM boots of the same payload): with charging at level 2 and Sm8750Thermal's ADC on the bus, Sm8750Wifi's level 1
 // regulator survey failed at random where ESP v3.2 (no Sm8750Thermal, charging level 1) read every regulator: TYPE reads ending with
@@ -17,9 +17,8 @@
 // their APIDs (and a masked write's read and write together). Nothing shows that v7's per-APID channels may run concurrently (v1
 // had one channel per EE, the "dropped" status says a command was not performed); this lock gives piano Linux's regime.
 //
-// The words: `sm8750_spmi_words` (Sm8750SpmiWords), defined by Sm8750Gpu in board/Sm8750Gpu.cpp next to sm8750_scm_owner and the
-// other shared words: Sm8750Gpu links before every user and each user's descriptor names org.erhai.driver.Sm8750Gpu as a library,
-// so the KC linker resolves every import to that one copy.
+// The words: `sm8750_spmi_words` (Sm8750SpmiWords), defined by the kernel (osfmk/arm64/machine_routines.c), whose own commands (the
+// restart reason, the RTC, the boot mailbox) take the lock too.
 //   owner     0 free, else the holder's tag: four letters of its kext's name after "Piano" (SM8750_KEXT_NAME, which build-native-
 //             kext.py defines: "WIFI", "THER", "POWE", "CAME", "DWC3", "TORC", "BLUE", "INPU", "USBH").
 //   holder    the holding thread; depth its nesting (a take by the thread that holds it only counts).
@@ -305,7 +304,8 @@ constexpr uint32_t sm8750_spmi_tag_of(const char *name)
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 
-extern "C" Sm8750SpmiWords sm8750_spmi_words;   // Sm8750Gpu's (board/Sm8750Gpu.cpp)
+extern "C" Sm8750SpmiWords sm8750_spmi_words;   // the kernel's
+static_assert(sizeof(Sm8750SpmiWords) == 56 && offsetof(Sm8750SpmiWords, takes) == 16, "the kernel's struct sm8750_spmi_words");
 
 #ifndef SM8750_KEXT_NAME
 #define SM8750_KEXT_NAME "SPMI"

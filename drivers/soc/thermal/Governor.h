@@ -42,9 +42,21 @@ constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
 constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
 constexpr uint32_t kInputBoostDurationMs = 200;
 
-constexpr uint32_t inputBoostTargetKhz(unsigned domain)
+// Storage commands in flight ask for the same floor: a thread that waits for the disk loads its core too little for the clock to
+// follow, and each wait then costs more CPU time (Linux: schedutil's iowait boost).
+constexpr uint32_t boostTargetKhz(unsigned domain)
 {
   return domain ? kInputBoostFloorPrimeKhz : kInputBoostFloorPerfKhz;
+}
+
+// macOS Low Power Mode's ceiling on both clusters, rounded down to each domain's SCMI levels (Perf 2.4, Prime 2.2464 GHz):
+// the efficiency knee of the firmware's energy model, the same one the input boost floor above stops at.
+constexpr uint32_t kLowPowerCapKhz = 2400000;
+
+// The ceiling in force: the user's cap*_khz (0 none) and Low Power Mode's, whichever is lower.
+constexpr uint32_t effectiveCapKhz(uint32_t userCapKhz, bool lowPower)
+{
+  return lowPower && (!userCapKhz || userCapKhz > kLowPowerCapKhz) ? kLowPowerCapKhz : userCapKhz;
 }
 
 constexpr uint32_t effectiveTargetKhz(uint32_t thermalCapKhz, uint32_t utilFreqKhz, uint32_t interactiveFloorKhz)
@@ -101,6 +113,7 @@ inline uint32_t moveToward(uint32_t util, uint32_t target, uint64_t f)
 // Hardware rate limit matching Linux drivers/cpufreq/scmi-cpufreq.c + drivers/cpufreq/cpufreq.c
 // cpufreq_policy_transition_delay_us(): FC rate_limit if nonzero, else SCMI domain rate_limit_us
 // if nonzero, else 1.5x max-OPP transition latency (defaulting to CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS = 1000 us).
+// It holds for rising and falling alike (kernel/sched/cpufreq_schedutil.c sugov_should_update_freq).
 constexpr uint32_t kDefaultLatencyUs = 1000;
 inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
 {
@@ -111,24 +124,6 @@ inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
                              : kDefaultLatencyUs;
   const uint32_t delayUs = latUs + (latUs >> 1);
   return delayUs ? delayUs : kDefaultLatencyUs;
-}
-
-// Asymmetric schedutil rate limits (Linux kernel/sched/cpufreq_schedutil.c up/down_rate_limit_us):
-// 500 us ramp-up keeps burst/touch response immediate while cutting 45 us SCMI doorbell churn;
-// 5 ms ramp-down avoids inter-frame dips without holding idle background wakes above OPP0.
-constexpr uint32_t kMinUpRateLimitUs = 500;
-constexpr uint32_t kDownRateLimitUs = 5000;
-
-inline uint32_t upRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
-{
-  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
-  return hw > kMinUpRateLimitUs ? hw : kMinUpRateLimitUs;
-}
-
-inline uint32_t downRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
-{
-  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
-  return hw > kDownRateLimitUs ? hw : kDownRateLimitUs;
 }
 
 // Kept in the thread's perfcontrol state (<= 64 B); only the core switching the thread touches it.
@@ -144,13 +139,12 @@ struct ThreadLoad {
 struct CoreLoad {
   uint64_t slot;
   uint64_t fiSlot;
-  uint64_t burstSlot;      // (stamp - base) << 12 | interactive burst score (0..1024)
+  uint64_t burstSlot;      // (stamp - base) << 12 | floorEligible << 11 | interactive burst score (0..1024)
   uint64_t rqStamp;        // single-writer (core csw): last runqueue busy update
   uint64_t lastIdleStamp;  // single-writer (core csw): timestamp when core entered idle
   uint32_t rqUtil;         // single-writer (core csw): decaying per-CPU busy wall util (kUtilOne)
   uint32_t rqFiUtil;       // single-writer (core csw): decaying per-CPU busy freq-invariant util (kUtilOne)
   uint32_t peak;           // kSlotOne units
-  uint32_t idleCalls;      // incremented when entering idle (sugov_hold_freq)
   bool rqRunning;          // single-writer (core csw): whether a non-idle thread was running
 };
 
@@ -162,6 +156,7 @@ class Tracker {
   uint64_t halfLife = 0;   // timestamp units
   uint64_t base = 0;       // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
+  bool storageBusy = false;
   CoreLoad cores[kCores]{};
 
   void boostInput(uint64_t now, uint64_t durationAbs)
@@ -174,15 +169,16 @@ class Tracker {
     }
   }
 
-  uint32_t inputBoostFloorKhz(unsigned domain, uint64_t now) const
+  uint32_t boostFloorKhz(unsigned domain, uint64_t now) const
   {
+    if (__atomic_load_n(&storageBusy, __ATOMIC_ACQUIRE)) return boostTargetKhz(domain);
     const uint64_t until = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_ACQUIRE);
-    return (until && now < until) ? inputBoostTargetKhz(domain) : 0u;
+    return (until && now < until) ? boostTargetKhz(domain) : 0u;
   }
 
-  // A switch on core `cpu` at `now`; nullptr for the idle thread.
+  // A switch on core `cpu` at `now`; nullptr for the idle thread. `on` had been runnable for `onWait`.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
-                     uint32_t curKhz = 0, uint32_t maxKhz = 0)
+                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true, uint64_t onWait = 0)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -215,12 +211,7 @@ class Tracker {
         off->fiUtil = moveToward(off->fiUtil, scale, f);
       }
       off->stamp = now;
-      if (off->fiUtil >= off->fiEst) {
-        off->fiEst = off->fiUtil;
-      } else {
-        const uint32_t diff = off->fiEst - off->fiUtil;
-        if (diff >= kUtilOne / 100) off->fiEst -= diff >> 2;
-      }
+      if (off->fiUtil > off->fiEst) off->fiEst = off->fiUtil;
       leftWall = off->util >> 10;
       leftFi = off->fiUtil >> 10;
       const uint32_t peakWall = leftWall > rqWallSlot ? leftWall : rqWallSlot;
@@ -242,14 +233,17 @@ class Tracker {
     } else if (halfLife && now > bStamp) {
       burst = fade(burst, remains(now - bStamp, halfLife >> 2));
     }
-    if (off && on) {
-      burst += kHandoffBoost;
-    } else if (!off && on && halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
-               (now - core.lastIdleStamp) < (halfLife >> 5)) {
-      burst += kRapidWakeBoost;
+    if (on && floorEligible) {
+      if (off) {
+        burst += kHandoffBoost;
+      } else if (halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
+                 (now - core.lastIdleStamp) < (halfLife >> 5)) {
+        burst += kRapidWakeBoost;
+      }
     }
     if (burst > kInteractiveMax) burst = kInteractiveMax;
-    __atomic_store_n(&core.burstSlot, (since << 12) | burst, __ATOMIC_RELAXED);
+    const uint64_t burstActive = (on && floorEligible) ? (1u << 11) : 0u;
+    __atomic_store_n(&core.burstSlot, (since << 12) | burstActive | burst, __ATOMIC_RELAXED);
 
     const uint32_t idleWall = rqWallSlot > leftWall ? rqWallSlot : leftWall;
     const uint32_t idleFi = rqFiSlot > leftFi ? rqFiSlot : leftFi;
@@ -262,6 +256,12 @@ class Tracker {
         on->util = kUtilOne / 2;
         on->fiUtil = kUtilOne / 2;
       } else if (now > on->stamp) {
+        // The estimate follows a lower load once per sleep, not per preemption (kernel/sched/fair.c dequeue_entity,
+        // util_est_update): a thread runnable all the time it was off the core did not sleep.
+        if (now - on->stamp > onWait && on->fiEst > on->fiUtil) {
+          const uint32_t diff = on->fiEst - on->fiUtil;
+          if (diff >= kUtilOne / 100) on->fiEst -= diff >> 2;
+        }
         const uint64_t f = remains(now - on->stamp, halfLife);
         on->util = fade(on->util, f);
         on->fiUtil = fade(on->fiUtil, f);
@@ -270,21 +270,15 @@ class Tracker {
       const uint32_t activeFi = on->fiEst > on->fiUtil ? on->fiEst : on->fiUtil;
       const uint32_t inWallSlot = on->util >> 10;
       const uint32_t inFiSlot = activeFi >> 10;
-      const uint32_t effWall = rqWallSlot > inWallSlot ? rqWallSlot : inWallSlot;
-      const uint32_t effFi = rqFiSlot > inFiSlot ? rqFiSlot : inFiSlot;
+      const uint32_t effWall = idleWall > inWallSlot ? idleWall : inWallSlot;
+      const uint32_t effFi = idleFi > inFiSlot ? idleFi : inFiSlot;
       slot = since << 12 | 1u << 11 | effWall;
       fiSlot = since << 12 | 1u << 11 | effFi;
     } else {
       core.lastIdleStamp = now;
-      __atomic_fetch_add(&core.idleCalls, 1u, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&core.slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.fiSlot, fiSlot, __ATOMIC_RELAXED);
-  }
-
-  uint32_t idleCount(unsigned cpu) const
-  {
-    return cpu < kCores ? __atomic_load_n(&cores[cpu].idleCalls, __ATOMIC_RELAXED) : 0;
   }
 
   // The core's task demand at `now`, kSlotOne units; starts the next peak window.
@@ -344,6 +338,7 @@ class Tracker {
     const uint64_t slot = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
     if (!(slot >> 11 & 1)) return 0u;
     const uint64_t bSlot = __atomic_load_n(&cores[cpu].burstSlot, __ATOMIC_RELAXED);
+    if (!(bSlot >> 11 & 1)) return 0u;
     uint32_t burst = uint32_t(bSlot & 2047u);
     if (!burst) return 0;
     const uint64_t bStamp = base + (bSlot >> 12);
@@ -372,8 +367,8 @@ class Tracker {
       if (req > peak) peak = req;
     }
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
-    const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
-    const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
+    const uint32_t boostFloor = boostFloorKhz(domain, now);
+    const uint32_t floorKhz = boostFloor > burstFloor ? boostFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     return effectiveTargetKhz(cap, peak, floorKhz);
   }
@@ -390,34 +385,40 @@ inline unsigned loadLevel(const scmi::Domain &dom, unsigned current, unsigned pe
 
 enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
 
+// The DRAM's rate that a cluster needs at a frequency, up to each entry's: sun-v2.dtsi qcom_memlat, ddr, gold and prime. There gold ends
+// at 3686 MHz and the bandwidth monitor (bwmon) raises a DRAM found busy. Nothing measures it here, so gold's last step is the most.
+struct MemoryStep {
+  uint32_t khz, mhz;
+};
+constexpr MemoryStep kMemorySteps[2][7] = {
+  {{748800, 547}, {960000, 1353}, {1363200, 1555}, {1785600, 2092}, {2572800, 3187}, {3072000, 3686}, {UINT32_MAX, 4761}},
+  {{614400, 547}, {1017600, 1353}, {1689600, 2092}, {2246400, 3187}, {2841600, 3686}, {3513600, 4224}, {UINT32_MAX, 4761}},
+};
+// kB/s of each channel, which is 4 bytes wide.
+constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
+{
+  const MemoryStep *step = kMemorySteps[domain];
+  while (step->khz < khz) ++step;
+  return step->mhz * 4000;
+}
+
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
-  uint64_t upRateLimitAbs = 0;
-  uint64_t downRateLimitAbs = 0;
+  uint64_t rateLimitAbs = 0;
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
   uint32_t maxLevel = 0;   // atomic upper OPP ceiling (thermal / cap* / fixed* / mode 0/1)
-  uint32_t savedIdle[Tracker::kCores]{};
 
-  bool shouldUpdate(uint64_t now, bool rising = true) const
+  bool shouldUpdate(uint64_t now) const
   {
     const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
-    const uint64_t limit = rising ? upRateLimitAbs : (downRateLimitAbs ? downRateLimitAbs : upRateLimitAbs);
-    return !prev || (now >= prev && now - prev >= limit);
+    return !prev || (now >= prev && now - prev >= rateLimitAbs);
   }
 
   unsigned clampLevel(unsigned target) const
   {
     const uint32_t cap = __atomic_load_n(&maxLevel, __ATOMIC_ACQUIRE);
     return target > cap ? cap : target;
-  }
-
-  // sugov_hold_freq: maintain current OPP when reducing frequency without an intervening idle.
-  bool holdFreq(unsigned cpu, uint32_t idleNow)
-  {
-    if (cpu >= Tracker::kCores) return false;
-    const uint32_t prev = __atomic_exchange_n(&savedIdle[cpu], idleNow, __ATOMIC_RELAXED);
-    return idleNow == prev;
   }
 
   // Caller holds the domain lock. Measure the firmware interval from the completed
@@ -428,10 +429,9 @@ struct SchedutilDomain {
   {
     target = clampLevel(target);
     const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
-    const bool rising = target > current;
-    if ((request == FastRequest::RiseOnly && !rising) ||
+    if ((request == FastRequest::RiseOnly && target <= current) ||
         (request == FastRequest::Demand && target == current) ||
-        (request != FastRequest::Clamp && !shouldUpdate(clock(), rising)) ||
+        (request != FastRequest::Clamp && !shouldUpdate(clock())) ||
         !scmi::fastLevelSet(fc, dom, target)) return -1;
     __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Link the board's native objects in provider order and verify the resulting fileset."""
+import argparse
 import importlib.util
 import json
 import os
@@ -13,20 +14,16 @@ import sys
 import tempfile
 import tomllib
 
-WORK = Path.cwd()
 SUPPORT = Path(__file__).resolve().parent
+REPO = SUPPORT.parents[1]
 KC_DIR = SUPPORT / 'kc'
-INPUTS = Path('/build/driver-inputs')
-OBJECTS = Path('/build/native-kexts')
-KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
-MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDisplay',
-           'SoftwareAES', 'ErhaiBootMailbox', 'Sm8750Gpu', 'Sm8750Video', 'Sm8750Dpu', 'ErhaiButtons',
-           'Sm8750Thermal', 'ErhaiTouch', 'Sm8750Policy', 'Sm8750Dwc3', 'Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink',
-           'Sm8750Bluetooth', 'ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger',
-           'ErhaiBacklight',
-           'ErhaiKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
-           'Sm8750Dp', 'Sm8750Camera')
-
+KEEP = REPO / 'kernel/config/desktop-kc-keep.txt'
+XHCI_ABI = REPO / 'drivers/soc/usb/host/tooling/k27/xhci-abi.py'
+BLUETOOTH = REPO / 'drivers/soc/bluetooth/Sm8750Bluetooth.json'
+# The driver build runs in a container that mounts the build directory here and records its object paths under it.
+CONTAINER_BUILD = Path('/build')
+BOARD = runpy.run_path(str(REPO / 'tools/board.py'))
+MODULES = BOARD['MODULES']
 
 TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
@@ -141,14 +138,15 @@ def readback(path, expected, codeless):
     print(f'{len(collection.entries)} entries and {len(segments)} private segments; all requested bundles present')
 
 
-def load_copyrights(specs, driver_root):
+def load_copyrights(specs, *driver_roots):
     # Local descriptors own bundle attribution, including imported drivers whose
     # code and link descriptors come from upstream. The upstream paths of a tree
     # imported with an ORIGIN.toml hold upstream's descriptors, not local ones.
-    upstream = [origin.parent / path.removeprefix('package/') for origin in driver_root.rglob('ORIGIN.toml')
+    upstream = [origin.parent / path.removeprefix('package/')
+                for driver_root in driver_roots for origin in driver_root.rglob('ORIGIN.toml')
                 for path in tomllib.loads(origin.read_text())['paths']]
     metadata = {}
-    for path in driver_root.rglob('*.json'):
+    for path in (path for driver_root in driver_roots for path in driver_root.rglob('*.json')):
         if any(path.is_relative_to(directory) for directory in upstream):
             continue
         descriptor = json.loads(path.read_text())
@@ -397,28 +395,44 @@ def evict(path, kernel_path, keep, descriptors):
 
 
 def main():
-    support = Path('/project/tools/build-support')
-    persistent = sys.argv[1:] == ['--persistent-data']
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('build', type=Path, help='the build directory holding the kernel, the objects and the Apple collection')
+    parser.add_argument('--persistent-data', action='store_true')
+    args = parser.parse_args()
+    build = args.build.resolve()
+    persistent = args.persistent_data
     suffix = '-persistent' if persistent else ''
-    target = Path('/build') / f'kernelcollection{suffix}.bin'
+    target = build / f'kernelcollection{suffix}.bin'
+    objects = build / 'native-kexts'
     keep = KEEP.read_text().split()
-    specs = [(Path('/build/persistent-kexts') if persistent and name == 'NativeUfs' else OBJECTS) /
+    specs = [(build / 'persistent-kexts' if persistent and name == 'NativeUfs' else objects) /
              (name + '.json') for name in MODULES]
-    copyrights = load_copyrights(specs, Path('/project/drivers'))
-    kernel = WORK / 'out/k27/kernel.macho'
-    base = INPUTS / 'desktop_collection.bin'
-    with tempfile.TemporaryDirectory(dir='/build') as temp:
+    if BLUETOOTH.stem not in MODULES:
+        specs.append(BLUETOOTH)
+    copyrights = load_copyrights(specs, REPO / 'drivers', BOARD['DRIVERS'])
+    kernel = build / 'builder/out/k27/kernel.macho'
+    base = build / 'driver-inputs/desktop_collection.bin'
+    local = lambda path: build / Path(path).relative_to(CONTAINER_BUILD)  # noqa: E731
+    with tempfile.TemporaryDirectory(dir=build) as temp:
         staging = Path(temp)
+        routed = staging / 'desktop_collection.ir0.bin'
+        subprocess.run([sys.executable, XHCI_ABI, 'route-ir0', base, routed], check=True)
         normalized = staging / 'desktop_collection.normalized.bin'
-        subprocess.run(['python3', support / 'normalize-bluetooth-codeless.py', base, normalized], check=True)
-        # The USB profile gates these two IOResources personalities itself.
-        index = MODULES.index('Sm8750Bluetooth')
+        subprocess.run([sys.executable, SUPPORT / 'normalize-bluetooth-codeless.py', routed, normalized], check=True)
+        index = next(i for i, path in enumerate(specs) if path.name == BLUETOOTH.name)
         bluetooth = json.loads(specs[index].read_text())
-        del bluetooth['patch_personalities']['com.apple.iokit.IOUSBHostFamily']
-        specs[index] = staging / 'Sm8750Bluetooth.json'
+        if BLUETOOTH.stem not in MODULES:
+            # Its description also keeps Apple's Bluetooth stack from starting without a controller: linked without the driver.
+            for key in ('objects', 'start', 'stop'):
+                del bluetooth[key]
+            bluetooth.update(personalities={}, libraries={k: v for k, v in bluetooth['libraries'].items() if k.startswith('com.apple.')})
+        if 'Sm8750UsbHostStackA2' in MODULES:
+            # The USB profile gates these two IOResources personalities itself.
+            del bluetooth['patch_personalities']['com.apple.iokit.IOUSBHostFamily']
+        specs[index] = staging / BLUETOOTH.name
         specs[index].write_text(json.dumps(bluetooth))
         # Stamp every locally linked descriptor, including codeless bundles.
-        identity = runpy.run_path('/project/tools/project_identity.py')
+        identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
         descriptors = [json.loads(path.read_text()) for path in specs]
         identifiers = {spec['bundle'] for spec in descriptors}
         for index, spec in enumerate(descriptors):
@@ -427,29 +441,34 @@ def main():
             for dependency in spec.get('libraries', {}):
                 if dependency in identifiers:
                     spec['libraries'][dependency] = identity['version']()
+            if 'objects' in spec:
+                listing = staging / (spec['name'] + '.objects.json')
+                listing.write_text(json.dumps([str(local(path)) for path in json.loads(local(spec['objects']).read_text())]))
+                spec['objects'] = str(listing)
             specs[index] = staging / (spec['name'] + '.json')
             specs[index].write_text(json.dumps(spec))
         evict(normalized, kernel, keep, descriptors)
         copyrights_file = staging / 'copyrights.json'
         copyrights_file.write_text(json.dumps(copyrights))
         layout = staging / 'segments.json'
-        subprocess.run(['python3', KC_DIR / 'kc27-layout.py', normalized, kernel,
-                        '--keep-file', KEEP, '--natives', OBJECTS], check=True)
+        subprocess.run([sys.executable, KC_DIR / 'kc27-layout.py', normalized, kernel,
+                        '--keep-file', KEEP, '--natives', objects], check=True)
         # The layout checker estimates headroom using the current kernel's size.
         # Link the collection at the addresses actually used to link the Mach-O.
-        segments = tomllib.loads(Path('/project/pins/kernel-build.lock.toml').read_text())['mac17j_segments']
+        segments = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())['mac17j_segments']
         layout.write_text(json.dumps(dict(DATA_CONST_START=segments['__DATA_CONST'], DATA_START=segments['__KLDDATA'])))
         candidate = staging / 'collection.bin'
         env = dict(os.environ, KC_NATIVE_PLACEMENT='best-fit', KC_SEGADDRS_JSON=str(layout))
-        command = ['python3', KC_DIR / 'kc-build273.py', normalized, kernel, candidate,
+        command = [sys.executable, KC_DIR / 'kc-build273.py', normalized, kernel, candidate,
                    '--copyrights', copyrights_file, '--keep', *keep, '--native', *specs]
-        with (Path('/build') / f'collection{suffix}.log').open('w') as report:
+        log = build / f'collection{suffix}.log'
+        with log.open('w') as report:
             subprocess.run(command, env=env, check=True, stdout=report, stderr=subprocess.STDOUT)
-        for line in (Path('/build') / f'collection{suffix}.log').read_text().splitlines():
+        for line in log.read_text().splitlines():
             if 'problem slots' in line and not line.endswith(': 0 problem slots'):
                 raise ValueError(line)
         compacted = staging / 'collection.compact.bin'
-        subprocess.run(['python3', support / 'compact-kc-linkedit.py', candidate, compacted], check=True)
+        subprocess.run([sys.executable, SUPPORT / 'compact-kc-linkedit.py', candidate, compacted], check=True)
         compacted.replace(candidate)
         verify_bluetooth_stack(candidate, bluetooth, json.loads((OBJECT_STANDIN := specs[MODULES.index('ARMPlatformStandIn')]).read_text()))
         descriptors = [json.loads(path.read_text()) for path in specs]

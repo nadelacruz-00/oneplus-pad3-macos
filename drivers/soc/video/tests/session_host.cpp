@@ -14,6 +14,7 @@
 #include "VideoSession.h"
 #include "VideoArena.h"
 #include "vt/Sm8750VideoVTContract.h"
+#include "ZeroPages.h"
 using namespace sm8750video;
 using namespace sm8750video::session;
 static unsigned failures = 0;
@@ -28,7 +29,19 @@ struct TestHw {
   uint64_t clock = 0;
   std::string log;
   void barrier() {}
-  void stage(int, const char *) {}
+  // The kernel's stage() (Sm8750Video.cpp): the stage word is stored, and one line is written for a stage that failed. The
+  // issue asks that the fixtures count what the kernel writes; a kernel stage() that logged every stage would show here.
+  int stageWord = 0;
+  void stage(int n, const char *what)
+  {
+    stageWord = n;
+    if (n >= 0) return;
+    char b[160];
+    std::snprintf(b, sizeof b, "FAILED at stage %d: %s", -n, what);
+    log += "Sm8750Video: ";
+    log += b;
+    log += '\n';
+  }
   void sleepMs(unsigned n) { clock += uint64_t(n) * 1000; }
   uint64_t nowUs() { return clock; }
   void note(const char *fmt, ...)
@@ -90,10 +103,10 @@ struct Peer {
   CodecGeometry hg;
   std::vector<std::vector<uint32_t>> properties, subscriptions;
   std::vector<uint32_t> uc;
-  std::vector<uint8_t> arena;
+  ZeroPages arena;
   std::vector<std::vector<uint32_t>> raws, pendingReleases;
   std::vector<uint32_t> traceTypes, comvSizes, comvCounts, headers, packets;
-  Peer() : uc(kUcBytes / 4), arena(kAvcArenaBytes, 0)
+  Peer() : uc(kUcBytes / 4), arena(kAvcArenaBytes)
   {
     mem.uc = uc.data();
     dma.arena = arena.data();
@@ -457,9 +470,8 @@ static void nativeTests()
   // the descriptor does not STOP/CLOSE or change any DMA ownership flags.
   for (uint64_t token : {0x1020304050607080ull, 0x55ull}) {
     Peer p; p.n = 9;
-    uint8_t sample[252], normalized[287];
-    vtwire::put32(sample, 248); memcpy(sample + 4, kAccessUnit + 38, 248);
-    CHECK(vtcontract::normalize(sample, sizeof sample, normalized, sizeof normalized) == sizeof normalized);
+    uint8_t normalized[sizeof kAccessUnit];
+    memcpy(normalized, kAccessUnit, sizeof normalized);
     p.expectedInput.assign(normalized, normalized + sizeof normalized); p.expectedToken = token;
     Layout l; CHECK(l.init()); l.cpu=p.arena.data();SelfTest<Peer> tx(p,l);
     CHECK(tx.nativeInput(0x56351234, normalized, sizeof normalized, token));
@@ -945,6 +957,32 @@ static void directZeroWarmupTests() {
   CHECK(tx.pump() == 0 && tx.ledger.inputsEmpty());
   CHECK(tx.shutdown() == 0);
 }
+// A session on the kernel's path (a general layout, streaming) writes none of its step records: the
+// success path's step records are the ladder's (levels 1-5), as Linux's dev_dbg() is.
+static void quietSessionTest()
+{
+  Peer p; p.hevc = true; p.hevcPicture = 1; p.firmwareMinimum = 6;
+  CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 8));
+  Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8));
+  p.expectedInputCap = layout.inputBytes(); p.hg = layout.geo;
+  layout.cpu = p.arena.data(); SelfTest<Peer> tx(p, layout);
+  tx.streaming = true; tx.activeWidth = 320; tx.activeHeight = 256; tx.expectedDepth = 8;
+  tx.expectedProfile = 0; tx.expectedLevel = 4; tx.expectedTier = 0;
+  tx.psc.resolution = 0x01400100; tx.psc.depth = 0x00080008; tx.psc.profile = 0; tx.psc.level = 4; tx.psc.tier = 0; tx.psc.poc = 0;
+  tx.initialPsc = tx.psc;
+  tx.sessionId = 0x5635beef; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  CHECK(tx.prepareInput() == 0);
+  p.hw.clock += 10000000;
+  CHECK(tx.pump() == 0 && tx.deadline == UINT64_MAX);
+  CHECK(tx.nativeInput(0x5635beef, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+  p.hw.log.clear();
+  CHECK(tx.transaction() == 0 && tx.pump() == 0 && tx.r.decoded == 1);
+  CHECK(tx.shutdown() == 0 && tx.r.closed);
+  // The open and close events of a decoder are the VideoToolbox host's and the native interface's, which this test does not build.
+  const unsigned lines = unsigned(std::count(p.hw.log.begin(), p.hw.log.end(), '\n'));
+  if (lines) std::printf("  a session wrote %u lines; first: %s\n", lines, p.hw.log.substr(0, 90).c_str());
+  CHECK(lines == 0);
+}
 int main()
 {
   hevcProtocolTests();
@@ -961,6 +999,7 @@ int main()
   for (unsigned i = 0; i < 17; ++i)
     negative(i);
   malformed();
+  quietSessionTest();
   std::printf("V4 host: %s (scripted firmware, never hardware evidence)\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;
 }

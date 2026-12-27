@@ -19,14 +19,15 @@
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
 #include "Sm8750CameraABI.h"
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 #include "CameraReset.h"
 #include "CameraLease.h"
+#include <Sm8750Irq.h>
 #include <Sm8750SmmuLock.h>
 extern "C" boolean_t pmap_valid_address(uint64_t);
 
 using namespace sm8750camera;
-using sm8750power::Window;
+using sm8750spmi::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
@@ -49,6 +50,11 @@ constexpr uint32_t kTag = 0x43414d31u;   // camera lock owner tag
 // 4 KiB-aligned physical address mask within the TFE Write Master's 40-bit address limit (kWmAddressLimit, CameraHw.h:398).
 constexpr uint64_t kDmaPhysicalMask = (kWmAddressLimit - 1) & ~uint64_t(kIovaPageBytes - 1);
 
+// The receiver's interrupt only wakes the stream's thread, which reads and clears the status.
+sm8750irq::SpiLine gCsidLine;
+sm8750irq::Waiter gCsidWait;
+void csidInterrupt(void *) { gCsidWait.kick(); }
+
 IOLock *gServeLock;
 bool gServing;
 
@@ -66,6 +72,8 @@ IOBufferMemoryDescriptor *gLiveMemory;
 uint64_t gLiveToken;
 bool gLiveActive, gLiveStop, gSuspended, gHardwareUnsafe;
 uint32_t gLiveSensor, gLiveAntiBandingHz;
+Sm8750CameraLiveLensState gLens;
+uint32_t gLensWanted;   // kSm8750CameraLensKeep: nothing asked for
 
 void cancelLiveLocked()
 {
@@ -215,13 +223,13 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
   wr32(windowBase(w) + offset, value);
 }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-sm8750power::Arbiter gArbiter;
+const sm8750spmi::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+sm8750spmi::Arbiter gArbiter;
 bool gSpmiTried, gSpmiOk;
 
 bool mapSpmi()
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (gSpmiTried) return gSpmiOk;
   gSpmiTried = true;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
@@ -237,7 +245,7 @@ bool mapSpmi()
 int pmicApid(void *, uint16_t ppid, int *apid, uint32_t *owner)
 {
   if (!mapSpmi()) return -19;
-  const sm8750power::Apid a = sm8750power::spmiFindApid(gIo, gArbiter, ppid);
+  const sm8750spmi::Apid a = sm8750spmi::spmiFindApid(gIo, gArbiter, ppid);
   *apid = a.apid;
   *owner = a.owner;
   return a.apid < 0 ? -19 : 0;
@@ -245,7 +253,7 @@ int pmicApid(void *, uint16_t ppid, int *apid, uint32_t *owner)
 int pmicRead(void *, int apid, uint8_t reg, uint8_t *value, unsigned n)
 {
   if (!mapSpmi()) return -19;
-  return sm8750power::spmiRead(gIo, apid, reg, value, n) == sm8750power::ReadResult::ok ? 0 : -5;
+  return sm8750spmi::spmiRead(gIo, apid, reg, value, n) == sm8750spmi::ReadResult::ok ? 0 : -5;
 }
 
 // ---------------------------------------------------------------------------------------------------------------- cmd-db
@@ -522,7 +530,7 @@ class Ops {
   };
   bool rearReset(bool high) {
     if (!mapSpmi()) return false;
-    auto a = sm8750power::spmiFindApid(gIo, gArbiter, ERHAI_CAMERA_REAR_RESET_PPID);
+    auto a = sm8750spmi::spmiFindApid(gIo, gArbiter, ERHAI_CAMERA_REAR_RESET_PPID);
     if (a.apid < 0 || a.owner != 0) return false;
     Region channel = {};
     if (!mapRegion(channel, 0x0c500000ull + uint64_t(a.apid)*0x1000, 0x20)) return false;
@@ -555,6 +563,8 @@ class Ops {
     else IODelay(us);
   }
   void msleep(unsigned ms) { IOSleep(ms); }
+  uint32_t interrupts() { return gCsidWait.now(); }
+  void awaitInterrupt(uint32_t seen, uint32_t ms) { (void)gCsidWait.wait(seen, ms); }
   int vrm(unsigned rail, const VrmCmd *cmds, unsigned n)
   {
     if (sharedRail(rail)) for (unsigned i=0;i<n;++i)
@@ -797,6 +807,27 @@ class Ops {
     IOLockUnlock(gServeLock);
     return cancelled;
   }
+  bool lensWanted(unsigned &position)
+  {
+    IOLockLock(gServeLock);
+    position = gLensWanted;
+    gLensWanted = kSm8750CameraLensKeep;
+    IOLockUnlock(gServeLock);
+    return position != kSm8750CameraLensKeep;
+  }
+  template <class Lens>
+  void lensChanged(const Lens &lens)   // powered up, moved, or given up
+  {
+    const uint64_t now = mach_absolute_time();
+    if (!lens.ready()) ::note("lens: the motor does not answer; the lens rests");
+    IOLockLock(gServeLock);
+    gLens.state = lens.ready() ? kSm8750CameraLensOn : kSm8750CameraLensFailed;
+    gLens.position = lens.position();
+    gLens.moves = lens.moves();
+    gLens.movedTicks = now;
+    memcpy(gLens.stored, lens.stored(), sizeof gLens.stored);
+    IOLockUnlock(gServeLock);
+  }
   void livePaced(uint64_t missing)
   {
     IOLockLock(gServeLock);
@@ -912,6 +943,10 @@ bool Sm8750Camera::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   note("start: Sm8750CameraUserClient live ABI 2");
+  if (gCsidLine.attach(sm8750irq::intid(kCsidLite0Spi), true, csidInterrupt, nullptr) != kIOReturnSuccess) {
+    note("no interrupt from the receiver (%#x); no camera", gCsidLine.result);
+    return false;
+  }
   setProperty("IOUserClientClass", "Sm8750CameraUserClient");
   gSequenceLock = IOLockAlloc();
   gServeLock = IOLockAlloc();
@@ -979,12 +1014,13 @@ void Sm8750Camera::serveLive(uint32_t sensor, uint32_t antiBandingHz)
   gLiveStatus.state = !result || result->ok ? kSm8750CameraStopped : kSm8750CameraFailed;
   if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
   note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d "
-       "sof=%u bufdone=%u missed=%llu slotfull=%llu drained=%u targets=%u",
+       "sof=%u bufdone=%u missed=%llu slotfull=%llu drained=%u targets=%u passes=%u",
        sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,
        (unsigned long long)gLiveStatus.produced, (unsigned long long)gLiveStatus.dropped,
        (unsigned long long)gLiveStatus.paced, gLiveStatus.aeSamples, int(gLiveStatus.failedStep),
        result ? result->sof : 0u, result ? result->bufDone : 0u, (unsigned long long)gLiveMissed,
-       (unsigned long long)gLiveSlotFull, result ? result->liveDrained : 0u, result ? result->liveTargets : 0u);
+       (unsigned long long)gLiveSlotFull, result ? result->liveDrained : 0u, result ? result->liveTargets : 0u,
+       result ? result->passes : 0u);
   IOBufferMemoryDescriptor *mem = gLiveMemory;
   gLiveMemory = nullptr;
   gLiveActive = false;
@@ -1027,6 +1063,8 @@ class Sm8750CameraUserClient : public IOUserClient {
 
  private:
   IOReturn liveMethod(uint32_t selector, IOExternalMethodArguments *a);
+  IOReturn liveLens(const Sm8750CameraLiveLensArgs &args, void *out);
+  bool waitForWake();
   IOReturn startLive(const Sm8750CameraLiveStartArgs &args);
   IOBufferMemoryDescriptor *ring_ = nullptr;
   task_t owningTask_ = nullptr;
@@ -1097,6 +1135,7 @@ IOReturn Sm8750CameraUserClient::clientClose()
   if (!gServeLock) return kIOReturnNotReady;
   IOLockLock(gServeLock);
   closed_ = true;
+  IOLockWakeup(gServeLock, &gSuspended, false);
   IOReturn result = kIOReturnSuccess;
   if (token_ && token_ == gLiveToken && gLiveActive) {
     cancelLiveLocked();
@@ -1118,6 +1157,15 @@ void Sm8750CameraUserClient::free()
   IOUserClient::free();
 }
 
+// Under gServeLock. A start during a system sleep waits for the wake: busy tells a client that another stream runs, and the
+// CoreMediaIO extension, reopening the stream the sleep ended, gives up on it.
+bool Sm8750CameraUserClient::waitForWake()
+{
+  while (gSuspended && !closed_)
+    if (IOLockSleep(gServeLock, &gSuspended, THREAD_ABORTSAFE) != THREAD_AWAKENED) return false;
+  return !closed_;
+}
+
 IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args)
 {
   if (args.version != kSm8750CameraLiveVersion || (args.sensor != kSm8750CameraRear && args.sensor != kSm8750CameraFront)) {
@@ -1125,10 +1173,13 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
     return kIOReturnBadArgument;
   }
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gLiveActive || !gServing || gSuspended || gHardwareUnsafe) {
-    note("abi2 start failed sensor=%u step=arbitration closed=%u token=%llu active=%u serving=%u suspended=%u unsafe=%u result=%#x",
-         args.sensor, closed_, (unsigned long long)token_, gLiveActive, gServing, gSuspended, gHardwareUnsafe,
-         kIOReturnBusy);
+  if (!waitForWake()) {
+    IOLockUnlock(gServeLock);
+    return kIOReturnAborted;
+  }
+  if (token_ || gLiveActive || !gServing || gHardwareUnsafe) {
+    note("abi2 start failed sensor=%u step=arbitration token=%llu active=%u serving=%u unsafe=%u result=%#x",
+         args.sensor, (unsigned long long)token_, gLiveActive, gServing, gHardwareUnsafe, kIOReturnBusy);
     IOLockUnlock(gServeLock);
     return kIOReturnBusy;
   }
@@ -1150,9 +1201,14 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
   // A new mapping can be read even before the first lease.
   memset(ring->getBytesNoCopy(), 0, ringBytes);
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gLiveActive || gSuspended || gHardwareUnsafe) {
-    note("abi2 start failed sensor=%u step=publish-arbitration closed=%u token=%llu active=%u suspended=%u unsafe=%u result=%#x",
-         args.sensor, closed_, (unsigned long long)token_, gLiveActive, gSuspended, gHardwareUnsafe, kIOReturnBusy);
+  if (!waitForWake()) {
+    IOLockUnlock(gServeLock);
+    ring->release();
+    return kIOReturnAborted;
+  }
+  if (token_ || gLiveActive || gHardwareUnsafe) {
+    note("abi2 start failed sensor=%u step=publish-arbitration token=%llu active=%u unsafe=%u result=%#x",
+         args.sensor, (unsigned long long)token_, gLiveActive, gHardwareUnsafe, kIOReturnBusy);
     IOLockUnlock(gServeLock);
     ring->release();
     return kIOReturnBusy;
@@ -1166,6 +1222,9 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
   gLiveStatus = {};
   gLiveMissed = gLiveSlotFull = 0;
   gLiveStatus.version = kSm8750CameraLiveVersion;
+  gLens = {};
+  gLens.version = kSm8750CameraLiveVersion;
+  gLensWanted = kSm8750CameraLensKeep;
   gLiveStatus.sensor = args.sensor;
   gLiveStatus.state = kSm8750CameraStarting;
   for (auto &state : gSlotState) state = slotFree;
@@ -1176,6 +1235,22 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
   IOLockWakeup(gServeLock, &gLiveActive, false);
   IOLockUnlock(gServeLock);
   return kIOReturnSuccess;
+}
+
+IOReturn Sm8750CameraUserClient::liveLens(const Sm8750CameraLiveLensArgs &args, void *out)
+{
+  if (args.version != kSm8750CameraLiveVersion || (args.position > kLensMax && args.position != kSm8750CameraLensKeep))
+    return kIOReturnBadArgument;
+  IOLockLock(gServeLock);
+  IOReturn rc = kIOReturnSuccess;
+  if (closed_ || !token_ || token_ != gLiveToken || !gLiveActive || gLiveStop) rc = kIOReturnNotOpen;
+  else if (gLiveSensor != kSm8750CameraRear) rc = kIOReturnUnsupported;
+  const bool move = !rc && args.position != kSm8750CameraLensKeep;
+  if (move) gLensWanted = args.position;
+  if (!rc) memcpy(out, &gLens, sizeof gLens);
+  IOLockUnlock(gServeLock);
+  if (move) gCsidWait.kick();   // the camera thread sleeps between a frame's interrupts
+  return rc;
 }
 
 IOReturn Sm8750CameraUserClient::liveMethod(uint32_t selector, IOExternalMethodArguments *a)
@@ -1189,6 +1264,14 @@ IOReturn Sm8750CameraUserClient::liveMethod(uint32_t selector, IOExternalMethodA
     Sm8750CameraLiveStartArgs args;
     memcpy(&args, a->structureInput, sizeof args);
     return startLive(args);
+  }
+  if (selector == kSm8750CameraLiveLens) {
+    if (!a->structureInput || a->structureInputSize != sizeof(Sm8750CameraLiveLensArgs) || !a->structureOutput ||
+        a->structureOutputSize != sizeof gLens)
+      return kIOReturnBadArgument;
+    Sm8750CameraLiveLensArgs args;
+    memcpy(&args, a->structureInput, sizeof args);
+    return liveLens(args, a->structureOutput);
   }
   Sm8750CameraLiveReleaseArgs release = {};
   if (selector == kSm8750CameraLiveRelease) {
@@ -1259,7 +1342,7 @@ IOReturn Sm8750CameraUserClient::externalMethod(uint32_t selector, IOExternalMet
     note("camera method failed selector=%u step=method-arguments result=%#x", selector, kIOReturnBadArgument);
     return kIOReturnBadArgument;
   }
-  if (selector >= kSm8750CameraLiveStart && selector <= kSm8750CameraLiveRelease) return liveMethod(selector, a);
+  if (selector >= kSm8750CameraLiveStart && selector <= kSm8750CameraLiveLens) return liveMethod(selector, a);
   return kIOReturnUnsupported;
 }
 
@@ -1289,6 +1372,7 @@ IOReturn Sm8750Camera::setPowerState(unsigned long state, IOService *)
   if (gServeLock) {
     IOLockLock(gServeLock);
     gSuspended = off;
+    if (!off) IOLockWakeup(gServeLock, &gSuspended, false);
     if (off && gLiveActive) cancelLiveLocked();
     IOLockUnlock(gServeLock);
   }

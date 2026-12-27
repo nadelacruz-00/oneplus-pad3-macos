@@ -4,13 +4,15 @@
 import argparse
 import hashlib
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import tempfile
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "boot/diagnostic"
+TLMM = 0x0f100000   # the SM8750 pin controller, 4 KiB a pin
+BOARD = runpy.run_path(str(ROOT / "tools/board.py"))
 
 def run(*args, **kw):
     return subprocess.run(args, check=True, **kw)
@@ -28,7 +30,8 @@ def shim(work, fd_size, config, args, *, main=None, appended_bytes=0):
              "-ffreestanding", "-fno-stack-protector", "-fpie", "-fvisibility=hidden",
              "-I", ROOT / "firmware/diagnostic", "-I", work,
              f"-DFD_BASE={config['base']}", f"-DFD_BYTES={fd_size}",
-             f"-DCONSOLE_BASE={args.ramoops_base + config['console_offset']}", f"-DCONSOLE_SIZE={config['console_size']}"]
+             f"-DCONSOLE_BASE={args.ramoops_base + config['console_offset']}", f"-DCONSOLE_SIZE={config['console_size']}",
+             f"-DPANEL_GPIO_CFG={TLMM + BOARD['CONFIG']['display']['panel']['power']['reset_gpio'] * 0x1000:#x}UL"]
     objects = []
     for name in ["entry.S", "diagnostic.c"]:
         obj = work / (name + ".o")
@@ -67,8 +70,7 @@ def write_v2(path, prefix, payload, dtb):
             f.write(block)
 
 def main():
-    pins = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())
-    board = pins["erhai"]
+    board = BOARD["CONFIG"]["boot"]["firmware"]
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fd", "dtb", "output"):
         parser.add_argument("--" + name, type=Path, required=True)

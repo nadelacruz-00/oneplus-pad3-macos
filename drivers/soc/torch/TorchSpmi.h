@@ -5,13 +5,13 @@
 // host test use this same adapter, so the test exercises the arbiter protocol the kext speaks.
 #ifndef SM8750_TORCH_SPMI_H
 #define SM8750_TORCH_SPMI_H
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 #include "TorchCore.h"
 
 namespace sm8750torch {
 
 struct SpmiPort {
-  const sm8750power::Io *io = nullptr;   // core, cnfg, observer windows (reads; the observer's command is its only store)
+  const sm8750spmi::Io *io = nullptr;   // core, cnfg, observer windows (reads; the observer's command is its only store)
   int apid = -1;                        // the flash module's APID
   const ChnlIo *chnl = nullptr;         // its owner channel; null at level 1 (no write path exists then)
   unsigned reads = 0, writes = 0, readFailures = 0, writeFailures = 0;
@@ -22,7 +22,7 @@ inline bool portRead(void *ctx, uint8_t reg, uint8_t *value, unsigned bytes)
 {
   SpmiPort &p = *static_cast<SpmiPort *>(ctx);
   ++p.reads;
-  const bool ok = p.io && sm8750power::spmiRead(*p.io, p.apid, reg, value, bytes) == sm8750power::ReadResult::ok;
+  const bool ok = p.io && sm8750spmi::spmiRead(*p.io, p.apid, reg, value, bytes) == sm8750spmi::ReadResult::ok;
   if (!ok) ++p.readFailures;
   return ok;
 }

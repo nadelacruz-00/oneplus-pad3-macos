@@ -5,6 +5,7 @@
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I/tmp dp_d0_host.cpp -o /tmp/dp_d0_host && /tmp/dp_d0_host
 #include "DpHotplug.h"
 #include "DpQmpPhy.h"
+#include "DpStreamMath.h"
 
 #include <algorithm>
 #include <array>
@@ -203,10 +204,11 @@ static void testMalformedEdid()
       std::printf("EDID byte %zu = %#x returned %u, expected %u\n", offset, unsigned(value), unsigned(status), unsigned(expected));
       ++failures;
     }
-    CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
+    if (status != Edid::Ok) CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
   };
   mutate(1, 0x00, Edid::BadHeader);
-  mutate(19, 3, Edid::UnsupportedVersion);
+  mutate(19, 2, Edid::UnsupportedVersion);
+  mutate(19, 3, Edid::Ok);
   mutate(8, 0xff, Edid::BadManufacturer);
   mutate(126, 255, Edid::InvalidSize);
   mutate(126, 0, Edid::InvalidSize);
@@ -235,9 +237,9 @@ static void testMalformedEdid()
   mutate(cta + 2, 13, Edid::BadTiming); // offset inside the first DTD
   mutate(cta + 4, 0x3f, Edid::BadExtension); // DBC length crosses DTD boundary
   mutate(cta + 8, 0, Edid::BadExtension); // nonzero bytes after padding
-  mutate(cta + 9, 0x80, Edid::BadExtension); // reserved SVD
+  mutate(cta + 9, 0x80, Edid::Ok); // reserved SVD
   mutate(cta + 12 + 9, 0, Edid::BadTiming);
-  mutate(cta + 126, 1, Edid::BadExtension); // nonzero tail within a partial DTD
+  mutate(cta + 126, 1, Edid::Ok); // what follows the last DTD
 
   // Exercise checksum-valid corruptions as well as arbitrary bytes and lengths.
   uint32_t random = 0x6bbf29a1;
@@ -400,7 +402,7 @@ static void testDisplayId()
     CHECK(info.tile.columns == 49 && info.tile.rows == 3 && info.tile.column == 48 && info.tile.row == 1);
     CHECK(info.tile.width == 1920 && info.tile.height == 2160 && info.tile.singleEnclosure);
     CHECK(info.tile.topologyId[0] == 'T' && info.tile.topologyId[8] == 42);
-    CHECK(!preferredFittingMode(info, link) && !buildDpExternalModes(info, link, DpPixelFormat::Rgb8).count);
+    CHECK(!buildDpExternalModes(info, link, DpPixelFormat::Rgb8).count);
     tile[7] = 21;
     sealDisplayId(tile);
     CHECK(sections(tile) == Edid::BadExtension && !info.tile.columns && !info.modeCount);
@@ -423,18 +425,17 @@ static void testModeBudget()
   const auto bytes = multiBlockEdid();
   EdidInfo info;
   CHECK(parseEdid(bytes.data(), bytes.size(), info) == Edid::Ok);
-  for (unsigned pin : {3, 4, 5, 6}) {
-    const DpLink link{kDpHbr2Khz, pinInfo(uint8_t(pin)).lanes};
-    const bool fourLanes = pin == 3 || pin == 5;
+  for (const bool fourLanes : {false, true}) {
+    const DpLink link{kDpHbr2Khz, fourLanes ? 4u : 2u};
     CHECK(edidModeFits(k4k60Rb, link) == fourLanes && edidModeFits(k4k60Cta, link) == fourLanes);
     for (const auto &mode : {k1440p60, k4k30, k1080p60}) CHECK(edidModeFits(mode, link));
-    CHECK(preferredFittingMode(info, link) == &info.modes[fourLanes ? 0 : 1]);
+    CHECK(buildDpExternalModes(info, link, DpPixelFormat::Rgb8).modes[0].pixelHz == (fourLanes ? 533250000u : 241500000u));
   }
-  CHECK(preferredFittingMode(info, {kDpRbrKhz, 4}) == &info.modes[2]);
+  CHECK(buildDpExternalModes(info, {kDpRbrKhz, 4}, DpPixelFormat::Rgb8).modes[0].pixelHz == 148500000);
   CHECK(edidModeFits(k1080p60, {kDpRbrKhz, 4}) && !edidModeFits(k1080p60, {kDpRbrKhz, 2}));
   CHECK(!edidModeFits(k1440p60, {kDpRbrKhz, 4}) && !edidModeFits(k4k30, {kDpRbrKhz, 4}));
   CHECK(!edidModeFits(k4k60Rb, {kDpHbrKhz, 4}));
-  CHECK(!preferredFittingMode(info, {kDpRbrKhz, 1}));
+  CHECK(!buildDpExternalModes(info, {kDpRbrKhz, 1}, DpPixelFormat::Rgb8).count);
   CHECK(edidModeFits(k1080p60, {kDpHbr3Khz, 4}) && !edidModeFits(k1080p60, {kDpHbr2Khz, 3}));
 
   Block cta{2, 3, 8, 1, 0x43, 97, 95, 16};
@@ -442,10 +443,7 @@ static void testModeBudget()
   const auto ctaOnlyFallback = wireEdid({baseBlock(k4k60Rb, 1), cta});
   CHECK(parseEdid(ctaOnlyFallback.data(), ctaOnlyFallback.size(), info) == Edid::Ok);
   const DpLink link{kDpHbr2Khz, 2};
-  const EdidMode *mode = preferredFittingMode(info, link);
-  CHECK(mode && mode->vic == 95);
-  DpMsaTu stream;
-  CHECK(mode && computeDpMsaTu(mode->timing, link, stream) && stream.validSymbols == 53);
+  CHECK(buildDpExternalModes(info, link, DpPixelFormat::Rgb8).modes[0].pixelHz == 297000000);
 }
 
 using StatusBytes = std::array<uint8_t, 6>;
@@ -557,8 +555,9 @@ struct Sink {
     return Aux::IoError;
   }
 
-  bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned pre)
+  bool setPhy(uint32_t rate, unsigned lanes, bool enhanced, unsigned swing, unsigned pre)
   {
+    CHECK(enhanced == bool((caps[14] & 0x80 && extendedCaps[0] >= caps[0] ? extendedCaps : caps)[2] & 0x80));
     DpQmpPhySettings phy;
     CHECK(validDpLink({rate, lanes}) && lookupDpQmpPhy(rate, {swing, pre}, phy));
     const size_t nextAttempt = current == Pattern::Disabled ? attempt : attempt - 1;
@@ -789,58 +788,16 @@ static void testReceiverCaps()
   CHECK(result.status == Train::AuxError && result.auxStatus == Aux::ShortTransfer && !result.attempts && !malformed.writes);
 }
 
-static void testMsaTu()
+// The words Linux's msm_dp_catalog_ctrl_config_msa and msm_dp_ctrl_calc_tu_parameters write for the same streams.
+static void testStreamMath()
 {
-  struct Case {
-    DpTiming mode;
-    DpLink link;
-    unsigned hTotal, vTotal, hStart, vStart;
-    unsigned mvid, validSymbols, wholeSymbols;
-  };
-  constexpr Case cases[] = {
-    {k1080p60, {kDpRbrKhz, 4}, 2200, 1125, 192, 41, 30037, 44, 44},
-    {k1440p60, {kDpHbr2Khz, 2}, 2720, 1481, 112, 38, 14655, 43, 42},
-    {k4k30, {kDpHbr2Khz, 2}, 4400, 2250, 384, 82, 18022, 53, 52},
-    {k4k60Rb, {kDpHbr2Khz, 4}, 4000, 2222, 112, 59, 32358, 48, 47},
-  };
-  DpMsaTu out;
-  for (const auto &c : cases) {
-    CHECK(computeDpMsaTu(c.mode, c.link, out));
-    CHECK(out.hTotal == c.hTotal && out.vTotal == c.vTotal && out.hStart == c.hStart && out.vStart == c.vStart);
-    CHECK(out.hBlank && out.vBlank && out.hActive == c.mode.hActive && out.vActive == c.mode.vActive);
-    CHECK(out.hSyncWidth == c.mode.hSyncWidth && out.vSyncWidth == c.mode.vSyncWidth);
-    CHECK(out.hSyncPositive == c.mode.hSyncPositive && out.vSyncPositive == c.mode.vSyncPositive);
-    CHECK(out.misc0 == 0x20 && out.misc1 == 0 && out.nvid == 32768 && out.mvid == c.mvid);
-    CHECK(out.tuSize == 64 && out.validSymbols == c.validSymbols && out.validSymbols <= 64);
-    CHECK(out.validSymbolsFloor == c.wholeSymbols && out.validSymbolsNumerator < out.validSymbolsDenominator);
-    CHECK(uint64_t(out.validSymbolsFloor) * out.validSymbolsDenominator + out.validSymbolsNumerator ==
-          uint64_t(c.mode.pixelKhz) * 24 * 64);
-  }
-  CHECK(!computeDpMsaTu(k4k60Rb, {kDpHbr2Khz, 2}, out) && !out.tuSize && !out.mvid);
-  CHECK(!computeDpMsaTu(k4k60Rb, {0, 4}, out));
-  CHECK(!computeDpMsaTu(k4k60Rb, {kDpHbr2Khz, 0}, out));
-  auto bad = k1080p60;
-  bad.pixelKhz = UINT32_MAX;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad.pixelKhz = 0;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad = k1080p60;
-  bad.hActive = UINT16_MAX;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad = k1080p60;
-  bad.vBlank = 0;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad = k1080p60;
-  bad.interlaced = true;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad = k1080p60;
-  bad.separateSync = false;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  auto edge = k1080p60;
-  edge.pixelKhz = 348750; // 62 symbols exactly on two HBR2 lanes
-  CHECK(computeDpMsaTu(edge, {kDpHbr2Khz, 2}, out) && out.validSymbols == 62 && !out.validSymbolsNumerator);
-  ++edge.pixelKhz;
-  CHECK(edidModeFits(edge, {kDpHbr2Khz, 2}) && !computeDpMsaTu(edge, {kDpHbr2Khz, 2}, out));
+  const DpFraction uhd = dpPixelFraction(533250, 1350000), qhd = dpPixelFraction(241500, 1350000), whole = dpPixelFraction(675000, 675000);
+  CHECK(uhd.m == 79 && uhd.n == 200 && qhd.m == 161 && qhd.n == 900 && whole.m == whole.n);
+  const DpMvidNvid msa = dpMvidNvid(uhd, kDpHbr3Khz);
+  CHECK(uint64_t(msa.m) * kDpHbr3Khz == uint64_t(533250) * msa.n);
+  const DpTransferUnit wide = dpTransferUnit(533250, 3840, 160, kDpHbr3Khz, 2), one = dpTransferUnit(241500, 2560, 160, kDpHbr3Khz, 2);
+  CHECK(wide.tu == 0x1f && wide.validBoundary == 0xc0020 && wide.validBoundary2 == 0x23003f);
+  CHECK(one.tu == 0x23 && one.validBoundary == 0x260011 && one.validBoundary2 == 0x910021);
 }
 
 static void testBandwidthMatrix()
@@ -848,59 +805,27 @@ static void testBandwidthMatrix()
   // Each mask is RBR/HBR/HBR2/HBR3 from low to high bit on 1, 2 and 4 lanes.
   constexpr struct {
     DpTiming timing;
-    unsigned payload[3], tu[3];
+    unsigned payload[3];
   } cases[] = {
-    {k1080p60, {0xc, 0xe, 0xf}, {0xc, 0xe, 0xf}},
-    {k1440p120, {0, 0x8, 0xc}, {0, 0x8, 0xc}},
-    {k4k60Rb, {0, 0x8, 0xc}, {0, 0, 0xc}},
-    {k4k60Cta, {0, 0, 0xc}, {0, 0, 0xc}},
+    {k1080p60, {0xc, 0xe, 0xf}},
+    {k1440p120, {0, 0x8, 0xc}},
+    {k4k60Rb, {0, 0x8, 0xc}},
+    {k4k60Cta, {0, 0, 0xc}},
   };
   constexpr uint32_t rates[] = {kDpRbrKhz, kDpHbrKhz, kDpHbr2Khz, kDpHbr3Khz};
   constexpr uint32_t payloadPerLane[] = {1296000, 2160000, 4320000, 6480000};
-  DpMsaTu out;
   for (unsigned l = 0; l < 3; ++l) {
     const unsigned lanes = 1u << l;
     for (unsigned r = 0; r < std::size(rates); ++r) {
       const DpLink link{rates[r], lanes};
-      const uint32_t payload = lanes * payloadPerLane[r];
-      for (const auto &c : cases) {
-        const bool fits = (c.tu[l] >> r) & 1;
-        CHECK(edidModeFits(c.timing, link) == bool((c.payload[l] >> r) & 1));
-        CHECK(computeDpMsaTu(c.timing, link, out) == fits);
-        if (fits) {
-          const uint64_t wanted = uint64_t(c.timing.pixelKhz) * 24 * 64;
-          CHECK(out.validSymbolsDenominator == payload && out.validSymbols <= 62);
-          CHECK(uint64_t(out.validSymbolsFloor) * payload + out.validSymbolsNumerator == wanted);
-          CHECK(out.validSymbols == (wanted + payload - 1) / payload);
-        } else {
-          CHECK(!out.tuSize && !out.mvid && !out.validSymbolsDenominator);
-        }
-      }
+      for (const auto &c : cases) CHECK(dpStreamFits(c.timing, link) == bool((c.payload[l] >> r) & 1));
       auto edge = k1080p60;
-      edge.pixelKhz = uint32_t(uint64_t(payload) * 62 / (24 * 64));
-      CHECK(computeDpMsaTu(edge, link, out) && out.validSymbols == 62);
+      edge.pixelKhz = lanes * payloadPerLane[r] / 24;
+      CHECK(dpStreamFits(edge, link));
       ++edge.pixelKhz;
-      CHECK(edidModeFits(edge, link) && !computeDpMsaTu(edge, link, out));
-      edge.pixelKhz = payload / 24;
-      CHECK(edidModeFits(edge, link));
-      ++edge.pixelKhz;
-      CHECK(!edidModeFits(edge, link));
+      CHECK(!dpStreamFits(edge, link));
     }
   }
-  auto slow = k1080p60;
-  slow.pixelKhz = 12;
-  CHECK(!computeDpMsaTu(slow, {kDpHbr3Khz, 1}, out));
-  ++slow.pixelKhz;
-  CHECK(computeDpMsaTu(slow, {kDpHbr3Khz, 1}, out) && out.mvid == 1);
-
-  EdidInfo edid;
-  edid.modeCount = 2;
-  edid.modes[0].timing = k4k60Rb;
-  edid.modes[1].timing = k1440p120;
-  CHECK(preferredFittingMode(edid, {kDpHbr3Khz, 2}) == &edid.modes[1]); // raw bandwidth alone ranks 4K first
-  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count == 1); // HBR3 endpoint
-  edid.modes[1].timing.interlaced = true;
-  CHECK(!preferredFittingMode(edid, {kDpHbr3Khz, 2}));
 }
 
 static void testExternalModes()
@@ -938,15 +863,21 @@ static void testExternalModes()
   edid.modeCount = 1;
   DpTiming &t = edid.modes[0].timing;
   t = k4k30;
-  t.pixelKhz = 348750;
+  t.pixelKhz = 360000;   // two HBR2 lanes carry 8.64 Gbit/s
   CHECK(buildDpExternalModes(edid, narrow, rgb8).count == 1);
   ++t.pixelKhz;
-  CHECK(edidModeFits(t, narrow) && !buildDpExternalModes(edid, narrow, rgb8).count);
+  CHECK(!buildDpExternalModes(edid, narrow, rgb8).count);
   t = k4k60Cta;
   ++t.pixelKhz;
   CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
   t = {1045229, 3840, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 3840x2160 at 120 Hz, CVT-RB2
-  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8).count == 1);
+  CHECK(edidModeFits(t, {kDpHbr3Khz, 4}) && !buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8).count);   // past the pixel clock
+  t = {497750, 2560, 160, 48, 32, 1440, 85, 3, 5, true, false};   // 1440p120: one mixer
+  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 2}, rgb8).count == 1);
+  t = {580000, 5120, 160, 48, 32, 1440, 41, 3, 5, true, false};
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
+  t.hActive = 5122;   // two mixers are 5120 wide
+  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
 
   t = k1080p60;
   t.pixelKhz = 0;
@@ -1005,13 +936,16 @@ struct HotplugSink : Sink {
   uint8_t sinkCount = 1, irqVector = 0;
   StatusBytes irqStatus = kEqOk;
   Aux irqReply = Aux::Ack, countReply = Aux::Ack;
+  unsigned settleAfter = ~0u;   // pulses' reads until the sink is well again
+  bool gone = false;            // the port moved on
   DpExternalTiming runningMode{};
   bool auxOpen = false, phyOn = false, streamOn = false, failStream = false;
 
   Aux readEdid(size_t offset, uint8_t *bytes, size_t size)
   {
     ++edidReads;
-    CHECK(auxOpen && !phyOn && !streamOn && offset == nextOffset && size == kDpEdidAuxChunk);
+    if (streamOn && !offset) nextOffset = 0;   // read again after a pulse
+    CHECK(auxOpen && phyOn == streamOn && offset == nextOffset && size == kDpEdidAuxChunk);
     if (nextReply < edidReplies.size()) {
       const Aux reply = edidReplies[nextReply++];
       if (reply != Aux::Ack) return reply;
@@ -1031,6 +965,7 @@ struct HotplugSink : Sink {
     CHECK(auxOpen);
     if (streamOn && addr == 0x200 && size == 8) {
       ++irqReads;
+      if (settleAfter != ~0u && !settleAfter--) irqReply = Aux::Ack, irqStatus = kEqOk, sinkCount = 1;
       if (irqReply == Aux::Ack) {
         bytes[0] = sinkCount;
         bytes[1] = irqVector;
@@ -1047,11 +982,13 @@ struct HotplugSink : Sink {
     return Sink::auxRead(addr, bytes, size);
   }
 
-  bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned pre)
+  bool setPhy(uint32_t rate, unsigned lanes, bool enhanced, unsigned swing, unsigned pre)
   {
     phyOn = true;
-    return Sink::setPhy(rate, lanes, swing, pre);
+    return Sink::setPhy(rate, lanes, enhanced, swing, pre);
   }
+
+  bool wanted() { return !gone; }
 
   bool startStream(DpLink link, const DpExternalTiming &mode)
   {
@@ -1075,6 +1012,7 @@ struct HotplugSink : Sink {
 };
 
 using Hotplug = DpHotplugStatus;
+constexpr unsigned kLockReads = 1 + kDpRelockMs / kDpSettleStepMs, kGoneReads = 1 + kDpGoneMs / kDpSettleStepMs;
 
 static void checkParked(const DpHotplug &port, const HotplugSink &sink)
 {
@@ -1097,33 +1035,31 @@ static void testHotplug()
   CHECK(!sink.edidReads && !sink.reads && !sink.writes && !sink.teardowns);
 
   sink.edid = multiBlockEdid();
-  sink.edidReplies = {Aux::Ack, Aux::Defer, Aux::Timeout};
   CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
-  CHECK(sink.attempt == 4 && sink.starts == 1 && sink.streamOn && sink.edidReads == 34);
-  CHECK(sink.delays.size() >= 2 && sink.delays[0] == kDpEdidAuxRetryDelayUs && sink.delays[1] == kDpEdidAuxRetryDelayUs);
+  CHECK(sink.attempt == 4 && sink.starts == 1 && sink.streamOn && sink.edidReads == 32);
   CHECK(port.link().rateKhz == kDpHbr2Khz && port.link().lanes == 2);
   CHECK(port.modes().count == 3 && port.modes().modes[0].pixelHz == 241500000);
   CHECK(sink.runningMode == port.modes().modes[0]);
   CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
-  CHECK(sink.edidReads == 34 && !sink.irqReads && !sink.teardowns);
+  CHECK(sink.edidReads == 32 && !sink.irqReads && !sink.teardowns);
   sink.irqStatus = {0x77, 0, 1};  // the other two lanes are inactive after fallback
   sink.sinkCount = 0; // direct sinks need not report a count
-  sink.irqVector = 4; // CP_IRQ is diagnostic and does not trigger training
+  sink.irqVector = 4; // CP_IRQ does not trigger training
   CHECK(port.hpd(sink, true, true, 4) == Hotplug::Active);
   CHECK(sink.irqReads == 1 && sink.starts == 1 && !sink.teardowns);
-  CHECK(port.lastIrq().linkHealthy && port.lastIrq().serviceVector == 4 && !sink.countReads);
+  CHECK(port.sinkStatus()[1] == 4 && port.sinkStatus()[2] == 0x77 && !sink.countReads);
 
   sink.irqStatus = {0x17, 0, 1};  // second active lane lost equalization
   sink.edid = wireEdid({baseBlock(k1080p60)});
   CHECK(port.hpd(sink, true, true, 4) == Hotplug::Active);
-  CHECK(sink.irqReads == 2 && sink.teardowns == 1 && sink.starts == 2 && port.link().lanes == 4);
+  CHECK(sink.irqReads == 1 + kLockReads && sink.teardowns == 1 && sink.starts == 2 && port.link().lanes == 4);
   CHECK(port.modes().count == 1 && port.modes().modes[0].pixelHz == 148500000 && !port.modes().modes[1].pixelHz);
 
   sink.edid = wireEdid({baseBlock(k4k30)});
   CHECK(port.hpd(sink, true, false, 2) == Hotplug::Active);
   CHECK(port.link().lanes == 2 && port.modes().count == 1 && port.modes().modes[0].pixelHz == 297000000);
   CHECK(port.hpd(sink, false, true, 2) == Hotplug::Disconnected && sink.teardowns == 3);
-  CHECK(!port.lastIrq().serviceVector && !port.lastIrq().linkHealthy);
+  CHECK(!port.sinkStatus()[1] && !port.sinkStatus()[2]);
   checkParked(port, sink);
   CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 3);
 
@@ -1145,24 +1081,18 @@ static void testHotplugErrors()
   for (Aux reply : {Aux::Nack, Aux::ShortTransfer, Aux::IoError, Aux::Defer, Aux::Timeout}) {
     HotplugSink sink({});
     sink.edid = wireEdid({baseBlock(k1080p60)});
-    sink.edidReplies.assign(kDpEdidAuxAttempts, reply);
-    const unsigned attempts = reply == Aux::Defer || reply == Aux::Timeout ? kDpEdidAuxAttempts : 1;
+    sink.edidReplies = {reply};
     CHECK(port.hpd(sink, true, false, 4) == Hotplug::EdidAuxError);
-    CHECK(sink.edidReads == attempts && sink.delays.size() == attempts - 1 && sink.reads == 1 &&
-          !sink.starts && sink.teardowns == 1);
+    CHECK(sink.edidReads == 1 && sink.delays.empty() && sink.reads == 1 && !sink.starts && sink.teardowns == 1);
     checkParked(port, sink);
-    CHECK(port.hpd(sink, true, false, 4) == Hotplug::EdidAuxError && sink.edidReads == attempts);
+    CHECK(port.hpd(sink, true, false, 4) == Hotplug::EdidAuxError && sink.edidReads == 1);
     CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 1);
   }
 
   HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
-  sink.edid = wireEdid({baseBlock(k1080p60, kEdidMaxBlocks)});
-  CHECK(port.hpd(sink, true, false, 2) == Hotplug::BadEdid);
-  CHECK(sink.edidReads == 8 && sink.reads == 1);
-  checkParked(port, sink);
   sink.edid = wireEdid({baseBlock(k1080p60)});
   sink.edid[126] = 1; // corrupt the checksum and make the extension count plausible
-  CHECK(port.hpd(sink, true, true, 2) == Hotplug::BadEdid && sink.edidReads == 16 && sink.reads == 2);
+  CHECK(port.hpd(sink, true, false, 2) == Hotplug::BadEdid && sink.edidReads == 8 && sink.reads == 1);
   checkParked(port, sink);
 
   sink.edid = wireEdid({baseBlock(k4k60Cta)});
@@ -1178,34 +1108,15 @@ static void testHotplugErrors()
   // An unreadable IRQ status invalidates the active stream and tries one fresh training session.
   sink.irqReply = Aux::Timeout;
   sink.faults.push_back({false, 0, Pattern::Disabled, Aux::Nack});
-  CHECK(port.hpd(sink, true, true, 2) == Hotplug::TrainFailed && sink.irqReads == 1 && sink.faults[0].used);
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::TrainFailed && sink.irqReads == kGoneReads && sink.faults[0].used);
   checkParked(port, sink);
-  CHECK(port.hpd(sink, false, true, 0) == Hotplug::Disconnected && sink.teardowns == 6);
-}
-
-static void testHpdIrq()
-{
-  const std::array<uint8_t, 8> bytes{0xc1, 0xff, 0x77, 0x07, 0xc1, 0, 0xff, 0xff};
-  DpHpdIrq irq;
-  CHECK(parseDpHpdIrq(bytes.data(), bytes.size(), 0x11, 2, irq));
-  CHECK(irq.sinkCount == 1 && irq.serviceVector == 0x4f && irq.contentProtectionReady &&
-        irq.downstreamChanged && irq.linkStatusUpdated && irq.linkHealthy);
-  CHECK(parseDpHpdIrq(bytes.data(), bytes.size(), 0x12, 4, irq));
-  CHECK(irq.sinkCount == 65 && irq.serviceVector == 0x7f && !irq.linkHealthy);
-  CHECK(!parseDpHpdIrq(bytes.data(), bytes.size(), 0x14, 0, irq));
-  CHECK(!irq.serviceVector && !irq.sinkCount && !irq.linkHealthy);
-  CHECK(!parseDpHpdIrq(nullptr, bytes.size(), 0x14, 4, irq));
-  for (size_t length = 0; length < bytes.size(); ++length) {
-    const std::vector<uint8_t> shortStatus(bytes.begin(), bytes.begin() + length);
-    CHECK(!parseDpHpdIrq(shortStatus.data(), shortStatus.size(), 0x14, 4, irq));
-  }
-  CHECK(dpSinkCount(0xff, 0x14) == 127 && dpSinkCount(0x40, 0x14) == 0);
+  CHECK(port.hpd(sink, false, true, 0) == Hotplug::Disconnected && sink.teardowns == 5);
 }
 
 static void testBranchHotplug()
 {
   DpHotplug port;
-  HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
+  HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
   sink.caps[5] = 0x15; // TMDS branch, detailed port caps
   sink.caps[7] = 2;
   sink.sinkCount = 0x40; // CP_READY alone means zero sinks
@@ -1215,45 +1126,64 @@ static void testBranchHotplug()
   checkParked(port, sink);
   CHECK(port.hpd(sink, true, false, 2) == Hotplug::NoSink && sink.countReads == 1);
 
-  sink.sinkCount = 0x81; // 65, not 1
-  CHECK(port.hpd(sink, true, true, 2) == Hotplug::UnsupportedTopology);
-  CHECK(sink.countReads == 2 && !sink.edidReads && !sink.starts && sink.teardowns == 2);
-  checkParked(port, sink);
-  sink.sinkCount = 1;
+  sink.sinkCount = 2; // displays: the branch puts the one stream on both
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
-  CHECK(sink.countReads == 3 && sink.starts == 1 && sink.edidReads == 8);
+  CHECK(sink.countReads == 2 && sink.starts == 1 && sink.edidReads == 8 && sink.teardowns == 1);
 
+  CHECK(dpSinkCount(0xff, 0x14) == 127 && dpSinkCount(0x40, 0x14) == 0 && dpSinkCount(0xff, 0x11) == 63);
   sink.irqVector = 0x22; // service requests do not change the host SST policy
   sink.irqStatus[2] = 0x81; // LINK_STATUS_UPDATED while the link is healthy
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
-  CHECK(port.lastIrq().serviceVector == 0x22 && port.lastIrq().linkStatusUpdated);
-  CHECK(sink.starts == 1 && sink.teardowns == 2);
+  CHECK(port.sinkStatus()[1] == 0x22 && port.sinkStatus()[4] == 0x81);
+  CHECK(sink.starts == 1 && sink.teardowns == 1);
   sink.irqStatus[2] = 0; // both lanes still equalized but alignment lost
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
-  CHECK(sink.starts == 2 && sink.teardowns == 3 && sink.countReads == 4);
+  CHECK(sink.starts == 2 && sink.teardowns == 2 && sink.countReads == 3);
 
-  sink.irqStatus[2] = 0x41; // downstream changed even though count and link are stable
-  sink.edid = wireEdid({baseBlock(k1440p60)});
+  sink.irqStatus[2] = 0x41; // downstream changed even though count and link are stable: the same display keeps its stream
+  const unsigned read = sink.edidReads;
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
-  CHECK(port.lastIrq().downstreamChanged && port.lastIrq().linkHealthy);
-  CHECK(sink.starts == 3 && sink.teardowns == 4 && sink.countReads == 5);
+  CHECK(sink.starts == 2 && sink.teardowns == 2 && sink.edidReads == read + 8);
+  sink.edidReplies = {Aux::Defer};   // nor does one that cannot be read just now
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active && sink.starts == 2 && sink.teardowns == 2);
+  sink.edidReplies.clear(), sink.nextReply = 0;
+  sink.edid = wireEdid({baseBlock(k1440p60)});   // another one does not
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
+  CHECK(sink.starts == 3 && sink.teardowns == 3 && sink.countReads == 4);
   CHECK(port.modes().count == 1 && port.modes().modes[0].pixelHz == 241500000);
 
+  // A dock whose output changes mode: no display and no lock for a while, then as before.
+  sink.irqStatus = {0, 0, 0x40};
   sink.sinkCount = 0;
+  sink.settleAfter = kGoneReads - 1;
+  unsigned reads = sink.irqReads;
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active && sink.starts == 3 && sink.teardowns == 3 && sink.irqReads == reads + kGoneReads);
+
+  // The port moved on: nobody waits.
+  sink.sinkCount = 0;
+  sink.gone = true;
+  reads = sink.irqReads;
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoSink && sink.irqReads == reads + 1);
+  sink.gone = false;
+  sink.sinkCount = 1;
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active && sink.starts == 4 && sink.teardowns == 5);
+
+  sink.sinkCount = 0;
+  reads = sink.irqReads;
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoSink);
-  CHECK(sink.starts == 3 && sink.teardowns == 5 && sink.countReads == 5 && sink.edidReads == 24);
+  CHECK(sink.starts == 4 && sink.irqReads == reads + kGoneReads);
   checkParked(port, sink);
-  CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 5);
+  CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
 
   sink.countReply = Aux::ShortTransfer;
   CHECK(port.hpd(sink, true, false, 2) == Hotplug::TrainFailed);
-  CHECK(sink.edidReads == 24 && sink.teardowns == 6);
+  const unsigned torn = sink.teardowns;
   checkParked(port, sink);
   sink.countReply = Aux::Ack;
   sink.sinkCount = 1;
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
-  CHECK(sink.starts == 4 && sink.irqReads == 4 && sink.countReads == 7);
-  CHECK(port.hpd(sink, false, true, 0) == Hotplug::Disconnected && sink.teardowns == 7);
+  CHECK(sink.starts == 5);
+  CHECK(port.hpd(sink, false, true, 0) == Hotplug::Disconnected && sink.teardowns == torn + 1);
   checkParked(port, sink);
 }
 
@@ -1312,14 +1242,13 @@ int main()
   testTrainFallback();
   testTrainErrors();
   testReceiverCaps();
-  testMsaTu();
+  testStreamMath();
   testBandwidthMatrix();
   testExternalModes();
   testHotplug();
   testHotplugErrors();
-  testHpdIrq();
   testBranchHotplug();
   testQmpTables();
-  std::printf("Sm8750Dp D0/D1/D2/D6 host tests: %s\n", failures ? "failed" : "passed");
+  std::printf("Sm8750Dp models: %s\n", failures ? "failed" : "passed");
   return failures != 0;
 }

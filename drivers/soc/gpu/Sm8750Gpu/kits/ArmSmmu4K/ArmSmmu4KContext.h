@@ -6,8 +6,7 @@
 extern "C" {
 #endif
 typedef struct {
-    /* A config/result pair from Build, BuildUpper or LivePrepare; NULL pair disables it.
-     * A live arena may have zero mapped leaves while retaining its table topology.
+    /* The configuration of a region and its tables; a NULL pair disables it.
      * Both enabled regions need distinct physical pools and equal OAS/MAIR.
      * The trusted caller retains actual pool ownership and immutable results. */
     const ArmSmmu4KConfig *lower, *upper;
@@ -31,12 +30,6 @@ typedef struct {
  * throughout the call; this is a trusted kernel integration boundary. */
 ArmSmmu4KStatus ArmSmmu4KEncodeContext(const ArmSmmu4KContextConfig *,
     ArmSmmu4KContextImage *);
-/* Compare all supplied readback fields with the freshly encoded expected
- * image. Caller must read real hardware and independently walk its actual
- * TTBR tables, verify ownership/coherency and handle faults/TLB lifetime.
- * Matching caller-supplied values alone never qualify an active GPU mapping. */
-ArmSmmu4KStatus ArmSmmu4KValidateContextReadback(const ArmSmmu4KContextConfig *,
-    const ArmSmmu4KContextImage *);
 #ifdef __cplusplus
 }
 #endif

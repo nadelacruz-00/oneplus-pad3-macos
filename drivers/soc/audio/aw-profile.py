@@ -3,14 +3,15 @@
 """Decode model profiles from the stock Awinic ACF v1 directory."""
 import hashlib
 from pathlib import Path
+import runpy
 import struct
 import sys
 import tomllib
 
-repo = Path(__file__).resolve().parents[3]
+board = runpy.run_path(str(Path(__file__).resolve().parents[3]/'tools/board.py'))
 name = 'aw88261_acf.bin'
-pin = next(p for p in tomllib.loads((repo/'pins/audio.lock.toml').read_text())['file'] if p['name']==name)
-data = (repo/'firmware/vendor/erhai/audio'/name).read_bytes()
+pin = next(p for p in tomllib.loads((board['PINS']/'audio.lock.toml').read_text())['file'] if p['name']==name)
+data = (board['FIRMWARE']/'audio'/name).read_bytes()
 if hashlib.sha256(data).hexdigest() != pin['sha256']:
     raise ValueError('unexpected ACF digest')
 size, count, start, version = struct.unpack_from('<4I',data,52)

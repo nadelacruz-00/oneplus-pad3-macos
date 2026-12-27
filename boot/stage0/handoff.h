@@ -1,13 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Stage 0 pre-OS boot selector, PMIC SDAM2 cross-reset mailbox, and DRAM handoff:
- *   - PMIC SDAM2 (`[boot.stage0] sdam_ppid`, `sdam_offset`, 8 bytes in 0x40..0x7f):
- *       +0..+1: one-shot request [target, ~target] (target 1..4; 0,0 = none;
- *               cleared by Stage 0 before entering Android or UEFI).
- *       +2..+3: launcher attempt counter [launcher, ~launcher] (0..15; 0,0 = 0).
- *       +4..+5: macOS & BOOT.BIN attempts [((boot_bin & 0xF) << 4) | (macos & 0xF), ~val].
- *       +6..+7: Linux attempt counter [linux_os, ~linux_os] (0..15; 0,0 = 0).
- *     Unpaired bytes (val ^ inv != 0xFF) are ignored and treated as absent/zero.
+ * Stage 0 pre-OS boot selector, PMIC SDAM2 cross-reset request, and DRAM handoff:
+ *   - PMIC SDAM2 (`[boot.stage0] sdam_ppid`, `sdam_offset`, 2 bytes in 0x40..0x7f):
+ *       one-shot request [target, ~target] (target 1..5; 0,0 = none; cleared by
+ *       Stage 0 before entering Android or UEFI). An unpaired value is no request,
+ *       so a lost or damaged pair only boots the default entry. The boot guard
+ *       counters live in the macos_nvram partition (boot/guard/boot_guard.h).
  *   - One 4 KiB DRAM mailbox page (`[boot.stage0] mailbox_base`):
  *       +0x40: 64-byte same-boot Stage 0 -> UEFI handoff record (STAGE0_HANDOFF_MAGIC,
  *              CRC-32 sealed, consumed and magic-cleared by UEFI).
@@ -36,16 +34,17 @@ typedef unsigned long long stage0_u64;
 /* ---- Boot target identifiers ---- */
 
 enum stage0_id {
-	STAGE0_ID_NONE    = 0u, /* handoff only: no override, UEFI follows ESP menu config */
-	STAGE0_ID_ANDROID = 1u, /* boot Android via ABL */
-	STAGE0_ID_MACOS   = 2u, /* boot macOS via UEFI */
-	STAGE0_ID_LINUX   = 3u, /* boot Linux via UEFI */
-	STAGE0_ID_MENU    = 4u  /* show the UEFI boot menu */
+	STAGE0_ID_NONE     = 0u, /* handoff only: no override, UEFI follows ESP menu config */
+	STAGE0_ID_ANDROID  = 1u, /* boot Android via ABL */
+	STAGE0_ID_MACOS    = 2u, /* boot macOS via UEFI */
+	STAGE0_ID_LINUX    = 3u, /* boot Linux via UEFI */
+	STAGE0_ID_MENU     = 4u, /* show the UEFI boot menu */
+	STAGE0_ID_FASTBOOT = 5u  /* enter ABL fastboot via UEFI */
 };
 
 static inline int stage0_id_is_request_target(unsigned id)
 {
-	return id >= STAGE0_ID_ANDROID && id <= STAGE0_ID_MENU;
+	return id >= STAGE0_ID_ANDROID && id <= STAGE0_ID_FASTBOOT;
 }
 
 /* ---- Installed-OS bitmap (bit STAGE0_ID_*, u32 LE in ADT, u32 BE in FDT) ---- */
@@ -66,19 +65,14 @@ static inline int stage0_os_installed(stage0_u32 mask, unsigned id)
 	return stage0_id_is_os(id) && ((mask & STAGE0_OS_BIT(id)) != 0u);
 }
 
-/* ---- PMIC SDAM2 cross-reset layout (+0 request, +2..+7 guard) ---- */
+/* ---- PMIC SDAM2 cross-reset one-shot request ---- */
 
-#define STAGE0_SDAM_BYTES           8u
+#define STAGE0_SDAM_BYTES           2u
 #define STAGE0_SDAM_REQ_OFFSET      0u
-#define STAGE0_SDAM_GUARD_OFFSET    2u
-#define STAGE0_SDAM_GUARD_BYTES     6u
-#define STAGE0_SDAM_LAUNCHER_OFFSET 2u
-#define STAGE0_SDAM_MACOS_OFFSET    4u
-#define STAGE0_SDAM_LINUX_OFFSET    6u
 #define STAGE0_SDAM_MIN_OFFSET      0x40u
 #define STAGE0_SDAM_MAX_END         0x80u
 
-/* ---- PMIC SDAM2 2-byte boot-stage marker (+0 current, +1 previous) ---- */
+/* ---- PMIC SDAM2 2-byte boot-stage marker (+0 current, +1 previous), diagnostic only ---- */
 
 #define STAGE0_SDAM_STAGE_BYTES     2u
 
@@ -118,11 +112,6 @@ static inline const char *stage0_boot_stage_name(stage0_u8 val)
 		return "foreign";
 	}
 }
-
-/* Attempt counter slots in `attempts[4]` and pause/fallback thresholds. */
-#define STAGE0_ATTEMPT_BOOT_BIN 0u
-#define STAGE0_MAX_ATTEMPTS     2u
-#define STAGE0_ATTEMPT_CAP      15u
 
 /* ---- 4 KiB same-boot DRAM handoff page (+0x40) ---- */
 
@@ -166,23 +155,15 @@ struct stage0_record {
 	stage0_u64 magic;          /*  0: STAGE0_HANDOFF_MAGIC (written last) */
 	stage0_u32 version;        /*  8: STAGE0_RECORD_VERSION */
 	stage0_u32 flags;          /* 12: STAGE0_HF_* */
-	stage0_u32 request_target; /* 16: request target read by Stage 0 (0 or 1..4) */
-	stage0_u32 target;         /* 20: enum stage0_id (0..4) */
+	stage0_u32 request_target; /* 16: request target read by Stage 0 (0 or 1..5) */
+	stage0_u32 target;         /* 20: enum stage0_id (0..5) */
 	stage0_u32 keys;           /* 24: debounced STAGE0_KEY_* bitmask */
 	stage0_u32 boot_mode;      /* 28: STAGE0_MODE_* */
-	stage0_u32 attempts[4];    /* 32: per-entry attempt counters ([0]=BOOT.BIN, [2]=macOS, [3]=Linux) */
-	stage0_u32 reserved[3];    /* 48: must be 0 */
+	stage0_u32 reserved[7];    /* 32: must be 0 */
 	stage0_u32 checksum;       /* 60: IEEE 802.3 CRC-32 over bytes 0..59 */
 };
 
 typedef char stage0_record_size_check[(sizeof(struct stage0_record) == STAGE0_RECORD_BYTES) ? 1 : -1];
-
-struct stage0_guard {
-	stage0_u8 launcher;
-	stage0_u8 boot_bin;
-	stage0_u8 macos;
-	stage0_u8 linux_os;
-};
 
 #if defined(__GNUC__) || defined(__clang__)
 typedef stage0_u32 stage0_word_a __attribute__((__may_alias__));
@@ -212,26 +193,11 @@ static inline void stage0_record_zero(struct stage0_record *r)
 	}
 }
 
-static inline void stage0_guard_zero(struct stage0_guard *g)
-{
-	if (!g)
-		return;
-	g->launcher = 0u;
-	g->boot_bin = 0u;
-	g->macos = 0u;
-	g->linux_os = 0u;
-}
-
 static inline volatile void *stage0_handoff_slot(volatile void *mailbox_base)
 {
 	return mailbox_base
 		? (volatile void *)((volatile stage0_u8 *)mailbox_base + STAGE0_HANDOFF_OFFSET)
 		: (volatile void *)0;
-}
-
-static inline stage0_u8 stage0_sat_inc_u8(stage0_u8 value)
-{
-	return value < STAGE0_ATTEMPT_CAP ? (stage0_u8)(value + 1u) : (stage0_u8)STAGE0_ATTEMPT_CAP;
 }
 
 /* ---- Value + complement pair encoding for PMIC SDAM2 ---- */
@@ -268,62 +234,6 @@ static inline int stage0_sdam_decode_request(const stage0_u8 pair[2], unsigned *
 		return 0;
 	*target_out = val;
 	return 1;
-}
-
-static inline int stage0_sdam_decode_guard(
-	const stage0_u8 raw[STAGE0_SDAM_GUARD_BYTES],
-	struct stage0_guard *out)
-{
-	stage0_u8 v = 0u;
-
-	if (!out)
-		return 0;
-	stage0_guard_zero(out);
-	if (!raw)
-		return 0;
-	if (stage0_pair_decode(raw[0], raw[1], &v) && v <= STAGE0_ATTEMPT_CAP)
-		out->launcher = v;
-	if (stage0_pair_decode(raw[2], raw[3], &v)) {
-		out->macos = (stage0_u8)(v & 0x0Fu);
-		out->boot_bin = (stage0_u8)((v >> 4) & 0x0Fu);
-	}
-	if (stage0_pair_decode(raw[4], raw[5], &v) && v <= STAGE0_ATTEMPT_CAP)
-		out->linux_os = v;
-	return (out->launcher || out->boot_bin || out->macos || out->linux_os) ? 1 : 0;
-}
-
-static inline void stage0_sdam_encode_guard(
-	const struct stage0_guard *g,
-	stage0_u8 raw[STAGE0_SDAM_GUARD_BYTES])
-{
-	stage0_u8 launcher, macos, boot_bin, linux_os, packed;
-
-	if (!raw)
-		return;
-	launcher = g && g->launcher <= STAGE0_ATTEMPT_CAP ? g->launcher : (g ? (stage0_u8)STAGE0_ATTEMPT_CAP : 0u);
-	boot_bin = g && g->boot_bin <= STAGE0_ATTEMPT_CAP ? g->boot_bin : (g ? (stage0_u8)STAGE0_ATTEMPT_CAP : 0u);
-	macos = g && g->macos <= STAGE0_ATTEMPT_CAP ? g->macos : (g ? (stage0_u8)STAGE0_ATTEMPT_CAP : 0u);
-	linux_os = g && g->linux_os <= STAGE0_ATTEMPT_CAP ? g->linux_os : (g ? (stage0_u8)STAGE0_ATTEMPT_CAP : 0u);
-	packed = (stage0_u8)(((boot_bin & 0x0Fu) << 4) | (macos & 0x0Fu));
-
-	if (launcher == 0u) {
-		raw[0] = 0u;
-		raw[1] = 0u;
-	} else {
-		stage0_pair_encode(launcher, &raw[0]);
-	}
-	if (packed == 0u) {
-		raw[2] = 0u;
-		raw[3] = 0u;
-	} else {
-		stage0_pair_encode(packed, &raw[2]);
-	}
-	if (linux_os == 0u) {
-		raw[4] = 0u;
-		raw[5] = 0u;
-	} else {
-		stage0_pair_encode(linux_os, &raw[4]);
-	}
 }
 
 typedef int (*stage0_sdam_read_fn)(void *ctx, stage0_u8 reg, stage0_u8 *val);
@@ -404,91 +314,6 @@ static inline int stage0_sdam_request_clear(const struct stage0_sdam_io *io)
 	return stage0_sdam_write_pair(io, STAGE0_SDAM_REQ_OFFSET, 0u, 1) == 0 ? 1 : 0;
 }
 
-static inline int stage0_sdam_guard_read(const struct stage0_sdam_io *io, struct stage0_guard *out)
-{
-	stage0_u8 raw[STAGE0_SDAM_GUARD_BYTES];
-	unsigned i;
-
-	if (!out)
-		return 0;
-	stage0_guard_zero(out);
-	if (!stage0_sdam_io_valid(io) || !io->read8)
-		return 0;
-	for (i = 0u; i < STAGE0_SDAM_GUARD_BYTES; ++i) {
-		if (io->read8(io->ctx, (stage0_u8)(io->base + STAGE0_SDAM_GUARD_OFFSET + i), &raw[i]) != 0) {
-			stage0_guard_zero(out);
-			return 0;
-		}
-	}
-	return stage0_sdam_decode_guard(raw, out);
-}
-
-static inline int stage0_sdam_guard_write(const struct stage0_sdam_io *io, const struct stage0_guard *g)
-{
-	stage0_u8 raw[STAGE0_SDAM_GUARD_BYTES];
-
-	if (!stage0_sdam_io_valid(io) || !g)
-		return -1;
-	stage0_sdam_encode_guard(g, raw);
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LAUNCHER_OFFSET, raw[0], 1) != 0)
-		return -1;
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_MACOS_OFFSET, raw[2], 1) != 0)
-		return -1;
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LINUX_OFFSET, raw[4], 1) != 0)
-		return -1;
-	return 0;
-}
-
-static inline stage0_u8 stage0_sdam_guard_note_launcher(const struct stage0_sdam_io *io)
-{
-	struct stage0_guard g;
-	stage0_u8 next;
-
-	if (!stage0_sdam_io_valid(io))
-		return 0u;
-	(void)stage0_sdam_guard_read(io, &g);
-	next = stage0_sat_inc_u8(g.launcher);
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LAUNCHER_OFFSET, next, 1) != 0)
-		return 0u;
-	return next;
-}
-
-static inline int stage0_sdam_guard_clear_launcher(const struct stage0_sdam_io *io)
-{
-	if (!stage0_sdam_io_valid(io))
-		return -1;
-	return stage0_sdam_write_pair(io, STAGE0_SDAM_LAUNCHER_OFFSET, 0u, 1);
-}
-
-static inline stage0_u8 stage0_sdam_guard_note_linux(const struct stage0_sdam_io *io)
-{
-	struct stage0_guard g;
-	stage0_u8 next;
-
-	if (!stage0_sdam_io_valid(io))
-		return 0u;
-	(void)stage0_sdam_guard_read(io, &g);
-	next = stage0_sat_inc_u8(g.linux_os);
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LAUNCHER_OFFSET, 0u, 1) != 0)
-		return 0u;
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LINUX_OFFSET, next, 1) != 0)
-		return 0u;
-	return next;
-}
-
-static inline int stage0_sdam_guard_clear(const struct stage0_sdam_io *io)
-{
-	if (!stage0_sdam_io_valid(io))
-		return -1;
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LAUNCHER_OFFSET, 0u, 1) != 0)
-		return -1;
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_MACOS_OFFSET, 0u, 1) != 0)
-		return -1;
-	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LINUX_OFFSET, 0u, 1) != 0)
-		return -1;
-	return 0;
-}
-
 static inline int stage0_sdam_stage_read(
 	const struct stage0_sdam_io *io,
 	stage0_u8 stage_offset,
@@ -563,25 +388,29 @@ static inline stage0_u32 stage0_crc32(const stage0_u8 *data, unsigned length)
 
 static inline void stage0_record_seal(struct stage0_record *r, stage0_u64 magic)
 {
+	unsigned i;
+
 	r->magic = magic;
 	r->version = STAGE0_RECORD_VERSION;
-	r->reserved[0] = 0u;
-	r->reserved[1] = 0u;
-	r->reserved[2] = 0u;
+	for (i = 0u; i < sizeof(r->reserved) / sizeof(r->reserved[0]); ++i)
+		r->reserved[i] = 0u;
 	r->checksum = stage0_crc32((const stage0_u8 *)r, STAGE0_RECORD_BODY);
 }
 
 static inline int stage0_record_valid(const struct stage0_record *r, stage0_u64 expected_magic)
 {
+	unsigned i;
+
 	if (!r || expected_magic != STAGE0_HANDOFF_MAGIC)
 		return 0;
 	if (r->magic != expected_magic || r->version != STAGE0_RECORD_VERSION)
 		return 0;
-	if (r->reserved[0] || r->reserved[1] || r->reserved[2])
-		return 0;
+	for (i = 0u; i < sizeof(r->reserved) / sizeof(r->reserved[0]); ++i)
+		if (r->reserved[i])
+			return 0;
 	if ((r->flags & ~STAGE0_HF_ALL_MASK) != 0u)
 		return 0;
-	if (r->request_target > STAGE0_ID_MENU || r->target > STAGE0_ID_MENU)
+	if (r->request_target > STAGE0_ID_FASTBOOT || r->target > STAGE0_ID_FASTBOOT)
 		return 0;
 	if (r->boot_mode > STAGE0_MODE_INVALID)
 		return 0;
@@ -663,7 +492,7 @@ struct stage0_in {
 	int      have_android;   /* 1 when boot_a carries an Android kernel */
 	int      have_uefi;      /* 1 when boot_a carries BootShim + UEFI */
 	unsigned boot_mode;      /* STAGE0_MODE_* from /chosen/bootargs */
-	unsigned request_target; /* validated target from SDAM2 (1..4), or STAGE0_ID_NONE */
+	unsigned request_target; /* validated target from SDAM2 (1..5), or STAGE0_ID_NONE */
 	unsigned keys;           /* debounced STAGE0_KEY_* bitmask */
 };
 
@@ -679,7 +508,7 @@ struct stage0_out {
  * Decision order:
  *   1. Off-mode charging or recovery (or unreadable FDT): hand off to Android
  *      when Android is present; without Android, proceed normally to UEFI.
- *   2. Valid one-shot request in SDAM2 (target in 1..4): clear request and read
+ *   2. Valid one-shot request in SDAM2 (target in 1..5): clear request and read
  *      back before jumping to target; if clear/read-back fails, go to default
  *      (UEFI). Invalid records are ignored and never cleared.
  *   3. Volume key held: enter UEFI and tell it to force-display the menu.
@@ -765,16 +594,12 @@ static inline stage0_u32 stage0_finalize_decision(
 	return flags;
 }
 
-/*
- * Emit the Stage 0 -> UEFI handoff record at `mailbox_base + 0x40`, carrying
- * `attempts` read from PMIC SDAM2.
- */
+/* Emit the Stage 0 -> UEFI handoff record at `mailbox_base + 0x40`. */
 static inline void stage0_emit_handoff(
 	volatile void *mailbox_base,
 	const struct stage0_in *in,
 	const struct stage0_out *out,
-	stage0_u32 flags,
-	const struct stage0_guard *guard)
+	stage0_u32 flags)
 {
 	volatile void *slot = stage0_handoff_slot(mailbox_base);
 	struct stage0_record h;
@@ -782,11 +607,6 @@ static inline void stage0_emit_handoff(
 	if (!slot)
 		return;
 	stage0_record_zero(&h);
-	if (guard) {
-		h.attempts[STAGE0_ATTEMPT_BOOT_BIN] = (stage0_u32)guard->boot_bin;
-		h.attempts[STAGE0_ID_MACOS] = (stage0_u32)guard->macos;
-		h.attempts[STAGE0_ID_LINUX] = (stage0_u32)guard->linux_os;
-	}
 	h.flags = flags;
 	h.request_target = stage0_id_is_request_target(in->request_target)
 		? (stage0_u32)in->request_target

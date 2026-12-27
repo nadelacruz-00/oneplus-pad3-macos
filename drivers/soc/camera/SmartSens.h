@@ -44,6 +44,7 @@ template<class Ops> class SmartSens {
 public:
     SmartSens(Ops &ops, const BoardSensor &b, Sensor s): io(ops), board(b), sensor(s) {}
     bool vote(Rail r, bool on) { return shared(r) && !on ? true : io.vote(r, on); }
+    // Supplies and clock, reset held; identify() once the bus is up.
     bool powerOn() {
         if (powered || rails || clock || resetOwned) return false;
         if (!vote(sensor == Sensor::rear ? Rail::phyRear : Rail::phyFront, true) || !vote(Rail::phyPll, true)) return false;
@@ -57,6 +58,10 @@ public:
         clock = true;
         if (!io.mclk(board.mclk, board.mclkHz, true)) { powerOff(); return false; }
         io.delay(1500);
+        return true;
+    }
+    bool identify() {
+        if (!clock || powered) return false;
         if (!io.reset(board, true)) { powerOff(); return false; }
         io.delay(12000);
         uint32_t id = 0;

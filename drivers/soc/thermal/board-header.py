@@ -12,7 +12,7 @@ rows = [f'    {{{json.dumps(c["name"])}, {json.dumps(c["label"])}, "", {c["reg"]
         f'{c["decimation"]}, {c["settle_us"]}, Role::{role}}},' for c, role in zip(connectors, ROLES, strict=True)]
 Path(sys.argv[2]).write_text('\n'.join([
     '// SPDX-License-Identifier: BSD-2-Clause-Patent',
-    '// Generated from boards/erhai/board.toml [thermal].',
+    '// Generated from board.toml [thermal].',
     '#pragma once',
     'namespace sm8750thermal::adc {',
     'constexpr ChannelDesc connectors[] = {', *rows, '};', '}', '']))

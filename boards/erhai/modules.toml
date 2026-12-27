@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# What the build takes from this board besides board.toml (tools/board.py). Directories are relative to this file's.
+drivers = "../../drivers/board/erhai"
+firmware = "../../firmware/vendor/erhai"
+pins = "../../pins"
+
+# The driver modules of the kernel collection, in link order. A shared driver of a device the board lacks is left out.
+modules = [
+    "ARMPlatformStandIn", "Sm8750Gpu", "Sm8750Thermal", "NativeUfs", "NativeRamBlock", "NativeGopDisplay", "SoftwareAES",
+    "ErhaiBootMailbox", "Sm8750Video", "Sm8750Dpu", "ErhaiButtons", "ErhaiTouch", "Sm8750Policy",
+    "Sm8750Dwc3", "Sm8750Wifi", "Sm8750WifiEthernet", "Sm8750AirLink", "Sm8750Bluetooth", "ErhaiAdsp", "ErhaiAudio",
+    "ErhaiAudioOutput", "ErhaiPower", "Sm8750UsbHost", "Sm8750Dp", "ErhaiPump", "ErhaiPenCharger", "ErhaiBacklight",
+    "ErhaiKeyboard", "Sm8750Sensors", "Sm8750UsbHostStackA2", "Sm8750XhciHost", "Sm8750Torch", "Sm8750Camera",
+]
+
+# The board's own drivers: the directory of `drivers` whose compile.py builds the modules. `uses` names what it takes from
+# elsewhere in `drivers` or in the repository besides the headers every driver is compiled with, `firmware` the vendor files it reads from
+# /Library/Firmware.
+[group.backlight]
+modules = ["ErhaiBacklight"]
+
+[group.touch]
+modules = ["ErhaiTouch"]
+uses = ["drivers/common/touch"]
+firmware = ["novatek/nt36536-xn242.bin"]
+
+[group.keyboard]
+modules = ["ErhaiKeyboard"]
+uses = ["pins/keyboard.lock.toml", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+
+[group.pump]
+modules = ["ErhaiPump"]
+uses = ["charge/ChargeEnvelope.h", "drivers/common/usbss", "drivers/soc/power/ChargePump.h", "drivers/soc/power/PumpLink.h"]
+
+[group.pen-charger]
+modules = ["ErhaiPenCharger"]
+uses = ["drivers/soc/power/PenLink.h"]

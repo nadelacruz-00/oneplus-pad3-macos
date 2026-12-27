@@ -21,7 +21,7 @@ def write_board_header(board_toml: Path, output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text('\n'.join([
         '// SPDX-License-Identifier: BSD-2-Clause-Patent',
-        '// Generated from boards/erhai/board.toml [stylus.charger].',
+        '// Generated from board.toml [stylus.charger].',
         '#pragma once',
         '#include <stdint.h>',
         '#include "PenChargerSession.h"',
@@ -52,8 +52,8 @@ def main() -> None:
     repo = Path('/project')
     here = Path(__file__).resolve().parent
     work = Path('/build/pen-charger')
-    write_board_header(repo / 'boards/erhai/board.toml', work / 'ErhaiPenChargerBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
+    write_board_header(drivers['BOARD']['TOML'], work / 'ErhaiPenChargerBoard.h')
     drivers['compile_driver']('ErhaiPenCharger', [here / 'ErhaiPenCharger.cpp'],
                               [here, work, repo / 'drivers/soc/power', repo / 'drivers/common/tlmm'],
                               descriptor=here / 'ErhaiPenCharger.json')

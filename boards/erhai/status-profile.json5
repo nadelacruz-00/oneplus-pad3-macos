@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// ErhaiStatus device profile, staged to /Library/Application Support/ErhaiStatus/profile.json5. A driver that renames a
+// property or sysctl named here changes this file in the same commit. The format is described in docs/PROFILE.md of
+// https://github.com/yzddmr6/ErhaiStatus.
+{
+  schema: 1,
+  // The device name is the device tree's /product product-name (boards/erhai/board.toml).
+  device: { symbol: "ipad.landscape" },
+  platform: {
+    github: "yzddmr6/onepluspad-2pro-macos",
+    // The installed release's VERSION and NOTICE.
+    directory: "/Library/Application Support/onepluspad-2pro-macos",
+    // In the repository.
+    upgrade: { en: "docs/INSTALL.en.md#upgrade", "zh-Hans": "docs/INSTALL.md#升级", "zh-Hant": "docs/INSTALL.md#升级" },
+    // The image's LaunchAgent starts the app and upgrades replace it.
+    manages_app: true,
+  },
+  hardware: {
+    cluster_names: { en: ["2P Prime", "6E Perf"], "zh-Hans": ["2P 超大", "6E 性能"], "zh-Hant": ["2P 超大", "6E 效能"] },
+    // Sm8750Thermal publishes each CPU frequency domain's levels in kHz.
+    cluster_freq: { iokit: "Sm8750Thermal", key: "cpu{i}-current-khz", scale: 0.001 },
+    cluster_max_freq: { iokit: "Sm8750Thermal", key: "cpu{i}-max-khz", scale: 0.001 },
+    cluster_limit_freq: { iokit: "Sm8750Thermal", key: "cpu{i}-ceiling-khz", scale: 0.001 },
+    cpu_temp: { iokit: "Sm8750Thermal", key: "hottest-cpu-deci-c", scale: 0.1 },
+    cpu_speed_limit: { iokit: "Sm8750Thermal", key: "cpu-speed-limit" },
+    gpu_name: "Adreno 830",
+    gpu_max_freq: { sysctl: "machdep.sm8750_gpu_max_available_mhz" },
+    gpu_limit_freq: { sysctl: "machdep.sm8750_gpu_max_mhz" },
+    // Non-zero while the GPU runs on its interrupt rather than polled.
+    gpu_irq: { sysctl: "machdep.sm8750_gpu_irq_active" },
+    gpu_temp: { iokit: "Sm8750Thermal", key: "gpu-temp-deci-c", scale: 0.1 },
+    skin_temp: { iokit: "Sm8750Thermal", key: "skin-mC", scale: 0.001 },
+    refresh_rate: { iokit: "Sm8750Dpu", key: "sm8750-dpu-refresh-hz" },
+    brightness: { iokit: "ErhaiBacklight", key: "IODisplayParameters/brightness" },
+    // The Wi-Fi driver is an Ethernet controller to macOS; the USB network is the device-mode NCM function.
+    network_classes: { Sm8750WifiEthernet: "wifi", Sm8750Wifi80211: "wifi", Sm8750UsbNet: "usb" },
+    fast_charge: "VOOC",
+  },
+  controls: [
+    {
+      id: "auto-rotate",
+      kind: "preference-toggle",
+      label: { en: "Auto-Rotate", "zh-Hans": "自动旋转", "zh-Hant": "自動旋轉" },
+      symbol: "rotate.right",
+      // sm8750-rotated reads Locked from its domain again on this notification.
+      domain: "org.erhai.sm8750-rotated",
+      key: "Locked",
+      invert: true,
+      notify: "org.erhai.sm8750-rotated.prefs",
+    },
+    {
+      id: "torch",
+      kind: "iokit-level",
+      label: { en: "Flashlight", "zh-Hans": "手电筒", "zh-Hant": "手電筒" },
+      symbol: "flashlight.on.fill",
+      iokit: "Sm8750Torch",
+      set: "sm8750-torch-set",
+      level: "sm8750-torch-ma",
+      // mA in all, in the driver's 20 mA steps up to the LEDs' rating.
+      levels: [100, 300, 600, 1000],
+    },
+  ],
+  boot_switch: {
+    iokit: "ErhaiBootMailbox",
+    request: "request-next",
+    pending: "pending-next",
+    cancel_value: "none",
+    targets: [
+      { id: "linux", label: "Ubuntu", present: "have-linux", symbol: "arrow.clockwise.circle" },
+      { id: "android", label: "Android", present: "have-android", symbol: "power.circle" },
+      { id: "fastboot", label: "Fastboot", symbol: "wrench.and.screwdriver" },
+      // Requests boot-switch can make; named when pending.
+      { id: "macos", label: "macOS", button: false },
+      { id: "menu", label: { en: "Boot Menu", "zh-Hans": "启动菜单", "zh-Hant": "啟動選單" }, button: false,
+        // The new version is downloaded and installed by the installer the boot menu starts.
+        update: { en: "The tablet restarts into the boot menu. Choose “Install and update” there, then “Check for update”.",
+                  "zh-Hans": "平板会重启到启动菜单。请在菜单里选“安装与更新”，再点“检查新版本”。",
+                  "zh-Hant": "平板會重新啟動到啟動選單。請在選單裡選「安裝與更新」，再點「檢查新版本」。" } },
+    ],
+  },
+  default_prefs: {},
+}

@@ -33,10 +33,9 @@ IOSurface::getImageOriginAndExtents were read from AppleParavirtDisplay's code i
 (program_hardware_gated(bool) and program_hardware_cursor_gated(IOSurface *, int, int), kc27.bin, the k27 tree's scripts/kc-disasm.py),
 the addresses recorded at kSwapLayer1X/Y. The copy race closed: a swap completes once its own job is done (native-gop-display-defer=2;
 1 waits only while a read is in the way, 0 the old behaviour), and a refresh copy in a swap's way stops at its next row; the copy
-thread's request is a job (a snapshot of the layers) in one slot (newest state wins, a refresh never displaces a swap's job). The fence
-rule: a job is drawn only once the GPU retired its swap's fence (before: 50 ms, then copied anyway); native-gop-display-gpu-fence-ms
-(1000) is the hang guard, after which the job is left undrawn and the ticks retry; refresh copies after fence-covered frames only the
-last by default (native-gop-display-refresh=1; 2 the old default), and fence-checked. Flip mode offers a frame to PianoDpu only while
+thread's request is a job (a snapshot of the layers) in one slot (newest state wins, a refresh never displaces a swap's job). A job is
+drawn only once the GPU finished what it reads (Sm8750Gpu answers, drivers/soc/gpu/GpuFrame.h); one that is not is left undrawn and the
+ticks retry; refresh copies after finished frames only the last by default (native-gop-display-refresh=1; 2 the old default). Flip mode offers a frame to PianoDpu only while
 no cursor is on the panel. native-gop-display-cursor=0 leaves layer 1 undrawn as before.
 
 UniXNU-piano (2026-11-12): damage copies and the idle tick (new code, GopCompose.h, host-tested; docs/drivers/native-gop-display.md
@@ -49,3 +48,7 @@ with the panel after each such frame (one that differs turns damage off for the 
 native-gop-display-damage-full seconds. The VBL tick stops while the display is on and nothing moves (native-gop-display-vbl=2, flip
 mode's rule; the family calls swap_begin_gated when a swap becomes ready, swap_queue_finalize_gated); the periodic lines are timed by
 the clock instead of by tick counts.
+
+The display on the USB-C port (fOutput, GopExternal.h): new code. That a second instance of this class on the same nub, matched by a
+personality of its own and counted in DisplayPortCount, is a second display to WindowServer was shown by hvp4cjj6yj
+(https://github.com/yzddmr6/onepluspad-2pro-macos pull request 533).

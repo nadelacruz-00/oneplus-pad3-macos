@@ -15,11 +15,11 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
-#include <mach/vm_param.h>   // max_mem: the pool's default
+#include <mach/vm_param.h>   // max_mem
 #include <string.h>
 #include "Adreno830Board.h"
 #include "Sm8750SocInfo.h"
-#include "erhai/ErhaiGpuInputs.h"
+#include "ErhaiGpuInputs.h"
 #include "VendorFirmware.h"
 #include "Sm8750Gpu.h"
 
@@ -28,8 +28,7 @@ Adreno830Board board;
 unsigned runLevel;
 
 static_assert(SM8750_GPU_IRQ_SMMU_CB_COUNT == 4 && SM8750_GPU_DDR_KBPS_COUNT <= 255 && SM8750_GPU_CNOC_LEVELS_COUNT == 2 &&
-                  SM8750_GPU_GMU_KHZ_COUNT == 2 && SM8750_GPU_GMU_VLVL_COUNT == 2 && SM8750_GPU_BIN_COUNT == Adreno830BinCount &&
-                  SM8750_GPU_WINDOW_LLCC_COUNT == Adreno830LlccWindows,
+                  SM8750_GPU_GMU_KHZ_COUNT == 2 && SM8750_GPU_GMU_VLVL_COUNT == 2 && SM8750_GPU_BIN_COUNT == Adreno830BinCount,
               "generated table sizes match Adreno830Board");
 static_assert(SM8750_GPU_BIN0_COUNT <= Adreno830LevelMax && SM8750_GPU_BIN1_COUNT <= Adreno830LevelMax &&
                   SM8750_GPU_BIN2_COUNT <= Adreno830LevelMax && SM8750_GPU_BIN3_COUNT <= Adreno830LevelMax &&
@@ -43,6 +42,12 @@ const Adreno830Level *const binLevels[Adreno830BinCount] = {bin0, bin1, bin2, bi
 const uint8_t binCounts[Adreno830BinCount] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, SM8750_GPU_BIN2_COUNT,
                                               SM8750_GPU_BIN3_COUNT, SM8750_GPU_BIN4_COUNT, SM8750_GPU_BIN5_COUNT};
 const uint32_t socIds[] = SM8750_GPU_SOC_IDS;
+
+uint32_t argument(const char *name, uint32_t fallback)
+{
+  uint32_t value;
+  return PE_parse_boot_argn(name, &value, sizeof value) ? value : fallback;
+}
 
 void fillBoard(Adreno830Board *b)
 {
@@ -66,8 +71,6 @@ void fillBoard(Adreno830Board *b)
   b->aoss_msgram = SM8750_GPU_WINDOW_AOSS_MSGRAM;
   b->ipcc = SM8750_GPU_WINDOW_IPCC;
   b->tsens_tm = SM8750_GPU_WINDOW_TSENS_TM;
-  const Adreno830Window llcc[] = SM8750_GPU_WINDOW_LLCC;
-  for (unsigned i = 0; i < Adreno830LlccWindows; ++i) b->llcc[i] = llcc[i];
   b->chip_id = SM8750_GPU_CHIP_ID;
   b->soc_id = SM8750_GPU_SOC_ID;   // replaced by the SMEM value when that is one of the DT's SoCs (startBoard)
   b->irq_gpu = SM8750_GPU_IRQ_GPU;
@@ -89,7 +92,9 @@ void fillBoard(Adreno830Board *b)
   b->cb_gpu = 0;
   b->cb_gmu = 2;
   b->smmu_actlr = SM8750_GPU_SMMU_ACTLR_DT;
-  b->pool_mib = sm8750_a830_pool_default(max_mem);   // the 13T's 512 MiB was 95 % used by the login screen alone (Sm8750Gpu.h)
+  b->memory_mib = argument("sm8750-gpu-mem-cap-mib", 0);
+  if (!b->memory_mib) b->memory_mib = sm8750_a830_memory_default(max_mem);
+  b->render_reserve_mib = argument("sm8750-gpu-mem-ws-reserve-mib", 0);
   b->qfprom_speedbin_offset = SM8750_GPU_QFPROM_SPEEDBIN_OFFSET;
   b->speedbin_bits = SM8750_GPU_SPEEDBIN_BITS;
   const uint32_t speed[] = SM8750_GPU_BIN_SPEED, skuCount[] = SM8750_GPU_BIN_SKU_COUNT, sku[][Adreno830BinSkus] = SM8750_GPU_BIN_SKU,
@@ -192,11 +197,9 @@ extern "C" IOReturn sm8750_a830_board_start(unsigned level)
   sm8750_a830_note("board: SMEM socinfo id %u, board soc_id %u (boot DT %u, DT SoCs " SM8750_GPU_SOC_IDS_TEXT ")", smemId, board.soc_id,
                   SM8750_GPU_SOC_ID);
   Adreno830ParseKnobs(&board, bootArgument, nullptr);
-  sm8750_a830_note("board: BO pool %u MiB (%s; RAM %llu MiB)", board.pool_mib,
-                  (board.flags & Adreno830BoardFlagPool) ? "sm8750-gpu-pool" : "a quarter of the RAM, 512..2048", (unsigned long long)(max_mem >> 20));
-  sm8750_a830_note("board: knobs stop=%d status=%u trace=%u irq=%u dcvs=%u va=%u kopt=%#x actlr=%#x pool=%u MiB", int(board.knobs.stop),
-                  board.knobs.status, board.knobs.trace, board.knobs.irq, board.knobs.dcvs, board.knobs.va, board.knobs.kopt,
-                  board.knobs.actlr, board.pool_mib);
+  sm8750_a830_note("board: knobs stop=%d status=%u trace=%u irq=%u dcvs=%u actlr=%#x, GPU memory %u MiB of %llu, %u MiB kept for the render server",
+                  int(board.knobs.stop), board.knobs.status, board.knobs.trace, board.knobs.irq, board.knobs.dcvs, board.knobs.actlr,
+                  board.memory_mib, (unsigned long long)(max_mem >> 20), board.render_reserve_mib);
   sm8750_a830_note("board: adreno830_start (S0%s; the trace's lines follow as \"t ...\", printed by the logger thread)",
                   level < 2 ? " only" : board.knobs.stop == Adreno830StopNever ? "..S10" : "..S<sm8750-gpu-stop>");
   const IOReturn result = adreno830_start(&board);

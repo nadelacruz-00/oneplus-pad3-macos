@@ -28,12 +28,14 @@ struct Facts {
         int32_t ibusUA = 0;          // USB property 3, USB_CURR_NOW
         uint32_t realType = 0, cid = 0; // USB property 11; OPLUS USB property 21, plug detection
         bool maxKnown = false, ppsMaxKnown = false;
+        uint32_t offerUA = 0;        // the source's USB-C current above the USB default: 1.5 A or 3 A
         uint32_t maxUA = 0;          // USB property 4, USB_CURR_MAX: the PMIC's maximum for the detected source
         uint32_t ppsMaxMa = 0;       // USB property 36, USB_GET_PPS_MAX_CURR: the source's PPS grant, mA
     } usb;
     struct {
         bool known = false;          // UCSI connector status is fresh
         bool connected = false, sink = false, pd = false;
+        bool peripheral = false;     // the partner's data role: a device, a hub or a dock
         unsigned pdos = 0;
         uint32_t pdo[7] = {};
     } port;
@@ -41,6 +43,7 @@ struct Facts {
     bool stop = false;               // the driver is stopping
     bool inputSuspend = false;       // runtime test hold: keep buck input suspended
     PumpStatus pump;                 // the charge pump session's last report
+    struct { uint32_t seen = 0, mv = 0, ma = 0; } pumpInput; // reported less often than status
 };
 
 struct Source {
@@ -79,23 +82,25 @@ inline Source classify(const Facts &f, uint32_t fixedMv) {
     // charger and a data port. Unknown and Type-C current (0, 5) take
     // the USB data role in Linux and are only guesses.
     const uint32_t type = f.usb.adapterType, real = f.usb.realKnown ? f.usb.realType : 0;
-    s.hvdcp = s.online && ((type >= 0x80 && type <= 0x82) || (real >= 0x80 && real <= 0x82));
-    s.dcp = s.online && type == 2 && !s.hvdcp;
+    // D+/D- of a dock that charges the tablet carry its USB devices.
+    const bool charger = s.online && !(f.port.known && f.port.peripheral);
+    s.hvdcp = charger && ((type >= 0x80 && type <= 0x82) || (real >= 0x80 && real <= 0x82));
+    s.dcp = charger && type == 2 && !s.hvdcp;
     s.dedicated = s.hvdcp || s.dcp;
     // A PD source whose list could not be read (the firmware list publishes
     // as empty) is not known: an empty list is no evidence about 9 V.
     s.portKnown = f.port.known && !(s.pd && !f.port.pdos);
     if (!s.portKnown) s.pd = false;
-    s.brickId = s.online && !s.pd && type == 9;
+    s.brickId = charger && !s.pd && type == 9;
     if (!s.portKnown) return s;
     if (s.pd) s.dedicated = false;
-    s.guess = s.online && !s.pd && (type == 0 || type == 5);
+    s.guess = charger && !s.pd && (type == 0 || type == 5);
     // The mandatory first object must be vSafe5V. Never infer a fixed
     // voltage from a programmable range.
     if (!s.pd || !f.port.pdos || f.port.pdos > 7 || !fixedPdo(f.port.pdo[0], 5000)) return s;
     s.listed = true;
     // A PD charger whose first object does not claim USB communication.
-    s.dedicated = s.online && !(f.port.pdo[0] & (1u << 26));
+    s.dedicated = charger && !(f.port.pdo[0] & (1u << 26));
     for (unsigned i = 0; i < f.port.pdos; ++i)
         if (fixedPdo(f.port.pdo[i], fixedMv)) { s.fixedUA = (f.port.pdo[i] & 1023u) * 10000u; break; }
     // PPS APDO: bits 31:28 = 1100b; maximum and minimum voltage in 100 mV

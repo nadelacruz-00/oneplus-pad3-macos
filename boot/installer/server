@@ -4,8 +4,8 @@
 # failures stop that transaction, and never trigger a write retry.
 export PATH=/bin LC_ALL=C
 # The session deadline in init counts from the last of these marks: the uptime when a command starts and
-# when it ends.
-mark() { { read -r up _ </proc/uptime && echo "${up%.*}" >/run/installer-active; } 2>/dev/null; }
+# when it ends. installer-host records that a host drives this session.
+mark() { { read -r up _ </proc/uptime && echo "${up%.*}" >/run/installer-active && : >/run/installer-host; } 2>/dev/null; }
 while IFS=' ' read -r token command; do
     case "$token" in
         I[0-9]*)

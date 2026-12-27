@@ -5,12 +5,12 @@
 // SM8750 wait-queue protocol, verified there for the GPU's PAS), and a console line at every stage.
 //
 // sm8750-power=1 runs only sm8750_adsp_survey: it reads what the boot stages left (the SMEM partition and items, the DSP's SMP2P state,
-// the AOSS mailbox, the RSC id) and writes nothing. sm8750-power=2 runs sm8750_adsp_start: the DSP's images from modem_<slot>, then the
+// the AOSS mailbox, the RSC id) and writes nothing. sm8750-power=2 runs sm8750_adsp_start: the DSP's images from modem_a, then the
 // bring-up order of sheng: our SMP2P item, the doorbells, the AOSS load_state "adsp", the lcx/lmx proxy votes, the DTB image (PAS 36)
 // and the DSP image (PAS 1), "ready" on SMP2P, then GLINK and the IPC router.
 //
 // Devicetree facts (piano's live DT, out/inputs/sm8750-boot.dtb): remoteproc@6800000 (qcom,sm8750-adsp-pas), firmware
-// qcom/sm8750/piano/adsp.mdt and adsp_dtb.mdt (from modem_<slot> image/, split into .bNN), carveouts adspslpi 0xb8200000 + 0x5780000 and
+// qcom/sm8750/piano/adsp.mdt and adsp_dtb.mdt (from modem_a image/, split into .bNN), carveouts adspslpi 0xb8200000 + 0x5780000 and
 // q6-adsp-dtb 0x9ed80000 + 0x80000 (both outside XNU's RAM window at 0x8c0000000); proxy power domains lcx and lmx and the AOSS
 // load_state "adsp"; SMEM 0x81d00000 + 0x200000 with TCSR mutex 3 (hwlock@1f40000, stride 0x1000); smp2p-adsp items 443 (in) and 429
 // (out), remote pid 2, entries "master-kernel" (bit 0 stop) and "slave-kernel" (fatal 0, ready 1, handover 2, stop ack 3); IPCC
@@ -48,6 +48,7 @@
 #include "AdspTrace.h"
 #define SM8750_SCM_LOCK_KERNEL 1
 #include <Sm8750ScmLock.h>
+#include <Sm8750RpmhVote.h>
 extern "C" {
 boolean_t pmap_valid_address(uint64_t addr);
 void erhai_adsp_charger_transport_lost(void);
@@ -56,8 +57,6 @@ void erhai_adsp_publish_irq(bool attached, uint32_t spi);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
 IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
-struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 void sm8750_rpmh_adsp_handover(void);
 uint32_t sm8750_soccp_dstate(void);
 kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
@@ -70,7 +69,7 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
 #include "Sm8750Scm.h"
 #include "Sm8750Adsp.h"
 #include "AdspHealth.h"
-#include "ErhaiAudioBoard.h"
+#include "ErhaiAdspBoard.h"
 }
 
 namespace {
@@ -89,7 +88,7 @@ constexpr uint64_t kIpcc = ERHAI_ADSP_IPCC, kAoss = ERHAI_ADSP_AOSS, kRscDrv = E
 constexpr uint64_t kCmdDb = ERHAI_ADSP_CMD_DB, kCmdDbSize = ERHAI_ADSP_CMD_DB_SIZE;
 constexpr uint64_t kAdspBase = ERHAI_ADSP_IMAGE_BASE, kAdspSize = ERHAI_ADSP_IMAGE_SIZE;
 constexpr uint64_t kDtbBase = ERHAI_ADSP_DTB_BASE, kDtbSize = ERHAI_ADSP_DTB_SIZE;
-constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
+constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423, kItemGaugeAuth = 418;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvSend = 16;
@@ -1084,7 +1083,7 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
     for (unsigned i = 0;; ++i) {
         const int rc = openPair(dtb, adsp, source, path, size);
         if (!rc) return 0;
-        if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;  // found but unusable, or never readable (ENODEV: no NativeUfs root)
+        if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;  // found but unusable
         if (i == sizeof pauses / sizeof pauses[0]) return rc;
         if (!i) say("firmware not readable yet (%s: %d); trying again for about two minutes", path, rc);
         IOSleep(pauses[i] * 1000);
@@ -1105,7 +1104,7 @@ bool start() {
     const bool chosen = PE_parse_boot_argn("sm8750-power-fw", dir, sizeof dir) && dir[0];
     char path[112];
     Image &dtb = gDtbImage, &adsp = gAdspImage;
-    if (!begin(Sm8750AdspFirmware, chosen ? dir : "modem of the active slot, then the other: image/ through NativeUfs, read only")) return false;
+    if (!begin(Sm8750AdspFirmware, chosen ? dir : "modem_a (else modem_b) image/ through NativeUfs, read only")) return false;
     int rc = openFirmware(dtb, adsp, path, sizeof path, chosen ? dir : nullptr);
     if (rc) {note("fw: ", path); fail(Sm8750AdspFirmware, rc); return false;}
     gAdspKib = (uint32_t)(adsp.size >> 10);
@@ -1430,6 +1429,20 @@ extern "C" int sm8750_adsp_survey(Sm8750AdspSurvey *out) {
     if (!gStage) gStage = Sm8750AdspMapped;
     survey(out);
     return 0;
+}
+
+extern "C" int32_t sm8750_smem_gauge_auth_info(void *out, uint32_t capacity) {
+    QcomSmemPartition global;
+    uint32_t at = 0, size = 0;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
+        qcom_smem_find(&gSmem, &global, kItemGaugeAuth, &at, &size))
+        return -1;
+    auto *bytes = static_cast<uint8_t *>(out);
+    for (uint32_t n = 0; n < capacity && n < size; n += 4) {
+        const uint32_t word = qcom_smem_read32(&gSmem, at + n);
+        for (uint32_t k = 0; k < 4 && n + k < capacity && n + k < size; ++k) bytes[n + k] = uint8_t(word >> (8 * k));
+    }
+    return int32_t(size);
 }
 
 extern "C" Sm8750AdspChannel *sm8750_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count, int initiator,

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The host session's boundary (PortRole.h PortSession, ControllerLoan.h): ErhaiPower's contract commits the UCSI statuses and
-// publishes the observation and the presence word as its worker does after each pass; the port manager's decisions for each pass
-// are Sm8750UsbHost.cpp portManager's. A status in flight leaves the session; a detach UCSI confirmed ends it; the next plug enters
-// host mode again.
+// Who has the controller (PortRole.h PortSession): ErhaiPower's contract commits the UCSI statuses and publishes the observation and
+// the presence word as its worker does after each pass. A status in flight leaves the session; a detach UCSI confirmed ends it; the
+// next plug enters host mode again. Then every short run of events, against the rules themselves.
 #include <cstdio>
+#include <initializer_list>
 #include "ChargeContract.h"
 #include "UsbcObservation.h"
 #include "PortRole.h"
-#include "ControllerLoan.h"
+#include "Sm8750UsbcContract.h"
 
 namespace {
 
@@ -69,57 +69,46 @@ struct Power {
   void connectorChange() { frame(SM8750_CONTRACT_READ, 1u << 1, 0, true); }  // the notification read: connector 1 changed
 };
 
-// Sm8750UsbHost's port manager, one pass's decisions in portManager's order; the loan's hardware steps succeed.
+// The port's thread, one pass; the hardware's part succeeds unless told otherwise.
+using Step = PortSession::Step;
 struct Manager {
-  PortWitnesses w;
-  PortView v;
   PortSession session;
-  RoleSwitch rs;
-  ControllerLoan loan;
-  LoanEnd ended = LoanEnd::none;
-  bool fresh = false;
-  Manager()
+  bool fresh = false, startOk = true, returnOk = true;
+  Step pass(const Sm8750UsbcObservation &o, const uint32_t *presence, uint64_t now)
   {
-    rs.enabled = true;
-    rs.debounceMs = 1000;
+    const sm8750ucsi::ConnectorStatus status = sm8750ucsi::decodeStatus(o.status, o.status_bytes);
+    fresh = sm8750_usbc_observation_fresh(&o, now);
+    const Step step = session.step(fresh ? &status : nullptr, presence, now);
+    if (step != Step::none) session.done(step, step == Step::start ? startOk : returnOk);
+    return step;
   }
-  SwitchAction pass(const Sm8750UsbcObservation &o, const uint32_t *presence, uint64_t now)
-  {
-    fresh = observePort(w, o, now);
-    v = portView(w);
-    const bool detached = session.follow(fresh, v, presence);
-    if (detached) rs.detached(now);
-    const bool connected = session.connected && !detached;
-    SwitchAction a = rs.step(session.host ? Role::host : Role::device, connected, now);
-    ended = LoanEnd::none;
-    if (loan.phase == LoanPhase::host) {
-      ended = loan.end(now, connected, session.host, true);
-      if (ended != LoanEnd::none) a = SwitchAction::toDevice;
-    }
-    if (a == SwitchAction::toHost) {
-      if (loan.begin(now, 0, false)) {
-        loan.started();
-        rs.done(a, true);
-      }
-    } else if (a == SwitchAction::toDevice && loan.returning()) {
-      loan.returned(true, true, true);
-      rs.done(a, true);
-      if (loanEndBars(ended)) rs.failedThisConnection = true;
-    }
-    if (!connected) loan.disconnected();
-    return a;
-  }
-  SwitchAction pass(const Power &p) { return pass(p.observation(), &p.word, p.now); }
-  bool hosting() const { return loan.phase == LoanPhase::host && rs.current == Role::host; }
-  bool clean() const { return ended == LoanEnd::none && !rs.failedThisConnection; }
+  Step pass(const Power &p) { return pass(p.observation(), &p.word, p.now); }
+  bool hosting() const { return session.hosting && !session.barred; }
 };
 
 // A UFP plugged in: host mode after the debounce.
 void enter(Power &p, Manager &m, const char *what)
 {
   m.pass(p);
-  p.now += m.rs.debounceMs;
-  check(m.pass(p) == SwitchAction::toHost && m.hosting(), what);
+  p.now += PortSession::kDebounceMs;
+  check(m.pass(p) == Step::start && m.hosting(), what);
+}
+
+void testPartner()
+{
+  using namespace sm8750ucsi;
+  for (unsigned type = 0; type < 8; ++type)
+    for (const bool connected : {false, true})
+      for (const bool provider : {false, true}) {
+        const uint32_t flags = type << 29 | uint32_t(connected) << 19 | uint32_t(provider) << 20 | 1u << 21 | 3u << 16;
+        const uint8_t bytes[9] = {uint8_t(flags), uint8_t(flags >> 8), uint8_t(flags >> 16), uint8_t(flags >> 24)};
+        const ConnectorStatus s = decodeStatus(bytes, sizeof bytes);
+        check(s.partnerType == type && s.connected == connected && s.provider == provider && s.partnerFlags == kPartnerFlagUsb &&
+                  s.powerMode == kModePd,
+              "the status decoded");
+        check(s.peripheral() == (connected && (type == kPartnerUfp || type == kPartnerCableUfp)),
+              "a peripheral by the partner's type alone, whichever way VBUS flows");
+      }
 }
 
 void testStatusInFlight()
@@ -130,30 +119,29 @@ void testStatusInFlight()
   m.pass(p);
   p.status(kUfp);
   enter(p, m, "a UFP: host mode");
+  check(!m.session.deadline(), "hosting: nothing to wait for");
 
   p.now += 100;
   p.notify();
-  check(m.pass(p) == SwitchAction::none && !m.fresh, "a notification pending: the snapshot is not fresh ...");
-  check(m.hosting() && m.clean(), "... and the session goes on, nothing held against the connection");
+  check(m.pass(p) == Step::none && !m.fresh && m.hosting(), "a notification pending, the snapshot not fresh: the session goes on");
   p.now += 100;
   p.commandComplete();
-  check(m.pass(p) == SwitchAction::none && m.fresh && m.hosting() && m.clean(), "the notification a command's completion: the session goes on");
+  check(m.pass(p) == Step::none && m.fresh && m.hosting(), "the notification a command's completion: the session goes on");
 
   p.now += 5000;
   p.notify();
   m.pass(p);
   p.status(kUfp);
-  check(m.pass(p) == SwitchAction::none && m.hosting() && m.clean(), "the 5 s refresh's notification and status: the session goes on");
+  check(m.pass(p) == Step::none && m.hosting(), "the 5 s refresh's notification and status: the session goes on");
 
   p.now += SM8750_CONTRACT_FRESH_MS + 1;
-  check(m.pass(p) == SwitchAction::none && !m.fresh && m.hosting() && m.clean(), "a snapshot past its age: the session goes on");
+  check(m.pass(p) == Step::none && !m.fresh && m.hosting(), "a snapshot past its age: the session goes on");
 
   p.link(false);
-  check(m.pass(p) == SwitchAction::none && m.hosting() && m.clean(), "UCSI lost: the session goes on");
+  check(m.pass(p) == Step::none && m.hosting(), "UCSI lost: the session goes on");
   p.link(true);
   p.status(kUfp);
-  check(m.pass(p) == SwitchAction::none && m.hosting() && m.clean() && UsbcPresence::detaches(p.word) == 0,
-        "UCSI back with the UFP: no detach, the session goes on");
+  check(m.pass(p) == Step::none && m.hosting() && UsbcPresence::detaches(p.word) == 0, "UCSI back with the UFP: no detach, the session goes on");
 }
 
 void testDetach()
@@ -166,12 +154,11 @@ void testDetach()
 
   p.notify();
   p.connectorChange();
-  check(m.pass(p) == SwitchAction::none && m.hosting() && m.clean(), "a connector change, its status not read yet: the session goes on");
+  check(m.pass(p) == Step::none && m.hosting(), "a connector change, its status not read yet: the session goes on");
   p.status(0);
   check(UsbcPresence::detaches(p.word) == 1, "the port read empty: one detach");
-  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::unplug, "the detach ends the session (unplug)");
-  check(m.loan.phase == LoanPhase::device && !m.loan.latched && !m.rs.failedThisConnection,
-        "the controller back to device mode, nothing held against the next connection");
+  check(m.pass(p) == Step::stop && m.session.ended && !m.session.hosting && !m.session.barred && !m.session.deadline(),
+        "the detach ends the session, nothing held against the next connection");
 
   p.now += 3000;
   p.status(kUfp);
@@ -179,18 +166,16 @@ void testDetach()
 
   p.status(0);
   p.status(kUfp);
-  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::unplug,
-        "unplugged and plugged in again within one status read: the detach ends the session");
-  check(m.pass(p) == SwitchAction::none && m.rs.deadline() == p.now + m.rs.debounceMs, "the new connection waits its own debounce");
-  p.now += m.rs.debounceMs;
-  check(m.pass(p) == SwitchAction::toHost && m.hosting(), "the new connection: host mode again");
+  check(m.pass(p) == Step::stop && m.session.ended, "unplugged and plugged in again within one status read: the detach ends the session");
+  check(m.pass(p) == Step::none && m.session.deadline() == p.now + PortSession::kDebounceMs, "the new connection waits its own debounce");
+  p.now += PortSession::kDebounceMs;
+  check(m.pass(p) == Step::start && m.hosting(), "the new connection: host mode again");
 
   p.link(false);
   m.pass(p);
   p.link(true);
   p.status(0);
-  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::unplug,
-        "unplugged while UCSI was away: the detach counted on its return ends the session");
+  check(m.pass(p) == Step::stop && m.session.ended, "unplugged while UCSI was away: the detach counted on its return ends the session");
 }
 
 void testRole()
@@ -200,31 +185,117 @@ void testRole()
   p.link(true);
   p.status(kUfp);
   enter(p, m, "a UFP: host mode");
+
   p.status(kDfp);
-  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::role && m.rs.failedThisConnection,
-        "the partner a DFP by a committed status: device mode, the connection done with host mode");
+  check(m.pass(p) == Step::stop && !m.session.ended && !m.session.barred && !m.session.deadline(), "the partner a DFP by a committed status: device mode");
   p.status(kUfp);
-  m.pass(p);
-  p.now += m.rs.debounceMs;
-  check(m.pass(p) == SwitchAction::none && m.rs.current == Role::device, "the same connection a UFP again: device mode stays");
+  enter(p, m, "swapped back on the same connection: host mode after the debounce");
+
+  // A dock: a DFP first, then a UFP, flapping: the debounce runs from the last swap.
   p.status(0);
   m.pass(p);
-  p.status(kUfp);
-  enter(p, m, "after the detach, the next plug: host mode");
+  for (const uint32_t partner : {kUfp, kDfp, kUfp}) {
+    p.status(partner);
+    check(m.pass(p) == Step::none, "the role still settling");
+    p.now += PortSession::kDebounceMs - 1;
+  }
+  check(m.pass(p) == Step::none && m.session.deadline() == p.now + 1, "not before the debounce's end");
+  m.session.later(p.now + 2000);
+  check(m.pass(p) == Step::none && m.session.deadline() == p.now + 2000, "the device side not ready: asked again then");
+  p.now += 2000;
+  check(m.pass(p) == Step::start && m.hosting(), "and started");
 
-  check(loanEndBars(LoanEnd::timeout) && loanEndBars(LoanEnd::role) && !loanEndBars(LoanEnd::unplug),
-        "an expired budget or a role bars the connection, an unplug does not");
+  // What failed is not tried again on the same connection, and leaves no deadline behind.
+  for (const bool start : {true, false}) {
+    p.status(0);
+    m.pass(p);
+    m.startOk = !start;
+    m.returnOk = start;
+    p.status(kUfp);
+    m.pass(p);
+    p.now += PortSession::kDebounceMs;
+    check(m.pass(p) == Step::start, "a start");
+    if (!start) {
+      p.status(kDfp);
+      check(m.pass(p) == Step::stop, "a return that fails");
+      p.status(kUfp);
+    }
+    m.startOk = m.returnOk = true;
+    for (int i = 0; i < 3; ++i, p.now += PortSession::kDebounceMs)
+      check(m.pass(p) == Step::none && !m.session.hosting && !m.session.deadline(), "barred on this connection");
+    p.status(0);
+    m.pass(p);
+    p.status(kUfp);
+    enter(p, m, "the next plug: host mode");
+  }
 }
 
 void testNoUcsi()
 {
-  for (int published = 0; published < 2; ++published) {
+  for (const bool published : {false, true}) {
     Power p;
     Manager m;
     for (int i = 0; i < 3; ++i, p.now += 2000)
-      check(m.pass(Sm8750UsbcObservation{}, published ? &p.word : nullptr, p.now) == SwitchAction::none && m.loan.phase == LoanPhase::idle &&
-                m.rs.current == Role::device && !m.rs.deadline(),
-            published ? "UCSI never up, the word unknown: device mode, no loan" : "no presence word: device mode, no loan");
+      check(m.pass(Sm8750UsbcObservation{}, published ? &p.word : nullptr, p.now) == Step::none && !m.session.hosting && !m.session.deadline(),
+            "UCSI never up: device mode");
+  }
+}
+
+// Every run of seven events: the controller is a host only for a peripheral of this very connection, a second after it came; it is
+// given back in the first pass that knows better; a failure is not repeated on the same connection; a deadline is never past.
+void testEveryRun()
+{
+  enum { kPeripheral, kComputer, kEmpty, kUnplugReplug, kAway, kSecond, kFails, kEvents };
+  constexpr unsigned kLength = 7;
+  unsigned runs = 1;
+  for (unsigned i = 0; i < kLength; ++i) runs *= kEvents;
+  for (unsigned run = 0; run < runs; ++run) {
+    Manager m;
+    uint32_t word = 0;
+    uint64_t now = 1000, since = 0;   // since: when the peripheral of this connection was first seen
+    bool failed = false;              // on this connection
+    unsigned code = run;
+    for (unsigned i = 0; i < kLength; ++i, code /= kEvents) {
+      const unsigned event = code % kEvents;
+      Sm8750UsbcObservation o{};
+      o.version = SM8750_USBC_OBSERVATION_VERSION;
+      o.owned = o.ready = o.valid = o.connector = 1;
+      o.status_bytes = 9;
+      o.updated_ms = now;
+      o.expires_ms = now + 1;
+      const uint32_t flags = event == kPeripheral || event == kUnplugReplug ? kUfp : event == kComputer ? kDfp : 0;
+      for (unsigned b = 0; b < 4; ++b) o.status[b] = uint8_t(flags >> 8 * b);
+      const bool known = event <= kUnplugReplug;
+      if (!known) o.valid = 0;
+      bool ends = false;
+      if (known) {
+        const uint32_t was = UsbcPresence::detaches(word);
+        if (event == kUnplugReplug) word = UsbcPresence::next(word, true, false);
+        word = UsbcPresence::next(word, true, event != kEmpty);
+        ends = event == kEmpty || (i && UsbcPresence::detaches(word) != was);
+        if (ends) failed = false;
+        if (flags != kUfp) since = 0;
+        else if (!since || ends) since = now;
+      } else if (event == kAway) {
+        word = UsbcPresence::next(word, false, false);
+      } else if (event == kSecond) {
+        now += PortSession::kDebounceMs;
+      } else {
+        m.startOk = m.returnOk = !m.startOk;
+      }
+      const bool was = m.session.hosting, ok = m.startOk;
+      const Step step = m.pass(o, &word, now);
+      const bool may = since && now - since >= PortSession::kDebounceMs && !failed;
+      const Step right = was ? (since && !ends ? Step::none : Step::stop) : may ? Step::start : Step::none;
+      if (step != right) {
+        std::fprintf(stderr, "FAIL: run %u, event %u\n", run, i);
+        ++gFailures;
+        return;
+      }
+      if (step != Step::none && !ok && !ends) failed = true;
+      check(!m.session.deadline() || m.session.deadline() > now, "a deadline past");
+      check(m.session.hosting == (was ? step == Step::none : step == Step::start && ok), "who has the controller");
+    }
   }
 }
 
@@ -232,10 +303,12 @@ void testNoUcsi()
 
 int main()
 {
+  testPartner();
   testStatusInFlight();
   testDetach();
   testRole();
   testNoUcsi();
+  testEveryRun();
   if (gFailures) return 1;
   std::printf("usb-host-session: ok\n");
   return 0;

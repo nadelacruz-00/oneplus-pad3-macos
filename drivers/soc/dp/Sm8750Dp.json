@@ -1,5 +1,5 @@
 {
-  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2022 Qualcomm Innovation Center, Inc.; Copyright © 2023 Linaro Ltd.; Copyright © 2017 The Linux Foundation",
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 hvp4cjj6yj; Copyright © 2012-2020 The Linux Foundation; Copyright © 2022 Qualcomm Innovation Center, Inc.; Copyright © 2023 Linaro Ltd.; Copyright © 2017 The Linux Foundation",
   "name": "Sm8750Dp",
   "bundle": "org.erhai.driver.Sm8750Dp",
   "version": "1.0.0",
@@ -13,7 +13,8 @@
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
-    "org.erhai.driver.ErhaiPower": "1.0.0"
+    "org.erhai.driver.Sm8750Gpu": "1.0.0",
+    "org.erhai.driver.Sm8750UsbHost": "1.0.0"
   },
   "personalities": {
     "Sm8750Dp": {

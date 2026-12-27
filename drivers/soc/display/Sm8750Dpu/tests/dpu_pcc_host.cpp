@@ -323,6 +323,105 @@ static void testNightShift()
   CHECK(!updateNightShift(io, incomplete, wanted, last, true).attempted);
 }
 
+static void testNightShiftQuadLm()
+{
+  const uint64_t warm[9] = {s3132(1), s3132(0.125), 0, s3132(-0.25), s3132(0.75), 0, 0, 0, s3132(0.5)};
+  const uint64_t unity[9] = {s3132(1), 0, 0, 0, s3132(1), 0, 0, 0, s3132(1)};
+  const uint64_t blank[9] = {};
+
+  // 4-LM quad-pipe panel path (LM0+LM1+LM2+LM3 -> DSPP0..DSPP3, mask 0xf).
+  model::Dpu io;
+  io.regs[ctlReg(0, kCtlLayerActive)] = 0xf;
+  const LivePath path = readPath(io);
+  CHECK(path.ok && path.lms == 0xf && path.dspps == 0xf);
+
+  // Distinct bypassed residues across all four DSPPs must survive capture and neutral restore.
+  for (unsigned d = 0; d < kDsppCount; ++d)
+    io.pccActive[d][4] = io.pccShadow[d][4] = 0x1111u * (d + 1);
+
+  // Non-zero constant offset in a bypassed high DSPP (DSPP3) must refuse capture without mutating an existing baseline.
+  io.pccActive[3][2] = io.pccShadow[3][2] = 0x42;
+  PanelPcc base;
+  base.dspps = 0x3;
+  base.dspp[0].enabled = true;
+  base.dspp[0].words.w[0][0] = 0x7777;
+  const PanelPcc sentinel = base;
+  CHECK(!capturePanelPcc(io, path, base) && same(base, sentinel));
+  io.pccActive[3][2] = io.pccShadow[3][2] = 0;
+
+  // An active LM without a DSPP (LM4..LM7, e.g. 0x1f -> dspps 0xf != lms 0x1f) must be refused without mutating base.
+  {
+    model::Dpu partial = io;
+    partial.regs[ctlReg(0, kCtlLayerActive)] = 0x1f;
+    const LivePath partialPath = readPath(partial);
+    CHECK(partialPath.ok && partialPath.lms == 0x1f && partialPath.dspps == 0xf);
+    CHECK(!capturePanelPcc(partial, partialPath, base) && same(base, sentinel));
+  }
+
+  CHECK(capturePanelPcc(io, path, base));
+  PanelPcc last = base;
+
+  NightShift state;
+  CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
+  CHECK(state.setMatrix(warm) == NightShift::Input::accepted && !state.neutral());
+  PanelPcc wanted = nightShiftPrograms(base, state);
+  const NightShiftApply first = updateNightShift(io, path, wanted, last, false);
+  CHECK(first.attempted && first.result.ok && first.result.dspps == 0xf && io.refused.empty());
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    CHECK(io.storesTo(ctlReg(0, kCtlDspp0Flush + 4 * d)) == 1);
+    const uint32_t *pcc = io.pccActive[d];
+    CHECK(pcc[0] == 1 && pcc[4] == 0x8000 && pcc[7] == 0x1000);
+    CHECK(pcc[5] == 0x3e000 && pcc[8] == 0x6000 && pcc[12] == 0x4000);
+  }
+
+  // Deduplication must detect changes that affect only high DSPPs (DSPP2/DSPP3).
+  PanelPcc highOnly = wanted;
+  highOnly.dspp[3].words.w[2][2] = 0x3000;
+  CHECK(!same(highOnly, last));
+  const NightShiftApply highUpdate = updateNightShift(io, path, highOnly, last, false);
+  CHECK(highUpdate.attempted && highUpdate.result.ok && io.pccActive[3][12] == 0x3000);
+
+  // Topology mismatch between two individually valid paths (0xf -> 0x3 via real readPath) writes nothing.
+  {
+    model::Dpu dual = io;
+    dual.regs[ctlReg(0, kCtlLayerActive)] = 0x3;
+    const LivePath dualPath = readPath(dual);
+    CHECK(dualPath.ok && dualPath.lms == 0x3 && dualPath.dspps == 0x3);
+    const size_t storesBefore = dual.stores.size();
+    CHECK(!updateNightShift(dual, dualPath, wanted, last, true).attempted);
+    CHECK(dual.stores.size() == storesBefore);
+  }
+
+  // Dropped store on DSPP3 must fail readback and restore all four DSPPs to the previous programmed state.
+  PanelPcc next = highOnly;
+  for (unsigned d = 0; d < kDsppCount; ++d) next.dspp[d].words.w[2][2] = 0x5000;
+  io.dropStore = pccReg(3, 0x30);
+  io.dropValue = 0x5000;
+  io.dropCount = 1;
+  const NightShiftApply fail = updateNightShift(io, path, next, last, false);
+  CHECK(fail.attempted && !fail.result.ok && fail.restored && same(last, highOnly));
+  CHECK(io.pccActive[0][12] == 0x4000 && io.pccActive[1][12] == 0x4000 && io.pccActive[2][12] == 0x4000 &&
+        io.pccActive[3][12] == 0x3000);
+
+  // Brightness correction, blanking, wake/mode replay across all four DSPPs, and neutral restore.
+  state.setCorrection(kOne / 2);
+  wanted = nightShiftPrograms(base, state);
+  CHECK(updateNightShift(io, path, wanted, last, false).result.ok);
+  for (unsigned d = 0; d < kDsppCount; ++d)
+    CHECK(io.pccActive[d][4] == 0x4000 && io.pccActive[d][5] == 0x3f000 && io.pccActive[d][12] == 0x2000);
+
+  CHECK(state.setMatrix(blank) == NightShift::Input::blank);
+  for (unsigned d = 0; d < kDsppCount; ++d) io.pccShadow[d][0] = io.pccActive[d][0] = 0;
+  CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, true).result.ok);
+  for (unsigned d = 0; d < kDsppCount; ++d)
+    CHECK(io.pccActive[d][0] == 1 && io.pccActive[d][12] == 0x2000);
+
+  CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
+  CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, false).result.ok && same(last, base));
+  for (unsigned d = 0; d < kDsppCount; ++d)
+    CHECK(io.pccActive[d][0] == 0 && io.pccActive[d][4] == 0x1111u * (d + 1));
+}
+
 static void testNightShiftRegisterWords()
 {
   // y12q qual2. #1 has seven intact S31.32 words. The last two use the exact
@@ -394,18 +493,24 @@ static void testNightShiftRegisterWords()
 
 static void testNightShiftBootReference(const char *outputDirectory)
 {
-  // y12s-qual1 console:5780, ns-{base,off,half,warm2}-dpu.txt.
-  // Boot has seven intact raw words; its last two, and the other matrices,
-  // are reconstructed at S3.15 precision from physical +0x10..+0x30 words.
-  const uint64_t boot[9] = {
+  // OPD2413 (v0.15.0 / macOS 27.3, issue #592) live location-9 captures:
+  // corebrightnessd enables True Tone (Harmony) during LoginWindow boot, ramping from
+  // identity to harmony (~[911 76 13 | -4 848 2 | -7 -26 716]). When True Tone and Night
+  // Shift are both OFF, macOS sends exact identity.
+  const uint64_t call1[9] = {
+    0x00000000f6db2800, 0x0000000007cbebe0, 0x000000000158ecb0,
+    0xffffffffffa12bf2, 0x00000000f0508300, 0x00000000002caccf,
+    0xffffffffff4559e8, s3132(-0.010), s3132(0.887),
+  };
+  const uint64_t harmony[9] = {
     0xe93ec600, 0x135d7980, 0x0363c088,
     0xffffffffff1493b5, 0xd904d800, 0x0071a262,
     0xfffffffffe28adb0, 0xfffffffff94e0000, 0xb74e0000,
   };
-  const uint64_t off[9] = {
-    0xe9300000, 0x136c0000, 0x03660000,
-    0xffffffffff140000, 0xd8ea0000, 0x00720000,
-    0xfffffffffe280000, 0xfffffffff94c0000, 0xb72c0000,
+  const uint64_t nearUnity[9] = {
+    0x00000000fe566f00, 0x00000000016be5d6, 0x00000000003dab7f,
+    0xffffffffffeeb65d, 0x00000000fd248500, 0x000000000007db81,
+    0xffffffffffded2e6, s3132(-0.002), s3132(0.980),
   };
   const uint64_t half[9] = {
     0xc5fa0000, 0x322c0000, 0x07dc0000,
@@ -419,18 +524,17 @@ static void testNightShiftBootReference(const char *outputDirectory)
   };
   const uint64_t unity[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
   const uint64_t blank[9] = {};
-  // Reproduce the old failure through the real decode/serializer/programmer,
-  // before exercising the fix. Checking read-back equality alone missed it.
-  model::Dpu oldIo;
-  const LivePath oldPath = readPath(oldIo);
-  CHECK(apply(oldIo, oldPath, decodeS3132(boot, false).m, true).ok);
+  const uint64_t outOfRange[9] = {s3132(5.0), 0, 0, 0, s3132(1), 0, 0, 0, s3132(1)};
+
   auto gray = [](const model::Dpu &io, unsigned d, unsigned output) {
     if (!(io.pccActive[d][0] & 1u)) return 1.0;
     const auto *regs = io.pccActive[d] + 4;
     return (pccSignedQ15(regs[output]) + pccSignedQ15(regs[output + 3]) + pccSignedQ15(regs[output + 6])) / 32768.0;
   };
-  CHECK(std::abs(gray(oldIo, 0, 0) - 1) < .001);
-  CHECK(std::abs(gray(oldIo, 0, 1) - .846) < .002 && std::abs(gray(oldIo, 0, 2) - .683) < .002);
+  auto expectedGray = [](const uint64_t (&raw)[9], unsigned output) {
+    const Matrix m = decodeS3132(raw, false).m;
+    return (m.m[output][0] + m.m[output][1] + m.m[output][2]) / double(kOne);
+  };
 
   model::Dpu io;
   const LivePath path = readPath(io);
@@ -438,30 +542,31 @@ static void testNightShiftBootReference(const char *outputDirectory)
   CHECK(capturePanelPcc(io, path, base));
   PanelPcc last = base;
   NightShift state;
-  CHECK(state.setMatrix(blank) == NightShift::Input::blank);   // not a reference
-  uint64_t bad[9] = {s3132(1), 0, 0, 0, s3132(1), 0, 0, 0, 0};
-  CHECK(state.setMatrix(bad) == NightShift::Input::invalid && state.neutral());   // singular
-  bad[8] = s3132(.001);
-  CHECK(state.setMatrix(bad) == NightShift::Input::invalid && state.neutral());
-  bad[8] = s3132(.1);
-  CHECK(state.setMatrix(bad) == NightShift::Input::invalid && state.neutral());   // inverse exceeds 4
-  CHECK(state.setMatrix(boot) == NightShift::Input::accepted && state.neutral());
-  CHECK(same(nightShiftPrograms(base, state), base));
+
+  // Blanking and out-of-range inputs are refused without changing neutral state.
+  CHECK(state.setMatrix(blank) == NightShift::Input::blank && state.neutral());
+  CHECK(state.setMatrix(outOfRange) == NightShift::Input::invalid && state.neutral());
   CHECK(!updateNightShift(io, path, nightShiftPrograms(base, state), last, false).attempted && io.stores.empty());
 
+  // OPD2413 boot mid-ramp -> True Tone ON (harmony) -> ramping OFF (nearUnity) -> OFF (unity),
+  // then True Tone ON (harmony), Night Shift half/warm, and back to OFF (unity).
   const struct {
     const char *name;
     const uint64_t (&raw)[9];
     bool neutral;
-    double expectedGray[3];   // independent double-precision M * inverse(boot), tolerance covers capture quantization
   } cases[] = {
-    {"off", off, true, {1.000, .999, .999}},
-    {"half", half, false, {1.033, .713, .397}},
-    {"warm", warm, false, {1.059, .441, .110}},
-    {"off-again", off, true, {1.000, .999, .999}},
+    {"boot-mid", call1, false},
+    {"harmony", harmony, false},
+    {"near-unity", nearUnity, false},
+    {"off", unity, true},
+    {"harmony-on", harmony, false},
+    {"half", half, false},
+    {"warm", warm, false},
+    {"off-again", unity, true},
   };
   for (const auto &fixture : cases) {
     CHECK(state.setMatrix(fixture.raw) == NightShift::Input::accepted);
+    CHECK(state.neutral() == fixture.neutral);
     state.setCorrection(kOne);   // every observed slot 314 correction is unity
     CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, false).result.ok);
     FILE *snapshot = nullptr;
@@ -474,16 +579,19 @@ static void testNightShiftBootReference(const char *outputDirectory)
     for (unsigned d = 0; d < 2; ++d) {
       const double r = gray(io, d, 0), g = gray(io, d, 1), b = gray(io, d, 2);
       for (unsigned o = 0; o < 3; ++o) {
-        CHECK(std::abs(gray(io, d, o) - fixture.expectedGray[o]) < .002);
-        if (fixture.neutral) CHECK(std::abs(gray(io, d, o) - 1) <= .02);
+        const double exp = expectedGray(fixture.raw, o);
+        CHECK(std::abs(gray(io, d, o) - exp) < .002);
+        // No cold-blue overshoot above 1.0 relative to the neutral base.
+        CHECK(gray(io, d, o) <= 1.002);
       }
-      if (!fixture.neutral) CHECK(r >= g && g >= b && r >= .9);
+      if (fixture.neutral) CHECK(io.pccActive[d][0] == 0 && same(last, base));
+      else CHECK(r >= g && g >= b && r >= .99);
       if (snapshot) {
         std::fprintf(snapshot, "dspp%u: pcc en %08x c", d, io.pccActive[d][0]);
         for (unsigned k = 0; k < 9; ++k) std::fprintf(snapshot, "%s %08x", k && k % 3 == 0 ? " |" : "", io.pccActive[d][4 + k]);
         std::fprintf(snapshot, " (+00000000 00000000 00000000); gc en 00000000\n");
       }
-      std::printf("ns-base %s dspp%u gray R %.3f G %.3f B %.3f\n", fixture.name, d, r, g, b);
+      std::printf("ns-direct %s dspp%u gray R %.3f G %.3f B %.3f\n", fixture.name, d, r, g, b);
     }
     if (snapshot) std::fclose(snapshot);
     const PanelPcc beforeReplay = last;
@@ -491,39 +599,45 @@ static void testNightShiftBootReference(const char *outputDirectory)
     for (unsigned d = 0; d < 2; ++d) io.pccActive[d][0] = io.pccShadow[d][0] = 0;
     CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, true).result.ok && same(last, beforeReplay));
   }
-  // Wake/mode replay and the OFF callback must not replace the boot reference.
-  CHECK(state.setMatrix(boot) == NightShift::Input::accepted && state.neutral());
-  CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, false).result.ok && same(last, base));
-  CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
-  CHECK(state.setMatrix(half) == NightShift::Input::accepted && std::abs(milli(state.corrected().m[0][0]) - 850) <= 1);
 
-  // A noncommuting reference/relative pair distinguishes right cancellation
-  // from inverse(reference) * M or elementwise coefficient division.
-  NightShift shear;
-  const uint64_t shearBase[9] = {s3132(1), s3132(.125), 0, 0, s3132(1), s3132(.25), 0, 0, s3132(1)};
-  const uint64_t composed[9] = {s3132(1), s3132(.25), s3132(.03125), s3132(-.25), s3132(.71875), s3132(.1875), 0, 0, s3132(.5)};
-  CHECK(shear.setMatrix(shearBase) == NightShift::Input::accepted);
-  CHECK(shear.setMatrix(composed) == NightShift::Input::accepted);
-  CHECK(shear.corrected().m[0][1] == kOne / 8 && shear.corrected().m[1][0] == -kOne / 4);
-  CHECK(shear.corrected().m[1][1] == 3 * kOne / 4 && shear.corrected().m[0][2] == 0 && shear.corrected().m[1][2] == 0);
-  // Independent scalar correction also works when it arrives before the reference.
+  // Exact nearUnity check: ramping from harmony -> call1 -> nearUnity -> unity stays monotonic with no overshoot > 1.0.
+  CHECK(state.setMatrix(harmony) == NightShift::Input::accepted);
+  const Matrix mHarmony = state.corrected();
+  CHECK(state.setMatrix(call1) == NightShift::Input::accepted);
+  const Matrix mCall1 = state.corrected();
+  CHECK(state.setMatrix(nearUnity) == NightShift::Input::accepted);
+  const Matrix mNear = state.corrected();
+  for (unsigned o = 0; o < 3; ++o) {
+    CHECK(mHarmony.m[o][o] < mCall1.m[o][o] && mCall1.m[o][o] < mNear.m[o][o]);
+    CHECK(mNear.m[o][o] <= kOne);
+  }
+  CHECK(std::abs(milli(mNear.m[2][2]) - 980) <= 1);
+  // An invalid matrix while non-neutral must not disturb the active matrix.
+  const uint64_t negOutOfRange[9] = {s3132(-4.5), 0, 0, 0, s3132(1), 0, 0, 0, s3132(1)};
+  CHECK(state.setMatrix(negOutOfRange) == NightShift::Input::invalid);
+  CHECK(same(state.corrected(), mNear));
+  CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
+
+  // Non-diagonal shear, permutation, and maximum valid S31.32 inputs pass through directly.
+  NightShift direct;
+  const uint64_t shear[9] = {s3132(1), s3132(.25), s3132(.03125), s3132(-.25), s3132(.71875), s3132(.1875), 0, 0, s3132(.5)};
+  CHECK(direct.setMatrix(shear) == NightShift::Input::accepted);
+  CHECK(direct.corrected().m[0][1] == kOne / 4 && direct.corrected().m[1][0] == -kOne / 4);
+  CHECK(direct.corrected().m[1][1] == 23 * kOne / 32 && direct.corrected().m[0][2] == kOne / 32 && direct.corrected().m[1][2] == 3 * kOne / 16);
+  const uint64_t scaledSwap[9] = {0, s3132(.5), 0, s3132(.75), 0, 0, 0, 0, s3132(1)};
+  CHECK(direct.setMatrix(scaledSwap) == NightShift::Input::accepted);
+  CHECK(same(direct.corrected(), decodeS3132(scaledSwap, false).m));
+  const uint64_t four[9] = {s3132(4), 0, 0, 0, s3132(4), 0, 0, 0, s3132(4)};
+  CHECK(direct.setMatrix(four) == NightShift::Input::accepted);
+  CHECK(same(direct.corrected(), diagonal(4 * kOne, 4 * kOne, 4 * kOne)));
+
+  // Independent scalar correction works when it arrives before the first matrix, and unity resets it.
   NightShift pending;
   pending.setCorrection(kOne / 2);
-  CHECK(pending.setMatrix(boot) == NightShift::Input::accepted && same(pending.corrected(), diagonal(kOne / 2, kOne / 2, kOne / 2)));
-
-  // Exercise negative determinants and the largest decode inputs through
-  // the same integer inverse (also run under the UB sanitizer).
-  NightShift permuted;
-  const uint64_t swap[9] = {0, s3132(1), 0, s3132(1), 0, 0, 0, 0, s3132(1)};
-  const uint64_t scaledSwap[9] = {0, s3132(.5), 0, s3132(.75), 0, 0, 0, 0, s3132(1)};
-  CHECK(permuted.setMatrix(swap) == NightShift::Input::accepted);
-  CHECK(permuted.setMatrix(scaledSwap) == NightShift::Input::accepted);
-  CHECK(same(permuted.corrected(), diagonal(kOne / 2, 3 * kOne / 4, kOne)));
-  NightShift maximum;
-  const uint64_t four[9] = {s3132(4), 0, 0, 0, s3132(4), 0, 0, 0, s3132(4)};
-  CHECK(maximum.setMatrix(four) == NightShift::Input::accepted);
-  CHECK(maximum.setMatrix(half) == NightShift::Input::accepted);
-  CHECK(std::abs(maximum.corrected().m[0][0] - decodeS3132(half, false).m.m[0][0] / 4) <= 1);
+  CHECK(pending.setMatrix(harmony) == NightShift::Input::accepted);
+  CHECK(std::abs(milli(pending.corrected().m[0][0]) - milli(decodeS3132(harmony, false).m.m[0][0]) / 2) <= 1);
+  CHECK(pending.setMatrix(unity) == NightShift::Input::accepted && pending.neutral());
+  CHECK(same(pending.corrected(), identity()));
 }
 
 static void testState()
@@ -596,6 +710,7 @@ int main(int argc, char **argv)
   testWords();
   testApply();
   testNightShift();
+  testNightShiftQuadLm();
   testNightShiftRegisterWords();
   testNightShiftBootReference(argc == 2 ? argv[1] : nullptr);
   testState();

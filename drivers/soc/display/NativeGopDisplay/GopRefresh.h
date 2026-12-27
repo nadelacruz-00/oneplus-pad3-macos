@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The fixed refresh contract of NativeGopDisplay: the numbers the driver gives macOS 27.3 for the panel's one rate, so that every
-// interface WindowServer reads tells the same rate.
+// The fixed refresh contract of NativeGopDisplay: the numbers the driver gives macOS 27.3 for the rate of the display's mode, so that
+// every interface WindowServer reads tells the same rate.
 //   - the timing element (TimingElements, raw +56 = Hz << 16): QuartzCore's mode refresh, CGDisplayModeGetRefreshRate;
 //   - IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 vtable slot 423): the family's own one returns 1/60 s whatever the
 //     mode (min interval 0x04444444 in 32.32 seconds, max the same or 1/24 s); its setDisplayRefreshProperties() publishes what the
@@ -23,10 +23,10 @@ constexpr uint64_t periodFixed(uint32_t hz) { return hz ? (uint64_t(1) << 32) / 
 constexpr uint64_t periodNs(uint32_t hz) { return hz ? 1000000000ull / hz : 0; }
 
 // A fixed rate: minimum = maximum = one period, no step (no adaptive sync, no ProMotion range: the panel's mode is fixed).
-// nsToAbs converts nanoseconds to mach absolute time. False for a rate outside 30..240 (the driver's accepted range).
+// nsToAbs converts nanoseconds to mach absolute time. False without a rate.
 template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint64_t words[kWords])
 {
-    if (hz < 30 || hz > 240)
+    if (!hz)
         return false;
     const uint64_t fixed = periodFixed(hz), abs = nsToAbs(periodNs(hz));
     words[kMinFixed] = fixed;
@@ -113,6 +113,16 @@ constexpr uint64_t fenceDeadlineAbs(uint64_t nowAbs, uint64_t lastVsyncAbs, uint
         targetVsync = nowAbs + periodAbs;
     }
     return targetVsync > marginAbs ? targetVsync - marginAbs : 0;
+}
+
+// Whether the GPU's clock follows this display's frames: of the lit ones (hz: their refresh rates, 0 for a dark one) the fastest, as
+// WindowServer keeps time with that one; the first of two equals.
+template <unsigned N> constexpr bool setsGpuClock(const uint32_t (&hz)[N], unsigned display)
+{
+    for (unsigned i = 0; i < N; ++i)
+        if (hz[i] > hz[display] || (hz[i] == hz[display] && i < display))
+            return false;
+    return hz[display] != 0;
 }
 
 // Track true panel VBlank period across a 64-frame span so intermediate interrupt latencies cancel out,
@@ -243,5 +253,17 @@ constexpr uint32_t packSwapWaitC(uint32_t lastCompleted, uint32_t options)
 {
     return (lastCompleted & 0x00ffffffu) | ((options & 0x7fu) << 24) | (options & 0x80000000u);
 }
+
+// The timing elements list the preferred mode first; the one that scores highest is what WindowServer starts a display in, before it
+// applies a stored choice or, without one, its own default: the highest rate (userland/panel-rate).
+constexpr uint32_t timingScore(uint32_t count, uint32_t place) { return 1000 + count - place; }
+
+// IOMobileFramebufferGetDigitalOutMode's block: the color and timing element a display runs in. With several timing elements WindowServer
+// asks for it as the display wakes, and without an answer goes back to the one that scores highest.
+constexpr unsigned kModeBlock = 0x41;
+struct ModeBlock {
+    uint32_t zero, colorID, timingID, rest[8];
+};
+static_assert(sizeof(ModeBlock) == 44, "the size WindowServer asks for");
 
 }   // namespace goprefresh

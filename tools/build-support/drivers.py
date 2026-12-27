@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,9 @@ PROJECT = Path('/project')
 SUPPORT = PROJECT / 'tools/build-support'
 WORK = Path.cwd()
 INPUTS = Path('/build/driver-inputs')
+MACOS_SDK = Path(os.environ.get('MACOS_SDK', '/macos-sdk'))
 DRIVERS = PROJECT / 'drivers'
+BOARD = runpy.run_path(str(PROJECT / 'tools/board.py'))
 COMMON_INCLUDES = [
     DRIVERS / 'common/include',
     DRIVERS / 'common/irq',
@@ -40,13 +43,13 @@ def stage_common_headers():
     INCLUDE.mkdir(parents=True, exist_ok=True)
     for src in (DRIVERS / 'common/smmu/Sm8750SmmuLock.h', DRIVERS / 'common/smmu/DramStage1.h',
                 DRIVERS / 'common/log/LogLine.h',
-                DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h'):
+                DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/GpuFrame.h'):
         dst = INCLUDE / src.name
         if not dst.is_file() or dst.read_bytes() != src.read_bytes():
             dst.write_bytes(src.read_bytes())
     wifi_board = INCLUDE / 'ErhaiWifiBoard.h'
     tmp_board = INCLUDE / '.ErhaiWifiBoard.h.tmp'
-    run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/erhai/board.toml', tmp_board)
+    run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', BOARD['TOML'], tmp_board)
     if not wifi_board.is_file() or wifi_board.read_bytes() != tmp_board.read_bytes():
         tmp_board.replace(wifi_board)
     else:
@@ -116,7 +119,7 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
 
 def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=OUTPUT):
     stage_common_headers()
-    if (INPUTS / PIN['mac_sdk']['directory']).is_dir():
+    if MACOS_SDK.is_dir():
         sdk_headers()
     target = destination / name
     shutil.rmtree(target, ignore_errors=True)
@@ -144,7 +147,7 @@ def _ensure_link(dst, src):
 
 def sdk_headers():
     stage_common_headers()
-    sdk = INPUTS / PIN['mac_sdk']['directory']
+    sdk = MACOS_SDK
     headers = sdk / 'System/Library/Frameworks/Kernel.framework/Headers'
     (INCLUDE / 'IOKit').mkdir(parents=True, exist_ok=True)
     for group in ('storage', 'graphics', 'hidsystem', 'hid', 'hidevent'):
@@ -156,39 +159,15 @@ def sdk_headers():
 
 
 def display_abi():
-    run('make', '-C', INPUTS / 'lzfse', '-j' + os.environ.get('JOBS', '8'))
-    decompress = SUPPORT / 'decompress-kernelcache.py'
-    # Keep its IM4P parser and fat-slice checks, run the pinned Linux LZFSE decoder.
-    linux_tool = INPUTS / 'decompress.py'
-    source = replace_exact(decompress.read_text(), "'/usr/bin/compression_tool', '-decode', '-a', 'lzfse'",
-                           "str(Path(__file__).parent / 'lzfse/build/bin/lzfse'), '-decode'", 'decompress')
-    linux_tool.write_text(source)
-    for key in ('display_reference', 'desktop_collection'):
-        pin = PIN[key]
-        out_bin = INPUTS / (key + '.bin')
-        out_bin.unlink(missing_ok=True)
-        run('python3', linux_tool, INPUTS / 'apple' / pin['build'] / pin['member'], out_bin,
-            '--sha256', pin['sha256'])
-    ref = INPUTS / 'display_reference.bin'
+    INCLUDE.mkdir(parents=True, exist_ok=True)
+    pin = PIN['desktop_collection']
     base = INPUTS / 'desktop_collection.bin'
-    family = 'com.apple.iokit.IOMobileGraphicsFamily'
-    classes = ['IOMobileFramebuffer', 'IOMobileFramebufferLegacy', 'IOMFBSwapIORequest']
-    run('python3', SUPPORT / 'check-family-abi.py', '--vtables-only', ref, base,
-        *(f'{cls}@{family}' for cls in classes))
+    base.unlink(missing_ok=True)
+    run('python3', SUPPORT / 'decompress-kernelcache.py',
+        INPUTS / 'apple' / pin['build'] / pin['member'], base, '--sha256', pin['sha256'])
     header = INCLUDE / 'IOMobileFramebufferABI.h'
     header.unlink(missing_ok=True)
-    run('python3', SUPPORT / 'kc/gen-iomfb-abi.py', ref, header)
-    lines = header.read_text().splitlines(keepends=True)
-    updated = []
-    hits = 0
-    for line in lines:
-        if ('iomfbLegacyState' in line or 'static_assert' in line) and '0x1dd8' in line:
-            line = line.replace('0x1dd8', '0x23a0')
-            hits += 1
-        updated.append(line)
-    if hits < 1:
-        raise ValueError('Unexpected IOMobileFramebufferABI.h offset layout')
-    header.write_text(''.join(updated))
+    run('python3', SUPPORT / 'kc/gen-iomfb-abi.py', base, header)
 
 
 def graphics():
@@ -201,33 +180,33 @@ def compile_graphics(root):
     soc = a / 'platform/sm8750'
     kits = root / 'kits'
     board = root / 'board'
-    units = ('UserClient Submit Ring Vm Memory Cpu SmmuMemory SmmuContext GmuContext GpuContext GmuMemory '
-             'Timer Pwrup Firmware FirmwareDefaults Sha256 KernelTime').split()
-    sources = [a / ('NativeAdreno' + n + '.cpp') for n in units]
+    core = root / 'core'
+    units = 'Ring SmmuContext GmuContext GpuContext GmuMemory Pwrup Firmware FirmwareDefaults Sha256 KernelTime'.split()
+    sources = [*sorted(core.glob('*.cpp')), *(a / ('NativeAdreno' + n + '.cpp') for n in units)]
     sources += [a / 'Adreno830Status.cpp']
     sources += [a / ('A830' + n + '.cpp') for n in
-                'Smmu GmuFirmware Gmu Votes Hfi Cp Zap Irq Fence SelfTest PowerState Recovery Dcvs'.split()]
-    sources += [a / 'NativeAdrenoPublish.cpp', a / 'Adreno830Start.cpp']
-    sources += [soc / ('Sm8750' + n + '.c') for n in 'GpuPower Rpmh SocInfo AossQmp Llcc Tsens'.split()]
+                'Smmu GmuFirmware Gmu Votes Hfi Rings Cp Zap Irq Fence SelfTest PowerState Recovery Dcvs'.split()]
+    sources += [a / 'Adreno830Start.cpp']
+    sources += [soc / ('Sm8750' + n + '.c') for n in 'GpuPower Rpmh SocInfo AossQmp Tsens'.split()]
+    sources += [soc / 'Sm8750BandwidthVotes.cpp']
     sources += [DRIVERS / 'common/scm/Sm8750Scm.c']
     sources += [kits / 'AdrenoPM4/AdrenoPM4.c', *sorted((kits / 'ArmSmmu4K').glob('ArmSmmu4K*.c'))]
     sources += [board / n for n in ['Sm8750Gpu.cpp', 'Sm8750GpuBoard.cpp', 'Sm8750GpuSurvey.cpp']]
     gpu = DRIVERS / 'soc/gpu'
     compile_driver('Sm8750Gpu', [*sources, gpu / 'VendorFirmware.cpp'],
-                   [a, soc, kits / 'ArmSmmu4K', kits / 'AdrenoPM4', board, INCLUDE, gpu],
-                   ['ADRENO830_MACOS'], descriptor=gpu / 'Sm8750Gpu.json')
+                   [root, core, a, soc, kits / 'ArmSmmu4K', kits / 'AdrenoPM4', board, INCLUDE, gpu,
+                    BOARD['DRIVERS'] / 'gpu'], descriptor=gpu / 'Sm8750Gpu.json')
 
 
-def backlight():
-    panel = DRIVERS / 'board/erhai/backlight'
-    run(sys.executable, panel / 'generate.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiBacklightBoard.h')
-    compile_driver('ErhaiBacklight', [panel / 'Backlight.cpp'], [INCLUDE],
-                   descriptor=panel / 'ErhaiBacklight.json')
+def display_driver():
     display = DRIVERS / 'soc/display'
     adapter = display / 'dpu'
-    run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiDpuBoard.h')
+    run(sys.executable, adapter / 'board-header.py', BOARD['TOML'], INCLUDE / 'ErhaiDpuBoard.h')
     dpu = display / 'Sm8750Dpu'
-    compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
+    sources = ['Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp']
+    if 'brightness' in BOARD['CONFIG']['display']['panel']:   # the panel's brightness is a DCS command
+        sources.append('DpuBacklight.cpp')
+    compile_driver('Sm8750Dpu', [dpu / n for n in sources],
                    [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
     # GopShot.h, the frame capture layout, is the one of userland/gop-shot.
     compile_driver('NativeGopDisplay', [display / 'NativeGopDisplay/NativeGopDisplay.cpp'],
@@ -248,12 +227,12 @@ def storage_driver(persistent=False):
 
 
 def usb_host():
-    board = PROJECT / 'boards/erhai/board.toml'
     host = DRIVERS / 'soc/usb/host'
     power = DRIVERS / 'soc/power'
-    run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
-    compile_driver('Sm8750UsbHost', [host / 'Sm8750UsbHost/Sm8750UsbHost.cpp'],
-                   [host / 'Sm8750UsbHost', DRIVERS / 'soc/usb/Sm8750Dwc3', power / 'Sm8750Power', INCLUDE],
+    run(sys.executable, host / 'board-header.py', BOARD['TOML'], INCLUDE / 'ErhaiUsbHostBoard.h')
+    compile_driver('Sm8750UsbHost', [host / 'Sm8750UsbHost' / n for n in ('Sm8750UsbHost.cpp', 'Usbss.cpp')],
+                   [host / 'Sm8750UsbHost', DRIVERS / 'soc/usb/Sm8750Dwc3', power / 'Sm8750Power', INCLUDE,
+                    DRIVERS / 'common/tlmm', DRIVERS / 'common/usbss'],
                    descriptor=host / 'Sm8750UsbHost.json')
     abi = host / 'tooling/k27/xhci-abi.py'
     base = INPUTS / 'desktop_collection.bin'
@@ -278,10 +257,9 @@ def usb_host():
 
 
 def usb_driver():
-    board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())
     (INCLUDE / 'ErhaiUsbRepeater.inc').write_text(''.join(
-        f'{{0x{reg:02x}, 0x{value:02x}}},\n' for reg, value in board['usb']['repeater']['tuning']))
-    headers = INPUTS / PIN['mac_sdk']['directory'] / 'System/Library/Frameworks/Kernel.framework/Headers'
+        f'{{0x{reg:02x}, 0x{value:02x}}},\n' for reg, value in BOARD['CONFIG']['usb']['repeater']['tuning']))
+    headers = MACOS_SDK / 'System/Library/Frameworks/Kernel.framework/Headers'
     usb = DRIVERS / 'soc/usb'
     compile_driver('Sm8750Dwc3', [usb / 'Sm8750Dwc3/Sm8750Dwc3.cpp', usb / 'Sm8750Dwc3/Sm8750UsbNet.cpp'],
                    [usb / 'Sm8750Dwc3', DRIVERS / 'soc/bluetooth', DRIVERS / 'soc/power/Sm8750Power',
@@ -291,7 +269,7 @@ def usb_driver():
 
 
 def input_driver():
-    board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['input']
+    board = BOARD['CONFIG']['input']
     (INCLUDE / 'ErhaiInputBoard.h').write_text(
         '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
         '#pragma once\n'
@@ -302,7 +280,7 @@ def input_driver():
         f'#define ERHAI_INPUT_GPIO_PPID {board["gpio_ppid"]:#x}u\n'
         f'#define ERHAI_INPUT_GPIO_VOL_DOWN_BIT {board["gpio_vol_down_bit"]:#x}u\n'
         f'#define ERHAI_INPUT_GPIO_VOL_UP_BIT {board["gpio_vol_up_bit"]:#x}u\n')
-    tree = DRIVERS / 'board/erhai/input'
+    tree = DRIVERS / 'soc/input'
     inp = tree / 'ErhaiButtons'
     compile_driver('ErhaiButtons', [inp / 'ErhaiButtons.cpp'], [inp, INCLUDE],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'ERHAI_INPUT_BOARD=1'],
@@ -317,7 +295,8 @@ def platform_standin():
                    DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
                    plat / 'SepManagerStandIn.cpp',
                    plat / 'KeyStoreStandIn.cpp',
-                   plat / 'DiagnosticDataReadOnly.cpp'],
+                   plat / 'DiagnosticDataReadOnly.cpp',
+                   plat / 'WifiModuleVendor.cpp'],
                    descriptor=plat / 'ARMPlatformStandIn.json')
 
 
@@ -333,7 +312,7 @@ def bluetooth_driver():
     work = Path('/build/bluetooth')
     work.mkdir(parents=True, exist_ok=True)
     board_header = work / 'ErhaiWifiBoard.h'
-    run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/erhai/board.toml', board_header)
+    run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', BOARD['TOML'], board_header)
     includes = [work, bt, DRIVERS / 'soc/power/Sm8750Power', INCLUDE]
     sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
                DRIVERS / 'common/fat/FatVolume.c']
@@ -344,8 +323,8 @@ def bluetooth_driver():
 def video_driver():
     video = DRIVERS / 'soc/video'
     stage_common_headers()
-    run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
-        PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
+    run(sys.executable, video / 'video-pin.py', BOARD['TOML'],
+        BOARD['PINS'] / 'vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
     sources = [video / name for name in ('Sm8750Video.cpp',
                'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp',
                'vt/Sm8750VideoVTEncHost.cpp')]
@@ -358,19 +337,11 @@ def sensors_driver():
     sdk_headers()
     folder = DRIVERS / 'soc/sensors'
     sensors, auto = folder / 'Sm8750Sensors', folder / 'Sm8750Rotate'
-    run(sys.executable, folder / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiSensorsBoard.h')
+    run(sys.executable, folder / 'board-header.py', BOARD['TOML'], INCLUDE / 'ErhaiSensorsBoard.h')
     sources = [sensors / 'Sm8750Sensors.cpp', *sorted(sensors.glob('*.c')), auto / 'AutoStream.c',
                DRIVERS / 'common/fat/FatVolume.c']
     compile_driver('Sm8750Sensors', sources, [sensors, auto, INCLUDE],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=folder / 'Sm8750Sensors.json')
-
-
-def touch_driver():
-    common = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1']
-    touch = DRIVERS / 'board/erhai/touch'
-    stage_common_headers()
-    run(sys.executable, touch / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'TouchBoard.h')
-    compile_driver('ErhaiTouch', [touch / 'Nt36536.cpp'], [INCLUDE], common, touch / 'ErhaiTouch.json')
 
 
 def extra_driver(name):
@@ -380,20 +351,19 @@ def extra_driver(name):
     root = Path('/build/camera')
     root.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(OUTPUT / 'Sm8750Camera', ignore_errors=True)
-    run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiCameraBoard.h')
+    run(sys.executable, DRIVERS / 'soc/camera/board-header.py', BOARD['TOML'], root / 'ErhaiCameraBoard.h')
     run(sys.executable, DRIVERS / 'soc/camera/build-kext.py',
         WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
         DRIVERS / 'soc/power', DRIVERS / 'common/kext/NativeKextGlue.cpp', root, OUTPUT / 'Sm8750Camera')
     spec = json.loads((OUTPUT / 'Sm8750Camera/Sm8750Camera.json').read_text())
     spec.pop('SPDX-License-Identifier', None)
     (OUTPUT / 'Sm8750Camera.json').write_text(json.dumps(spec, indent=2) + '\n')
-    shutil.copyfile(DRIVERS / 'soc/camera/Sm8750Camera.json.license', OUTPUT / 'Sm8750Camera.json.license')
 
 
 def thermal_driver():
     thermal = DRIVERS / 'soc/thermal'
     stage_common_headers()
-    run(sys.executable, thermal / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiThermalConnectors.h')
+    run(sys.executable, thermal / 'board-header.py', BOARD['TOML'], INCLUDE / 'ErhaiThermalConnectors.h')
     compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE], descriptor=thermal / 'Sm8750Thermal.json')
 
 
@@ -419,10 +389,8 @@ def run_group(name):
         storage_group(persistent=False)
     elif name == 'storage-rw':
         storage_group(persistent=True)
-    elif name == 'backlight':
-        backlight()
-    elif name == 'touch':
-        touch_driver()
+    elif name == 'display':
+        display_driver()
     elif name == 'input':
         input_driver()
     elif name == 'usb':
@@ -452,7 +420,8 @@ if __name__ == '__main__':
             if group:
                 run_group(group)
     elif sys.argv[1:] == ['--prepare-only']:
-        sdk_headers()
+        if MACOS_SDK.is_dir():
+            sdk_headers()
         display_abi()
     else:
         sys.exit('Usage: drivers.py --prepare-only | --groups GROUP[,GROUP...]')

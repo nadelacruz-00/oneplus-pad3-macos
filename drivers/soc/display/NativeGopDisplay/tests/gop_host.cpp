@@ -36,9 +36,10 @@
 #include <vector>
 #include "../CopyRows.h"
 #include "GopCompose.h"
-#include "GopFence.h"
+#include "GopExternal.h"
+#include "GopFrameInfo.h"
+#include "SurfacePixels.h"
 #include "GopRefresh.h"
-#include "GopShotDiagnostics.h"
 #include "../Sm8750Dpu/Sm8750DpuFlipClient.h"           // sm8750PrepareSurface: how the copy's kept maps prepare a surface
 #include "../../Sm8750Dpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
 
@@ -157,32 +158,30 @@ static void testPixels()
   CHECK(bytesPerPixel(kFormatRGhA) == 8 && bytesPerPixel(kFormatBGRA) == 4 && bytesPerPixel(kFormatB3A8) == 4);
 }
 
-// native-gop-display-flip-lossless: which layout a flip offers Sm8750Dpu (flip4 2026-11-15: '&BGA' frames, top-level row 3392)
-static void testFlipLayout()
+// WindowServer's frames as IOSurface describes them.
+static void testSurfacePixels()
 {
-  // enabled, '&BGA' with one plane of 4-byte elements: plane 0's offset and rows, as 'BGRA'
-  FlipLayout l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, true);
-  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
-  l = flipLayout(kFormatBGRALossless, 1, 64, 3392, 4096, 13632, 4, true);
-  CHECK(l.format == kFormatBGRA && l.offset == 4096 && l.rowBytes == 13632);
-  // disabled: the original layout and format (Sm8750Dpu refuses it by format, the frame is copied)
-  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, false);
-  CHECK(l.format == kFormatBGRALossless && l.offset == 0 && l.rowBytes == 3392);
-  // no plane, two planes, other element sizes: unchanged
-  l = flipLayout(kFormatBGRALossless, 0, 0, 3392, 0, 0, 0, true);
-  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
-  l = flipLayout(kFormatBGRALossless, 2, 0, 3392, 0, 13568, 4, true);
-  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
-  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 27136, 8, true);
-  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
-  // plain 'BGRA' keeps its top-level layout whatever the switch and the plane values
-  l = flipLayout(kFormatBGRA, 1, 128, 13568, 4096, 99, 4, true);
-  CHECK(l.format == kFormatBGRA && l.offset == 128 && l.rowBytes == 13568);
-  l = flipLayout(kFormatBGRA, 0, 0, 13568, 0, 0, 0, false);
-  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
-  // other formats are never renamed
-  l = flipLayout(kFormatRGhA, 1, 0, 27136, 0, 27136, 4, true);
-  CHECK(l.format == kFormatRGhA && l.rowBytes == 27136);
+  constexpr SurfacePixels rows = surfacePixels({4096, 3392, 2400, 13632, 4, 1, 0, 1, 32718848});
+  static_assert(rows.offset == 4096 && rows.bytesPerRow == 13632 && rows.bytesPerPixel == 4 && !rows.flagsBytesPerRow);
+  // The panel's, as WindowServer makes them: what Mesa's fdl6_layout_image and Linux's dpu_formats.c give for 3392 x 2400 in 4 bytes a pixel.
+  constexpr SurfacePixels frame = surfacePixels({0, 3392, 2400, 13568, 4, 1, 2, 1, 33128448});
+  static_assert(frame.offset == 0x26000 && frame.flagsBytes == 0x26000 && frame.flagsBytesPerRow == 256 && frame.bytesPerRow == 13568);
+  constexpr SurfacePixels wide = surfacePixels({0, 40, 40, 512, 8, 1, 2, 1, 80000000});
+  static_assert(wide.offset == 0 && wide.bytesPerRow == 512 && !wide.flagsBytesPerRow);
+  static_assert(surfacePixels({0, 330, 201, 0, 4, 1, 1, 2, 80000000}).bytesPerRow == 1344);   // IOSurface knows no row length
+  constexpr uint32_t universal = SurfaceCompressionUniversal;
+  constexpr SurfacePixels tiles = surfacePixels({0, 3392, 2400, 217088, 1024, 256, universal, 1, 33128448});
+  static_assert(tiles.offset == 0x26000 && tiles.flagsBytes == 0x26000 && tiles.flagsBytesPerRow == 256 && tiles.bytesPerRow == 13568);
+  // Plain rows: no room for the flags, an offset between pages, a second plane, 8 bytes a pixel.
+  constexpr SurfacePixels tight = surfacePixels({0, 3392, 2400, 217088, 1024, 256, universal, 1, 32718847});
+  static_assert(tight.offset == 0 && tight.bytesPerRow == 13568 && !tight.flagsBytesPerRow);
+  static_assert(!surfacePixels({1024, 3392, 2400, 217088, 1024, 256, universal, 1, 40000000}).flagsBytesPerRow);
+  static_assert(!surfacePixels({0, 3392, 2400, 217088, 1024, 256, universal, 2, 50000000}).flagsBytesPerRow);
+  static_assert(!surfacePixels({0, 3392, 2400, 434176, 2048, 256, universal, 1, 80000000}).flagsBytesPerRow);
+  constexpr SurfacePixels alpha = surfacePixels({32768, 100, 100, 1792, 256, 256, universal, 2, 80000000});
+  static_assert(alpha.offset == 32768 && alpha.bytesPerRow == 128 && alpha.bytesPerPixel == 1);
+  static_assert(surfacePixels({0, 16, 16, 320, 320, 256, universal, 1, 80000000}).bytesPerPixel == 0);   // 10 bits a pixel
+  CHECK(plainFormat(kFormatBGRALossless) == kFormatBGRA && plainFormat(kFormatB3A8) == kFormatB3A8 && plainFormat(fourcc('&', 'b', '3', '8')) == kFormatB3A8);
 }
 
 // --------------------------------------------------------------------------------------------------------------------- overlay
@@ -514,8 +513,6 @@ static void testJobs()
   j1.kind = Job::kFull;
   j1.base = A;
   j1.serial = 1;
-  j1.fenced = true;
-  j1.fence = 10;
   CHECK(offer(slot, j1, &displaced) == Offer::Taken && slot.busy);
   r.kind = Job::kFull;
   r.refresh = true;
@@ -527,7 +524,7 @@ static void testJobs()
   j2.overlay = K;
   j2.serial = 3;
   CHECK(offer(slot, j2, &displaced) == Offer::Merged && displaced.serial == 1);
-  CHECK(slot.job.kind == Job::kFull && slot.job.overlay == K && slot.job.serial == 3 && slot.job.fenced && slot.job.fence == 10 && !slot.job.refresh);
+  CHECK(slot.job.kind == Job::kFull && slot.job.overlay == K && slot.job.serial == 3 && !slot.job.refresh);
   Slot refreshSlot;
   offer(refreshSlot, r, &displaced);
   Job r2 = r;
@@ -730,44 +727,41 @@ static void testRefresh()
   CHECK(!refreshNeeded(kRefreshOff, false, true));
   CHECK(refreshNeeded(kRefreshUncovered, false, false) && !refreshNeeded(kRefreshUncovered, true, false) && refreshNeeded(kRefreshUncovered, true, true));
   CHECK(refreshNeeded(kRefreshAlways, true, false));
-  // the fence rule: never a frame the GPU has not finished
+  // never a frame the GPU has not finished
   Job frame;
   frame.kind = Job::kFull;
-  frame.fenced = true;
-  CHECK(verdict(frame, true, kRefreshUncovered, true, true) == Verdict::Draw);
-  CHECK(verdict(frame, false, kRefreshUncovered, false, false) == Verdict::Unfinished);
-  frame.fenced = false;   // no GPU fences (no Sm8750Gpu): drawn at once, as before
-  CHECK(verdict(frame, false, kRefreshUncovered, false, true) == Verdict::Draw);
+  CHECK(verdict(frame, true, kRefreshUncovered, true) == Verdict::Draw);
+  CHECK(verdict(frame, false, kRefreshUncovered, false) == Verdict::Unfinished);
   Job again;
   again.kind = Job::kFull;
   again.refresh = true;
-  CHECK(verdict(again, true, kRefreshUncovered, true, true) == Verdict::NotNeeded);
-  CHECK(verdict(again, true, kRefreshUncovered, false, true) == Verdict::Draw);
-  CHECK(verdict(again, true, kRefreshUncovered, false, false) == Verdict::Unfinished);   // the frame on screen still drawn
+  CHECK(verdict(again, true, kRefreshUncovered, true) == Verdict::NotNeeded);
+  CHECK(verdict(again, true, kRefreshUncovered, false) == Verdict::Draw);
+  CHECK(verdict(again, false, kRefreshUncovered, false) == Verdict::Unfinished);   // the frame on screen still drawn
   again.last = true;
-  CHECK(verdict(again, true, kRefreshUncovered, true, true) == Verdict::Draw);
+  CHECK(verdict(again, true, kRefreshUncovered, true) == Verdict::Draw);
   int a, k;
   Pipeline pipe;
   SwapLayers w;
   w.mask = 1;
   w.surface[0] = &a;
   LayerChange ch;
-  Job job = pipe.swapJob(w, true, 5, false, &ch);
-  CHECK(job.kind == Job::kFull && job.serial == 1 && job.fenced && job.fence == 5 && job.base == &a && pipe.refreshLeft == kRefreshTicks);
+  Job job = pipe.swapJob(w, false, &ch);
+  CHECK(job.kind == Job::kFull && job.serial == 1 && job.base == &a && pipe.refreshLeft == kRefreshTicks);
   pipe.pending = true;
   Job r;
   CHECK(!pipe.refreshJob(&r) && pipe.refreshLeft == kRefreshTicks && !pipe.forcedRefreshJob(&r));   // nothing while a swap waits
   pipe.swapDone(false);
-  CHECK(pipe.refreshJob(&r) && r.refresh && !r.last && r.kind == Job::kFull && r.serial == 2 && !r.fenced && !r.flip);
+  CHECK(pipe.refreshJob(&r) && r.refresh && !r.last && r.kind == Job::kFull && r.serial == 2 && !r.flip);
   w = {};
   w.mask = 2;
   w.surface[1] = &k;
   w.x1 = 5;
-  job = pipe.swapJob(w, false, 0, false, &ch);
+  job = pipe.swapJob(w, false, &ch);
   CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.x1 == 5 && pipe.refreshLeft == kRefreshTicks - 1);
   w = {};
   w.mask = 4;   // layer 2 only: no job
-  job = pipe.swapJob(w, false, 0, false, &ch);
+  job = pipe.swapJob(w, false, &ch);
   CHECK(job.kind == Job::kNone && job.serial == 0 && ch.other);
   pipe.swapDone(true);   // a flipped frame: no refresh copies
   CHECK(pipe.refreshLeft == 0 && !pipe.refreshJob(&r) && pipe.forcedRefreshJob(&r) && r.last);
@@ -775,7 +769,7 @@ static void testRefresh()
   w = {};
   w.mask = 1;   // layer 0 off: a full job (black), the countdown ends
   pipe.refreshLeft = 7;
-  job = pipe.swapJob(w, false, 0, false, &ch);
+  job = pipe.swapJob(w, false, &ch);
   CHECK(job.kind == Job::kFull && !job.base && pipe.refreshLeft == 0 && !pipe.refreshJob(&r) && !pipe.forcedRefreshJob(&r));
 }
 
@@ -826,29 +820,29 @@ static void testDamage()
   w.surface[0] = &a;
   w.dirty = dirtyRegion(true, ok, 3392, 2400);
   LayerChange ch;
-  Job j = pipe.swapJob(w, true, 1, false, &ch);
+  Job j = pipe.swapJob(w, false, &ch);
   CHECK(j.kind == Job::kFull && !j.frameAll && (j.frameDamage == Rect{100, 200, 300, 40}));
   w.surface[0] = &b;
   w.dirty = DirtyRegion();
-  j = pipe.swapJob(w, true, 2, false, &ch);
+  j = pipe.swapJob(w, false, &ch);
   CHECK(j.kind == Job::kFull && j.frameAll && j.frameDamage.empty());
   pipe.damage = false;
   w.surface[0] = &a;
   w.dirty = dirtyRegion(true, ok, 3392, 2400);
-  CHECK(pipe.swapJob(w, true, 3, false, &ch).frameAll);
+  CHECK(pipe.swapJob(w, false, &ch).frameAll);
   pipe.damage = true;
   SwapLayers c;
   c.mask = 2;
   c.surface[1] = &k;
-  j = pipe.swapJob(c, false, 0, false, &ch);
+  j = pipe.swapJob(c, false, &ch);
   CHECK(j.kind == Job::kCursor && !j.frameAll && j.frameDamage.empty());
   SwapLayers off;
   off.mask = 1;
   off.dirty = dirtyRegion(true, ok, 3392, 2400);
-  CHECK(pipe.swapJob(off, false, 0, false, &ch).frameAll);   // layer 0 off: black everywhere
+  CHECK(pipe.swapJob(off, false, &ch).frameAll);   // layer 0 off: black everywhere
   w.surface[0] = &b;
-  CHECK(pipe.swapJob(w, true, 4, false, &ch).frameAll);      // the first frame after it: the panel is black, not the frame before
-  CHECK(!pipe.swapJob(w, true, 5, false, &ch).frameAll);     // the next one is from its region again
+  CHECK(pipe.swapJob(w, false, &ch).frameAll);      // the first frame after it: the panel is black, not the frame before
+  CHECK(!pipe.swapJob(w, false, &ch).frameAll);     // the next one is from its region again
   Job r;
   CHECK(pipe.refreshJob(&r) && r.refresh && !r.frameAll && r.frameDamage.empty());
   CHECK(pipe.forcedRefreshJob(&r) && r.frameAll);
@@ -995,6 +989,7 @@ struct Surface {
   bool claimed = false;   // WindowServer is drawing it for a swap not yet submitted
   int64_t readFrom = -1, readUntil = -1;
   int frame = 0;
+  uint32_t written = 0;   // the fence of its newest write, of those submitted
 };
 struct Config {
   uint32_t defer = kDeferAlways;
@@ -1016,6 +1011,9 @@ struct Config {
   int64_t fullPeriod = 400000;
   unsigned dropOneIn = 0;    // the family drops a queued frame swap that a newer frame swap follows, one in N (0: never)
   bool gapGuard = true;      // the driver makes a frame whole after a swap-number gap (SwapSequence)
+  int64_t shotEvery = 0, shotCopy = 12000;   // a screenshot of the flipped surface this often (0: none), and how long it reads
+  bool shotHolds = true;                     // no swap completes while one reads (InFlight::readers)
+  bool cursor = true;
   bool priorityCursor = false;   // the family puts cursor-only swaps at the head of its queue (queue_move_entry_gated)
 };
 struct Result {
@@ -1025,6 +1023,7 @@ struct Result {
   unsigned behind = 0, stalled = 0;   // swap_begin_gated left a swap queued behind a full in-flight list / with room
   unsigned outOfOrder = 0;            // swaps completed after a newer one
   unsigned damageCopies = 0, auditTrips = 0, auditPoints = 0, periodic = 0, familyDrops = 0, gaps = 0;
+  unsigned shots = 0, shotsTorn = 0, flippedDuringShot = 0;
   int64_t damageArea = 0, copiedArea = 0;   // pixels composed by damage copies / by every frame's composition
   bool finalMatches = false;
 };
@@ -1055,7 +1054,8 @@ public:
   Result run()
   {
     at(0, [this] {wsFrame();});
-    at(1000, [this] {wsCursor();});
+    if (cfg.cursor) at(1000, [this] {wsCursor();});
+    if (cfg.shotEvery) at(cfg.shotEvery, [this] {shoot();});
     armVbl();
     while (!events.empty()) {
       const Event e = events.top();
@@ -1153,6 +1153,26 @@ private:
   {
     if (now >= s.readFrom && now < s.readUntil) result.torn++;   // the copy thread is reading it
     if (&s == flippedSurface) result.torn++;                      // the DPU scans it
+    if (&s == shotSurface) result.shotsTorn++;
+  }
+  // ---------------------------------------------------------------- a screenshot (NativeGopDisplay's shotSysctl)
+  const void *shotSurface = nullptr;
+  void shoot()
+  {
+    if (now > cfg.duration) return;
+    if (flippedSurface) {
+      if (cfg.shotHolds) inFlight.readers++;
+      shotSurface = flippedSurface;
+      result.shots++;
+      at(now + cfg.shotCopy, [this, flips = result.flips] {
+        if (result.flips != flips) result.flippedDuringShot++;
+        shotSurface = nullptr;
+        if (!cfg.shotHolds) return;
+        inFlight.readers--;
+        jobDone(panelState.flipped);
+      });
+    }
+    at(now + cfg.shotEvery, [this] {shoot();});
   }
   // ---------------------------------------------------------------- WindowServer
   bool inUse(const Surface *s)
@@ -1183,6 +1203,7 @@ private:
       gpuBusyUntil = end;
       const uint32_t fence = ++submitted;
       retireTime[fence] = end;
+      s.written = fence;
       // what this frame changes of the scene: mostly a small part, sometimes all of it, sometimes nothing
       Rect changed;
       const unsigned roll = random() % 10;
@@ -1336,13 +1357,13 @@ private:
       result.gaps++;
     }
     LayerChange change;
-    const Job job = pipe.swapJob(current.layers, true, submitted, cfg.flipMode, &change);
+    const Job job = pipe.swapJob(current.layers, cfg.flipMode, &change);
     const uint64_t ownJob = job.kind != Job::kNone ? job.serial : 0;
     if (change.base) framesThisCall++;
     const Admission a = admitSwap(slot, busy, job, change, cfg.flipMode ? uint32_t(kDeferAlways) : cfg.defer);
     if (a.abortBusy) abortRefresh();
     const uint64_t waitSerial = a.waitSerial > inFlight.lastSerial() ? a.waitSerial : inFlight.lastSerial();
-    if (!inFlight.empty() || (waitSerial && doneSerial < waitSerial)) {
+    if (inFlight.mustWait(waitSerial, doneSerial)) {
       waiting.push_back({current, ownJob});
       inFlight.push({&waiting.back(), current.id, waitSerial, 0});
       pipe.pending = true;
@@ -1374,8 +1395,6 @@ private:
   uint32_t fenceWanted = 0;
   Job job;
   bool unfinished = false;     // a swap's job was left undrawn (its fence had not passed): the ticks retry
-  bool needFenced = false;     // the fence the panel's state needs: the newest swap job's
-  uint32_t needFence = 0;
   bool refreshRunning = false, refreshAborted = false;   // a refresh being drawn: composed when it ends, as far as it got
   int64_t refreshStart = 0, refreshCost = 0;
   Plan refreshPlan;
@@ -1387,9 +1406,10 @@ private:
     if (copyBusy) return;
     if (!takeJob(slot, busy, &job)) return;
     copyBusy = true;
-    if (job.fenced && retired < job.fence) {   // waitGpuFence: until retired, at most the hang guard
+    const uint32_t needs = std::max(job.base ? surf(job.base).written : 0, job.overlay ? surf(job.overlay).written : 0);
+    if (!job.refresh && retired < needs) {   // until retired, at most the hang guard
       waitingFence = true;
-      fenceWanted = job.fence;
+      fenceWanted = needs;
       const uint64_t generation = ++fenceGeneration;
       at(now + cfg.fenceTimeout, [this, generation] {
         if (waitingFence && generation == fenceGeneration) {
@@ -1400,7 +1420,7 @@ private:
       });
       return;
     }
-    draw(true);
+    draw(retired >= needs);
   }
   void wakeFence()
   {
@@ -1461,13 +1481,8 @@ private:
   }
   void draw(bool retiredNow)
   {
-    const bool covered = job.fenced && retiredNow;
-    if (job.kind == Job::kFull && !job.refresh) frameCovered = covered;
-    if (!job.refresh) {
-      needFenced = job.fenced;
-      needFence = job.fence;
-    }
-    const Verdict v = verdict(job, retiredNow, cfg.policy, frameCovered, !needFenced || retired >= needFence);
+    if (job.kind == Job::kFull && !job.refresh) frameCovered = retiredNow;
+    const Verdict v = verdict(job, retiredNow, cfg.policy, frameCovered);
     int64_t cost = 0;
     bool flipped = false;
     if (v == Verdict::NotNeeded) result.skippedRefresh++;
@@ -1483,7 +1498,7 @@ private:
       const Overlay o = overlayFor(job, &cursor);
       const Rect on = overlayOnPanel(o, kW, kH);
       const bool fullDue = cfg.fullPeriod && lastFull && now - lastFull >= cfg.fullPeriod;
-      const bool damageOk = damageAllowed(cfg.damageMode && !damageOff, job.refresh ? frameCovered : covered, fullDue);
+      const bool damageOk = damageAllowed(cfg.damageMode && !damageOff, job.refresh ? frameCovered : retiredNow, fullDue);
       Plan plan = planJob(panelState, job, on, panelRect(kW, kH), damageOk);
       if (plan.full && fullDue && !job.refresh && cfg.damageMode && !damageOff && !job.frameAll) result.periodic++;
       if (plan.tryFlip) {
@@ -1680,6 +1695,30 @@ static void testSimulation()
       std::printf("sim cursor first: %u frames (%u with the queue in order), %u swaps, %u completed after a newer one\n", r.frames,
                   fifo.frames, r.swaps, r.outOfOrder);
   }
+  // Screenshots while every refresh brings a new frame: nobody draws into the surface one reads, and the flips go on.
+  for (unsigned seed = 1; seed <= 6; seed++)
+    for (unsigned buffers : {2u, 3u}) {
+      Config c;
+      c.seed = seed;
+      c.buffers = buffers;
+      c.flipMode = true;
+      c.cursor = false;   // on the panel it would put the boot framebuffer back
+      c.frameMin = c.frameMax = 8333;
+      c.gpuMin = 1000;
+      c.gpuMax = 6000;
+      const Result none = World(c).run();
+      c.shotEvery = 97000;
+      const Result r = World(c).run();
+      CHECK(r.shots >= 20 && r.shotsTorn == 0 && r.torn == 0 && r.garbage == 0 && r.outOfOrder == 0 && r.earlyCompletions == 0);
+      CHECK(r.finalMatches && r.idleMismatches == 0);
+      if (buffers == 3) CHECK(r.flippedDuringShot + 1 >= r.shots && r.frames + 2 >= none.frames);   // a third one to go on with
+      c.shotHolds = false;
+      const Result loose = World(c).run();
+      if (buffers == 2) CHECK(loose.shotsTorn > 0);   // the frame handed back is drawn next, at once
+      if (seed == 1)
+        std::printf("sim screenshots, %u buffers: %u of 12 ms, %u frames (%u without); drawn into %u times when nothing holds the frame\n",
+                    buffers, r.shots, r.frames, none.frames, loose.shotsTorn);
+    }
   // Damage (2026-11-12): WindowServer's frames change a part of the scene and say so in their dirty region. With damage copies the
   // panel still equals the reference whenever everything is idle and at the end, no copy reads a frame in progress or a surface being
   // drawn, and the frames cost their region, not the panel; a region that leaves changes out trips the audit once (damage off, the
@@ -2005,13 +2044,13 @@ static void testRefreshContract()
     // QuartzCore's heartbeat from displayMinRefreshInterval: value * 2^-32 seconds
     CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / 120) < 1e-9);
     CHECK(fixedAttributes(60, toAbs, w) && w[kMinFixed] == 0x04444444ull);
-    for (const unsigned hz : {90u, 144u}) {
+    for (const unsigned hz : {24u, 25u, 90u, 144u}) {
         CHECK(fixedAttributes(hz, toAbs, w));
         CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / hz) < 1e-9);
         CHECK(w[kMaxFixed] == w[kMinFixed] && w[kMaxAbs] == w[kMinAbs] && !w[kStepFixed] && !w[kStepAbs]);
         CHECK(nextDeadline(0, 1000, w[kMinAbs]) == 1000 + toAbs(periodNs(hz)));
     }
-    CHECK(!fixedAttributes(29, toAbs, w) && !fixedAttributes(241, toAbs, w) && !fixedAttributes(0, toAbs, w));
+    CHECK(!fixedAttributes(0, toAbs, w));
     // the VBL tick: P = 200000 ticks (120 Hz at 24 MHz)
     const uint64_t P = 200000;
     CHECK(nextDeadline(0, 1000, P) == 1000 + P);                       // none armed
@@ -2035,40 +2074,15 @@ static void testRefreshContract()
     CHECK(prev == P * 1200 && due == P * 1201);
 }
 
-static void testFencePoll()
+static void testModes()
 {
-    using namespace gopfence;
-    // A fake sm8750-gpu-fence-wait: what it was asked, and the status it answers.
-    uint32_t askedFence = 0;
-    uint64_t askedDeadline = 1;
-    int32_t answer = kSuccess, callResult = kSuccess;
-    auto call = [&](uint32_t fence, uint64_t deadline, int32_t *status) {
-        askedFence = fence;
-        askedDeadline = deadline;
-        *status = answer;
-        return callResult;
-    };
-    CHECK(wait(7, 0, call) == Outcome::Retired && askedFence == 7 && askedDeadline == 0);   // no deadline: the GPU decides
-    answer = kNotResponding;
-    CHECK(wait(8, 0, call) == Outcome::Lost && askedFence == 8);
-    answer = kTimeout;
-    CHECK(wait(9, 123, call) == Outcome::Timeout && askedDeadline == 123);
-    answer = kNotReady;
-    CHECK(wait(10, 0, call) == Outcome::NotReady);
-    answer = int32_t(0xe00002bc);   // any other status
-    CHECK(wait(10, 0, call) == Outcome::NotReady);
-    answer = kSuccess;
-    callResult = int32_t(0xe00002c7);   // a GPU driver without the function (kIOReturnUnsupported): no answer, never "retired"
-    CHECK(wait(11, 0, call) == Outcome::NotReady);
-    callResult = kSuccess;
-    CHECK(wait(UINT32_MAX, 0, call) == Outcome::Retired && askedFence == UINT32_MAX);
-    // Only a retired fence draws its frame: a lost GPU, a timeout or no GPU leave the previous frame.
-    CHECK(drawable(Outcome::Retired));
-    CHECK(!drawable(Outcome::Lost));
-    CHECK(!drawable(Outcome::Timeout));
-    CHECK(!drawable(Outcome::NotReady));
-    CHECK(!std::strcmp(name(Outcome::Lost), "the GPU is lost") && !std::strcmp(name(Outcome::Retired), "retired"));
-    CHECK(!std::strcmp(name(Outcome::Timeout), "timed out") && !std::strcmp(name(Outcome::NotReady), "no GPU"));
+    using namespace goprefresh;
+    CHECK(timingScore(3, 0) > timingScore(3, 1) && timingScore(3, 1) > timingScore(3, 2) && timingScore(3, 2) > 0);
+    const ModeBlock mode = {0, 100, 1001, {}};
+    uint8_t bytes[44];
+    memcpy(bytes, &mode, sizeof mode);
+    for (unsigned i = 0; i < sizeof bytes; ++i)
+        CHECK(bytes[i] == (i == 4 ? 100 : i == 8 ? 1001 & 0xff : i == 9 ? 1001 >> 8 : 0));
 }
 
 // The Night Shift observer's helpers (GopColorLog.h): two's-complement S31.32 as QuartzCore sends set_matrix's words, 16.16 corrections.
@@ -2158,24 +2172,6 @@ static void testColorLog()
     CHECK(plan(warm, false, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::diagonal);
 }
 
-static void testShotBusyDiagnostics()
-{
-    using namespace gopshot;
-    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::initialLock) == BusyReason::initialLock);
-    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::finalLock) == BusyReason::finalLock);
-    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::changed) == BusyReason::scanoutChanged);
-    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::none) == BusyReason::dpuBusy);
-    CHECK(!std::strcmp(busyReasonName(BusyReason::oddEpoch), "odd-epoch"));
-    CHECK(!std::strcmp(busyReasonName(BusyReason::finalEpoch), "final-epoch"));
-
-    BusyCounts counts;
-    for (unsigned i = 0; i < unsigned(BusyReason::count); ++i) CHECK(counts.record(BusyReason(i)) == 1);
-    CHECK(counts.record(BusyReason::scanoutChanged) == 2);
-    CHECK(counts.record(BusyReason::initialLock) == 2);
-    CHECK(counts.record(BusyReason::scanoutChanged) == 3);
-    CHECK(counts.byReason[unsigned(BusyReason::finalEpoch)] == 1);
-}
-
 static void testPresentationContent()
 {
     using namespace gopcompose;
@@ -2183,13 +2179,13 @@ static void testPresentationContent()
     SwapLayers s{};
     s.mask=1;s.surface[0]=reinterpret_cast<const void *>(0x1000);
     LayerChange c;
-    const Job first=p.swapJob(s,true,1,true,&c);
+    const Job first=p.swapJob(s, true,&c);
     CHECK(first.content==1);
     Job refresh;
     CHECK(p.forcedRefreshJob(&refresh) && refresh.content==first.content);
     CHECK(p.retryJob(true,&refresh) && refresh.content==first.content);
     s.surface[0]=reinterpret_cast<const void *>(0x2000);
-    const Job second=p.swapJob(s,true,2,true,&c);
+    const Job second=p.swapJob(s, true,&c);
     CHECK(second.content==2);
     CHECK(p.forcedRefreshJob(&refresh) && refresh.content==second.content);
 }
@@ -2235,6 +2231,11 @@ static void testVsyncPacing()
     CHECK(fenceDeadlineAbs(500000, 0, P, M) == 500000 + P - M);
     CHECK(fenceDeadlineAbs(1000000 + 125 * P, 1000000, P, M) == 1000000 + 126 * P - M);
     CHECK(fenceDeadlineAbs(100, 0, P, P + 5000) == 0);  // no underflow
+
+    // One display sets the GPU's clock: the fastest lit one, and never two or none while one is lit.
+    const struct {uint32_t hz[2]; int one;} lit[] = {{{120, 0}, 0}, {{0, 60}, 1}, {{120, 60}, 0}, {{90, 120}, 1}, {{120, 120}, 0}, {{0, 0}, -1}};
+    for (const auto &l : lit)
+        CHECK(setsGpuClock(l.hz, 0) == (l.one == 0) && setsGpuClock(l.hz, 1) == (l.one == 1));
 
     // swap_wait packing preserves 16-bit IOReturns, 24-bit swapID, options bits [6:0] and bit 31.
     const uint32_t b = packSwapWaitB(static_cast<int32_t>(0xe00002d1u), 0);
@@ -2328,20 +2329,95 @@ static void testTimedPresent()
     CHECK(evaluatePresent(nextEdge + (P * 7) / 8, aged) == PresentVerdict::HoldUntilEdge);
 }
 
+static void testFrameInfo()
+{
+    static const char *const expected[] = {
+        "Presentation_time",
+        "Presentation_delta",
+        "Requested_presentation",
+        "Flags",
+        "CA_mode",
+    };
+    for (unsigned i = 0; i < 5; ++i) {
+        unsigned count = 0, mask = ~0u;
+        char key[64];
+        std::memset(key, 'x', sizeof key);
+        CHECK(gopframeinfo::supported(i, &count, &key, &mask));
+        CHECK(count == 5 && mask == 0);
+        CHECK(!std::strcmp(key, expected[i]));
+        for (unsigned j = unsigned(std::strlen(expected[i])) + 1; j < sizeof key; ++j)
+            CHECK(key[j] == 0);
+    }
+    unsigned count = 0, mask = ~0u;
+    char key[64];
+    std::memset(key, 'x', sizeof key);
+    CHECK(!gopframeinfo::supported(5, &count, &key, &mask));
+    CHECK(count == 5 && mask == 0);
+    for (unsigned j = 0; j < sizeof key; ++j)
+        CHECK(key[j] == 0);
+    CHECK(!gopframeinfo::supported(~0u, &count, &key, &mask));
+    CHECK(count == 5 && mask == 0);
+}
+
+// A display on the USB-C port, as IOMobileFramebuffer is told of it.
+static void testExternal()
+{
+  using namespace gopexternal;
+  const Sm8750DpDisplay none = nothing(1000);
+  CHECK(none.count == 1 && sm8750DpuMixers(none.modes[0].timing) == 1 && hertz(none.modes[0]) == 60 && !findMode(none, 1001));
+  Sm8750DpDisplay d;
+  memcpy(d.vendor, "DEL", 4);
+  d.product = 0xa11e;
+  d.serial = 0x4c34b1;
+  d.week = 43;
+  d.year = 2019;
+  d.widthMm = 600;
+  d.heightMm = 340;
+  d.count = 3;
+  d.modes[0] = {{2560, 48, 32, 80, 1440, 3, 5, 33, 241500, false, true}, 1000, 3928919};   // 59.95 Hz
+  d.modes[1] = {{3840, 48, 32, 80, 1080, 3, 5, 23, 266500, false, true}, 1001, 60u << 16};
+  d.modes[2] = {{1920, 88, 44, 148, 1080, 4, 5, 36, 148500, false, false}, 1002, 60u << 16};
+  CHECK(vendorNumber(d.vendor) == 0x10ac);
+  CHECK(hertz(d.modes[0]) == 60);
+  CHECK(findMode(d, 1002) == &d.modes[2] && !findMode(d, 999) && !findMode(d, 1003));
+  CHECK(largest(d).width == 3840 && largest(d).height == 1440);
+  CHECK(settled(true, kSm8750DpuFlipShown) && settled(true, kSm8750DpuFlipPaused) && settled(false, kSm8750DpuFlipLatch));
+  CHECK(!settled(true, kSm8750DpuFlipLatch) && !settled(true, kSm8750DpuFlipSize));
+  char id[37], other[37];
+  uuid(d, id);
+  CHECK(!strcmp(id, "10ACA11E-004C-34B1-2B07-E30002580154"));
+  d.serial++;
+  uuid(d, other);
+  CHECK(strcmp(id, other));
+  // The output starts while a swap waits: its frame is brought again behind it, and nothing when there is none.
+  Pipeline pipe;
+  LayerChange change;
+  Job again;
+  CHECK(!pipe.currentJob(&again));
+  SwapLayers swap;
+  swap.mask = 1;
+  swap.surface[0] = &pipe;
+  const Job first = pipe.swapJob(swap, true, &change);
+  pipe.pending = true;
+  CHECK(!pipe.forcedRefreshJob(&again) && pipe.currentJob(&again));
+  CHECK(again.kind == Job::kFull && again.refresh && again.base == &pipe && again.content == first.content && again.serial > first.serial);
+}
+
 int main()
 {
     testPresentationContent();
-    testShotBusyDiagnostics();
     testRefreshContract();
+    testModes();
     testVsyncPacing();
     testPeriodTracker();
     testTimedPresent();
-    testFencePoll();
     testColorLog();
+    testFrameInfo();
+    testExternal();
   testGeometry();
   testParallelRows();
   testPixels();
-  testFlipLayout();
+  testSurfacePixels();
   testOverlay();
   testCompose();
   testLayers();

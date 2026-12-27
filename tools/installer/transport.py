@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""POSIX USB ACM transport; Python standard library only, Linux and macOS."""
+"""POSIX USB ACM transport, and the local backend for the installer on the tablet; Python standard library only."""
 import base64
 import binascii
 from collections import deque
@@ -9,8 +9,10 @@ import gzip
 import os
 from pathlib import Path
 import plistlib
+import re
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 import termios
@@ -18,6 +20,8 @@ import time
 import tty
 from xml.parsers.expat import ExpatError
 import zlib
+
+from sparse import write as sparse_write
 
 
 RULE = '70-onepluspad-2pro-macos-installer.rules'
@@ -27,13 +31,37 @@ RULE_HELP = (f'  sudo install -m 644 tools/installer/{RULE} /etc/udev/rules.d/\n
 ACCESS_HELP = 'This user cannot open the installer USB serial port. Install the udev rule once, then retry:\n' + RULE_HELP
 MODEM_HELP = ('ModemManager is running and would type AT commands into the installer shell. Install the current\n'
               'udev rule, which keeps it away from the tablet, then retry:\n' + RULE_HELP)
-# Raw bytes per upload command. Each command starts a few processes on the tablet, about a second in all
+# Raw bytes per transfer command. Each command starts a few processes on the tablet, about a second in all
 # for a 200 MB payload at this size, and one piece still crosses a slow link well within the reply timeout.
 CHUNK = 4 << 20
+# How often a piece is asked for before the link counts as broken.
+TRIES = 5
 
 
 def quote(value):
     return shlex.quote(str(value))
+
+
+def progress(verb, before, done, size):
+    """One log line per tenth of a transfer."""
+    if done * 10 // size > before * 10 // size:
+        print(f'SERIAL {verb} {done * 100 // size}% ({done} of {size} bytes)', flush=True)
+
+
+def intact(ask, size, what):
+    """The SIZE bytes, at most CHUNK, that the command run by ASK() read on the tablet and piped into gzip and base64.
+    gzip's CRC and the size show a reply that lost bytes on the way, and only that one is asked for again."""
+    for _ in range(TRIES):
+        encoded = ask()
+        try:
+            data = gzip.decompress(base64.b64decode(encoded))
+            if len(data) == size:
+                return data
+            error = f'{len(data)} bytes instead of {size}'
+        except (binascii.Error, EOFError, OSError, zlib.error) as damage:
+            error = damage
+        print(f'SERIAL {what}: damaged reply ({error})', flush=True)
+    raise RuntimeError(f'{what} failed {TRIES} times: {error}')
 
 
 def preflight():
@@ -201,15 +229,19 @@ class Serial:
             output += line + b'\n'
 
     def download(self, remote, local):
-        """Copy a tablet file or partition to the host, compressed on the tablet: partitions are mostly
-        padding and payloads mostly compressible, so a few times less crosses the line."""
-        encoded = self.run(f'gzip -c <{quote(remote)} | base64', timeout=600, label=f'download {remote} -> {local}')
-        try:
-            data = gzip.decompress(base64.b64decode(encoded))
-        except (binascii.Error, EOFError, OSError, zlib.error) as error:
-            raise RuntimeError(f'Download of {remote} failed: {error}') from None
+        """Copy a tablet file or partition to the host in CHUNK pieces, one command each as in upload: a single reply for a
+        whole partition is a stream of tens of seconds, and one byte lost in it costs all of it. The caller checks the
+        whole file's digest on the tablet."""
+        size = int(self.run(f'wc -c <{quote(remote)}', quiet=True))
+        print(f'SERIAL download {remote} -> {local} ({size} bytes)', flush=True)
         with Path(local).open('xb') as stream:
-            stream.write(data)
+            for start in range(0, size, CHUNK):
+                # A sysfs file gives at most a page per read, so dd counts pages.
+                command = (f'dd if={quote(remote)} bs=4096 skip={start // 4096} count={CHUNK // 4096} 2>/dev/null | '
+                           'gzip | base64')
+                done = stream.write(intact(lambda: self.run(command, quiet=True), min(CHUNK, size - start),
+                                           f'Download of {remote} at byte {start}'))
+                progress('download', start, start + done, size)
             stream.flush()
             os.fsync(stream.fileno())
 
@@ -221,16 +253,14 @@ class Serial:
         size = Path(local).stat().st_size
         print(f'SERIAL upload {local} -> {remote} ({size} bytes)', flush=True)
         self.run(f': > {quote(remote)}', quiet=True)
-        sent = shown = 0
+        sent = 0
         with Path(local).open('rb') as stream:
             while chunk := stream.read(CHUNK):
                 text = base64.b64encode(gzip.compress(chunk, compresslevel=1, mtime=0)) + b'\n'
                 self.run(f"printf 'READY\\n'; head -c {len(text)} | base64 -d | gunzip -c >> {quote(remote)}",
                          data=text, quiet=True)
                 sent += len(chunk)
-                if sent * 10 // size > shown:
-                    shown = sent * 10 // size
-                    print(f'SERIAL upload {sent * 100 // size}% ({sent} of {size} bytes)', flush=True)
+                progress('upload', sent - len(chunk), sent, size)
 
     def reboot_bootloader(self):
         # ACK before reboot; do not require a reply over a disappearing USB link.
@@ -261,3 +291,129 @@ class Fastboot:
 
     def flash(self, name, path):
         self.run('-S', '256M', 'flash', name, path)
+
+
+class LocalSerial:
+    """The installer's own shell, for the installer running on the tablet: the commands the host sends over USB run
+    here, and a transfer is a copy. ROOT prefixes the paths this side opens itself (tests give a scratch tree)."""
+
+    def __init__(self, root='/'):
+        self.root = Path(root)
+
+    def path(self, name):
+        return self.root / str(name).lstrip('/')
+
+    def close(self):
+        pass
+
+    def run(self, command, timeout=600, label=None, data=None, quiet=False):
+        if not quiet:
+            print('LOCAL ' + (label or command), flush=True)
+        result = subprocess.run(['sh', '-c', command], input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=timeout)
+        output = result.stdout
+        if data is not None:
+            output = output.removeprefix(b'READY\n')
+        text = output.decode(errors='replace')
+        if result.returncode:
+            raise RuntimeError(text)
+        return text.strip()
+
+    def download(self, remote, local):
+        print(f'LOCAL copy {remote} -> {local}', flush=True)
+        with self.path(remote).open('rb') as src, Path(local).open('xb') as dst:
+            shutil.copyfileobj(src, dst, 4 << 20)
+            dst.flush()
+            os.fsync(dst.fileno())
+
+    def upload(self, local, remote):
+        print(f'LOCAL copy {local} -> {remote}', flush=True)
+        shutil.copyfile(local, self.path(remote))
+
+    def reboot_bootloader(self):
+        """Nothing to restart: the installer on the tablet writes every partition itself."""
+        self.run('sync', quiet=True)
+
+
+ABL_CMDLINE = '/run/erhai/abl-cmdline'
+
+
+def cmdline_words(text):
+    return dict(word.split('=', 1) for word in text.split() if '=' in word)
+
+
+class LocalFastboot:
+    """Fastboot's partition commands done by the installer on the tablet: flash writes the partition through the sparse
+    writer and reads it back, erase discards it as the bootloader's erase unmaps it, and the variables come from ABL's
+    identity arguments. Partitions are found by name in sysfs, which follows the table the kernel has read last."""
+
+    def __init__(self, shell, disk):
+        self.shell = shell
+        self.disk = disk
+        self.base = ['local']
+
+    def run(self, *args):
+        args = tuple(map(str, args))
+        print('LOCAL fastboot ' + shlex.join(args), flush=True)
+        if args[0] == 'getvar':
+            return f'{args[1]}: {self.variable(args[1])}\n'
+        if args[0] == 'erase':
+            self.erase(args[1])
+        elif 'flash' in args:
+            self.flash(args[-2], args[-1])
+        elif args[0] != 'reboot':
+            # The setup server restarts the tablet once the user has seen the result.
+            raise ValueError('Not available on the tablet: fastboot ' + args[0])
+        return ''
+
+    def words(self):
+        """The bootloader's identity arguments, which the installer's init keeps from ABL's command line or, started
+        by the boot menu, from the copy the menu puts in the device tree."""
+        return cmdline_words(self.shell.path(ABL_CMDLINE).read_text())
+
+    def variable(self, name):
+        if name == 'current-slot':
+            return self.active_slot()
+        if name == 'serialno':
+            words = self.words()
+            return words.get('androidboot.serialno') or words['oplusboot.serialno']
+        if name == 'is-userspace':
+            return 'no'
+        if name.startswith('partition-size:'):
+            return hex(int(self.sysfs(name.split(':', 1)[1]).joinpath('size').read_text()) * 512)
+        raise RuntimeError('Missing fastboot variable ' + name)
+
+    def active_slot(self):
+        """The slot whose boot partition has the A/B active attribute (bit 50) in its GPT entry: the one ABL boots. The
+        bootloader's arguments do not say it when the boot menu started this environment."""
+        active = []
+        for slot in ('a', 'b'):
+            uevent = self.sysfs('boot_' + slot).joinpath('uevent').read_text()
+            node = re.search(r'^DEVNAME=(\S+)$', uevent, re.M)[1]
+            number = re.search(r'^PARTN=(\d+)$', uevent, re.M)[1]
+            info = self.shell.run(f'sgdisk -i {number} /dev/{re.sub(r"[0-9]+$", "", node)}')
+            if int(re.search(r'Attribute flags: ([0-9A-Fa-f]{16})', info)[1], 16) >> 50 & 1:
+                active.append(slot)
+        if len(active) != 1:
+            raise RuntimeError(f'Active boot slots: {active or "none"}')
+        return active[0]
+
+    def sysfs(self, name):
+        for uevent in sorted(self.shell.path('/sys/class/block').glob('*/uevent')):
+            if f'PARTNAME={name}\n' in uevent.read_text() + '\n':
+                return uevent.parent
+        raise ValueError(f'No partition named {name}')
+
+    def device(self, name):
+        node = re.search(r'^DEVNAME=(\S+)$', self.sysfs(name).joinpath('uevent').read_text(), re.M)[1]
+        return '/dev/' + node
+
+    def erase(self, name):
+        self.shell.run('blockdev --setrw ' + self.disk)
+        self.shell.run('blkdiscard ' + quote(self.device(name)))
+
+    def flash(self, name, path):
+        self.shell.run('blockdev --setrw ' + self.disk)
+        device = self.device(name)
+        print(f'LOCAL flash {name} ({device}): {sparse_write(path, self.shell.path(device))} bytes written and read back',
+              flush=True)

@@ -9,17 +9,17 @@
 //     never reach WCN7860, full-MTU A2DP L2CAP/ACL frames stay intact, and unknown H4
 //     indicators or oversized frames are drained and dropped without losing frame sync.
 //   - Local Command Complete replies for Broadcom/Apple/SRS vendor commands (OGF 0x3f:
-//     0xfc79/0xfc5a identify BCM4388C2 0xb8, 0xfdd0 sub (0x01, 0x17) returns 0x79b8 (matching BCM4388C2 0xb8 / SRS_7932)
-//     while echoing 2-byte sub-opcodes for other 0xfdd0 VSCs so bluetoothd's _SRS_SubOpcodeChecker
-//     completes immediately instead of timing out, 0xfc01/0xfc1a acknowledge BD_ADDR, 0xfc1c/0xfc1e/0xfc7e
-//     acknowledge Broadcom SCO/PCM/WBS setup so HFP proceeds to standard HCI SCO, remaining
-//     0xfc00..0xffff return Unknown HCI Command 0x01) and Default Erroneous Data Reporting
+//     0xfc79/0xfc5a identify BCM4388C2 0xb8, 0xfdd0 sub (0x01, 0x17) returns 0x79b8 (matching BCM4388C2 0xb8 / SRS_7932),
+//     0xfc01/0xfc1a acknowledge BD_ADDR, 0xfc1c/0xfc1e/0xfc7e/0xfd02 acknowledge Broadcom SCO/PCM/WBS
+//     setup so HFP proceeds to standard HCI SCO, 0xfdd0 sub 0x04 and 0xfe29 become standard scan
+//     commands, remaining 0xfc00..0xffff return Unknown HCI Command 0x01 and the first two
+//     parameters) and Default Erroneous Data Reporting
 //     (0x0c5a -> 0x00 disabled, 0x0c5b -> 0x00 success).
 //   - Standard HCI sanitization: strips random Own_Address_Type bit 0 when no random address
 //     has been programmed yet (Bluetooth Core Spec Vol 4 Part E 7.8.10/7.8.53/7.8.64; Linux
-//     include/net/bluetooth/hci.h), clamps LE_Set_Scan_Enable booleans, and normalizes
-//     Enhanced_Setup/Accept_Synchronous_Connection (0x043d/0x043e) Input/Output_Data_Path to
-//     0x00 (HCI-over-UART) while preserving CVSD/mSBC coding formats.
+//     include/net/bluetooth/hci.h) and clamps LE_Set_Scan_Enable booleans.
+//   - Voice links: Setup/Accept_Synchronous_Connection (0x0428/0x0429) become the enhanced commands
+//     (0x043d/0x043e), which name the codec and the HCI data path (enhanceScoCmd).
 //   - Continuous H4 RX stream framer across client sessions: sets Read_Local_Supported_Commands
 //     (0x1002) byte 18 bits 2..3 (Linux net/bluetooth/hci_sync.c commands[18] & 0x0c) for
 //     0x0c5a/0x0c5b, learns Read_Buffer_Size (0x1005) SCO MTU and LE_Read_Local_Supported_Features
@@ -68,6 +68,8 @@ struct ErhaiBtHciShim {
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
+  static constexpr uint16_t kNoHandle = 0xffffu;
+  uint16_t wbsHandle = kNoHandle;   // the ACL link whose voice link is to carry mSBC
   // WCN7860 BTFW.GANGES.2.0.0-00343 HCI_LE_Read_Number_of_Supported_Advertising_Sets (0x203b) reports <= 16 sets.
   static constexpr size_t kMaxAdvSets = 16;
   uint64_t advSetRandomMask = 0;
@@ -116,6 +118,7 @@ struct ErhaiBtHciShim {
   enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
+  uint16_t scanReplyOpcode = 0xfdd0u;
   uint8_t scanReplySub2 = 0x01u;
   uint8_t scanTargetEnable = 0;
   uint8_t scanTargetFilterDup = 0;
@@ -167,6 +170,7 @@ struct ErhaiBtHciShim {
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     scoMtu = 0;
+    wbsHandle = kNoHandle;
     advSetRandomMask = 0;
     advSetCreatedMask = 0;
     advSetRandCachedMask = 0;
@@ -257,31 +261,59 @@ struct ErhaiBtHciShim {
     if (!haveRand && (oat == 0x01u || oat == 0x03u)) oat = uint8_t(oat & ~0x01u);
   }
 
-  // Linux include/net/bluetooth/hci.h struct hci_cp_enhanced_setup_sync_conn (0x043d, 59 B, base=0)
-  // and hci_cp_enhanced_accept_sync_conn (0x043e, 63 B, base=4): force non-HCI/non-test data paths
-  // to 0x00 (HCI Transport) and clear PCM/transport-unit fields per BT Core Spec Vol 4 Part E 7.1.45-7.1.46.
-  static void forceHciScoPath(uint8_t *p, size_t base)
+  // bluetoothd of macOS 27.3 has no enhanced synchronous command. It expects a controller that codes the air side
+  // itself - CVSD, or mSBC once 0xfdd0 07 04 enabled it for the link - and exchanges 16-bit linear PCM (Voice_Setting
+  // 0x0060) over HCI. A legacy command cannot ask WCN7860 for that: it names neither mSBC nor the data path. Rewrites the
+  // one in txBuf, with the values of Linux net/bluetooth/hci_conn.c hci_enhanced_setup_sync; Data_Path 0 is HCI, whose
+  // Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
+  void enhanceScoCmd(uint16_t opcode)
   {
-    const size_t inPath = base + 50u, outPath = base + 51u;
-    const size_t inUnit = base + 52u, outUnit = base + 53u;
-    const size_t inFmt = base + 46u, outFmt = base + 47u;
-    const size_t inMsb = base + 48u, outMsb = base + 49u;
-    if (p[inPath] != 0x00u && p[inPath] != 0xffu) {
-      p[inPath] = 0x00u;
-      p[inUnit] = 0x00u;
-      p[inFmt] = 0x00u;
-      p[inMsb] = 0x00u;
-    } else if (p[inPath] == 0x00u && p[inUnit] != 0x00u) {
-      p[inUnit] = 0x00u;
+    const bool accept = opcode == 0x0429u;
+    const size_t link = accept ? 6u : 2u;   // BD_ADDR or Connection_Handle, before the fields both commands share
+    if ((opcode != 0x0428u && !accept) || txBuf[3] != link + 15u) return;
+    uint8_t legacy[21];
+    for (size_t i = 0; i < link + 15u; ++i) legacy[i] = txBuf[4u + i];
+    const uint8_t *f = legacy + link;       // bandwidths (8), Max_Latency (2), Voice_Setting (2), effort, Packet_Type (2)
+    const uint16_t handle = uint16_t(legacy[0] | (legacy[1] & 0x0fu) << 8);
+
+    struct Coding { uint8_t air, host; uint16_t hostBytesPerSecond; };
+    Coding coding;
+    switch (f[10] & 0x03u) {                // Air_Coding_Format
+    case 0x00u:
+      if (accept ? wbsHandle != kNoHandle : wbsHandle == handle) coding = {0x05u, 0x04u, 32000u};
+      else coding = {0x02u, 0x04u, 16000u};
+      break;
+    case 0x03u: coding = {0x03u, 0x03u, 8000u}; break;
+    default:    return;                     // u-law and A-law air coding: no enhanced equivalent in hci_conn.c
     }
-    if (p[outPath] != 0x00u && p[outPath] != 0xffu) {
-      p[outPath] = 0x00u;
-      p[outUnit] = 0x00u;
-      p[outFmt] = 0x00u;
-      p[outMsb] = 0x00u;
-    } else if (p[outPath] == 0x00u && p[outUnit] != 0x00u) {
-      p[outUnit] = 0x00u;
-    }
+
+    const size_t plen = link + 57u;
+    for (size_t i = 0; i < plen; ++i) txBuf[4u + i] = 0u;
+    txBuf[1] = accept ? 0x3eu : 0x3du;
+    txBuf[3] = uint8_t(plen);
+    for (size_t i = 0; i < link; ++i) txBuf[4u + i] = legacy[i];
+    uint8_t *e = txBuf + 4u + link;
+    for (size_t i = 0; i < 8u; ++i) e[i] = f[i];
+    e[8] = e[13] = coding.air;              // Transmit/Receive_Coding_Format
+    e[18] = e[20] = 60u;                    // Transmit/Receive_Codec_Frame_Size
+    e[22] = e[26] = uint8_t(coding.hostBytesPerSecond & 0xffu);
+    e[23] = e[27] = uint8_t(coding.hostBytesPerSecond >> 8);   // Input/Output_Bandwidth
+    e[30] = e[35] = coding.host;            // Input/Output_Coding_Format
+    e[40] = e[42] = 16u;                    // Input/Output_Coded_Data_Size
+    e[44] = e[45] = 2u;                     // Input/Output_PCM_Data_Format: two's complement
+    e[52] = f[8];
+    e[53] = f[9];                           // Max_Latency
+    e[54] = f[13];
+    e[55] = f[14];                          // Packet_Type
+    e[56] = f[12];                          // Retransmission_Effort
+    txHave = txNeed = 4u + plen;
+  }
+
+  // The host knows the commands enhanceScoCmd replaced by their own opcodes: their Command Status gets it back. The low
+  // byte of the opcode comes first, so it can be changed only once the high one has arrived.
+  static bool enhancedScoLow(const RxFramer &f, uint8_t b)
+  {
+    return f.hdr[0] == 0x04u && f.hdr[1] == 0x0fu && f.pos == 5u && (b == 0x3du || b == 0x3eu);
   }
 
   // Offsets from Linux erhai-v0.12.2 include/net/bluetooth/hci.h:
@@ -298,10 +330,6 @@ struct ErhaiBtHciShim {
   {
     if (opcode == 0x0c03u) {
       resetControllerState();
-    } else if (opcode == 0x043du && plen == 59u) {
-      forceHciScoPath(params, 0u);
-    } else if (opcode == 0x043eu && plen == 63u) {
-      forceHciScoPath(params, 4u);
     } else if (opcode == 0x2005u && plen == 6u) {
       hasRandomAddress = true;
     } else if (opcode == 0x2035u && plen == 7u) {
@@ -427,7 +455,8 @@ struct ErhaiBtHciShim {
   // across trial/commit passes (state mutates only when self != nullptr; trial sets stopAfterFrame at 0x3e/0x04).
   // When a corrupt ACL/ISO RX header exceeds kMaxRxFrameBytes, immediately reset RxFramer rather than
   // swallowing up to 65 KiB so subsequent connection/disconnection events stay framed.
-  static uint8_t filterRxByte(RxFramer &f, uint8_t b, ErhaiBtHciShim *self = nullptr)
+  // NEXT is the byte after B, -1 while it has not arrived.
+  static uint8_t filterRxByte(RxFramer &f, uint8_t b, ErhaiBtHciShim *self = nullptr, int next = -1)
   {
     if (f.pos == 0) {
       f.hdr[0] = b;
@@ -464,10 +493,13 @@ struct ErhaiBtHciShim {
         f.total = 0;
         return b;
       }
+    } else if (enhancedScoLow(f, b) && next == 0x04) {
+      b = b == 0x3du ? 0x28u : 0x29u;
     } else if (f.hdr[0] == 0x04u && f.pos == 5 && self && f.total >= 6u && f.hdr[3] == 0x00u) {
       if (f.hdr[1] == 0x05u || f.hdr[1] == 0x03u || f.hdr[1] == 0x2cu) {
         const uint16_t handle = uint16_t(f.hdr[4]) | (uint16_t(b & 0x0fu) << 8);
         self->removeLeHandle(handle);
+        if (f.hdr[1] == 0x05u && handle == self->wbsHandle) self->wbsHandle = kNoHandle;
       }
     } else if (f.hdr[0] == 0x04u && f.pos == 6) {
       if (self && f.hdr[1] == 0x0eu && f.total >= 7u) {
@@ -528,6 +560,10 @@ struct ErhaiBtHciShim {
       }
     } else if (f.patchCmdMask && f.pos == 25) {
       b = uint8_t(b | 0x0cu);
+    } else if (f.watchLeFeat && f.pos == 11) {
+      // Connection Subrating (LE feature 37): a peripheral that changes its connection parameters while a subrate factor is in
+      // use is lost a supervision timeout later, over and over. Without the feature bluetoothd keeps the plain interval.
+      b = uint8_t(b & ~0x20u);
     } else if (f.watchBufSize && f.pos == 9 && self) {
       self->scoMtu = b;
     }
@@ -599,10 +635,12 @@ struct ErhaiBtHciShim {
     synthTxLen = len;
   }
 
-  void completeSrsScanReply(uint8_t ncmd, uint8_t status)
+  void completeScanReply(uint8_t ncmd, uint8_t status)
   {
-    const uint8_t ev[9] = {0x04u, 0x0eu, 0x06u, ncmd, 0xd0u, 0xfdu, status, 0x04u, scanReplySub2};
-    (void)enqueueRx(ev, sizeof(ev));
+    const bool srs = scanReplyOpcode == 0xfdd0u;
+    const uint8_t ev[9] = {0x04u, 0x0eu, uint8_t(srs ? 0x06u : 0x04u), ncmd, uint8_t(scanReplyOpcode & 0xffu),
+                           uint8_t(scanReplyOpcode >> 8), status, 0x04u, scanReplySub2};
+    (void)enqueueRx(ev, srs ? 9u : 7u);
     scanTrans = ScanTrans::Idle;
   }
 
@@ -615,7 +653,7 @@ struct ErhaiBtHciShim {
     } else if (scanTrans == ScanTrans::WaitParams) {
       if (status != 0x00u) {
         leScanActive = false;
-        completeSrsScanReply(ncmd, status);
+        completeScanReply(ncmd, status);
       } else {
         uint8_t enCmd[10];
         buildExtScanEnable(enCmd, 1u, scanTargetFilterDup);
@@ -624,8 +662,29 @@ struct ErhaiBtHciShim {
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
       leScanActive = (scanTargetEnable != 0u) && (status == 0x00u);
-      completeSrsScanReply(ncmd, status);
+      completeScanReply(ncmd, status);
     }
+  }
+
+  void sendFinalScanEnable(uint8_t enable, uint8_t filterDup)
+  {
+    buildExtScanEnable(txBuf, enable, filterDup);
+    txHave = 10u;
+    txNeed = 10u;
+    txReady = true;
+    scanTrans = ScanTrans::WaitFinalEnable;
+  }
+
+  // _BCM_OlympicLESetScanEnable (0xfe29), which bluetoothd uses from the second power-on of one process on, when it has read the
+  // chip: enable and its cores, 1 legacy or 2 extended, filter duplicates. The interval and window are zero, as it has set the
+  // parameters with 0x2041 before.
+  void startBcmScanTranslation(const uint8_t *params)
+  {
+    scanReplyOpcode = 0xfe29u;
+    scanTargetEnable = params[0] ? 1u : 0u;
+    ++scanTranslated;
+    ++vscCount;
+    sendFinalScanEnable(scanTargetEnable, params[2]);
   }
 
   // Translates SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01, plen=11) and
@@ -645,6 +704,7 @@ struct ErhaiBtHciShim {
     if (window < 0x0004u) window = 0x0010u;
     if (window > interval) window = interval;
 
+    scanReplyOpcode = 0xfdd0u;
     scanReplySub2 = sub2;
     scanTargetEnable = enable;
     scanTargetFilterDup = filterDup;
@@ -652,11 +712,7 @@ struct ErhaiBtHciShim {
     ++vscCount;
 
     if (!enable) {
-      buildExtScanEnable(txBuf, 0u, 0u);
-      txHave = 10u;
-      txNeed = 10u;
-      txReady = true;
-      scanTrans = ScanTrans::WaitFinalEnable;
+      sendFinalScanEnable(0u, 0u);
       return;
     }
 
@@ -721,7 +777,10 @@ struct ErhaiBtHciShim {
       const size_t rem = scanFlushLen - scanFlushPos;
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
-      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, scanFlush[scanFlushPos + i]);
+      for (size_t i = 0; i < rem; ++i) {
+        const uint8_t *q = scanFlush + scanFlushPos + i;
+        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
+      }
       const size_t took = deliver(tmp, rem);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, scanFlush[scanFlushPos + i], this);
@@ -741,7 +800,10 @@ struct ErhaiBtHciShim {
       const size_t rem = advRandFlushLen - advRandFlushPos;
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
-      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, advRandFlush[advRandFlushPos + i]);
+      for (size_t i = 0; i < rem; ++i) {
+        const uint8_t *q = advRandFlush + advRandFlushPos + i;
+        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
+      }
       const size_t took = deliver(tmp, rem);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, advRandFlush[advRandFlushPos + i], this);
@@ -906,7 +968,13 @@ struct ErhaiBtHciShim {
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
       for (size_t i = 0; i < limit; ++i) {
-        tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
+        const uint8_t *q = p + totalAccepted + i;
+        const int next = i + 1u < rem ? q[1] : -1;
+        if (next < 0 && enhancedScoLow(trial, q[0])) {
+          chunk = i;
+          break;
+        }
+        tmp[i] = filterRxByte(trial, q[0], nullptr, next);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
             (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
@@ -914,6 +982,7 @@ struct ErhaiBtHciShim {
           break;
         }
       }
+      if (chunk == 0) break;
       const size_t took = deliver(tmp, chunk);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, p[totalAccepted + i], this);
@@ -946,6 +1015,25 @@ struct ErhaiBtHciShim {
       drained += took;
     }
     return drained;
+  }
+
+  // mSBC on this link's next voice link; enhanceScoCmd asks for it.
+  void setWideBand(bool on, const uint8_t *le16)
+  {
+    const uint16_t handle = uint16_t(le16[0] | (le16[1] & 0x0fu) << 8);
+    if (on) wbsHandle = handle;
+    else if (wbsHandle == handle) wbsHandle = kNoHandle;
+  }
+
+  // Unknown HCI Command, then the command's first two parameters: _SRS_SubOpcodeChecker and
+  // _BCM_ByteStreamEventParser drop a reply without them, and the command then waits 15 s for its timeout.
+  static void unknownVsc(const uint8_t *params, uint8_t plen, uint8_t *ev, size_t &evLen)
+  {
+    ev[2] = 6u;
+    ev[6] = 0x01u;
+    ev[7] = plen > 0u ? params[0] : 0u;
+    ev[8] = plen > 1u ? params[1] : 0u;
+    evLen = 9u;
   }
 
   bool handleVsc(uint16_t opcode, const uint8_t *params, uint8_t plen)
@@ -998,6 +1086,15 @@ struct ErhaiBtHciShim {
       ev[8] = 0x01u;
       evLen = 15u;
       break;
+    case 0xfd02u:  // _BCM_WriteWBSEnable of a chipset after the eighth: enable, codec (2 B), connection handle
+      if (plen != 5u) {
+        unknownVsc(params, plen, ev, evLen);
+        break;
+      }
+      setWideBand(params[0] != 0u, params + 3);
+      ev[2] = 4u;
+      evLen = 7u;
+      break;
     case 0xfdd0u:  // SRS multiplexed VSC: _SRS_SubOpcodeChecker requires echoing [sub1, sub2] after status.
       if (plen >= 2u && params[0] == 0x01u && params[1] == 0x17u) {
         // _SRS_ReadVerboseConfigVersionInfo: ev[9] = kBcm4388C2ChipId (0xb8) satisfies the
@@ -1010,22 +1107,18 @@ struct ErhaiBtHciShim {
         ev[10] = 0x79u;
         ev[11] = 0x01u;
         evLen = 12u;
-      } else if (plen >= 2u) {
-        ev[6] = 0x01u;  // Unknown HCI Command with echoed sub-opcodes so _SRS_SubOpcodeChecker matches
+      } else if (plen == 5u && params[0] == 0x07u && params[1] == 0x04u) {
+        setWideBand(params[2] != 0u, params + 3);   // _SRS_WriteWBSEnable: enable, connection handle
         ev[2] = 6u;
-        ev[7] = params[0];
-        ev[8] = params[1];
+        ev[7] = 0x07u;
+        ev[8] = 0x04u;
         evLen = 9u;
       } else {
-        ev[6] = 0x01u;
-        ev[2] = 4u;
-        evLen = 7u;
+        unknownVsc(params, plen, ev, evLen);
       }
       break;
     default:
-      ev[6] = 0x01u;  // Unknown HCI Command
-      ev[2] = 4u;
-      evLen = 7u;
+      unknownVsc(params, plen, ev, evLen);
       break;
     }
     if (!enqueueRx(ev, evLen)) return false;
@@ -1112,6 +1205,10 @@ struct ErhaiBtHciShim {
         if (opcode == 0xfdd0u && tryStartSrsScanTranslation(txBuf + 4, txBuf[3])) {
           return 1;
         }
+        if (opcode == 0xfe29u && txBuf[3] == 9u) {
+          startBcmScanTranslation(txBuf + 4);
+          return 1;
+        }
         if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
           if (handleVsc(opcode, txBuf + 4, txBuf[3])) {
             txHave = 0;
@@ -1139,6 +1236,7 @@ struct ErhaiBtHciShim {
           return 2;
         }
         sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+        enhanceScoCmd(opcode);
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
         // Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U logical link
         // allows only PB = 0b00 (start non-auto-flushable) and 0b01 (continuation), never PB = 0b10.

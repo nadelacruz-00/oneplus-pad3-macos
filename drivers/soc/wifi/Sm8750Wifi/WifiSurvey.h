@@ -11,9 +11,10 @@
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 
 namespace sm8750wifi {
+using namespace sm8750spmi;
 
 // ---------------------------------------------------------------------------------------------------------------- decoders
 inline bool gdscOn(uint32_t gdscr) { return (gdscr & kGdscPwrOn) != 0; }

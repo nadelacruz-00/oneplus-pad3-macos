@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Authored host doubles for the A830Irq / A830Fence / A830SelfTest tests: a GIC with the PaganiArmCpu SPI exports (strong
- * definitions of armcpu_spi_*, replacing A830Irq.cpp's weak defaults), a GPU register file with the RBBM interrupt semantics
+ * definitions of armcpu_spi_*), a GPU register file with the RBBM interrupt semantics
  * (masked status, write-1-to-clear, stuck bits that re-assert), pipe-banked CP registers behind CP_APERTURE_CNTL_HOST, and
  * small GMU / CX_MISC windows. Include it in exactly one translation unit per test program. */
 #ifndef A830_FAKE_GPU_H
@@ -15,7 +15,7 @@
 #include <mutex>
 #include <vector>
 
-#define CHECK(x) do {if(!(x)) {std::fprintf(stderr,"%s:%d: CHECK failed: %s\n",__FILE__,__LINE__,#x);std::exit(1);}} while(0)
+#define CHECK(x) do {if(!(x)) {std::fprintf(stderr,"%s:%d: CHECK failed: %s\n",__FILE__,__LINE__,#x);std::abort();}} while(0)
 
 struct FakeAccess {uint32_t dword;bool write;uint32_t value;};
 
@@ -163,20 +163,12 @@ extern "C" uint64_t armcpu_spi_count(uint32_t intid)
     FakeGic::Line *l=gGic.find(intid);
     return l?l->count:0;
 }
-extern "C" IOReturn armcpu_spi_disable(uint32_t intid)
+extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid,bool enabled)
 {
     std::lock_guard<std::mutex> g(gGic.m);
     FakeGic::Line *l=gGic.find(intid);
     if(!l)return kIOReturnBadArgument;
-    ++gGic.disables;l->enabled=false;
-    return kIOReturnSuccess;
-}
-extern "C" IOReturn armcpu_spi_enable(uint32_t intid)
-{
-    std::lock_guard<std::mutex> g(gGic.m);
-    FakeGic::Line *l=gGic.find(intid);
-    if(!l)return kIOReturnBadArgument;
-    ++gGic.enables;l->enabled=true;
+    ++(enabled?gGic.enables:gGic.disables);l->enabled=enabled;
     return kIOReturnSuccess;
 }
 #endif

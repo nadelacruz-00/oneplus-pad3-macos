@@ -3,13 +3,17 @@
 """Content-addressed shared product cache for build artifacts across output directories."""
 import errno
 import fcntl
+import fnmatch
+import functools
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 
+ROOT = Path(__file__).resolve().parents[2]
 CACHE_FORMAT = 1
 DEFAULT_KEEP = 2
 _SPARSE_BLOCK = 4 * 1024 * 1024
@@ -382,22 +386,47 @@ def prune(cache_root, keep=DEFAULT_KEEP):
     _prune_dir(root, max(1, int(keep)))
 
 
+@functools.cache
+def _sources(root):
+    listing = subprocess.run(['git', '-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                             check=True, stdout=subprocess.PIPE).stdout
+    # Ordered by path components, as Path objects sort.
+    return sorted({os.fsdecode(name) for name in listing.split(b'\0') if name}, key=lambda name: name.split('/'))
+
+
+# What git tracks for people and for the host tests; no build reads it.
+UNBUILT = ('.md', '.license')
+
+
+def built(name):
+    """Whether a build may read the repository file name. The keys of the products and the release's own checks go by
+    this one rule, so that an edited README rebuilds nothing and keeps a release's prebuilt archives usable."""
+    return 'tests' not in name.split('/')[:-1] and not name.endswith(UNBUILT)
+
+
+def sources(directory, pattern='*', recursive=True):
+    """The files under directory that a build may read, ordered as sorted(directory.rglob(pattern)); a pattern that is a
+    file's own name takes it whatever its kind. A file git ignores, such as a host-test output, is not a source:
+    counted in a key, it would make a clone that ran the host tests refuse the prebuilt release of its own commit."""
+    directory = Path(directory)
+    root = ROOT if directory.is_relative_to(ROOT) else directory   # a directory of an external board lists itself
+    prefix = '' if root == directory else directory.relative_to(root).as_posix() + '/'
+    found = []
+    for name in _sources(root):
+        rest = name[len(prefix):]
+        base = rest.rpartition('/')[2]
+        if (name.startswith(prefix) and (recursive or '/' not in rest) and (built(name) or base == pattern)
+                and fnmatch.fnmatchcase(base, pattern) and (root / name).is_file()):
+            found.append(root / name)
+    return found
+
+
 def hash_paths(state, repo, paths):
-    """Deterministically hash files or directory trees relative to repo."""
+    """Deterministically hash source files, and the sources under directories, relative to repo."""
     for path in paths:
         path = Path(path)
-        items = [path] if path.is_file() else sorted(
-            p for p in path.rglob('*')
-            if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc'
-        )
+        items = [path] if path.is_file() else sources(path)
         for item in items:
-            relative = item.relative_to(repo).as_posix()
-            data = item.read_bytes()
-            if sys.platform == 'linux' and relative in ('tools/build-support/rotate.py',
-                                                        'tools/build-support/utilities.py'):
-                # These recipes hash their own source. Keep the upstream Linux
-                # keys by excluding only the two lines adding a Darwin input.
-                data = data.replace(b"    if sys.platform == 'darwin':\n"
-                                    b"        paths.append(PROJECT / 'tools/build-support/darling_macos.py')\n", b'', 1)
-            state.update(relative.encode() + b'\0' + data + b'\0')
+            relative = os.path.relpath(item, repo)
+            state.update(relative.encode() + b'\0' + item.read_bytes() + b'\0')
     return state

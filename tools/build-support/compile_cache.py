@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Shared compile-level cache (ccache and sccache) stored beside the product cache under INPUTS."""
+"""Shared compile-level cache (ccache) stored beside the product cache under INPUTS."""
 from pathlib import Path
 
 CCACHE_MAX_SIZE = '8G'
-SCCACHE_MAX_SIZE = '8G'
 CONTAINER_ROOT = '/compile-cache'
 
 
@@ -14,17 +13,16 @@ def resolve(inputs):
 
 
 def ensure(inputs):
-    """Create the private compile cache root and backend directories if missing."""
+    """Create the private compile cache if missing."""
     root = resolve(inputs)
     if not root.exists():
         root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    for sub in ('ccache', 'sccache'):
-        (root / sub).mkdir(exist_ok=True)
+    (root / 'ccache').mkdir(exist_ok=True)
     return root
 
 
 def docker_args(inputs):
-    """Return docker mount and environment flags enabling ccache and sccache.
+    """Return docker mount and environment flags enabling ccache.
 
     Every build container mounts its workspace at the fixed path /build and the
     repository at /project, so compiler paths are already independent of the host
@@ -40,6 +38,4 @@ def docker_args(inputs):
         '-e', 'CCACHE_SLOPPINESS=include_file_ctime,include_file_mtime',
         '-e', 'CCACHE_COMPILERCHECK=content',
         '-e', 'MACOS_CCACHE=/usr/bin/ccache',
-        '-e', f'SCCACHE_DIR={CONTAINER_ROOT}/sccache',
-        '-e', f'SCCACHE_CACHE_SIZE={SCCACHE_MAX_SIZE}',
     ]

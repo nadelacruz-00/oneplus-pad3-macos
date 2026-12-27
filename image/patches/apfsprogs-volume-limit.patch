@@ -1,0 +1,19 @@
+apfsck: accept a container with room for more volumes than its size gives
+
+Apple's reference allows one volume per 512 MiB, but the iBoot system
+container of a Mac has 524 MB and four volumes.
+
+--- a/apfsck/super.c
++++ b/apfsck/super.c
+@@ -1283,8 +1283,9 @@
+ 		((char *)sb->s_tier2_bitmap)[0] = 0x01; /* Block zero is always used */
+ 	}
+ 
+-	sb->s_max_vols = get_max_volumes(sb->s_block_count * sb->s_blocksize);
+-	if (sb->s_max_vols != le32_to_cpu(sb->s_raw->nx_max_file_systems))
++	sb->s_max_vols = le32_to_cpu(sb->s_raw->nx_max_file_systems);
++	if (sb->s_max_vols < get_max_volumes(sb->s_block_count * sb->s_blocksize) ||
++	    sb->s_max_vols > APFS_NX_MAX_FILE_SYSTEMS)
+ 		report("Container superblock", "bad maximum volume number.");
+ 
+ 	check_main_flags(le64_to_cpu(sb->s_raw->nx_flags));

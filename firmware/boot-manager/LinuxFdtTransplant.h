@@ -6,7 +6,10 @@
  *     read by Linux drivers/virt/gunyah/rsc_mgr.c), stripping phandle and
  *     linux,phandle so vendor phandles cannot collide with the Linux DTB;
  *   - /ddr-regions and /memory (read from /sys/firmware/fdt by
- *     tools/erhai-memory.py), optional when absent in the source FDT.
+ *     tools/erhai-memory.py), optional when absent in the source FDT;
+ *   - ABL's /chosen/bootargs as /chosen/erhai,abl-bootargs: the EFI stub
+ *     replaces bootargs with the entry's command line, and the installer
+ *     environment reads the serial number and lock state from ABL's.
  */
 #pragma once
 
@@ -115,6 +118,20 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
             if (rc < 0) return rc;
         }
         int rc = lfdt_copy_subtree(abl_fdt, src, linux_fdt, 0, actual, 0u);
+        if (rc < 0) return rc;
+    }
+    lfdt_i32 abl_chosen = lfdt_subnode_offset(abl_fdt, 0, "chosen");
+    for (lfdt_i32 poff = abl_chosen < 0 ? -1 : lfdt_first_prop_off(abl_fdt, abl_chosen); poff >= 0;
+         poff = lfdt_next_prop_off(abl_fdt, poff)) {
+        lfdt_i32 plen = 0;
+        const struct lfdt_prop *prop = lfdt_get_prop_by_off(abl_fdt, poff, &plen);
+        if (!prop || plen < 0) return -1;
+        const char *pname = lfdt_get_string(abl_fdt, (lfdt_i32)lfdt_32_to_cpu(prop->nameoff));
+        if (!pname || !lfdt_streq(pname, "bootargs")) continue;
+        lfdt_i32 chosen = lfdt_subnode_offset(linux_fdt, 0, "chosen");
+        if (chosen < 0) chosen = lfdt_add_subnode(linux_fdt, 0, "chosen");
+        if (chosen < 0) return chosen;
+        int rc = lfdt_setprop(linux_fdt, chosen, "erhai,abl-bootargs", prop->data, plen);
         if (rc < 0) return rc;
     }
     return 0;

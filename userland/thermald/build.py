@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build, sign and stage the event-driven thermal pressure notification LaunchDaemon."""
+"""Build, sign and stage the event-driven thermal pressure and Low Power Mode LaunchDaemon."""
 import os
 from pathlib import Path
 import shutil
@@ -16,11 +16,12 @@ def build(work):
     target.parent.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
     subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk,
-                    '-std=c11', '-D_DARWIN_C_SOURCE', '-Wall', '-Wextra', '-Werror', '-O2',
-                    '-I', source, '-c', source / 'erhai-thermald.c', '-o', obj], check=True)
+                    '-D_DARWIN_C_SOURCE', '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
+                    '-I', source, '-c', source / 'erhai-thermald.m', '-o', obj], check=True)
     subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
                     '-syslibroot', sdk, '-o', target, obj,
-                    '-framework', 'CoreFoundation', '-framework', 'IOKit', '-lSystem'], check=True)
+                    '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'IOKit',
+                    '-lobjc', '-lSystem'], check=True)
     subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
                     'org.erhai.thermald', target], check=True)
     target.chmod(0o755)

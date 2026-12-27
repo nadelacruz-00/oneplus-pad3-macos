@@ -10,6 +10,7 @@ extern "C" {
 #define ERHAI_THERMAL_SERVICE_CLASS "Sm8750Thermal"
 #define ERHAI_THERMAL_STATE_PROP "thermal-state"
 #define ERHAI_THERMAL_NOTIFY_NAME "com.apple.system.thermalpressurelevel"
+#define ERHAI_POLICY_LPM_SYSCTL "machdep.sm8750_policy_lpm"
 
 // OSThermalPressureLevel (<libkern/OSThermalNotification.h>). Foundation's _NSProcessInfoNotifyThermalState maps
 // 1 Moderate and 2 Heavy to Fair, 3 Trapping to Serious, 4 Sleeping to Critical; powerd counts 2 and up as a bad

@@ -16,7 +16,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <string.h>
 #include "Sm8750Gpu.h"
-#include "erhai/ErhaiGpuInputs.h"
+#include "ErhaiGpuInputs.h"
 #include "VendorFirmware.h"
 #include "Adreno830Board.h"
 #include "A830Regs.h"

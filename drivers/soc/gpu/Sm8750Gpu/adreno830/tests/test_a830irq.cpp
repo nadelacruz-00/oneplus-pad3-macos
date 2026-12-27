@@ -47,14 +47,14 @@ struct Rig {
     A830Irq irq;
 };
 
-Rig *fresh(bool with_hooks=true,const A830IrqPlatform *platform=nullptr,bool with_cx=false,bool with_gmu=false,
-           uint32_t own_mask=0)
+Rig *fresh(bool with_hooks=true,const A830IrqPlatform *platform=nullptr,bool with_cx=false,bool with_gmu=false)
 {
     a830HostRunCalls(true);
     gGic.reset();
     adreno830_status_reset();
     sink=Sink{};
-    Rig *rig=new Rig;
+    static std::vector<Rig *> &rigs=*new std::vector<Rig *>;
+    Rig *rig=rigs.emplace_back(new Rig);
     rig->gpu.mask=A8XX_INT_MASK;
     rig->cx.clear_offset=A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_CLEAR_CMD);
     rig->cx.status_offset=A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_STATUS);
@@ -67,18 +67,15 @@ Rig *fresh(bool with_hooks=true,const A830IrqPlatform *platform=nullptr,bool wit
     A830FenceConfig fc{};
     fc.memptrs=rig->memptrs;fc.irq=&rig->irq;
     EXPECT(rig->fence.start(fc)==kIOReturnSuccess);
-    rig->fence.stopWatchdog();   /* not under test here: thread calls run manually and would include it */
     A830IrqConfig config{};
     config.gpu=rig->gpu.mmio();
     if(with_gmu)config.gmu=rig->gmu.mmio();
     if(with_cx)config.cx_misc=rig->cx.mmio();
     config.platform=platform;
     config.fence=&rig->fence;
-    config.own_mask=own_mask;
-    if(own_mask)rig->gpu.mask=0;   /* the annibale profile's hw_init leaves every RBBM interrupt masked */
     if(with_hooks)config.hooks=hooks();
     EXPECT(rig->irq.start(config)==kIOReturnSuccess);
-    EXPECT(A830Irq::instance()==&rig->irq && A830Fence::instance()==&rig->fence);
+    EXPECT(A830Irq::instance()==&rig->irq);
     EXPECT(rig->irq.start(config)==kIOReturnBusy);
     return rig;
 }
@@ -140,7 +137,6 @@ void fenceTopHalf()
 {
     Rig *rig=fresh();
     EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess);
-    rig->fence.submitted(1);
     rig->memptrs[1]=1;
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS|A8XX_RBBM_INT_0_CP_RB_DONE_TS);
     const uint64_t irqs=adreno830_status.irqs,fence_irqs=adreno830_status.fence_irqs;
@@ -155,11 +151,10 @@ void fenceTopHalf()
     EXPECT(rig->fence.irqSeq()==1 && rig->irq.fenceIrqs()==1 && rig->irq.lastFenceIrq()!=0);
     EXPECT(adreno830_status.irqs==irqs+1 && adreno830_status.fence_irqs==fence_irqs+1);
     EXPECT(rig->irq.stats().rb_done==1 && sink.locks==0);
-    /* retire_call was entered (a completion waits for retirement) and hands the completed fence over */
-    EXPECT(a830HostRunCalls(true)>=1 && sink.retires==1 && sink.last_completed==1 && !rig->fence.retirePending());
-    /* nothing to retire: the next fence interrupt does not enter retire_call */
+    /* retire_call hands the completed fence over */
+    EXPECT(sink.retires==0 && a830HostRunCalls(true)==1 && sink.retires==1 && sink.last_completed==1);
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
-    EXPECT(gGic.deliver(kGpuIntid)==1 && a830HostRunCalls(true)==0 && rig->fence.irqSeq()==2);
+    EXPECT(gGic.deliver(kGpuIntid)==1 && a830HostRunCalls(true)==1 && rig->fence.irqSeq()==2);
     EXPECT((rig->irq.pending()&A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS)!=0);
 }
 
@@ -178,7 +173,7 @@ void errorsOnlyQueued()
     EXPECT(a830HostRunCalls(true)==1);
     EXPECT(sink.errors==1 && sink.error_bits==(A8XX_RBBM_INT_0_UCHE_OOB_ACCESS|A8XX_RBBM_INT_0_CP_AHB_ERROR|
                                                A8XX_RBBM_INT_0_SW_FUSE_VIOLATION));
-    EXPECT(sink.lost==0 && !rig->fence.lost() && rig->gpu.maskNow()==A8XX_INT_MASK);
+    EXPECT(sink.lost==0 && rig->gpu.maskNow()==A8XX_INT_MASK);
     EXPECT(a830_irq_error_last.rl_error[0]==0x11 && a830_irq_error_last.rl_error[1]==0x22 && a830_irq_error_last.fuse==0x4);
     EXPECT(rig->gpu.get(A8XX_RBBM_SW_FUSE_INT_MASK)==0);
 }
@@ -194,7 +189,7 @@ void cpHwErrorIsGlobal()
     rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_SQE_STAT_DATA_PIPE,0xDEAD);
     rig->gpu.setPipe(A8XX_PIPE_BV,A8XX_CP_PROTECT_STATUS_PIPE,0x00100123);
     rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x20001000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,7);
-    rig->memptrs[1]=3;rig->fence.submitted(5);
+    rig->memptrs[1]=3;
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_HW_ERROR|A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
     rig->gpu.startLog();
     EXPECT(gGic.deliver(kGpuIntid)==1);
@@ -212,13 +207,11 @@ void cpHwErrorIsGlobal()
     EXPECT(sink.report.pipe_hw[0]==0x12 && sink.report.pipe_opcode[0]==0xDEAD && sink.report.pipe_protect[1]==0x00100123);
     EXPECT(sink.report.rbbm_status==0x80000004 && sink.report.rptr==0x40 && sink.report.wptr==0x80);
     EXPECT(sink.report.cp_global==0x00010001 && sink.report.ib1_base==0x20001000 && sink.report.ib1_rem==7);
-    EXPECT(sink.report.fence==3 && sink.report.submitted==5 && sink.report.smmu_fsr==2 && sink.report.gx_read);
+    EXPECT(sink.report.fence==3 && sink.report.smmu_fsr==2 && sink.report.gx_read);
     /* the bottom half took the MMIO lock for the aperture and wrote the aperture back to 0 */
     EXPECT(sink.locks>=1 && sink.locks==sink.unlocks && rig->gpu.apertureNow()==0);
     EXPECT(touched(bottom,A8XX_CP_APERTURE_CNTL_HOST,true) && rig->gpu.maskNow()==0);
     EXPECT(a830_fault_last.kind==A830IrqFaultCpHwError && adreno830_status.faults==1);
-    /* with a sink the fence is not marked lost here: the recovery entry decides */
-    EXPECT(!rig->fence.lost());
 }
 
 void hangWhileSmmuStalledIsNotAHang()
@@ -237,13 +230,11 @@ void hangWithoutSinkLosesTheDevice()
     Rig *rig=fresh(false);
     EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess);
     adreno830_status.stage=A830SRunning;
-    rig->fence.submitted(9);
     rig->gpu.raise(A8XX_RBBM_INT_0_HANG_DETECT);
     EXPECT(gGic.deliver(kGpuIntid)==1);
     a830HostRunCalls(true);
-    EXPECT(rig->fence.lost() && adreno830_status.state==A830Lost && adreno830_status.reason==A830ReasonHang);
+    EXPECT(adreno830_status.state==A830Lost && adreno830_status.reason==A830ReasonHang);
     EXPECT(adreno830_status.hangs==1 && rig->gpu.maskNow()==0);
-    EXPECT(rig->fence.waitNs(9,1000000)==kA830NotResponding);
     /* a second loss while the first is handled is only recorded */
     rig->irq.escalate(A830IrqFaultGmu,A830ReasonGmuFault,0x8000);
     EXPECT(a830_fault_last.kind==A830IrqFaultGmu && adreno830_status.hangs==1 && adreno830_status.gmu_faults==0);
@@ -446,86 +437,39 @@ void escalateFromElsewhere()
     EXPECT(sink.lost==2 && sink.report.kind==A830IrqFaultGmu && adreno830_status.gmu_faults==1);
 }
 
-/* The annibale profile's pagani-gpu-irq=1 (A830IrqConfig::own_mask = the fence interrupt only): hw_init left RBBM_INT_0_MASK
- * at 0; attach unmasks the fence bit once the line is attached, error bits stay masked; a quiesce and the next hw_init mask
- * everything again and restore() unmasks the fence bit; fallBack() turns 332 off for the boot (masked, SPI disabled,
- * irq_off bit 0) and restore() leaves it so; a refused attach writes no mask; the storm guard also trips on a fence bit the
- * clear does not take. Without own_mask (design) neither attach nor restore writes the mask. */
-unsigned ownMaskCases;
-void ownMaskAndFallBack()
+/* fallBack(): 332 stays off for the boot, whatever a later recovery restores, and the fence's waiters poll. */
+void fallBack()
 {
-    Rig *rig=fresh(true,nullptr,false,false,A830_INT_MASK_FENCE_ONLY);
-    rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);   /* the CP init fence of S6, latched while masked */
-    rig->gpu.startLog();
+    Rig *rig=fresh();
     EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess);
-    auto log=rig->gpu.stopLog();
-    EXPECT(rig->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY && rig->gpu.raw==0 && gGic.enabled(kGpuIntid) && rig->irq.attached() &&
-           !rig->irq.off() && !rig->irq.polled());
-    EXPECT(!log.empty() && log.back().write && log.back().dword==A8XX_RBBM_INT_0_MASK && log.back().value==A830_INT_MASK_FENCE_ONLY &&
-           touched(log,A8XX_RBBM_INT_CLEAR_CMD,true));
-    /* the fence interrupt wakes and retires; error bits stay masked (no entry, nothing lost) */
-    rig->fence.submitted(1);
-    rig->memptrs[1]=1;
-    rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
-    EXPECT(gGic.deliver(kGpuIntid)==1 && rig->irq.fenceIrqs()==1 && rig->fence.irqSeq()==1);
-    EXPECT(a830HostRunCalls(true)>=1 && sink.retires==1 && sink.last_completed==1);
-    rig->gpu.raise(A8XX_RBBM_INT_0_CP_HW_ERROR|A8XX_RBBM_INT_0_HANG_DETECT);
-    EXPECT(gGic.deliver(kGpuIntid)==0 && rig->irq.stats().errors==0 && sink.lost==0);
-    rig->gpu.raw=0;
-    /* slumber or recovery: quiesce masks everything, annibale's hw_init leaves 0, restore unmasks the fence bit again */
-    EXPECT(rig->irq.quiesce(true)==kIOReturnSuccess && rig->gpu.maskNow()==0 && !gGic.enabled(kGpuIntid));
-    rig->gpu.mask=0;
-    EXPECT(rig->irq.restore()==kIOReturnSuccess && rig->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY && gGic.enabled(kGpuIntid));
-    rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
-    EXPECT(gGic.deliver(kGpuIntid)==1 && rig->irq.fenceIrqs()==2);
-    /* fallBack: off for the boot, and a restore keeps it off */
     rig->irq.fallBack();
     EXPECT(rig->irq.off() && rig->irq.polled() && rig->gpu.maskNow()==0 && !gGic.enabled(kGpuIntid) &&
            (adreno830_status.irq_off&A830IrqOffGpu));
-    rig->gpu.mask=0;
-    EXPECT(rig->irq.restore()==kIOReturnSuccess && rig->irq.off() && rig->gpu.maskNow()==0 && !gGic.enabled(kGpuIntid) &&
+    EXPECT(rig->irq.restore()==kIOReturnSuccess && rig->irq.off() && !gGic.enabled(kGpuIntid) &&
            (adreno830_status.irq_off&A830IrqOffGpu));
-    /* with 332 off, the waiter that sees its fence pass kicks the retirement itself */
-    rig->fence.submitted(2);
-    rig->memptrs[1]=2;
-    EXPECT(rig->fence.waitNs(2,0)==kIOReturnSuccess && a830HostRunCalls(true)>=1 && sink.last_completed==2);
-    ++ownMaskCases;
-    /* a refused attach: no mask written, off, and restore cannot bring an unattached line up */
-    Rig *refused=fresh(true,&kRefuse,false,false,A830_INT_MASK_FENCE_ONLY);
-    refused->gpu.startLog();
-    EXPECT(refused->irq.attach(kGpuIntid)==kIOReturnNoResources && refused->irq.off() && !refused->irq.attached());
-    log=refused->gpu.stopLog();
-    EXPECT(!touched(log,A8XX_RBBM_INT_0_MASK,true) && refused->gpu.maskNow()==0 && (adreno830_status.irq_off&A830IrqOffGpu));
-    refused->irq.restore();
-    EXPECT(refused->gpu.maskNow()==0 && refused->irq.off());
-    ++ownMaskCases;
-    /* the storm guard: a fence bit that survives its clear trips it after A830_IRQ_STORM_GPU entries */
-    Rig *storm=fresh(true,nullptr,false,false,A830_INT_MASK_FENCE_ONLY);
-    EXPECT(storm->irq.attach(kGpuIntid)==kIOReturnSuccess);
-    storm->gpu.stuck=A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS;
-    EXPECT(gGic.deliver(kGpuIntid)==A830_IRQ_STORM_GPU && storm->irq.off() && storm->gpu.maskNow()==0 &&
-           !gGic.enabled(kGpuIntid) && (adreno830_status.irq_off&A830IrqOffGpu) && !storm->irq.polled());
-    /* a storm is the design's case: the recovery's restore arms it again (with the fence-only mask) */
-    storm->gpu.stuck=0;storm->gpu.mask=0;
-    EXPECT(storm->irq.restore()==kIOReturnSuccess && !storm->irq.off() && storm->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY &&
-           gGic.enabled(kGpuIntid) && !(adreno830_status.irq_off&A830IrqOffGpu));
-    ++ownMaskCases;
-    /* the design: the mask is A830Cp's, never written by attach or restore */
-    Rig *design=fresh();
-    design->gpu.startLog();
-    EXPECT(design->irq.attach(kGpuIntid)==kIOReturnSuccess);
-    EXPECT(design->irq.quiesce(true)==kIOReturnSuccess);
-    design->gpu.mask=A8XX_INT_MASK;   /* hw_init programmed it again */
-    EXPECT(design->irq.restore()==kIOReturnSuccess);
-    log=design->gpu.stopLog();
+    EXPECT(rig->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady && !gGic.enabled(kGpuIntid) && rig->irq.polled());
+    EXPECT(rig->fence.polling());
+    rig->irq.kickRetire();
+    rig->memptrs[1]=1;
+    EXPECT(rig->fence.waitNs(1,0)==kIOReturnSuccess && a830HostRunCalls(true)==1 && sink.last_completed==1);
+}
+
+/* Neither attach() nor restore() writes RBBM_INT_0_MASK: it is A830Cp's. */
+void maskIsNotOurs()
+{
+    Rig *rig=fresh();
+    rig->gpu.startLog();
+    EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess && rig->irq.quiesce(true)==kIOReturnSuccess);
+    rig->gpu.mask=A8XX_INT_MASK;   /* hw_init programmed it again */
+    EXPECT(rig->irq.restore()==kIOReturnSuccess);
+    const auto log=rig->gpu.stopLog();
     EXPECT(std::count_if(log.begin(),log.end(),[](const FakeAccess &a) {return a.dword==A8XX_RBBM_INT_0_MASK && a.write;})==1 &&
-           design->gpu.maskNow()==A8XX_INT_MASK);   /* the one write is quiesce's 0 */
-    ++ownMaskCases;
+           rig->gpu.maskNow()==A8XX_INT_MASK);   /* the one write is quiesce's 0 */
 }
 
 void runtimeControl()
 {
-    Rig *r=fresh(true,nullptr,false,false,A830_INT_MASK_FENCE_ONLY);
+    Rig *r=fresh();
     EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
     EXPECT(gGic.enabled(kGpuIntid) && !r->irq.polled());
     EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
@@ -534,10 +478,7 @@ void runtimeControl()
     EXPECT(r->irq.restore()==kIOReturnSuccess);
     EXPECT(!gGic.enabled(kGpuIntid) && r->irq.polled());
     EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
-    EXPECT(gGic.enabled(kGpuIntid) && r->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY && !r->irq.polled());
-    r->irq.fallBack();
-    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
-    EXPECT(!gGic.enabled(kGpuIntid) && r->irq.polled());
+    EXPECT(gGic.enabled(kGpuIntid) && r->gpu.maskNow()==A8XX_INT_MASK && !r->irq.polled());
 }
 
 void mmioDirect()
@@ -571,12 +512,12 @@ int main()
     quiesceAndRestore();
     ifpcKeepalive();
     escalateFromElsewhere();
-    ownMaskAndFallBack();
+    fallBack();
+    maskIsNotOurs();
     a830HostRunCalls(true);
     a830HostShutdown();
     std::printf("PASS: A830Irq %u checks: 332 wiring and top half (0x6A/0x61/0x62 only), errors to faultWork, fatal masking "
                 "and global loss, storm guards with and without armcpu_spi_disable, optional lines, cx_host, quiesce/restore, "
-                "IFPC; pagani-gpu-irq (annibale): %u own-mask cases (fence-only mask after attach and restore, fallBack for the "
-                "boot, refused attach, stuck fence bit storm, design untouched)\n",checks,ownMaskCases);
+                "IFPC, fallBack for the boot, runtime control\n",checks);
     return 0;
 }

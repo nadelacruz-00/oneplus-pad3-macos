@@ -166,7 +166,7 @@ public:
     bool firstAckSeen() const {return first_ack_;}   /* false after a timeout of the very first command: try the KGSL layout */
     A830HfiLayout layout() const {return layout_;}
     uint32_t version() const {return version_;}
-    uint16_t status(unsigned message) const {return message<A830HfiMessages?status_[message]:A830HfiStatusNone;}
+    uint16_t status(unsigned message) const {return message<A830HfiMessages?status_[message]:uint16_t(A830HfiStatusNone);}
     uint32_t header(unsigned message) const {return message<A830HfiMessages?headers_[message]:0;}
     const A830HfiFailure &failure() const {return failure_;}
     const A830HfiStats &stats() const {return stats_;}

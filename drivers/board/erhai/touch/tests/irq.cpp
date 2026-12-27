@@ -21,10 +21,10 @@ int main() {
     // Issue #106: OnePlus Pad 2 Pro (erhai) gpio-reserved-ranges are <36 4>, <74 1>;
     // Touch SPI4 pins GPIO48..51 (MISO, MOSI, CLK, CS) and IRQ GPIO162 are HLOS-owned.
     const auto erhaiRanges = sm8750tlmm::ReservedRanges::erhaiDefault();
-    assert(erhaiRanges.count == erhaitouchboard::tlmm_reserved_range_count);
+    assert(erhaiRanges.count == sm8750touchboard::tlmm_reserved_range_count);
     for (unsigned i = 0; i < erhaiRanges.count; ++i) {
-        assert(erhaiRanges.ranges[i].start == erhaitouchboard::tlmm_reserved_ranges[i].start);
-        assert(erhaiRanges.ranges[i].count == erhaitouchboard::tlmm_reserved_ranges[i].count);
+        assert(erhaiRanges.ranges[i].start == sm8750touchboard::tlmm_reserved_ranges[i].start);
+        assert(erhaiRanges.ranges[i].count == sm8750touchboard::tlmm_reserved_ranges[i].count);
     }
     for (unsigned g = 36; g < 40; ++g) assert(sm8750tlmm::isReservedGpio(g));
     assert(sm8750tlmm::isReservedGpio(74));
@@ -64,5 +64,14 @@ int main() {
     const uint32_t wakeArmed = sm8750tlmm::intrCfg(0xffffffff, Trigger::falling, true, true);
     assert(!(wakeMasked & kCfgEnable) && !(wakeMasked & kCfgWakeupEnable));
     assert((wakeArmed & kCfgEnable) && (wakeArmed & kCfgWakeupEnable));
+    // Shared TLMM wake-slot resolution: valid wakeSlot redirects to that slot; out-of-range defaults to own slot.
+    static_assert(resolveWakeSlot(3, 8, 8) == 3);
+    static_assert(resolveWakeSlot(4, 3, 8) == 3);
+    static_assert(resolveWakeSlot(4, 0, 8) == 0);
+    static_assert(resolveWakeSlot(4, 7, 8) == 7);
+    static_assert(resolveWakeSlot(4, 99, 8) == 4);
+    assert(resolveWakeSlot(3, 8, 8) == 3);
+    assert(resolveWakeSlot(4, 3, 8) == 3);
+    assert(resolveWakeSlot(4, 99, 8) == 4);
     return 0;
 }

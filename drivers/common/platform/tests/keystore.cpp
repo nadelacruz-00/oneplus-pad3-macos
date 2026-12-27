@@ -289,7 +289,7 @@ int main()
     auto *service = new AppleKeyStore;
     assert(service->init());
 
-    // Real macOS 27.3 caller profiles (verified from 26C5035r OS volume).
+    // Real macOS 27.3.1 caller profiles (verified from 26C91 OS volume).
     MockTask loginwindow{true, {"com.apple.keystore.config.set", "com.apple.keystore.console",
                                 "com.apple.keystore.device", "com.apple.keystore.device.smart-card",
                                 "com.apple.keystore.domain.console", "com.apple.keystore.stash.access"}};
@@ -309,7 +309,7 @@ int main()
     MockTask nonRootAksd{false, {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid"}};
 
     MockTask bluetoothd{true, {"com.apple.BluetoothServices"}};
-    MockTask systemSecd{true, {"com.apple.keystore.access-keychain-keys"}};
+    MockTask systemSecd{true, {"com.apple.keystore.access-keychain-keys", "com.apple.keystore.info"}};
     MockTask coreauthd{true, {"com.apple.keystore.access-keychain-keys", "com.apple.keystore.device",
                               "com.apple.keystore.device.verify", "com.apple.keystore.filevault"}};
     MockTask userSecd{false, {"com.apple.keystore.access-keychain-keys"}};
@@ -703,9 +703,18 @@ int main()
     IOUserClient *secd = openAs(service, systemSecd, 0);
     assert(secd->externalMethod(7, nullptr) == kAksError);
 
-    for (uint32_t sel : {0u, 26u, 27u, 55u, 101u, 102u, 160u}) {
+    for (uint32_t sel : {0u, 26u, 27u, 55u, 101u, 102u, 150u, 160u}) {
         IOExternalMethodArguments h{};
         assert(secd->externalMethod(sel, &h) == kIOReturnSuccess);
+    }
+    // Selector 150 rejects non-zero scalar or struct inputs.
+    {
+        uint64_t badIn = 1;
+        IOExternalMethodArguments h1{&badIn, 1};
+        assert(secd->externalMethod(150, &h1) == kIOReturnBadArgument);
+        uint8_t extra[4]{};
+        IOExternalMethodArguments h2{nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, extra, sizeof(extra)};
+        assert(secd->externalMethod(150, &h2) == kIOReturnBadArgument);
     }
     for (uint32_t bagSel : {2u, 3u, 4u, 5u, 6u, 12u, 13u}) {
         uint64_t hIn[2] = {1, 501}, hOut = 0;
@@ -738,6 +747,54 @@ int main()
         IOExternalMethodArguments uState{&userBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &uState) == kAksError);
     }
+    // Selector 142 (internal-state query): requires com.apple.keystore.info, exact 1 scalar input,
+    // and honors readsDeviceLock() on -3/-6 as well as system bag 0 and user bag -uid.
+    {
+        uint64_t bag0 = 0;
+        IOExternalMethodArguments internal{&bag0, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(142, &internal) == kIOReturnSuccess);
+        std::map<std::string, int64_t> decoded;
+        assert(decodeDerState(stateBuf, internal.structureOutputSize, decoded));
+        assert(decoded.size() == 10 && decoded["sls"] == 0 && decoded["ss"] == 4 && decoded["bh"] == 0);
+
+        // Missing scalar input or extra scalar output is rejected.
+        IOExternalMethodArguments bad0{nullptr, 0, nullptr, 0, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(142, &bad0) == kIOReturnBadArgument);
+        uint64_t sOut = 0;
+        IOExternalMethodArguments badOut{&bag0, 1, &sOut, 1, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(142, &badOut) == kIOReturnBadArgument);
+
+        // access-keychain-keys without com.apple.keystore.info is denied selector 142.
+        IOUserClient *noInfo = openAs(service, userSecd, 501);
+        IOExternalMethodArguments denied142{&bag0, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+        assert(noInfo->externalMethod(142, &denied142) == kIOReturnNotPermitted);
+        noInfo->release();
+
+        // UID 501 caller with com.apple.keystore.info sees device lock state on -3 and -6.
+        MockTask infoTask{false, {"com.apple.keystore.info"}};
+        IOUserClient *info501 = openAs(service, infoTask, 501);
+        IOUserClient *lw142 = openAs(service, loginwindow, 501);
+        assert(lockDevice(lw142, -3, true) == kIOReturnSuccess);
+        for (int64_t h : {int64_t(-3), int64_t(-6)}) {
+            uint64_t raw = static_cast<uint64_t>(h);
+            IOExternalMethodArguments q{&raw, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(info501->externalMethod(142, &q) == kIOReturnSuccess);
+            decoded.clear();
+            assert(decodeDerState(stateBuf, q.structureOutputSize, decoded));
+            assert(decoded["sls"] == 1);
+        }
+        assert(unlockDevice(lw142, -3, "secret") == kIOReturnSuccess);
+        {
+            uint64_t raw = static_cast<uint64_t>(static_cast<int64_t>(-3));
+            IOExternalMethodArguments q{&raw, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(info501->externalMethod(142, &q) == kIOReturnSuccess);
+            decoded.clear();
+            assert(decodeDerState(stateBuf, q.structureOutputSize, decoded));
+            assert(decoded["sls"] == 0);
+        }
+        lw142->release();
+        info501->release();
+    }
 
     // Missing or all-zero unique-chip-id refuses key derivation with kAksError.
     gChosenChipId.data.assign(8, 0);
@@ -756,6 +813,11 @@ int main()
         IOExternalMethodArguments w{wrapIn, 2, &wrapOut, 1, blob, sizeof(blob), nullptr, 0, plain40, sizeof(plain40)};
         assert(secd->externalMethod(10, &w) == kIOReturnSuccess && w.structureOutputSize == 48 && wrapOut == 7);
         assert(hex(blob, 48) == kExpectedBlob);
+        // securityd_system names the same bag -6.
+        uint64_t anyIn[2] = {static_cast<uint64_t>(int64_t(-6)), wrapIn[1]};
+        uint8_t blobAny[48]{};
+        IOExternalMethodArguments wa{anyIn, 2, &wrapOut, 1, blobAny, sizeof(blobAny), nullptr, 0, plain40, sizeof(plain40)};
+        assert(secd->externalMethod(10, &wa) == kIOReturnSuccess && std::memcmp(blobAny, blob, 48) == 0);
 
         IOExternalMethodArguments u{wrapIn, 2, nullptr, 0, back, sizeof(back), nullptr, 0, blob, 48};
         assert(secd->externalMethod(11, &u) == kIOReturnSuccess && u.structureOutputSize == 40);
@@ -806,7 +868,7 @@ int main()
         IOExternalMethodArguments genArgs{userWrap, 2, &genOut, 1};
         assert(secd->externalMethod(40, &genArgs) == kAksError);
     }
-    for (uint32_t sel : {1u, 16u, 18u, 36u, 43u, 73u, 79u, 83u, 86u, 142u, 1000u}) {
+    for (uint32_t sel : {1u, 16u, 18u, 36u, 73u, 79u, 83u, 86u, 1000u}) {
         IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &x) == kAksError);
     }
@@ -1052,7 +1114,7 @@ int main()
         assert(aksd2->externalMethod(5, &cs) == kAksError);
     }
 
-    // 7. FileVault / SecureToken (selectors 74..78, 84, 85): gated on root + com.apple.keystore.filevault
+    // 7. FileVault / SecureToken (selectors 74..78, 84, 85): gated on com.apple.keystore.filevault
     //    (plus com.apple.keystore.domain.select for selector 75 console-domain verification opts & 2).
     {
         auto fvSeq = [](std::initializer_list<std::vector<uint8_t>> items) {
@@ -1087,10 +1149,9 @@ int main()
         const std::vector<uint8_t> pwB = bytesOf("user-beta-pass");
         const std::vector<uint8_t> pwWrong = bytesOf("wrong-password");
 
-        // Non-root laRemote has com.apple.keystore.filevault without admin privilege -> refused on all 7 selectors.
-        IOUserClient *nonRootFv = openAs(rebooted, laRemote, 501);
+        // Root without com.apple.keystore.filevault is refused on all 7 selectors.
         IOUserClient *noEntFv = openAs(rebooted, loginwindow, 0);
-        for (IOUserClient *denied : {nonRootFv, noEntFv}) {
+        for (IOUserClient *denied : {noEntFv}) {
             uint64_t sIn[4]{}, sOut = 0;
             uint8_t oBuf[256]{};
             for (uint32_t sel : {74u, 75u, 76u, 77u, 78u, 84u, 85u}) {
@@ -1098,7 +1159,6 @@ int main()
                 assert(denied->externalMethod(sel, &a) == kIOReturnNotPermitted);
             }
         }
-        nonRootFv->release();
         noEntFv->release();
 
         IOUserClient *od = openAs(rebooted, opendirectoryd, 0);
@@ -1259,9 +1319,13 @@ int main()
             assert(octs["id"] == wantId && octs["kid"].size() == 16 && octs["sr"].size() == 8);
             assert(std::memcmp(octs["sr"].data(), b.data() + kFvSaltOff, kFvSrBytes) == 0);
         };
-        checkBlobState(od, verifierA, 2, 0, uuidA);
+        checkBlobState(od, verifierA, 2, kFvStateOwner, uuidA);
         checkBlobState(od, boundToken, 1, 0, uuidTok);
         checkBlobState(od, unboundToken, 1, static_cast<int64_t>(kFvFlagUnbound), uuidTok);
+        // coreautha asks as the user before it takes a password; refused, it falls back to PAM and no policy is satisfied.
+        IOUserClient *dialog = openAs(rebooted, laRemote, 501);
+        checkBlobState(dialog, boundToken, 1, 0, uuidTok);
+        dialog->release();
         {
             const std::vector<uint8_t> inDer = fvSeq({zeroParams, verifierA});
             IOMemoryDescriptor inDesc, outDesc;
@@ -1338,9 +1402,117 @@ int main()
         assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 0) == kIOReturnSuccess);
         assert(verifyUser(apfsClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
         assert(verifyUser(authdClient, pwA, verifierA, boundToken, 2) == kIOReturnNotPermitted);
-        // Non-empty ACM context is refused even on a blank-password verifier (no SEP to validate ACM).
-        assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
-        assert(verifyUser(od, {}, verifierEmpty, emptyBoundToken, 2, {1, 2, 3, 4}) == kIOReturnNotPermitted);
+        // Non-empty ACM handle: reject invalid lengths, never call ACM on wrong password, inject verified
+        // passphrase (type 1, 88 B) and FileVault/SecureToken (type 10, 112 B) credentials into
+        // AppleCredentialManager on success, and propagate ACM errors cleanly.
+        {
+            const std::vector<uint8_t> acmHandle{0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                                                 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
+            const std::vector<uint8_t> zeroUuid(16, 0);
+            gAcmCalls.clear();
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, {1, 2, 3, 4}) == kIOReturnBadArgument);
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, std::vector<uint8_t>(17, 0xaa)) == kIOReturnBadArgument);
+            assert(verifyUser(od, pwWrong, verifierA, boundToken, 2, acmHandle) == kIOReturnNotReadable);
+            assert(verifyUser(od, pwA, verifierA, unboundToken, 2, acmHandle) == kIOReturnNotReadable);
+            assert(gAcmCalls.empty());
+
+            // Undersized output buffer must fail before calling ACM (no credential side effect).
+            {
+                const std::vector<uint8_t> inDer = fvSeq({noParams, pwA, verifierA, boundToken, acmHandle});
+                uint64_t sIn[3] = {reinterpret_cast<uintptr_t>(inDer.data()), inDer.size(), 2};
+                uint8_t tiny[1]{};
+                IOExternalMethodArguments a{sIn, 3, nullptr, 0, tiny, sizeof(tiny)};
+                assert(od->externalMethod(75, &a) == kIOReturnNoSpace);
+                assert(gAcmCalls.empty());
+            }
+
+            gAcmReturn = kIOReturnSuccess;
+            gAcmFailOnCall = 0;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kIOReturnSuccess);
+            assert(gAcmCalls.size() == 2 && gMockAcmService.refs == 1);
+            const MockAcmCall &c = gAcmCalls[0];
+            assert(c.functionName == "performCommandV3" && c.wait && c.outDescNull && c.outLen == 0);
+            assert(c.inDirection == kIODirectionOut && c.inBytes.size() == 88);
+            assert(getLe32(c.inBytes.data()) == 0x53435244u);  // "DRCS"
+            assert(c.inBytes[4] == 5 && c.inBytes[5] == 0 && c.inBytes[6] == 0 && c.inBytes[7] == 2);
+            assert(std::memcmp(c.inBytes.data() + 8, acmHandle.data(), 16) == 0);
+            assert(getLe32(c.inBytes.data() + 24) == 1 && getLe32(c.inBytes.data() + 28) == 1);
+            assert(getLe32(c.inBytes.data() + 32) == 0 && getLe32(c.inBytes.data() + 36) == 0xffffffffu);
+            assert(getLe32(c.inBytes.data() + 52) == 28);
+            assert(getLe32(c.inBytes.data() + 56) == 2);
+            assert(getLe32(c.inBytes.data() + 60) == 0 && getLe32(c.inBytes.data() + 64) == 0);
+            assert(std::memcmp(c.inBytes.data() + 68, uuidA.data(), 16) == 0);
+            assert(getLe32(c.inBytes.data() + 84) == 1);
+            int32_t pid = 0;
+            uint64_t taskPtr = 1;
+            std::memcpy(&pid, c.ctxBytes.data(), 4);
+            std::memcpy(&taskPtr, c.ctxBytes.data() + 4, 8);
+            assert(pid == -2 && taskPtr == 0 && c.ctxBytes[12] == 5);
+
+            // Second call: credType 10 (FileVault/SecureToken, 112 B) for BootPolicy (policy 1014).
+            const MockAcmCall &c10 = gAcmCalls[1];
+            assert(c10.functionName == "performCommandV3" && c10.wait && c10.outDescNull && c10.outLen == 0);
+            assert(c10.inDirection == kIODirectionOut && c10.inBytes.size() == 112);
+            assert(getLe32(c10.inBytes.data()) == 0x53435244u);
+            assert(c10.inBytes[4] == 5 && c10.inBytes[7] == 2);
+            assert(std::memcmp(c10.inBytes.data() + 8, acmHandle.data(), 16) == 0);
+            assert(getLe32(c10.inBytes.data() + 24) == 10 && getLe32(c10.inBytes.data() + 28) == 1);
+            assert(getLe32(c10.inBytes.data() + 32) == 0 && getLe32(c10.inBytes.data() + 36) == 0xffffffffu);
+            assert(getLe32(c10.inBytes.data() + 52) == 52);
+            assert(getLe32(c10.inBytes.data() + 56) == 0x18u);
+            assert(std::memcmp(c10.inBytes.data() + 60, uuidA.data(), 16) == 0);
+            assert(std::memcmp(c10.inBytes.data() + 76, boundToken.data() + 16, 16) == 0);
+            assert(std::memcmp(c10.inBytes.data() + 92, zeroUuid.data(), 16) == 0);
+            assert(getLe32(c10.inBytes.data() + 108) == 1);
+
+            // Non-empty 24-byte aks_fv_param_s volume UUID is serialized into credType 10 bytes [92..107].
+            {
+                gAcmCalls.clear();
+                std::vector<uint8_t> fvParams(24, 0);
+                for (size_t i = 0; i < 16; ++i)
+                    fvParams[i] = static_cast<uint8_t>(0xc0 + i);
+                const std::vector<uint8_t> inDer = fvSeq({fvParams, pwA, verifierA, boundToken, acmHandle});
+                uint64_t sIn[3] = {reinterpret_cast<uintptr_t>(inDer.data()), inDer.size(), 2};
+                uint8_t outSeq[16]{};
+                IOExternalMethodArguments a{sIn, 3, nullptr, 0, outSeq, sizeof(outSeq)};
+                assert(od->externalMethod(75, &a) == kIOReturnSuccess && a.structureOutputSize == 2);
+                assert(gAcmCalls.size() == 2 && gAcmCalls[1].inBytes.size() == 112);
+                assert(std::memcmp(gAcmCalls[1].inBytes.data() + 92, fvParams.data(), 16) == 0);
+            }
+
+            // Root daemon caller (opendirectoryd) has AU_DEFAUDITID (0xffffffff); ACM injection must succeed
+            // while wrong passwords still fail without touching ACM.
+            {
+                gAcmCalls.clear();
+                const uint32_t savedAuid = gSessionUid;
+                gSessionUid = 0xffffffffu;
+                assert(verifyUser(od, pwWrong, verifierA, boundToken, 2, acmHandle) == kIOReturnNotReadable);
+                assert(gAcmCalls.empty());
+                assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kIOReturnSuccess);
+                assert(gAcmCalls.size() == 2 && gAcmCalls[0].inBytes.size() == 88 && gAcmCalls[1].inBytes.size() == 112);
+                assert(std::memcmp(gAcmCalls[0].inBytes.data() + 68, uuidA.data(), 16) == 0);
+                assert(std::memcmp(gAcmCalls[1].inBytes.data() + 60, uuidA.data(), 16) == 0);
+                gSessionUid = savedAuid;
+            }
+
+            // ACM error on call 1, call 2, or missing AppleCredentialManager fails closed without leaking refs.
+            gAcmCalls.clear();
+            gAcmReturn = -6;
+            gAcmFailOnCall = 0;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kAksError);
+            assert(gAcmCalls.size() == 1 && gMockAcmService.refs == 1);
+            gAcmCalls.clear();
+            gAcmFailOnCall = 2;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kAksError);
+            assert(gAcmCalls.size() == 2 && gMockAcmService.refs == 1);
+            gAcmFailOnCall = 0;
+            gAcmReturn = kIOReturnSuccess;
+            gAcmPresent = false;
+            assert(verifyUser(od, pwA, verifierA, boundToken, 2, acmHandle) == kAksError);
+            assert(gMockAcmService.refs == 1);
+            gAcmPresent = true;
+            gAcmCalls.clear();
+        }
         assert(verifyUser(od, pwWrong, verifierA, boundToken) == kIOReturnNotReadable);
         assert(verifyUser(od, pwA, verifierA, unboundToken) == kIOReturnNotReadable);
         assert(verifyUser(od, {}, verifierEmpty, boundToken) == kIOReturnNotReadable);  // unrelated KEK
@@ -1380,7 +1552,7 @@ int main()
         assert(verifyUser(od, pwA2, verifierA2, boundToken) == kIOReturnSuccess);
         assert(verifyUser(od, pwB, verifierB, boundToken) == kIOReturnSuccess);
         assert(verifyUser(od, pwWrong, verifierB, boundToken) == kIOReturnNotReadable);
-        checkBlobState(od, verifierB, 2, 0, uuidB);
+        checkBlobState(od, verifierB, 2, kFvStateOwner, uuidB);
 
         // Tampering any byte of verifier or access token is rejected; even if an attacker recomputes the outer
         // device MAC using public unique-chip-id, the Encrypt-then-MAC inner tag still rejects tampered ciphertext.
@@ -1477,6 +1649,705 @@ int main()
         gChosenChipId.data[0] ^= 1;
         od2->release();
         destroyService(afterBoot);
+    }
+
+    // 8. Software EC & KEM reference keys (selector 43): gated on access-keychain-keys or sik.access;
+    //    supports P-256 / P-384 and Kyber / ML-KEM oc/osgn/ock/okd/oke/odel/ovk/oskc; strictly rejects attestation ops.
+    {
+        auto refDict = [](const std::vector<std::pair<std::string, std::vector<uint8_t>>> &rawEntries) {
+            std::vector<std::vector<uint8_t>> seqs;
+            for (const auto &[k, valTlv] : rawEntries) {
+                std::vector<uint8_t> body;
+                derTlv(body, 0x0c, std::vector<uint8_t>(k.begin(), k.end()));
+                body.insert(body.end(), valTlv.begin(), valTlv.end());
+                std::vector<uint8_t> seq;
+                derTlv(seq, 0x30, body);
+                seqs.push_back(std::move(seq));
+            }
+            std::sort(seqs.begin(), seqs.end());
+            std::vector<uint8_t> all;
+            for (const auto &s : seqs)
+                all.insert(all.end(), s.begin(), s.end());
+            std::vector<uint8_t> out;
+            derTlv(out, 0x31, all);
+            return out;
+        };
+        auto derUtf8 = [](const std::string &s) {
+            std::vector<uint8_t> out;
+            derTlv(out, 0x0c, std::vector<uint8_t>(s.begin(), s.end()));
+            return out;
+        };
+        auto derOct = [](const std::vector<uint8_t> &v) {
+            std::vector<uint8_t> out;
+            derTlv(out, 0x04, v);
+            return out;
+        };
+        auto derInt = [](int64_t v) {
+            uint8_t c[9];
+            size_t n = derIntegerContent(v, c);
+            std::vector<uint8_t> out;
+            derTlv(out, 0x02, std::vector<uint8_t>(c, c + n));
+            return out;
+        };
+        auto callSel43 = [](IOUserClient *c, int64_t bag, const std::vector<uint8_t> &inDer,
+                            std::vector<uint8_t> &outDer, bool viaDesc = false) {
+            uint64_t h = static_cast<uint64_t>(bag);
+            outDer.clear();
+            if (viaDesc) {
+                IOMemoryDescriptor inD, outD;
+                assert(inDer.size() <= sizeof(inD.bytes));
+                std::memcpy(inD.bytes, inDer.data(), inDer.size());
+                inD.length = inDer.size();
+                IOExternalMethodArguments a{&h, 1, nullptr, 0, nullptr, 0, &outD, 0, nullptr, 0, &inD,
+                                            static_cast<uint32_t>(inDer.size())};
+                IOReturn rc = c->externalMethod(43, &a);
+                if (rc == kIOReturnSuccess)
+                    outDer.assign(outD.bytes, outD.bytes + a.structureOutputDescriptorSize);
+                return rc;
+            }
+            std::vector<uint8_t> buf(8192, 0);
+            IOExternalMethodArguments a{&h, 1, nullptr, 0, buf.data(), static_cast<uint32_t>(buf.size()), nullptr, 0,
+                                        inDer.data(), static_cast<uint32_t>(inDer.size())};
+            IOReturn rc = c->externalMethod(43, &a);
+            if (rc == kIOReturnSuccess)
+                outDer.assign(buf.data(), buf.data() + a.structureOutputSize);
+            return rc;
+        };
+        auto unwrapOctet = [](const std::vector<uint8_t> &der, std::vector<uint8_t> &raw) {
+            size_t at = 0, len = 0;
+            uint8_t tag = 0;
+            if (!derHeader(der.data(), der.size(), at, tag, len) || tag != 0x04 || at + len != der.size())
+                return false;
+            raw.assign(der.data() + at, der.data() + at + len);
+            return true;
+        };
+
+        MockTask ctkdTask{false, {"com.apple.keystore.access-keychain-keys", "com.apple.keystore.sik.access"}};
+        MockTask idsTask{false, {"com.apple.keystore.sik.access"}};
+        IOUserClient *ctkd501 = openAs(rebooted, ctkdTask, 501);
+        IOUserClient *ctkdSys = openAs(rebooted, ctkdTask, 259);  // _ctkd daemon (UID < 500)
+        IOUserClient *ctkd502 = openAs(rebooted, ctkdTask, 502);
+        IOUserClient *ids501 = openAs(rebooted, idsTask, 501);
+        IOUserClient *deniedClient = openAs(rebooted, plainNonRoot, 501);
+
+        // The ACL of a key that asks for nothing but private key use, as SecAccessControlCreateWithFlags() makes it.
+        const std::vector<uint8_t> yes = {0x01, 0x01, 0x01};
+        auto withAcl = [&](const std::vector<std::pair<std::string, std::vector<uint8_t>>> &acl) {
+            return refDict({{"acl", refDict(acl)}});
+        };
+        const std::vector<uint8_t> edAcl =
+            withAcl({{"osgn", yes}, {"ock", yes}, {"okd", yes}, {"oa", yes}, {"odel", yes}});
+        const std::vector<uint8_t> create256 = refDict({
+            {"o", derUtf8("oc")}, {"kt", derInt(4)}, {"bc", derInt(0x40000007LL)}, {"rko", derInt(0x10)},
+            {"ed", edAcl},
+        });
+        std::vector<uint8_t> blob256, out;
+        // Unauthorized caller refused; bad scalar counts refused; bad/cross-UID handles refused.
+        assert(callSel43(deniedClient, -6, create256, out) == kIOReturnNotPermitted);
+        {
+            uint64_t two[2] = {0, 0}, sOut = 0;
+            IOExternalMethodArguments badArgs{two, 2, &sOut, 1, nullptr, 0, nullptr, 0,
+                                              create256.data(), static_cast<uint32_t>(create256.size())};
+            assert(ctkd501->externalMethod(43, &badArgs) == kIOReturnBadArgument);
+        }
+        assert(callSel43(ctkd501, -502, create256, out) == kAksError);
+        assert(callSel43(ctkdSys, -2, create256, out) == kAksError);
+        // sik.access-only client (ids501) must NOT widen any other selector (including 142) and must be denied handle -6.
+        assert(callSel43(ids501, -6, create256, out) == kIOReturnNotPermitted);
+        for (uint32_t deniedSel : {2u, 3u, 4u, 5u, 6u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 23u, 32u, 40u,
+                                   74u, 75u, 76u, 77u, 78u, 84u, 85u, 142u, 160u}) {
+            uint64_t dummyIn[12]{}, dummyOut[2]{};
+            uint8_t dummyBuf[64]{};
+            IOExternalMethodArguments da{dummyIn, 1, dummyOut, 1, dummyBuf, sizeof(dummyBuf), nullptr, 0, dummyBuf, 16};
+            assert(ids501->externalMethod(deniedSel, &da) == kIOReturnNotPermitted);
+        }
+        {
+            const std::vector<uint8_t> gpDer = refDict({{"gp", derInt(60)}});
+            uint64_t cfgIn[3] = {0, reinterpret_cast<uintptr_t>(gpDer.data()), gpDer.size()};
+            IOExternalMethodArguments cfgA{cfgIn, 3};
+            assert(ids501->externalMethod(30, &cfgA) == kIOReturnNotPermitted);
+        }
+
+        // Create P-256 ref-key via descriptor I/O on user bag (-3 -> UID 501), verify structure + echoed ed/rko.
+        assert(callSel43(ctkd501, -3, create256, blob256, true) == kIOReturnSuccess);
+        bool found = false;
+        uint8_t tag = 0;
+        DerSlice rkBody{}, rkTlv{}, edBody{}, edTlv{}, pubBody{}, pubTlv{};
+        assert(derDictLookup(blob256.data(), blob256.size(), "rk", found, tag, rkBody, rkTlv) && found && tag == 0x31);
+        assert(derDictLookup(blob256.data(), blob256.size(), "ed", found, tag, edBody, edTlv) && found);
+        assert(edTlv.len == edAcl.size() && std::memcmp(edTlv.data, edAcl.data(), edAcl.size()) == 0);
+        assert(derDictLookup(rkTlv.data, rkTlv.len, "pub", found, tag, pubBody, pubTlv) && found && tag == 0x04 &&
+               pubBody.len == 65 && pubBody.data[0] == 0x04);
+        std::vector<uint8_t> pub256(pubBody.data, pubBody.data + pubBody.len);
+
+        // Sign digest ("osgn") via -501 and -2 (same UID 501 scope) and cross-verify with independent OpenSSL verify.
+        uint8_t digest[32]{};
+        for (size_t i = 0; i < sizeof(digest); ++i)
+            digest[i] = static_cast<uint8_t>(0xa5 ^ i);
+        const std::vector<uint8_t> signReq = refDict({
+            {"o", derUtf8("osgn")}, {"rk", blob256}, {"d", derOct(std::vector<uint8_t>(digest, digest + 32))},
+        });
+        std::vector<uint8_t> sigDer, sigRaw;
+        assert(callSel43(ctkd501, -501, signReq, sigDer, true) == kIOReturnSuccess);
+        assert(unwrapOctet(sigDer, sigRaw) && sigRaw.size() >= 64 && sigRaw[0] == 0x30);
+        {
+            EVP_PKEY *pubKey = host_ccec::makeKey(&host_ccec::kCp256, pub256.data(), pub256.size(), nullptr, 0);
+            assert(pubKey);
+            EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new_from_pkey(nullptr, pubKey, nullptr);
+            assert(vctx && EVP_PKEY_verify_init(vctx) > 0);
+            assert(EVP_PKEY_verify(vctx, sigRaw.data(), sigRaw.size(), digest, sizeof(digest)) == 1);
+            sigRaw[sigRaw.size() - 1] ^= 1;
+            assert(EVP_PKEY_verify(vctx, sigRaw.data(), sigRaw.size(), digest, sizeof(digest)) != 1);
+            EVP_PKEY_CTX_free(vctx);
+            EVP_PKEY_free(pubKey);
+        }
+        // sik.access caller (identityservicesd, UID 501) can also sign via -2; UID 502 & system bag (-6) fail.
+        assert(callSel43(ids501, -2, signReq, sigDer) == kIOReturnSuccess);
+        assert(callSel43(ctkd502, -502, signReq, out) == kAksError);
+        assert(callSel43(ctkd501, -6, signReq, out) == kAksError);
+
+        // ECDH ("ock") against an independent OpenSSL P-256 peer: uncompressed (65B), compressed (33B), compact (32B).
+        {
+            host_ccec::Ctx peer{};
+            assert(ccec_compact_generate_key(ccec_cp_256(), ccrng(nullptr), &peer) == 0);
+            uint8_t peerFull[97]{};
+            ccec_x963_export(1, peerFull, &peer);
+            assert(peerFull[0] == 0x04);
+            std::vector<uint8_t> peerUncomp(peerFull, peerFull + 65);
+            std::vector<uint8_t> peerComp(33);
+            peerComp[0] = (peerFull[64] & 1) ? 0x03 : 0x02;
+            std::memcpy(peerComp.data() + 1, peerFull + 1, 32);
+            std::vector<uint8_t> peerCompact(peerFull + 1, peerFull + 33);
+
+            // Compute expected shared secret from peer's side using ref-key's public key.
+            host_ccec::Ctx refPubCtx{};
+            assert(ccec_x963_import_pub(ccec_cp_256(), pub256.size(), pub256.data(), &refPubCtx) == 0);
+            uint8_t expectedSec[32]{};
+            size_t expLen = sizeof(expectedSec);
+            assert(ccecdh_compute_shared_secret(&peer, &refPubCtx, &expLen, expectedSec, ccrng(nullptr)) == 0 &&
+                   expLen == 32);
+
+            for (const auto &peerBytes : {peerUncomp, peerComp, peerCompact}) {
+                const std::vector<uint8_t> ecdhReq = refDict({
+                    {"o", derUtf8("ock")}, {"rk", blob256}, {"pub", derOct(peerBytes)},
+                });
+                std::vector<uint8_t> secDer, secRaw;
+                assert(callSel43(ctkd501, -501, ecdhReq, secDer) == kIOReturnSuccess);
+                assert(unwrapOctet(secDer, secRaw) && secRaw.size() == 32);
+                assert(std::memcmp(secRaw.data(), expectedSec, 32) == 0);
+            }
+            const std::vector<uint8_t> badPeerReq = refDict({
+                {"o", derUtf8("ock")}, {"rk", blob256}, {"pub", derOct({1, 2, 3})},
+            });
+            assert(callSel43(ctkd501, -501, badPeerReq, out) == kIOReturnBadArgument);
+        }
+
+        // Validate ("ovk"), delete ("odel"), and rewrap class ("oskc") over descriptor I/O too.
+        assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", blob256}}), out, true) ==
+                   kIOReturnSuccess &&
+               out.empty());
+        assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("odel")}, {"rk", blob256}}), out, true) ==
+                   kIOReturnSuccess &&
+               out.empty());
+        std::vector<uint8_t> blobReclassed;
+        assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oskc")}, {"rk", blob256}, {"bc", derInt(8)}}),
+                         blobReclassed, true) == kIOReturnSuccess);
+        // Verify oskc preserves "ed" and updates "bc" to 8, and rejects missing/invalid/WKU classes.
+        {
+            DerSlice rRkB{}, rRkT{}, rEdB{}, rEdT{}, rBcB{}, rBcT{};
+            int64_t newBcVal = 0;
+            assert(derDictLookup(blobReclassed.data(), blobReclassed.size(), "rk", found, tag, rRkB, rRkT) && found);
+            assert(derDictLookup(blobReclassed.data(), blobReclassed.size(), "ed", found, tag, rEdB, rEdT) && found &&
+                   rEdT.len == edAcl.size() && std::memcmp(rEdT.data, edAcl.data(), edAcl.size()) == 0);
+            assert(derDictLookup(rRkT.data, rRkT.len, "bc", found, tag, rBcB, rBcT) && found && tag == 0x02 &&
+                   decodeDerInt64(rBcB.data, rBcB.len, newBcVal) && newBcVal == 8);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oskc")}, {"rk", blob256}}), out) ==
+                   kIOReturnBadArgument);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oskc")}, {"rk", blob256}, {"bc", derInt(0)}}),
+                             out) == kIOReturnBadArgument);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oskc")}, {"rk", blob256}, {"bc", derInt(20)}}),
+                             out) == kIOReturnNotPermitted);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oc")}, {"kt", derInt(4)}, {"bc", derInt(0)}}),
+                             out) == kIOReturnBadArgument);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oc")}, {"kt", derInt(4)}, {"bc", derInt(20)}}),
+                             out) == kIOReturnNotPermitted);
+        }
+        assert(callSel43(ctkd501, -501,
+                         refDict({{"o", derUtf8("osgn")}, {"rk", blobReclassed},
+                                  {"d", derOct(std::vector<uint8_t>(digest, digest + 32))}}),
+                         sigDer) == kIOReturnSuccess);
+
+        // Adversarial DER structure checks: bare inner dict, "ad" ACL smuggling, unknown keys, duplicate keys,
+        // and tampering of every inner field (bc, kt, rko, kid, pub, pd, ed).
+        {
+            // Bare inner "rk" dict (without outer { "rk": ... } wrapper) must be rejected.
+            std::vector<uint8_t> bareInner(rkTlv.data, rkTlv.data + rkTlv.len);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", bareInner}}), out) ==
+                   kIOReturnBadArgument);
+
+            // Key created without "ed": smuggling top-level "ad" (auth_data ACL fallback) or extra outer key fails.
+            std::vector<uint8_t> blobNoEd;
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oc")}, {"kt", derInt(4)}, {"bc", derInt(7)}}),
+                             blobNoEd) == kIOReturnSuccess);
+            DerSlice noEdRkB{}, noEdRkT{};
+            assert(derDictLookup(blobNoEd.data(), blobNoEd.size(), "rk", found, tag, noEdRkB, noEdRkT) && found);
+            std::vector<uint8_t> innerNoEd(noEdRkT.data, noEdRkT.data + noEdRkT.len);
+            std::vector<uint8_t> smuggledAd = refDict({{"rk", innerNoEd}, {"ad", edAcl}});
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", smuggledAd}}), out) ==
+                   kIOReturnBadArgument);
+            std::vector<uint8_t> extraOuter = refDict({{"rk", innerNoEd}, {"xx", derInt(1)}});
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", extraOuter}}), out) ==
+                   kIOReturnBadArgument);
+            std::vector<uint8_t> dupOuter = refDict({{"rk", innerNoEd}, {"rk", innerNoEd}});
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", dupOuter}}), out) ==
+                   kIOReturnBadArgument);
+
+            // Helper to parse inner rk dict into editable key->TLV map for field-level tamper & extra/dup key tests.
+            auto extractInner = [&](const std::vector<uint8_t> &outerBlob) {
+                std::vector<std::pair<std::string, std::vector<uint8_t>>> fields;
+                DerSlice iB{}, iT{};
+                assert(derDictLookup(outerBlob.data(), outerBlob.size(), "rk", found, tag, iB, iT) && found);
+                size_t at = 0, sLen = 0;
+                uint8_t t = 0;
+                assert(derHeader(iT.data, iT.len, at, t, sLen) && t == 0x31);
+                while (at < iT.len) {
+                    size_t qLen = 0, kLen = 0, vLen = 0;
+                    uint8_t vt = 0;
+                    assert(derHeader(iT.data, iT.len, at, t, qLen) && t == 0x30);
+                    const size_t qEnd = at + qLen;
+                    assert(derHeader(iT.data, qEnd, at, t, kLen) && t == 0x0c);
+                    std::string k(reinterpret_cast<const char *>(iT.data + at), kLen);
+                    at += kLen;
+                    const size_t vStart = at;
+                    assert(derHeader(iT.data, qEnd, at, vt, vLen) && at + vLen == qEnd);
+                    fields.emplace_back(std::move(k), std::vector<uint8_t>(iT.data + vStart, iT.data + qEnd));
+                    at = qEnd;
+                }
+                return fields;
+            };
+            const auto baseFields = extractInner(blob256);
+            // Unknown inner key and duplicate inner key rejected.
+            {
+                auto withExtra = baseFields;
+                withExtra.emplace_back("zz", derInt(1));
+                std::vector<uint8_t> badBlob = refDict({{"rk", refDict(withExtra)}, {"ed", edAcl}});
+                assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", badBlob}}), out) == kAksError);
+
+                auto withDup = baseFields;
+                withDup.emplace_back("kv", derInt(1));
+                std::vector<uint8_t> dupBlob = refDict({{"rk", refDict(withDup)}, {"ed", edAcl}});
+                assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", dupBlob}}), out) == kAksError);
+            }
+            // Tampering each inner field (bc, kt, rko, kid, pub, pd) individually fails MAC verification.
+            for (const char *fieldName : {"bc", "kt", "rko", "kid", "pub", "pd"}) {
+                auto mod = baseFields;
+                bool touched = false;
+                for (auto &[k, v] : mod) {
+                    if (k == fieldName) {
+                        if (k == "bc")
+                            v = derInt(8);
+                        else if (k == "kt")
+                            v = derInt(5);
+                        else if (k == "rko")
+                            v = derInt(0x11);
+                        else
+                            v.back() ^= 1;
+                        touched = true;
+                    }
+                }
+                assert(touched);
+                std::vector<uint8_t> badBlob = refDict({{"rk", refDict(mod)}, {"ed", edAcl}});
+                assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", badBlob}}), out) == kAksError);
+            }
+            // Forged blobs carrying kt=6 or rko & 0x40 must return kAksUnsupported on all ref-key ops.
+            for (const char *kind : {"kt6", "rko40"}) {
+                auto mod = baseFields;
+                for (auto &[k, v] : mod) {
+                    if (std::strcmp(kind, "kt6") == 0 && k == "kt")
+                        v = derInt(6);
+                    if (std::strcmp(kind, "rko40") == 0 && k == "rko")
+                        v = derInt(0x40);
+                }
+                std::vector<uint8_t> forged = refDict({{"rk", refDict(mod)}, {"ed", edAcl}});
+                assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", forged}}), out) ==
+                       kAksUnsupported);
+                assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("odel")}, {"rk", forged}}), out) ==
+                       kAksUnsupported);
+                assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oskc")}, {"rk", forged}, {"bc", derInt(8)}}),
+                                 out) == kAksUnsupported);
+                assert(callSel43(ctkd501, -501,
+                                 refDict({{"o", derUtf8("osgn")}, {"rk", forged},
+                                          {"d", derOct(std::vector<uint8_t>(digest, digest + 32))}}),
+                                 out) == kAksUnsupported);
+                assert(callSel43(ctkd501, -501,
+                                 refDict({{"o", derUtf8("ock")}, {"rk", forged}, {"pub", derOct(pub256)}}), out) ==
+                       kAksUnsupported);
+                assert(callSel43(ctkd501, -501,
+                                 refDict({{"o", derUtf8("okd")}, {"rk", forged}, {"d", derOct(std::vector<uint8_t>(32, 1))}}),
+                                 out) == kAksUnsupported);
+                assert(callSel43(ctkd501, -501,
+                                 refDict({{"o", derUtf8("oke")}, {"rk", forged}, {"pub", derOct(pub256)}}), out) ==
+                       kAksUnsupported);
+            }
+        }
+
+        // Tampering external data "ed" ACL fails MAC verification; stripping "ed" also fails MAC verification.
+        {
+            std::vector<uint8_t> tampered = blob256;
+            const size_t aclPos = static_cast<size_t>(
+                std::search(tampered.begin(), tampered.end(), edAcl.begin(), edAcl.end()) - tampered.begin());
+            assert(aclPos < tampered.size());
+            tampered[aclPos + edAcl.size() - 1] ^= 1;
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", tampered}}), out) == kAksError);
+            std::vector<uint8_t> stripped = refDict({{"rk", std::vector<uint8_t>(rkTlv.data, rkTlv.data + rkTlv.len)}});
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", stripped}}), out) == kAksError);
+        }
+
+        // Handle 0 isolates UID >= 500 to caller's unlocked user bag (matches -3 / -uid) and blocks cross-UID & locked.
+        {
+            std::vector<uint8_t> blobH0;
+            assert(callSel43(ctkd501, 0, create256, blobH0) == kIOReturnSuccess);
+            const std::vector<uint8_t> signH0 = refDict({
+                {"o", derUtf8("osgn")}, {"rk", blobH0}, {"d", derOct(std::vector<uint8_t>(digest, digest + 32))},
+            });
+            assert(callSel43(ctkd501, -501, signH0, sigDer) == kIOReturnSuccess);
+            assert(callSel43(ctkd502, 0, signH0, out) == kAksError);
+            assert(callSel43(ctkdSys, 0, signH0, out) == kAksError);
+        }
+
+        // Locked user bag blocks user ref-key operations on both -501 and 0 until unlocked.
+        {
+            IOExternalMethodArguments lk{&h501, 1};
+            assert(aksd2->externalMethod(13, &lk) == kIOReturnSuccess);
+            assert(callSel43(ctkd501, -501, signReq, out) == kAksError);
+            assert(callSel43(ctkd501, 0, signReq, out) == kAksError);
+            uint64_t unlkIn[3] = {h501, 0, 0};
+            IOExternalMethodArguments ulk{unlkIn, 3};
+            assert(aksd2->externalMethod(12, &ulk) == kIOReturnSuccess);
+            assert(callSel43(ctkd501, -501, signReq, out) == kIOReturnSuccess);
+            assert(callSel43(ctkd501, 0, signReq, out) == kIOReturnSuccess);
+        }
+
+        // A login's order: applekeystored loads the bag locked and registers it, then only the device unlock (selector 9)
+        // carries the password. The right one opens the account's bag with the device; a wrong one does not.
+        {
+            IOUserClient *login = openAs(rebooted, loginwindow, 501);
+            IOExternalMethodArguments lk{&h501, 1};
+            assert(aksd2->externalMethod(13, &lk) == kIOReturnSuccess);
+            assert(unlockDevice(login, -3, "wrong") == kIOReturnNotPermitted);
+            assert(callSel43(ctkd501, -3, signReq, out) == kAksError);
+            assert(unlockDevice(login, -3, "secret") == kIOReturnSuccess);
+            assert(callSel43(ctkd501, -3, signReq, out) == kIOReturnSuccess);
+            assert(callSel43(ctkd501, -501, signReq, out) == kIOReturnSuccess);
+            login->release();
+        }
+
+        // An ACL that asks for more than use is refused, for every kind of key.
+        for (int64_t kt : {4, 7, 10, 14}) {
+            auto create = [&](const std::vector<uint8_t> &ed) {
+                return callSel43(ctkd501, -501,
+                                 refDict({{"o", derUtf8("oc")}, {"kt", derInt(kt)}, {"bc", derInt(7)}, {"ed", ed}}), out);
+            };
+            assert(create(withAcl({{"dacl", yes}})) == kIOReturnSuccess);
+            assert(create(refDict({})) == kIOReturnSuccess);
+            // .userPresence, .biometryAny, .applicationPassword, an operation switched off, a malformed ACL.
+            const std::vector<uint8_t> presence = refDict({{"cpo", derUtf8("DeviceOwnerAuthentication")}});
+            assert(create(withAcl({{"osgn", presence}, {"ock", presence}, {"odel", yes}})) == kIOReturnUnsupportedMode);
+            assert(create(withAcl({{"osgn", refDict({{"cbio", refDict({})}})}})) == kIOReturnUnsupportedMode);
+            assert(create(withAcl({{"osgn", yes}, {"prp", yes}})) == kIOReturnUnsupportedMode);
+            assert(create(withAcl({{"osgn", {0x01, 0x01, 0x00}}})) == kIOReturnUnsupportedMode);
+            assert(create(refDict({{"acl", yes}})) == kIOReturnUnsupportedMode);
+            assert(create(refDict({{"acl", refDict({})}, {"acl", refDict({{"prp", yes}})}})) == kIOReturnUnsupportedMode);
+            assert(create(derOct(withAcl({{"osgn", yes}}))) == kIOReturnBadArgument);
+        }
+
+        // Boundary inputs: ed at 4096 B (accepted) vs 4097 B (rejected), digest len 0 / 129, off-curve / wrong-curve peer.
+        {
+            std::vector<uint8_t> ed4096 = refDict({{"x", derOct(std::vector<uint8_t>(4081, 0x42))}});
+            std::vector<uint8_t> ed4097 = refDict({{"x", derOct(std::vector<uint8_t>(4082, 0x42))}});
+            assert(ed4096.size() == 4096 && ed4097.size() == 4097);
+            std::vector<uint8_t> bigBlob;
+            assert(callSel43(ctkd501, -501,
+                             refDict({{"o", derUtf8("oc")}, {"kt", derInt(4)}, {"bc", derInt(7)}, {"ed", ed4096}}),
+                             bigBlob, true) == kIOReturnSuccess);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("ovk")}, {"rk", bigBlob}}), out, true) ==
+                   kIOReturnSuccess);
+            assert(callSel43(ctkd501, -501,
+                             refDict({{"o", derUtf8("oc")}, {"kt", derInt(4)}, {"bc", derInt(7)}, {"ed", ed4097}}),
+                             out, true) == kIOReturnBadArgument);
+
+            // Empty and oversized (> 128 B) digests rejected.
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("osgn")}, {"rk", blob256}, {"d", derOct({})}}),
+                             out) == kIOReturnBadArgument);
+            assert(callSel43(ctkd501, -501,
+                             refDict({{"o", derUtf8("osgn")}, {"rk", blob256}, {"d", derOct(std::vector<uint8_t>(129, 1))}}),
+                             out) == kIOReturnBadArgument);
+
+            // Off-curve P-256 point (0x04 || zeros) and wrong-curve P-384 pubkey rejected by ock.
+            std::vector<uint8_t> offCurve(65, 0);
+            offCurve[0] = 0x04;
+            assert(callSel43(ctkd501, -501,
+                             refDict({{"o", derUtf8("ock")}, {"rk", blob256}, {"pub", derOct(offCurve)}}),
+                             out) == kAksError);
+            std::vector<uint8_t> wrongCurveLen(97, 0);
+            wrongCurveLen[0] = 0x04;
+            assert(callSel43(ctkd501, -501,
+                             refDict({{"o", derUtf8("ock")}, {"rk", blob256}, {"pub", derOct(wrongCurveLen)}}),
+                             out) == kIOReturnBadArgument);
+        }
+
+        // Compact EC key types kt=5 (P-256) and kt=8 (P-384) create + sign + verify.
+        for (int64_t kt : {int64_t(5), int64_t(8)}) {
+            const bool is384 = (kt == 8);
+            const size_t primeBytes = is384 ? 48u : 32u;
+            const size_t pubBytes = 1 + 2 * primeBytes;
+            const ccec_cp *cp = is384 ? &host_ccec::kCp384 : &host_ccec::kCp256;
+            std::vector<uint8_t> cBlob;
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oc")}, {"kt", derInt(kt)}, {"bc", derInt(7)}}),
+                             cBlob) == kIOReturnSuccess);
+            DerSlice cRkB{}, cRkT{}, cPubB{}, cPubT{};
+            assert(derDictLookup(cBlob.data(), cBlob.size(), "rk", found, tag, cRkB, cRkT) && found);
+            assert(derDictLookup(cRkT.data, cRkT.len, "pub", found, tag, cPubB, cPubT) && found &&
+                   cPubB.len == pubBytes);
+            std::vector<uint8_t> d(primeBytes, 0x5c);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("osgn")}, {"rk", cBlob}, {"d", derOct(d)}}),
+                             sigDer) == kIOReturnSuccess);
+            assert(unwrapOctet(sigDer, sigRaw));
+            EVP_PKEY *pk = host_ccec::makeKey(cp, cPubB.data, cPubB.len, nullptr, 0);
+            EVP_PKEY_CTX *vc = EVP_PKEY_CTX_new_from_pkey(nullptr, pk, nullptr);
+            assert(pk && vc && EVP_PKEY_verify_init(vc) > 0 &&
+                   EVP_PKEY_verify(vc, sigRaw.data(), sigRaw.size(), d.data(), d.size()) == 1);
+            EVP_PKEY_CTX_free(vc);
+            EVP_PKEY_free(pk);
+        }
+
+        // Software KEM reference keys: kt=9/10 (Kyber-768/1024) and kt=13/14 (ML-KEM-768/1024).
+        // Verify oc -> oke (DER dict {d, ock}) -> okd (raw 32-byte secret) -> ovk / oskc / odel,
+        // cross-UID rejection, invalid kt=11/12 rejection, and EC/KEM op mismatch rejection.
+        {
+            struct KemSpec {
+                int64_t kt;
+                size_t pubLen;
+                size_t encLen;
+            };
+            const KemSpec specs[] = {
+                {9, 1184, 1088},
+                {10, 1568, 1568},
+                {13, 1184, 1088},
+                {14, 1568, 1568},
+            };
+            for (const KemSpec &s : specs) {
+                std::vector<uint8_t> kBlob;
+                assert(callSel43(ids501, -3,
+                                 refDict({{"o", derUtf8("oc")}, {"kt", derInt(s.kt)}, {"bc", derInt(8)}}),
+                                 kBlob, true) == kIOReturnSuccess);
+                DerSlice kRkB{}, kRkT{}, kPubB{}, kPubT{};
+                assert(derDictLookup(kBlob.data(), kBlob.size(), "rk", found, tag, kRkB, kRkT) && found);
+                assert(derDictLookup(kRkT.data, kRkT.len, "pub", found, tag, kPubB, kPubT) && found &&
+                       kPubB.len == s.pubLen);
+                std::vector<uint8_t> kPub(kPubB.data, kPubB.data + kPubB.len);
+
+                // Encapsulate ("oke") -> DER dict { "d": ct, "ock": secret }.
+                std::vector<uint8_t> encDer;
+                assert(callSel43(ids501, -3,
+                                 refDict({{"o", derUtf8("oke")}, {"rk", kBlob}, {"pub", derOct(kPub)}}),
+                                 encDer, true) == kIOReturnSuccess);
+                DerSlice ctB{}, ctT{}, ssB{}, ssT{};
+                assert(derDictLookup(encDer.data(), encDer.size(), "d", found, tag, ctB, ctT) && found &&
+                       tag == 0x04 && ctB.len == s.encLen);
+                assert(derDictLookup(encDer.data(), encDer.size(), "ock", found, tag, ssB, ssT) && found &&
+                       tag == 0x04 && ssB.len == 32);
+                std::vector<uint8_t> ct(ctB.data, ctB.data + ctB.len);
+                std::vector<uint8_t> expectedSs(ssB.data, ssB.data + ssB.len);
+
+                // Decapsulate ("okd") -> raw 32-byte shared secret (matching aks_ref_key_decapsulate ABI).
+                std::vector<uint8_t> decSs;
+                assert(callSel43(ids501, -3,
+                                 refDict({{"o", derUtf8("okd")}, {"rk", kBlob}, {"d", derOct(ct)}}),
+                                 decSs, true) == kIOReturnSuccess);
+                assert(decSs == expectedSs);
+
+                // Reclass ("oskc"), validate ("ovk"), decapsulate again, and delete ("odel").
+                std::vector<uint8_t> kReclassed;
+                assert(callSel43(ids501, -3,
+                                 refDict({{"o", derUtf8("oskc")}, {"rk", kBlob}, {"bc", derInt(10)}}),
+                                 kReclassed, true) == kIOReturnSuccess);
+                assert(callSel43(ids501, -3, refDict({{"o", derUtf8("ovk")}, {"rk", kReclassed}}), out, true) ==
+                       kIOReturnSuccess);
+                decSs.clear();
+                assert(callSel43(ids501, -3,
+                                 refDict({{"o", derUtf8("okd")}, {"rk", kReclassed}, {"d", derOct(ct)}}),
+                                 decSs, true) == kIOReturnSuccess);
+                assert(decSs == expectedSs);
+                assert(callSel43(ids501, -3, refDict({{"o", derUtf8("odel")}, {"rk", kReclassed}}), out, true) ==
+                       kIOReturnSuccess);
+
+                // Negative checks: wrong ciphertext length, wrong UID, EC ops on KEM key.
+                assert(callSel43(ids501, -3,
+                                 refDict({{"o", derUtf8("okd")}, {"rk", kBlob}, {"d", derOct({1, 2, 3})}}),
+                                 out, true) == kIOReturnBadArgument);
+                assert(callSel43(ctkd502, -502,
+                                 refDict({{"o", derUtf8("okd")}, {"rk", kBlob}, {"d", derOct(ct)}}),
+                                 out, true) == kAksError);
+                assert(callSel43(ids501, -3,
+                                 refDict({{"o", derUtf8("osgn")}, {"rk", kBlob},
+                                          {"d", derOct(std::vector<uint8_t>(digest, digest + 32))}}),
+                                 out, true) == kAksError);
+                assert(callSel43(ids501, -3,
+                                 refDict({{"o", derUtf8("ock")}, {"rk", kBlob}, {"pub", derOct(pub256)}}),
+                                 out, true) == kAksError);
+            }
+            // Invalid 26C91 aks_key_type slots 11 and 12 stay rejected; KEM ops on EC key rejected.
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oc")}, {"kt", derInt(11)}, {"bc", derInt(7)}}),
+                             out) == kAksUnsupported);
+            assert(callSel43(ctkd501, -501, refDict({{"o", derUtf8("oc")}, {"kt", derInt(12)}, {"bc", derInt(7)}}),
+                             out) == kAksUnsupported);
+            assert(callSel43(ctkd501, -501,
+                             refDict({{"o", derUtf8("okd")}, {"rk", blob256}, {"d", derOct(std::vector<uint8_t>(32, 1))}}),
+                             out) == kAksError);
+            assert(callSel43(ctkd501, -501,
+                             refDict({{"o", derUtf8("oke")}, {"rk", blob256}, {"pub", derOct(pub256)}}),
+                             out) == kAksError);
+        }
+
+        // P-384 on system bag (-6 and _ctkd -3 -> scopeUid 0): create + sign + OpenSSL verify.
+        {
+            const std::vector<uint8_t> create384 = refDict({
+                {"o", derUtf8("oc")}, {"kt", derInt(7)}, {"bc", derInt(4)},
+            });
+            std::vector<uint8_t> blob384;
+            assert(callSel43(ctkdSys, -6, create384, blob384) == kIOReturnSuccess);
+            assert(derDictLookup(blob384.data(), blob384.size(), "rk", found, tag, rkBody, rkTlv) && found);
+            assert(derDictLookup(rkTlv.data, rkTlv.len, "pub", found, tag, pubBody, pubTlv) && found &&
+                   pubBody.len == 97 && pubBody.data[0] == 0x04);
+            uint8_t d48[48]{};
+            for (size_t i = 0; i < sizeof(d48); ++i)
+                d48[i] = static_cast<uint8_t>(i + 1);
+            const std::vector<uint8_t> sign384 = refDict({
+                {"o", derUtf8("osgn")}, {"rk", blob384}, {"d", derOct(std::vector<uint8_t>(d48, d48 + 48))},
+            });
+            assert(callSel43(ctkdSys, -3, sign384, sigDer) == kIOReturnSuccess);
+            assert(unwrapOctet(sigDer, sigRaw));
+            EVP_PKEY *pubKey = host_ccec::makeKey(&host_ccec::kCp384, pubBody.data, pubBody.len, nullptr, 0);
+            EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new_from_pkey(nullptr, pubKey, nullptr);
+            assert(pubKey && vctx && EVP_PKEY_verify_init(vctx) > 0);
+            assert(EVP_PKEY_verify(vctx, sigRaw.data(), sigRaw.size(), d48, sizeof(d48)) == 1);
+            EVP_PKEY_CTX_free(vctx);
+            EVP_PKEY_free(pubKey);
+        }
+
+        // Hardware attestation ops and attestation key types / options stay strictly rejected (kAksUnsupported).
+        for (const char *attestOp : {"oa", "osa", "osc", "oga", "oska", "oskc2", "oskgp", "osko", "osks"}) {
+            const std::vector<uint8_t> req = refDict({{"o", derUtf8(attestOp)}, {"rk", blob256}});
+            assert(callSel43(ctkd501, -6, req, out) == kAksUnsupported);
+        }
+        assert(callSel43(ctkd501, -6, refDict({{"o", derUtf8("oc")}, {"kt", derInt(6)}, {"bc", derInt(4)}}), out) ==
+               kAksUnsupported);
+        assert(callSel43(ctkd501, -6,
+                         refDict({{"o", derUtf8("oc")}, {"kt", derInt(4)}, {"bc", derInt(4)}, {"rko", derInt(0x40)}}),
+                         out) == kAksUnsupported);
+
+        // Extra negative tests: oke with wrong-length pub, forged kt=6/rko&0x40 on okd/oke, undersized output.
+        {
+            std::vector<uint8_t> kBlobNeg;
+            assert(callSel43(ids501, -3, refDict({{"o", derUtf8("oc")}, {"kt", derInt(10)}, {"bc", derInt(8)}}),
+                             kBlobNeg, true) == kIOReturnSuccess);
+            assert(callSel43(ids501, -3,
+                             refDict({{"o", derUtf8("oke")}, {"rk", kBlobNeg}, {"pub", derOct({1, 2, 3})}}), out,
+                             true) == kIOReturnBadArgument);
+
+            // Undersized output buffer returns kIOReturnNoSpace on oc and osgn.
+            uint64_t h501u = static_cast<uint64_t>(static_cast<int64_t>(-501));
+            uint8_t tiny[4]{};
+            IOExternalMethodArguments smallOc{&h501u, 1, nullptr, 0, tiny, sizeof(tiny), nullptr, 0,
+                                              create256.data(), static_cast<uint32_t>(create256.size())};
+            assert(ctkd501->externalMethod(43, &smallOc) == kIOReturnNoSpace);
+            IOExternalMethodArguments smallSign{&h501u, 1, nullptr, 0, tiny, sizeof(tiny), nullptr, 0,
+                                                signReq.data(), static_cast<uint32_t>(signReq.size())};
+            assert(ctkd501->externalMethod(43, &smallSign) == kIOReturnNoSpace);
+        }
+
+        // A stored key needs the value this installation keeps for root alone: the chip ID and the UID, which anyone can
+        // read, do not open it elsewhere.
+        {
+            const std::string secret = "/private/var/db/sm8750-keystore-secret";
+            const MockFile kept = gFiles.at(secret);
+            assert(kept.bytes.size() == 32 && kept.uid == 0 && kept.mode == 0600);
+            // SIGNS with blob256, and MAKES another key, after a start of a service that finds FILE there.
+            auto afterStart = [&](const MockFile *file, bool signs, bool makes) {
+                if (file)
+                    gFiles[secret] = *file;
+                else
+                    gFiles.erase(secret);
+                auto *started = new AppleKeyStore;
+                assert(started->init());
+                IOUserClient *client = openAs(started, ctkdTask, 501);
+                assert((callSel43(client, -501, signReq, out) == kIOReturnSuccess) == signs);
+                assert((callSel43(client, -501, create256, out) == kIOReturnSuccess) == makes);
+                client->release();
+                destroyService(started);
+            };
+            afterStart(&kept, true, true);
+            afterStart(nullptr, false, true);
+            assert(gFiles.at(secret).bytes.size() == 32 && gFiles.at(secret).bytes != kept.bytes);
+            const MockFile empty{{}, 0, 0600}, cut{{1, 2, 3}, 0, 0600}, readable{kept.bytes, 0, 0644}, users{kept.bytes, 501, 0600};
+            afterStart(&empty, false, true);
+            for (const MockFile *unusable : {&cut, &readable, &users}) {
+                afterStart(unusable, false, false);
+                assert(gFiles.at(secret).bytes == unusable->bytes);
+            }
+            gDataMounted = false;
+            afterStart(nullptr, false, false);
+            gDataMounted = true;
+        }
+
+        ctkd501->release();
+        ctkdSys->release();
+        ctkd502->release();
+        ids501->release();
+        deniedClient->release();
+    }
+
+    // com.apple.keystore.device.uuid (sharingd): allows reading the device keybag UUID (selector 23, bag 0)
+    // while keeping user bags, get_system (selector 14), and key wrapping closed; selector 142 reads user bag -501.
+    {
+        MockTask sharingTask{false, {"com.apple.keystore.device.uuid"}};
+        IOUserClient *sharingd = openAs(rebooted, sharingTask, 501);
+        assert(sharingd);
+        uint64_t bag0 = 0;
+        uint8_t uuidOut[16]{};
+        IOExternalMethodArguments u0{&bag0, 1, nullptr, 0, uuidOut, sizeof(uuidOut)};
+        assert(sharingd->externalMethod(23, &u0) == kIOReturnSuccess && u0.structureOutputSize == 16);
+        uint8_t expectedUuid[16]{};
+        IOExternalMethodArguments uRef{&bag0, 1, nullptr, 0, expectedUuid, sizeof(expectedUuid)};
+        assert(secd501r->externalMethod(23, &uRef) == kIOReturnSuccess && uRef.structureOutputSize == 16);
+        assert(std::memcmp(uuidOut, expectedUuid, 16) == 0);
+
+        uint64_t userBag = static_cast<uint64_t>(static_cast<int64_t>(-501));
+        IOExternalMethodArguments uUser{&userBag, 1, nullptr, 0, uuidOut, sizeof(uuidOut)};
+        assert(sharingd->externalMethod(23, &uUser) == kAksError);
+
+        uint64_t sOut = 0;
+        IOExternalMethodArguments gs{nullptr, 0, &sOut, 1, nullptr, 0};
+        assert(sharingd->externalMethod(14, &gs) == kIOReturnNotPermitted);
+        sharingd->release();
+
+        MockTask infoOnly{false, {"com.apple.keystore.info"}};
+        IOUserClient *info501 = openAs(rebooted, infoOnly, 501);
+        uint8_t stBuf[160]{};
+        IOExternalMethodArguments q501{&userBag, 1, nullptr, 0, stBuf, sizeof(stBuf)};
+        assert(info501->externalMethod(142, &q501) == kAksNotFound);
+        info501->release();
+
+        MockTask infoKeys{false, {"com.apple.keystore.info", "com.apple.keystore.access-keychain-keys"}};
+        IOUserClient *infoKeys501 = openAs(rebooted, infoKeys, 501);
+        assert(infoKeys501->externalMethod(142, &q501) == kIOReturnSuccess);
+        std::map<std::string, int64_t> dec;
+        assert(decodeDerState(stBuf, q501.structureOutputSize, dec) && dec["bh"] == -501 && dec["sls"] == 0);
+        uint64_t otherBag = static_cast<uint64_t>(static_cast<int64_t>(-502));
+        IOExternalMethodArguments q502{&otherBag, 1, nullptr, 0, stBuf, sizeof(stBuf)};
+        assert(infoKeys501->externalMethod(142, &q502) == kAksNotFound);
+        infoKeys501->release();
     }
 
     secd501r->release();

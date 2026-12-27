@@ -19,6 +19,7 @@
 #include "vt/Sm8750VideoVTEncHost.h"
 #include "vt/Sm8750VideoVTEncoder.h"
 #include "vt/Sm8750VideoVTCallerSurface.h"
+#include "GpuFrame.h"
 #include "VideoFixture.h"
 #include "HEVCFixture.h"
 
@@ -135,8 +136,10 @@ namespace host_stub {
 struct FakeSurfaceObject : OSObject {
   FakeSurface surface;
   IOMemoryDescriptor memory;
+  // The GPU still draws it: its pixels are there once sm8750_gpu_frame_wait returned.
   explicit FakeSurfaceObject(const FakeSurface &s) : surface(s)
   {
+    std::fill(surface.data.begin() + long(surface.allocOffset), surface.data.end(), uint8_t(0x11));
     memory.addr = surface.data.data();
     memory.len = surface.data.size();
     ++gHeld;
@@ -198,6 +201,14 @@ IOReturn deviceUnlockSurface(OSObject *, uint32_t options)
 } // namespace sm8750video
 
 extern "C" {
+int sm8750_gpu_frame_wait(GpuFrame *frame)
+{
+  auto *object = static_cast<host_stub::FakeSurfaceObject *>(const_cast<OSObject *>(static_cast<const OSObject *>(frame->surfaces[0])));
+  assert(object && frame->deadline == UINT64_MAX);
+  std::copy(host_stub::gFakeSurface.data.begin(), host_stub::gFakeSurface.data.end(), object->surface.data.begin());
+  return kIOReturnSuccess;
+}
+
 bool sm8750_video_native_ready(void) { return host_stub::gNativeReady; }
 
 uint32_t sm8750_video_native_event_seq(void)

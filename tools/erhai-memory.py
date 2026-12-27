@@ -1,10 +1,9 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Extract shareable physical RAM intervals from the target's live flattened device tree."""
-import argparse
-import json
+"""The RAM layout rules boot/darwin/ErhaiMemoryFdt.c applies at boot: read a live flattened device tree and
+render the board reservations both sides share."""
 from pathlib import Path
 import re
+import runpy
 import struct
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +95,43 @@ def extract(path):
     return {name: layout[name] for name in ('banks', 'granted', 'reserved')}
 
 
+def board_reserved_regions(board_cfg=None):
+    """Return (ramoops_start, ramoops_size, [(start, end), ...]) for the board."""
+    files = runpy.run_path(str(ROOT / 'tools/board.py'))
+    dts = files['DTS'].read_text()
+    board = dts.split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
+    regions = []
+    for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
+        regions.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
+    # Android's adspslpi reservation can end inside the image window checked by Sm8750Adsp.
+    if board_cfg is None:
+        board_cfg = files['CONFIG']
+    adsp = board_cfg['adsp']
+    regions.append((adsp['image_base'], adsp['image_base'] + adsp['image_size']))
+    match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>', dts)
+    ra, rb = pairs(struct.pack('>4I', *(int(x, 0) for x in match[1].split())))[0]
+    return ra, rb - ra, regions
+
+
+def render_board_reserved_header(board_cfg=None):
+    """Generate the shared UEFI and DarwinLoader reservations."""
+    ra, rsize, regions = board_reserved_regions(board_cfg)
+    rows = ',\n'.join(f'    {{{a:#x}ULL, {b:#x}ULL}}' for a, b in regions)
+    return (
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        '#ifndef ERHAI_BOARD_RESERVED_H\n'
+        '#define ERHAI_BOARD_RESERVED_H\n'
+        '#include "ErhaiMemoryFdt.h"\n\n'
+        f'#define ERHAI_RAMOOPS_BASE {ra:#x}ULL\n'
+        f'#define ERHAI_RAMOOPS_SIZE {rsize:#x}ULL\n'
+        f'#define ERHAI_BOARD_RESERVED_COUNT {len(regions)}U\n\n'
+        'static const struct em_range kErhaiBoardReserved[ERHAI_BOARD_RESERVED_COUNT] = {\n'
+        f'{rows}\n'
+        '};\n'
+        '#endif\n'
+    )
+
+
 def physical_layout(banks, hlos, reserved):
     retained = list(reserved)
     for rows in (banks, hlos, reserved):
@@ -104,11 +140,9 @@ def physical_layout(banks, hlos, reserved):
     banks = sorted(banks)
     if any(b > c for (_,b),(c,_) in zip(banks,banks[1:])):
         raise ValueError('DDR banks overlap')
-    # Include the board's firmware display, hypervisor and ramoops reservations
-    # even when ABL omits their named nodes in the live Linux FDT.
-    board = (ROOT / 'boards/erhai/erhai.dts').read_text().split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
-    for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
-        retained.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
+    # Keep the board minimum even when the live FDT omits or shortens a reservation.
+    _, _, fixed = board_reserved_regions()
+    retained.extend(fixed)
     hlos = merge(hlos)
     if not banks or not hlos or subtract(hlos, banks):
         raise ValueError('Missing or inconsistent DDR banks and ABL grants')
@@ -125,121 +159,3 @@ def physical_layout(banks, hlos, reserved):
         raise ValueError('The first high grant is not 2 MiB aligned')
     return dict(banks=banks, granted=hlos, reserved=subtract(hlos, free), main=high,
                 excluded=subtract([span], high), outside=low)
-
-
-def load(path):
-    if not path or not Path(path).is_file():
-        raise ValueError('Provide --memory-map from tools/erhai-memory.py --fdt TARGET.dtb --output erhai-memory.json')
-    record = json.loads(Path(path).read_text())
-    return physical_layout(record['banks'], record['granted'], record['reserved'])
-
-
-def intersection(rows, start, end):
-    return [[max(a,start),min(b,end)] for a,b in rows if a < end and start < b]
-
-
-def fd_map(info, text):
-    """Keep boot-owned low buffers until handoff; only offer real ABL pages."""
-    low = info['outside']
-    covered, fixed, rows = [], [], []
-    row_pattern = re.compile(r'\s*\{"([^"]+)",\s*(0x[0-9a-f]+),\s*(0x[0-9a-f]+),\s*(.+?)\},', re.I)
-    def row(name,a,b,attrs):
-        return f'  {{"{name}", {a:#x}ULL, {b-a:#x}ULL, {attrs}}},\n'
-    for line in text.splitlines(keepends=True):
-        match = row_pattern.fullmatch(line.rstrip())
-        if not match:
-            rows.append(line)
-            continue
-        name, addr, size, attrs = match.groups()
-        a = int(addr,16)
-        b = a + int(size,16)
-        spans = intersection(low, a,b)
-        if not spans:
-            rows.append(line)
-            continue
-        covered += spans
-        if name == 'DXE_Heap':
-            # SEC's HOB constructor uses the first contiguous heap by name.
-            for i,(x,y) in enumerate(spans):
-                rows.append(row(name if not i else f'DXE_Heap{i}',x,y,attrs))
-        elif name in ('Kernel','PIL_Reserved'):
-            for i,(x,y) in enumerate(subtract([[a,b]],spans)):
-                rows.append(row(f'{name}Held{i}',x,y,attrs))
-            for i,(x,y) in enumerate(spans):
-                rows.append(row(f'{name}Boot{i}',x,y,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
-        else:
-            rows.append(line)
-            # Device memory, which GetMemoryMap omits, and reserved or runtime
-            # rows stay the firmware's.
-            if any(word in attrs.split(',')[0] for word in ('NoHob','AddDev')) or re.search(r'\b(Reserv|RtData|RtCode|MmIO)\b',attrs):
-                fixed += spans
-    additions = []
-    for i,(a,b) in enumerate(subtract(low,covered)):
-        additions.append(row(f'ABL_Boot{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
-    for i,(a,b) in enumerate(info['main']):
-        additions.append(row('XNU_RAM' if not i else f'XNU_RAM{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
-    # Map the complete retained console, framebuffer report and pmsg region.
-    dts = (ROOT/'boards/erhai/erhai.dts').read_text()
-    match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>',dts)
-    a,b = pairs(struct.pack('>4I',*(int(x,0) for x in match[1].split())))[0]
-    additions.append(row('Ramoops',a,b,'AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN'))
-    return ''.join(rows).replace('  // Other Memory Regions',''.join(additions)+'  // Other Memory Regions'), subtract(low,fixed)
-
-
-def c_header(info, eligible):
-    main = info['main']
-    lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', 'struct memory_run { UINT64 base, size; };',
-             f'#define MAIN_BASE {main[0][0]:#x}ULL',f'#define MAIN_SPAN {main[-1][1]-main[0][0]:#x}ULL',
-             f'#define MAIN_USABLE {sum(b-a for a,b in main):#x}ULL']
-    for key,rows in [('DdrBanks',info['banks']),('MainHoles',info['excluded']),('OutsideInput',info['outside']),
-                     ('OutsideEligible',eligible)]:
-        elems = ', '.join(f'{{{a:#x}ULL,{b-a:#x}ULL}}' for a,b in rows)
-        lines += [f'static const struct memory_run {key}[] = {{{elems}}};']
-    return '\n'.join(lines)+'\n'
-
-
-def update_adt(blob, info):
-    """Update only /chosen; preserve every unrelated byte and the board identity."""
-    q = lambda n: struct.pack('<Q',n)
-    packed = lambda ranges: b''.join(struct.pack('<QQ',a,b-a) for a,b in ranges)
-    main = info['main']
-    banks = info['banks']
-    patches = {'dram-base':q(banks[0][0]), 'dram-size':q(sum(b-a for a,b in banks)),
-               'darwinboot-dram-banks':packed(banks),'darwinboot-memory-size':q(main[-1][1]-main[0][0]),
-               'darwinboot-memory-excluded':packed(info['excluded']),
-               'darwinboot-memory-outside':packed(info['outside']).ljust(128*16,b'\0')}
-    if len(info['outside'])>128:
-        raise ValueError('Too many outside runs for the pinned kernel')
-    def visit(off, depth):
-        count,children = struct.unpack_from('<II',blob,off)
-        off += 8
-        props = []
-        for _ in range(count):
-            name,n = struct.unpack_from('<32sI',blob,off)
-            data = blob[off+36:off+36+n]
-            props.append((name.rstrip(b'\0'),data))
-            off += 36 + (n+3 & ~3)
-        if depth == 1 and dict(props).get(b'name',b'').rstrip(b'\0') == b'chosen':
-            props = [(k,v) for k,v in props if k.decode() not in patches]
-            props += [(k.encode(),v) for k,v in patches.items()]
-        result=[struct.pack('<II',len(props),children)]
-        for k,v in props:
-            result.extend([struct.pack('<32sI',k,len(v)),v,bytes(-len(v)%4)])
-        for _ in range(children):
-            child,off=visit(off,depth+1)
-            result.append(child)
-        return b''.join(result),off
-    result,end=visit(0,0)
-    if end!=len(blob): raise ValueError('Invalid ADT length')
-    return result
-
-
-if __name__ == '__main__':
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--fdt', type=Path, required=True)
-    p.add_argument('--output', type=Path, required=True)
-    args = p.parse_args()
-    info = extract(args.fdt)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(info, indent=2) + '\n')
-    print(args.output)

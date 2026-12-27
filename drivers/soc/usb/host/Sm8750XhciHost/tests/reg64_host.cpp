@@ -4,7 +4,6 @@
 // 64-bit read is two 32-bit loads, low half first; the halves are not swapped, not truncated and not widened; a write of an
 // address above 4 GiB (where the order decides whether the controller latches the right ring address) still stores the high half
 // first; the register file is touched only at the two words of the register.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. reg64_host.cpp -o /tmp/reg64_host && /tmp/reg64_host
 #include "Reg64.h"
 #include <cstdio>
 #include <map>

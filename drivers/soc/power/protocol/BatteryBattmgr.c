@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, UniXNU contributors. All rights reserved.
- * Ported from UniXNU-sheng package/ShengBattmgr.c (https://github.com/UniXNU/UniXNU-sheng, commit 08cde20e): the request cycle, the
- * timeout handling and the notification refresh are sheng's; the property table, the layout check and the queued writes are the 13T's
+ * Ported from UniXNU-sheng package/ShengBattmgr.c (https://github.com/UniXNU/UniXNU-sheng, commit 08cde20e): the request cycle and the
+ * timeout handling are sheng's; the property table, the layout check and the queued writes are the 13T's
  * (BatteryBattmgr.h). The property numbers are facts of the OPLUS kernel's battery_property_id/usb_property_id lists and of Qualcomm's
  * charger firmware interface; no code of those drivers is used. */
 #include "BatteryBattmgr.h"
@@ -94,6 +94,7 @@ uint32_t pagani_bm_property(const PbmState *b, int field)
 static int wanted(const PbmState *b, unsigned field)
 {
     const unsigned flags = kFields[field].flags;
+    if (b->external & pagani_bm_bit((int)field)) return 0;
     if ((flags & F_SLOW) && !b->slow_due) return 0;
     if ((flags & F_PROBE) && layout_known(b) && !b->layout_assumed) return 0;
     if ((flags & F_LAYOUT) && !layout_known(b)) return 0;
@@ -119,7 +120,7 @@ void pagani_bm_refresh(PbmState *b, int slow)
         if (want > b->refresh_wanted) b->refresh_wanted = want;
         return;
     }
-    b->slow_due = slow || !pagani_bm_has(b, PbmFull) || !layout_known(b);
+    b->slow_due = slow || (!pagani_bm_has(b, PbmFull) && !(b->external & pagani_bm_bit(PbmFull))) || !layout_known(b);
     b->cursor = 0;
     b->in_flight = 0;
     skip_to_wanted(b);
@@ -138,7 +139,7 @@ int pagani_bm_layout_from_probes(int has12, int32_t p12, int has13, int32_t p13)
 static void clear_layout_fields(PbmState *b)
 {
     for (unsigned f = 0; f < PbmFields; ++f)
-        if (kFields[f].flags & F_LAYOUT) b->valid &= ~pagani_bm_bit((int)f);
+        if ((kFields[f].flags & F_LAYOUT) && !(b->external & pagani_bm_bit((int)f))) b->valid &= ~pagani_bm_bit((int)f);
 }
 
 /* At the end of a cycle that read the probes: the layout, and a slow cycle at once to read what depends on it. */
@@ -266,7 +267,6 @@ int pagani_bm_receive(PbmState *b, const uint8_t *data, uint32_t length)
     if (opcode == PBM_OP_NOTIFY) {
         b->notifications++;
         b->last_notification = length >= 16 ? pbat_le32(data + 12) : 0;
-        pagani_bm_refresh(b, 0);
         return PbmNotified;
     }
     if (opcode == PBM_OP_SET_NOTIFY) {b->enabled = 1; return PbmEnabled;}

@@ -11,7 +11,7 @@
 //   light     the first sample at once, smoothing, the hysteresis, lux rate limited, darkness; 20 display off/on cycles resume at the
 //             room's level (Ubuntu v1.1.1), the first event before the answer, re-arm, a streaming light sensor at its lowest rate
 //   accel     10 Hz while the cover is detached and the display on; the four edges, flat; cover, display and sleep teardown
-//   guard     no token no request, refusals, missing answers and error events told to the guard; a strike: nothing more, outputs at rest
+//   guard     no token no request, refusals, missing answers and error events told to the guard
 //   sleep     disables before the sleep; a hub that does not answer: the port closed, a fresh client after the wake
 //   service   a new generation and a new default sensor start over; the level-3 list feeding the streams end to end
 //   log       the stream log's limiter
@@ -288,8 +288,8 @@ static void hub_sample(int stream)
     HubPort *h = &hub[stream];
     HubEvent ev;
     if (stream == SS_LIGHT) {
-        const float v[2] = {hub_lux, hub_lux * 3.0f};       // lux and the raw count, as the ALS drivers send them
-        ev = sensor_event(v, 2, 3, h->packed);
+        const float v[16] = {[SS_RGB_KELVIN] = 5300.0f, 1, 1, 1, 2, [SS_RGB_LUX] = hub_lux, 31, 1};
+        ev = sensor_event(v, 16, 3, h->packed);
     } else {
         ev = sensor_event(pose, 3, 3, h->packed);
     }
@@ -481,7 +481,8 @@ static void test_bytes(void)
     CHECK(same_bytes(last_req[SS_ACCEL] + 43, sizeof request, request, sizeof request));
     CHECK(hub[SS_ACCEL].batch_us == 200000 && hub[SS_ACCEL].rate_bits == fb(10.0f) && hub[SS_LIGHT].requests == 0);
     // a report written byte for byte (QMI 0x21: TLV 0x01 u64 client id, TLV 0x02 u16 n + {suid, events {1025, timestamp, {data
-    // 300.0f, status 3}}}), into the light's stream: its first sample
+    // 300.0f, status 3}}}), into the light's stream, an "ambient_light" sensor's: its first sample
+    cfg.light_rgb = 0;
     fresh(&cfg);
     bring_up(0);
     conditions(1, 0, 1, 1, 0);
@@ -550,7 +551,7 @@ static void test_light(void)
     conditions(1, 0, 1, -1, 0);                  // a consumer, the display on, the lid unknown (open)
     run(100);
     CHECK(hub[SS_LIGHT].enables == 1 && hub[SS_ACCEL].requests == 0);
-    CHECK(out.lux == 300 && out.seq == 1 && out.light_valid && !out.light_fault && results_ok == 1);
+    CHECK(out.lux == 300 && out.seq == 1 && out.light_valid && results_ok == 1);
     set_lux(1000.0f);
     CHECK(out.lux == 1000 && out.seq == 2 && out.changed == SS_OUT_LUX);
     run(5000);
@@ -686,7 +687,7 @@ static void test_accel(void)
     printf("PASS accel: 513 at 10 Hz (the hub's 12.5 Hz logged), the four edges, flat, tilted; off with the cover, the display, the agent\n");
 }
 
-// ---------------------------------------------------------------- guard and strikes
+// ---------------------------------------------------------------- the guard
 static void test_accel_cover_acquisition(void)
 {
     SsConfig cfg;
@@ -730,12 +731,8 @@ static void test_accel_cover_acquisition(void)
     cond.accel_with_cover = 1;
     ss_conditions(&eng, &cond);
     run(600);
-    ss_off(&eng);
-    const uint32_t sent = hub[SS_ACCEL].requests, samples = eng.ch[SS_ACCEL].samples;
-    run(600);
-    CHECK(hub[SS_ACCEL].requests == sent && eng.ch[SS_ACCEL].samples == samples && out.edge == PS_EDGE_NONE);
     CHECK(clean() == 0 && results_bad == 0 && hub[SS_LIGHT].requests == 0);
-    printf("PASS attached-cover bench acquisition: real cover retained, 513/1025/edge, default cover gate, guard, sleep, display, consumer and strike\n");
+    printf("PASS attached-cover bench acquisition: real cover retained, 513/1025/edge, default cover gate, guard, sleep, display and consumer\n");
 }
 
 static void test_guard(void)
@@ -791,50 +788,22 @@ static void test_guard(void)
     ss_service(&eng, SS_LIGHT, 1, 2);            // a restart of the service: a fresh client, which the hub now refuses
     hub[SS_LIGHT].enabled = 0;
     run(70000);
-    CHECK(eng.light.stream.state != PAS_ON && !out.light_fault && !out.light_valid && hub[SS_LIGHT].enables >= enables + 2 + 6);
+    CHECK(eng.light.stream.state != PAS_ON && !out.light_valid && hub[SS_LIGHT].enables >= enables + 2 + 6);
     hub[SS_LIGHT].refuse = 0;
     run(33000);
     CHECK(eng.light.stream.state == PAS_ON && hub[SS_LIGHT].enabled);
     CHECK(eng.light.stream.fails == 0 && !eng.light.stream.dirty);
-    // a strike: nothing more is sent, packets are ignored, the outputs at rest; the ports that carried a request are closed when the
-    // glue says the DSP may still be told
-    fresh(&cfg);
-    bring_up(0);
-    conditions(1, 1, 1, 1, 0);
-    hold_pose(0, 9.81f, 0, 600);
-    CHECK(out.edge == PS_EDGE_LEFT && out.lux == 300 && out.light_valid && hub[0].enabled && hub[1].enabled);
-    const uint32_t sent = hub[0].requests + hub[1].requests, s0 = out.seq;
-    ss_off(&eng);
-    CHECK(out.edge == PS_EDGE_NONE && out.seq == s0 + 2 && !out.light_valid && out.light_fault);
-    run(10000);
-    set_lux(5000.0f);
-    conditions(1, 1, 0, 1, 1);
-    run(1000);
-    CHECK(hub[0].requests + hub[1].requests == sent && out.seq == s0 + 2 && out.lux == 300 && ss_deadline(&eng) == 0 && ss_idle(&eng));
-    CHECK(eng.ch[SS_LIGHT].ignored > 0 && eng.ch[SS_ACCEL].ignored > 0);
-    ss_close_all(&eng);
-    CHECK(closes[SS_LIGHT] == 1 && closes[SS_ACCEL] == 1);
-    ss_close_all(&eng);
-    CHECK(closes[SS_LIGHT] == 1);
-    // ... a stream that never sent anything keeps its port (nothing to forget at the hub)
-    fresh(&cfg);
-    bring_up(0);
-    conditions(0, 1, 1, 1, 0);
-    run(200);
-    ss_off(&eng);
-    ss_close_all(&eng);
-    CHECK(closes[SS_LIGHT] == 0 && closes[SS_ACCEL] == 1);
-    // ... and through the real guard: its tokens pace the requests (8 at once, then 4 per second)
+    // the real guard: its tokens pace the requests (8 at once, then 4 per second)
     SgGuard g;
     sg_init(&g, NULL);
-    SgDsp d = {1, 0, 0, SG_CHARGER_UP, 1, 1, NULL};
+    SgDsp d = {1, 0, SG_CHARGER_UP, 1, 1, NULL};
     sg_observe(&g, &d, 0);
     CHECK(sg_observe(&g, &d, g.cfg.settle_ms) == SG_RUN);
     unsigned granted = 0;
     for (unsigned k = 0; k < 40; ++k) granted += (unsigned)sg_may_request(&g, g.cfg.settle_ms);
     CHECK(granted == g.cfg.bucket);
-    printf("PASS guard: no token no request, port and hub refusals, missing answers and error events told to the guard, failed for the "
-           "boot with light_fault, a strike: nothing more, outputs at rest, ports closed\n");
+    printf("PASS guard: no token no request, port and hub refusals, missing answers and error events told to the guard, its "
+           "tokens\n");
 }
 
 // ---------------------------------------------------------------- sleep
@@ -940,10 +909,10 @@ static void list_serve(void)
         SpbOut o;
         spb_out(&o, p, sizeof p);
         if (q.msg_id == SSC_MSG_SUID_REQ) {
-            // which type: the request's payload names it (as SensorsClient.c asks: registry, accel, gyro, mag, ambient_light, proximity)
+            // which type: the request's payload names it (as SensorsClient.c asks: registry, accel, gyro, mag, light, proximity)
             const char *type = sc_type_name[list.pending_type >= 0 ? list.pending_type : 0];
             spb_put_string(&o, 1, type);
-            const SscSuid *s = !strcmp(type, "accel") ? &kAccel : !strcmp(type, "ambient_light") ? &kLight : NULL;
+            const SscSuid *s = !strcmp(type, "accel") ? &kAccel : !strcmp(type, PS_TYPE_LIGHT) ? &kLight : NULL;
             if (s) {
                 const uint32_t m = spb_open(&o, 2);
                 spb_put_fixed64(&o, 1, s->low);

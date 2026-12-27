@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: MIT */
-// cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I../../kits/ArmSmmu4K test_paged_boundaries.c ../../kits/ArmSmmu4K/ArmSmmu4KPaged.c -o /tmp/test_paged_boundaries && /tmp/test_paged_boundaries
 #include "ArmSmmu4KPaged.h"
 #include <stdio.h>
 #include <stdlib.h>

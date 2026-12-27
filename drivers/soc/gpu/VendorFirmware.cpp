@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "VendorFirmware.h"
 #include "NativeAdrenoSha256.h"
-#include "erhai/StockFirmware.h"
+#include "StockFirmware.h"
 #include <libkern/c++/OSData.h>
 #include <string.h>
 

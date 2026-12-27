@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Publish each built-in audio direction when the shared transport can accept it.
+// Publish each built-in audio direction when the shared transport can accept it, and the external display while it plays sound.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOLib.h>
@@ -9,6 +9,7 @@
 #include "AudioPcm.h"
 
 extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *, unsigned);
+extern "C" void erhai_audio_display(const Sm8750PcmTransport *, const Sm8750PcmDisplay *);
 class ErhaiAudioOutput : public IOService {
     OSDeclareDefaultStructors(ErhaiAudioOutput)
     IOLock *publishLock;
@@ -36,6 +37,9 @@ class ErhaiAudioOutput : public IOService {
             setProperty("PublishedDirections", devices >= 0 ? unsigned(devices) : 0, 32);
             setProperty("FrontendStage", sm8750_audio_devices_stage(), 32);
         }
+        Sm8750PcmDisplay display = {};
+        const Sm8750PcmTransport *sound = sm8750_pcm_display(&display);
+        erhai_audio_display(sound, &display);
         IOLockUnlock(publishLock);
     }
 public:

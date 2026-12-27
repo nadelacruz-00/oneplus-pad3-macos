@@ -24,12 +24,8 @@
 #pragma once
 #include <stdint.h>
 #include "Sm8750MmVotes.h"
+#include "Sm8750RpmhVote.h"
 #include "VideoOps.h"
-
-#ifdef KERNEL
-struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
-#endif
 
 namespace sm8750video {
 namespace rpmh {
@@ -368,7 +364,7 @@ int railsLevel(O &ops, const Resources &res, Votes &v, uint32_t mxcVlvl, uint32_
   const uint32_t need[SM8750_MM_RESOURCES] = {mxcVlvl, mmcxVlvl, 0};
   const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need);
   const Sm8750MmVotes &m = v.mm;
-  if (m.count)
+  if (rc || (m.count && ops.hw.ladder()))
     ops.hw.note("rpmh: rails opp: mxc.lvl hlvl %u (vlvl %#x), mmcx.lvl hlvl %u (vlvl %#x, floor %#x; others mxc %#x mmcx %#x): %u "
                 "command(s), TCS %d, %s after %u ms",
                 m.level[SM8750_MM_MXC], m.vote[SM8750_MM_MXC], m.level[SM8750_MM_MMCX], m.vote[SM8750_MM_MMCX], v.floorVlvl,
@@ -385,7 +381,7 @@ int railsUp(O &ops, const Resources &res, Votes &v)
   const uint32_t need[SM8750_MM_RESOURCES] = {kMxcNeed, kMmcxNeed, 0};
   const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need);
   const Sm8750MmVotes &m = v.mm;
-  if (m.count)
+  if (rc || (m.count && ops.hw.ladder()))
     ops.hw.note("rpmh: rails up: mxc.lvl hlvl %u (vlvl %#x), mmcx.lvl hlvl %u (vlvl %#x, floor %#x; others mxc %#x mmcx %#x): %u "
                 "command(s), TCS %d, %s after %u ms",
                 m.level[SM8750_MM_MXC], m.vote[SM8750_MM_MXC], m.level[SM8750_MM_MMCX], m.vote[SM8750_MM_MMCX], v.floorVlvl,
@@ -403,7 +399,7 @@ int railsDown(O &ops, const Resources &res, Votes &v)
   const uint32_t need[SM8750_MM_RESOURCES] = {0, 0, 0};
   const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need);
   const Sm8750MmVotes &m = v.mm;
-  if (m.count)
+  if (rc || (m.count && ops.hw.ladder()))
     ops.hw.note("rpmh: rails down: mxc.lvl hlvl %u (others %#x), mmcx.lvl hlvl %u (vlvl %#x): %u command(s), TCS %d, %s after %u ms",
                 m.level[SM8750_MM_MXC], m.others[SM8750_MM_MXC], m.level[SM8750_MM_MMCX], m.vote[SM8750_MM_MMCX], m.count,
                 int(v.last.tcs), rc ? "FAILED" : "completed", v.last.polls);
@@ -417,7 +413,7 @@ int bus(O &ops, const Resources &res, Votes &v, bool on)
   const uint32_t need[SM8750_MM_RESOURCES] = {0, 0, on ? kBcmMm1On : 0u};
   const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MM1, need);
   const Sm8750MmVotes &m = v.mm;
-  if (m.count)
+  if (rc || (m.count && ops.hw.ladder()))
     ops.hw.note("rpmh: MM1 %s (%08x): TCS %d, %s after %u ms", on ? "on" : "off", m.level[SM8750_MM_MM1], int(v.last.tcs),
                 rc ? "FAILED" : "completed", v.last.polls);
   else if (!rc && !on && m.others[SM8750_MM_MM1])

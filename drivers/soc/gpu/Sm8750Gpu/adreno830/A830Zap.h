@@ -101,7 +101,7 @@ enum A830ZapResume : uint32_t {
 };
 
 /* Memory the sequence needs. The kernel binding (A830ZapKernelMemory) uses one write-combined page of
- * NativeAdrenoMemory and a write-combined IOMemoryDescriptor mapping of the region; host tests use a model. */
+ * GpuMemory and a write-combined IOMemoryDescriptor mapping of the region; host tests use a model. */
 struct A830ZapMemoryOps {
     void *cookie;
     /* bytes (<= one page) of physically contiguous, 4 KiB aligned memory, CPU mapped write-combined: *cpu, *phys and a
@@ -186,9 +186,9 @@ private:
     IOReturn smcFailed(uint16_t step,int status,const Sm8750SmcResult &result);
 };
 
-/* Kernel binding (not built for host tests): one page of NativeAdrenoMemory made write-combined (cleaned and invalidated
+/* Kernel binding (not built for host tests): one page of GpuMemory made write-combined (cleaned and invalidated
  * first, then every CPU mapping of it WC; 40-bit output, XNU's DRAM starts at 0x9_8000_0000) for the metadata, freed with
- * NativeAdrenoMemory::release (the default attribute comes back); a physical IOMemoryDescriptor of the region mapped
+ * GpuMemory::release (the default attribute comes back); a physical IOMemoryDescriptor of the region mapped
  * kIOMapWriteCombineCache into the kernel task, released on unmap; dsb sy as the barrier. The SCM instance and its
  * kernel services (SMC #0, mutex, sleep, wait-queue interrupt) are the orchestrator's (S2). */
 extern "C" const A830ZapMemoryOps *A830ZapKernelMemory(void);

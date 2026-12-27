@@ -10,8 +10,17 @@ import uuid
 
 def cdhash(binary):
     data = Path(binary).read_bytes()
+    if data[:4] == b'\xca\xfe\xba\xbe':
+        # A universal binary: the arm64 slice, the one these devices run.
+        for i in range(struct.unpack_from('>I', data, 4)[0]):
+            cputype, _, offset, size = struct.unpack_from('>iiII', data, 8 + 20 * i)
+            if cputype == 0x0100000c:
+                data = data[offset:offset + size]
+                break
+        else:
+            raise ValueError('No arm64 slice')
     if data[:4] != b'\xcf\xfa\xed\xfe':
-        raise ValueError('Expected a thin 64-bit Mach-O')
+        raise ValueError('Expected a 64-bit Mach-O')
     offset = 32
     for _ in range(struct.unpack_from('<I', data, 16)[0]):
         command, size = struct.unpack_from('<II', data, offset)

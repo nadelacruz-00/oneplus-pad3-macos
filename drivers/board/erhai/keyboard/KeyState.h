@@ -71,7 +71,7 @@ struct KeyState {
         return true;
     }
     void reports(uint8_t (&keys)[9],uint8_t (&usage)[5]) const {
-        keys[0]=5; keys[1]=modifiers(boot[0]); keys[2]=0;
+        keys[0]=5; keys[1]=modifiers(boot[0]); keys[2]=fn();
         unsigned n=3;
         for(unsigned i=2;i<8;++i) if(boot[i] && boot[i]!=erhaiboard::fn_key) keys[n++]=mapped[boot[i]];
         for(unsigned i=0;i<2 && n<9;++i) if(mediaAsKey[i]) keys[n++]=uint8_t(mediaAsKey[i]);

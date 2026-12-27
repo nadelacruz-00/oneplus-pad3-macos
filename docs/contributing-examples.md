@@ -172,9 +172,9 @@ for (const auto &clk : kUfsSleepClocks)
 ### 8. 为旧版本写的兼容代码（规则 5）
 
 ```objc
-NSString *path = @"/System/Library/Extensions/NativeAdrenoMetal.bundle";
+NSString *path = @"/System/Library/Extensions/TurnipMetal.bundle";
 if (![[NSFileManager defaultManager] fileExistsAtPath:path])
-    path = @"/Library/GPUBundles/NativeAdrenoMetal.bundle";
+    path = @"/Library/GPUBundles/TurnipMetal.bundle";
 ```
 
 ```sh

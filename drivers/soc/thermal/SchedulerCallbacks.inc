@@ -42,24 +42,34 @@ struct FcGuard {
 };
 // The scheduler keeps 64 bytes per thread for the controller (osfmk/arm/thread.h perfcontrol_state).
 static_assert(sizeof(governor::ThreadLoad) <= 64, "perfcontrol state");
+// With the domain's lock held once the callbacks are in: the last report is then the last frequency's.
+void setFrequency(unsigned d, uint32_t khz) {
+    __atomic_store_n(&schedState.curKhz[d], khz, __ATOMIC_RELEASE);
+    sm8750_bandwidth(SM8750_BANDWIDTH_CPU0 + d, 0, governor::memoryKbps(d, khz));
+}
 governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
     return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
         static_cast<governor::ThreadLoad *>(thread->perfctl_state) : nullptr;
 }
+bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
+    return thread &&
+           thread->perfctl_class != PERFCONTROL_CLASS_IDLE &&
+           thread->perfctl_class != PERFCONTROL_CLASS_BACKGROUND &&
+           thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
+}
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
-                     governor::ThreadLoad *off, governor::ThreadLoad *on) {
+                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
     const bool quantum = event == QUANTUM_EXPIRY;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
-    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz);
+    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible, onWait);
     if (d < 0 || !schedState.domains[d].count ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
     auto &ds = schedState.sched[d];
-    const uint64_t now = mach_absolute_time();
-    if (!ds.shouldUpdate(now, true)) return;
+    if (!ds.shouldUpdate(mach_absolute_time())) return;
     const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
@@ -67,17 +77,8 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-    if (!quantum) {
-        const uint32_t idleNow = tracker.idleCount(cpu);
-        if (target < curTarget) {
-            if (ds.holdFreq(cpu, idleNow)) target = curTarget;
-        } else {
-            __atomic_store_n(&ds.savedIdle[cpu], idleNow, __ATOMIC_RELAXED);
-        }
-    }
     target = ds.clampLevel(target);
-    const bool rising = target > curTarget;
-    if (target == curTarget || (quantum && !rising) || !ds.shouldUpdate(now, rising)) return;
+    if (target == curTarget || (quantum && target < curTarget)) return;
     auto commit = [&] {
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
@@ -87,7 +88,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
-            __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
+            setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
         }
@@ -107,32 +108,28 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
                    struct perfcontrol_cpu_counters *, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
-    updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore));
+    updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore),
+                    interactiveFloorEligible(oncore), oncore ? oncore->scheduling_latency_at_same_basepri : 0);
 }
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
                  struct perfcontrol_thread_data *thread, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     if (event == QUANTUM_EXPIRY && threadLoad(thread))
-        updateFrequency(event, cpu, timestamp, nullptr, nullptr);
+        updateFrequency(event, cpu, timestamp, nullptr, nullptr, false, 0);
 }
-void boostInputNow() {
-    CallbackScope scope;
-    if (!scope.admitted ||
-        !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
-    const uint64_t duration = __atomic_load_n(&schedState.inputBoostDurationAbs, __ATOMIC_RELAXED);
-    if (!duration) return;
-    const uint64_t now = mach_absolute_time();
-    tracker.boostInput(now, duration);
-    __atomic_fetch_add(&schedState.inputBoosts, 1u, __ATOMIC_RELAXED);
+bool governing(const CallbackScope &scope) {
+    return scope.admitted && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) == 2;
+}
+void raiseToBoost(uint64_t now) {
     for (unsigned d = 0; d < 2; ++d) {
         const auto &dom = schedState.domains[d];
         if (!dom.count || !schedState.fcSet[d].ready() || !schedState.fcLock[d]) continue;
         auto &ds = schedState.sched[d];
-        const unsigned target = ds.clampLevel(scmi::slowestAtLeast(dom, governor::inputBoostTargetKhz(d)));
+        const unsigned target = ds.clampLevel(scmi::slowestAtLeast(dom, governor::boostTargetKhz(d)));
         if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) continue;
-        if (!ds.shouldUpdate(now, true)) continue;
+        if (!ds.shouldUpdate(now)) continue;
         FcGuard guard(schedState.fcLock[d]);
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
@@ -141,10 +138,25 @@ void boostInputNow() {
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
                                                 mach_absolute_time, governor::FastRequest::RiseOnly);
         if (appliedTarget >= 0) {
-            __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
+            setFrequency(d, dom.levels[appliedTarget].khz);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
         }
     }
+}
+void boostInputNow() {
+    CallbackScope scope;
+    const uint64_t duration = __atomic_load_n(&schedState.inputBoostDurationAbs, __ATOMIC_RELAXED);
+    if (!governing(scope) || !duration) return;
+    const uint64_t now = mach_absolute_time();
+    tracker.boostInput(now, duration);
+    __atomic_fetch_add(&schedState.inputBoosts, 1u, __ATOMIC_RELAXED);
+    raiseToBoost(now);
+}
+// The next context switches lower the clock again.
+void boostStorage(bool busy) {
+    CallbackScope scope;
+    __atomic_store_n(&tracker.storageBusy, busy, __ATOMIC_RELEASE);
+    if (busy && governing(scope)) raiseToBoost(mach_absolute_time());
 }
 struct sched_perfcontrol_callbacks callbacks;
 

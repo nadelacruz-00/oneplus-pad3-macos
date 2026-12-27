@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:28:27 +0800
+Subject: [PATCH] arm64: share one SPMI lock with the drivers
+
+The kernel's own PMIC commands (the restart reason, the RTC, its offset cell and
+the boot mailbox) had a lock of their own, while the drivers of the bus shared
+another. The arbiter drops a command that comes while one is in flight, so the
+two sides could make each other's fail: a request for the next boot was refused
+with an I/O error. The drivers' lock now lives here and the kernel takes it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 071926a..a96d4ec 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1113,8 +1113,69 @@ erhai_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ #define SDAM_PPID       0x071u
+ #define SDAM_REASON     0x48u
+ 
+-/* Commands on the SPMI channels this file uses (the restart reason, the RTC, its offset cell and the boot mailbox): one at a time. */
+-static SIMPLE_LOCK_DECLARE(sm8750_spmi_lock, 0);
++/*
++ * One command at a time on the SPMI bus: the arbiter drops a second one (status 0x9). This is the lock of the kexts that drive the bus
++ * too; the words and the protocol are those of drivers/common/include/Sm8750Spmi.h.
++ */
++struct sm8750_spmi_words {
++	volatile uint32_t owner, depth;
++	volatile uint64_t holder;
++	volatile uint32_t takes, counts[7];
++	volatile uint64_t wait_total_us;
++};
++_Static_assert(sizeof(struct sm8750_spmi_words) == 56, "Sm8750SpmiWords");
++extern struct sm8750_spmi_words sm8750_spmi_words;
++struct sm8750_spmi_words sm8750_spmi_words;
++#define SM8750_SPMI_TAG         0x584e5520u     /* "XNU " */
++#define SM8750_SPMI_BOUND_US    20000u
++
++static bool
++sm8750_spmi_try(boolean_t *were)
++{
++	uint32_t owner = 0;
++	*were = ml_set_interrupts_enabled(FALSE);
++	if (!__atomic_compare_exchange_n(&sm8750_spmi_words.owner, &owner, SM8750_SPMI_TAG, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++		ml_set_interrupts_enabled(*were);
++		return false;
++	}
++	sm8750_spmi_words.holder = (uint64_t)(uintptr_t)current_thread();
++	sm8750_spmi_words.depth = 1;
++	sm8750_spmi_words.takes = sm8750_spmi_words.takes + 1;
++	return true;
++}
++
++static boolean_t
++sm8750_spmi_take(void)
++{
++	boolean_t were;
++	uint32_t hold = sm8750_spmi_words.takes, waited = 0;
++	while (!sm8750_spmi_try(&were)) {
++		uint32_t owner = sm8750_spmi_words.owner;
++		if (hold != sm8750_spmi_words.takes) {
++			hold = sm8750_spmi_words.takes;
++			waited = 0;
++		} else if (++waited >= SM8750_SPMI_BOUND_US && owner != 0) {
++			/* a holder that never gave it back */
++			(void)__atomic_compare_exchange_n(&sm8750_spmi_words.owner, &owner, 0u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++			waited = 0;
++		}
++		delay(1);
++	}
++	return were;
++}
++
++static void
++sm8750_spmi_give(boolean_t were)
++{
++	if (sm8750_spmi_words.holder == (uint64_t)(uintptr_t)current_thread()) {
++		uint32_t owner = SM8750_SPMI_TAG;
++		sm8750_spmi_words.depth = 0;
++		sm8750_spmi_words.holder = 0;
++		(void)__atomic_compare_exchange_n(&sm8750_spmi_words.owner, &owner, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++	}
++	ml_set_interrupts_enabled(were);
++}
++
+ static uint16_t sm8750_sdam_cached_ppid;
+ static uint32_t sm8750_sdam_cached_apid;
+ static volatile uint32_t *sm8750_sdam_cached_obsv;
+@@ -1138,17 +1199,17 @@ sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 	if (ppid == 0) {
+ 		return -3;
+ 	}
+-	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	boolean_t were = sm8750_spmi_take();
+ 	if (sm8750_sdam_cached_ppid == ppid && sm8750_sdam_cached_obsv != NULL && sm8750_sdam_cached_chnl != NULL) {
+ 		*obsv_out = sm8750_sdam_cached_obsv;
+ 		*chnl_out = sm8750_sdam_cached_chnl;
+ 		if (apid_out != NULL) {
+ 			*apid_out = sm8750_sdam_cached_apid;
+ 		}
+-		simple_unlock(&sm8750_spmi_lock);
++		sm8750_spmi_give(were);
+ 		return 0;
+ 	}
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 
+ 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+ 	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
+@@ -1177,7 +1238,7 @@ sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 		return -4;
+ 	}
+ 
+-	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	were = sm8750_spmi_take();
+ 	if (sm8750_sdam_cached_ppid != ppid) {
+ 		sm8750_sdam_cached_ppid = ppid;
+ 		sm8750_sdam_cached_apid = apid;
+@@ -1189,7 +1250,7 @@ sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t *
+ 	if (apid_out != NULL) {
+ 		*apid_out = sm8750_sdam_cached_apid;
+ 	}
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 	return 0;
+ }
+ 
+@@ -1207,11 +1268,11 @@ sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val)
+ 	if (err != 0) {
+ 		return err;
+ 	}
+-	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = sm8750_spmi_take();
+ 	obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
+ 	bool ok = sm8750_spmi_wait(&obsv[2]);
+ 	uint8_t v = ok ? (uint8_t)obsv[6] : 0;
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 	if (!ok) {
+ 		return -5;
+ 	}
+@@ -1230,7 +1291,7 @@ sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 	if (err != 0) {
+ 		return err;
+ 	}
+-	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = sm8750_spmi_take();
+ 	chnl[4] = (uint32_t)val;
+ 	chnl[0] = (0u << 27) | ((uint32_t)reg << 4);
+ 	bool ok = sm8750_spmi_wait(&chnl[2]);
+@@ -1242,7 +1303,7 @@ sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 			rb = (uint8_t)obsv[6];
+ 		}
+ 	}
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 	if (!ok) {
+ 		return -6;
+ 	}
+@@ -1251,7 +1312,7 @@ sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+ 
+ /*
+  * The bits of MASK in an SDAM byte set to VAL's, the others kept: a read first unless MASK is the whole byte, then the write and a
+- * read back. The caller holds sm8750_spmi_lock. 0, or -6 a command failed, -7 the byte did not read back as written.
++ * read back. The caller holds the SPMI lock. 0, or -6 a command failed, -7 the byte did not read back as written.
+  */
+ static int
+ sm8750_sdam_update_locked(volatile uint32_t *obsv, volatile uint32_t *chnl, uint8_t reg, uint8_t mask, uint8_t val)
+@@ -1292,9 +1353,9 @@ sm8750_sdam_update8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+ 	if (err != 0) {
+ 		return err;
+ 	}
+-	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = sm8750_spmi_take();
+ 	err = sm8750_sdam_update_locked(obsv, chnl, reg, mask, val);
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 	return err;
+ }
+ 
+@@ -1304,7 +1365,7 @@ sm8750_sdam_update8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+  * waits at most SM8750_SPMI_TRY_US for the lock and uses only the channel already mapped for PPID, else gives up (-8), so the
+  * record of a reset never holds the reset back.
+  *
+- * Why 2 ms: a holder of sm8750_spmi_lock issues at most three commands of at most eight bytes under it (a read, a write and a read
++ * Why 2 ms: a holder of the SPMI lock issues at most three commands of at most eight bytes under it (a read, a write and a read
+  * back), each waiting on the channel's status register. A command is one SPMI frame, about 40 bus clocks for one byte and about
+  * 110 for eight (SPMI 2.0 extended register frames: address, data and parity bits), at most about 110 us each with the bus clocked
+  * at 1 MHz or faster; Linux's spmi-pmic-arb polls the same register every 1 us and calls a command still pending after
+@@ -1325,7 +1386,8 @@ sm8750_sdam_update8_now(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+ 	uint64_t end;
+ 	nanoseconds_to_absolutetime((uint64_t)SM8750_SPMI_TRY_US * NSEC_PER_USEC, &end);
+ 	end += mach_absolute_time();
+-	while (!simple_lock_try(&sm8750_spmi_lock, LCK_GRP_NULL)) {
++	boolean_t were;
++	while (!sm8750_spmi_try(&were)) {
+ 		if (mach_absolute_time() >= end) {
+ 			return -8;
+ 		}
+@@ -1333,7 +1395,7 @@ sm8750_sdam_update8_now(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+ 	volatile uint32_t *obsv = sm8750_sdam_cached_obsv, *chnl = sm8750_sdam_cached_chnl;
+ 	int err = sm8750_sdam_cached_ppid != ppid || obsv == NULL || chnl == NULL ? -3 :
+ 	    sm8750_sdam_update_locked(obsv, chnl, reg, mask, val);
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 	return err;
+ }
+ 
+@@ -1607,23 +1669,23 @@ sm8750_set_restart_reason(uint8_t reason, const char *who)
+ 	if (err != 0) {
+ 		return err;
+ 	}
+-	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = sm8750_spmi_take();
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
+ 	if (!sm8750_spmi_wait(&obsv[2])) {
+-		simple_unlock(&sm8750_spmi_lock);
++		sm8750_spmi_give(were);
+ 		return -5;
+ 	}
+ 	uint8_t old = (uint8_t)obsv[6];
+ 	chnl[4] = (uint32_t)((old & 1) | (uint8_t)(reason << 1));
+ 	chnl[0] = (0u << 27) | (SDAM_REASON << 4);              /* write 1 byte */
+ 	if (!sm8750_spmi_wait(&chnl[2])) {
+-		simple_unlock(&sm8750_spmi_lock);
++		sm8750_spmi_give(were);
+ 		return -6;
+ 	}
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);
+ 	(void)sm8750_spmi_wait(&obsv[2]);
+ 	uint8_t now = (uint8_t)obsv[6];
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
+ 	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
+ }
+@@ -2210,14 +2272,14 @@ sm8750_rtc_spmi_read(void *ctx, uint8_t reg, uint8_t *value, unsigned n)
+ 	if (n == 0 || n > 8) {
+ 		return -1;
+ 	}
+-	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = sm8750_spmi_take();
+ 	ch[0] = (1u << 27) | ((uint32_t)reg << 4) | (n - 1);   /* extended read */
+ 	if (!sm8750_spmi_wait(&ch[2])) {
+-		simple_unlock(&sm8750_spmi_lock);
++		sm8750_spmi_give(were);
+ 		return -1;
+ 	}
+ 	uint32_t lo = ch[6], hi = n > 4 ? ch[7] : 0;
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 	for (unsigned b = 0; b < n; b++) {
+ 		value[b] = (uint8_t)((b < 4 ? lo : hi) >> (8 * (b & 3)));
+ 	}
+@@ -2349,11 +2411,11 @@ sm8750_rtc_set_calendar(clock_sec_t secs)
+ 		return 0;
+ 	}
+ 	uint8_t back[4] = {0};
+-	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	const boolean_t were = sm8750_spmi_take();
+ 	sm8750_rtc_sdam_chnl[4] = offset;                                               /* WDATA0, bytes 0..3 */
+ 	sm8750_rtc_sdam_chnl[0] = (0u << 27) | ((uint32_t)sm8750_rtc_sdam_cell << 4) | 3; /* extended write, 4 bytes */
+ 	const bool written = sm8750_spmi_wait(&sm8750_rtc_sdam_chnl[2]);
+-	simple_unlock(&sm8750_spmi_lock);
++	sm8750_spmi_give(were);
+ 	const bool read = written && sm8750_rtc_spmi_read((void *)(uintptr_t)sm8750_rtc_sdam_apid, sm8750_rtc_sdam_cell, back, 4) == 0;
+ 	const bool kept = read && sm8750_rtc_le32(back) == offset;
+ 	if (kept) {

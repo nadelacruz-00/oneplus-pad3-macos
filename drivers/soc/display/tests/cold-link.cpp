@@ -19,6 +19,8 @@ static unsigned gChecks, gFailures;
     }                                                                                                            \
   } while (0)
 
+constexpr uint64_t kStockBitHz = 1362553947;   // the stock device tree's qcom,mdss-dsi-panel-clockrate
+
 static const Mode *modeAt(unsigned hz)
 {
   for (const Mode &m : kModes)
@@ -69,8 +71,8 @@ static void rates120()
 
 static void allModes()
 {
-  // The driver scans out and publishes kModes[0] (Linux's preferred mode): it is the panel's highest rate.
-  for (const Mode &m : kModes) CHECK(m.hz <= kModes[0].hz);
+  // The boot loader starts kModes[0], and macOS prefers it.
+  CHECK(kModes[0].hz == 120);
   for (const Mode &m : kModes) {
     Image im{};
     const bool built = image(m, &im);
@@ -81,6 +83,9 @@ static void allModes()
     const uint64_t milliHz = im.rate.pclkHz * 1000 / frame;
     CHECK(milliHz <= uint64_t(m.hz) * 1000 && uint64_t(m.hz) * 1000 - milliHz < uint64_t(m.hz));
     CHECK(im.intf.vsyncPeriod == im.timing.htotal * im.timing.vtotal);
+    // On the one clock the link has, six bits a pixel and lane, every mode runs at its rate (90 Hz at 90.13).
+    const double hz = kStockBitHz / 6.0 / double(frame);
+    CHECK(hz > m.hz * 0.998 && hz < m.hz * 1.002);
     CHECK(im.dsi.total == ((im.timing.vtotal - 1) << 16 | (im.timing.htotal - 1)));
   }
 }

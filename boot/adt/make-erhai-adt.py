@@ -4,14 +4,12 @@
 hardware from dts/erhai.dts (+ UniXNU-sm8750-common's sm8750.dtsi), identity from configs/k27-adt.toml instead of the
 macos-27.3 profile, the rest of board.toml as it is.
 
-  make-sm8750-adt.py OUTPUT.adt --unique-chip-id HEX [--data] [--trust] [--addon] [--dtb-out FILE] [--psci-method smc|hvc] [--no-gop-display]
-                    [--bt-address-file FILE | --no-bt-address]
+  make-sm8750-adt.py OUTPUT.adt --unique-chip-id HEX [--data] [--trust] [--dtb-in FILE | --dtb-out FILE] [--psci-method smc|hvc]
+                    [--no-gop-display] [--bt-address-file FILE | --no-bt-address]
 
 --data / --trust: the payload carries a Data seed / trust cache (their /chosen/memory-map slots).
---addon: the payload carries Payloads/kernel.macho.gpuaddon (the /chosen/memory-map GpuAddon slot DarwinBoot fills): a RAM test image
-  with the sensor pack (SM8750_SENSOR_PACK, docs/drivers/sensors.md section 5b). DarwinBoot refuses a slot without the file and a file
-  without the slot, so an ADT with it is never the installed system's (build-esp.py refuses it).
 --psci-method: override /psci method (default: the DTS's, "smc"; "hvc" only for a test inside the VM).
+--dtb-in FILE: the hardware DTB already compiled from dts/erhai.dts, instead of running dtc.
 The [arm-io.*] nodes of configs/k27-gop-display.toml go under /arm-io: /arm-io/gop-display, the display nub of NativeGopDisplay on
   the boot framebuffer (docs/drivers/native-gop-display.md). --no-gop-display leaves them out (the ADT without a display).
 --bt-address-file FILE: the unit's Bluetooth address (one line, six hex pairs separated by colons, most significant first), private:
@@ -75,8 +73,8 @@ def main():
     p.add_argument('--unique-chip-id', required=True)
     p.add_argument('--data', action='store_true')
     p.add_argument('--trust', action='store_true')
-    p.add_argument('--addon', action='store_true', help='the GpuAddon slot (a RAM test image carrying the sensor pack)')
     p.add_argument('--dtb-out', type=Path)
+    p.add_argument('--dtb-in', type=Path, help='the hardware DTB already compiled from dts/erhai.dts')
     p.add_argument('--psci-method', choices=('smc', 'hvc'))
     p.add_argument('--no-gop-display', dest='gop_display', action='store_false', help='leave out /arm-io/gop-display')
     p.add_argument('--gop-display', dest='gop_display', action='store_true', help=argparse.SUPPRESS)   # the default; kept for old commands
@@ -94,10 +92,13 @@ def main():
     p.add_argument('--root-volume-uuid', default=os.environ.get('SM8750_ROOT_VOLUME_UUID'))
     p.add_argument('--systemos-uuid', default=os.environ.get('SM8750_SYSTEMOS_UUID'))
     a = p.parse_args()
-    dtb = a.dtb_out or a.output.with_suffix('.hw.dtb')
-    dtb.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', str(RESEARCH / 'UniXNU-sm8750-common/dts'),
-                    '-o', str(dtb), str(DEVICE / 'dts/erhai.dts')], check=True)
+    if a.dtb_in and (a.dtb_out or a.psci_method):
+        p.error('--dtb-in takes the DTB as it is: --dtb-out and --psci-method need the DTS')
+    dtb = a.dtb_in or a.dtb_out or a.output.with_suffix('.hw.dtb')
+    if not a.dtb_in:
+        dtb.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', str(RESEARCH / 'UniXNU-sm8750-common/dts'),
+                        '-o', str(dtb), str(DEVICE / 'dts/erhai.dts')], check=True)
     if a.psci_method:
         subprocess.run(['fdtput', '-t', 's', str(dtb), '/psci', 'method', a.psci_method], check=True)
     board = load_toml(DEVICE / 'board.toml')
@@ -126,11 +127,10 @@ def main():
                                               ('transport-encoding', struct.pack('<I', 1)),
                                               ('transport-speed', struct.pack('<I', 3200000))]))
     with arm_io_children(extra):
-        tree = generate(dtb, config, unique_chip_id=a.unique_chip_id, data=a.data, trust=a.trust, addon=a.addon)
+        tree = generate(dtb, config, unique_chip_id=a.unique_chip_id, data=a.data, trust=a.trust)
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_bytes(tree)
     print(f'{a.output}: {len(tree)} bytes (hardware {dtb}, identity {identity.name}){", with /arm-io/gop-display" if a.gop_display else ""}'
-          f'{", with the GpuAddon slot" if a.addon else ""}'
           f'{", with /arm-io/sm8750-bt (a private Bluetooth address)" if address else ""}')
 
 

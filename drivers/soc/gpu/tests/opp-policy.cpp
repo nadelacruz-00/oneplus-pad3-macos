@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Uses the pinned upstream A830PowerFakes.h register/scheduler model.
-#include "A830PowerFakes.h"
-#include "erhai/ErhaiGpuInputs.h"
-#include "A830Idle.h"
+#include "GpuDesk.h"
+#include "ErhaiGpuInputs.h"
 #include "A830Suspend.h"
 #include "Adreno830OppMax.h"
 #include "../../thermal/ThermalEnvelope.h"
@@ -17,7 +16,6 @@ static uint32_t tsens(void *, uint32_t) { return temperature | (1u << 21); }
 static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c)
 {
     resetAll();
-    gQueuePower=&power;
     CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
     CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
     power.start(c.initialLevel,c.initialBus);
@@ -28,251 +26,127 @@ static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dc
     CHECK(dcvs.start()==kIOReturnSuccess);
 }
 
-static void testDeadlineBoost()
-{
-    constexpr uint64_t Ms=1000000ull;
-    A830DcvsConfig c;
-    c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
+/* The desk under the governor, on erhai's levels. */
+struct GovernedDesk {
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
-    initBin2(power,recovery,dcvs,c);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()==2 && dcvs.bus()==2);
-
-    // 1. Fence retires before deadline - 3 ms: no boost.
-    gOps.lastSubmitted=10;gOps.retired=9;
-    dcvs.noteSubmit();
-    dcvs.noteFenceDeadline(10,gEnv.now+8*Ms);
-    uint64_t next=dcvs.serviceTick(gEnv.now);
-    CHECK(next==gEnv.now+5*Ms);
-    CHECK(dcvs.level()==2 && dcvs.stats().deadlineBoosts==0);
-    gOps.retired=10;
-    gEnv.now+=5*Ms;
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()==2 && dcvs.bus()==2 && dcvs.stats().deadlineBoosts==0);
-
-    // 2. Fence still unretired at deadline - 3 ms: clock doubles (222 -> 525 MHz, level 6) and bus rises to bus_max (6).
-    gOps.lastSubmitted=11;gOps.retired=10;
-    dcvs.noteSubmit();
-    const uint64_t startNs=gEnv.now;
-    dcvs.noteFenceDeadline(11,startNs+8*Ms);
-    next=dcvs.serviceTick(gEnv.now);
-    CHECK(next==startNs+5*Ms);
-    CHECK(dcvs.level()==2);
-    gEnv.now=startNs+5*Ms;
-    next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1);
-    CHECK(dcvs.level()==6 && dcvs.khz(dcvs.level())==525000);
-    CHECK(dcvs.bus()==bins[2][5].bus_max && dcvs.bus()==6);
-    CHECK(dcvs.bus()>bins[2][5].bus);
-
-    // 3. Consecutive missed deadline while boosted doubles again (525 -> 1050 MHz, level 13, bus_max 11), then clamps at ceiling (1100 MHz).
-    gOps.lastSubmitted=12;gOps.retired=11;
-    dcvs.noteSubmit();
-    dcvs.noteFenceDeadline(12,gEnv.now+2*Ms);   // already within 3 ms lead -> immediate trigger
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==2);
-    CHECK(dcvs.level()==13 && dcvs.khz(dcvs.level())==1050000 && dcvs.bus()==11);
-    gOps.lastSubmitted=13;gOps.retired=12;
-    dcvs.noteFenceDeadline(13,gEnv.now+1*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()==14 && dcvs.khz(dcvs.level())==1100000 && dcvs.bus()==11);
-
-    // 4. After 50 ms hold, boost hands back to normal DCVS (both clock and bus return to policy/busOf).
-    gOps.retired=13;
-    gEnv.now+=50*Ms;
-    dcvs.serviceTick(gEnv.now);
-    CHECK(!dcvs.deadlineBoostActive(gEnv.now));
-    CHECK(dcvs.level()==dcvs.policyLevel() && dcvs.bus()==dcvs.busOf(dcvs.level()));
-
-    // 5. Pipelined two fences: earlier retires before trigger, later still fires at its own trigger.
-    initBin2(power,recovery,dcvs,c);
-    dcvs.serviceTick(gEnv.now);
-    gOps.lastSubmitted=21;gOps.retired=19;
-    dcvs.noteSubmit();
-    const uint64_t t0=gEnv.now;
-    dcvs.noteFenceDeadline(20,t0+7*Ms);   // trigger t0+4 ms
-    dcvs.noteFenceDeadline(21,t0+15*Ms);  // trigger t0+12 ms
-    next=dcvs.serviceTick(t0);
-    CHECK(next==t0+4*Ms);
-    gOps.retired=20;
-    gEnv.now=t0+4*Ms;
-    next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==0 && dcvs.level()==2 && next==t0+12*Ms);
-    gEnv.now=t0+12*Ms;
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.level()==6 && dcvs.bus()==6);
-
-    // 6. 32-bit wrap-around fence comparison.
-    initBin2(power,recovery,dcvs,c);
-    dcvs.serviceTick(gEnv.now);
-    gOps.lastSubmitted=0xffffffffu;gOps.retired=0xfffffffeu;
-    dcvs.noteFenceDeadline(0xffffffffu,gEnv.now+2*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.level()==6);
-    gOps.retired=0u;
-    gEnv.now+=50*Ms;
-    dcvs.serviceTick(gEnv.now);
-    dcvs.noteFenceDeadline(0xffffffffu,gEnv.now+1*Ms);  // already retired across wrap
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1);
-
-    // 7. Runtime toggle (machdep.sm8750_gpu_deadline_boost): 0 cancels active boost at once and blocks new deadlines.
-    gOps.lastSubmitted=2;gOps.retired=1;
-    dcvs.noteFenceDeadline(2,gEnv.now+1*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==6 && dcvs.bus()==6);
-    CHECK(adreno830_dcvs_deadline_boost_enabled()==1);
-    adreno830_dcvs_set_deadline_boost(0);
-    CHECK(adreno830_dcvs_deadline_boost_enabled()==0);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(!dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==dcvs.policyLevel() && dcvs.bus()==dcvs.busOf(dcvs.level()));
-    const uint32_t boostsBefore=dcvs.stats().deadlineBoosts;
-    adreno830_dcvs_fence_deadline(2,gEnv.now+1*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==boostsBefore && !dcvs.deadlineBoostActive(gEnv.now));
-    adreno830_dcvs_set_deadline_boost(1);
-    CHECK(adreno830_dcvs_deadline_boost_enabled()==1);
-
-    // 8. The external ceiling (the thermal control's) still caps the deadline boost.
-    adreno830_dcvs_set_ceiling(160000);
-    gEnv.now+=16*Ms;
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.ceiling()==1 && dcvs.level()==1);
-    gOps.lastSubmitted=3;gOps.retired=2;
-    dcvs.noteFenceDeadline(3,gEnv.now+1*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()==1);
-    adreno830_dcvs_set_ceiling(0);
-
-    // 9. Transient non-input wakeBoost (342 MHz / 50 ms) must not ratchet on the first missed deadline
-    //    even while wakeBoost is already active (level_ == 342 MHz): doubles policy floor 160 -> 342 MHz
-    //    rather than doubling active wakeBoost 342 -> 734 MHz, while a second consecutive miss still escalates.
-    A830DcvsConfig wc;
-    wc.acd=true;wc.sustainKhz=0;wc.initialLevel=1;wc.initialBus=2;
-    wc.wakeBoostKhz=342000;wc.wakeBoostMs=50;wc.touchBoostKhz=734000;wc.touchHoldMs=300;
-    initBin2(power,recovery,dcvs,wc);
-    for(unsigned i=0;i<10;++i) {
-        gEnv.now+=16*Ms;
-        dcvs.serviceTick(gEnv.now);
+    Desk desk{dcvs};
+    GovernedDesk()
+    {
+        A830DcvsConfig c;
+        c.acd=true;c.initialLevel=1;c.idleWindowMs=250;
+        initBin2(power,recovery,dcvs,c);
     }
-    CHECK(dcvs.level()==1 && dcvs.policyLevel()==1);
-    // Establish active wakeBoost FIRST (steer() sets wakeUntil_ and votes 342 MHz), then trigger a deadline
-    // inside the 50 ms wakeBoost window so pre-fix max8(level_, wanted(now)) would ratchet 342 -> 734 MHz.
-    gOps.lastSubmitted=40;gOps.retired=39;
-    dcvs.noteSubmit();
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().wakeBoosts==1 && dcvs.khz(dcvs.level())==342000);
-    gEnv.now+=5*Ms;
-    dcvs.noteFenceDeadline(40,gEnv.now+1*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1);
-    CHECK(dcvs.khz(dcvs.level())==342000);   // 2x floor (160 -> 342 MHz), not ratcheted above wakeBoost
-    gOps.lastSubmitted=41;gOps.retired=40;
-    dcvs.noteFenceDeadline(41,gEnv.now+1*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.khz(dcvs.level())==734000);   // consecutive miss still escalates
+    Desk &settled(const Desk::Load &load) {desk.run(&load,1000);desk.count();desk.run(&load,5000);return desk;}
+};
 
-    // 10. Interactive touchBoost (734 MHz) and explicit requestBoost (734 MHz) MUST remain in baseLevel
-    //     so the first missed frame escalates immediately to ceiling (1100 MHz).
-    initBin2(power,recovery,dcvs,wc);
-    for(unsigned i=0;i<10;++i) {
-        gEnv.now+=16*Ms;
-        dcvs.serviceTick(gEnv.now);
+static void testDisplayedFrames()
+{
+    {   // A light repaint every refresh, begun late in it: still being drawn shortly before each refresh, and in time at a low clock.
+        GovernedDesk g;
+        const Desk &d=g.settled({.kcycles=700,.startMs=4.5,.ahead=1});
+        CHECK(d.fps()>119 && d.mhz()<350);
     }
-    CHECK(dcvs.level()==1 && dcvs.policyLevel()==1);
-    sm8750_gpu_input_boost();
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000);
-    gOps.lastSubmitted=50;gOps.retired=49;
-    dcvs.noteFenceDeadline(50,gEnv.now+1*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000);
-
-    initBin2(power,recovery,dcvs,wc);
-    for(unsigned i=0;i<10;++i) {
-        gEnv.now+=16*Ms;
-        dcvs.serviceTick(gEnv.now);
+    {   // 330 MHz of work.
+        GovernedDesk g;
+        const Desk &d=g.settled({.kcycles=2750,.startMs=4.5});
+        CHECK(d.fps()>119 && d.mhz()<530 && d.high()==0);
     }
-    dcvs.requestBoost(734000,300);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000);
-    gOps.lastSubmitted=60;gOps.retired=59;
-    dcvs.noteFenceDeadline(60,gEnv.now+1*Ms);
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==1 && dcvs.khz(dcvs.level())==1100000);
+    {   // Frames of 9.5 ms at 443 MHz: 60 Hz would keep the GPU 57 % busy; it goes up until they make every refresh.
+        GovernedDesk g;
+        const Desk &d=g.settled({.kcycles=4200,.ahead=1});
+        CHECK(d.fps()>119 && d.high()==0);
+    }
+    {   // Frames no clock makes faster: the clock is not raised for them but for a try a second.
+        GovernedDesk g;
+        const Desk &d=g.settled({.kcycles=1500,.fixedMs=7.5,.ahead=1});
+        CHECK(d.fps()<61 && d.high()<0.2);
+    }
+    {   // Frames the top clock does not make in time: what 60 Hz needs is enough.
+        GovernedDesk g;
+        const Desk &d=g.settled({.kcycles=9500,.ahead=1});
+        CHECK(d.fps()>59 && d.fps()<61 && d.mhz()<840);
+    }
+    {   // A video on the 120 Hz panel, drawn late in the refresh: no clock shows more of it.
+        for(const double start:{0.5,2.5,4.5,6.5}) {
+            GovernedDesk g;
+            const Desk &d=g.settled({.kcycles=3700,.startMs=start,.everyRefresh=2,.ahead=2});
+            CHECK(d.fps()>59 && d.fps()<61 && d.mhz()<620 && d.high()==0);
+        }
+    }
+    {   // From a video to an animation: every refresh again at once.
+        GovernedDesk g;
+        const Desk::Load video={.kcycles=3700,.startMs=4.5,.everyRefresh=2},drag={.kcycles=2700};
+        g.settled(video);
+        g.desk.count();
+        g.desk.run(&drag,250);
+        CHECK(g.desk.fps()>112);
+    }
+    {   // Begun too late for the next refresh, they still make the one after it.
+        GovernedDesk g;
+        const Desk &d=g.settled({.kcycles=4200,.startMs=4.5,.ahead=1});
+        CHECK(d.fps()>59 && d.high()==0);
+    }
+    {   // One heavy frame among light ones: forgotten after some windows, and the light ones never double on it.
+        GovernedDesk g;
+        const Desk::Load light={.kcycles=700},heavy={.kcycles=6000};
+        g.settled(light);
+        const uint8_t before=g.dcvs.level();
+        g.desk.run(&heavy,8);
+        uint8_t most=0;
+        for(unsigned i=0;i<15;++i) {g.desk.run(&light,10);if(g.dcvs.level()>most)most=g.dcvs.level();}
+        CHECK(most>before && g.dcvs.level()==before);
+    }
 }
 
-static void testIdleExitWindow()
+static void testIdleAndResume()
 {
-    constexpr uint64_t Ms=1000000ull;
-    A830DcvsConfig c;
-    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;c.wakeBoostKhz=0;
-    c.idleWindowMs=250;
-    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
-    initBin2(power,recovery,dcvs,c);
-    // Enter idle at the floor.
-    for(unsigned i=0;i<10;++i) {
-        gEnv.now+=16*Ms;
-        dcvs.serviceTick(gEnv.now);
-    }
-    CHECK(dcvs.isIdle() && dcvs.level()==1);
-    const uint32_t winBefore=dcvs.stats().windows;
-    // Stay idle for 100 ms (< 250 ms idleWindowMs), then submit a frame.
-    gEnv.now+=100*Ms;
-    gOps.lastSubmitted=1;gOps.retired=0;
-    dcvs.noteSubmit();
-    const uint64_t next=dcvs.serviceTick(gEnv.now);
-    // Stretched idle window must close immediately at submit time, leaving a full 16 ms next window (no 1 ms catch-up).
-    CHECK(!dcvs.isIdle());
-    CHECK(dcvs.stats().windows==winBefore+1);
-    CHECK(next==gEnv.now+16*Ms);
-    // Next 16 ms of saturated GPU work must not be diluted by the prior 100 ms idle span and must ramp up immediately.
-    gEnv.now+=16*Ms;
-    gHw.busyTicks+=uint64_t(A830_XO_HZ)*15/1000;
-    gOps.retired=1;
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()>1);
+    GovernedDesk g;
+    const Desk::Load video={.kcycles=5000,.everyRefresh=2};
+    g.settled(video);
+    const uint32_t running=g.dcvs.khz(g.dcvs.level());
+    CHECK(running>=443000);
+    g.desk.run(nullptr,130);
+    CHECK(g.dcvs.isIdle() && g.dcvs.level()==1);
+    // Nothing looks at an idle GPU for idleWindowMs; the first submission does, and starts at twice what the load needed before.
+    const uint32_t votes=g.dcvs.stats().votes;
+    g.desk.run(nullptr,400);
+    CHECK(g.dcvs.stats().votes==votes);
+    g.desk.run(&video,17);
+    CHECK(!g.dcvs.isIdle() && g.dcvs.khz(g.dcvs.level())>running);
+    g.desk.run(&video,600);
+    CHECK(g.dcvs.khz(g.dcvs.level())==running);
+    // A light one does not inherit it: the resume is from what was asked last, for the one window that measures it.
+    const Desk::Load caret={.kcycles=300,.everyRefresh=60};
+    g.desk.run(&caret,2000);
+    g.desk.count();
+    g.desk.run(&caret,2000);
+    CHECK(g.desk.mhz()<200);
+    // The first frame of an animation is a whole desktop's: 4 million cycles make its refresh.
+    g.desk.run(nullptr,200);
+    CHECK(g.dcvs.isIdle());
+    g.desk.run(&video,5);
+    CHECK(g.dcvs.khz(g.dcvs.level())>=700000);
 }
 
-static void testHangcheckAlignment()
+/* A submission between the look that finds the GPU idle and the mark of it. */
+static void testIdleRace()
 {
-    constexpr uint64_t Ms=1000000ull;
-    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
-    A830DcvsConfig c;
-    c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
-    initBin2(power,recovery,dcvs,c);
-    CHECK(recovery.config().watchdogPeriodMs==250);
-    CHECK(recovery.config().watchdogLimitMs==500);
-
-    // 1. Stuck CP without progress fires at 500 ms after first arming (strictly < display 2000 ms).
-    gOps.lastSubmitted=10;gOps.retired=9;
-    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=100;
-    gPipeRegs[A8XX_CP_IB1_BASE]=0x1000;
-    gPipeRegs[A8XX_CP_IB1_REM_SIZE]=16;
-    CHECK(!recovery.watchdogTick(gEnv.now));
-    gEnv.now+=250*Ms;
-    CHECK(!recovery.watchdogTick(gEnv.now));
-    gEnv.now+=250*Ms;
-    CHECK(recovery.watchdogTick(gEnv.now));
-    CHECK(recovery.pending() && recovery.stats().reports==1);
-
-    // 2. Advancing CP without fence retirement allows at most 3 progress retries, then declares hang.
-    initBin2(power,recovery,dcvs,c);
-    gOps.lastSubmitted=20;gOps.retired=19;
-    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=200;
-    CHECK(!recovery.watchdogTick(gEnv.now));
-    for(unsigned retry=0;retry<3;++retry) {
-        gEnv.now+=250*Ms;
-        gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=201+retry;
-        CHECK(!recovery.watchdogTick(gEnv.now));
-    }
-    gEnv.now+=250*Ms;
-    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=204;
-    CHECK(!recovery.watchdogTick(gEnv.now));
-    gEnv.now+=250*Ms;
-    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=205;
-    CHECK(recovery.watchdogTick(gEnv.now));
-    CHECK(recovery.pending() && recovery.stats().reports==1);
+    GovernedDesk g;
+    g.dcvs.noteSubmit();
+    g.desk.run(nullptr,60);
+    gHw.readHook=[&](uint8_t window,uint32_t offset,uint32_t *) {
+        if(window==A830PowerWinGmu && offset==M(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_0) && gEnv.wakes==0) {
+            const uint64_t now=gEnv.now;
+            gEnv.now-=65000000;g.dcvs.noteSubmit();gEnv.now=now;   // its time is not stored yet
+            gHw.readHook=nullptr;
+        }
+        return false;
+    };
+    gEnv.now+=20000000;
+    CHECK(g.dcvs.serviceTick(gEnv.now)<=gEnv.now+1000000 && g.dcvs.isIdle());
+    gEnv.now+=1000000;
+    g.dcvs.serviceTick(gEnv.now);
+    CHECK(!g.dcvs.isIdle());
 }
 
 static void testThermalVoteRounding()
@@ -337,12 +211,11 @@ static void testFullTableAndAcd()
         A830PowerState power;
         A830Recovery recovery;
         A830Dcvs dcvs;
-        gQueuePower=&power;
         CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
         CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
         power.start(1,2);
         A830DcvsConfig c;
-        c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
+        c.acd=true;c.initialLevel=1;c.initialBus=2;
         const A830DcvsTable table={bins[bin],uint8_t(counts[bin]),kDdr,12};
         const Sm8750TsensIo sensors={nullptr,tsens};
         temperature=450;
@@ -382,7 +255,7 @@ static void testVoteFailures()
     resetAll();
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     A830DcvsConfig c;
-    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
+    c.acd=true;c.initialLevel=1;c.initialBus=2;
     initBin2(power,recovery,dcvs,c);
     const auto step=[&] {
         gEnv.now+=16000000;
@@ -406,24 +279,9 @@ static void testVoteFailures()
     CHECK(dcvs.stats().voteTimeouts==1 && recovery.pending());
 }
 
-/* The idle votes: a failed Down is tried again after the next activity's quiet time, never given up for the boot; the system
- * suspend: a failed entry leaves the next sleep free to take part. */
-static void testIdleAndSuspendFailures()
+/* The system suspend: a failed entry leaves the next sleep free to take part. */
+static void testSuspendFailures()
 {
-    A830IdleVotes v;
-    uint64_t next=0;
-    const uint64_t s=1000000000ull;
-    CHECK(v.step(2*s,true,s/2,1000,&next)==A830IdleDown);
-    v.done(A830IdleDown,false,2*s,s/2);
-    CHECK(v.step(3*s,true,s/2,1000,&next)==A830IdleKeep && v.failures==1);
-    CHECK(v.step(5*s,true,3*s,1000,&next)==A830IdleDown);
-    v.done(A830IdleDown,true,5*s,3*s);
-    CHECK(v.down && v.downs==1);
-    CHECK(v.step(6*s,true,(11*s)/2,1000,&next)==A830IdleUp);
-    v.done(A830IdleUp,false,6*s,(11*s)/2);
-    CHECK(v.down && v.step(6*s,true,(11*s)/2,1000,&next)==A830IdleUp);
-    v.done(A830IdleUp,true,6*s,(11*s)/2);
-    CHECK(!v.down && v.ups==1);
     A830SuspendMachine m;
     CHECK(m.sleepWanted());
     m.sleepDone(A830SuspendFailed);
@@ -437,7 +295,6 @@ static void testSlumberAfterFailure()
 {
     resetAll();
     A830PowerState power;A830Recovery recovery;
-    gQueuePower=&power;
     A830PowerConfig pc;
     pc.slumber=A830SlumberFull;pc.idleMs=50;
     CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
@@ -462,15 +319,13 @@ static void testInputPrewakeAndBoost()
     constexpr uint64_t Ms=1000000ull;
     resetAll();
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
-    gQueuePower=&power;
     A830PowerConfig pc;
     pc.slumber=A830SlumberFull;pc.idleMs=500;pc.touchPrewake=true;
     CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
     CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
     power.start(1,2);
     A830DcvsConfig c;
-    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
-    c.wakeBoostKhz=660000;c.wakeBoostMs=80;c.touchBoostKhz=734000;c.touchHoldMs=300;
+    c.acd=true;c.initialLevel=1;c.initialBus=2;
     c.idleWindowMs=250;
     static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
     static const Sm8750TsensIo sensors={nullptr,tsens};
@@ -486,7 +341,7 @@ static void testInputPrewakeAndBoost()
     CHECK(gEnv.wakes==wakesBefore+1);
     const uint64_t boostStart=gEnv.now;
     uint64_t next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000 && dcvs.stats().touchBoosts==1);
+    CHECK(dcvs.khz(dcvs.level())==734000);
     gEnv.now=boostStart+299*Ms;
     next=dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.khz(dcvs.level())==734000 && next==boostStart+300*Ms);
@@ -494,7 +349,7 @@ static void testInputPrewakeAndBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.level()==1);
 
-    // 2. Quiet past idleMs: enters full slumber; on ADRENO830_MACOS slumber must not schedule 16 ms touch polling.
+    // 2. Quiet past idleMs: enters full slumber; slumber must not schedule 16 ms touch polling.
     gEnv.now+=600*Ms;
     dcvs.serviceTick(gEnv.now);
     gEnv.now+=600*Ms;
@@ -523,14 +378,14 @@ int main()
     testOppMaxPublication();
     testFullTableAndAcd();
     testVoteFailures();
-    testIdleAndSuspendFailures();
+    testSuspendFailures();
     testSlumberAfterFailure();
     testThermalVoteRounding();
-    testDeadlineBoost();
-    testIdleExitWindow();
-    testHangcheckAlignment();
+    testDisplayedFrames();
+    testIdleAndResume();
+    testIdleRace();
     testInputPrewakeAndBoost();
     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
-                "refused and unanswered votes, idle and suspend failures, slumber after a failure, deadline boost, idle-exit window, "
-                "hangcheck, input pre-wake and boost\n");
+                "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
+                "input pre-wake and boost\n");
 }

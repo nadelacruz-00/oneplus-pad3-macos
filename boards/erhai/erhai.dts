@@ -9,7 +9,7 @@
     compatible = "oneplus,erhai", "qcom,sm8750";
     memory@0 {
         device_type = "memory";
-        // Staging fills in the DDR banks from the target bootloader map.
+        // Placeholder: DarwinLoader takes the RAM from ABL's live device tree at boot.
         /* XNU_RAM_REG */
     };
     reserved-memory {

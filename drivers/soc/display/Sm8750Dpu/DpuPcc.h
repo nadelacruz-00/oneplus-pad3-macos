@@ -293,7 +293,9 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
     a.why = "a PCC staging store was refused";
     return a;
   }
+  if constexpr (kPanelCommand) io.beforeFlush();   // a command-mode panel's next frame carries the flush (DpuCommand.h)
   wr(ctlReg(unsigned(p.ctl), kCtlFlush), kFlushDspp);
+  if constexpr (kPanelCommand) io.afterFlush();
   a.latchUs = waitFlush(io, unsigned(p.ctl), kFlushDspp, 60000);
   bool same = true;
   for (unsigned d = 0; d < kDsppCount; ++d) {

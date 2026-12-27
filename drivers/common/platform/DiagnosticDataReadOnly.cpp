@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// MobileGestalt in 26C5035r waits for this IOService class when it cannot
+// MobileGestalt in 26C91 waits for this IOService class when it cannot
 // read SysCfg. Its match callback reads AppleDiagnosticDataSysCfg and
 // completes even when the client's sandbox denies that property.
 #include <IOKit/IOService.h>

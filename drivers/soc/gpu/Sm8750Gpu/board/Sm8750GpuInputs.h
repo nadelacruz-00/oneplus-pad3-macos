@@ -20,8 +20,6 @@
 #define SM8750_GPU_WINDOW_SMEM {0x81d00000ULL, 0x200000ULL}  // boot DT /reserved-memory/smem@81d00000 reg, no-map
 #define SM8750_GPU_WINDOW_ZAP {0x9b09a000ULL, 0x2000ULL}  // boot DT gpu zap-shader memory-region /reserved-memory/gpu-micro-code@9b09a000, no-map
 #define SM8750_GPU_WINDOW_QFPROM {0x221c8000ULL, 0x1000ULL}  // boot DT qfprom reg
-#define SM8750_GPU_WINDOW_LLCC_COUNT 6u
-#define SM8750_GPU_WINDOW_LLCC {{0x24800000ULL, 0x200000ULL}, {0x25800000ULL, 0x200000ULL}, {0x24c00000ULL, 0x200000ULL}, {0x25c00000ULL, 0x200000ULL}, {0x26800000ULL, 0x200000ULL}, {0x26c00000ULL, 0x200000ULL}}  // boot DT llcc reg llcc0_base, llcc1_base, llcc2_base, llcc3_base, llcc_broadcast_base, llcc_broadcast_and_base
 #define SM8750_GPU_CHIP_ID 0x44050001u  // boot DT gpu compatible "qcom,adreno-44050001"
 #define SM8750_GPU_IRQ_GPU 332u  // boot DT gpu interrupt (INTID)
 #define SM8750_GPU_IRQ_CX_HOST 112u  // live DT gpu interrupt cx_host_irq (INTID)

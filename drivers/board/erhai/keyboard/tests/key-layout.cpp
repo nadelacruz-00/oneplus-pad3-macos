@@ -2,6 +2,7 @@
 // Mac key positions of [keyboard.layout]: raw cover reports in, HID reports out.
 #include "../KeyState.h"
 #include "../BleReports.h"
+#include "../HidReports.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -25,8 +26,34 @@ static Out media(KeyState &s, uint16_t a, uint16_t b=0) {
     Out o; s.reports(o.keys,o.usage);
     return o;
 }
-static bool keys(const Out &o, uint8_t modifiers, std::initializer_list<uint8_t> expected) {
+// The bit of input report 5 that the descriptor gives USAGE of PAGE, counted from the byte after the report ID.
+static unsigned fieldBit(uint16_t page, uint16_t usage) {
+    unsigned size=0, count=0, bit=0; uint32_t currentPage=0, first=0;
+    const auto &d=erhaikbd::kKeyboardDescriptor;
+    for(unsigned i=0;i<sizeof(d);) {
+        const unsigned length=d[i]&3; uint32_t v=0;
+        for(unsigned b=0;b<length;++b) v|=uint32_t(d[i+1+b])<<(8*b);
+        switch(d[i]&0xfc) {
+        case 0x04: currentPage=v; break;
+        case 0x08: case 0x18: first=v; break;
+        case 0x74: size=v; break;
+        case 0x94: count=v; break;
+        case 0x80:
+            if(size==1 && !(v&1) && currentPage==page && usage>=first && usage<first+count) return bit+usage-first;
+            bit+=size*count;
+            break;
+        }
+        i+=1+length;
+    }
+    assert(!"usage not in the descriptor");
+    return 0;
+}
+// Apple's top case page, the fn or Globe key: held fn reaches macOS there and nowhere else.
+static const unsigned fnBit=fieldBit(0xff,0x03);
+constexpr bool fnDown=true;
+static bool keys(const Out &o, uint8_t modifiers, std::initializer_list<uint8_t> expected, bool fn=false) {
     uint8_t want[9]={5,modifiers,0};
+    if(fn) want[1+fnBit/8]|=uint8_t(1u<<fnBit%8);
     unsigned i=3;
     for(auto k:expected) want[i++]=k;
     return !memcmp(o.keys,want,sizeof(want));
@@ -57,23 +84,23 @@ int main() {
     {
         KeyState s{};
         assert(keys(boot(s,0,{0x50}),0,{0x50}));
-        assert(keys(boot(s,0,{0x50,0x72}),0,{0x50}));        // Fn pressed after Left: still Left
+        assert(keys(boot(s,0,{0x50,0x72}),0,{0x50},fnDown)); // Fn pressed after Left: still Left
         assert(keys(boot(s,0,{}),0,{}));
-        assert(keys(boot(s,0,{0x72}),0,{}));                 // Fn alone sends nothing
-        assert(keys(boot(s,0,{0x72,0x50}),0,{0x4a}));        // Home
+        assert(keys(boot(s,0,{0x72}),0,{},fnDown));          // Fn alone: the Globe key, and no F23
+        assert(keys(boot(s,0,{0x72,0x50}),0,{0x4a},fnDown)); // Home
         assert(keys(boot(s,0,{0x50}),0,{0x4a}));             // Fn released first: still Home
         assert(keys(boot(s,0,{}),0,{}));
-        assert(keys(boot(s,0,{0x50,0x72}),0,{0x4a}));        // Left and Fn pressed in same report: Home
+        assert(keys(boot(s,0,{0x50,0x72}),0,{0x4a},fnDown)); // Left and Fn pressed in same report: Home
         assert(keys(boot(s,0,{}),0,{}));
         const uint8_t nav[][2]={{0x4f,0x4d},{0x52,0x4b},{0x51,0x4e},{0x2a,0x4c},{0x68,0x3c},{0x6b,0x3d},
                                 {0x6c,0x3d},{0x46,0x3e},{0x73,0x3f},{0x04,0x04}};
         for(auto &e:nav) {
-            assert(keys(boot(s,0,{0x72,e[0]}),0,{e[1]}));
+            assert(keys(boot(s,0,{0x72,e[0]}),0,{e[1]},fnDown));
             assert(keys(boot(s,0,{}),0,{}));
             assert(keys(boot(s,0,{e[0]}),0,{e[0]}));         // without Fn: unchanged
             assert(keys(boot(s,0,{}),0,{}));
         }
-        assert(keys(boot(s,0x04,{0x72,0x2a}),0x08,{0x4c}));  // modifiers still remapped under Fn
+        assert(keys(boot(s,0x04,{0x72,0x2a}),0x08,{0x4c},fnDown)); // modifiers still remapped under Fn
         assert(keys(boot(s,0,{0x39}),0,{0x39}));             // Caps Lock unchanged
         assert(keys(boot(s,0,{0x4c}),0,{0x4c}));             // dedicated Forward Delete unchanged
         assert(keys(boot(s,0,{}),0,{}));
@@ -89,7 +116,7 @@ int main() {
             boot(s,0,{0x72});
             const uint8_t f=uint8_t(i<4?0x3a+i:0x3b+i); // F1..F4, then the lock key is F6
             o=media(s,row[i]);
-            assert(keys(o,0,{f}) && consumer(o)==0);
+            assert(keys(o,0,{f},fnDown) && consumer(o)==0);
             o=boot(s,0,{});
             assert(keys(o,0,{f}) && consumer(o)==0);         // Fn released first: F key stays held
             assert(keys(media(s,0),0,{}));
@@ -97,7 +124,7 @@ int main() {
         // Consumer slot swap keeps press-time F-key mapping across Fn release.
         boot(s,0,{0x72});
         o=media(s,0x70,0x6f);
-        assert(keys(o,0,{0x3a,0x3b}) && consumer(o)==0);
+        assert(keys(o,0,{0x3a,0x3b},fnDown) && consumer(o)==0);
         boot(s,0,{});
         o=media(s,0x6f,0);
         assert(keys(o,0,{0x3b}) && consumer(o)==0);
@@ -108,7 +135,7 @@ int main() {
         assert(keys(media(s,0),0,{}));
         boot(s,0,{0x72});
         o=media(s,0x224);
-        assert(keys(o,0,{0x29}) && consumer(o)==0);
+        assert(keys(o,0,{0x29},fnDown) && consumer(o)==0);
         boot(s,0,{});
         assert(keys(media(s,0),0,{}));
         // Private consumer usages without Fn (sourced from [keyboard.layout] consumer_map).
@@ -180,15 +207,15 @@ int main() {
             Out o; s.reports(o.keys,o.usage);
             return o;
         };
-        // Magnifier alone is the Fn layer key and never reaches macOS.
-        assert(keys(ble({1,0,0,0x72,0,0,0,0,0}),0,{}));
+        // Magnifier alone is the Globe key, as attached.
+        assert(keys(ble({1,0,0,0x72,0,0,0,0,0}),0,{},fnDown));
         // Magnifier + microphone (0x68) is F3, as attached; it stays F3 until released.
-        assert(keys(ble({1,0,0,0x72,0x68,0,0,0,0}),0,{0x3c}));
+        assert(keys(ble({1,0,0,0x72,0x68,0,0,0,0}),0,{0x3c},fnDown));
         assert(keys(ble({1,0,0,0,0x68,0,0,0,0}),0,{0x3c}));
         assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
         // Magnifier + Up is Page Up.
         ble({1,0,0,0x72,0,0,0,0,0});
-        assert(keys(ble({1,0,0,0x72,0x52,0,0,0,0}),0,{0x4b}));
+        assert(keys(ble({1,0,0,0x72,0x52,0,0,0,0}),0,{0x4b},fnDown));
         assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
         // Left Alt (bit 2) is Command (bit 3) and Left GUI is Option, as attached.
         assert(keys(ble({1,0x04,0,0x04,0,0,0,0,0}),0x08,{0x04}));
@@ -207,7 +234,7 @@ int main() {
         // With the magnifier held the top-row consumer keys become F keys by position.
         ble({1,0,0,0x72,0,0,0,0,0});
         o=bleMedia(0x02,0);
-        assert(keys(o,0,{0x3a}) && consumer(o)==0);
+        assert(keys(o,0,{0x3a},fnDown) && consumer(o)==0);
         bleMedia(0,0);
         assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
     }

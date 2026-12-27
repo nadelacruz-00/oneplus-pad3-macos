@@ -34,6 +34,9 @@ class AppleSmartBattery : public IOPMPowerSource {
     erhaipower::PackCycles packCycles;
     erhaipower::Reserve reserveState;
     erhaipower::ReserveView reported = {true, false, false, 65535};
+    uint64_t updated = 0;
+    int64_t updatedPercent = -1;
+    bool updatedCharging = false;
     void property(const char *name, OSObject *value) {
         const OSSymbol *key = OSSymbol::withCString(name);
         if (key && value) setPSProperty(key, value);
@@ -154,7 +157,7 @@ public:
             number("TestPercent", testPercent);
         }
         const bool online = p.online;
-        const int64_t net = -(int64_t)v[PbmCurrent];
+        const int64_t net = -(int64_t)v[PbmCurrent] * erhaipower::kCell.series;
         const bool charging = p.charging;
         setBatteryInstalled(v[PbmPresent] != 0);
         const auto r = erhaipower::reserve(reserveState, p, now);
@@ -240,13 +243,24 @@ public:
             IOLog("ErhaiPower: battery %lld%%, %d mA: %s%s\n", p.percent, p.amperageMa,
                   r.external ? "external power" : online ? "on battery, the source does not carry the load" : "on battery",
                   r.critical ? ", critical: emergency sleep" : "");
+        if (r.external != reported.external || r.warn != reported.warn || r.critical != reported.critical ||
+            charging != updatedCharging || p.percent != updatedPercent) updated = 0;
+        updatedCharging = charging;
+        updatedPercent = p.percent;
         reported = r;
         // As AppleSmartBattery does on every poll at the critical level: IOPMrootDomain drops the repeats.
         if (r.critical)
             if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);
         return newPack;
     }
+    // An update wakes powerd and everything that watches the battery: at once for what they act on, readings once a second.
+    void update(uint64_t now) {
+        if (updated && now - updated < 1000) return;
+        updated = now;
+        updateStatus();
+    }
     void stale() {
+        updated = 0;
         property("TelemetryValid", kOSBooleanFalse);
         chargeReason(0);
         adapter({});
@@ -269,7 +283,7 @@ bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c,
     if (published) {
         const bool newPack = published->apply(b, c, view, now);
         if (newPack) published->registerPack();
-        published->updateStatus();
+        published->update(now);
         return true;
     }
     AppleSmartBattery *battery = OSTypeAlloc(AppleSmartBattery);
@@ -278,7 +292,7 @@ bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c,
     if (!battery->attach(owner)) { battery->release(); return false; }
     const bool newPack = battery->apply(b, c, view, now);
     if (newPack) battery->registerPack();
-    battery->updateStatus();
+    battery->update(now);
     published = battery;
     battery->registerService();
     return true;

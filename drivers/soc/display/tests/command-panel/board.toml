@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# A phone's panel for the host tests: one DSI link in command mode, 1440x3168. The numbers are the OnePlus 13's.
+[adt.product.string]
+product-name = "Example"
+
+[display.panel]
+model = "command-panel"
+chromaticity = { red = [0.680, 0.320], green = [0.265, 0.690], blue = [0.150, 0.060], white = [0.3127, 0.3290] }
+active = [1440, 3168]
+links = 1
+mode = "command"
+identity = [[0x0a, 0x9c], [0xda, 0x5e], [0xdb, 0x76], [0xdc, 0x01]]
+dsc = { version = [1, 2], bpc = 10, bpp = 8, slice = [720, 22], slices_per_link = 2, block_prediction = true }
+
+[[display.panel.modes]]
+hz = 120
+horizontal_per_link = [64, 8, 50]
+vertical = [16, 4, 12]
+switch = [
+    [0xff, 0x5a, 0xa5, 0x00], [0x60, 0x00], [0xff, 0x5a, 0xa5, 0x2d], [0x83, 0x00, 0x00], [0xf2, 0x00],
+    [0xff, 0x5a, 0xa5, 0x02], [0xb0, 0x01, 0x80, 0x00], [0xff, 0x5a, 0xa5, 0x00],
+]
+
+[[display.panel.modes]]
+hz = 60
+horizontal_per_link = [64, 8, 50]
+vertical = [16, 4, 12]
+switch = [
+    [0xff, 0x5a, 0xa5, 0x00], [0x60, 0x00], [0xff, 0x5a, 0xa5, 0x2d], [0x83, 0x01, 0x00], [0xf2, 0x01],
+    [0xff, 0x5a, 0xa5, 0x02], [0xb0, 0x01, 0x80, 0x00], [0xff, 0x5a, 0xa5, 0x00],
+]
+
+[display.panel.brightness]
+command = 0x51
+default = 1433
+max = 3515
+nits = [[1, 1.98], [429, 8.78], [927, 42.53], [1965, 221.99], [3515, 797.86]]
+
+[display.panel.power]
+sleep_out_ms = 120
+display_off_ms = 20
+sleep_in_ms = 120
+
+[display.hidpi]
+product_id = 0x8750
+scales_percent = [200, 250, 300, 350, 400]

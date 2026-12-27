@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Stage the boot manager launcher and the UniXNU.efi application, with the DarwinBoot loader, into a firmware tree."""
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -11,7 +12,7 @@ import tomllib
 
 
 def render_boot_board_header(board_cfg):
-    """C constants for the menu drivers from boards/erhai/board.toml; a missing optional key disables its feature."""
+    """C constants for the menu drivers from board.toml; a missing optional key disables its feature."""
     spmi = board_cfg["adt"]["chosen"]["erhai-torch"]["u64"]
     inp = board_cfg["input"]
     boot = board_cfg.get("boot", {})
@@ -42,8 +43,34 @@ def render_boot_board_header(board_cfg):
         ("ERHAI_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),
         ("ERHAI_REBOOT_MODE_BOOTLOADER", reason.get("reboot_mode_bootloader", 0), "U"),
     ]
+    if touch := board_cfg.get("touch"):
+        miso, mosi, clk, cs = touch["spi_pins"]
+        width, height = board_cfg["display"]["panel"]["active"]
+        values += [
+            ("ERHAI_TOUCH_TLMM", touch["tlmm"], "UL"),
+            ("ERHAI_TOUCH_MISO_GPIO", miso, "U"),
+            ("ERHAI_TOUCH_MOSI_GPIO", mosi, "U"),
+            ("ERHAI_TOUCH_CLK_GPIO", clk, "U"),
+            ("ERHAI_TOUCH_CS_GPIO", cs, "U"),
+            ("ERHAI_TOUCH_IRQ_GPIO", touch["irq"], "U"),
+            ("ERHAI_TOUCH_SPI_MAX_HZ", touch["spi_max_hz"], "U"),
+            ("ERHAI_PANEL_WIDTH", width, "U"),
+            ("ERHAI_PANEL_HEIGHT", height, "U"),
+        ]
     return "/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n#pragma once\n" + "".join(
         f"#define {name:<30} {value:#x}{suffix}\n" for name, value, suffix in values)
+
+
+def render_touch_firmware(board):
+    """The NT36536 image, which the menu downloads as the system driver does: the controller has no flash."""
+    name, = board["GROUPS"]["touch"]["firmware"]
+    pin = next(f for f in tomllib.loads((board["PINS"] / "vendor-firmware.lock.toml").read_text())["file"] if f["path"] == name)
+    image = (board["FIRMWARE"] / name).read_bytes()
+    if hashlib.sha256(image).hexdigest() != pin["sha256"]:
+        raise ValueError(f"{name} does not match vendor-firmware.lock.toml")
+    rows = (",".join(map(str, image[n:n + 32])) for n in range(0, len(image), 32))
+    return ("/* SPDX-License-Identifier: " + pin["license"] + " */\nSTATIC CONST UINT8 mTouchFirmware[] = {\n"
+            + ",\n".join(rows) + "\n};\n")
 
 
 def check_mailbox_mapping(memory_map_c, base):
@@ -61,10 +88,10 @@ def check_mailbox_mapping(memory_map_c, base):
 
 def main():
     repo = Path(__file__).resolve().parents[1]
+    board_files = runpy.run_path(str(repo / "tools/board.py"))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firmware", type=Path)
-    parser.add_argument("--board-config", type=Path, default=repo / "boards/erhai/board.toml")
-    parser.add_argument("--memory-map", type=Path, required=True)
+    parser.add_argument("--board-config", type=Path, default=board_files["TOML"])
     parser.add_argument("--esp-name", required=True, help="GPT name of the ESP that holds UniXNU.efi")
     args = parser.parse_args()
     if not re.fullmatch("[A-Za-z0-9_-]{1,35}", args.esp_name):
@@ -72,10 +99,6 @@ def main():
 
     firmware = args.firmware
     board_cfg = tomllib.loads(args.board_config.read_text())
-    board_memory = runpy.run_path(str(repo / "tools/fw-prepare-diagnostic.py"))["board_memory"]
-    mem = runpy.run_path(str(repo / "tools/erhai-memory.py"))
-    layout = mem["load"](args.memory_map)
-    board_memory(board_cfg, layout)
 
     def replace_exact(text, old, new, label):
         if text.count(old) != 1:
@@ -109,12 +132,16 @@ def main():
         "(((U32 (Data + Header + 8) ^ U32 (Data + 8)) & 0x00ffffff) != 0)",
         "DarwinBoot header",
     )
-    readers = replace_exact(readers, "!DarwinWindowSizeValid (*WindowSize)", "*WindowSize != MAIN_SPAN", "DarwinBoot window")
+    readers = replace_exact(readers, "!DarwinWindowSizeValid (*WindowSize)", "*WindowSize != mExpectedWindowSize", "DarwinBoot window")
     (driver / "DarwinReaders.inc").write_text("// SPDX-License-Identifier: BSD-2-Clause-Patent\n" + readers)
 
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
-                 "DarwinBundle.h"):
+                 "DarwinBundle.h", "ErhaiMemoryFdt.h", "ErhaiMemoryFdt.c"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
+    memory_rules = runpy.run_path(str(repo / "tools/erhai-memory.py"))
+    reservations = memory_rules["render_board_reserved_header"](board_cfg)
+    for directory in (board / "Library/MemoryMapLib", driver):
+        (directory / "ErhaiBoardReserved.h").write_text(reservations)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", driver / "Checkpoint.h")
 
     bm_src = repo / "firmware/boot-manager"
@@ -123,7 +150,7 @@ def main():
     board_header = render_boot_board_header(board_cfg)
     (bm_dir / "ErhaiBootBoard.h").write_text(board_header)
     for name in ("ButtonsLogic.h", "ErhaiBootTerminal.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf", "ErhaiSdam.h",
-                 "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
+                 "ErhaiGuardStore.h", "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
         shutil.copyfile(bm_src / name, bm_dir / name)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", bm_dir / "Checkpoint.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", bm_dir / "Handoff.h")
@@ -140,12 +167,21 @@ def main():
         raise ValueError("Expected staged package/UniXNUPkg/Library/UniXNULib (pass --unixnu to fw-prepare-diagnostic.py)")
     (unixnu_lib / "ErhaiBootBoard.h").write_text(board_header)
     shutil.copyfile(repo / "boot/stage0/handoff.h", unixnu_lib / "stage0_handoff.h")
+    shutil.copyfile(repo / "boot/guard/boot_guard.h", unixnu_lib / "boot_guard.h")
+    shutil.copyfile(bm_src / "ErhaiGuardStore.h", unixnu_lib / "ErhaiGuardStore.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", unixnu_lib / "Handoff.h")
     shutil.copyfile(bm_src / "BootHandoff.h", unixnu_lib / "BootHandoff.h")
     shutil.copyfile(bm_src / "ErhaiSdam.h", unixnu_lib / "ErhaiSdam.h")
     shutil.copyfile(bm_src / "ErhaiBootTerminal.h", unixnu_lib / "ErhaiBootTerminal.h")
     shutil.copyfile(bm_src / "LinuxFdtTransplant.h", unixnu_lib / "LinuxFdtTransplant.h")
     shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")
+    if "touch" in board_cfg:
+        shutil.copyfile(bm_src / "ErhaiTouch.c", unixnu_lib / "ErhaiTouch.c")
+        for name in ("common/touch/TouchSpiTiming.h", "common/touch/TouchSpiTlmm.h", "board/erhai/touch/Nt36536Protocol.h"):
+            shutil.copyfile(repo / "drivers" / name, unixnu_lib / Path(name).name)
+        (unixnu_lib / "TouchFirmware.h").write_text(render_touch_firmware(board_files))
+    else:
+        shutil.copyfile(bm_src / "NoTouch.c", unixnu_lib / "ErhaiTouch.c")
     shutil.copyfile(bm_src / "PickerLogic.h", unixnu_lib / "PickerLogic.h")
     shutil.copyfile(bm_src / "UiPicker.c", unixnu_lib / "UiPicker.c")
     shutil.copyfile(bm_src / "generated/PickerAssets.h", unixnu_lib / "PickerAssets.h")
@@ -224,20 +260,7 @@ def main():
     fdf.write_text(replace_exact(s, "  INF " + old, "\n".join("  INF " + m for m in [*mods, app]), "erhai.fdf INF"))
 
     memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
-    mapped, eligible = mem["fd_map"](layout, memory.read_text())
-    memory.write_text(mapped)
-    check_mailbox_mapping(mapped, board_cfg.get("boot", {}).get("stage0", {}).get("mailbox_base", 0))
-    (driver / "ErhaiMemory.h").write_text(mem["c_header"](layout, eligible))
-
-    sec = firmware / "Silicon/Qualcomm/PakalaPkg/Library/PlatformSecLib/PlatformSec.c"
-    sec.write_text(
-        replace_exact(
-            sec.read_text(),
-            "  if (!MapDiagnosticMailbox",
-            '  checkpoint(box, "SEC enter\\n");\n  if (!MapDiagnosticMailbox',
-            "PlatformSec.c",
-        )
-    )
+    check_mailbox_mapping(memory.read_text(), board_cfg.get("boot", {}).get("stage0", {}).get("mailbox_base", 0))
 
 
 if __name__ == "__main__":

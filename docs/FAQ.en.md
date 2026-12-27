@@ -5,78 +5,134 @@
 
 ## Which devices are supported
 
-Versions of the OnePlus Pad 2 Pro (OPD2413):
+The OnePlus Pad 2 Pro (OPD2413) with 12 GB or 16 GB of RAM and 256 GB or 512 GB of storage; the 8 GB RAM version is not supported. An OPD2413 flashed with the global OxygenOS (project ID 24976) also works. The installer reads the capacity and memory from the tablet; there is nothing to choose. The full list of requirements is under [Preparation](INSTALL.en.md#preparation).
 
-| Version | Installable |
-| --- | --- |
-| 16 GB + 512 GB | Yes |
-| 12 GB + 512 GB / 256 GB | Yes |
-| 8 GB + 256 GB | Not yet |
+The OPPO Pad 4 Pro (OPD2409) and OnePlus Pad 3 (OPD2415) are community ports, not verified by the maintainer on a device. They share the OnePlus Pad 2 Pro's board; the installer on the tablet recognises the model by itself, and on the computer route the build takes `--model opd2409` or `--model opd2415`.
 
-RAM and storage handling: the bundle is built from this tablet's own memory layout, and the installer checks it again before writing. Both 256 GB and 512 GB UFS disks are supported (`--disk-gib 256|512`, `--disk-sectors`, `--android-gib`, and `--linux-gib` customize partitioning); 12 GB and 16 GB RAM variants are supported, while 8 GB variants are not supported yet. An OPD2413 flashed with the global OxygenOS (project ID 24976) also installs; an original international OnePlus Pad 3 has not been tested.
+How the installer tells the models apart: the project ID follows the Android build that was flashed (an OPD2413 flashed with the global OxygenOS also reports 24976), so it cannot tell the models apart. Where the `super` partition ends in the stock partition table differs between them, and a system update does not change it; the installer recognizes the model by it, then checks that the project ID is one of that model's. When installing on the tablet, the "Model" row of the welcome screen is the model it recognized. On the computer route a bundle is built for one model; on another the installer refuses it and names the `--model` to build with.
 
-The bootloader must be unlocked. The installer checks the model and project ID and refuses other devices. Do not run it on other devices.
+Some OnePlus Pad 2 Pro tablets carry the OPD2409's partition table. The installer recognizes them as the OPPO Pad 4 Pro, and they can be installed as usual: the two models share every other parameter and the firmware, and only the model name shown differs.
 
-Other SM8750 devices cannot be installed directly either. The code keeps the chip's common parts separate from each board's parts; porting to another device means writing that board's parameters and drivers; see [architecture](ARCHITECTURE.en.md) and [contributing](../CONTRIBUTING.en.md).
+| Model | Project ID | Last sector of `super` |
+| --- | --- | --- |
+| OnePlus Pad 2 Pro (OPD2413) | 24926, 24976 | 3617585 |
+| OPPO Pad 4 Pro (OPD2409) | 24924, 24926, 24976 | 3643623 |
+| OnePlus Pad 3 (OPD2415) | 24976, 24926 | 3228633 |
+
+A tablet flashed from a computer with another model's full package is the exception: one OPD2415 was flashed with the Chinese OPD2413 system and then returned to OxygenOS, and still has the OPD2413's partition table (#572). The installer takes it for an OPD2413. It works from the partition table that is there and writes nothing in the wrong place; the difference is that Wi‑Fi uses the OPD2413's radio board file, which can affect the signal.
+
+The installer accepts only these models with their stock partition tables and refuses any other device. Other SM8750 devices cannot be installed directly either: the code keeps the chip-wide parts apart from each board's, and a port to another device needs that board's parameters and drivers; see [Architecture](ARCHITECTURE.en.md) and [Contributing](../CONTRIBUTING.en.md).
 
 ## Will it erase my data, and can I go back to Android
 
-It erases your data. Installation repartitions the tablet and erases all Android, Linux and macOS user data; the four layout allocations and the full list of untouched stock partitions are in [preparation](INSTALL.en.md#preparation) and [installation](INSTALL.en.md#installation). The installer backs up only the partition table and boot partitions, not your files, so back up yourself first.
+A fresh installation erases all user data of Android, Linux and macOS; the installer backs up only the partition table and the boot partitions. See [Installation](INSTALL.en.md#installation).
 
-You can go back. Before writing, the installer saves the partition table from before installation and the three stock Android boot partitions to `--work/backup/` on the computer. `tools/install restore-android` uses them to restore the partition table and stock Android, erasing `userdata` and `metadata` once more; erased Android files and earlier Linux or macOS file systems cannot be recovered. For this, keep the whole `--work` directory and the bundle, and keep the bootloader unlocked. The steps are in [restore Android](INSTALL.en.md#restore-android).
+You can go back to stock Android: the installer keeps its backup on the ESP; choose "Restore Android" in the installation environment, which erases the Android data once more; see [Restoring Android](INSTALL.en.md#restoring-android). The bootloader stays unlocked. A tablet installed from a computer uses the backup in the computer's `--work` with `tools/install restore-android`.
 
-## Why do I have to build it myself instead of downloading it
+## Why is there no system image to download
 
-The build outputs (`BOOT.BIN`, the kernel collection, the system disk and the bundles) must not be distributed:
+This project publishes only the source, the installation environment `installer.img` and prebuilt archives without Apple files. The tablet downloads Apple's files from Apple's servers itself during installation and assembles the kernel collection, the system disk and the boot payload in place, so there is no system image to download.
 
-- They contain Apple files. You obtain the macOS system files, the SDKs and the Kernel Debug Kit from Apple yourself, under Apple's software license agreements; this repository neither contains nor distributes Apple files, and whether your use complies with Apple's licenses is for you to confirm.
-- They link together code under incompatible licenses. Several drivers taken from Linux are GPL-2.0-only; compiled into the kernel collection, they are linked with the APSL-2.0 XNU kernel and Apple's own kernel extensions, and such a combination cannot be redistributed. The files are listed in [NOTICE](../NOTICE).
-- A bundle is built for a target memory map, and installation and upgrades compare it with the tablet's actual memory map and refuse a mismatch; tablets with the same memory map can share one bundle (identity is generated per tablet at installation), while a different memory map requires rebuilding, see [Target memory map](BUILD.en.md#target-memory-map).
+The assembled system (`BOOT.BIN`, the kernel collection and the system disk) cannot be distributed:
 
-So this repository distributes only source code and model-wide stock firmware; everyone builds on their own computer for their own tablet; the requirements are under [preparation](INSTALL.en.md#preparation).
+- It contains Apple's files. You obtain macOS's system files from Apple on your own computer, under Apple's software license agreements; this repository neither contains nor distributes Apple's files, and confirming that your use complies with Apple's license is up to you.
+- It links code under incompatible licenses. A few drivers taken from Linux are GPL-2.0-only; in the kernel collection they are linked with the APSL-2.0 XNU and Apple's own kernel extensions, and such a combination cannot be redistributed. The files are listed in [NOTICE](../NOTICE).
+
+The Release's prebuilt archives contain no Apple files and were never linked with Apple's kernel extensions; the installer on the tablet and the computer route's `--prebuilt auto` both use them. What the prebuilt archives hold and how they are checked is in [Architecture](ARCHITECTURE.en.md#prebuilt-archives).
+
+## Can I install without a Linux computer
+
+Yes. Installation happens on the tablet: the computer runs `fastboot boot installer.img` once, with Google's platform-tools on Windows, macOS or Linux, and the tablet downloads, assembles and writes by itself; see [Installation](INSTALL.en.md#installation). The tablet needs Wi‑Fi with internet access.
+
+Only the computer route (preset files, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
+
+## What if the tablet cannot reach GitHub or downloads slowly
+
+The tablet installer downloads by itself: this release's prebuilt archives and `installer.img` from GitHub Releases (about 120 MiB), and the system files from Apple's servers (about 13 GiB). The project provides no mirror; reaching these addresses is up to your network:
+
+- use a network that reaches GitHub, for example one with a proxy configured on the router, or a hotspot shared by a computer or phone that runs a proxy;
+- or run a proxy app on a computer or phone with LAN connections allowed, and enter its address and port (for example `192.168.1.10:7890`) under "HTTP proxy (optional)" on the installer's Wi‑Fi screen; every download of the session goes through it. Only HTTP proxies are supported; the HTTP or mixed port of most proxy apps works.
+
+When the network provides no DNS server, the Wi‑Fi screen says so. An HTTP proxy entered by IP address resolves names itself, and the tablet needs no DNS then.
 
 ## Can I use the App Store and iCloud
 
-Yes. Apple Account sign-in, the App Store and core iCloud services (push notifications, Calendar, Find My, iCloud Drive, etc.) have been working since 0.9.1. Because the tablet has no Apple security chip, iCloud Advanced Data Protection and FileVault disk encryption are not supported.
+Yes. The Apple Account, the App Store and core iCloud services (push, Calendar, Find My, iCloud Drive and others) work. The tablet has no Apple security chip, so iCloud Advanced Data Protection and FileVault, which depend on it, are not supported.
 
-Online system updates do not work either: the system is assembled on your computer from a fixed macOS version. Once this project supports a newer macOS version, changing versions needs a new installation; an [upgrade](INSTALL.en.md#upgrade) only updates this project's own components.
+Over-the-air system updates do not work: the system is assembled at installation for one fixed macOS version. When this project moves to another macOS version, "Update" in the new version's installer replaces macOS and keeps the data; see [Changing the macOS version](INSTALL.en.md#changing-the-macos-version). So macOS does not announce new versions with a badge or notices either; security data such as XProtect's still updates in the background.
 
-You can install apps by downloading their arm64 versions from the developers' websites, including apps with only an ad-hoc signature. x86 apps do not run.
+Apps can be installed as arm64 downloads from their developers' websites, including apps with only an ad-hoc signature. x86 apps do not run.
+
+## Can I back up with Time Machine
+
+Time Machine is part of macOS. This project neither changes it nor turns off the services it uses, but no complete backup and restore has been tested. Back up and restore something unimportant once before relying on it.
+
+- **Where to**: an SMB share on the local network (a Mac or a NAS), or a disk on the USB-C port.
+- **What it restores**: as on a Mac with Apple silicon, Time Machine does not restore the system itself. Reinstall the system with this project's installer, then bring accounts, applications and files back from the backup with Migration Assistant.
+- **When you need it**: “Update” on the tablet keeps the user data of macOS. “Reinstall macOS” and a fresh installation erase it; back up first.
 
 ## What are the default account and password
 
-The account is `erhai` with the password `yzddmr6`, and it is an administrator. Setup Assistant is skipped at first boot and the account logs in to the desktop automatically.
+The installer lets you set your own administrator account; with "Use default account" it is `erhai`, password `yzddmr6`, also an administrator. Setup Assistant is skipped and the tablet logs in to the desktop automatically.
 
-Please change this password after installation by running `passwd` in Terminal. You can also supply your own account settings at build time with `--recipe /path/to/private.toml`; see [building](BUILD.en.md#complete-desktop-build). The build output contains account data; keep it on your own computer.
+With the default account, change the password after installation by running `passwd` in Terminal. On the computer route you can replace the account settings at build time with `--recipe`; see the [build guide](BUILD.en.md#custom-account-and-files). The build output and the bundle contain account data; keep them on your own computer.
 
 ## How do I rescue a broken installation
 
-On an error the installer stops and does not retry writes, and before writing it has already backed up the partition table and boot partitions to `--work` on the computer. Depending on how the tablet looks now:
+The installer stops at an error, and it has backed up the partition table and the boot partitions to the ESP before writing. The stock bootloaders are never changed, so the tablet can always enter fastboot and run `fastboot boot installer.img` again, and a stopped installation carries on where it stopped. Find the section for the tablet's current state under [Recovery](INSTALL.en.md#recovery); how to read the error screen is under [When something goes wrong](INSTALL.en.md#when-something-goes-wrong). If you cannot solve it, open an issue with the error screen's reason and `EFI/erhai-installer/install.log`; see [How to collect logs](#how-to-collect-logs).
 
-- **No response at all**: hold the power key to force a restart, then enter fastboot as described in [preparation](INSTALL.en.md#preparation).
-- **Not sure where it stopped**: in fastboot, run the read-only `tools/install inspect`; it prints the current partition table without writing; see [the tablet does not boot](INSTALL.en.md#the-tablet-does-not-boot).
-- **Installation stopped midway**: if the partition table has not changed, flash the saved `boot_a` back to return to the previous system; if it has been written, run `resume` with the same bundle and the same `--work`; if it was not completely written, write nothing more and follow [installation stopped midway](INSTALL.en.md#installation-stopped-midway).
-- **Installed but does not reach the desktop**: repeated failed boots reset and fall back automatically to the previous payload on the menu (see [Boot guard and fallback](ARCHITECTURE.en.md#boot-guard-and-fallback)); you can also hold a Volume key at power-on to pick `Fastboot` or another OS, or run `update` again with the old bundle after a bad upgrade.
-- **You want stock Android back**: run `restore-android`; see [restore Android](INSTALL.en.md#restore-android).
+## The tablet stops in fastboot, or starts Android without the boot menu
 
-If you cannot solve it, keep the whole `--work` directory and open an issue with the installer's complete output; see [how to collect logs](#how-to-collect-logs).
+The boot menu is in slot A's `boot_a`: when the bootloader does not start slot A, the menu does not appear. [Enter fastboot](INSTALL.en.md#entering-fastboot) and run `fastboot getvar current-slot` and `fastboot getvar slot-unbootable:a`:
+
+- **The slot is `a` and `slot-unbootable:a` is `yes`**: the tablet stops in fastboot, and `fastboot boot installer.img` fails with `Load Error` too. Writing `boot_a` from a computer clears slot A's "successful" mark, and without that mark the bootloader starts slot A only 7 times. From 0.15.0 the installer takes care of it: the last step of an installation or update sets the mark, and says so when it cannot.
+- **The slot is `b`**: every start goes straight to stock Android. Users have seen the active slot become B after starting Android once from the boot menu.
+
+On a tablet with macOS installed, both are recovered this way; data and `boot_a` are not touched:
+
+```sh
+fastboot --set-active=a
+fastboot reboot
+```
+
+In the first case the tablet then has 7 starts again. On a layout with Android, start Android once from the boot menu and let it reach its desktop: it sets the "successful" mark, and starts are no longer counted. Without Android, [update](INSTALL.en.md#upgrade) once to 0.15.0 or later, which sets the mark and keeps the data.
 
 ## What does not work, and what are the limitations
 
 Not available:
 
-- iCloud Advanced Data Protection requiring Apple's security chip (core iCloud services work; see [above](#can-i-use-the-app-store-and-icloud));
-- online system updates;
+- iCloud Advanced Data Protection, which depends on Apple's security chip (core iCloud services work; see [above](#can-i-use-the-app-store-and-icloud));
+- over-the-air system updates;
 - FileVault disk encryption;
 - x86 apps.
 
 Known limitations:
 
-- Only the power key wakes the tablet from sleep; wakes scheduled by the system do not fire yet.
-- Plugging in some USB-C docks or wired keyboards and mice can trigger a hardware reset (#13).
-- 8 GB RAM models are not supported yet (12 GB and 16 GB RAM with either 256 GB or 512 GB UFS are supported via `--disk-gib`, `--android-gib`, and `--linux-gib`).
+- The system does not update data in the background during sleep (Power Nap on a Mac): the tablet wakes only when you press the power key, open the keyboard cover or plug in a charger, or at a time scheduled by an app or `pmset`.
+- An external display runs at up to 4K at 60 Hz, not 4K at 120 Hz. The tablet has a single USB-C port: a display, peripherals and charging at once take a powered dock.
+- When you connect from the tablet to another Mac with Screen Sharing, choose Standard: High Performance uses 4:4:4 video, this chip decodes 4:2:0 only, and the picture stays black.
+- Applications that ask for low-latency rate control cannot create an H.264 encoder, so their screen sharing shows no picture: macOS offers this to Apple's own encoders only.
+- The 8 GB RAM version is not supported.
+- On multi-boot layouts without Ubuntu, the boot menu's default system and countdown cannot be changed after installation; see [Boot menu](INSTALL.en.md#boot-menu).
+- Apps cannot create `SecureEnclave` keys that ask for the password or biometrics at every use; creating one fails with an error. Keys without such a condition can be created and are protected by software, see [security](../SECURITY.en.md).
 
-Planned, roughly in this order, with no promised version: scheduled wake; external displays and charging the pen.
+## Do AirDrop and Handoff work while signed in to an Apple Account
+
+AirDrop needs no sign-out, whether or not the other device uses the same Apple Account. On macOS 27, AirDrop recognizes devices by a 6-digit pairing code, and between two devices on the same account it looks them up in the account's device list on Apple's servers instead. Joining that list takes a factory hardware attestation from the Secure Enclave, which this tablet does not have. This project therefore turns pairing codes off by default and uses AirDrop without them: the other device appears among those nearby, one tap sends, and the other side accepts. Set AirDrop to Everyone on both devices.
+
+To bring pairing codes back, run this in Terminal and restart. Devices on the same account then no longer see each other.
+
+```sh
+sudo defaults write /Library/Preferences/com.apple.Sharing PINPairingAirDrop -bool true
+```
+
+Handoff, Universal Clipboard and iMessage still do not work: they accept only devices in the account's list, and no setting on the tablet changes that.
+
+## Can I run PyTorch and language models on the GPU?
+
+Yes. PyTorch from `pip` (with the device `mps`), MLX and the Metal build of llama.cpp train and run models on this GPU as they are. The desktop and other applications stay smooth while they compute.
+
+A model has to fit in the memory the GPU may use, about 8.2 GiB on a tablet with 16 GB. With very small ones the CPU can be faster: Qwen3 0.6B in 4 bits makes about 75 tokens a second on the GPU with MLX; with llama.cpp it makes about 150 on four CPU threads and about 33 on the GPU.
 
 ## Which settings differ from native macOS
 
@@ -85,18 +141,70 @@ Only what had to change:
 | Setting | Here | Why |
 | --- | --- | --- |
 | Setup Assistant, Keyboard Setup Assistant | Skipped | So the tablet is usable straight after installation |
-| Language, input sources | Simplified Chinese, with Pinyin – Simplified added (ABC stays selected) | Setup Assistant, where you would pick a language, is skipped, so Chinese is the default; change it in System Settings → General → Language & Region and Keyboard → Text Input |
-| Automatic login as `erhai`, administrator | On | Same as above |
-| SecureToken for the account | Not enabled | The default account logs in with the password check only; accounts created in Users & Groups get a software SecureToken (no security chip behind it, see [SECURITY](../SECURITY.en.md)) |
+| Language, input sources | The language chosen at installation (Simplified Chinese by default); with Simplified Chinese, Pinyin – Simplified is added (ABC stays selected) | Setup Assistant is skipped, so the language is chosen at installation (on the computer route, by the recipe's `language`; see the [build guide](BUILD.en.md#custom-account-and-files)); other languages get no extra input source. Change both in System Settings → General → Language & Region and Keyboard → Text Input |
+| Automatic login to the account set at installation, an administrator | On | Same as above |
+| Wi‑Fi regulatory country | China (CN) | Set from the language and region chosen at installation (on the computer route, from the recipe's `locale`; see the [build guide](BUILD.en.md#custom-account-and-files)); changing the region in System Settings later does not affect it. To use the tablet in another country, choose that region at installation |
+| SecureToken for the account | Software-backed | Both the default account and accounts created in Users & Groups get a software SecureToken (no security chip behind it, see [SECURITY](../SECURITY.en.md)), so LocalAuthentication flows such as Find My Mac can verify the local password |
 | Lock delay | One extra system profile setting | Without a security chip the system locks the moment the screen turns off; with this setting, locking follows the native delay |
+| AirDrop pairing codes | Off | With codes, devices on the same Apple Account do not see each other, see [above](#do-airdrop-and-handoff-work-while-signed-in-to-an-apple-account) |
 | Bluetooth GATT MTU | 512 (stock 527) | The detached official keyboard's HID report map over Bluetooth is 567 bytes, over ATT's 512-byte attribute limit; at an MTU of 517 the system reads only the first 516 bytes and neither keyboard nor trackpad works. Checked at every boot |
-| Background services watchdogd, mobileactivationd, prngseedd, xprotectd, endpointsecurityd, AppSSODaemon, msrpc.* | Off | The hardware (such as a Secure Enclave) or services they need are not on this tablet; left on they keep restarting and keep the programs that call them waiting. An upgrade turns them off at boot too, and turns back on at boot a service that a newer version no longer turns off |
+| Background services: watchdogd, mobileactivationd, prngseedd, xprotectd, endpointsecurityd, modelcatalogd and ModelCatalogAgent, which download Apple Intelligence's models, and SoftwareUpdateNotificationManager, which announces macOS updates | Off | The first five do harm when they run on this tablet: they keep restarting, keep the programs that call them waiting, or make the kernel fail when they exit. macOS counts every Mac that is not a virtual machine as supporting Apple Intelligence and would download gigabytes of models for a Neural Engine this tablet does not have, so the models are not downloaded and Apple Intelligence's features show their models as unavailable; Spotlight and Siri work as usual. macOS updates cannot be installed here, so they are not announced. Touch ID, NFC, cellular and the like run as usual and find no hardware, as on a Mac without it. `image/disabled-jobs` lists each with its reason. An upgrade turns them off at boot too, and turns back on at boot a service that a newer version no longer turns off |
 
-The wallpaper, screen saver, password on wake and Spotlight are the same as on native macOS. Security differences are described in [security](../SECURITY.en.md).
+A new account's wallpaper is the built-in still picture Mac Blue: the animated wallpaper keeps about 164 MB of memory resident, about 100 MB of it graphics memory. The animated wallpapers are all still there and can be chosen in System Settings. The screen saver, password on wake and Spotlight are the same as on native macOS. Security differences are described in [security](../SECURITY.en.md).
+
+## How do I copy and paste on the official keyboard cover
+
+Press **Left Alt+C** to copy and **Left Alt+V** to paste. The cover follows the Mac layout: Command (⌘) sits on either side of the space bar, with Option (⌥) one key farther out. That makes the left `Alt` key Command and the `Win` key Option. Left `Ctrl` is still Control.
+
+If you prefer **Win+C** and **Win+V**, you can temporarily swap Command and Option on both sides. This also changes right `Ctrl` from right Option to right Command. The example below targets only the attached cover, not Bluetooth keyboards.
+
+With the cover attached, check the current mapping in Terminal:
+
+```sh
+cover='{"VendorID":0x22d9,"ProductID":0x3869,"Transport":"Serial","PrimaryUsagePage":1,"PrimaryUsage":6}'
+hidutil property --matching "$cover" --get UserKeyMapping
+```
+
+**Continue only if exactly one device matches and `UserKeyMapping` is `(null)` or an empty list.** The next command replaces the entire `UserKeyMapping` list for that device. Run it in the same Terminal window:
+
+```sh
+hidutil property --matching "${cover:?}" --set '{"UserKeyMapping":[
+  {"HIDKeyboardModifierMappingSrc":0x7000000E2,"HIDKeyboardModifierMappingDst":0x7000000E3},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E3,"HIDKeyboardModifierMappingDst":0x7000000E2},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E6,"HIDKeyboardModifierMappingDst":0x7000000E7},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E7,"HIDKeyboardModifierMappingDst":0x7000000E6}
+]}'
+```
+
+The mapping expires when the system restarts or the keyboard service is removed. To undo it sooner, repeat the query and clear the list only if it still contains just the four mappings above:
+
+```sh
+hidutil property --matching "${cover:?}" --set '{"UserKeyMapping":[]}'
+```
+
+## How do I go on using the keyboard cover off the tablet
+
+Log in and attach the cover. A few seconds later macOS shows "Connection Request from: OnePlus Pad 2 Pro Keyboard"; click Connect. From then on the cover types and points over Bluetooth when it is taken off, and returns to its contacts when it is attached.
+
+If the request does not show up, or you clicked Cancel, take the cover off and attach it again. To stop using it this way, forget the device in System Settings › Bluetooth.
+
+## What if the stylus does not write
+
+A stylus sends nothing to the screen until it gets a command from the tablet over Bluetooth. ErhaiPen, an application that runs once you log in, does this:
+
+1. The first time, attach the pen to the tablet, then lift it off. For a pen that does not attach, keep it beside the tablet and open ErhaiPen once from Applications.
+2. From then on the pen writes once you lift it off. While it is attached, the screen does not scan for a stylus.
+3. For another pen, repeat step 1.
+
+If it still does not write, run `erhai-pen status` in Terminal, without `sudo`. It lists every step from the Bluetooth connection to the screen receiving the pen; include all of its output when you open an issue. The common cases:
+
+- `bluetooth  off`: turn Bluetooth on in System Settings > Bluetooth.
+- `no command service`: the pen may have been paired again in another system. Forget it in System Settings > Bluetooth, then attach it once more and lift it off.
+- `firmware none` with `scan type 0`: the pen's model could not be read. Set the type with `erhai-pen on 3`; the number runs from 1 to 6, and if you are not sure, try them in turn. The setting is kept across restarts. `erhai-pen on` goes back to choosing automatically, and `erhai-pen off` turns the stylus off.
 
 ## How to check the version
 
-- In Terminal, run `ioreg -p IODeviceTree -n chosen -r -l`: `system-firmware-version` is the project version and 12-character commit, `firmware-version` the pinned DarwinBoot and UEFI commits.
+- In Terminal, run `ioreg -p IODeviceTree -n chosen -r -l | grep firmware-version`: `system-firmware-version` is the project version and 12-character commit, `firmware-version` the pinned DarwinBoot and UEFI commits.
 - `uname -v` shows the kernel's project version and author. The project's kexts and the camera app also carry the project version and copyright in their Info.plist.
 - `VERSION` in `/Library/Application Support/onepluspad-2pro-macos/` records the project version, commit and UTC build date; the same directory holds the notices and licenses of the project and its components (`NOTICE`, `LICENSE`, `LICENSES`, `components`). Like the project's apps and tools, this directory is in `BOOT.BIN` and is replaced by upgrades; to check the kernel actually loaded, use the two items above.
 
@@ -106,19 +214,20 @@ The project version has a single source, `VERSION` at the source root; the commi
 
 When you open an issue, include the version, the installation layout (`--layout`), the steps to reproduce and the relevant logs:
 
-- **Version**: run `ioreg -p IODeviceTree -n chosen -r -l` in Terminal and copy the `system-firmware-version` line, or attach the contents of `/Library/Application Support/onepluspad-2pro-macos/VERSION`.
+- **Version**: run `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` in Terminal and copy the output, or attach the contents of `/Library/Application Support/onepluspad-2pro-macos/VERSION`.
 - **System log**: soon after the problem, run `log show --last 10m --style compact > ~/Desktop/system-log.txt` and attach the file.
 - **App crashes**: crash reports are in `/Library/Logs/DiagnosticReports` and `~/Library/Logs/DiagnosticReports`.
 - **Kernel log**: `sudo dmesg > ~/Desktop/kernel-log.txt`.
 - **The tablet restarted by itself**: soon after the restart, run `sudo sysctl -n machdep.sm8750_last_reset machdep.sm8750_last_panic > ~/Desktop/last-reset.txt` and `sudo sysctl -n machdep.sm8750_last_console > ~/Desktop/last-console.txt` and attach both files: the first says how the last session ended (an orderly restart, a kernel panic, a watchdog or boot-guard reset), the second is the kernel log from before the restart.
-- **The desktop suddenly returns to the login window**: WindowServer exited; it is not a restart. Attach the `WindowServer` report from `/Library/Logs/DiagnosticReports` with the matching time and the system log for that period.
-- **Installation or upgrade errors**: attach the complete terminal output of `tools/install`. Do not attach the backup files in `--work`.
+- **Charging is slow or does not start**: after unplugging the charger and before a restart, run `ioreg -r -c ErhaiPower -d 1 | grep LastCharge > ~/Desktop/last-charge.txt`, attach the file and name the charger model. It holds the last charge's path, peak power, duration and the profiles the charger offered.
+- **The desktop suddenly returns to the login window**: WindowServer exited; it is not a restart. The graphics driver of 0.14.1 and earlier could cause this, so update to 0.15.0 or later first. If it still happens, attach the `WindowServer` report from `/Library/Logs/DiagnosticReports` with the matching time and the system log for that period.
+- **Installation or upgrade errors**: attach the error screen's "Stopped at" and reason, and `EFI/erhai-installer/install.log` from the ESP (see [Opening an issue](INSTALL.en.md#opening-an-issue)); on the computer route, the complete terminal output of `tools/install`. Do not attach backup files.
 
 Remove personal information such as serial numbers, Wi‑Fi network names and account names before attaching. Do not report security problems in public issues; see [security](../SECURITY.en.md).
 
 ## Where the bundled stock firmware comes from and what rights apply
 
-The repository carries some stock files, in `firmware/vendor/erhai/` and elsewhere: the UEFI configuration, Adreno GPU firmware, Iris VPU video firmware, WCN7860 Wi‑Fi firmware, touch firmware, amplifier and sensor configuration, and the panel brightness configuration. They are taken unchanged from the official OnePlus Pad 2 Pro full update `OPD2413_11.C.34_1340_202607031844`; the source partition, member path and SHA-256 of every file are in [pins/stock-license-status.lock.toml](../pins/stock-license-status.lock.toml), together with the update's SHA-256 as `archive_sha256`.
+The repository carries some stock files, in `firmware/vendor/erhai/` and elsewhere: the UEFI configuration, Adreno GPU firmware, Iris VPU video firmware, WCN7860 Wi‑Fi firmware, touch firmware, amplifier and sensor configuration, and the panel brightness configuration. They are taken unchanged from the official OnePlus Pad 2 Pro full update `OPD2413_11.C.34_1340_202607031844`; the Wi‑Fi board data the OnePlus Pad 3 uses, `WCN7860/opd2415/bdwlan.elf`, from the official OnePlus Pad 3 update `OPD2415_16.0.1.302(EX01)`. The source partition, member path and SHA-256 of every file are in [pins/stock-license-status.lock.toml](../pins/stock-license-status.lock.toml), together with the update's SHA-256 as `archive_sha256`.
 
 These files are marked `LicenseRef-OnePlus-C34-Stock`. It records provenance only; it is not a license and grants no rights: the files remain the property of OnePlus, Qualcomm and their licensors, and their original terms apply. We found no license permitting redistribution, and knowing the source and hashes does not establish permission to redistribute. Adreno's `gen80000_gmu.bin` is additionally covered by Qualcomm's license distributed with linux-firmware, `LicenseRef-LICENSE.qcom`.
 

@@ -295,7 +295,7 @@ def platform_node(name, table):
     return node(name, properties, children)
 
 
-def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon=False, root_policies=False):
+def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, root_policies=False):
     root = read_fdt(Path(dtb).read_bytes())
     entries = list(root.walk())
     handles = {}
@@ -308,9 +308,11 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
     payload, platform = config.get('payload', {}), config.get('adt', {})
     options = payload.get('adt', {})
     memory = [entry for entry in root.children if entry.strings('device_type') == ['memory'] and entry.enabled()]
-    if len(memory) != 1 or len(registers(memory[0])) != 1:
-        raise Error('ADT handoff requires one contiguous DRAM range')
-    dram_base, dram_size = registers(memory[0])[0]
+    banks = [bank for entry in memory for bank in registers(entry)]
+    if not banks:
+        raise Error('ADT handoff requires physical DDR banks')
+    dram_base = min(base for base, size in banks)
+    dram_size = sum(size for base, size in banks)
     if payload.get('dram_size') is not None and int(str(payload['dram_size']), 0) != dram_size:
         raise Error('payload.dram_size differs from the hardware DTS')
     # xnu-12377 takes 4 x 64 seed bytes on ARM and panics with fewer; older kernels read the first 64.
@@ -340,12 +342,17 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
             if not re.fullmatch(r'[A-Za-z0-9_.\-]{1,63},[0-9a-fA-F]{1,16},(?:[0-9a-fA-F]{2}){1,16},(?:[0-9a-fA-F]{2}){1,16}', value) or len(value) >= 160:
                 raise Error(f'Malformed text fixup: {value}')
         chosen.append(('text-fixups', b''.join(value.encode() + b'\0' for value in payload['text_fixups'])))
-    chosen += typed_properties(platform.get('chosen', {}))
+    # [adt.chosen]: property tables by type, and any other key as a child node of /chosen (macOS: asmb, the local boot policy).
+    chosen_table = platform.get('chosen', {})
+    chosen += typed_properties({kind: value for kind, value in chosen_table.items() if kind in PROPERTY_TYPES})
+    for child, value in chosen_table.items():
+        if child not in PROPERTY_TYPES and not isinstance(value, dict):
+            raise Error(f'ADT node chosen: {child} is neither a property type nor a child node')
+    chosen_children = [platform_node(child, value) for child, value in chosen_table.items() if child not in PROPERTY_TYPES]
     mappings = [('PackedRAMDisk' if options.get('packed_data_ramdisk') else 'RAMDisk', bytes(16))] if data else []
     mappings += [('TrustCache', bytes(16))] if trust else []
-    mappings += [('GpuAddon', bytes(16))] if addon else []
     mappings += [('RootPolicies', bytes(16))] if root_policies else []
-    children = [node('chosen', chosen, [node('memory-map', mappings), node('manifest-properties')])]
+    children = [node('chosen', chosen, [node('memory-map', mappings), node('manifest-properties'), *chosen_children])]
     cpus = next((entry for entry in root.children if entry.name == 'cpus'), None)
     if cpus is None:
         raise Error('Hardware DTS requires /cpus')
@@ -366,6 +373,18 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
             if kind not in (['E'], ['P']):
                 raise Error(f'{entry.name}: unixnu,cluster-type must be "E" or "P"')
             properties.append(('cluster-type', struct.pack('<I', ord(kind[0]))))
+        for fdt_key, adt_key in (('unixnu,die-cluster-id', 'die-cluster-id'),
+                                 ('unixnu,cluster-core-id', 'cluster-core-id'),
+                                 ('unixnu,l2-cache-id', 'l2-cache-id'),
+                                 ('unixnu,l2-cache-size', 'l2-cache-size')):
+            if fdt_key in entry.properties:
+                properties.append((adt_key, struct.pack('<I', entry.scalar(fdt_key))))
+        # Emit 64-bit Hz clock-frequency matching Apple's ADT and pe_identify_machine.c (4.32 GHz exceeds u32).
+        if 'clock-frequency' in entry.properties:
+            cells = entry.cells('clock-frequency')
+            if len(cells) not in (1, 2):
+                raise Error(f'{entry.name}: clock-frequency requires one or two cells')
+            properties.append(('clock-frequency', struct.pack('<Q', number(cells))))
         cpu_nodes.append(node(f'cpu{len(cpu_nodes)}', properties))
     if not cpu_nodes:
         raise Error('Hardware DTS requires an enabled boot CPU')

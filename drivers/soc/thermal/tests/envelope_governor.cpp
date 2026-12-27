@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Governor.h"
 #include "ThermalEnvelope.h"
+#include "Sm8750Bandwidth.h"
 
 #include <chrono>
 #include <initializer_list>
@@ -436,14 +437,50 @@ void testMultiThreadContinuityAndSubordinateInteractiveFloor()
     CHECK(perf.levels[scmi::slowestAtLeast(perf, idleReq)].khz == 384000u);
 }
 
+// Low Power Mode: the lower of its ceiling and the user's cap*_khz, rounded down to each domain's levels; a saturated core and
+// the input boost both stay under it; off, the user's cap alone (0: the top level).
+void testLowPowerCap()
+{
+    using governor::effectiveCapKhz;
+    using governor::kLowPowerCapKhz;
+    CHECK(effectiveCapKhz(0, true) == kLowPowerCapKhz);
+    CHECK(effectiveCapKhz(3072000, true) == kLowPowerCapKhz);
+    CHECK(effectiveCapKhz(1785600, true) == 1785600u);
+    CHECK(effectiveCapKhz(0, false) == 0u);
+    CHECK(effectiveCapKhz(3072000, false) == 3072000u);
+
+    const scmi::Domain perf = makeDomain(kPerfOpps), prime = makeDomain(kPrimeOpps);
+    const unsigned perfCap = scmi::fastestAtMost(perf, effectiveCapKhz(0, true));
+    const unsigned primeCap = scmi::fastestAtMost(prime, effectiveCapKhz(0, true));
+    CHECK(perf.levels[perfCap].khz == 2400000u && prime.levels[primeCap].khz == 2246400u);
+    CHECK(scmi::fastestAtMost(prime, effectiveCapKhz(1785600, true)) == 3u);
+
+    constexpr uint64_t kUs = 192ULL;
+    governor::Tracker tr;
+    tr.halfLife = 32000ULL * kUs;
+    governor::ThreadLoad busy{};
+    uint64_t now = 1000ULL * kUs;
+    tr.contextSwitch(6, now, nullptr, &busy, kPrimeOpps[0], kPrimeOpps[15]);
+    now += 200000ULL * kUs;
+    CHECK(tr.liveKhz(6, now, kPrimeOpps[0], kPrimeOpps[15]) == kPrimeOpps[15]);
+    CHECK(tr.domainDemandKhz(1ULL << 6, now, kPrimeOpps[0], kPrimeOpps[15], prime.levels[primeCap].khz, 1) == 2246400u);
+
+    tr.boostInput(now, 200000ULL * kUs);
+    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], perf.levels[perfCap].khz, 0) == 2400000u);
+    governor::SchedutilDomain ds;
+    ds.maxLevel = primeCap;
+    CHECK(ds.clampLevel(scmi::slowestAtLeast(prime, governor::boostTargetKhz(1))) == primeCap);
+    ds.maxLevel = 15;
+    CHECK(prime.levels[ds.clampLevel(scmi::slowestAtLeast(prime, governor::boostTargetKhz(1)))].khz == 2438400u);
+}
+
 void testUninterruptedQuantumRise()
 {
     const auto domain = makeDomain(kPerfOpps);
     governor::Tracker tracker;
     tracker.halfLife = 32000;
     governor::SchedutilDomain policy;
-    policy.upRateLimitAbs = governor::rateLimitUs(domain);
-    policy.downRateLimitAbs = governor::downRateLimitUs(domain);
+    policy.rateLimitAbs = governor::rateLimitUs(domain);
     policy.maxLevel = domain.count - 1;
     uint32_t reg = domain.levels[0].key;
     scmi::FastChannel channel{&reg};
@@ -469,23 +506,23 @@ void testUninterruptedQuantumRise()
     CHECK(requested == 1u);
     CHECK(rise(requested) == 1 && reg == domain.levels[1].key);
     CHECK(tracker.coreInteractiveFloorKhz(0, quantum) == 0u);
-    now += policy.upRateLimitAbs - 1;
+    now += policy.rateLimitAbs - 1;
     CHECK(rise(2) < 0);
 
     // The preceding candidate is stale by the time this writer owns the shared domain.
     ++now;
     CHECK(policy.commitFast(channel, domain, 3, clock) == 3);
-    now += policy.upRateLimitAbs;
+    now += policy.rateLimitAbs - 1;
+    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
+    ++now;
     CHECK(rise(requested) < 0);
     policy.maxLevel = 2;
     CHECK(rise(4) < 0);
 
-    // Asymmetric down rate limit: lowering blocks until downRateLimitAbs elapses, while Clamp is immediate.
-    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
-    now += policy.downRateLimitAbs - policy.upRateLimitAbs - 1;
-    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
-    ++now;
+    // Symmetric hardware rate limit permits lowering once rateLimitAbs elapses, while Clamp is immediate.
     CHECK(policy.commitFast(channel, domain, 2, clock) == 2 && reg == domain.levels[2].key);
+    now += policy.rateLimitAbs - 1;
+    CHECK(policy.commitFast(channel, domain, 1, clock) < 0);
     policy.maxLevel = 1;
     CHECK(policy.commitFast(channel, domain, 1, clock, governor::FastRequest::Clamp) == 1 && reg == domain.levels[1].key);
 }
@@ -495,8 +532,7 @@ void testDelayedSecondDomainWrite()
     const auto dom = makeDomain(kPrimeOpps);
     governor::SchedutilDomain policy[2]{};
     for (auto &ds : policy) {
-        ds.upRateLimitAbs = 100;
-        ds.downRateLimitAbs = 100;
+        ds.rateLimitAbs = 100;
         ds.maxLevel = dom.count - 1;
     }
     uint32_t reg[2]{};
@@ -585,7 +621,25 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
 
 #include "registered_callbacks.inc"
 
+// The DRAM steps with a frequency, never falls as it rises, and has an answer past the table.
+void testMemorySteps()
+{
+    CHECK(governor::memoryKbps(0, 0) == 547 * 4000 && governor::memoryKbps(0, 748800) == 547 * 4000 &&
+          governor::memoryKbps(0, 748801) == 1353 * 4000 && governor::memoryKbps(0, 3072000) == 3686 * 4000 &&
+          governor::memoryKbps(0, 3532800) == 4761 * 4000);
+    CHECK(governor::memoryKbps(1, 614400) == 547 * 4000 && governor::memoryKbps(1, 3513600) == 4224 * 4000 &&
+          governor::memoryKbps(1, 4473600) == 4761 * 4000);
+    for (unsigned d = 0; d < 2; ++d)
+        for (uint32_t khz = 300000; khz < 4500000; khz += 19200)
+            CHECK(governor::memoryKbps(d, khz) <= governor::memoryKbps(d, khz + 19200));
+}
+
 }  // namespace
+
+extern "C" void sm8750_bandwidth(unsigned user, uint32_t average, uint32_t peak)
+{
+    registered_callbacks::reportMemory(user, average, peak);
+}
 
 int main()
 {
@@ -603,13 +657,19 @@ int main()
     testGpuVoteFailures();
     testMultiThreadContinuityAndSubordinateInteractiveFloor();
     testUninterruptedQuantumRise();
+    testLowPowerCap();
+    testMemorySteps();
     registered_callbacks::testRegisteredQuantum();
     registered_callbacks::testUnregister(false);
     registered_callbacks::testUnregister(true);
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
     registered_callbacks::testOldDispatchAfterRestart();
     registered_callbacks::testInputBoost();
+    registered_callbacks::testStorageBoost();
+    registered_callbacks::testDropWithoutIdleAndBackgroundFloorExclusion();
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
+    registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
+    registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
     return 0;
 }

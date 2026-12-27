@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Boot launcher, menu and DarwinBoot fallback policies over the Stage 0
- * mailbox records (boot/stage0/handoff.h).
+ * handoff record (boot/stage0/handoff.h) and the boot guard counters
+ * (boot/guard/boot_guard.h).
  *
- * Freestanding C11 / C++17 with no headers beyond stage0/handoff.h, so the
- * firmware and the host tests compile the exact same logic.
+ * Freestanding C11 / C++17 with no headers beyond those two, so the firmware
+ * and the host tests compile the exact same logic.
  */
 #ifndef ERHAI_BOOT_HANDOFF_H
 #define ERHAI_BOOT_HANDOFF_H
@@ -21,12 +22,28 @@
 #  include "stage0_handoff.h"
 #endif
 
+#if defined(__has_include)
+#  if __has_include("../../boot/guard/boot_guard.h")
+#    include "../../boot/guard/boot_guard.h"
+#  elif __has_include("boot_guard.h")
+#    include "boot_guard.h"
+#  else
+#    include "../../../../package/UniXNUPkg/Library/UniXNULib/boot_guard.h"
+#  endif
+#else
+#  include "boot_guard.h"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* An entry or payload that failed this many times in a row is not retried automatically. */
-#define BOOT_GUARD_PAUSE_ATTEMPTS    STAGE0_MAX_ATTEMPTS
+#define BOOT_GUARD_PAUSE_ATTEMPTS    BOOT_GUARD_MAX_ATTEMPTS
+
+/* "Install and update": the installer environment on the ESP (EFI/erhai-installer/), a Linux entry that is not
+ * an installed system. It is never counted or paused, and it is where a paused macOS sends the menu. */
+#define BOOT_INSTALLER_ENTRY         "installer"
 
 /* Launcher (UniXNULaunchDxe) execution plan from prior `launcher_attempts`. */
 enum boot_launcher_timeout {
@@ -89,7 +106,7 @@ static inline enum boot_launcher_outcome boot_launcher_timeout_outcome(
         : BOOT_OUTCOME_FASTBOOT;
 }
 
-/* DarwinBoot bundle selection from `attempts[STAGE0_ATTEMPT_BOOT_BIN]`. */
+/* DarwinBoot bundle selection from the guard's `boot_bin` count. */
 enum boot_darwin_bundle_choice {
     BOOT_DARWIN_TRY_PRIMARY = 0, /* load BOOT.BIN (fall back to BOOT.PREV.BIN on pre-exit error) */
     BOOT_DARWIN_USE_PREV    = 1  /* BOOT.BIN failed twice in a row; load BOOT.PREV.BIN directly */
@@ -103,30 +120,32 @@ static inline enum boot_darwin_bundle_choice boot_darwin_select_bundle(stage0_u3
 }
 
 /*
- * Record a DarwinBoot launch in PMIC SDAM2 right before ExitBootServices:
+ * Record a DarwinBoot launch right before ExitBootServices:
  *   - Clears `launcher` because UniXNU.efi reached OS handoff;
  *   - Increments `boot_bin` when booting primary BOOT.BIN, or latches it to
  *     at least BOOT_GUARD_PAUSE_ATTEMPTS when falling back to BOOT.PREV.BIN;
  *   - Increments `macos` on every macOS boot attempt.
  */
-static inline int boot_darwin_record_attempt(const struct stage0_sdam_io *sdam, int used_prev)
+static inline int boot_darwin_record_attempt(const struct boot_guard_io *io, int used_prev)
 {
-    struct stage0_guard g;
+    struct boot_guard_state st;
+    struct boot_guard g;
 
-    if (!sdam) {
+    if (!io) {
         return -1;
     }
-    (void)stage0_sdam_guard_read(sdam, &g);
+    boot_guard_load(io, &st);
+    g = st.g;
     g.launcher = 0U;
     if (used_prev) {
         if (g.boot_bin < BOOT_GUARD_PAUSE_ATTEMPTS) {
             g.boot_bin = BOOT_GUARD_PAUSE_ATTEMPTS;
         }
     } else {
-        g.boot_bin = stage0_sat_inc_u8(g.boot_bin);
+        g.boot_bin = boot_guard_inc(g.boot_bin);
     }
-    g.macos = stage0_sat_inc_u8(g.macos);
-    return stage0_sdam_guard_write(sdam, &g);
+    g.macos = boot_guard_inc(g.macos);
+    return boot_guard_store(io, &st, &g);
 }
 
 /* Result of applying the handoff record to the loaded menu configuration. */
@@ -148,19 +167,17 @@ static inline int bh_str_eq(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
-/* Consecutive unconfirmed attempts of `entry_id` ([0]=BOOT.BIN, [2]=macOS, [3]=Linux; Android is not counted). */
-static inline unsigned boot_entry_attempts(const char *entry_id, const struct stage0_record *handoff)
+/* Consecutive unconfirmed attempts of `entry_id` (macOS counts BOOT.BIN too; Android is not counted). */
+static inline unsigned boot_entry_attempts(const char *entry_id, const struct boot_guard *guard)
 {
-    if (!entry_id || !handoff) {
+    if (!entry_id || !guard) {
         return 0U;
     }
     if (bh_str_eq(entry_id, "macos")) {
-        stage0_u32 m = handoff->attempts[STAGE0_ID_MACOS];
-        stage0_u32 b = handoff->attempts[STAGE0_ATTEMPT_BOOT_BIN];
-        return (unsigned)(m >= b ? m : b);
+        return guard->macos >= guard->boot_bin ? guard->macos : guard->boot_bin;
     }
     if (bh_str_eq(entry_id, "linux")) {
-        return (unsigned)handoff->attempts[STAGE0_ID_LINUX];
+        return guard->linux_os;
     }
     return 0U;
 }
@@ -175,16 +192,26 @@ static inline unsigned boot_entry_attempts(const char *entry_id, const struct st
  */
 static inline int boot_entry_should_pause(
     const char *entry_id,
-    const struct stage0_record *handoff,
+    const struct boot_guard *guard,
     int has_macos_prev)
 {
-    if (!entry_id || !handoff) {
+    if (!entry_id || !guard) {
         return 0;
     }
     if (bh_str_eq(entry_id, "macos") && has_macos_prev) {
-        return handoff->attempts[STAGE0_ID_MACOS] >= (2U * BOOT_GUARD_PAUSE_ATTEMPTS);
+        return guard->macos >= (2U * BOOT_GUARD_PAUSE_ATTEMPTS);
     }
-    return boot_entry_attempts(entry_id, handoff) >= BOOT_GUARD_PAUSE_ATTEMPTS;
+    return boot_entry_attempts(entry_id, guard) >= BOOT_GUARD_PAUSE_ATTEMPTS;
+}
+
+static inline unsigned boot_entry_index(const char *const *entry_ids, unsigned entry_count, const char *id)
+{
+    for (unsigned i = 0U; i < entry_count; ++i) {
+        if (bh_str_eq(entry_ids[i], id)) {
+            return i;
+        }
+    }
+    return entry_count;
 }
 
 static inline const char *boot_entry_pause_notice(const char *entry_id)
@@ -213,35 +240,40 @@ static inline const char *boot_target_id(stage0_u32 target)
 }
 
 /*
- * Map (entries, configured default and countdown, a valid handoff record, and
- * whether BOOT.PREV.BIN exists on the ESP) to the effective default, countdown
- * and notice.
+ * Whether UEFI should immediately execute ErhaiEnterFastboot() for a consumed
+ * Stage 0 handoff record. Suppressed when the SDAM2 one-shot request could not
+ * be cleared (avoiding a fastboot loop) or when the user held a volume key to
+ * enter the boot menu.
  */
-static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
+static inline int boot_handoff_wants_fastboot(const struct stage0_record *handoff)
+{
+    if (!handoff) {
+        return 0;
+    }
+    if ((handoff->flags & STAGE0_HF_REQ_CLEAR_ERR) != 0U) {
+        return 0;
+    }
+    if ((handoff->keys & STAGE0_KEY_VOL_MASK) != 0U ||
+        (handoff->flags & STAGE0_HF_FORCE_MENU) != 0U) {
+        return 0;
+    }
+    return handoff->target == STAGE0_ID_FASTBOOT;
+}
+
+static inline void boot_apply_request(
+    struct boot_menu_decision *d,
     const char *const *entry_ids,
     unsigned entry_count,
-    unsigned current_default,
-    int current_countdown_sec,
-    const struct stage0_record *handoff,
-    int has_macos_prev)
+    const struct stage0_record *handoff)
 {
-    struct boot_menu_decision d;
-    d.default_index      = (entry_count > 0U && current_default < entry_count) ? current_default : 0U;
-    d.menu_countdown_sec = current_countdown_sec;
-    d.notice             = (const char *)0;
-
-    if (!handoff) {
-        return d;
-    }
-
     int clear_err  = (handoff->flags & STAGE0_HF_REQ_CLEAR_ERR) != 0U;
     int force_menu = handoff->target == STAGE0_ID_MENU ||
                      (handoff->keys & STAGE0_KEY_VOL_MASK) != 0U ||
                      (handoff->flags & STAGE0_HF_FORCE_MENU) != 0U;
 
     if (clear_err) {
-        d.menu_countdown_sec = -1;
-        d.notice             = "One-shot request could not be cleared";
+        d->menu_countdown_sec = -1;
+        d->notice             = "One-shot request could not be cleared";
     } else {
         const char *wanted = boot_target_id(handoff->target);
         if (wanted) {
@@ -253,29 +285,59 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
                 }
             }
             if (found < entry_count) {
-                d.default_index      = found;
-                d.menu_countdown_sec = force_menu ? -1 : 0;
+                d->default_index      = found;
+                d->menu_countdown_sec = force_menu ? -1 : 0;
             } else {
-                d.menu_countdown_sec = -1;
-                d.notice             = "Requested system is not installed";
+                d->menu_countdown_sec = -1;
+                d->notice             = "Requested system is not installed";
             }
         } else if (force_menu) {
-            d.menu_countdown_sec = -1;
+            d->menu_countdown_sec = -1;
+        } else if (handoff->target == STAGE0_ID_FASTBOOT) {
+            d->menu_countdown_sec = -1;
+            d->notice             = "Fastboot request failed";
         }
     }
+}
 
-    if (entry_count > 0U) {
+/*
+ * Map (entries, configured default and countdown, the handoff record if
+ * Stage 0 left one, the guard counters, and whether BOOT.PREV.BIN exists on
+ * the ESP) to the effective default, countdown and notice.
+ */
+static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
+    const char *const *entry_ids,
+    unsigned entry_count,
+    unsigned current_default,
+    int current_countdown_sec,
+    const struct stage0_record *handoff,
+    const struct boot_guard *guard,
+    int has_macos_prev)
+{
+    struct boot_menu_decision d;
+    d.default_index      = (entry_count > 0U && current_default < entry_count) ? current_default : 0U;
+    d.menu_countdown_sec = current_countdown_sec;
+    d.notice             = (const char *)0;
+
+    if (handoff) {
+        boot_apply_request(&d, entry_ids, entry_count, handoff);
+    }
+    if (guard && entry_count > 0U) {
         const char *chosen_id = entry_ids[d.default_index];
-        if (boot_entry_should_pause(chosen_id, handoff, has_macos_prev)) {
+        if (boot_entry_should_pause(chosen_id, guard, has_macos_prev)) {
+            unsigned installer = boot_entry_index(entry_ids, entry_count, BOOT_INSTALLER_ENTRY);
             d.menu_countdown_sec = -1;
             d.notice             = boot_entry_pause_notice(chosen_id);
+            if (bh_str_eq(chosen_id, "macos") && installer < entry_count) {
+                d.default_index = installer;
+                d.notice        = "macOS failed twice in a row; Install and update selected";
+            }
         } else if (bh_str_eq(chosen_id, "macos") && has_macos_prev &&
-                   handoff->attempts[STAGE0_ATTEMPT_BOOT_BIN] >= BOOT_GUARD_PAUSE_ATTEMPTS &&
+                   guard->boot_bin >= BOOT_GUARD_PAUSE_ATTEMPTS &&
                    d.notice == (const char *)0) {
             d.notice = "BOOT.BIN failed twice; loading previous BOOT.BIN";
         }
     }
-
     return d;
 }
 
@@ -287,7 +349,7 @@ static inline struct boot_menu_decision boot_apply_handoff_policy(
     const struct stage0_record *handoff)
 {
     return boot_apply_handoff_policy_ex(
-        entry_ids, entry_count, current_default, current_countdown_sec, handoff, 0);
+        entry_ids, entry_count, current_default, current_countdown_sec, handoff, (const struct boot_guard *)0, 0);
 }
 
 /* Inputs observed by UEFI after driver injection to compute the installed-OS bitmap. */
@@ -391,21 +453,24 @@ static inline int boot_entry_is_bootable_os(
     const char *entry_id,
     unsigned index,
     stage0_u64 failed_mask,
-    const struct stage0_record *handoff,
+    const struct boot_guard *guard,
     int has_macos_prev,
     stage0_u32 installed_os)
 {
     unsigned os_id = boot_entry_os_id(entry_id);
+    if (index < 64U && (failed_mask & (1ULL << index)) != 0ULL) {
+        return 0;
+    }
+    if (bh_str_eq(entry_id, BOOT_INSTALLER_ENTRY)) {
+        return 1;
+    }
     if (os_id == STAGE0_ID_NONE) {
         return 0;
     }
     if (!stage0_os_installed(installed_os, os_id)) {
         return 0;
     }
-    if (index < 64U && (failed_mask & (1ULL << index)) != 0ULL) {
-        return 0;
-    }
-    if (boot_entry_should_pause(entry_id, handoff, has_macos_prev)) {
+    if (boot_entry_should_pause(entry_id, guard, has_macos_prev)) {
         return 0;
     }
     return 1;
@@ -424,16 +489,16 @@ struct boot_auto_target {
 /*
  * Select the automatic boot target when countdown expires or resumes after an
  * idle menu wait: prefer `default_index` if it is an installed, bootable OS
- * (not failed this boot and not paused by cross-reset guard counters),
- * otherwise the first bootable OS in menu order, or terminal recovery when
- * none remain.
+ * (not failed this boot and not paused by cross-reset guard counters) or the
+ * installer entry (not failed this boot), otherwise the first of those in menu
+ * order, or terminal recovery when none remain.
  */
 static inline struct boot_auto_target boot_select_auto_target(
     const char *const *entry_ids,
     unsigned entry_count,
     unsigned default_index,
     stage0_u64 failed_mask,
-    const struct stage0_record *handoff,
+    const struct boot_guard *guard,
     int has_macos_prev,
     stage0_u32 installed_os)
 {
@@ -446,14 +511,14 @@ static inline struct boot_auto_target boot_select_auto_target(
     }
     if (default_index < entry_count &&
         boot_entry_is_bootable_os(entry_ids[default_index], default_index, failed_mask,
-                                  handoff, has_macos_prev, installed_os)) {
+                                  guard, has_macos_prev, installed_os)) {
         out.kind        = BOOT_AUTO_ENTRY;
         out.entry_index = default_index;
         return out;
     }
     for (unsigned i = 0U; i < entry_count; ++i) {
         if (boot_entry_is_bootable_os(entry_ids[i], i, failed_mask,
-                                      handoff, has_macos_prev, installed_os)) {
+                                      guard, has_macos_prev, installed_os)) {
             out.kind        = BOOT_AUTO_ENTRY;
             out.entry_index = i;
             return out;
@@ -483,21 +548,21 @@ static inline enum boot_failure_action boot_decide_after_failure(
 }
 
 static inline int boot_record_entry_failure(
-    const struct stage0_sdam_io *sdam,
+    const struct boot_guard_io *io,
     const char *entry_id,
     int already_counted)
 {
-    if (!sdam || !entry_id || already_counted) {
+    if (!io || !entry_id || already_counted) {
         return 0;
     }
     if (bh_str_eq(entry_id, "linux")) {
-        return stage0_sdam_guard_note_linux(sdam) != 0U ? 0 : -1;
+        return boot_guard_note_linux(io) != 0U ? 0 : -1;
     }
     if (bh_str_eq(entry_id, "macos")) {
-        struct stage0_guard g;
-        (void)stage0_sdam_guard_read(sdam, &g);
+        struct boot_guard g;
+        boot_guard_read(io, &g);
         int used_prev = (boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV) ? 1 : 0;
-        return boot_darwin_record_attempt(sdam, used_prev);
+        return boot_darwin_record_attempt(io, used_prev);
     }
     return 0;
 }

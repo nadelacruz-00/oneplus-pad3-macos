@@ -122,8 +122,17 @@ enum : unsigned { kPinWlanEn = 0, kPinSwCtrl, kPinPerst, kPinClkReq, kPinWake };
 // requester 0 (the root port) is stream 0x1400, requester 0x100 (bus 1, the WCN7860) is stream 0x1401 ----
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;
 constexpr uint16_t kStreamRoot = 0x1400, kStreamEndpoint = 0x1401;
-// MSIs: msi-map <0 &its 0x1400 1>, <0x100 &its 0x1401 1> (GIC ITS 0x16040000, which XNU does not drive); the controller's own
-// "msi0".."msi7" lines are GIC SPI 141-148, "global" SPI 140 (DT interrupts). Not used by level 1.
+// MSIs: the DT maps them to the GIC's ITS (0x16040000), which XNU does not drive. The controller's own receiver takes them
+// instead (DesignWare iMSI-RX; the registers are pcie-designware.h's PCIE_MSI_*, in the DBI space): an endpoint's write to the
+// address given at +0x820 ends in it, never on the bus; the data is the vector, whose bit latches in the status (write-one-to-
+// clear) and holds the line up while it is enabled and not masked. Vectors 0-31 are the DT's "msi0" line, GIC SPI 141.
+constexpr uint32_t kDbiMsiAddrLo = 0x820, kDbiMsiAddrHi = 0x824, kDbiMsiEnable = 0x828, kDbiMsiMask = 0x82c, kDbiMsiStatus = 0x830;
+constexpr uint32_t kMsiSpi = 141;
+// The wrapper's gate in front of the eight lines: these bits of PARF_INT_ALL_MASK let them through (pcie-qcom.c
+// PARF_INT_MSI_DEV_0_7; the register is non-sticky, so it is written after each reset of the controller).
+constexpr uint32_t kParfIntMsiLines = 0xffu << 23;
+// The vectors, at ath12k's bases (wifi7/pci.c): MHI's from 0 (BHI, then its two event rings), the copy engine, the data path.
+constexpr uint32_t kMsiVectorMhi = 0, kMsiVectorCe = 3, kMsiVectorDp = 8;
 
 // ---- the WCN7860 PMU's supplies and the PHY's (DT), as RPMh VRM resources (cmd-db name) and the PMIC peripheral behind them ----
 // The PMIC is pmic-id letter - 'a' = SPMI SID (b 1, d 3, f 5, g 6, i 8; PAGANI's PPIDs agree). SMPS n is peripheral page
@@ -438,6 +447,8 @@ constexpr uint32_t kWlfwTimeoutMs = 10000;          // the service's own request
 // The firmware files level 5 reads from the same stock partition level 4 reads (never from this repository): the board file is the
 // China-region one of this unit's stock image, and the names are the stock ones (ath12k's own names in wifi.md section 2).
 constexpr const char *kBoardName = "bdwlan.elf";          // board data, an ELF: download type 1
+constexpr const char *kBoardNameSecondFoundry = "bdwlang.elf";  // the same for a chip with this identity bit
+constexpr uint32_t kChipIdSecondFoundry = 0x10;
 constexpr const char *kRegdbName = "regdb.bin";    // the regulatory database: download type 4
 constexpr const char *kM3Name = "phy_ucode20.elf";        // the PHY microcode, handed over by address
 constexpr const char *kAuxUcName = "aux_ucode20.elf";     // the auxiliary microcode, handed over by address
@@ -523,6 +534,15 @@ constexpr uint32_t kCeDstRingCtrlMaxLen = 0xffffu;
 constexpr uint32_t kRingBaseMsb = 0x04, kRingId = 0x08, kRingMisc = 0x10;
 constexpr uint32_t kSrcRingTpAddrLo = 0x1c, kSrcRingTpAddrHi = 0x20, kSrcRingConsumerInt0 = 0x30, kSrcRingConsumerInt1 = 0x34;
 constexpr uint32_t kDstRingHpAddrLo = 0x14, kDstRingHpAddrHi = 0x18, kDstRingProducerInt = 0x24;
+// A ring's own MSI, at the same place in both kinds (wifi7/hal_qcc2072.c: tcl1_ring_msi1_* 0x960-0x968 with the ring at 0x918,
+// reo1_ring_msi1_* 0x548-0x550 with it at 0x500): the address, its high byte with the enable bit, the data. It is sent once
+// `batch` entries have moved (the interrupt set-up register's 14:0, in words) or an entry has waited for the timer (31:16, in
+// microseconds for a ring the host produces into, in units of 8 for one the chip does; wifi7/hal.c srng_src/dst_hw_init).
+constexpr uint32_t kRingMsiAddrLo = 0x48, kRingMsiAddrHi = 0x4c, kRingMsiData = 0x50, kRingMsiEnable = 1u << 8;
+constexpr uint32_t kRingIntTimerShift = 16, kDstRingIntTimerUnitShift = 3;
+// ath12k's thresholds: ce.c for the copy engine, hal.h HAL_SRNG_INT_* as dp.c gives them for the data path's rings.
+constexpr uint32_t kCeStatusIrqUs = 4096;
+constexpr uint32_t kDpRxIrqEntries = 128, kDpRxIrqUs = 500, kDpTxIrqEntries = 256, kDpTxIrqUs = 1000, kDpErrIrqUs = 256;
 // base_msb: the address's high bits (7:0) and the ring's size in 32-bit words (27:8). id: the ring's identifier (15:8) and the
 // descriptor's size in words (7:0). misc: bit 6 enables the ring, bit 1 switches the loop count off (source rings).
 constexpr uint32_t kRingBaseMsbAddrHi = 0xffu, kRingBaseMsbSizeShift = 8, kRingBaseMsbSizeMask = 0xfffffu;
@@ -690,6 +710,8 @@ constexpr uint32_t kWmiRxStatusBad = kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt
 // The signal strength of a received management frame is the signal-to-noise ratio the firmware reports plus the noise floor,
 // which is what its own host uses when it has measured none of its own.
 constexpr int32_t kNoiseFloorDbm = -95;
+// Apple Platform Deployment, Wi-Fi roaming support in Apple devices, Mac trigger threshold.
+constexpr int32_t kMacRoamTriggerDbm = -75;
 // 802.11 management frames the scan delivers: the frame control's type and subtype, and where the addresses are.
 constexpr uint32_t kDot11FcTypeMask = 0x0c, kDot11FcSubtypeMask = 0xf0, kDot11FcTypeManagement = 0x00;
 constexpr uint32_t kDot11SubtypeProbeResponse = 0x50, kDot11SubtypeBeacon = 0x80;
@@ -976,6 +998,9 @@ constexpr uint32_t kAssocFrameBuffers = 4, kAssocFrameBytes = 1024;
 // the receive decapsulation (2 = 802.3: en1 is an Ethernet interface), the stream count, three power-save parameters (wake on
 // receive, wake on every transmit, no PS-Poll limit) and power save off.
 constexpr uint32_t kWmiVdevParamTxEncapType = 0x30, kWmiVdevParamRxDecapType = 0x5b;
+// Linux ath12k_bss_assoc: awake for every DTIM beacon, which the access point's group frames follow. Otherwise the firmware dozes for
+// the listen interval, loses them and delays the rest by up to kAssocListenInterval beacons.
+constexpr uint32_t kWmiVdevParamDtimPolicy = 0x47, kWmiDtimPolicyStick = 3;
 constexpr uint32_t kWmiTxRxRaw = 0, kWmiTxRxNativeWifi = 1, kWmiTxRxEthernet = 2;
 constexpr uint32_t kWmiCmdStaPowersaveParam = 0x09002, kWmiTagStaPowersaveParamCmd = 0x06d;
 constexpr uint32_t kWmiStaPsParamRxWakePolicy = 0, kWmiStaPsParamTxWakeThreshold = 1, kWmiStaPsParamPspollCount = 2;

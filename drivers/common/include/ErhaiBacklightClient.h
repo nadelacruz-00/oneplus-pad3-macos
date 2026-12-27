@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The ErhaiBacklight service's interface for other drivers, header only (no link dependency: a caller finds the service by class
-// name and calls IOService::callPlatformFunction, which every IOService has):
+// The ErhaiBacklight service's interface for other drivers, header only (no link dependency: a caller finds the service by its
+// name, Sm8750BoardServices.h, and calls IOService::callPlatformFunction, which every IOService has):
 //   "ErhaiBacklightDisplay"  param1 = on (0/1), param2 = the system power state, param3 = WindowServer's (setAPIPowerState)
 //                            power state: NativeGopDisplay's display power, from its do_power_state_change_gated (erhai-backlight>=2)
 //   "ErhaiBacklightStep"     param1 = steps (intptr_t, + brighter, - darker), param2 = the caller's name (a static C string)
@@ -23,10 +23,10 @@
 #ifndef SM8750_BACKLIGHT_CLIENT_H
 #define SM8750_BACKLIGHT_CLIENT_H
 #include <stdint.h>
+#include "Sm8750BoardServices.h"
 
 namespace erhaibacklight {
 
-constexpr const char *kServiceClass = "ErhaiBacklight";
 constexpr const char *kFunctionDisplay = "ErhaiBacklightDisplay";
 constexpr const char *kFunctionStep = "ErhaiBacklightStep";
 constexpr const char *kFunctionAmbient = "ErhaiBacklightAmbient";   // = sm8750rotate::kFunctionAmbient (AmbientBacklight.h)
@@ -91,7 +91,7 @@ inline IOService *service()
 {
   static IOService *volatile found = nullptr;
   if (IOService *s = found) return s;
-  OSDictionary *matching = IOService::serviceMatching(kServiceClass);
+  OSDictionary *matching = IOService::nameMatching(SM8750_BACKLIGHT_SERVICE);
   IOService *s = matching ? IOService::copyMatchingService(matching) : nullptr;
   OSSafeReleaseNULL(matching);
   if (s && !__sync_bool_compare_and_swap(&found, nullptr, s)) s->release();

@@ -3,11 +3,11 @@
 
 # Erhai Camera clients
 
-The AppKit window offers front/rear selection, live frame preview and PNG capture into `~/Pictures`. The CLI supports `--probe`, `--rear PNG`, `--front PNG` and `--frames N`; `--frames` saves the last of N frames. `--probe` starts each camera and receives one frame. It powers the sensors and is not a read-only register survey.
+The AppKit window offers front/rear selection, live frame preview and PNG capture into `~/Pictures`. The CLI supports `--probe`, `--rear PNG`, `--front PNG`, `--frames N` and `--lens 0-1023`; `--frames` saves the last of N frames, the rear camera focuses by itself unless `--lens` keeps its lens at a position. `--probe` starts each camera and receives one frame. It powers the sensors and is not a read-only register survey.
 
 The clients require Sm8750CameraUserClient ABI 2. Preview follows camera frame delivery without a UI timer duplicating frames; 30 fps requires that rate from the sensor and kernel capture path.
 
-The Linux build environment supplies `CC` (Clang), `LD` (a Mach-O linker), `SDK` (macOS SDK path) and `SIGNER` (rcodesign). Both compilation and linking use arm64e, with authenticated relocations supported by the existing Apple linker socket.
+The Linux build environment supplies `CC` (Clang), `LD` (native `ld64-957.1` Mach-O linker in the build container), `SDK` (macOS SDK path) and `SIGNER` (rcodesign). Both compilation and linking target arm64e.
 
 ```sh
 python3 build.py /path/to/output

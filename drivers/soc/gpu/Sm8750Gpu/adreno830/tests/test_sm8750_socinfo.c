@@ -508,8 +508,9 @@ static void speed_bin_tests(void)
               Sm8750SpeedBinRead(&io, 0x138, 0, 9, NULL) == Sm8750SocInfoArgument,
           "speed bin arguments");
     /* The generated cell geometry is the one the kernel reads. */
-    CHECK(Sm8750DtSpeedBinOffset == Sm8750SpeedBinOffset && Sm8750DtSpeedBinShift == Sm8750SpeedBinShift &&
-              Sm8750DtSpeedBinBits == Sm8750SpeedBinBits && SM8750_DT_QFPROM_PHYS == 0x221c8000ull &&
+    CHECK((unsigned)Sm8750DtSpeedBinOffset == (unsigned)Sm8750SpeedBinOffset &&
+              (unsigned)Sm8750DtSpeedBinShift == (unsigned)Sm8750SpeedBinShift &&
+              (unsigned)Sm8750DtSpeedBinBits == (unsigned)Sm8750SpeedBinBits && SM8750_DT_QFPROM_PHYS == 0x221c8000ull &&
               SM8750_DT_QFPROM_BYTES == Sm8750QfpromBytes && SM8750_DT_SMEM_PHYS == 0x81d00000ull &&
               SM8750_DT_SMEM_BYTES == Sm8750SmemBytes,
           "generated geometry");
@@ -577,20 +578,20 @@ static void level_tests(void)
     CHECK(Sm8750GpuLevelsSelect(bins, n, 0xbe, 0, 0, &t) == Sm8750SocInfoOk && t.bin == 0 && t.levels[10].bus_min == 7,
           "default be");
 
-    /* Fused (pagani-gpu-speedbin=1, ARCHITECTURE 4.1.4): the common table with the matched bin's faster levels
-     * appended, a repeated level once; the common levels, their bus votes and the initial level do not move. */
+    /* Fused (pagani-gpu-speedbin=1, ARCHITECTURE 4.1.4): a matched fuse selects that bin's complete DT table
+     * (including its bandwidth votes and initial level), with repeated adjacent (khz, vlvl) entries deduplicated. */
     CHECK(Sm8750GpuLevelsSelect(bins, n, 0xdd, 0, 1, &t) == Sm8750SocInfoOk && t.fused && t.bin == 1 && t.count == 13 &&
-              t.levels[12].khz == 1050000 && t.levels[11].khz == 967000 && t.initial == 1 &&
-              t.levels[t.initial].khz == 222000,
+              t.levels[12].khz == 1050000 && t.levels[11].khz == 967000 && t.initial == 2 &&
+              t.levels[t.initial].khz == 342000,
           "fused dd: %u levels, initial %u", t.count, t.initial);
-    for (unsigned i = 0; i < 11; i++)
-        CHECK(same_level(&t.levels[i], &Sm8750DtGpuCommonLevels[i]), "fused dd keeps common level %u", i);
+    for (unsigned i = 0; i < 13; i++)
+        CHECK(same_level(&t.levels[i], &Sm8750DtGpuBin1Levels[i]), "fused dd keeps bin 1 level %u", i);
     CHECK(same_level(&t.levels[11], &Sm8750DtGpuBin1Levels[11]) && same_level(&t.levels[12], &Sm8750DtGpuBin1Levels[12]),
-          "fused dd appends the bin's own levels");
+          "fused dd keeps the bin's faster levels");
     CHECK(Sm8750GpuLevelsSelect(bins, n, 0xbe, 0, 1, &t) == Sm8750SocInfoOk && t.fused && t.bin == 0 && t.count == 11 &&
-              t.levels[10].bus_min == 7 && t.levels[10].bus == 10 && t.levels[10].bus_max == 10 &&
+              t.levels[10].bus_min == 11 && t.levels[10].bus == 11 && t.levels[10].bus_max == 11 &&
               t.levels[t.initial].khz == 222000,
-          "fused be: nothing above 900 MHz to append, 900 MHz keeps the common votes");
+          "fused be: bin 0 keeps its own 900 MHz bandwidth votes");
     CHECK(Sm8750GpuLevelsSelect(bins, n, 0x77, 0x3, 1, &t) == Sm8750SocInfoOk && t.bin == 5 && t.count == 15 &&
               t.levels[14].khz == 1200000 && t.levels[14].vlvl == 0x1c4 && t.levels[t.initial].khz == 222000 &&
               t.levels[11].bus_min == 10 && t.levels[11].bus_max == 11,
@@ -625,7 +626,7 @@ static void level_tests(void)
           "initial after a repeated level: %u", t.initial);
     CHECK(Sm8750GpuLevelsCommon(both, 2, &t) == Sm8750SocInfoOk && t.count == 3 && t.levels[t.initial].khz == 200000,
           "common initial after a repeated level");
-    /* Only levels faster than the common top are appended: a same-frequency variant of it is no new level. */
+    /* A matched bin keeps distinct (khz, vlvl) entries from its own table and uses its own initial level. */
     const Sm8750GpuLevel short_levels[2] = {{100000, 0x30, 1, 1, 1, 0, 0}, {200000, 0x40, 2, 2, 2, 0, 0}};
     const Sm8750GpuLevel long_levels[4] = {{100000, 0x30, 1, 1, 1, 0, 0}, {200000, 0x40, 2, 2, 2, 0, 0},
                                            {200000, 0x48, 2, 2, 2, 0, 0}, {300000, 0x50, 3, 3, 3, 0, 0}};
@@ -633,9 +634,10 @@ static void level_tests(void)
         {Sm8750GpuBinHasSpeed, 0x10, {0, 0, 0, 0}, 0, 0, 2, 0, short_levels},
         {Sm8750GpuBinHasSpeed, 0x20, {0, 0, 0, 0}, 0, 0, 4, 0, long_levels},
     };
-    CHECK(Sm8750GpuLevelsSelect(uneven, 2, 0x20, 0, 1, &t) == Sm8750SocInfoOk && t.bin == 1 && t.fused && t.count == 3 &&
-              t.levels[1].vlvl == 0x40 && t.levels[2].khz == 300000 && t.levels[t.initial].khz == 200000,
-          "append only faster levels: %u", t.count);
+    CHECK(Sm8750GpuLevelsSelect(uneven, 2, 0x20, 0, 1, &t) == Sm8750SocInfoOk && t.bin == 1 && t.fused && t.count == 4 &&
+              t.levels[1].vlvl == 0x40 && t.levels[2].vlvl == 0x48 && t.levels[3].khz == 300000 && t.initial == 3 &&
+              t.levels[t.initial].khz == 300000,
+          "fused uneven keeps full bin table: %u", t.count);
 
     /* Bad tables are refused. */
     Sm8750GpuLevel lv[3] = {{100000, 0x30, 1, 1, 1, 0, 0}, {200000, 0x40, 1, 1, 1, 0, 0}, {150000, 0x50, 1, 1, 1, 0, 0}};

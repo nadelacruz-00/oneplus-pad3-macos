@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""The running installation environment as the files the boot menu starts it from: Image, initramfs.img, erhai.dtb and cmdline.
+They are known by what the environment records of itself: the initramfs by erhai.initrd_sha256 on the kernel command line, the
+kernel and DTB by /etc/erhai-installer.json inside that initramfs.
+
+  erhai-self-image DIR               exit 0 when DIR holds them, 1 when it does not
+  erhai-self-image DIR --from IMAGE  check IMAGE, this release's installer.img, segment by segment and write them to DIR
+  erhai-self-image DIR --from IMAGE --any  unpack another release's installer.img, check its segments and write them to DIR"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+PAGE = 4096
+
+
+def segments(image):
+    """kernel, ramdisk, dtb and cmdline of an Android v2 boot image (tools/boot-hook.py write_v2_boot)."""
+    if image[:8] != b'ANDROID!' or struct.unpack_from('<I', image, 40)[0] != 2:
+        sys.exit('installer.img is not an Android v2 boot image')
+    ksize, rsize = struct.unpack_from('<I', image, 8)[0], struct.unpack_from('<I', image, 16)[0]
+    dsize = struct.unpack_from('<I', image, 1648)[0]
+    up = lambda n: -(-n // PAGE) * PAGE
+    kernel = image[PAGE:PAGE + ksize]
+    roff = PAGE + up(ksize)
+    ramdisk = image[roff:roff + rsize]
+    doff = roff + up(rsize)
+    return kernel, ramdisk, image[doff:doff + dsize], image[64:576].split(b'\0', 1)[0]
+
+
+def held(directory, wanted, words):
+    """Whether DIRECTORY's files are the running environment's; its command line is this kernel's, but for what ABL added."""
+    try:
+        line = (directory / 'cmdline').read_text().split()
+        return all(hashlib.sha256((directory / name).read_bytes()).hexdigest() == want for name, want in wanted.items()) and \
+            'erhai.initrd_sha256=' + wanted['initramfs.img'] in line and set(line) <= set(words)
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('directory', type=Path)
+    p.add_argument('--from', dest='image', type=Path)
+    p.add_argument('--any', action='store_true', help='Unpack another release image without matching the running one')
+    args = p.parse_args()
+    if args.any:
+        if not args.image:
+            sys.exit('--any requires --from IMAGE')
+        kernel_gz, ramdisk, dtb, cmdline = segments(args.image.read_bytes())
+        try:
+            kernel = zlib.decompress(kernel_gz, wbits=31)
+        except zlib.error:
+            sys.exit('downloaded installer.img: Image is not valid gzip')
+        files = {'Image': kernel, 'initramfs.img': ramdisk, 'erhai.dtb': dtb}
+        for name, data in files.items():
+            if not data:
+                sys.exit(f'downloaded installer.img: {name} is empty')
+        initrd_sha = dict(w.split('=', 1) for w in cmdline.decode('ascii', 'replace').split() if '=' in w).get('erhai.initrd_sha256')
+        if initrd_sha != hashlib.sha256(ramdisk).hexdigest():
+            sys.exit('downloaded installer.img: cmdline erhai.initrd_sha256 does not match initramfs.img')
+        args.directory.mkdir(parents=True, exist_ok=True)
+        for name, data in {**files, 'cmdline': cmdline + b'\n'}.items():
+            (args.directory / name).write_bytes(data)
+        return
+    meta = json.loads(Path('/etc/erhai-installer.json').read_text())
+    words = Path('/proc/cmdline').read_text().split()
+    initrd_sha = dict(w.split('=', 1) for w in words if '=' in w).get('erhai.initrd_sha256')
+    if not initrd_sha:
+        sys.exit('erhai.initrd_sha256 is not on the kernel command line')
+    wanted = {'Image': meta['kernel_sha256'], 'initramfs.img': initrd_sha, 'erhai.dtb': meta['dtb_sha256']}
+    if not args.image:
+        sys.exit(0 if held(args.directory, wanted, words) else 1)
+    kernel_gz, ramdisk, dtb, cmdline = segments(args.image.read_bytes())
+    try:
+        kernel = zlib.decompress(kernel_gz, wbits=31)
+    except zlib.error:
+        kernel = b''
+    files = {'Image': kernel, 'initramfs.img': ramdisk, 'erhai.dtb': dtb}
+    for name, data in files.items():
+        if hashlib.sha256(data).hexdigest() != wanted[name]:
+            sys.exit(f'downloaded installer.img: {name} differs from the running environment')
+    args.directory.mkdir(parents=True, exist_ok=True)
+    for name, data in {**files, 'cmdline': cmdline + b'\n'}.items():
+        (args.directory / name).write_bytes(data)
+
+
+if __name__ == '__main__':
+    main()

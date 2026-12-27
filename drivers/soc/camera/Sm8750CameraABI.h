@@ -20,6 +20,7 @@ enum {
   kSm8750CameraLiveInfo,
   kSm8750CameraLiveWait,
   kSm8750CameraLiveRelease,
+  kSm8750CameraLiveLens,
 };
 enum { kSm8750CameraMemoryRing = 1 };
 enum { kSm8750CameraStarting = 1, kSm8750CameraStreaming, kSm8750CameraStopped, kSm8750CameraFailed };
@@ -38,6 +39,20 @@ typedef struct {
   uint32_t exposure, gain, gainUnit, bytes;
   uint64_t sequence, sofTicks, drops;
 } Sm8750CameraLiveFrame;
+
+// The rear lens: 0 at rest, 1023 the highest current. LiveLens asks for a position and returns at once with the last move made;
+// movedTicks is the host time of that move's start. Off: the stream is still starting.
+enum { kSm8750CameraLensKeep = 0xffffffffu };   // as a position: only report
+enum { kSm8750CameraLensOff, kSm8750CameraLensOn, kSm8750CameraLensFailed };
+typedef struct {
+  uint32_t version, position;
+} Sm8750CameraLiveLensArgs;
+
+typedef struct {
+  uint32_t version, state, position, moves;
+  uint64_t movedTicks;
+  uint8_t stored[6], reserved[2];   // the module's factory positions, as its EEPROM has them
+} Sm8750CameraLiveLensState;
 
 typedef struct {
   uint32_t version, sensor, state, failedStep, guardFault, smmuFault, cleanOff, aeSamples;

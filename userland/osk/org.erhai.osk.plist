@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-<!-- Event-driven LaunchAgent that shows the macOS Accessibility Keyboard when
-     neither the magnetic cover nor an external physical keyboard is attached. -->
+<!-- Event-driven LaunchAgent that decides which on-screen keyboard there is. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>org.erhai.osk</string>

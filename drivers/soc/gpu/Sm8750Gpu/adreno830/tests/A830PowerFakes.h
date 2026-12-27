@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Host doubles shared by test_a830powerstate, test_a830recovery and test_a830dcvs: a register model of the GPU, GMU,
+/* Host doubles shared by test_a830powerstate and the DCVS tests: a register model of the GPU, GMU,
  * RSCC and CX_MISC windows (with the acknowledgements and idle states the power code polls), a virtual clock behind
  * A830PowerEnv (sleeps advance it, the mutex checks it is never taken twice), operation tables that log every call and
  * can fail any of them, and recorders for the status block calls (Adreno830Status.cpp is not linked). Include it from
@@ -28,7 +28,7 @@ static unsigned gChecks;
 Adreno830Status adreno830_status;
 struct StatusLog {
     unsigned running=0,published=0;
-    std::vector<std::vector<uint32_t>> lost,recovering,slumber,dcvs,memory;
+    std::vector<std::vector<uint32_t>> lost,recovering,slumber,dcvs;
     std::vector<uint16_t> residency;
     std::vector<int32_t> temperature;
     std::vector<std::vector<int32_t>> thermal;   /* adreno830_status_thermal: target, trend, flags */
@@ -58,10 +58,6 @@ void adreno830_status_dcvs(uint32_t mhz,uint32_t busy_permille,uint32_t gmu_leve
     gStatus.residency.assign(residency_permille,residency_permille+count);
     adreno830_status.mhz=mhz;adreno830_status.busy_permille=busy_permille;
     adreno830_status.gmu_level=gmu_level;adreno830_status.bus_level=bus_level;
-}
-void adreno830_status_memory(uint32_t pool_mib,uint32_t used_mib,uint32_t imports,uint32_t coherent)
-{
-    gStatus.memory.push_back({pool_mib,used_mib,imports,coherent});
 }
 void adreno830_status_temperature(int32_t deci) {gStatus.temperature.push_back(deci);}
 void adreno830_status_thermal(int32_t target_deci,uint32_t trend,uint32_t flags)
@@ -163,13 +159,11 @@ struct FakeOps {
     uint32_t warnings=0;                          /* cxPowerOff */
     uint16_t failStep=0;                          /* *step reported by a failing gmuStart/cpStart/secureResume */
     A830GmuStartArgs lastArgs{};
-    uint32_t fence=0,jobs=0;
-    std::vector<uint8_t> gates,gateCauses;   /* recovery gate: each gate and the fault cause it came with */
+    uint32_t jobs=0;
+    std::vector<uint8_t> gates;
+    bool blamed=false;                            /* the last plan was told that a job can be at fault */
     std::vector<std::pair<uint8_t,uint32_t>> votes;   /* perfVote level, bw */
-    std::vector<uint32_t> hostDdr;
-    unsigned polls=0,memoryRows=0,queueRows=0;
-    std::vector<bool> queueAwake;               /* queueRow: was the GPU active (A830PowerActive) at each call */
-    std::vector<std::pair<size_t,size_t>> queueOrder;   /* queueRow: memory and DCVS rows already stored at each call */
+    unsigned polls=0,seconds=0;
     int oobDepth=0;
     std::function<void(const std::string &)> during;  /* runs inside every op call */
     void reset() {*this=FakeOps();}
@@ -222,9 +216,8 @@ static IOReturn opHfi(void *,uint8_t id,const uint32_t *payload,uint8_t dwords)
     for(unsigned i=0;i<dwords;++i) {char word[16];std::snprintf(word,sizeof word,":%08x",payload[i]);name+=word;}
     return gOps.hit(name);
 }
-static IOReturn opCpStart(void *,uint32_t fence,uint16_t *step)
+static IOReturn opCpStart(void *,uint16_t *step)
 {
-    gOps.fence=fence;
     const IOReturn r=gOps.hit("cpStart");
     if(r)*step=gOps.failStep;
     return r;
@@ -246,12 +239,7 @@ static const A830PowerOps gPowerOps={nullptr,opPowerOn,opPowerOff,opSmmu,opTimer
     opOobClear,opHfi,opCpStart,opSecure,opIrq,opLastSubmitted,opRetired};
 
 /* recovery */
-static uint32_t opFailInflight(void *) {gOps.hit("failInflight");return gOps.jobs;}
-static void opGate(void *,uint8_t gate,uint8_t cause)
-{
-    gOps.gates.push_back(gate);gOps.gateCauses.push_back(cause);gOps.hit("gate:"+std::to_string(gate));
-}
-static void opFenceSignal(void *) {gOps.hit("fenceSignal");}
+static void opGate(void *,uint8_t gate) {gOps.gates.push_back(gate);gOps.hit("gate:"+std::to_string(gate));}
 static void opIrqRestore(void *) {gOps.hit("irqRestore");}
 static std::map<uint32_t,uint32_t> gPipeRegs;   /* BR pipe registers */
 static IOReturn opReadPipe(void *,uint8_t pipe,uint32_t reg,uint32_t *value)
@@ -262,11 +250,13 @@ static IOReturn opReadPipe(void *,uint8_t pipe,uint32_t reg,uint32_t *value)
     return kIOReturnSuccess;
 }
 static void opSnapshot(void *,A830HangSnapshot *s) {gOps.hit("snapshot");s->smmuFsr[0]=0x2;s->smmuFar[0]=0x20001000;}
-/* The replay: nothing in flight is kept, the CP restarts at the last submitted fence. */
-static uint32_t opPlan(void *,uint8_t,uint32_t *restart) {gOps.hit("plan");*restart=gOps.lastSubmitted;return 0;}
-static IOReturn opReplay(void *,uint32_t *replayed) {*replayed=0;return gOps.hit("replay");}
-static const A830RecoveryOps gRecoveryOps={nullptr,opFailInflight,opGate,opFenceSignal,opIrqRestore,opReadPipe,opSnapshot,
-                                           opPlan,opReplay};
+static uint32_t opPlan(void *,bool blame,uint32_t *replayed)
+{
+    gOps.hit("plan");
+    gOps.blamed=blame;*replayed=gOps.jobs;
+    return blame?1:0;
+}
+static const A830RecoveryOps gRecoveryOps={nullptr,opGate,opIrqRestore,opReadPipe,opSnapshot,opPlan};
 
 /* DCVS */
 static IOReturn opVote(void *,uint8_t level,uint32_t bw)
@@ -275,26 +265,9 @@ static IOReturn opVote(void *,uint8_t level,uint32_t bw)
     if(!r)gOps.votes.push_back({level,bw});
     return r;
 }
-static IOReturn opHostDdr(void *,uint32_t kbps) {gOps.hostDdr.push_back(kbps);return gOps.hit("hostDdr");}
 static void opPoll(void *) {++gOps.polls;}
-static void opMemory(void *,uint32_t *pool,uint32_t *used,uint32_t *imports,uint32_t *coherent)
-{
-    ++gOps.memoryRows;*pool=512;*used=96;*imports=7;*coherent=1;
-}
-/* The ring's queue period (A830Fence::takeQueue + adreno830_status_queue in the orchestrator): counted, with the phase the
- * power state machine was in (the op runs asleep too). */
-static A830PowerState *gQueuePower;
-static void opQueue(void *)
-{
-    ++gOps.queueRows;
-    gOps.queueAwake.push_back(gQueuePower && gQueuePower->phase()==A830PowerActive);
-    gOps.queueOrder.emplace_back(gStatus.memory.size(),gStatus.dcvs.size());
-}
-#ifdef ADRENO830_MACOS
-static const A830DcvsOps gDcvsOps={nullptr,opVote,opHostDdr,opPoll,opMemory,opQueue,nullptr};   /* UniXNU-piano: no idleTick */
-#else
-static const A830DcvsOps gDcvsOps={nullptr,opVote,opHostDdr,opPoll,opMemory,opQueue};
-#endif
+static void opSecond(void *) {++gOps.seconds;}
+static const A830DcvsOps gDcvsOps={nullptr,opVote,opPoll,opSecond};
 
 static void resetAll()
 {

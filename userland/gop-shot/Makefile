@@ -4,6 +4,6 @@ OUT ?= build
 CC ?= clang
 CFLAGS += -std=c11 -Wall -Wextra -Werror
 all: $(OUT)/gop-shot
-$(OUT)/gop-shot: gop-shot.c Pixels.h GopShot.h
+$(OUT)/gop-shot: gop-shot.c Decompress.m Pixels.h GopShot.h
 	mkdir -p "$(OUT)"
-	$(CC) $(CFLAGS) -D_DARWIN_C_SOURCE -O2 -arch arm64 -mmacosx-version-min=13.0 -framework CoreFoundation -framework CoreGraphics -framework ImageIO gop-shot.c -o "$@"
+	$(CC) $(CFLAGS) -D_DARWIN_C_SOURCE -O2 -arch arm64 -mmacosx-version-min=13.0 -framework CoreFoundation -framework CoreGraphics -framework ImageIO -framework Foundation -framework Metal -fobjc-arc gop-shot.c Decompress.m -o "$@"

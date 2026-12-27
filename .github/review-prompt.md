@@ -52,6 +52,11 @@ Then, briefly:
 - Evidence: does it match how the problem arises (unit test and review for a code defect; reproducer and counts
   for an intermittent one; before, after and Ubuntu numbers for performance), and was it produced in the
   project's build environment?
+- Regression: which existing behaviour the change could alter, whether the affected scenario and the basic
+  functions were tested on a device before and after the change, and, for performance or power, whether the
+  related metrics were reported and did not get worse.
+- Same cause: the other places with the same root cause and whether the change fixes or lists them; whether it
+  removes the workarounds its fix makes unnecessary, or instead stacks on an earlier fix.
 - Hard rules: linear history, each commit builds and makes one logical change, no patch-on-patch, no dead code,
   no relaxed checks, and the sources, data and storage rules.
 - If this is a revision: every mechanism added since the previous version, and whether it is justified.
@@ -102,6 +107,9 @@ T6. 说法：描述和提交说明里的每一项说法，包括修好了什么�
   才释放；每个调用者范围有变化的接口，调用者如何鉴权（UID 或 entitlement，不按进程名），是否有设计 issue 覆盖。
 - 证据：是否与问题来路相称（代码缺陷用单元测试加审查；偶发问题用复现手段和计数；性能给改前、改后和 Ubuntu 三个数），
   是否在项目的构建环境中得到。
+- 回归：改动可能改变哪些已有行为；改动涉及的场景和基本功能是否在真机上修改前后各测过；性能或功耗改动是否报告了
+  相关指标且没有变差。
+- 同一根因：同一根因的其他位置是否一并修掉或列出；是否删掉了根因修复后不再需要的规避，还是叠在先前的修复之上。
 - 硬性规则：线性历史，每个提交能构建且只做一件事，无修补式历史，无死代码，未放宽检查，符合来源、数据与存储规则。
 - 若是修订：相对上一版新增的每项机制，及其是否站得住。
 - 以对应 Linux 子系统维护者或原版 macOS 组件负责方的口吻，写出头三条意见。

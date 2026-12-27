@@ -141,7 +141,6 @@ constexpr uint32_t kDsiCheckWords[] = {
   0x1b8, 0x1bc, 0x1c0, 0x1cc, 0x1d0, 0x1d4, 0x1e4, 0x1e8, 0x1ec, 0x1f0, 0x1f8, 0x1fc, 0x200, 0x2a4, 0x2a8, 0x2ac, 0x2b0, 0x2b4,
   0x2bc, 0x2c0, 0x2c8, 0x2d0, 0x2d4, 0x2d8, 0x310, 0x330};
 constexpr unsigned kDsiCheckCount = sizeof kDsiCheckWords / sizeof kDsiCheckWords[0];
-constexpr uint32_t kDsiTimingFlush = 0x1e4;
 static_assert(slices::kDsiTpgCtrl == 0x15c && slices::kDsiShadow[2] == 0x1ec && slices::kDsiShadow[0] == kDsiTimingFlush,
               "the TPG and timing words");
 constexpr bool rebuiltAsRead(uint32_t off) { return off != slices::kDsiTpgCtrl && off != slices::kDsiShadow[2] && off != kDsiTimingFlush; }
@@ -185,7 +184,7 @@ constexpr uint32_t kPpBase = 0x69000, kPpStride = 0x1000, kPpDither = 0xe0;   //
 constexpr uint32_t kIntfWords[] = {kIntfConfig, kIntfHsyncCtl, kIntfVsyncPeriod, kIntfVsyncWidth, kIntfDispVStart, kIntfDispVEnd,
                                    kIntfActVStart, kIntfActVEnd, kIntfDispHctl, kIntfActHctl, kIntfBorder, kIntfUnderflowColor,
                                    kIntfHsyncSkew, kIntfPolarity, kIntfConfig2, kIntfDataHctl, 0x068, kIntfPanelFormat, kIntfCountEn,
-                                   kIntfProgFetch, kIntfMux, kIntfIntrEn};
+                                   kIntfProgFetch, kIntfProgDrStart, kIntfMux, kIntfAvrMode, kIntfAvrVtotal, kIntfIntrEn};
 constexpr uint32_t kLmWords[] = {kLmOpMode, kLmOutSize, kLmBgSrcSel}, kLmStageWords[] = {kLmBlendOp, kLmFgSrcSel, kLmConstAlpha};
 constexpr uint32_t kDscCtlWords[] = {0x00, 0x04, 0x10, 0x14};   // DSC_CTL, DSC_CFG, DSC_4HS_MERGE_EN / _CFG
 constexpr uint32_t kCtlWords[] = {kCtlTop, kCtlMerge3dActive, kCtlDscActive, kCtlWbActive, kCtlCwbActive, kCtlIntfActive,

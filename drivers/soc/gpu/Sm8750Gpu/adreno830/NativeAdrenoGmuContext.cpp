@@ -11,56 +11,32 @@ unsigned NativeAdrenoSmmuOutputBits(uint32_t idr2)
     if(code>5)return 0;
     return bits[code]>40?40u:bits[code];
 }
-IOReturn NativeAdrenoGmuContext::bringUp(const NativeAdrenoGmuContextConfig &config,void (*progress)(uint32_t),
-    NativeAdrenoGmuContextReport *report)
+IOReturn NativeAdrenoGmuContext::bringUp(const NativeAdrenoGmuContextConfig &config,NativeAdrenoGmuContextReport *report)
 {
-    if(!report)return kIOReturnBadArgument;
     *report={};
     if(used_)return kIOReturnBusy;
     const NativeAdrenoSmmuProgrammer *programmer=config.programmer;
-    if(!programmer || config.bank>63 || !config.asid || config.asid>0xffff || config.slot>127 || config.sid>0x7fff ||
-        config.output_bits>48)return kIOReturnBadArgument;
+    if(!programmer || config.slot>127 || config.sid>0x7fff || !config.map)return kIOReturnBadArgument;
     used_=true;
+    const unsigned bits=report->output_bits=NativeAdrenoSmmuOutputBits(programmer->id2);
+    if(!bits)return report->status=kIOReturnUnsupported;
+    /* The PREALLOC ranges (0x4000.., 0x100000.., 0x200000.., 0x300000..) and the persistent, log and HFI areas at 0x60000000
+     * (ARCHITECTURE 4.7.2) all lie below 2 GiB. */
+    uint64_t root=0;
     IOReturn status=kIOReturnSuccess;
-    auto step=[&](Step s) {report->step=s;if(progress)progress(s);};
-    step(Allocate);
-    unsigned bits=config.output_bits?config.output_bits:NativeAdrenoSmmuOutputBits(programmer->id2);
-    if(bits>40)bits=40;
-    output_bits_=bits;report->output_bits=bits;report->table_pages=TablePages;
-    if(!bits)status=kIOReturnUnsupported;
-    /* Lower region 0..2 GiB: the PREALLOC ranges (0x4000.., 0x100000.., 0x200000.., 0x300000..), the persistent, log and HFI
-     * areas at 0x60000000 (ARCHITECTURE 4.7.2) all lie in it. */
-    if(!status)status=tables_.allocate(TablePages*0x1000,bits,true,TablePages*0x1000);
-    if(!status) {
-        step(Prepare);
-        status=smmu_.prepare(&tables_,0,0,GmuContextApertureBytes,GmuContextApertureBytes/4096,config.bank,config.asid,4000,bits);
-    }
-    if(!status) {
-        step(Program);
+    const auto run=[&](Step step,auto action) {if(!status) {report->step=step;status=action();}};
+    run(Allocate,[&] {return space_.prepare({32,bits,GmuContextApertureBytes,0,0},&root);});
+    run(Prepare,[&] {return smmu_.prepare(root,config.bank,config.asid,bits,32);});
+    run(Program,[&] {
         const ArmSmmu4KStream route{config.slot,config.sid};
-        status=smmu_.program(programmer,&route,1);
+        const IOReturn programmed=smmu_.program(programmer,&route,1);
         report->program=*smmu_.programReport();
-    }
-    if(!status) {
-        step(Attach);
-        status=smmu_.attach();
-        if(!status)report->streams=uint32_t(smmu_.streamCount());
-    }
-    if(!status) {
-        step(VmAttach);
-        NativeAdrenoVmRegion lower={&tables_,smmu_.arenaHandle(),smmu_.stateHandle()};
-        /* The GMU memory is a few objects; scattered pages are one span each (0x76000 bytes of CACHE is 118 pages). */
-        status=vm_.attach(smmu_.binding(),&lower,nullptr,4096,262144);
-    }
-    if(!status) {
-        step(Map);
-        if(config.map)status=config.map(config.map_cookie,&vm_);
-        report->spans=uint32_t(vm_.spanCount());
-    }
-    if(!status) {
-        step(Ready);
-        ready_=true;
-    }
-    report->status=status;
-    return status;
+        return programmed;
+    });
+    run(Attach,[&] {return smmu_.attach();});
+    run(VmAttach,[&] {return space_.attach(smmu_.binding());});
+    run(Map,[&] {return config.map(&space_);});
+    if(!status)report->step=Ready;
+    report->streams=uint32_t(smmu_.streamCount());
+    return report->status=status;
 }

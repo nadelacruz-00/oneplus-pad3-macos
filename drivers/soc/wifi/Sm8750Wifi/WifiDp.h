@@ -206,35 +206,6 @@ inline bool plan(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, uint
   return true;
 }
 
-// One ring's registers: the copy engine's sequence (WifiCe.h programRing), with the idle link ring's two differences — no ring
-// identifier check (misc bit 0) and no tail pointer address (the WBM keeps its own).
-inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool idleLink = false)
-{
-  const uint32_t sizeWords = r.entries * r.words;
-  r.ours = r.taken = 0;
-  if (r.theirs) *r.theirs = 0;
-  write(dp, io, r.r0, uint32_t(r.bus & kRingAddrLowMask));
-  write(dp, io, r.r0 + kRingBaseMsb,
-        uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
-  write(dp, io, r.r0 + kRingId, (r.words & kRingIdEntrySizeMask) | (hostProduces ? 0u : (r.ringId & 0xffu) << kRingIdRingIdShift));
-  if (hostProduces) {
-    write(dp, io, r.r0 + kSrcRingConsumerInt0, 0);
-    write(dp, io, r.r0 + kSrcRingConsumerInt1, 0);
-    if (!idleLink) {
-      write(dp, io, r.r0 + kSrcRingTpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
-      write(dp, io, r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
-    }
-  } else {
-    write(dp, io, r.r0 + kDstRingProducerInt, 0);
-    write(dp, io, r.r0 + kDstRingHpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
-    write(dp, io, r.r0 + kDstRingHpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
-  }
-  write(dp, io, r.r2, 0);
-  write(dp, io, r.r2 + 4, 0);
-  write(dp, io, r.r0 + kRingMisc,
-        kRingMiscEnable | (hostProduces ? kRingMiscLoopCountDisable : 0u) | (idleLink ? kRingMiscNoRingId : 0u));
-}
-
 inline uint32_t slotOf(const CeRing &r, uint32_t pointer)
 {
   const uint32_t size = r.entries * r.words;
@@ -426,7 +397,7 @@ inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
   auto ring = [](const CeRing &r, bool hostProduces) {
     DpBlockRange g;
     g.first = r.r0;
-    g.last = r.r0 + (hostProduces ? kSrcRingConsumerInt1 : kDstRingProducerInt);
+    g.last = r.r0 + (hostProduces ? kSrcRingConsumerInt1 : kRingMsiData);
     g.r2 = r.r2;
     return g;
   };
@@ -446,11 +417,17 @@ inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
 // The rings' registers, the idle link ring filled with every link descriptor, and the reorder unit's set-up, block by block.
 // `trace(ctx, block)` runs before each block's first access (the owner logs it and lets the console take the line); blocks
 // above `lastBlock` are left out, and then the data path is not "programmed" (nothing polls a half-made set of rings).
+// The rings the chip produces into send their MSI to `msiAddress`; the others send none, as ath12k has them (dp.c
+// ath12k_dp_srng_calculate_msi_group).
 template <class Trace>
-inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace trace)
+inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint32_t lastBlock, Trace trace)
 {
   using namespace dpdetail;
+  using cedetail::programRing;
   if (!dp.planned) return;
+  const RingIrq received = {msiAddress, kMsiVectorDp, kDpRxIrqEntries, kDpRxIrqUs},
+                completed = {msiAddress, kMsiVectorDp, kDpTxIrqEntries, kDpTxIrqUs},
+                refused = {msiAddress, kMsiVectorDp, 1, kDpErrIrqUs};
   dp.rxInContinuation = false;
   dp.rxAmsduActive = false;
   dp.rxAmsduMpdu = DpMpduMeta{};
@@ -462,13 +439,13 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
       dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
       dp.probeIdleMisc = io.read(io.ctx, kDpIdleLinkR0 + kRingMisc);
       break;
-    case kDpBlockTcl: program(dp, io, dp.tcl, true); break;
-    case kDpBlockTxComp: program(dp, io, dp.txComp, false); break;
-    case kDpBlockReo: program(dp, io, dp.reo, false); break;
-    case kDpBlockReoExc: program(dp, io, dp.reoExc, false); break;
-    case kDpBlockRel: program(dp, io, dp.rel3, false); break;
+    case kDpBlockTcl: programRing(dp.writes, io, dp.tcl, true, {}); break;
+    case kDpBlockTxComp: programRing(dp.writes, io, dp.txComp, false, completed); break;
+    case kDpBlockReo: programRing(dp.writes, io, dp.reo, false, received); break;
+    case kDpBlockReoExc: programRing(dp.writes, io, dp.reoExc, false, refused); break;
+    case kDpBlockRel: programRing(dp.writes, io, dp.rel3, false, refused); break;
     case kDpBlockIdle: {
-      program(dp, io, dp.idle, true, true);
+      programRing(dp.writes, io, dp.idle, true, {}, true);
       // each link descriptor one entry of the idle ring (its address, manager "WBM idle descriptor list", cookie = its index)
       for (uint32_t i = 0; i < dp.linkDescs; ++i) {
         uint8_t *e = dp.idle.va + i * dp.idle.words * 4;
@@ -479,7 +456,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
       dp.idle.ours = dp.linkDescs;
       dmaWmb();
       write(dp, io, dp.idle.r2, dp.idle.ours * dp.idle.words);
-      program(dp, io, dp.linkReturn, true);
+      programRing(dp.writes, io, dp.linkReturn, true, {});
       break;
     }
     case kDpBlockReoSetup: {
@@ -505,9 +482,9 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
   dp.programmed = true;
 }
 
-inline void dpProgram(Dp &dp, const ChipIo &io)
+inline void dpProgram(Dp &dp, const ChipIo &io, uint64_t msiAddress)
 {
-  dpProgramBlocks(dp, io, kDpBlocks - 1, [](uint32_t) {});
+  dpProgramBlocks(dp, io, msiAddress, kDpBlocks - 1, [](uint32_t) {});
 }
 
 // True when the hardware would rewrite the entries' cookies (something else set conversion up): the log says so.
@@ -951,6 +928,13 @@ inline bool dpTrafficPending(const Dp &dp)
   if (!dp.programmed) return false;
   return dpdetail::pending(dp.reo) || dpdetail::pending(dp.txComp) || dpdetail::reoExcPending(dp) ||
          dpdetail::errDstPending(dp) || dpdetail::pending(dp.rel3) || (dp.rx && dp.rx->returnCount && httRefillFree(*dp.rx));
+}
+
+// With nothing pending: whether entries wait for room the chip makes without an interrupt (in the link return ring or in the
+// refill ring).
+inline bool dpWaitsForRoom(const Dp &dp)
+{
+  return dp.programmed && (dpdetail::pending(dp.reoExc) || (dp.rx && dp.rx->returnCount));
 }
 
 // AWDL's receive on or off (WifiAwdlBridge.h, from the MD/MO selection's first send until it is taken back): while on, the

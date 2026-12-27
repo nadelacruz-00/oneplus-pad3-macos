@@ -3,18 +3,21 @@
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = 'onepluspad-2pro-macos'
+BOARD = runpy.run_path(str(ROOT / 'tools/board.py'))['CONFIG']
+NAME = BOARD['project']['name']
+PRODUCT = BOARD['adt']['product']['string']['product-name']
 # The UniXNU/DarwinBoot revision of boot/darwin/DarwinBoot (see NOTICE); it names the loader in the firmware identity.
 DARWINBOOT = '8544957e04bdc43e2aac9243764ac16979f15c42'
 URL = 'https://github.com/yzddmr6/' + NAME
 # README of the installed identity directory, in both documentation languages.
 README = {
-    'README': f"""一加平板 2 Pro 原生 macOS
+    'README': f"""{BOARD['project']['product_zh']} 原生 macOS
 项目：{URL} ，作者：yzddmr6。
 
 本目录的 VERSION 记录项目版本、提交号和 UTC 构建日期；NOTICE、LICENSE、LICENSES 和 components 是项目与各组件的声明和许可。
@@ -23,7 +26,7 @@ README = {
 
 升级：从项目地址取得新版本，按其中 docs/INSTALL.md 的“升级”一节运行 tools/install update。
 """,
-    'README.en': f"""Native macOS on the OnePlus Pad 2 Pro
+    'README.en': f"""Native macOS on the {PRODUCT}
 Project: {URL} ; author: yzddmr6.
 
 Here, VERSION records the project version, commit and UTC build date. NOTICE, LICENSE, LICENSES and components hold the notices and licenses of the project and its components.

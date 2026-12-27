@@ -6,7 +6,8 @@
 // Development-only keyframe touch injection (gated by boot argument erhai-touch-inject=1, never enabled in
 // production builds). Segments are whitespace-separated "MS:x,y[,area];x,y ..." in landscape panel pixels
 // (0..panelW-1, 0..panelH-1). Area >= 48 flags a palm. Consecutive segments with the same contact count
-// linearly interpolate over MS milliseconds; "MS:" alone holds zero contacts (a lift).
+// linearly interpolate over MS milliseconds; "MS:" alone holds zero contacts (a lift). "px,y[,pressure]" is the pen: it hovers
+// without a pressure, and a segment without it stops its frames with no report that it left.
 #ifndef ERHAI_TOUCH_INJECT_H
 #define ERHAI_TOUCH_INJECT_H
 #include <stdint.h>
@@ -22,7 +23,8 @@ constexpr uint16_t kPalmAreaThreshold = 48;
 
 struct InjectContact {
   int32_t x, y;
-  uint16_t area;
+  uint16_t area;       // the pen's pressure
+  bool pen;
 };
 
 struct InjectSegment {
@@ -41,6 +43,8 @@ struct InjectPoint {
   uint8_t id;
   bool palm;
   int32_t px, py;
+  bool pen = false;
+  uint16_t pressure = 0;
 };
 
 // Parse script text (len bytes). Returns 0 on success, or the 1-based character offset of the first error.
@@ -75,16 +79,18 @@ inline unsigned injectParse(const char *text, unsigned len, int32_t panelW, int3
     s.ms = uint32_t(ms);
     while (at(i) && at(i) != ' ' && at(i) != '\n' && at(i) != '\r' && at(i) != '\t') {
       if (s.n >= kInjectMaxContacts) return i + 1;
-      int32_t x, y, a = kFingerNodes;
+      const bool pen = at(i) == 'p';
+      if (pen) ++i;
+      int32_t x, y, a = pen ? 0 : kFingerNodes;
       if (!number(x) || at(i) != ',') return i + 1;
       ++i;
       if (!number(y)) return i + 1;
       if (at(i) == ',') {
         ++i;
-        if (!number(a) || a < 1 || a > 2400) return i + 1;
+        if (!number(a) || a < 1 || a > (pen ? 16384 : 2400)) return i + 1;
       }
       if (x < 0 || x >= panelW || y < 0 || y >= panelH) return i + 1;
-      s.c[s.n++] = InjectContact{x, y, uint16_t(a)};
+      s.c[s.n++] = InjectContact{x, y, uint16_t(a), pen};
       if (at(i) == ';') ++i;
       else if (at(i) && at(i) != ' ' && at(i) != '\n' && at(i) != '\r' && at(i) != '\t') return i + 1;
     }
@@ -110,7 +116,8 @@ inline unsigned injectAt(const InjectScript &sc, uint32_t t, InjectPoint *pts)
           x = prev->c[j].x + int32_t((int64_t(s.c[j].x) - prev->c[j].x) * into / s.ms);
           y = prev->c[j].y + int32_t((int64_t(s.c[j].y) - prev->c[j].y) * into / s.ms);
         }
-        pts[j] = InjectPoint{uint8_t(j + 1), s.c[j].area >= kPalmAreaThreshold, x, y};
+        const InjectContact &c = s.c[j];
+        pts[j] = InjectPoint{uint8_t(j + 1), !c.pen && c.area >= kPalmAreaThreshold, x, y, c.pen, uint16_t(c.pen ? c.area : 0)};
       }
       return s.n;
     }

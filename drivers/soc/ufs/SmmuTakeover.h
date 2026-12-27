@@ -3,12 +3,21 @@
 // qian, 2026-10-23: NativeUfs: erhai UFS reads work (identity stage-1 SMMU context, Hibern8 exit)
 // Plan before any SMMU write. Interface register facts: ARM SMMUv2.
 #include "Erhai.h"
+#include "SmmuAsid.h"
 struct UfsSmmuPlan {
   unsigned slot = 0xffffffffU, bank = 0, pages = 0;
   uint32_t smr = 0, s2cr = 0;
   bool reuse = false; // The existing stream already selects the candidate bank.
   const char *error = nullptr;
 };
+// ARM SMMUv2 (IHI 0062D.c): with TCR2.AS=0 (8-bit ASID) and shared ASID space
+// (ASIDPNE=0 on this apps SMMU), assign each stage-1 bank its own bank index.
+static constexpr uint32_t ufsSmmuAsid(unsigned bank) { return bank & 0xffU; }
+static constexpr uint32_t ufsSmmuTtbr0Hi(uint64_t tablePhys, unsigned bank)
+{
+  return (static_cast<uint32_t>(tablePhys >> 32) & 0xffffU) | (ufsSmmuAsid(bank) << 16);
+}
+static constexpr uint32_t ufsSmmuTtbr1Hi(unsigned bank) { return ufsSmmuAsid(bank) << 16; }
 // ARM IHI 0062D.c sections 1.6 and 3.7: VA64=0 still rejects inputs above
 // 32 bits with SCTLR.M=0. With VA64=1 the bypass range is bounded by all
 // three hardware widths, not TCR2.PASize (which only limits translation).
@@ -77,7 +86,10 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
                                 (read(0x1800 + 4 * p.bank) & ~1U)))) {
     p.error = "reserved context bank not bypass"; return p;
   }
-  if (p.slot == 0xffffffffU) p.error = "no free stream-match group";
+  if (p.slot == 0xffffffffU) { p.error = "no free stream-match group"; return p; }
+  if (sm8750smmu::smmuAsidInUse(p.pages, banks, p.bank, ufsSmmuAsid(p.bank), read)) {
+    p.error = "ASID held by active S1 bank"; return p;
+  }
   return p;
 }
 
@@ -94,7 +106,7 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
   // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
   auto retryable = [](const char *e) {
     return !__builtin_strcmp(e, "reserved context bank already used") || !__builtin_strcmp(e, "reserved context bank not bypass") ||
-           !__builtin_strcmp(e, "conflicting UFS stream mapping");
+           !__builtin_strcmp(e, "conflicting UFS stream mapping") || !__builtin_strcmp(e, "ASID held by active S1 bank");
   };
   if (!retryable(first.error)) return first;
   for (unsigned attempt = 1; attempt < kBankAttempts; ++attempt) {
@@ -121,6 +133,23 @@ static const char *prepareUfsContext(const UfsSmmuPlan &p, Read read, Write writ
   if (!p.reuse) write(0x1000 + 4 * p.bank, 0x10000);
   if (read(0x1800 + 4 * p.bank) != 1 || read(0x1000 + 4 * p.bank) != 0x10000 || read(cb) != 0)
     return "SMMU VA64 bypass readback";
+  return nullptr;
+}
+
+// ARM SMMUv2 / Linux drivers/iommu/arm/arm-smmu/arm-smmu.c (arm_smmu_write_context_bank):
+// Stage 1 with stage-2 bypass MemAttr=0xf (Normal WB) and BPSHCFG=3 (NSH) so stage-1
+// Normal WB-RWA ISH PTEs are not overridden to Device-nGnRnE (bypass default MemAttr=0).
+static constexpr uint32_t kSmmuCbarS1Coherent = (1U << 16) | (0xfU << 12) | (3U << 8);
+
+template <class Read, class Write>
+static const char *prepareUfsCoherentCbar(const UfsSmmuPlan &p, Read read, Write write)
+{
+  if (p.error) return p.error;
+  const unsigned cb = (p.pages + p.bank) * 4096;
+  if (read(cb) & 1U) return "SMMU bank active before CBAR update";
+  write(0x1000 + 4 * p.bank, kSmmuCbarS1Coherent);
+  if (read(0x1000 + 4 * p.bank) != kSmmuCbarS1Coherent)
+    return "SMMU coherent CBAR readback";
   return nullptr;
 }
 

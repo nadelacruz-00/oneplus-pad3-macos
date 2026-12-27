@@ -32,6 +32,7 @@ exit 2
 ''',
     'ioreg': r'''#!/bin/sh
 case "$*" in
+*"-n product "*) printf '+-o product  <class IOService>\n    {\n      "product-name" = <"%s">\n      "udid-version" = <02000000>\n    }\n' "$STUB_PRODUCT" ;;
 *IODeviceTree*) printf '  | {\n  |   "mac-address-wifi0" = <%s>\n  | }\n' "$STUB_MAC" ;;
 *) printf '  "IOPlatformUUID" = "0123ABCD-0000-0000-0000-000000000000"\n' ;;
 esac
@@ -74,7 +75,7 @@ def rewrite_script(stub, root):
     return text
 
 
-def run_case(name, marked=False, mode='normal'):
+def run_case(name, marked=False, mode='normal', product='OnePlus Pad 2 Pro'):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         stub, root, state = tmp / 'stub', tmp / 'root', tmp / 'state'
@@ -95,6 +96,7 @@ def run_case(name, marked=False, mode='normal'):
             'LC_ALL': 'C',
             'STUB_STATE': str(state),
             'STUB_MAC': STUB_MAC,
+            'STUB_PRODUCT': product,
             'STUB_SCUTIL_MODE': mode,
         }
         proc = subprocess.run(['/bin/sh', str(tmp / 'persist.sh')], env=env,
@@ -157,6 +159,11 @@ class PersistComputerName(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertEqual(final, before)
                 self.assertTrue(named)
+
+    def test_the_name_is_the_board_s_product(self):
+        self.assertEqual(run_case('Mac', product='OnePlus 13')[1],
+                         [f'set ComputerName=OnePlus 13 ({STUB_SUFFIX})', f'set LocalHostName=OnePlus-13-{STUB_SUFFIX}'])
+        self.assertEqual(run_case('Mac', product='')[1:], ([], 'Mac', False))
 
     def test_scutil_failure_neither_renames_nor_marks(self):
         rc, calls, final, named = run_case(None, marked=False, mode='broken')

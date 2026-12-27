@@ -3,11 +3,11 @@
 
 # Erhai Camera 客户端
 
-AppKit 窗口提供前后摄切换、实时帧预览和保存 PNG 到 `~/Pictures`。CLI 支持 `--probe`、`--rear PNG`、`--front PNG`、`--frames N`；`--frames` 取 N 帧后保存最后一帧。`--probe` 依次启动两颗摄像头各取一帧，会打开传感器，不是只读寄存器探查。
+AppKit 窗口提供前后摄切换、实时帧预览和保存 PNG 到 `~/Pictures`。CLI 支持 `--probe`、`--rear PNG`、`--front PNG`、`--frames N`、`--lens 0-1023`；`--frames` 取 N 帧后保存最后一帧，后摄自动对焦，`--lens` 改为把镜头固定在给定位置。`--probe` 依次启动两颗摄像头各取一帧，会打开传感器，不是只读寄存器探查。
 
 客户端依赖 Sm8750CameraUserClient ABI 2。取景采用相机提交帧的速度，不用界面定时器制造重复帧；30 fps 需要内核接收链与传感器达到该帧率。
 
-Linux 构建环境须提供 `CC`（Clang）、`LD`（支持 Mach-O 的链接器）、`SDK`（macOS SDK 路径）和 `SIGNER`（rcodesign）。编译和链接均使用 arm64e，通过项目现有 Apple linker socket 支持认证重定位。
+Linux 构建环境须提供 `CC`（Clang）、`LD`（容器内原生 `ld64-957.1` Mach-O 链接器）、`SDK`（macOS SDK 路径）和 `SIGNER`（rcodesign）。编译和链接均使用 arm64e。
 
 ```sh
 python3 build.py /path/to/output

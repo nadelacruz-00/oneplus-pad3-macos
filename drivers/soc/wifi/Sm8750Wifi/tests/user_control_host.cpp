@@ -3,12 +3,7 @@
 // c++ -std=c++20 -Wall -Wextra -Werror -I.. user_control_host.cpp -o /tmp/user_control_host && /tmp/user_control_host
 #include "WifiUserControl.h"
 #include "WifiApple80211.h"
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstdio>
-#include <mutex>
-#include <thread>
 using namespace sm8750wifi;
 using namespace sm8750wifi::a80211;
 static unsigned failures;
@@ -213,94 +208,6 @@ int main()
   CHECK(associationTransition(old, st.association).disconnected && !st.eventPower);
   old = observeAssociation(st, Association{}, false, true);
   CHECK(!associationTransition(old, st.association).disconnected);
-
-  // WifiParkGate: zero idle polling while parked, immediate wake on signal,
-  // zero lost wakeups when signal races ahead of wait(), and timed backoff wake.
-  {
-    struct HostParkOps {
-      std::mutex mu;
-      std::condition_variable_any cv;
-      std::atomic<unsigned> sleeps{0};
-      std::atomic<unsigned> timedSleeps{0};
-      void lock() { mu.lock(); }
-      void unlock() { mu.unlock(); }
-      void wakeAll() { cv.notify_all(); }
-      void sleepForever() {
-        ++sleeps;
-        cv.wait(mu);
-      }
-      void sleepMs(uint64_t ms) {
-        ++timedSleeps;
-        cv.wait_for(mu, std::chrono::milliseconds(ms));
-      }
-    };
-
-    HostParkOps ops;
-    WifiParkGate gate;
-    WifiUserControl ctrl;
-    const uint32_t off = ctrl.setPower(false);
-    ctrl.radioOff(off);
-
-    // 1. Lost-wakeup immunity: signal() arrives after epoch() sample, before wait().
-    const uint32_t preEpoch = gate.epoch();
-    ctrl.setPower(true);
-    gate.signal(ops);
-    CHECK(!gate.wait(ops, preEpoch, false, 0));
-    CHECK(ops.sleeps.load() == 0);
-
-    // 2. Indefinite park while Wi-Fi is OFF and kCycle cleared: blocks cleanly with 1 sleep
-    //    (0 periodic polls) and wakes immediately when power ON signals the gate.
-    const uint32_t off2 = ctrl.setPower(false);
-    ctrl.radioOff(off2);
-    std::atomic<unsigned> loops{0};
-    std::atomic<bool> exited{false};
-    std::thread worker([&] {
-      for (;;) {
-        const uint32_t ep = gate.epoch();
-        ++loops;
-        const uint32_t w = ctrl.read();
-        if (WifiUserControl::power(w) && !(w & WifiUserControl::kCycle)) break;
-        gate.wait(ops, ep, false, 0);
-      }
-      exited.store(true);
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    CHECK(!exited.load());
-    CHECK(loops.load() == 1 && ops.sleeps.load() == 1);
-    const auto t0 = std::chrono::steady_clock::now();
-    ctrl.setPower(true);
-    gate.signal(ops);
-    worker.join();
-    const auto wakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count();
-    CHECK(exited.load() && loops.load() == 2 && wakeMs < 500);
-
-    // 3. Timed failure backoff expires once without busy polling, and wakes early on signal.
-    const uint32_t epTimed = gate.epoch();
-    const auto t1 = std::chrono::steady_clock::now();
-    CHECK(gate.wait(ops, epTimed, true, 30));
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - t1)
-                             .count();
-    CHECK(ops.timedSleeps.load() == 1 && elapsed >= 20);
-
-    std::atomic<bool> earlyDone{false};
-    std::thread earlyWorker([&] {
-      const uint32_t ep = gate.epoch();
-      gate.wait(ops, ep, true, 5000);
-      earlyDone.store(true);
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const auto t2 = std::chrono::steady_clock::now();
-    gate.signal(ops);
-    earlyWorker.join();
-    const auto earlyMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - t2)
-                             .count();
-    CHECK(earlyDone.load() && earlyMs < 500);
-  }
-
   std::printf("user_control_host: %s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }

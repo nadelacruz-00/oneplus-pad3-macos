@@ -82,13 +82,15 @@ static EFI_STATUS Submit(UINTN Bytes)
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS Scsi(UFS_READ_COMMAND Command, UINT32 Lba, UINT16 Blocks, UINT32 Bytes)
+static EFI_STATUS Scsi(UFS_READ_COMMAND Command, BOOLEAN Write, UINT32 Lba, UINT16 Blocks, UINT32 Bytes)
 {
     UINT32 transferred;
     EFI_STATUS status;
     for (UINTN attempt = 0; attempt < 3; ++attempt) {
-        status = UfsBuildReadCommand(mTrl, 32, mCommand, UFS_UCD_BYTES,
-            COMMAND_IOVA, DATA_IOVA, Bytes, 0, 0, Command, Lba, Blocks);
+        status = Write ?
+            UfsBuildWrite10(mTrl, 32, mCommand, UFS_UCD_BYTES, COMMAND_IOVA, DATA_IOVA, Bytes, 0, 0, Lba, Blocks) :
+            UfsBuildReadCommand(mTrl, 32, mCommand, UFS_UCD_BYTES,
+                COMMAND_IOVA, DATA_IOVA, Bytes, 0, 0, Command, Lba, Blocks);
         if (EFI_ERROR(status)) return status;
         status = Submit(Bytes);
         if (EFI_ERROR(status)) return status;
@@ -170,7 +172,7 @@ EFI_STATUS UfsStart(struct mailbox *Box, UINT64 *Last, UINT32 *BlockBytes)
     status = WakeDevice();
     if (EFI_ERROR(status)) return status;
     Stage(Box, "UFS LUN0 capacity");
-    status = Scsi(UfsReadCapacity16, 0, 0, 32);
+    status = Scsi(UfsReadCapacity16, FALSE, 0, 0, 32);
     if (!EFI_ERROR(status)) status = UfsParseCapacity(mData, 32, Last, BlockBytes);
     if (!EFI_ERROR(status)) mBlockBytes = *BlockBytes;
     return status;
@@ -179,9 +181,16 @@ EFI_STATUS UfsRead(UINT32 Lba, UINT16 Blocks, VOID *Buffer)
 {
     UINT32 bytes = Blocks * mBlockBytes;
     if (!Blocks || !Buffer || !mBlockBytes || bytes > UFS_DATA_BYTES) return EFI_BAD_BUFFER_SIZE;
-    EFI_STATUS status = Scsi(UfsReadLba10, Lba, Blocks, bytes);
+    EFI_STATUS status = Scsi(UfsReadLba10, FALSE, Lba, Blocks, bytes);
     if (!EFI_ERROR(status)) CopyMem(Buffer, mData, bytes);
     return status;
+}
+EFI_STATUS UfsWrite(UINT32 Lba, UINT16 Blocks, CONST VOID *Buffer)
+{
+    UINT32 bytes = Blocks * mBlockBytes;
+    if (!Blocks || !Buffer || !mBlockBytes || bytes > UFS_DATA_BYTES) return EFI_BAD_BUFFER_SIZE;
+    CopyMem(mData, Buffer, bytes);
+    return Scsi(UfsReadLba10, TRUE, Lba, Blocks, bytes);
 }
 EFI_STATUS UfsStop(struct mailbox *box)
 {

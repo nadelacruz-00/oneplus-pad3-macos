@@ -1,30 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "Sm8750Rpmh.h"
+#include "Sm8750RpmhVote.h"
 #include <stddef.h>
-
-/* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
- * name and type; the static kernel link coalesces the definitions into one word. */
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
-#ifndef ADRENO830_MACOS
-__attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
-#else
-struct sm8750_rpmh_cmd {
-    uint32_t addr;
-    uint32_t data;
-    uint32_t wait;
-};
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, unsigned count);
-#endif
-
-/* DRV-2 registers outside the TCSes */
-enum {
-    RscId = 0x00,                           /* version major [23:16] */
-    RscConfig = 0x0c,                       /* DRV_PRNT_CHLD_CONFIG: NTCS of DRV n at [6n+5:6n], NCMD [31:27] */
-    RscIrqEnable = Sm8750RpmhTcsBase + 0x0,
-    RscIrqStatus = Sm8750RpmhTcsBase + 0x4,
-    RscIrqClear = Sm8750RpmhTcsBase + 0x8,
-    RscDrvId = 2,
-};
 
 /* --- cmd-db ------------------------------------------------------------------------------ */
 
@@ -384,8 +361,22 @@ int Sm8750RpmhRailRequest(const Sm8750RpmhResources *res, uint32_t mx_hlvl, uint
 
 typedef enum { GmuTable, HostVote } BcmUse;
 
-/* {SH0, MC0, ACV} for one bandwidth, in one of the two encodings of ARCHITECTURE 4.3.2. */
-static int ddr_request(const Sm8750RpmhResources *res, uint32_t kbps, BcmUse use, Sm8750RpmhRequest *out)
+/* bcm-voter.c bcm_aggregate: a rate through a node of `bytes` width, in the BCM's units. */
+static uint32_t bcm_vote(const Sm8750RpmhBcm *bcm, uint64_t kbps, uint32_t bytes)
+{
+    uint64_t vote = kbps * bcm->width / bytes;
+    if (kbps && !vote)                      /* qcom_bw_div: what is needed never rounds to nothing */
+        vote = 1;
+    if (vote) {
+        vote = vote * 1000 / bcm->unit;
+        if (!vote)
+            vote = 1;
+    }
+    return vote > Sm8750RpmhBcmVoteMask ? Sm8750RpmhBcmVoteMask : (uint32_t)vote;
+}
+
+/* {SH0, MC0, ACV} for one bandwidth, in one of the two encodings of ARCHITECTURE 4.3.2. average: of all channels. */
+static int ddr_request(const Sm8750RpmhResources *res, uint64_t average, uint32_t peak, BcmUse use, Sm8750RpmhRequest *out)
 {
     if (!res || !out)
         return Sm8750RpmhArgument;
@@ -400,18 +391,13 @@ static int ddr_request(const Sm8750RpmhResources *res, uint32_t kbps, BcmUse use
         uint32_t data;
         if (i == 2) {                       /* ACV: a fixed BCM, an enable bit and no bandwidth */
             uint32_t bit = use == HostVote ? (uint32_t)Sm8750RpmhAcvHlosEnable :
-                kbps >= (uint32_t)Sm8750RpmhAcvPerfmodeKbps ? (uint32_t)Sm8750RpmhAcvGpuPerfmode : 0;
-            data = kbps ? Sm8750BcmCommand(commit, 1, 0, bit) : Sm8750BcmCommand(commit, 0, 0, 0);
-        } else if (!kbps && use == GmuTable) {
-            data = Sm8750BcmCommand(commit, 0, 0, 0);
-        } else {                            /* host SH0/MC0 are keepalive: never below x = y = 1 */
-            uint64_t peak = (uint64_t)kbps * bcm[i]->width / buswidth[i];
-            uint64_t vote = peak * 1000 / bcm[i]->unit;
-            if (!vote)
-                vote = 1;
-            if (vote > Sm8750RpmhBcmVoteMask)
-                vote = Sm8750RpmhBcmVoteMask;
-            data = Sm8750BcmCommand(commit, 1, (uint32_t)vote, (uint32_t)vote);
+                peak >= (uint32_t)Sm8750RpmhAcvPerfmodeKbps ? (uint32_t)Sm8750RpmhAcvGpuPerfmode : 0;
+            data = average || peak ? Sm8750BcmCommand(commit, 1, 0, bit) : Sm8750BcmCommand(commit, 0, 0, 0);
+        } else {
+            uint32_t x = bcm_vote(bcm[i], average, buswidth[i] * Sm8750RpmhDdrChannels), y = bcm_vote(bcm[i], peak, buswidth[i]);
+            if (!x && !y && use == HostVote)
+                x = y = 1;                  /* keepalive */
+            data = Sm8750BcmCommand(commit, x || y, x, y);
         }
         out->cmd[i].addr = bcm[i]->addr;
         out->cmd[i].data = data;
@@ -424,12 +410,12 @@ static int ddr_request(const Sm8750RpmhResources *res, uint32_t kbps, BcmUse use
 
 int Sm8750RpmhGmuBwRequest(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750RpmhRequest *out)
 {
-    return ddr_request(res, kbps, GmuTable, out);
+    return ddr_request(res, (uint64_t)kbps * Sm8750RpmhDdrChannels, kbps, GmuTable, out);
 }
 
-int Sm8750RpmhHostDdrRequest(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750RpmhRequest *out)
+int Sm8750RpmhHostDdrRequest(const Sm8750RpmhResources *res, uint32_t average_kbps, uint32_t peak_kbps, Sm8750RpmhRequest *out)
 {
-    return ddr_request(res, kbps, HostVote, out);
+    return ddr_request(res, average_kbps, peak_kbps, HostVote, out);
 }
 
 int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *out)
@@ -444,76 +430,7 @@ int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *
     return Sm8750RpmhOk;
 }
 
-/* --- DRV-2 lock --------------------------------------------------------------------------- */
-
-int Sm8750RpmhDrv2Acquire(const Sm8750RpmhIo *io, uint32_t owner, uint32_t *waits)
-{
-    if (!io || !io->delay || !owner)
-        return Sm8750RpmhArgument;
-    for (uint32_t n = 0;; n++) {
-        uint32_t expected = 0;
-        if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, owner, 0, __ATOMIC_ACQUIRE,
-                __ATOMIC_RELAXED)) {
-            if (waits)
-                *waits = n;
-            return Sm8750RpmhOk;
-        }
-        if (n == Sm8750RpmhLockSteps) {
-            if (waits)
-                *waits = n;
-            return Sm8750RpmhBusy;
-        }
-        io->delay(io->context, Sm8750RpmhLockStepUs);
-    }
-}
-
-void Sm8750RpmhDrv2Release(void)
-{
-    __atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE);
-}
-
-uint32_t Sm8750RpmhDrv2Owner(void)
-{
-    return __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-}
-
-/* --- ACTIVE TCS --------------------------------------------------------------------------- */
-
-typedef struct {
-    uint32_t wait, control, status, enable, msgid, stride;
-} Layout;
-
-typedef struct {
-    const Sm8750RpmhIo *io;
-    Sm8750RpmhResult *result;
-} Ctx;
-
-static uint32_t rd(Ctx *c, uint32_t reg)
-{
-    return c->io->read(c->io->context, reg);
-}
-
-static void wr(Ctx *c, uint32_t reg, uint32_t value)
-{
-    c->io->write(c->io->context, reg, value);
-}
-
-/* Write and wait until it reads back, as Linux write_tcs_reg_sync and the SoC kit do. */
-static int wr_checked(Ctx *c, uint32_t reg, uint32_t value)
-{
-    uint32_t seen = 0;
-    wr(c, reg, value);
-    for (unsigned i = 0; i < Sm8750RpmhReadbackTries; i++) {
-        seen = rd(c, reg);
-        if (seen == value)
-            return Sm8750RpmhOk;
-        c->io->delay(c->io->context, 1);
-    }
-    c->result->reg = reg;
-    c->result->value = seen;
-    c->result->expect = value;
-    return Sm8750RpmhIoError;
-}
+/* --- apps RSC DRV-2 ----------------------------------------------------------------------- */
 
 /* Values the RPMh accelerators accept from the apps DRV, as the PKX110-tested vote() checks them. */
 static int command_ok(const Sm8750RpmhCmd *cmd)
@@ -532,118 +449,8 @@ static int command_ok(const Sm8750RpmhCmd *cmd)
     }
 }
 
-/* The other IRQ bits belong to other TCSes. Preserve their current state on every exit. */
-static int restore_irq(Ctx *c, uint32_t bit, uint32_t original, int rc)
-{
-    const uint32_t current = rd(c, RscIrqEnable);
-    if ((current & bit) != (original & bit) &&
-        wr_checked(c, RscIrqEnable, (current & ~bit) | (original & bit))) {
-        c->result->step = Sm8750RpmhStepCleanup;
-        return Sm8750RpmhIoError;
-    }
-    return rc;
-}
-
-static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, uint32_t *response)
-{
-    Sm8750RpmhResult *r = c->result;
-    r->step = Sm8750RpmhStepHardware;
-    r->hardware = rd(c, RscId);
-    r->config = rd(c, RscConfig);
-    uint32_t major = (r->hardware >> 16) & 0xff, ntcs = (r->config >> (6 * RscDrvId)) & 0x3f;
-    uint32_t ncmd = (r->config >> 27) & 0x1f;
-    if ((major != 2 && major != 3) || ntcs < 3 || ntcs > 16 || ncmd < 3 || ncmd > 16 || n > ncmd)
-        return Sm8750RpmhUnsupported;
-    /* Linux rpmh_rsc_reg_offset_ver_2_7 / _ver_3_0 */
-    const Layout l = major == 2 ? (Layout){0x10, 0x14, 0x18, 0x1c, 0x30, 20} : (Layout){0x20, 0x24, 0x28, 0x2c, 0x34, 24};
-
-    r->step = Sm8750RpmhStepSelect;
-    uint32_t slot;
-    for (slot = 0; slot < Sm8750RpmhActiveTcs; slot++) {
-        uint32_t b = Sm8750RpmhTcsBase + slot * Sm8750RpmhTcsStride;
-        if (rd(c, b + l.control) || rd(c, b + l.enable) || rd(c, b + l.wait) || (rd(c, RscIrqStatus) & (1u << slot)) ||
-            rd(c, b + l.status) != 1) {
-            r->busy |= 1u << slot;
-            continue;
-        }
-        break;
-    }
-    if (slot == Sm8750RpmhActiveTcs)
-        return Sm8750RpmhBusy;
-    r->tcs = slot;
-    const uint32_t base = Sm8750RpmhTcsBase + slot * Sm8750RpmhTcsStride, bit = 1u << slot;
-    const uint32_t all = (1u << n) - 1;
-
-    r->step = Sm8750RpmhStepIrqMask;
-    const uint32_t irq = r->irq_enable = rd(c, RscIrqEnable);
-    int rc = wr_checked(c, RscIrqEnable, irq | bit);
-    if (rc)
-        return restore_irq(c, bit, irq, rc);
-    /* A pending bit before our trigger belongs to an earlier request. */
-    if (rd(c, RscIrqStatus) & bit)
-        return restore_irq(c, bit, irq, Sm8750RpmhBusy);
-
-    r->step = Sm8750RpmhStepProgram;
-    for (unsigned i = 0; !rc && i < n; i++) {
-        uint32_t at = base + l.msgid + i * l.stride;
-        rc = wr_checked(c, at, response ? Sm8750RpmhMsgIdRead : Sm8750RpmhMsgIdWrite);
-        if (!rc)
-            rc = wr_checked(c, at + 4, cmds[i].addr);
-        if (!rc && !response)
-            rc = wr_checked(c, at + 8, cmds[i].data);
-    }
-    if (!rc)
-        rc = wr_checked(c, base + l.wait, wait_mask);
-    if (!rc)
-        rc = wr_checked(c, base + l.enable, all);
-    if (!rc)
-        rc = wr_checked(c, base + l.control, Sm8750RpmhAmcEnable);
-    if (!rc) {
-        r->step = Sm8750RpmhStepTrigger;
-        wr(c, base + l.control, Sm8750RpmhAmcEnable | Sm8750RpmhAmcTrigger);
-        r->step = Sm8750RpmhStepPoll;
-        rc = Sm8750RpmhTimeout;
-        for (uint32_t p = 0; p < Sm8750RpmhPolls; p++) {
-            c->io->delay(c->io->context, Sm8750RpmhPollUs);
-            r->polls = p + 1;
-            r->irq_status = rd(c, RscIrqStatus);
-            if (r->irq_status != UINT32_MAX && (r->irq_status & bit)) {
-                rc = Sm8750RpmhOk;
-                break;
-            }
-        }
-        r->status = rd(c, base + l.status);
-        for (unsigned i = 0; i < n; i++)
-            r->command[i] = rd(c, base + l.msgid + 12 + i * l.stride);
-        /* A timeout leaves CONTROL, CMD_ENABLE, WAIT and pending IRQs untouched. */
-        if (rc)
-            return restore_irq(c, bit, irq, rc);
-    }
-
-    /* CMD_RESP_DATA follows CMD_STATUS for both RSC layouts. Copy it while
-     * this slot is still ours. Publish only after the cleanup succeeds. */
-    const uint32_t reply = !rc && response ? rd(c, base + l.msgid + 16) : 0;
-
-    /* Only an untriggered or a completed TCS goes back to the pool. */
-    const uint32_t failed_step = r->step;
-    r->step = Sm8750RpmhStepCleanup;
-    if (wr_checked(c, base + l.control, Sm8750RpmhAmcEnable) || wr_checked(c, base + l.control, 0) ||
-        wr_checked(c, base + l.enable, 0) || wr_checked(c, base + l.wait, 0))
-        return restore_irq(c, bit, irq, Sm8750RpmhIoError);
-    if (!rc) {
-        wr(c, RscIrqClear, bit);
-        if (rd(c, RscIrqStatus) & bit)
-            return restore_irq(c, bit, irq, Sm8750RpmhIoError);
-    }
-    r->step = rc ? failed_step : (uint32_t)Sm8750RpmhStepDone;
-    rc = restore_irq(c, bit, irq, rc);
-    if (!rc && response)
-        *response = reply;
-    return rc;
-}
-
-static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
-    uint32_t wait_mask, Sm8750RpmhResult *result, uint32_t *response)
+int Sm8750RpmhWriteActive(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
+    uint32_t wait_mask, Sm8750RpmhResult *result)
 {
     if (!result)
         return Sm8750RpmhArgument;
@@ -656,49 +463,23 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
     for (unsigned i = 0; i < n; i++)
         if (!command_ok(&cmds[i]))
             return Sm8750RpmhArgument;
-#ifdef ADRENO830_MACOS
-    if (!response) {
-        struct sm8750_rpmh_cmd batch[Sm8750RpmhMaxCommands];
-        for (unsigned i = 0; i < n; i++) {
-            batch[i].addr = cmds[i].addr;
-            batch[i].data = cmds[i].data;
-            batch[i].wait = (wait_mask >> i) & 1u;
-        }
-        result->step = Sm8750RpmhStepProgram;
-        const int kr = sm8750_rpmh_write_batch(0u, batch, n);
-        if (kr == 0) {
-            result->step = Sm8750RpmhStepDone;
-            return Sm8750RpmhOk;
-        }
-        if (kr == 49)
-            return Sm8750RpmhTimeout;
-        if (kr == 6)
-            return Sm8750RpmhBusy;
-        return Sm8750RpmhIoError;
+    struct sm8750_rpmh_cmd batch[Sm8750RpmhMaxCommands];
+    for (unsigned i = 0; i < n; i++) {
+        batch[i].addr = cmds[i].addr;
+        batch[i].data = cmds[i].data;
+        batch[i].wait = (wait_mask >> i) & 1u;
     }
-#endif
-    result->step = Sm8750RpmhStepLock;
-    int rc = Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &result->lock_waits);
-    if (rc)
-        return rc;
-    Ctx ctx = {drv2, result};
-    rc = transact(&ctx, cmds, n, wait_mask, response);
-    Sm8750RpmhDrv2Release();
-    return rc;
-}
-
-int Sm8750RpmhWriteActive(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
-    uint32_t wait_mask, Sm8750RpmhResult *result)
-{
-    return run_active(drv2, cmds, n, wait_mask, result, NULL);
-}
-
-int Sm8750RpmhReadActive(const Sm8750RpmhIo *drv2, uint32_t addr, uint32_t *data, Sm8750RpmhResult *result)
-{
-    if (!data)
-        return Sm8750RpmhArgument;
-    const Sm8750RpmhCmd cmd = {addr, 0};
-    return run_active(drv2, &cmd, 1, 1, result, data);
+    result->step = Sm8750RpmhStepProgram;
+    const int kr = sm8750_rpmh_write_batch(0u, batch, n);
+    if (kr == 0) {
+        result->step = Sm8750RpmhStepDone;
+        return Sm8750RpmhOk;
+    }
+    if (kr == 49)
+        return Sm8750RpmhTimeout;
+    if (kr == 6)
+        return Sm8750RpmhBusy;
+    return Sm8750RpmhIoError;
 }
 
 int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, Sm8750RpmhResult *result)
@@ -793,23 +574,22 @@ int Sm8750RpmhHostCn0(Sm8750RpmhHost *host)
     return Sm8750RpmhOk;
 }
 
-int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps)
+int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t average_kbps, uint32_t peak_kbps)
 {
     Sm8750RpmhRequest request;
     int rc;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
-    if ((host->held & Sm8750RpmhHeldDdr) && host->ddr_kbps == kbps)
+    if ((host->held & Sm8750RpmhHeldDdr) && host->ddr_average == average_kbps && host->ddr_peak == peak_kbps)
         return Sm8750RpmhOk;
-    if ((rc = Sm8750RpmhHostDdrRequest(host->res, kbps, &request)) || (rc = host_send(host, &request)))
+    if ((rc = Sm8750RpmhHostDdrRequest(host->res, average_kbps, peak_kbps, &request)) || (rc = host_send(host, &request)))
         return rc;
-    host->ddr_kbps = kbps;
+    host->ddr_average = average_kbps;
+    host->ddr_peak = peak_kbps;
     host->held |= Sm8750RpmhHeldDdr;
     return Sm8750RpmhOk;
 }
 
-#ifdef ADRENO830_MACOS
-/* UniXNU-piano: the idle rails (A830Idle.h). */
 static uint32_t idle_level(const Sm8750RpmhArc *arc, uint32_t held, uint32_t vlvl)
 {
     uint32_t h = 0;
@@ -818,16 +598,16 @@ static uint32_t idle_level(const Sm8750RpmhArc *arc, uint32_t held, uint32_t vlv
     return h < held ? h : held;
 }
 
-int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host, uint32_t vlvl)
+int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host, uint32_t mx_vlvl, uint32_t cx_vlvl)
 {
     Sm8750RpmhRequest request;
     int rc;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
-    if (!(host->held & Sm8750RpmhHeldRails) || !vlvl)
+    if (!(host->held & Sm8750RpmhHeldRails))
         return Sm8750RpmhOk;
-    const uint32_t mx = idle_level(&host->res->mx, host->mx_hlvl, vlvl);
-    const uint32_t cx = idle_level(&host->res->cx, host->cx_hlvl, vlvl);
+    const uint32_t mx = idle_level(&host->res->mx, host->mx_hlvl, mx_vlvl);
+    const uint32_t cx = idle_level(&host->res->cx, host->cx_hlvl, cx_vlvl);
     if (mx == host->mx_hlvl && cx == host->cx_hlvl)
         return Sm8750RpmhOk;
     if ((rc = Sm8750RpmhRailRequest(host->res, mx, cx, 0, &request)) || (rc = host_send(host, &request)))
@@ -857,4 +637,3 @@ int Sm8750RpmhHostRailsSet(Sm8750RpmhHost *host, uint32_t mx_hlvl, uint32_t cx_h
     host->cx_hlvl = cx_hlvl;
     return Sm8750RpmhOk;
 }
-#endif

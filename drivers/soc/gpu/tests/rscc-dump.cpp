@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #define ADRENO830_HOST_TEST 1
-#define ADRENO830_MACOS 1
 #include "A830PowerFakes.h"
+
+/* The kernel's side of Sm8750Rpmh.c, which nothing here votes through. */
+extern "C" {
+int sm8750_rpmh_write_batch(uint32_t,const struct sm8750_rpmh_cmd *,unsigned) {return 1;}
+}
 #include "A830RsccSnap.h"
 #include "Sm8750Rpmh.h"
 #include <cstdio>

@@ -14,7 +14,11 @@ com.apple.driver.AppleDiskImages2
 com.apple.filesystems.hfs.kext
 com.apple.driver.AppleMultitouchDriver
 com.apple.driver.AppleTopCaseHIDEventDriver
+com.apple.driver.AppleUSBTopCaseDriver
+com.apple.driver.AppleHIDKeyboard
 com.apple.driver.AppleBluetoothMultitouch
+com.apple.iokit.IOGameControllerFamily
+com.apple.driver.AppleGameControllerPersonality
 com.apple.filesystems.lifs
 com.apple.driver.DiskImages
 com.apple.driver.DiskImages.FileBackingStore
@@ -24,6 +28,9 @@ com.apple.driver.DiskImages.ReadWriteDiskImage
 com.apple.driver.DiskImages.UDIFDiskImage
 com.apple.iokit.IOUSBHostFamily
 com.apple.driver.usb.AppleUSBXHCI
+com.apple.driver.usb.AppleUSBHostiOSDevice
+com.apple.driver.usb.cdc.acm
+com.apple.driver.AppleUSBAudio
 com.apple.driver.driverkit.serial
 com.apple.UVCService
 com.apple.iokit.IOSCSIBlockCommandsDevice
@@ -34,3 +41,8 @@ com.apple.driver.FairPlayIOKit
 com.apple.filesystems.smbfs
 com.apple.filesystems.nfs
 com.apple.filesystems.autofs
+com.apple.filesystems.webdav
+com.apple.filesystems.cd9660
+com.apple.filesystems.udf
+com.apple.nke.l2tp
+com.apple.nke.pppoe

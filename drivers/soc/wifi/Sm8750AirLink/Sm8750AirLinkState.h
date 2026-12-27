@@ -16,39 +16,39 @@
 
 #include "Sm8750WifiRadio.h"
 
-// Binary-verified macOS 27.3 (26C5035r) IO80211Controller reply structs.
+// Binary-verified macOS 27.3.1 (26C91) IO80211Controller reply structs.
 struct apple80211_version_data {
   uint32_t version;
   uint16_t string_len;
   char string[384];
 };
-static_assert(offsetof(apple80211_version_data, string) == 6, "26C5035r version string offset");
-static_assert(sizeof(apple80211_version_data) == 392, "26C5035r version struct size");
+static_assert(offsetof(apple80211_version_data, string) == 6, "26C91 version string offset");
+static_assert(sizeof(apple80211_version_data) == 392, "26C91 version struct size");
 
 struct apple80211_capability_data {
   uint32_t version;
   uint8_t capabilities[23];
 };
-static_assert(offsetof(apple80211_capability_data, capabilities) == 4, "26C5035r capabilities offset");
-static_assert(sizeof(apple80211_capability_data) == 0x1c, "26C5035r capability struct size");
+static_assert(offsetof(apple80211_capability_data, capabilities) == 4, "26C91 capabilities offset");
+static_assert(sizeof(apple80211_capability_data) == 0x1c, "26C91 capability struct size");
 
 struct apple80211_power_data {
   uint32_t version;
   uint32_t num_radios;
   uint32_t power_state[4];
 };
-static_assert(sizeof(apple80211_power_data) == 24, "26C5035r power struct size");
+static_assert(sizeof(apple80211_power_data) == 24, "26C91 power struct size");
 
 struct apple80211_country_code_data {
   uint32_t version;
   uint8_t cc[3];
 };
-static_assert(offsetof(apple80211_country_code_data, cc) == 4, "26C5035r country offset");
-static_assert(sizeof(apple80211_country_code_data) == 8, "26C5035r country struct size");
+static_assert(offsetof(apple80211_country_code_data, cc) == 4, "26C91 country offset");
+static_assert(sizeof(apple80211_country_code_data) == 8, "26C91 country struct size");
 
 namespace sm8750_airlink {
 
-// Verified 26C5035r constants and protocol limits.
+// Verified 26C91 constants and protocol limits.
 constexpr uint8_t kDefaultAwdlBssid[6] = {0x00u, 0x25u, 0x00u, 0xffu, 0x94u, 0x73u};
 constexpr uint32_t kDefaultMaxPeerCache = 8u;     // IO80211P2PDataPathManager expects 1..8
 constexpr uint32_t kMaxSyncTemplateBytes = SM8750_WIFI_AWDL_MAX_TEMPLATE;  // 2048 B
@@ -86,7 +86,7 @@ constexpr unsigned kCapAwdl = 32u;                // capabilities[4] bit 0
 constexpr unsigned kCapScanDoneEvent = 46u;       // capabilities[5] bit 6
 constexpr unsigned kCapPeerCountryCode = 47u;     // capabilities[5] bit 7 (peer CC learning)
 
-// 26C5035r apple80211_channels_info (IOC 207) SoA offsets (0x2720 B).
+// 26C91 apple80211_channels_info (IOC 207) SoA offsets (0x2720 B).
 constexpr size_t kChannelsInfoBytes = 0x2720u;
 constexpr size_t kChannelsInfoMax = 400u;
 constexpr size_t kChanOffVersion = 0x0000u;
@@ -118,7 +118,7 @@ constexpr uint8_t kActiveChannels[20] = {
 };
 constexpr uint16_t kActiveChannelCount = sizeof(kActiveChannels);
 
-// Verified 26C5035r AWDL control wire layouts (for host tests and offset verification).
+// Verified 26C91 AWDL control wire layouts (for host tests and offset verification).
 struct AwdlSyncEnabledWire {
   uint32_t version;
   uint32_t reserved;
@@ -200,7 +200,7 @@ struct AwdlSyncFrameTemplateWire {
 static_assert(offsetof(AwdlSyncFrameTemplateWire, length) == 0x04u, "IOC 151 length offset");
 static_assert(offsetof(AwdlSyncFrameTemplateWire, payload) == 0x08u, "IOC 151 payload offset");
 
-// IOC 149: apple80211_awdl_oob_request (56 B, verified against 26C5035r sendUnicastMI).
+// IOC 149: apple80211_awdl_oob_request (56 B, verified against 26C91 sendUnicastMI).
 struct AwdlOobRequestWire {
   uint32_t version;
   uint8_t dst_mac[6];
@@ -214,7 +214,7 @@ static_assert(offsetof(AwdlOobRequestWire, dst_mac) == 0x04u, "IOC 149 dst_mac o
 static_assert(offsetof(AwdlOobRequestWire, payload_len) == 0x28u, "IOC 149 payload_len offset");
 static_assert(offsetof(AwdlOobRequestWire, payload) == 0x30u, "IOC 149 payload offset");
 
-// IOC 155: apple80211_awdl_election_params (56 B, verified against 26C5035r initFWElectionParams).
+// IOC 155: apple80211_awdl_election_params (56 B, verified against 26C91 initFWElectionParams).
 struct AwdlElectionParamsWire {
   uint32_t version;
   uint32_t _rsv0;
@@ -452,7 +452,7 @@ inline bool fillChannelsInfo(uint8_t *out, size_t cap)
   return true;
 }
 
-// Apple80211 channel flags (26C5035r ChanSpecConvToApple80211Channel).
+// Apple80211 channel flags (26C91 ChanSpecConvToApple80211Channel).
 constexpr uint32_t kAppleChanFlag20MHz = 0x002u;
 constexpr uint32_t kAppleChanFlag40MHz = 0x004u;
 constexpr uint32_t kAppleChanFlag2GHz = 0x008u;
@@ -985,7 +985,7 @@ inline bool handleGetChanSeq(State &s, void *arg)
   return true;
 }
 
-// IOC 155: apple80211_awdl_election_params (0x38 B, verified against 26C5035r initFWElectionParams).
+// IOC 155: apple80211_awdl_election_params (0x38 B, verified against 26C91 initFWElectionParams).
 inline bool handleSetElectionParams(State &s, const void *arg)
 {
   if (!arg) { ++s.nullArgs; return false; }
@@ -1050,7 +1050,7 @@ inline bool handleSetOobRequest(State &s, const void *arg, uint8_t dstMacOut[6],
 }
 
 // Select the active operating channel for WCN7860's single-channel AWDL VDEV:
-// 1. Parse apple80211_awdl_sync_channel_sequence (IOC 128, 26C5035r verified:
+// 1. Parse apple80211_awdl_sync_channel_sequence (IOC 128, 26C91 verified:
 //    +0x05 length [1..32], +0x0c + i*12 + 4 low byte = 802.11 channel number)
 //    and pick the most frequent valid 5 GHz channel (>= 36), else most frequent 2.4 GHz channel.
 // 2. Otherwise prefer whichever of masterChannel / secondaryMasterChannel is 5 GHz (>= 36),
@@ -1288,7 +1288,7 @@ inline bool parseEthernetTx(const uint8_t *eth, uint32_t ethLen, uint8_t dstMac[
   return true;
 }
 
-// Populate 26C5035r 72-byte apple80211_act_frm_hdr for IO80211VirtualInterface::bpfTapInput(m, 12u, hdr, 0x48).
+// Populate 26C91 72-byte apple80211_act_frm_hdr for IO80211VirtualInterface::bpfTapInput(m, 12u, hdr, 0x48).
 inline bool fillActFrmHdr(uint8_t out[kActFrmHdrBytes], const uint8_t *frame, uint32_t length,
                           uint32_t channel, int32_t rssiDbm, uint64_t fwTsUs, uint64_t hostTsUs)
 {
@@ -1362,6 +1362,20 @@ struct ActionRxRing {
     return true;
   }
 };
+
+// Event-driven Skywalk queue and BSD link transitions once awdl0 is BSD-attached.
+struct DatapathAction {
+  bool enableQueues, disableQueues, reportLinkUp, reportLinkDown;
+};
+
+inline DatapathAction planDatapathSync(bool ifaceEnabled, bool radioReady,
+                                       bool queuesEnabled, bool linkReportedUp)
+{
+  if (ifaceEnabled) {
+    return {!queuesEnabled, false, radioReady && !linkReportedUp, !radioReady && linkReportedUp};
+  }
+  return {false, queuesEnabled, false, linkReportedUp};
+}
 
 // Sanitized state summary string (never emits raw MAC or BSSID bytes).
 inline size_t formatSummary(const State &s, char *out, size_t cap)

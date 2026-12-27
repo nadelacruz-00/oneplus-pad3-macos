@@ -213,7 +213,9 @@ inline uint32_t httBuildSrngSetup(uint8_t *at, uint32_t capacity, const HttRing 
   put32(at + 20, uint32_t(r.headBus >> 32));
   put32(at + 24, uint32_t(r.tailBus & 0xffffffffu));
   put32(at + 28, uint32_t(r.tailBus >> 32));
-  // MSI address and data, interrupt batching and the low threshold: none (this host polls)
+  // MSI address and data, interrupt batching and the low threshold: none, as ath12k leaves them. The buffers come back over
+  // the data path's rings, whose interrupt brings the turn that fills these again. (ath12k has the monitor status rings
+  // interrupt; nothing here selects frames for them, and they stay full.)
   return bytes;
 }
 

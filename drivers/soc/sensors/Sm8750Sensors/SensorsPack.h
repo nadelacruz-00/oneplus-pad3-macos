@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The read-only file tree the ADSP's sensor protection domain reads through FastRPC (SensorsRpc.h): the phone's /vendor/etc/sensors,
- * /mnt/vendor/persist/sensors and /sys/devices/soc0, pulled once from Android and packed on the host by scripts/make-sensor-pack.py
- * into one file of the RAM Data seed (/private/var/ngpu/sensors/pack.bin). Reading vendor's EROFS and persist's ext4 in place would need
- * two file systems and super's partition table in the kernel for what one pack does; a pack also holds exactly what Android showed the
+ * /mnt/vendor/persist/sensors and /sys/devices/soc0, packed on the host by make-erhai-sensor-pack.py into one file on the ESP
+ * (SensorsLoad.h). Reading vendor's EROFS and persist's ext4 in place would need two file systems and super's partition table in the kernel for what one pack does; a pack also holds exactly what Android showed the
  * DSP, the phone's own calibration included. Portable C without a C library.
  *
  * The file (little endian):

@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 <!-- Event-driven root LaunchDaemon bridging Sm8750Thermal thermal-state updates
-     to com.apple.system.thermalpressurelevel for ProcessInfo.thermalState. -->
+     to com.apple.system.thermalpressurelevel for ProcessInfo.thermalState, and
+     macOS Low Power Mode to machdep.sm8750_policy_lpm. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>org.erhai.thermald</string>

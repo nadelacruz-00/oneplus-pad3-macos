@@ -12,6 +12,7 @@
 #include "Sm8750VideoVTEncoder.h"
 #include "Sm8750VideoVTCallerSurface.h"
 #include "Sm8750VideoNative.h"
+#include "GpuFrame.h"
 #include "../VideoStreamState.h"
 
 using namespace vtwire;
@@ -172,6 +173,9 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
   const contract::Surface &v = c.layout;
   bool ok = false;
   if (found && enc::validEncodeSurface(v, s->geom.width, s->geom.height, s->geom.bitDepth) && !c.memory->prepare()) {
+    // The client submits a frame when its GPU work is scheduled, not when it is done.
+    GpuFrame frame{{c.surface, nullptr}, UINT64_MAX, 0, 0, 0, 0};
+    sm8750_gpu_frame_wait(&frame);
     sm8750video::vtsurface::lock(c, sm8750video::vtsurface::kLockReadOnly);
 #ifdef KERNEL
     struct PhysicalReadWindow {
@@ -196,7 +200,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
         if (!arm_aperture_contains_pa(pa) || !pmap_valid_address(pa)) return false;
         const vm_offset_t addr = phystokv_range(pa, &run);
         if (!addr || !run || run > maxWant || run > UINTPTR_MAX - addr) return false;
-        // phystokv_range() maps DRAM as cacheable Normal WB-RWA. GPU/Metal/Turnip
+        // phystokv_range() maps DRAM as cacheable Normal WB-RWA. The GPU's
         // and WindowServer IOSurfaces use VM_WIMG_WCOMB (Normal Non-Cacheable);
         // reject any non-default-cacheable page so readSurfaceIntoRaw() falls back
         // to createMappingInTask(), honoring pmap_cache_attributes(pn).

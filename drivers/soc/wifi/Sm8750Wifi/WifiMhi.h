@@ -581,6 +581,16 @@ inline void mhiContextsProgram(MhiContexts &c, const MhiIo &io, uint32_t reglen)
   ++c.writes;
 }
 
+// Whether the device filled an event ring entry nobody has walked yet.
+inline bool mhiEventPending(const MhiContexts &c)
+{
+  using namespace mhidetail;
+  if (!c.va) return false;
+  for (unsigned r = 0; r < kMhiEventRings; ++r)
+    if (load64(mhiEventCtx(c, r) + 28) != c.acked[r]) return true;
+  return false;
+}
+
 // Gives the device back the event ring entries it filled; returns how many rings moved.
 inline unsigned mhiEventAck(MhiContexts &c, const MhiIo &io, uint32_t reglen)
 {

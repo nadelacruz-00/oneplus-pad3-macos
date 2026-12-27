@@ -274,7 +274,7 @@ struct ColdHarness {
         pops.oobSet = [](void *) -> IOReturn { return kIOReturnSuccess; };
         pops.oobClear = [](void *) {};
         pops.hfiSend = [](void *, uint8_t, const uint32_t *, uint8_t) -> IOReturn { return kIOReturnSuccess; };
-        pops.cpStart = [](void *c, uint32_t, uint16_t *) -> IOReturn {
+        pops.cpStart = [](void *c, uint16_t *) -> IOReturn {
             static_cast<ColdHarness *>(c)->calls.push_back("cpStart");
             return kIOReturnSuccess;
         };
@@ -293,14 +293,11 @@ struct ColdHarness {
 
         A830RecoveryOps rops{};
         rops.context = this;
-        rops.failInflight = [](void *) -> uint32_t { return 1; };
-        rops.gate = [](void *c, uint8_t g, uint8_t) {
+        rops.gate = [](void *c, uint8_t g) {
             static_cast<ColdHarness *>(c)->gates.push_back(g);
         };
-        rops.fenceSignal = [](void *) {};
         rops.irqRestore = [](void *) {};
-        rops.plan = [](void *, uint8_t, uint32_t *restart) -> uint32_t { *restart = 10; return 1; };
-        rops.replay = [](void *, uint32_t *n) -> IOReturn { *n = 0; return kIOReturnSuccess; };
+        rops.plan = [](void *, bool, uint32_t *n) -> uint32_t { *n = 0; return 1; };
         rops.cxAccessible = [](void *c) -> bool { return static_cast<ColdHarness *>(c)->cxAccessibleVal; };
 
         pops.gxSupply = [](void *c, bool on) -> IOReturn {

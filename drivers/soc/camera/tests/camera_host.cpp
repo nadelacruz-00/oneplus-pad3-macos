@@ -21,7 +21,7 @@
 #include "CameraTables.h"
 #include "CameraReset.h"
 #include "CameraLease.h"
-#include "CameraPreview.h"
+#include "ErhaiCameraIsp.h"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -188,9 +188,35 @@ struct Board {
   enum { tRearVddd, tRearVdda, tRearVddio, tRearAfvdd, tRearMclk, tRearReset, tFrontVddio, tFrontDvdd, tFrontAvdd, tFrontMclk,
          tFrontReset, tRearResetLow, tRearMclkOff, tRearVdddOff, tRearVddaOff, tFrontResetLow, tFrontMclkOff, tFrontRailOff };
   Slave rearSlave, frontSlave;
+  // The focus motor: it answers with its supply up, and drops what is written while it still moves (lensMoveUs).
+  struct Lens {
+    std::map<uint8_t, uint8_t> reg;
+    std::vector<unsigned> positions;
+    uint64_t movedAt = 0, railAt = 0;
+    unsigned dropped = 0, rested = ~0u;   // rested: the position when the supply went
+    bool absent = false, onLiveBus = false;   // onLiveBus: its supply came up after the controller's reset
+  } lens;
+  static constexpr uint64_t lensMoveUs = 10710;   // 3/4 of 14.28 ms
+  bool lensWrite(const std::vector<uint8_t> &bytes)
+  {
+    if (lens.absent || !railOn(kRailRearLens) || !railOn(kRailRearVddio) || now < lens.railAt + 10000) return false;
+    if (!lens.positions.empty() && now < lens.movedAt + lensMoveUs) {
+      ++lens.dropped;
+      return true;
+    }
+    for (unsigned i = 1; i < bytes.size(); ++i) lens.reg[uint8_t(bytes[0] + i - 1)] = bytes[i];
+    if (bytes[0] == 3 && bytes.size() == 3) {
+      lens.positions.push_back(unsigned(bytes[1]) << 8 | bytes[2]);
+      lens.movedAt = now;
+    }
+    return true;
+  }
+  const uint8_t eeprom[6] = {0x34, 0x02, 0x68, 0x01, 0xc8, 0x01};   // at 0x40; made up
+  uint16_t eepromPointer = 0;
   // CCI
   std::vector<uint32_t> queue[2];
   std::vector<uint32_t> readFifo;
+  bool cciReset = false;
   unsigned railVotes = 0;
   std::vector<std::string> vrmLog;
   // Level 3: CAMCC PLL0, the CAMSS blocks, the SMMU, the frame buffer, the frames.
@@ -856,6 +882,15 @@ struct Board {
     }
     mem[size_t(cachedPageIdx) * 4096u + size_t(bus & 0xfffu)] = byte;
   }
+  unsigned interrupts = 0;
+  // An edge-triggered line: a status set while another is uncleared raises nothing.
+  void raise(uint32_t top)
+  {
+    const uint64_t c = kCsidLite0;
+    const bool high = v(c + kCsidTopStatus) & v(c + kCsidTopMask);
+    r[c + kCsidTopStatus] |= top;
+    if (!high && (top & v(c + kCsidTopMask))) ++interrupts;
+  }
   // One frame: the colour bars (the rear's test pattern) or a flat grey scene, RAW10 MIPI-packed, the lines unpadded (or padded to
   // 16 bytes with framePadded), written through the SMMU at the latched address; SOF/EOF, BUF_DONE, RUP_DONE.
   void produceFrame()
@@ -868,6 +903,7 @@ struct Board {
     unsigned height = (unsigned(sensor.at(0x320a))<<8 | sensor.at(0x320b));
     if (!extraLinesAtFrame || frame == extraLinesAtFrame) height += extraLines;
     r[c + kCsidRdiStatus] |= kRdiInputSof | kRdiCamifSof;
+    if (v(c + kCsidRdiMask) & kRdiInputSof) raise(kCsidTopRdi0);
     if (rupPending) {
       r[c + kCsidRdiStatus] |= kRdiRupDone;
       rupPending = false;
@@ -902,7 +938,7 @@ struct Board {
       }
     r[c + kCsidRdiStatus] |= kRdiInputEof | kRdiCamifEof;
     r[c + kCsidBufStatus] |= kCsidBufRdi0;
-    r[c + kCsidTopStatus] |= kCsidTopBufDone;
+    raise(kCsidTopBufDone);
     ++framesWritten;
     if (frameHook) frameHook(frame, false);
   }
@@ -915,6 +951,7 @@ struct Board {
     if (staleBufDoneAtStart && !staleSeen) {   // a BUF_DONE at once, no frame behind it
       staleSeen = true;
       r[kCsidLite0 + kCsidBufStatus] |= kCsidBufRdi0;
+      raise(kCsidTopBufDone);
     }
     if (!nextFrameAt) nextFrameAt = now + 33333;
     while (now >= nextFrameAt) {
@@ -928,6 +965,7 @@ struct Board {
   {
     const unsigned m = kCciMaster;
     if (off == kCciResetCmd) {
+      cciReset = true;
       queue[0].clear();
       queue[1].clear();
       r[kCci0 + kCciIrqStatus] |= kCciRstDone;
@@ -977,6 +1015,12 @@ struct Board {
           bytes.push_back(uint8_t(queue[q][word] >> (8 * (b % 4))));
         }
         i += (count + 1 + 3) / 4 - 1;
+        if (address == ERHAI_CAMERA_REAR_LENS_ADDRESS && lensWrite(bytes)) continue;
+        if (address == ERHAI_CAMERA_REAR_EEPROM_ADDRESS && sensorReady(true)) {
+          if (bytes.size() != 2) violations.push_back("a write to the module's EEPROM");
+          eepromPointer = uint16_t(bytes[0] << 8 | bytes[1]);
+          continue;
+        }
         const bool exposure = count >= 2 && uint16_t(bytes[0] << 8 | bytes[1]) == 0x3e00;
         if (exposure) ++exposureWrites;
         if (!cciPinsPulled || address != rearSlave.address || !sensorReady(true) ||
@@ -989,13 +1033,15 @@ struct Board {
         for (unsigned b = 2; b < count; ++b) rearSlave.reg[rearSlave.pointer++] = bytes[b];
       } else if (cmd == kCciRead) {
         const unsigned count = (w >> 4) & 0xf;
-        if (!cciPinsPulled || address != rearSlave.address || !sensorReady(true)) {
+        const bool stored = address == ERHAI_CAMERA_REAR_EEPROM_ADDRESS;
+        if (!cciPinsPulled || (address != rearSlave.address && !stored) || !sensorReady(true)) {
           error = true;
           status |= cciNack(m, q) | (1u << 13);
           break;
         }
         std::vector<uint8_t> data = {uint8_t(address << 1 | 1)};
-        for (unsigned b = 0; b < count; ++b) {
+        for (unsigned b = 0; stored && b < count; ++b) data.push_back(eeprom[(eepromPointer - 0x40 + b) % sizeof eeprom]);
+        for (unsigned b = 0; !stored && b < count; ++b) {
           const uint16_t p = rearSlave.pointer++;
           uint8_t val = rearSlave.reg.count(p) ? rearSlave.reg[p] : 0;
           if (p == 0x3107) val = uint8_t(rearId >> 8);
@@ -1063,6 +1109,10 @@ struct Board {
         const bool was = l.en & 0x80;
         l.en = cmds[i].value ? 0x80 : 0;
         if (!was && cmds[i].value) {
+          if (rail == kRailRearLens) {
+            lens.railAt = now;
+            lens.onLiveBus = cciReset;
+          }
           if (rail == kRailRearVddd) at[tRearVddd] = int64_t(now);
           if (rail == kRailRearVddio) at[tRearVddio] = int64_t(now);
           if (rail == kRailRearAfvdd) at[tRearAfvdd] = int64_t(now);
@@ -1070,6 +1120,7 @@ struct Board {
           if (rail == kRailFrontDvdd) at[tFrontDvdd] = int64_t(now);
         }
         if (was && !cmds[i].value) {
+          if (rail == kRailRearLens) lens.rested = lens.positions.empty() ? 0 : lens.positions.back();
           if (rail == kRailRearVddd) at[tRearVdddOff] = int64_t(now);
           if (rail == kRailFrontVddio || rail == kRailFrontDvdd) at[tFrontRailOff] = int64_t(now);
         }
@@ -1129,6 +1180,11 @@ struct TestOps {
     b.syncSlave(true);
     b.syncSlave(false);
     b.tick();
+  }
+  uint32_t interrupts() { return b.interrupts; }
+  void awaitInterrupt(uint32_t seen, uint32_t ms)
+  {
+    for (unsigned us = 0; us < ms * 1000 && b.interrupts == seen; us += 100) udelay(100);
   }
   // Level 3's additions.
   std::vector<bool> mmBusCalls;
@@ -1240,6 +1296,25 @@ struct TestOps {
   {
     return (liveLimit && liveFrames >= liveLimit) || (cancelAtUs && b.now >= cancelAtUs) ||
            (cancelStep && !steps.empty() && steps.back() >= cancelStep);
+  }
+  // The client's lens requests: lensAt[n] is asked for once frame n is out.
+  std::map<unsigned, unsigned> lensAt;
+  std::vector<bool> lensReady;
+  std::vector<uint8_t> lensStored;
+  bool lensWanted(unsigned &position)
+  {
+    const auto it = lensAt.find(liveFrames);
+    if (it == lensAt.end()) return false;
+    position = it->second;
+    lensAt.erase(it);
+    return true;
+  }
+  template <class Lens>
+  void lensChanged(const Lens &lens)
+  {
+    CHECK(lens.position() == (lens.moves() && lens.ready() ? b.lens.positions.back() : 0));
+    lensReady.push_back(lens.ready());
+    lensStored.assign(lens.stored(), lens.stored() + 6);
   }
   uint64_t hostTicks() { return b.now; }
   void livePaced(uint64_t missing)
@@ -1426,11 +1501,11 @@ static void testSensors() {
     for (unsigned i=0;i<kRailCsiphy1p2;++i) CHECK(!r.b.railOn(i));
     verify(r.b);
   }
-  for(int stop: {211,212,213,214,215}) {
+  for(int stop: {211,212,213,214,215,216}) {
     Rig r; PowerOptions po; po.stopAt=stop;
     auto result=r.run(Sensor::rear,po);
     CHECK(result.failure==Failure::stopped && result.failedStep==-stop && result.cleanOff);
-    CHECK(!r.b.rearReleased); for(unsigned i=0;i<6;++i) CHECK(!r.b.railOn(i)); verify(r.b);
+    CHECK(!r.b.rearReleased); for(unsigned i=0;i<kRailCsiphy1p2;++i) CHECK(!r.b.railOn(i)); verify(r.b);
   }
   Rig bad; bad.b.rearId=0x1234; CHECK(!bad.run(Sensor::rear,PowerOptions{}).idOk); verify(bad.b);
 }
@@ -1451,12 +1526,17 @@ static void testStream(bool front, bool live, bool full=false) {
   CHECK(reg.at(front ? 0x3e08:0x3e09)==0 && reg.at(0x3e07)==128);
   if(live) CHECK(r.ops.liveFrames==4);
   else if (!r.ops.kept.empty()) {
-    const size_t pixels=size_t(res.width/2)*(res.height/2);
-    std::vector<float> work(pixels*3); std::vector<uint8_t> rgb(pixels*3),bgra(pixels*4); Sm8750IspStats st{};
-    CHECK(erhaiPreview(r.ops.kept.data(),res.width,res.height,res.stats.stride,kSensorBayer,64,1,
-                      work.data(),rgb.data(),bgra.data(),&st)==0);
-    CHECK(st.width==res.width/2 && st.height==res.height/2 && bgra[3]==255 && bgra[0]>0);
-    CHECK(abs(int(bgra[0])-int(bgra[1]))<8 && abs(int(bgra[1])-int(bgra[2]))<8);
+    const uint32_t ow=(res.width/2u)&~1u, oh=(res.height/2u)&~1u;
+    std::vector<uint16_t> lin(size_t(res.width)*res.height);
+    std::vector<uint8_t> bgra(size_t(ow)*oh*4u);
+    ErhaiIspAwbState awb{};
+    CHECK(erhaiIspRenderEx(r.ops.kept.data(),r.ops.kept.size(),res.width,res.height,res.stats.stride,
+                           kSensorBayer,64,1,lin.data(),lin.size(),&awb,1.0f,nullptr,
+                           0,bgra.data(),size_t(ow)*4u,nullptr,0,ow,oh)==0);
+    const uint8_t *mid=bgra.data()+((size_t)(oh/2u)*ow+(ow/2u))*4u;
+    CHECK(mid[3]==255 && mid[0]>0);
+    // Warm-preserving AWB (+3.5% R, -3.5% B) amplified by CCM keeps neutral mid-gray within +-24 counts.
+    CHECK(abs(int(mid[0])-int(mid[1]))<24 && abs(int(mid[1])-int(mid[2]))<24);
   } else CHECK(false);
   verify(r.b);
 }
@@ -1522,7 +1602,6 @@ struct LiveRun {
     opt.pattern = false;
     opt.ae = false;
     opt.live = true;
-    opt.pollUs = 5000;   // 5 ms simulated poll keeps ASan guard scans fast without changing 33 ms frame timing
     r.b.strictWmOff = true;
     r.ops.liveLimit = 8;
   }
@@ -1564,6 +1643,7 @@ static void testLiveTargets() {
     CHECK(l.r.ops.liveFrames == 8 && l.r.ops.liveSkips == 0 && l.r.ops.missingSum == 0);
     CHECK(l.r.b.framesDropped == 0 && l.r.b.aupWhilePending == 0 && res.liveDrained == 1);
     CHECK(aupChecked == 9);
+    CHECK(res.passes <= 3 * (res.bufDone + res.liveDrained) + 3);   // the thread sleeps between a frame's interrupts
     verify(l.r.b);
   }
   {   // T6a: two targets absorb a single 40 ms liveFrame delay without dropping the next sensor frame
@@ -1642,8 +1722,19 @@ static void testLiveTargets() {
     l.r.ops.liveLimit = 14;
     PairLayout pair;
     CHECK(pairLayout(front ? 1632 : 2104, front ? 1224 : 1560, pair));
-    unsigned overlaps = 0;
+    unsigned overlaps = 0, frameInvalidates = 0, partialPayloadInvalidates = 0;
     l.r.ops.invalidateHook = [&](const void *p, uint64_t n) {
+      if (!l.r.b.mem.empty()) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(l.r.b.mem.data());
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t end = a + uintptr_t(n);
+        const bool hit0 = a < base + pair.payload && base < end;
+        const bool hit1 = a < base + pair.second + pair.payload && base + pair.second < end;
+        if (hit0 || hit1) {
+          if ((a == base || a == base + pair.second) && n == pair.payload) ++frameInvalidates;
+          else ++partialPayloadInvalidates;
+        }
+      }
       if (l.r.b.aupFifo.empty() || l.r.b.mem.empty()) return;
       const uintptr_t q = reinterpret_cast<uintptr_t>(l.r.b.mem.data()) + ((uint64_t(l.r.b.aupFifo.front()) << 8) - kIovaWindowBase);
       const uintptr_t a = reinterpret_cast<uintptr_t>(p);
@@ -1651,8 +1742,37 @@ static void testLiveTargets() {
     };
     const auto &res = l.run();
     dumpOnFailure(l, res, "T12");
-    CHECK(res.ok && overlaps == 0 && res.aeCount > 0 && res.aeWrites > 0 && l.r.ops.missingSum == 0);
+    CHECK(res.ok && overlaps == 0 && partialPayloadInvalidates == 0 && frameInvalidates == l.r.ops.liveFrames &&
+          res.aeCount > 0 && res.aeWrites > 0 && l.r.ops.missingSum == 0);
     verify(l.r.b);
+  }
+  {   // T12b: non-live exposureLoop() invalidates the whole frame once per AE sample (rear padded != bpl exercises aeStride())
+    Rig r;
+    Survey survey = r.survey();
+    PowerOptions po;
+    Session<TestOps> session(r.ops, po);
+    StreamOptions opt;
+    opt.pattern = false;
+    opt.ae = true;
+    opt.frames = 1;
+    unsigned wholeFrameInvalidates = 0, partialInvalidates = 0;
+    uint32_t frameBytes = 0;
+    r.ops.stepHook = [&](int step) {
+      if (step == kStepL3Memory) {
+        FrameLayout layout;
+        CHECK(frameLayout(2104, 1560, layout));
+        frameBytes = layout.payload;
+      }
+    };
+    r.ops.invalidateHook = [&](const void *p, uint64_t n) {
+      if (!frameBytes) return;
+      if (p == r.b.mem.data() && n == frameBytes) ++wholeFrameInvalidates;
+      else if (n < frameBytes) ++partialInvalidates;
+    };
+    Stream<TestOps> stream(r.ops, session, opt);
+    const auto &res = stream.run(Sensor::rear, r.loader, r.pmic, r.so, survey);
+    CHECK(res.ok && res.aeCount > 0 && wholeFrameInvalidates == res.aeCount && partialInvalidates == 0);
+    verify(r.b);
   }
   {   // T13: the bounded probe with two targets
     LiveRun l(true);
@@ -1698,9 +1818,8 @@ static void testLiveTargets() {
     CHECK(l.r.ops.liveFrames == 5 && res.bufDone == 5 && res.liveDrained == 0);
     verifyFenced(l.r.b);
   }
-  {   // T15: a stale BUF_DONE at stream-on (poll inside opt.staleUs = 1000 us)
+  {   // T15: a stale BUF_DONE at stream-on (inside opt.staleUs = 1000 us)
     LiveRun l(false);
-    l.opt.pollUs = 500;
     l.r.b.staleBufDoneAtStart = true;
     l.r.ops.contiguous = true;
     l.r.ops.liveLimit = 4;
@@ -1709,6 +1828,46 @@ static void testLiveTargets() {
     verify(l.r.b);
   }
 }
+static void testLens() {
+  {   // powered with the module, before the bus; never moved without a request
+    LiveRun l(false);
+    CHECK(l.run().ok && l.r.b.lens.rested == 0 && !l.r.b.lens.onLiveBus);
+    CHECK((l.r.ops.lensReady == std::vector<bool>{true}) && !l.r.b.railOn(kRailRearLens));
+    CHECK(l.r.ops.lensStored == std::vector<uint8_t>(l.r.b.eeprom, l.r.b.eeprom + 6));
+    verify(l.r.b);
+  }
+  {   // requests while streaming: no frame lost, let down to rest before the supply goes
+    LiveRun l(false);
+    l.r.ops.lensAt = {{1, 400}, {2, 400}, {3, 860}};
+    l.r.ops.contiguous = true;
+    const auto &res = l.run();
+    auto &m = l.r.b.lens;
+    CHECK(res.ok && res.cleanOff && l.r.ops.liveFrames == 8 && l.r.b.framesDropped == 0 && l.r.ops.missingSum == 0);
+    CHECK(m.reg[0xed] == 0xab && m.reg[6] == 0x84 && m.reg[7] == 1 && m.reg[8] == 0x6f);
+    CHECK((m.positions == std::vector<unsigned>{400, 860, 430, 215, 107}) && m.dropped == 0 && m.rested == 107);
+    CHECK((l.r.ops.lensReady == std::vector<bool>{true, true, true}) && !l.r.b.railOn(kRailRearLens));
+    verify(l.r.b);
+  }
+  for (int fault : {0, 1, 2}) {   // no motor, no supply, no answer mid-stream: the video goes on and the power-down stays clean
+    LiveRun l(false);
+    l.r.b.lens.absent = fault == 0;
+    if (fault == 1) l.r.b.vrmFail = kRailRearLens;
+    l.r.ops.lensAt = {{1, 400}, {3, 500}, {5, 600}};
+    if (fault == 2) l.r.b.frameHook = [&](unsigned frame, bool) { l.r.b.lens.absent = frame >= 4; };
+    const auto &res = l.run();
+    CHECK(res.ok && res.cleanOff && l.r.ops.liveFrames == 8 && l.r.b.framesDropped == 0);
+    CHECK(l.r.ops.lensReady.front() == (fault == 2) && !l.r.ops.lensReady.back());
+    CHECK(!l.r.b.railOn(kRailRearLens));
+    verify(l.r.b);
+  }
+  {   // the front camera has none
+    LiveRun l(true);
+    l.r.ops.lensAt = {{1, 400}};
+    CHECK(l.run().ok && l.r.ops.lensReady.empty() && l.r.b.lens.reg.empty());
+    verify(l.r.b);
+  }
+}
+
 static void testPllStandbyReopen() {
   Rig r;
   PowerOptions po;
@@ -1815,7 +1974,6 @@ static void testAntiBanding() {
       LiveRun l(front);
       l.opt.ae = true;
       l.opt.antiBandingHz = hz;
-      l.opt.pollUs = 100;
       l.r.b.scene[front ? 1 : 0] = 160;
       l.r.ops.liveLimit = 36;
       const auto &res = l.run();
@@ -1913,7 +2071,6 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
       opt.pattern = false;
       opt.ae = false;
       opt.live = true;
-      opt.pollUs = 5000;
       r.ops.liveFrames = 0;
       r.ops.liveLimit = 4;
       r.ops.liveSequence = 0;
@@ -1979,7 +2136,7 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
 int main() {
   testBoard(); testSensors(); testClient(); testFailures();
   testStream(false,false); testStream(true,false); testStream(false,true); testStream(true,true); testStream(false,false,true); testStream(true,false,true);
-  testPairLayout(); testLiveTargets();
+  testPairLayout(); testLiveTargets(); testLens();
   testPllStandbyReopen();
   testAntiBanding();
   testSmmuL3ScatterGatherAndLifecycle();

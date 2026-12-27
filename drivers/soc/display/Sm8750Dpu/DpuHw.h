@@ -45,8 +45,8 @@ constexpr uint32_t kMdssHwVersion = 0x00, kMdssIntrStatus = 0x10;   // msm msm_m
 // ---------------------------------------------------------------------------------------------------------------- DPU top
 // (msm dpu_hwio.h, the 7xxx interrupt set of dpu_hw_interrupts.c)
 constexpr uint32_t kTopIntfSel = 0x004, kTopIntr2En = 0x008, kTopIntr2Status = 0x00c, kTopIntrEn = 0x010, kTopIntrStatus = 0x014,
-                   kTopSplitEn = 0x2f4, kTopSplitUpper = 0x2f8, kTopSplitLower = 0x3f0, kTopDanger = 0x360, kTopSafe = 0x364,
-                   kTopVsyncSel = 0x414, kTopDceSel = 0x450, kTopDpPhyIntfSel = 0x460;
+                   kTopIntrClear = 0x018, kTopIntr2Clear = 0x02c, kTopSplitEn = 0x2f4, kTopSplitUpper = 0x2f8,
+                   kTopSplitLower = 0x3f0, kTopDanger = 0x360, kTopSafe = 0x364, kTopVsyncSel = 0x414, kTopDceSel = 0x450, kTopDpPhyIntfSel = 0x460;
 // TOP0 INTR bits (msm catalog): INTF0 underrun 24 / vsync 25, INTF1 26/27, INTF2 28/29, INTF3 30/31; PINGPONG0..3 done 8..11.
 constexpr unsigned kIntrIntfUnderrun[4] = {24, 26, 28, 30}, kIntrIntfVsync[4] = {25, 27, 29, 31};
 
@@ -108,8 +108,8 @@ constexpr uint32_t kMisrFrameCount = 0x1u, kMisrEnable = 1u << 8, kMisrStatus = 
 
 // ------------------------------------------------------------------------------------------------------------------- DSPP
 // DSPP0..3 at 0x54000 + 0x2000 n (len 0x1800). PCC v6 at +0x1700, enable bit 0.
-// Qualcomm SDE groups coefficients by input R, G, B, with outputs R, G, B at +0/+4/+8 in each group.
-// See docs/drivers/dpu-m4-pcc-colour.md for the Linux CTM comparison and the signed 18-bit word evidence.
+// Qualcomm SDE groups coefficients by input R, G, B, with outputs R, G, B at +0/+4/+8 in each group
+// (verified on SM8750 DPU 12.0 silicon: +0x14 maps in-R to out-G and +0x1c maps in-G to out-R; signed 18-bit S3.15).
 // GC v2 at +0x17c0: enable bit 0, LUT swap +0x1c, indexed LUT uploads through REGDMA.
 constexpr uint32_t kDsppBase = 0x54000, kDsppStride = 0x2000;
 constexpr unsigned kDsppCount = 4;
@@ -124,7 +124,7 @@ inline int32_t pccSignedQ15(uint32_t raw)
 }
 
 // ---------------------------------------------------------------------------------------------------------- MERGE_3D, DSC
-constexpr uint32_t kMerge3dBase[4] = {0x4e000, 0x4f000, 0x50000, 0x51000};   // MUX +0, MODE +4 (msm dpu_hw_merge3d.c)
+constexpr uint32_t kMerge3dBase[4] = {0x4e000, 0x4f000, 0x50000, 0x51000}, kMerge3dMux = 0x0, kMerge3dMode = 0x4;   // msm dpu_hw_merge3d.c
 // DSC 1.2 cores dce_0..3 at 0x80000 + 0x1000 n, two encoders each (msm dpu_hw_dsc_1_2.c): common MAIN_CNF +0 (bit 0 split panel,
 // bit 1 multiplex, 8:7 active slices per encoder); encoder n at +0x100 / +0x200: DF_CTRL +0 (bit 9 video), MAIN_CONF +0x30 (bpc 3:0,
 // bpp<<4 at 19:10, block prediction bit 20, minor version 31:28), PICTURE_SIZE +0x34 (h<<16|w), SLICE_SIZE +0x38 (h<<16|w);
@@ -144,11 +144,11 @@ constexpr unsigned kIntfCount = 4;
 constexpr uint32_t kIntfEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008, kIntfVsyncPeriod = 0x00c, kIntfVsyncWidth = 0x014,
                    kIntfDispVStart = 0x01c, kIntfDispVEnd = 0x024, kIntfActVStart = 0x02c, kIntfActVEnd = 0x034,
                    kIntfDispHctl = 0x03c, kIntfActHctl = 0x040, kIntfBorder = 0x044, kIntfUnderflowColor = 0x048,
-                   kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064,
+                   kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064, kIntfActDataHctl = 0x068,
                    kIntfPanelFormat = 0x090, kIntfCountEn = 0x0a8, kIntfFrameCount = 0x0ac, kIntfLineCount = 0x0b0,
-                   kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfIntrEn = 0x1c0,
-                   kIntfIntrStatus = 0x1c4;
-// INTF_CONFIG2 bit 0 wide bus, bit 4 data HCTL, bit 12 DSC data compression.
+                   kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfAvrMode = 0x274,
+                   kIntfAvrVtotal = 0x27c, kIntfIntrEn = 0x1c0, kIntfIntrStatus = 0x1c4, kIntfProgDrStart = 0x420;
+// INTF_CONFIG2 bit 0 wide bus, bit 4 data HCTL, bit 12 DSC data compression, bits 24 and 28 a mode change (DpuTiming.h).
 
 // -------------------------------------------------------------------------------------------------------------- DSI 6G ctrl
 // Offsets from the controller's base (msm dsi.xml, which counts from base + 4: DSI_6G_REG_SHIFT). CTRL: bit 0 enable, 1 video
@@ -160,13 +160,18 @@ constexpr uint32_t kDsiHwVersion = 0x000, kDsiCtrl = 0x004, kDsiStatus0 = 0x008,
                    kDsiVsyncHpos = 0x034, kDsiVsyncVpos = 0x038, kDsiLaneStatus = 0x0a8, kDsiLaneCtrl = 0x0ac,
                    kDsiErrIntMask0 = 0x10c, kDsiIntrCtrl = 0x110, kDsiClkCtrl = 0x11c, kDsiClkStatus = 0x120,
                    kDsiVersion = 0x1f4, kDsiVidCompress = 0x2a0;
-// The video timing shadow of SM8750 (SunUEFI's working seamless-VFP patch, after the downstream timing double-buffer: DB_MODE = 1,
-// TOTAL, TIMING_FLUSH = 1, DB_MODE = 0 on both controllers): Linux-relative 0x1e4 (flush) / 0x1e8 (DB mode), i.e. base + 0x1e8 /
-// base + 0x1ec. The survey reads base + 0x1e4..0x1ec as raw words so a boot settles the exact place.
-constexpr uint32_t kDsiTimingWords[3] = {0x1e4, 0x1e8, 0x1ec};
+constexpr uint32_t kDsiVidAvr = 1u << 29;   // VID_CFG0, Qualcomm dsi_ctrl_hw_cmn_setup_avr(): the host waits for a frame that comes late
+// The video timing's double buffer (Qualcomm dsi_ctrl_reg.h DSI_DSI_TIMING_FLUSH and DSI_DSI_TIMING_DB_MODE): while DB is 1 the hosts keep
+// the words above, once FLUSH is 1 they take the new ones at the next frame's start (DpuTiming.h).
+constexpr uint32_t kDsiTimingFlush = 0x1e4, kDsiTimingDb = 0x1e8;
+constexpr uint32_t kDsiTimingWords[3] = {kDsiTimingFlush, kDsiTimingDb, 0x1ec};   // what the survey reads
 
 // ------------------------------------------------------------------------------------------------------- the panel's modes
 constexpr unsigned modeHtotal(const Mode &m) { return kPanelWidth + m.hfp + m.hsync + m.hbp; }
 constexpr unsigned modeVtotal(const Mode &m) { return kPanelHeight + m.vfp + m.vsync + m.vbp; }
+// What the scanout reads of the DRAM, kB/s over all its channels, as Linux votes it: dpu_plane.c _dpu_plane_calc_bw for a frame of
+// 4 bytes a pixel, and sm8750_perf_data's bw_inefficiency_factor. A compressed frame may compress nothing.
+constexpr uint32_t scanoutKbps(const Mode &m) { return uint32_t(uint64_t(kPanelWidth) * modeVtotal(m) * m.hz * 4 * 120 / 100 / 1000); }
+constexpr uint32_t kScanoutPeakKbps = 800000;   // of each channel: its min_dram_ib
 
 }  // namespace sm8750dpu

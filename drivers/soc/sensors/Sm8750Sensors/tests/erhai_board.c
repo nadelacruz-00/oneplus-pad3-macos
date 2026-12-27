@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host tests of Sm8750Sensors' own parts and independent cross-checks of the imported codecs (docs/drivers/sensors.md section 4):
-//   guard     SensorsGuard.c: wait for the charger, settle, tokens, backoff, strikes, one-strike rules, the file-loop detector
+//   guard     SensorsGuard.c: wait for the DSP and the charger, settle, tokens, backoff
 //   policy    SensorsPolicy.c: SSC accelerometer floats -> panel edge (Ubuntu's mount matrix
 //             under iio-sensor-proxy 3.9's rule); the rotation with the keyboard cover's lock
 //   qmi/sns   the SNS frames against libqmi's SSC service description (message 0x20/0x21/0x22, TLVs 0x01/0x02/0x10/0x11) and the
@@ -18,7 +18,7 @@
 #include "../SensorsClient.h"
 #include "../SensorsHealth.h"
 #include "../SensorsPb.h"
-#include "../../Sm8750Power/QcomQrtr.h"
+#include "QcomQrtr.h"
 
 static uint32_t fbits(float f)
 {
@@ -43,6 +43,7 @@ static void guard(void)
     SgGuard g;
     SgConfig c;
     sg_defaults(&c);
+    c.settle_ms = 5000;
     sg_init(&g, &c);
     SgDsp d = healthy();
     // nothing before the DSP and its charger domain are up, and not before they settled
@@ -74,26 +75,14 @@ static void guard(void)
     sg_result(&g, 1, t + 3000);
     sg_result(&g, 0, t + 3000);
     CHECK(!sg_may_request(&g, t + 3999) && sg_may_request(&g, t + 4000) && sg_serve_files(&g));
-    // strikes: the sixth failure within ten minutes is the end
-    sg_init(&g, &c);
-    d = healthy();
-    sg_observe(&g, &d, 0);
-    CHECK(sg_observe(&g, &d, c.settle_ms) == SG_RUN);
-    t = c.settle_ms;
-    for (unsigned i = 0; i < 5; ++i) {t += 70000; sg_result(&g, 0, t);}
-    CHECK(g.state == SG_BACKOFF);
-    t += 70000;
-    sg_result(&g, 0, t);
-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_ERRORS && !sg_serve_files(&g) && !sg_may_request(&g, t + 3600000));
-    CHECK(sg_observe(&g, &d, t + 3600000) == SG_OFF);
-    // spread out (one every 3 minutes) they never add up; the backoff saturates at 64 s
+    // the backoff saturates at 64 s
     sg_init(&g, &c);
     sg_observe(&g, &d, 0);
     sg_observe(&g, &d, c.settle_ms);
     t = c.settle_ms;
     for (unsigned i = 0; i < 40; ++i) {t += 180000; sg_result(&g, 0, t);}
-    CHECK(g.state != SG_OFF && g.backoff_ms == c.backoff_max_ms);
-    // one strike: the fatal bit, a crash reason, the charger's new generation, its domain down, the link's new generation, link down
+    CHECK(g.state == SG_BACKOFF && g.backoff_ms == c.backoff_max_ms);
+    // the fatal bit, a crash reason, the charger domain or the link down: wait for them; a new generation of either: settle again
     for (int k = 0; k < 6; ++k) {
         sg_init(&g, &c);
         d = healthy();
@@ -106,16 +95,20 @@ static void guard(void)
         if (k == 3) d.charger_state = 0;
         if (k == 4) d.link_generation++;
         if (k == 5) d.dsp_up = 0;
-        static const int want[] = {SG_REASON_FATAL, SG_REASON_CRASH, SG_REASON_CHARGER, SG_REASON_CHARGER, SG_REASON_LINK, SG_REASON_LINK};
-        CHECK(sg_observe(&g, &d, c.settle_ms + 5) == SG_OFF && g.reason == want[k] && !sg_serve_files(&g));
-        d = healthy();
-        CHECK(sg_observe(&g, &d, c.settle_ms + 600000) == SG_OFF);   // for the rest of the boot
+        static const int want[] = {SG_REASON_FATAL, SG_REASON_CRASH, SG_REASON_NONE, SG_REASON_CHARGER, SG_REASON_NONE, SG_REASON_LINK};
+        CHECK(sg_observe(&g, &d, c.settle_ms + 5) == SG_WAIT && g.reason == want[k]);
+        CHECK(sg_serve_files(&g) == (want[k] == SG_REASON_NONE));
+        d.fatal = 0;
+        d.crash = NULL;
+        d.charger_state = SG_CHARGER_UP;
+        d.dsp_up = 1;
+        CHECK(sg_observe(&g, &d, 2 * c.settle_ms + 5) == SG_RUN);
     }
     // a DSP that is already dead is never touched, not even before the settling
     sg_init(&g, &c);
     d = healthy();
     d.fatal = 1;
-    CHECK(sg_observe(&g, &d, 0) == SG_OFF && g.reason == SG_REASON_FATAL);
+    CHECK(sg_observe(&g, &d, 0) == SG_WAIT && g.reason == SG_REASON_FATAL);
     // the charger may restart before we start (Sm8750Power's own business): we only begin from its newest generation
     sg_init(&g, &c);
     d = healthy();
@@ -123,24 +116,11 @@ static void guard(void)
     d.charger_ups = 2;   // a new generation: the settling starts over
     CHECK(sg_observe(&g, &d, c.settle_ms) == SG_WAIT && sg_observe(&g, &d, 2 * c.settle_ms - 1) == SG_WAIT);
     CHECK(sg_observe(&g, &d, 2 * c.settle_ms) == SG_RUN && g.charger_ups0 == 2);
-    // the file-call loop: more than 3000 in one minute
-    for (unsigned i = 0; i < 3000; ++i) sg_file_call(&g, 2 * c.settle_ms + 100 + i);
-    CHECK(g.state == SG_RUN);
-    sg_file_call(&g, 2 * c.settle_ms + 59000);
-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_FILE_STORM && !sg_serve_files(&g));
-    sg_init(&g, &c);
-    sg_observe(&g, &d, 0);
-    sg_observe(&g, &d, c.settle_ms);
-    for (unsigned m = 0; m < 5; ++m)
-        for (unsigned i = 0; i < 2900; ++i) sg_file_call(&g, c.settle_ms + 1 + m * 60000 + i * 20);
-    CHECK(g.state == SG_RUN);
-    sg_disable(&g);
-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_DISABLED);
     CHECK(sg_crash_is_sensors("err_qdi.c:EF:qsh_process:0x4") && sg_crash_is_sensors("sns_watchdog.c:84:thread idx 1"));
     CHECK(!sg_crash_is_sensors("charger_pd: battmngr") && !sg_crash_is_sensors(NULL));
-    for (int s = 0; s < 4; ++s) CHECK(strcmp(sg_state_name(s), "?"));
-    for (int r = 0; r < 8; ++r) CHECK(strcmp(sg_reason_name(r), "?"));
-    printf("PASS guard: waiting, settling, tokens, backoff, strikes, one-strike rules, the file loop\n");
+    for (int s = 0; s <= SG_BACKOFF; ++s) CHECK(strcmp(sg_state_name(s), "?"));
+    for (int r = 0; r <= SG_REASON_LINK; ++r) CHECK(strcmp(sg_reason_name(r), "?"));
+    printf("PASS guard: waiting, settling, tokens, backoff, what makes it wait\n");
 }
 
 // ---------------------------------------------------------------- policy
@@ -775,33 +755,16 @@ static void health_arena(void)
     h.link_generation = 5;
     SgDsp d = sensors_dsp_of(&h);
     CHECK(d.dsp_up && !d.fatal && d.charger_state == SG_CHARGER_UP && d.charger_ups == 2 && d.link_generation == 5 && !d.crash);
-    h.fatal_reports = 1;   // a fatal report in the past is enough
-    CHECK(sensors_dsp_of(&h).fatal);
-    h.fatal_reports = 0;
-    h.fatal = 1;
-    CHECK(sensors_dsp_of(&h).fatal);
-    h.fatal = 0;
     strcpy(h.crash, "err_qdi.c:EF:qsh_process");
+    CHECK(!sensors_dsp_of(&h).crash);   // an earlier crash
+    h.fatal = 1;
     d = sensors_dsp_of(&h);
-    CHECK(d.crash && sg_crash_is_sensors(d.crash));
+    CHECK(d.fatal && d.crash && sg_crash_is_sensors(d.crash));
+    h.fatal = 0;
     h.crash[0] = 0;
     h.version = SM8750_ADSP_HEALTH_VERSION + 1;   // another contract: a fatal sign, never up
     d = sensors_dsp_of(&h);
     CHECK(d.fatal && !d.dsp_up);
-    // ... and through the guard: the charger domain down holds, a past fatal report ends it
-    SgGuard g;
-    sg_init(&g, NULL);
-    h.version = SM8750_ADSP_HEALTH_VERSION;
-    h.charger_pd = 0;
-    d = sensors_dsp_of(&h);
-    CHECK(sg_observe(&g, &d, 0) == SG_WAIT && sg_observe(&g, &d, 60000) == SG_WAIT);
-    h.charger_pd = 0x1fffffff;
-    d = sensors_dsp_of(&h);
-    sg_observe(&g, &d, 60000);
-    CHECK(sg_observe(&g, &d, 80000) == SG_RUN);
-    h.fatal_reports = 1;
-    d = sensors_dsp_of(&h);
-    CHECK(sg_observe(&g, &d, 80001) == SG_OFF && g.reason == SG_REASON_FATAL);
     const char *why = NULL;
     // the default: the sensors' slice of the CDSP carveout, exactly the arena's size, the whole of it
     CHECK(PS_ARENA_DEFAULT == 0x9d200000ull && SM8750_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
@@ -847,6 +810,6 @@ int main(void)
     fastrpc();
     client();
     health_arena();
-    printf("PASS Sm8750Sensors piano tests: %u checks\n", checks);
+    printf("PASS Sm8750Sensors board tests: %u checks\n", checks);
     return 0;
 }

@@ -6,14 +6,8 @@ commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
 # The local tag of tools/build-support/Dockerfile: its suffix is the first 16 hex digits
 # of the file's SHA-256, so a changed recipe builds a new image. Change both together.
 [container]
-image = "gunyahvm-macos-kit-build:1a685a24600754c0"
-
-[cltools]
-url = "https://swcdn.apple.com/content/downloads/14/48/052-59890-A_I0F5YGAY0Y/p9n40hio7892gou31o1v031ng6fnm9sb3c/CLTools_Executables.pkg"
-filename = "CLTools-052-59890.pkg"
-sha256 = "3812e6cce85d90f2a142440628a56ececd90d7fcb2ebfb35cc2faee3d81bd6ab"
-runtime = "Library/Developer/CommandLineTools/usr/lib/clang/15.0.0/lib/darwin/libclang_rt.cc_kext_ios.a"
-runtime_sha256 = "1260c6dccc23da20a68fcd3991f74e968e00063837900b1b5bb30a0092ad1406"
+image = "erhai-macos-build:72bd104aabefd5bd"
+registry = "ghcr.io/yzddmr6/erhai-macos-build"
 
 [kdk]
 url = "https://download.developer.apple.com/Developer_Tools/Kernel_Debug_Kit_26.5.2_build_25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
@@ -30,71 +24,46 @@ url = "https://developer.apple.com/download/all/?q=Xcode%2026.1"
 directory = "MacOSX26.1.sdk"
 settings_sha256 = "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff"
 
-[display_reference]
-build = "26A434"
-member = "kernelcache.release.vma2"
-sha256 = "ca55ea8c4c86170e870380ae5501b8b43adb2d2d3db28be4531b3040653be203"
-
 [desktop_collection]
-build = "26C5035r"
+build = "26C91"
 member = "kernelcache.release.mac17j"
-sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+sha256 = "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87"
 
-# The released Ubuntu setup boot image (Android v2). Its Linux Image and DTB start the RAM installer; the
-# DTB, with the splash reservation, is the bootloader DTB of the macOS boot images. Release assets of a
-# version stay published.
+# The identity of that macOS (image/macos_release.py system_code), which tells an update whether the tablet already has it.
+# The desktop build checks it and prints the one it finds.
+[macos_system]
+root_code_sha256 = "91e87032e380aecbfb32dfcf9536c18d18aa16568cb2b36adf379940102dabdf"
+
+# The released Ubuntu setup boot image (Android v2). Its Linux Image, DTB and firmware start the installer
+# environment, whose modules are built from `source` at `commit` with the configuration the Image carries; the
+# DTB, with the splash reservation, is the bootloader DTB of the macOS boot images. Release assets of a version
+# stay published.
 [linux_boot]
-url = "https://github.com/yzddmr6/onepluspad-2pro-mainline/releases/download/v1.0.1/ubuntu-pad2pro-v1.0.1-setup-boot.img"
-filename = "ubuntu-pad2pro-v1.0.1-setup-boot.img"
-sha256 = "29b352b9636c1639c1e50fc68741275dc10e55702edc8fba9bd015a637831da2"
-tag = "erhai-v1.0.1"
-commit = "923afcd8b90b809a1a2925408b03434fe92df3ce"
-image_sha256 = "6044fefcbe30b82764577ddc4b3eeb3de7cee39f10e33309bea1028f361a1c82"
-dtb_sha256 = "a6e9c82929b42d892caec72b63750edfc4c0dafd433126422ae8c83dafe8ed19"
-
-# dtc and its library, for the boot step: the ADT generator compiles the board's device tree source.
-[dtc]
-url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/device-tree-compiler_1.7.0-2build1_amd64.deb"
-filename = "device-tree-compiler_1.7.0-2build1_amd64.deb"
-sha256 = "b2c1e8c86f18b6bda26408f92bfb9ec1a1e40bfdc41f1034600ccd68e82d2ed7"
-
-[libfdt]
-url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/libfdt1_1.7.0-2build1_amd64.deb"
-filename = "libfdt1_1.7.0-2build1_amd64.deb"
-sha256 = "274d20dfab9d6b216b5de85446a93f6ce5b2cd82c847b8dfdc508577f76eb96a"
+url = "https://github.com/yzddmr6/onepluspad-2pro-mainline/releases/download/v1.0.2/ubuntu-pad2pro-v1.0.2-setup-boot.img"
+filename = "ubuntu-pad2pro-v1.0.2-setup-boot.img"
+sha256 = "15ddb7e3c7615cafed99f76894657b677ddb45bd6de913894af14be742d2725d"
+tag = "erhai-v1.0.2"
+source = "https://github.com/yzddmr6/linux-sm8750.git"
+commit = "e87020348141086978e542fcd9661fbf4359e82a"
+image_sha256 = "ff04c30d0612921b7e588c7cfcd9ab80f10223b52780b5b43ff06ea19ae018f8"
+dtb_sha256 = "589c53702c3e15bef08a018f46ac177aa5f84331dab1a917c2d285a52f7c4668"
 
 # Offsets from the linked kernel collection base.
 [mac17j_segments]
 __TEXT = 0x4000
-__DATA_CONST = 0xdc0000
-__LASTDATA_CONST = 0xf38000
-__TEXT_EXEC = 0x4a10000
-__KLD = 0x549c000
-__LAST = 0x54ac000
-__KLDDATA = 0x58a4000
-__DATA = 0x58ac000
-__BOOTDATA = 0x5a20000
-__PRELINK_TEXT = 0x54b8000
-__PRELINK_DATA = 0x5b04000
-__PRELINK_INFO = 0x5b08000
-__PLK_TEXT_EXEC = 0x5b0c000
-__PLK_DATA_CONST = 0x5b10000
-__PLK_LLVM_COV = 0x5b14000
-__PLK_LINKEDIT = 0x5b18000
-__LINKINFO = 0x5d3c000
-
-[mesa]
-url = "https://gitlab.freedesktop.org/mesa/mesa.git"
-commit = "6faf5977d56fb4d7b859a6047590e30b2573f811"
-
-[darling]
-image = "gunyahvm-macos-appleclang:20260608"
-url = "https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip"
-filename = "debs_20260608.zip"
-sha256 = "27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd"
-
-[signer]
-url = "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
-filename = "apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
-commit = "2312b1e5bd77322c019613e0ca624e222c6c6e08"
-sha256 = "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002"
+__DATA_CONST = 0xdc4000
+__LASTDATA_CONST = 0xf3c000
+__TEXT_EXEC = 0x4a1c000
+__KLD = 0x54a8000
+__LAST = 0x54b8000
+__KLDDATA = 0x58b0000
+__DATA = 0x58b8000
+__BOOTDATA = 0x5a2c000
+__PRELINK_TEXT = 0x54c4000
+__PRELINK_DATA = 0x5b10000
+__PRELINK_INFO = 0x5b14000
+__PLK_TEXT_EXEC = 0x5b18000
+__PLK_DATA_CONST = 0x5b1c000
+__PLK_LLVM_COV = 0x5b20000
+__PLK_LINKEDIT = 0x5b24000
+__LINKINFO = 0x5d48000

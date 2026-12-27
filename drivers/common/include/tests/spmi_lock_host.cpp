@@ -19,9 +19,7 @@
 #include <vector>
 
 #include "Sm8750Spmi.h"
-#include "../../../soc/wifi/Sm8750Wifi/SpmiObserver.h"
-#include "../../../soc/power/Sm8750Power/SpmiObserver.h"
-#include "../../../board/erhai/input/ErhaiButtons/SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 #include "../../../soc/thermal/PmicAdc.h"
 #include "../../../soc/torch/TorchCore.h"
 
@@ -410,9 +408,9 @@ static uint32_t coreRd(uint32_t off)
   return 0;
 }
 
-// Each kext's Io over the model.
-namespace wifiio {
-using namespace sm8750wifi;
+// Shared SPMI observer Io over the model.
+namespace obsvio {
+using namespace sm8750spmi;
 uint32_t rd(void *, Window w, uint32_t off) { return w == Window::obsv ? obsvRd(off) : w == Window::core ? coreRd(off) : 0; }
 void wr(void *, Window w, uint32_t off, uint32_t v)
 {
@@ -420,27 +418,7 @@ void wr(void *, Window w, uint32_t off, uint32_t v)
 }
 void delay(void *, unsigned us) { hostDelay(us); }
 const Io io = {nullptr, rd, wr, delay};
-}  // namespace wifiio
-namespace powerio {
-using namespace sm8750power;
-uint32_t rd(void *, Window w, uint32_t off) { return w == Window::obsv ? obsvRd(off) : w == Window::core ? coreRd(off) : 0; }
-void wr(void *, Window w, uint32_t off, uint32_t v)
-{
-  if (w == Window::obsv) obsvWr(off, v);
-}
-void delay(void *, unsigned us) { hostDelay(us); }
-const Io io = {nullptr, rd, wr, delay};
-}  // namespace powerio
-namespace inputio {
-using namespace erhaibuttons;
-uint32_t rd(void *, Window w, uint32_t off) { return w == Window::obsv ? obsvRd(off) : w == Window::core ? coreRd(off) : 0; }
-void wr(void *, Window w, uint32_t off, uint32_t v)
-{
-  if (w == Window::obsv) obsvWr(off, v);
-}
-void delay(void *, unsigned us) { hostDelay(us); }
-const Io io = {nullptr, rd, wr, delay};
-}  // namespace inputio
+}  // namespace obsvio
 namespace adcio {
 using namespace sm8750thermal::adc;
 uint32_t rd(void *, Win w, uint32_t off)
@@ -489,9 +467,9 @@ static void reader(int kind, unsigned seed, unsigned count, Tally &t)
     uint8_t v[8] = {};
     bool ok = false;
     switch (kind) {
-      case 0: ok = sm8750wifi::spmiRead(wifiio::io, apid, reg, v, bytes) == sm8750wifi::ReadResult::ok; break;
-      case 1: ok = sm8750power::spmiRead(powerio::io, apid, reg, v, bytes) == sm8750power::ReadResult::ok; break;
-      case 2: ok = erhaibuttons::spmiRead8(inputio::io, apid, reg, v) == erhaibuttons::ReadResult::ok; break;
+      case 0: ok = sm8750spmi::spmiRead(obsvio::io, apid, reg, v, bytes) == sm8750spmi::ReadResult::ok; break;
+      case 1: ok = sm8750spmi::spmiReadOnce(obsvio::io, apid, reg, v, bytes) == sm8750spmi::ReadResult::ok; break;
+      case 2: ok = sm8750spmi::spmiRead8(obsvio::io, apid, reg, v) == sm8750spmi::ReadResult::ok; break;
       default: ok = bus.readApid(apid, reg, v, bytes) == sm8750thermal::adc::Err::none; break;
     }
     ++t.reads;
@@ -526,7 +504,7 @@ static void writer(int kind, unsigned seed, unsigned count, Tally &t)
       for (unsigned b = 0; ok && b < 7; ++b) same = same && back[b] == value[b];
     } else {
       ok = sm8750torch::spmiWriteByte(torchio::io, 0x46, value[0]) == sm8750torch::WriteResult::ok &&
-           sm8750power::spmiRead(powerio::io, int(ArbModel::kTorchApid), 0x46, back, 1) == sm8750power::ReadResult::ok;
+           sm8750spmi::spmiRead(obsvio::io, int(ArbModel::kTorchApid), 0x46, back, 1) == sm8750spmi::ReadResult::ok;
       same = ok && back[0] == value[0];
     }
     ++t.writes;

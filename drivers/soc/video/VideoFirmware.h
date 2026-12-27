@@ -148,7 +148,7 @@ class Firmware {
     hw.sha256(bytes, size, st.sha);
     const bool match = size == pinBytes && samePin(st.sha, pinSha);
     st.pinOk = match ? 1 : -1;
-    hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: %s", (unsigned long long)size, st.sha[0], st.sha[1],
+    if (!match || hw.ladder()) hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: %s", (unsigned long long)size, st.sha[0], st.sha[1],
             st.sha[2], st.sha[3], st.sha[4], st.sha[5], st.sha[6], st.sha[7],
             match ? "the pinned vpu35_4v.mbn" : "NOT the pinned file: refused");
     if (!match) return fail(kStepFwPin, kErrFwPin);
@@ -159,7 +159,7 @@ class Firmware {
     const char *why = parsed ? "the ELF or program headers do not parse" : imageVerdict(st.mdt, &st.loadable);
     st.span = parsed ? 0 : qcom_mdt_span(&st.mdt);
     st.metaBytes = parsed ? 0 : qcom_mdt_metadata_size(&st.mdt);
-    hw.note("firmware: ELF%u, %u program headers, %u loadable, hash at %d, %s, span %#llx at %#llx, metadata %llu bytes%s%s",
+    if (hw.ladder()) hw.note("firmware: ELF%u, %u program headers, %u loadable, hash at %d, %s, span %#llx at %#llx, metadata %llu bytes%s%s",
             st.mdt.elf64 ? 64 : 32, st.mdt.count, st.loadable, st.mdt.hash, st.mdt.relocatable ? "relocatable" : "fixed",
             (unsigned long long)st.span, (unsigned long long)st.mdt.min_address, (unsigned long long)st.metaBytes, why ? ": " : "",
             why ? why : "");
@@ -218,7 +218,7 @@ class Firmware {
     (void)size;
     hw.barrier();
     hw.carveoutUnmap();
-    hw.note("firmware: %u segments, %llu bytes stored at %#llx (+ %#llx mapped write-combined), unmapped", st.loadable,
+    if (hw.ladder()) hw.note("firmware: %u segments, %llu bytes stored at %#llx (+ %#llx mapped write-combined), unmapped", st.loadable,
             (unsigned long long)st.stored, (unsigned long long)kCarveout, (unsigned long long)region);
     if (stopAt == kStepPasSegments) return fail(kStepPasSegments, kErrStopped);
     hw.stage(kStepPasAuth, "PAS auth_and_reset(9)");

@@ -45,6 +45,8 @@ void sm8750_cpuidle_latency_release(int handle);
 
 // sm8750-sleep=1: system sleep is suspend-to-idle (false: the ADT's sleep-disabled holds and macOS never sleeps).
 bool sm8750_sleep_enabled(void);
+// A sleep ends at this second of wall time at the latest, 0 none.
+void sm8750_sleep_alarm(uint32_t utc);
 // The last wake's source, as a name ("power-key", "lid", "usb", "volume-down", "timer", "irq", "keyboard", "aborted"; with 0064
 // "cancelled": a driver cancelled the suspend).
 int sm8750_s2idle_last_reason(void);
@@ -85,10 +87,10 @@ join(IOService *driver)
 constexpr IOReturn kAckNow = kIOPMAckImplied;
 
 // Votes other blocks depend on (2026-11-11, Sm8750Gpu's sm8750-gpu-suspend=1): the GPU's host CX/MX/DDR votes on apps DRV-2 are the
-// only HLOS votes for those resources (UFS, the display and the CPU have none of their own), and the power tree's drivers go down in
-// no fixed order. So Sm8750Gpu powers the GPU down in its kOff and lowers those votes only in an IOPlatformSleepAction (IOCPUSleepKernel's
+// only HLOS votes for those resources (the DDR's by what the display and the CPU say they need, Sm8750Bandwidth.h), and the power
+// tree's drivers go down in no fixed order. So Sm8750Gpu powers the GPU down in its kOff and lowers those votes only in an IOPlatformSleepAction (IOCPUSleepKernel's
 // PreSleep, after every driver of the power tree acknowledged kOff), puts them back in its IOPlatformWakeAction (PostResume, before any
-// driver's kOn), and keeps CX/MX at NOM_L1 unless told otherwise (sm8750-gpu-suspend-rails): a driver that needs CX while suspended is
+// driver's kOn), and keeps CX/MX where the lit panel needs them unless told otherwise (sm8750-gpu-suspend-rails): a driver that needs CX while suspended is
 // covered by that floor; at 0 the rails' votes go and only blocks already off in their kOff are safe.
 // Refusing a suspend: a driver that cannot go down puts itself back up as it was (never half down: no gated clock with its users still
 // running, no vote dropped that its hardware still needs) and acknowledges; the suspend goes on without its saving (Sm8750Gpu does so
@@ -126,15 +128,14 @@ displayScanout(IOService *dpu)
 	return engines != 0 ? Scanout::stopped : Scanout::running;
 }
 
-// The LLCC ISLAND1 slice (SCID 12) as CX collapse needs it (reserved ways 0x7fffffff, no bonus ways; docs/power.md §3.6): Sm8750Gpu
-// owns the LLCC. It reads the slice at every GPU boot and programs it with sm8750-llcc-island=1; this asks it, reading the two words
-// again (lock-free, any thread). False without Sm8750Gpu or before its first reading. Sm8750Audio's release of the LPASS votes waits
-// for it; k27 0061/0062 read the slice themselves at boot (their own probe, before any kext) and do not see a later programming
-// unless 0064's sm8750-llcc-island-live=1 is set (then they read the two words again at each ss3 decision).
+// Whether the ADSP's slice of the system cache (ISLAND1, SCID 12) is reserved, which releasing the LPASS votes needs. The kernel
+// reserves it at boot; Sm8750Gpu reads it. False without Sm8750Gpu. Lock-free, any thread.
 inline bool
 llccIslandReady()
 {
-	IOService *a830 = IOService::copyMatchingService(IOService::serviceMatching("Sm8750Gpu"));
+	OSDictionary *matching = IOService::serviceMatching("Sm8750Gpu");
+	IOService *a830 = matching ? IOService::copyMatchingService(matching) : nullptr;
+	OSSafeReleaseNULL(matching);
 	if (a830 == nullptr) {
 		return false;
 	}

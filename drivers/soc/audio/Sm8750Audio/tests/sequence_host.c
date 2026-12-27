@@ -95,13 +95,13 @@ static const char *kUndo[] = {"PRM REL 0x202", "CLOSE 0x4010", 0, 0, 0, "CLOSE 0
                               "STOP 0x4001", "AMPS OFF"};
 enum {kSteps = sizeof kUp / sizeof kUp[0]};
 
-static ArSpeakerPlan plan;
+static ArPlaybackPlan plan;
 static struct Owner owner;
 static void setup(ArSeq *s)
 {
     ar_speaker_defaults(&plan);
     plan.buffer_phys = 0x9f000000ull; plan.buffer_bytes = 4 * 7680; plan.owner = &owner;
-    plan.amps_on = amps_on; plan.amps_off = amps_off;
+    plan.sink_on = amps_on; plan.sink_off = amps_off;
     memset(&owner, 0, sizeof owner);
     unsigned count;
     const ArStep *steps = ar_speaker_steps(&count);
@@ -315,15 +315,44 @@ static void testMapProblems(void)
     CHECK(s.error == ArSeqErrBuild && s.failed_step == 9);
 }
 
+// The external display's: no clock of PRM's, its own graphs, and the link's sound on, waited for, before they start.
+static int soundPending;
+static int sound_on(void *o) {(void)o; if (soundPending) return ArLocalPending; note("SOUND ON"); return 0;}
+static int sound_off(void *o) {(void)o; note("SOUND OFF"); return 0;}
+static void testDisplay(void)
+{
+    static const char *want[] = {"OPEN 0x4011", "CFG 0x6120", "CFG 0x6122", "CFG 0x6121", "OPEN 0x4002", "CFG 0x6030", "CFG 0x6031", "CFG 0x6035",
+                                 "MAP 0x19f000000", "PREPARE 0x4011", "PREPARE 0x4002", "SOUND ON", "START 0x4011", "START 0x4002",
+                                 "STOP 0x4002", "STOP 0x4011", "SOUND OFF", "UNMAP 0x77", "CLOSE 0x4002", "CLOSE 0x4011"};
+    ArSeq s;
+    ar_display_defaults(&plan);
+    plan.buffer_phys = 0x9f000000ull; plan.buffer_bytes = 4 * 7680; plan.sink_on = sound_on; plan.sink_off = sound_off;
+    unsigned count;
+    const ArStep *steps = ar_display_steps(&count);
+    ar_seq_init(&s, steps, count, AR_PORT_APM, AR_PORT_PRM, 0x100, &plan);
+    lines = 0;
+    struct Dsp d = healthy();
+    soundPending = 1;
+    drive(&s, &d);
+    CHECK(s.state == ArSeqIdle && lines == 11);
+    soundPending = 0;
+    drive(&s, &d);
+    CHECK(s.state == ArSeqUp);
+    ar_seq_stop(&s);
+    drive(&s, &d);
+    CHECK(s.state == ArSeqDown && !s.undo_errors && lines == sizeof want / sizeof want[0]);
+    for (unsigned i = 0; i < lines; ++i) CHECK(!strcmp(lg[i], want[i]));
+}
+
 static void testPump(void)
 {
     ArPump p;
-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 1, 7680, 1, 50) == -1);    // one slot
-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 17, 7680, 4, 50) == -1);   // too many
-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 9, 50) == -1);    // depth > slots
-    CHECK(ar_pump_init(&p, 0x1fffff000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == -1);    // past 4 GiB
-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0, AR_PORT_DATA, 8, 7680, 4, 50) == -1);       // no handle
-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == 0);     // 8 x 10 ms of 4 ch S16, 4 in flight
+    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x77, AR_PORT_DATA, 1, 7680, 1, 50) == -1);    // one slot
+    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x77, AR_PORT_DATA, 17, 7680, 4, 50) == -1);   // too many
+    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 9, 50) == -1);    // depth > slots
+    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x1fffff000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == -1);    // past 4 GiB
+    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0, AR_PORT_DATA, 8, 7680, 4, 50) == -1);       // no handle
+    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == 0);     // 8 x 10 ms of 4 ch S16, 4 in flight
     uint8_t b[GPR_MAX_PACKET], rsp[GPR_MAX_PACKET];
     GprPacket q;
     for (int i = 0; i < 4; ++i) {
@@ -460,6 +489,7 @@ int main(void)
     testUndoErrorsContinue();
     testIgnored();
     testMapProblems();
+    testDisplay();
     testPump();
     testCapturePump();
     testCaptureValidation();

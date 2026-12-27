@@ -103,3 +103,9 @@ B1b (2026-11-11), new code; what it re-expresses (no code copied) and the facts 
   The Linux msm DPU driver (GPL-2.0, specification only, listed above): TOP0 INTR_EN/STATUS/CLEAR at +0x10/0x14/0x18 and that the
   status latches whatever the enable (dpu_hw_interrupts.c), the per-rect source address and stride registers of a multirect pipe
   (dpu_hw_sspp.c), SRCC3_EN. Nothing copied.
+
+The panel's refresh rates (DpuTiming.h). OnePlus's SM8750 display driver (GPL-2.0, specification only: dsi_ctrl.c, dsi_ctrl_hw_cmn.c,
+  dsi_ctrl_reg.h, sde_encoder_phys_vid.c, sde_hw_intf.c) for the DSI hosts' timing double buffer, the engines' shadow words and
+  INTF_CONFIG2 bits 24 and 28. That these words in one frame are all a switch between the panel's modes takes, and the line of
+  INTF_PROG_DR_START, were found on the tablet by Ayuilos
+  (https://github.com/yzddmr6/onepluspad-2pro-macos pull request 583); the code is new.

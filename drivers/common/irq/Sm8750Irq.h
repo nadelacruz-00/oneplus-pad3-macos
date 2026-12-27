@@ -7,16 +7,17 @@
 // What the kernel offers (verified in kernel-k27-0059-native, the native KC's kernel, by its symbol table and disassembly):
 // UniXNU's ArmCpu, linked into the kernel, drives the GICv3 and exports
 //   IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router)
+//   IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled)
 //   uint64_t armcpu_spi_count(uint32_t intid)
 // attach: INTID 32..1019 (SPI + 32), Group 1, priority 0xa0, edge or level, routed to the boot CPU (GICD_IROUTER), enabled; one
-// handler per INTID (a second attach: kIOReturnExclusiveAccess), 16 slots, no detach and no mask (this kernel has no
-// armcpu_spi_disable/enable/mask). The handler runs in primary interrupt context before the EOI and must deassert a level source.
+// handler per INTID (a second attach: kIOReturnExclusiveAccess), no detach. set_enabled: GICD_ISENABLER/ICENABLER, the line's own
+// bit. The handler runs in primary interrupt context before the EOI and must deassert a level source.
 // The platform registers no IOInterruptController for SPIs (only ArmCpu's per-CPU one), so IOService::registerInterrupt with
 // IOInterruptSpecifiers/IOInterruptControllers on a nub reaches nothing; the stock IOKit workloop shape is kept by a provider-less
 // IOInterruptEventSource that the SPI handler triggers (workLoopSource below).
 //
 // Parts: the facts (INTIDs, the PDC map, the TLMM interrupt registers and their INTR_CFG encoding); the pure state machines the host
-// tests run (Backoff, StormGuard, MissGuard, WakeStats); and with KERNEL: a wake-up word (Waiter), one SPI line with a storm guard
+// tests run (StormGuard, MissGuard, Earliest, WakeStats); and with KERNEL: a wake-up word (Waiter), one SPI line with a storm guard
 // that disables it at the distributor (SpiLine), and TLMM GPIO interrupts through the summary SPI shared by every kext (tlmm::Pin).
 // Everything has internal linkage (an anonymous namespace): the KC's native linker does not coalesce weak definitions, and the
 // summary dispatcher's state must be the owning kext's own.
@@ -30,12 +31,6 @@ namespace {
 // ------------------------------------------------------------------------------------------------------------------- facts
 // INTID of a GIC SPI (the DT's <0 N type> is SPI N).
 constexpr uint32_t intid(uint32_t spi) { return spi + 32; }
-
-// The GICv3 distributor (DT interrupt-controller@16000000; ADT /arm-io/intc): GICD_ICENABLER for the storm guard.
-constexpr uint64_t kGicd = 0x16000000;
-constexpr uint32_t kGicdBytes = 0x10000;
-constexpr uint32_t gicdIcenabler(uint32_t id) { return 0x180 + 4 * (id / 32); }
-constexpr uint32_t gicdBit(uint32_t id) { return 1u << (id % 32); }
 
 // SPIs from piano's DT (all level-high).
 constexpr uint32_t kSpiDwc3 = 133;          // usb@a600000 "dwc_usb3": the core's event-buffer interrupt
@@ -109,37 +104,14 @@ constexpr bool targetsKpss(uint32_t cfg) { return ((cfg & kCfgTargetMask) >> kCf
 constexpr bool reserved(unsigned gpio) { return (gpio >= 36 && gpio < 40) || (gpio >= 48 && gpio < 52) || gpio == 74; }
 // A GPIO whose interrupt, if enabled to the apps processor, would hold the summary line up for a driver that does not own it.
 constexpr bool foreignEnabled(uint32_t cfg) { return (cfg & kCfgEnable) && targetsKpss(cfg); }
+// Resolve a slot's wake-word index: a valid wakeSlot shares another slot's gen[] word; out-of-range defaults to slot.
+constexpr unsigned resolveWakeSlot(unsigned slot, uint32_t wakeSlot, unsigned maxSlots)
+{
+  return wakeSlot < maxSlots ? wakeSlot : slot;
+}
 }  // namespace tlmm
 
 // -------------------------------------------------------------------------------------------------- the pure state machines
-// Activity-driven polling period: fastMs while the last activity is less than holdMs old, then midMs until idleAfterMs more have
-// passed, then idleMs. Before the first activity: idleMs.
-struct Backoff {
-  uint32_t fastMs, midMs, idleMs, holdMs, idleAfterMs;
-  uint64_t lastMs;
-  bool seen;
-  void activity(uint64_t nowMs)
-  {
-    lastMs = nowMs;
-    seen = true;
-  }
-  unsigned tier(uint64_t nowMs) const   // 0 fast, 1 mid, 2 idle
-  {
-    if (!seen) return 2;
-    const uint64_t since = nowMs >= lastMs ? nowMs - lastMs : 0;
-    return since < holdMs ? 0 : since < uint64_t(holdMs) + idleAfterMs ? 1 : 2;
-  }
-  uint32_t periodMs(uint64_t nowMs) const
-  {
-    const unsigned t = tier(nowMs);
-    return t == 0 ? fastMs : t == 1 ? midMs : idleMs;
-  }
-};
-constexpr Backoff backoff(uint32_t fastMs, uint32_t midMs, uint32_t idleMs, uint32_t holdMs, uint32_t idleAfterMs)
-{
-  return Backoff{fastMs, midMs, idleMs, holdMs, idleAfterMs, 0, false};
-}
-
 // Interrupt-context storm guard: more than `limit` entries that found nothing to do within `window` (clock ticks) trips it; the
 // caller then disables the line at the distributor and everyone polls. Single writer: the handler runs on the boot CPU only.
 struct StormGuard {
@@ -175,6 +147,20 @@ struct MissGuard {
   }
 };
 constexpr MissGuard missGuard(uint32_t limit) { return MissGuard{limit, 0, 0, false}; }
+
+// The longest wait of a thread whose interrupt or kick may come at any time: once a minute it looks anyway, so one that got lost never
+// parks it for good. The minute of the wake-up line, as TouchWake.h's kActiveIdleWaitMs.
+constexpr uint32_t kLongestWaitMs = 60000;
+
+// The earliest of a loop's deadlines, in ms of any clock (0: none).
+struct Earliest {
+  uint64_t at;
+  void add(uint64_t t)
+  {
+    if (t && (!at || t < at)) at = t;
+  }
+  uint32_t waitMs(uint64_t now) const { return at && at <= now ? 1 : at && at - now < kLongestWaitMs ? uint32_t(at - now) : kLongestWaitMs; }
+};
 
 // Loop wake-ups per window (default 60 s), for the rate-limited "<driver>: idle: N wakeups in 60 s, irq M" line.
 enum class Woke : uint8_t { timeout, irq, kick };
@@ -232,6 +218,7 @@ constexpr WakeStats wakeStats(uint32_t windowMs) { return WakeStats{windowMs, 0,
 
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
                                       uint64_t *router);
+extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 extern "C" uint64_t armcpu_spi_count(uint32_t intid);
 
 namespace sm8750irq {
@@ -302,8 +289,7 @@ struct Waiter {
 };
 
 // One GIC SPI through ArmCpu. The owner's handler reports entries that found nothing to deassert (stray()); a storm of them
-// disables the line at the distributor (GICD_ICENABLER, write-one-to-clear: no read-modify-write against ArmCpu's own writes),
-// after which live() is false and the owner polls.
+// disables the line at the distributor, after which live() is false until the owner enables it again.
 struct SpiLine {
   uint32_t id;
   bool edge;
@@ -311,7 +297,6 @@ struct SpiLine {
   IOReturn result;
   uint32_t readback;   // ArmCpu's readback: bit 0 Group 1, bit 1 enabled, bit 2 edge, bits 15:8 priority
   uint64_t router;
-  uintptr_t gicd;
   StormGuard guard;
   volatile uint64_t strays;
 
@@ -321,30 +306,40 @@ struct SpiLine {
   {
     id = intidValue;
     edge = edgeValue;
-    uint64_t window = 0;
-    nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);   // more than 2000 strays in 100 ms
-    guard = stormGuard(window, 2000);
-    if (!gicd) gicd = mapDevice(kGicd, kGicdBytes);
-    if (!gicd) return result = kIOReturnNoMemory;   // no guard, no line
+    resetGuard();
     result = armcpu_spi_attach(id, edge, handler, context, &readback, &router);
     up = result == kIOReturnSuccess;
     return result;
   }
+  void enable()
+  {
+    resetGuard();
+    tripped = false;
+    (void)armcpu_spi_set_enabled(id, true);
+  }
   void disable()
   {
-    tripped = true;
-    if (gicd) {
-      wr32(gicd + gicdIcenabler(id), gicdBit(id));
-      dsb();
-    }
+    (void)armcpu_spi_set_enabled(id, false);
+    dsb();
   }
   // From the handler: an entry with nothing to deassert. True once the line has been disabled.
   bool stray()
   {
     bump(strays);
     if (tripped) return true;
-    if (guard.stray(mach_absolute_time())) disable();
+    if (guard.stray(mach_absolute_time())) {
+      tripped = true;
+      disable();
+    }
     return tripped;
+  }
+
+ private:
+  void resetGuard()
+  {
+    uint64_t window = 0;
+    nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);   // more than 2000 strays in 100 ms
+    guard = stormGuard(window, 2000);
   }
 };
 
@@ -371,7 +366,7 @@ inline IOInterruptEventSource *workLoopSource(OSObject *owner, IOWorkLoop *loop,
 // Before attaching, the owner reads INTR_CFG of every GPIO the HLOS may touch: one enabled to the apps processor that no client
 // owns would hold the line, so then nothing is attached (logged; the clients poll).
 namespace tlmm {
-constexpr uint32_t kMagic = 0x50544951u /* 'PTIQ' */, kVersion = 1;
+constexpr uint32_t kMagic = 0x50544951u /* 'PTIQ' */, kVersion = 2;
 constexpr unsigned kSlots = 8;
 constexpr const char *kResource = "Sm8750TlmmIrq";
 enum : uint32_t { kStateNone = 0, kStateUp = 1, kStateStorm = 2, kStateRefused = 3 };
@@ -381,6 +376,7 @@ struct Shared {
   volatile uint32_t claimed;            // slot bitmap
   volatile uint32_t gpio1[kSlots];      // the slot's GPIO + 1 once it is set up (0: free)
   volatile uint32_t masked[kSlots];     // its INTR_CFG with the enable bit off, written by the handler
+  volatile uint32_t wakeSlot[kSlots];   // gen[] index kicked by summaryHandler (default: own slot)
   volatile uint32_t gen[kSlots];        // its wake-up word: handler entries that found it pending
   volatile uint64_t entries, strays;
   char owner[16];
@@ -410,7 +406,7 @@ inline void summaryHandler(void *context)
     if (!(rd32(page + kIntrCfg) & kCfgEnable) || !(rd32(page + kIntrStatus) & 1)) continue;
     wr32(page + kIntrCfg, s->masked[i]);
     ours = true;
-    kick(&s->gen[i]);
+    kick(&s->gen[resolveWakeSlot(i, s->wakeSlot[i], kSlots)]);
   }
   dsb();
   if (ours) return;
@@ -493,13 +489,13 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
 // INTR_CFG to latched-not-enabled (what the polled drivers did) and claims a slot; arm() enables it, the handler masks it again.
 struct Pin {
   Shared *s;
-  unsigned slot, gpio;
+  unsigned slot, wakeSlot, gpio;
   uintptr_t page;
   uint32_t armed, masked;
   bool ok;
 
   bool live() const { return ok && s->state == kStateUp; }
-  uint32_t gen() const { return ok ? generation(&s->gen[slot]) : 0; }
+  uint32_t gen() const { return ok ? generation(&s->gen[wakeSlot]) : 0; }
   bool latched() const { return rd32(page + kIntrStatus) & 1; }
   void clear()
   {
@@ -517,7 +513,7 @@ struct Pin {
     dsb();
   }
   // True: the handler fired for this pin (or the line went away: live() then says which).
-  bool wait(uint32_t seen, uint32_t ms) { return ok && waitFor(&s->gen[slot], seen, ms); }
+  bool wait(uint32_t seen, uint32_t ms) { return ok && waitFor(&s->gen[wakeSlot], seen, ms); }
   // Latched, not enabled, as before, also without the interrupt path.
   void latchOnly(uintptr_t pageVa, Trigger t)
   {
@@ -528,7 +524,8 @@ struct Pin {
     clear();
   }
   // false: no interrupt (why says it); the pin is then still latched-not-enabled, for polling.
-  bool open(const char *who, unsigned gpioValue, uintptr_t pageVa, Trigger t, char *why, size_t whySize)
+  bool open(const char *who, unsigned gpioValue, uintptr_t pageVa, Trigger t, char *why, size_t whySize,
+            unsigned sharedWakeSlot = kSlots)
   {
     ok = false;
     gpio = gpioValue;
@@ -549,7 +546,9 @@ struct Pin {
       const uint32_t bit = 1u << i, before = __atomic_fetch_or(&s->claimed, bit, __ATOMIC_ACQ_REL);
       if (before & bit) continue;
       slot = i;
+      wakeSlot = resolveWakeSlot(i, sharedWakeSlot, kSlots);
       s->masked[i] = masked;
+      s->wakeSlot[i] = wakeSlot;
       __atomic_store_n(&s->gpio1[i], gpio + 1, __ATOMIC_RELEASE);
       ok = true;
       return true;

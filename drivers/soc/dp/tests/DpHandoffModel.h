@@ -1,25 +1,30 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Shared host fixtures for serialized HPD and D6 scanout.
+// Shared host fixtures: EDID blocks, and a register model of the PHY, the clocks and the controller with a display on the wire.
 #pragma once
-#include "DpHotplug.h"
+#include "DpOutput.h"
+#include "ComboPhy.h"
+#include "PortNotification.h"
+#include "UsbSleep.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <initializer_list>
 #include <iterator>
-#include <memory>
+#include <map>
 #include <optional>
-#include <utility>
+#include <span>
+#include <string>
 #include <vector>
 
 namespace sm8750dp::test {
 using Aux = DpAuxStatus;
 using Pattern = DpTrainingPattern;
 using Hotplug = DpHotplugStatus;
+using sm8750usbhost::kComMode, sm8750usbhost::kComTypec, sm8750usbhost::kComResetOverride, sm8750usbhost::kModeDp, sm8750usbhost::kModeUsb3;
+using sm8750usbhost::kPhyDisplay, sm8750usbhost::kPhyUsb3;
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } } while (0)
 
@@ -71,354 +76,436 @@ inline Block displayId(unsigned columns = 0)
   return block;
 }
 
-struct DpuClaims {
-  unsigned ctl, intf, dsc;
-  bool operator==(const DpuClaims &) const = default;
-};
+using Log = std::vector<std::string>;
 
-// NT36532 is bonded on INTF1/2 with two DSC encoders. SST uses INTF0 and no DSC.
-constexpr DpuClaims kPanelPath{0x1, 0x6, 0x3};
-constexpr DpuClaims kBothPaths{0x3, 0x7, 0x3};
-constexpr DpuClaims kDpPath{0x2, 1u << kIntfDp, 0};
+// 3840x2160@60 as CVT-RB (the monitor's own), 2560x1440@60, a name and a 1080p60 VIC.
+constexpr Descriptor kUhd60Rb{0x4d, 0xd0, 0x00, 160, 0xf0, 0x70, 62, 0x80, 48, 32, 0x35, 0, 0, 0, 0, 0, 0, 0x1a};
+constexpr Descriptor kQhd60{0x56, 0x5e, 0x00, 160, 0xa0, 0xa0, 41, 0x50, 48, 32, 0x35, 0, 0, 0, 0, 0, 0, 0x1a};
+constexpr Descriptor kName{0, 0, 0, 0xfc, 0, 'U', 'H', 'D', ' ', '6', '0', '\n', ' ', ' ', ' ', ' ', ' ', ' '};
 
-struct Framebuffer {
-  unsigned generation, width, height, lastSwap = 0;
-};
+inline std::vector<uint8_t> uhdMonitor(uint8_t serial = 7)
+{
+  auto edid = makeEdid(kUhd60Rb, {Block{2, 3, 6, 0, 0x41, 16}});
+  std::copy(kQhd60.begin(), kQhd60.end(), edid.begin() + 72);
+  std::copy(kName.begin(), kName.end(), edid.begin() + 90);
+  edid[12] = serial;
+  edid[21] = 60;
+  edid[22] = 34;
+  edid[127] = 0;
+  unsigned sum = 0;
+  for (unsigned i = 0; i < 127; ++i) sum += edid[i];
+  edid[127] = uint8_t(0u - sum);
+  return edid;
+}
 
-struct Flip {
-  unsigned generation, swap;
-  bool operator==(const Flip &) const = default;
-};
+struct Model {
+  // ---- the display
+  std::vector<uint8_t> edid = uhdMonitor();
+  std::array<uint8_t, 16> caps{0x14, 0x1e, 0x84, 1, 0, 0, 1};
+  uint32_t goodRate = kDpHbr3Khz;   // the most the cable carries
+  unsigned goodLanes = 4;
+  uint8_t sinks = 1;
+  bool linkLost = false, silent = false;
+  bool slipped = false;       // out of lock until the next training
+  uint8_t pullAt = 0;         // the training pattern under which the plug is pulled
+  uint8_t sinkPower = 2;
+  std::array<uint8_t, 2> sinkLink{};
+  uint8_t sinkPattern = 0;
+  bool trained = false;
+  uint8_t edidOffset = 0, edidSegment = 0;
 
-struct Completion {
-  Flip flip;
-  bool presented;
-  bool operator==(const Completion &) const = default;
-};
+  // ---- the board
+  std::map<std::pair<DpBlock, uint32_t>, uint32_t> regs;
+  Log log;
+  bool held = false, powered = false, scanning = false, announced = false;
+  Sm8750PortDisplay port{};   // what the port's owner made of the pins, AUX on the SBU pair with it
+  bool holdFails = false, startFails = false;
+  Sm8750DpuTiming scanned{};
+  Sm8750DpDisplay shown{};
+  bool soundAskedFor = false;
+  Sm8750DpSound heard = kSm8750DpSoundNone;
+  std::vector<std::pair<uint32_t, uint32_t>> linkWrites;
+  uint64_t us = 0;
+  unsigned transfers = 0, dropAt = ~0u;
+  bool stale = false;
+  uint32_t intr = 0, intr2 = 0;
+  std::vector<uint32_t> faults;   // what the controller says of the next transfers
+  uint32_t lostEdid = 0;          // and of the next EDID bytes, which the sink did send
+  unsigned starting = 0;          // reads of a dock that answers with nothing in it yet
+  std::vector<uint8_t> fifo;
+  std::vector<uint8_t> reply;
+  int replyAt = -1;
+  bool pll = false;
+  unsigned plls = 0;          // times the PHY was set up
+  bool domainStuck = false;   // the PHY's power domain does not come up
+  bool usb3Stuck = false;     // nor its USB 3 half
+  unsigned resets = 0;        // of the whole PHY
 
-struct Scanout {
-  std::shared_ptr<Framebuffer> framebuffer;
-  std::deque<unsigned> queued;
-  std::optional<Flip> pending;
-  std::vector<Completion> completed;
+  uint32_t &reg(DpBlock b, uint32_t o) { return regs[{b, o}]; }
+  bool on(DpBlock b, uint32_t branch) { return reg(b, branch) & kClkEnable; }
+  bool linkClocks() { return on(DpBlock::DispCc, kCcDpLink) && on(DpBlock::DispCc, kCcDpLinkIntf); }
 
-  bool submit(unsigned swap)
+  // A register read or written without its clock hangs the machine.
+  void reachable(DpBlock b, uint32_t o)
   {
-    if (!framebuffer) return false;
-    queued.push_back(swap);
+    switch (b) {
+      case DpBlock::DispCc: CHECK(held && powered); return;
+      case DpBlock::Qmp:
+        CHECK(phyPowered() && (gcc(sm8750hw::kGccUsb3PhyAux) & 1) && (gcc(sm8750hw::kGccUsb3PhyComAux) & 1));
+        CHECK(usbWords[sm8750hw::kTcsrUsb3ClkRef] & 1);
+        return;
+      case DpBlock::Dp:
+        CHECK(held && powered && on(DpBlock::DispCc, kCcDpAux));
+        if (o >= kLink && o < kP0) CHECK(linkClocks());
+        if (o >= kP0) CHECK(on(DpBlock::DispCc, kCcDpPixel0));
+    }
+  }
+
+  uint32_t rd(DpBlock b, uint32_t o)
+  {
+    reachable(b, o);
+    if (b == DpBlock::Dp) {
+      if (o == kAhbIntrStatus) return intr;
+      if (o == kAhbIntrStatus2) return intr2;
+      if (o == kAux + kAuxDataNeverRead) {
+        const int at = replyAt++;
+        return at < 0 ? 0 : uint32_t(at) << 16 | uint32_t(size_t(at) < reply.size() ? reply[size_t(at)] : 0) << 8;
+      }
+      if (o == kLink + kLinkMainlinkReady) {
+        const uint32_t state = reg(b, kLink + kLinkStateCtrl);
+        return (reg(b, kLink + kLinkMainlinkCtrl) & kMainlinkEnable) ? (state & 0xf) << 3 : 0;
+      }
+    }
+    if (b == DpBlock::Qmp) {
+      if (o == sm8750usbhost::kPcsStatus) return usb3Runs() ? 0 : sm8750usbhost::kPcsPhyStatus;
+      if (o == kQmpDpSerdes + kSerdesCReadyStatus) return pll ? kCReady : 0;
+      if (o == kQmpDpSerdes + kSerdesCmnStatus) return pll ? kCmnFreqDone | kCmnPllLocked : 0;
+      if (o == kQmpDpPhy + kDpPhyStatus) return pll && reg(b, kQmpDpPhy + kDpPhyCfg) == 0x19 ? kPhyTsyncDone | kPhyReady : 0;
+    }
+    return reg(b, o);
+  }
+
+  void wr(DpBlock b, uint32_t o, uint32_t v)
+  {
+    reachable(b, o);
+    switch (b) {
+      case DpBlock::DispCc:
+        if (o == kCcDpAuxRcg || o == kCcDpLinkRcg || o == kCcDpPixel0Rcg) v &= ~kRcgUpdate;
+        if (o == kCcDpPixel0 && !(v & 1)) CHECK(!scanning);
+        if (o == kCcDpLink && !(v & 1)) CHECK(!(reg(DpBlock::Dp, kLink + kLinkMainlinkCtrl) & kMainlinkEnable));
+        // A branch with no clock at its root stays off.
+        if ((o == kCcDpLink || o == kCcDpLinkIntf || o == kCcDpPixel0) && (v & 1) && !pll) v |= kClkOff;
+        break;
+      case DpBlock::Qmp:
+        if (o == kQmpDpSerdes + kSerdesResetSm) {
+          pll = v == 0x20 && (reg(b, kQmpDpPhy + kDpPhyPdCtl) & kPdPll) && reg(b, kQmpDpPhy + kDpPhyCfg) == 0x09 &&
+                reg(b, kComMode) & kModeDp && !(reg(b, kComResetOverride) & sm8750usbhost::kResetsDp);
+          plls += v == 0x20;
+        }
+        if (o == kQmpDpPhy + kDpPhyPdCtl && !(v & kPdPll)) pll = false;
+        if (o >= kQmpDpSerdes && o < kQmpDpPhy) CHECK(!linkClocks() || o == kQmpDpTxA + kTxDrive || o == kQmpDpTxA + kTxEmphasis ||
+                                                      o == kQmpDpTxB + kTxDrive || o == kQmpDpTxB + kTxEmphasis);
+        break;
+      case DpBlock::Dp:
+        if (o == kAhbIntrStatus || o == kAhbIntrStatus2) {
+          CHECK(!(v & (o == kAhbIntrStatus ? kIntAux : kIntVideo) << 2));   // no interrupt is ever enabled
+          (o == kAhbIntrStatus ? intr : intr2) &= ~(v >> 1);
+          return;
+        }
+        if (o == kAhbSwReset && (v & 1)) reg(b, kAux + kAuxCtrl) = 0;
+        if (o == kAux + kAuxDataNeverRead) {
+          if (v == (kAuxIndexWrite | kAuxDataRead)) replyAt = -1;
+          else {
+            if (v & kAuxIndexWrite) fifo.clear();
+            fifo.push_back(uint8_t(v >> 8));
+          }
+          return;
+        }
+        if (o == kAux + kAuxTransCtrl && (v & kAuxGo)) transaction(v);
+        if (o == kLink + kLinkStateCtrl && (v & kStateSendVideo)) {
+          CHECK(on(DpBlock::DispCc, kCcDpPixel0) && !scanning);
+          intr2 |= kIntReadyForVideo;
+        }
+        if (o == kLink + kLinkStateCtrl && (v & kStatePushIdle)) intr2 |= kIntIdleSent;
+        if (o >= kLink && o < kP0) linkWrites.push_back({o - kLink, v});
+        break;
+    }
+    reg(b, o) = v;
+  }
+
+  void transaction(uint32_t control)
+  {
+    if (++transfers == dropAt) stale = true;
+    CHECK(reg(DpBlock::Dp, kAux + kAuxCtrl) & 1);
+    CHECK((reg(DpBlock::Qmp, kQmpDpPhy + kDpPhyPdCtl) & (kPdPwrdn | kPdAux)) == (kPdPwrdn | kPdAux));
+    CHECK(port.lanes && port.orientation == (reg(DpBlock::Qmp, kComTypec) & 1));
+    CHECK(!(reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo) || scanning);
+    if (silent || stale) {
+      intr |= kIntTimeout;
+      return;
+    }
+    if (!faults.empty()) {
+      intr |= faults.back();
+      faults.pop_back();
+      return;
+    }
+    CHECK(fifo.size() >= 4);
+    const bool read = fifo[0] & 0x10;
+    const uint32_t address = uint32_t(fifo[0] & 0xf) << 16 | uint32_t(fifo[1]) << 8 | fifo[2];
+    const size_t size = size_t(fifo[3]) + 1;
+    const std::span<const uint8_t> sent{fifo.data() + 4, fifo.size() - 4};
+    CHECK(size <= 16 && sent.size() == (read ? 0 : size));
+    reply.clear();
+    if (control & kAuxI2c) {
+      CHECK(control == (kAuxGo | kAuxI2c | kAuxNoAddress | (read ? 0 : kAuxNoStop)));
+      if (!read && address == 0x30) edidSegment = sent[0];
+      else if (!read && address == 0x50) edidOffset = sent[0];
+      else {
+        CHECK(read && address == 0x50);
+        for (size_t i = 0; i < size; ++i) reply.push_back(edid.at(size_t(edidSegment) * 256 + edidOffset + i));
+        edidOffset = uint8_t(edidOffset + size);
+        edidSegment = 0;
+        if (lostEdid) {
+          intr |= lostEdid;
+          lostEdid = 0;
+          return;
+        }
+      }
+    } else if (read) {
+      CHECK(control == kAuxGo);
+      dpcdRead(address, size);
+    } else {
+      CHECK(control == kAuxGo);
+      dpcdWrite(address, sent);
+    }
+    intr |= kIntAuxDone;
+  }
+
+  bool lock()
+  {
+    const uint32_t config = reg(DpBlock::Dp, kLink + kLinkConfigCtrl);
+    return !linkLost && !slipped && pll && linkClocks() && sinkLink[0] * 27000u <= goodRate && (sinkLink[1] & 0x1fu) <= goodLanes &&
+           (sinkLink[1] & 0x1fu) == (config >> 4 & 3) + 1 &&
+           bool(sinkLink[1] & 0x80) == bool(config & kConfigEnhanced) && sinkPower == 1;
+  }
+  void dpcdRead(uint32_t address, size_t size)
+  {
+    if (address == 0) {
+      reply.assign(caps.begin(), caps.begin() + std::ptrdiff_t(size));
+      if (starting && starting--) reply.assign(size, 0);
+    } else if (address == 0x600) {
+      reply = {sinkPower};
+    } else if (address == 0x202) {
+      CHECK(size == 6 && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & 0xf));
+      const bool ok = lock();
+      const uint8_t lanes = !ok ? 0 : (sinkPattern & 0xf) == 1 ? 0x11 : 0x77;
+      trained = ok && lanes == 0x77;
+      reply = {lanes, lanes, uint8_t(ok), 0, 0, 0};
+    } else {
+      CHECK(address == 0x200 && (size == 1 || size == 8));
+      const uint8_t lanes = lock() ? 0x77 : 0;
+      reply = {sinks, 0, lanes, lanes, uint8_t(lock()), 0, 0, 0};
+      reply.resize(size);
+    }
+  }
+  void dpcdWrite(uint32_t address, std::span<const uint8_t> bytes)
+  {
+    if (address == 0x600) sinkPower = bytes[0];
+    else if (address == 0x100) sinkLink = {bytes[0], bytes[1]};
+    else if (address == 0x102) {
+      sinkPattern = bytes[0];
+      if (sinkPattern) slipped = false;
+      if (pullAt && (sinkPattern & 0xf) == pullAt) stale = true, pullAt = 0;
+    }
+    else CHECK(address == 0x103 || address == 0x107);
+  }
+
+  // ---- the port owner's PHY, and the USB driver across a system sleep (UsbSleep.h)
+  std::map<uint64_t, uint32_t> usbWords;   // GCC and TCSR by address
+  uint32_t &gcc(uint32_t o) { return usbWords[sm8750hw::kGcc + o]; }
+  bool phyPowered() { return gcc(sm8750hw::kGccUsb3PhyGdsc + sm8750hw::kGdscCfgOff) & sm8750hw::kGdscPowerUpComplete; }
+  bool usb3Runs()
+  {
+    using namespace sm8750usbhost;
+    return !usb3Stuck && (reg(DpBlock::Qmp, kPcsStart) & 3) == 3 && !(reg(DpBlock::Qmp, kPcsSwReset) & 1) && (reg(DpBlock::Qmp, kPcsPowerDown) & 1) &&
+           (reg(DpBlock::Qmp, kComMode) & kModeUsb3) && !(reg(DpBlock::Qmp, kComResetOverride) & kResetsUsb3) &&
+           reg(DpBlock::Qmp, kUsb3SerdesAt + kUsb3Serdes[0].offset) == kUsb3Serdes[0].value;
+  }
+  struct Usb {
+    Model &m;
+    uint32_t rd(uint64_t pa)
+    {
+      if (pa >= sm8750usbhost::kQmp && pa < sm8750usbhost::kQmp + 0x4000) return m.rd(DpBlock::Qmp, uint32_t(pa - sm8750usbhost::kQmp));
+      return pa == sm8750hw::kTcsrUsb3ClkRef ? m.usbWords[pa] : gcc(uint32_t(pa - sm8750hw::kGcc));
+    }
+    void wr(uint64_t pa, uint32_t v)
+    {
+      if (pa >= sm8750usbhost::kQmp && pa < sm8750usbhost::kQmp + 0x4000) m.wr(DpBlock::Qmp, uint32_t(pa - sm8750usbhost::kQmp), v);
+      else if (pa == sm8750hw::kTcsrUsb3ClkRef) m.usbWords[pa] = v;
+      else gccWrite(uint32_t(pa - sm8750hw::kGcc), v);
+    }
+    bool rails() { return true; }
+    void delayUs(unsigned) {}
+    void sleepMs(unsigned) {}
+    void udelay(unsigned) {}
+
+    static bool phyBranch(uint32_t o)
+    {
+      return o == sm8750hw::kGccUsb3PhyAux || o == sm8750hw::kGccUsb3PhyComAux || o == sm8750hw::kGccUsb3PhyPipe;
+    }
+    uint32_t gcc(uint32_t o)
+    {
+      using namespace sm8750hw;
+      if (o == kGccUsb30Gdsc + kGdscCfgOff) return kGdscPowerUpComplete;
+      const uint32_t v = m.gcc(o);
+      return (v & kCbcrClkEnable) && (!phyBranch(o) || m.phyPowered()) ? v : v | kCbcrClkOff;
+    }
+    void gccWrite(uint32_t o, uint32_t v)
+    {
+      using namespace sm8750hw;
+      m.gcc(o) = v & ~kCbcrClkOff;
+      if (o == kGccUsb3PhyGdsc) m.gcc(o + kGdscCfgOff) = (v & kGdscSwCollapse) || m.domainStuck ? 0 : kGdscPowerUpComplete;
+      if (o != sm8750usbhost::kGccPhyBcr || !(v & 1)) return;
+      ++m.resets;
+      m.pll = false;
+      std::erase_if(m.regs, [](const auto &r) { return r.first.first == DpBlock::Qmp; });
+    }
+    uint32_t tcsr = 1;
+    uint32_t tcsrUsb2() { return tcsr; }
+    void tcsrUsb2Write(uint32_t v) { tcsr = v; }
+    uint32_t tcsrUsb3() { return rd(sm8750hw::kTcsrUsb3ClkRef); }
+    void tcsrUsb3Write(uint32_t v) { wr(sm8750hw::kTcsrUsb3ClkRef, v); }
+  } usb{*this};
+  sm8750usbhost::ComboPhy<Usb> combo{usb};
+  bool phy(bool want, uint8_t lanes, bool reverse)
+  {
+    if (want) return combo.on(kPhyDisplay, lanes == 4, reverse);
+    combo.off(kPhyDisplay);
     return true;
   }
-
-  Flip begin()
+  void usbSleeps()
   {
-    CHECK(framebuffer && !queued.empty() && !pending);
-    pending = Flip{framebuffer->generation, queued.front()};
-    queued.pop_front();
-    return *pending;
+    CHECK(sm8750usb::sleepPowerDown(usb).ok());
+    pll = false;
+  }
+  void usbWakes()
+  {
+    CHECK(sm8750usb::sleepPowerUp(usb).ok());
   }
 
-  bool present(Flip flip)
+  // ---- DpOutput's Host
+  void delayUs(unsigned n) { us += n; }
+  void sleepMs(unsigned n) { us += n * 1000; }
+  bool wanted() { return !stale; }
+  bool hold()
   {
-    if (!framebuffer || pending != flip) return false;
-    framebuffer->lastSwap = flip.swap;
-    completed.push_back({flip, true});
-    pending.reset();
+    log.push_back("hold");
+    return held = !holdFails;
+  }
+  bool power(bool want)
+  {
+    CHECK(held);
+    log.push_back(want ? "power" : "power off");
+    powered = want;
     return true;
   }
-
-  void detach()
+  bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing)
   {
-    if (!framebuffer) return;
-    if (pending) completed.push_back({*pending, false});
-    for (unsigned swap : queued) completed.push_back({{framebuffer->generation, swap}, false});
-    pending.reset();
-    queued.clear();
-    framebuffer.reset();
+    if (op == kSm8750DpuOutputStart) {
+      log.push_back("start " + std::to_string(timing->width));
+      CHECK(!scanning && on(DpBlock::DispCc, kCcDpPixel0) && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo));
+      scanned = *timing;
+      return scanning = !startFails;
+    }
+    if (op == kSm8750DpuOutputStop) {
+      log.push_back("stop");
+      CHECK(scanning && on(DpBlock::DispCc, kCcDpPixel0));
+      scanning = false;
+      return true;
+    }
+    CHECK(op == kSm8750DpuOutputRelease && held && !scanning && !powered);
+    log.push_back("release");
+    held = false;
+    return true;
+  }
+  void plugged(const Sm8750DpDisplay &display)
+  {
+    CHECK(scanning && display.count && display.modes[display.current].timing == scanned);
+    shown.current = display.current;
+    CHECK(!announced || display == shown);
+    log.push_back("plugged");
+    announced = true;
+    shown = display;
+  }
+  void unplugged()
+  {
+    CHECK(announced);
+    log.push_back("unplugged");
+    announced = false;
+  }
+
+  bool soundAsked() { return soundAskedFor; }
+  void sound(Sm8750DpSound now, const Sm8750DpDisplay &display)
+  {
+    constexpr const char *kNames[]{"none", "silent", "ready", "on"};
+    CHECK(now != heard && display.audio);
+    log.push_back(std::string("sound ") + kNames[now]);
+    const bool enabled = linkClocks() && (reg(DpBlock::Dp, kLink + kLinkAudioConfig) & 1);
+    if (now >= kSm8750DpSoundReady) CHECK(scanning && announced && display == shown && enabled == (now == kSm8750DpSoundOn));
+    else {
+      // Whoever feeds the controller stops here, on its clock.
+      CHECK(!enabled || (heard == kSm8750DpSoundOn && scanning && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo)));
+      soundAskedFor = false;
+    }
+    heard = now;
+  }
+
+  void off()
+  {
+    CHECK(!held && !powered && !scanning && !pll);
+    for (uint32_t branch : {kCcDpAux, kCcDpLink, kCcDpLinkIntf, kCcDpPixel0}) CHECK(!on(DpBlock::DispCc, branch));
+    CHECK(!(intr2 & kIntVideo));
   }
 };
 
-struct Notice {
-  unsigned generation;
-  bool connected;
-  DpuClaims claims;
-  bool framebuffer, registered, linkPowered;
-  size_t outstanding;
-  bool operator==(const Notice &) const = default;
-};
+struct Rig {
+  Model m;
+  DpOutput<Model> out{m};
+  DpDemand d;
 
-// One serialized work loop with a virtual clock. Raw HPD can change during an AUX delay
-// without re-entering DpHotplug. A low level gates AUX immediately and takes priority
-// over queued IRQ work. Only a new high level needs to debounce.
-class Handoff {
-public:
-  static constexpr unsigned kDebounceMs = 100;
-  enum class Sleep : unsigned { Display = 1, System = 2 };
+  sm8750usbhost::PortPins pins;
+  bool awake = true;
 
-  DpHotplug port;
-  Scanout panel{.framebuffer = std::make_shared<Framebuffer>(Framebuffer{1, 3200, 2136}),
-                .queued = {}, .pending = {}, .completed = {}};
-  Scanout external;
-  DpuClaims claims = kPanelPath;
-  std::vector<Notice> notices;
-  std::vector<uint8_t> sinkEdid = makeEdid(kHd60);
-  uint32_t maxTrainedRate = kDpHbr2Khz;
-  unsigned maxTrainedLanes = 4;
-  Pattern unplugDuring = Pattern::Disabled;
-  bool healthy = true, failStart = false;
-
-  unsigned probes = 0, edidReads = 0, phyAttempts = 0, streamStarts = 0, teardowns = 0;
-  unsigned irqReads = 0, trainingReads = 0, blockedAux = 0, registrations = 0, removals = 0;
-  bool auxOpen = false;
-  DpLink phy{};
-  Pattern pattern = Pattern::Disabled;
-  std::optional<unsigned> registration;
-  DpExternalTiming selected{};
-
-  void signal(bool high, bool irq = false, uint8_t pin = 3)
+  Rig() { d.client = true; }
+  // The DSP's notification, as ErhaiPower hands it on.
+  void port(bool high, bool irq = false, uint8_t pin = 4, uint8_t side = 0)
   {
-    std::array<uint8_t, kNotifyBytes> wire{0x0c, 0x80, 0, 0, 0, 0, 0, 0, 0x16, 0, 1, 0xff};
-    wire[14] = pin == 4 ? kMuxUsb3Dp : kMuxDp4;
+    std::array<uint8_t, sm8750usbhost::kNotifyBytes> wire{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff};
+    wire[13] = side;
+    wire[14] = pin == 4 ? sm8750usbhost::kMuxUsb3Dp : sm8750usbhost::kMuxDp4;
     wire[20] = uint8_t(pin | (high ? 0x40 : 0) | (irq ? 0x80 : 0));
-    const PortEvent event = decodePortEvent(wire.data(), wire.size());
-    CHECK(event.valid && event.dp && event.hpd == high && event.irq == irq);
-    const PortStep step = portStep(pins, event);
-    if (!pins.hpd || (step.changes & kChPin)) {
-      disconnectPending = true;
-      plugDue.reset();
-      irqPending = false;
-    }
-    if (sleepMask || !pins.hpd) return;
-    if (step.changes & (kChHpdUp | kChPin)) plugDue = nowMs + kDebounceMs;
-    if ((step.changes & kChIrqHpd) && external.framebuffer && !disconnectPending) irqPending = true;
+    sm8750usbhost::PortNotification n;
+    CHECK(decodePort(wire.data(), wire.size(), n));
+    pins.take(n);
   }
-
-  void advance(unsigned ms)
+  // One pass of the port's thread.
+  void pass()
   {
-    nowMs += ms;
-    run();
+    m.stale = false;
+    d.port = m.port = pins.display(awake);
+    out.reconcile(d);
   }
-
-  void run()
+  bool usb3() { return m.reg(DpBlock::Qmp, kComMode) & kModeUsb3; }
+  Log run()
   {
-    if (std::exchange(disconnectPending, false)) port.hpd(*this, false, false, 0);
-    if (sleepMask || !pins.hpd) return;
-
-    const bool plug = plugDue && *plugDue <= nowMs;
-    const bool irq = std::exchange(irqPending, false);
-    if (!plug && !irq) return;
-    plugDue.reset();
-    const Hotplug status = port.hpd(*this, true, irq, plugPlan(pins).lanes);
-    if (!pins.hpd) {
-      disconnectPending = false;
-      port.hpd(*this, false, false, 0);
-    } else if (status == Hotplug::Active && !external.framebuffer) {
-      publish();
-    }
+    m.log.clear();
+    pass();
+    if (m.stale) pass();
+    return m.log;
   }
-
-  void power(Sleep domain, bool sleeping)
-  {
-    const unsigned bit = unsigned(domain);
-    if (sleeping) {
-      plugDue.reset();
-      irqPending = disconnectPending = false;
-      port.hpd(*this, false, false, 0);
-      sleepMask |= bit; // suspend may proceed once the external link is parked
-    } else if (sleepMask & bit) {
-      sleepMask &= ~bit;
-      if (!sleepMask && pins.hpd) plugDue = nowMs + kDebounceMs;
-    }
-  }
-
-  bool vblank(Flip flip)
-  {
-    return pins.hpd && registration == flip.generation && external.present(flip);
-  }
-
-  Aux readEdid(size_t offset, uint8_t *bytes, size_t size)
-  {
-    if (!pins.hpd) return Aux::Nack;
-    CHECK(auxOpen && !phy.lanes && offset == edidBytes && size == kDpEdidAuxChunk);
-    ++edidReads;
-    if (offset > sinkEdid.size() || size > sinkEdid.size() - offset) return Aux::ShortTransfer;
-    std::copy_n(sinkEdid.data() + offset, size, bytes);
-    edidBytes += size;
-    return Aux::Ack;
-  }
-
-  Aux auxRead(uint32_t address, uint8_t *bytes, size_t size)
-  {
-    if (!pins.hpd) {
-      ++blockedAux;
-      return Aux::Nack;
-    }
-    if (address == 0 && size == kDpReceiverCapBytes) {
-      CHECK(!auxOpen && !edidBytes && !sleepMask);
-      ++probes;
-      auxOpen = true;
-      const std::array<uint8_t, kDpReceiverCapBytes> caps{0x14, 0x1e, 0x84, 0, 0, 0, 1}; // HBR3, 4 lanes
-      std::copy(caps.begin(), caps.end(), bytes);
-      return Aux::Ack;
-    }
-    CHECK(auxOpen);
-    if (address == 0x202 && size == 6) {
-      CHECK(pattern != Pattern::Disabled && phy.lanes && edidBytes == sinkEdid.size());
-      ++trainingReads;
-      const bool locked = phy.rateKhz <= maxTrainedRate && phy.lanes <= maxTrainedLanes;
-      const uint8_t lanes = !locked ? 0 : pattern == Pattern::Tps1 ? 0x11 : 0x77;
-      const uint8_t status[]{lanes, lanes, uint8_t(locked), 0, 0, 0};
-      std::copy(std::begin(status), std::end(status), bytes);
-      return Aux::Ack;
-    }
-    CHECK(address == 0x200 && size == 8 && external.framebuffer && pattern == Pattern::Disabled);
-    ++irqReads;
-    const uint8_t irq[]{1, 4, 0x77, 0x77, uint8_t(healthy ? 0x81 : 0x80), 0, 0, 0};
-    std::copy(std::begin(irq), std::end(irq), bytes);
-    return Aux::Ack;
-  }
-
-  Aux auxWrite(uint32_t address, const uint8_t *bytes, size_t size)
-  {
-    CHECK(auxOpen && phy.lanes);
-    if (!pins.hpd) {
-      CHECK(address == 0x102 && size == 1 && bytes[0] == 0); // retire the sink pattern if AUX is reachable
-      ++blockedAux;
-      return Aux::Nack;
-    }
-    if (address == 0x100) {
-      CHECK(size == 2 && bytes[0] * 27000u == phy.rateKhz && (bytes[1] & 0x1fu) == phy.lanes);
-    } else if (address == 0x107) {
-      CHECK(size == 2 && bytes[1] == 1); // 8b/10b
-    } else {
-      CHECK(address == 0x102 && (size == 1 || size == 1 + phy.lanes));
-    }
-    return Aux::Ack;
-  }
-
-  bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned preemphasis)
-  {
-    CHECK(auxOpen && pins.hpd && !swing && !preemphasis && pattern == Pattern::Disabled);
-    CHECK(validDpLink({rate, lanes}) && rate <= kDpHbr2Khz && lanes <= plugPlan(pins).lanes);
-    ++phyAttempts;
-    phy = {rate, lanes};
-    return true;
-  }
-
-  void setPattern(Pattern next) { pattern = next; }
-
-  void delayUs(unsigned)
-  {
-    if (unplugDuring != Pattern::Disabled && pattern == unplugDuring) {
-      unplugDuring = Pattern::Disabled;
-      signal(false, true);
-    }
-  }
-
-  bool startStream(DpLink link, const DpExternalTiming &mode)
-  {
-    // Reserve the path for the admitted stream. The publisher chooses its
-    // initial timing and exposes the framebuffer in this same work-loop turn.
-    CHECK(mode.pixelHz && pattern == Pattern::Disabled && pins.hpd);
-    CHECK(link.rateKhz == phy.rateKhz && link.lanes == phy.lanes);
-    ++streamStarts;
-    if ((claims.ctl & kDpPath.ctl) || (claims.intf & kDpPath.intf) || (claims.dsc & kDpPath.dsc))
-      return false;
-    claims = {claims.ctl | kDpPath.ctl, claims.intf | kDpPath.intf, claims.dsc | kDpPath.dsc};
-    ownsPath = true;
-    return !failStart;
-  }
-
-  void teardown()
-  {
-    CHECK(auxOpen && !sleepMask && pattern == Pattern::Disabled);
-    ++teardowns;
-    const auto old = registration;
-    if (registration) ++removals;
-    registration.reset();
-    external.detach();
-    if (ownsPath) {
-      claims = {claims.ctl & ~kDpPath.ctl, claims.intf & ~kDpPath.intf, claims.dsc & ~kDpPath.dsc};
-      ownsPath = false;
-    }
-    selected = {};
-    phy = {};
-    auxOpen = false;
-    edidBytes = 0;
-    if (old) record(*old, false);
-  }
-
-private:
-  PortState pins;
-  unsigned nowMs = 0, sleepMask = 0, nextGeneration = 2;
-  std::optional<unsigned> plugDue;
-  bool irqPending = false, disconnectPending = false, ownsPath = false;
-  size_t edidBytes = 0;
-
-  void record(unsigned generation, bool connected)
-  {
-    notices.push_back({generation, connected, claims, bool(external.framebuffer), registration.has_value(), auxOpen || phy.lanes,
-                       external.queued.size() + external.pending.has_value()});
-  }
-
-  void publish()
-  {
-    CHECK(ownsPath && !registration && edidBytes == sinkEdid.size() && port.modes().count);
-    // The publisher has the same EDID bytes. Use the base preferred timing if
-    // admitted. For fallback, choose the largest raster, then the highest refresh.
-    EdidInfo edid;
-    CHECK(parseEdid(sinkEdid.data(), edidBytes, edid) == EdidStatus::Ok);
-    edid.modeCount = 1;
-    const DpExternalModes preferred = buildDpExternalModes(edid, port.link(), DpPixelFormat::Rgb8);
-    const DpExternalModes &modes = port.modes();
-    selected = modes.modes[0];
-    if (!preferred.count) {
-      const auto rank = [](const DpExternalTiming &t) {
-        return std::pair{uint32_t(t.horizontal.active) * t.vertical.active, t.refresh16_16};
-      };
-      for (size_t i = 1; i < modes.count; ++i)
-        if (rank(modes.modes[i]) > rank(selected)) selected = modes.modes[i];
-    } else {
-      CHECK(selected == preferred.modes[0]);
-    }
-    const unsigned generation = nextGeneration++;
-    external.framebuffer = std::make_shared<Framebuffer>(
-        Framebuffer{generation, selected.horizontal.active, selected.vertical.active});
-    registration = generation;
-    ++registrations;
-    record(generation, true);
-  }
+  uint32_t link(uint32_t offset) { return m.reg(DpBlock::Dp, kLink + offset); }
 };
 
-inline void parked(const Handoff &h, Hotplug status = Hotplug::Disconnected, DpuClaims claims = kPanelPath)
-{
-  CHECK(h.port.status() == status && !h.port.link().lanes && !h.port.link().rateKhz);
-  CHECK(!h.port.modes().count && !h.port.modes().timingId(0));
-  CHECK(!h.auxOpen && !h.phy.lanes && !h.phy.rateKhz && h.pattern == Pattern::Disabled && !h.selected.pixelHz);
-  CHECK(h.claims == claims && !h.registration && h.registrations == h.removals);
-  CHECK(!h.external.framebuffer && !h.external.pending && h.external.queued.empty());
-}
-
-inline void plug(Handoff &h, uint8_t pin = 3)
-{
-  h.signal(true, false, pin);
-  h.advance(Handoff::kDebounceMs);
-}
-
-inline void unplug(Handoff &h)
-{
-  h.signal(false, true);
-  h.run();
-}
-
-inline void active(const Handoff &h, uint32_t rate, unsigned lanes, unsigned width, unsigned height, unsigned pixelHz)
-{
-  CHECK(h.port.status() == Hotplug::Active && h.port.link().rateKhz == rate && h.port.link().lanes == lanes);
-  CHECK(h.claims == kBothPaths && h.selected.pixelHz == pixelHz);
-  CHECK(h.selected.horizontal.active == width && h.selected.vertical.active == height);
-  CHECK(h.external.framebuffer && h.external.framebuffer->width == width && h.external.framebuffer->height == height);
-  const unsigned generation = h.external.framebuffer->generation;
-  CHECK(h.registration == generation && h.registrations == h.removals + 1);
-  CHECK(!h.notices.empty() && (h.notices.back() == Notice{generation, true, kBothPaths, true, true, true, 0}));
-}
+inline const Log kUp{"hold", "power", "start 3840", "plugged"}, kDown{"unplugged", "stop", "power off", "release"};
 
 } // namespace sm8750dp::test

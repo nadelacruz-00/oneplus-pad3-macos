@@ -3,30 +3,36 @@
 # Copyright (c) 2026 yzddmr6
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-mainline
 # 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, initramfs/{init,usb-acm} (adapted).
-export PATH=/bin LC_ALL=C
+export PATH=/bin:/usr/bin LC_ALL=C.UTF-8 HOME=/run
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 # The last boot's console (XNU's too: it writes the ramoops console zone), as Linux recovered it.
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
-mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel
+mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel /dev/shm
 mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /dev/shm
+mkdir -p /run/erhai
 exec </dev/console >/dev/console 2>&1
 . /etc/installer-board
-# The RAM session returns to fastboot once the host has given no command for
-# SESSION_SECONDS, or one command has run that long: installer-server marks the
-# uptime as each command starts and ends. A host that disconnects or a command
-# that hangs leaves the tablet in fastboot; a slow but working transfer never
-# ends the session. The installer also parks this image in boot_a, where a plain
-# reboot would start it again. A kernel hang is covered by the Gunyah watchdog
-# when the platform exposes it.
-read -r up _ </proc/uptime; echo "${up%.*}" >/run/installer-active
+# The session ends once neither the host nor the on-screen installer has marked activity for SESSION_SECONDS,
+# or one host command has run that long: installer-server marks as each command starts and ends, erhai-setup
+# (installer-mark) on every action and progress step, so a slow but working transfer never ends it. A session
+# a host has driven returns to fastboot, where the host can start again; an on-screen session left idle
+# restarts the tablet normally. A damaged partition table (tools/installer/boot_slot.py) holds the session open.
+# A kernel hang is covered by the Gunyah watchdog when the platform exposes it.
+installer-mark
 (
     while sleep 10; do
         read -r up _ </proc/uptime; read -r last </run/installer-active || last=
-        [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || break
+        [ -e /run/installer-hold ] || [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || break
     done
-    sync; reboot-bootloader; reboot -f
+    sync
+    if [ -e /run/installer-host ] || ! pidof erhai-installer-ui >/dev/null; then
+        reboot-bootloader
+    fi
+    reboot -f
 ) &
 for wd in /sys/class/watchdog/watchdog*; do
     [ -f "$wd/identity" ] || continue
@@ -34,10 +40,20 @@ for wd in /sys/class/watchdog/watchdog*; do
         watchdog -T 30 -t 5 "/dev/${wd##*/}"
     fi
 done
+# The bootloader's identity arguments (serial number, lock state, project): on the kernel command line after
+# ABL, in /chosen/erhai,abl-bootargs after the boot menu, which copies them from ABL's device tree.
+if grep -q 'androidboot\.' /proc/cmdline; then
+    cat /proc/cmdline >/run/erhai/abl-cmdline
+else
+    tr -d '\000' </proc/device-tree/chosen/erhai,abl-bootargs >/run/erhai/abl-cmdline 2>/dev/null || :
+fi
 # Storage and the USB controller probe asynchronously. There is no installed
 # root, filesystem repair, swap activation or automatic storage mount.
+has_partitions() {
+    for name; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
+}
 i=0
-until [ -b "$DISK" ] && [ -e /sys/class/udc/* ]; do
+until has_partitions super persist boot_a init_boot_a vendor_boot_a && [ -e /sys/class/udc/* ]; do
     i=$((i+1)); [ "$i" -lt 60 ] || break
     sleep 1
 done
@@ -46,15 +62,25 @@ for entry in /sys/class/block/*/uevent; do
     dev=$(sed -n 's/^DEVNAME=//p' "$entry")
     [ -z "$name" ] || ln -s "/dev/$dev" "/dev/disk/by-partlabel/$name"
 done
-# Only the explicit host apply transaction can lift the disk's read-only bit.
+# $DISK is the disk with super, which no layout moves, and $DISK<n> its partition n while the table has one. Its sd
+# name differs between starts: the disks take one each as their probes finish, a USB disk too.
+disk=$(readlink /dev/disk/by-partlabel/super)
+disk=${disk%%[0-9]*}
+for n in '' $(seq 128); do ln -s "$disk$n" "$DISK$n"; done
+# Only an explicit write transaction (host apply, or the on-screen installer after the user confirms) lifts the
+# disk's read-only bit.
 blockdev --setro "$DISK"
+# The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk.
+if [ -f /opt/erhai/src/tools/installer/erhai-setup ]; then
+    python3 /opt/erhai/src/tools/installer/erhai-setup </dev/null >/run/erhai/setup.log 2>&1 &
+fi
 mount -t configfs configfs /sys/kernel/config
 g=/sys/kernel/config/usb_gadget/erhai-installer
 mkdir -p "$g"
 echo "$USB_VENDOR" >"$g/idVendor"
 echo "$USB_PRODUCT" >"$g/idProduct"
 mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409"
-serial=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^\(oplusboot.serialno\|androidboot.serialno\)=//p' | head -n 1)
+serial=$(tr ' ' '\n' </run/erhai/abl-cmdline | sed -n 's/^\(oplusboot.serialno\|androidboot.serialno\)=//p' | head -n 1)
 echo "$serial" >"$g/strings/0x409/serialnumber"
 echo 'Erhai RAM installer' >"$g/strings/0x409/product"
 echo 'Linux USB gadget' >"$g/strings/0x409/manufacturer"
@@ -62,15 +88,18 @@ echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
 echo 100 >"$g/configs/c.1/MaxPower"
 mkdir "$g/functions/acm.GS0"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
+# Bind once the Type-C stack has registered the host: UCSI sets the cable orientation, and with it the USB-SS switch,
+# before it registers the partner. Switching it under a bound gadget drops the SuperSpeed link, so the host would see
+# the installer twice and lose the serial port it opened first. Without a cable there is no partner and no host.
+i=0
+until [ -e /sys/class/typec/port0-partner ] || [ "$i" -ge 15 ]; do
+    i=$((i+1)); sleep 1
+done
 set -- /sys/class/udc/*
 echo "${1##*/}" >"$g/UDC"
-# Raw framing avoids prompts, echo, newline translation and terminal signals.
-# LAB (lab/opd2415): a USB reset after configuration (Windows loading its driver, then usbipd bind/attach
-# taking the device over) hangs up ttyGS0, so the server reads EOF and exits; with exec, init then exits and
-# the kernel panics ("Attempted to kill init", seen on OPD2415 via WSL). Reopen the port instead. The session
-# timer above still returns the tablet to fastboot after SESSION_SECONDS without a command.
+# The host installer's channel. PID 1 stays here; a host that reconnects gets a fresh server. Raw framing (no
+# prompts, echo, newline translation or terminal signals) is set on every open, on the descriptor the server reads.
 while :; do
-    stty -F /dev/ttyGS0 raw -echo
-    /bin/installer-server </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    { stty raw -echo; installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
     sleep 1
 done

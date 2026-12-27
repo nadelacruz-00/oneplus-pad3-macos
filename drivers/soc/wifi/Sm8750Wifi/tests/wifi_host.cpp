@@ -6,7 +6,6 @@
 //   - the reads when everything runs: the PCI Express capability walk, the link decode, the PHY status;
 //   - the TLMM decode, the SMMU stream scan, the cmd-db lookup;
 //   - the PMIC survey over an SPMI arbiter model: the LDO page choice, and no store other than the observer read commands.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. wifi_host.cpp -o /tmp/wifi_host && /tmp/wifi_host
 #include "WifiSurvey.h"
 #include <cstdio>
 #include <cstring>
@@ -340,10 +339,10 @@ static void testPmic()
   CHECK(s.rails[0].chosen == 0 && s.rails[0].reg()->read && s.rails[0].reg()->millivolts() == 1800);
   CHECK(s.rails[0].reg()->enabled() && s.rails[0].reg()->ready());
   CHECK(s.rails[1].chosen == 1 && s.rails[1].reg()->ppid == 0x541 && s.rails[1].reg()->millivolts() == 1200 && !s.rails[1].reg()->enabled());
-  CHECK(s.rails[3].chosen == 0 && s.rails[3].reg()->ppid == 0x3a4 && s.rails[3].reg()->millivolts() == 500);
+  CHECK(s.rails[2].chosen == 0 && s.rails[2].reg()->ppid == 0x3a4 && s.rails[2].reg()->millivolts() == 500);
   CHECK(s.rails[4].chosen == -1 && s.rails[4].primary.present && s.rails[4].primary.type == 0x09 && !s.rails[4].reg());
-  CHECK(s.rails[2].chosen == -1 && !s.rails[2].primary.present);
-  CHECK(s.pins[0].read && (s.pins[0].regs40[6] & 0x80) && !s.pins[1].present);
+  CHECK(s.rails[3].chosen == -1 && !s.rails[3].primary.present);
+  CHECK(s.pins[0].read && (s.pins[0].regs40[6] & 0x80));
   CHECK(m.otherWrites == 0 && m.commands == s.commands);   // the only stores are observer read commands
   Arb old;
   old.core[0] = 0x50000000;
@@ -373,7 +372,7 @@ static void testPmicGlitch()
         s.rails[0].reg()->millivolts() == 1800 && !s.rails[0].unexpected());
   CHECK(s.rails[4].chosen == 0 && s.rails[4].reg()->ppid == 0x8ad && s.rails[4].reg()->type == 0x1c &&
         s.rails[4].reg()->millivolts() == 1312);
-  CHECK(s.rails[2].chosen == 0 && s.rails[2].reg()->ppid == 0x5a7);
+  CHECK(s.rails[3].chosen == 0 && s.rails[3].reg()->ppid == 0x5a7);
   CHECK(s.typeUnstable == 2 && s.typeRetries == 1);
   CHECK(m.otherWrites == 0 && m.commands == s.commands);
   // A TYPE that alternates forever: no regulator, and the rail counts as one to survey again.

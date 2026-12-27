@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:20:32 +0800
+Subject: [PATCH] arm64: suspend CPUs only from launchd on
+
+About one boot in fifty lost a CPU: it entered its first idle states within a
+millisecond or so of another CPU's first power-on and no interrupt, not even
+its own timer, woke it again. Such a boot hung, restarted a minute later or
+could not sleep. Allowing the states when the last CPU reached its idle loop
+was still too close: it happened again. Set the OS-initiated mode and allow
+the PSCI states just before launchd starts, seconds later; WFI until then.
+Linux leaves at least 30 ms (no loss in 1442 boots of this tablet) and stock
+Android waits until it has booted.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5362b32..6afd6e0 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1293,6 +1293,11 @@ bsdinit_task(void)
+ 
+ 	vm_init_before_launchd();
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	extern void sm8750_cpuidle_start(void);
++	sm8750_cpuidle_start();
++#endif
++
+ #if CONFIG_XNUPOST
+ 	int result = bsd_list_tests();
+ 	result = bsd_do_post();
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 1221623..0ce4356 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -178,8 +178,8 @@ static thread_call_t sm8750_cpuidle_call;
+ static _Atomic uint32_t sm8750_idle_mask;
+ static uint64_t sm8750_idle_until[MAX_CPUS];
+ static uint32_t sm8750_all_mask;
++static bool sm8750_osi_wanted;              /* a domain state is allowed and the firmware has the mode */
+ static bool sm8750_osi;                     /* OS-initiated mode in force */
+-static int sm8750_osi_result = 1;           /* PSCI_SET_SUSPEND_MODE's answer (1: not asked) */
+ 
+ /* Exit-latency holds (sm8750_cpuidle_latency_hold): the tightest one, in us. */
+ #define SM8750_LATENCY_SLOTS     8
+@@ -1144,6 +1144,22 @@ sm8750_pm_probe(void)
+ 
+ /* ---- the choice ---- */
+ 
++/*
++ * bsdinit_task, before launchd: allow the PSCI states. The firmware can lose the wakeup of a CPU that is suspended within a
++ * millisecond or so of another one's first power-on: that CPU never runs again. Linux leaves at least 30 ms, stock Android waits
++ * until it has booted.
++ */
++void
++sm8750_cpuidle_start(void)
++{
++	if (!sm8750_cpuidle_on) {
++		return;
++	}
++	sm8750_osi = sm8750_osi_wanted && (int32_t)sm8750_pm_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0) == 0;
++	os_atomic_store(&sm8750_cpuidle_cur, sm8750_cpuidle_max, release);
++	printf("sm8750-cpuidle: level %d allowed, %s\n", sm8750_cpuidle_max, sm8750_osi ? "OS-initiated" : "platform-coordinated");
++}
++
+ static void
+ sm8750_idle_cpu_setup(cpu_data_t *cdp, struct sm8750_idle_cpu *pc)
+ {
+@@ -1416,7 +1432,8 @@ sm8750_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __un
+ 		printf("sm8750-cpuidle: %s\n", line);
+ 	}
+ 	sm8750_rpmh_line(line, sizeof(line));
+-	printf("sm8750-cpuidle: RPMh sleep %s\n", line);
++	printf("sm8750-cpuidle: level %d, %s; RPMh sleep %s\n", os_atomic_load(&sm8750_cpuidle_cur, relaxed), sm8750_osi ?
++	    "OS-initiated" : "platform-coordinated", line);
+ 	sm8750_llcc_live_log("sm8750-cpuidle");   /* k27 0064 */
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(sm8750_cpuidle_period, NSEC_PER_SEC, &deadline);
+@@ -1466,7 +1483,7 @@ sm8750_cpuidle_set_level(int level)
+ 
+ /* ---- boot ---- */
+ 
+-/* The domain bookkeeping and, for domain states, OS-initiated mode: from the boot CPU, before any other CPU runs (EARLY_BOOT). */
++/* The domain bookkeeping: from the boot CPU, before any other CPU runs (EARLY_BOOT). */
+ static void
+ sm8750_pm_domains_setup(int deepest)
+ {
+@@ -1480,7 +1497,7 @@ sm8750_pm_domains_setup(int deepest)
+ 	sm8750_resume_pa = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+ 	uint32_t pc_mode = 0;
+ 	PE_parse_boot_argn("sm8750-cpuidle-pc", &pc_mode, sizeof(pc_mode));
+-	if (deepest < 2 || sm8750_osi || sm8750_osi_result != 1 || pc_mode == 1) {
++	if (deepest < 2 || pc_mode == 1) {
+ 		return;
+ 	}
+ 	if (!sm8750_pm_osi_supported(sm8750_psci_suspend_features) || sm8750_psci_set_mode < 0) {
+@@ -1488,11 +1505,7 @@ sm8750_pm_domains_setup(int deepest)
+ 		    sm8750_psci_suspend_features, sm8750_psci_set_mode);
+ 		return;
+ 	}
+-	sm8750_osi_result = (int)(int64_t)sm8750_pm_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0);
+-	sm8750_osi = sm8750_osi_result == 0;
+-	printf("sm8750-pm: PSCI_SET_SUSPEND_MODE(OS-initiated) = %d: %s\n", sm8750_osi_result, sm8750_osi ?
+-	    "the last CPU of a cluster or of the system asks for its domain's state" :
+-	    "refused, domain states as platform-coordinated votes");
++	sm8750_osi_wanted = true;
+ }
+ 
+ static void
+@@ -1537,9 +1550,8 @@ sm8750_cpuidle_init(void)
+ 	sm8750_cpuidle_pd = pd == 1;
+ 	sm8750_pm_domains_setup((int)level);
+ 	sm8750_cpuidle_max = (int)level;
+-	os_atomic_store(&sm8750_cpuidle_cur, (int)level, relaxed);
+-	printf("sm8750-cpuidle: level %u (%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s; summary every %u s\n",
+-	    level, "ret", level >= 2 ? ", cl5" : "", level >= 3 ? ", ss3" : "", sm8750_osi ? "OS-initiated" : "platform-coordinated",
++	printf("sm8750-cpuidle: level %u (%s%s%s) from launchd on, the deepest state that fits before the next timer, else WFI%s; "
++	    "summary every %u s\n", level, "ret", level >= 2 ? ", cl5" : "", level >= 3 ? ", ss3" : "",
+ 	    sm8750_cpuidle_pd ? "; ret requested as power-down (sm8750-cpuidle-pd=1)" : "", sm8750_cpuidle_period);
+ 	__builtin_arm_dmb(DMB_ISH);
+ 	sm8750_cpuidle_on = true;
+@@ -3421,9 +3433,9 @@ sm8750_sleep_init(void)
+ 	sm8750_wdt_call = thread_call_allocate_with_options(sm8750_wdt_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+ 	    THREAD_CALL_OPTIONS_ONCE);
+ 	sm8750_sleep_on = true;
+-	printf("sm8750-sleep: system sleep is suspend-to-idle: CPUs down to %s while suspended (%s), wake mask %#x (1 power key, "
++	printf("sm8750-sleep: system sleep is suspend-to-idle: CPUs down to %s while suspended, wake mask %#x (1 power key, "
+ 	    "2 cover open, 4 usb, 8 volume-down, 16 keyboard), poll %u ms%s\n", sm8750_idle_e[level].name,
+-	    sm8750_osi ? "OS-initiated" : "platform-coordinated", sm8750_sleep_wake, sm8750_sleep_poll_ms,
++	    sm8750_sleep_wake, sm8750_sleep_poll_ms,
+ 	    sm8750_sleep_test_s ? ", test sleeps (sm8750-sleep-test)" : "");
+ 	if (sm8750_llcc_live && sm8750_sleep_state >= 3 && level < 3) {
+ 		printf("sm8750-sleep: ss3 while suspended once the LLCC island reads reserved at a suspend's entry (sm8750-llcc-island-live=1)\n");

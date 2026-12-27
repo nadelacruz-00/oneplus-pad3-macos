@@ -30,11 +30,9 @@ enum : uint16_t {
     A830S0StepStreams=0x40,    /* SID/slot/bank layout: reg = sid gpu|lpac<<16|gmu<<32, value = slots, expect = banks */
     A830S0StepActlr=0x41,      /* reg 0, value = smmu_actlr */
     A830S0StepLevels=0x42,     /* the bins, the common table or the DDR table: reg = bin (0xff common, 0xfe DDR), value = count */
-    A830S0StepPool=0x48,       /* reg 0, value = pool_mib */
     A830S0StepKnobs=0x49,      /* reg = Adreno830Knob, value = knob value, expect = limit (pagani-gpu-hwsched: reason 24) */
     A830S0StepFirmware=0x50,   /* + firmware (0 GMU, 1 SQE, 2 AQE, 3 ZAP): reg = index, value = length, expect = pinned sha256[0..7] */
     A830S0StepOptionalWindow=0x58,   /* + optional window, checked only when set: reg = phys, value = bytes */
-    A830S0StepLlccWindow=0x5C,       /* + LLCC window index: reg = phys, value = bytes */
     A830S0StepMap=0x60,        /* mapping cmd-db (0), SMEM (1), qfprom (2) failed: reg = phys, value = bytes */
     A830S0StepCmdDb=0x61,      /* snapshot or parse: reg = cmd-db phys, value = Sm8750Rpmh status, expect = failed resource */
     A830S0StepSocInfo=0x62,    /* SMEM walk: reg = last offset, value = Sm8750SocInfo status */
@@ -68,7 +66,6 @@ enum : uint16_t {
     A830S3StepIds=0x01,A830S3StepCr0=0x02,A830S3StepAcr=0x03,A830S3StepGfsr=0x04,A830S3StepRoutes=0x05,A830S3StepBanks=0x06,
     A830S3StepBankReset=0x0F,
     A830S3StepIrqs=0x20,       /* 710/712 attach (record only) */
-    A830S3StepPool=0x30,       /* BO pool reservation: value = MiB asked, expect = MiB reserved */
     A830S3StepContext=0x31,    /* GMU (+0x200) or GPU (+0x100) context bring-up outside the 4.5.4 register steps */
     A830S3StepAperture=0x40,   /* CP_SMMU_APERTURE (record only) */
     A830S3Cb0=0x100,A830S3Cb2=0x200,A830S3Lpac=0x300,
@@ -93,7 +90,6 @@ enum : uint16_t {
 /* S6/S7: the module's own step numbers (A830CpStep*, A830ZapStep*: 4.8 and 4.11 steps written so the two hex digits read as
  * the design's step, 9a = 0x9A, SQE start 0x40, ME_INIT wait 0x41), plus the orchestrator's: */
 enum : uint16_t {
-    A830S6StepLlcc=0x20,       /* LLCC slices 9/11 (record only: a slice that fails is left out, step 9a then skipped) */
     A830S6StepAttach=0x21,     /* binding the CP to the ring and the SMMU check */
     A830S7StepZapInit=0x00,    /* binding the SCM and the metadata/region memory */
 };
@@ -102,12 +98,11 @@ enum : uint16_t {
 enum : uint16_t {
     A830S8StepStart=0x10,      /* A830Irq / A830Fence objects (thread calls) */
     A830S8StepCxHost=0x11,     /* 112 attach (record only) */
-    A830S8StepTimer=0x12,      /* GMU AO counter attached for GetTimestamp */
+    A830S8StepTimer=0x12,      /* the CP's counter paired with the CPU's (A830Clock.h) */
 };
-/* S9: Metal service; S10: DCVS. */
+/* S9: the service; S10: DCVS. */
 enum : uint16_t {
-    A830S9StepInfo=0x01,A830S9StepSubmit=0x02,A830S9StepPrepare=0x10,   /* + Adreno830MetalReport step */
-    A830S9StepPublish=0x20,A830S9StepCommit=0x30,
+    A830S9StepPublish=0x20,
     A830S10StepPower=0x01,     /* A830PowerState / A830Recovery binding */
     A830S10StepDcvs=0x02,      /* A830Dcvs::init and start (pagani-gpu-dcvs=0: one GX_BW_PERF_VOTE {perf, bus}) */
 };

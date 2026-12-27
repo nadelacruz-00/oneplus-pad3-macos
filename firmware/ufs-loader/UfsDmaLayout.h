@@ -20,6 +20,10 @@ typedef enum {UfsReportLuns,UfsReadCapacity16,UfsReadLba10,UfsModeSense10} UFS_R
 EFI_STATUS UfsBuildReadCommand(VOID *Utrd,UINTN UtrdBytes,VOID *Ucd,UINTN UcdBytes,
                                UINT64 UcdIova,UINT64 DataIova,UINT32 DataBytes,
                                UINT8 Tag,UINT8 Lun,UFS_READ_COMMAND Command,UINT32 Lba,UINT16 Blocks);
+// WRITE(10) with FUA set: the data is on the medium when the command completes.
+EFI_STATUS UfsBuildWrite10(VOID *Utrd,UINTN UtrdBytes,VOID *Ucd,UINTN UcdBytes,
+                           UINT64 UcdIova,UINT64 DataIova,UINT32 DataBytes,
+                           UINT8 Tag,UINT8 Lun,UINT32 Lba,UINT16 Blocks);
 BOOLEAN UfsDataLayoutMatches(CONST VOID *Utrd,CONST VOID *Ucd,
                              UINT64 DataIova,UINT32 DataBytes);
 EFI_STATUS UfsCheckReadResponse(CONST VOID *Trd,CONST VOID *Ucd,UINT8 Tag,UINT32 Requested,UINT32 *Transferred);

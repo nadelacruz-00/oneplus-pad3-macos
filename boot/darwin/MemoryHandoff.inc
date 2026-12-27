@@ -52,15 +52,6 @@ static UINT8 *chosen_child_property(
     return NULL;
 }
 
-static UINT8 *match_chosen(UINT8 *tree, CONST CHAR8 *name, CONST VOID *values, UINTN used, UINTN size)
-{
-    UINTN pos = 0, bytes = 0;
-    UINT8 *data = chosen_property(tree, &pos, 0, name, &bytes);
-    if (!data || bytes != size || used > size || CompareMem(data, values, used)) return NULL;
-    for (UINTN i = used; i < size; ++i) if (data[i]) return NULL;
-    return data;
-}
-
 static BOOLEAN reclaimable(CONST EFI_MEMORY_DESCRIPTOR *entry)
 {
     if (entry->Attribute & EFI_MEMORY_RUNTIME) return FALSE;
@@ -79,13 +70,19 @@ static BOOLEAN reclaimable(CONST EFI_MEMORY_DESCRIPTOR *entry)
 // Only pages which the board, ABL and final EFI map all grant can enter VM.
 // The XNU adoption startup runs after the last firmware instruction, stack
 // access and bundle copy. Live transport DMA is allocated as reserved memory.
-static BOOLEAN finalize_outside(UINT8 *out, EFI_MEMORY_DESCRIPTOR *map, UINTN bytes, UINTN stride)
+static BOOLEAN finalize_outside(
+    UINT8 *out,
+    const struct em_run *eligible,
+    UINTN eligible_count,
+    EFI_MEMORY_DESCRIPTOR *map,
+    UINTN bytes,
+    UINTN stride)
 {
-    struct memory_run runs[128];
+    struct em_run runs[EM_MAX_OUTSIDE];
     UINTN count = 0;
     if (stride < sizeof(*map) || bytes % stride) return FALSE;
-    for (UINTN i = 0; i < ARRAY_SIZE(OutsideEligible); ++i) {
-        UINT64 cursor = OutsideEligible[i].base, limit = cursor + OutsideEligible[i].size;
+    for (UINTN i = 0; i < eligible_count; ++i) {
+        UINT64 cursor = eligible[i].base, limit = cursor + eligible[i].size;
         while (cursor < limit) {
             BOOLEAN present = FALSE, held = FALSE;
             UINT64 next = limit;
@@ -106,7 +103,7 @@ static BOOLEAN finalize_outside(UINT8 *out, EFI_MEMORY_DESCRIPTOR *map, UINTN by
                     runs[count-1].size += next - cursor;
                 } else {
                     if (count == ARRAY_SIZE(runs)) return FALSE;
-                    runs[count++] = (struct memory_run){cursor, next - cursor};
+                    runs[count++] = (struct em_run){cursor, next - cursor};
                 }
             }
             cursor = next;

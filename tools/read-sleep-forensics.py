@@ -7,11 +7,12 @@ from pathlib import Path
 import glob
 import json
 import re
+import runpy
 import struct
 import sys
 import tomllib
 
-DEFAULT_BOARD = Path(__file__).resolve().parent.parent / "boards" / "erhai" / "board.toml"
+DEFAULT_BOARD = runpy.run_path(str(Path(__file__).resolve().parent / "board.py"))["TOML"]
 DEFAULT_SDAM_OFFSET = 0x68
 DEFAULT_REBOOT_REASON_OFFSET = 0x48
 SDAM_NVMEM_MIN = 0x40

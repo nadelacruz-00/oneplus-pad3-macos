@@ -8,9 +8,10 @@
 // The table (4 KiB granule, 32-bit input, the walk starts at level 1):
 //   L1[0] -> L2 for 0-1 GiB; L1[1] invalid; L1[2], L1[3] = 1 GiB identity blocks for 0x80000000-0xffffffff, read-write (what the
 //   bank passed through untranslated before: the boot framebuffer at 0xfc800000 keeps scanning through the switch, and the rest of
-//   DDR below 4 GiB stays reachable as before); L2[128 + k] -> L3 table k for the surface windows: kSlots slots of kSmmuSlotBytes
-//   at IOVA 0x10000000 + kSmmuSlotBytes * n (64 MiB on Erhai for the 150% 4522x3200 canvas), mapped read-only, each
-//   followed by a guard of 4 pages on a zeroed scratch page (a fetch burst past the last row reads zeros instead of faulting).
+//   DDR below 4 GiB stays reachable as before); L2 -> the L3 tables of the windows (kPools): the panel's
+//   surfaces from IOVA 0x10000000 (64 MiB each on Erhai for the 150% 4522x3200 canvas), its cursors, and the external output's
+//   two (their L3 tables a buffer of their own), mapped read-only, each followed by a guard of 4 pages on a zeroed scratch page (a
+//   fetch burst past the last row reads zeros instead of faulting).
 // Format: chosen at run time from what the bank is (CBAR type 1: stage 1, stage 2 bypass, AArch64 descriptors with CBA2R VA64 = 1,
 // MAIR0 attribute 0 = Normal non-cacheable; CBAR type 0: stage 2 only, MemAttr Normal non-cacheable). Nested banks (type 3) and
 // stage 1 with stage 2 fault (type 2) are refused, as are AArch32 banks (VA64 = 0).
@@ -43,8 +44,9 @@ constexpr uint32_t cba2rOffset(unsigned n) { return 0x1800 + 4 * n; }
 constexpr uint32_t kSctlr = 0x000, kResume = 0x008, kTcr2 = 0x010, kTtbr0Lo = 0x020, kTtbr0Hi = 0x024, kTcr = 0x030, kMair0 = 0x038,
                    kMair1 = 0x03c, kFsr = 0x058, kFarLo = 0x060, kFarHi = 0x064, kFsynr0 = 0x068, kTlbiAll = 0x618,
                    kTlbSync = 0x7f0, kTlbStatus = 0x7f4;
-// SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate.
-constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7;
+// SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate, HUPCF 1: the accesses after
+// a fault are served although its status has not been cleared (0: every one of them is terminated, a black panel).
+constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7, kSctlrHupcf = 1u << 8;
 // FSR: TF 1, AFF 2, PF 3, EF 4, TLBMCF 5, TLBLKF 6, ASF 7, UUT 8, SS 30 (a stalled transaction), MULTI 31; write one to clear.
 constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30;
 // TCR (VA64): T0SZ 5:0, IRGN0 9:8, ORGN0 11:10, SH0 13:12, TG0 15:14 (0 = 4 KiB), EPD1 23; for stage 2 also SL0 7:6, PS 18:16.
@@ -73,25 +75,31 @@ constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable;
 constexpr bool descWritable(Stage stage, uint64_t d) { return stage == Stage::s1 ? ((d >> 7) & 1u) == 0 : ((d >> 7) & 1u) == 1; }
 
 // ---------------------------------------------------------------------------------------------------------- the layout
-constexpr uint32_t kWindowBase = 0x10000000u, kSlotBytes = kSmmuSlotBytes;
-constexpr unsigned kSlots = 4;
-constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 16384 PTEs a slot on Erhai (64 MiB)
-constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 32 level-3 tables (2 MiB each) a slot
-constexpr uint32_t kCursorWindowBase = 0x20000000u, kCursorSlotBytes = 2u << 20;
-constexpr unsigned kCursorSlots = 16;                            // dedicated 2 MiB windows covering WindowServer's cursor pool without live TLBIALL thrash
-constexpr unsigned kCursorSlotPages = kCursorSlotBytes / 4096;   // 512 PTEs per cursor slot
-constexpr unsigned kCursorL3PerSlot = kCursorSlotBytes >> 21;    // 1 level-3 table per cursor slot
 constexpr unsigned kGuardPages = 4;                              // one 16 KiB scratch page after every surface
 constexpr unsigned kL1Page = 0, kL2Page = 1, kL3FirstPage = 2;
-constexpr unsigned kCursorL3FirstPage = kL3FirstPage + kSlots * kL3PerSlot;
-constexpr unsigned kTablePages = kCursorL3FirstPage + kCursorSlots * kCursorL3PerSlot;   // 146 pages, 584 KiB, contiguous
-constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
+// A run of equal IOVA windows for one kind of surface of one output, each with its level-3 tables (2 MiB apiece) in place.
+struct Pool {
+  uint32_t base, slotBytes;
+  unsigned slots, firstL3;
+  constexpr unsigned slotPages() const { return slotBytes / 4096; }
+  constexpr unsigned l3PerSlot() const { return slotBytes >> 21; }
+  constexpr unsigned endL3() const { return firstL3 + slots * l3PerSlot(); }
+  constexpr uint32_t iova(unsigned slot) const { return base + slotBytes * slot; }
+  constexpr uint32_t end() const { return iova(slots); }
+};
+constexpr unsigned kSlots = 4, kCursorSlots = 16;   // 16 windows cover WindowServer's cursor pool without live TLBIALL thrash
+constexpr Pool kSurfaces{0x10000000u, kSmmuSlotBytes, kSlots, kL3FirstPage};       // 64 MiB on Erhai: 32 tables a slot
+constexpr Pool kCursors{0x20000000u, 2u << 20, kCursorSlots, kSurfaces.endL3()};
+// 64 MiB hold a 3840x2160 frame with its flags and guard.
+constexpr Pool kExternalSurfaces{0x22000000u, 64u << 20, kExternal ? kSlots : 0, kCursors.endL3()};
+constexpr Pool kExternalCursors{0x32000000u, 2u << 20, kExternal ? kCursorSlots : 0, kExternalSurfaces.endL3()};
+// Both contiguous: the panel's (146 pages, 584 KiB, on Erhai), and the external output's level 3, only where there is one to drive.
+constexpr unsigned kTablePages = kCursors.endL3(), kExternalTablePages = kExternalCursors.endL3() - kTablePages;
+constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096, kExternalTableBytes = uint64_t(kExternalTablePages) * 4096;
 constexpr uint64_t kIdentityBase = 0x80000000ull, kIdentityEnd = 0x100000000ull;
-constexpr uint32_t slotIova(unsigned slot) { return kWindowBase + kSlotBytes * slot; }
-constexpr uint32_t cursorSlotIova(unsigned slot) { return kCursorWindowBase + kCursorSlotBytes * slot; }
-static_assert(slotIova(kSlots) <= kCursorWindowBase, "desktop windows stay below cursor windows");
-static_assert(cursorSlotIova(kCursorSlots) <= 0x80000000u, "all windows stay below 2 GiB, out of the identity range");
-static_assert((kWindowBase >> 30) == 0 && ((cursorSlotIova(kCursorSlots) - 1) >> 30) == 0, "every window under L1[0]");
+static_assert(kSurfaces.end() <= kCursors.base && kCursors.end() <= kExternalSurfaces.base && kExternalSurfaces.end() <= kExternalCursors.base,
+              "the pools do not overlap");
+static_assert((kSurfaces.base >> 30) == 0 && ((kExternalCursors.end() - 1) >> 30) == 0, "every window under L1[0]");
 
 // XNU's managed pages include disjoint grants and exclude reserved holes.
 bool managedPage(uint64_t pa);
@@ -101,33 +109,51 @@ struct Tables {
   uint64_t *cpu = nullptr;   // kTablePages * 512 descriptors as the CPU writes them (cacheable; cleaned before the SMMU walks)
   uint64_t pa = 0;           // physical address of page 0 (4 KiB aligned, the pages contiguous)
   Stage stage = Stage::s1;
-  uint64_t *page(unsigned i) const { return cpu + 512 * size_t(i); }
-  uint64_t pagePa(unsigned i) const { return pa + 4096ull * i; }
-  uint64_t *slotL3(unsigned slot) const { return page(kL3FirstPage + kL3PerSlot * slot); }
-  uint64_t *cursorSlotL3(unsigned slot) const { return page(kCursorL3FirstPage + kCursorL3PerSlot * slot); }
+  uint64_t *external = nullptr;   // the pages from kTablePages on
+  uint64_t externalPa = 0;
+  uint64_t *page(unsigned i) const { return i < kTablePages ? cpu + 512 * size_t(i) : external + 512 * size_t(i - kTablePages); }
+  uint64_t pagePa(unsigned i) const { return i < kTablePages ? pa + 4096ull * i : externalPa + 4096ull * (i - kTablePages); }
+  uint64_t *l3(const Pool &pool, unsigned slot) const { return page(pool.firstL3 + pool.l3PerSlot() * slot); }
 };
 
-// Everything zeroed, then the identity blocks and the window's tables; the whole buffer cleaned.
+inline void linkPool(const Tables &t, const Pool &p)
+{
+  for (unsigned k = 0; k < p.slots * p.l3PerSlot(); ++k) t.page(kL2Page)[(p.base >> 21) + k] = tableDesc(t.pagePa(p.firstL3 + k));
+}
+
+// Everything zeroed, then the identity blocks and the panel's windows; the whole buffer cleaned.
 template <class Clean>
 void buildTables(Tables &t, Clean clean)
 {
   for (size_t i = 0; i < size_t(kTablePages) * 512; ++i) t.cpu[i] = 0;
-  uint64_t *l1 = t.page(kL1Page), *l2 = t.page(kL2Page);
+  uint64_t *l1 = t.page(kL1Page);
   l1[0] = tableDesc(t.pagePa(kL2Page));
   l1[2] = blockDesc(t.stage, kIdentityBase, true);
   l1[3] = blockDesc(t.stage, kIdentityBase + 0x40000000ull, true);
-  for (unsigned k = 0; k < kSlots * kL3PerSlot; ++k) l2[(kWindowBase >> 21) + k] = tableDesc(t.pagePa(kL3FirstPage + k));
-  for (unsigned k = 0; k < kCursorSlots * kCursorL3PerSlot; ++k)
-    l2[(kCursorWindowBase >> 21) + k] = tableDesc(t.pagePa(kCursorL3FirstPage + k));
+  linkPool(t, kSurfaces);
+  linkPool(t, kCursors);
   clean(t.cpu, size_t(kTableBytes));
+}
+
+// The external output's windows into built tables, in use or not: what was invalid is in no TLB.
+template <class Clean>
+void addExternal(Tables &t, uint64_t *cpu, uint64_t pa, Clean clean)
+{
+  for (size_t i = 0; i < size_t(kExternalTablePages) * 512; ++i) cpu[i] = 0;
+  clean(cpu, size_t(kExternalTableBytes));
+  t.external = cpu;
+  t.externalPa = pa;
+  linkPool(t, kExternalSurfaces);
+  linkPool(t, kExternalCursors);
+  clean(t.page(kL2Page), 4096);
 }
 
 // A slot's pages: count 4 KiB physical pages (each 4 KiB aligned, inside XNU's RAM), then the guard pages, read-only; the rest of
 // the slot invalid. False (the slot left invalid) when they do not fit or a page is unfit.
 template <class Clean>
-bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
+bool mapSlot(Tables &t, const Pool &pool, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
 {
-  if (slot >= kSlots || !count || count > kSlotPages - kGuardPages) {
+  if (slot >= pool.slots || !count || count > pool.slotPages() - kGuardPages) {
     *why = "does not fit the SMMU window";
     return false;
   }
@@ -140,54 +166,21 @@ bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, ui
     *why = "the guard page";
     return false;
   }
-  uint64_t *l3 = t.slotL3(slot);
-  for (unsigned i = 0; i < kSlotPages; ++i)
+  uint64_t *l3 = t.l3(pool, slot);
+  for (unsigned i = 0; i < pool.slotPages(); ++i)
     l3[i] = i < count ? pageDesc(t.stage, pages[i], false)
                       : i < count + kGuardPages ? pageDesc(t.stage, guardPa + 4096ull * (i - count), false) : 0;
-  clean(l3, size_t(kSlotPages) * 8);
+  clean(l3, size_t(pool.slotPages()) * 8);
   return true;
 }
 
 template <class Clean>
-void unmapSlot(Tables &t, unsigned slot, Clean clean)
+void unmapSlot(Tables &t, const Pool &pool, unsigned slot, Clean clean)
 {
-  if (slot >= kSlots) return;
-  uint64_t *l3 = t.slotL3(slot);
-  for (unsigned i = 0; i < kSlotPages; ++i) l3[i] = 0;
-  clean(l3, size_t(kSlotPages) * 8);
-}
-
-template <class Clean>
-bool mapCursorSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
-{
-  if (slot >= kCursorSlots || !count || count > kCursorSlotPages - kGuardPages) {
-    *why = "does not fit the cursor SMMU window";
-    return false;
-  }
-  for (unsigned i = 0; i < count; ++i)
-    if ((pages[i] & 0xfffu) || !managedPage(pages[i])) {
-      *why = "a cursor page outside XNU's RAM or not 4 KiB aligned";
-      return false;
-    }
-  if ((guardPa & 0x3fffu) || !managedPage(guardPa) || !managedPage(guardPa + 0x3000)) {
-    *why = "the guard page";
-    return false;
-  }
-  uint64_t *l3 = t.cursorSlotL3(slot);
-  for (unsigned i = 0; i < kCursorSlotPages; ++i)
-    l3[i] = i < count ? pageDesc(t.stage, pages[i], false)
-                      : i < count + kGuardPages ? pageDesc(t.stage, guardPa + 4096ull * (i - count), false) : 0;
-  clean(l3, size_t(kCursorSlotPages) * 8);
-  return true;
-}
-
-template <class Clean>
-void unmapCursorSlot(Tables &t, unsigned slot, Clean clean)
-{
-  if (slot >= kCursorSlots) return;
-  uint64_t *l3 = t.cursorSlotL3(slot);
-  for (unsigned i = 0; i < kCursorSlotPages; ++i) l3[i] = 0;
-  clean(l3, size_t(kCursorSlotPages) * 8);
+  if (slot >= pool.slots) return;
+  uint64_t *l3 = t.l3(pool, slot);
+  for (unsigned i = 0; i < pool.slotPages(); ++i) l3[i] = 0;
+  clean(l3, size_t(pool.slotPages()) * 8);
 }
 
 // The translation our own tables give an IOVA (the survey's walk over the CPU's view): the self-check before a flip.
@@ -198,8 +191,9 @@ inline Walk lookup(const Tables &t, uint32_t iova)
   b.ttbr0lo = uint32_t(t.pa);
   b.ttbr0hi = uint32_t(t.pa >> 32) & 0xffffu;
   return walk(b, iova, [&](uint64_t pa) -> uint64_t {
-    if (pa < t.pa || pa >= t.pa + kTableBytes) return 0;
-    return t.cpu[(pa - t.pa) / 8];
+    if (pa >= t.pa && pa < t.pa + kTableBytes) return t.cpu[(pa - t.pa) / 8];
+    if (t.external && pa >= t.externalPa && pa < t.externalPa + kExternalTableBytes) return t.external[(pa - t.externalPa) / 8];
+    return 0;
   });
 }
 
@@ -291,7 +285,8 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
   return p;
 }
 
-// What the bank is set to: our table, translation on, faults reported and terminated (never a stalled display fetch).
+// What the bank is set to: our table, translation on, a fault reported and terminated (never a stalled display fetch) and that access's
+// alone (HUPCF, as Linux qcom_adreno_smmu_write_sctlr keeps the GPU going).
 inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tablePa)
 {
   BankRegs w = found;
@@ -304,7 +299,7 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
   } else {
     w.tcr = tcrS2(p.pasize);
   }
-  w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie;
+  w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie | kSctlrHupcf;
   return w;
 }
 

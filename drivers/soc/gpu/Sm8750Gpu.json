@@ -6,7 +6,9 @@
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
+    "org.erhai.driver.ARMPlatformStandIn": "1.0.0",
     "com.apple.iokit.IOGraphicsFamily": "1.0.0b1",
+    "com.apple.iokit.IOSurface": "1.0",
     "com.apple.kpi.bsd": "18.0.0",
     "com.apple.kpi.iokit": "18.0.0",
     "com.apple.kpi.libkern": "18.0.0",
@@ -27,8 +29,10 @@
       "IOClass": "AGXAccelerator",
       "IOProviderClass": "NativeAdrenoGpuPublished",
       "IOMatchCategory": "IOAccelerator",
-      "MetalPluginName": "NativeAdrenoMetal",
-      "MetalPluginClassName": "NativeAdrenoMetalDevice"
+      "MetalPluginName": "TurnipMetal",
+      "MetalPluginClassName": "TurnipMetalDevice",
+      "IOGLBundleName": "AppleMetalOpenGLRenderer",
+      "gpu-core-count": 6
     }
   },
   "vtable": {

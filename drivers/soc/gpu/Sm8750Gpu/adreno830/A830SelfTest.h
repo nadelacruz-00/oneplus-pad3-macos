@@ -7,20 +7,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The S8 checks (ARCHITECTURE 3.4 S8, 4.14.2, 8.3, 8.4; PLAN M6, M10), called by the orchestrator before anything is
- * published:
+/* The S8 checks (ARCHITECTURE 3.4 S8, 4.14.2, 8.3, 8.4), before anything is published:
  *   1. attach the GPU interrupt 332 (A830Irq::attach; refused -> reason 19);
  *   2. CP_MEM_WRITE of 0x08750830 to the scratch page with the ring's IRQ fence: the scratch reads it back, the fence
  *      interrupt count grows, the waiter is woken by it (not by the 16 ms safety slice), all within 100 ms;
- *   3. CP_ALWAYS_ON_COUNTER against the GMU AO counter (record only);
- *   4. V4 (coherent page-table walk) and V9a (CPU write -> GPU read through a WB+IS mapping), record only;
- *   5. with pagani-gpu-cohtest=1 only, at the end: V9b (GPU write -> CPU read) and V9c (a 2D-engine pass writes a WB+IS target,
- *      then CACHE_CLEAN; the A740 hang), 100 ms each. A timeout caps the coherence level at 1 and stops S8 with reason 18,
- *      or, once the minimal recovery exists (recover hook, M10), recovers and continues with level <= 1.
- * The results go to the status block (S8 page aux words, coh_limit) and to the VM coherence policy (vm.policy):
- * V4 pass -> cacheable page-table pages (M10), level 1 (V9a) -> GPU-read-only imports mapped WB+IS (io_coherent), level 2
- * (V9a + V9b + V9c in this boot) -> NativeAdrenoDeviceCachedCoherent may be offered. pagani-gpu-coherent, when given, can
- * only lower the level the tests allow. */
+ *   3. what the driver's mappings rely on: V4 (the SMMU's walk sees table writes that are only ordered), V9a (CPU write -> GPU read
+ *      through a write-back inner-shareable mapping), V9b (GPU write -> CPU read) and V9c (the 2D engine writes such a target). One that
+ *      fails or does not complete within 100 ms stops S8: there is no mode without coherence.
+ * The results go to the status block (S8 page). */
 
 /* S8 step numbers (ARCHITECTURE 8.3: V9b 0x29, V9c 0x2A; the others follow the same scheme). */
 enum : uint16_t {
@@ -50,39 +44,32 @@ struct A830SelfTestPage {
     volatile uint32_t *cpu;     /* the kernel's cacheable view */
     uint64_t physical;
     uint64_t iova;              /* set by map */
-    uint64_t handle;            /* the mapper's handle */
     void *owner;                /* the allocator's object */
 };
 enum A830SelfTestMap : unsigned {
-    A830SelfTestMapCachedTable,   /* V4: NC data; the new leaf written through the table page's cacheable view, dsb ishst only */
-    A830SelfTestMapCoherentRo,    /* WB+IS read-only (A830_PTE_COHERENT_RO): V9a */
-    A830SelfTestMapCoherentRw,    /* WB+IS read-write (A830_PTE_COHERENT_RW): V9b, V9c */
+    A830SelfTestMapUncached,      /* V4: the data does not snoop, so only the table walk is under test */
+    A830SelfTestMapCoherentRo,    /* write-back inner-shareable, read-only: V9a */
+    A830SelfTestMapCoherentRw,    /* the same, read-write: V9b, V9c */
 };
 enum A830SelfTestCache : unsigned {A830SelfTestClean,A830SelfTestInvalidate,A830SelfTestCleanInvalidate};
-enum : uint8_t {A830CoherenceOff,A830CoherenceReadOnly,A830CoherenceFull};   /* levels 0/1/2 (pagani-gpu-coherent) */
 
 struct A830CoherenceResult {
     uint8_t v4,v9a,v9b,v9c;       /* A830CohNotRun / A830CohPass / A830CohFail (Adreno830Status.h) */
-    uint8_t limit;                /* what the tests allow: 0, 1 (V9a), 2 (V9a + V9b + V9c) */
-    uint8_t level;                /* in effect: limit, lowered by an explicit pagani-gpu-coherent */
-    bool tables_cacheable;        /* V4 passed */
-    bool timed_out;               /* a V9b/V9c fence did not complete within the limit */
     uint32_t v4_mismatch,v9a_mismatch,v9b_mismatch,v9c_mismatch;   /* words that differed */
     uint32_t v4_fsr;              /* CB0 fault status after the V4 copy (0 = none) */
     uint64_t v4_far;
     uint32_t v9a_rounds;          /* V9a rounds that matched */
 };
 
-/* The GPU address-space side (NativeAdrenoGpuContext / NativeAdrenoVm / A830Smmu), wired by the orchestrator. */
+/* The GPU address-space side, wired by the orchestrator. */
 struct A830SelfTestVm {
     void *cookie;
     IOReturn (*allocate)(void *cookie,A830SelfTestPage *page);   /* one cacheable 4 KiB page */
     void (*release)(void *cookie,A830SelfTestPage *page);
-    IOReturn (*map)(void *cookie,A830SelfTestPage *page,unsigned mode);   /* A830SelfTestMap; sets page->iova and handle */
-    IOReturn (*unmap)(void *cookie,A830SelfTestPage *page);
+    IOReturn (*map)(void *cookie,A830SelfTestPage *page,unsigned mode);   /* A830SelfTestMap; sets page->iova */
+    void (*unmap)(void *cookie,A830SelfTestPage *page);
     void (*maintain)(void *cookie,A830SelfTestPage *page,unsigned op);   /* A830SelfTestCache over the whole page */
     uint32_t (*faults)(void *cookie,uint64_t *far);   /* CB0 FSR fault bits since the previous call (and clears them); 0 = none */
-    void (*policy)(void *cookie,const A830CoherenceResult *result);   /* the VM's coherence policy */
 };
 
 struct A830SelfTestEnv {
@@ -92,14 +79,7 @@ struct A830SelfTestEnv {
     IOReturn (*submit)(void *ring,const uint32_t *words,size_t count,uint32_t *fence);   /* NativeAdrenoRing::submit */
     volatile uint32_t *scratch;   /* CPU view of the scratch page (write-combined) */
     uint64_t scratch_iova;        /* A830_GPU_VA_SCRATCH */
-    A830SelfTestVm vm;            /* all members null: V4 and V9 are not run (shown "-") */
-    void *timer;
-    uint64_t (*ao_counter)(void *timer);    /* GMU AO counter, 19.2 MHz (NativeAdrenoTimer); null: 0 */
-    void *recovery;
-    IOReturn (*recover)(void *recovery,uint16_t reason);   /* M10 minimal recovery; null: a V9b/V9c timeout stops S8 (r18) */
-    uint32_t coherent;            /* pagani-gpu-coherent */
-    bool coherent_given;          /* ... was on the command line */
-    bool cohtest;                 /* pagani-gpu-cohtest */
+    A830SelfTestVm vm;
     uint32_t timeout_us;          /* 0: A830_T_SELFTEST_US (100 ms) */
 };
 
@@ -112,9 +92,7 @@ struct A830SelfTestReport {
     uint32_t wake_us;             /* fence interrupt -> waiter running */
     uint32_t scratch;             /* CP_MEM_WRITE readback */
     uint32_t fence;               /* the CP_MEM_WRITE fence */
-    uint64_t cp_counter,ao_counter;
     A830CoherenceResult coherence;
-    bool recovered;               /* a V9b/V9c timeout was recovered */
 };
 struct A830SelfTestFailure {uint16_t step,reason;uint64_t reg,value,expect;};
 extern "C" A830SelfTestReport a830_selftest_last;   /* the latest S8 run (host tools) */
@@ -126,26 +104,21 @@ class A830SelfTest final {
                     uint16_t step);
     bool mapped(A830SelfTestPage *page,unsigned mode);
     void drop(A830SelfTestPage *page,bool mapped_page);
-    uint8_t checkV4(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung);
-    uint8_t checkV9a(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung);
-    uint8_t checkV9b(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung);
-    uint8_t checkV9c(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung);
+    uint8_t checkV4(A830CoherenceResult *result,A830SelfTestFailure *failure);
+    uint8_t checkV9a(A830CoherenceResult *result,A830SelfTestFailure *failure);
+    uint8_t checkV9b(A830CoherenceResult *result,A830SelfTestFailure *failure);
+    uint8_t checkV9c(A830CoherenceResult *result,A830SelfTestFailure *failure);
 public:
     explicit A830SelfTest(const A830SelfTestEnv &env);
     /* Step 2: CP_MEM_WRITE value to iova (whose CPU view is cpu) with the IRQ fence; checks readback, interrupt count and the
      * wakeup. Fills the IRQ part of report. */
     IOReturn memWrite(uint64_t iova,volatile uint32_t *cpu,uint32_t value,A830SelfTestReport *report,A830SelfTestFailure *failure);
-    /* Step 4 and (cohtest) step 5. Returns an error only when a probe hung the GPU and it could not be recovered (reason 18). */
-    IOReturn coherence(bool cohtest,A830CoherenceResult *result,A830SelfTestFailure *failure,bool *recovered=nullptr);
-    /* Step 3: CP_ALWAYS_ON_COUNTER (hi-lo-hi) and the GMU AO counter. */
-    void timestamps(uint64_t *cp,uint64_t *ao);
-    /* The whole S8 sequence; on success the S8 page and coh_limit are written and vm.policy called. */
+    /* Step 4. */
+    IOReturn coherence(A830CoherenceResult *result,A830SelfTestFailure *failure);
+    /* The whole S8 sequence; the S8 page is written. */
     IOReturn run(uint32_t gpu_intid,A830SelfTestReport *report,A830SelfTestFailure *failure);
-    /* The coherence level the results allow, and the one in effect for a pagani-gpu-coherent setting. */
-    static uint8_t limitOf(const A830CoherenceResult &result);
-    static uint8_t levelOf(const A830CoherenceResult &result,uint32_t coherent,bool coherent_given);
     /* S8 page (Adreno830Status.h): aux[0] readback | wake us << 32, aux[1] 332 count, aux[2] V4/V9a/V9b/V9c (2 bits each),
-     * aux[3] CP counter, aux[4] AO counter, aux[5] scratch | fence << 32; coh_limit. Store only. */
+     * aux[3] CP counter, aux[4] AO counter, aux[5] scratch | fence << 32. Store only. */
     static void record(const A830SelfTestReport &report);
     /* The words of each probe stream (exposed for the host tests). */
     static size_t memWriteWords(uint64_t iova,uint32_t value,uint32_t *out,size_t capacity);

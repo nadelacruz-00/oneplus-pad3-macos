@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Where the boot loader's picture of board.toml's panel lies.
+[arm-io.gop-display.u32]
+framebuffer-width = 1440
+framebuffer-height = 3168
+framebuffer-stride = 5760
+
+[arm-io.gop-display.u64]
+framebuffer-base = 0xfc800000
+framebuffer-size = 0x2b00000

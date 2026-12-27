@@ -11,7 +11,8 @@
 class IOService;
 class OSSymbol;
 struct Sm8750DpuScanoutRequest;
-struct Sm8750DpuScanoutDiagnostics;
+struct Sm8750DpuOutputRequest;
+struct Sm8750DpuTiming;
 
 namespace sm8750dpu {
 
@@ -27,7 +28,17 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
 // Sm8750Dpu::callPlatformFunction: true when name is "Sm8750DpuFlip" (Sm8750DpuFlipClient.h), with *result set.
 bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result);
 bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result);
-IOReturn scanoutRead(Sm8750DpuScanoutRequest *request, Sm8750DpuScanoutDiagnostics *diagnostics);
+IOReturn scanoutRead(Sm8750DpuScanoutRequest *request);
+void panelBandwidth(uint32_t kbps);                         // Sm8750Dpu.cpp: of its mode
+#if !SM8750_DPU_COMMAND_PANEL
+IOReturn modeFunction(unsigned mode);                       // Sm8750DpuFlipClient.h
+IOReturn steadyFunction(bool on);                           // Sm8750DpuSteady.h
+#endif
+#if SM8750_DPU_EXTERNAL
+IOReturn outputFunction(Sm8750DpuOutputRequest *request);   // Sm8750DpuOutput.h
+bool externalHeld();         // it needs the display's power
+void externalBandwidth(const Sm8750DpuTiming &timing);      // Sm8750Dpu.cpp; no timing, none
+#endif
 
 // Serializes timing and PCC transactions with flips.
 IOLock *flipTransactionLock();
@@ -37,5 +48,23 @@ uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the in
 // The panel worker calls these as a pair after the flip ladder has finished.
 void flipPanelBegin();
 void flipPanelEnd(bool paused);
+
+#if SM8750_DPU_COMMAND_PANEL
+// The picture's side of a DCS transfer (DpuCommandPanel.h's Link): the flips' lock is held from stop() and show() to resume() or dark().
+// Only after the flip ladder, which found the link.
+struct PanelLink {
+  bool stop();
+  void resume();
+  void dark();
+  bool show();
+  void setTeCount(uint32_t clocks);
+  // Around another CTL flush on the same path (the PCC's); the caller holds flipTransactionLock().
+  void beforeFlush();
+  void afterFlush();
+};
+// The kernel panics: the boot framebuffer on the panel. IOPlatformPanicAction comes on one CPU and before the kernel writes why it
+// panics: nothing here takes a lock, so the console is not turned on again if the desktop had taken the screen.
+void flipCrash();
+#endif
 
 }  // namespace sm8750dpu

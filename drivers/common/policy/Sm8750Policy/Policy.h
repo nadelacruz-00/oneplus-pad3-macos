@@ -4,20 +4,22 @@
 // the actions; docs/policy.md is the page (signals, the table, what each driver adds).
 //
 // Inputs: the cover's hall sensor and attach bit (ErhaiKeyboard), the power source (Sm8750Power's AppleSmartBattery), the display
-// power (NativeGopDisplay, a message per change: no polling), macOS Low Power Mode (machdep.sm8750_policy_lpm, which a userland agent mirrors), whether system sleep
+// power (NativeGopDisplay, a message per change: no polling), macOS Low Power Mode (machdep.sm8750_policy_lpm, which erhai-thermald mirrors), whether system sleep
 // exists (k27 0062: machdep.sm8750_sleep "on") with its wake mask, Sm8750Thermal's protection state.
 // Outputs: IOPMrootDomain power notifications (the clamshell, clamshell sleep allowed or not, the AC adaptor), user-active
 // requests (display wake), sleep now (the power key), Sm8750Thermal's profile, Sm8750Gpu's GPU ceiling (client 1 of its slots).
 //
 // The rules (Ubuntu's, docs/ubuntu-history/device.md 2.2-2.3 and kernel.md 2.3/2.9, as behaviour):
-//   cover closed on battery          -> system sleep, only with system sleep on, the cover-open wake armed (sm8750-sleep-wake bit 2)
-//                                       and the cover seen open since boot; else, and on external power, lock only (no sleep)
+//   cover closed                     -> macOS's clamshell rule, only with system sleep on, the cover-open wake armed
+//                                       (sm8750-sleep-wake bit 2) and the cover seen open since boot; else lock only (no sleep).
+//                                       The rule is a Mac's: sleep, but not on external power with an external display (powerd
+//                                       holds the clamshell off then, and WindowServer turns only the panel off)
 //   cover opened                     -> clamshell open and a user-active request (the display wakes; from a suspend 0062 wakes)
 //   keyboard status (gpio95) rising  -> display wake, only while the display is off, the cover open and attached, and the display
 //                                       has been off for the hold-off (1 s); never gpio97 (not an input here at all)
 //   power key short press            -> display on (or not known): sleep now; display off: display wake; no system sleep, a long
 //                                       press, level 1: macOS's own power key (ErhaiButtons's HID usage, as today)
-//   Low Power Mode or not on AC      -> Power Saver (Sm8750Thermal's battery caps, the GPU ceiling); on AC without it -> Balanced
+//   Low Power Mode                   -> Power Saver (Sm8750Thermal's Low Power Mode CPU ceiling, the GPU ceiling); without it -> Balanced
 #ifndef SM8750_POLICY_POLICY_H
 #define SM8750_POLICY_POLICY_H
 
@@ -39,11 +41,8 @@ constexpr uint32_t kWakePowerKey = 1, kWakeLid = 2, kWakeUsb = 4, kWakeVolumeDow
 // IOPMrootDomain::receivePowerNotification messages (IOKit/pwr_mgt/IOPM.h, IOPMPrivate.h; Sm8750Policy.cpp checks the values).
 constexpr uint32_t kSleepNow = 1u << 0, kClamshellClosed = 1u << 4, kDisableClamshell = 1u << 6, kEnableClamshell = 1u << 7,
                    kClamshellOpened = 1u << 10, kSetValue = 1u << 16, kSetAcAdaptorConnected = 1u << 18;
-// k27 0064: AC lid demand-sleep bit (matches IOPMrootDomain.cpp handlePowerNotification).
-constexpr uint32_t kLidSleepNow = kSleepNow | (1u << 19);
 
-// Sm8750Thermal's profile call ("sm8750-thermal-profile", docs/policy.md 5.2): 0 by the power source (its own at boot), 1 Power Saver,
-// 2 Balanced.
+// Sm8750Thermal's profile call ("sm8750-thermal-profile"): 0 nothing sent yet (no ceiling at boot), 1 Power Saver, 2 Balanced.
 constexpr uint32_t kThermalAuto = 0, kThermalSaver = 1, kThermalBalanced = 2;
 // Sm8750Gpu's ceiling slots (docs/policy.md 5.3, package/Sm8750Gpu/board/Sm8750GpuCeiling.h): a Sm8750Gpu that publishes
 // sm8750-gpu-ceiling-clients >= 2 keeps one slot per caller and runs the GPU at the lowest; the power profile's is client 1, so
@@ -66,7 +65,6 @@ constexpr uint32_t kPowerSaverGpuKhz = 342000;
 struct Config {
   bool act = false;              // sm8750-policy=2 (1: decisions logged, nothing sent)
   bool lid = false;              // sm8750-policy-lid=1: act on the cover (only once the hall polarity is verified)
-  bool lidSleepAC = false;       // opted-in demand sleep on a real AC close; never falsify AC or clear powerd masks
   bool lidConflict = false;      // erhai-keyboard-lid != 0: ErhaiKeyboard already tells IOPMrootDomain the clamshell
   bool thermalOwnsGpu = false;   // Sm8750Thermal at level 2: it writes the same single GPU ceiling slot at its passive trip
   uint32_t thermalGpuKhz = 160000;   // sm8750-thermal-gpu-mhz: the ceiling Sm8750Thermal sets at passive (put back after a race)
@@ -112,15 +110,14 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
     v.closeWhy = "no hall reading (ErhaiKeyboard absent or erhai-keyboard-hall=0)";
   } else {
     v.close = Close::lock;
-    if (in.power == Power::external && !c.lidSleepAC) v.closeWhy = "on external power: lock only";
-    else if (in.power == Power::unknown) v.closeWhy = "power source unknown (sm8750-power-ps=1 publishes it): lock only";
+    if (in.power == Power::unknown) v.closeWhy = "power source unknown (sm8750-power-ps=1 publishes it): lock only";
     else if (!in.lidSleepArmed) v.closeWhy = "lid sleep not armed: physical observation pending";
     else if (!in.sleepOn) v.closeWhy = "no system sleep (k27 0062 with sm8750-sleep=1): lock only";
     else if (!(in.wakeMask & kWakeLid)) v.closeWhy = "the cover-open wake is not armed (sm8750-sleep-wake lacks 2): lock only";
     else if (!seenOpen) v.closeWhy = "the cover has not been seen open since boot: lock only";
     else {
       v.close = Close::sleep;
-      v.closeWhy = in.power == Power::external ? "AC lid demand-sleep opted in" : "on battery: sleep";
+      v.closeWhy = "macOS's clamshell rule";
     }
   }
   // Power Saver is the user's choice (macOS Low Power Mode), not the power source: Ubuntu's tuned-ppd on this tablet maps the same
@@ -212,11 +209,6 @@ class Engine {
         lid_ = closed;
       }
     }
-    // AC desktop/clamshell masks are owned by powerd. Use the explicit demand
-    // request once per eligible closed epoch, after mirroring the real lid/AC.
-    const bool demand = c_.lidSleepAC && v.close == Close::sleep && in.power == Power::external && in.lid == Lid::closed;
-    if (demand && !acDemand_) out.add(Kind::root, kLidSleepNow, "AC lid demand-sleep opted in");
-    acDemand_ = demand;
     const uint32_t mode = in.lpm ? kThermalSaver : kThermalBalanced;
     if (!profileUnsupported_ && mode != profileSent_)
       out.add(Kind::thermalProfile, mode, in.lpm ? "Low Power Mode: Power Saver whatever the power source"
@@ -332,10 +324,9 @@ class Engine {
   }
 
   Config c_;
-  bool acDemand_ = false;
   bool seenOpen_ = false;
   int ac_ = -1, clamshell_ = -1, lid_ = -1;    // what IOPMrootDomain was told (-1 nothing yet)
-  uint32_t profileSent_ = kThermalAuto;         // Sm8750Thermal starts by the power source
+  uint32_t profileSent_ = kThermalAuto;         // nothing sent yet
   bool profileUnsupported_ = false;
   uint32_t gpuWritten_ = 0;                     // no ceiling at boot
   bool gpuHeld_ = false;
@@ -401,6 +392,15 @@ inline SleepSource resolveSleep(int err, const char *s, uint32_t argSleep, uint3
   return SleepSource::bootArgs;
 }
 
+// The second (UTC) of the root domain's wake-by-date setting; a year of 0 is none.
+inline uint32_t wakeSecond(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t minute, uint32_t second)
+{
+  if (year < 1970 || month < 1 || month > 12) return 0;
+  const uint32_t y = month <= 2 ? year - 1 : year, m = (month + 9) % 12;   // the year from March: a leap day is its last
+  const uint32_t days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719468;
+  return days * 86400 + hour * 3600 + minute * 60 + second;
+}
+
 inline const char *lidName(Lid l) { return l == Lid::open ? "open" : l == Lid::closed ? "closed" : "unknown"; }
 inline const char *powerName(Power p) { return p == Power::external ? "external power" : p == Power::battery ? "battery" : "unknown"; }
 inline const char *screenName(Screen s) { return s == Screen::on ? "on" : s == Screen::off ? "off" : "unknown"; }
@@ -413,8 +413,7 @@ inline const char *thermalName(Thermal t)
 inline const char *rootName(uint32_t m)
 {
   switch (m) {
-    case kSleepNow:
-    case kLidSleepNow: return "kIOPMSleepNow";
+    case kSleepNow: return "kIOPMSleepNow";
     case kClamshellClosed: return "kIOPMClamshellClosed";
     case kClamshellOpened: return "kIOPMClamshellOpened";
     case kDisableClamshell: return "kIOPMDisableClamshell";

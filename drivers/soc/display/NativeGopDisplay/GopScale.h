@@ -33,7 +33,7 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
                  bool scaled, bool flipEnabled, bool retryPending, bool damageOk, bool hwCursor = false)
 {
   if (!scaled)
-    return gopcompose::planJob(panel, job, cursor, whole, damageOk, hwCursor);
+    return gopcompose::planJob(panel, job, cursor, whole, damageOk, hwCursor, flipEnabled && retryPending);
   // A refresh of an already-presented hardware-scaled surface needs no copy or cache clean.
   // A newer frame delayed by a GPU fence timeout (retryPending) still retries hardware scanout.
   if (panel.flipped && job.refresh && !retryPending)

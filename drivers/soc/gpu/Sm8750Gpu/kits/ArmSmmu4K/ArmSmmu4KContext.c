@@ -60,25 +60,3 @@ ArmSmmu4KStatus ArmSmmu4KEncodeContext(const ArmSmmu4KContextConfig *c,
     *out=v;
     return ArmSmmu4KSuccess;
 }
-ArmSmmu4KStatus ArmSmmu4KValidateContextReadback(const ArmSmmu4KContextConfig *c,
-    const ArmSmmu4KContextImage *observed)
-{
-    if(!observed)return ArmSmmu4KArgument;
-    ArmSmmu4KContextImage expected;
-    ArmSmmu4KStatus status=ArmSmmu4KEncodeContext(c,&expected);
-    if(status!=ArmSmmu4KSuccess)return status;
-    /* TCR2.TBI0/TBI1 (bits 5/6, top-byte ignore) are written 0 but may read 1: the sheng Adreno MMU-500 reads
-     * 0x38071 for 0x38011 (int-008). Linux neither sets nor reads them back. With a 48-bit upstream bus the top
-     * byte of a device address is zero, so ignoring it changes no translation. Only 0 -> 1 is accepted here. */
-    const uint32_t tbi_set=observed->tcr2&~expected.tcr2&UINT32_C(0x60);
-    /* SCTLR.ASIDPNE (bit 12) is written 1 but may read 0: the same SMMU reads 0x167 for 0x1167 (int-009). Linux
-     * writes it and never reads it back. A shared ASID namespace is safe because every bank's ASID is the
-     * caller's exclusive lease. Only 1 -> 0 is accepted. */
-    const uint32_t asidpne_clear=expected.sctlr&~observed->sctlr&UINT32_C(0x1000);
-    if(expected.cbar!=observed->cbar || expected.cba2r!=observed->cba2r ||
-        expected.tcr!=observed->tcr || ((expected.tcr2^observed->tcr2)&~tbi_set) ||
-        expected.mair0!=observed->mair0 || expected.mair1!=observed->mair1 ||
-        ((expected.sctlr^observed->sctlr)&~asidpne_clear) || observed->reserved_zero || expected.ttbr0!=observed->ttbr0 ||
-        expected.ttbr1!=observed->ttbr1)return ArmSmmu4KStateMismatch;
-    return ArmSmmu4KSuccess;
-}

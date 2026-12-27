@@ -36,10 +36,15 @@
 #include <stdarg.h>
 #include "DpuSurvey.h"
 #include "DpuAhbVote.h"
+#if !SM8750_DPU_COMMAND_PANEL
 #include "DpuColdLink.h"
+#endif
 #include "DpuFlipKernel.h"
 #include "DpuPanel.h"
 #include "Sm8750DpuFlipClient.h"
+#include "Sm8750DpuOutput.h"
+#include "Sm8750DpuSteady.h"
+#include <Sm8750Bandwidth.h>
 
 using namespace sm8750dpu;
 
@@ -57,6 +62,38 @@ volatile int32_t sm8750_dpu_stage = 0;
 // Sm8750Dpu.json. Taken only by sm8750-dpu-ahb-vote.
 extern volatile uint32_t sm8750_gcc_vote_owner;
 }
+
+// The DRAM bandwidth of the panel's scanout, by the mode it runs in: before the survey knows that, the most demanding one. The panel's
+// worker says when it stops and starts, whoever changes the mode what it needs.
+static IOLock *gBandwidthLock;
+static bool gScanning = true;
+static constinit uint32_t gScanoutKbps = [] {
+  uint32_t most = 0;
+  for (const Mode &m : kModes) most = scanoutKbps(m) > most ? scanoutKbps(m) : most;
+  return most;
+}();
+static void voteScanout() { sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, gScanning ? gScanoutKbps : 0, gScanning ? kScanoutPeakKbps : 0); }
+void scanoutBandwidth(bool on)
+{
+  IOLockLock(gBandwidthLock);
+  gScanning = on;
+  voteScanout();
+  IOLockUnlock(gBandwidthLock);
+}
+void sm8750dpu::panelBandwidth(uint32_t kbps)
+{
+  IOLockLock(gBandwidthLock);
+  gScanoutKbps = kbps;
+  voteScanout();
+  IOLockUnlock(gBandwidthLock);
+}
+#if SM8750_DPU_EXTERNAL
+void sm8750dpu::externalBandwidth(const Sm8750DpuTiming &t)
+{
+  const uint32_t kbps = t.pixelKhz ? uint32_t(uint64_t(t.pixelKhz) * t.width / t.htotal() * 4 * 120 / 100) : 0;   // as scanoutKbps
+  sm8750_bandwidth(SM8750_BANDWIDTH_EXTERNAL, kbps, kbps ? kScanoutPeakKbps : 0);
+}
+#endif
 
 namespace {
 
@@ -490,6 +527,7 @@ void reportDsi(const Survey &s)
   }
 }
 
+#if !SM8750_DPU_COMMAND_PANEL
 // The link image the cold path writes (DpuColdLink.h), computed from the mode the boot chain runs, against the words the survey
 // just read (no load of its own): every word equal means the cold path reprograms exactly what the boot left.
 void reportColdImage(const Survey &s)
@@ -574,6 +612,8 @@ void reportColdWords(const Survey &s)
       noteWords(block, off, v, kDscRcWords + 2);
     }
 }
+
+#endif
 
 void reportSmmu(const SmmuSurvey &m)
 {
@@ -714,6 +754,8 @@ IOService *Sm8750Dpu::probe(IOService *provider, SInt32 *score)
 bool Sm8750Dpu::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  gBandwidthLock = IOLockAlloc();
+  if (!gBandwidthLock) return false;
   note("start: sm8750-dpu=%u smmu=%u measure=%u ms delay=%u repeat=%u samples=%u (MDSS %#llx, DPU %#llx, DSI %#llx/%#llx)", gArgs.level,
        gArgs.smmu, gArgs.measure, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kMdss, (unsigned long long)kMdp,
        (unsigned long long)kDsi[0], (unsigned long long)kDsi[1]);
@@ -726,6 +768,9 @@ bool Sm8750Dpu::start(IOService *provider)
   setProperty("sm8750-dpu", gArgs.level, 32);
   mapSleepPages();
   setProperty("IOPlatformSleepAction", 90000u, 32);
+#if SM8750_DPU_COMMAND_PANEL
+  setProperty("IOPlatformPanicAction", 90000u, 32);   // the boot framebuffer on a panel that shows only what it is sent
+#endif
   dpuSlicesReadArgs();   // the survey may consult these options as soon as its thread runs
   thread_t t = nullptr;
   if (kernel_thread_start(&Sm8750Dpu::thread, this, &t) != KERN_SUCCESS) {
@@ -741,10 +786,23 @@ bool Sm8750Dpu::start(IOService *provider)
 IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
   IOReturn result = kIOReturnUnsupported;
+#if SM8750_DPU_COMMAND_PANEL
+  if (name && name->isEqualTo("IOPlatformPanicAction")) {
+    if (uint32_t(uintptr_t(p1)) == kPEPanicBegin) flipCrash();
+    return kIOReturnSuccess;
+  }
+#endif
   if (flipFunction(name, p1, p2, &result)) return result;
   if (vsyncFunction(name, p1, &result)) return result;
   if (name && name->isEqualTo(kSm8750DpuScanoutFunction))
-    return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1), static_cast<Sm8750DpuScanoutDiagnostics *>(p2));
+    return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1));
+#if !SM8750_DPU_COMMAND_PANEL
+  if (name && name->isEqualTo(kSm8750DpuModeFunction)) return modeFunction(unsigned(uintptr_t(p1)));
+  if (name && name->isEqualTo(kSm8750DpuSteadyFunction)) return steadyFunction(p1 != nullptr);
+#endif
+#if SM8750_DPU_EXTERNAL
+  if (name && name->isEqualTo(kSm8750DpuOutputFunction)) return outputFunction(static_cast<Sm8750DpuOutputRequest *>(p1));
+#endif
   if (name && name->isEqualTo("IOPlatformSleepAction")) {
     IOReturn r = kIOReturnSuccess;
     dpuSlicesPlatformFunction(name, p1, p2, p3, &r);
@@ -792,8 +850,12 @@ void Sm8750Dpu::run()
     reportDsc(s);
     reportIntfs(s);
     reportDsi(s);
+#if !SM8750_DPU_COMMAND_PANEL
     reportColdImage(s);
     reportColdWords(s);
+#endif
+    const int m = s.dsiRead[0] ? matchMode(viewDsi(s.dsi[0]), true) : -1;
+    panelBandwidth(m >= 0 ? scanoutKbps(kModes[m]) : gScanoutKbps);
   } else {
     stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
   }

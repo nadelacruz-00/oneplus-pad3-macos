@@ -16,9 +16,9 @@
 // - A reader overtaken by the writer skips to the oldest retained byte (with a margin from the writer) and counts what was lost.
 // - The port's first open of the boot replays the retained log (or starts from now). A later open resumes where the last session
 //   stopped: the bytes still queued or in flight at its close are sent again, so a few lines may repeat but none is skipped.
-// The assumption: between two syncs the writer moves less than cap - backLimit() (piano: 600 KiB). The USB thread syncs every
-// pass, and once a second through sm8750-usb-delay. A larger move reads as a step back until the writer has gone past the furthest
-// position again. Positions stay right (they are taken mod cap); only that lap is missing from `lost`.
+// - While the port is open and its host awake the USB thread syncs at least once a second (its backstop). Otherwise it sleeps, and
+//   the writer may go round any number of times: after kGapUs without a sync every move is forward, and a ring the header calls full
+//   holds cap bytes. Positions stay right (they are taken mod cap); the laps nobody saw are missing from `lost`.
 // Portable: Sm8750Dwc3.cpp holds one, tests/log_cursor_host.cpp drives it against a model of the racing writers.
 #pragma once
 #include <stdint.h>
@@ -28,6 +28,7 @@ namespace sm8750usb {
 struct LogCursor {
   static constexpr uint32_t kMaxBack = 64 * 1024;   // a late writer's step back: one console_write at most (a line; 32 KiB once)
   static constexpr uint64_t kSettleUs = 1000;       // a byte is sent this long after the header first covered it
+  static constexpr uint64_t kGapUs = 2000000;       // twice the USB thread's backstop: nobody followed the writer
   enum class Start : uint8_t { replay, now, resume };
 
   uint32_t cap = 0;            // the ring's bytes (0: no ring)
@@ -35,7 +36,7 @@ struct LogCursor {
   uint32_t lastStart = 0;      // the header's write index as last taken
   uint64_t written = 0;        // the writer, absolute (0 = the oldest byte retained at init)
   uint64_t settled = 0;        // what may be sent: written as it was kSettleUs ago
-  uint64_t pending = 0, pendingAtUs = 0;
+  uint64_t pending = 0, pendingAtUs = 0, syncedAtUs = 0;
   uint64_t sent = 0;           // the reader, absolute
   uint64_t resumeAt = 0;       // where the next session starts (set at a close)
   bool opened = false;         // a session was opened this boot
@@ -59,21 +60,24 @@ struct LogCursor {
     base = (start + cap - size) % cap;
     lastStart = start;
     written = settled = pending = size;
-    pendingAtUs = nowUs;
+    pendingAtUs = syncedAtUs = nowUs;
   }
 
   // The header now. Forward moves count; a move back of at most backLimit() is a late writer's (ignored: the furthest stays).
-  void sync(uint32_t start, uint64_t nowUs)
+  void sync(uint32_t start, uint32_t size, uint64_t nowUs)
   {
     if (!cap) return;
     start %= cap;
+    const bool gap = nowUs - syncedAtUs > kGapUs;
+    syncedAtUs = nowUs;
     const uint32_t ahead = (start + cap - lastStart) % cap;
-    if (ahead && ahead <= cap - backLimit()) {
+    if (ahead && (gap || ahead <= cap - backLimit())) {
       written += ahead;
       lastStart = start;
     } else if (ahead) {
       ++backSteps;
     }
+    if (gap && size >= cap && written < cap) written += cap;
     if (nowUs - pendingAtUs >= kSettleUs) {
       settled = pending;
       pending = written;

@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Wi-Fi of the installer environment through wpa_supplicant's control socket.
+
+  erhai-net scan                           one JSON object per network: ssid, signal (0-4), secure
+  erhai-net connect SSID [PSK]
+                                           exit 0 once associated with an address and able to resolve names, by
+                                           the lease's DNS servers or through an HTTP proxy given by address in the
+                                           environment; otherwise print the reason (auth, dhcp, dns or timeout)
+                                           and exit 1
+  erhai-net status                         one JSON object: state, ssid, ip
+The radio keeps the firmware's own regulatory domain, as Ubuntu leaves it: on this WCN7860, setting CN cut 5 GHz
+traffic on channel 149 after the join, while the firmware's domain carried it at 80 MHz HE."""
+import argparse
+import email.utils
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CTRL = Path('/run/wpa_supplicant')
+CONF = Path('/run/erhai/wpa_supplicant.conf')
+RESOLV = Path('/run/resolv.conf')   # written by udhcpc.script from the lease
+
+
+def interface():
+    for path in sorted(Path('/sys/class/net').iterdir()):
+        if (path / 'wireless').is_dir() or (path / 'phy80211').exists():
+            return path.name
+    sys.exit('timeout: no Wi-Fi interface')
+
+
+class Supplicant:
+    def __init__(self, ifname):
+        self.ifname = ifname
+        if not (CTRL / ifname).exists():
+            CONF.parent.mkdir(parents=True, exist_ok=True)
+            CONF.write_text(f'ctrl_interface={CTRL}\nupdate_config=0\n')
+            subprocess.run(['ip', 'link', 'set', ifname, 'up'], check=True)
+            subprocess.run(['wpa_supplicant', '-B', '-i', ifname, '-c', CONF, '-P', '/run/wpa_supplicant.pid'],
+                           check=True, stdout=subprocess.DEVNULL)
+            for _ in range(50):
+                if (CTRL / ifname).exists():
+                    break
+                time.sleep(0.1)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        # wpa_supplicant replies to the sender's address: an abstract one needs no file and leaves none behind.
+        self.sock.bind(f'\0erhai-net-{os.getpid()}')
+        self.sock.connect(str(CTRL / ifname))
+        self.sock.settimeout(10)
+
+    def request(self, command):
+        self.sock.send(command.encode())
+        while True:
+            reply = self.sock.recv(65536).decode(errors='replace')
+            if not reply.startswith('<'):
+                return reply.strip()
+
+    def event(self):
+        """The next unsolicited message after ATTACH, or None when none arrives within the socket timeout."""
+        try:
+            while True:
+                reply = self.sock.recv(65536).decode(errors='replace')
+                if reply.startswith('<'):
+                    return reply.split('>', 1)[1]
+        except TimeoutError:
+            return None
+
+    def status(self):
+        return dict(line.split('=', 1) for line in self.request('STATUS').splitlines() if '=' in line)
+
+
+def unescape(ssid):
+    """wpa_supplicant prints SSIDs with printf escapes; the bytes are usually UTF-8."""
+    raw = re.sub(rb'\\(x[0-9a-fA-F]{2}|.)', lambda m: bytes([int(m.group(1)[1:], 16)]) if m.group(1)[:1] == b'x'
+                 else {b'n': b'\n', b'r': b'\r', b't': b'\t', b'e': b'\x1b'}.get(m.group(1), m.group(1)), ssid.encode())
+    return raw.decode('utf-8', errors='replace')
+
+
+def bars(dbm):
+    return 0 if dbm <= -90 else 1 if dbm <= -80 else 2 if dbm <= -70 else 3 if dbm <= -60 else 4
+
+
+def scan(wpa):
+    wpa.request('ATTACH')
+    if wpa.request('SCAN') not in ('OK', 'FAIL-BUSY'):
+        sys.exit('timeout: scan refused')
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        event = wpa.event()
+        if event and event.startswith('CTRL-EVENT-SCAN-RESULTS'):
+            break
+    best = {}
+    for line in wpa.request('SCAN_RESULTS').splitlines()[1:]:
+        fields = line.split('\t')
+        if len(fields) < 5 or not fields[4]:
+            continue
+        ssid, level, flags = unescape(fields[4]), int(fields[2]), fields[3]
+        if ssid not in best or level > best[ssid][0]:
+            best[ssid] = (level, any(k in flags for k in ('WPA', 'WEP', 'SAE', 'RSN')))
+    for ssid, (level, secure) in sorted(best.items(), key=lambda item: -item[1][0]):
+        print(json.dumps(dict(ssid=ssid, signal=bars(level), secure=secure), ensure_ascii=False))
+
+
+def connect(wpa, ssid, psk):
+    wpa.request('REMOVE_NETWORK all')
+    network = wpa.request('ADD_NETWORK')
+    settings = [('ssid', ssid.encode().hex()), ('scan_ssid', '1')]
+    if psk:
+        settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', json.dumps(psk)),
+                     ('sae_password', json.dumps(psk))]
+    else:
+        settings += [('key_mgmt', 'NONE')]
+    for key, value in settings:
+        if wpa.request(f'SET_NETWORK {network} {key} {value}') != 'OK':
+            sys.exit('auth')
+    wpa.request('ATTACH')
+    wpa.request(f'SELECT_NETWORK {network}')
+    deadline = time.monotonic() + 30
+    wpa.sock.settimeout(2)
+    while wpa.status().get('wpa_state') != 'COMPLETED':
+        if time.monotonic() > deadline:
+            sys.exit('timeout')
+        event = wpa.event() or ''
+        if 'reason=WRONG_KEY' in event or 'CTRL-EVENT-AUTH-REJECT' in event:
+            wpa.request(f'DISABLE_NETWORK {network}')
+            sys.exit('auth')
+    if subprocess.run(['udhcpc', '-i', wpa.ifname, '-n', '-q', '-f', '-t', '6', '-T', '3', '-s', '/etc/udhcpc.script'],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        sys.exit('dhcp')
+    check_names()
+    set_clock()
+
+
+def by_address(url):
+    try:
+        ipaddress.ip_address(urllib.parse.urlsplit(url).hostname or '')
+    except ValueError:
+        return False
+    return True
+
+
+def check_names():
+    """Exit with dns when no name can resolve: the lease named no DNS server, and the requests do not all go to a
+    proxy given by address, which resolves names for them."""
+    proxies = urllib.request.getproxies()
+    if all(by_address(proxies.get(scheme, '')) for scheme in ('http', 'https')):
+        return
+    if not re.search(r'^nameserver\s', RESOLV.read_text() if RESOLV.is_file() else '', re.M):
+        sys.exit('dns')
+
+
+def set_clock():
+    """TLS needs the real date, and the PMIC clock without Android's offset may be far behind: take it from an
+    HTTP Date header, through the session's proxy if there is one. It only moves the clock; downloads are still
+    checked by TLS and SHA-256."""
+    request = urllib.request.Request('http://captive.apple.com/hotspot-detect.html', method='HEAD')
+    try:
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            # A cache answers with the date of its copy, days old, and says how old it is.
+            now = email.utils.parsedate_to_datetime(reply.headers['Date']).timestamp() + int(reply.headers.get('Age', 0))
+        if abs(now - time.time()) > 60:
+            time.clock_settime(time.CLOCK_REALTIME, now)
+    except (OSError, TypeError, ValueError, http.client.HTTPException):
+        pass
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='command', required=True)
+    sub.add_parser('scan')
+    c = sub.add_parser('connect')
+    c.add_argument('ssid')
+    c.add_argument('psk', nargs='?', default='')
+    sub.add_parser('status')
+    args = p.parse_args()
+    wpa = Supplicant(interface())
+    if args.command == 'scan':
+        scan(wpa)
+    elif args.command == 'connect':
+        connect(wpa, args.ssid, args.psk)
+    else:
+        status = wpa.status()
+        print(json.dumps(dict(state=status.get('wpa_state', 'DISCONNECTED'), ssid=unescape(status.get('ssid', '')),
+                              ip=status.get('ip_address')), ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

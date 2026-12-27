@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 14:51:02 +0800
+Subject: [PATCH] arm64: activate the GPU's slices of the system cache
+
+Linux activates them when the GPU starts. Here they have to be written before
+the ADSP runs, like the CPUs' slices.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 74ecd90..b367f20 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -930,17 +930,19 @@ out_unmap:
+ }
+ 
+ /*
+- * The slices Linux activates at probe (llcc-qcom.c sm8750_data, activate_on_init) that something here uses. Until a slice is
+- * active its traffic goes to the DRAM uncached, and nothing before the kernel activates one.
++ * The slices of llcc-qcom.c sm8750_data that something here uses: those Linux activates at probe, and the GPU's two. Until a
++ * slice is active its traffic goes to the DRAM uncached, and nothing before the kernel activates one.
+  */
+ static const struct {
+ 	const char *name;
+ 	uint32_t id, kib;
+-	bool fixed, write_scid;
++	bool fixed, write_scid, write_cacheable;
+ } sm8750_llcc_slices[] = {
+-	{ "CPUSS", 1, 5120, false, true },
+-	{ "MMUHWT", 18, 768, true, false },
+-	{ "WRCACHE", 31, 512, true, false },
++	{ "CPUSS", 1, 5120, .write_scid = true },
++	{ "GPU", 9, 5632, .fixed = true, .write_scid = true, .write_cacheable = true },
++	{ "GPUHTW", 11, 512, .fixed = true },
++	{ "MMUHWT", 18, 768, .fixed = true },
++	{ "WRCACHE", 31, 512, .fixed = true },
+ };
+ 
+ static void
+@@ -967,6 +969,9 @@ sm8750_llcc_activate(void)
+ 		if (sm8750_llcc_slices[i].write_scid) {
+ 			any[0x42080u / 4u] |= 1u << id;
+ 		}
++		if (sm8750_llcc_slices[i].write_cacheable) {
++			any[0x42088u / 4u] |= 1u << id;
++		}
+ 		__builtin_arm_dsb(DSB_SY);
+ 		control[0] = 1u << 1 | 1u << 0;                                 /* activate, trigger */
+ 		__builtin_arm_dsb(DSB_SY);

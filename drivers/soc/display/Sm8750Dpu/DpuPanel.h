@@ -40,7 +40,7 @@ using namespace slices;
 
 constexpr uint8_t kDcsDisplayOff = 0x28, kDcsSleepIn = 0x10, kDcsSleepOut = 0x11, kDcsDisplayOn = 0x29;
 constexpr uint32_t kCtrlEnable = 1u, kCtrlVideo = 1u << 1, kCtrlCommand = 1u << 2;
-constexpr uint32_t kStatusDmaBusy = 1u << 1, kStatusVideoBusy = 1u << 3;
+constexpr uint32_t kStatusDmaBusy = 1u << 1, kStatusPictureBusy = 1u << 2, kStatusVideoBusy = 1u << 3;   // dsi.xml STATUS0
 constexpr uint32_t kCtrlRun = kCtrlEnable | kCtrlVideo | kCtrlCommand;
 constexpr uint32_t kIntDmaDone = 1u, kIntEnables = 0xa222aa02u;   // the odd (enable) bits PeripheralIO keeps; bit 0 = CMD_DMA_DONE
 constexpr uint32_t kTpgFifo = 0x30006u;
@@ -85,7 +85,7 @@ inline bool dcsAllowed(uint8_t c) { return c == kDcsDisplayOff || c == kDcsSleep
 // byte 2 << 8 | header byte 1 (a short write: the command and its parameter; a long write: the word count), the long payload
 // after it with 0xff to the word, the DMA length that many bytes; an odd word count padded with a zero word for the FIFO.
 struct Packet {
-  static constexpr unsigned kMaxWords = 8;   // a long write of up to 24 bytes
+  static constexpr unsigned kMaxWords = kPanelCommand ? 14 : 8;   // the board's longest transaction
   uint32_t words[kMaxWords] = {};
   unsigned count = 0;
   uint32_t bytes = 0;
@@ -175,7 +175,7 @@ void restoreDcsLink(Io &io, unsigned l, const LinkSaved &k, bool clearFifo, Writ
   wr(dsiReg(l, kDsiCtrl), k.ctrl);
 }
 
-// One packet on both links (the FIFO route above). `command` names it in the result.
+// One packet on the panel's links (the FIFO route above). `command` names it in the result.
 template <class Io>
 Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, bool commandOnly = false)
 {
@@ -189,7 +189,7 @@ Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, boo
     s.why = "not a packet";
     return s;
   }
-  for (unsigned l = 0; l < 2; ++l) {
+  for (unsigned l = 0; l < kPanelLinks; ++l) {
     LinkSaved &k = s.before[l];
     k.ctrl = io.rd(dsiReg(l, kDsiCtrl));
     k.dma = io.rd(dsiReg(l, kDsiCmdDmaCtrl));
@@ -210,8 +210,8 @@ Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, boo
     if (*s.why) return s;
   }
   const uint64_t busyStart = io.nowUs();
-  const uint32_t busy = kStatusDmaBusy | (commandOnly ? kStatusVideoBusy : 0);
-  for (unsigned l = 0; l < 2; ++l)
+  const uint32_t busy = kStatusDmaBusy | (commandOnly ? kStatusVideoBusy : 0) | (kPanelCommand ? kStatusPictureBusy : 0);
+  for (unsigned l = 0; l < kPanelLinks; ++l)
     while ((s.before[l].status = io.rd(dsiReg(l, kDsiStatus0))) & busy) {
       if (io.nowUs() - busyStart >= kDmaBusyTimeoutUs) {
         s.why = "a DSI host stayed busy for 20 ms (nothing written)";
@@ -219,7 +219,7 @@ Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, boo
       }
       io.delayUs(100);
     }
-  for (unsigned l = 0; l < 2; ++l) {
+  for (unsigned l = 0; l < kPanelLinks; ++l) {
     const LinkSaved &k = s.before[l];
     wr(dsiReg(l, kDsiIntrCtrl), (k.intr & kIntEnables) | kIntDmaDone);
     wr(dsiReg(l, kDsiCtrl), k.ctrl | kCtrlCommand);
@@ -249,21 +249,22 @@ Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, boo
     s.triggerAttempted = true;
     const uintptr_t irq = commandOnly ? 0 : io.irqOff();
     wr(dsiReg(0, kDsiTrigDma), 1);
-    wr(dsiReg(1, kDsiTrigDma), 1);
+    if (kPanelLinks == 2) wr(dsiReg(1, kDsiTrigDma), 1);
     if (!commandOnly) io.irqRestore(irq);
     for (;;) {
-      for (unsigned l = 0; l < 2; ++l) {
+      for (unsigned l = 0; l < kPanelLinks; ++l) {
         if (s.done[l]) continue;
         s.intrPoll[l] = io.rd(dsiReg(l, kDsiIntrCtrl));
         s.done[l] = (s.intrPoll[l] & kIntDmaDone) != 0;
       }
-      if (s.done[0] && s.done[1]) break;
+      if (s.done[0] && (kPanelLinks == 1 || s.done[1])) break;
       if (io.nowUs() - t0 >= kDmaDoneTimeoutUs) break;
-      io.sleepMs(1);
+      if (kPanelCommand) io.delayUs(20);   // microseconds, and the next frame waits for it
+      else io.sleepMs(1);
     }
     s.doneUs = uint32_t(io.nowUs() - t0);
   }
-  for (unsigned l = 0; l < 2; ++l) {
+  for (unsigned l = 0; l < kPanelLinks; ++l) {
     if (!s.done[l]) continue;   // still the engine's: not touched
     restoreDcsLink(io, l, s.before[l], true, wr);
     s.ackAfter[l] = io.rd(dsiReg(l, kDsiAckErr));
@@ -271,7 +272,7 @@ Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, boo
     s.ackAfterMask |= 1u << l;
   }
   if (*s.why) return s;
-  if (!s.done[0] || !s.done[1]) s.why = s.done[0] ? "DSI1's command DMA did not finish within 50 ms" : "DSI0's command DMA did not finish within 50 ms";
+  if (!s.done[0] || (kPanelLinks == 2 && !s.done[1])) s.why = s.done[0] ? "DSI1's command DMA did not finish within 50 ms" : "DSI0's command DMA did not finish within 50 ms";
   else if (s.refused) s.why = "the store guard refused a store";
   else {
     s.ok = true;

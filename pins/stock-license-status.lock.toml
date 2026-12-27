@@ -30,9 +30,18 @@ redistribution_note = "Taken unchanged from OnePlus OTA C.34; no separate redist
 path = "firmware/vendor/erhai/WCN7860/bdwlan.elf"
 image = "odm.img"
 member = "/etc/wifi/peach/bdwlan.elf"
+sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
+license = "LicenseRef-OnePlus-C34-Stock"
+redistribution_note = "Taken unchanged from OnePlus OTA C.34; no separate redistribution license was found."
+
+[[file]]
+path = "firmware/vendor/erhai/WCN7860/opd2415/bdwlan.elf"
+release = "OPD2415_16.0.1.302(EX01)"
+image = "odm.img"
+member = "/etc/wifi/peach/bdwlan.elf"
 sha256 = "8d7fd146170a4307b1b1c1aaac8acbf2316e740567e6e276ae8a88a470a6f79d"
 license = "LicenseRef-OnePlus-C34-Stock"
-redistribution_note = "Taken unchanged from OnePlus OPD2415 OTA 16.0.1.302(EX01); no separate redistribution license was found."
+redistribution_note = "Taken unchanged from the OnePlus Pad 3 OTA 16.0.1.302(EX01); no separate redistribution license was found."
 
 [[file]]
 path = "firmware/vendor/erhai/WCN7860/regdb.bin"
@@ -1377,3 +1386,27 @@ member = "/etc/sensors/sns_reg_config"
 sha256 = "475c964bc19126f88696c2917cc5ea1924f1e210deb9c21aab8edced6a79b989"
 license = "LicenseRef-OnePlus-C34-Stock"
 redistribution_note = "Taken unchanged from OnePlus OTA C.34; no separate redistribution license was found."
+
+[[file]]
+path = "drivers/soc/display/Sm8750Dpu/DpuScaleLut.h"
+image = "vendor.img"
+member = "/lib64/libqseed3.so"
+sha256 = "edf56556ef878c24cfc16d04a57e0cea50bfba2015a1aca85d510f870ecbac39"
+license = "LicenseRef-OnePlus-C34-Stock"
+redistribution_note = "The sep1DLUTs table (1320 bytes from 0x54014) taken unchanged from OnePlus OTA C.34; no separate redistribution license was found."
+
+[[file]]
+path = "drivers/soc/camera/ErhaiCameraShading.h"
+image = "odm.img"
+member = "/lib64/camera/com.qti.tuned.erhaimain.bin"
+sha256 = "5dfb12b2d75a6f52a6dec06c52729ad2aaaf7b7d50ec4775da1e627b199cd0a8"
+license = "LicenseRef-OnePlus-C34-Stock"
+redistribution_note = "Lens shading gains of the lsc502_tfe_v2 module, scaled and rounded by drivers/soc/camera/shading-tables.py, from OnePlus OTA C.34; no separate redistribution license was found."
+
+[[file]]
+path = "drivers/soc/camera/ErhaiCameraShading.h"
+image = "odm.img"
+member = "/lib64/camera/com.qti.tuned.erhaifront.bin"
+sha256 = "fbd669e62bd4fd90617ab500b1152aa2a5909b43ca7a1ec299710a42d4781e84"
+license = "LicenseRef-OnePlus-C34-Stock"
+redistribution_note = "Lens shading gains of the lsc502_tfe_v2 module, scaled and rounded by drivers/soc/camera/shading-tables.py, from OnePlus OTA C.34; no separate redistribution license was found."

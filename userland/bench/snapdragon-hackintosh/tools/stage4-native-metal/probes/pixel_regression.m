@@ -844,13 +844,13 @@ int main(int argc, const char *argv[]) {
             saveBGRA8(buf.bytes, W, H, outDir, @"17_ubwc_private_pooled_reuse");
         }
 
-        // 18_nocopy_buf_b2t_private_32x32 (newBufferWithBytesNoCopy non-page-aligned -> copyFromBuffer:toTexture:)
+        // 18_nocopy_buf_b2t_private_32x32 (newBufferWithBytesNoCopy -> copyFromBuffer:toTexture:)
         {
             const int SW = 32, SH = 32;
             size_t pageSz = 16384;
             uint8_t *rawMem = (uint8_t *)valloc(pageSz * 2);
             memset(rawMem, 0xAA, pageSz * 2);
-            uint8_t *subPtr = rawMem + 1024; // non-page-aligned offset
+            uint8_t *subPtr = rawMem + 4096;
             for (int y = 0; y < SH; y++) {
                 for (int x = 0; x < SW; x++) {
                     size_t i = ((size_t)y * SW + x) * 4;

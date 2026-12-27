@@ -3,8 +3,9 @@
 /* Level 3's SNS client: see SensorsClient.h. */
 #include "SensorsClient.h"
 #include "SensorsText.h"
+#include "ErhaiSensorsBoard.h"
 
-const char *const sc_type_name[SC_TYPES] = {"registry", "accel", "gyro", "mag", "ambient_light", "proximity"};
+const char *const sc_type_name[SC_TYPES] = {"registry", "accel", "gyro", "mag", PS_TYPE_LIGHT, "proximity"};
 
 static uint64_t now(ScClient *c) {return c->ops->now_ms(c->ops->context);}
 

@@ -14,14 +14,13 @@
 // the tid the client id), the tablet's failure reproduced with PaganiSensors' framing and the session released, the ladder (pag ->
 // meta, meta -> meta+ctx4 -> meta+ctx4+tid, the framing kept for next2), the ladder exhausted (released, no next2), the release withheld
 // from a DSP the glue says may not be told, the deadline (an open never answered: released well inside the PD's minute), an abort by
-// the glue, no release after a link loss, and the guard's file-service strike.
+// the glue, no release after a link loss.
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "check.h"
 #include "../SensorsArena.h"
-#include "../SensorsGuard.h"
 #include "../SensorsRpc.h"
 
 #define ARENA_PA 0x9d200000ull
@@ -570,21 +569,6 @@ static void controls(void)
     printf("PASS controls: a direct read of the arena faults, an unaligned word is refused, aligned words and bytes pass\n");
 }
 
-static void guard_strike(void)
-{
-    SgGuard g;
-    sg_init(&g, 0);
-    sg_strike(&g, SG_REASON_FILES);
-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_FILES && !sg_serve_files(&g) && !sg_may_request(&g, 1));
-    CHECK(!strcmp(sg_reason_name(SG_REASON_FILES), "the file service failed after the attach"));
-    sg_init(&g, 0);
-    const SgDsp fatal = {1, 1, 0, SG_CHARGER_UP, 1, 0, 0};
-    CHECK(sg_observe(&g, &fatal, 1) == SG_OFF && g.reason == SG_REASON_FATAL);
-    sg_strike(&g, SG_REASON_FILES);
-    CHECK(g.reason == SG_REASON_FATAL);                                                  /* the first reason stays */
-    printf("PASS guard: the file service's strike, off for the boot; an earlier reason kept\n");
-}
-
 int main(void)
 {
     void *map = mmap(NULL, SSR_ARENA_BYTES, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -598,7 +582,6 @@ int main(void)
     ladder();
     withheld_and_deadline();
     odd_offsets();
-    guard_strike();
     CHECK(arena_depth == 0);
     munmap(map, SSR_ARENA_BYTES);
     free(shadow);

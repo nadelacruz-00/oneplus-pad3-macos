@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test for the panic string kept across the reset (erhai_panic_record.h): the record's layout and CRC, the complemented
-// copies and the vote that restores the record from copies a reset decayed, and the retention figures the next boot reports.
+// copies and the vote that restores the record from copies a reset decayed, the retention figures the next boot reports, and the
+// calls written behind the string.
 
 #include <assert.h>
 #include <stdint.h>
@@ -108,6 +109,27 @@ main(void)
 	erhai_panic_record_store(area, &rec);
 	erhai_panic_retention(area, &kept);
 	assert(kept.plain_ones > 1000);
+
+	/* The calls behind the string: those above the panic's caller, or all of them when it is not among them. */
+	const uintptr_t slide = 0x10000000;
+	uintptr_t pcs[40];
+	for (unsigned i = 0; i < 40; i++) {
+		pcs[i] = 0xfffffff00a000000u + slide + i * 0x100u;
+	}
+	char line[ERHAI_PANIC_TEXT] = "lock owner mismatch";
+	size_t len = erhai_panic_trace(line, 19, pcs, 5, pcs[2], slide);
+	erhai_panic_record_fill(&rec, 0, pcs[2], slide, line, len);
+	assert(!strcmp(rec.text, "lock owner mismatch <- 0a000300 0a000400"));
+	len = erhai_panic_trace(line, 19, pcs, 2, 0, slide);
+	assert(len == 40 && !memcmp(line + 19, " <- 0a000000 0a000100", 21));
+	assert(erhai_panic_trace(line, 19, pcs, 3, pcs[2], slide) == 19 && erhai_panic_trace(line, 19, pcs, 0, pcs[2], slide) == 19);
+	/* As many as fit; a long string is cut for eight of them. */
+	len = erhai_panic_trace(line, 19, pcs, 40, pcs[2], slide);
+	assert(len == 19 + 3 + 22 * 9 && !memcmp(line + len - 9, " 0a001800", 9));
+	memset(line, 'x', sizeof(line));
+	len = erhai_panic_trace(line, ERHAI_PANIC_TEXT - 1, pcs, 40, pcs[2], slide);
+	assert(len == ERHAI_PANIC_TEXT - 1 && line[147] == 'x' && !memcmp(line + 148, " <- 0a000300", 12) &&
+	    !memcmp(line + len - 9, " 0a000a00", 9));
 
 	/* A text too long is cut and terminated. */
 	char longtext[400];

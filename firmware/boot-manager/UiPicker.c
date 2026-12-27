@@ -2,6 +2,7 @@
 /* Dark minimalist EN/ZH graphical boot picker renderer for UniXNU. */
 #include "Internal.h"
 #include "PickerLogic.h"
+#include "BootHandoff.h"
 #include "PickerAssets.h"
 
 #define PIX(r, g, b)  { (b), (g), (r), 0 }
@@ -160,6 +161,10 @@ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *Icon
     return gPickerStr[mLang][PICKER_STR_LANG_LABEL];
   }
   CONST UNIXNU_ENTRY  *E = &Cfg->Entries[Idx];
+  if (E->Id != NULL && AsciiStriCmp (E->Id, BOOT_INSTALLER_ENTRY) == 0) {
+    *IconOut = PickerIconGeneric;
+    return gPickerStr[mLang][PICKER_STR_ENTRY_INSTALLER];
+  }
   if (IsUtil (E)) {
     *IconOut = (E->Action == UniXNUActionReset) ? PickerUIconReset :
                (E->Action == UniXNUActionShutdown) ? PickerUIconShutdown : PickerUIconFastboot;
@@ -234,7 +239,12 @@ VOID UniXNUUiPickerDrawFrame (IN UNIXNU_UI *Ui, IN UNIXNU_CONFIG *Config)
   if (!UniXNUUiPickerIsActive (Ui))
     return;
   FillRect (Ui->Gop, 0, 0, mLay.w, mLay.h, mPal[C_BG]);
-  DrawText (Ui->Gop, 72, (mLay.top_h - PICKER_FONT_HEIGHT) / 2, mLay.w - 72, Config->Title, mPal[C_FG], mPal[C_BG]);
+  CONST CHAR16  *Author = gPickerStr[0][PICKER_STR_AUTHOR];
+  UINTN         Aw      = 0;
+  for (CONST CHAR16 *p = Author; *p != 0; ++p)
+    Aw += FindGlyph (*p)->Adv;
+  DrawText (Ui->Gop, 72, (mLay.top_h - PICKER_FONT_HEIGHT) / 2, mLay.w - 72 - Aw - 48, Config->Title, mPal[C_FG], mPal[C_BG]);
+  DrawText (Ui->Gop, mLay.w - 72 - Aw, (mLay.top_h - PICKER_FONT_HEIGHT) / 2, mLay.w - 72, Author, mPal[C_MUTED], mPal[C_BG]);
   FillRect (Ui->Gop, 0, mLay.top_h - 1, mLay.w, 1, mPal[C_BDR]);
   DrawBanner (Ui, Config);
 }

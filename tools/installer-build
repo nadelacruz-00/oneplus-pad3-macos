@@ -1,26 +1,93 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the bounded RAM installer from the released Linux kernel and pinned Ubuntu binaries, sealed to fill boot_a."""
+"""Build the installer environment from the released Ubuntu kernel, its firmware and pinned Ubuntu packages:
+installer.img sealed to fill boot_a for `fastboot boot`, and the same kernel, initramfs and DTB as files for
+EFI/erhai-installer/ on the ESP."""
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import fnmatch
 import gzip
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import re
 import runpy
 import shutil
 import subprocess
-import sys
+import tempfile
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
+# The P sources the environment runs, at their repository paths under /opt/erhai/src.
+SOURCES = ('VERSION', 'NOTICE', 'LICENSE', 'LICENSES', 'pins', 'boards', 'boot/menu', 'boot/adt', 'image', 'tools/build',
+           'tools/board.py', 'tools/build-support', 'tools/installer', 'tools/boot-hook.py', 'tools/project_identity.py',
+           'tools/erhai-memory.py', 'tools/fetch-inputs.py', 'tools/apple_aea.py', 'tools/boot-build-kc.py',
+           'tools/boot-build-diagnostics.py', 'firmware/vendor/erhai', 'kernel/config/desktop-kc-keep.txt',
+           'userland/firmware-loader/org.unixnu.adreno-firmware.plist', 'drivers/soc/sensors/make-erhai-sensor-pack.py',
+           'drivers/board/erhai/gpu/StockFirmware.h', 'drivers/soc/usb/host/tooling/k27')
+# Driver metadata and notices the on-tablet assembly reads, as file name patterns under drivers/.
+DRIVER_FILES = ('*.json', 'ORIGIN.toml', 'LICENSE', 'NOTICE', 'NOTICE.md')
+BOARD = runpy.run_path(str(REPO / 'tools/board.py'))
+LAYOUT = runpy.run_path(str(REPO / 'tools/installer/layout.py'))
+PRODUCT_CACHE = runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
+# Python stdlib parts an installer never imports.
+STDLIB_DROP = ('test', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'lib2to3', 'pydoc_data', 'unittest',
+               'config-3.12-aarch64-linux-gnu', 'venv', 'distutils')
+PROGRAMS = {
+    'sbin/sgdisk': 'sgdisk', 'usr/sbin/mke2fs': 'mke2fs', 'usr/sbin/e2fsck': 'e2fsck', 'usr/sbin/resize2fs': 'resize2fs',
+    'usr/sbin/tune2fs': 'tune2fs', 'usr/sbin/dumpe2fs': 'dumpe2fs', 'usr/sbin/mkfs.fat': 'mkfs.fat',
+    'usr/sbin/fsck.fat': 'fsck.fat', 'usr/sbin/fatlabel': 'fatlabel',
+    'usr/sbin/losetup': 'losetup', 'usr/sbin/blkdiscard': 'blkdiscard',
+    'usr/sbin/blkid': 'blkid', 'usr/sbin/wipefs': 'wipefs', 'usr/bin/lsblk': 'lsblk', 'usr/bin/mountpoint': 'mountpoint',
+    'usr/bin/zstd': 'zstd', 'usr/bin/cpio': 'cpio',
+    'usr/sbin/wpa_supplicant': 'wpa_supplicant', 'usr/bin/tar': 'tar',
+    'usr/bin/unshare': 'unshare',
+}
+LINKS = {'mkfs.ext4': 'mke2fs', 'fsck.ext4': 'e2fsck', 'mkfs.vfat': 'mkfs.fat', 'unzstd': 'zstd',
+         'python3': '../usr/bin/python3.12', 'python3.12': '../usr/bin/python3.12'}
+APPLETS = ('sh mount umount mkdir ln cat sed head tail tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip '
+           'sha256sum stat cp mv rm printf reboot poweroff insmod rmmod lsmod readlink ls ip udhcpc date chown du '
+           'env grep cut wc kill ps pidof dmesg chmod touch mktemp unxz timeout hexdump find sort uniq df free seq').split()
+# Kernel modules this environment loads, built from the released kernel's source and configuration.
+MODULES = ('drivers/soc/qcom/socinfo.ko',)
+# Kconfig symbols that record a capability of the build host, not of the kernel, and may differ in the module tree:
+# CC_CAN_LINK (the cross compiler links a user program; only samples and user programs depend on it) and
+# OPENSSL_SUPPORTS_ML_DSA (the host's openssl makes ML-DSA keys; only module signing, which the kernel has off).
+HOST_SYMBOLS = ('CONFIG_CC_CAN_LINK', 'CONFIG_OPENSSL_SUPPORTS_ML_DSA')
+# The image check runs every program of the environment: the arguments that make it print its version or usage, and a
+# text of that output. A program missing here fails the check.
+PROBES = {
+    'busybox': (['--help'], 'BusyBox v'), 'sgdisk': (['--version'], 'GPT fdisk'), 'mke2fs': (['-V'], 'mke2fs 1.'),
+    'e2fsck': (['-V'], 'e2fsck 1.'), 'resize2fs': ([], 'resize2fs 1.'), 'tune2fs': ([], 'tune2fs 1.'),
+    'dumpe2fs': (['-V'], 'dumpe2fs 1.'), 'mkfs.fat': (['--help'], 'Usage:'), 'fsck.fat': (['--help'], 'Usage:'),
+    'fatlabel': (['--version'], 'fatlabel 4'), 'losetup': (['--version'], 'util-linux'),
+    'blkdiscard': (['--version'], 'util-linux'), 'blkid': (['--version'], 'util-linux'),
+    'wipefs': (['--version'], 'util-linux'), 'lsblk': (['--version'], 'util-linux'),
+    'mountpoint': (['--version'], 'util-linux'), 'unshare': (['--version'], 'util-linux'),
+    'zstd': (['--version'], 'Zstandard'), 'cpio': (['--version'], 'GNU cpio'),
+    'wpa_supplicant': (['-v'], 'wpa_supplicant v2'),
+    'tar': (['--version'], 'GNU tar'), 'mkapfs': (['-v'], 'mkapfs '), 'apfsck': (['-v'], 'apfsck '),
+    'macho-inventory': (['/tmp'], 'inventory: 0 files'), 'erhai-installer-ui': (['--help'], 'usage: erhai-installer-ui'),
+    'reboot-bootloader': None,   # it only restarts the machine it runs on
+}
+# What the backend loads before its first write, as Python on the tablet starts it: the server, the installation and the
+# assembly's preflight, then one AES-GCM operation (cryptography needs OpenSSL's legacy provider).
+PYTHON_CHECK = '''
+import runpy, sys
+sys.path.insert(0, '/opt/erhai/src/tools/installer')
+import setup_server, tablet
+runpy.run_path('/opt/erhai/src/tools/build-support/tablet.py')['preflight']()
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+AESGCM(bytes(32)).encrypt(bytes(12), b'', b'')
+'''
 
 
 def newc(root, target):
-    """Serialize a reproducible initramfs without host-root device nodes."""
-    with target.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0, filename='') as archive:
+    """A reproducible uncompressed initramfs, without host-root device nodes."""
+    with target.open('wb') as archive:
         def record(name, mode, data, ino):
             nb = name.encode() + b'\0'
             fields = [ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nb), 0]
@@ -34,25 +101,141 @@ def newc(root, target):
         record('TRAILER!!!', 0, b'', 0)
 
 
+def read_newc(data, prefix, destination):
+    """Extract regular files under PREFIX from a gzip newc archive (the released setup image's ramdisk)."""
+    data = gzip.decompress(data)
+    pos = 0
+    while True:
+        fields = [int(data[pos + 6 + 8 * i:pos + 14 + 8 * i], 16) for i in range(13)]
+        mode, size, namesize = fields[1], fields[6], fields[11]
+        name = data[pos + 110:pos + 110 + namesize - 1].decode()
+        pos = (pos + 110 + namesize + 3) & ~3
+        body = data[pos:pos + size]
+        pos = (pos + size + 3) & ~3
+        if name == 'TRAILER!!!':
+            return
+        if name.startswith(prefix) and mode & 0o170000 == 0o100000:
+            path = destination / name[len(prefix):]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+
+
+def elf_files(root):
+    for path in sorted(root.rglob('*')):
+        if path.is_file() and not path.is_symlink() and path.read_bytes()[:4] == b'\x7fELF':
+            yield path
+
+
 def runnable(root):
-    """Refuse an image whose programs the kernel could not start: every file in
-    bin/ executable, its loader present and executable, its libraries present."""
+    """Refuse an image whose programs the kernel could not start: every program executable, every ELF's loader
+    present and executable, every library it needs present, every script's interpreter (and env's program) present."""
     libs = root / 'lib/aarch64-linux-gnu'
     for path in sorted((root / 'bin').iterdir()):
-        target = path.resolve()
-        if not target.stat().st_mode & 0o111:
+        if not path.resolve().stat().st_mode & 0o111:
             raise ValueError(f'{path.name} is not executable')
-        if target.read_bytes()[:4] != b'\x7fELF':
+    for path in elf_files(root):
+        if path.suffix == '.ko':
             continue
-        report = subprocess.run(['llvm-readelf', '-ldW', target], check=True,
-                                capture_output=True, text=True).stdout
+        report = subprocess.run(['llvm-readelf', '-ldW', path], check=True, capture_output=True, text=True).stdout
         for interp in re.findall(r'program interpreter: (\S+)\]', report):
             loader = root / interp.lstrip('/')
             if not loader.exists() or not loader.resolve().stat().st_mode & 0o111:
-                raise ValueError(f'{path.name}: loader {interp} missing or not executable')
+                raise ValueError(f'{path}: loader {interp} missing or not executable')
         for needed in re.findall(r'\(NEEDED\)\s+Shared library: \[([^]]+)\]', report):
             if not (libs / needed).exists():
-                raise ValueError(f'{path.name}: library {needed} missing')
+                raise ValueError(f'{path.relative_to(root)}: library {needed} missing')
+    for path in sorted(root.rglob('*')):
+        if not path.is_file() or path.is_symlink() or not path.stat().st_mode & 0o111:
+            continue
+        with path.open('rb') as f:
+            line = f.readline(256)
+        if not line.startswith(b'#!'):
+            continue
+        interp, *args = line[2:].decode().split()
+        programs = [[interp.lstrip('/')]]
+        if interp == '/usr/bin/env' and args:
+            programs.append([f'{d}/{args[0]}' for d in ('bin', 'usr/bin')])
+        for choices in programs:
+            if not any((root / c).exists() and (root / c).resolve().stat().st_mode & 0o111 for c in choices):
+                raise ValueError(f'{path.relative_to(root)}: interpreter {" or ".join(choices)} missing')
+
+
+def smoke(root, qemu, cache, jobs):
+    """Run the image's arm64 user space on this host under qemu-user, ROOT standing for /: Python loads the installer
+    (PYTHON_CHECK), every script of the environment starts through its own interpreter line (Python ones print --help,
+    shell ones parse with -n), every program prints its version or usage (PROBES), mkfs.fat makes an ESP. qemu-user does not follow an exec
+    into another arm64 program, so env's lookup of its program is done here, as env does it on PATH. CACHE holds
+    Python's compiled modules across the runs, outside the image."""
+    env = {'PATH': '/bin:/usr/bin', 'LC_ALL': 'C', 'HOME': '/tmp', 'PYTHONPYCACHEPREFIX': str(cache)}
+
+    def run(program, *args):
+        result = subprocess.run([qemu, '-L', root, root / program, *args], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, errors='replace', timeout=1800)
+        return result.returncode, result.stdout + result.stderr
+
+    def script(path):
+        name = '/' + path.relative_to(root).as_posix()
+        with path.open('rb') as f:
+            interp, *arg = f.readline(256)[2:].decode().split(None, 1)
+        arg = [a.strip() for a in arg]
+        if interp == '/usr/bin/env':
+            if not (root / 'usr/bin/env').exists():
+                return f'{name}: /usr/bin/env missing'
+            code, out = run('usr/bin/env')
+            if code:
+                return f'{name}: /usr/bin/env exits {code}: {out.strip()[-300:]}'
+            found = [f'{d}/{arg[0]}' for d in ('bin', 'usr/bin') if (root / d / arg[0]).exists()]
+            if not found:
+                return f'{name}: env finds no {arg[0]} on /bin:/usr/bin'
+            interp, arg = found[0], []
+        interp = interp.lstrip('/')
+        if not (root / interp).exists():
+            return f'{name}: interpreter /{interp} missing'
+        python = Path(os.path.realpath(root / interp)).name.startswith('python')
+        code, out = run(interp, *arg, *([name, '--help'] if python else ['-n', name]))
+        if code:
+            return f'{name}: {"--help" if python else "-n"} exits {code}: {out.strip()[-300:]}'
+
+    def program(path):
+        name = path.relative_to(root).as_posix()
+        if path.name not in PROBES:
+            return f'{name}: no probe in PROBES'
+        if PROBES[path.name] is None:
+            return None
+        args, text = PROBES[path.name]
+        code, out = run(name, *args)
+        if text not in out:
+            return f'{name} {" ".join(args)}: exits {code} without "{text}": {out.strip()[-300:]}'
+
+    def formats(_):
+        # A program that prints its version may still miss a file it works with (#421: mformat without iconv's CP850).
+        with tempfile.NamedTemporaryFile() as scratch:
+            scratch.truncate(1 << 30)
+            program, *args = LAYOUT['mkfs_esp'](8, scratch.name)
+            code, out = run('usr/sbin/' + program, *args)
+        if code:
+            return f'{program}: no ESP, exits {code}: {out.strip()[-300:]}'
+
+    def loads(_):
+        code, out = run('usr/bin/python3.12', '-c', PYTHON_CHECK)
+        if code:
+            return f'python3: the installer does not load: {out.strip()[-1500:]}'
+
+    def starts_with(path, magic):
+        with path.open('rb') as f:
+            return f.read(len(magic)) == magic
+    # The environment's own scripts; those under /usr and /opt are libraries and sources Python runs, not programs.
+    scripts = [p for p in sorted(root.rglob('*')) if p.is_file() and not p.is_symlink() and p.stat().st_mode & 0o111
+               and p.relative_to(root).parts[0] not in ('usr', 'opt') and starts_with(p, b'#!')]
+    programs = [p for d in ('bin', 'opt/erhai/bin', 'opt/erhai/ui') for p in sorted((root / d).iterdir())
+                if p.is_file() and not p.is_symlink() and starts_with(p, b'\x7fELF')] + [root / s for s in PROGRAMS]
+    with ThreadPoolExecutor(jobs) as pool:
+        runs = [pool.submit(loads, None), pool.submit(formats, None), *(pool.submit(script, p) for p in scripts),
+                *(pool.submit(program, p) for p in programs)]
+        problems = [p for p in (r.result() for r in runs) if p]
+    if problems:
+        raise ValueError('the image does not run on this host under qemu-user:\n  - ' + '\n  - '.join(problems))
+    print(f'image check: Python loads the installer; {len(scripts)} scripts and {len(programs)} programs start', flush=True)
 
 
 def extract_sysroot(work):
@@ -60,113 +243,390 @@ def extract_sysroot(work):
     extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
     for deb in lock['deb']:
         extract(work / 'inputs' / deb['filename'], work / 'sysroot')
+    for deb in lock['build']:
+        extract(work / 'inputs' / deb['filename'], work / 'build-sysroot')
+    for tool in lock['tool']:
+        extract(work / 'inputs' / tool['filename'], work / 'tools')
+    for tool in lock['kernel_tool']:
+        path = work / 'inputs' / tool['filename']
+        if path.suffix == '.deb':
+            extract(path, work / 'kernel-tools')
+        else:
+            rust_archive(path, work / 'kernel-tools/rust')
+
+
+def rust_archive(archive, prefix):
+    """Merge a Rust release archive into PREFIX: its rust-installer components, or else its programs into bin."""
+    (prefix / 'bin').mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=prefix.parent) as tmp:
+        subprocess.run(['tar', '-xJf', archive, '-C', tmp], check=True)
+        (top,) = Path(tmp).iterdir()
+        if (top / 'components').is_file():
+            for component in (top / 'components').read_text().split():
+                shutil.copytree(top / component, prefix, symlinks=True, dirs_exist_ok=True)
+        else:
+            for program in top.iterdir():
+                if program.is_file() and program.stat().st_mode & 0o111:
+                    shutil.copy2(program, prefix / 'bin')
+
+
+def same_config(kernel, tree):
+    """Refuse a module tree configured unlike the kernel: Kconfig re-probes the toolchain, and a symbol it turns
+    off can change the layout of struct module or another structure the modules share with the kernel."""
+    def symbols(text):
+        return {k: v for k, v in re.findall(r'^(CONFIG_\w+)=(.*)$', text, re.M) if k not in HOST_SYMBOLS}
+    built, ours = symbols(kernel), symbols(tree)
+    differ = [f'{k}: kernel {built.get(k, "unset")}, modules {ours.get(k, "unset")}'
+              for k in sorted(built.keys() | ours.keys()) if built.get(k) != ours.get(k)]
+    if differ:
+        raise ValueError('the module tree is configured unlike the kernel (IKCONFIG):\n  ' + '\n  '.join(differ))
+
+
+def modules(work):
+    """socinfo and linux-apfs-rw built against the released kernel: its source at the pinned commit, the
+    configuration the Image carries (IKCONFIG) and its release string."""
+    options = json.loads((work / 'options.json').read_text())
+    image = (work / 'Image').read_bytes()
+    start = image.index(b'IKCFG_ST') + 8
+    config = gzip.decompress(image[start:image.index(b'IKCFG_ED', start)])
+    release = re.search(rb'Linux version (\S+)', image).group(1).decode()
+    local = re.search(rb'^CONFIG_LOCALVERSION="([^"]*)"', config, re.M).group(1).decode()
+    base = release[:release.index(local)] if local else release
+    obj = work / 'kobj'
+    obj.mkdir(exist_ok=True)
+    (obj / '.config').write_bytes(config)
+    os.environ['PATH'] = f'{work}/tools/usr/bin:' + os.environ['PATH']
+    tools = work / 'kernel-tools'
+    host = f'{tools}/usr/lib/x86_64-linux-gnu'
+    # pkg-config and HOSTCFLAGS lead resolve_btfids and its libbpf to the pinned libelf; bindgen loads the build
+    # container's libclang.
+    env = dict(os.environ, PATH=f'{tools}/rust/bin:{tools}/usr/bin:' + os.environ['PATH'], LD_LIBRARY_PATH=host,
+               PKG_CONFIG_PATH=f'{host}/pkgconfig', PKG_CONFIG_SYSROOT_DIR=str(tools),
+               LIBCLANG_PATH='/usr/lib/llvm-21/lib', KBUILD_MODPOST_WARN='1')
+    make = ['make', '-s', '-C', work / 'linux', f'O={obj}', 'ARCH=arm64', 'CROSS_COMPILE=aarch64-linux-gnu-',
+            f'LOCALVERSION={release[len(base) + len(local):]}', f'HOSTCFLAGS=-I{tools}/usr/include',
+            f'-j{options["jobs"]}']
+    subprocess.run([*make, 'olddefconfig'], check=True, env=env)
+    subprocess.run([*make, 'modules_prepare'], check=True, env=env)
+    same_config(config.decode(), (obj / '.config').read_text())
+    built = (obj / 'include/config/kernel.release').read_text().strip()
+    if built != release:
+        raise ValueError(f'module tree release {built} differs from the kernel {release}')
+    out = work / 'modules'
+    out.mkdir(exist_ok=True)
+    # Without vmlinux here, an in-tree .ko built as part of the kernel would wait for it to add BTF.
+    subprocess.run([*make, 'KBUILD_BUILTIN=', *MODULES], check=True, env=env)
+    for module in MODULES:
+        shutil.copyfile(obj / module, out / Path(module).name)
+    apfs = work / 'linux-apfs-rw'
+    subprocess.run([*make, f'M={apfs}', 'modules'], check=True, env=env)
+    shutil.copyfile(apfs / 'apfs.ko', out / 'apfs.ko')
+    for ko in out.glob('*.ko'):
+        subprocess.run(['aarch64-linux-gnu-strip', '--strip-debug', ko], check=True, env=env)
+    (out / 'release').write_text(release + '\n')
+
+
+def apfs_tools(work, root):
+    """Static arm64 mkapfs, apfsck (the pinned apfsprogs with apfs_vm.py's patches) and macho-inventory, for the
+    on-tablet assembly in /opt/erhai/bin."""
+    sysroot = work / 'build-sysroot'
+    flags = f'--sysroot={sysroot} -O2'
+    out = root / 'opt/erhai/bin'
+    out.mkdir(parents=True)
+    for tool in ('mkapfs', 'apfsck'):
+        subprocess.run(['make', '-s', '-C', work / 'apfsprogs' / tool, 'CC=aarch64-linux-gnu-gcc',
+                        'AR=aarch64-linux-gnu-ar', f'CFLAGS={flags}', f'LDFLAGS={flags} -static',
+                        f'GIT_COMMIT={work.joinpath("apfsprogs.commit").read_text().strip()}'], check=True)
+        shutil.copy2(work / 'apfsprogs' / tool / tool, out / tool)
+    subprocess.run(['aarch64-linux-gnu-gcc', *flags.split(), '-static', REPO / 'image/macho_inventory.c', '-o',
+                    out / 'macho-inventory'], check=True)
+    for program in out.iterdir():
+        subprocess.run(['aarch64-linux-gnu-strip', program], check=True)
+
+
+def python(sysroot, root):
+    usr = root / 'usr'
+    (usr / 'bin').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(sysroot / 'usr/bin/python3.12', usr / 'bin/python3.12')
+    shutil.copytree(sysroot / 'usr/lib/python3.12', usr / 'lib/python3.12', symlinks=True,
+                    ignore=shutil.ignore_patterns('__pycache__', *STDLIB_DROP))
+    shutil.copytree(sysroot / 'usr/lib/python3/dist-packages', usr / 'lib/python3/dist-packages', symlinks=True,
+                    ignore=shutil.ignore_patterns('__pycache__'))
+    # Python's ssl reads OpenSSL's default bundle; the package script that would assemble it does not run here.
+    bundle = root / 'etc/ssl/certs/ca-certificates.crt'
+    bundle.parent.mkdir(parents=True)
+    certs = sorted((sysroot / 'usr/share/ca-certificates/mozilla').glob('*.crt'))
+    bundle.write_bytes(b''.join(c.read_bytes().rstrip(b'\n') + b'\n' for c in certs))
+    (root / 'usr/lib/ssl').mkdir(parents=True)
+    (root / 'usr/lib/ssl/cert.pem').symlink_to('/etc/ssl/certs/ca-certificates.crt')
+    (root / 'usr/lib/ssl/certs').symlink_to('/etc/ssl/certs')
 
 
 def native(work):
     sysroot = work / 'sysroot'
     root = work / 'root'
-    for directory in ('bin', 'lib/aarch64-linux-gnu', 'proc', 'sys', 'dev', 'run', 'etc', 'usr/share/doc'):
+    options = json.loads((work / 'options.json').read_text())
+    for directory in ('bin', 'lib/aarch64-linux-gnu', 'lib/modules', 'proc', 'sys', 'dev', 'run', 'tmp', 'etc',
+                      'usr/share/doc', 'opt/erhai/src'):
         (root / directory).mkdir(parents=True, exist_ok=True)
+    (root / 'usr/lib').mkdir()
+    (root / 'usr/lib/aarch64-linux-gnu').symlink_to('../../lib/aarch64-linux-gnu')
     shutil.copy2(sysroot / 'usr/bin/busybox', root / 'bin/busybox')
-    shutil.copy2(sysroot / 'sbin/sgdisk', root / 'bin/sgdisk')
-    applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar readlink'.split()
-    for name in applets:
+    for name in APPLETS:
         (root / 'bin' / name).symlink_to('busybox')
-    libraries = ('ld-linux-aarch64.so.1', 'libc.so.6', 'libm.so.6', 'libgcc_s.so.1',
-                 'libstdc++.so.6', 'libuuid.so.1', 'libpopt.so.0')
-    for name in libraries:
-        source = next(sysroot.rglob(name)).resolve()
-        target = root / 'lib/aarch64-linux-gnu' / name
-        shutil.copyfile(source, target)
-        # The kernel execs the loader itself, so it needs execute permission.
-        target.chmod(0o755 if name.startswith('ld-linux') else 0o644)
+    # At their Ubuntu paths: scripts run under BusyBox's sh, which takes its own applet for a bare name, so they name
+    # GNU tools by path (/usr/bin/tar). /bin links put them on PATH.
+    for source, name in PROGRAMS.items():
+        (root / source).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sysroot / source, root / source)
+        if Path(source).parent != Path('bin'):
+            (root / 'bin' / name).symlink_to(os.path.relpath(root / source, root / 'bin'))
+    for name, target in LINKS.items():
+        (root / 'bin' / name).symlink_to(target)
+    python(sysroot, root)
+    (root / 'usr/bin/env').symlink_to('../../bin/busybox')
+    # Every shared library of the packages; the image check below proves each needed one is here.
+    for directory in ('lib/aarch64-linux-gnu', 'usr/lib/aarch64-linux-gnu'):
+        for library in sorted((sysroot / directory).glob('*.so*')):
+            target = root / 'lib/aarch64-linux-gnu' / library.name
+            if library.is_symlink():
+                target.symlink_to(os.readlink(library))
+            elif library.is_file():
+                shutil.copyfile(library, target)
+                # The kernel execs the loader itself, so it needs execute permission.
+                target.chmod(0o755 if library.name.startswith('ld-linux') else 0o644)
+    # OpenSSL loads its providers at run time, and cryptography will not start without the legacy one.
+    shutil.copytree(sysroot / 'usr/lib/aarch64-linux-gnu/ossl-modules', root / 'lib/aarch64-linux-gnu/ossl-modules')
     (root / 'lib/ld-linux-aarch64.so.1').symlink_to('aarch64-linux-gnu/ld-linux-aarch64.so.1')
+    (root / 'lib/firmware').symlink_to('/usr/lib/firmware')
+    shutil.copytree(work / 'firmware', root / 'usr/lib/firmware')
+    for ko in (work / 'modules').glob('*.ko'):
+        shutil.copyfile(ko, root / 'lib/modules' / ko.name)
     # Retain distribution copyright/license notices in the resulting RAM image.
     for notice in sysroot.glob('usr/share/doc/*/copyright'):
         destination = root / 'usr/share/doc' / notice.parent.name
         destination.mkdir(exist_ok=True)
         shutil.copyfile(notice, destination / 'copyright')
-    for source, target in [('init', 'init'), ('server', 'bin/installer-server'), ('device', 'bin/installer-device')]:
-        shutil.copy2(REPO / 'boot/installer' / source, root / target)
-    # The SoC identity for the sensor pack (/sys/devices/soc0 and debugfs qcom_socinfo) comes from the
-    # released kernel's socinfo module, which its RAM image does not load.
-    (root / 'lib/modules').mkdir()
-    shutil.copyfile(REPO / 'boot/installer/socinfo.ko', root / 'lib/modules/socinfo.ko')
-    board = REPO / 'boards/erhai/board.toml'
-    config = tomllib.loads(board.read_text())['installer']
+    for name in options['sources']:
+        target = root / 'opt/erhai/src' / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / name, target)
+    # The commit, as a release's source archive records it (.gitattributes export-subst): there is no .git here.
+    identity = root / 'opt/erhai/src/tools/project_identity.py'
+    marker = "ARCHIVED = '$Format:%H$'"
+    if marker not in identity.read_text():
+        raise ValueError(f'{identity}: no {marker}')
+    identity.write_text(identity.read_text().replace(marker, f"ARCHIVED = '{options['revision']}'"))
+    apfs_tools(work, root)
+    # The interface finds its face beside itself.
+    (root / 'opt/erhai/ui').mkdir()
+    for name in ('erhai-installer-ui', 'NotoSansCJKsc-Regular.otf'):
+        shutil.copy2(work / 'ui' / name, root / 'opt/erhai/ui' / name)
+    shutil.copytree(work / 'ui/licenses', root / 'usr/share/doc/erhai-installer-ui')
+    (root / 'bin/erhai-installer-ui').symlink_to('../opt/erhai/ui/erhai-installer-ui')
+    installer = REPO / 'boot/installer'
+    for source, target in [('init', 'init'), ('server', 'bin/installer-server'), ('device', 'bin/installer-device'),
+                           ('erhai-net', 'bin/erhai-net'), ('erhai-self-image', 'bin/erhai-self-image'),
+                           ('installer-mark', 'bin/installer-mark'), ('udhcpc.script', 'etc/udhcpc.script')]:
+        shutil.copy2(installer / source, root / target)
+    for name, text in [('hosts', '127.0.0.1 localhost\n'), ('nsswitch.conf', 'hosts: files dns\n'),
+                       ('passwd', 'root:x:0:0:root:/root:/bin/sh\n'), ('group', 'root:x:0:\n')]:
+        (root / 'etc' / name).write_text(text)
+    (root / 'etc/resolv.conf').symlink_to('/run/resolv.conf')
+    release = (REPO / 'VERSION').read_text().strip()
+    (root / 'opt/erhai/release.json').write_text(json.dumps(dict(
+        version=release, macos=runpy.run_path(str(REPO / 'image/macos_release.py'))['release']()['macos'],
+        assets=f'{options["release_base"]}/v{release}')) + '\n')
+    if (work / 'prebuilt.sha256').is_file():
+        shutil.copyfile(work / 'prebuilt.sha256', root / 'opt/erhai/prebuilt.sha256')
+    board = BOARD['TOML']
+    config = BOARD['CONFIG']['installer']
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
     stage0 = hook['load_board_config'](board)
     subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
-                    '-Wl,--build-id=none', REPO / 'boot/installer/reboot-bootloader.S', '-o', root / 'bin/reboot-bootloader'],
+                    '-Wl,--build-id=none', installer / 'reboot-bootloader.S', '-o', root / 'bin/reboot-bootloader'],
                    check=True)
-    sdam_of_suffix = stage0['sdam_of_suffix']
-    sdam_header_offset = stage0['sdam_header_offset']
     sdam_header_b64 = base64.b64encode(bytes([stage0['sdam_header_value']])).decode('ascii')
-    sdam_offset = stage0['sdam_offset']
-    options = json.loads((work / 'options.json').read_text())
     seconds = options['session_seconds']
     (root / 'etc/installer-board').write_text(
         f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
-        f'SDAM_OF_SUFFIX={sdam_of_suffix}\nSDAM_HEADER_OFFSET={sdam_header_offset}\n'
-        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={sdam_offset}\nSESSION_SECONDS={seconds}\n')
+        f'SDAM_OF_SUFFIX={stage0["sdam_of_suffix"]}\nSDAM_HEADER_OFFSET={stage0["sdam_header_offset"]}\n'
+        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={stage0["sdam_offset"]}\nSESSION_SECONDS={seconds}\n')
+    kernel = (work / 'Image').read_bytes()
+    dtb = hook['list_socs']((work / 'linux.dtb').read_bytes())
+    # Deterministic gzip: ABL inflates a gzip kernel, and the 66 MB Image would leave no room in boot_a.
+    kernel_gz = gzip.compress(kernel, 9, mtime=0)
+    version = (REPO / 'VERSION').read_text().strip()
+    (root / 'etc/erhai-installer.json').write_text(json.dumps(dict(
+        version=version, url=f'{options["release_base"]}/v{version}/installer.img',
+        kernel_sha256=hashlib.sha256(kernel).hexdigest(), dtb_sha256=hashlib.sha256(dtb).hexdigest(),
+        kernel_release=(work / 'modules/release').read_text().strip()), indent=2) + '\n')
     runnable(root)
-    newc(root, work / 'initramfs.cpio.gz')
+    smoke(root, work / 'tools/usr/bin/qemu-aarch64-static', work / 'smoke-pycache', options['jobs'])
+    newc(root, work / 'initramfs.cpio')
+    initramfs = lzma.compress((work / 'initramfs.cpio').read_bytes(), format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32,
+                              preset=9 | lzma.PRESET_EXTREME)
+    (work / 'initramfs.cpio').unlink()
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')
-    cmdline = b'rdinit=/init erhai.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1'
-    # Disable deep idle in this short maintenance boot so the hypervisor does
-    # not freeze the watchdog while the entire guest is idle.
-    payload = hook['write_v2_boot']((work / 'Image').read_bytes(), (work / 'initramfs.cpio.gz').read_bytes(),
-                                    (work / 'linux.dtb').read_bytes(), cmdline, options['version'], options['addresses'])
-    # Seal to the full boot partition: the installer parks this image in boot_a, and the bootloader refuses
-    # `fastboot boot` unless boot_a carries a valid AVB footer.
+    initramfs_sha = hashlib.sha256(initramfs).hexdigest()
+    # Deep idle stays off in this session so the hypervisor does not freeze the watchdog while the guest idles.
+    cmdline = ('rdinit=/init erhai.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1 '
+               f'deferred_probe_timeout=-1 erhai.initrd_sha256={initramfs_sha}').encode()
+    payload = hook['write_v2_boot'](kernel_gz, initramfs, dtb, cmdline, options['version'], options['addresses'])
     sealed = work / 'installer.img'
     hook['seal_boot_image'](payload, options['boot_bytes'], None, REPO / 'tools/build-support/avbtool.py', sealed)
-    output = dict(kernel_sha256=hashlib.sha256((work / 'Image').read_bytes()).hexdigest(), image_bytes=sealed.stat().st_size,
+    esp = work / 'esp'
+    esp.mkdir()
+    (esp / 'Image').write_bytes(kernel)
+    (esp / 'initramfs.img').write_bytes(initramfs)
+    (esp / 'erhai.dtb').write_bytes(dtb)
+    (esp / 'cmdline').write_bytes(cmdline + b'\n')
+    output = dict(kernel_sha256=hashlib.sha256(kernel).hexdigest(), kernel_gz_bytes=len(kernel_gz),
+                  dtb_bytes=len(dtb), initramfs_bytes=len(initramfs), initramfs_sha256=initramfs_sha,
                   payload_bytes=len(payload), payload_sha256=hashlib.sha256(payload).hexdigest(),
-                  initramfs_bytes=(work / 'initramfs.cpio.gz').stat().st_size, session_seconds=seconds,
-                  cmdline=cmdline.decode())
+                  image_bytes=sealed.stat().st_size, boot_bytes_free=options['boot_bytes'] - len(payload),
+                  session_seconds=seconds, cmdline=cmdline.decode())
     (work / 'build.json').write_text(json.dumps(output, indent=2) + '\n')
     print(json.dumps(output, indent=2))
+
+
+def revision():
+    return subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD'], text=True).strip()
+
+
+def source_files():
+    """The P files under /opt/erhai/src: the sources in SOURCES, and DRIVER_FILES.
+    Listed on the host, where git is: the container that copies them has the tree without its .git."""
+    files = []
+    for source in SOURCES:
+        path = REPO / source
+        files += [path] if path.is_file() else [
+            f for f in PRODUCT_CACHE['sources'](path) if not fnmatch.fnmatchcase(f.name, 'test_*.py')]
+    for pattern in DRIVER_FILES:
+        files += PRODUCT_CACHE['sources'](REPO / 'drivers', pattern)
+    return sorted(set(files))
+
+
+def installer_version(session_seconds, prebuilt_sums=None, release_base=None):
+    """Content key covering every pin, board field and file that shapes installer.img. The commit the image records is
+    left out: the files it is built from are hashed, so a documentation-only commit keeps a release's installer."""
+    pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+    lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    board = BOARD['CONFIG']
+    tools = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())
+    meta = {
+        'session_seconds': session_seconds,
+        'container': pin['container']['image'],
+        'linux_boot': pin['linux_boot'],
+        'installer_debs': lock['deb'] + lock['build'] + lock['tool'] + lock['kernel_tool'],
+        'apfs': tools['linux-apfs-rw'],
+        'installer': board['installer'],
+        'stage0': board['boot']['stage0'],
+        'socs': board['boot']['socs'],
+        'prebuilt': hashlib.sha256(Path(prebuilt_sums).read_bytes()).hexdigest() if prebuilt_sums else None,
+        'apfsprogs': tools['apfsprogs'],
+        'release_base': release_base,
+    }
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    paths = [REPO / 'tools/installer-build', REPO / 'boot/installer', *source_files()]
+    PRODUCT_CACHE['hash_paths'](state, REPO, paths)
+    return state.hexdigest()
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--inputs', type=Path, required=True)
-    p.add_argument('--output', type=Path, required=True, help='New build directory')
+    p.add_argument('--output', type=Path, required=True, help='Build directory for installer.img')
     p.add_argument('--session-seconds', type=int, default=900,
-                   help='return to fastboot after this long without a host command, or with one still running')
+                   help='return to fastboot after this long without a host command or a mark from the on-screen '
+                        'installer, or with one host command still running')
+    p.add_argument('--prebuilt-sums', type=Path, help="this release's PREBUILT-SHA256SUMS, for /opt/erhai/prebuilt.sha256")
+    p.add_argument('--release-base', metavar='URL', help='where the environment fetches this version\'s release assets '
+                   '(URL/vVERSION/NAME) instead of the GitHub release, to try an unpublished version')
     args = p.parse_args()
     if args.session_seconds <= 0:
         p.error('RAM installer needs a finite positive recovery deadline')
     work = args.output.resolve()
-    work.mkdir(parents=True)
-    (work / 'inputs').mkdir()
+    work.mkdir(parents=True, exist_ok=True)
+    inputs_dir = args.inputs.resolve()
+    key = installer_version(args.session_seconds, args.prebuilt_sums, args.release_base)
+    stamp = work / '.installer-version'
+    sealed = work / 'installer.img'
+    esp_items = [f'esp/{n}' for n in ('Image', 'initramfs.img', 'erhai.dtb', 'cmdline')]
+    if stamp.is_file() and stamp.read_text() == key and sealed.is_file():
+        print(sealed)
+        return
+    pc = runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
+    cache_root = pc['resolve'](inputs_dir)
+    cache_items = [('installer.img', sealed), ('build.json', work / 'build.json'),
+                   *((n, work / n) for n in esp_items)]
+    if pc['restore_tree'](cache_root, 'installer', key, cache_items) is not None and sealed.is_file():
+        stamp.write_text(key)
+        print(sealed)
+        return
     build = runpy.run_path(str(REPO / 'tools/build'))
     lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
-    for pin in lock['deb']:
-        build['stage_file'](pin, args.inputs.resolve(), work / 'inputs' / pin['filename'])
-    linux = build['linux_release'](args.inputs.resolve(), work / 'inputs')
-    (work / 'Image').write_bytes(linux['kernel'])
-    (work / 'linux.dtb').write_bytes(linux['dtb'])
-    (work / 'options.json').write_text(json.dumps(dict(session_seconds=args.session_seconds, version=linux['version'],
-                                                       addresses=linux['addresses'],
-                                                       boot_bytes=build['boot_board']()['boot_bytes'])))
-    image = build['container_image'](args.inputs.resolve(), work)
-    cpus = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
-    # GNU tar under amd64 emulation on Docker Desktop cannot create nested package directories.
-    script = ('import runpy; from pathlib import Path; work = Path("/work"); '
-              'build = runpy.run_path("/project/tools/installer-build"); ')
-    if sys.platform == 'darwin':
-        extract_sysroot(work)
-    else:
-        script += 'build["extract_sysroot"](work); '
-    subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
-                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
-                    '-v', f'{REPO}:/project:ro', '-v', f'{work}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-                    '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c',
-                    script + 'build["native"](work)'],
-                   check=True)
-    print(work / 'installer.img')
+    linux_pin = build['PIN']['linux_boot']
+    source = work / 'linux-src'
+    build['checkout']('linux-sm8750', dict(url=linux_pin['source'], commit=linux_pin['commit']), inputs_dir, source)
+    apfs_pin = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())['linux-apfs-rw']
+    archive = inputs_dir / f'linux-apfs-rw-{apfs_pin["commit"][:8]}.tar.gz'
+    if archive.is_file():
+        os.environ.setdefault('LINUX_APFS_RW_ARCHIVE', str(archive))
+    progs_pin = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())['apfsprogs']
+    progs_archive = inputs_dir / f'apfsprogs-{progs_pin["commit"][:8]}.tar.gz'
+    if progs_archive.is_file():
+        os.environ.setdefault('APFSPROGS_ARCHIVE', str(progs_archive))
+    apfs_tools_lib = runpy.run_path(str(REPO / 'image/apfs_vm.py'))['Tools'](work)
+    apfs = apfs_tools_lib.source('linux-apfs-rw')
+    apfsprogs = apfs_tools_lib.source('apfsprogs')
+    with tempfile.TemporaryDirectory(dir=work, prefix='.installer-') as tmp:
+        stage = Path(tmp)
+        (stage / 'inputs').mkdir()
+        for pin in lock['deb'] + lock['build'] + lock['tool'] + lock['kernel_tool']:
+            build['stage_file'](pin, inputs_dir, stage / 'inputs' / pin['filename'])
+        linux = build['linux_release'](inputs_dir, stage / 'inputs')
+        (stage / 'Image').write_bytes(linux['kernel'])
+        (stage / 'linux.dtb').write_bytes(linux['dtb'])
+        # The released setup image's own firmware: Wi-Fi, touch, the DSPs (battery and charging) and the GPU.
+        read_newc(linux['ramdisk'], 'lib/firmware/', stage / 'firmware')
+        shutil.copytree(apfs, stage / 'linux-apfs-rw', ignore=shutil.ignore_patterns('.git', '.pinned'))
+        shutil.copytree(apfsprogs, stage / 'apfsprogs', ignore=shutil.ignore_patterns('.git', '.pinned'))
+        (stage / 'apfsprogs.commit').write_text(progs_pin['commit'][:8] + '\n')
+        subprocess.run(['patch', '-s', '-p1', '-d', stage / 'linux-apfs-rw', '-i',
+                        REPO / 'boot/installer/patches/linux-apfs-rw-linux-7.4.patch'], check=True)
+        (stage / 'linux-apfs-rw/version.h').write_text(f'#define GIT_COMMIT "{apfs_pin["commit"][:8]}"\n')
+        if args.prebuilt_sums:
+            shutil.copyfile(args.prebuilt_sums, stage / 'prebuilt.sha256')
+        subprocess.run([REPO / 'boot/installer/ui/build', '--inputs', inputs_dir, work / 'ui'], check=True)
+        (stage / 'ui').mkdir()
+        for name in ('erhai-installer-ui', 'NotoSansCJKsc-Regular.otf', 'licenses'):
+            (shutil.copytree if name == 'licenses' else shutil.copy2)(work / 'ui' / name, stage / 'ui' / name)
+        jobs = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+        (stage / 'options.json').write_text(json.dumps(dict(
+            session_seconds=args.session_seconds, version=linux['version'], addresses=linux['addresses'],
+            boot_bytes=build['board']()['boot']['stage0']['boot_bytes'], jobs=int(jobs), revision=revision(),
+            sources=[path.relative_to(REPO).as_posix() for path in source_files()],
+            release_base=args.release_base or
+            runpy.run_path(str(REPO / 'tools/build-support/prebuilt.py'))['DEFAULT_RELEASE_BASE'])))
+        image = build['container_image'](inputs_dir, stage)
+        script = ('import runpy; from pathlib import Path; work = Path("/work"); '
+                  'build = runpy.run_path("/project/tools/installer-build"); '
+                  'build["extract_sysroot"](work); build["modules"](work); build["native"](work)')
+        subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
+                        '--memory=14g', '--memory-swap=20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
+                        '-v', f'{REPO}:/project:ro', '-v', f'{stage}:/work', '-v', f'{source}:/work/linux:ro',
+                        '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'HOME=/work',
+                        '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c', script],
+                       check=True)
+        (stage / 'installer.img').replace(sealed)
+        (stage / 'build.json').replace(work / 'build.json')
+        (stage / 'initramfs.list').replace(work / 'initramfs.list')
+        shutil.rmtree(work / 'esp', ignore_errors=True)
+        (stage / 'esp').replace(work / 'esp')
+    stamp.write_text(key)
+    pc['store_tree'](cache_root, 'installer', key, cache_items)
+    print(sealed)
 
 
 if __name__ == '__main__':

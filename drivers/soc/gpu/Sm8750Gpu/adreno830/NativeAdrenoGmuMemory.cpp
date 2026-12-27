@@ -128,27 +128,20 @@ int NativeAdrenoGmuMemory::indexOf(uint32_t kind) const
 IOReturn NativeAdrenoGmuMemory::allocate(const NativeAdrenoGmuPlan &plan,unsigned address_bits)
 {
     if(ready_ || tables_.bytes())return kIOReturnBusy;
-    for(const NativeAdrenoMemory &object:region_)if(object.bytes())return kIOReturnBusy;
+    for(const GpuMemory &object:region_)if(object.bytes())return kIOReturnBusy;
     if(!planValid(plan) || plan.table_bytes>size_t(SIZE_MAX))return kIOReturnBadArgument;
-    scattered_=0;
     for(uint32_t i=0;i<plan.count;++i) {
-        const size_t bytes=plan.region[i].bytes;
-        IOReturn status=region_[i].allocate(bytes,address_bits,true,bytes);
-        /* A fragmented VM may have no contiguous run of this size: scattered pages work as well, each one more VM span. */
-        if((status==kIOReturnNoMemory || status==kIOReturnUnsupported) && !region_[i].bytes() && !region_[i].quarantined()) {
-            status=region_[i].allocate(bytes,address_bits,false,bytes);
-            if(status==kIOReturnSuccess)++scattered_;
-        }
+        IOReturn status=region_[i].allocate(plan.region[i].bytes,address_bits,false);
         if(status==kIOReturnSuccess)status=region_[i].makeWriteCombined();
         if(status!=kIOReturnSuccess) {
-            (void)releaseAll();
+            releaseAll();
             return status;
         }
     }
     if(plan.table_bytes) {
-        const IOReturn status=tables_.allocate(plan.table_bytes,address_bits,true,plan.table_bytes);
+        const IOReturn status=tables_.allocate(plan.table_bytes,address_bits,true);
         if(status!=kIOReturnSuccess) {
-            (void)releaseAll();
+            releaseAll();
             return status;
         }
     }
@@ -169,23 +162,10 @@ IOReturn NativeAdrenoGmuMemory::allocate(const NativeAdrenoGmuPlan &plan,unsigne
     return kIOReturnSuccess;
 }
 
-IOReturn NativeAdrenoGmuMemory::releaseAll()
+void NativeAdrenoGmuMemory::releaseAll()
 {
-    IOReturn status=kIOReturnSuccess;
-    for(NativeAdrenoMemory &object:region_)
-        if(object.bytes() && object.release()!=kIOReturnSuccess)status=kIOReturnIOError;
-    if(tables_.bytes() && tables_.release()!=kIOReturnSuccess)status=kIOReturnIOError;
-    return status;
-}
-
-IOReturn NativeAdrenoGmuMemory::release()
-{
-    if(!ready_)return kIOReturnNotReady;
-    for(uint64_t handle:handles_)if(handle)return kIOReturnBusy;
-    const IOReturn status=releaseAll();
-    if(status)return status;
-    ready_=false;layout_={};plan_={};scattered_=0;
-    return kIOReturnSuccess;
+    for(GpuMemory &object:region_)object.release();
+    tables_.release();
 }
 
 int NativeAdrenoGmuMemory::find(uint64_t iova,uint64_t bytes) const

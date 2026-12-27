@@ -24,12 +24,12 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
 - `sm8750-wifi=4`: a 24 MiB DMA window, BAR0's MHI block, `image/peach/amss20.bin` read at run time from the tablet's own `modem_a`
   (never from this repository) and checked in the window against the stock file's SHA-256, then what the chip's own host does
   before the doorbell (`WifiPbl.h`): ath12k's whole power-on reset of the chip (`sm8750-wifi-socreset=0` skips it), the BHIe
-  receive vector block cleared, MSI on with one vector into a sink page of the window (`sm8750-wifi-msi=0`); BHI for the boot
+  receive vector block cleared, MSI on and taken by the root port's own receiver (`WifiIrq.h`); BHI for the boot
   loader (its status cleared first), the MHI contexts once the device reports READY (`sm8750-wifi-ctxearly=1` also writes them
   before the doorbell, as the boots before 2026-11-12's fourth round did), BHIe for the second ELF, mission mode. Polled. The
   MHI/BHI/BHIe block is logged before the doorbell, every change of its status words while waiting, the TLP counters of both
   ends of the link (`sm8750-wifi-ras=0`), and after a failure where the chip's DMA went (PCI status, AER, the SMMU's faults, the
-  sink, whether the image is still the stock one) (docs/drivers/wifi.md sections 10.21 and 10.23). Since the fifth round (§10.24):
+  interrupts taken, whether the image is still the stock one) (docs/drivers/wifi.md sections 10.21 and 10.23). Since the fifth round (§10.24):
   the crash dump's segments and vector table are given to the chip right after the receive block's clear (`sm8750-wifi-rddm=0`
   skips it), and read back and decoded whenever the firmware later reports its crash dump environment or a system error; the
   ladder's lines from the doorbell on are held (`sm8750-wifi-defer=0`), since a console line held this thread for 2 s right
@@ -47,7 +47,7 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   `sm8750-wifi-iova=1` gives the endpoint's stream a translating context bank whose 32-bit window maps the DMA window, the only way
   to hand this chip a 32-bit address (piano's XNU memory is all above 4 GiB).
 - `sm8750-wifi=6`: the copy engine's four pipes in the same window (a source, a destination and a destination-status ring each,
-  programmed through BAR0's window register, polled through the chip's own pointers in host memory), the host transport's
+  programmed through BAR0's window register, read through the chip's own pointers in host memory), the host transport's
   handshake (its ready message, the firmware's message interface connected, set-up complete, the credit accounting), that
   interface's service-ready and ready events, the host's initialisation with this chip's 72-word resource configuration, a
   station virtual device, and a **passive scan**: the networks it finds are logged (the address masked unless
@@ -80,7 +80,8 @@ meanings: `docs/drivers/wifi.md`.
 | `WifiBringup.h` | portable: levels 2 and 3 — the writes, their order, read-backs, bounded polls, what each failure leaves behind |
 | `WifiPhySeq.h` | the PHY sequence table and its provenance note (PaganiWifi, from the 13T's vendor device tree) |
 | `WifiMhi.h` | portable: the firmware file's layout, the DMA arena, the BHIe vector table, the BHI/BHIe boot machine, the MHI contexts |
-| `WifiPbl.h` | portable: level 4 before the doorbell — the chip's power-on reset, the endpoint's MSI into a sink, the RAS DES TLP counters, the image hashed as the chip reads it |
+| `WifiPbl.h` | portable: level 4 before the doorbell — the chip's power-on reset, the endpoint's MSI switched on, the RAS DES TLP counters, the image hashed as the chip reads it |
+| `WifiIrq.h` | portable: the interrupt from level 4 on — the root port's MSI receiver (GIC SPI 141), masked by the first MSI until the ladder's thread sleeps again, and that thread's sleep: until an interrupt, another thread's kick or a deadline, a second at most, 10 ms while interrupts are lost |
 | `WifiSha256.h` | portable SHA-256 (FIPS 180-4) for that check, after Sm8750Audio's (`UPSTREAM`) |
 | `WifiChannels.h` | portable: level 5's transport — the two IPC router channels' contexts and rings, their preparation and start commands, the receive buffers (only on a running channel 21), a send, the event walk (a completion names the ring element: per-element buffer records and the host's read pointer, §10.25), and the M0 answer |
 | `WifiRddm.h` | portable: the firmware's crash dump (RDDM) over BHIe — the segments and vector table given before the boot, the receive status, and the bounded decode (the header's files, the failure reason, error-like strings only when there is no reason; the serial masked) |
@@ -104,6 +105,7 @@ meanings: `docs/drivers/wifi.md`.
 | `SpmiObserver.h`, `SmmuStream.h`, `FatVolume.c/.h` | copies of Sm8750Power's and Sm8750Dwc3's (`UPSTREAM`; those packages are not modified) |
 | `tests/wifi_host.cpp` | host tests of level 1 against register models (gates, decoders, SMMU, cmd-db, PMIC) |
 | `tests/bringup_host.cpp` | host tests of levels 2–4: the rail votes and their rules, the pin and PHY order, the link polls and timeouts, configuration space and BAR sizing, the MHI boot, each with injected faults |
+| `tests/irq_host.cpp` | host tests of the interrupt: the receiver against a model of its registers and line, the sleep call by call and against a chip on another thread |
 | `tests/qmi_host.cpp` | host tests of level 5: the QMI codec, the copied router, the two MHI channels, the firmware's service and the 32-bit window, each with injected faults |
 | `tests/wmi_host.cpp` | host tests of level 6: the copy engine's registers and rings against a model of the chip, the transport's handshake and credits, the initialisation's TLVs, the scan and its list, the hand-off to level 7, each with injected faults |
 | `tests/assoc_host.cpp`, `tests/sta_host.cpp` | host tests of level 7: its messages read back as the firmware reads them; the frames, the choice, the reorder queues, the peer map and the whole join against a firmware and access-point model (refusals, silence, a late profile, a disconnect, a stop), and the menu's scans for hidden networks' names before their join |

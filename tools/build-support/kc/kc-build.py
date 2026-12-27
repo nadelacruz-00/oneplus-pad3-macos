@@ -13,6 +13,7 @@ load commands, symbol values and prelink-info addresses change. The file is a fl
 See docs/xnu-12377-port.md ("fileset KC 方案").
 """
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -253,7 +254,7 @@ def build(args):
     print(f'kexts: {len(kext_sites)} chained pointers')
 
     # Kexts of our own (drivers that derive from classes of the collection's kexts): link, place, describe.
-    native_entries, native_commands = [], []
+    native_commands = []
     if natives:
         exported, private = {}, {}
         for name in sorted(keep):
@@ -377,29 +378,28 @@ def build(args):
             for name, va in linked['symbols'].items():
                 native_exports.setdefault(name, []).append(va)
             segs = linked['segments']
-            for seg in segs.values():
-                at = new_off(seg['va'])
-                image[at:at + len(seg['data'])] = seg['data']
             text_va, data_va = segs['__TEXT']['va'], segs['__DATA']['va']
             info = struct.pack('<QiI', 0, 1, 0xffffffff) + spec['bundle'].encode().ljust(64, b'\0') + spec.get('version', '1.0.0').encode().ljust(64, b'\0')
             info += struct.pack('<iQQQQ', -1, 0, text_va, segs['__TEXT']['data'].__len__(), 0) + bytes(16)
-            image[new_off(data_va):new_off(data_va) + len(info)] = info
+            segs['__DATA']['data'][:len(info)] = info
+            for seg in segs.values():
+                at = new_off(seg['va'])
+                image[at:at + len(seg['data'])] = seg['data']
             for offset, symbol in ((180, spec['start']), (188, spec['stop'])):
                 linked['sites'].append((data_va + offset, linked['symbols'][symbol], True, 0xe4fe, False, 0))
             vtables = spec.get('vtable') or []   # one class, or a list of them (a driver with several classes)
             for vtable in vtables if isinstance(vtables, list) else [vtables]:
                 check_vtable(kc, linked, kept_old_sites, vtable, shift, old_off)
             kext_sites.extend(linked['sites'])
-            native_commands.append((text_va, segs, spec))
-            native_entries.append({
+            native_commands.append((text_va, segs, {
                 'CFBundleIdentifier': spec['bundle'], 'CFBundleName': spec['name'], 'CFBundleVersion': spec.get('version', '1.0.0'),
                 'CFBundleShortVersionString': spec.get('version', '1.0.0'), 'CFBundlePackageType': 'KEXT', 'CFBundleExecutable': spec['name'],
                 'CFBundleInfoDictionaryVersion': '6.0', 'OSBundleCompatibleVersion': '1.0.0', 'OSBundleRequired': 'Root',
                 'OSBundleLibraries': spec['libraries'], 'IOKitPersonalities': spec['personalities'],
-                'OSBundleUUID': uuid.uuid5(uuid.NAMESPACE_URL, spec['bundle']).bytes,
+                'OSBundleUUID': native_uuid(spec['bundle'], segs, linked['sites']),
                 '_PrelinkBundlePath': f'/System/Library/Extensions/{spec["name"]}.kext', '_PrelinkExecutableRelativePath': f'Contents/MacOS/{spec["name"]}',
                 '_PrelinkExecutableLoadAddr': to_signed(text_va), '_PrelinkExecutableSourceAddr': to_signed(text_va),
-                '_PrelinkExecutableSize': len(segs['__TEXT']['data']), '_PrelinkKmodInfo': to_signed(data_va)})
+                '_PrelinkExecutableSize': len(segs['__TEXT']['data']), '_PrelinkKmodInfo': to_signed(data_va)}))
             print(f'{spec["bundle"]}: linked, header at {text_va:#x}, {len(linked["sites"])} pointers')
             spec['_symbols'] = linked['symbols']
         for segment in kc_native.SEGMENT_ORDER:   # the headroom this collection leaves (UniXNU-piano tooling/k27/kc-space.py has more)
@@ -448,7 +448,7 @@ def build(args):
             entries.append(entry)        # the kernel's pseudo-extensions (com.apple.kpi.*), which kexts list as libraries
         elif name not in kc.entries and set(entry.get('OSBundleLibraries', {})) <= (keep | resources):
             entries.append(entry)        # personality-only bundles whose libraries survive
-    entries.extend(native_entries)
+    entries.extend(entry for _, _, entry in native_commands)
     entries.extend({'CFBundleIdentifier': spec['bundle'], 'CFBundleName': spec['name'], 'CFBundleVersion': spec.get('version', '1.0.0'),
                     'CFBundleShortVersionString': spec.get('version', '1.0.0'), 'CFBundlePackageType': 'KEXT',
                     'CFBundleInfoDictionaryVersion': '6.0', 'OSBundleRequired': 'Root', 'OSBundleLibraries': spec['libraries'],
@@ -539,8 +539,8 @@ def build(args):
     image[kernel_text_flat + len(header):kernel_text_flat + kernel.segment('__TEXT')['sections'][0]['fileoff']] = bytes(
         kernel.segment('__TEXT')['sections'][0]['fileoff'] - len(header))
     kmod_info = {e['CFBundleIdentifier']: e['_PrelinkKmodInfo'] for e in plist_entries_original if '_PrelinkKmodInfo' in e}
-    for text_va, segs, spec in native_commands:
-        header = kext_header(segs, uuid.uuid5(uuid.NAMESPACE_URL, spec['bundle']).bytes, shared_start, linkedit_end)
+    for text_va, segs, entry in native_commands:
+        header = kext_header(segs, entry['OSBundleUUID'], shared_start, linkedit_end)
         if len(header) > NATIVE_HEADER_RESERVE:
             raise SystemExit('native kext header outgrew its reserve')
         image[new_off(text_va):new_off(text_va) + len(header)] = header
@@ -592,8 +592,8 @@ def build(args):
         elif cmd == LC_CHAINED_FIXUPS:
             raw = struct.pack('<IIII', LC_CHAINED_FIXUPS, 16, new_fixups, len(fixups))
         commands.append(raw)
-    for text_va, segs, spec in native_commands:
-        commands.append(fileset_entry(spec['bundle'], text_va, new_off(text_va)))
+    for text_va, _, entry in native_commands:
+        commands.append(fileset_entry(entry['CFBundleIdentifier'], text_va, new_off(text_va)))
     blob_cmds = b''.join(commands)
     head = struct.pack('<8I', 0xfeedfacf, 0x100000c, kc.subtype, 12, len(commands), len(blob_cmds), struct.unpack_from('<I', kc.data, 24)[0], 0)
     if 32 + len(blob_cmds) > 0x4000:
@@ -694,6 +694,17 @@ def seg_end_of(kc, name, old_off):
 
 def to_signed(value):
     return value - (1 << 64) if value >> 63 else value
+
+
+def native_uuid(bundle, segs, sites):
+    # Unified logging looks up format strings by image UUID and offset. Include section
+    # placement even when the strings match. Exclude the UUID itself and shared LINKEDIT.
+    digest = hashlib.sha256(kext_header(segs, bytes(16), 0, 0))
+    for name in kc_native.SEGMENT_ORDER:
+        digest.update(segs[name]['data'])
+    # Pointer targets live outside the segment bytes until chains are encoded.
+    digest.update(json.dumps(sites, separators=(',', ':')).encode())
+    return uuid.uuid5(uuid.NAMESPACE_URL, f'{bundle}:{digest.hexdigest()}').bytes
 
 
 def kext_header(segs, uuid_bytes, shared_start, linkedit_end):

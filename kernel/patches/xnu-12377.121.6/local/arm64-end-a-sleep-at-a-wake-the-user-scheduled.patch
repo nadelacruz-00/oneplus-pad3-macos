@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:52:04 +0800
+Subject: [PATCH] arm64: end a sleep at a wake the user scheduled
+
+Nobody served the root domain's wake-by-date setting, so a wake scheduled
+with pmset or by an application was stored and never came. A driver that
+registers for the setting passes its time here, and the sleep's timed wake
+takes the earlier of it and sm8750-sleep-max.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index d20ea7d..1040262 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -1563,6 +1563,8 @@ sm8750_sleep_visible_level(void)
+ static uint32_t sm8750_sleep_poll_ms = 100;        /* sm8750-sleep-poll */
+ static uint32_t sm8750_sleep_wake = SM8750_SRC_POWER; /* sm8750-sleep-wake */
+ static uint32_t sm8750_sleep_max_s;                /* sm8750-sleep-max: wake after S s (0 never) */
++static uint32_t sm8750_sleep_alarm_utc;            /* the scheduled wake, a second of wall time (0 none) */
++static uint32_t sm8750_sleep_timer_s;              /* this suspend: the earlier of the two, from its start (0 never) */
+ static uint32_t sm8750_sleep_wdt = 1;              /* sm8750-sleep-wdt */
+ static uint32_t sm8750_sleep_test_s, sm8750_sleep_test_count = 1;
+ static uint32_t sm8750_gpio_hall = SM8750_GPIO_HALL, sm8750_gpio_kbd_status = SM8750_GPIO_KBD_STATUS;
+@@ -1649,6 +1651,12 @@ sm8750_s2idle_reason_name(int reason)
+ 	return sm8750_wake_names[reason];
+ }
+ 
++void
++sm8750_sleep_alarm(uint32_t utc)
++{
++	os_atomic_store(&sm8750_sleep_alarm_utc, utc, relaxed);
++}
++
+ bool
+ sm8750_sleep_enabled(void)
+ {
+@@ -2010,12 +2018,12 @@ sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
+ 		 * instead, gunyah_wdt_suspend; here it stays the backstop of a suspend that never comes back).
+ 		 */
+ 		sm8750_rtc_final_s = 0u;
+-		if ((sm8750_sleep_max_s != 0u || sm8750_wdt_on) && sm8750_rtc_alarm_chnl != NULL && sm8750_rtc_read_apid >= 0) {
++		if ((sm8750_sleep_timer_s != 0u || sm8750_wdt_on) && sm8750_rtc_alarm_chnl != NULL && sm8750_rtc_read_apid >= 0) {
+ 			uint32_t now_s = 0u;
+ 			if (sm8750_rtc_read_raw(&now_s) &&
+ 			    sm8750_qpnpint_config_edge_rising(sm8750_rtc_alarm_apid, sm8750_rtc_alarm_chnl,
+ 			    SM8750_RTC_ALARM_IRQ_BIT) == 0) {
+-				sm8750_rtc_final_s = sm8750_sleep_max_s != 0u ? now_s + sm8750_sleep_max_s : 0u;
++				sm8750_rtc_final_s = sm8750_sleep_timer_s != 0u ? now_s + sm8750_sleep_timer_s : 0u;
+ 				sm8750_pdc_rtc_armed = sm8750_rtc_alarm_next(now_s);
+ 			}
+ 		}
+@@ -2671,7 +2679,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 	/* drivers/base/power/main.c / machine_routines.c: GH_WDT_SET_TIME(30000, 32000) -> 10 s feed margin (matches sm8750_wdt_tick). */
+ 	const uint64_t poll = frq / 1000 * sm8750_sleep_poll_ms;
+ 	const uint64_t wdt_ticks = 10u * frq;
+-	const uint64_t limit = (uint64_t)sm8750_sleep_max_s * frq;
++	const uint64_t limit = (uint64_t)sm8750_sleep_timer_s * frq;
+ 	uint64_t poll_abs = 0;
+ 	nanoseconds_to_absolutetime((uint64_t)sm8750_sleep_poll_ms * NSEC_PER_MSEC, &poll_abs);
+ 	/* machine_routines.c: Gunyah WDT bark 30 s / bite 32 s -> 10 s idle feed cadence. */
+@@ -2995,13 +3003,18 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		sm8750_s2idle_lid_opened();
+ 	}
+ 	sm8750_wdt_arm();
++	clock_sec_t now_utc;
++	clock_usec_t now_us;
++	clock_get_calendar_microtime(&now_utc, &now_us);
++	sm8750_sleep_timer_s = sm8750_pm_timer(sm8750_sleep_max_s, os_atomic_load(&sm8750_sleep_alarm_utc, relaxed), now_utc);
+ 	printf("sm8750-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+ 	    sm8750_idle_e[level].name, base.src & SM8750_SRC_POWER ? " power-key" : "", base.src & SM8750_SRC_LID ? " cover-open" : "",
+ 	    base.src & SM8750_SRC_KEYBOARD ? " keyboard" : "", base.src & SM8750_SRC_USB ? " usb" : "",
+-	    base.src & SM8750_SRC_VOLUME_DOWN ? " volume-down" : "", sm8750_sleep_max_s ? " timer" : "", sm8750_sleep_poll_ms,
++	    base.src & SM8750_SRC_VOLUME_DOWN ? " volume-down" : "", sm8750_sleep_timer_s ? " timer" : "", sm8750_sleep_poll_ms,
+ 	    sm8750_wdt_on ? "armed (32 s bite)" : "off");
+-	if (sm8750_sleep_max_s) {
+-		printf("sm8750-sleep: automatic wake after %u s (sm8750-sleep-max)\n", sm8750_sleep_max_s);
++	if (sm8750_sleep_timer_s) {
++		printf("sm8750-sleep: automatic wake after %u s (%s)\n", sm8750_sleep_timer_s,
++		    sm8750_sleep_timer_s == sm8750_sleep_max_s ? "sm8750-sleep-max" : "scheduled");
+ 	}
+ 	sm8750_soccp_gate_entry(n);
+ 	sm8750_rpmh_log("entry", n);
+@@ -3408,6 +3421,11 @@ sm8750_sleep_format(char *buf, size_t len)
+ 	return (size_t)snprintf(buf, len, "not built\n");
+ }
+ 
++void
++sm8750_sleep_alarm(uint32_t utc __unused)
++{
++}
++
+ bool
+ sm8750_sleep_enabled(void)
+ {
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index 784d81a..87893b1 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -57,6 +57,8 @@ void sm8750_cpuidle_latency_release(int handle);
+ /* k27 0062: sm8750-sleep=1. machdep.sm8750_sleep (string). */
+ size_t sm8750_sleep_format(char *buf, size_t len);
+ bool sm8750_sleep_enabled(void);
++/* A sleep ends at this second of wall time at the latest (0 none), for whoever serves the root domain's wake-by-date setting. */
++void sm8750_sleep_alarm(uint32_t utc);
+ /* IOCPUSleepKernel's suspend-to-idle; QUIESCE/ACTIVE are the kQueueQuiesce/kQueueActive platform actions. A SM8750_WAKE_*. */
+ int sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void));
+ const char *sm8750_s2idle_reason_name(int reason);
+diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+index 0f78b5a..e46637d 100644
+--- a/osfmk/arm64/sm8750_pm_policy.h
++++ b/osfmk/arm64/sm8750_pm_policy.h
+@@ -235,6 +235,15 @@ sm8750_pm_typec_address(uint16_t charger, uint8_t subtype)
+ 	return (uint16_t)(charger + (subtype >= 0xba && subtype <= 0xc4 ? 0x300 : 0) + 0x600);
+ }
+ 
++/* Seconds until a suspend that begins now ends by itself, 0 never: after MAX_S (0 never), or at the wall-clock second ALARM (0 none;
++ * a past one has rung). */
++static inline uint32_t
++sm8750_pm_timer(uint32_t max_s, uint32_t alarm, uint64_t now)
++{
++	const uint32_t left = alarm > now ? (uint32_t)(alarm - now) : 0;
++	return left != 0 && (max_s == 0 || left < max_s) ? left : max_s;
++}
++
+ /* The wall time at wake: the calendar (which did not count the suspend) plus the time suspended. */
+ static inline void
+ sm8750_pm_add_slept(unsigned long secs, unsigned int usecs, uint64_t slept_ns, unsigned long *out_secs, unsigned int *out_usecs)

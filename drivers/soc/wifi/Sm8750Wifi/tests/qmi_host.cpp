@@ -353,7 +353,7 @@ struct DeviceSide {
 constexpr uint32_t kFirmwareNode = 7, kFirmwarePort = 0x19;
 // The board identifiers the simulated firmware gives (its capability answers are built by capture-less builders): the radio's
 // capability's, and the chip capability's board information (absent when gSimCapBoard is false).
-static uint32_t gSimPhyBoard = 0x21, gSimBoard = 0x21;
+static uint32_t gSimPhyBoard = 0x21, gSimBoard = 0x21, gSimChip = 0x20;
 static bool gSimCapBoard = true;
 
 struct Firmware {
@@ -624,7 +624,7 @@ struct Firmware {
       CHECK(m.length == 0);
       respond(m.transaction, m.message, kQmiResultSuccess, 0, [](QmiWriter &w) {
         qmiTlvBegin(w, 0x10);          // chip
-        qmiLe(w, 0x20, 4);
+        qmiLe(w, gSimChip, 4);
         qmiLe(w, 0x4b, 4);
         qmiTlvEnd(w);
         if (gSimCapBoard) {
@@ -931,11 +931,13 @@ struct Host {
     side->run();
     const MhiIo io = device.io();
     unsigned packets = 0;
-    ipcrPoll(transport, contexts, io, [&](uint32_t kind, uint32_t, uint32_t, uint32_t length, uint8_t *va) {
+    const bool pending = mhiEventPending(contexts);
+    const unsigned events = ipcrPoll(transport, contexts, io, [&](uint32_t kind, uint32_t, uint32_t, uint32_t length, uint8_t *va) {
       if (kind != kIpcrPacket) return;
       ++packets;
       qcom_qrtr_receive(&router, va, length);
     });
+    CHECK(pending == (events != 0) && !mhiEventPending(contexts));   // what the driver sleeps by
     ipcrPostRx(transport, io);   // as the driver's pump: after every walk (the transport itself refuses before 21 runs)
     qcom_qrtr_poll(&router);     // and a flow-control answer the link refused, again
     return packets;
@@ -1508,8 +1510,19 @@ static void testFlowControl()
     CHECK(h.run(512) == kWlfwStepDone);
     CHECK(h.client.boardId == 0xff && h.firmware.lastFileId == 0xff && h.client.phyBoardId == 0xff);
     const char *why = nullptr;
-    CHECK(std::strcmp(wlfwBoardFile(h.client.boardId, &why), "bdwlan.elf") == 0 && why && std::strstr(why, "0xff"));
+    CHECK(std::strcmp(wlfwBoardFile(h.client, &why), "bdwlan.elf") == 0 && why && std::strstr(why, "0xff"));
     gSimPhyBoard = gSimBoard = 0x21;
+  }
+  for (const bool shipped : {true, false}) {   // a chip of the second foundry: its own board file, where there is one
+    gSimChip = 0x30;
+    Host h;
+    h.bring();
+    stockFiles(h);
+    if (shipped) h.files["bdwlang.elf"] = h.files["bdwlan.elf"] + "g";
+    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(h.run(512) == kWlfwStepDone);
+    CHECK(h.firmware.board == h.files[shipped ? "bdwlang.elf" : "bdwlan.elf"]);
+    gSimChip = 0x20;
   }
   {   // a chip capability without board information: 0xff, whatever the radio's capability said (it is only logged)
     gSimCapBoard = false;

@@ -25,7 +25,7 @@ index 846f869..16d27f0 100644
 +static bool
 +sm8750_sdam2_ensure_ready(void)
 +{
-+	if (!sm8750_sdam2_ready) {
++	if (SM8750_SLEEP_SDAM_OFFSET != 0 && !sm8750_sdam2_ready) {
 +		uint8_t probe = 0u;
 +		sm8750_sdam2_ready = sm8750_sdam_read8(SM8750_SDAM2_PPID, (uint8_t)SM8750_SLEEP_SDAM_OFFSET, &probe) == 0;
 +	}

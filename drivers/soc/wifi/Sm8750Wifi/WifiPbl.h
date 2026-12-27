@@ -11,8 +11,8 @@
 //   chipPowerOnReset  the whole power-on recipe (WifiHw.h has the registers): the chip's PARF LTSSM word, its GCC hot-reset bit,
 //                     the PCIe interrupts, the QFPROM's fuse-blow supply (VDD4BLOW) off, the BHIe vector words, the Q6 cookie, the
 //                     warm-boot entry, the reset cause, the SoC global reset, MHICTRL's reset. Every value before and after is kept.
-//   msiEnable         the endpoint's MSI on, one vector, its address a sink page in the DMA window: the MHI host runs the boot with
-//                     MSI enabled, and the sink says afterwards whether the chip's writes reach the window at all.
+//   msiEnable         the endpoint's MSI on, one vector, written to the root port's receiver (WifiIrq.h): the MHI host runs the
+//                     boot with MSI enabled.
 //   rasDes*           the DesignWare TLP counters of either end of the link: how many reads the chip sent and the root port
 //                     received, how many completions with and without data came back, and the error counts.
 //   imageHash         the image as the chip would read it (through the window's write-combined mapping, i.e. from DRAM) against the
@@ -116,7 +116,7 @@ inline bool msiEnable(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t add
   if ((head & 0xffu) != 0x05) return m.why = "the capability is not MSI", false;
   m.ctlBefore = head >> 16;
   m.is64 = (m.ctlBefore & kMsiCtl64) != 0;
-  if ((address & 3) || (!m.is64 && (address >> 32))) return m.why = "the sink's address does not fit the capability", false;
+  if ((address & 3) || (!m.is64 && (address >> 32))) return m.why = "the address does not fit the capability", false;
   wr(cap, (head & 0xffffu) | (m.ctlBefore & ~(kMsiCtlEnable | kMsiCtlMmeMask)) << 16);   // off while it is programmed
   wr(cap + 4, uint32_t(address));
   if (m.is64) wr(cap + 8, uint32_t(address >> 32));
