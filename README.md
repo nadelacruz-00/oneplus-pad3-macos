@@ -3,14 +3,16 @@
 
 # Native macOS on the OnePlus Pad 3 (OPD2415)
 
-**OPD2415 notes and tools for [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)**
+**The OnePlus Pad 3 community port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos), upstream since 0.14.0**
+
+Original port by [@nadelacruz-00](https://github.com/nadelacruz-00). This repository holds the Pad 3 notes, test results and tools.
 
 [Status](#status) · [Findings](#findings) · [Install](#install) · [Updating](#update-macos) · [Recovery](#if-a-problem-occurs) · [Files](#files-for-the-opd2415) · [Agent guide](docs/OPD2415-AGENT-INSTALL.md) · [Credits](#credits)
 
 </div>
 
 > [!CAUTION]
-> **The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. Upstream supports the OPD2415 as a community port, and the upstream maintainer did not verify it on a device. Do not start if you cannot recover the tablet with EDL (Qualcomm emergency download).
+> **The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. The OPD2415 is a community port in upstream. The upstream maintainer did not verify it on a device. Do not start if you cannot recover the tablet with EDL (Qualcomm emergency download).
 
 macOS 27.3.1 runs natively on a OnePlus Pad 3. The lab tablet runs the **unmodified upstream release 0.17.0** (commit `8ba1bacd308c`). Ubuntu is on the same tablet.
 
