@@ -1,6 +1,11 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # OnePlus Pad 3 (OPD2415) bring-up
 
+> [!IMPORTANT]
+> **This page is a record of the first install (0.6.1 to 0.7.x, December 2026). Do not use it for a new install.** The upstream installer supports the OPD2415 now. Refer to [Install](../README.md#install).
+>
+> The `--lab-*` options, `LAB_FOREIGN_GPT`, `stock_variant` and the slot-A pins on this page are not in the current code. To read or use them, check out commit `5195431`. The [slot A alignment](#slot-a-alignment), the [Ubuntu migration](#ubuntu-migration-and-backup) and the [Ubuntu restore](#ubuntu-restore) stay useful as reference.
+
 This page records how the OnePlus Pad 3 (OPD2415, board `erhai`, OnePlus project 24976) was brought from a tablet running stock firmware on slot B with a third-party Ubuntu dual boot to the `linux-macos` layout of this port. It is written so that the same steps can be repeated. The differences from the Pad 2 Pro and the credits are in [PORT-OPD2415.md](../PORT-OPD2415.md). The general procedure, which this page does not repeat, is in [installation](INSTALL.en.md).
 
 > [!CAUTION]
@@ -216,7 +221,7 @@ Timings over usbipd on the lab PC:
    It refuses unless the live GPT equals the saved plan and `sgdisk --verify` finds no problems, prints the table, and returns to fastboot without writing.
 3. **[writes to tablet]** The same command with `--erase-android`. It does only the steps not yet recorded. On the lab tablet that was the trial boot from RAM (which returned to the RAM installer) and the `boot_a` flash, verified by a full read-back. Then `fastboot reboot`.
 
-Keep the whole `--work` directory. The general recovery table is in [installation](INSTALL.en.md#installation-stopped-midway).
+Keep the whole `--work` directory. The general recovery table is in [installation](INSTALL.en.md#power-loss-or-reset-midway).
 
 ## Ubuntu restore
 
@@ -285,6 +290,8 @@ Nothing on the tablet marks slot A successful. ABL takes one retry from slot A o
 - After the install, `boot_a` holds Stage 0 and the UniXNU menu starts macOS or Ubuntu. Hold a Volume key at power-on for the menu; `Fastboot` is its last entry. Whether normal boots of the installed slot A keep using up retries was not established; keep reading the count.
 
 ## Known issues
+
+These issues are from 0.6.3. The stylus, the window drags and the fast charging operate differently on 0.17.0. Refer to the [README](../README.md#status).
 
 - **The stylus gives no input under macOS on OPD2415**, and dragging windows runs at about 40 fps. See [OPD2415-DIAGNOSTICS.md](OPD2415-DIAGNOSTICS.md). Bluetooth works on 0.6.3.
 - **POSIX ACLs after a root image built with `mkfs.ext4 -d`**: lost (journal directory, tpm2-tss keystore) until `sudo systemd-tmpfiles --create` runs. `restore-home-on-tablet.sh` runs it; on route 1 run it yourself after the first boot.
