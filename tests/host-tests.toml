@@ -204,6 +204,11 @@ paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/aap_mic.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "airpods-mic-timeline"
+paths = ["userland/airpods-mic/"]
+run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/airpods-mic/tests/timeline.c -o $OUT/t -lm && $OUT/t"
+
+[[test]]
 name = "bluetooth-hci-shim"
 paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"
