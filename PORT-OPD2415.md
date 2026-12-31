@@ -3,7 +3,7 @@
 
 This repository started as an independent port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (native macOS on the OnePlus Pad 2 Pro, OPD2413) to the **OnePlus Pad 3 (OPD2415)**.
 
-> **Status (2026-12-27): the port is part of upstream.** Upstream includes the OPD2415 as a community port since 0.14.0. The lab tablet runs the unmodified upstream release 0.17.0 (commit `8ba1bacd308c`). The code in this repository is the upstream 0.17.0 code. Only the OPD2415 documents and [tools/opd2415/](tools/opd2415/) are different.
+> **Status (2026-12-31): the port is part of upstream.** Upstream includes the OPD2415 as a community port since 0.14.0. The lab tablet runs the upstream release 1.2.0 with the [AirPods HD Mic](docs/OPD2415-AIRPODS-MIC.md). The code in this repository is the upstream 1.2.0 code and that addition. The OPD2415 documents and [tools/opd2415/](tools/opd2415/) are also different.
 
 ## Board differences
 
@@ -59,6 +59,7 @@ The lab tablet operates with the upstream code. On 2026-12-27, PPS charging star
 | 2026-12-14 | 0.10.1 | macOS installed again for the new partition layout |
 | 2026-12-18 | 0.12.3 | Last version with code of this fork |
 | 2026-12-27 | 0.17.0 | Unmodified upstream release |
+| 2026-12-31 | 1.2.0 | Upstream release with the AirPods HD Mic |
 
 ## Credits
 

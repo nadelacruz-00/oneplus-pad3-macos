@@ -54,7 +54,7 @@ Follow [Update macOS](../README.md#update-macos) in the README. After the update
 
 ## Merge a new upstream release into this repository
 
-The code in this repository must stay the same as the upstream release that the tablet runs. Only these paths are different:
+Except for the AirPods HD Mic, the code in this repository must stay the same as the upstream release that the tablet runs. Only these paths are different:
 
 | Path | Rule |
 |---|---|
@@ -63,14 +63,16 @@ The code in this repository must stay the same as the upstream release that the 
 | `README.en.md` | Not in this repository, because `UPSTREAM-README.md` replaces it |
 | `CHANGELOG.md`, `CHANGELOG.en.md` | Two links each go to `UPSTREAM-README.md` |
 | `NOTICE` | Two lines about the OPD2415 port |
+| `docs/CAPABILITIES.md`, `docs/CAPABILITIES.en.md` | One link each goes to `UPSTREAM-README.md` |
+| `drivers/soc/bluetooth/`, `userland/airpods-mic/`, `tests/host-tests.toml`, `tools/build-support/drivers.py` | The [AirPods HD Mic](OPD2415-AIRPODS-MIC.md). Keep its changes and move them to the new driver code |
 
 1. Read the installed version on the tablet. Use the tag of that version.
 2. Get only that tag. A fetch of all branches is slow:
    ```sh
    git fetch --no-tags https://github.com/yzddmr6/onepluspad-2pro-macos.git refs/tags/vX.Y.Z:refs/tags/vX.Y.Z
    ```
-3. Make sure that the tag commit is the same as the `commit=` line in the installed `VERSION` file.
-4. Make a branch and merge the tag. If a code file has a conflict, use the upstream file.
+3. Make sure that the tag commit is the same as the `commit=` line in the installed `VERSION` file. For 1.2.0 it was not: the tag is `f54fbf6c57a8`, and the installed file gives `e48e9c89b93e`, a commit that is not in the public repository.
+4. Make a branch and merge the tag. If a code file that is not in the table has a conflict, use the upstream file.
 5. Make sure that no code is different. The output must show only the paths in the table:
    ```sh
    git diff --stat vX.Y.Z

@@ -3,7 +3,7 @@
 
 [中文](CAPABILITIES.md)
 
-This page lists the supported formats, the specifications and the measured figures one by one; the [front page](../README.en.md#status) has the overview of what is supported. The figures are those of the OnePlus Pad 2 Pro with 16 GB; "Linux" is Ubuntu on the same tablet.
+This page lists the supported formats, the specifications and the measured figures one by one; the [front page](../UPSTREAM-README.md#status) has the overview of what is supported. The figures are those of the OnePlus Pad 2 Pro with 16 GB; "Linux" is Ubuntu on the same tablet.
 
 [Overview](#overview) · [Power and scheduling](#power-and-scheduling) · [Processor, memory and storage](#processor-memory-and-storage) · [Graphics and compute](#graphics-and-compute) · [Video](#video) · [Display](#display) · [Sound and cameras](#sound-and-cameras) · [Input](#input) · [Connections](#connections) · [Charging and sleep](#charging-and-sleep)
 

@@ -14,15 +14,15 @@ Original port by [@nadelacruz-00](https://github.com/nadelacruz-00). This reposi
 > [!CAUTION]
 > **The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. The OPD2415 is a community port in upstream. The upstream maintainer did not verify it on a device. Do not start if you cannot recover the tablet with EDL (Qualcomm emergency download).
 
-macOS 27.3.1 runs natively on a OnePlus Pad 3. The lab tablet runs the **unmodified upstream release 0.17.0** (commit `8ba1bacd308c`). Ubuntu is on the same tablet.
+macOS 27.3.1 runs natively on a OnePlus Pad 3. The lab tablet runs the **upstream release 1.2.0** with one addition, the [AirPods HD Mic](docs/OPD2415-AIRPODS-MIC.md). Ubuntu is on the same tablet.
 
-**A special build for the Pad 3 is not necessary now.** Upstream includes the OPD2415 since 0.14.0, and its installer finds the model automatically. The source code in this repository is the upstream 0.17.0 code with no changes. This repository adds only the OPD2415 documents, the lab results and the tools in [tools/opd2415/](tools/opd2415/).
+**A special build for the Pad 3 is not necessary now.** Upstream includes the OPD2415 since 0.14.0, and its installer finds the model automatically. The source code in this repository is the upstream 1.2.0 code and the AirPods HD Mic. This repository also adds the OPD2415 documents, the lab results and the tools in [tools/opd2415/](tools/opd2415/).
 
 The [upstream README](UPSTREAM-README.md) has the feature list, the FAQ and the design description.
 
 ## Status
 
-These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, upstream 0.17.0, macOS 27.3.1 (26C91), 2026-12-27.
+These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, upstream 0.17.0, macOS 27.3.1 (26C91), 2026-12-27. Only the AirPods line is from 1.2.0. Nobody measured the other lines again on 1.2.0.
 
 The "Evidence" column tells how each result was found:
 
@@ -43,6 +43,7 @@ The "Evidence" column tells how each result was found:
 | ✅ | Stylus charging | The CPS8601 charger is ready. It charged an attached pen on 0.12.x | Earlier test |
 | ✅ | Wi‑Fi | Wi‑Fi 6, 5 GHz, 160 MHz channel, 2402 Mbit/s link rate | Measured |
 | ✅ | Bluetooth | Operates (WCN7860, firmware `BTFW.GANGES`) | Measured |
+| 🟡 | AirPods microphone | Records with the [AirPods HD Mic](docs/OPD2415-AIRPODS-MIC.md) of this repository. The longer tests are not done. Upstream does not have this input | User report on 1.2.0 (2026-12-31) |
 | ✅ | Fast charging (PPS) | Operates. A 65 W USB PD charger with PPS gave a peak input of 28.6 W through the charge pumps. Refer to [Charging](#charging) | Measured |
 | 🟡 | Fast charging (SUPERVOOC) | Upstream permits a maximum of 80 W. Nobody recorded a SUPERVOOC session on the Pad 3 | Upstream |
 | ✅ | Cameras | macOS shows the front camera and the rear camera. The front camera operated in Photo Booth on an earlier version | List measured, picture from an earlier test |
@@ -155,7 +156,7 @@ The installer does not write slot B. If you copied `boot_a` to `boot_b` for an e
 | A new Ubuntu kernel does not boot | In an Ubuntu that starts, run `sudo /usr/lib/erhai-migrate/erhai-uefi rollback` |
 | Nothing else operates | Use EDL with the stock firmware package for your firmware version |
 
-Report a problem that is special to the Pad 3 in this repository. The code is the upstream code, so upstream must make the correction.
+Report a problem that is special to the Pad 3 in this repository. Except for the AirPods HD Mic, the code is the upstream code, so upstream must make the correction.
 
 ## Files for the OPD2415
 
@@ -163,6 +164,7 @@ Report a problem that is special to the Pad 3 in this repository. The code is th
 |---|---|
 | [PORT-OPD2415.md](PORT-OPD2415.md) | Board differences, and what happened to each change of this fork |
 | [docs/OPD2415-DIAGNOSTICS.md](docs/OPD2415-DIAGNOSTICS.md) | Diagnostic commands and measured results, 0.17.0 and earlier |
+| [docs/OPD2415-AIRPODS-MIC.md](docs/OPD2415-AIRPODS-MIC.md) | The AirPods microphone input: design, checks and test results |
 | [docs/OPD2415-AGENT-INSTALL.md](docs/OPD2415-AGENT-INSTALL.md) | Procedure for AI agents: check, install, update, and merge a new upstream release |
 | [docs/OPD2415-PORT.en.md](docs/OPD2415-PORT.en.md) | Lab record of the first bring-up (0.6.x), with the slot A alignment and the Ubuntu migration |
 | [tools/opd2415/](tools/opd2415/) | Scripts for slot alignment, Ubuntu migration, image build and `/home` restore |
