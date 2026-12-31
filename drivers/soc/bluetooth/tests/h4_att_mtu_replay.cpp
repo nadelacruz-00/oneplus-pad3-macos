@@ -536,7 +536,9 @@ static void testOversizedTxAndRxRecovery()
     assert(frames[0] == bigRxAcl);  // look-alike inside ACL stayed untouched!
     assert(frames[1] == rsp185);
     assert(frames[2][25] == 0x0du);  // real 0x1002 after oversized ACL was patched!
-    assert(frames[3] == ev1005);
+    auto told = ev1005;
+    --told[10];   // one ACL buffer is kept back (AapMic.h)
+    assert(frames[3] == told);
   }
 }
 

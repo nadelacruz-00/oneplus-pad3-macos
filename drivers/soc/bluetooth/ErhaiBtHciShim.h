@@ -38,6 +38,7 @@ struct ErhaiBtHciShim {
   // H4 wire frame bound: 1-byte H4 indicator + 4-byte ACL/ISO header + 2064-byte payload (1 + H4Decoder::kMax).
   static constexpr size_t kMaxRxFrameBytes = 5u + kTxBufBytes;
   static constexpr size_t kMaxLeHandles = 32;
+  static constexpr uint16_t kNoHandle = 0xffffu;
   // macOS 27.3 bluetoothd Broadcom/SRS vendor parser accepts 0xb8 (BCM_4388C2) in 0xfc79/0xfc5a/0xfdd0 replies.
   static constexpr uint8_t kBcm4388C2ChipId = 0xb8;
 
@@ -46,6 +47,26 @@ struct ErhaiBtHciShim {
   size_t txNeed = 0;
   size_t txDiscard = 0;
   bool txReady = false;
+  // The rest of a synchronous data packet longer than the controller's buffer: pullFrame sends it in pieces.
+  uint8_t scoRest[255] = {};
+  size_t scoRestPos = 0;
+  size_t scoRestLen = 0;
+  uint8_t scoRestHdr[2] = {};   // Connection_Handle and Packet_Status_Flag
+  uint64_t scoSplit = 0;
+  uint64_t scoSent = 0;
+  uint64_t scoEmpty = 0;
+
+  // LAB ONLY: the forms of the command for a transparent link above 8000 bytes/s, tried for links of up to 16000 and of
+  // more on their own. A failure selects the next one, a success keeps the current one until the driver starts again.
+  static constexpr uint8_t kVoiceForms = 4;   // retransmission effort: the host's, any, none; any with any latency
+  struct VoiceRate { uint8_t form = 0; bool works = false; };
+  VoiceRate voiceRates[2];
+  size_t voiceRate = 0;                       // which of them the last voice command used
+  bool voiceFormPending = false;
+  bool sawVoiceCmdThisFrame = false;
+  uint8_t voiceAsked[15] = {};                // the host's fields, without the handle or address
+  uint64_t lmpFeatures = 0;                   // Read_Local_Supported_Features, byte 0 lowest
+  uint16_t scoPackets = 0;                    // Read_Buffer_Size
 
   uint8_t rxBuf[kRxBufBytes] = {};
   size_t rxHead = 0;
@@ -61,7 +82,35 @@ struct ErhaiBtHciShim {
     bool watchLeFeat = false;
     bool watchLeMeta = false;
     bool stopAfterFrame = false;
+    uint16_t doneHandle = 0;
+    uint16_t ownHandle = kNoHandle;   // the link of this driver's packet under way; here, as bytes are filtered on a copy first
+    uint16_t ownCommand = 0;          // the opcode of this driver's command that waits for its Command Status, likewise
+    bool ownStatus = false;
   } rxFramer;
+
+  // One ACL buffer of the controller is kept back from the host for packets of this driver (AapMic.h); the host is not told of
+  // their completion.
+  bool aclReserved = false;
+  uint64_t ownDone = 0;
+
+  bool ownPacketFree() const { return aclReserved && rxFramer.ownHandle == kNoHandle; }
+  void ownPacketSent(uint16_t handle) { rxFramer.ownHandle = handle; }
+
+  // A command of this driver, one that is answered by Command Status, goes out while no command of the host waits for an answer,
+  // and holds the host's packets back until its own has come. The host gets that as one for opcode 0, which only says how many
+  // commands the controller takes.
+  uint32_t hostCommands = 0;
+  bool ownCommandFree() const
+  {
+    return hostCommands == 0u && !rxFramer.ownCommand && !txReady && scanTrans == ScanTrans::Idle && advRandTrans == AdvRandTrans::Idle;
+  }
+  bool ownCommandWaits() const { return rxFramer.ownCommand != 0u; }
+  void ownCommandSent(uint16_t opcode) { rxFramer.ownCommand = opcode; }
+  void ownCommandDropped() { rxFramer.ownCommand = 0; }
+  static bool ownStatusLow(const RxFramer &f, uint8_t b)
+  {
+    return f.ownCommand && f.hdr[0] == 0x04u && f.hdr[1] == 0x0fu && f.pos == 5u && b == uint8_t(f.ownCommand);
+  }
 
   bool sawLeMaskThisFrame = false;
   bool randomAddressSet = false;       // the controller accepted an LE Set Random Address
@@ -69,7 +118,6 @@ struct ErhaiBtHciShim {
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
-  static constexpr uint16_t kNoHandle = 0xffffu;
   uint16_t wbsHandle = kNoHandle;   // the ACL link whose voice link is to carry mSBC
   // WCN7860 BTFW.GANGES.2.0.0-00343 HCI_LE_Read_Number_of_Supported_Advertising_Sets (0x203b) reports <= 16 sets.
   static constexpr size_t kMaxAdvSets = 16;
@@ -151,6 +199,8 @@ struct ErhaiBtHciShim {
     txNeed = 0;
     txDiscard = 0;
     txReady = false;
+    scoRestPos = 0;
+    scoRestLen = 0;
     rxHead = 0;
     rxLen = 0;
     scanTrans = ScanTrans::Idle;
@@ -176,7 +226,13 @@ struct ErhaiBtHciShim {
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     scoMtu = 0;
+    scoRestPos = 0;
+    scoRestLen = 0;
     wbsHandle = kNoHandle;
+    aclReserved = false;
+    rxFramer.ownHandle = kNoHandle;
+    rxFramer.ownCommand = 0;
+    hostCommands = 0;
     advSetRandomMask = 0;
     advSetCreatedMask = 0;
     advSetRandCachedMask = 0;
@@ -256,11 +312,12 @@ struct ErhaiBtHciShim {
   }
   bool txPending() const
   {
-    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 || waitingForController();
+    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 || scoRestPos < scoRestLen ||
+           waitingForController();
   }
   bool hasTxWork(bool hostQueued = false) const
   {
-    return txReady || synthTxLen != 0 || (hostQueued && !waitingForController());
+    return txReady || synthTxLen != 0 || scoRestPos < scoRestLen || (hostQueued && !waitingForController());
   }
   bool hasDrainableRx() const
   {
@@ -280,6 +337,8 @@ struct ErhaiBtHciShim {
   // the host (AAC-ELD, LC3), and accepts one with air coding 0. A legacy command cannot ask WCN7860 for that: it names
   // neither mSBC nor the data path. Rewrites the one in txBuf, with the values of Linux net/bluetooth/hci_conn.c
   // hci_enhanced_setup_sync; Data_Path 0 is HCI, whose Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
+  // Nothing converts what the host codes itself, so the host side of each direction has the bandwidth of its air side: 8000
+  // bytes/s or, for AAC-ELD, more.
   void enhanceScoCmd(uint16_t opcode)
   {
     const bool accept = opcode == 0x0429u;
@@ -289,8 +348,15 @@ struct ErhaiBtHciShim {
     for (size_t i = 0; i < link + 15u; ++i) legacy[i] = txBuf[4u + i];
     const uint8_t *f = legacy + link;       // bandwidths (8), Max_Latency (2), Voice_Setting (2), effort, Packet_Type (2)
     const uint16_t handle = uint16_t(legacy[0] | (legacy[1] & 0x0fu) << 8);
+    sawVoiceCmdThisFrame = true;
+    for (size_t i = 0; i < sizeof(voiceAsked); ++i) voiceAsked[i] = f[i];
+    const auto above = [f](int limit) {
+      return f[3] != 0u || f[2] != 0u || (f[0] | f[1] << 8) > limit || f[7] != 0u || f[6] != 0u || (f[4] | f[5] << 8) > limit;
+    };
+    voiceFormPending = (f[10] & 0x03u) == 0x03u && above(8000);
+    voiceRate = above(16000) ? 1u : 0u;
 
-    struct Coding { uint8_t air, host; uint16_t hostBytesPerSecond; };
+    struct Coding { uint8_t air, host; uint16_t hostBytesPerSecond; };   // 0: as on the air
     Coding coding;
     switch (f[10] & 0x03u) {                // Air_Coding_Format
     case 0x00u:
@@ -299,7 +365,7 @@ struct ErhaiBtHciShim {
       break;
     case 0x03u:
       if (!accept && wbsHandle == handle) coding = {0x05u, 0x04u, 32000u};
-      else coding = {0x03u, 0x03u, 8000u};
+      else coding = {0x03u, 0x03u, 0u};
       break;
     default:    return;                     // u-law and A-law air coding: no enhanced equivalent in hci_conn.c
     }
@@ -313,8 +379,12 @@ struct ErhaiBtHciShim {
     for (size_t i = 0; i < 8u; ++i) e[i] = f[i];
     e[8] = e[13] = coding.air;              // Transmit/Receive_Coding_Format
     e[18] = e[20] = 60u;                    // Transmit/Receive_Codec_Frame_Size
-    e[22] = e[26] = uint8_t(coding.hostBytesPerSecond & 0xffu);
-    e[23] = e[27] = uint8_t(coding.hostBytesPerSecond >> 8);   // Input/Output_Bandwidth
+    if (coding.hostBytesPerSecond == 0u) {
+      for (size_t i = 0; i < 8u; ++i) e[22u + i] = f[i];       // Input/Output_Bandwidth
+    } else {
+      e[22] = e[26] = uint8_t(coding.hostBytesPerSecond & 0xffu);
+      e[23] = e[27] = uint8_t(coding.hostBytesPerSecond >> 8);
+    }
     e[30] = e[35] = coding.host;            // Input/Output_Coding_Format
     e[40] = e[42] = 16u;                    // Input/Output_Coded_Data_Size
     e[44] = e[45] = 2u;                     // Input/Output_PCM_Data_Format: two's complement
@@ -323,7 +393,53 @@ struct ErhaiBtHciShim {
     e[54] = f[13];
     e[55] = f[14];                          // Packet_Type
     e[56] = f[12];                          // Retransmission_Effort
+    // macOS allows its AAC-ELD links above 8000 bytes/s only 2-EV5, a packet of three slots. WCN7860 has no
+    // three-slot eSCO packets (LMP feature 47) and answers 0x11; its 2-EV3 (feature 45) carries 60 bytes, enough for
+    // 16000 bytes/s every six slots. Bits 6 to 9 of Packet_Type forbid 2-EV3, 3-EV3, 2-EV5 and 3-EV5.
+    constexpr uint64_t kEsco2M = uint64_t(1) << 45, kEsco3Slot = uint64_t(1) << 47;
+    if (coding.air == 0x03u && (f[13] & 0x40u) != 0u && (lmpFeatures & (kEsco2M | kEsco3Slot)) == kEsco2M) {
+      e[54] = 0x80u;
+      e[55] = 0x03u;
+    }
+    if (voiceFormPending) {
+      const uint8_t form = voiceRates[voiceRate].form;
+      if (form == 1u || form == 3u) e[56] = 0xffu;
+      if (form == 2u) e[56] = 0u;
+      if (form == 3u) e[52] = e[53] = 0xffu;
+    }
     txHave = txNeed = 4u + plen;
+  }
+
+  // One whole controller event, without its H4 type.
+  void observeEvent(const uint8_t *ev, size_t bytes)
+  {
+    uint8_t status = 0;
+    const size_t op = ev[0] == 0x0eu ? 3u : ev[0] == 0x0fu ? 4u : 0u;   // where Command Complete and Command Status have the opcode
+    if (op && bytes >= op + 2u && (ev[op] | ev[op + 1u]) && uint16_t(ev[op] | ev[op + 1u] << 8) != rxFramer.ownCommand && hostCommands)
+      --hostCommands;
+    if (bytes >= 14u && ev[0] == 0x0eu && ev[3] == 0x03u && ev[4] == 0x10u && ev[5] == 0u) {
+      lmpFeatures = 0;
+      for (size_t i = 0; i < 8u; ++i) lmpFeatures |= uint64_t(ev[6u + i]) << (8u * i);
+      return;
+    }
+    if (bytes >= 13u && ev[0] == 0x0eu && ev[3] == 0x05u && ev[4] == 0x10u && ev[5] == 0u) {
+      scoPackets = uint16_t(ev[11] | ev[12] << 8);
+      return;
+    }
+    if (bytes >= 6u && ev[0] == 0x0fu) {
+      const uint16_t op = uint16_t(ev[4] | ev[5] << 8);
+      if ((op != 0x0428u && op != 0x0429u && op != 0x043du && op != 0x043eu) || ev[2] == 0u) return;
+      status = ev[2];
+    } else if (bytes >= 19u && ev[0] == 0x2cu) {
+      status = ev[2];
+    } else {
+      return;
+    }
+    if (!voiceFormPending) return;
+    voiceFormPending = false;
+    VoiceRate &rate = voiceRates[voiceRate];
+    if (status == 0u) rate.works = true;
+    else if (!rate.works) rate.form = uint8_t((rate.form + 1u) % kVoiceForms);
   }
 
   // The host knows the commands enhanceScoCmd replaced by their own opcodes: their Command Status gets it back. The low
@@ -519,6 +635,13 @@ struct ErhaiBtHciShim {
         f.total = 0;
         return b;
       }
+    } else if (ownStatusLow(f, b) && next == f.ownCommand >> 8) {
+      b = 0;
+      f.ownStatus = true;
+    } else if (f.ownStatus && f.pos == 6) {
+      b = 0;
+      f.ownStatus = false;
+      f.ownCommand = 0;
     } else if (enhancedScoLow(f, b) && next == 0x04) {
       b = b == 0x3du ? 0x28u : 0x29u;
     } else if (f.hdr[0] == 0x04u && f.pos == 5 && self && f.total >= 6u && f.hdr[3] == 0x00u) {
@@ -526,6 +649,7 @@ struct ErhaiBtHciShim {
         const uint16_t handle = uint16_t(f.hdr[4]) | (uint16_t(b & 0x0fu) << 8);
         self->removeLeHandle(handle);
         if (f.hdr[1] == 0x05u && handle == self->wbsHandle) self->wbsHandle = kNoHandle;
+        if (f.hdr[1] == 0x05u && handle == f.ownHandle) f.ownHandle = kNoHandle;
       }
     } else if (f.hdr[0] == 0x04u && f.pos == 6) {
       if (self && f.hdr[1] == 0x0eu && f.total >= 7u) {
@@ -601,6 +725,20 @@ struct ErhaiBtHciShim {
       b = uint8_t(b & ~0x20u);
     } else if (f.watchBufSize && f.pos == 9 && self) {
       self->scoMtu = b;
+    } else if (f.watchBufSize && f.pos == 10) {
+      if (self) self->aclReserved = b > 2u;
+      if (b > 2u) --b;
+    }
+
+    if (f.hdr[0] == 0x04u && f.hdr[1] == 0x13u && f.pos >= 4u) {
+      const size_t field = (f.pos - 4u) % 4u;   // handle and count, 16 bits each, for every link
+      if (field == 0u) f.doneHandle = b;
+      else if (field == 1u) f.doneHandle = uint16_t(f.doneHandle | (b & 0x0fu) << 8);
+      else if (field == 2u && b != 0u && f.doneHandle == f.ownHandle) {
+        f.ownHandle = kNoHandle;
+        if (self) ++self->ownDone;
+        --b;
+      }
     }
 
     if (f.hdr[0] == 0x04u && f.hdr[1] == 0x3eu && f.pos >= 3u) {
@@ -1017,7 +1155,7 @@ struct ErhaiBtHciShim {
       for (size_t i = 0; i < limit; ++i) {
         const uint8_t *q = p + totalAccepted + i;
         const int next = i + 1u < rem ? q[1] : -1;
-        if (next < 0 && enhancedScoLow(trial, q[0])) {
+        if (next < 0 && (enhancedScoLow(trial, q[0]) || ownStatusLow(trial, q[0]))) {
           chunk = i;
           break;
         }
@@ -1032,7 +1170,7 @@ struct ErhaiBtHciShim {
       if (chunk == 0) break;
       const size_t took = deliver(tmp, chunk);
       for (size_t i = 0; i < took; ++i)
-        (void)filterRxByte(rxFramer, p[totalAccepted + i], this);
+        (void)filterRxByte(rxFramer, p[totalAccepted + i], this, i + 1u < rem ? p[totalAccepted + i + 1u] : -1);
       totalAccepted += took;
       if (took < chunk) break;
     }
@@ -1203,11 +1341,26 @@ struct ErhaiBtHciShim {
   int pullFrame(Take &&take)
   {
     if (txReady) return 1;
+    sawVoiceCmdThisFrame = false;
     if (synthTxLen > 0) {
       for (size_t i = 0; i < synthTxLen; ++i) txBuf[i] = synthTxBuf[i];
       txHave = synthTxLen;
       txNeed = synthTxLen;
       synthTxLen = 0;
+      txReady = true;
+      return 1;
+    }
+    if (scoRestPos < scoRestLen && scoMtu != 0u) {
+      const size_t left = scoRestLen - scoRestPos;
+      const size_t n = left < scoMtu ? left : scoMtu;
+      txBuf[0] = 0x03u;
+      txBuf[1] = scoRestHdr[0];
+      txBuf[2] = scoRestHdr[1];
+      txBuf[3] = uint8_t(n);
+      for (size_t i = 0; i < n; ++i) txBuf[4u + i] = scoRest[scoRestPos + i];
+      scoRestPos += n;
+      ++scoSent;
+      txHave = txNeed = 4u + n;
       txReady = true;
       return 1;
     }
@@ -1302,11 +1455,22 @@ struct ErhaiBtHciShim {
           txBuf[2] = uint8_t(txBuf[2] & ~0x30u);
           ++leAclPbFixed;
         }
-      } else if (txBuf[0] == 0x03u && (txBuf[3] == 0u || (scoMtu != 0u && txBuf[3] > scoMtu))) {
+      } else if (txBuf[0] == 0x03u && txBuf[3] == 0u) {
+        ++scoEmpty;
         txHave = 0;
         txNeed = 0;
         continue;
+      } else if (txBuf[0] == 0x03u && scoMtu != 0u && txBuf[3] > scoMtu) {
+        scoRestHdr[0] = txBuf[1];
+        scoRestHdr[1] = txBuf[2];
+        scoRestPos = 0;
+        scoRestLen = size_t(txBuf[3]) - scoMtu;
+        for (size_t i = 0; i < scoRestLen; ++i) scoRest[i] = txBuf[4u + scoMtu + i];
+        txBuf[3] = scoMtu;
+        txHave = txNeed = 4u + scoMtu;
+        ++scoSplit;
       }
+      if (txBuf[0] == 0x03u) ++scoSent;
       txReady = true;
       return 1;
     }
@@ -1314,6 +1478,7 @@ struct ErhaiBtHciShim {
 
   void consumeForwarded()
   {
+    if (txBuf[0] == 0x01u && !(txBuf[1] == 0x35u && txBuf[2] == 0x0cu)) ++hostCommands;   // Host Number Of Completed Packets has no answer
     if (scanTrans == ScanTrans::Idle && txBuf[0] == 0x01u) {
       const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
       if (directScan(opcode, txBuf[3])) {

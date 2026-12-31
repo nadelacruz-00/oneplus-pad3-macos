@@ -32,6 +32,8 @@ void *operator new(size_t, void *) noexcept;
 #include <Sm8750WcnRails.h>
 #include "BootArg.h"
 #include "BtBringup.h"
+#include "AapMic.h"
+#include "AapMicService.h"
 #include "Address.h"
 #include "qbt_transport.h"
 #include <sys/errno.h>
@@ -833,6 +835,12 @@ class Sm8750Bluetooth : public IOService {
   void pump();
   void linkEvent(const uint8_t *event, size_t bytes);
   void noteTraffic();
+  void voiceCommand();
+  void voiceFrame(const char *what, const uint8_t *packet, size_t bytes);
+  void voiceNegotiation(const char *what, const uint8_t *packet, size_t bytes);
+  int micSend();
+  void micClose();
+  void micReceived(const uint8_t *packet, size_t bytes);
   static void transportWake(void *);
   static int transportPower(void *, bool);
   static void thread(void *self, wait_result_t);
@@ -844,6 +852,15 @@ class Sm8750Bluetooth : public IOService {
   IOService *fRadio = nullptr;
   uint64_t fTxPackets = 0, fRxPackets = 0, fCompletions = 0, fLeReports = 0, fShimRxDelivered = 0;
   uint32_t fScanRefusals = 0;
+  uint64_t fScoReceived = 0, fScoReceivedBytes = 0;
+  unsigned fScoLogged[2] = {};
+  AapMic fMic;
+  ErhaiAapMic *fMicService = nullptr;
+  bool fMicReady = false;
+  AapMic::State fMicState = AapMic::Off;
+  uint8_t fMicMode = 0;
+  uint64_t fOwnCommandUs = 0, fHostCommandUs = 0;
+  uint64_t fMusicPackets = 0;
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
   // Disconnection Complete; the first few are logged with status/handle/reason only (never an address).
   uint64_t fLeConnections = 0, fLeLengthChanges = 0, fLePhyUpdates = 0, fDisconnections = 0, fLinkEventsLogged = 0;
@@ -904,6 +921,7 @@ bool Sm8750Bluetooth::start(IOService *provider)
     }
     fTransport = true;
     publishResource("Sm8750BluetoothStack", this);
+    fMicService = ErhaiAapMic::publish(this, &fUartIrq);
     note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
   }
   fJoined = sm8750power::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
@@ -1061,10 +1079,120 @@ void Sm8750Bluetooth::linkEvent(const uint8_t *ev, size_t bytes)
     status = ev[2];
     handle = le16(ev + 3) & 0xfffu;
     extra = ev[18];   // Air_Mode: 2 CVSD, 3 transparent, 5 mSBC
+    note("bt-voice: complete status=%02x link-type=%u interval=%u retransmission=%u rx-bytes=%u tx-bytes=%u air-mode=%u form=%u",
+         ev[2], ev[11], ev[12], ev[13], le16(ev + 14), le16(ev + 16), ev[18],
+         fShim->voiceRates[fShim->voiceRate].form);
   }
   if (what && (ev[0] == 0x2c || ++fLinkEventsLogged <= 32))
     note("bt-lemask1: %s status=%02x handle=%03x %s=%u", what, status, handle,
          ev[0] == 0x2c ? "air-mode" : ev[0] == 0x05 ? "reason" : ev[2] == 0x07 ? "tx-octets" : ev[2] == 0x0c ? "tx-phy" : "role", extra);
+}
+
+// The host's voice link command and what the controller gets for it, both without the handle or address before them.
+void Sm8750Bluetooth::voiceCommand()
+{
+  const auto hex = [](char *out, const uint8_t *in, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      out[2 * i] = "0123456789abcdef"[in[i] >> 4];
+      out[2 * i + 1] = "0123456789abcdef"[in[i] & 15];
+    }
+    out[2 * n] = '\0';
+  };
+  const uint8_t *cmd = fShim->txBuf;
+  const uint16_t opcode = le16(cmd + 1);
+  const size_t link = opcode == 0x0429u || opcode == 0x043eu ? 6 : 2;
+  char asked[2 * sizeof(fShim->voiceAsked) + 1], sent[2 * 57 + 1];
+  hex(asked, fShim->voiceAsked, sizeof(fShim->voiceAsked));
+  const size_t n = cmd[3] - link;
+  hex(sent, cmd + 4 + link, n < 57 ? n : 57);
+  note("bt-voice: asked %s", asked);
+  note("bt-voice: sent %04x %s form=%u buffer=%ux%u lmp-features=%016llx", opcode, sent,
+       fShim->voiceRates[fShim->voiceRate].form, fShim->scoMtu,
+       fShim->scoPackets, (unsigned long long)fShim->lmpFeatures);
+}
+
+// The size and the first bytes of a voice frame, where AAC-ELD has its header.
+void Sm8750Bluetooth::voiceFrame(const char *what, const uint8_t *packet, size_t bytes)
+{
+  uint8_t head[8] = {};
+  for (size_t i = 0; i < sizeof head && 3 + i < bytes; ++i) head[i] = packet[3 + i];
+  note("bt-voice: %s %lu bytes flags=%x head=%02x%02x%02x%02x%02x%02x%02x%02x", what, (unsigned long)(bytes - 3),
+       packet[1] >> 4, head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7]);
+}
+
+// The headset's codec list and the codec chosen from it, which the hands-free profile exchanges as text.
+void Sm8750Bluetooth::voiceNegotiation(const char *what, const uint8_t *packet, size_t bytes)
+{
+  if (bytes > 128) return;
+  for (size_t i = 4; i + 5 <= bytes; ++i) {
+    if (packet[i] != '+' || packet[i + 1] != 'B') continue;
+    const bool codec = (packet[i + 2] == 'A' && packet[i + 3] == 'C') || (packet[i + 2] == 'C' && packet[i + 3] == 'S') ||
+                       (packet[i + 2] == 'R' && packet[i + 3] == 'S');
+    if (!codec) continue;
+    char text[49];
+    size_t n = 0;
+    for (; n < sizeof text - 1 && i + n < bytes && packet[i + n] >= ' ' && packet[i + n] < 0x7f; ++n) text[n] = char(packet[i + n]);
+    text[n] = '\0';
+    note("bt-voice: %s %s", what, text);
+    return;
+  }
+}
+
+// Sends what the microphone needs, if anything, between two packets of the host. kBtCancelled: a sleep
+// came first and nothing was sent. Another value than 0: the UART failed.
+int Sm8750Bluetooth::micSend()
+{
+  if (!fMicService) return 0;
+  uint8_t packet[AapMic::kMaxPacket];
+  fMicService->takeExtra(fMic);
+  const AapMic before = fMic;
+  const size_t n = fMic.next(packet, fMicService->wanted(), fShim->ownPacketFree(), nowUs());
+  if (n) {
+    note("bt-aap: sent type %02x%02x: starts %u stops %u refused %u unanswered %u stalled %u, music packets %llu", packet[20], packet[19],
+         fMic.starts, fMic.stops, fMic.refused, fMic.unanswered, fMic.stalled, (unsigned long long)fMusicPackets);
+    if (const int rc = portSendRuntime(gB.port, packet, uint32_t(n), 1000, fUartIrq)) {
+      fMic = before;
+      return rc;
+    }
+    fShim->ownPacketSent(fMic.handle);
+  }
+  if (fShim->ownCommandWaits() && nowUs() - fOwnCommandUs > 500000) {
+    note("bt-aap: no answer to the wake command");
+    fShim->ownCommandDropped();
+  }
+  // An unanswered command of the host does not count for ever.
+  if (fShim->hostCommands && nowUs() - fHostCommandUs > 2000000) fShim->hostCommands = 0;
+  if (fShim->ownCommandFree())
+    if (const size_t bytes = fMic.wake(packet, fMicService->wanted(), nowUs())) {
+      if (const int rc = portSendRuntime(gB.port, packet, uint32_t(bytes), 1000, fUartIrq)) return rc;
+      fShim->ownCommandSent(AapMic::kExitSniff);
+      fOwnCommandUs = nowUs();
+    }
+  if (fMicMode != fMic.mode) {
+    fMicMode = fMic.mode;
+    note("bt-aap: link mode %u, interval %u x 0.625 ms, microphone %s, woken %u times", fMicMode, fMic.interval,
+         fMic.state == AapMic::Off ? "off" : "on", fMic.wakes);
+  }
+  if (fMicReady != fMic.ready() || fMicState != fMic.state) {
+    fMicReady = fMic.ready();
+    fMicState = fMic.state;
+    note("bt-aap: channel %s, microphone %s, buffer reserved %d, last answer %06x", fMicReady ? "open" : "closed",
+         fMicState == AapMic::On ? "on" : fMicState == AapMic::Starting ? "starting" : "off", fShim->aclReserved, fMic.lastAnswer);
+  }
+  fMicService->update(fMic);
+  return 0;
+}
+
+void Sm8750Bluetooth::micClose()
+{
+  fMic.close();
+  if (fMicService) fMicService->update(fMic);
+}
+
+void Sm8750Bluetooth::micReceived(const uint8_t *packet, size_t bytes)
+{
+  const size_t n = fMic.received(packet, bytes, nowUs());
+  if (n && fMicService) fMicService->audio(packet + 8, n);
 }
 
 void Sm8750Bluetooth::pump()
@@ -1072,7 +1200,10 @@ void Sm8750Bluetooth::pump()
   Port &p = gB.port;
   const bool attached = qbt_transport_active();
   if (attached != fSessionActive) {
-    if (!attached) fShim->resetSession();
+    if (!attached) {
+      fShim->resetSession();
+      micClose();
+    }
     fSessionActive = attached;
   }
   auto deliverToTty = [&](const uint8_t *buf, size_t len) -> size_t {
@@ -1105,6 +1236,21 @@ void Sm8750Bluetooth::pump()
         if (type == kH4Event) {
           linkEvent(packet, bytes);
           failed |= controllerFailed(packet, bytes);
+          if (bytes >= 13 && packet[0] == 0x0b && packet[2] == 0) {
+            unsigned long long remote = 0;
+            for (size_t i = 0; i < 8; ++i) remote |= (unsigned long long)packet[5 + i] << (8 * i);
+            note("bt-voice: headset or other peer lmp-features=%016llx", remote);
+          }
+          if (packet[0] == 0x2c) fScoLogged[0] = fScoLogged[1] = 0;
+          fShim->observeEvent(packet, bytes);
+          fMic.observeEvent(packet, bytes);
+        } else if (type == kH4Sco && bytes >= 3) {
+          ++fScoReceived;
+          fScoReceivedBytes += bytes - 3;
+          if (++fScoLogged[0] <= 12) voiceFrame("received", packet, bytes);
+        } else if (type == kH4Acl) {
+          voiceNegotiation("received", packet, bytes);
+          micReceived(packet, bytes);
         }
       });
       fObserved = p.rawHave;
@@ -1135,6 +1281,13 @@ void Sm8750Bluetooth::pump()
     size_t budget = QBT_TTY_FIFO_BYTES;
     while (budget > 0) {
       drainShimRx();
+      if (const int rc = micSend()) {
+        if (rc == kBtCancelled) break;
+        note("bt-aap: H4 TX failed (%d); endpoint unavailable", rc);
+        tearDownRadio(EIO);
+        return;
+      }
+      if (fShim->ownCommandWaits()) break;
       const int action = fShim->pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
         const uint32_t cap = max < budget ? max : uint32_t(budget);
         if (!cap) return 0;
@@ -1151,6 +1304,7 @@ void Sm8750Bluetooth::pump()
       if (fShim->sawLeMaskThisFrame && fShim->leMaskCount <= 16)
         note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
              (unsigned long long)fShim->lastLeMaskTo);
+      if (fShim->sawVoiceCmdThisFrame) voiceCommand();
       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
       const int rc = portSendRuntime(p, fShim->txBuf, n, 1000, fUartIrq);
       if (rc == kBtCancelled) break;                   // the frame goes after the sleep
@@ -1158,6 +1312,14 @@ void Sm8750Bluetooth::pump()
         note("bt-path1: H4 TX failed (%d); endpoint unavailable", rc);
         tearDownRadio(EIO);
         return;
+      }
+      // Only what went out counts: a frame kept for after the sleep comes here again.
+      if (fShim->txBuf[0] == kH4Command) fHostCommandUs = nowUs();
+      if (fShim->txBuf[0] == kH4Sco && ++fScoLogged[1] <= 12) voiceFrame("sent", fShim->txBuf + 1, n - 1);
+      if (fShim->txBuf[0] == kH4Acl) {
+        voiceNegotiation("sent", fShim->txBuf + 1, n - 1);
+        fMic.sending(fShim->txBuf, n);
+        if (n > 400) ++fMusicPackets;
       }
       ++fTxPackets;
       fShim->consumeForwarded();
@@ -1204,8 +1366,25 @@ bool Sm8750Bluetooth::serializeProperties(OSSerialize *s) const
         {"sm8750-bt-h4-resyncs", framing.resyncs},
         {"sm8750-bt-h4-oversized", framing.oversized},
         {"sm8750-bt-h4-ibs", framing.ibs},
+        {"sm8750-bt-voice-form-24k", fShim->voiceRates[0].form},
+        {"sm8750-bt-voice-form-48k", fShim->voiceRates[1].form},
+        {"sm8750-bt-aap-own-completed", fShim->ownDone},
+        {"sm8750-bt-aap-music-packets", fMusicPackets},
+        {"sm8750-bt-aap-messages", fMic.messages},
+        {"sm8750-bt-aap-longest-gap-us", fMic.longestGapUs},
+        {"sm8750-bt-voice-sent", fShim->scoSent},
+        {"sm8750-bt-voice-split", fShim->scoSplit},
+        {"sm8750-bt-voice-empty", fShim->scoEmpty},
+        {"sm8750-bt-voice-received", fScoReceived},
+        {"sm8750-bt-voice-received-bytes", fScoReceivedBytes},
+        {"sm8750-bt-voice-buffer", fShim->scoMtu},
+        {"sm8750-bt-voice-buffers", fShim->scoPackets},
+        {"sm8750-bt-lmp-features", fShim->lmpFeatures},
     };
     for (const auto &c : counters) self->setProperty(c.key, c.value, 64);
+    self->setProperty("sm8750-bt-voice-works-24k", fShim->voiceRates[0].works);
+    self->setProperty("sm8750-bt-voice-works-48k", fShim->voiceRates[1].works);
+    self->setProperty("sm8750-bt-aap-reserved", fShim->aclReserved);
   }
   return IOService::serializeProperties(s);
 }
@@ -1430,6 +1609,7 @@ void Sm8750Bluetooth::tearDownRadio(int err)
   fBootError = err;
   fUartSuspended = false;
   setProperty("sm8750-bt-host-ready", false);
+  micClose();
   if (fTransport) {
     fShim->resetController();
     fSessionActive = false;

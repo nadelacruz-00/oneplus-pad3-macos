@@ -199,6 +199,11 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "bluetooth-aap-mic"
+paths = ["drivers/soc/bluetooth/"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/aap_mic.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "bluetooth-hci-shim"
 paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"

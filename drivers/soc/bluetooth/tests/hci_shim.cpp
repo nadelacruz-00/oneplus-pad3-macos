@@ -446,8 +446,8 @@ static void testHfpScoVscRoutingAndFraming()
   const uint8_t expSt[6] = {0x00, 0x12, 0x00, 0x12, 0x00, 0x12};
   for (size_t i = 0; i < 6u; ++i) assert(toHost[i * 7u + 6u] == expSt[i]);
 
-  // 3. Read_Buffer_Size (0x1005) RX learns SCO MTU (60 B); H4 0x03 TX drops empty/oversized frames cleanly,
-  // forwards valid 60 B eSCO frames intact, and RX 0x03 passes through RxFramer without corruption.
+  // 3. Read_Buffer_Size (0x1005) RX learns SCO MTU (60 B); H4 0x03 TX drops empty frames, cuts longer ones to the
+  // MTU, forwards valid 60 B eSCO frames intact, and RX 0x03 passes through RxFramer without corruption.
   const uint8_t bufSizeEv[14] = {
       0x04, 0x0e, 0x0b, 0x01, 0x05, 0x10, 0x00,
       0xfd, 0x03,  // ACL len = 1021
@@ -472,7 +472,9 @@ static void testHfpScoVscRoutingAndFraming()
   txIn.push(scoTooBig.data(), scoTooBig.size());
   txIn.push(scoValid.data(), scoValid.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
-  assert(toCtrl.size() == 1u && toCtrl[0] == scoValid);
+  assert(toCtrl.size() == 3u && toCtrl[2] == scoValid && shim.scoSplit == 1u);
+  assert(toCtrl[0].size() == 4u + 60u && toCtrl[0][3] == 60u && toCtrl[0][4] == 0xeeu);
+  assert((toCtrl[1] == std::vector<uint8_t>{0x03, 0x01, 0x00, 0x01, 0xee}));
 
   // RX H4 SCO 0x03 frame passes cleanly byte-by-byte through RxFramer.
   rxOut.clear();
@@ -589,6 +591,166 @@ static void testVoiceLinkCommands()
   shim.forwardRealRx(gone, sizeof(gone), [](const uint8_t *, size_t n) { return n; });
   assert(send(setup(0x03, 0x60)) == enhanced(0x03, 0x02, 0x04, 16000));
   assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x03, 0x03, 8000));
+}
+
+// The voice links bluetoothd of macOS 27.3 asks for, with its own bandwidths, latency, effort and packet types.
+static void testVoiceLinkBandwidths()
+{
+  struct Link { const char *codec; uint32_t tx, rx; uint8_t latency, voice, effort; uint16_t packets; };
+  static const Link kLinks[] = {
+      {"AAC-ELD stereo 24 kHz", 16000, 16000, 0x17, 0x63, 1, 0x02c0},
+      {"AAC-ELD stereo 48 kHz", 24000, 16000, 0x17, 0x63, 1, 0x02c0},
+      {"AAC-ELD stereo 48 kHz 10 ms", 32000, 16000, 0x17, 0x63, 1, 0x03c0},
+      {"AAC-ELD mono", 8000, 8000, 0x0d, 0x63, 2, 0x0380},
+      {"mSBC coded by the host", 8000, 8000, 0x0c, 0x63, 2, 0x0380},
+      {"CVSD", 8000, 8000, 0x1a, 0x60, 2, 0x02be},
+  };
+  const auto le32 = [](std::vector<uint8_t> &v, uint32_t x) {
+    for (int i = 0; i < 4; ++i) v.push_back(uint8_t(x >> (8 * i)));
+  };
+  const auto zeros = [](std::vector<uint8_t> &v, size_t n) { v.insert(v.end(), n, uint8_t(0)); };
+  for (const Link &l : kLinks) {
+    for (const bool accept : {false, true}) {
+      ErhaiBtHciShim shim;
+      shim.resetController();
+      const std::vector<uint8_t> peer =
+          accept ? std::vector<uint8_t>{0x16, 0x15, 0x14, 0x13, 0x12, 0x11} : std::vector<uint8_t>{0x03, 0x00};
+      std::vector<uint8_t> cmd = {0x01, uint8_t(accept ? 0x29 : 0x28), 0x04, uint8_t(peer.size() + 15u)};
+      cmd.insert(cmd.end(), peer.begin(), peer.end());
+      le32(cmd, l.tx);
+      le32(cmd, l.rx);
+      cmd.insert(cmd.end(), {l.latency, 0, l.voice, 0, l.effort, uint8_t(l.packets), uint8_t(l.packets >> 8)});
+
+      const bool transparent = (l.voice & 3u) == 3u;
+      const uint8_t air = transparent ? 0x03 : 0x02, host = transparent ? 0x03 : 0x04;
+      std::vector<uint8_t> want = {0x01, uint8_t(accept ? 0x3e : 0x3d), 0x04, uint8_t(peer.size() + 57u)};
+      want.insert(want.end(), peer.begin(), peer.end());
+      le32(want, l.tx);
+      le32(want, l.rx);
+      for (int i = 0; i < 2; ++i) { want.push_back(air); zeros(want, 4); }
+      want.insert(want.end(), {60, 0, 60, 0});
+      le32(want, transparent ? l.tx : 16000);   // Input: what the host sends
+      le32(want, transparent ? l.rx : 16000);   // Output: what it receives
+      for (int i = 0; i < 2; ++i) { want.push_back(host); zeros(want, 4); }
+      want.insert(want.end(), {16, 0, 16, 0, 2, 2, 0, 0, 0, 0, 0, 0, l.latency, 0, uint8_t(l.packets),
+                               uint8_t(l.packets >> 8), l.effort});
+
+      Fifo txIn;
+      std::vector<std::vector<uint8_t>> toCtrl;
+      std::vector<uint8_t> toHost;
+      txIn.push(cmd.data(), cmd.size());
+      drainAllTx(shim, txIn, toCtrl, toHost);
+      if (toCtrl.size() != 1u || toCtrl[0] != want) std::printf("wrong command for %s\n", l.codec);
+      assert(toCtrl.size() == 1u && toCtrl[0] == want);
+    }
+  }
+}
+
+// LAB ONLY: a failure selects the next form of an AAC-ELD link's command, a success keeps the form; WCN7860 is asked for
+// the one packet type it has.
+static void testVoiceForms()
+{
+  const uint8_t features[14] = {0x0e, 0x0c, 0x01, 0x03, 0x10, 0x00, 0xff, 0xfe, 0x0f, 0xfe, 0xd8, 0x3f, 0x5b, 0x87};
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  // Max_Latency, Packet_Type and Retransmission_Effort of what the controller gets.
+  using Tail = std::vector<uint8_t>;
+  const auto send = [&](uint16_t tx, uint16_t rx, uint16_t packets) {
+    const std::vector<uint8_t> cmd = {0x01, 0x28, 0x04, 0x11, 0x03, 0x00, uint8_t(tx), uint8_t(tx >> 8), 0, 0,
+                                      uint8_t(rx), uint8_t(rx >> 8), 0, 0, 0x17, 0x00, 0x63, 0x00, 0x01,
+                                      uint8_t(packets), uint8_t(packets >> 8)};
+    Fifo txIn;
+    std::vector<std::vector<uint8_t>> toCtrl;
+    std::vector<uint8_t> toHost;
+    txIn.push(cmd.data(), cmd.size());
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    assert(toCtrl.size() == 1u && toCtrl[0].size() == 63u);
+    return Tail(toCtrl[0].end() - 5, toCtrl[0].end());
+  };
+  const auto complete = [&](uint8_t status) {
+    uint8_t ev[19] = {0x2c, 0x11, status};
+    shim.observeEvent(ev, sizeof(ev));
+  };
+  // An unknown controller, or one with three-slot packets, gets the host's packet types.
+  assert(send(16000, 16000, 0x02c0) == (Tail{0x17, 0x00, 0xc0, 0x02, 0x01}));
+  uint8_t threeSlot[14];
+  for (size_t i = 0; i < sizeof(features); ++i) threeSlot[i] = features[i];
+  threeSlot[11] = 0xbf;
+  shim.observeEvent(threeSlot, sizeof(threeSlot));
+  assert(send(16000, 16000, 0x02c0) == (Tail{0x17, 0x00, 0xc0, 0x02, 0x01}));
+
+  shim.observeEvent(features, sizeof(features));
+  assert(shim.lmpFeatures == 0x875b3fd8fe0ffeffull);
+  assert(send(8000, 8000, 0x0380) == (Tail{0x17, 0x00, 0x80, 0x03, 0x01}));   // mSBC or AAC-ELD mono: as asked
+  complete(0x11);
+  assert(send(16000, 16000, 0x02c0) == (Tail{0x17, 0x00, 0x80, 0x03, 0x01}));
+  const uint8_t accepted[6] = {0x0f, 0x04, 0x00, 0x01, 0x3d, 0x04};
+  shim.observeEvent(accepted, sizeof(accepted));   // the completion decides
+  complete(0x11);
+  complete(0x11);                                  // not the answer to a command of ours
+  assert(send(24000, 16000, 0x02c0) == (Tail{0x17, 0x00, 0x80, 0x03, 0x01}));
+  complete(0x11);
+  assert(send(16000, 16000, 0x02c0) == (Tail{0x17, 0x00, 0x80, 0x03, 0xff}));
+  const uint8_t refused[6] = {0x0f, 0x04, 0x12, 0x01, 0x3d, 0x04};
+  shim.observeEvent(refused, sizeof(refused));
+  assert(send(16000, 16000, 0x02c0) == (Tail{0x17, 0x00, 0x80, 0x03, 0x00}));
+  complete(0x0d);
+  assert(send(16000, 16000, 0x02c0) == (Tail{0xff, 0xff, 0x80, 0x03, 0xff}));
+  complete(0x00);
+  assert(shim.voiceRates[0].works && !shim.voiceRates[1].works && shim.voiceRates[1].form == 1u);
+  shim.resetController();                          // bluetoothd starts again: the controller is the same
+  complete(0x11);
+  assert(send(16000, 16000, 0x02c0) == (Tail{0xff, 0xff, 0x80, 0x03, 0xff}));
+
+  const uint8_t buffers[13] = {0x0e, 0x0b, 0x01, 0x05, 0x10, 0x00, 0xfd, 0x03, 0xf0, 0x08, 0x00, 0x04, 0x00};
+  shim.observeEvent(buffers, sizeof(buffers));
+  assert(shim.scoPackets == 4u);
+}
+
+// A 240-byte AAC-ELD frame reaches a controller with smaller synchronous buffers whole and in order.
+static void testVoiceFrameSplit()
+{
+  for (const unsigned mtu : {60u, 64u, 120u, 239u, 240u, 255u}) {
+    ErhaiBtHciShim shim;
+    shim.resetController();
+    shim.scoMtu = uint8_t(mtu);
+    Fifo txIn;
+    std::vector<uint8_t> payload;
+    for (unsigned frame = 0; frame < 2u; ++frame) {
+      std::vector<uint8_t> sco = {0x03, 0x05, 0x01, 240};
+      for (unsigned i = 0; i < 240u; ++i) sco.push_back(uint8_t(i * 7u + frame));
+      payload.insert(payload.end(), sco.begin() + 4, sco.end());
+      txIn.push(sco.data(), sco.size());
+    }
+    const uint8_t reset[] = {0x01, 0x01, 0x10, 0x00};
+    txIn.push(reset, sizeof(reset));
+    std::vector<std::vector<uint8_t>> toCtrl;
+    std::vector<uint8_t> toHost, got;
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    const size_t pieces = (240u + mtu - 1u) / mtu;
+    assert(toCtrl.size() == 2u * pieces + 1u && !shim.txPending() && !shim.hasTxWork());
+    for (size_t i = 0; i < 2u * pieces; ++i) {
+      const std::vector<uint8_t> &p = toCtrl[i];
+      assert(p[0] == 0x03 && p[1] == 0x05 && p[2] == 0x01 && p[3] <= mtu && p[3] != 0 && p.size() == 4u + p[3]);
+      got.insert(got.end(), p.begin() + 4, p.end());
+    }
+    assert(got == payload && toCtrl.back() == std::vector<uint8_t>(reset, reset + sizeof(reset)));
+    assert(shim.scoSplit == (mtu < 240u ? 2u : 0u));
+  }
+
+  // The session ends in the middle of a frame: the rest of it is not sent in the next one.
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  shim.scoMtu = 60;
+  Fifo txIn;
+  std::vector<uint8_t> sco(4 + 240, 0x11);
+  sco[0] = 0x03; sco[1] = 0x05; sco[2] = 0x01; sco[3] = 240;
+  txIn.push(sco.data(), sco.size());
+  assert(shim.pullFrame([&](uint8_t *dst, uint32_t max) { return txIn.take(dst, max); }) == 1);
+  shim.consumeForwarded();
+  assert(shim.hasTxWork());
+  shim.resetSession();
+  assert(!shim.hasTxWork() && !shim.txPending());
 }
 
 static void testLeAclPacketBoundarySanitization()
@@ -1584,6 +1746,9 @@ int main()
   testOversizedUnknownDropAndA2dpReassembly();
   testHfpScoVscRoutingAndFraming();
   testVoiceLinkCommands();
+  testVoiceLinkBandwidths();
+  testVoiceForms();
+  testVoiceFrameSplit();
   testLeAclPacketBoundarySanitization();
   testConnectionSubratingIsNotOffered();
   testLeEventMaskAndLinkReadySynthesis();
@@ -1591,6 +1756,6 @@ int main()
   testDirectScanCompletion();
   testSrsAtomicScanTranslation();
   testExtAdvSetRandDeferredReplay();
-  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
+  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, voice frame split and A2DP MTU PASS");
   return 0;
 }

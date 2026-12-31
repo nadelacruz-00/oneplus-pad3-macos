@@ -319,7 +319,7 @@ def bluetooth_driver():
     board_header = work / 'ErhaiWifiBoard.h'
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', BOARD['TOML'], board_header)
     includes = [work, bt, DRIVERS / 'soc/power/Sm8750Power', INCLUDE]
-    sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
+    sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'AapMicService.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
                DRIVERS / 'common/fat/FatVolume.c']
     compile_driver('Sm8750Bluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
                    descriptor=bt / 'Sm8750Bluetooth.json')
