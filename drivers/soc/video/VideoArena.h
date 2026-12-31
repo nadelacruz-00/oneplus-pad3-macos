@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Copyright (c) 2026 Leo Zhang. The same V3 bank, with independent backed session pages and invalid guards.
+// Copyright (c) 2026 Leo Zhang. The core's bank, with independent backed session pages and invalid guards.
 #pragma once
 #include "VideoOps.h"
 #include "VideoBuffers.h"

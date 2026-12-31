@@ -158,7 +158,7 @@ void testScanParseAndChoice()
 
   const HeRadio radio = makeHeRadio(true);
   const RegDomain reg160 = makeReg5g(true);
-  const PhyChoice c160 = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, true, &reg160, true);
+  const PhyChoice c160 = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, true, &reg160);
   assert(c160.kind == kPhyHe);
   assert(c160.bw160 && c160.bw80);
   assert(c160.phyMode == kWmiModeHe160);
@@ -169,22 +169,31 @@ void testScanParseAndChoice()
   assert(c160.maxMpdu == ((1u << 23) - 1u));
   assert(c160.heMuMode == ((1u << 4) | (1u << 5) | (1u << 0) | (1u << 2) | (1u << 6)));
 
-  // Radar forbidden blocks UNII-2 upper half -> drops cleanly to HE80 on 5210 MHz.
-  const PhyChoice c80NoRadar = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, true, &reg160, false);
-  assert(c80NoRadar.kind == kPhyHe && !c80NoRadar.bw160 && c80NoRadar.bw80);
-  assert(c80NoRadar.phyMode == kWmiModeHe80 && c80NoRadar.centerFreq == 5210 && c80NoRadar.centerFreq2 == 0);
-  assert(c80NoRadar.peerHeMcsCount == 1);
-  assert(!(c80NoRadar.ownHe.phy[0] & kHePhyCap0Bw160));
-
   // Regulatory disabling 11ax falls back to VHT80.
   RegDomain no11ax = reg160;
   no11ax.phyBitmap = kRegPhyBitmapNo11ax;
-  const PhyChoice cVht = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, true, &no11ax, true);
+  const PhyChoice cVht = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, true, &no11ax);
   assert(cVht.kind == kPhyVht && cVht.phyMode == kWmiModeVht80);
 
   // Without SERVICE_READY 11ax bit -> falls back to VHT80.
-  const PhyChoice cNoSvc = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, false, &reg160, true);
+  const PhyChoice cNoSvc = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, false, &reg160);
   assert(cNoSvc.kind == kPhyVht);
+
+  // The VHT operation only inside the HE operation element: the same widths, and no VHT peer.
+  ScanEntry embOnly = ap160;
+  embOnly.vhtOpSeen = false;
+  embOnly.vhtCapSeen = false;
+  assert((embOnly.heOp.params & (1u << 14)) != 0);
+  const PhyChoice emb160 = phyChoose(embOnly, kPhyHe, 2, true, 5180, &radio, true, &reg160);
+  assert(emb160.kind == kPhyHe && emb160.phyMode == kWmiModeHe160 && emb160.bw80 && emb160.bw160);
+  assert(emb160.centerFreq == 5210 && emb160.centerFreq2 == 5250 && emb160.why && !emb160.why[0]);
+  assert(phyMetrics(emb160, embOnly).bandwidthMhz == 160);
+  ScanEntry embWithCap = ap160;
+  embWithCap.vhtOpSeen = false;
+  const PhyChoice embCap160 = phyChoose(embWithCap, kPhyHe, 2, true, 5180, &radio, true, &reg160);
+  assert(embCap160.kind == kPhyHe && embCap160.phyMode == kWmiModeHe160 && embCap160.bw80 && embCap160.bw160);
+  assert(embCap160.why && !embCap160.why[0] && !(embCap160.peerFlags & kWmiPeerFlagVht) && embCap160.vhtCaps == 0);
+  assert(emb160.maxMpdu == (1u << 19) - 1u && embCap160.maxMpdu == (1u << 23) - 1u);  // the VHT capability alone decides
 }
 
 void testAssocIeAndWmiBuilders()
@@ -195,7 +204,7 @@ void testAssocIeAndWmiBuilders()
   assert(wmiParseBeacon(ap160, frame160.data(), uint32_t(frame160.size()), isProbe));
   const HeRadio radio = makeHeRadio(true);
   const RegDomain reg160 = makeReg5g(true);
-  const PhyChoice c = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, true, &reg160, true);
+  const PhyChoice c = phyChoose(ap160, kPhyHe, 2, true, 5180, &radio, true, &reg160);
 
   uint8_t own[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
   uint8_t ssid[7] = {'t', 'e', 's', 't', '-', 'h', 'e'};
@@ -313,7 +322,6 @@ void testStaHeJoinSequence()
   StaOptions opt;
   opt.phy = kPhyHe;
   opt.chains = 2;
-  opt.flags = kStaFlagRadarOk;  // skip params/peerMap/peerData for isolated command-sequence test
   StaEnv env;
   env.ownMac = ownMac;
   env.scan = &scan;
@@ -449,7 +457,7 @@ void testScanAddMergesHe()
 
   const HeRadio radio = makeHeRadio(true);
   const RegDomain reg160 = makeReg5g(true);
-  assert(phyChoose(*entry, kPhyHe, 2, true, 5180, &radio, true, &reg160, true).kind == kPhyVht);
+  assert(phyChoose(*entry, kPhyHe, 2, true, 5180, &radio, true, &reg160).kind == kPhyVht);
 
   // Subsequent probe response for the same BSSID brings HE Capabilities and HE Operation (160 MHz, BSS color 0x2a).
   auto heProbe = buildHeBeacon(true, true, true, true, 0x2a);
@@ -458,7 +466,7 @@ void testScanAddMergesHe()
   assert(entry && scan.count == 1 && entry->he.seen && entry->heOp.seen);
   assert((entry->he.phy[0] & kHePhyCap0Bw160) != 0);
   assert((entry->heOp.params >> 24) == 0x2au && entry->heOp.vht[2] == 50);
-  const PhyChoice upgraded = phyChoose(*entry, kPhyHe, 2, true, 5180, &radio, true, &reg160, true);
+  const PhyChoice upgraded = phyChoose(*entry, kPhyHe, 2, true, 5180, &radio, true, &reg160);
   assert(upgraded.kind == kPhyHe && upgraded.phyMode == kWmiModeHe160);
 
   // Later beacon updates HE Operation (new BSS color 0x15, 80 MHz VHT op) without losing HE Capabilities.

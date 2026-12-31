@@ -45,6 +45,9 @@ extern "C" {
  * an installed system. It is never counted or paused, and it is where a paused macOS sends the menu. */
 #define BOOT_INSTALLER_ENTRY         "installer"
 
+/* Kernel argument of the installer environment's charging screen (boot/installer/init). */
+#define BOOT_CHARGING_ARG            "erhai.charging"
+
 /* Launcher (UniXNULaunchDxe) execution plan from prior `launcher_attempts`. */
 enum boot_launcher_timeout {
     BOOT_LAUNCHER_COLD_RESET = 0, /* first failure waits 30 s then cold-resets */
@@ -153,6 +156,7 @@ struct boot_menu_decision {
     unsigned    default_index;
     int         menu_countdown_sec; /* <0 waits in the menu, 0 boots at once, >0 counts down */
     const char *notice;             /* NULL if none */
+    int         charging;           /* default_index starts for its charging screen */
 };
 
 static inline int bh_str_eq(const char *a, const char *b)
@@ -260,6 +264,18 @@ static inline int boot_handoff_wants_fastboot(const struct stage0_record *handof
     return handoff->target == STAGE0_ID_FASTBOOT;
 }
 
+/*
+ * Whether the charger alone started the tablet. With Android, Stage 0 has handed such a start to its charging
+ * screen. The installer environment has the other one: charging needs the firmware an operating system loads, and
+ * the firmware here has none of it running.
+ */
+static inline int boot_handoff_charging(const struct stage0_record *handoff)
+{
+    return handoff && handoff->boot_mode == STAGE0_MODE_CHARGER && handoff->target == STAGE0_ID_NONE &&
+           (handoff->keys & STAGE0_KEY_VOL_MASK) == 0U &&
+           (handoff->flags & (STAGE0_HF_HAVE_ANDROID | STAGE0_HF_FORCE_MENU | STAGE0_HF_REQ_CLEAR_ERR)) == 0U;
+}
+
 static inline void boot_apply_request(
     struct boot_menu_decision *d,
     const char *const *entry_ids,
@@ -318,7 +334,17 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
     d.default_index      = (entry_count > 0U && current_default < entry_count) ? current_default : 0U;
     d.menu_countdown_sec = current_countdown_sec;
     d.notice             = (const char *)0;
+    d.charging           = 0;
 
+    if (boot_handoff_charging(handoff)) {
+        unsigned installer = boot_entry_index(entry_ids, entry_count, BOOT_INSTALLER_ENTRY);
+        if (installer < entry_count) {
+            d.default_index      = installer;
+            d.menu_countdown_sec = 0;
+            d.charging           = 1;
+            return d;
+        }
+    }
     if (handoff) {
         boot_apply_request(&d, entry_ids, entry_count, handoff);
     }

@@ -9,10 +9,10 @@
 
 _Static_assert(sizeof(GopShotHeader) == 24, "version 2 header size");
 
-static void check_pixel(uint32_t word, int packed10, const uint8_t expected[4])
+static void check_pixel(uint32_t word, GopShotLayout layout, const uint8_t expected[4])
 {
     uint8_t pixel[4] = {word, word >> 8, word >> 16, word >> 24};
-    gop_shot_rgbx(pixel, packed10);
+    gop_shot_rgbx(pixel, layout);
     assert(memcmp(pixel, expected, sizeof pixel) == 0);
 }
 
@@ -42,7 +42,7 @@ static void check_scaled_reply(uint32_t width, uint32_t height, uint32_t flags)
     assert(gop_shot_frame_bytes(width, height, &total) == 0);
     GopShotHeader *reply = calloc(1, total);
     assert(reply);
-    *reply = (GopShotHeader){GOP_SHOT_VERSION, width, height, GOP_SHOT_BGA, GOP_SHOT_FLIP, flags};
+    *reply = (GopShotHeader){GOP_SHOT_VERSION, width, height, GOP_SHOT_BGRA8, GOP_SHOT_FLIP, flags};
     const uint8_t sample[] = {0x11, 0x22, 0x33, 0x44};
     const uint8_t expected[] = {0x33, 0x22, 0x11, 255};
     uint8_t *first = (uint8_t *)(reply + 1);
@@ -72,11 +72,13 @@ static void check_replies(void)
     assert(reply);
     check_reply(reply, GOP_SHOT_BOOT, GOP_SHOT_BGRA8, 0, GOP_SHOT_LAYOUT_AUTO, GOP_SHOT_LAYOUT_BGRA8);
     check_reply(reply, GOP_SHOT_FLIP, GOP_SHOT_BGRA8, 0, GOP_SHOT_LAYOUT_AUTO, GOP_SHOT_LAYOUT_BGRA8);
-    check_reply(reply, GOP_SHOT_FLIP, GOP_SHOT_BGA, 0, GOP_SHOT_LAYOUT_AUTO, GOP_SHOT_LAYOUT_BGRA8);
     check_reply(reply, GOP_SHOT_FLIP, GOP_SHOT_ARGB2101010, 0, GOP_SHOT_LAYOUT_AUTO, GOP_SHOT_LAYOUT_PACKED10);
-    check_reply(reply, GOP_SHOT_FLIP, GOP_SHOT_BGA, GOP_SHOT_FLAG_FLIPPED, GOP_SHOT_LAYOUT_AUTO, GOP_SHOT_LAYOUT_BGRA8);
+    reply->format = GOP_SHOT_BGR10_XR;
+    GopShotLayout extended;
+    assert(gop_shot_decode_reply(reply, GOP_SHOT_BYTES, GOP_SHOT_LAYOUT_AUTO, &extended) == 0 && extended == GOP_SHOT_LAYOUT_PACKED10_XR);
+    check_reply(reply, GOP_SHOT_FLIP, GOP_SHOT_BGRA8, GOP_SHOT_FLAG_FLIPPED, GOP_SHOT_LAYOUT_AUTO, GOP_SHOT_LAYOUT_BGRA8);
     check_reply(reply, GOP_SHOT_BOOT, GOP_SHOT_BGRA8, GOP_SHOT_FLAG_FLIPPED, GOP_SHOT_LAYOUT_AUTO, GOP_SHOT_LAYOUT_BGRA8);
-    check_reply(reply, GOP_SHOT_FLIP, GOP_SHOT_BGA, GOP_SHOT_FLAG_FLIPPED, GOP_SHOT_LAYOUT_PACKED10, GOP_SHOT_LAYOUT_PACKED10);
+    check_reply(reply, GOP_SHOT_FLIP, GOP_SHOT_BGRA8, GOP_SHOT_FLAG_FLIPPED, GOP_SHOT_LAYOUT_PACKED10, GOP_SHOT_LAYOUT_PACKED10);
     check_reply(reply, GOP_SHOT_FLIP, GOP_SHOT_ARGB2101010, 0, GOP_SHOT_LAYOUT_BGRA8, GOP_SHOT_LAYOUT_BGRA8);
 
     GopShotLayout layout;
@@ -104,7 +106,7 @@ static void check_replies(void)
     assert(gop_shot_decode_reply(reply, GOP_SHOT_BYTES, GOP_SHOT_LAYOUT_AUTO, &layout) == EPROTO);
     reply->height = GOP_SHOT_HEIGHT;
     reply->source = GOP_SHOT_BOOT;
-    reply->format = GOP_SHOT_BGA;
+    reply->format = GOP_SHOT_ARGB2101010;
     assert(gop_shot_decode_reply(reply, GOP_SHOT_BYTES, GOP_SHOT_LAYOUT_BGRA8, &layout) == EPROTO);
     reply->source = GOP_SHOT_FLIP;
     reply->format = 0;
@@ -167,15 +169,17 @@ static void check_scaled_chunks(uint32_t width, uint32_t height, uint64_t stride
 
 int main(void)
 {
-    check_pixel(0xc0000000, 1, (uint8_t[]){0, 0, 0, 255});
-    check_pixel(0x3fffffff, 1, (uint8_t[]){255, 255, 255, 255});
-    check_pixel(1023u << 20, 1, (uint8_t[]){255, 0, 0, 255});
-    check_pixel(1023u << 10, 1, (uint8_t[]){0, 255, 0, 255});
-    check_pixel(1023u, 1, (uint8_t[]){0, 0, 255, 255});
-    check_pixel((511u << 20) | (512u << 10) | 256u, 1, (uint8_t[]){127, 128, 64, 255});
-    check_pixel(0x00123456, 0, (uint8_t[]){0x12, 0x34, 0x56, 0xff});
-    assert(gop_shot_srgb8(2) == 0 && gop_shot_srgb8(3) == 1);
-    assert(gop_shot_srgb8(1020) == 254 && gop_shot_srgb8(1021) == 255);
+    check_pixel(0xc0000000, GOP_SHOT_LAYOUT_PACKED10, (uint8_t[]){0, 0, 0, 255});
+    check_pixel(0x3fffffff, GOP_SHOT_LAYOUT_PACKED10, (uint8_t[]){255, 255, 255, 255});
+    check_pixel(1023u << 20, GOP_SHOT_LAYOUT_PACKED10, (uint8_t[]){255, 0, 0, 255});
+    check_pixel(1023u << 10, GOP_SHOT_LAYOUT_PACKED10, (uint8_t[]){0, 255, 0, 255});
+    check_pixel(1023u, GOP_SHOT_LAYOUT_PACKED10, (uint8_t[]){0, 0, 255, 255});
+    check_pixel((511u << 20) | (512u << 10) | 256u, GOP_SHOT_LAYOUT_PACKED10, (uint8_t[]){127, 128, 64, 255});
+    check_pixel((383u << 20) | (384u << 10) | 894u, GOP_SHOT_LAYOUT_PACKED10_XR, (uint8_t[]){0, 0, 255, 255});
+    check_pixel((1023u << 20) | (639u << 10) | 386u, GOP_SHOT_LAYOUT_PACKED10_XR, (uint8_t[]){255, 128, 1, 255});
+    check_pixel(0x00123456, GOP_SHOT_LAYOUT_BGRA8, (uint8_t[]){0x12, 0x34, 0x56, 0xff});
+    assert(gop_shot_srgb8(2, 0, 1023) == 0 && gop_shot_srgb8(3, 0, 1023) == 1);
+    assert(gop_shot_srgb8(1020, 0, 1023) == 254 && gop_shot_srgb8(1021, 0, 1023) == 255);
     check_replies();
 
     check_chunks(GOP_SHOT_ROW_BYTES);

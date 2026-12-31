@@ -146,8 +146,6 @@ constexpr unsigned kPmuPowerUpMs = 50;
 // FW: the stock bluetooth_a FAT image, directory image/, names unchanged: gngbtfw20.mbn (232436 bytes, the ROM 0x20 rampatch, an
 // ELF), gngbtnv20.bin (13399 bytes) and 25 board-specific gngbtnv20.bXX (13399 bytes; b2e and b3e 13291). btqca's names:
 // qca/gngbtfw%02x.mbn by ROM version, qca/gngbtnv%02x.b%02x by board id (else .bin).
-constexpr const char *const kFirmwarePartitions[] = {"bluetooth_a", "bluetooth_b"};
-constexpr const char *const kFirmwareDirs[] = {"image"};
 constexpr uint32_t kStockRampatchBytes = 232436, kStockNvmBytes = 13399;
 constexpr uint8_t kStockRom = 0x20;
 // The largest file level 4 holds in memory at once (the rampatch is read whole once, then sent from memory).
@@ -160,10 +158,5 @@ constexpr uint32_t kFirmwareMaxBytes = 512 * 1024, kNvmMaxBytes = 16 * 1024;
 // Without it the controller keeps its NVM's default address (reported as such).
 constexpr const char *kAddressNode = "/arm-io/sm8750-bt";
 constexpr const char *kAddressProperty = "bt-address";
-
-// ---- RPMh for the rails (Sm8750WcnRails.h): the AOP command database and apps DRV-2, as Sm8750Wifi's WifiHw.h has them ----
-constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
-constexpr uint32_t kRscTcsBlock = 0xd00;
 
 }  // namespace sm8750bt

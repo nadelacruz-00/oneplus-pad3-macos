@@ -42,8 +42,8 @@ constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
 constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
 constexpr uint32_t kInputBoostDurationMs = 200;
 
-// Storage commands in flight ask for the same floor: a thread that waits for the disk loads its core too little for the clock to
-// follow, and each wait then costs more CPU time (Linux: schedutil's iowait boost).
+// Storage commands in flight ask for the same floor, on Prime only once it submits one: a thread that waits for the disk loads its
+// core too little for the clock to follow, and each wait then costs more CPU time (Linux: schedutil's iowait boost).
 constexpr uint32_t boostTargetKhz(unsigned domain)
 {
   return domain ? kInputBoostFloorPrimeKhz : kInputBoostFloorPerfKhz;
@@ -156,7 +156,8 @@ class Tracker {
   uint64_t halfLife = 0;   // timestamp units
   uint64_t base = 0;       // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
-  bool storageBusy = false;
+  bool storageBusy = false;    // storage commands in flight: domain 0 holds the boot CPU, which takes their interrupt
+  bool storagePrime = false;   // domain 1 submitted some of them
   CoreLoad cores[kCores]{};
 
   void boostInput(uint64_t now, uint64_t durationAbs)
@@ -171,7 +172,8 @@ class Tracker {
 
   uint32_t boostFloorKhz(unsigned domain, uint64_t now) const
   {
-    if (__atomic_load_n(&storageBusy, __ATOMIC_ACQUIRE)) return boostTargetKhz(domain);
+    if (__atomic_load_n(&storageBusy, __ATOMIC_ACQUIRE) && (!domain || __atomic_load_n(&storagePrime, __ATOMIC_ACQUIRE)))
+      return boostTargetKhz(domain);
     const uint64_t until = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_ACQUIRE);
     return (until && now < until) ? boostTargetKhz(domain) : 0u;
   }

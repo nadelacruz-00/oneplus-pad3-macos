@@ -11,8 +11,9 @@
 // Every task may open the service: macOS's AppleSEPKeyStore refuses no task at open and checks entitlements
 // per selector. What needs no entitlement there needs none here: the lock-state queries (selectors 7, 17, 35,
 // allowed for every client in AppleSEPKeyStore's handle check).
-// The device keybag locks with the screen (DeviceLock): loginwindow skips the password on wake when a
-// password-less unlock succeeds. The configuration (30, 31) holds only the screen-lock grace period.
+// The device keybag locks with the screen (DeviceLock): loginwindow skips the password on wake when an
+// empty one unlocks it, within the grace period or because the account has none. The configuration (30, 31)
+// holds only the screen-lock grace period.
 // Software FileVault / SecureToken operations (selectors 74..78, 84, 85) wrap per-user verifiers and volume
 // access tokens using PBKDF2-HMAC-SHA512 and HMAC-SHA256 keyed from /chosen/unique-chip-id, gated on
 // com.apple.keystore.filevault; verified aks_fv_verify_user_opts calls carrying a 16-byte ACM handle
@@ -1091,6 +1092,7 @@ class DeviceLock {
     thread_call_t fExpiry = nullptr;
     bool fLocked = true, fBeenUnlocked = false;
     uint64_t fDeadline = 0;  // continuous time at which a requested lock takes effect; 0 when none is pending
+    uint8_t fPasswordSalt[kSaltBytes] = {};  // of the shadow hash that a nonempty password last matched
 
     // With fLock held: a lock whose grace period has run out takes effect; true when that happens now.
     bool settle(uint64_t now)
@@ -1176,15 +1178,33 @@ public:
             announce(kLockStateChangedMessage);
     }
 
-    // withPassword: already checked. Without, it succeeds only while unlocked.
-    IOReturn unlock(bool withPassword)
+    // The password checked against the shadow hash. loginwindow tries an empty one on every wake before it shows the
+    // lock screen; a new password gets a new salt, so while the salt stands an account keeps its password and that
+    // wake is spared the PBKDF2.
+    bool opens(const uint8_t *password, size_t len, const ShadowHash &hash)
+    {
+        IOLockLock(fLock);
+        const bool nonempty = memcmp(fPasswordSalt, hash.salt, kSaltBytes) == 0;
+        IOLockUnlock(fLock);
+        if ((!len && nonempty) || !passwordMatches(password, len, hash))
+            return false;
+        if (len) {
+            IOLockLock(fLock);
+            memcpy(fPasswordSalt, hash.salt, kSaltBytes);
+            IOLockUnlock(fLock);
+        }
+        return true;
+    }
+
+    // checked: the password opens the shadow hash. Without that, it succeeds only while unlocked.
+    IOReturn unlock(bool checked)
     {
         IOReturn rc = kIOReturnSuccess;
         bool first = false;
         IOLockLock(fLock);
         const bool expired = settle(mach_continuous_time());
         const uint8_t before = visible();
-        if (withPassword) {
+        if (checked) {
             first = !fBeenUnlocked;
             fLocked = false;
             fBeenUnlocked = true;
@@ -2604,22 +2624,19 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (len && copyin(static_cast<user_addr_t>(args->scalarInput[1]), secret, static_cast<size_t>(len)) != 0)
             return kIOReturnBadArgument;
         uint32_t uid = 0;
-        bool matched = false;
-        if (len) {
-            ShadowHash hash;
-            const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
-            matched = found && passwordMatches(secret, static_cast<size_t>(len), hash);
-            wipe(&hash, sizeof(hash));
-            wipe(secret, static_cast<size_t>(len));
-            if (!matched) {
-                IOLog("AppleKeyStore: device keybag unlock for uid %u refused: %s\n", uid,
-                      found ? "the password does not match" : "no usable password record");
-                return kIOReturnNotPermitted;
-            }
-            // applekeystored loads the account's keybag locked, and at login this request alone carries the password.
-            if (fStore)
-                fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(uid)), true);
+        ShadowHash hash;
+        const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
+        const bool matched = found && fDevice->opens(secret, static_cast<size_t>(len), hash);
+        wipe(&hash, sizeof(hash));
+        wipe(secret, static_cast<size_t>(len));
+        if (len && !matched) {
+            IOLog("AppleKeyStore: device keybag unlock for uid %u refused: %s\n", uid,
+                  found ? "the password does not match" : "no usable password record");
+            return kIOReturnNotPermitted;
         }
+        // applekeystored loads the account's keybag locked, and at login this request alone carries the password.
+        if (matched && fStore)
+            fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(uid)), true);
         return fDevice->unlock(matched);
     }
 
@@ -2637,7 +2654,12 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         const uint64_t oldLen = args->scalarInput[4], newLen = args->scalarInput[6];
         if (!oldLen || !newLen || oldLen > kMaxSecretBytes || newLen > kMaxSecretBytes)
             return kIOReturnBadArgument;
-        uint8_t oldSecret[kMaxSecretBytes], newSecret[kMaxSecretBytes];
+        // Not on the stack: readShadowHash goes down into the file system.
+        const size_t secretBytes = static_cast<size_t>(oldLen + newLen);
+        uint8_t *oldSecret = static_cast<uint8_t *>(IOMallocData(secretBytes));
+        if (!oldSecret)
+            return kIOReturnNoMemory;
+        uint8_t *newSecret = oldSecret + oldLen;
         IOReturn rc = kIOReturnBadArgument;
         if (copyin(static_cast<user_addr_t>(args->scalarInput[3]), oldSecret, static_cast<size_t>(oldLen)) == 0 &&
             copyin(static_cast<user_addr_t>(args->scalarInput[5]), newSecret, static_cast<size_t>(newLen)) == 0) {
@@ -2653,8 +2675,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                 IOLog("AppleKeyStore: device keybag password change for uid %u refused: %s\n", uid,
                       found ? "neither password matches" : "no usable password record");
         }
-        wipe(oldSecret, sizeof(oldSecret));
-        wipe(newSecret, sizeof(newSecret));
+        wipe(oldSecret, secretBytes);
+        IOFreeData(oldSecret, secretBytes);
         if (rc == kIOReturnSuccess)
             args->scalarOutput[0] = 0;
         return rc;

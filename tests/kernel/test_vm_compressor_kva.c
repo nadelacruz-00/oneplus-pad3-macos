@@ -92,46 +92,23 @@ static void
 test_4k_arm64_matrix(void)
 {
 	/*
-	 * 48 GiB 4 KiB arm64 VA window with XNU_VM_GUEST (12 GiB zone map,
-	 * ~14.5 GiB total non-compressor claims including kmem_io) across
-	 * 4/8/12/16/24/28 GiB RAM, with/without outside DRAM, excluded holes,
-	 * and 0..1 GiB physmap KASLR slide.
+	 * The 48 GiB heap of a 4 KiB arm64 kernel, the same for every size of memory (test_arm_vm_layout.c), with the
+	 * 12 GiB zone map of XNU_VM_GUEST (~14.5 GiB total non-compressor claims including kmem_io) and the 24 GiB
+	 * ZONE_MAP_VA_SIZE without it.
 	 */
-	const uint64_t window_48g = GiB(48);
-	const uint64_t kext_map = GiB(2);
+	const uint64_t heap_48g = GiB(48);
 	const uint64_t other_guest = GiB(14) + MiB(512);
-	const uint64_t other_non_guest = GiB(26) + MiB(512); /* 24 GiB ZONE_MAP_VA_SIZE */
+	const uint64_t other_non_guest = GiB(26) + MiB(512);
 
-	/* 12 GiB OPD2413 (~10 GiB aperture + 0..1 GiB slide + excluded holes). */
-	verify_kmem_scenario(window_48g - GiB(10) - kext_map, other_guest,
-	    GiB(12), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-	verify_kmem_scenario(window_48g - GiB(12) - kext_map - GiB(1), other_guest,
-	    GiB(12), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-
-	/* 16 GiB OPD2413 (outside DRAM + excluded holes) and 16 GiB VM (full aperture). */
-	verify_kmem_scenario(window_48g - GiB(14) - kext_map, other_guest,
-	    GiB(16), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-	verify_kmem_scenario(window_48g - GiB(16) - kext_map - GiB(1), other_guest,
-	    GiB(16), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-
-	/* 4 GiB, 8 GiB, 24 GiB, 28 GiB VMs (no outside DRAM): zero underflow. */
-	verify_kmem_scenario(window_48g - GiB(4) - kext_map, other_guest,
-	    GiB(4), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-	verify_kmem_scenario(window_48g - GiB(8) - kext_map, other_guest,
-	    GiB(8), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-	verify_kmem_scenario(window_48g - GiB(24) - kext_map, other_guest,
-	    GiB(24), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-	verify_kmem_scenario(window_48g - GiB(28) - kext_map, other_guest,
-	    GiB(28), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-
-	/* !XNU_VM_GUEST (24 GiB zone map) on 8 GiB and 16 GiB RAM. */
-	verify_kmem_scenario(window_48g - GiB(8) - kext_map, other_non_guest,
-	    GiB(8), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
-	verify_kmem_scenario(window_48g - GiB(16) - kext_map, other_non_guest,
-	    GiB(16), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
+	for (uint64_t memory = 4; memory <= 28; memory += 4) {
+		verify_kmem_scenario(heap_48g, other_guest, GiB(memory),
+		    kSegAlloc4K, kSegBuf, kPage4K, 1, true);
+		verify_kmem_scenario(heap_48g, other_non_guest, GiB(memory),
+		    kSegAlloc4K, kSegBuf, kPage4K, 1, true);
+	}
 
 	/* KTRR/CTRR 80 GiB heap scales automatically without a hardcoded ceiling. */
-	uint64_t ktrr_free = GiB(80) - GiB(16) - kext_map;
+	uint64_t ktrr_free = GiB(80) - GiB(18);
 	uint64_t ktrr_avail = ktrr_free - other_guest;
 	verify_kmem_scenario(ktrr_free, other_guest,
 	    GiB(16), kSegAlloc4K, kSegBuf, kPage4K, 3, true);
@@ -143,7 +120,7 @@ test_4k_arm64_matrix(void)
 
 	/* RECORD_THE_COMPRESSED_DATA extra fixed overhead is respected exactly. */
 	uint64_t record_overhead = kSegBuf + kSegAlloc4K + 2ULL * kPage4K;
-	verify_kmem_scenario(window_48g - GiB(16) - kext_map, other_guest,
+	verify_kmem_scenario(heap_48g, other_guest,
 	    GiB(16), kSegAlloc4K, record_overhead, kPage4K, 1, true);
 }
 

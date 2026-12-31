@@ -20,6 +20,7 @@ struct Fake {
 int main() {
     static_assert(kDefaultLevel==0 && kOnMa==1000 && kHardMaxMa==1000);
     static_assert(kSm8750ChannelMask==0x0f && kPair0Mask==0x09 && kPair1Mask==0x06);
+    static_assert(itargetForMa(400)==19 && clampForMa(1000)==49);
     Fake f; Controller c(f.bus());
     for (unsigned ma=20;ma<=1000;ma+=20) {
         auto r=c.on(itargetForMa(ma),clampForMa(1000));

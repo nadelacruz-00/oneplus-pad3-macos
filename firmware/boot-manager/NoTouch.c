@@ -2,9 +2,8 @@
 // Staged as ErhaiTouch.c for a board whose board.toml has no [touch]: the menu takes the keys alone.
 #include "Internal.h"
 
-EFI_ABSOLUTE_POINTER_PROTOCOL *ErhaiEnsureTouchReady(UINTN *LoadMs)
+EFI_ABSOLUTE_POINTER_PROTOCOL *ErhaiTouchStart(VOID)
 {
-    *LoadMs = 0;
     return NULL;
 }
 

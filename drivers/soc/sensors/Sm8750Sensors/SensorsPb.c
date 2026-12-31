@@ -217,25 +217,3 @@ int spb_fixed32_values(SpbIn *in, uint32_t wire, uint32_t *out, unsigned max, un
     }
     return 0;
 }
-
-int spb_varint_values(SpbIn *in, uint32_t wire, int64_t *out, unsigned max, unsigned *count, unsigned *more)
-{
-    uint64_t value = 0;
-    if (wire == SPB_VARINT) {
-        if (read_varint(in, &value)) return -1;
-        if (*count < max) out[(*count)++] = (int64_t)value;
-        else if (more) (*more)++;
-        return 0;
-    }
-    const uint8_t *data = 0;
-    uint32_t n = 0;
-    if (wire != SPB_LEN || spb_bytes_value(in, wire, &data, &n)) return fail(in);
-    SpbIn packed;
-    spb_in(&packed, data, n);
-    while (packed.p < packed.end) {
-        if (read_varint(&packed, &value)) return fail(in);
-        if (*count < max) out[(*count)++] = (int64_t)value;
-        else if (more) (*more)++;
-    }
-    return 0;
-}

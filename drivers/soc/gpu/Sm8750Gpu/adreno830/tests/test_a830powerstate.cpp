@@ -238,7 +238,7 @@ static void testFailures()
         CHECK(r!=kIOReturnSuccess);
         CHECK(gPower.phase()==A830PowerRecovering && gSinkCalls==1 && gSinkCause==A830FaultSlumber);
         CHECK(uint16_t(gSinkDetail>>32)==c.step && gPower.stats().lastStep==c.step && gPower.stats().failures==1);
-        CHECK(gPower.acquire()==A830ReturnNotResponding && !gPower.accessBegin(false));
+        CHECK(gPower.acquire()==kIOReturnNotResponding && !gPower.accessBegin(false));
     }
     /* The CX-busy bit of Linux (23) is not the KGSL one (30): only bit 30 holds the sequence. */
     boot(full());
@@ -257,7 +257,7 @@ static void testFailures()
         CHECK(gPower.phase()==A830PowerSlumber);
         gOps.fail[wakeOps[i]]=kIOReturnTimeout;
         gOps.failStep=0x41;
-        CHECK(gPower.acquire()==A830ReturnNotResponding);
+        CHECK(gPower.acquire()==kIOReturnNotResponding);
         CHECK(gPower.phase()==A830PowerRecovering && gSinkCause==A830FaultWake && uint16_t(gSinkDetail>>32)==wakeSteps[i]);
         CHECK(A830PowerStepStage(wakeSteps[i])==(i==0?A830SPower:i==1?A830SSmmu:i==2?A830SGmu:i==3?A830SCp:A830SZap));
         if(i>=2)CHECK(gPower.stats().lastSubStep==0x41);
@@ -483,7 +483,7 @@ static void testRecoveryInterface()
     CHECK(gPower.beginRecovery()==kIOReturnSuccess && gPower.phase()==A830PowerRecovering);
     CHECK(!gPower.accessBegin(true) && gPower.holders()==0);
     gPower.unlock();
-    CHECK(gPower.acquire()==A830ReturnNotResponding && gPower.holders()==0);
+    CHECK(gPower.acquire()==kIOReturnNotResponding && gPower.holders()==0);
     gPower.lock();
     gPower.endRecovery(true,5,4);
     gPower.unlock();
@@ -491,7 +491,7 @@ static void testRecoveryInterface()
     CHECK(gPower.acquire()==kIOReturnSuccess);
     gPower.release();
     gPower.markLost();
-    CHECK(gPower.acquire()==A830ReturnNotResponding && gPower.phase()==A830PowerLost);
+    CHECK(gPower.acquire()==kIOReturnNotResponding && gPower.phase()==A830PowerLost);
     /* Target and level 0. */
     boot(full());
     gPower.setTarget(0,9);
@@ -501,17 +501,6 @@ static void testRecoveryInterface()
 }
 
 /* ---- the system suspend (A830Suspend.h) ---- */
-static void testSuspendTargets()
-{
-    CHECK(A830SuspendRailVlvl(0,A830ScanoutRunning,0x140)==0x140 && A830SuspendRailVlvl(0,A830ScanoutUnknown,0x40)==0x40);
-    CHECK(A830SuspendRailVlvl(0,A830ScanoutStopped,0x140)==0 && A830SuspendRailVlvl(0x180,A830ScanoutRunning,0x140)==0x180);
-    static const uint16_t cx[16]={0,0x10,0x30,0x38,0x40,0x60,0x80,0xc0,0xd0,0x100,0x120,0x140,0x150,0x180,0x1a0,0x1c0};
-    CHECK(A830SuspendRailHlvl(cx,16,15,0)==0 && A830SuspendRailHlvl(cx,16,15,0x140)==11);
-    CHECK(A830SuspendRailHlvl(cx,16,15,0x141)==12);   /* the first level reaching it */
-    CHECK(A830SuspendRailHlvl(cx,16,4,0x140)==4);     /* never above what is held */
-    CHECK(A830SuspendRailHlvl(cx,16,15,0x1d0)==15 && A830SuspendRailHlvl(nullptr,0,9,0x140)==9);
-}
-
 static void testSuspendMachine()
 {
     A830SuspendMachine m;
@@ -525,13 +514,13 @@ static void testSuspendMachine()
     CHECK(m.votesUpWanted() && !m.wakeWanted() && m.voteFailures==1);
     m.votesUpDone(true);
     CHECK(m.wakeWanted());
-    m.wakeDone(true,150000,100);
+    m.wakeDone(true,150000);
     CHECK(m.sleepWanted() && m.wakes==1 && m.overBound==1);
     /* The votes could not go down: the GPU still is, and only it comes back. */
     m.sleepDone(A830SuspendOk);
     m.votesDownDone(false);
     CHECK(m.wakeWanted() && !m.votesUpWanted());
-    m.wakeDone(false,0,100);
+    m.wakeDone(false,0);
     CHECK(m.sleepWanted() && m.wakeFailures==1 && m.wakes==1);
     m.sleepDone(A830SuspendLost);
     CHECK(m.refusals==1 && !m.votesDownWanted());
@@ -571,8 +560,8 @@ static void testSuspend()
     gPower.noteTouch();
     runFor(3000);
     const uint64_t before=gEnv.now;
-    CHECK(gPower.acquire()==A830ReturnNotResponding && gPower.holders()==0 && gEnv.now-before>=5000ull*1000000);
-    CHECK(gPower.wake(A830WakeTouch)==A830ReturnNotResponding && !gPower.accessBegin(false));
+    CHECK(gPower.acquire()==kIOReturnNotResponding && gPower.holders()==0 && gEnv.now-before>=5000ull*1000000);
+    CHECK(gPower.wake(A830WakeTouch)==kIOReturnNotResponding && !gPower.accessBegin(false));
     CHECK(gOps.calls.empty() && gHw.log.size()==logged && !gEnv.locked);
     CHECK(gPower.suspend(&info)==kIOReturnSuccess && info.alreadyAsleep && gOps.calls.empty());
     CHECK(gPower.resume(true,nullptr)==kIOReturnSuccess && gOps.calls==wake && gPower.phase()==A830PowerActive);
@@ -590,7 +579,7 @@ static void testSuspend()
     /* Lost: refused at once. */
     bootSuspend(A830PowerConfig{});
     gPower.markLost();
-    CHECK(gPower.suspend(&info)==A830ReturnNotResponding && gOps.calls.empty() && !gPower.suspended());
+    CHECK(gPower.suspend(&info)==kIOReturnNotResponding && gOps.calls.empty() && !gPower.suspended());
     /* A failed entry: the recovery has the GPU and the gate is open again. */
     bootSuspend(A830PowerConfig{});
     gOps.fail["rsccSleep"]=kIOReturnTimeout;
@@ -607,7 +596,31 @@ static void testSuspend()
     expected.insert(expected.end(),entry.begin(),entry.end());
     CHECK(gOps.calls==expected);
     gOps.fail["gmuStart"]=kIOReturnTimeout;
-    CHECK(gPower.resume(true,nullptr)==A830ReturnNotResponding && gSinkCause==A830FaultWake && !gPower.suspended());
+    CHECK(gPower.resume(true,nullptr)==kIOReturnNotResponding && gSinkCause==A830FaultWake && !gPower.suspended());
+}
+
+/* A reader that comes while drain() waits, and leaves again as the phase is no longer Active, wakes it as accessEnd() does. */
+static void testAccessBeginBackoffWakesDrain()
+{
+    static A830PowerState *target;
+    static unsigned wakes;
+    resetAll();
+    wakes=0;
+    A830PowerEnv env=gPowerEnv;
+    env.waitEvent=[](void *,const void *,bool (*ready)(void *),void *arg,uint64_t) {
+        target->accessEnd(false);
+        CHECK(wakes==1);
+        CHECK(!target->accessBegin(false));
+        CHECK(wakes==2 && ready(arg));
+    };
+    env.wakeEvent=[](void *,const void *) {++wakes;};
+    A830PowerState p;
+    target=&p;
+    CHECK(p.init(full(),gIo,env,gPowerOps)==kIOReturnSuccess);
+    p.setFaultSink(sink,nullptr);
+    p.start(2,2);
+    CHECK(p.accessBegin(false));
+    CHECK(p.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
 }
 
 int main()
@@ -623,9 +636,9 @@ int main()
     testIfpc();
     testRecoveryInterface();
     testScreenRule();
-    testSuspendTargets();
     testSuspendMachine();
     testSuspend();
+    testAccessBeginBackoffWakesDrain();
     std::printf("PASS: A830 power states (%u checks)\n",gChecks);
     return 0;
 }

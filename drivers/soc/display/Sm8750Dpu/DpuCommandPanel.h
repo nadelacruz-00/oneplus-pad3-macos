@@ -137,9 +137,7 @@ class CommandPanel {
 
   const char *send(const Packet &pk, bool lowPower)
   {
-    Options o;
-    o.lowPower = lowPower;
-    const Sent s = sendPacket(io, pk, uint8_t(pk.words[0]), o, true);
+    const Sent s = sendPacket(io, pk, lowPower);
     return s.ok ? nullptr : s.why;
   }
   // One DCS register, in low power (msm dsi_host.c msm_dsi_host_cmd_rx).

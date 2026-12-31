@@ -11,7 +11,6 @@ void par_defaults(ParConfig *c)
     c->retry_first_ms = 2000;
     c->retry_max_ms = 60000;
     c->touch_retry_ms = 5000;
-    c->cover_lock = PAR_LOCK_HOLD;
     c->unknown_cover_attached = 0;
 }
 
@@ -26,9 +25,10 @@ void par_init(ParAgent *a, const ParConfig *c)
     ps_rotation_init(&a->rot);
     a->cover = PAR_COVER_UNKNOWN;
     a->hold_until = 0;
-    a->force = a->cfg.cover_lock != PAR_LOCK_IGNORE && attached_value(a, PAR_COVER_UNKNOWN);
+    a->force = attached_value(a, PAR_COVER_UNKNOWN);
     a->edge = PS_EDGE_NONE;
     a->locked = 0;
+    a->blocked = 0;
     a->shown = a->asked = -1;
     a->asked_ms = 0;
     a->manual = 0;
@@ -55,7 +55,6 @@ int par_edge_of_degrees(const ParConfig *c, int degrees)
 /* The cover now: 1 attached (0 degrees wanted), 2 detached a moment ago (the sensor does not count yet), 0 not in the way. */
 static int cover_now(const ParAgent *a, uint64_t now)
 {
-    if (a->cfg.cover_lock == PAR_LOCK_IGNORE) return 0;
     if (attached_value(a, a->cover)) return 1;
     if (a->hold_until && now < a->hold_until) return 2;
     return 0;
@@ -68,7 +67,7 @@ void par_cover(ParAgent *a, int cover, uint64_t now_ms)
     const int was = attached_value(a, a->cover), is = attached_value(a, cover);
     a->cover = cover;
     if (is && !was) {
-        a->force = a->cfg.cover_lock != PAR_LOCK_IGNORE;
+        a->force = 1;
         a->hold_until = 0;
     } else if (was && !is) {
         a->force = 0;
@@ -115,7 +114,6 @@ void par_observed(ParAgent *a, int degrees, uint64_t now_ms)
         a->retry_at = 0;
         a->manual = 0;
         ++a->confirmed;
-        if (degrees == 0 && a->cfg.cover_lock == PAR_LOCK_AT_ATTACH) a->force = 0;
         return;
     }
     if (degrees == a->shown) return;
@@ -124,7 +122,6 @@ void par_observed(ParAgent *a, int degrees, uint64_t now_ms)
         a->manual_edge = a->edge;
         ++a->manual_changes;
         a->rot.changed_ms = now_ms;
-        if (a->cfg.cover_lock == PAR_LOCK_AT_ATTACH) a->force = 0;
     }
     a->shown = degrees;
     a->rot.rotation = degrees;
@@ -153,6 +150,7 @@ void par_touch_done(ParAgent *a, int degrees, int ok, uint64_t now_ms)
 ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
 {
     ParDecision d = {-1, -1, -1, "nothing to do"};
+    a->blocked = 0;
     if (a->shown >= 0 && a->touch != a->shown && now_ms >= a->touch_retry_at) d.touch = a->shown;
     if (a->asked >= 0) {
         if (now_ms - a->asked_ms < a->cfg.verify_ms) {
@@ -174,10 +172,7 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
     if (cover == 1) {
         a->rot.edge = PS_EDGE_NONE;
         d.why = "the keyboard cover is attached";
-        if (!a->force || a->shown == 0) {
-            if (a->shown == 0 && a->cfg.cover_lock == PAR_LOCK_AT_ATTACH) a->force = 0;
-            return d;
-        }
+        if (!a->force || a->shown == 0) return d;
         d.want = 0;
         if (now_ms - a->rot.changed_ms < a->cfg.rot.min_interval_ms) {
             d.why = "the keyboard cover is attached: 0 after the minimum interval";
@@ -201,6 +196,7 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
     if (!can_apply || now_ms < a->retry_at) {
         a->rot.rotation = a->shown;
         a->rot.changed_ms = changed;
+        a->blocked = !can_apply;
         d.why = !can_apply ? "wanted, but not now (session, display asleep, or observing only)" : "wanted, backing off after a failure";
         return d;
     }
@@ -228,7 +224,7 @@ uint64_t par_deadline(const ParAgent *a, uint64_t now_ms)
             const uint64_t interval = a->rot.rotation >= 0 ? a->rot.changed_ms + a->cfg.rot.min_interval_ms : 0;
             at = settle > interval ? settle : interval;
         }
-        if (at) TAKE(at > a->retry_at ? at : a->retry_at);
+        if (at && !a->blocked) TAKE(at > a->retry_at ? at : a->retry_at);
     }
 #undef TAKE
     return best && best < now_ms ? now_ms : best;

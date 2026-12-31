@@ -19,9 +19,9 @@
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
-#include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <Sm8750PowerContract.h>
+#include "BootArg.h"
 #include "TorchSpmi.h"
 #include <libkern/c++/OSData.h>
 #include "../../common/privilege/CallerPrivilege.h"
@@ -41,13 +41,6 @@ struct Args {
   uint32_t level;
 };
 Args gArgs;
-
-uint32_t bootArg(const char *name, uint32_t fallback)
-{
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
-}
 
 void readArgs()
 {
@@ -167,13 +160,13 @@ void reportSurvey(const Survey &s)
     const ChannelView v = s.channel(ch);
     const unsigned ua = v.ua();
     note("flash ch%u%s: itarget %u (%u.%u mA in %s steps) strobe %02x (%s) timer %02x (%s)%s", ch,
-         (kSm8750ChannelMask & (1u << ch)) ? " (erhai's lamp)" : " (not wired on erhai)", v.itarget, ua / 1000, ua % 1000 / 100,
+         (kSm8750ChannelMask & (1u << ch)) ? " (the lamp)" : " (not wired)", v.itarget, ua / 1000, ua % 1000 / 100,
          v.torchSteps ? "5 mA" : "12.5 mA", v.strobe, strobeName(v.strobe), v.timer,
          (v.timer & kTimerEnable) ? "safety timer on" : "safety timer off", v.on ? ", ON" : "");
   }
   const Faults f = s.faults();
   note("flash status1 %02x status2 %02x status3 %02x rt %02x: %s%s%s%s%s%s%s", s.reg[kRegStatus1], s.reg[kRegStatus2],
-       s.reg[kRegStatus3], s.reg[kRegIntRtSts], f.any() ? "" : "no fault on erhai's channels", f.shortCircuit ? "SHORT " : "",
+       s.reg[kRegStatus3], s.reg[kRegIntRtSts], f.any() ? "" : "no fault on the lamp's channels", f.shortCircuit ? "SHORT " : "",
        f.open ? "OPEN " : "", f.timeout ? "TIMER-EXPIRED " : "", f.thermal ? "OVER-TEMPERATURE " : "",
        f.current ? "CURRENT-LIMIT " : "", f.voltage ? "LOW-SUPPLY" : "");
 }
@@ -199,8 +192,8 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
     return;
   }
   if (o.lit) {
-    note("on: %u mA (4 x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
-         o.ma, o.ma / 4, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
+    note("on: %u mA (%u x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
+         o.ma, kSm8750Channels, o.ma / kSm8750Channels, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
          o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn);
     if (askedMa && askedMa != o.ma)
       note("on: %u mA asked, %u mA set (the limit is %u mA%s, 5 mA steps a channel)", askedMa, o.ma, o.ceilingMa,

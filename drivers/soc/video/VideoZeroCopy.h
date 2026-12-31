@@ -186,11 +186,6 @@ struct Slots {
     return true;
   }
 
-  bool canUnbind(unsigned slot) const
-  {
-    return slot < window.count && entries[slot].active && !entries[slot].inFlight;
-  }
-
   void markAllIdle()
   {
     for (unsigned i = 0; i < window.count && i < kMaxSlots; ++i)

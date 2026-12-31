@@ -61,7 +61,7 @@ constexpr uint64_t kSpmiCore = 0x0c400000, kSpmiObs = 0x0c440000, kSpmiCnfg = 0x
 constexpr uint64_t kSpmiChnl = 0x0c500000;
 constexpr uint32_t kSpmiChnlStride = 0x1000;
 
-// ---------------------------------------------------------------------------------- the cold start (sm8750-usb-cold, UsbCold.h)
+// ---------------------------------------------------------------------------------- the cold start (UsbCold.h)
 // GCC (GCC offsets; GDSC/RCG bit facts from Linux drivers/clk/qcom/gdsc.c and clk-rcg2.c, read as the specification):
 //   USB30_PRIM GDSCR 0x39004: PWR_ON b31, SW_COLLAPSE b0, RETAIN_FF_ENABLE b11, the wait fields EN_REST 23:20, EN_FEW 19:16,
 //   CLK_DIS 15:12 (gcc-sm8750: 2, 2, 0xf; the fastboot path reads fa22f800); CFG_GDSCR +4: POWER_UP_COMPLETE b16.
@@ -84,9 +84,5 @@ constexpr uint64_t kTlmm = 0x0f100000, kTlmmGpio61 = kTlmm + 61u * 0x1000u;
 // device mode), tuning 0x50..0x5b (0x51 IUSB2 amplitude, 0x52 RES_FSDIF, 0x53 HSDISC threshold, 0x54 SQUELCH_U, 0x57 USB2 PREEM).
 constexpr uint8_t kRptForceEn5 = 0xe8, kRptForceVal5 = 0xed, kRptClk19p2 = 1u << 6, kRptOk = 1u << 7, kRptEnable = 1u << 7;
 constexpr uint8_t kRptTuneFirst = 0x50, kRptTuneLast = 0x5b;
-// RPMh (apps_rsc, DT rsc@16500000, qcom,drv-id 2): this processor's DRV at 0x16520000, its TCS block +0xd00; the AOP command
-// database at 0x81c60000 + 0x20000 (package/ErhaiKeyboard, package/Sm8750Bluetooth: the same addresses, hardware-verified there).
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000, kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
-constexpr uint32_t kRscTcsBlock = 0xd00;
 
 }  // namespace sm8750hw

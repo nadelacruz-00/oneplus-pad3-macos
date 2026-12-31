@@ -122,8 +122,9 @@ bool governing(const CallbackScope &scope) {
     return scope.admitted && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) == 2;
 }
-void raiseToBoost(uint64_t now) {
+void raiseToBoost(uint64_t now, uint32_t domainMask) {
     for (unsigned d = 0; d < 2; ++d) {
+        if (!(domainMask & (1u << d))) continue;
         const auto &dom = schedState.domains[d];
         if (!dom.count || !schedState.fcSet[d].ready() || !schedState.fcLock[d]) continue;
         auto &ds = schedState.sched[d];
@@ -150,13 +151,21 @@ void boostInputNow() {
     const uint64_t now = mach_absolute_time();
     tracker.boostInput(now, duration);
     __atomic_fetch_add(&schedState.inputBoosts, 1u, __ATOMIC_RELAXED);
-    raiseToBoost(now);
+    raiseToBoost(now, 3u);
 }
 // The next context switches lower the clock again.
 void boostStorage(bool busy) {
     CallbackScope scope;
+    if (!busy) __atomic_store_n(&tracker.storagePrime, false, __ATOMIC_RELEASE);
     __atomic_store_n(&tracker.storageBusy, busy, __ATOMIC_RELEASE);
-    if (busy && governing(scope)) raiseToBoost(mach_absolute_time());
+    if (busy && governing(scope)) raiseToBoost(mach_absolute_time(), 1u);
+}
+// A command submitted on domain 1 while the storage boost is held.
+void boostStoragePrime() {
+    if (__atomic_load_n(&tracker.storagePrime, __ATOMIC_RELAXED)) return;
+    CallbackScope scope;
+    __atomic_store_n(&tracker.storagePrime, true, __ATOMIC_RELEASE);
+    if (governing(scope)) raiseToBoost(mach_absolute_time(), 2u);
 }
 struct sched_perfcontrol_callbacks callbacks;
 

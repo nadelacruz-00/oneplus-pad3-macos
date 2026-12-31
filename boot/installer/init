@@ -40,6 +40,16 @@ for wd in /sys/class/watchdog/watchdog*; do
         watchdog -T 30 -t 5 "/dev/${wd##*/}"
     fi
 done
+# The boot menu asks for the charging screen when the charger alone started the tablet. Status 3: it was unplugged.
+if grep -qw erhai.charging /proc/cmdline; then
+    i=0
+    until [ -e /dev/fb0 ] || [ "$i" -ge 60 ]; do
+        i=$((i+1)); sleep 1
+    done
+    erhai-installer-ui --charging
+    [ "$?" -ne 3 ] || poweroff -f
+    reboot -f
+fi
 # The bootloader's identity arguments (serial number, lock state, project): on the kernel command line after
 # ABL, in /chosen/erhai,abl-bootargs after the boot menu, which copies them from ABL's device tree.
 if grep -q 'androidboot\.' /proc/cmdline; then
@@ -50,10 +60,17 @@ fi
 # Storage and the USB controller probe asynchronously. There is no installed
 # root, filesystem repair, swap activation or automatic storage mount.
 has_partitions() {
-    for name; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
+    # Each SCSI disk (type 0) gets its block device as its probe finishes, and opening that waits for the partition scan.
+    # A card reader without a card has a size of 0 and does not open.
+    for unit in /sys/bus/scsi/devices/*; do
+        [ "$(cat "$unit/type" 2>/dev/null)" = 0 ] || continue
+        disk=$(ls "$unit/block" 2>/dev/null) || return 1
+        [ "$(cat "$unit/block/$disk/size")" = 0 ] || blockdev --getsize64 "/dev/$disk" >/dev/null 2>&1 || return 1
+    done
+    for name in $NEEDED; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
 }
 i=0
-until has_partitions super persist boot_a init_boot_a vendor_boot_a && [ -e /sys/class/udc/* ]; do
+until has_partitions && [ -e /sys/class/udc/* ]; do
     i=$((i+1)); [ "$i" -lt 60 ] || break
     sleep 1
 done

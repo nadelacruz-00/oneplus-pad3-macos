@@ -18,6 +18,7 @@ ADMIN = 'private/var/db/dslocal/nodes/Default/groups/admin.plist'
 # The same relative path holds the system-wide and each account's global preferences.
 GLOBAL = 'Library/Preferences/.GlobalPreferences.plist'
 HITOOLBOX = 'Library/Preferences/com.apple.HIToolbox.plist'
+DISPLAYS = 'Library/Preferences/com.apple.windowserver.displays.plist'
 TEMPLATE = 'Library/User Template'
 
 # Jobs that do harm when they run on this tablet (the image applies the same list at every boot): system-domain labels,
@@ -115,6 +116,23 @@ def wallpaper_index(now):
     return plistlib.dumps(index, fmt=plistlib.FMT_BINARY)
 
 
+def board_values(board):
+    """What the seed takes from board.toml, all that a cached seed depends on."""
+    display = board['display']
+    return {'keyboard_types': board['desktop']['keyboard_types'], 'panel': display['hidpi']['uuid'],
+            'pixels': display['panel']['active'], 'hz': display['panel']['modes'][0]['hz']}
+
+
+def display_default(values):
+    """WindowServer's default for accounts that chose no size: the panel at 2x. Its own choice for a 1440 pixels wide panel is 1x."""
+    width, height = (n // 2 for n in values['pixels'])
+    info = dict(Wide=width, High=height, Scale=2, Hz=values['hz'], Depth=4, OriginX=0, OriginY=0, IsGenlock=False,
+                IsLink=False, IsVRR=False)
+    config = {'ConfigVersion': 1, 'DefaultConfigVersion': 1,
+              'DisplayConfig': [{'UUID': values['panel'], 'Rotation': 0, 'CurrentInfo': info, 'UnmirrorInfo': info}]}
+    return {'DisplayAnyUserSets': {'Version': 2, 'Configs': [config]}}
+
+
 def files(settings, originals):
     """Yield (path, bytes, mode, uid, gid) for an optional local desktop account."""
     def updated(path, additions, mode=0o644, uid=0, gid=0):
@@ -129,6 +147,8 @@ def files(settings, originals):
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
     # Accounts made later start from the Data volume's user template (/System/Library/User Template links to it).
     yield f'{TEMPLATE}/Non_localized/{WALLPAPER_INDEX}', wallpaper_index(now), 0o644, 0, 0
+    board = board_values(runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools/board.py'))['CONFIG'])
+    yield updated(DISPLAYS, display_default(board))
     if skips_setup(settings):
         yield 'private/var/db/.AppleSetupDone', b'', 0o644, 0, 0
         languages, locale, templates = localization(settings)
@@ -138,16 +158,14 @@ def files(settings, originals):
             if not re.fullmatch(r'[A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*', zone):
                 raise ValueError(f'invalid time zone {zone!r}')
             yield 'private/etc/localtime', ('/var/db/timezone/zoneinfo/' + zone).encode(), SYMLINK, 0, 0
-        board = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools/board.py'))['CONFIG']
-        yield updated('Library/Preferences/com.apple.keyboardtype.plist',
-                      {'keyboardtype': dict(board['desktop']['keyboard_types'])})
+        yield updated('Library/Preferences/com.apple.keyboardtype.plist', {'keyboardtype': dict(board['keyboard_types'])})
     # macOS updates need Apple's personalised boot, which this hardware cannot take; security data files stay on.
     yield updated('Library/Preferences/com.apple.SoftwareUpdate.plist', {
         'AutomaticDownload': False, 'AutomaticallyInstallMacOSUpdates': False,
         'ConfigDataInstall': True, 'CriticalUpdateInstall': True})
     name = settings.get('user')
     if not name:
-        if any(settings.get(key) for key in ('auto_login', 'accessibility_keyboard', *DISPLAY_OPTIONS)):
+        if any(settings.get(key) for key in ('auto_login', *DISPLAY_OPTIONS)):
             raise ValueError('desktop options require a user')
         return
     fault = account_fault(name, settings['password'])
@@ -205,12 +223,6 @@ def files(settings, originals):
         encoded = bytes(b ^ key[i % len(key)] for i, b in enumerate(padded))
         yield 'private/etc/kcpassword', encoded, 0o600, 0, 0
     access = {key: True for option, key in DISPLAY_OPTIONS.items() if settings.get(option)}
-    if settings.get('accessibility_keyboard'):
-        # AssistiveControlType 2 is the keyboard, as the System Settings switch writes it; the login window reads the
-        # same keys from loginwindow's accessibilitySettings.
-        keyboard = {'virtualKeyboardOnOff': True, 'AssistiveControlType': 2}
-        login['accessibilitySettings'] = keyboard
-        access.update(keyboard, virtualKeyboardEnabledByAccessibility=True)
     if access:
         yield updated(home + '/Library/Preferences/com.apple.universalaccess.plist', access, uid=uid, gid=20)
     if login:

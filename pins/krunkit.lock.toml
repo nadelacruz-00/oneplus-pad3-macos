@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Inputs of tools/build-support/krunkit.py: krunkit, libkrun, the UEFI firmware its guests start with (branch krun-support), and the
+# Rust release that compiles the first two. Their Cargo.lock files pin the crates.
+
+[krunkit]
+url = "https://github.com/containers/krunkit"
+commit = "5e227fa884ee16762695e7581123ce8d502d80a5"
+
+[libkrun]
+url = "https://github.com/libkrun/libkrun"
+commit = "c4d283c233bc0ae1993c289ec2a1b4da2242f1f8"
+
+[edk2]
+url = "https://github.com/slp/edk2.git"
+commit = "13e8adac8a83141b51375c799996946082e1eb43"
+
+[[rust]]
+url = "https://static.rust-lang.org/dist/2026-12-24/rustc-1.101.0-x86_64-unknown-linux-gnu.tar.xz"
+filename = "rustc-1.101.0-x86_64-unknown-linux-gnu.tar.xz"
+sha256 = "e4b015cbd2cc8abd44ab79e97f813e9f6053069ef1cb3093829d2f25e1a6baed"
+
+[[rust]]
+url = "https://static.rust-lang.org/dist/2026-12-24/cargo-1.101.0-x86_64-unknown-linux-gnu.tar.xz"
+filename = "cargo-1.101.0-x86_64-unknown-linux-gnu.tar.xz"
+sha256 = "3e345d27736d3fd84da125f6d9023c493bceaa3a8a6d5007cb3988a28fbca20e"
+
+[[rust]]
+url = "https://static.rust-lang.org/dist/2026-12-24/rust-std-1.101.0-x86_64-unknown-linux-gnu.tar.xz"
+filename = "rust-std-1.101.0-x86_64-unknown-linux-gnu.tar.xz"
+sha256 = "6114df92459b012144a6cdefd7779549344a115cb145d55541a51cba7719b3b4"
+
+[[rust]]
+url = "https://static.rust-lang.org/dist/2026-12-24/rust-std-1.101.0-aarch64-apple-darwin.tar.xz"
+filename = "rust-std-1.101.0-aarch64-apple-darwin.tar.xz"
+sha256 = "7122678529507c84881fe191fa2be6d28014b9cbf73723853d161680bffe2b0d"

@@ -9,13 +9,12 @@ import plistlib
 import runpy
 import shutil
 import subprocess
-import sys
 import tarfile
 import tomllib
 
 PROJECT = Path(__file__).resolve().parents[2]
 SERVICES = PROJECT / 'userland/wifi-services'
-BIN = ('wcn7860-firmware', 'sm8750-wifi-controls', 'sm8750-wifi-supplicant', 'sm8750-wifi-join')
+BIN = ('wcn7860-firmware', 'sm8750-wifi-supplicant')
 KEXT = PROJECT / 'drivers/soc/wifi'
 
 
@@ -86,16 +85,13 @@ def compile_services():
     sdk = Path('/sdk')
     cc = '/usr/lib/llvm-21/bin/clang'
     frameworks = {'wcn7860-firmware': ['CoreFoundation', 'IOKit'],
-                  'sm8750-wifi-supplicant': [], 'sm8750-wifi-controls': ['CoreFoundation', 'SystemConfiguration', 'IOKit'],
-                  'sm8750-wifi-join': ['Foundation', 'CoreWLAN', 'Security', 'CoreLocation', 'IOKit', 'CoreFoundation']}
+                  'sm8750-wifi-supplicant': []}
     for name in BIN:
         folder = SERVICES / name
-        objc = name == 'sm8750-wifi-join'
-        code = SERVICES / 'firmware.c' if name == BIN[0] else folder / (name + ('.m' if objc else '.c'))
-        flags = ['-fobjc-arc'] if objc else []
+        code = SERVICES / 'firmware.c' if name == BIN[0] else folder / (name + '.c')
         obj = work / (name + '.o')
         subprocess.run(['/usr/bin/ccache', cc, '-target', 'arm64-apple-macos14.0', '-isysroot', sdk, '-O2',
-                        '-Wall', '-Wextra', '-I', SERVICES, '-I', work, *flags, '-c', code, '-o', obj], check=True)
+                        '-Wall', '-Wextra', '-I', SERVICES, '-I', work, '-c', code, '-o', obj], check=True)
         subprocess.run([cc, '-target', 'arm64-apple-macos14.0', '-isysroot', sdk, '-fuse-ld=lld',
                         '-Wl,-adhoc_codesign', obj, *(v for f in frameworks[name] for v in ('-framework', f)),
                         '-o', output / name], check=True)
@@ -171,7 +167,7 @@ def build_services(output, inputs, build, root):
     subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none',
                     '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
                     '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
-                    *build['compile_cache_args'](inputs),
+                    *build['compile_cache_args'](inputs), *board()['docker_args'](),
                     '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
                     'python3', '/project/tools/build-support/wifi.py'], check=True)
 

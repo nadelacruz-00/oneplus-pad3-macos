@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // AudioSequence.c against a model of the DSP: on an error at any step the speaker plan undoes exactly what was done, the
-// amplifiers first; the period pumps.
+// amplifiers first; the period pumps. Built for a board without the protection in the DSP and for one with it.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +40,10 @@ static void describe(const uint8_t *b, uint32_t n)
     case AR_OP_GRAPH_START: snprintf(s, sizeof s, "START %#x", le32(p.payload + 36)); break;
     case AR_OP_GRAPH_STOP: snprintf(s, sizeof s, "STOP %#x", le32(p.payload + 36)); break;
     case AR_OP_GRAPH_CLOSE: snprintf(s, sizeof s, "CLOSE %#x", le32(p.payload + 36)); break;
-    case AR_OP_SET_CFG: snprintf(s, sizeof s, "CFG %#x", le32(p.payload + 16)); break;
+    case AR_OP_SET_CFG:
+        if (p.payload_bytes == 16) snprintf(s, sizeof s, "SHARED %#x%08x %#x %u", le32(p.payload + 4), le32(p.payload), le32(p.payload + 8), le32(p.payload + 12));
+        else snprintf(s, sizeof s, "CFG %#x", le32(p.payload + 16));
+        break;
     case AR_OP_MEM_MAP: snprintf(s, sizeof s, "MAP %#x%08x", le32(p.payload + 12), le32(p.payload + 8)); break;
     case AR_OP_MEM_UNMAP: snprintf(s, sizeof s, "UNMAP %#x", le32(p.payload)); break;
     default: snprintf(s, sizeof s, "OP %#x", p.opcode);
@@ -87,20 +90,46 @@ static void drive(ArSeq *s, struct Dsp *d)
     CHECK(0);   // never more than 100 packets
 }
 
-static const char *kUp[] = {"PRM REQ 0x202 12288000", "OPEN 0x4010", "CFG 0x6100", "CFG 0x6101", "CFG 0x6102", "OPEN 0x4001",
-                            "CFG 0x6001", "CFG 0x6002", "CFG 0x6004", "MAP 0x19f000000", "PREPARE 0x4010", "PREPARE 0x4001",
-                            "START 0x4010", "START 0x4001", "AMPS ON"};
-// What undoes step i (by the step list), or null.
-static const char *kUndo[] = {"PRM REL 0x202", "CLOSE 0x4010", 0, 0, 0, "CLOSE 0x4001", 0, 0, 0, "UNMAP 0x77", 0, 0, "STOP 0x4010",
-                              "STOP 0x4001", "AMPS OFF"};
-enum {kSteps = sizeof kUp / sizeof kUp[0]};
+#if ERHAI_AUDIO_FEEDBACK_LINE
+#define CLOCK "0x102"
+#define CLOCK_ON "PRM REQ 0x102 3072000"
+#else
+#define CLOCK "0x202"
+#define CLOCK_ON "PRM REQ 0x202 12288000"
+#endif
+// The steps, and what undoes each or null.
+static const struct {const char *up, *undo; int protection;} kPlan[] = {
+    {CLOCK_ON, "PRM REL " CLOCK, 0}, {"OPEN 0x4010", "CLOSE 0x4010", 0}, {"CFG 0x6100", 0, 0}, {"CFG 0x6101", 0, 0}, {"CFG 0x6102", 0, 0},
+    {"OPEN 0x4012", "CLOSE 0x4012", 1}, {"CFG 0x6105", 0, 1},
+    {"OPEN 0x4001", "CLOSE 0x4001", 0}, {"CFG 0x6001", 0, 0}, {"CFG 0x6002", 0, 0}, {"CFG 0x6004", 0, 0}, {"MAP 0x19f000000", "UNMAP 0x77", 0},
+    {"SHARED 0x19f004000 0x77 1000", 0, 1}, {"CFG 0x6104", 0, 1}, {"PREPARE 0x4012", 0, 1},
+    {"PREPARE 0x4010", 0, 0}, {"PREPARE 0x4001", 0, 0}, {"START 0x4010", "STOP 0x4010", 0}, {"START 0x4001", "STOP 0x4001", 0},
+    {"START 0x4012", "STOP 0x4012", 1}, {"AMPS ON", "AMPS OFF", 0},
+};
+// Those of this board, by step; the ones of interest.
+static const char *kUp[sizeof kPlan / sizeof kPlan[0]], *kUndo[sizeof kPlan / sizeof kPlan[0]];
+static unsigned kSteps, kMap, kStart, kStream, kUndos;
+static void lay(int protection)
+{
+    kSteps = kUndos = 0;
+    for (unsigned i = 0; i < sizeof kPlan / sizeof kPlan[0]; ++i) {
+        if (kPlan[i].protection && !protection) continue;
+        if (!strncmp(kPlan[i].up, "MAP", 3)) kMap = kSteps;
+        if (!strcmp(kPlan[i].up, "START 0x4010")) kStart = kSteps;
+        if (!strcmp(kPlan[i].up, "START 0x4001")) kStream = kSteps;
+        kUndos += kPlan[i].undo != 0;
+        kUp[kSteps] = kPlan[i].up; kUndo[kSteps++] = kPlan[i].undo;
+    }
+}
 
+static const ArSpeakerUnit kUnit = {{6000, 6100}, {750, 760}, {4, -6}};
 static ArPlaybackPlan plan;
 static struct Owner owner;
 static void setup(ArSeq *s)
 {
     ar_speaker_defaults(&plan);
     plan.buffer_phys = 0x9f000000ull; plan.buffer_bytes = 4 * 7680; plan.owner = &owner;
+    if (ERHAI_AUDIO_FEEDBACK_LINE) {plan.protection = &kUnit; plan.parameters_at = 0x4000; plan.parameters_bytes = 1000;}
     plan.sink_on = amps_on; plan.sink_off = amps_off;
     memset(&owner, 0, sizeof owner);
     unsigned count;
@@ -139,7 +168,7 @@ static void testUpAndStop(void)
     drive(&s, &d);
     CHECK(s.state == ArSeqDown && s.error == ArSeqOk && owner.amps_off_calls == 1 && s.undo_errors == 0);
     expect_unwind(kSteps, kSteps, 1);
-    CHECK(!strcmp(lg[kSteps], "AMPS OFF") && !strcmp(lg[kSteps + 1], "STOP 0x4001") && !strcmp(lg[lines - 1], "PRM REL 0x202"));
+    CHECK(!strcmp(lg[kSteps], "AMPS OFF") && !strcmp(lg[lines - 1], "PRM REL " CLOCK));
     ar_seq_stop(&s);   // down: a no-op
     CHECK(s.state == ArSeqDown && ar_seq_next(&s, pkt, sizeof pkt) == 0);
 }
@@ -189,7 +218,7 @@ static void testAmplifiersFail(void)
     owner.amps_on_fails = -5;
     struct Dsp d = healthy();
     drive(&s, &d);
-    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrLocal && s.failed_step == kSteps - 1 && owner.amps_off_calls == 1);
+    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrLocal && s.failed_step == (int)kSteps - 1 && owner.amps_off_calls == 1);
     CHECK(!strcmp(lg[kSteps - 1], "AMPS ON") && !strcmp(lg[kSteps], "AMPS OFF"));
     expect_unwind(kSteps, kSteps, 1);
 }
@@ -218,17 +247,17 @@ static void testAbort(void)
     // The DSP goes down with a command in flight (the device start): no undo command, no amplifiers were on.
     setup(&s);
     d = healthy();
-    d.down_at = 12;
+    d.down_at = (int)kStart;
     drive(&s, &d);
-    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrDspDown && lines == 13 && owner.amps_off_calls == 0);
+    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrDspDown && lines == kStart + 1 && owner.amps_off_calls == 0);
 
     // An abort with a forward command in flight: that command is undone too (stream start in flight -> STOP 0x4001 first).
     setup(&s);
     d = healthy();
-    d.abort_at = 13;
+    d.abort_at = (int)kStream;
     drive(&s, &d);
-    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrAbort && s.failed_step == 13 && !strcmp(lg[14], "STOP 0x4001"));
-    expect_unwind(14, 14, 1);
+    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrAbort && s.failed_step == (int)kStream && !strcmp(lg[kStream + 1], "STOP 0x4001"));
+    expect_unwind(kStream + 1, kStream + 1, 1);
 
     // The DSP goes down during the unwinding: what is left of it runs without commands, the amplifiers' undo already ran.
     setup(&s);
@@ -236,7 +265,7 @@ static void testAbort(void)
     drive(&s, &d);
     ar_seq_stop(&s);
     uint8_t pkt[GPR_MAX_PACKET];
-    CHECK(ar_seq_next(&s, pkt, sizeof pkt) && owner.amps_off_calls == 1 && s.state == ArSeqWaiting);   // STOP 0x4001 in flight
+    CHECK(ar_seq_next(&s, pkt, sizeof pkt) && owner.amps_off_calls == 1 && s.state == ArSeqWaiting);   // the first STOP in flight
     ar_seq_abort(&s, ArSeqErrDspDown, 1);
     CHECK(ar_seq_next(&s, pkt, sizeof pkt) == 0 && s.state == ArSeqFailed && s.error == ArSeqErrDspDown);
     ar_seq_abort(&s, ArSeqErrAbort, 0);   // failed: a no-op
@@ -250,8 +279,8 @@ static void testUndoErrorsContinue(void)
     setup(&s);
     struct Dsp d = healthy();
     drive(&s, &d);
-    d.fail_at = (int)d.commands; d.fail_status = 2;          // STOP 0x4001
-    d.timeout_at = (int)d.commands + 3;                       // CLOSE 0x4001 (after STOP 0x4005, UNMAP)
+    d.fail_at = (int)d.commands; d.fail_status = 2;          // the first STOP
+    d.timeout_at = (int)(d.commands + kUndos) - 3;            // the device graph's CLOSE
     ar_seq_stop(&s);
     drive(&s, &d);
     CHECK(s.state == ArSeqDown && s.undo_errors == 2 && s.error == ArSeqOk);
@@ -299,21 +328,52 @@ static void testMapProblems(void)
     struct Dsp d = healthy();
     d.no_handle = 1;
     drive(&s, &d);
-    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrAnswer && s.failed_step == 9 && s.handle == 0);
-    expect_unwind(10, 9, 1);
+    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrAnswer && s.failed_step == (int)kMap && s.handle == 0);
+    expect_unwind(kMap + 1, kMap, 1);
     // a buffer the DSP cannot address (XNU's memory, above 4 GiB) is never mapped: the build fails at that step
     setup(&s);
     plan.buffer_phys = 0x8c0000000ull;
     d = healthy();
     drive(&s, &d);
-    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrBuild && s.failed_step == 9 && lines == 9 + 3);
-    expect_unwind(9, 9, 1);
+    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrBuild && s.failed_step == (int)kMap);
+    expect_unwind(kMap, kMap, 1);
     setup(&s);
     plan.buffer_phys = 0x9f000800ull;   // not 4 KiB aligned
     d = healthy();
     drive(&s, &d);
-    CHECK(s.error == ArSeqErrBuild && s.failed_step == 9);
+    CHECK(s.error == ArSeqErrBuild && s.failed_step == (int)kMap);
 }
+
+#if ERHAI_AUDIO_FEEDBACK_LINE
+// The same board without what the protection needs: its steps are left out, back and forth, but clearing what an earlier start may
+// have left takes the feedback graph down too.
+static void testWithoutProtection(void)
+{
+    lay(0);
+    ArSeq s;
+    ar_speaker_defaults(&plan);
+    plan.buffer_phys = 0x9f000000ull; plan.buffer_bytes = 4 * 7680; plan.owner = &owner;
+    plan.sink_on = amps_on; plan.sink_off = amps_off;
+    unsigned count;
+    const ArStep *steps = ar_speaker_steps(&count);
+    ar_seq_init(&s, steps, count, AR_PORT_APM, AR_PORT_PRM, 0x100, &plan);
+    lines = 0;
+    struct Dsp d = healthy();
+    drive(&s, &d);
+    CHECK(s.state == ArSeqUp && lines == kSteps);
+    for (unsigned i = 0; i < kSteps; ++i) CHECK(!strcmp(lg[i], kUp[i]));
+    ar_seq_stop(&s);
+    drive(&s, &d);
+    CHECK(s.state == ArSeqDown && !s.undo_errors);
+    expect_unwind(kSteps, kSteps, 1);
+    lay(1);
+    ar_seq_init_cleanup(&s, steps, count, AR_PORT_APM, AR_PORT_PRM, 0x100, &plan, 0x77);
+    lines = 0;
+    drive(&s, &d);
+    CHECK(s.state == ArSeqDown);
+    expect_unwind(0, kSteps, 1);
+}
+#endif
 
 // The external display's: no clock of PRM's, its own graphs, and the link's sound on, waited for, before they start.
 static int soundPending;
@@ -479,9 +539,33 @@ static void testCaptureValidation(void)
     }
 }
 
+// The DSP owes another sequence an answer: nothing is sent, and what is not a command happens all the same.
+static void testHeld(void)
+{
+    ArSeq s;
+    setup(&s);
+    struct Dsp d = healthy();
+    CHECK(!ar_seq_next(&s, 0, 0) && s.state == ArSeqIdle && !s.done && !lines);
+    drive(&s, &d);
+    CHECK(s.state == ArSeqUp && lines == kSteps);
+    ar_seq_stop(&s);
+    for (int i = 0; i < 2; ++i) CHECK(!ar_seq_next(&s, 0, 0) && s.state == ArSeqUnwinding && owner.amps_off_calls == 1 && lines == kSteps + 1);
+    drive(&s, &d);
+    CHECK(s.state == ArSeqDown);
+    expect_unwind(kSteps, kSteps, 1);
+
+    setup(&s);
+    d = healthy();
+    drive(&s, &d);
+    ar_seq_abort(&s, ArSeqErrDspDown, 1);
+    CHECK(!ar_seq_next(&s, 0, 0) && s.state == ArSeqFailed && owner.amps_off_calls == 1);   // a dead DSP has no commands to wait for
+}
+
 int main(void)
 {
+    lay(ERHAI_AUDIO_FEEDBACK_LINE != 0);
     testUpAndStop();
+    testHeld();
     testErrorAtEveryStep();
     testTimeoutAtEveryStep();
     testAmplifiersFail();
@@ -489,6 +573,9 @@ int main(void)
     testUndoErrorsContinue();
     testIgnored();
     testMapProblems();
+#if ERHAI_AUDIO_FEEDBACK_LINE
+    testWithoutProtection();
+#endif
     testDisplay();
     testPump();
     testCapturePump();

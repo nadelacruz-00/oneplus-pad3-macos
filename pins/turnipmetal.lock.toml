@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# TurnipMetal, the Metal driver: its own repository. The desktop's driver bundle, the core of the GPU kext and the layout of a surface's pixels
+# are built from this commit (tools/build-support/turnipmetal.py).
+
+[source]
+url = "https://github.com/yzddmr6/TurnipMetal.git"
+commit = "13d1782c909ceb9c2be45ab45d6e3fd8f5826193"

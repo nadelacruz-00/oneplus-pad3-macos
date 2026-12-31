@@ -64,7 +64,8 @@ struct ErhaiBtHciShim {
   } rxFramer;
 
   bool sawLeMaskThisFrame = false;
-  bool hasRandomAddress = false;
+  bool randomAddressSet = false;       // the controller accepted an LE Set Random Address
+  uint32_t randomAddressPending = 0;   // sent and not answered yet; the next command may already use the address
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
@@ -118,6 +119,9 @@ struct ErhaiBtHciShim {
   enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
+  uint16_t pendingScanOpcode = 0;  // a standard scan command on the wire, not a translated one
+  bool scanHeld = false;           // the next scan command waits in txBuf for that one's answer
+  bool pendingScanEnable = false;
   uint16_t scanReplyOpcode = 0xfdd0u;
   uint8_t scanReplySub2 = 0x01u;
   uint8_t scanTargetEnable = 0;
@@ -137,10 +141,11 @@ struct ErhaiBtHciShim {
   void resetSession()
   {
     // Advance rxFramer across any controller bytes already pulled from gStream into hold/flush buffers
-    // so H4 packet boundaries stay aligned across the next client session.
-    for (size_t i = advRandFlushPos; i < advRandFlushLen; ++i) (void)filterRxByte(rxFramer, advRandFlush[i]);
+    // so H4 packet boundaries stay aligned across the next client session. A flush buffer can already
+    // contain a complete Command Status; closing the client must not lose it.
+    for (size_t i = advRandFlushPos; i < advRandFlushLen; ++i) (void)filterRxByte(rxFramer, advRandFlush[i], this);
     for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
-    for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i]);
+    for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i], this);
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
     txHave = 0;
     txNeed = 0;
@@ -166,7 +171,8 @@ struct ErhaiBtHciShim {
 
   void resetControllerState()
   {
-    hasRandomAddress = false;
+    randomAddressSet = false;
+    randomAddressPending = 0;
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     scoMtu = 0;
@@ -189,6 +195,7 @@ struct ErhaiBtHciShim {
     leHandleCount = 0;
     scanTrans = ScanTrans::Idle;
     leScanActive = false;
+    pendingScanOpcode = 0;
     synthTxLen = 0;
     scanHoldLen = 0;
     scanFlushPos = 0;
@@ -243,12 +250,18 @@ struct ErhaiBtHciShim {
 
   bool isLeHandle(uint16_t handle) const { return findLeHandle(handle) >= 0; }
 
+  bool waitingForController() const
+  {
+    return scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle || (scanHeld && pendingScanOpcode);
+  }
   bool txPending() const
   {
-    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 ||
-           scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle;
+    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 || waitingForController();
   }
-  bool hasTxWork() const { return txReady || synthTxLen != 0; }
+  bool hasTxWork(bool hostQueued = false) const
+  {
+    return txReady || synthTxLen != 0 || (hostQueued && !waitingForController());
+  }
   bool hasDrainableRx() const
   {
     return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
@@ -262,10 +275,11 @@ struct ErhaiBtHciShim {
   }
 
   // bluetoothd of macOS 27.3 has no enhanced synchronous command. It expects a controller that codes the air side
-  // itself - CVSD, or mSBC once 0xfdd0 07 04 enabled it for the link - and exchanges 16-bit linear PCM (Voice_Setting
-  // 0x0060) over HCI. A legacy command cannot ask WCN7860 for that: it names neither mSBC nor the data path. Rewrites the
-  // one in txBuf, with the values of Linux net/bluetooth/hci_conn.c hci_enhanced_setup_sync; Data_Path 0 is HCI, whose
-  // Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
+  // itself - CVSD, or mSBC once 0xfdd0 07 04 or 0xfd02 enabled it for the link - and exchanges 16-bit linear PCM over
+  // HCI. It sets an mSBC link up with Voice_Setting 0x0063, transparent on the air, which on other links means a codec of
+  // the host (AAC-ELD, LC3), and accepts one with air coding 0. A legacy command cannot ask WCN7860 for that: it names
+  // neither mSBC nor the data path. Rewrites the one in txBuf, with the values of Linux net/bluetooth/hci_conn.c
+  // hci_enhanced_setup_sync; Data_Path 0 is HCI, whose Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
   void enhanceScoCmd(uint16_t opcode)
   {
     const bool accept = opcode == 0x0429u;
@@ -283,7 +297,10 @@ struct ErhaiBtHciShim {
       if (accept ? wbsHandle != kNoHandle : wbsHandle == handle) coding = {0x05u, 0x04u, 32000u};
       else coding = {0x02u, 0x04u, 16000u};
       break;
-    case 0x03u: coding = {0x03u, 0x03u, 8000u}; break;
+    case 0x03u:
+      if (!accept && wbsHandle == handle) coding = {0x05u, 0x04u, 32000u};
+      else coding = {0x03u, 0x03u, 8000u};
+      break;
     default:    return;                     // u-law and A-law air coding: no enhanced equivalent in hci_conn.c
     }
 
@@ -330,8 +347,6 @@ struct ErhaiBtHciShim {
   {
     if (opcode == 0x0c03u) {
       resetControllerState();
-    } else if (opcode == 0x2005u && plen == 6u) {
-      hasRandomAddress = true;
     } else if (opcode == 0x2035u && plen == 7u) {
       // Every forwarded 0x2035 (already-created set or out-of-range handle >= kMaxAdvSets)
       // consumes one controller Command Complete / Command Status event; enqueue 1:1 into
@@ -363,6 +378,10 @@ struct ErhaiBtHciShim {
         params[5] = uint8_t(params[5] & ~0x01u);
       }
       if ((params[0] & 0x01u) != 0u) {
+        // Keep LE Connection Update Complete (bit 2, 0x04) enabled: bluetoothd's sleep mask (0x61a7b)
+        // clears bit 2 and is not restored on wake after BD_VSC_SET_VS_EVENT_MASK fails, leaving
+        // post-sleep LE HID reconnects stuck in "Controller connection update pending" at 30 ms.
+        params[0] = uint8_t(params[0] | 0x04u);
         if (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) params[0] = uint8_t(params[0] | 0x40u);
         if (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) params[1] = uint8_t(params[1] | 0x08u);
       }
@@ -379,20 +398,19 @@ struct ErhaiBtHciShim {
       lastLeMaskTo = to;
       sawLeMaskThisFrame = true;
     } else if (opcode == 0x2006u && plen == 15u) {
-      stripRandomOwnAddr(params[5], hasRandomAddress);
+      stripRandomOwnAddr(params[5], hasRandomAddress());
     } else if (opcode == 0x200bu && plen == 7u) {
-      stripRandomOwnAddr(params[5], hasRandomAddress);
+      stripRandomOwnAddr(params[5], hasRandomAddress());
     } else if (opcode == 0x200cu && plen == 2u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 1u) params[1] = 1u;
-      leScanActive = (params[0] != 0u);
     } else if (opcode == 0x200du && plen == 25u) {
-      stripRandomOwnAddr(params[12], hasRandomAddress);
+      stripRandomOwnAddr(params[12], hasRandomAddress());
     } else if ((opcode == 0x2036u && plen == 25u) || (opcode == 0x207fu && plen == 27u)) {
       const bool setHasRand =
           (params[0] < 64u && ((advSetRandomMask & (uint64_t(1) << params[0])) != 0)) ||
           (params[0] < kMaxAdvSets && ((advSetRandCachedMask & uint16_t(1u << params[0])) != 0));
-      stripRandomOwnAddr(params[10], hasRandomAddress || setHasRand);
+      stripRandomOwnAddr(params[10], hasRandomAddress() || setHasRand);
       if (params[0] < kMaxAdvSets) {
         const uint8_t h = params[0];
         const bool wantRand = (params[10] == 0x01u || params[10] == 0x03u);
@@ -405,14 +423,22 @@ struct ErhaiBtHciShim {
         advRandTrans = AdvRandTrans::WaitParams;
       }
     } else if (opcode == 0x2041u && plen >= 3u) {
-      stripRandomOwnAddr(params[0], hasRandomAddress);
+      stripRandomOwnAddr(params[0], hasRandomAddress());
     } else if (opcode == 0x2042u && plen == 6u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 2u) params[1] = 1u;
-      leScanActive = (params[0] != 0u);
     } else if (opcode == 0x2043u && plen >= 10u) {
-      stripRandomOwnAddr(params[1], hasRandomAddress);
+      stripRandomOwnAddr(params[1], hasRandomAddress());
     }
+  }
+
+  bool hasRandomAddress() const { return randomAddressSet || randomAddressPending != 0u; }
+
+  void onSetRandomAddressComplete(uint8_t status)
+  {
+    if (randomAddressPending == 0u) return;   // sent before a reset
+    --randomAddressPending;
+    if (status == 0x00u) randomAddressSet = true;
   }
 
   void onLeRemoteFeatures(const uint8_t *m)
@@ -504,7 +530,12 @@ struct ErhaiBtHciShim {
     } else if (f.hdr[0] == 0x04u && f.pos == 6) {
       if (self && f.hdr[1] == 0x0eu && f.total >= 7u) {
         const uint16_t ccOp = uint16_t(f.hdr[4]) | (uint16_t(f.hdr[5]) << 8);
-        if (ccOp == 0x2035u) {
+        if (self->pendingScanOpcode && ccOp == self->pendingScanOpcode) {
+          if (b == 0x00u) self->leScanActive = self->pendingScanEnable;
+          self->pendingScanOpcode = 0;
+        } else if (ccOp == 0x2005u) {
+          self->onSetRandomAddressComplete(b);
+        } else if (ccOp == 0x2035u) {
           if (self->pendingSetRandCount > 0u) {
             const PendingSetRand slot = self->pendingSetRandQ[self->pendingSetRandHead];
             self->pendingSetRandHead = uint8_t((self->pendingSetRandHead + 1u) % kPendingAdvQueueCap);
@@ -539,7 +570,11 @@ struct ErhaiBtHciShim {
         }
       } else if (self && f.hdr[1] == 0x0fu && f.total >= 7u) {
         const uint16_t csOp = uint16_t(f.hdr[5]) | (uint16_t(b) << 8);
-        if (csOp == 0x2035u && self->pendingSetRandCount > 0u) {
+        if (self->pendingScanOpcode && csOp == self->pendingScanOpcode && f.hdr[3] != 0u)
+          self->pendingScanOpcode = 0;
+        else if (csOp == 0x2005u && f.hdr[3] != 0u)
+          self->onSetRandomAddressComplete(f.hdr[3]);
+        else if (csOp == 0x2035u && self->pendingSetRandCount > 0u) {
           self->pendingSetRandHead = uint8_t((self->pendingSetRandHead + 1u) % kPendingAdvQueueCap);
           --self->pendingSetRandCount;
         } else if (csOp == 0x203cu && self->pendingRemoveCount > 0u) {
@@ -647,6 +682,10 @@ struct ErhaiBtHciShim {
   void onScanTransComplete(uint8_t ncmd, uint8_t status)
   {
     if (scanTrans == ScanTrans::WaitDisable) {
+      if (status != 0x00u) {
+        completeScanReply(ncmd, status);
+        return;
+      }
       leScanActive = false;
       scanTrans = ScanTrans::WaitParams;
       stageSynthTx(scanParamsCmd, sizeof(scanParamsCmd));
@@ -661,7 +700,7 @@ struct ErhaiBtHciShim {
         stageSynthTx(enCmd, sizeof(enCmd));
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
-      leScanActive = (scanTargetEnable != 0u) && (status == 0x00u);
+      if (status == 0x00u) leScanActive = (scanTargetEnable != 0u);
       completeScanReply(ncmd, status);
     }
   }
@@ -696,7 +735,7 @@ struct ErhaiBtHciShim {
     enable = enable ? 1u : 0u;
     filterDup = filterDup > 2u ? 1u : filterDup;
     scanType = scanType ? 1u : 0u;
-    stripRandomOwnAddr(oat, hasRandomAddress);
+    stripRandomOwnAddr(oat, hasRandomAddress());
     filterPolicy = uint8_t(filterPolicy & 0x03u);
     // BT Core Spec Vol 4 Part E 7.8.64: minimum LE Extended Scan interval/window is 0x0004 (2.5 ms);
     // fall back to 0x0010 (10 ms) when the SRS VSC leaves either field below spec minimum.
@@ -744,16 +783,26 @@ struct ErhaiBtHciShim {
     }
   }
 
-  bool tryStartSrsScanTranslation(const uint8_t *params, uint8_t plen)
+  // LE Set (Extended) Scan Parameters and Enable: Bluetooth Core Vol 4 Part E 7.8.10, 7.8.11, 7.8.64, 7.8.65.
+  static bool scanCommand(uint16_t opcode)
   {
-    if (plen == 11u && params[0] == 0x04u && params[1] == 0x01u) {
+    return opcode == 0x200bu || opcode == 0x200cu || opcode == 0x2041u || opcode == 0x2042u;
+  }
+
+  // The Enable ones, 7.8.11 and 7.8.65.
+  static bool directScan(uint16_t opcode, uint8_t plen)
+  {
+    return (opcode == 0x200cu && plen == 2u) || (opcode == 0x2042u && plen == 6u);
+  }
+
+  void translateSrsScan(const uint8_t *params, uint8_t plen)
+  {
+    if (params[1] == 0x01u) {
       const uint16_t interval = uint16_t(params[7]) | (uint16_t(params[8]) << 8);
       const uint16_t window = uint16_t(params[9]) | (uint16_t(params[10]) << 8);
       startSrsScanTranslation(0x01u, params[2], params[3], params[4], params[5], params[6], interval, window);
-      return true;
-    }
-    if (plen >= 20u && params[0] == 0x04u && params[1] == 0x39u) {
-      // MultiCore wire layout: [0..1]=04 39, [9]=core0_en, [13]=dup_filter,
+    } else {
+      // MultiCore wire layout: [0..1]=04 39, [3]=dup_filter, [9]=core0_en, [13]=priority,
       // [16]=own_addr_type, [17]=filter_policy, [18]=scanning_phys, [19]=0,
       // [20]=scan_type, [21..22]=interval, [23..24]=window, [25]=flags (when scanning_phys != 0).
       const bool core0On = (params[9] != 0u) && (params[18] != 0u) && (plen >= 26u);
@@ -762,11 +811,9 @@ struct ErhaiBtHciShim {
       } else {
         const uint16_t interval = uint16_t(params[21]) | (uint16_t(params[22]) << 8);
         const uint16_t window = uint16_t(params[23]) | (uint16_t(params[24]) << 8);
-        startSrsScanTranslation(0x39u, 1u, params[13], params[20], params[16], params[17], interval, window);
+        startSrsScanTranslation(0x39u, 1u, params[3], params[20], params[16], params[17], interval, window);
       }
-      return true;
     }
-    return false;
   }
 
   template <class Deliver>
@@ -1164,7 +1211,8 @@ struct ErhaiBtHciShim {
       txReady = true;
       return 1;
     }
-    if (scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle) return 0;
+    if (waitingForController()) return 0;
+    scanHeld = false;
     for (;;) {
       while (txDiscard > 0) {
         const uint32_t want = txDiscard < kTxBufBytes ? uint32_t(txDiscard) : uint32_t(kTxBufBytes);
@@ -1202,10 +1250,19 @@ struct ErhaiBtHciShim {
       sawLeMaskThisFrame = false;
       if (txBuf[0] == 0x01u && txNeed >= 4u) {
         const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
-        if (opcode == 0xfdd0u && tryStartSrsScanTranslation(txBuf + 4, txBuf[3])) {
+        const bool srsScan = opcode == 0xfdd0u && ((txBuf[3] == 11u && txBuf[5] == 0x01u) ||
+                                                 (txBuf[3] >= 20u && txBuf[5] == 0x39u)) && txBuf[4] == 0x04u;
+        const bool bcmScan = opcode == 0xfe29u && txBuf[3] == 9u;
+        // Leave the next scan in txBuf: its translation needs the result, and both may use 0x2042.
+        if (pendingScanOpcode && (srsScan || bcmScan || directScan(opcode, txBuf[3]))) {
+          scanHeld = true;
+          return 0;
+        }
+        if (srsScan) {
+          translateSrsScan(txBuf + 4, txBuf[3]);
           return 1;
         }
-        if (opcode == 0xfe29u && txBuf[3] == 9u) {
+        if (bcmScan) {
           startBcmScanTranslation(txBuf + 4);
           return 1;
         }
@@ -1257,6 +1314,15 @@ struct ErhaiBtHciShim {
 
   void consumeForwarded()
   {
+    if (scanTrans == ScanTrans::Idle && txBuf[0] == 0x01u) {
+      const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
+      if (directScan(opcode, txBuf[3])) {
+        pendingScanOpcode = opcode;
+        pendingScanEnable = txBuf[4] != 0u;
+      } else if (opcode == 0x2005u) {
+        ++randomAddressPending;
+      }
+    }
     txHave = 0;
     txNeed = 0;
     txReady = false;

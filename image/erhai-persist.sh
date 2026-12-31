@@ -16,7 +16,8 @@ baseline=$dir/nvram-boot.txt
 clock=/private/var/db/erhai-clock
 /bin/mkdir -p "$dir" && /bin/chmod 700 "$dir"
 
-say() { printf 'erhai-persist: %s\n' "$*"; }
+# External printf avoids macOS /bin/sh (bash 3.2) buffering failed stdout writes into later > file or $(...).
+say() { /usr/bin/printf 'erhai-persist: %s\n' "$*"; }
 
 # nvram -p prints NAME<tab>VALUE, binary values percent-encoded; nvram -f reads the same lines back.
 current() {

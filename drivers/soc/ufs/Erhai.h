@@ -30,10 +30,6 @@
 
 #define GCC_UFS_BRANCH_ENABLE_BIT     0x1U
 
-// SM8750 tcsrcc tcsr_ufs_clkref_en (sm8750.dtsi + tcsrcc-sm8750.c): 4 KiB page frame 0xf205 + offset 0x008.
-#define TCSR_UFS_CLKREF_PAGE          (0xf205ULL << 12)
-#define TCSR_UFS_CLKREF_OFF           0x008U
-
 // The reset and RPMh/TCSR/QMP-PHY programming are not represented here: their
 // semantics are not qualified and NativeUfs must not write them speculatively.
 #define UFS_SMMU_BASE 0x15000000ULL

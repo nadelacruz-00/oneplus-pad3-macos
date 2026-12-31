@@ -25,12 +25,12 @@
 // ARM layer (AppleUSBXHCIARM) and its SoC leaves are deliberately **not** the base class: they want AppleARMIODevice resources,
 // Apple's Type-C PHY, mapper and clock sessions, and they do not override the 64-bit accessors anyway.
 //
-// The base-class declarations come from OriginalUsbXhciABI.h, generated at build time by tooling/k27/xhci-abi.py from
-// data/usb-xhci/abi-26C91-mac17j.json (slot numbers, PAC diversities and names; no Apple code). The build refuses to link
+// The base-class declarations come from OriginalUsbXhciABI.h, generated at build time by ../tooling/k27/xhci-abi.py from
+// ../data/usb-xhci/abi-26C91-mac17j.json (slot numbers, PAC diversities and names; no Apple code). The build refuses to link
 // unless the collection is the one that data file was made from and the compiled vtable is slot for slot the original's with only
-// these five entries ours (tooling/k27/build-native-sm8750-xhcihost.sh).
+// these five entries ours.
 //
-// Linked only with SM8750_USBHOST_A2=1 (tooling/k27/build-native-image.sh); it matches nothing until Sm8750UsbHost makes
+// It matches nothing until Sm8750UsbHost makes
 // the nub, because its only personality's provider class is Sm8750UsbHostNub.
 #include "OriginalUsbXhciABI.h"
 #include "Reg64.h"
@@ -121,7 +121,7 @@ OSDefineMetaClassAndStructors(Sm8750XhciHost, AppleUSBXHCI)
 
 extern "C" {
 
-// The kext's module start/stop (tooling/k27/kext/Sm8750XhciHost.json). Nothing is driven from here: the class starts through IOKit
+// The kext's module start/stop (Sm8750XhciHost.json). Nothing is driven from here: the class starts through IOKit
 // matching on Sm8750UsbHost's nub. The line is the boot-time evidence that the A2 subclass is in this collection and that its
 // instance size is the original's (a size the static_assert of the generated header already proved at compile time).
 kern_return_t sm8750_xhcihost_start(kmod_info_t *, void *)

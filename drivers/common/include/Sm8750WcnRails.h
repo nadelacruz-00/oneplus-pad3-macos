@@ -2,8 +2,7 @@
 // The WCN7860 PMU's six rails, shared by the chip's two radios, and the lock that orders their power changes: one helper that both
 // Sm8750Wifi (WLAN_EN, PCIe0) and Sm8750Bluetooth (BT_EN, the UART) run, so that neither radio's driver withdraws a rail the other
 // still needs and a Bluetooth-only boot has rails at all. docs/drivers/bluetooth.md §7.1 is the reference (and §7.2 the change
-// Sm8750Wifi makes to use it); this header is its code side. Include it as <Sm8750WcnRails.h> (tooling/k27/build-native-kext.py puts
-// package/include on every kext's include path).
+// Sm8750Wifi makes to use it); this header is its code side.
 //
 // Why: the PMU is one power unit with two enables (the Ubuntu piano kernel's pwrseq-qcom-wcn.c, wcn7860 entry, behaviour only): the
 // six rails, then an enable pin high, then 50 ms before that radio answers; the two enable pins are independent. So the rails stay
@@ -11,7 +10,7 @@
 //
 // The words (32 bits each, defined by Sm8750Gpu in board/Sm8750Gpu.cpp next to sm8750_scm_owner, as it owns the DRV-2 and GCC vote
 // words: Sm8750Gpu links before both radios, whose descriptors name org.erhai.driver.Sm8750Gpu as a library, so the KC resolves
-// every import to that one copy; the KC linker merges weak definitions only inside one kext, tooling/k27/coalesce-weak.py, so a word
+// every import to that one copy; the KC linker merges weak definitions only inside one kext, so a word
 // each user defined for itself would split):
 //   sm8750_wcn_rails_state   bits 7:0 the owners (SM8750_WCN_WLAN, SM8750_WCN_BT); bits 15:8 the rails whose enable this helper added
 //                           (they read disabled before its vote; bit 8 + the rail's index); bit 31 the rails are up (voted and read
@@ -21,15 +20,15 @@
 // The protocol (this file implements it; nothing else writes the words):
 //   lock    compare-exchange 0 -> tag. A kext already holding it only counts one more hold (its get inside its own enable-pin
 //           section); the count is the kext's, under its hold mutex. Waiting sleeps 1 ms a try, is reported at the first wait and
-//           every 5 s, and is bounded (bound_ms, default 30 s: six rail transactions behind a DRV-2 lock held by others take at most
-//           about 13 s); past the bound the caller gets Sm8750WcnBusy and does nothing (no take-over: a radio that stays off is the
+//           every 5 s, and is bounded (bound_ms, default 30 s); past the bound the caller gets Sm8750WcnBusy and does nothing (no take-over: a radio that stays off is the
 //           safe outcome).
 //   get     under the lock. Rails up (bit 31): every voted rail is read back over SPMI and must read enabled; then the client's bit is
 //           added and nothing is sent. Otherwise the vote, the rules of Sm8750Wifi's level 2 (steps 201..203): every rail and the two
-//           PHY LDOs read (a voted rail that cannot be read refuses the vote unless `blind`); the six rails in piano's DT supply
+//           PHY LDOs read (a voted rail that cannot be read refuses the vote); the six rails in piano's DT supply
 //           order, one VRM transaction each: mode NPM, a voltage (the DT minimum, or what the PMIC reports when that is higher and
 //           within the DT maximum; no voltage command above the maximum) and the enable; 5 ms; every rail read again: none lower,
-//           none that was enabled now disabled, the PHY LDOs (one is the UFS PHY's PLL) never voted. Success sets bit 31, the
+//           none that was enabled now disabled, the PHY LDOs (one is the UFS PHY's PLL) never voted; then the reference clock, which
+//           stays voted. Success sets bit 31, the
 //           added-enable bits and the client's bit; a failure adds no owner bit and, when no owner was there, withdraws the enables
 //           this attempt added. Idempotent per client.
 //   put     under the lock: the client's bit dropped. When no owner is left and the caller passes SM8750_WCN_RELEASE, the enables this
@@ -72,13 +71,14 @@ enum {
 enum {
     Sm8750WcnOk = 0,
     Sm8750WcnArgument = -2,
-    Sm8750WcnRailRead = -4,                    // a voted rail's PMIC state could not be read (and not blind)
+    Sm8750WcnRailRead = -4,                    // a voted rail's PMIC state could not be read
     Sm8750WcnRailVote = -5,                    // a VRM transaction was refused or did not complete
     Sm8750WcnRailDropped = -6,                 // a rail read back lower, or disabled after it was enabled
     Sm8750WcnBusy = -16,                       // the PMU lock stayed held past the bound
 };
 // Where get/put stopped (Sm8750WcnRails::step; negative where it failed), Sm8750Wifi's numbers for the same steps.
-enum { Sm8750WcnStepRead = 201, Sm8750WcnStepVote = 202, Sm8750WcnStepCheck = 203, Sm8750WcnStepVerify = 211, Sm8750WcnStepRelease = 221 };
+enum { Sm8750WcnStepRead = 201, Sm8750WcnStepVote = 202, Sm8750WcnStepCheck = 203, Sm8750WcnStepVerify = 211,
+       Sm8750WcnStepClock = 212, Sm8750WcnStepRelease = 221 };
 
 // The six PMU rails and the PHY's two LDOs, in piano's DT order (wcn7860-pmu's vdd*-supply; the regulators' cmd-db names and the
 // DT's voltage ranges): the same facts as package/Sm8750Wifi/WifiHw.h kRails, from the running Ubuntu DT (out/inputs/sm8750-boot.dtb)
@@ -92,6 +92,9 @@ typedef struct Sm8750WcnRail {
     uint8_t min_mode;
 } Sm8750WcnRail;
 enum { SM8750_WCN_RAIL_COUNT = 8, SM8750_WCN_VOTED_RAILS = 6 };
+// The PMU's reference clock, RPMH_RF_CLK1 of the stock bt_peach node and of mainline's wcn7860-pmu: a VRM resource with an enable
+// only. Without it neither radio answers; whether the boot loader leaves it running differs from board to board.
+#define SM8750_WCN_REF_CLOCK "rfclka1"
 #include "ErhaiWifiBoard.h"
 #define WCN_RAIL(supply, label, resource, sid, smps, ldo, order, lo, hi, mode) \
     {supply, label, resource, sid, smps, ldo, order, lo, hi, mode},
@@ -125,8 +128,7 @@ enum {
 
 typedef struct Sm8750WcnRailsOps {
     void *context;
-    // One VRM transaction of `count` (1..3) commands for the resource called `resource` in cmd-db, on apps DRV-2 under the DRV-2
-    // lock. 0, or negative.
+    // One RPMh batch of `count` (1..3) commands for the resource called `resource` in cmd-db (a rail or the clock). 0, or negative.
     int (*vrm)(void *context, const char *resource, const Sm8750WcnVrmCmd *cmds, unsigned count);
     // One regulator over the SPMI observer channel (reads only): STATUS1 (0x08), the set point (0x40/0x41, mV), MODE (0x45), EN_CTL
     // (0x46). Exactly Sm8750Wifi's Hw::pmic. 0, or negative.
@@ -153,7 +155,6 @@ typedef struct Sm8750WcnRails {
     uint32_t tag;                             // this kext's: nonzero, its own
     uint32_t bound_ms;                        // 0: Sm8750WcnDefaultBoundMs
     const Sm8750WcnRailsOps *ops;
-    int blind;                                // vote a rail whose state could not be read (Sm8750Wifi's sm8750-wifi-blind)
     uint16_t ppid[SM8750_WCN_RAIL_COUNT];      // the caller's survey; 0: found here with ops->pmic_type
     // The last get/put, as this kext saw it:
     Sm8750WcnRailRecord rail[SM8750_WCN_RAIL_COUNT];
@@ -312,7 +313,7 @@ static inline uint32_t sm8750_wcn_rails_withdraw(Sm8750WcnRails *r, uint32_t mas
     return done;
 }
 
-// Steps 201..203. *added gets the rail bits whose enable this vote added. 0, or the error (r->step negative where it failed).
+// Steps 201..203, then the reference clock (never withdrawn). *added gets the rail bits whose enable this vote added. 0, or the error (r->step negative where it failed).
 static inline int sm8750_wcn_rails_vote(Sm8750WcnRails *r, uint32_t *added)
 {
     *added = 0;
@@ -327,7 +328,7 @@ static inline int sm8750_wcn_rails_vote(Sm8750WcnRails *r, uint32_t *added)
         sm8750_wcn_rail_read(r, i, 0);
     }
     for (unsigned i = 0; i < SM8750_WCN_RAIL_COUNT; ++i)
-        if (sm8750_wcn_rail_table[i].order && !r->rail[i].read && !r->blind) {
+        if (sm8750_wcn_rail_table[i].order && !r->rail[i].read) {
             r->step = -Sm8750WcnStepRead;
             return r->error = Sm8750WcnRailRead;
         }
@@ -381,12 +382,17 @@ static inline int sm8750_wcn_rails_vote(Sm8750WcnRails *r, uint32_t *added)
         const Sm8750WcnRailRecord *x = &r->rail[i];
         const Sm8750WcnRail *t = &sm8750_wcn_rail_table[i];
         if (!t->order) continue;
-        if (r->blind && !x->read_after) continue;
         if (!x->read_after || !(x->enable_after & 0x80u) ||
             x->millivolts_after < t->min_mv || x->mode_after < t->min_mode) {
             r->step = -Sm8750WcnStepCheck;
             return r->error = Sm8750WcnRailDropped;
         }
+    }
+    r->step = Sm8750WcnStepClock;
+    const Sm8750WcnVrmCmd clock = {Sm8750WcnVrmEnable, 1};
+    if (r->ops->vrm(r->ops->context, SM8750_WCN_REF_CLOCK, &clock, 1)) {
+        r->step = -Sm8750WcnStepClock;
+        return r->error = Sm8750WcnRailVote;
     }
     return Sm8750WcnOk;
 }
@@ -531,7 +537,7 @@ static inline void sm8750_wcn_kernel_report(void *c, uint32_t event, uint32_t a,
     IOLog("%s: wcn rails (ours %#x): %s\n", k->label, k->rails.tag, line);
 }
 #define SM8750_WCN_KERNEL_RAILS(name, tag, label, vrm, pmic, pmic_type)                                                           \
-    Sm8750WcnKernelRails name = {{&sm8750_wcn_rails_state, &sm8750_wcn_pmu_owner, (tag), 0, &name.ops, 0, {}, {}, 0, 0, 0, 0, 0, 0,  \
+    Sm8750WcnKernelRails name = {{&sm8750_wcn_rails_state, &sm8750_wcn_pmu_owner, (tag), 0, &name.ops, {}, {}, 0, 0, 0, 0, 0, 0,     \
                                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr},                                                                   \
                                 {&name, (vrm), (pmic), (pmic_type), sm8750_wcn_kernel_sleep, sm8750_wcn_kernel_mutex_lock,            \
                                  sm8750_wcn_kernel_mutex_unlock, sm8750_wcn_kernel_report},                                         \

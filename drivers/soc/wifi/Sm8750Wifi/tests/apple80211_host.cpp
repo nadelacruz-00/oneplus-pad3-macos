@@ -126,8 +126,6 @@ struct Rig {
 // the separate Sta suite verifies its actual command ordering.
 struct PowerRig : Rig {
   WifiUserControl owner;
-  WifiBootPower bootGuard;
-  PowerRig() { bootGuard.enabled = false; } // existing unrestricted-lifecycle replays
   unsigned powerEvents = 0, downEvents = 0;
   void publish(bool acceptedPowerSet = false) {
     const bool on = WifiUserControl::power(owner.read());
@@ -146,7 +144,7 @@ struct PowerRig : Rig {
     Answer a = ask(true, type, length);
     if (!a.error && (a.effects & (kDoPowerChanged | kDoDisassociate))) {
       if (a.effects & kDoDisassociate) owner.disconnect();
-      else if (!bootGuard.setPower(owner, a.powerOn)) a.error = EBUSY;
+      else owner.setPower(a.powerOn);
       publish(!a.error && (a.effects & kDoPowerChanged) != 0);
     }
     return a;
@@ -214,50 +212,22 @@ int main()
 {
   testCallers();
   testLinkQuality();
-  // Replay validated SET19 -> production boot guard -> owner -> coherent GET
-  // and accepted-SET event. Early OFF must not create even a pending cycle.
-  for (bool explicitArm : {false, true}) {
+  // Replay validated SET19 -> owner -> coherent GET and accepted-SET event.
+  {
     PowerRig r;
-    r.bootGuard.enabled = true;
-    CHECK(!r.bootGuard.isArmed() && r.getPower());
     const uint32_t initial = r.owner.read();
-    for (unsigned daemon = 0; daemon < 3; ++daemon) {
-      r.setPowerRecord(false);
-      CHECK(r.control(kPower, sizeof(Power)).error == EBUSY);
-      CHECK(r.getPower() && r.owner.read() == initial && !r.owner.radioStop());
-      CHECK(r.powerEvents == daemon);
-      r.setPowerRecord(true);
-      CHECK(!r.control(kPower, sizeof(Power)).error && !r.bootGuard.isArmed());
-    }
-    CHECK(r.powerEvents == 3 && r.downEvents == 0);
     r.setPowerRecord(false);
-    r.put32(0, 2); // invalid payload cannot mutate/arm the guard
-    CHECK(r.control(kPower, sizeof(Power)).error == kErrInval);
-    CHECK(!r.bootGuard.isArmed() && r.owner.read() == initial && r.powerEvents == 3);
-    // Automatic SET20 cannot prove user power intent. Joining must leave the
-    // guard in place; only an explicit root write arms real OFF.
-    if (!explicitArm) CHECK(!r.associate().error && r.owner.join());
-    CHECK(!r.bootGuard.isArmed());
-    r.setPowerRecord(false);
-    CHECK(r.control(kPower, sizeof(Power)).error == EBUSY && r.getPower() && !r.owner.radioStop());
-    r.bootGuard.arm();
-    CHECK(r.bootGuard.isArmed());
+    r.put32(0, 2);   // an invalid payload changes nothing
+    CHECK(r.control(kPower, sizeof(Power)).error == kErrInval && r.owner.read() == initial && r.powerEvents == 0);
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
       r.setPowerRecord(false);
-      CHECK(!r.control(kPower, sizeof(Power)).error && !r.getPower());
-      CHECK(r.owner.radioStop());
+      CHECK(!r.control(kPower, sizeof(Power)).error && !r.getPower() && r.owner.radioStop());
       r.owner.radioOff(r.owner.read());
       r.setPowerRecord(true);
-      CHECK(!r.control(kPower, sizeof(Power)).error && r.getPower());
-      CHECK(r.owner.allowed(r.owner.read()) && r.bootGuard.isArmed());
+      CHECK(!r.control(kPower, sizeof(Power)).error && r.getPower() && r.owner.allowed(r.owner.read()));
+      CHECK(r.powerEvents == 2 * cycle + 2);
     }
   }
-
-  // D.1 keeps one explicit boot-argument A/B: omitted/zero is the new asynchronous path;
-  // one selects the legacy preassigned/synchronous path.
-  CHECK(!useIfnet2Old(0));
-  CHECK(!useIfnet2Old(2));
-  CHECK(useIfnet2Old(kIfnet2Old));
 
   // ASSOC_DONE may precede WPA2 authorization. The public link/SSID/BSSID
   // transition waits for authorization. A disconnect emits one down transition.
@@ -295,6 +265,18 @@ int main()
           events.codes[2] == 2 && events.codes[3] == 3);
     events = associationEvents(open, failed, false);
     CHECK(events.count == 3 && events.codes[0] == 4 && events.codes[1] == 2 && events.codes[2] == 3);
+
+    // An enterprise network is up at association and not again with its keys.
+    for (const uint8_t auth : {SM8750_WIFI_AUTH_WPA2_ENTERPRISE, SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256}) {
+      pending.authType = open.authType = auth;
+      CHECK(associationUp(pending));
+      events = associationEvents(old, pending, false);
+      CHECK(events.count == 4 && events.codes[0] == 9 && events.codes[1] == 4 &&
+            events.codes[2] == 2 && events.codes[3] == 3);
+      open.result = pending.result;
+      CHECK(associationEvents(pending, open, false).count == 0);
+      CHECK(associationLinkDownEvent(pending, Association{}));
+    }
   }
 
   // Post-size checks include both BSD vectors and the 24-byte kernel header.
@@ -313,25 +295,20 @@ int main()
       1, 0, 0, 0, 0xbf, 0xff, 0xff, 0xff, 0x34, 0x12, 0x78, 0x56, 0, 0, 0, 0,
       1, 0, 0, 0, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 0, 0, 0, 0,
     };
-    const uint8_t scanBytes[] = {1, 0, 0, 0, 0, 0, 0, 0};
-    for (bool scanStatus : {false, true}) {
-      for (const uint32_t code : {kEvPowerChanged, kEvSsidChanged, kEvBssidChanged, kEvLinkChanged,
-                                  kEvAssocDone, kEvScanDone, kEvScanCacheUpdated}) {
-        Power power = {};
-        power.version = 1; power.radios = 1; power.state[0] = 1;
-        const auto payload = bsdEventPayload(code, link, scanStatus, code == kEvPowerChanged ? &power : nullptr);
-        CHECK(kBsdEventHeaderSize + kBsdEventNameSize + payload.size <= kBsdEventMaxSize);
-        if (code == kEvPowerChanged) {
-          const uint8_t powerBytes[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-          CHECK(payload.size == sizeof powerBytes && std::memcmp(payload.data, powerBytes, sizeof powerBytes) == 0);
-          CHECK(bsdEventPayload(code, link, scanStatus).size == 0);
-        } else if (code == kEvLinkChanged) {
-          CHECK(payload.size == sizeof linkBytes && std::memcmp(payload.data, linkBytes, sizeof linkBytes) == 0);
-        } else if (code == kEvScanDone && scanStatus) {
-          CHECK(payload.size == sizeof scanBytes && std::memcmp(payload.data, scanBytes, sizeof scanBytes) == 0);
-        } else {
-          CHECK(payload.size == 0 && payload.data == nullptr);
-        }
+    for (const uint32_t code : {kEvPowerChanged, kEvSsidChanged, kEvBssidChanged, kEvLinkChanged,
+                                kEvAssocDone, kEvScanDone, kEvScanCacheUpdated}) {
+      Power power = {};
+      power.version = 1; power.radios = 1; power.state[0] = 1;
+      const auto payload = bsdEventPayload(code, link, code == kEvPowerChanged ? &power : nullptr);
+      CHECK(kBsdEventHeaderSize + kBsdEventNameSize + payload.size <= kBsdEventMaxSize);
+      if (code == kEvPowerChanged) {
+        const uint8_t powerBytes[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        CHECK(payload.size == sizeof powerBytes && std::memcmp(payload.data, powerBytes, sizeof powerBytes) == 0);
+        CHECK(bsdEventPayload(code, link).size == 0);
+      } else if (code == kEvLinkChanged) {
+        CHECK(payload.size == sizeof linkBytes && std::memcmp(payload.data, linkBytes, sizeof linkBytes) == 0);
+      } else {
+        CHECK(payload.size == 0 && payload.data == nullptr);
       }
     }
   }
@@ -344,7 +321,7 @@ int main()
   CHECK(sizeof(Power) == 24 && sizeof(Rssi) == 52 && sizeof(LinkEvent) == 32 && sizeof(Channel) == 12);
   CHECK(kEvScanDone == 10 && kEvScanCacheUpdated == 15);
   CHECK(kChannelsInfoBytes == 0x2720 && kChannelsInfoCountAt == 0x0c && kChannelsInfoChannelAt == 0x32e &&
-        kChannelsInfoBitmapAt == 0x12d0 && kChannelCount == 22 && kGapDefault == kGapAll);
+        kChannelsInfoBitmapAt == 0x12d0 && kChannelCount == 22);
   CHECK(kSiocSA80211 == 0x802869c8UL && kSiocGA80211 == 0xc02869c9UL);
   // _IOW('i', 200, 40 bytes) and _IOWR('i', 201, 40 bytes)
   CHECK(((kSiocSA80211 >> 16) & 0x1fff) == 40 && (kSiocSA80211 & 0xff) == 200 && ((kSiocSA80211 >> 8) & 0xff) == 'i');
@@ -380,12 +357,6 @@ int main()
     CHECK((r.at(0)[45 / 8] & (1u << (45 % 8))) == 0 && (r.at(0)[47 / 8] & (1u << (47 % 8))) == 0);
     for (uint8_t unsupported : {33u, 76u, 96u, 105u, 107u, 109u, 140u, 141u, 160u})
       CHECK((r.at(0)[unsupported / 8] & (1u << (unsupported % 8))) == 0);
-    r.st.sheng = kShengAll;   // no sheng bit changes the bitmap (0x4, which added 46, is retired: 46 is always there)
-    std::vector<uint8_t> plain(r.at(0), r.at(0) + 23);
-    std::memset(r.user.mem.data(), 0xa5, 64);
-    a = r.ask(false, kCardCapabilities, 23);
-    CHECK(a.error == 0 && std::memcmp(plain.data(), r.at(0), 23) == 0);
-    r.st.sheng = 0;
     a = r.ask(false, kStatusDevName, 1028);
     CHECK(a.error == 0 && std::strcmp(reinterpret_cast<const char *>(r.at(0)), "Sm8750Wifi") == 0);
     // a get without a buffer is refused (the bind always gives one)
@@ -674,15 +645,10 @@ int main()
     std::memset(r.user.mem.data() + 4, 0, 6);  // all-zero MAC rejected
     CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == kErrInval);
     r.st.awdlEnabled = false;
-    r.st.gaps = kGapCountryCode;
-    CHECK(r.ask(false, kChannelsInfo, kChannelsInfoBytes).error == kErrUnsupported);
-    r.st.gaps = kGapChannelsInfo;
-    CHECK(r.ask(false, kCountryCode, 3).error == kErrUnsupported);
     // unknown requests, both ways
     CHECK(r.ask(false, kInfraEnumerated, 16).error == kErrUnsupported);
     CHECK(r.ask(false, kVirtualIfRole, 0, false).error == kErrUnsupported);   // the infrastructure interface is not a virtual one
-    Answer e = r.ask(true, kInfraEnumerated, 1);                               // accepted by default (kAcceptInfraEnumerated)
-    CHECK(e.error == 0 && e.accepted && r.st.acceptedUnknown == 1);
+    CHECK(r.ask(true, kInfraEnumerated, 1).error == 0);
     CHECK(r.associate().error == 0);
     CHECK(r.ask(true, kCipherKey, 148).error == 0);
     CHECK(r.ask(false, 9999, 16).error == kErrUnsupported);
@@ -848,7 +814,6 @@ int main()
           fromKernel.associationCredentialCipher == 10);
   }
 
-  // ---- the accept modes: unknown sets accepted, unknown gets zeroed at their own length (in pieces), VIRTUAL_IF_ROLE answered
   // ---- an established supplicant link: the state requests expose the same BSS and telemetry airportd uses
   {
     Rig r;
@@ -919,33 +884,12 @@ int main()
     CHECK(r.associate().error == 0 && r.ask(true, kDisassociate, 0).error == 0);
   }
 
-  // ---- the accept modes: unknown sets accepted, unknown gets zeroed at their own length (in pieces), VIRTUAL_IF_ROLE answered
+  // ---- a request without a layout of ours is refused, and each kind is logged once
   {
     Rig r;
-    CHECK(r.st.accept == kAcceptDefault);
     CHECK(r.ask(true, 85, 2068).error == kErrUnsupported && r.ask(false, 115, 2600).error == kErrUnsupported);
-    r.st.accept = kAcceptDefault | kAcceptUnknownSets;
-    Answer a = r.ask(true, 85, 2068);
-    CHECK(a.error == 0 && a.accepted);
-    CHECK(r.ask(false, 115, 2600).error == kErrUnsupported);   // gets still refused
-    r.st.accept |= kAcceptUnknownGets;
-    std::memset(r.user.mem.data(), 0xa5, 4096);
-    a = r.ask(false, 115, 2600);
-    CHECK(a.error == 0 && a.accepted && a.wrote == 2600 && r.at(0)[0] == 0 && r.at(2599)[0] == 0 && r.at(2600)[0] == 0xa5);
-    a = r.ask(false, 353, 0, false);
-    CHECK(a.error == 0 && r.rq.value == 0);
-    CHECK(r.ask(false, kVirtualIfRole, 0, false).error == kErrUnsupported);   // not by kAcceptUnknownGets
-    r.st.accept |= kAcceptVirtualRole;
-    a = r.ask(false, kVirtualIfRole, 0, false);
-    CHECK(a.error == 0 && a.accepted && r.rq.value == 0);
-    // the handlers of ours and the join's sets (M2) are not changed by any mode
-    CHECK(r.ask(false, kRssi, 52).error == kErrNotAssociated && r.associate().error == 0);
-    r.st.accept = 0;
-    CHECK(r.ask(true, kInfraEnumerated, 1).error == kErrUnsupported && r.associate().error == 0);
     Seen seen;
-    CHECK(seen.first(85, true, 2068, 0) && !seen.first(85, true, 2068, 0));
-    seen.clear();
-    CHECK(seen.count == 0 && seen.first(85, true, 2068, 0));
+    CHECK(seen.first(85, true, 2068, 0) && !seen.first(85, true, 2068, 0) && seen.count == 1);
   }
 
   // ---- channels: the 22 this station scans, each with its band
@@ -1081,27 +1025,28 @@ int main()
     // owes nothing, a live one its SCAN_DONE when the radio's ask ended, or at once when the radio could not take it.
     {
       ScanEnds e;
+      State st;   // no thread in its list
       CHECK(scanEndKind(kScanTypeCached, false) == kScanEndHeld && scanEndKind(kScanTypeCached, true) == kScanEndHeld &&
             scanEndKind(1, true) == kScanEndRadio && scanEndKind(0xffffffffu, true) == kScanEndRadio &&
             scanEndKind(1, false) == kScanEndNow);   // a live scan the radio could not take: its end at once
       scanEndOwed(e, kScanEndHeld, 0);
       scanEndOwed(e, kScanEndNow, 0);
-      CHECK(e.radioAsked == 0 && e.radioDone == 0 && scanEndsFromRadio(e, 0) == 0);   // nothing owed, no timer
+      CHECK(e.radioAsked == 0 && e.radioDone == 0 && scanEndsFromRadio(e, st, 0) == 0);   // nothing owed, no timer
       // the radio's serials run on from earlier asks (another front end before this one): asked 41, nothing ended yet
       scanEndOwed(e, kScanEndRadio, 41);
-      CHECK(scanEndsFromRadio(e, 40) == 0);   // the radio says 40 ended: an ask before this one, nothing owed
-      CHECK(scanEndsFromRadio(e, 41) == 1);   // its probes ran: one end, once
-      CHECK(scanEndsFromRadio(e, 41) == 0);
+      CHECK(scanEndsFromRadio(e, st, 40) == 0);   // the radio says 40 ended: an ask before this one, nothing owed
+      CHECK(scanEndsFromRadio(e, st, 41) == 1);   // its probes ran: one end, once
+      CHECK(scanEndsFromRadio(e, st, 41) == 0);
       // two asks, the first replaced before the radio took it: both end when the second does
       scanEndOwed(e, kScanEndRadio, 42);
       scanEndOwed(e, kScanEndRadio, 43);
-      CHECK(scanEndsFromRadio(e, 41) == 0 && scanEndsFromRadio(e, 43) == 2 && scanEndsFromRadio(e, 44) == 0);
+      CHECK(scanEndsFromRadio(e, st, 41) == 0 && scanEndsFromRadio(e, st, 43) == 2 && scanEndsFromRadio(e, st, 44) == 0);
       // one at a time: the first ended, the second not yet
       scanEndOwed(e, kScanEndRadio, 44);
       scanEndOwed(e, kScanEndRadio, 45);
-      CHECK(scanEndsFromRadio(e, 44) == 1 && scanEndsFromRadio(e, 45) == 1);
+      CHECK(scanEndsFromRadio(e, st, 44) == 1 && scanEndsFromRadio(e, st, 45) == 1);
       // a serial past every ask (none of ours) moves nothing
-      CHECK(scanEndsFromRadio(e, 50) == 0 && e.radioDone == 45);
+      CHECK(scanEndsFromRadio(e, st, 50) == 0 && e.radioDone == 45);
       // SCAN_CACHE_UPDATED: only when a list was published since the last look (the first look counts, posts nothing)
       CHECK(!scanListChanged(e, 7) && !scanListChanged(e, 7) && scanListChanged(e, 8) && !scanListChanged(e, 8));
       CHECK(scanListChanged(e, 11) && !scanListChanged(e, 11));   // several lists between two looks: one event
@@ -1127,7 +1072,7 @@ int main()
       }
       CHECK(!bg.ask(false, kScanResult, kScanResultBytes27).error);
       std::memcpy(&current, bg.at(0), sizeof current);
-      CHECK(current.rssi == -33 && current.bssid[5] == 3 && scanEndsFromRadio(ends, 1) == 0);
+      CHECK(current.rssi == -33 && current.bssid[5] == 3 && scanEndsFromRadio(ends, bg.st, 1) == 0);
       CHECK(!bg.ask(true, kScanCacheClear, 0, false).error);
       CHECK(scanListChanged(ends, 5) && !ends.refreshBeforeRead(bg.st));
       CHECK(bg.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
@@ -1142,11 +1087,11 @@ int main()
     {   // DRIVER_AVAILABLE (event 55): the 0xf8-byte record, available at +8, inside the single-mbuf kernel event
       DriverAvailability availability = {};
       availability.available = 1;
-      const auto payload = bsdEventPayload(kEvDriverAvailable, LinkEvent{}, false, nullptr, &availability);
+      const auto payload = bsdEventPayload(kEvDriverAvailable, LinkEvent{}, nullptr, &availability);
       CHECK(payload.size == 0xf8 && static_cast<const uint8_t *>(payload.data)[8] == 1 &&
             static_cast<const uint8_t *>(payload.data)[4] == 0);
       CHECK(kBsdEventHeaderSize + kBsdEventNameSize + payload.size == kBsdEventMaxSize);
-      CHECK(bsdEventPayload(kEvDriverAvailable, LinkEvent{}, false).size == 0);
+      CHECK(bsdEventPayload(kEvDriverAvailable, LinkEvent{}).size == 0);
     }
     std::memset(r.user.mem.data(), 0, kScanResultBytes27);
     r.st.nowNs = 0x1122334455667788ull;
@@ -1175,7 +1120,7 @@ int main()
     CHECK(got.elements[0] == 0 && got.elements[6] == 1 && got.elements[16] == 3 && got.elements[17] == 1 && got.elements[18] == 6);
     CHECK(got.elementsLength == 6 + 10 + 3 + 6);
     a = r.ask(false, kScanResult, kScanResultBytes27);
-    CHECK(a.error == kErrEndOfResults && r.st.cursor == 0 && r.st.listEnds == 1);
+    CHECK(a.error == kErrEndOfResults && a.records == 2 && !scanListHeld(r.st) && r.st.listEnds == 1);
     // and again from the first
     a = r.ask(false, kScanResult, kScanResultBytes27);
     std::memcpy(&got, r.at(0), sizeof got);
@@ -1193,6 +1138,60 @@ int main()
     // an empty list: the end at once
     Rig e2;
     CHECK(e2.ask(true, kScanReq, 0x80).error == 0 && e2.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+  }
+
+  // ---- several threads in the list at once: each reads all of it, and it stays as it is until they are through
+  {
+    Rig r;
+    for (uint8_t i = 0; i < 3; ++i) r.st.scan.bss[i] = network(uint8_t(i + 1), "net", 5180, -45, true);
+    r.st.scan.count = 3;
+    constexpr uint64_t kA = 0x1001, kB = 0x2002;
+    // The last byte of the BSSID thread THREAD reads, or minus the error.
+    const auto read = [&](uint64_t thread) -> int {
+      r.st.thread = thread;
+      const Answer a = r.ask(false, kScanResult, kScanResultBytes27);
+      if (a.error) return -a.error;
+      ScanResult got;
+      std::memcpy(&got, r.at(0), sizeof got);
+      return got.bssid[5];
+    };
+    CHECK(read(kA) == 1);
+    r.st.thread = kB;   // B's own scan starts B at the first record, not A
+    CHECK(scanListHeld(r.st, true) && r.ask(true, kScanReq, 0x80).error == 0);
+    CHECK(read(kA) == 2 && read(kB) == 1 && read(kA) == 3 && read(kA) == -kErrEndOfResults);
+    CHECK(scanListHeld(r.st) && read(kB) == 2 && read(kB) == 3 && read(kB) == -kErrEndOfResults && !scanListHeld(r.st));
+
+    // A scan's end waits one tick for each thread it finds in the middle: A is through at the second, B only began.
+    ScanEnds ends;
+    const auto tick = [&](uint32_t done) { return scanEndsFromRadio(ends, r.st, done); };
+    scanEndOwed(ends, kScanEndRadio, 1);
+    CHECK(read(kA) == 1 && tick(0) == 0 && tick(0) == 0 && tick(1) == 0);
+    CHECK(read(kA) == 2 && read(kA) == 3 && read(kA) == -kErrEndOfResults && read(kB) == 1 && read(kB) == 2);
+    CHECK(tick(1) == 0 && read(kB) == 3 && read(kB) == -kErrEndOfResults && tick(1) == 1);
+    // One that stopped half way holds up neither the end nor a published list; with nothing to replace the list, no place moves.
+    scanEndOwed(ends, kScanEndRadio, 2);
+    CHECK(read(kA) == 1 && tick(2) == 0 && tick(2) == 1 && !scanListHeld(r.st));
+    CHECK(read(kA) == 1 && tick(2) == 0 && tick(2) == 0 && read(kA) == 2);
+    ends.pendingList = true;
+    CHECK(!ends.refreshBeforeRead(r.st) && tick(2) == 0 && scanListHeld(r.st) && tick(2) == 0 && ends.refreshBeforeRead(r.st));
+
+    // A record that could not be copied out is no place in the list; with the radio off there is none.
+    r.st.thread = kA;
+    Req bad = {};
+    std::strcpy(bad.name, "en2");
+    bad.type = kScanResult;
+    bad.length = kScanResultBytes27;
+    bad.data = 0x1000;
+    CHECK(handle(r.st, kId, false, bad, r.io, r.scratch.data(), nullptr).error == kErrFault && !scanListHeld(r.st));
+    CHECK(read(kA) == 1);
+    r.st.power = false;
+    CHECK(read(kA) == -kErrPowerOff && !scanListHeld(r.st));
+    r.st.power = true;
+
+    // More threads than slots: the newest is served; a cleared list has no reader.
+    for (uint64_t t = 1; t <= kScanReadersMax + 1; ++t) CHECK(read(t) == 1);
+    CHECK(read(kScanReadersMax + 1) == 2 && read(2) == 2);
+    CHECK(r.ask(true, kScanCacheClear, 0, false).error == 0 && !scanListHeld(r.st));
   }
 
   // ---- the registry's address form; what is not a whole address is refused
@@ -1250,20 +1249,13 @@ int main()
     Rig r;
     r.st.scan.bss[0] = network(1, "a", 2412, -50, false);
     r.st.scan.count = 1;
-    r.st.accept = kAcceptInfraEnumerated | kAcceptUnknownSets | kAcceptUnknownGets | kAcceptVirtualRole;
     // every request kind, both ways, many times over: nothing grows (the state is a fixed block; its counters only count)
     for (int round = 0; round < 50; ++round)
       for (int32_t t = 0; t < 700; ++t) {
         r.ask(false, t, 64);
         r.ask(true, t, 64);
       }
-    CHECK(r.st.cursor <= r.st.scan.count && r.st.scan.count <= 1);   // (SCANCACHE_CLEAR among the requests empties it)
-    // the largest zero answer is clipped at 64 KiB however long a request says it is
-    Rig big;
-    big.user.mem.resize(80 * 1024, 0xa5);
-    big.st.accept = kAcceptUnknownGets;
-    Answer a = big.ask(false, 9999, 0x7fffffff);
-    CHECK(a.error == 0 && a.wrote == 64 * 1024 && big.rq.length == 64 * 1024);
+    CHECK(!scanListHeld(r.st) && r.st.scan.count <= 1);   // (SCANCACHE_CLEAR among the requests empties it)
   }
 
   // ---- the user client's kernel-buffer test (sheng bit 0x8): a range knows what lies inside it, exactly and without wrapping
@@ -1397,6 +1389,17 @@ int main()
     CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0004u);
     r.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256;
     CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0800u);
+  }
+
+  // ---- the errors of a day's normal use, and the ones that stay failures of the user client
+  {
+    CHECK(isExpectedStatusErrno(false, kSsid, kErrNotAssociated) && isExpectedStatusErrno(false, kBssid, kErrNotAssociated));
+    CHECK(isExpectedStatusErrno(false, kScanResult, kErrEndOfResults) && isExpectedStatusErrno(false, kScanResult, kErrPowerOff));
+    CHECK(isExpectedStatusErrno(true, kScanReq, kErrPowerOff) && isExpectedStatusErrno(true, kVirtualIfCreate, kErrUnsupported));
+    CHECK(!isExpectedStatusErrno(true, kAssociate, kErrNotAssociated) && !isExpectedStatusErrno(true, kAssociate, kErrEndOfResults));
+    CHECK(!isExpectedStatusErrno(false, kSsid, kErrEndOfResults) && !isExpectedStatusErrno(false, kSsid, kErrFault));
+    CHECK(!isExpectedStatusErrno(true, kAssociate, kErrInval) && !isExpectedStatusErrno(true, kCipherKey, kErrAccess));
+    CHECK(!isExpectedStatusErrno(false, kSsid, -1));
   }
 
   if (failures) {

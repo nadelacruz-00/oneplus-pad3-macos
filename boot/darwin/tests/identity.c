@@ -534,10 +534,85 @@ static void test_adt_upsert(void)
     assert(!darwin_adt_set_root_property(tree, &trunc, cap, "k", (const UINT8 *)"v", 2U));
 }
 
+static void test_boot_video_depth(void)
+{
+    // Mirror XNU PE_init_platform() unpack (pexpert/arm/pe_init.c).
+    const UINT32 cases[][2] = {
+        {0U, 1U}, {1U, 1U}, {2U, 2U}, {3U, 2U}, {99U, 2U},
+    };
+    for (UINTN i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        UINT64 v = darwin_boot_video_depth(32U, cases[i][0]);
+        assert((v & 0xFFU) == 32U);
+        assert(((v >> 16) & 0xFFU) + 1U == cases[i][1]);
+        assert(((v >> 8) & 0xFFU) == 0U);
+        assert(((v >> 24) & 0xFFU) == 0U);
+        DARWIN_PROGRESS_LAYOUT lay;
+        assert(darwin_progress_compute_layout(3392U, 2400U, cases[i][0], &lay));
+        assert(lay.Scale == cases[i][1] && lay.BarW == 234U * cases[i][1]);
+    }
+    assert(darwin_boot_video_depth(0x120U, 2U) == ((1ULL << 16) | 0x20ULL));
+}
+
+static void test_boot_progress(void)
+{
+    DARWIN_PROGRESS_LAYOUT lay;
+    assert(darwin_progress_compute_layout(3392U, 2400U, 2U, &lay));
+    assert(lay.Scale == 2U && lay.BarW == 468U && lay.BarH == 36U);
+    assert(lay.BarX == 1462U && lay.BarY == 2170U);
+    assert(lay.TrackY == 2182U && lay.TrackH == 12U);
+    assert(darwin_progress_compute_layout(1920U, 1080U, 1U, &lay));
+    assert(lay.Scale == 1U && lay.BarW == 234U && lay.BarH == 18U);
+    assert(lay.BarX == 843U && lay.BarY == 972U);
+    assert(lay.TrackY == 978U && lay.TrackH == 6U);
+    assert(!darwin_progress_compute_layout(200U, 100U, 1U, &lay));
+    assert(!darwin_progress_compute_layout(3392U, 2400U, 2U, NULL));
+
+    assert(darwin_progress_compute_layout(3392U, 2400U, 2U, &lay));
+    UINTN bar_pixels = (UINTN)lay.BarW * (UINTN)lay.TrackH;
+    UINT32 bar[468U * 12U];
+    const UINT32 *mid = bar + (lay.TrackH / 2U) * lay.BarW, *last = bar + (lay.TrackH - 1U) * lay.BarW;
+    UINT32 centre = lay.BarW / 2U;
+    assert(!darwin_progress_render_bar_bgra(&lay, 0U, bar, bar_pixels - 1U));
+    assert(darwin_progress_render_bar_bgra(&lay, 0U, bar, bar_pixels));
+    assert(bar[0] == 0U && bar[lay.BarW - 1U] == 0U && last[0] == 0U && last[lay.BarW - 1U] == 0U);
+    // XNU progressmeter_middle2x: two edge rows, eight of track, two edge rows.
+    for (UINT32 y = 0U; y < lay.TrackH; ++y)
+        assert(bar[y * lay.BarW + centre] == ((y < 2U || y >= 10U) ? 0x003D3D3DU : 0x00262626U));
+    assert(mid[0] == 0x003D3D3DU && mid[2] == 0x00262626U && mid[lay.BarW - 1U] == 0x003D3D3DU);
+    assert(darwin_progress_render_bar_bgra(&lay, DARWIN_PROGRESS_READ_END, bar, bar_pixels));
+    UINT32 fill_px = darwin_progress_fill_px(lay.BarW, DARWIN_PROGRESS_READ_END);
+    assert(fill_px == 117U);
+    assert(mid[0] == 0x00CCCCCCU && mid[fill_px - 1U] == 0x00CCCCCCU && mid[fill_px] == 0x00262626U);
+    assert(darwin_progress_render_bar_bgra(&lay, DARWIN_PROGRESS_MAX, bar, bar_pixels));
+    assert(mid[0] == 0x00CCCCCCU && mid[lay.BarW - 1U] == 0x00CCCCCCU && bar[centre] == 0x00CCCCCCU);
+    assert(bar[0] == 0U && bar[lay.BarW - 1U] == 0U);
+
+    assert(darwin_progress_fill_px(468U, 0U) == 0U);
+    assert(darwin_progress_fill_px(468U, 512U) == 234U);
+    assert(darwin_progress_fill_px(468U, 1024U) == 468U);
+    assert(darwin_progress_fill_px(468U, 5000U) == 468U);
+
+    assert(darwin_progress_scale_read(0ULL, 100ULL, DARWIN_PROGRESS_READ_END) == 0U);
+    assert(darwin_progress_scale_read(50ULL, 100ULL, DARWIN_PROGRESS_READ_END) == 128U);
+    assert(darwin_progress_scale_read(100ULL, 100ULL, DARWIN_PROGRESS_READ_END) == DARWIN_PROGRESS_READ_END);
+    assert(darwin_progress_scale_read(150ULL, 100ULL, DARWIN_PROGRESS_READ_END) == DARWIN_PROGRESS_READ_END);
+    assert(darwin_progress_scale_read(10ULL, 0ULL, DARWIN_PROGRESS_READ_END) == 0U);
+    assert(darwin_progress_scale_read(1ULL << 40, 1ULL << 41, DARWIN_PROGRESS_READ_END) == 128U);
+    UINT32 prev = 0U;
+    for (UINT64 done = 0ULL; done <= 138ULL * 1024ULL * 1024ULL; done += 1024ULL * 1024ULL) {
+        UINT32 cur = darwin_progress_scale_read(done, 138ULL * 1024ULL * 1024ULL, DARWIN_PROGRESS_READ_END);
+        assert(cur >= prev && cur <= DARWIN_PROGRESS_READ_END);
+        prev = cur;
+    }
+    assert(prev == DARWIN_PROGRESS_READ_END);
+}
+
 int main(int argc, char **argv)
 {
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);
     test_adt_upsert();
+    test_boot_video_depth();
+    test_boot_progress();
     return 0;
 }

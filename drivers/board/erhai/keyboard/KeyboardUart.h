@@ -8,6 +8,7 @@ bool setupPins(IOService *owner);
 bool detected();
 void armDetect();
 void disarmDetect();
+void parkDetect(bool wakes);
 bool consumeDetectIrq();
 unsigned detectIrqCount();
 void armHall();
@@ -24,35 +25,7 @@ struct RxIrqObservation {
     unsigned statusBits, errorBits, errorReads, overrunReads;
 };
 RxIrqObservation rxIrqs();
-struct PadSamples {
-    unsigned low,high,changes,last;
-    void add(unsigned level) {
-        if(low || high)changes+=(last!=level);
-        if(level)++high;else ++low;
-        last=level;
-    }
-};
-struct PinConfigSamples {
-    unsigned first,last,changes;
-    void add(unsigned config,bool initial) {
-        if(initial)first=config;
-        else if(config!=last)++changes;
-        last=config;
-    }
-};
-struct TxObservation {
-    unsigned bytes,elapsedUs,irqAfterClear,irqAtEnd,geniStatus,command,gpLength,fifo,ios;
-    unsigned txCtl,rxCtl,directionCtl,supplyCtl,directionBefore,directionHigh,directionLow;
-    unsigned ioMacro,outputControl,txCfg,wordLength,pack0,pack1;
-    unsigned forceDefault,clkCtrlRo,cgc,loopback,manualRfr,sIrqEnable;
-    unsigned dmaStatus,dmaLenIn;
-    PadSamples txPad,rxPad,directionPad,supplyPad;
-    PinConfigSamples dirConfigs,supplyConfigs;
-    unsigned directionLatchLow,supplyLatchLow;
-    unsigned padFirstUs,padLastUs,padMaxGapUs,highToCmdUs,highToDmaUs,doneToLowUs;
-    bool done,dmaDone;
-};
-bool send(const uint8_t *bytes,unsigned size,void (*drainRx)(),TxObservation *observation);
+bool send(const uint8_t *bytes,unsigned size,void (*drainRx)());
 uint64_t milliseconds();
 unsigned generation();
 void notify();

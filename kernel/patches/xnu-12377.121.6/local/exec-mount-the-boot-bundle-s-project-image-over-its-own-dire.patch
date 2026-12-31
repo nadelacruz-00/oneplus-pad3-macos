@@ -18,17 +18,17 @@ hidden. Directories that the user or other software installs into are not
 covered, because the view makes the directory itself read-only.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 5d02523..37d567f 100644
+index bce1da4..7c5def3 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8432,6 +8432,165 @@ native_owner_firmlinks_prepare(void)
+@@ -8391,6 +8391,165 @@ native_owner_firmlinks_prepare(void)
  	}
  }
  
 +/* The project image: the board project's own userland (GPU plugin, services, tools, firmware files) in a read-only APFS volume that the
 + * boot bundle carries next to the kernel collection and the trust cache that names its code, so the three always change together and
 + * a new bundle never depends on files an earlier one left in the Data volume. Only with boot-arg project-image=1, which the image
-+ * builder sets when the bundle has one. The volume (found by its UUID, as the SystemOS one) is mounted read-only below the Data
++ * builder sets when the bundle has one. The volume (found by its UUID, as the Preboot one) is mounted read-only below the Data
 + * volume's private/var/db, and each directory its /.project-mounts names (one path per line) is shown read-only over the directory of
 + * the same path: below "/" for a path that begins with System/ (the sealed system's launchd job directories, which nothing writes), as
 + * a union view that adds the image's names to the system's; below the Data volume's root for every other, replacing it outright. The
@@ -187,7 +187,7 @@ index 5d02523..37d567f 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8493,6 +8652,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8452,6 +8611,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (!error) native_staged_apps_prepare(p, scratch);   /* /private/var is still the OS volume's */
  	if (!error) native_owner_firmlinks_prepare();
  	if (!error) native_gpu_addon_prepare(p, scratch);

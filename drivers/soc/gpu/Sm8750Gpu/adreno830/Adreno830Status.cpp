@@ -18,8 +18,6 @@ Adreno830Status adreno830_status=initialStatus();
 /* Weak empty defaults for a build without the board (the host tests). */
 __attribute__((weak)) void boot_progress_gpu_rows(const char (*)[Adreno830StatusRowBytes],unsigned) {}
 __attribute__((weak)) void boot_progress_display_status(const char *,uint64_t) {}
-__attribute__((weak)) void boot_progress_trace(const char *) {}
-__attribute__((weak)) int boot_progress_trace_enabled(void) {return 0;}
 __attribute__((weak)) void adreno830_board_status(const Adreno830Status *) {}
 __attribute__((weak)) void boot_progress_gpu_event(const char *) {}
 }
@@ -90,9 +88,6 @@ void row0(const Adreno830Status *s,Row r)
         /* Physical addresses fit 36 bits (9 digits); a value that fits 32 bits is shown as 8 digits, otherwise 16. */
         r.put('S').dec(s->stage).put('.').hex(s->step,2).put(' ').str(name).str(" FAIL ").hex(s->ioreturn,8).put(' ')
          .hex(s->reg&0xfffffffffULL,1).put('=').hex(s->value,s->value>>32?16:8).str(" r").dec(s->reason);
-        break;
-    case A830Stopped:
-        r.put('S').dec(s->stage).put(' ').str(name).str(" STOP ok ").dec(s->boot_ms).str("ms");
         break;
     case A830Lost:
         r.str("LOST S").dec(s->stage).put('.').hex(s->step,2).put(' ').hex(s->ioreturn,8).str(" r").dec(s->reason)
@@ -345,7 +340,6 @@ unsigned adreno830_status_format(const Adreno830Status *status,char rows[Adreno8
 }
 
 void adreno830_status_mode(unsigned mode) {__atomic_store_n(&overlayMode,mode>2?2:mode,__ATOMIC_RELAXED);}
-unsigned adreno830_status_current_mode(void) {return __atomic_load_n(&overlayMode,__ATOMIC_RELAXED);}
 
 void adreno830_status_reset(void)
 {
@@ -408,13 +402,6 @@ void adreno830_status_end(uint8_t stage,uint32_t elapsed_us)
     uint64_t total=0;
     for(unsigned i=0;i<A830StageCount;++i)total+=s->stage_us[i];
     s->boot_ms=uint32_t(total/1000);
-}
-
-void adreno830_status_stop(uint8_t stage,uint16_t reason)
-{
-    Adreno830Status *s=&adreno830_status;
-    s->stage=stage;s->state=A830Stopped;s->reason=reason;
-    adreno830_status_publish();
 }
 
 void adreno830_status_fail(uint8_t stage,uint16_t step,uint16_t reason,IOReturn ior,uint64_t reg,uint64_t value,uint64_t expect)

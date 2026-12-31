@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Sm8750Video V2 (sm8750-video=3): the firmware. Portable (host tests in tests/bringup_host.cpp with a synthetic signed-image layout
+// The firmware. Portable (host tests in tests/bringup_host.cpp with a synthetic signed-image layout
 // and a secure-world model).
 //
 // Where the file comes from: bundled in firmware/vendor/erhai/Sm8750Video/vpu35_4v.mbn, carried in the boot bundle's
@@ -108,7 +108,6 @@ class Firmware {
   Firmware(O &ops, FwState &st) : ops(ops), st(st) {}
   O &ops;
   FwState &st;
-  int stopAt = 0;
   // The pin (the kernel never changes it; the host tests point it at their synthetic image's own size and SHA-256).
   uint64_t pinBytes = kFirmwareBytes;
   const uint8_t *pinSha = kFirmwareSha256;
@@ -120,7 +119,7 @@ class Firmware {
     return error;
   }
 
-  // 30-38. The core must be powered (V1's on) before this runs (Linux powers it before iris_fw_load).
+  // 30-38. The core must be powered (Power::on) before this runs (Linux powers it before iris_fw_load).
   int load()
   {
     auto &hw = ops.hw;
@@ -148,22 +147,21 @@ class Firmware {
     hw.sha256(bytes, size, st.sha);
     const bool match = size == pinBytes && samePin(st.sha, pinSha);
     st.pinOk = match ? 1 : -1;
-    if (!match || hw.ladder()) hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: %s", (unsigned long long)size, st.sha[0], st.sha[1],
-            st.sha[2], st.sha[3], st.sha[4], st.sha[5], st.sha[6], st.sha[7],
-            match ? "the pinned vpu35_4v.mbn" : "NOT the pinned file: refused");
-    if (!match) return fail(kStepFwPin, kErrFwPin);
-    if (stopAt == kStepFwPin) return fail(kStepFwPin, kErrStopped);
+    if (!match) {
+      hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: NOT the pinned file: refused", (unsigned long long)size,
+              st.sha[0], st.sha[1], st.sha[2], st.sha[3], st.sha[4], st.sha[5], st.sha[6], st.sha[7]);
+      return fail(kStepFwPin, kErrFwPin);
+    }
     hw.stage(kStepFwParse, "the image's headers");
     MemFile f = {bytes, size};
     const int parsed = qcom_mdt_parse(&st.mdt, size, sm8750VideoMemRead, &f);
     const char *why = parsed ? "the ELF or program headers do not parse" : imageVerdict(st.mdt, &st.loadable);
     st.span = parsed ? 0 : qcom_mdt_span(&st.mdt);
     st.metaBytes = parsed ? 0 : qcom_mdt_metadata_size(&st.mdt);
-    if (hw.ladder()) hw.note("firmware: ELF%u, %u program headers, %u loadable, hash at %d, %s, span %#llx at %#llx, metadata %llu bytes%s%s",
-            st.mdt.elf64 ? 64 : 32, st.mdt.count, st.loadable, st.mdt.hash, st.mdt.relocatable ? "relocatable" : "fixed",
-            (unsigned long long)st.span, (unsigned long long)st.mdt.min_address, (unsigned long long)st.metaBytes, why ? ": " : "",
-            why ? why : "");
-    if (why) return fail(kStepFwParse, kErrFwImage);
+    if (why) {
+      hw.note("firmware: %s", why);
+      return fail(kStepFwParse, kErrFwImage);
+    }
     return kOk;
   }
 
@@ -177,7 +175,6 @@ class Firmware {
     if (!meta || !phys || (phys & 0xfff)) return fail(kStepFwMeta, kErrNoMemory);
     if (qcom_mdt_metadata(&st.mdt, sm8750VideoMemRead, &f, meta, st.metaBytes)) return fail(kStepFwMeta, kErrFwImage);
     hw.cleanToPoc(meta, st.metaBytes);
-    if (stopAt == kStepFwMeta) return fail(kStepFwMeta, kErrStopped);
     hw.scmHold(true);
     int rc = held(bytes, size, phys);
     if (rc && st.initDone) {
@@ -196,7 +193,6 @@ class Firmware {
     hw.stage(kStepPasInit, "PAS init_image(9)");
     if (hw.scmPasInit(phys)) return fail(kStepPasInit, kErrScm);
     st.initDone = true;
-    if (stopAt == kStepPasInit) return fail(kStepPasInit, kErrStopped);
     uint64_t region = kCarveoutBytes;
     if (st.mdt.relocatable) {
       hw.stage(kStepPasMemSetup, "PAS mem_setup(9, the carveout, the span)");
@@ -218,13 +214,9 @@ class Firmware {
     (void)size;
     hw.barrier();
     hw.carveoutUnmap();
-    if (hw.ladder()) hw.note("firmware: %u segments, %llu bytes stored at %#llx (+ %#llx mapped write-combined), unmapped", st.loadable,
-            (unsigned long long)st.stored, (unsigned long long)kCarveout, (unsigned long long)region);
-    if (stopAt == kStepPasSegments) return fail(kStepPasSegments, kErrStopped);
     hw.stage(kStepPasAuth, "PAS auth_and_reset(9)");
     if (hw.scmPasAuth()) return fail(kStepPasAuth, kErrScm);
     st.loaded = true;
-    if (stopAt == kStepPasAuth) return fail(kStepPasAuth, kErrStopped);
     hw.stage(kStepMpVideoVar, "MP_VIDEO_VAR: the content-protection ranges");
     if (hw.scmMpVideoVar(kCpStart, kCpSize, kCpNonPixelStart, kCpNonPixelSize)) return fail(kStepMpVideoVar, kErrScm);
     return kOk;

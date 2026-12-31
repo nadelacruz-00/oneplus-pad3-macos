@@ -129,26 +129,22 @@ static void ioBarrier(void *) {++gHw.barriers;}
 static const A830PowerIo gIo={nullptr,ioRead,ioWrite,ioBarrier};
 
 /* ---- clock, mutex, thread event ---------------------------------------------------------------------------------- */
-struct FakeEnv {uint64_t now=1000000000ull;int locked=0;unsigned locks=0,wakes=0,waits=0,threads=0;uint64_t slept=0;};
+struct FakeEnv {uint64_t now=1000000000ull;int locked=0;unsigned locks=0,wakes=0,threads=0;uint64_t slept=0;};
 static FakeEnv gEnv;
 static uint64_t envNow(void *) {return gEnv.now;}
 static void envSleep(void *,uint32_t us) {gEnv.now+=uint64_t(us)*1000;gEnv.slept+=us;}
 static void envDelay(void *,uint32_t us) {gEnv.now+=uint64_t(us)*1000;}
 static void envLock(void *) {if(gEnv.locked){std::fprintf(stderr,"power mutex taken twice\n");std::exit(1);}gEnv.locked=1;++gEnv.locks;}
 static void envUnlock(void *) {if(!gEnv.locked){std::fprintf(stderr,"power mutex released twice\n");std::exit(1);}gEnv.locked=0;}
-static void envWait(void *,uint64_t deadline) {++gEnv.waits;if(deadline>gEnv.now)gEnv.now=deadline;}
-static void envWake(void *) {++gEnv.wakes;}
 static IOReturn envThread(void *,void (*)(void *),void *) {++gEnv.threads;return kIOReturnSuccess;}
 /* One thread: nothing else can make ready true, so the wait runs to its deadline. */
 static void envWaitEvent(void *,const void *,bool (*ready)(void *),void *argument,uint64_t deadline)
 {
     if(!ready(argument) && deadline>gEnv.now)gEnv.now=deadline;
 }
-static void envWakeEvent(void *,const void *) {}
-static const A830PowerEnv gPowerEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,envWait,envWake,nullptr,envWaitEvent,
-                                     envWakeEvent};
-static const A830PowerEnv gThreadEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,envWait,envWake,envThread,envWaitEvent,
-                                      envWakeEvent};
+static void envWakeEvent(void *,const void *) {++gEnv.wakes;}
+static const A830PowerEnv gPowerEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,nullptr,envWaitEvent,envWakeEvent};
+static const A830PowerEnv gThreadEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,envThread,envWaitEvent,envWakeEvent};
 
 /* ---- operations of the other modules ----------------------------------------------------------------------------- */
 struct FakeOps {

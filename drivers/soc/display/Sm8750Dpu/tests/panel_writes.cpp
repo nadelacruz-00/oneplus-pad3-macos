@@ -17,7 +17,7 @@ struct PanelWalk {
     r.hw.stores = &stores;
     r.hw.onVsyncIrq = [this] { return r.f.vblank.onVsyncIrq(); };
     r.f.cfg.level = level;
-    r.f.ladder(r.s, r.m, false);
+    r.f.ladder(r.s, r.m);
   }
   void flip(FakeSurface *surface, FakeSurface *cursor = nullptr, int32_t x = 0, int32_t y = 0, void (*more)(Sm8750DpuFlipRequest &) = nullptr)
   {
@@ -109,9 +109,9 @@ int main(int argc, char **argv)
     uint64_t digest;
   };
   static const Case cases[] = {
-      {"four mixers", 3, 4, 1317, 0xee646ae9ad7a7e80ull},
-      {"two pipes by a crop", 0, 4, 319, 0xfe37726a789be0baull},
-      {"two pipes by address", 1, 4, 239, 0x18386b682b56dffaull},
+      {"four mixers", 3, 4, 1345, 0x1222fd4c13c9f064ull},
+      {"two pipes by a crop", 0, 4, 321, 0xf676bb476fcca2aaull},
+      {"two pipes by address", 1, 4, 241, 0x1fbbce03530aa662ull},
       {"one pipe, two rectangles", 2, 4, 227, 0x4a0dfdfa274b1d6dull},
       {"reflush", 3, 1, 71, 0x6f661542a122233bull},
       {"shift", 3, 2, 71, 0x9f9687504ec4720full},

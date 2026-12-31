@@ -7,18 +7,18 @@
 
 /* The A830 status block (ARCHITECTURE 8.2): a fixed-layout global the driver only stores into. Nothing here logs or
  * formats on a hot path: the stages write fields, adreno830_status_publish() lays the overlay rows out when a stage
- * starts, ends, stops or fails (and the DCVS thread once a second), and hands them to the boot overlay (BootProgress)
+ * starts, ends or fails (and the DCVS thread once a second), and hands them to the boot overlay (BootProgress)
  * and the registry property only when their text changed. */
 enum A830Stage : uint8_t {A830SInputs,A830SPower,A830SSecureCx,A830SSmmu,A830SFirmware,A830SGmu,
                           A830SCp,A830SZap,A830SFence,A830SMetal,A830SDcvs,A830StageCount,A830SRunning=15};
-enum A830State : uint8_t {A830Idle,A830Busy,A830Done,A830Failed,A830Stopped,A830Lost,A830Recovering,A830Slumber};
+enum A830State : uint8_t {A830Idle,A830Busy,A830Done,A830Failed,A830Lost=5,A830Recovering,A830Slumber};
 /* Reason codes (ARCHITECTURE 8.3), shown as r<n>. */
 enum A830Reason : uint16_t {
     A830ReasonNone,A830ReasonArgument,A830ReasonFirmware,A830ReasonSocInfo,A830ReasonCmdDb,A830ReasonTimeout,
     A830ReasonUnexpectedState,A830ReasonReadback,A830ReasonSmc,A830ReasonRpmh,A830ReasonSmmuRoute,A830ReasonSmmuFault,
     A830ReasonNoMemory,A830ReasonGmuNmi,A830ReasonGmuFault,A830ReasonHfiStatus,A830ReasonF2hError,A830ReasonCpFault,
-    A830ReasonHang,A830ReasonIrqWiring,A830ReasonPublish,A830ReasonStopped,
-    A830ReasonGmuHostResource,   /* 22: the GMU asked for a host resource (F2H MEM_ALLOC / CNTR_REGISTER), unsupported in RB mode */
+    A830ReasonHang,A830ReasonIrqWiring,A830ReasonPublish,
+    A830ReasonGmuHostResource=22,   /* 22: the GMU asked for a host resource (F2H MEM_ALLOC / CNTR_REGISTER), unsupported in RB mode */
     A830ReasonIrqStorm,          /* 23: an interrupt was turned off by the storm guard (run-time event, see irq_off) */
     A830ReasonUnsupported,       /* 24: a boot argument asks for what this build does not have (pagani-gpu-hwsched=1) */
     A830ReasonCount
@@ -59,7 +59,7 @@ static inline uint64_t A830StatusTcs(uint32_t slot,uint32_t status,uint32_t cmd0
  * aux[3] S2CR of the GPU slot | (slots gpu | lpac << 8 | gmu << 16) << 32 | the CP_SMMU_APERTURE outcome (A830StatusAperture,
  * bits 56-58) (A830Smmu::fillStatus), aux[4] CB0 SCTLR | ACTLR << 32, aux[5] CB2 SCTLR | ACTLR << 32. The FSRs shown are
  * sticky[A830StickyCb0Fsr/Cb2Fsr], the faults smmu_faults. The ACR row ends with " AP<state>" once fillStatus recorded the
- * aperture (0 not run yet, 1 granted, 2 refused: A830Smmu::apertureState, M14 P0). */
+ * aperture (0 not run yet, 1 granted, 2 refused). */
 enum : unsigned {A830StatusApertureShift=56};
 static inline uint64_t A830StatusAperture(uint32_t state)
 {
@@ -136,16 +136,10 @@ extern Adreno830Status adreno830_status;
 /* The overlay hooks of PD/drivers/BootProgress; this repository links weak empty defaults. */
 void boot_progress_gpu_rows(const char (*rows)[Adreno830StatusRowBytes],unsigned count);
 void boot_progress_display_status(const char *detail,uint64_t value);
-/* BootProgress's persistent log (RamoopsLog.c, pagani-ramoops=1; PeripheralStatus.h): one line into the Android ramoops
- * region, in DRAM when the call returns; interrupt safe; a no-op while the log is off. The bring-up register trace
- * (A830Trace.h) writes through it only while boot_progress_trace_enabled() says the log runs. Weak defaults here: no line,
- * log off. */
-void boot_progress_trace(const char *text);
-int boot_progress_trace_enabled(void);
 /* The registry property Adreno830Status of the published service, refreshed whenever the rows change (a weak no-op here). */
 void adreno830_board_status(const Adreno830Status *status);
 /* UniXNU-piano (macOS 27): hooks of the kext's board glue (board/Sm8750Gpu.cpp), weak defaults in Adreno830Status.cpp.
- * boot_progress_gpu_event: one line of an event the session's console must show whatever the trace and status settings are (a call
+ * boot_progress_gpu_event: one line of an event the session's console must show whatever the status setting is (a call
  * that failed, an open refused, a recovery and its snapshot, a page fault, the device lost, the clients); the board prints it as
  * "Sm8750Gpu: gpu <text>", and the callers rate-limit. Any context but a primary interrupt handler: the board only copies the line
  * into its ring. */
@@ -156,13 +150,11 @@ void boot_progress_gpu_event(const char *text);
 
 /* Overlay mode = pagani-gpu-status: 0 never hand rows over, 1 row 0 only, 2 row 0 plus the diagnostic page. */
 void adreno830_status_mode(unsigned mode);
-unsigned adreno830_status_current_mode(void);
 /* Back to Idle with zeroed fields (kept: magic, version, bytes, the mode, seq); the start of a boot. */
 void adreno830_status_reset(void);
 void adreno830_status_begin(uint8_t stage);
 void adreno830_status_step(uint16_t step);                        /* store only; no publish */
 void adreno830_status_end(uint8_t stage,uint32_t elapsed_us);
-void adreno830_status_stop(uint8_t stage,uint16_t reason);        /* A830ReasonStopped for pagani-gpu-stop */
 void adreno830_status_fail(uint8_t stage,uint16_t step,uint16_t reason,IOReturn ior,uint64_t reg,uint64_t value,uint64_t expect);
 /* Run time (thread context only: they publish). Running: S10 done ("GPU RUN ..."). Lost: a global device loss of
  * ARCHITECTURE 4.13.4 ("GPU LOST S<s>.<step> ..."; faults is counted by the caller). Recovering: a recovery re-runs stage

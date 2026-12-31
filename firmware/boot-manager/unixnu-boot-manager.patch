@@ -269,7 +269,7 @@ index 08f07b8..b56b407 100644
      //
      // Global (config + kits) first, then the entry's own, /chosen last.
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index e3a1220..5094025 100644
+index e3a1220..284d915 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
 @@ -20,6 +20,7 @@
@@ -337,11 +337,11 @@ index e3a1220..5094025 100644
 +  );
 +
 +//
-+// The touch screen, or NULL when it did not start. LoadMs is the time this call took to start it.
++// The touch screen, or NULL when it cannot start. Its controller starts while MenuWait waits for its WaitForInput.
 +//
 +EFI_ABSOLUTE_POINTER_PROTOCOL *
-+ErhaiEnsureTouchReady (
-+  OUT UINTN  *LoadMs
++ErhaiTouchStart (
++  VOID
 +  );
 +
 +//
@@ -637,7 +637,7 @@ index c54a57a..8eb5ef2 100644
    }
  }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index e3e4619..32e1838 100644
+index e3e4619..88fb069 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
 @@ -12,6 +12,7 @@
@@ -719,7 +719,7 @@ index e3e4619..32e1838 100644
    } else {
      UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
    }
-@@ -83,40 +118,101 @@ DrawCountdown (
+@@ -83,40 +118,100 @@ DrawCountdown (
    UniXNUUiDrawStatus (Ui, 0, Line);
  }
  
@@ -770,7 +770,7 @@ index e3e4619..32e1838 100644
    UINTN          RotateAccum;
    INTN           LastShownSecond;
    UINTN          Count;
--
+ 
 -  Count    = Config->EntryCount;
 -  Selected = Config->DefaultIndex;
 -  HasInput = (CountInputDevices () > 0);
@@ -779,8 +779,6 @@ index e3e4619..32e1838 100644
 -    RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
 -  } else if (Config->Timeout < 0) {
 -    RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
-+  UINTN          LoadMs;
-+
 +  Count             = Config->EntryCount;
 +  Picker            = !IsTools && UniXNUUiPickerIsActive (Ui);
 +  FocusCount        = Picker ? (Count + 1) : Count;
@@ -842,7 +840,7 @@ index e3e4619..32e1838 100644
    }
  
    RotateMs = Config->RotateSeconds * 1000;
-@@ -124,17 +220,23 @@ UniXNUMenuRun (
+@@ -124,17 +219,23 @@ UniXNUMenuRun (
      RotateMs = DEFAULT_ROTATE_SEC * 1000;
    }
  
@@ -873,7 +871,7 @@ index e3e4619..32e1838 100644
    if (Ui->Notice[0] != L'\0') {
      UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
    }
-@@ -149,23 +251,46 @@ UniXNUMenuRun (
+@@ -149,23 +250,38 @@ UniXNUMenuRun (
      (UINT32)RotateMs
      );
  
@@ -881,18 +879,10 @@ index e3e4619..32e1838 100644
 -    UniXNULog ("menu: timeout 0, booting default");
 -    return Config->DefaultIndex;
 +  if (Picker) {
-+    //
-+    // Touch starts behind the drawn menu, on the countdown's time. The timer starts only afterwards, so no tick that
-+    // came due meanwhile goes ahead of a key pressed meanwhile.
-+    //
-+    DrawCountdown (Ui, Config, CountdownTarget, CountdownTerminal, HasInput, RemainingMs);
-+    Touch = ErhaiEnsureTouchReady (&LoadMs);
++    Touch = ErhaiTouchStart ();
 +    if (Touch != NULL) {
 +      HasInput = TRUE;
 +      Touch->Reset (Touch, FALSE);
-+    }
-+    if (RemainingMs > 0) {
-+      RemainingMs = MAX (RemainingMs - (INTN)LoadMs, 1);
 +    }
    }
  
@@ -924,7 +914,7 @@ index e3e4619..32e1838 100644
  
    UserActive      = FALSE;
    RotateAccum     = 0;
-@@ -174,11 +299,11 @@ UniXNUMenuRun (
+@@ -174,11 +290,11 @@ UniXNUMenuRun (
      INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
  
      if (Second != LastShownSecond) {
@@ -938,7 +928,7 @@ index e3e4619..32e1838 100644
      if (EFI_ERROR (Status)) {
        break;
      }
-@@ -188,10 +313,47 @@ UniXNUMenuRun (
+@@ -188,10 +304,47 @@ UniXNUMenuRun (
        if (RemainingMs > 0) {
          RemainingMs -= TICK_MS;
          if (RemainingMs <= 0) {
@@ -988,7 +978,7 @@ index e3e4619..32e1838 100644
        }
  
        if (!UserActive && (RotateMs > 0) && (Count > 1)) {
-@@ -201,29 +363,66 @@ UniXNUMenuRun (
+@@ -201,29 +354,66 @@ UniXNUMenuRun (
            Selected    = (Selected + 1) % Count;
          }
        }
@@ -1064,7 +1054,7 @@ index e3e4619..32e1838 100644
        } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
          Selected = Key.UnicodeChar - L'1';
          UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
-@@ -231,6 +430,11 @@ UniXNUMenuRun (
+@@ -231,6 +421,11 @@ UniXNUMenuRun (
        } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
                   (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
        {
@@ -1076,7 +1066,7 @@ index e3e4619..32e1838 100644
          UniXNULog ("menu: enter, booting %u", (UINT32)Selected);
          break;
        }
-@@ -244,9 +448,22 @@ UniXNUMenuRun (
+@@ -244,9 +439,22 @@ UniXNUMenuRun (
  
    gBS->SetTimer (Timer, TimerCancel, 0);
    gBS->CloseEvent (Timer);
@@ -1099,7 +1089,7 @@ index e3e4619..32e1838 100644
  //
  // The Tools submenu reuses the ordinary menu loop against a temporary config
  // whose entries are the installed menu plugins plus a leading Back entry. The
-@@ -365,7 +582,7 @@ UniXNUMenuRunTools (
+@@ -365,7 +573,7 @@ UniXNUMenuRunTools (
    CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
    Ui->Notice[0] = L'\0';
    for ( ; ;) {
@@ -1108,7 +1098,7 @@ index e3e4619..32e1838 100644
      if ((Selected == 0) || (Selected > PluginCount)) {
        break;
      }
-@@ -403,19 +620,38 @@ Done:
+@@ -403,19 +611,37 @@ Done:
  
  BOOLEAN
  UniXNUMenuConfirm (
@@ -1141,7 +1131,6 @@ index e3e4619..32e1838 100644
 +  UINTN                          Signaled;
 +  UINTN                          Shown;
 +  UINTN                          Items;
-+  UINTN                          LoadMs;
 +  UINTN                          IdleMs;
 +  UINTN                          IdleLimitMs;
 +  BOOLEAN                        Confirmed;
@@ -1152,13 +1141,13 @@ index e3e4619..32e1838 100644
 +  Touch     = NULL;
 +  TouchDown = FALSE;
 +  if (UniXNUUiPickerIsActive (Ui)) {
-+    Touch = ErhaiEnsureTouchReady (&LoadMs);
++    Touch = ErhaiTouchStart ();
 +  }
 +  if ((Touch == NULL) && (CountInputDevices () == 0)) {
      UniXNULog ("menu: confirmation needs an input device, cancelled");
      return FALSE;
    }
-@@ -428,39 +664,118 @@ UniXNUMenuConfirm (
+@@ -428,39 +654,118 @@ UniXNUMenuConfirm (
  
    UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
    UniXNUUiDrawStatus (Ui, 0, Line);
@@ -1182,8 +1171,8 @@ index e3e4619..32e1838 100644
 +  }
 +  if (Touch != NULL) {
 +    Touch->Reset (Touch, FALSE);
-   }
- 
++  }
++
 +  Timer  = NULL;
 +  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
 +  if (EFI_ERROR (Status)) {
@@ -1202,7 +1191,7 @@ index e3e4619..32e1838 100644
 +  if (gST->ConIn != NULL) {
 +    KeyEvent             = EventCount;
 +    Events[EventCount++] = gST->ConIn->WaitForKey;
-+  }
+   }
 +  if (Touch != NULL) {
 +    TouchEvent           = EventCount;
 +    Events[EventCount++] = Touch->WaitForInput;
@@ -1211,7 +1200,7 @@ index e3e4619..32e1838 100644
 +  IdleMs      = 0;
 +  Confirmed   = FALSE;
 +  NeedsRedraw = TRUE;
-+
+ 
    for ( ; ;) {
 -    if (Items > 0) {
 -      UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? L"Cancel" : Entry->ConfirmTitles[Shown]);
@@ -1289,7 +1278,7 @@ index e3e4619..32e1838 100644
          continue;
        }
      }
-@@ -468,16 +783,21 @@ UniXNUMenuConfirm (
+@@ -468,16 +773,21 @@ UniXNUMenuConfirm (
      if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
        if (Items > 0) {
          if (Shown + 1 == Items) {

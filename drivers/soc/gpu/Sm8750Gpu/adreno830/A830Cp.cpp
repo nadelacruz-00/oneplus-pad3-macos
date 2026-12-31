@@ -532,18 +532,6 @@ IOReturn A830Cp::enableHwcg()
     }
     return write(A830CpStepHwcg,A8XX_RBBM_CLOCK_CNTL_GLOBAL,0);
 }
-IOReturn A830Cp::disableHwcg()
-{
-    if(!attached_)return kIOReturnNotReady;
-    IOReturn s=kIOReturnSuccess;
-    for(uint32_t i=0;!s && i<A830_HWINIT_AO_HWCG_COUNT;++i)s=write(A830CpStepHwcg,A830HwInitAoHwcg[i].offset,0);
-    if(!s)s=write(A830CpStepHwcg,A8XX_RBBM_CLOCK_CNTL_GLOBAL,1);
-    if(!s)s=write(A830CpStepHwcg,A8XX_RBBM_CGC_GLOBAL_LOAD_CMD,0);
-    uint32_t value=0;
-    if(!s)s=read(A830CpStepHwcg,A8XX_GBIF_CX_CONFIG,&value);   /* the GMU enabled GBIF clock gating at boot */
-    if(!s)s=write(A830CpStepHwcg,A8XX_GBIF_CX_CONFIG,value&~A8XX_GBIF_CX_CONFIG_CLOCK_GATING);
-    return s;
-}
 IOReturn A830Cp::finishSecure(void *pwrup_page,uint32_t timeout_us)
 {
     if(!attached_)return kIOReturnNotReady;
@@ -554,82 +542,4 @@ IOReturn A830Cp::finishSecure(void *pwrup_page,uint32_t timeout_us)
     if(s)return s;
     if((s=ring_->begin()))return fail(A830CpStepSwitching,A830ReasonUnexpectedState,A8XX_CP_RB_WPTR,ring_->writeIndex(),0,s);
     return idle(timeout_us,A830CpStepSwitching);
-}
-IOReturn A830Cp::haltSqe()
-{
-    if(!attached_)return kIOReturnNotReady;
-    const IOReturn s=write(A830CpStepHaltSqe,A8XX_CP_SQE_CNTL,A830_CP_SQE_CNTL_HALT);
-    return s?s:barrier(A830CpStepHaltSqe);
-}
-IOReturn A830Cp::haltGbif(uint32_t timeout_us)
-{
-    if(!attached_)return kIOReturnNotReady;
-    /* Spin 1 us steps first (the acknowledges normally come within a few), then 100 us sleeps up to timeout_us. */
-    auto until=[&](uint16_t step,uint32_t reg,uint32_t bits,uint32_t *seen)->IOReturn {
-        const uint64_t start=now();
-        for(uint32_t poll=0;;++poll) {
-            const IOReturn r=read(step,reg,seen);
-            if(r)return r;
-            if((*seen&bits)==bits)return kIOReturnSuccess;
-            const uint64_t spent=now()-start;
-            if(spent>=timeout_us)return fail(step,A830ReasonTimeout,reg,*seen,bits,kIOReturnTimeout);
-            if(poll<SpinPolls)io_.delay_us(io_.cookie,1);
-            else io_.sleep_us(io_.cookie,uint32_t(timeout_us-spent<A830_POLL_STEP_US?timeout_us-spent:A830_POLL_STEP_US));
-        }
-    };
-    IOReturn first=kIOReturnSuccess;
-    auto keep=[&first](IOReturn r) {if(r && !first)first=r;return r;};
-    /* GX side first (its acknowledge needs GX on; a timeout is noted and the CX side still halts). */
-    if(!keep(write(A830CpStepHaltGbifGx,A8XX_RBBM_GBIF_HALT,A8XX_RBBM_GBIF_HALT_GX)))
-        (void)keep(until(A830CpStepHaltGbifGx,A8XX_RBBM_GBIF_HALT_ACK,A8XX_RBBM_GBIF_HALT_GX,&record_.gbif_ack[0]));
-    if(!keep(write(A830CpStepHaltGbif,A8XX_GBIF_HALT,A8XX_GBIF_HALT_CLIENT)))
-        (void)keep(until(A830CpStepHaltGbif,A8XX_GBIF_HALT_ACK,A8XX_GBIF_HALT_CLIENT,&record_.gbif_ack[1]));
-    if(!keep(write(A830CpStepHaltGbif,A8XX_GBIF_HALT,A8XX_GBIF_HALT_ARB)))
-        (void)keep(until(A830CpStepHaltGbif,A8XX_GBIF_HALT_ACK,A8XX_GBIF_HALT_ARB,&record_.gbif_ack[2]));
-    (void)keep(write(A830CpStepHaltGbif,A8XX_GBIF_HALT,0));   /* the halt must be cleared explicitly */
-    return first;
-}
-IOReturn A830Cp::readProgress(A830CpProgress *progress)
-{
-    if(!progress)return kIOReturnBadArgument;
-    *progress={};
-    if(!attached_ || !ring_->attached())return kIOReturnNotReady;
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    progress->fence=__atomic_load_n(&ring_->memptrs()[A830_MEMPTRS_FENCE/4],__ATOMIC_ACQUIRE);
-    IOReturn s=read(A830CpStepNonctxt,A8XX_CP_RB_RPTR,&progress->rptr);
-    if(!s)s=read(A830CpStepNonctxt,A8XX_CP_RB_RPTR_BV,&progress->bv_rptr);
-    if(s)return s;
-    lock();
-    uint32_t lo=0,hi=0;
-    s=pipeRead(A830CpStepNonctxt,A8XX_PIPE_BR,A8XX_CP_IB1_BASE,&lo);
-    if(!s)s=read(A830CpStepNonctxt,A8XX_CP_IB1_BASE_HI,&hi);
-    if(!s)s=read(A830CpStepNonctxt,A8XX_CP_IB1_REM_SIZE,&progress->ib1_rem);
-    const IOReturn back=aperture(A830CpStepNonctxt,A8XX_PIPE_NONE);
-    unlock();
-    progress->ib1_base=uint64_t(hi)<<32|lo;
-    return s?s:back;
-}
-IOReturn A830Cp::readFault(A830CpFault *fault)
-{
-    if(!fault)return kIOReturnBadArgument;
-    *fault={};
-    if(!attached_)return kIOReturnNotReady;
-    lock();
-    IOReturn s=aperture(A830CpStepNonctxt,A8XX_PIPE_NONE);
-    if(!s)s=read(A830CpStepNonctxt,A8XX_CP_INTERRUPT_STATUS_GLOBAL,&fault->global);
-    for(uint32_t pipe=PipeFirst;!s && pipe<=PipeLast;++pipe) {
-        if(!(fault->global&(A8XX_CP_GLOBAL_INT_HWFAULT(pipe)|A8XX_CP_GLOBAL_INT_SWFAULT(pipe))))continue;
-        fault->pipes|=uint8_t(1u<<pipe);
-        s=pipeRead(A830CpStepNonctxt,pipe,A8XX_CP_HW_FAULT_STATUS_PIPE,&fault->hw[pipe]);
-        if(!s)s=read(A830CpStepNonctxt,A8XX_CP_INTERRUPT_STATUS_PIPE,&fault->sw[pipe]);
-        if(!s && (fault->sw[pipe]&A8XX_CP_SW_FAULT_OPCODE_ERROR)) {   /* CP_SQE_STAT[1] holds the opcode */
-            s=write(A830CpStepNonctxt,A8XX_CP_SQE_STAT_ADDR_PIPE,A8XX_CP_SQE_STAT_OPCODE);
-            if(!s)s=read(A830CpStepNonctxt,A8XX_CP_SQE_STAT_DATA_PIPE,&fault->opcode[pipe]);
-        }
-        if(!s && (fault->sw[pipe]&A8XX_CP_SW_FAULT_REG_PROTECTION))
-            s=read(A830CpStepNonctxt,A8XX_CP_PROTECT_STATUS_PIPE,&fault->protect[pipe]);
-    }
-    const IOReturn back=aperture(A830CpStepNonctxt,A8XX_PIPE_NONE);
-    unlock();
-    return s?s:back;
 }

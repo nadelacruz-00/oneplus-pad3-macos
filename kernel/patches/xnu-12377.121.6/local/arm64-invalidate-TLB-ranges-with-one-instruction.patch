@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:59:36 +0800
+Subject: [PATCH] arm64: invalidate TLB ranges with one instruction
+
+The CPU has FEAT_TLBIRANGE, which XNU uses on every Apple SoC since A14 and the
+M1. The board header did not say so: unmapping more than 1 MiB dropped every
+translation of the process, and clearing the reference bits of a range, which
+madvise() does, went page by page.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 83bbb6c..75ed477 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -34,6 +34,7 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++#define __ARM_RANGE_TLBI__        1
+ /* User pmaps have a geometry of their own, pmap_pt_attr_4k_u47 (osfmk/arm/pmap/pmap.c). */
+ #define ARM_PARAMETERIZED_PMAP    1
+ 

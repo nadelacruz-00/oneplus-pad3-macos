@@ -49,7 +49,6 @@ enum {
 enum {SSC_STREAM_STREAMING = 0, SSC_STREAM_ON_CHANGE = 1, SSC_STREAM_SINGLE = 2};
 enum {SSC_DELIVERY_WAKEUP = 0, SSC_DELIVERY_NO_WAKEUP = 1};
 enum {SSC_PROC_APSS = 1};
-enum {SSC_PROXIMITY_FAR = 0, SSC_PROXIMITY_NEAR = 1};
 
 typedef struct {
     uint64_t low, high;
@@ -113,13 +112,6 @@ typedef struct {
     int64_t status;                    /* 0 unreliable, 1 low, 2 medium, 3 high accuracy */
 } SscSensorEvent;
 int ssc_parse_sensor_event(const uint8_t *p, uint32_t n, SscSensorEvent *ev);
-
-typedef struct {
-    int64_t type;                      /* SSC_PROXIMITY_FAR / _NEAR */
-    uint64_t raw_adc;
-    int64_t status;
-} SscProximityEvent;
-int ssc_parse_proximity_event(const uint8_t *p, uint32_t n, SscProximityEvent *ev);
 
 #define SSC_MAX_SUIDS 8u
 #define SSC_TYPE_MAX 32u

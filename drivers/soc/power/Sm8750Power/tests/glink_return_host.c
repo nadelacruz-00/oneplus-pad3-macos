@@ -82,20 +82,31 @@ static void completion(int reuse,int fragmented,unsigned intents)
     CHECK(take(&f,reuse?QCOM_GLINK_RX_DONE_W_REUSE:QCOM_GLINK_RX_DONE,1)==0 && deliveries==before+1);
     CHECK(!f.g.retry_pending);
 }
+static unsigned allocations, freed, events, fail_alloc;
+static const char *last_reason;
+static uint8_t *intent_alloc(uint32_t size) {if(fail_alloc)return NULL; ++allocations;return malloc(size);}
+static void intent_free(uint8_t *bytes,uint32_t size) {(void)size;++freed;free(bytes);}
+static void intent_event(void *ctx,const QcomGlinkChannel *c,uint16_t cmd,uint16_t rcid,uint32_t size,uint32_t granted,const char *reason)
+{(void)ctx;(void)c;(void)cmd;(void)rcid;(void)size;(void)granted;++events;last_reason=reason;}
+static void enable_intents(Fixture *f)
+{f->g.intent_alloc=intent_alloc;f->g.intent_free=intent_free;f->g.intent_event=intent_event;}
+static void close_intents(Fixture *f)
+{f->tt=f->th;remote(f,QCOM_GLINK_CLOSE,7,0,NULL,0);qcom_glink_poll(&f->g);}
 static void intent_grant(void)
 {
-    Fixture f;QcomGlinkChannel *c=setup(&f,0,1);
-    /* The non-reuse DATA completion frees an intent during this poll. Its DONE and re-advertisement fit,
-     * but the following grant ACK does not: replaying the request would turn grant=1 into refusal=0. */
+    Fixture f;QcomGlinkChannel *c=setup(&f,0,1);enable_intents(&f);
+    /* The DATA's DONE and the offer of the granted intent fit, but the following grant ACK does not: replaying the request
+     * would allocate twice. */
     f.th=sizeof f.tx-48;
     data(&f,QCOM_GLINK_TX_DATA,1,"lux!",4,0);
     remote(&f,QCOM_GLINK_RX_INTENT_REQ,7,16,NULL,0);
     qcom_glink_poll(&f.g);
-    CHECK(c->local[0].advertised && f.g.reply_due && f.g.reply_deferred==1 && f.rt==f.rh);
+    CHECK(c->local[1].advertised && f.g.reply_due && f.g.reply_deferred==1 && f.rt==f.rh);
     f.tt=f.th;
     qcom_glink_poll(&f.g);
     CHECK(take(&f,QCOM_GLINK_RX_INTENT_REQ_ACK,1)==1 && f.g.reply_retried==1 && !f.g.reply_due);
     qcom_glink_poll(&f.g);CHECK(take(&f,QCOM_GLINK_RX_INTENT_REQ_ACK,1)==0 && !f.g.retry_pending);
+    CHECK(allocations==1);close_intents(&f);CHECK(freed==1);
 }
 static void multiple_returns(void)
 {
@@ -211,24 +222,14 @@ static void pmic_channel_returns(int reuse)
     qcom_glink_poll(&f.g);
     CHECK(!f.g.retry_pending && !pmic->local[0].busy && received==1 && deliveries==before+1);
 }
-static unsigned allocations, freed, events, fail_alloc;
-static const char *last_reason;
-static uint8_t *intent_alloc(uint32_t size) {if(fail_alloc)return NULL; ++allocations;return malloc(size);}
-static void intent_free(uint8_t *bytes,uint32_t size) {(void)size;++freed;free(bytes);}
-static void intent_event(void *ctx,const QcomGlinkChannel *c,uint16_t cmd,uint16_t rcid,uint32_t size,uint32_t granted,const char *reason)
-{(void)ctx;(void)c;(void)cmd;(void)rcid;(void)size;(void)granted;++events;last_reason=reason;}
-static void enable_intents(Fixture *f)
-{f->g.dynamic_intents=1;f->g.intent_alloc=intent_alloc;f->g.intent_free=intent_free;f->g.intent_event=intent_event;}
 static void ask(Fixture *f,uint32_t size)
 {remote(f,QCOM_GLINK_RX_INTENT_REQ,7,size,NULL,0);qcom_glink_poll(&f->g);}
-static void close_intents(Fixture *f)
-{f->tt=f->th;remote(f,QCOM_GLINK_CLOSE,7,0,NULL,0);qcom_glink_poll(&f->g);}
 static void intent_counts(void)
 {
     Fixture f;QcomGlinkChannel *c=setup(&f,1,1);f.g.intent_event=intent_event;
     const unsigned before=events;
-    ask(&f,16);CHECK(take(&f,QCOM_GLINK_RX_INTENT_REQ_ACK,0)==1 && !strcmp(last_reason,"no-idle-unadvertised"));
-    ask(&f,32);CHECK(take(&f,QCOM_GLINK_RX_INTENT_REQ_ACK,0)==1 && !strcmp(last_reason,"exceeds-fixed-size"));
+    ask(&f,16);CHECK(take(&f,QCOM_GLINK_RX_INTENT_REQ_ACK,0)==1 && !strcmp(last_reason,"no-allocator"));
+    ask(&f,32);CHECK(take(&f,QCOM_GLINK_RX_INTENT_REQ_ACK,0)==1 && !strcmp(last_reason,"no-allocator"));
     remote(&f,QCOM_GLINK_RX_INTENT_REQ,99,64,NULL,0);qcom_glink_poll(&f.g);
     CHECK(take(&f,QCOM_GLINK_RX_INTENT_REQ_ACK,0)==1 && !strcmp(last_reason,"unknown-channel"));
     CHECK(c->intents.requests==2 && c->intents.refused==2 && !c->intents.granted);

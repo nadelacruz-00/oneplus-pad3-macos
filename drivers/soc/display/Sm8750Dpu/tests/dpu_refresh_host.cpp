@@ -138,6 +138,16 @@ struct Lit {
   }
 };
 
+static void checkStillPeriod(Lit &p, const Mode &mode)
+{
+  for (unsigned i = 1; i <= kPanelLinks; ++i) {
+    const uint32_t line = p.live.at(intfReg(i, kIntfHsyncCtl)) >> 16;
+    const uint32_t period = p.live[intfReg(i, kIntfAvrVtotal)];
+    const uint64_t clocks = uint64_t(p.live.at(intfReg(i, kIntfVsyncPeriod))) * mode.hz / timing::kStillHz;
+    CHECK(period == clocks - clocks % line);
+  }
+}
+
 static void testModes()
 {
   constexpr unsigned n = sizeof kModes / sizeof kModes[0];
@@ -153,6 +163,7 @@ static void testModes()
         p.flush |= p.flush ? 0 : 1u << 13;   // the pointer's
         CHECK(!timing::change(p, kCtl, kModes[a], kModes[b]));
         CHECK(!p.mixed && p.scans(kModes[b]) && !p.flush);
+        checkStillPeriod(p, kModes[b]);
         CHECK(!p.regs[dsiReg(0, kDsiTimingDb)] && !p.regs[dsiReg(1, kDsiTimingDb)]);
         CHECK(kModes[b].hz != 120 || p.live[intfReg(2, kIntfProgFetch)] == 0x1c9b09);
         // The DRAM serves the faster mode before the first store of it and until the last of the change to a slower one.
@@ -166,6 +177,25 @@ static void testModes()
   Lit deaf(0);
   deaf.deaf = true;
   CHECK(timing::change(deaf, kCtl, kModes[0], kModes[1]) && !deaf.regs[dsiReg(0, kDsiTimingDb)]);
+  // Nothing of the refused mode stays in the registers, which a wake starts the engines with, or in what the hosts took meanwhile.
+  auto before = deaf.regs;
+  Lit::words(before, kModes[0]);
+  CHECK(deaf.regs == before && deaf.scans(kModes[0]) && deaf.votes.back().first == scanoutKbps(kModes[0]));
+}
+
+// A mode asked for in the panel's sleep and refused as it wakes: what is told is the mode that is scanned out, and nothing is left to ask for.
+static void testWake()
+{
+  unsigned mode = 0, asked = 1;
+  Lit p(0);
+  p.deaf = true;
+  const auto change = [&](const Mode &from, const Mode &to) { return timing::change(p, kCtl, from, to); };
+  CHECK(timing::take(mode, asked, change) && !mode && !asked && p.scans(kModes[0]));
+  p.deaf = false;
+  p.stores = 0;
+  CHECK(!timing::take(mode, asked, change) && !p.stores);
+  asked = 2;
+  CHECK(!timing::take(mode, asked, change) && mode == 2 && asked == 2 && p.scans(kModes[2]));
 }
 
 static void testStill()
@@ -175,6 +205,7 @@ static void testStill()
     if (&m != kModes) CHECK(!timing::change(p, kCtl, kModes[0], m));
     p.live[intfReg(1, kIntfAvrVtotal)] = p.live[intfReg(2, kIntfAvrVtotal)] = 0;
     CHECK(timing::prepareStill(p, kCtl, m) && !p.flush);
+    checkStillPeriod(p, m);
     for (unsigned i = 1; i <= 2; ++i) CHECK(p.live[intfReg(i, kIntfAvrVtotal)] * kPixelNs * timing::kStillHz > 0.99e9 &&
                                             p.live[intfReg(i, kIntfAvrVtotal)] * kPixelNs * timing::kStillHz < 1.01e9);
     CHECK((p.regs[dsiReg(0, kDsiVidCfg0)] & p.regs[dsiReg(1, kDsiVidCfg0)]) == kDsiVidAvr);
@@ -186,82 +217,19 @@ static void testStill()
 
 static void testGuard()
 {
-  // The INTF timing words a porch switch wrote: refused on both INTFs, with or without the panel slice's CTL.
-  CHECK(!storeAllowed(intfReg(1, kIntfVsyncPeriod), 0x1000) && !storeAllowed(intfReg(1, kIntfVsyncPeriod), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(1, kIntfHsyncCtl), 0x1000) && !storeAllowed(intfReg(1, kIntfHsyncCtl), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(1, kIntfVsyncWidth), 0x1000) && !storeAllowed(intfReg(1, kIntfVsyncWidth), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(1, kIntfDispVStart), 0x1000) && !storeAllowed(intfReg(1, kIntfDispVStart), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(1, kIntfDispVEnd), 0x1000) && !storeAllowed(intfReg(1, kIntfDispVEnd), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(1, kIntfDispHctl), 0x1000) && !storeAllowed(intfReg(1, kIntfDispHctl), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(2, kIntfVsyncPeriod), 0x1000) && !storeAllowed(intfReg(2, kIntfVsyncPeriod), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(2, kIntfHsyncCtl), 0x1000) && !storeAllowed(intfReg(2, kIntfHsyncCtl), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(2, kIntfVsyncWidth), 0x1000) && !storeAllowed(intfReg(2, kIntfVsyncWidth), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(2, kIntfDispVStart), 0x1000) && !storeAllowed(intfReg(2, kIntfDispVStart), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(2, kIntfDispVEnd), 0x1000) && !storeAllowed(intfReg(2, kIntfDispVEnd), 0x1000, 0));
-  CHECK(!storeAllowed(intfReg(2, kIntfDispHctl), 0x1000) && !storeAllowed(intfReg(2, kIntfDispHctl), 0x1000, 0));
-  // The DSI video timing words: TOTAL and the first two shadow words refused; ACTIVE_H/V were never writable.
-  CHECK(!storeAllowed(dsiReg(0, kDsiTotal), 1) && !storeAllowed(dsiReg(0, kDsiTotal), 1, 0));
-  CHECK(!storeAllowed(dsiReg(0, kDsiShadow[0]), 1) && !storeAllowed(dsiReg(0, kDsiShadow[0]), 1, 0));
-  CHECK(!storeAllowed(dsiReg(0, kDsiShadow[1]), 1) && !storeAllowed(dsiReg(0, kDsiShadow[1]), 1, 0));
-  CHECK(!storeAllowed(dsiReg(0, kDsiActiveH), 1) && !storeAllowed(dsiReg(0, kDsiActiveH), 1, 0));
-  CHECK(!storeAllowed(dsiReg(0, kDsiActiveV), 1) && !storeAllowed(dsiReg(0, kDsiActiveV), 1, 0));
-  CHECK(!storeAllowed(dsiReg(1, kDsiTotal), 1) && !storeAllowed(dsiReg(1, kDsiTotal), 1, 0));
-  CHECK(!storeAllowed(dsiReg(1, kDsiShadow[0]), 1) && !storeAllowed(dsiReg(1, kDsiShadow[0]), 1, 0));
-  CHECK(!storeAllowed(dsiReg(1, kDsiShadow[1]), 1) && !storeAllowed(dsiReg(1, kDsiShadow[1]), 1, 0));
-  CHECK(!storeAllowed(dsiReg(1, kDsiActiveH), 1) && !storeAllowed(dsiReg(1, kDsiActiveH), 1, 0));
-  CHECK(!storeAllowed(dsiReg(1, kDsiActiveV), 1) && !storeAllowed(dsiReg(1, kDsiActiveV), 1, 0));
-  // What the panel and colour slices still write.
-  CHECK(storeAllowed(intfReg(1, kIntfEn), 1) && storeAllowed(intfReg(1, kIntfEn), 0) && !storeAllowed(intfReg(1, kIntfEn), 2));
-  CHECK(storeAllowed(intfReg(1, kIntfConfig), 0x80800000) && storeAllowed(intfReg(1, kIntfProgFetch), 1));
-  CHECK(storeAllowed(intfReg(1, kIntfCountEn), kCountersOn) && !storeAllowed(intfReg(1, kIntfCountEn), 0));
-  CHECK(storeAllowed(intfReg(2, kIntfEn), 1) && storeAllowed(intfReg(2, kIntfEn), 0) && !storeAllowed(intfReg(2, kIntfEn), 2));
-  CHECK(storeAllowed(intfReg(2, kIntfConfig), 0x80800000) && storeAllowed(intfReg(2, kIntfProgFetch), 1));
-  CHECK(storeAllowed(intfReg(2, kIntfCountEn), kCountersOn) && !storeAllowed(intfReg(2, kIntfCountEn), 0));
-  CHECK(storeAllowed(dsiReg(0, kDsiCtrl), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiCmdDmaCtrl), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiDmaLength), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiTrigDma), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiIntrCtrl), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiTpgCtrl), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiTpgFifo), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiDmaCtrl1), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiShadow[2]), 1));
-  CHECK(storeAllowed(dsiReg(0, kDsiSwReset), 1, 0) && !storeAllowed(dsiReg(0, kDsiSwReset), 1));   // the panel CTL's only
-  CHECK(storeAllowed(dsiReg(0, kDsiClkCtrl), 1, 0) && !storeAllowed(dsiReg(0, kDsiClkCtrl), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiCtrl), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiCmdDmaCtrl), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiDmaLength), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiTrigDma), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiIntrCtrl), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiTpgCtrl), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiTpgFifo), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiDmaCtrl1), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiShadow[2]), 1));
-  CHECK(storeAllowed(dsiReg(1, kDsiSwReset), 1, 0) && !storeAllowed(dsiReg(1, kDsiSwReset), 1));   // the panel CTL's only
-  CHECK(storeAllowed(dsiReg(1, kDsiClkCtrl), 1, 0) && !storeAllowed(dsiReg(1, kDsiClkCtrl), 1));
-  CHECK(storeAllowed(ctlReg(0, kCtlFlush), 1) && storeAllowed(ctlReg(0, kCtlIntfFlush), 1));
-  CHECK(storeAllowed(ctlReg(0, kCtlDspp0Flush), 1) && !storeAllowed(ctlReg(0, kCtlTop), 1));
-  CHECK(storeAllowed(ctlReg(1, kCtlFlush), 1) && storeAllowed(ctlReg(1, kCtlIntfFlush), 1));
-  CHECK(storeAllowed(ctlReg(1, kCtlDspp0Flush), 1) && !storeAllowed(ctlReg(1, kCtlTop), 1));
-  CHECK(storeAllowed(ctlReg(2, kCtlFlush), 1) && storeAllowed(ctlReg(2, kCtlIntfFlush), 1));
-  CHECK(storeAllowed(ctlReg(2, kCtlDspp0Flush), 1) && !storeAllowed(ctlReg(2, kCtlTop), 1));
-  CHECK(storeAllowed(ctlReg(3, kCtlFlush), 1) && storeAllowed(ctlReg(3, kCtlIntfFlush), 1));
-  CHECK(storeAllowed(ctlReg(3, kCtlDspp0Flush), 1) && !storeAllowed(ctlReg(3, kCtlTop), 1));
-  CHECK(storeAllowed(ctlReg(4, kCtlFlush), 1) && storeAllowed(ctlReg(4, kCtlIntfFlush), 1));
-  CHECK(storeAllowed(ctlReg(4, kCtlDspp0Flush), 1) && !storeAllowed(ctlReg(4, kCtlTop), 1));
-  CHECK(storeAllowed(ctlReg(5, kCtlFlush), 1) && storeAllowed(ctlReg(5, kCtlIntfFlush), 1));
-  CHECK(storeAllowed(ctlReg(5, kCtlDspp0Flush), 1) && !storeAllowed(ctlReg(5, kCtlTop), 1));
-  CHECK(storeAllowed(ctlReg(0, kCtlStart), 1, 0) && !storeAllowed(ctlReg(0, kCtlStart), 1));
-  CHECK(storeAllowed(pccReg(0, 0), 1) && storeAllowed(pccReg(0, 0x10), 1) && storeAllowed(pccReg(0, 0x30), 1));
-  CHECK(!storeAllowed(pccReg(0, 0x4), 1) && !storeAllowed(pccReg(0, 0x34), 1));
-  CHECK(storeAllowed(pccReg(1, 0), 1) && storeAllowed(pccReg(1, 0x10), 1) && storeAllowed(pccReg(1, 0x30), 1));
-  CHECK(!storeAllowed(pccReg(1, 0x4), 1) && !storeAllowed(pccReg(1, 0x34), 1));
-  CHECK(storeAllowed(pccReg(2, 0), 1) && storeAllowed(pccReg(2, 0x10), 1) && storeAllowed(pccReg(2, 0x30), 1));
-  CHECK(!storeAllowed(pccReg(2, 0x4), 1) && !storeAllowed(pccReg(2, 0x34), 1));
-  CHECK(storeAllowed(pccReg(3, 0), 1) && storeAllowed(pccReg(3, 0x10), 1) && storeAllowed(pccReg(3, 0x30), 1));
-  CHECK(!storeAllowed(pccReg(3, 0x4), 1) && !storeAllowed(pccReg(3, 0x34), 1));
-  CHECK(storeAllowed(kMdp + kTopIntrClear, kUnderrunBits) && !storeAllowed(kMdp + kTopIntrClear, 1u << 27));
-  CHECK(!storeAllowed(intfReg(1, kIntfEn) + 2, 1));   // unaligned
+  for (unsigned i = 0; i < 2; ++i) {
+    for (uint32_t off = 0; off < kIntfStride; off += 4) CHECK(!storeAllowed(intfReg(i + 1, off), 1));
+    for (uint32_t off = 0; off < 0x400; off += 4) CHECK(!storeAllowed(dsiReg(i, off), 1));
+  }
+  for (unsigned c = 0; c < kCtlCount; ++c) {
+    for (uint32_t off : {kCtlFlush, kCtlIntfFlush, kCtlDspp0Flush}) CHECK(storeAllowed(ctlReg(c, off), 1));
+    for (uint32_t off : {kCtlTop, kCtlStart, kCtlSwReset, kCtlIntfActive}) CHECK(!storeAllowed(ctlReg(c, off), 1));
+  }
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    for (uint32_t off : {0x0u, 0x10u, 0x30u}) CHECK(storeAllowed(pccReg(d, off), 1));
+    for (uint32_t off : {0x4u, 0x34u}) CHECK(!storeAllowed(pccReg(d, off), 1));
+  }
+  CHECK(!storeAllowed(ctlReg(0, kCtlFlush) + 2, 1));   // unaligned
 }
 
 static void testArgs()
@@ -275,24 +243,17 @@ static void testArgs()
               return true;
             }
           return false;
-        },
-        [&](const char *name, char *out, int size) {
-          for (auto &kv : set)
-            if (!std::strcmp(kv.first, name)) {
-              std::snprintf(out, size_t(size), "%s", kv.second);
-              return true;
-            }
-          return false;
         });
   };
   CHECK(!args({{"sm8750-dpu", "2"}, {"sm8750-dpu-refresh", "auto"}, {"sm8750-dpu-modes", "144"}}).wanted());
-  CHECK(args({{"sm8750-dpu", "2"}, {"sm8750-dpu-pcc", "1"}}).wanted());
+  CHECK(args({{"sm8750-dpu", "2"}, {"native-gop-display-night-shift", "1"}}).wanted());
   CHECK(args({{"sm8750-dpu", "2"}, {"sm8750-dpu-modes", "144"}}).ahbVote == 0);   // no slice that writes: no vote
 }
 
 int main()
 {
   testModes();
+  testWake();
   testStill();
   testGuard();
   testArgs();

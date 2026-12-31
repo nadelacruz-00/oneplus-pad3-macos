@@ -655,173 +655,6 @@ test_tcs_snap_dump_bounded_and_complete(bool emit_stdout)
 	}
 }
 
-struct disp_rsc_mock {
-	uint32_t gcc_disp_ahb;
-	uint32_t mdss_gdsc;
-	uint32_t rscc_bcr;
-	uint32_t non_gdsc_ahb;
-	uint32_t rscc_ahb;
-	uint32_t rsc_regs[0x1000u / 4u];
-	uint32_t gcc_reads;
-	uint32_t dispcc_reads;
-	uint32_t rsc_reads;
-};
-
-static uint32_t
-disp_mock_gcc_rd(void *ctx, uint32_t off)
-{
-	struct disp_rsc_mock *m = (struct disp_rsc_mock *)ctx;
-	m->gcc_reads++;
-	assert(off == SM8750_GCC_DISP_AHB_OFF);
-	return m->gcc_disp_ahb;
-}
-
-static uint32_t
-disp_mock_dispcc_rd(void *ctx, uint32_t off)
-{
-	struct disp_rsc_mock *m = (struct disp_rsc_mock *)ctx;
-	m->dispcc_reads++;
-	switch (off) {
-	case SM8750_DISPCC_MDSS_GDSC_OFF:
-		return m->mdss_gdsc;
-	case SM8750_DISPCC_RSCC_BCR_OFF:
-		return m->rscc_bcr;
-	case SM8750_DISPCC_NON_GDSC_AHB_OFF:
-		return m->non_gdsc_ahb;
-	case SM8750_DISPCC_RSCC_AHB_OFF:
-		return m->rscc_ahb;
-	default:
-		assert(false && "unexpected dispcc offset");
-		return 0u;
-	}
-}
-
-static uint32_t
-disp_mock_rsc_rd(void *ctx, uint32_t off)
-{
-	struct disp_rsc_mock *m = (struct disp_rsc_mock *)ctx;
-	m->rsc_reads++;
-	assert((off & 3u) == 0u && off < SM8750_DISP_RSC_SIZE);
-	return m->rsc_regs[off / 4u];
-}
-
-static void
-test_disp_rsc_capture_and_format(bool emit_stdout)
-{
-	struct sm8750_rpmh_cache cache;
-	memset(&cache, 0, sizeof(cache));
-	uint8_t cx_id[8], mx_id[8], xo_id[8], mc0_id[8];
-	set_name8(cx_id, "cx.lvl");
-	set_name8(mx_id, "mx.lvl");
-	set_name8(xo_id, "xo.lvl");
-	set_name8(mc0_id, "MC0");
-	sm8750_rpmh_record_name(&cache, 0x30000u, SM8750_CMD_DB_SLV_ARC, cx_id);
-	sm8750_rpmh_record_name(&cache, 0x30004u, SM8750_CMD_DB_SLV_ARC, mx_id);
-	sm8750_rpmh_record_name(&cache, 0x3000cu, SM8750_CMD_DB_SLV_ARC, xo_id);
-	sm8750_rpmh_record_name(&cache, 0x50000u, SM8750_CMD_DB_SLV_BCM, mc0_id);
-
-	struct sm8750_disp_rsc_snap snap;
-	struct captured_lines cap;
-
-	/* 1. Unmapped pointers. */
-	sm8750_disp_rsc_capture(NULL, NULL, NULL, NULL, &snap);
-	assert(!snap.mapped && !snap.powered);
-	memset(&cap, 0, sizeof(cap));
-	sm8750_disp_rsc_format_snap(&cache, &snap, 1u, capture_emitted_line, &cap);
-	assert(cap.count == 1u);
-	assert(strcmp(cap.lines[0], "sm8750-rpmh: suspend 1 disp-rsc: not mapped") == 0);
-
-	/* 2. GCC DISP AHB gated -> never touches dispcc or disp_rsc. */
-	struct disp_rsc_mock m;
-	memset(&m, 0, sizeof(m));
-	m.gcc_disp_ahb = 0x80000000u; /* CLK_OFF=1, HW_CTL=0 */
-	sm8750_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
-	assert(snap.mapped && !snap.powered);
-	assert(m.gcc_reads == 1u && m.dispcc_reads == 0u && m.rsc_reads == 0u);
-	memset(&cap, 0, sizeof(cap));
-	sm8750_disp_rsc_format_snap(&cache, &snap, 2u, capture_emitted_line, &cap);
-	assert(cap.count == 1u);
-	assert(strstr(cap.lines[0], "disp-rsc: unpowered, not read") != NULL);
-
-	/* 3. RSCC BCR asserted or RSCC AHB gated -> never touches disp_rsc. */
-	memset(&m, 0, sizeof(m));
-	m.gcc_disp_ahb = 0x00000000u; /* CLK_OFF=0 */
-	m.rscc_bcr = 0x1u;
-	m.rscc_ahb = 0x00000000u;
-	sm8750_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
-	assert(snap.mapped && !snap.powered);
-	assert(m.dispcc_reads == 4u && m.rsc_reads == 0u);
-
-	memset(&m, 0, sizeof(m));
-	m.gcc_disp_ahb = 0x00000003u; /* CLK_ENABLE + HW_CTL */
-	m.rscc_bcr = 0x0u;
-	m.rscc_ahb = 0x80000001u; /* CLK_OFF=1, HW_CTL=0 */
-	sm8750_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
-	assert(snap.mapped && !snap.powered);
-	assert(m.dispcc_reads == 4u && m.rsc_reads == 0u);
-
-	/* 4. Powered v3.0 DISP RSC (tcs_offset=0x520, stride=0x150, SLEEP TCS0 + WAKE TCS1). */
-	memset(&m, 0, sizeof(m));
-	m.gcc_disp_ahb = 0x00000003u;
-	m.mdss_gdsc = 0x80000000u;
-	m.rscc_ahb = 0x00000003u;
-	m.rsc_regs[0x00u / 4u] = 0x00030000u; /* v3.0 */
-	m.rsc_regs[0x0Cu / 4u] = (8u << 27) | 2u; /* ncpt=8, num_tcs=2 */
-	m.rsc_regs[(0x520u + 0x00u) / 4u] = 0x1u;
-	m.rsc_regs[(0x520u + 0x04u) / 4u] = 0x0u;
-	/* TCS0 */
-	m.rsc_regs[(0x520u + 0x24u) / 4u] = 0x100u;
-	m.rsc_regs[(0x520u + 0x28u) / 4u] = 0x1u;
-	m.rsc_regs[(0x520u + 0x2Cu) / 4u] = 0x5u; /* slots 0 & 2 */
-	m.rsc_regs[(0x520u + 0x38u) / 4u] = 0x30000u; /* cx.lvl */
-	m.rsc_regs[(0x520u + 0x3Cu) / 4u] = 0x3u;
-	m.rsc_regs[(0x520u + 2u * 24u + 0x38u) / 4u] = 0x50000u; /* MC0 */
-	m.rsc_regs[(0x520u + 2u * 24u + 0x3Cu) / 4u] = 0x20000001u;
-	/* TCS1 */
-	const uint32_t t1 = 0x520u + 0x150u;
-	m.rsc_regs[(t1 + 0x24u) / 4u] = 0x100u;
-	m.rsc_regs[(t1 + 0x28u) / 4u] = 0x1u;
-	m.rsc_regs[(t1 + 0x2Cu) / 4u] = 0x1u; /* slot 0 */
-	m.rsc_regs[(t1 + 0x38u) / 4u] = 0x30004u; /* mx.lvl */
-	m.rsc_regs[(t1 + 0x3Cu) / 4u] = 0x4u;
-
-	sm8750_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
-	assert(snap.powered && snap.ver_major == 3u && snap.ver_minor == 0u);
-	assert(snap.tcs_count == 2u && snap.ncpt == 8u && snap.slot_count == 3u);
-	memset(&cap, 0, sizeof(cap));
-	sm8750_disp_rsc_format_snap(&cache, &snap, 3u, capture_emitted_line, &cap);
-	assert(cap.count == 3u);
-	assert(strstr(cap.lines[0], "disp-rsc drv: id=0x30000 ver=3.0") != NULL);
-	assert(strstr(cap.lines[1], "disp-rsc-tcs (2.0): tcs0(c=0x100 s=0x1 e=0x5), tcs1(c=0x100 s=0x1 e=0x1)") != NULL);
-	assert(strstr(cap.lines[2], "tcs0[0] cx.lvl(0x30000)=0x3") != NULL);
-	assert(strstr(cap.lines[2], "tcs0[2] MC0(0x50000)=0x20000001") != NULL);
-	assert(strstr(cap.lines[2], "tcs1[0] mx.lvl(0x30004)=0x4") != NULL);
-	if (emit_stdout) {
-		for (uint32_t j = 0u; j < cap.count; j++) {
-			puts(cap.lines[j]);
-		}
-	}
-
-	/* 5. Powered v2.7 DISP RSC (stride=20, addr=0x34, data=0x38). */
-	memset(&m, 0, sizeof(m));
-	m.gcc_disp_ahb = 0x0u;
-	m.rscc_ahb = 0x0u;
-	m.rsc_regs[0x00u / 4u] = 0x00020700u; /* v2.7 */
-	m.rsc_regs[0x0Cu / 4u] = (4u << 27) | 1u;
-	m.rsc_regs[(0x520u + 0x14u) / 4u] = 0x0u;
-	m.rsc_regs[(0x520u + 0x18u) / 4u] = 0x1u;
-	m.rsc_regs[(0x520u + 0x1Cu) / 4u] = 0x4u; /* slot 2 */
-	m.rsc_regs[(0x520u + 2u * 20u + 0x34u) / 4u] = 0x3000cu; /* xo.lvl */
-	m.rsc_regs[(0x520u + 2u * 20u + 0x38u) / 4u] = 0x3u;
-	sm8750_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
-	assert(snap.powered && snap.ver_major == 2u && snap.ver_minor == 7u);
-	assert(snap.slot_count == 1u);
-	memset(&cap, 0, sizeof(cap));
-	sm8750_disp_rsc_format_snap(&cache, &snap, 4u, capture_emitted_line, &cap);
-	assert(strstr(cap.lines[0], "ver=2.7") != NULL);
-	assert(strstr(cap.lines[2], "tcs0[2] xo.lvl(0x3000c)=0x3") != NULL);
-}
-
 static void
 test_mmcx_sleep_preserved(void)
 {
@@ -1181,13 +1014,28 @@ test_soccp_path_vote_and_gate(void)
 	    "MC0(0x50000)=0x20004001, SH0(0x50004)=0x20004001, SH1(0x50008)=0x20000001, "
 	    "SN0(0x50010)=0x20008002, SN3(0x5001c)=0x20008002, ACV(0x50068)=0x20000001") == 0);
 
-	/* The CX proxy while it starts: the maximum with the HLOS's own word, never cached; taken back, that word again. */
+	/* Proxies beside the HLOS's own word: the highest goes out, a later own word leaves them standing, each ends alone. */
 	struct sm8750_rpmh_cache arcs;
 	memset(&arcs, 0, sizeof(arcs));
-	assert(sm8750_rpmh_proxy_word(&arcs, 0x30000u, 10u) == 10u && sm8750_rpmh_proxy_word(&arcs, 0x30000u, UINT32_MAX) == 0u);
-	assert(sm8750_rpmh_cache_update(&arcs, SM8750_RPMH_STATE_ACTIVE, 0x30000u, 3u));   /* the GPU's vote */
-	assert(sm8750_rpmh_proxy_word(&arcs, 0x30000u, 10u) == 10u && sm8750_rpmh_proxy_word(&arcs, 0x30000u, 2u) == 3u);
-	assert(sm8750_rpmh_proxy_word(&arcs, 0x30000u, UINT32_MAX) == 3u && arcs.entries[0].wake_val == 3u);
+	const uint32_t mx = 0x30010u;
+	assert(sm8750_rpmh_own_vote(&arcs, mx) == 0u && sm8750_rpmh_raised(&arcs, mx, 0u) == 0u);
+	struct sm8750_rpmh_proxy *start = sm8750_rpmh_proxy_slot(&arcs, 1u, mx);
+	*start = (struct sm8750_rpmh_proxy){ 1u, mx, 9u };
+	struct sm8750_rpmh_proxy *link = sm8750_rpmh_proxy_slot(&arcs, 2u, mx);
+	assert(link != NULL && link != start);
+	*link = (struct sm8750_rpmh_proxy){ 2u, mx, 7u };
+	assert(sm8750_rpmh_proxy_slot(&arcs, 1u, mx) == start && sm8750_rpmh_proxy_slot(&arcs, 2u, mx) == link);
+	assert(sm8750_rpmh_cache_update(&arcs, SM8750_RPMH_STATE_ACTIVE, mx, 2u));   /* the GPU's vote */
+	assert(sm8750_rpmh_raised(&arcs, mx, 2u) == 9u && sm8750_rpmh_raised(&arcs, mx, 10u) == 10u);
+	assert(sm8750_rpmh_raised(&arcs, 0x30000u, 2u) == 2u && sm8750_rpmh_own_vote(&arcs, mx) == 2u);
+	start->level = 0u;
+	assert(sm8750_rpmh_raised(&arcs, mx, 2u) == 7u);
+	link->level = 0u;
+	assert(sm8750_rpmh_raised(&arcs, mx, sm8750_rpmh_own_vote(&arcs, mx)) == 2u);
+	for (uint32_t i = 0; i < SM8750_RPMH_MAX_PROXIES; i++) {
+		*sm8750_rpmh_proxy_slot(&arcs, i, mx) = (struct sm8750_rpmh_proxy){ i, mx, 1u };
+	}
+	assert(sm8750_rpmh_proxy_slot(&arcs, 99u, mx) == NULL);
 }
 
 int
@@ -1206,7 +1054,6 @@ main(int argc, char **argv)
 	test_boot_bus_votes_taken_into_sleep_set();
 	test_soccp_path_vote_and_gate();
 	test_tcs_snap_dump_bounded_and_complete(emit_stdout);
-	test_disp_rsc_capture_and_format(emit_stdout);
 	test_mmcx_sleep_preserved();
 	test_ddr_stats_capture_and_delta();
 	if (!emit_stdout) {

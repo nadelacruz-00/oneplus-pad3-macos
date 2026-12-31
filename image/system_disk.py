@@ -102,14 +102,14 @@ def copy_into(source, disk, offset):
     """Copy the data regions of SOURCE into DISK at OFFSET; its holes stay holes (on a block device: are not written)."""
     size = Path(source).stat().st_size
     with open(source, 'rb') as src, open(disk, 'r+b') as dst:
-        device = stat.S_ISBLK(os.fstat(dst.fileno()).st_mode)
+        copy_range = getattr(os, 'copy_file_range', None) if stat.S_ISREG(os.fstat(dst.fileno()).st_mode) else None
         for start, end in data_ranges(src, size):
             done = start
             while done < end:
-                if device:   # copy_file_range copies between regular files only
-                    done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
+                if copy_range:
+                    done += copy_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
                 else:
-                    done += os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                    done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
 
 
 def volume_tools(mkapfs=None):
@@ -137,10 +137,15 @@ def isc_container(tools, mkapfs, path, uuids):
     txn.apply(image)
 
 
+def isc_missing(tools, txn):
+    """The volumes of ISC_VOLUMES that TXN's container lacks: [(name, role)]."""
+    present = {struct.unpack_from('<H', apsb, tools.APSB_ROLE)[0] for _, _, _, apsb in txn.volumes()}
+    return [(name, tools.ROLES[role]) for name, role in ISC_VOLUMES.items() if tools.ROLES[role] not in present]
+
+
 def complete_isc(tools, txn, uuids):
     """Add the volumes of ISC_VOLUMES that TXN's container lacks. False when it has them all."""
-    present = {struct.unpack_from('<H', apsb, tools.APSB_ROLE)[0] for _, _, _, apsb in txn.volumes()}
-    missing = [(name, tools.ROLES[role], False, uuids[name]) for name, role in ISC_VOLUMES.items() if tools.ROLES[role] not in present]
+    missing = [(name, role, False, uuids[name]) for name, role in isc_missing(tools, txn)]
     struct.pack_into('<I', txn.sb, tools.NX_MAX_FS, ISC_SLOTS)
     if missing:
         tools.put_volumes(txn, missing)
@@ -190,6 +195,15 @@ def gpt_pages(logical, start):
     return pages
 
 
+def write_metadata(fd, blocks):
+    """Write one stage of an in-place assembly, on the disk before the next. BLOCKS maps each first page to whole pages."""
+    for page, data in blocks.items():
+        written = os.pwrite(fd, data, page * PAGE)
+        if written != len(data):
+            raise OSError(f'short write at page {page}: {written} of {len(data)} bytes')
+    os.fsync(fd)
+
+
 def finish(disk, mkapfs):
     """Grow the main container of a disk assemble() laid out smaller to its whole partition and write the end of the partition
     table. Returns the pages it wrote, each written whole."""
@@ -203,9 +217,7 @@ def finish(disk, mkapfs):
     written = {main[0] // PAGE + block for block in image.changed}
     pages = gpt_pages(logical, main[0] + main[1])
     with open(disk, 'r+b') as handle:
-        for page, data in pages.items():
-            os.pwrite(handle.fileno(), data, page * PAGE)
-        os.fsync(handle.fileno())
+        write_metadata(handle.fileno(), pages)
     return written | set(pages)
 
 
@@ -444,7 +456,10 @@ class StoreImage:
                 blocks, offset = self.chunks[i]
                 n = min(end, self.starts[i] + blocks) - block
                 self.handle.seek(offset + (block - self.starts[i]) * PAGE)
-                out += self.handle.read(n * PAGE)
+                data = self.handle.read(n * PAGE)
+                if len(data) != n * PAGE:
+                    raise OSError(f'{self.handle.name}: short read at block {block} of the store image')
+                out += data
             else:
                 n = min(end, self.starts[i + 1] if i + 1 < len(self.starts) else end) - block
                 out += bytes(n * PAGE)
@@ -600,7 +615,7 @@ class SystemUpdate:
         try:
             yield
         except SystemExit as refusal:
-            raise ValueError(f'{refusal}; the installed system disk was not changed') from None
+            raise ValueError(f'{refusal}; nothing of this change was written to the system disk') from None
 
     def system(self, volumes):
         return {slot: volumes[slot][1] for slot in SYSTEM_SLOTS}
@@ -645,6 +660,11 @@ class SystemUpdate:
                     preboot_writers=self.writers[2],
                     metadata_blocks=len(writes), data_blocks=sum(count for _, _, _, count in txn.copies),
                     freed_blocks=sum(count for _, count in txn.freed)), StoreUpdate(self.store, self.first, writes, txn.copies, commit)
+
+    def isc_missing(self):
+        """The names of the volumes the installed iBoot system container lacks."""
+        with self.refusal():
+            return [name for name, _ in isc_missing(self.tools, self.tools.Transaction(self.store.window(MIB // PAGE)))]
 
     def complete_isc(self, mkapfs, uuids):
         """The StoreUpdate that adds to the installed iBoot system container the volumes it lacks; None when it has them all."""

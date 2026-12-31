@@ -233,29 +233,6 @@ int ssc_parse_sensor_event(const uint8_t *p, uint32_t n, SscSensorEvent *ev)
     return r < 0 ? -1 : 0;
 }
 
-int ssc_parse_proximity_event(const uint8_t *p, uint32_t n, SscProximityEvent *ev)
-{
-    SpbIn in;
-    uint32_t field, wire;
-    uint64_t v = 0;
-    int r;
-    ev->type = -1;
-    ev->raw_adc = 0;
-    ev->status = -1;
-    spb_in(&in, p, n);
-    while ((r = spb_next(&in, &field, &wire)) == 1) {
-        if (field >= 1 && field <= 3 && wire == SPB_VARINT) {
-            if (spb_varint_value(&in, wire, &v)) return -1;
-            if (field == 1) ev->type = (int64_t)v;
-            else if (field == 2) ev->raw_adc = v;
-            else ev->status = (int64_t)v;
-        } else if (spb_skip(&in, wire)) {
-            return -1;
-        }
-    }
-    return r < 0 || ev->type < 0 ? -1 : 0;
-}
-
 static void copy_text(char *to, uint32_t size, const uint8_t *from, uint32_t n)
 {
     uint32_t i = 0;

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 02:17:51 +0700
+Subject: [PATCH] ArmVirtKrun: no driver for the virtio console
+
+The firmware's console is the PL011, so nothing here uses the ports of
+VirtioSerialDxe. The driver sets their queues up after DRIVER_OK, against the
+order of the virtio specification (3.1.1), and libkrun, which takes a device's
+queues at that moment, got them without addresses: its console threads ended
+in a panic, and the one for input left the terminal's lock poisoned for the
+operating system that came after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ArmVirtPkg/ArmVirtKrun.dsc | 1 -
+ ArmVirtPkg/ArmVirtKrun.fdf | 1 -
+ 2 files changed, 2 deletions(-)
+
+diff --git a/ArmVirtPkg/ArmVirtKrun.dsc b/ArmVirtPkg/ArmVirtKrun.dsc
+index e4d737d..96a302a 100644
+--- a/ArmVirtPkg/ArmVirtKrun.dsc
++++ b/ArmVirtPkg/ArmVirtKrun.dsc
+@@ -322,7 +322,6 @@
+   OvmfPkg/Fdt/HighMemDxe/HighMemDxe.inf
+   OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+   OvmfPkg/VirtioRngDxe/VirtioRng.inf
+-  OvmfPkg/VirtioSerialDxe/VirtioSerial.inf
+ 
+   #
+   # FAT filesystem + GPT/MBR partitioning + UDF filesystem + virtio-fs
+diff --git a/ArmVirtPkg/ArmVirtKrun.fdf b/ArmVirtPkg/ArmVirtKrun.fdf
+index b5a0dcc..4be5127 100644
+--- a/ArmVirtPkg/ArmVirtKrun.fdf
++++ b/ArmVirtPkg/ArmVirtKrun.fdf
+@@ -158,7 +158,6 @@ READ_LOCK_STATUS   = TRUE
+   #
+   INF OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+   INF OvmfPkg/VirtioRngDxe/VirtioRng.inf
+-  INF OvmfPkg/VirtioSerialDxe/VirtioSerial.inf
+ 
+   INF ShellPkg/Application/Shell/Shell.inf
+   INF ShellPkg/DynamicCommand/TftpDynamicCommand/TftpDynamicCommand.inf
+-- 
+2.47.3
+

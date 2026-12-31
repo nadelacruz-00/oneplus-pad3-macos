@@ -5,7 +5,9 @@
  * Without --headless it draws on /dev/fb0 and reads touch from evdev. With --headless it renders
  * into memory and also takes test lines on stdin: {"tap":[x,y]}, {"press":[x,y]}, {"move":[x,y]}, {"release":1},
  * {"tap":"label"}, {"press":"label"},
- * {"wait":ms} and {"shot":"file.ppm"}; time then advances only through them. */
+ * {"wait":ms} and {"shot":"file.ppm"}; time then advances only through them.
+ *
+ * With --charging there is no backend: it shows the charging screen, and its exit status says how the tablet goes on. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -17,9 +19,12 @@
 
 #include "lvgl.h"
 #include "cJSON.h"
+#include "charging.h"
 #include "ui.h"
 
 #ifdef ERHAI_UI_DEVICE
+#include <glob.h>
+#include <linux/fb.h>
 #include <linux/kd.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
@@ -226,6 +231,82 @@ static void device_init(void)
     lv_display_set_rotation(disp, rot);
     lv_timer_ready(lv_timer_create(touch_scan, 1000, NULL));
 }
+
+/* The tablet's own power key (Linux drivers/input/misc/pm8941-pwrkey.c), -1 until its driver is there. */
+static int open_power_key(void)
+{
+    for (int i = 0; i < 32; i++) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        char name[32] = "";
+        if (fd >= 0 && ioctl(fd, EVIOCGNAME(sizeof name - 1), name) >= 0 && !strcmp(name, "pmic_pwrkey"))
+            return fd;
+        if (fd >= 0)
+            close(fd);
+    }
+    return -1;
+}
+
+static void write_number(const char *path, long value)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        dprintf(fd, "%ld\n", value);
+        close(fd);
+    }
+}
+
+static void light(int on)
+{
+    glob_t found;
+    if (glob("/sys/class/backlight/*/bl_power", 0, NULL, &found) == 0)
+        for (size_t i = 0; i < found.gl_pathc; i++)
+            write_number(found.gl_pathv[i], on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
+    globfree(&found);
+}
+
+static int charge(void)
+{
+    int key = -1, unplugged = 0, lit = 1;
+    struct charging_supply shown = { .percent = -2 };
+    uint32_t next = tick_ms();
+    for (;;) {
+        uint32_t wait = lv_timer_handler();
+        struct pollfd pfd = { .fd = key, .events = POLLIN };
+        struct input_event e;
+        if (poll(&pfd, 1, (int)(wait > 50 ? 50 : wait)) > 0)
+            while (read(key, &e, sizeof e) == (ssize_t)sizeof e)
+                if (e.type == EV_KEY && e.code == KEY_POWER && e.value == 1)
+                    return CHARGING_START;
+        if ((int32_t)(tick_ms() - next) < 0)
+            continue;
+        next = tick_ms() + 1000;
+        if (key < 0)
+            key = open_power_key();
+        const struct charging_supply s = charging_read("/sys/class/power_supply");
+        /* Without an answer from the charger firmware nothing charges: init's session then ends. */
+        if (s.percent >= 0) {
+            struct timespec up;
+            clock_gettime(CLOCK_BOOTTIME, &up);
+            write_number("/run/installer-active", (long)up.tv_sec);
+        }
+        if (charging_step(&unplugged, s) != CHARGING_STAY)
+            return CHARGING_POWER_OFF;
+        if (memcmp(&s, &shown, sizeof s)) {
+            shown = s;
+            cJSON *m = cJSON_CreateObject();
+            cJSON_AddStringToObject(m, "screen", "charging");
+            cJSON_AddNumberToObject(m, "battery", s.percent);
+            cJSON_AddBoolToObject(m, "charging", s.external);
+            cJSON_AddBoolToObject(m, "filling", s.filling);
+            ui_show(m);
+        }
+        const int want = lv_display_get_inactive_time(disp) < CHARGING_LIT_MS;
+        if (want != lit)
+            light(lit = want);
+    }
+}
 #endif
 
 static void headless_init(void)
@@ -244,16 +325,19 @@ static void headless_init(void)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: erhai-installer-ui [--headless] [--lang zh|en] [--font FILE]\n");
+    fprintf(stderr, "usage: erhai-installer-ui [--headless | --charging] [--lang zh|en] [--font FILE]\n");
     exit(2);
 }
 
 int main(int argc, char **argv)
 {
     const char *lang = "zh", *font = NULL;
+    int charging = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--headless"))
             headless = 1;
+        else if (!strcmp(argv[i], "--charging"))
+            charging = 1;
         else if (!strcmp(argv[i], "--lang") && i + 1 < argc)
             lang = argv[++i];
         else if (!strcmp(argv[i], "--font") && i + 1 < argc)
@@ -261,6 +345,8 @@ int main(int argc, char **argv)
         else
             usage();
     }
+    if (headless && charging)
+        usage();
     lv_init();
     lv_tick_set_cb(tick_ms);
     if (headless)
@@ -275,6 +361,10 @@ int main(int argc, char **argv)
     }
     if (ui_init(disp, font, !strcmp(lang, "en")) != 0)
         return 1;
+#ifdef ERHAI_UI_DEVICE
+    if (charging)
+        return charge();
+#endif
 
     fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
     static char buf[1 << 16];

@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include "BatteryTemperature.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
@@ -783,18 +784,14 @@ static int analyze_raw_buffers(const uint8_t *gbuf, size_t glen,
     ErhaiTraceEntry *ge = NULL, *de = NULL;
     size_t gn = 0, dn = 0;
     int gw = 0, dw = 0;
-    if (gbuf && glen) {
-        if (erhaiTraceDecode(gbuf, glen, &gh, &ge, &gn, &gw) != 0) {
-            fprintf(stderr, "trace: invalid GPU trace buffer\n");
-            return 1;
-        }
+    if (gbuf && erhaiTraceDecode(gbuf, glen, &gh, &ge, &gn, &gw) != 0) {
+        fprintf(stderr, "trace: invalid GPU trace buffer\n");
+        return 1;
     }
-    if (dbuf && dlen) {
-        if (erhaiTraceDecode(dbuf, dlen, &dh, &de, &dn, &dw) != 0) {
-            free(ge);
-            fprintf(stderr, "trace: invalid display trace buffer\n");
-            return 1;
-        }
+    if (erhaiTraceDecode(dbuf, dlen, &dh, &de, &dn, &dw) != 0) {
+        free(ge);
+        fprintf(stderr, "trace: invalid display trace buffer\n");
+        return 1;
     }
     uint32_t numer = dh.denom ? dh.numer : (gh.denom ? gh.numer : 1);
     uint32_t denom = dh.denom ? dh.denom : (gh.denom ? gh.denom : 1);
@@ -1314,8 +1311,8 @@ static int cmd_telemetry(unsigned seconds) {
     size_t n1 = ioreg_u32_data("Sm8750Thermal", "cpu1-levels-khz", lv1, 32);
     size_t m0a = ioreg_u64_array("Sm8750Thermal", "cpu0-residency-ms", r0_a, 32);
     size_t m1a = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_a, 32);
-    int64_t t_deci = 0;
-    if (ioreg_num("AppleSmartBattery", "Temperature", &t_deci) == 0) start_temp_mc = t_deci * 100;
+    int64_t t_centi = 0;
+    if (ioreg_num("AppleSmartBattery", "Temperature", &t_centi) == 0) start_temp_mc = erhaiBatteryMilliC(t_centi);
 
     for (unsigned s = 0; s <= seconds; ++s) {
         int64_t ua = 0, ma = 0;
@@ -1332,7 +1329,7 @@ static int cmd_telemetry(unsigned seconds) {
 
     size_t m0b = ioreg_u64_array("Sm8750Thermal", "cpu0-residency-ms", r0_b, 32);
     size_t m1b = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_b, 32);
-    if (ioreg_num("AppleSmartBattery", "Temperature", &t_deci) == 0) end_temp_mc = t_deci * 100;
+    if (ioreg_num("AppleSmartBattery", "Temperature", &t_centi) == 0) end_temp_mc = erhaiBatteryMilliC(t_centi);
 
     ErhaiDist db;
     erhaiComputeDist(batt_ma, n_batt, &db);

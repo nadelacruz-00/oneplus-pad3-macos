@@ -51,6 +51,7 @@ int main() {
     // Root, as a test tool over the development shell.
     expect("root limit", judgeControls(limit(75), root), apply);
     expect("root suspend", judgeControls(suspend(1), root), apply);
+    expect("root suspend for a night", judgeControls(suspend(12 * 3600), root), apply);
     expect("root resume", judgeControls(suspend(0), root), apply);
     expect("root both", judgeControls(both(80, 1), root), apply);
 
@@ -58,11 +59,23 @@ int main() {
     expect("limit below range", judgeControls(limit(54), root), bad);
     expect("limit above range", judgeControls(limit(101), root), bad);
     expect("limit wraps to 80", judgeControls(limit((uint64_t(1) << 32) + 80), console), bad);
-    expect("suspend 2", judgeControls(suspend(2), root), bad);
-    expect("good limit, bad suspend", judgeControls(both(80, 2), root), bad);
+    expect("suspend without end", judgeControls(suspend(12 * 3600 + 1), root), bad);
+    expect("good limit, bad suspend", judgeControls(both(80, 12 * 3600 + 1), root), bad);
     ControlRequest text = limit(80); text.limitNumber = false;
     expect("limit not a number", judgeControls(text, console), bad);
     expect("no control", judgeControls(ControlRequest(), root), bad);
+
+    // The input comes back by itself: when the time is over, asked for, or before the battery is empty.
+    InputHold hold;
+    auto held = [&](const char *what, uint64_t now, bool want) {
+        if (hold.held(now) != want) { printf("FAIL %s\n", what); failures++; }
+    };
+    held("no hold", 5000, false);
+    hold.set(60, 5000);
+    held("held", 5000, true); held("held to its end", 64999, true); held("over", 65000, false);
+    hold.set(60, 100000); hold.set(0, 100001); held("ended by its caller", 100001, false);
+    hold.set(60, 200000); hold.battery(11); held("battery at 11 %", 200000, true);
+    hold.battery(10); hold.battery(11); held("ended at the low battery warning", 200000, false);
 
     if (failures) return EXIT_FAILURE;
     printf("controls: ok\n");

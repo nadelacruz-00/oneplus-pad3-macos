@@ -457,7 +457,12 @@ struct SHA512_CTX {
     uint8_t data[2048];
     size_t len;
 };
-inline void SHA512_Init(SHA512_CTX *ctx) { ctx->len = 0; }
+inline size_t gSha512Starts = 0;
+inline void SHA512_Init(SHA512_CTX *ctx)
+{
+    ctx->len = 0;
+    ++gSha512Starts;
+}
 inline void SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
 {
     if (len > sizeof(ctx->data) - ctx->len)

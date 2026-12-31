@@ -191,6 +191,7 @@ def expected_components(build):
     utilities_mod = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))
     wifi_mod = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))
     rotate_mod = runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))
+    krunkit_mod = runpy.run_path(str(REPO / 'tools/build-support/krunkit.py'))
     return {
         'kernel': build['kernel_version'](),
         'drivers': build['driver_versions'](),
@@ -199,10 +200,11 @@ def expected_components(build):
         'stage0': build['stage0_version'](),
         'installer': installer_mod['installer_version'](900),
         'abl_dtb_sha256': pin['linux_boot']['dtb_sha256'],
-        'graphics': build['graphics_versions']()['graphics'],
+        'graphics': build['graphics_version'](),
         'utilities': utilities_mod['version'](),
         'wifi_user': wifi_mod['artifacts_version'](),
         'rotate': rotate_mod['version'](),
+        'krunkit': krunkit_mod['version'](),
         'host_tools': _host_tools_identity(),
     }
 
@@ -229,7 +231,7 @@ def _host_tools_valid(directory, identity):
     return True
 
 
-def build_host_tools(output, inputs, build):
+def build_host_tools(output, inputs, build, *, guest_work=None):
     """Build static mkapfs, apfsck, macho-inventory, and stripped apfs-<release>.ko inside the pinned container."""
     dest = output / 'prebuilt-host-tools'
     identity = _host_tools_identity()
@@ -253,7 +255,7 @@ def build_host_tools(output, inputs, build):
             archive = inputs / (name + '-' + pin['commit'][:8] + '.tar.gz')
             if archive.is_file():
                 os.environ[pin['archive_env']] = str(archive)
-        guest_root = volumes_mod['prepare_guest'](work, inputs, tools_lock['guest'], need_headers=True)
+        guest_root = volumes_mod['prepare_guest'](guest_work or work, inputs, tools_lock['guest'], need_headers=True)
         os.environ['APFS_GUEST_ROOT'] = str(guest_root)
         apfs_tools = apfs_vm.Tools(work)
         apfsprogs_src = apfs_tools.source('apfsprogs')
@@ -352,6 +354,7 @@ def _ensure_source_products(output, inputs, build):
     runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))['artifacts'](output, inputs, build, development=False)
     runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))['artifacts'](output, inputs, build)
     runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))['artifacts'](output, inputs, build)
+    runpy.run_path(str(REPO / 'tools/build-support/krunkit.py'))['artifacts'](output, inputs, build)
     build_host_tools(output, inputs, build)
 
 
@@ -376,7 +379,7 @@ def pack(output, inputs, dist, build, *, build_missing=True):
         *(('boot-inputs/' + part.name, part, 0o644) for part in parts),
     ]
 
-    # 2. Userland archive: graphics, release-only utilities (no DEV_BINARIES), wifi binaries/plists (no WCN7860 blobs), rotate.
+    # 2. Userland archive: graphics, release-only utilities (no DEV_BINARIES), wifi binaries/plists (no WCN7860 blobs), rotate, krunkit.
     utilities_mod = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))
     wifi_mod = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))
     rotate_mod = runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))
@@ -398,6 +401,9 @@ def pack(output, inputs, dist, build, *, build_missing=True):
     rot_root = output / 'rotate/install'
     for path, mode in rotate_mod['install_entries'](rot_root):
         userland_items.append(('rotate/install/' + path.relative_to(rot_root).as_posix(), path, mode))
+    krunkit_root = output / 'krunkit/install'
+    for path, mode in runpy.run_path(str(REPO / 'tools/build-support/krunkit.py'))['install_entries'](krunkit_root):
+        userland_items.append(('krunkit/install/' + path.relative_to(krunkit_root).as_posix(), path, mode))
 
     # 3. Kernel + 33 unlinked persistent kext objects (no Apple KC, no IOMobileFramebufferABI.h).
     kernel_items = [
@@ -458,19 +464,16 @@ def pack(output, inputs, dist, build, *, build_missing=True):
 
 def _scan_member_host_paths(archive_name, member_name, stream, violations):
     """Reject binaries or metadata containing local build-host home paths."""
-    home_bytes = (str(Path.home()).rstrip('/') + '/').encode('utf-8', 'ignore')
+    home = re.escape((str(Path.home()).rstrip('/') + '/').encode('utf-8', 'ignore'))
+    # Not /private/var/root, which XNU names itself: a build host whose user is root has its home at /root.
+    paths = re.compile(rb'(?<!/var)' + home + rb'|/(?:home|Users)/[A-Za-z0-9._-]+/')
     tail = b''
     while True:
         chunk = stream.read(1 << 20)
         if not chunk:
             break
         window = tail + chunk
-        if home_bytes and home_bytes in window:
-            at = window.index(home_bytes)
-            sample = window[at:at + 80].split(b'\0', 1)[0].decode('utf-8', 'replace')
-            violations.append(f'{archive_name}:{member_name}: embeds build-host path {sample!r}')
-            return
-        match = re.search(rb'/(?:home|Users)/[A-Za-z0-9._-]+/', window)
+        match = paths.search(window)
         if match:
             sample = window[match.start():match.start() + 80].split(b'\0', 1)[0].decode('utf-8', 'replace')
             violations.append(f'{archive_name}:{member_name}: embeds build-host path {sample!r}')
@@ -582,6 +585,7 @@ def verify_clean_prebuilt(dist):
     utilities_mod = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))
     wifi_mod = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))
     rotate_mod = runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))
+    krunkit_mod = runpy.run_path(str(REPO / 'tools/build-support/krunkit.py'))
 
     with tempfile.TemporaryDirectory(prefix='.verify-prebuilt-') as tmp:
         tmp_dir = Path(tmp)
@@ -629,6 +633,7 @@ def verify_clean_prebuilt(dist):
                         *(f'wifi/install/Library/LaunchDaemons/{label}.plist' for label in wifi_labels),
                         f'rotate/install/usr/local/libexec/{rotate_mod["NAME"]}',
                         f'rotate/install/Library/LaunchAgents/{rotate_mod["JOB"]}',
+                        *(path.as_posix() for path, _ in krunkit_mod['install_entries'](Path('krunkit/install'))),
                     }
                     missing = sorted(required - set(members))
                     if missing:
@@ -792,7 +797,7 @@ def _write_install_tar(root, entries, dest_tar):
 def unpack(dist, output):
     """Unpack the verified archives in DIST into OUTPUT, with the stock Wi-Fi firmware and the install tars beside them."""
     output = Path(output)
-    for rel in ('graphics', 'utilities/install', 'wifi/install', 'rotate/install',
+    for rel in ('graphics', 'utilities/install', 'wifi/install', 'rotate/install', 'krunkit/install',
                 'native-kexts', 'persistent-kexts', 'prebuilt-host-tools'):
         shutil.rmtree(output / rel, ignore_errors=True)
 
@@ -851,5 +856,6 @@ def hydrate(source, inputs, output, build):
     (output / 'utilities/.utilities-version').write_text(comp['utilities'])
     (output / 'wifi/.artifacts-version').write_text(comp['wifi_user'])
     (output / 'rotate/.rotate-version').write_text(comp['rotate'])
+    (output / 'krunkit/.version').write_text(comp['krunkit'])
     print(f'==> Hydrated prebuilt artifacts ({manifest["version"]}) from {dist}', flush=True)
     return output / 'prebuilt-host-tools'

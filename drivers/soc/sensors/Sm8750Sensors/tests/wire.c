@@ -143,8 +143,6 @@ static void vectors(void)
 
     /* 13: proximity NEAR, raw 1234, high accuracy */
     w = hex(V13, want, sizeof want);
-    SscProximityEvent pe;
-    CHECK(ssc_parse_proximity_event(want, w, &pe) == 0 && pe.type == SSC_PROXIMITY_NEAR && pe.raw_adc == 1234 && pe.status == 3);
     spb_out(&o, got, sizeof got);
     spb_put_varint(&o, 1, 1);
     spb_put_varint(&o, 2, 1234);
@@ -442,14 +440,12 @@ static void fuzz(void)
         SscSensorEvent se;
         SscAttrs a;
         SscSuidEvent sue;
-        SscProximityEvent pe;
         SscPhysicalConfig pc;
         int64_t error;
         if (ssc_events_open(&events, buf, n) == 0) {
             int guard = 0;
             while (ssc_events_next(&events, &ev) == 1 && guard++ < 64) {
                 (void)ssc_parse_sensor_event(ev.payload, ev.length, &se);
-                (void)ssc_parse_proximity_event(ev.payload, ev.length, &pe);
                 (void)ssc_parse_physical_config(ev.payload, ev.length, &pc);
                 (void)ssc_parse_error_event(ev.payload, ev.length, &error);
             }

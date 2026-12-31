@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import sys
@@ -280,6 +281,7 @@ def compile_platform_object(name, source, obj_name='native-obj'):
         index += 1
     command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
                 '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                '-Wframe-larger-than=2048',   # as in drivers.py
                 '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
     env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers')
     result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)
@@ -306,9 +308,11 @@ def build_kernel(incremental=False):
             if 'ArmDTPlatform' in str(stale):
                 stale.unlink()
     archives = [platform / name / f'lib{name}.a' for name in ('ArmDTPlatform', 'ArmCpu')]
-    # The native Mach-O segments fit the gaps in the mac17j collection.
+    # The native Mach-O segments fit the gaps in the mac17j collection, which starts at XNU's link address (the first in the file: a
+    # second is for large-memory Macs).
+    link = re.search(r'^ARM64_LINK_ADDR\s*=\s*(0x[0-9a-f]+)$', (output / 'xnu/makedefs/MakeInc.def').read_text(), re.M)
     offsets = PIN['mac17j_segments']
-    layout = ' '.join(f'-Wl,-segaddr,{name},{0xfffffff007004000 + offset:#x}' for name, offset in offsets.items())
+    layout = ' '.join(f'-Wl,-segaddr,{name},{int(link[1], 16) + offset:#x}' for name, offset in offsets.items())
     sdam_off = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG'].get('sleep', {}).get('sdam_poll_offset', 0)   # 0: no record
     if sdam_off and not 0x40 <= sdam_off <= 0x78:
         raise ValueError(f'sleep.sdam_poll_offset {sdam_off:#x} outside SDAM2 nvmem window 0x40..0x78')
@@ -330,7 +334,13 @@ def build_kernel(incremental=False):
                XNU_KC_SEGADDRS=f'-Wl,-rename_section,__TEXT,__cstring,__TEXT_EXEC,__cstring {layout}')
     # VERSION is outside the XNU tree, so make cannot track this input itself.
     (obj / 'DEVELOPMENT_ARM64_BCM2837/version.c').unlink(missing_ok=True)
-    command = ['bash', WORK / 'k27/x12377/build-kernel.sh']
+    # The recipe names the link address of its own XNU; ours is the one in makedefs/MakeInc.def.
+    recipe, overrides = re.subn(r'  ARM64_LINK_ADDR=\S+ ARM64_PLKSEG_ADDR=\S+ \\\n', '', (WORK / 'k27/x12377/build-kernel.sh').read_text())
+    if overrides != 1:
+        raise ValueError(f'build-kernel.sh sets the link address {overrides} times')
+    adapted = WORK / 'k27/x12377/build-native-kernel.sh'
+    adapted.write_text(recipe)
+    command = ['bash', adapted]
     # The first link lacks these two archives. Its object recipes compile their sources.
     if not incremental:
         log = output / 'bootstrap.log'

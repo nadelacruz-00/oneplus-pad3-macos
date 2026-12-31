@@ -2,8 +2,6 @@
 #include "A830Smmu.h"
 #include "A830Regs.h"
 #include <string.h>
-#include <IOKit/IOLib.h>
-#include <kern/clock.h>
 
 /* ARCHITECTURE 4.5 (survey, take-over, LPAC, aperture, release), 4.6.4 (TLB maintenance budget), 4.12 (context-fault
  * interrupts, storm guard, polling), 4.17 (restore after a CX collapse). Every register access goes through io_; nothing here
@@ -88,7 +86,7 @@ IOReturn A830Smmu::init(const A830SmmuConfig &config)
     }
     table_io_={this,io_.register_bytes,tableRead32,tableRead64,tableWrite32,tableWrite64,tableBarrier};
     programmer_={this,&table_io_,0,0,0,programmerClaim,programmerProgram,programmerRoute,programmerVerify,programmerFault,
-                 programmerDisable};
+                 programmerDisable,programmerDiscard};
     initialized_=true;
     return kIOReturnSuccess;
 }
@@ -491,25 +489,6 @@ IOReturn A830Smmu::attachLpac(uint8_t slot,uint16_t sid,unsigned cb)
     return status;
 }
 
-IOReturn A830Smmu::lpacRouted(uint32_t *readback)
-{
-    if(readback)*readback=0;
-    const A830SmmuStream lpac=lpacStream();
-    const int index=streamIndex(lpac);
-    if(!surveyed_ || index<0 || !routed_[index])
-        return fail(uint16_t(A830SmmuStepLpac+A830SmmuStepRoute),A830ReasonSmmuRoute,A830_SMMU_GR0_S2CR(lpac.slot),0,
-                    A830_SMMU_S2CR_TRANS_NSH(lpac.cb),kIOReturnNotReady);
-    uint32_t value=0;
-    if(read32(A830_SMMU_GR0_S2CR(lpac.slot),&value))
-        return fail(uint16_t(A830SmmuStepLpac+A830SmmuStepRoute),A830ReasonUnexpectedState,A830_SMMU_GR0_S2CR(lpac.slot),0,0,
-                    kIOReturnIOError);
-    if(readback)*readback=value;
-    if((value&A830_SMMU_S2CR_CHECK_MASK)!=A830_SMMU_S2CR_TRANS_NSH(lpac.cb))
-        return fail(uint16_t(A830SmmuStepLpac+A830SmmuStepRoute),A830ReasonSmmuRoute,A830_SMMU_GR0_S2CR(lpac.slot),value,
-                    A830_SMMU_S2CR_TRANS_NSH(lpac.cb),kIOReturnIOError);
-    return kIOReturnSuccess;
-}
-
 IOReturn A830Smmu::grantAperture(unsigned cb)
 {
     if(!surveyed_ || cb>=survey_.banks)return kIOReturnBadArgument;
@@ -637,16 +616,14 @@ bool A830Smmu::pushFault(const A830SmmuFault &fault)
         }
     }
 }
-void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued)
+void A830Smmu::recordFault(Bank &b,uint32_t fsr,A830SmmuFault &fault)
 {
     const uint32_t off=cbOffset(b.cb);
-    A830SmmuFault fault{};
     uint32_t far_lo=0,far_hi=0,frsynra=0;
     (void)read32(off+A830_SMMU_CB_FAR,&far_lo);(void)read32(off+A830_SMMU_CB_FAR_HI,&far_hi);
     (void)read32(off+A830_SMMU_CB_FSYNR0,&fault.fsynr0);(void)read32(off+A830_SMMU_CB_FSYNR1,&fault.fsynr1);
     (void)read32(A830_SMMU_GR1_CBFRSYNRA(b.cb),&frsynra);
-    fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
-    fault.sampled=sampled;fault.completed=completed;fault.issued=issued;
+    fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;
     (void)pushFault(fault);
     /* Written back to clear; a stalled transaction (stall mode only) is terminated. */
     (void)write32(off+A830_SMMU_CB_FSR,fsr);
@@ -676,11 +653,10 @@ void A830Smmu::contextIrq(void *context)
     Bank *b=static_cast<Bank *>(context);
     if(!b || !b->owner)return;
     A830Smmu *s=b->owner;
-    /* The jobs in flight right now, before any register read (M14 P0): the faulting one is among them unless it completed in the
-     * few microseconds since the fault. */
-    uint32_t completed=0,issued=0;
-    const bool sampled=s->config_.platform.fences!=nullptr;
-    if(sampled)s->config_.platform.fences(s->config_.platform.cookie,&completed,&issued);
+    /* Sample before any register read. The GMU has no job on the GPU rings. */
+    A830SmmuFault fault{};
+    if(b->cb==s->config_.cb_gpu && s->config_.platform.fences)
+        fault.sampled=s->config_.platform.fences(s->config_.platform.cookie,fault);
     const uint32_t off=s->cbOffset(b->cb);
     __atomic_fetch_add(&b->irqs,uint64_t(1),__ATOMIC_RELAXED);
     uint32_t fsr=0;
@@ -689,17 +665,12 @@ void A830Smmu::contextIrq(void *context)
         /* A value from before this driver enabled the bank: cleared, neither recorded nor counted. */
         (void)s->write32(off+A830_SMMU_CB_FSR,fsr);(void)s->barrier();
     } else {
-        s->recordFault(*b,fsr,false,sampled,completed,issued);
+        s->recordFault(*b,fsr,fault);
         if(s->config_.platform.fault_notify)s->config_.platform.fault_notify(s->config_.platform.cookie);
     }
     uint32_t again=0;
     const bool progress=!s->read32(off+A830_SMMU_CB_FSR,&again) && (!(again&kFault) || (again&kFault)!=(fsr&kFault));
     s->stormGuard(*b,progress);
-}
-void A830Smmu::globalIrq(void *context)
-{
-    A830Smmu *s=static_cast<A830Smmu *>(context);
-    if(s && s->surveyed_)s->globalCheck();
 }
 unsigned A830Smmu::drainFaults(void (*sink)(void *cookie,const A830SmmuFault &fault),void *cookie)
 {
@@ -726,7 +697,9 @@ void A830Smmu::poll()
         uint32_t fsr=0;
         if(read32(off+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault))continue;
         if(__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE)) {
-            recordFault(b,fsr,true);
+            A830SmmuFault fault{};
+            fault.polled=true;
+            recordFault(b,fsr,fault);
             if(config_.platform.fault_notify)config_.platform.fault_notify(config_.platform.cookie);
         } else {(void)write32(off+A830_SMMU_CB_FSR,fsr);(void)barrier();}
     }
@@ -759,46 +732,17 @@ void A830Smmu::snapshot(uint32_t fsr[2],uint64_t far[2])
         far[i]=uint64_t(hi)<<32|lo;
     }
 }
-unsigned A830Smmu::restoreIrqs()
+IOReturn A830Smmu::discardPage(unsigned cb,uint64_t physical)
 {
-    unsigned restored=0;
-    const uint8_t banks[2]={config_.cb_gpu,config_.cb_gmu};
-    const uint32_t bits[2]={A830SmmuIrqOffGpu,A830SmmuIrqOffGmu};
-    for(unsigned i=0;i<2;++i) {
-        Bank &b=banks_[banks[i]];
-        if(!b.irq_attached || !b.irq_off || (b.irq_readback&0xFF07u)!=0xA003u)continue;
-        const uint32_t off=cbOffset(b.cb);
-        uint32_t sctlr=0;
-        if(__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE) && !read32(off+A830_SMMU_CB_SCTLR,&sctlr))
-            (void)write32(off+A830_SMMU_CB_SCTLR,sctlr|A830_SMMU_SCTLR_CFIE);
-        (void)barrier();
-        if(config_.platform.spi_enable && config_.platform.spi_enable(b.intid)!=kIOReturnSuccess)continue;
-        b.no_progress=0;b.irq_off=false;
-        if(config_.status)__atomic_fetch_and(&config_.status->irq_off,~bits[i],__ATOMIC_RELAXED);
-        ++restored;
-    }
-    return restored;
-}
-
-bool A830Smmu::routesIntact()
-{
-    if(!surveyed_)return false;
-    for(size_t i=0;i<stream_count_;++i) {
-        if(!routed_[i])continue;
-        const A830SmmuStream &s=streams_[i];
-        uint32_t smr=0,s2cr=0;
-        if(read32(A830_SMMU_GR0_SMR(s.slot),&smr) || read32(A830_SMMU_GR0_S2CR(s.slot),&s2cr) || smr!=A830_SMMU_SMR(s.sid,0) ||
-            (s2cr&A830_SMMU_S2CR_CHECK_MASK)!=A830_SMMU_S2CR_TRANS_NSH(s.cb))return false;
-    }
-    for(unsigned cb=0;cb<MaxBanks && cb<survey_.banks;++cb) {
-        const Bank &b=banks_[cb];
-        if(!b.programmed || !__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE))continue;
-        const uint32_t off=cbOffset(cb);
-        uint32_t sctlr=0,lo=0,hi=0;
-        if(read32(off+A830_SMMU_CB_SCTLR,&sctlr) || read32(off+A830_SMMU_CB_TTBR0,&lo) || read32(off+A830_SMMU_CB_TTBR0_HI,&hi) ||
-            !(sctlr&A830_SMMU_SCTLR_M) || (uint64_t(hi)<<32|lo)!=b.image.ttbr0)return false;
-    }
-    return true;
+    const Bank *b=bank(cb);
+    if(!b || !b->programmed || !physical || physical&~kPhysMask)return kIOReturnBadArgument;
+    const uint32_t off=cbOffset(cb);
+    uint32_t actlr=0;
+    if(write32(A830_SMMU_PRR_CFG_LADDR,lo32(physical)) || write32(A830_SMMU_PRR_CFG_UADDR,hi32(physical)) || barrier() ||
+        read32(off+A830_SMMU_CB_ACTLR,&actlr) || write32(off+A830_SMMU_CB_ACTLR,actlr|A830_SMMU_ACTLR_PRR) || barrier() ||
+        read32(off+A830_SMMU_CB_ACTLR,&actlr))return kIOReturnIOError;
+    discarded_=physical;
+    return actlr&A830_SMMU_ACTLR_PRR?kIOReturnSuccess:kIOReturnUnsupported;
 }
 IOReturn A830Smmu::save()
 {
@@ -843,7 +787,8 @@ IOReturn A830Smmu::restore()
             return status;
         }
     }
-    return kIOReturnSuccess;
+    const IOReturn status=discarded_?discardPage(config_.cb_gpu,discarded_):kIOReturnSuccess;
+    return status==kIOReturnUnsupported?kIOReturnSuccess:status;
 }
 
 void A830Smmu::fillStatus(Adreno830Status *status) const
@@ -993,6 +938,10 @@ IOReturn A830Smmu::programmerDisable(void *cookie,unsigned bank)
 {
     return static_cast<A830Smmu *>(cookie)->disableBank(bank);
 }
+IOReturn A830Smmu::programmerDiscard(void *cookie,unsigned bank,uint64_t physical)
+{
+    return static_cast<A830Smmu *>(cookie)->discardPage(bank,physical);
+}
 
 #if defined(__aarch64__)
 namespace {
@@ -1054,39 +1003,5 @@ IOReturn A830SmmuBindMmio(A830SmmuMmio *,ArmSmmu4KIo *io)
 {
     if(io)*io={};
     return kIOReturnUnsupported;
-}
-#endif
-
-#ifndef ADRENO830_HOST_TEST
-namespace {
-struct KernelPlatform {Sm8750Scm *scm;void (*notify)(void *);void *cookie;} kernelPlatform;
-uint64_t kernelNowUs(void *)
-{
-    uint64_t nanoseconds=0;
-    absolutetime_to_nanoseconds(mach_absolute_time(),&nanoseconds);
-    return nanoseconds/1000;
-}
-void kernelDelayUs(void *,uint32_t microseconds) {IODelay(microseconds);}
-void kernelNotify(void *cookie)
-{
-    const KernelPlatform *k=static_cast<const KernelPlatform *>(cookie);
-    if(k->notify)k->notify(k->cookie);
-}
-int kernelAperture(void *cookie,uint32_t context_bank,int64_t *x0)
-{
-    const KernelPlatform *k=static_cast<const KernelPlatform *>(cookie);
-    if(!k->scm)return -1;
-    Sm8750SmcResult result{};
-    const Sm8750ScmStatus status=Sm8750ScmSetGpuSmmuAperture(k->scm,context_bank,&result);
-    if(x0)*x0=result.x0;
-    return status==Sm8750ScmOk?0:1;
-}
-}
-IOReturn A830SmmuKernelPlatform(A830SmmuPlatform *platform,Sm8750Scm *scm,void (*notify)(void *),void *notify_cookie)
-{
-    if(!platform)return kIOReturnBadArgument;
-    kernelPlatform={scm,notify,notify_cookie};
-    *platform={&kernelPlatform,kernelNowUs,kernelDelayUs,nullptr,nullptr,nullptr,kernelNotify,scm?kernelAperture:nullptr,nullptr};
-    return kIOReturnSuccess;
 }
 #endif

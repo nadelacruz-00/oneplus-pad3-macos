@@ -46,5 +46,6 @@ void dmaInvalidate(void *address, unsigned bytes);
 bool ampsProbe();
 int ampsOn(void *);
 int ampsOff(void *);
-bool tdmPins(bool enable);
+int32_t ampVoltageOffset(unsigned channel);   // as the DSP's protection takes it, once probed
+bool linkPins(bool enable);
 }

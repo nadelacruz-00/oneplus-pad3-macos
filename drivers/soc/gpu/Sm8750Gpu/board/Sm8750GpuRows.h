@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The status rows' console rule (board/Sm8750Gpu.cpp boot_progress_gpu_rows), host-testable (tooling/k27/run-a830-host-tests.py): once
+// The status rows' console rule (board/Sm8750Gpu.cpp boot_progress_gpu_rows), host-testable: once
 // the GPU runs, a row is printed when it changed and 10 s have passed, or at once when row 0's state changed. Row 0's state is its
 // second word (RUN, LOST, S<n>.<step> during the bring-up) and its " f<n>" (faults) and " h<n>" (hangs) fields; the clock, the busy
 // share, the levels, the submission count and the temperature are not.

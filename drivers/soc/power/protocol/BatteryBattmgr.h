@@ -53,6 +53,8 @@ enum {
     PbmPropOplusRerunAicl = 67,     /* usb, OPLUS layout only: rerun input current limit detection, value 0 */
     PbmPropOplusSetQc = 26,         /* battery, OPLUS layout only: QC voltage, mV; 0 asks the firmware to detect HVDCP */
     PbmPropOplusFastchgAllow = 46,  /* battery, OPLUS layout only: the AP allows the pump path, 0/1 */
+    PbmPropOplusMatchTemp = 29,     /* battery, OPLUS layout only: the temperature the firmware's fast charge goes by, 0.1 C */
+    PbmPropOplusVoocEnable = 16,    /* usb, OPLUS layout only: the firmware's own fast charge, 0/1 */
     PbmPropOplusPpsVolt = 34,       /* usb, OPLUS layout only: PPS request voltage, mV */
     PbmPropOplusPpsCurr = 35,       /* usb, OPLUS layout only: PPS request current, mA */
     PbmPropOplusPpsMosCtrl = 39,    /* usb, OPLUS layout only: the PPS bypass switch, 0/1 */
@@ -67,6 +69,9 @@ enum {
 /* Notifications of the OPLUS firmware (the 'what' word): a sink is on the port and wants VBUS, or it is gone. */
 #define PBM_NOTIFY_OTG_ENABLE 0x50u
 #define PBM_NOTIFY_OTG_DISABLE 0x51u
+/* The firmware's fast charge: its status (USB property 15) changed; the buck must stop now. */
+#define PBM_NOTIFY_VOOC_STATUS 0x48u
+#define PBM_NOTIFY_VOOC_BUCK_OFF 0x52u
 
 /* The fields a refresh reads, in order (at most 64: valid has a bit per field). */
 enum {
@@ -74,6 +79,7 @@ enum {
     PbmTemperature, PbmChargeCounter, PbmTimeToFull, PbmTimeToEmpty, PbmChargeEnable, PbmCycles, PbmDesign, PbmFull,
     PbmUsbOnline, PbmUsbVoltage, PbmUsbCurrent, PbmUsbCurrentMax, PbmUsbInputLimit, PbmUsbType, PbmUsbAdapter, PbmUsbRealType,
     PbmProbe12, PbmProbe13, PbmChargeLimitMax, PbmAuth, PbmHmac, PbmUsbCid, PbmUsbFastType, PbmUsbPpsStatus, PbmUsbPpsMax,
+    PbmUsbVooc,
     PbmFields
 };
 

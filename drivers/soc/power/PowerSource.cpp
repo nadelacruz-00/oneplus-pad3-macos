@@ -13,7 +13,6 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSSymbol.h>
-#include <pexpert/pexpert.h>
 
 // macOS 27.3's powerd reads the battery per pack and per bank: the pack's BatteryData, then each AppleSmartBatteryBank child's
 // (_readPackAndBankBatteryData, every 250 ms while a bank is missing). This pack is one bank.
@@ -149,13 +148,6 @@ public:
         const int32_t *v = b.value;
         auto p = erhaipower::mapPower(b, c, view, now);
         packCycles.update(p.hasCycleCount, p.cycleCount);
-        // Development only (never in the default boot-args): erhai-battery-percent=N reports N % in place of the
-        // gauge, to test the low-battery path without draining the pack. Voltage, current and charge stay the gauge's.
-        uint32_t testPercent = 0;
-        if (PE_parse_boot_argn("erhai-battery-percent", &testPercent, sizeof(testPercent)) && testPercent <= 100) {
-            p.percent = testPercent;
-            number("TestPercent", testPercent);
-        }
         const bool online = p.online;
         const int64_t net = -(int64_t)v[PbmCurrent] * erhaipower::kCell.series;
         const bool charging = p.charging;
@@ -205,27 +197,29 @@ public:
             } else if (packSerial && packCycles.known) {
                 AppleSmartBatteryPack *candidate = OSTypeAlloc(AppleSmartBatteryPack);
                 AppleSmartBatteryBank *child = OSTypeAlloc(AppleSmartBatteryBank);
+                bool childAttached = false;
                 if (candidate && candidate->init() && child && child->init() &&
                     candidate->setProperty("ID", (uint64_t)0, 32) &&
                     candidate->setProperty("BankCount", (uint64_t)1, 32) &&
                     candidate->setProperty("BatteryData", batteryData) &&
                     child->setProperty("ID", (uint64_t)0, 32) &&
                     child->setProperty("BatteryData", batteryData) &&
-                    child->attach(candidate) && candidate->attach(this)) {
+                    (childAttached = child->attach(candidate)) && candidate->attach(this)) {
                     pack = candidate;
                     bank = child;
                     newPack = true;
                 } else {
+                    if (childAttached) child->detach(candidate);
                     OSSafeReleaseNULL(child);
                     OSSafeReleaseNULL(candidate);
                 }
             }
             batteryData->release();
         }
-        number("DesignCapacity", v[PbmDesign] / 1000);
-        number("AppleRawCurrentCapacity", v[PbmChargeCounter] / 1000);
-        number("AppleRawMaxCapacity", v[PbmFull] / 1000);
-        number("NominalChargeCapacity", v[PbmFull] / 1000);
+        number("DesignCapacity", p.designMah);
+        number("AppleRawCurrentCapacity", p.rawMah);
+        number("AppleRawMaxCapacity", p.fullMah);
+        number("NominalChargeCapacity", p.fullMah);
         if (packCycles.known) setCycleCount((int)packCycles.count);
         number("AvgTimeToFull", p.toFull);
         number("AvgTimeToEmpty", p.toEmpty);
@@ -261,12 +255,14 @@ public:
     }
     void stale() {
         updated = 0;
+        reserveState = {};
         property("TelemetryValid", kOSBooleanFalse);
         chargeReason(0);
         adapter({});
         powerTelemetry({});
         updateStatus();
     }
+    void wake() { reserveState = {}; }
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
@@ -274,6 +270,7 @@ namespace erhaipower {
 static AppleSmartBattery *published;
 
 void invalidate() { if (published) published->stale(); }
+void wake() { if (published) published->wake(); }
 
 bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c, const ChargeView &view, uint64_t now) {
     const int fields[] = {PbmStatus, PbmPresent, PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature,

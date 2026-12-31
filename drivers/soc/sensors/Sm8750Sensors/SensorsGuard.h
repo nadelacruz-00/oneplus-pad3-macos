@@ -16,7 +16,6 @@ enum {
 #define SG_CHARGER_UP 0x1fffffffu        /* SERVREG_STATE_UP, as sm8750_qrtr_charger_pd() reports it */
 
 typedef struct {
-    uint32_t settle_ms;                  /* the charger domain up this long before the first action (default 0) */
     uint32_t backoff_first_ms, backoff_max_ms;   /* 1 s, 64 s */
     uint32_t bucket, refill_per_s;       /* our requests: 8 at once, 4 per second */
 } SgConfig;
@@ -36,8 +35,6 @@ typedef struct {
     SgConfig cfg;
     int state, reason;
     int started;                         /* SG_RUN reached once: the baselines below hold */
-    int up_seen;                         /* the DSP and its charger domain are up (not yet started) */
-    uint64_t up_since;                   /* since when, in the charger's current generation */
     uint32_t charger_ups0, link0;
     uint64_t backoff_until;
     uint32_t backoff_ms;

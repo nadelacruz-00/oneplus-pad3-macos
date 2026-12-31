@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* GLINK over shared memory: the native GLINK protocol (version handshake, channel open/close, receive intents, data, done) on a pair of
- * SMEM FIFOs. Event driven (allocation free unless the owner enables bounded requested-size intents): the owner calls qcom_glink_poll whenever the remote rings the GLINK doorbell (and after
- * sending), every call does a bounded amount of work, and nothing here waits. A send that cannot go out yet (no remote intent, no FIFO
- * room) returns QcomGlinkAgain and the owner tries again on the next event; an intent is asked for once per pending send. */
+ * SMEM FIFOs. Event driven: the owner calls qcom_glink_poll whenever the remote rings the GLINK doorbell (and after sending), every
+ * call does a bounded amount of work, and nothing here waits. The only allocation is a bounded receive intent of the size the remote
+ * asks for, through the owner's hooks. A send that cannot go out yet (no remote intent, no FIFO room) returns QcomGlinkAgain and the
+ * owner tries again on the next event; an intent is asked for once per pending send. */
 #ifndef QCOM_GLINK_H
 #define QCOM_GLINK_H
 #include <stddef.h>
@@ -97,8 +98,7 @@ typedef struct {
     uint32_t reply_offer; /* local iid: advertise this before the deferred grant ACK; 0 means no offer owed */
     QcomGlinkIntentStats intents; /* totals include requests/ACKs for unknown channels */
     uint32_t dynamic_bytes;
-    uint8_t dynamic_intents;
-    /* Optional owner hooks. Configure once after init, before polling; all run on that same owner. */
+    /* Owner hooks. Without the allocator every request is refused. Configure once after init, before polling; all run on that same owner. */
     uint8_t *(*intent_alloc)(uint32_t size);
     void (*intent_free)(uint8_t *data, uint32_t size);
     void (*intent_event)(void *context, const QcomGlinkChannel *channel, uint16_t cmd, uint16_t rcid,

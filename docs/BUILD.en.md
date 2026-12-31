@@ -13,7 +13,7 @@ This page is for developers: the computer route (building a bundle on a computer
 | --- | --- | --- |
 | Local compilation | None. Boot firmware, kernel, driver objects, userland components and APFS tools come from the Release's prebuilt archives | Every component is compiled locally |
 | Still done locally | Downloading Apple's system files, linking the kernel collection, assembling the system disk, scanning for the trust cache, packing the boot payload and the bundle | As on the left |
-| Needs | See [Build computer](#build-computer) | In addition Docker, the Xcode SDKs, the KDK and compilers; see [Source build](#source-build) |
+| Needs | See [Build computer](#build-computer) | In addition Docker, the Xcode SDKs and the KDK; see [Source build](#source-build) |
 | Output directory space | 35 GiB | 75 GiB, plus 8 GiB on Docker's file system |
 
 Only the `bundle` target accepts `--prebuilt` and `--from-source`; every other target builds from source.
@@ -187,7 +187,6 @@ The defaults amount to:
 user = "erhai"
 password = "yzddmr6"
 auto_login = true
-accessibility_keyboard = true
 skip_setup = true
 ```
 
@@ -195,7 +194,6 @@ skip_setup = true
 | --- | --- |
 | `user`, `password` | Short name (starts with a lowercase letter; lowercase letters, digits and underscores only) and password of the local administrator account, UID 501 |
 | `auto_login` | Log in to this account automatically at startup |
-| `accessibility_keyboard` | Turn on the Accessibility Keyboard, which types at the login window with the keyboard cover detached; on the desktop this project's own touch keyboard takes its place |
 | `reduce_transparency`, `reduce_motion` | Turn on the account's Reduce transparency and Reduce motion (Accessibility > Display); off by default, as on macOS |
 | `skip_setup` | Skip Setup Assistant; defaults to true when `user` is set |
 | `language`, `locale` | System language and region, default `zh-Hans` and `zh_CN`; with `language = "en"` the region defaults to `en_US`, other languages need `locale` too |
@@ -220,7 +218,6 @@ An example in English with a German time zone:
 user = "alice"
 password = "change-me"
 auto_login = true
-accessibility_keyboard = true
 language = "en"
 locale = "en_DE"
 time_zone = "Europe/Berlin"
@@ -247,7 +244,7 @@ The prebuilt archives are seven files, all attached to the Release:
 | File | Content |
 | --- | --- |
 | `erhai-prebuilt-boot.tar.zst` | Stage 0, the board UEFI, the UniXNU boot menu, `Ext4Dxe.efi` and the device tree for the boot image |
-| `erhai-prebuilt-userland.tar.zst` | The graphics driver, command-line tools, Wi‑Fi services, automatic rotation and other userland components (no stock firmware) |
+| `erhai-prebuilt-userland.tar.zst` | The graphics driver, command-line tools, Wi‑Fi services, automatic rotation, the virtual machine tool and other userland components (no stock firmware) |
 | `erhai-prebuilt-kernel.tar.zst` | The self-built XNU kernel and the unlinked object files of this project's drivers |
 | `erhai-prebuilt-host-tools.tar.zst` | Statically linked APFS tools and the APFS kernel module for the helper virtual machine that assembles the system disk |
 | `prebuilt-manifest.json` | The version, the build container and each component's version identifier |
@@ -336,7 +333,7 @@ Use a new, empty directory outside the source directory for `--work`; the execut
 | `installer-device android-archive` | Ubuntu is installed (`linux_rootfs` exists); the stock partitions saved by Ubuntu's switcher are used |
 | `copy original host Android triplet` | The files given with `--android-backup` |
 
-If this project has been installed on the tablet before, always add `--android-backup` pointing to `backup/android/` in the `--work` of the earlier installation, such as `--android-backup ~/erhai-macos/install-1/backup/android`. Layouts without Linux are refused without it; layouts with Linux otherwise look for the stock partitions saved by Ubuntu's switcher on the Linux partition, and if they are not there, the execution fails only at its backup step. These files must be full partition images of this tablet's stock partitions; a modified boot image is not a stock backup.
+If this project has been installed on the tablet before, always add `--android-backup` pointing to `backup/android/` in the `--work` of the earlier installation, such as `--android-backup ~/erhai-macos/install-1/backup/android`. Layouts without Linux are refused without it; layouts with Linux otherwise look for the stock partitions saved by Ubuntu's switcher on the Linux partition, and if they are not there, the execution fails only at its backup step. These files must be full partition images of this tablet's stock partitions; a modified boot image is not a stock backup. Leave it out when Android was installed again after this project (its full package wrote slot A's boot partitions): the installer then backs up what is on the tablet now.
 
 If the earlier installation's `--work` is lost, extract `boot.img`, `init_boot.img` and `vendor_boot.img` from the full update package of the same version as the Android on the tablet, rename them to `boot_a.img`, `init_boot_a.img` and `vendor_boot_a.img` in one directory, and use that as `--android-backup`; the installer checks that each file's size equals its partition's.
 
@@ -441,16 +438,16 @@ Then, as the new version's changelog says, [upgrade with update](#upgrading-with
 
 ### Upgrading with update
 
-`update` keeps your files and settings: it never writes the Data volume, which holds them, and it does not change the partition layout or touch Android or Linux. It replaces the boot components, `BOOT.BIN`, `VERSION` and `UniXNU.efi` on the ESP (and `Ext4Dxe.efi` with Linux) with the scan of the system that an update on the tablet needs, and `boot_a` when needed. When the new version brings another macOS (or another assembly of it), it also replaces the system on the `macos` partition: the System and Preboot volumes, in the same APFS container as the Data volume. It reads the installed system disk to decide: a disk laid out otherwise (another size, or System and Preboot volumes not where this version replaces them) is refused, with nothing written, and then needs [reinstalling macOS only](#reinstalling-macos-only).
+`update` keeps your files and settings: it never writes the Data volume, which holds them, and it does not change the partition layout or touch Android or Linux. It replaces the boot components, `BOOT.BIN`, `VERSION` and `UniXNU.efi` on the ESP (and `Ext4Dxe.efi` with Linux) with the scan of the system that an update on the tablet needs, and `boot_a` when needed. When the new version brings another macOS (or another assembly of it), it also replaces the system on the `macos` partition: the System and Preboot volumes, in the same APFS container as the Data volume. It also adds the iSCPreboot volume that the iBoot system container of an earlier version lacks, which costs 30 seconds at every start. It reads the installed system disk to decide: a disk laid out otherwise (another size, or System and Preboot volumes not where this version replaces them) is refused, with nothing written, and then needs [reinstalling macOS only](#reinstalling-macos-only).
 
-Replacing the system needs the installation bundle `bundle-<layout>`, which carries the system disk, and as much free space in the container as the new system takes (about 20 GiB), and on the host as much as the bundle's `disk.sparse`. `--update-only` on `tools/build bundle` writes `update-<layout>`, without the system disk: it updates the boot components of the same system only. Put the tablet in fastboot and preview:
+Replacing the system needs the installation bundle `bundle-<layout>`, which carries the system disk, and as much free space in the container as the new system takes (about 20 GiB), and on the host as much as the bundle's `disk.sparse`. `--update-only` on `tools/build bundle` writes `update-<layout>`, without the system disk: it only updates the boot components of the same system and adds the volumes its iBoot system container lacks. Put the tablet in fastboot and preview:
 
 ```sh
 python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
   --work ~/erhai-macos/update
 ```
 
-The preview prints `Installed VERSION: …`, `Candidate VERSION: …`, `Project image: … -> …`, a `System: …` line (`System: OLD -> NEW: the System and Preboot volumes are replaced …` with how much it writes, or that the macos partition is not written), `boot_a: unchanged` or `boot_a: re-hook required`, and ends with `Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are untouched.`. Then execute:
+The preview prints `Installed VERSION: …`, `Candidate VERSION: …`, `Project image: … -> …`, a `System: …` line (`System: OLD -> NEW: the System and Preboot volumes are replaced …` with how much it writes, or that the System and Preboot volumes are not written), `boot_a: unchanged` or `boot_a: re-hook required`, and ends with `Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are untouched.`. Then execute:
 
 ```sh
 python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
@@ -474,7 +471,7 @@ The project's own components (graphics driver, Wi‑Fi and Bluetooth services, c
 
 **Layouts with Linux**: from 0.14.0 the boot guard counts live in the `macos_nvram` partition, and `boot-switch` in Ubuntu has to follow, or Ubuntu stops at the boot menu after starting twice. After the upgrade, get the same version's source in the tablet's Ubuntu, run `sudo apt install gcc python3`, then `sudo tools/boot-switch/linux/install` in the source directory.
 
-**Going back**: when a new version fails to start twice in a row, the boot firmware switches to `BOOT.PREV.BIN`, the previous version, by itself, unless the update replaced the system. To go back to an earlier version, run `update` with its installation bundle: it keeps the Data volume, and puts the earlier macOS back when that version has another. What applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one.
+**Going back**: when a new version fails to start twice in a row, the boot firmware switches to `BOOT.PREV.BIN`, the previous version, by itself, unless the update replaced the system. To go back to an earlier version, run `update` with its installation bundle and the `tools/install` of the same version: it keeps the Data volume, and puts the earlier macOS back when that version has another. What applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one.
 
 ### Reinstalling macOS only
 
@@ -522,6 +519,7 @@ Nearly every recovery needs the backups the installer left on the computer. Find
 | `backup/gpt.bin`, `backup/table.txt`, `backup/backup.json` | The partition table before installation and its record | Restoring the partition table when restoring Android |
 | `backup/current/` | Slot A's `boot_a.img`, `init_boot_a.img` and `vendor_boot_a.img` before installation | Returning to the previous system while the partition table is unchanged |
 | `backup/android/` | The three stock Android boot partitions | Restoring Android; `--android-backup` for later reinstallations of layouts without Linux |
+| `backup/bootloader/` | This tablet's own `abl_a`, `abl_b`, `engineering_cdt_a` and `engineering_cdt_b` | Kept only: the installer does not write these partitions |
 | `install-state.json` | How far the installation got | `resume` after an interruption |
 | `identity/IDENTITY.BIN` | The identity generated for this tablet | Record |
 | `update-backup/<time>/` | The ESP files before each upgrade; when `boot_a` was replaced, the previous `boot_a.img` and its record, `backup.json` | Going on after an interrupted upgrade; going back after an upgrade |
@@ -539,7 +537,7 @@ When a new version fails to start twice in a row, the boot firmware first switch
   ```
 
   It starts the RAM installer environment, prints the current partition table, checks the memory map and returns to fastboot.
-- After an upgrade: run `update` again with the old installation bundle.
+- After an upgrade: run `update` again with the old installation bundle and the `tools/install` of the same version.
 - Back to stock Android: see [Restoring Android](#restoring-android-from-a-computer); this erases data.
 - Install again: follow [Installation](#installing-from-a-computer) with a new `--work`; this erases data.
 
@@ -595,13 +593,13 @@ python3 tools/install restore-android --serial SERIAL \
   --backup ~/erhai-macos/install-1/backup --erase-android
 ```
 
-For `--backup`, use `--work/backup` of the first installation, which records the partition table from before this project changed it; a later backup already has the macOS partitions, and with one the stock partition table is restored. The installer checks that the backup belongs to this tablet and disk, restores the partition table, erases `userdata` and `metadata`, flashes the three stock boot partitions back, starts Android and prints `Original Android boot and GPT restored. Complete Android setup again.`. Erased Android files and earlier Linux and macOS installations cannot be recovered. The bootloader stays unlocked.
+For `--backup`, use `--work/backup` of the first installation, which records the partition table from before this project changed it; a later backup already has the macOS partitions, and with one the stock partition table is restored. The installer checks that the backup belongs to this tablet and disk, flashes the three stock boot partitions back, restores the partition table, erases `userdata` and `metadata`, starts Android (for one in slot B it flashes no boot partitions and switches to slot B at the end) and prints `Original Android boot and GPT restored. Complete Android setup again.`. Erased Android files and earlier Linux and macOS installations cannot be recovered. The bootloader stays unlocked.
 
 ## Messages on the computer route
 
 Look up the start of the message the tool printed. When the installer fails, the terminal ends with a Python error: read its last line. Build check problems are listed one per line, starting with `  - `. For a message not listed here, keep the full output and open an issue; see [How to collect logs](FAQ.en.md#how-to-collect-logs).
 
-When the installer fails after starting the RAM installer environment (a preview included), the tablet stays in that environment and returns to fastboot after 900 seconds without a command. Running the installer again before then stops at `HOST fastboot … getvar current-slot` and fails with `TimeoutExpired` after 120 seconds; wait for fastboot, or hold the power key to force a restart and [enter fastboot](INSTALL.en.md#entering-fastboot) again.
+When the installer fails after starting the RAM installer environment (a preview included), the tablet stays in that environment and returns to fastboot after 900 seconds without a command. Running the installer again before then stops at `HOST fastboot … getvar is-userspace` and fails with `TimeoutExpired` after 120 seconds; wait for fastboot, or hold the power key to force a restart and [enter fastboot](INSTALL.en.md#entering-fastboot) again.
 
 ### While building
 
@@ -615,7 +613,6 @@ When the installer fails after starting the RAM installer environment (a preview
 | `host: Python package cryptography not found` | Python cryptography is missing | Install `python3-cryptography` |
 | `host: /dev/kvm is missing or not readable and writable by this user` | KVM is not usable | Enable virtualization (Intel VT-x or AMD-V) in the firmware settings, run `sudo usermod -aG kvm $USER` and log in again |
 | `input: … missing from …`, `host: docker not found`, `the Docker daemon is not usable` | These are the SDKs, KDK and Docker of a source build | Most likely `--prebuilt auto` is missing; for a real source build see [Source build](#source-build) |
-| `host: the C compiler finds no C library headers`, `host: libelf.so.1 not found` | A source build lacks compiler pieces | Install `libc6-dev` and `libelf1t64`, or use `--prebuilt auto` |
 | `disk: … has N GiB free; this build needs about M GiB` | Not enough space for the output directory | Free space, or move `--output` to a larger disk |
 | `project: pins/kernel-build.lock.toml [container] image must end in …` | The source was modified and no longer matches the lock file | Use an unmodified release checkout |
 | `Build outside the source repository to keep Apple and stock files local` | `--output` is inside the source directory | Move it outside |
@@ -639,7 +636,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | `--android-gib and --linux-gib apply to install`, `--linux-gib requires a Linux layout` | A size option in the wrong place | Give them to an installation (not `update`) only, and `--linux-gib` only with a Linux layout |
 | `--next-boot … is not in layout …` | The layout does not have that system | Pick a system of the layout |
 | `Only active slot A is supported` | Slot B is active | Without this project installed, return to slot A as described under [Tablet](INSTALL.en.md#tablet); with it installed, run `fastboot --set-active=a` |
-| `Use bootloader fastboot, not fastbootd` | The tablet is in fastbootd | `fastboot -s SERIAL reboot bootloader` |
+| `Use bootloader fastboot, not fastbootd` | The tablet is in fastbootd | `fastboot -s SERIAL reboot bootloader`, then the checks in [Entering fastboot](INSTALL.en.md#entering-fastboot) |
 | `Unlock the tablet before installation` | The bootloader is locked | Unlock it first |
 | `TimeoutExpired` (stopped at `HOST fastboot … getvar`) | The tablet is not in fastboot, or the serial number is wrong | Check `fastboot devices` |
 | `… digest differs`, `… file size differs`, `Missing …` | The bundle is damaged or incomplete | Build it again, or copy the bundle directory again |
@@ -676,6 +673,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | `boot_a holds the RAM installer that an earlier installation put there before it stopped` | An earlier installation stopped midway; `boot_a` is not stock | Use that installation's `--android-backup` as printed, or flash its `backup/current/boot_a.img` first |
 | `Current boot is Linux; supply --android-backup`, `Current boot already carries Stage 0; supply --android-backup` | `boot_a` is not stock Android | Add `--android-backup` |
 | `RuntimeError` right after `SERIAL installer-device android-archive` | The Linux partition has no stock Android boot partitions saved by Ubuntu's switcher | Use a new `--work` and add `--android-backup` |
+| `Android is in slot B …`, `Android has not finished a system update …` | Android would not start after the installation | Nothing was written. See the [FAQ](FAQ.en.md#the-installer-says-that-android-is-in-slot-b-or-has-not-finished-an-update) |
 | `Live init_boot_a, vendor_boot_a differ from stock Android` | Layouts with Android require these two partitions to be stock | Restore stock Android first |
 | `… transfer mismatch`, `… readback mismatch`, `Incomplete … backup` | A USB transfer failed its check | Try another cable or USB port. Run again (with a new `--work`) while the partition table is unchanged, otherwise `resume` |
 | `Fastboot has stale geometry for …` | fastboot still uses the old partition sizes | `fastboot -s SERIAL reboot bootloader`, then `resume` |
@@ -702,7 +700,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | `Missing typed macOS partitions` | No recognisable installation of this project on the tablet | Install afresh |
 | `boot_a does not carry the unified Stage 0 boot image; reinstall with a full bundle` | A very early version is installed | Install afresh |
 | `Temporary boot of updated boot_a did not clear the boot guard counters; original boot_a and ESP updates were rolled back` | The new boot image did not reach the desktop; everything was restored | Nothing changed. Open an issue |
-| `Trial boot of updated boot_a did not return to the RAM installer within 300 s` | The trial boot did not come back | Force a restart into fastboot and flash back the saved `boot_a` named in the message, or run `update` again |
+| `Trial boot did not return to the RAM installer within 300 s` | The trial boot did not come back | Force a restart into fastboot and flash back the saved `boot_a` named in the message, or run `update` again |
 | `Updated boot_a readback mismatch; restored original boot_a and ESP files` | `boot_a` read back differently and was restored | Check the cable and run `update` again |
 
 ### While restoring
@@ -711,6 +709,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | --- | --- | --- |
 | `Backup belongs to a different tablet or disk` | The backup is not this tablet's | Use this tablet's backup |
 | `GPT backup differs from saved record`, `Original Android triplet backup differs` | Backup files were changed or damaged | Use an intact backup |
+| `Android was updated after this backup was made …` | Android took a system update after the backup; the boot partitions in the backup do not fit the updated system, which would not start | Nothing was written and macOS works as before. Take the three boot images from the full package of the version there now, put them in a directory as in [Preview first](#preview-first), and run again with `--android-backup` |
 | `Protected partitions differ from backup` | The stock partitions differ from the time of the backup | Stop and open an issue |
 | `GPT verification failed`, `Written GPT differs from plan` | The restored partition table failed its check | Stop, keep the backup and open an issue |
 
@@ -721,7 +720,7 @@ When the installer fails after starting the RAM installer environment (a preview
 On top of the [build computer](#build-computer) requirements:
 
 - Docker, usable by the current user (in the `docker` group). Every compiler runs in the build container `erhai-macos-build`, an ordinary unprivileged container whose CPU limit follows the host's available CPUs; with `ERHAI_PULL_IMAGE=1` the pinned image is pulled from GHCR, otherwise it is built locally from `tools/build-support/Dockerfile`;
-- compilers and tools: on Ubuntu 24.04, `sudo apt install git patch tar xz-utils cpio dpkg zstd file make gcc libc6-dev gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io`;
+- host tools: on Ubuntu 24.04, `sudo apt install git patch tar xz-utils cpio dpkg zstd file busybox-static qemu-system-x86 mtools python3-cryptography liblzfse1 docker.io`;
 - space: 75 GiB for the output directory and 8 GiB on Docker's file system, plus the SDKs and KDK in `--inputs`.
 
 Parallelism defaults to the host's available CPUs; the environment variable `ERHAI_BUILD_JOBS` changes it.
@@ -730,7 +729,7 @@ Parallelism defaults to the host's available CPUs; the environment variable `ERH
 
 The stock firmware shipped with the repository is in `firmware/vendor/erhai/`: the C.34 UEFI configuration, four Adreno firmware files, six WCN7860 files, the NT36536 touch firmware and the Iris VPU video firmware. The build reads and checks them directly. Their stock partitions, member paths and SHA-256 are in the [firmware manifest](../pins/vendor-firmware.lock.toml). Other firmware is not packed but read by the drivers from the tablet's stock partitions: the ADSP firmware from `modem_a` (`modem_b` if that fails) and the Bluetooth firmware from `bluetooth_a`; the installer reads the sensor calibration from `persist` and generates a pack per tablet.
 
-Every other input goes into the directory given by `--inputs`; the build downloads missing pinned dependencies as needed. Versions, URLs, file names and SHA-256 are in `pins/kernel-build.lock.toml`, `pins/apple.lock.toml` and `pins/firmware.lock.toml`; Mesa and LLVM, for graphics, are in `pins/mesa.lock.toml` and `pins/metal-compiler.lock.toml`.
+Every other input goes into the directory given by `--inputs`; the build downloads missing pinned dependencies as needed. Versions, URLs, file names and SHA-256 are in `pins/kernel-build.lock.toml`, `pins/apple.lock.toml` and `pins/firmware.lock.toml`; TurnipMetal, the Metal driver, is in `pins/turnipmetal.lock.toml`, and its own `pins/` has the Mesa and LLVM it uses.
 
 | Path in `--inputs` | Source and use |
 | --- | --- |
@@ -742,7 +741,7 @@ Every other input goes into the directory given by `--inputs`; the build downloa
 
 For an SDK, only `SDKSettings.json` is checked, against `settings_sha256` in the lock file, not the whole SDK.
 
-For an offline build, put the other pinned files into the input directory under their `filename`; the three LLVM source archives (`pins/metal-compiler.lock.toml`) go there under the names in their download URLs: `llvm-21.1.8.src.tar.xz`, `cmake-21.1.8.src.tar.xz` and `third-party-21.1.8.src.tar.xz`. Optional Git caches go under `git/`, named `builder`, `xnu`, `refer-libdispatch`, `refer-libplatform`, `refer-AvailabilityVersions`, `ArmCpu`, `ArmDTPlatform` and `mesa`; `git/uefi/` holds the UEFI source with its submodules checked out at the paths of the firmware lock file. The helper virtual machine's three Ubuntu packages (`guest.debs` in `pins/image-tools.lock.toml`) and the APFS tool sources (`apfsprogs-1bd1c1c2.tar.gz`, `linux-apfs-rw-03187127.tar.gz`) can also be placed in the input directory under their original names.
+For an offline build, put the other pinned files into the input directory under their `filename`; the three LLVM source archives TurnipMetal uses go there under the names in their download URLs: `llvm-21.1.8.src.tar.xz`, `cmake-21.1.8.src.tar.xz` and `third-party-21.1.8.src.tar.xz`. Optional Git caches go under `git/`, named `builder`, `xnu`, `refer-libdispatch`, `refer-libplatform`, `refer-AvailabilityVersions`, `ArmCpu`, `ArmDTPlatform`, `TurnipMetal`, `mesa`, `krunkit`, `libkrun` and `edk2`; `git/uefi/` holds the UEFI source with its submodules checked out at the paths of the firmware lock file. The helper virtual machine's three Ubuntu packages (`guest.debs` in `pins/image-tools.lock.toml`) and the APFS tool sources (`apfsprogs-1bd1c1c2.tar.gz`, `linux-apfs-rw-03187127.tar.gz`) can also be placed in the input directory under their original names. The crates of krunkit and libkrun are Cargo's to fetch, into `krunkit/cargo/` of the output directory; offline, copy that directory from an output directory that has it.
 
 ### Apple SDKs on Linux
 
@@ -783,7 +782,7 @@ The tablet needs Python 3, `lsblk` and SSH access; compressed firmware is unpack
 | `volumes` | The system disk and the project image |
 | `desktop` | The complete desktop: graphics, tools, system disk, kernel collection and boot payload |
 | `graphics` | The Metal driver `graphics/TurnipMetal.bundle`, the GPU firmware loader and the probe |
-| `utilities`, `wifi`, `rotate`, `torch`, `dp`, `camera` | Single userland components or driver groups, for debugging |
+| `utilities`, `wifi`, `rotate`, `krunkit`, `torch`, `virt`, `dp`, `camera` | Single userland components or driver groups, for debugging |
 | `prebuilt` | The prebuilt archives; see [Prebuilt archives](#prebuilt-archives) |
 
 Use a new output directory after changing the toolchain, the kernel headers or the recipe.
@@ -837,7 +836,7 @@ fastboot -s SERIAL boot /path/to/ram.img
 tools/build volumes --inputs /path/to/inputs --output /path/to/build --layout linux-macos
 ```
 
-The host cannot write APFS itself, so files inside the volumes are written in a disposable Linux helper virtual machine: the build takes the helper's kernel and headers from a pinned Ubuntu snapshot (three packages, about 31.5 MiB), compiles the APFS module (prebuilt mode uses the module from the prebuilt archives) and starts it with QEMU/KVM. Container layout, growing, adding volumes and joining the volume group are done by `image/system_disk.py` directly on the image file; writing files inside a volume goes only through `volume_job` in `image/apfs_vm.py`.
+The host cannot write APFS itself, so files inside the volumes are written in a disposable Linux helper virtual machine: the build takes the helper's kernel and headers from a pinned Ubuntu snapshot (three packages, about 31.5 MiB), compiles the APFS module in the build container (prebuilt mode uses the module from the prebuilt archives) and starts it with QEMU/KVM. Container layout, growing, adding volumes and joining the volume group are done by `image/system_disk.py` directly on the image file; writing files inside a volume goes only through `volume_job` in `image/apfs_vm.py`.
 
 Products: `volumes/disk.img` (the system disk), `volumes/disk.json` (where the two containers and their volumes are), `volumes/scratch-disk.img` (the empty seed), `volumes/scratch-project.img` (the project image) and `volumes/apple.trustcache` (Apple's trust cache).
 
@@ -847,15 +846,19 @@ Products: `volumes/disk.img` (the system disk), `volumes/disk.json` (where the t
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-In the build container it takes three steps, each checked against its own inputs and not repeated when they are unchanged:
+It takes the [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) that `pins/turnipmetal.lock.toml` pins into `turnipmetal/source` of the output directory, builds `TurnipMetal.bundle` with TurnipMetal's own `tools/build`, then compiles the firmware loader and the probe. How TurnipMetal is built, and what a change makes it repeat, is in its [Building](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/BUILDING.en.md); the container, the SDK, the downloads and the compile cache are this repository's.
 
-1. **Backend**: takes the upstream Mesa pinned in `pins/mesa.lock.toml`, applies `userland/metal/mesa/series`, places `userland/metal/backend` in Turnip's source tree and builds two static libraries under `metal-backend/`: `driver/libadreno.a` for the driver, without the shader compiler, and `compiler/libturnip.a` for the compiler. Turnip's own builtin shaders are compiled first, by the host's build of the same compiler;
-2. **Compiler**: builds `metal-compiler/libMetalCompiler.dylib` from `userland/metal/compiler`, `libturnip.a` and the parts of LLVM that read bitcode (`pins/metal-compiler.lock.toml`);
-3. **Driver**: compiles `userland/metal/driver`, links it with `libadreno.a`, puts it into `TurnipMetal.bundle` with the compiler and signs both, then compiles the firmware loader and the probe.
+To change TurnipMetal at the same time, name a local checkout instead of the pinned commit; changes not yet committed count:
 
-A change to `userland/metal/driver` repeats only step 3; one to `userland/metal/compiler` steps 2 and 3; one to `userland/metal/backend` steps 1 and 3; one to Mesa's patches, its commit or `shader_abi.h` all three. The compiler and the driver must come from one Mesa, since compiled shaders are Turnip's structures as they lie in memory; the build makes both libraries from one patched source tree. `git/mesa` can serve as a local mirror of Mesa.
+```sh
+tools/build graphics --turnipmetal /path/to/TurnipMetal --inputs /path/to/inputs --output /path/to/build
+```
+
+`--turnipmetal` works with every target: the GPU's kernel extension and the display driver take sources from there as well. When it is right, commit it in TurnipMetal first, then change the pinned commit.
 
 `graphics`, `utilities` and `rotate` all link arm64e Mach-O in the build container with `ld64` and `apple-libtapi` and sign with `rcodesign`. [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus) in `utilities` is not compiled here: it is the release pinned in `pins/erhaistatus.lock.toml`, re-signed with `rcodesign` to add the Accessibility entitlement.
+
+`krunkit` builds the [virtual machine tool](../userland/virt/README.en.md): it takes the sources and the Rust toolchain that `pins/krunkit.lock.toml` pins and the crates the two `Cargo.lock` files list (about 210 MB to download the first time), applies the patches in `userland/virt/patches/`, and compiles the UEFI firmware, `libkrun` and `krunkit` offline in the build container.
 
 ### Kernel source
 
@@ -948,11 +951,11 @@ Hardware the board does not have is left out: its whole section in `board.toml` 
 
 `[display.panel]` gives the number of DSI links (`links`, 1 or 2) and how the panel takes its picture (`mode`): a `video` panel is scanned continuously, a `command` panel keeps the last frame and is sent a new one only when there is one. A command-mode panel also states the DCS registers that identify it (`identity`), the commands that switch it to each refresh rate (`switch`) and its brightness command, range and nits (`[display.panel.brightness]`); its brightness then comes from the display driver, without a backlight driver of the board. `drivers/soc/display/tests/command-panel/board.toml` is an example.
 
-`[power.cell]` gives the battery's numbers for the charge supervision, voltages per cell; `series` is the number of cells in series. A board with charge pumps has `[power.pump]`, and its charge curves and `BatteryLimit.h` are in `charge` of its drivers directory. A board without them gives the battery current by charger, battery voltage and temperature region in `[power.wired]`. `drivers/soc/power/tests/wired/board.toml` is an example.
+`[power.cell]` gives the battery's numbers for the charge supervision, voltages per cell; `series` is the number of cells in series. A board with charge pumps has `[power.pump]`, and its charge curves and `BatteryLimit.h` are in `charge` of its drivers directory. A board without them gives the battery current by charger, battery voltage and temperature region in `[power.wired]`. A board whose charger firmware runs SUPERVOOC itself adds `[power.adsp_pump]`, which says when it may start. `drivers/soc/power/tests/wired/board.toml` is an example.
 
 For a device without an ESP, use `tools/build boot` without `--esp`, which puts the kernel collection behind the UEFI, without a system disk, and then `tools/boot-hook.py --no-android --ram`, which puts Stage 0 in front. The image is for `fastboot boot` only. Its Stage 0 can be built with `tools/build stage0 --reboot-to-bootloader`: it first sets the PMIC's reboot reason to bootloader, so that every later reset stops in fastboot. Leave the option out for what goes into `boot_a`.
 
-`tools/build bundle` builds the tablet's installation environment by default. For a board that has its own, `--installer-image <file>` names it: a boot image, AVB sealed to fill `boot_a`, with `erhai.installer=1` on the kernel command line of its header and of the running system, which after `fastboot boot` runs `boot/installer/server` on its USB serial port and carries `boot/installer/device`, `boot/installer/reboot-bootloader.S` and the Python that `tools/installer/boot_slot.py` needs.
+`tools/build bundle` builds the tablet's installation environment by default. For a board that has its own, `--installer-image <file>` names it: a boot image, AVB sealed to fill `boot_a`, with `erhai.installer=1` on the kernel command line of its header and of the running system, which after `fastboot boot` runs `boot/installer/server` on its USB serial port and carries `boot/installer/device`, `boot/installer/reboot-bootloader.S` and what `slots.py`, `boot_slot.py` and `isc_volumes.py` in `tools/installer/` need: Python, `mkapfs` and `unshare`, with the repository's sources in `/opt/erhai/src` and `mkapfs` in `/opt/erhai/bin`.
 
 The board's own drivers are in the `drivers` directory of `modules.toml`, one subdirectory with a `compile.py` per group. Backlight, touchscreen and keyboard drivers register under the service names in `drivers/common/include/Sm8750BoardServices.h`, by which the shared drivers and tools find them. Drivers of touch controllers share `drivers/common/touch`: the SPI bus on GPIO pins, the HID touch screen and the sleep and wake state machine. A group that uses it lists the directory in `uses`.
 
@@ -964,16 +967,9 @@ The `copyright` field of each driver's JSON description is mandatory and gives t
 
 ## Checks
 
-`tools/pr-check` is the one gate for a change: contributors, CI and the release run the same command (see [Contributing](../CONTRIBUTING.en.md#self-review-before-opening-a-pull-request)). The host tests it runs need the tools named at the top of `tests/host-tests.toml` (`sudo apt install mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu meson ninja-build bison flex python3-mako python3-yaml python3-packaging zlib1g-dev pkgconf glslang-tools`); the inputs pinned in `pins/` it fetches itself.
+`tools/pr-check` is the one gate for a change: contributors, CI and the release run the same command (see [Contributing](../CONTRIBUTING.en.md#self-review-before-opening-a-pull-request)). The host tests it runs need the tools named at the top of `tests/host-tests.toml` (`sudo apt install mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user`); the inputs pinned in `pins/` it fetches itself.
 
-A change to `userland/metal/compiler`, `userland/metal/mesa` or `shader_abi.h` first needs the shader compiler's test environment, or the `metal-compiler` test is skipped. It also takes `llvm-21-dev` and `libdrm-dev`:
-
-```sh
-python3 tests/metal/compiler/build.py MESA_STORE /usr/lib/llvm-21 /path/to/lab
-METAL_COMPILER_LAB=/path/to/lab tools/pr-check
-```
-
-`MESA_STORE` is a Mesa Git repository that holds the commit named in `pins/mesa.lock.toml`.
+The `gpu-*` and `display` tests use the pinned TurnipMetal commit. Its own tests run in its repository (`tools/test`), see its [Testing](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.en.md). `TURNIPMETAL_DIR=/path/to/TurnipMetal` makes the tests here use a local checkout.
 
 Offline regressions do not touch devices:
 

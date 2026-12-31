@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Normal launchd/IOKit discovery gets the first opportunity to adopt the
 # interface. Start a missing daemon or restart one that failed to adopt it.
-# The CoreWLAN job starts only after the current PID has read the driver.
 say() {
   /usr/bin/logger -t sm8750-airportd-kick "$*"
   echo "sm8750-airportd-kick: $(/bin/date +%T) $*" > /dev/console 2> /dev/null
@@ -76,16 +75,3 @@ if ! printf '%s\n' "$boot" > "$receipt" || ! /bin/mv -f "$receipt" "$marker"; th
   exit 1
 fi
 say "Sm8750WifiAirportdKickV1 complete mode=$mode pid=$pid"
-# On first provisioning, the staged job may still be getting registered.
-# kickstart without -k will never interrupt an already running fallback.
-i=0
-while [ "$i" -lt 30 ]; do
-  if /bin/launchctl kickstart system/org.erhai.sm8750-wifi-join >/dev/null 2>&1; then
-    say "Sm8750WifiAirportdKickV1 helper=started"
-    exit 0
-  fi
-  sleep 1
-  i=$((i + 1))
-done
-say "Sm8750WifiAirportdKickV1 helper=unavailable"
-exit 1

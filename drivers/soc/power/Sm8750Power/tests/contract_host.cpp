@@ -169,7 +169,7 @@ static void invalidation() {
     Ppm badObject; badObject.rdo=fixedRdo(6,500); badObject.complete();
     assert(!badObject.c.valid && badObject.c.status_valid && badObject.c.last_error==SM8750_CONTRACT_RDO);
     Ppm source; source.status|=1u<<20; source.complete();
-    assert(source.c.status_valid && !source.c.valid && !source.c.sink);
+    assert(source.c.status_valid && !source.c.valid && !source.c.sink && !source.c.last_error); // we provide: no RDO of ours to decode
     Ppm timeout; assert(sm8750_contract_next(&timeout.c,10,request)==12);
     assert(!sm8750_contract_next(&timeout.c,1510,request));
     assert(timeout.c.quarantined && timeout.c.last_error==SM8750_CONTRACT_TIMEOUT);
@@ -270,6 +270,19 @@ static void invalidation() {
     assert(busy.c.wire==2);
     assert(!sm8750_contract_next(&busy.c,busy.now+6000,request));
     assert(busy.c.quarantined && busy.c.last_error==SM8750_CONTRACT_TIMEOUT);
+    // A connector change arriving during the final command-only ACK must defer commit and re-query status.
+    Ppm ackEvent; ackEvent.complete();
+    auto seqBefore=ackEvent.c.seq, genBefore=ackEvent.c.generation;
+    sm8750_contract_refresh(&ackEvent.c);
+    for(unsigned i=0; i<100 && (ackEvent.c.stage!=Sm8750ContractAck || ackEvent.c.next_stage!=Sm8750ContractCommit || ackEvent.c.wire!=2); ++i)
+        assert(ackEvent.step()>=0);
+    assert(ackEvent.c.stage==Sm8750ContractAck && ackEvent.c.next_stage==Sm8750ContractCommit && ackEvent.c.wire==2);
+    ackEvent.cciConnector=1;
+    assert(ackEvent.step()==2);
+    assert(!ackEvent.c.valid && ackEvent.c.connector_event && ackEvent.c.stage==Sm8750ContractStatus);
+    assert(ackEvent.c.seq==seqBefore && ackEvent.c.generation==genBefore+1);
+    assert(sm8750_contract_next(&ackEvent.c,ackEvent.now,request));
+    assert((sm8750_contract_u32(request+20)&255u)==0x12u);
 }
 static void asynchronousNonPd() {
     const unsigned modes[]={1,2,4,5};

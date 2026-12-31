@@ -56,8 +56,6 @@ int spb_skip(SpbIn *in, uint32_t wire);
 /* A repeated fixed32/float field, packed (wire 2, n x 4 bytes) or one element (wire 5): appended to out while count < max (the rest is
  * counted in *more). 0 when read, -1 on an error. */
 int spb_fixed32_values(SpbIn *in, uint32_t wire, uint32_t *out, unsigned max, unsigned *count, unsigned *more);
-/* A repeated varint field, packed or one element, the same way. */
-int spb_varint_values(SpbIn *in, uint32_t wire, int64_t *out, unsigned max, unsigned *count, unsigned *more);
 
 #ifdef __cplusplus
 }

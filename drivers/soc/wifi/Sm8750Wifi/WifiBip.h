@@ -168,11 +168,6 @@ inline void cmac(const uint8_t key[16], Byte byte, uint32_t length, uint8_t tag[
 
 }  // namespace bipdetail
 
-inline void bipCmac(const uint8_t key[16], const uint8_t *data, uint32_t length, uint8_t tag[16])
-{
-  bipdetail::cmac(key, [data](uint32_t i) { return data[i]; }, length, tag);
-}
-
 // BIP AAD is the masked frame control followed by A1, A2 and A3. CMAC also covers the body,
 // including the MMIE with its MIC field set to zero.
 inline bool bipMicOk(const uint8_t key[16], const uint8_t *f, uint32_t length, const uint8_t *mic)

@@ -34,12 +34,7 @@ int main()
     uintptr_t above32 = uint64_t(UINT32_MAX) + 1;
     CHECK(!s.set(above32 + kCeilingThermal, 100000, &changed) && !changed && s.effective == 222000);
     CHECK(!s.set(kCeilingThermal, above32, &changed) && !changed && s.effective == 222000);
-    CHECK(!boostArgumentsFit(342, above32, 0));
   }
-  CHECK(boostArgumentsFit(342, 80, 967));
-  CHECK(boostArgumentsFit(UINT32_MAX / 1000u, UINT32_MAX, 0));
-  CHECK(!boostArgumentsFit(UINT32_MAX / 1000u + 1u, 80, 0));
-  CHECK(!boostArgumentsFit(342, 80, UINT32_MAX / 1000u + 1u));
   // A free slot (2) with the same value: the holder is the lowest id.
   CHECK(s.set(2, 222000, &changed) && !changed && s.holder() == kCeilingThermal);
   CHECK(s.set(kCeilingThermal, 0, &changed) && !changed && s.holder() == 2);

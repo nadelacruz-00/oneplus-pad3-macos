@@ -50,7 +50,7 @@ struct PhyChoice {
   uint32_t htRateCount = 0;
   // the VHT rate set as the firmware reads it (its "receive" is the peer's transmit: the field names are the wire's)
   uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0;
-  // HE negotiation (level 7 sm8750-wifi-phy=3)
+  // HE negotiation (sm8750-wifi-phy=3)
   bool bw160 = false;
   uint32_t centerFreq2 = 0, heOpParams = 0, heMuMode = 0, heBwRxNssOverride = 0;
   uint32_t peerHeMcsCount = 0, wideNss = 0;
@@ -83,7 +83,7 @@ inline uint16_t vhtLimit(uint16_t theirs, uint16_t ours)
 // The choice: `wish` the most wanted (kPhyLegacy, kPhyHt, kPhyVht), `chains` this radio's (1 or 2), `band5` and `freq` the
 // channel's. HT needs the network's HT capability and operation elements and WMM; VHT needs 5 GHz and its VHT capability and
 // operation elements as well. 40 MHz needs the network's HT operation to name a secondary channel and its HT capability to allow
-// 40 MHz; 80 MHz needs its VHT operation's width 1 and a centre segment.
+// 40 MHz; 80 MHz needs a valid primary 80 MHz centre in its VHT operation (heCenters()).
 inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq,
                            uint32_t fwVhtCaps = 0)
 {
@@ -179,12 +179,12 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   c.vhtRxMcs = vhtLimit(apTxMap, kOwnVhtMcsMap);
   c.vhtTxMaxRate = apRxHighest;
   c.vhtTxMcs = rxLimited;
-  // 80 MHz: the VHT operation's width 1 and its first centre segment (a channel number)
-  const uint32_t width = net.vhtOp[0], seg0 = net.vhtOp[1];
-  if (width >= 1 && seg0) {
+  // In the old encoding of 160 MHz (width 2) the VHT operation carries the 160 MHz centre, not the primary 80 MHz one.
+  const HeCenters centers = heCenters(freq, net.vhtOp);
+  if (centers.primary80) {
     c.bw80 = true;
     c.peerFlags |= kWmiPeerFlag80;
-    c.centerFreq = 5000 + 5 * seg0;
+    c.centerFreq = centers.primary80;
     c.ht40Above = c.bw40 && c.ht40Above;
   }
   c.phyMode = c.bw80 ? kWmiModeVht80 : c.bw40 ? kWmiModeVht40 : kWmiModeVht20;
@@ -206,8 +206,7 @@ inline unsigned heCommonNss(uint16_t rx, uint16_t tx)
 // Negotiates 5 GHz HE80/HE160 (or HE40/HE20 when narrower) on top of HT/VHT choice, falling back to VHT/HT/legacy
 // when wish < kPhyHe, firmware lacks 11ax/EXT caps, regulatory forbids 11ax, or the AP does not speak HE.
 inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq,
-                           const HeRadio *heRadio, bool svc11ax, const RegDomain *reg, bool allowRadar,
-                           uint32_t fwVhtCaps = 0)
+                           const HeRadio *heRadio, bool svc11ax, const RegDomain *reg, uint32_t fwVhtCaps = 0)
 {
   const uint32_t vhtCaps = (heRadio && heRadio->vht5) ? heRadio->vht5 : fwVhtCaps;
   PhyChoice c = phyChoose(net, wish, chains, band5, freq, vhtCaps);
@@ -265,17 +264,19 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
 
   RegChannel regLim;
   auto regOk = [&](unsigned center, unsigned width) {
-    return !reg || !reg->seen || regBondedBand(*reg, center, width, allowRadar, regLim);
+    return !reg || !reg->seen || regBondedBand(*reg, center, width, regLim);
   };
 
   // Preserve 40 MHz center from HT op before narrowing if 80/160 MHz is selected or unavailable.
   const uint32_t ht40Center = c.bw40 ? (c.ht40Above ? freq + 10 : freq - 10) : 0;
   const uint32_t wideNss = heCommonNss(peer.rx[1], peer.tx[1]);
-  const bool htPairOk = !c.bw80 || (c.bw40 && ht40Center == (freq < centers.primary80 ? centers.primary80 - 20 : centers.primary80 + 20));
+  const bool fits80 = centers.primary80 && c.bw40 &&
+                      ht40Center == (freq < centers.primary80 ? centers.primary80 - 20 : centers.primary80 + 20);
   bool picked = false;
-  if (c.bw80 && centers.primary80 && htPairOk && centers.wide && wideNss &&
+  if (fits80 && centers.wide && wideNss &&
       (own.phy[0] & peer.phy[0] & kHePhyCap0Bw160) &&
       heRadio->covers(centers.wide, 160) && regOk(centers.wide, 160)) {
+    c.bw80 = true;
     c.bw160 = true;
     c.phyMode = kWmiModeHe160;
     c.centerFreq = centers.primary80;
@@ -285,8 +286,9 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.peerHeMcsCount = 2;
     c.heBwRxNssOverride = (1u << 31) | ((wideNss - 1u) & 7u);
     picked = true;
-  } else if (c.bw80 && centers.primary80 && htPairOk && (own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) &&
+  } else if (fits80 && (own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) &&
              heRadio->covers(centers.primary80, 80) && regOk(centers.primary80, 80)) {
+    c.bw80 = true;
     c.bw160 = false;
     c.phyMode = kWmiModeHe80;
     c.centerFreq = centers.primary80;
@@ -320,6 +322,7 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   }
 
   c.kind = kPhyHe;
+  c.why = "";
   c.nss = nss80;
   // ath12k/mac.c:2714-2724: Max A-MPDU Exponent Extension scales above VHT (20+ext) or HT (16+ext).
   const uint32_t ext = (peer.mac[3] >> 3) & 3u;

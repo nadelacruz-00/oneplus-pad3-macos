@@ -13,6 +13,7 @@
 // Shared IRQ dispatcher: lenzhang/UniXNU-xiaomipad8pro@3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
 // IRQ and recovery facts: linux-sm8750@91cf63eb6f80c6dec942f7bdc95cb6b031677387,
 // arch/arm64/boot/dts/qcom/sm8750-erhai.dts and drivers/input/touchscreen/nt36536.
+#include "BootArg.h"
 #include "../../../common/tlmm/Sm8750TlmmIrq.h"
 #include "../../../common/privilege/CallerPrivilege.h"
 #include <Sm8750BoardServices.h>
@@ -49,6 +50,7 @@ using namespace sm8750touch;
 #define PEN_IN_USE "ErhaiPenInUse"
 extern "C" void sm8750_cpu_input_boost(void);
 extern "C" void sm8750_gpu_input_boost(void);
+extern "C" void sm8750_display_input(void);   // the panel leaves the 30 Hz of a still picture (Sm8750Dpu)
 
 static_assert(erhai::height == sm8750touchboard::panel_width && erhai::width == sm8750touchboard::panel_height,
               "NT36536 sensor axes must match board.toml panel active size");
@@ -74,11 +76,6 @@ uint64_t nowMs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000;
-}
-
-uint32_t bootArgU32(const char *name, uint32_t fallback) {
-    uint32_t value = fallback;
-    return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : fallback;
 }
 
 IOBufferMemoryDescriptor *loadImage() {
@@ -225,31 +222,28 @@ void ErhaiPenService::post(const erhaitouch::stylus::PenEvent &pen) {
 class ErhaiTouchHID : public IOService {
     OSDeclareDefaultStructors(ErhaiTouchHID)
     SpiBus spi{};
-    // From the trim reads, for the log of a failed one.
-    touch_spi_levels busLevels{};
     Pin interrupt{};
     sm8750tlmm::Pin irqPin{};
     IOBufferMemoryDescriptor *firmware = nullptr;
     IONotifier *sleepNotifier = nullptr;
     void *pendingSleepRef = nullptr;
     volatile uint32_t stopping = 0, running = 0;
-    volatile uint32_t displayDark = 0, systemAsleep = 0;
+    volatile uint32_t systemAsleep = 0;
     bool configured = false, wide = false, recoveryPending = false;
     uint8_t bootFwVer = 0;
     TouchWakeMachine wakeState{};
     uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
     bool publishedAsleep = false;
-    sm8750display::Follow displayFollow{};
+    sm8750display::Follow displayFollow{}, hallFollow{SM8750_KEYBOARD_SERVICE, "erhai-keyboard-hall"};   // 0: the cover is closed
     static void irqThread(void *context, wait_result_t);
-    static void displayPowerChanged(void *context, int state);
+    static void sleepChanged(void *context, int);
     static void displayPublished(void *context, IOService *display);
     static IOReturn sleepWakeEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t);
     IOWorkLoop *pollLoop = nullptr;
     IOTimerEventSource *pollTimer = nullptr;
     bool pollAdded = false;
     bool shouldSleep() const {
-        return __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) != 0 ||
-               __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0;
+        return displayFollow.dark() || hallFollow.dark() || __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0;
     }
     bool irqHwArmed() const { return interrupt.regs && (interrupt.regs[2] & sm8750irq::tlmm::kCfgEnable) != 0; }
     void ackPendingSleep();
@@ -314,7 +308,7 @@ class ErhaiTouchHID : public IOService {
         penRange.frame(nowMs());
         __atomic_add_fetch(&penFrames,1u,__ATOMIC_RELAXED);
         if(!pen)return;
-        sm8750_cpu_input_boost();sm8750_gpu_input_boost();
+        sm8750_cpu_input_boost();sm8750_gpu_input_boost();sm8750_display_input();
         penTracker.frame(erhaitouch::stylus::mapPen(sensor,penAngle),penRange.lastMs,pen->doubleClickMs(),
                          [this](const erhaitouch::stylus::PenEvent &e){pen->post(e);});
     }
@@ -550,7 +544,7 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         if (screen.hold(outCount)) publishNativeProps();
         return;
     }
-    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
+    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); sm8750_display_input(); }
     if (screen.update(nc, outCount, height, width)) publishNativeProps();
 }
 
@@ -560,7 +554,7 @@ void ErhaiTouchHID::playInject() {
     __atomic_store_n(&injectPending, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(injectLock);
 
-    const char *why = (shouldSleep() || wakeState.asleep()) ? "display asleep"
+    const char *why = (shouldSleep() || wakeState.asleep()) ? "display asleep or cover closed"
                     : (recoveryPending || wakeState.reloading()) ? "firmware recovery pending"
                     : wakeState.phase != WakePhase::Active ? "touch wake state not active"
                     : (irqPin.live() && !irqHwArmed()) ? "touch GPIO162 interrupt not armed"
@@ -684,18 +678,17 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
     IOSleep(NT36536_SETTLE_MS);
     const uint64_t dlStartMs = nowMs();
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || shouldSleep()) return false;
-    nt36536_trim trim;
-    const bool known = nt36536_read_trim(&spi, &trim, &busLevels);
-    const uint8_t *id = trim.id;
+    nt36536_start start{};
+    while (start.step != NT36536_STARTED)
+        if (const unsigned ms = nt36536_start_step(&spi, image, &start)) IOSleep(ms);
+    const nt36536_trim &trim = start.trim;
+    const uint8_t *id = trim.id, *info = start.reply.bytes;
     IOLog("ErhaiTouch: trim %02x %02x %02x %02x %02x %02x\n", id[0],id[1],id[2],id[3],id[4],id[5]);
-    if (!known) {
+    if (start.failed) {
         IOLog("ErhaiTouch: trim prefix RX %02x %02x; GPIO48..51 high mask=%x low mask=%x output mismatch=%x\n",
-              trim.address_rx, trim.dummy_rx, busLevels.high, busLevels.low, busLevels.mismatched);
-        return false;
+              trim.address_rx, trim.dummy_rx, start.levels.high, start.levels.low, start.levels.mismatched);
+        return readFailed(start.failed, info, start.reply.length);
     }
-    nt36536_reply reply;
-    if (const char *failed = nt36536_load(&spi, image, &reply)) return readFailed(failed, reply.bytes, reply.length);
-    const uint8_t *info = reply.bytes;
     bootFwVer = info[0];
     wide = nt36536_wide_contacts(info);
     IOLog("ErhaiTouch: firmware %02x, %u-bit coordinates (%llu ms)\n",
@@ -760,12 +753,9 @@ bool ErhaiTouchHID::report() {
     return true;
 }
 
-void ErhaiTouchHID::displayPowerChanged(void *context, int state) {
+void ErhaiTouchHID::sleepChanged(void *context, int) {
     auto *t = static_cast<ErhaiTouchHID *>(context);
-    const uint32_t dark = state == sm8750display::kOff ? 1u : 0u;
-    if (!t || __atomic_load_n(&t->stopping, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&t->displayDark, dark, __ATOMIC_ACQ_REL) != dark)
-        t->kickWorker();
+    if (!__atomic_load_n(&t->stopping, __ATOMIC_ACQUIRE)) t->kickWorker();
 }
 
 IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t) {
@@ -947,6 +937,7 @@ void ErhaiTouchHID::releaseBus() {
     unregisterTouchSysctls();
     __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
     displayFollow.stop();
+    hallFollow.stop();
     if (sleepNotifier) {
         sleepNotifier->remove();
         sleepNotifier = nullptr;
@@ -986,7 +977,7 @@ void ErhaiTouchHID::releaseBus() {
 }
 
 bool ErhaiTouchHID::start(IOService *provider) {
-    injectEnabled = bootArgU32("erhai-touch-inject", 0) != 0;
+    injectEnabled = bootArg("erhai-touch-inject", 0) != 0;
     spi.setRate(spiMaxHz);
 
     char why[160]{};
@@ -1045,11 +1036,11 @@ bool ErhaiTouchHID::start(IOService *provider) {
     }
 
     registerTouchSysctls(this, irqOk && injectEnabled);
-    const bool watchingDisplay = displayFollow.start(&ErhaiTouchHID::displayPowerChanged, this, &ErhaiTouchHID::displayPublished);
+    const bool watchingDisplay = displayFollow.start(&ErhaiTouchHID::sleepChanged, this, &ErhaiTouchHID::displayPublished);
     if (!watchingDisplay) {
         IOLog("ErhaiTouch: failed to watch NativeGopDisplay\n");
     }
-    __atomic_store_n(&displayDark, displayFollow.dark() ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!hallFollow.start(&ErhaiTouchHID::sleepChanged, this)) IOLog("ErhaiTouch: failed to watch the keyboard cover\n");
     setName(SM8750_TOUCH_SERVICE);
     if (screen.sync(this)) publishNativeProps();
     if (!screen.device) {

@@ -4,7 +4,7 @@
 // wmi_host.cpp, against a model of the copy engine and a firmware that speaks the transport and the message interface). New code
 // for this repository.
 //
-// The steps, each with its own deadline (sm8750-wifi-wmitimeout, and sm8750-wifi-scanwait for the scan itself):
+// The steps, each with its own deadline (LinkOptions::timeoutMs, and scanWaitMs for the scan itself):
 //   601 the transport's ready       <- the firmware speaks first: its credits and its credit size
 //   602 the message interface       -> connect that service, and take the endpoint its answer gives
 //   603 set-up complete             -> the handshake's last control message
@@ -35,9 +35,9 @@ enum LinkStep : int {
   kLinkIdle = 600, kLinkTransport = 601, kLinkConnect = 602, kLinkSetup = 603, kLinkCapability = 604, kLinkInit = 605,
   kLinkReadyWait = 606, kLinkVdev = 607, kLinkScanStart = 608, kLinkScanning = 609, kLinkTeardown = 610, kLinkDone = 611,
   kLinkStopped = 612,
-  // The radio's set-up between the firmware's ready event and the virtual device (P22, docs §10.27), each behind a bit of
-  // sm8750-wifi-l6pre. They run in this order, and their numbers are above the ladder's so that 601-612 keep their meaning.
-  kLinkHwMode = 620, kLinkPdevParams = 621, kLinkRegWait = 622, kLinkChanList = 623, kLinkHold = 624,
+  // The radio's set-up between the firmware's ready event and the virtual device, in this order; their numbers are above the
+  // ladder's so that 601-612 keep their meaning.
+  kLinkHwMode = 620, kLinkPdevParams = 621, kLinkRegWait = 622, kLinkChanList = 623,
   // The receive buffers and the scan's diagnostics (P23, docs §10.28): the data interface connected before the message
   // interface, the radio's statistics after a scan, the data interface's version, the receive rings announced, and then the
   // second scan.
@@ -100,7 +100,6 @@ inline const char *linkStepName(int step)
   case kLinkPdevParams: return "the radio's parameters";
   case kLinkRegWait: return "waiting for the regulatory event";
   case kLinkChanList: return "the channel list";
-  case kLinkHold: return "holding after the virtual device (sm8750-wifi-l6pre bit 6)";
   case kLinkConnectHtt: return "connecting the firmware's data interface";
   case kLinkStats: return "the radio's statistics";
   case kLinkHttVersion: return "the data interface's version";
@@ -132,30 +131,18 @@ struct LinkOptions {
   uint32_t timeoutMs = kWmiTimeoutMs;
   uint32_t scanWaitMs = kScanWaitMsDefault;
   uint32_t vdevId = 0;
-  bool with5GHz = true;
-  bool passive = true;
   uint32_t settleMs = 100;        // between the virtual device and the scan, as this firmware's own host leaves it
   uint32_t extWaitMs = 500;       // after the chip's capability, for the extended ones that follow it (step 604)
-  // The radio's set-up before the virtual device (P22, §10.27): sm8750-wifi-l6pre and its three times.
-  uint32_t pre = kPreDefault;
-  uint32_t regWaitMs = kPreRegWaitMsDefault;
-  uint32_t paceMs = kPrePaceMsDefault;
-  uint32_t holdMs = kPreHoldMsDefault;
-  // P23: the receive rings the owner planned and filled (null: no receive buffers, whatever the bit says), how long the
-  // statistics and the data interface's version are waited for, and how long the rings settle before the second scan.
+  uint32_t regWaitMs = 2000;      // for the firmware's regulatory event, which it sends after the initialisation; our choice
+  uint32_t paceMs = 50;           // our choice: between the pieces of the set-up, so that a log names the last command before a death
+  // The receive rings the owner planned and filled (null: no room for them, one scan without them), how long the statistics
+  // and the data interface's version are waited for, and how long the rings settle before the second scan.
   HttRx *htt = nullptr;
   uint32_t statsWaitMs = 1000, httVersionWaitMs = 2000, ringSettleMs = 300;
-  // Level 7: after the last scan the virtual device is kept and the ladder hands its transport over (kLinkHandOff) instead of
-  // tearing it down.
-  bool handOff = false;
-  // A restart's fast join (level 8, sm8750-wifi-fastrestart): with the hand-off, no scan at all. The virtual device, the data
-  // interface's version and the receive rings are as with the scans; level 7 then joins the network it joined last.
-  bool noScan = false;
-  // The station's own address when the join profile names one (set before the virtual device is created): it wins over every
-  // other source, and en1 takes the same.
+  // The station's own address (set before the virtual device is created): it wins over every other source.
   bool ownMacSet = false;
   uint8_t ownMac[6] = {};
-  const char *ownMacFrom = "the join profile's address";
+  const char *ownMacFrom = "the owner";
   // The country the radio is put in before its channel list (two capital letters; none keeps the firmware's own domain),
   // and how long the firmware's answer is waited for (here and for level 7's changes).
   char country[3] = {};
@@ -220,7 +207,7 @@ struct Link {
   ChanList chanList;
   uint32_t paramsSent = 0, hwModeStatus = 0, chanListChannels = 0;
   bool hwModeSent = false, hwModeAnswered = false, chanListSent = false, chanListFromEvent = false;
-  uint64_t pace = 0, hold = 0, regDeadline = 0;
+  uint64_t pace = 0, regDeadline = 0;
   uint8_t vdevMac[6] = {};
   const char *vdevMacFrom = "the firmware's ready event";
   // counters for the log
@@ -238,6 +225,7 @@ struct Link {
   uint32_t round = 0;             // the scan round running (0 the first, 1 the second)
   ScanRound rounds[2];
   uint64_t statsDeadline = 0, httDeadline = 0, ringSettle = 0;
+  bool statsSilent = false;       // the firmware did not answer the first round's statistics: not asked again
   EventCount eventCount[24];
   uint32_t eventKinds = 0, eventKindsDropped = 0;
   void (*note)(void *ctx, int step, const char *what) = nullptr;
@@ -276,18 +264,16 @@ inline void enter(Link &link, int step, uint64_t nowMs)
   link.deadline = nowMs + (step == kLinkScanning ? link.options.scanWaitMs
                            : step == kLinkRegWait ? link.options.regWaitMs + link.options.timeoutMs
                            : step == kLinkCountry ? link.options.countryWaitMs + link.options.timeoutMs
-                           : step == kLinkHold    ? link.options.holdMs + link.options.timeoutMs
                                                   : link.options.timeoutMs);
   if (link.note) link.note(link.noteCtx, step, linkStepName(step));
 }
 
-// The address the virtual device is created with: the firmware's own when it reports one, then the address its ready event
-// carries behind it, and last — only with sm8750-wifi-l6pre bit 3 — a locally administered one of piano's own. A virtual
-// device with an all-zero address is what this firmware's own host never creates (P22, §10.27). The address itself is never
-// logged here: only where it came from.
+// The address the virtual device is created with: the owner's, then the firmware's own when it reports one, then the address
+// its ready event carries behind it, and last a locally administered one: this firmware's own host never creates a device with
+// an all-zero address. The address itself is never logged here: only where it came from.
 inline void chooseVdevMac(Link &link)
 {
-  const uint8_t *from = nullptr;
+  const uint8_t *from = kLocalMac;
   if (link.options.ownMacSet && wmiMacUsable(link.options.ownMac)) {
     from = link.options.ownMac;
     link.vdevMacFrom = link.options.ownMacFrom;
@@ -297,18 +283,12 @@ inline void chooseVdevMac(Link &link)
   } else if (link.ready.extraMacSeen) {
     from = link.ready.extraMac;
     link.vdevMacFrom = "the address behind the ready event";
-  } else if (link.options.pre & kPreVdevMac) {
-    from = kLocalMac;
-    link.vdevMacFrom = "a locally administered address of erhai's own (the firmware reported none)";
   } else {
-    link.vdevMacFrom = "the firmware's ready event (all zeros: sm8750-wifi-l6pre bit 3 is off)";
+    link.vdevMacFrom = "a locally administered address of this driver's (the firmware reported none)";
   }
-  for (unsigned i = 0; i < 6; ++i) link.vdevMac[i] = from ? from[i] : 0;
+  for (unsigned i = 0; i < 6; ++i) link.vdevMac[i] = from[i];
 }
 
-// Where the ladder goes after the firmware's ready event: the first of the radio's set-up steps the options ask for, and the
-// virtual device when they ask for none.
-inline void afterReady(Link &link, uint64_t nowMs);
 inline void afterPre(Link &link, int from, uint64_t nowMs);
 
 // The pipes a service uses are not negotiated: they are the entries level 5 sent the firmware (WifiHw.h kCeServices).
@@ -414,9 +394,9 @@ inline void countryCheck(Link &link, uint64_t nowMs)
 inline void chanListFromReg(Link &link)
 {
   link.chanListFromEvent = false;
-  if (link.reg.seen) chanListBuild(link.chanList, link.reg, link.options.with5GHz);
+  if (link.reg.seen) chanListBuild(link.chanList, link.reg);
   if (link.reg.seen && link.chanList.count) link.chanListFromEvent = true;
-  else chanListFallback(link.chanList, link.options.with5GHz);
+  else chanListFallback(link.chanList);
   link.chanListChannels = link.chanList.count;
   // P23b: the scan visits every channel the firmware's own domain allows — its radar channels too, which a passive scan may
   // listen on (the 10:40 boot missed a network the static 22 left out) — instead of the static table. Only a list that came
@@ -615,10 +595,9 @@ inline bool sendPending(Link &link, uint64_t nowMs)
 }
 
 // The order of the radio's set-up: the hardware mode, the parameters, the regulatory event, the channel list, and then the
-// virtual device (or the hold, with sm8750-wifi-l6pre bit 6). Each piece is skipped when its bit is off.
+// virtual device.
 inline void afterPre(Link &link, int from, uint64_t nowMs)
 {
-  const uint32_t pre = link.options.pre;
   link.pace = 0;
   // The country (630) runs between the regulatory wait (622) and the channel list (623): after it the ladder goes on as after
   // the wait, the country left out.
@@ -629,19 +608,19 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
     link.pending = kLinkSendMacConfig;
     return;
   }
-  if (from < kLinkPdevParams && (pre & kPrePdevParams)) {
+  if (from < kLinkPdevParams) {
     enter(link, kLinkPdevParams, nowMs);
     link.pending = kLinkSendPdevParam;
     return;
   }
-  if (from < kLinkRegWait && (pre & kPreChanList) && (pre & kPreRegWait) && !link.reg.seen) {
+  if (from < kLinkRegWait && !link.reg.seen) {
     enter(link, kLinkRegWait, nowMs);
     link.regDeadline = nowMs + link.options.regWaitMs;
     return;
   }
   // The country of sm8750-wifi-country, unless the firmware's domain already is that country's. Whatever its answer, the
   // channel list below is built from the domain the firmware last confirmed.
-  if (!pastCountry && from < kLinkChanList && (pre & kPreChanList) && countryValid(link.options.country)) {
+  if (!pastCountry && from < kLinkChanList && countryValid(link.options.country)) {
     link.countryAsked[0] = link.options.country[0];
     link.countryAsked[1] = link.options.country[1];
     link.countryAsked[2] = 0;
@@ -654,7 +633,7 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
       return;
     }
   }
-  if (from < kLinkChanList && (pre & kPreChanList)) {
+  if (from < kLinkChanList) {
     // The firmware's own domain when its event arrived, and the static list of WifiHw.h when it did not.
     chanListFromReg(link);
     link.regApplied = link.regAccepted;
@@ -665,16 +644,6 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
   chooseVdevMac(link);
   enter(link, kLinkVdev, nowMs);
   link.pending = kLinkSendVdev;
-}
-
-inline void afterReady(Link &link, uint64_t nowMs)
-{
-  if (link.options.pre & kPreHwMode) {
-    enter(link, kLinkHwMode, nowMs);
-    link.pending = kLinkSendHwMode;
-    return;
-  }
-  afterPre(link, kLinkHwMode, nowMs);
 }
 
 // Every event identifier with its count (P23): the first 24 kinds are kept, the rest counted together.
@@ -717,33 +686,26 @@ inline void closeRound(Link &link)
   r.reason = link.scanReason;
 }
 
-// After a scan round: the radio's statistics (bit 8), then — after the first round, with the receive buffers asked for and the
-// data interface connected — the data interface's version, the receive rings and the second round; then the teardown.
+// After a scan round: the radio's statistics, then — after the first round, with the data interface connected — its version, the
+// receive rings and the second round; then the hand-off to the station (WifiSta.h), which joins on the same virtual device.
 inline void afterScan(Link &link, uint64_t nowMs)
 {
-  const uint32_t pre = link.options.pre;
   ScanRound &r = link.rounds[link.round < 2 ? link.round : 1];
-  if ((pre & kPreDiag) && !r.stats.seen && link.step != kLinkStats) {
+  if (!link.statsSilent && !r.stats.seen && link.step != kLinkStats) {
     enter(link, kLinkStats, nowMs);
     link.statsDeadline = nowMs + link.options.statsWaitMs;
     link.pending = kLinkSendStats;
     return;
   }
   closeRound(link);
-  if (link.round == 0 && (pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0) {
+  if (link.round == 0 && link.httEndpoint > 0) {
     enter(link, kLinkHttVersion, nowMs);
     link.httDeadline = nowMs + link.options.httVersionWaitMs;
     link.pending = kLinkSendHttVersion;
     return;
   }
-  if (link.options.handOff) {
-    enter(link, kLinkHandOff, nowMs);   // level 7 joins on the same device; its teardown is the owner's
-    link.pending = kLinkSendNothing;
-    return;
-  }
-  enter(link, kLinkTeardown, nowMs);
-  link.stopped = true;   // nothing to stop: the scan ended by itself
-  link.pending = kLinkSendDeleteVdev;
+  enter(link, kLinkHandOff, nowMs);   // the teardown is the owner's from here on
+  link.pending = kLinkSendNothing;
 }
 
 // The second round: a fresh scan identifier (so that a late event of the first is not taken for one of the second), and
@@ -777,9 +739,9 @@ inline void onControl(Link &link, const HtcRx &rx, uint64_t nowMs)
       fail(link, kLinkErrState);
       return;
     }
-    // P23: the data interface is connected before the message interface, as this chip's own host does, when the receive
-    // buffers are asked for and the owner planned them (and pipe 4 with them).
-    if ((link.options.pre & kPreRxRings) && link.options.htt) {
+    // The data interface is connected before the message interface, as this chip's own host does, when the owner planned the
+    // receive buffers (and pipe 4 with them).
+    if (link.options.htt) {
       enter(link, kLinkConnectHtt, nowMs);
       link.pending = kLinkSendConnectHtt;
       return;
@@ -868,7 +830,8 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
       fail(link, kLinkErrMessage);
       return;
     }
-    afterReady(link, nowMs);
+    enter(link, kLinkHwMode, nowMs);
+    link.pending = kLinkSendHwMode;
     return;
   case kWmiEvtScan: {
     WmiScanEvent ev;
@@ -1046,8 +1009,8 @@ inline void linkBegin(Link &link, Ce &ce, const ChipIo &io, const LinkOptions &o
   link.request.scanId = kWmiScanId;
   link.request.requestorId = kWmiScanRequestorId;
   link.request.vdevId = options.vdevId;
-  link.request.passive = options.passive;
-  wmiScanChannels(link.request, options.with5GHz);
+  link.request.passive = true;
+  wmiScanChannels(link.request);
   linkdetail::enter(link, kLinkTransport, nowMs);
 }
 
@@ -1131,8 +1094,7 @@ inline void handOffTurn(Link &link, uint64_t nowMs)
   using namespace linkdetail;
   if (link.countryState == kCountrySend && sendCountry(link, nowMs) < 0) return;   // a refused send stopped the link
   countryCheck(link, nowMs);
-  const bool lists = (link.options.pre & kPreChanList) != 0;
-  if (lists && link.regAccepted != link.regApplied) {
+  if (link.regAccepted != link.regApplied) {
     const uint32_t accepted = link.regAccepted;
     chanListFromReg(link);
     const ChanList *list = &link.chanList;
@@ -1147,7 +1109,7 @@ inline void handOffTurn(Link &link, uint64_t nowMs)
       ++link.chanListsSent;
     }
   }
-  if (link.countryState == kCountryList && (!lists || link.regApplied == link.regAccepted)) {
+  if (link.countryState == kCountryList && link.regApplied == link.regAccepted) {
     link.countryResult = kCountrySet;
     link.countryState = kCountryIdle;
     link.countryDoneAt = nowMs;
@@ -1193,8 +1155,7 @@ inline int linkRun(Link &link, uint64_t nowMs)
   // P23: the radio's statistics arrived, or their wait ran out.
   if (link.step == kLinkStats && link.pending == kLinkSendNothing &&
       (link.rounds[link.round < 2 ? link.round : 1].stats.seen || nowMs >= link.statsDeadline)) {
-    const bool answered = link.rounds[link.round < 2 ? link.round : 1].stats.seen;
-    if (!answered) link.options.pre &= ~kPreDiag;   // no answer: not asked again this level
+    link.statsSilent = !link.rounds[link.round < 2 ? link.round : 1].stats.seen;
     afterScan(link, nowMs);
     sendPending(link, nowMs);
     return link.step;
@@ -1210,11 +1171,6 @@ inline int linkRun(Link &link, uint64_t nowMs)
   if (link.step == kLinkRxRings && link.pending == kLinkSendNothing && link.srngSent == kHttRings && link.ringSettle &&
       nowMs >= link.ringSettle) {
     link.ringSettle = 0;
-    if (link.options.noScan && link.options.handOff) {   // no second round either: the hand-off
-      enter(link, kLinkHandOff, nowMs);
-      link.pending = kLinkSendNothing;
-      return link.step;
-    }
     startRound2(link, nowMs);
     sendPending(link, nowMs);
     return link.step;
@@ -1228,16 +1184,12 @@ inline int linkRun(Link &link, uint64_t nowMs)
     sendPending(link, nowMs);
     return link.step;
   }
-  // The radio's set-up: each piece moves on once its command is out and the pace time has passed (with sm8750-wifi-l6pre bit
-  // 5; without it the next turn goes straight on, as before).
-  if (link.pending == kLinkSendNothing &&
+  // The radio's set-up: each piece moves on once its command is out and the pace time has passed.
+  if (link.pending == kLinkSendNothing && nowMs >= link.pace &&
       (link.step == kLinkHwMode || link.step == kLinkPdevParams || link.step == kLinkChanList)) {
-    const bool paced = !(link.options.pre & kPrePace) || !link.pace || nowMs >= link.pace;
-    if (paced) {
-      afterPre(link, link.step, nowMs);
-      sendPending(link, nowMs);
-      return link.step;
-    }
+    afterPre(link, link.step, nowMs);
+    sendPending(link, nowMs);
+    return link.step;
   }
   // The regulatory event, or the wait for it running out.
   if (link.step == kLinkRegWait && link.pending == kLinkSendNothing && (link.reg.seen || nowMs >= link.regDeadline)) {
@@ -1257,39 +1209,12 @@ inline int linkRun(Link &link, uint64_t nowMs)
     }
     return link.step;
   }
-  // The scan follows the virtual device once the settle time has passed — or, with sm8750-wifi-l6pre bit 6, the level holds
-  // there instead, so that a firmware death after the virtual device cannot be blamed on the scan.
+  // The scan follows the virtual device once the settle time has passed.
   if (link.step == kLinkVdev && link.pending == kLinkSendNothing && link.settle && nowMs >= link.settle) {
     link.settle = 0;
-    if (link.options.noScan && link.options.handOff) {
-      // no first round: the data interface's version and the rings (as after it), or the hand-off at once
-      if ((link.options.pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0) {
-        enter(link, kLinkHttVersion, nowMs);
-        link.httDeadline = nowMs + link.options.httVersionWaitMs;
-        link.pending = kLinkSendHttVersion;
-      } else {
-        enter(link, kLinkHandOff, nowMs);
-        link.pending = kLinkSendNothing;
-      }
-      sendPending(link, nowMs);
-      return link.step;
-    }
-    if (link.options.pre & kPreNoScan) {
-      enter(link, kLinkHold, nowMs);
-      link.hold = nowMs + link.options.holdMs;
-      return link.step;
-    }
     enter(link, kLinkScanStart, nowMs);
     link.rounds[0].ran = true;
     link.pending = kLinkSendScan;
-    sendPending(link, nowMs);
-    return link.step;
-  }
-  // The hold's end: the teardown, as a completed scan reaches it.
-  if (link.step == kLinkHold && nowMs >= link.hold) {
-    enter(link, kLinkTeardown, nowMs);
-    link.stopped = true;   // no scan ran
-    link.pending = kLinkSendDeleteVdev;
     sendPending(link, nowMs);
     return link.step;
   }
@@ -1368,6 +1293,5 @@ inline void linkDisable(Link &link)
   ceStop(*link.ce, link.io);
 }
 
-inline bool linkFinished(const Link &link) { return link.step == kLinkDone || link.step == kLinkHandOff; }
 
 }  // namespace sm8750wifi

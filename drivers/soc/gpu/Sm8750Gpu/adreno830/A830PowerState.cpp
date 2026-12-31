@@ -38,7 +38,8 @@ extern "C" A830PowerState *adreno830_power_state(void) {return __atomic_load_n(&
 IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &io,const A830PowerEnv &env,const A830PowerOps &ops)
 {
     if(!io.read32 || !io.write32 || !io.barrier)return kIOReturnBadArgument;
-    if(!env.nowNs || !env.sleepUs || !env.delayUs || !env.lock || !env.unlock)return kIOReturnBadArgument;
+    if(!env.nowNs || !env.sleepUs || !env.delayUs || !env.lock || !env.unlock || !env.waitEvent || !env.wakeEvent)
+        return kIOReturnBadArgument;
     if(!ops.lastSubmitted || !ops.retired)return kIOReturnBadArgument;
     if(config.slumber>A830SlumberCxKeep || !config.idleMs)return kIOReturnBadArgument;
     if(config.screenSlumber>A830SlumberCxKeep || (config.screenSlumber!=A830SlumberOff && !config.screenIdleMs))
@@ -55,7 +56,8 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     phase_=A830PowerDown;refs_=access_=gxAccess_=0;
     cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
-    suspended_=false;
+    suspended_=serviceWoken_=false;
+    upSince_=0;
     targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
     submitLevel_=submitBus_=touchLevel_=touchBus_=0;
     initialized_=true;
@@ -99,9 +101,9 @@ IOReturn A830PowerState::acquire()
     lock();
     IOReturn result=kIOReturnSuccess;
     switch(phase()) {
-    case A830PowerActive: if(suspended())result=A830ReturnNotResponding;break;   /* still shut: as a transition in progress */
+    case A830PowerActive: if(suspended())result=kIOReturnNotResponding;break;   /* still shut: as a transition in progress */
     case A830PowerSlumber: result=wakeLocked(A830WakeSubmit);break;
-    default: result=A830ReturnNotResponding;break;   /* down, recovering, lost (transitions hold the mutex) */
+    default: result=kIOReturnNotResponding;break;   /* down, recovering, lost (transitions hold the mutex) */
     }
     if(result==kIOReturnSuccess)__atomic_fetch_add(&refs_,1u,__ATOMIC_SEQ_CST);
     unlock();
@@ -118,13 +120,13 @@ bool A830PowerState::accessBegin(bool gx)
 {
     __atomic_fetch_add(&access_,1u,__ATOMIC_SEQ_CST);
     if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)!=A830PowerActive) {
-        __atomic_fetch_sub(&access_,1u,__ATOMIC_SEQ_CST);
+        accessEnd(false);
         return false;
     }
     /* P2: GX may be collapsed between submissions; OOB_GPU (reference counted in A830Gmu) keeps it up. */
     if(gx && ifpcActive()) {
         if(ops_.oobSet(ops_.context)!=kIOReturnSuccess) {
-            __atomic_fetch_sub(&access_,1u,__ATOMIC_SEQ_CST);
+            accessEnd(false);
             return false;
         }
         __atomic_fetch_add(&gxAccess_,1u,__ATOMIC_SEQ_CST);
@@ -180,6 +182,20 @@ bool A830PowerState::waitStill()
 }
 
 /* ---- service thread --------------------------------------------------------------------------------------------- */
+
+void A830PowerState::waitService(uint64_t deadlineNs)
+{
+    const auto woken=[](void *flag) {return __atomic_load_n(static_cast<bool *>(flag),__ATOMIC_ACQUIRE);};
+    env_.waitEvent(env_.context,&serviceWoken_,woken,&serviceWoken_,deadlineNs);
+    /* Taken before the tick that follows looks at what the wake was for. */
+    (void)__atomic_exchange_n(&serviceWoken_,false,__ATOMIC_ACQ_REL);
+}
+
+void A830PowerState::wakeService()
+{
+    __atomic_store_n(&serviceWoken_,true,__ATOMIC_RELEASE);
+    env_.wakeEvent(env_.context,&serviceWoken_);
+}
 
 void A830PowerState::noteTouch()
 {
@@ -502,8 +518,8 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
 {
     const A830PowerPhase current=phase();
     if(current==A830PowerActive)return kIOReturnSuccess;
-    if(current!=A830PowerSlumber)return A830ReturnNotResponding;
-    if(suspended() && reason!=A830WakeSuspend)return A830ReturnNotResponding;   /* UniXNU-piano: the suspend gate */
+    if(current!=A830PowerSlumber)return kIOReturnNotResponding;
+    if(suspended() && reason!=A830WakeSuspend)return kIOReturnNotResponding;   /* UniXNU-piano: the suspend gate */
     setPhase(A830PowerWaking);
     const uint64_t begin=env_.nowNs(env_.context);
     uint8_t level=targetLevel(),bus=targetBus();
@@ -515,7 +531,7 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     if(result!=kIOReturnSuccess) {
         stats_.lastSubStep=sub;
         fail(step,result,A830FaultWake);
-        return A830ReturnNotResponding;
+        return kIOReturnNotResponding;
     }
     const uint64_t end=env_.nowNs(env_.context);
     ++stats_.wakes;
@@ -526,6 +542,7 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     if(stats_.lastWakeUs>stats_.maxWakeUs)stats_.maxWakeUs=stats_.lastWakeUs;
     stats_.sleptNs+=begin>sleptAt_?begin-sleptAt_:0;
     __atomic_store_n(&lastActivity_,end,__ATOMIC_RELEASE);
+    __atomic_store_n(&upSince_,end,__ATOMIC_RELEASE);
     idleSince_=0;
     setPhase(A830PowerActive);
     adreno830_status_running();
@@ -562,7 +579,7 @@ IOReturn A830PowerState::suspend(SuspendInfo *info)
     SuspendInfo local{};
     if(!info)info=&local;
     *info=SuspendInfo{};
-    if(!initialized_)return A830ReturnNotResponding;
+    if(!initialized_)return kIOReturnNotResponding;
     __atomic_store_n(&suspended_,true,__ATOMIC_SEQ_CST);
     const uint64_t begin=env_.nowNs(env_.context);
     IOReturn result=kIOReturnBusy;
@@ -575,7 +592,7 @@ IOReturn A830PowerState::suspend(SuspendInfo *info)
     };
     for(;;) {
         const A830PowerPhase p=phase();
-        if(p==A830PowerLost || p==A830PowerDown) {result=A830ReturnNotResponding;break;}
+        if(p==A830PowerLost || p==A830PowerDown) {result=kIOReturnNotResponding;break;}
         uint64_t deadline=0;
         if(ready(this)) {
             lock();
@@ -650,104 +667,12 @@ void A830PowerState::endRecovery(bool ok,uint8_t level,uint8_t bus)
     __atomic_store_n(&screenSlept_,false,__ATOMIC_RELEASE);   /* recovered or lost, the GPU no longer sleeps */
     if(!ok) {markLost();return;}
     noteVoted(level,bus);
-    __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
+    const uint64_t up=now();
+    __atomic_store_n(&lastActivity_,up,__ATOMIC_RELEASE);
+    __atomic_store_n(&upSince_,up,__ATOMIC_RELEASE);
     idleSince_=0;
     __atomic_store_n(&cxOn_,true,__ATOMIC_RELEASE);
     setPhase(A830PowerActive);
 }
 
 void A830PowerState::markLost() {setPhase(A830PowerLost);}
-
-/* ---- kernel services ---------------------------------------------------------------------------------------------- */
-
-#ifndef ADRENO830_HOST_TEST
-#include <IOKit/IOLib.h>
-#include <IOKit/IOLocks.h>
-#include <kern/clock.h>
-#include <kern/sched_prim.h>
-#include <kern/thread.h>
-
-namespace {
-struct KernelPowerEnv {
-    IOLock *lock;
-    uint32_t woken;            /* a wake arrived since the last wait */
-    uint32_t channel;          /* the wait event */
-    void (*body)(void *);
-    void *argument;
-};
-KernelPowerEnv gKernelEnv;
-A830PowerEnv gKernelPowerEnv;
-
-uint64_t kernelNow(void *)
-{
-    uint64_t nanoseconds=0;
-    absolutetime_to_nanoseconds(mach_absolute_time(),&nanoseconds);
-    return nanoseconds;
-}
-void kernelSleep(void *,uint32_t us)
-{
-    if(us>=1000)IOSleep(us/1000);
-    if(us%1000)IODelay(us%1000);
-}
-void kernelDelay(void *,uint32_t us) {IODelay(us);}
-void kernelLock(void *context) {IOLockLock(static_cast<KernelPowerEnv *>(context)->lock);}
-void kernelUnlock(void *context) {IOLockUnlock(static_cast<KernelPowerEnv *>(context)->lock);}
-void kernelWait(void *context,uint64_t deadlineNs)
-{
-    auto *env=static_cast<KernelPowerEnv *>(context);
-    if(__atomic_exchange_n(&env->woken,0u,__ATOMIC_ACQ_REL))return;
-    uint64_t deadline=0;
-    nanoseconds_to_absolutetime(deadlineNs,&deadline);
-    assert_wait_deadline(reinterpret_cast<event_t>(&env->channel),THREAD_UNINT,deadline);
-    /* A wake between the check above and assert_wait set the flag: do not block on it. */
-    if(__atomic_exchange_n(&env->woken,0u,__ATOMIC_ACQ_REL)) {
-        clear_wait(current_thread(),THREAD_AWAKENED);
-        return;
-    }
-    thread_block(THREAD_CONTINUE_NULL);
-    __atomic_store_n(&env->woken,0u,__ATOMIC_RELEASE);
-}
-void kernelWaitEvent(void *,const void *event,bool (*ready)(void *),void *argument,uint64_t deadlineNs)
-{
-    uint64_t deadline=0;
-    if(deadlineNs)nanoseconds_to_absolutetime(deadlineNs,&deadline);
-    if(assert_wait_deadline(event_t(const_cast<void *>(event)),THREAD_UNINT,deadline)!=THREAD_WAITING)return;
-    if(ready(argument)) {clear_wait(current_thread(),THREAD_AWAKENED);return;}
-    thread_block(THREAD_CONTINUE_NULL);
-}
-void kernelWakeEvent(void *,const void *event) {thread_wakeup(event_t(const_cast<void *>(event)));}
-void kernelWake(void *context)
-{
-    auto *env=static_cast<KernelPowerEnv *>(context);
-    __atomic_store_n(&env->woken,1u,__ATOMIC_RELEASE);
-    thread_wakeup(reinterpret_cast<event_t>(&env->channel));
-}
-void kernelThreadMain(void *parameter,wait_result_t)
-{
-    auto *env=static_cast<KernelPowerEnv *>(parameter);
-    env->body(env->argument);
-}
-IOReturn kernelStartThread(void *context,void (*body)(void *),void *argument)
-{
-    auto *env=static_cast<KernelPowerEnv *>(context);
-    if(env->body)return kIOReturnBusy;   /* one service thread per boot */
-    env->body=body;env->argument=argument;
-    thread_t thread=nullptr;
-    if(kernel_thread_start(kernelThreadMain,env,&thread)!=KERN_SUCCESS) {env->body=nullptr;return kIOReturnNoResources;}
-    thread_deallocate(thread);
-    return kIOReturnSuccess;
-}
-}
-
-extern "C" const A830PowerEnv *a830_kernel_power_env(void)
-{
-    if(!gKernelEnv.lock) {
-        IOLock *lock=IOLockAlloc();
-        if(!lock)return nullptr;
-        gKernelEnv.lock=lock;
-        gKernelPowerEnv={&gKernelEnv,kernelNow,kernelSleep,kernelDelay,kernelLock,kernelUnlock,kernelWait,kernelWake,
-                         kernelStartThread,kernelWaitEvent,kernelWakeEvent};
-    }
-    return &gKernelPowerEnv;
-}
-#endif

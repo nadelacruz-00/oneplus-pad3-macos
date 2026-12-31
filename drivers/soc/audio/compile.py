@@ -18,6 +18,7 @@ subprocess.run([sys.executable, local/'audio/board-header.py', drivers['BOARD'][
 subprocess.run([sys.executable, local/'audio-input/board-header.py', drivers['BOARD']['TOML'], work/'ErhaiMicBoard.h'], check=True)
 deps = [work, drivers['INCLUDE']]
 subprocess.run([sys.executable, local/'audio/aw-profile.py', work/'AwProfile.h'], check=True)
+subprocess.run([sys.executable, local/'audio/speaker-parameters.py', work/'SpeakerParameters.h'], check=True)
 drivers['compile_driver']('ErhaiAudio', [*sorted((local/'audio').glob('*.cpp')), *sorted((local/'audio-input').glob('*.cpp')),
                           *(audio/n for n in ('Sm8750Gpr.c','Sm8750AudioReach.c','AudioSequence.c'))],
                           [local/'audio', local/'audio-input', audio, *deps, adsp], descriptor=local/'audio/ErhaiAudio.json')

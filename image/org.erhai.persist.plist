@@ -6,6 +6,6 @@
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ExitTimeOut</key><integer>20</integer>
-    <key>StandardOutPath</key><string>/dev/console</string>
-    <key>StandardErrorPath</key><string>/dev/console</string>
+    <key>StandardOutPath</key><string>/private/var/log/erhai-persist.log</string>
+    <key>StandardErrorPath</key><string>/private/var/log/erhai-persist.log</string>
 </dict></plist>

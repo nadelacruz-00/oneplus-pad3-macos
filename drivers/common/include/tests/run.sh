@@ -10,7 +10,7 @@ if [[ ${1:-} == --sanitize ]]; then
   flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
 fi
 for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host; do
-  "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" -I "$T" "$P/tests/$t.cpp" -o "$T/$t"
+  "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" -I "$P/../rpmh" -I "$T" "$P/tests/$t.cpp" -o "$T/$t"
   "$T/$t"
 done
 mkdir -p "$T/host/IOKit" "$T/host/libkern/c++"

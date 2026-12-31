@@ -3,7 +3,7 @@
 # Copyright (c) 2026, UniXNU contributors and Leo Zhang. All rights reserved.
 # Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 """Build a private sensor pack from the installed erhai-sensors ROM configuration,
-a copy of this unit's persist/sensors and a copy of its soc0 attributes."""
+a copy of this unit's persist (sensors, and media/aw_cali*.bin of its speakers) and a copy of its soc0 attributes."""
 import argparse
 import os
 import struct
@@ -82,7 +82,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rom-config", type=Path,
                         default=Path("/usr/share/erhai-sensors/hexagonrpcd/sensors"))
-    parser.add_argument("--persist", type=Path, required=True, help="copy of persist/sensors")
+    parser.add_argument("--persist", type=Path, required=True, help="copy of persist")
     parser.add_argument("--soc0", type=Path, required=True, help="directory with the board's soc0 attributes")
     parser.add_argument("--out", type=Path, default=Path.home() / ".cache/erhai-sensors/erhai-sensors.pack")
     args = parser.parse_args()
@@ -95,7 +95,7 @@ def main():
     add_tree(files, rom / "odm-config", "/odm/etc/sensor/config")
     if any(p not in files for p in ("/vendor/etc/sensors/config/json.lst", "/odm/etc/sensor/config/json_list")):
         fail("Missing sensor configuration list")
-    registry = args.persist / "registry"
+    registry = args.persist / "sensors/registry"
     if registry.is_symlink():
         fail("Expected a local registry directory")
     prefix = "/mnt/vendor/persist/sensors/registry"
@@ -103,6 +103,8 @@ def main():
     for name in ("sns_reg_version", "parsed_file_list.csv", "file1", "file2"):
         if (registry / name).exists():
             files[prefix + "/" + name] = regular(registry / name)
+    for path in sorted((args.persist / "media").glob("aw_cali*.bin")):
+        files["/mnt/vendor/persist/media/" + path.name] = regular(path)
     for name in SOC_ATTRS:
         files["/sys/devices/soc0/" + name] = regular(args.soc0 / name)
     blob = pack(files)

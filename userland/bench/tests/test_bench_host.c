@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host unit tests for FrameTrace ring decoding, wrap-around, fence matching, and per-frame latency decomposition.
+// Host unit tests for battery temperature and FrameTrace analysis.
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../BatteryTemperature.h"
 #include "../FrameTraceAnalyze.h"
 
 /* 19.2 MHz ARM generic timer: 1 ms = 19200 ticks, numer=125 denom=3 (Wait: 19.2MHz is 1000/19.2 = 125/2.4 -> 625/12 ns/tick). */
@@ -39,6 +40,24 @@ static uint8_t *build_ring_blob(uint32_t cap, uint64_t next, const ErhaiTraceEnt
     if (cap && slots) memcpy(buf + sizeof(h), slots, (size_t)cap * sizeof(ErhaiTraceEntry));
     *out_len = sz;
     return buf;
+}
+
+static void test_empty_ring_lengths(void) {
+    ErhaiTraceEntry *entries;
+    size_t count, len;
+    uint8_t *buf = build_ring_blob(0, 0, NULL, &len);
+    assert(erhaiTraceDecode(buf, 0, NULL, &entries, &count, NULL) != 0);
+    assert(erhaiTraceDecode(buf, len - 1, NULL, &entries, &count, NULL) != 0);
+    assert(erhaiTraceDecode(buf, len, NULL, &entries, &count, NULL) == 0);
+    assert(entries == NULL && count == 0);
+    free(buf);
+
+    buf = build_ring_blob(2, 0, NULL, &len);
+    assert(erhaiTraceDecode(buf, len, NULL, &entries, &count, NULL) == 0);
+    assert(entries == NULL && count == 0);
+    assert(erhaiTraceDecode(buf, len - 1, NULL, &entries, &count, NULL) != 0);
+    assert(entries == NULL && count == 0);
+    free(buf);
 }
 
 static void test_pipeline_decomposition(void) {
@@ -271,7 +290,16 @@ static void test_pointer_moves_are_no_frames(void) {
     assert(s.pointer_updates == 24 && s.pointer_ms.n == 23 && approx(s.pointer_ms.max_v, 1000.0 / 120.0, 0.01));
 }
 
+static void test_battery_temperature(void) {
+    assert(erhaiBatteryMilliC(3120) == 31200);
+    assert(erhaiBatteryMilliC(0) == 0);
+    assert(erhaiBatteryMilliC(-310) == -3100);
+    assert(erhaiBatteryMilliC((uint32_t)-310) == -3100);
+}
+
 int main(void) {
+    test_empty_ring_lengths();
+    test_battery_temperature();
     test_pointer_moves_are_no_frames();
     test_display_fence_intervals();
     test_pipeline_decomposition();

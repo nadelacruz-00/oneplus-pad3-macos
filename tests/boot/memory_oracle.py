@@ -56,7 +56,7 @@ def fd_map(info, text):
     for i,(a,b) in enumerate(info['main']):
         additions.append(row('XNU_RAM' if not i else f'XNU_RAM{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
     # Map the complete retained console, framebuffer report and pmsg region.
-    dts = (ROOT/'boards/erhai/erhai.dts').read_text()
+    dts = runpy.run_path(str(ROOT/'tools/board.py'))['DTS'].read_text()
     match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>',dts)
     a,b = pairs(struct.pack('>4I',*(int(x,0) for x in match[1].split())))[0]
     additions.append(row('Ramoops',a,b,'AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN'))

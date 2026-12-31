@@ -4,34 +4,31 @@
 # replaces as a whole; keep them to the image's list (OLD<tab>NEW, paths without the leading slash). On the running system, the
 # jobs that do harm on this tablet (the image's disabled-jobs) stay disabled in launchd's overrides, which only a new install
 # seeds: a job that is loaded but cannot start keeps its clients waiting on its services instead of failing their lookups. The
-# list as last applied is kept on the Data volume, so that a job a later image no longer lists is enabled again. bluetoothd's
-# GATT MTU is 512: the detached keyboard cover's HID report map is 567 bytes, over ATT's 512-byte attribute limit, and at an
-# MTU of 517 bluetoothd hands HID only the first 516 bytes, while at 512 it reads the whole map. Screen Sharing's High
-# Performance mode needs an HEVC 4:4:4 encoder and the video encoder does Main and Main 10 only; with
-# preventHighPerformanceConnections set, screensharingd leaves High Performance out of what it offers viewers, which then
-# connect in Standard mode. AirPlay sends 4:4:4 to receivers that take it unless senderSupports4k60444 is 0.
-# AirDrop's pairing codes are off unless the user turned them on: with them on, macOS 27 lists a device of the same Apple
-# Account only through Apple's device registration, which this tablet cannot have, and drops the way that recognizes it by the
-# account's certificate.
+# list as last applied is kept on the Data volume, so that a job a later image no longer lists is enabled again. The
+# preferences of the system in the image's system-settings are kept as well.
 set -u
 list=${1:-/opt/erhai/share/relocated}
 root=${2:-}
 jobs=/opt/erhai/share/disabled-jobs
+settings=/opt/erhai/share/system-settings
 applied=/private/var/db/erhai-disabled-jobs
 tab=$(printf '\t')
+# External printf avoids macOS /bin/sh (bash 3.2) buffering failed stdout writes into later > file or $(...).
+say() { /usr/bin/printf 'project-links: %s\n' "$*"; }
 while IFS="$tab" read -r old new; do
     [ -n "$old" ] && [ -n "$new" ] || continue
     if [ "$(/usr/bin/readlink "$root/$old" 2>/dev/null)" != "/$new" ]; then
         /bin/mkdir -p "$root/$(/usr/bin/dirname "$old")" && /bin/ln -sfn "/$new" "$root/$old" &&
-            printf 'project-links: /%s -> /%s\n' "$old" "$new"
+            say "/$old -> /$new"
     fi
 done < "$list"
 # A link to a program that a newer image no longer has.
-for entry in "$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*; do
+for entry in "$root"/usr/local/bin/* "$root"/usr/local/lib/* "$root"/usr/local/share/*/* "$root"/Applications/* \
+             "$root/Library/Input Methods"/* "$root"/private/etc/newsyslog.d/*; do
     [ -L "$entry" ] || continue
     target=$(/usr/bin/readlink "$entry")
     case $target in
-    /opt/erhai/*) [ -e "$root$target" ] || { /bin/rm -f "$entry"; printf 'project-links: removed %s\n' "$entry"; } ;;
+    /opt/erhai/* | /System/Library/TextInput/*) [ -e "$root$target" ] || { /bin/rm -f "$entry"; say "removed $entry"; } ;;
     esac
 done
 [ -z "$root" ] || exit 0
@@ -65,13 +62,13 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
             exit 0
         fi
         if [ ! -e "$template/$1" ] && [ ! -L "$template/$1" ]; then
-            /bin/rm -rf "$data/$1" && printf 'project-links: removed /%s\n' "$1"
+            /bin/rm -rf "$data/$1" && say "removed /$1"
             exit 0
         fi
         if [ -d "$data/$1" ] && [ ! -L "$data/$1" ] && [ -d "$template/$1" ] && [ ! -L "$template/$1" ]; then
             (cd "$data/$1" && /usr/bin/find . -depth -print) | while IFS= read -r entry; do
                 [ -e "$template/$1/$entry" ] || [ -L "$template/$1/$entry" ] ||
-                    { /bin/rm -rf "$data/$1/$entry" && printf 'project-links: removed /%s\n' "$1/${entry#./}"; }
+                    { /bin/rm -rf "$data/$1/$entry" && say "removed /$1/${entry#./}"; }
             done
         else
             /bin/rm -rf "$data/$1"
@@ -80,17 +77,17 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
             /bin/ln -s "$(/usr/bin/readlink "$template/$1")" "$data/$1"
         else
             /usr/bin/ditto "$template/$1" "$data/$1"
-        fi && printf 'project-links: /%s follows the system\n' "$1"
+        fi && say "/$1 follows the system"
     )
     printf '%s' "$apple" | while IFS= read -r path; do
         { [ -e "$template/$path" ] || [ -L "$template/$path" ]; } && mirror "$path"
     done
     (cd "$template" && /usr/bin/find . -print) | while IFS= read -r path; do
         [ -e "$data/$path" ] || [ -L "$data/$path" ] ||
-            { /bin/cp -Rp "$template/$path" "$data/$path" && printf 'project-links: added %s\n' "${path#.}"; }
+            { /bin/cp -Rp "$template/$path" "$data/$path" && say "added ${path#.}"; }
     done
     while IFS="$tab" read -r source target; do
-        [ -n "$target" ] && [ ! -e "$data/$target" ] && /bin/mkdir -p "$data/$target" && printf 'project-links: added /%s\n' "$target"
+        [ -n "$target" ] && [ ! -e "$data/$target" ] && /bin/mkdir -p "$data/$target" && say "added /$target"
     done < /usr/share/firmlinks
     printf '%s\n' "$build" > "$stamp.new" && /bin/mv -f "$stamp.new" "$stamp"
 fi
@@ -133,50 +130,42 @@ override() {
 [ -f "$applied" ] && for job in $(/bin/cat "$applied"); do
     case $listed in *" $job "*) continue ;; esac
     for target in $(targets "$job"); do
-        override "$target" enabled && printf 'project-links: enabled %s\n' "$target"
+        override "$target" enabled && say "enabled $target"
     done
 done
 for job in $listed; do
     for target in $(targets "$job"); do
-        override "$target" disabled && printf 'project-links: disabled %s\n' "$target"
-        # A running one goes at the next boot: stopping watchdogd panics the kernel.
+        override "$target" disabled && say "disabled $target"
+        # launchd starts some jobs, mobileactivationd for one, whatever its overrides say. Stopping a running watchdogd panics
+        # the kernel: that one goes at the next boot.
         state=$(/bin/launchctl print "$target" 2>/dev/null) || continue
-        case $state in
-        *"state = running"*) ;;
-        *) /bin/launchctl bootout "$target" && printf 'project-links: removed %s\n' "$target" ;;
-        esac
+        case $job:$state in com.apple.watchdogd:*"state = running"*) continue ;; esac
+        /bin/launchctl bootout "$target" && say "removed $target"
     done
 done
 echo $listed > "$applied.new" && /bin/mv -f "$applied.new" "$applied"
-# Installers up to 0.14.1 kept the account they created (UID 501) out of SecureToken. Without one, a password dialog that checks
-# through LocalAuthentication (Open Anyway, Find My Mac) refuses the right password. Once the mark is gone, opendirectoryd gives
-# an administrator the system's first token at its next authentication; when another account has one, that account has to.
-mark=';DisabledTags;SecureToken'
-user=$(/usr/bin/dscl . -search /Users UniqueID 501 2>/dev/null | /usr/bin/sed -n '1s/[[:space:]].*//p')
-[ -n "$user" ] && /usr/bin/dscl . -read "/Users/$user" AuthenticationAuthority 2>/dev/null | /usr/bin/grep -qF "$mark" &&
-    /usr/bin/dscl . -delete "/Users/$user" AuthenticationAuthority "$mark" &&
-    echo 'project-links: the account from the installation can have a SecureToken'
-bt=/Library/Preferences/com.apple.MobileBluetooth.debug
-/usr/bin/defaults read "$bt" GATT 2>/dev/null | /usr/bin/grep -q 'MTU = 512;' ||
-    { /usr/bin/defaults write "$bt" GATT -dict-add MTU -int 512 && printf 'project-links: %s GATT MTU 512\n' "$bt"; }
-ss=/Library/Preferences/com.apple.ScreenSharingServer
-/usr/bin/defaults read "$ss" hostSettings 2>/dev/null | /usr/bin/grep -q 'preventHighPerformanceConnections = 1;' ||
-    { /usr/bin/defaults write "$ss" hostSettings -dict-add preventHighPerformanceConnections -bool true &&
-        printf 'project-links: %s preventHighPerformanceConnections\n' "$ss"; }
-airplay=/Library/Preferences/com.apple.airplay
-[ "$(/usr/bin/defaults read "$airplay" senderSupports4k60444 2>/dev/null)" = 0 ] ||
-    { /usr/bin/defaults write "$airplay" senderSupports4k60444 -int 0 && printf 'project-links: %s senderSupports4k60444\n' "$airplay"; }
+while read -r domain key type value when _; do
+    case $domain in '' | '#'*) continue ;; esac
+    plist=/Library/Preferences/$domain entry=${key#*/} key=${key%%/*}
+    case $type:$value in bool:true) shown=1 ;; bool:false) shown=0 ;; *) shown=$value ;; esac
+    now=$(/usr/bin/defaults read "$plist" "$key" 2>/dev/null)
+    set -- "-$type"
+    [ "$entry" = "$key" ] || {
+        now=$(printf '%s\n' "$now" | /usr/bin/sed -n "s/^ *\"*$entry\"* = \(.*\);\$/\1/p")
+        set -- -dict-add "$entry" "-$type"
+    }
+    [ "$now" = "$shown" ] || { [ "$when" = once ] && [ -n "$now" ]; } ||
+        { /usr/bin/defaults write "$plist" "$key" "$@" "$value" && say "$domain $entry $value"; }
+done < "$settings"
 # BlueTool takes a UART controller for one with a serial flash to update: it does not know this one, fails, and bluetoothd starts
 # over. This is Apple's own switch for that step; the controller's firmware is the driver's to load.
 skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
-[ -e "$skip" ] || { /bin/mkdir -p "${skip%/*}" && : > "$skip" && printf 'project-links: %s\n' "$skip"; }
+[ -e "$skip" ] || { /bin/mkdir -p "${skip%/*}" && : > "$skip" && say "$skip"; }
 # Setup Assistant shows its pages again to a new account and after a change of macOS, and the one for the Apple Account does not
 # let go while the tablet is online. It skips them if this file names them; macOS empties the folder at every start, but for a
 # file with this flag.
 pages='/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist'
-[ ! -e /private/var/db/.AppleSetupDone ] || [ -e "$pages" ] ||
-    { /bin/mkdir -p "${pages%/*}" && printf '%s\n' '<plist version="1.0"><dict><key>SkipSetupItems</key><array><string>All</string></array></dict></plist>' > "$pages" &&
-        /usr/bin/chflags uchg "$pages" && printf 'project-links: %s\n' "$pages"; }
-airdrop=/Library/Preferences/com.apple.Sharing
-/usr/bin/defaults read "$airdrop" PINPairingAirDrop >/dev/null 2>&1 ||
-    { /usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false && printf 'project-links: %s PINPairingAirDrop\n' "$airdrop"; }
+skip='<plist version="1.0"><dict><key>SkipSetupItems</key><array><string>All</string></array></dict></plist>'
+[ ! -e /private/var/db/.AppleSetupDone ] || [ "$(/bin/cat "$pages" 2>/dev/null)" = "$skip" ] ||
+    { /bin/mkdir -p "${pages%/*}" && { [ ! -e "$pages" ] || /usr/bin/chflags nouchg "$pages"; } &&
+        printf '%s\n' "$skip" > "$pages" && /usr/bin/chflags uchg "$pages" && say "$pages"; }

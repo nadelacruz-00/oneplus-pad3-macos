@@ -3,7 +3,10 @@
 //   - the DPU: CTL_FLUSH pending until a frame begins; a frame begins at the panel's tearing-effect pulse (TE) when autorefresh is on or a
 //     CTL_START waits, and is on the link for kSendUs; the read pointer, frame-start and frame-done interrupts at those moments;
 //   - DSI0: command DMA from the FIFO, its packets taken apart, the reply to a DCS read;
-//   - the panel: its memory (the picture of the last whole frame), refresh rate, brightness, display off and sleep. No TE while asleep.
+//   - the panel: its memory (the picture of the last whole frame), refresh rate, brightness, display off and sleep. No TE from sleep-in
+//     to display-on;
+//   - a CTL reset: it drops the flush words, and the first START after it does not wait for a TE. After a power-off every block needs its
+//     flush again, and a reset reaches INTF1 only once a START has.
 // It counts what must never happen: a START beside a frame on the link, another START or autorefresh; a DCS transfer beside a frame or
 // where one may begin; a frame while the display is off; any store to the second link. The board is ../../tests/command-panel.
 #include <algorithm>
@@ -21,6 +24,9 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 constexpr uint64_t kSendUs = 6850;   // a whole frame: 6.8 to 6.9 ms on a PJZ110 (EriDeLee/hackios-oneplus-13 at 35e6b20ac7a6)
+constexpr uint64_t kResetWaitUs = 27700;   // from a CTL reset to a START's frame that no TE let go, there too
+constexpr uint32_t kPathFlush = 1u << kPipes[0].flushBit | 1u << kPipes[1].flushBit | 1u << kLmFlushBit[0] | 1u << kLmFlushBit[1] | kFlushCtl |
+                                kFlushDsc | kFlushDspp | kFlushIntf;
 constexpr uint64_t kCtl0 = kMdp + kCtlBase, kCtl0Flush = kCtl0 + sm8750dpu::kCtlFlush, kCtl0Start = kCtl0 + kCtlStart;
 
 struct Dcs {
@@ -35,12 +41,15 @@ struct Phone {
   uint64_t now = 0, nextTe = 5000, sendEnd = 0, dmaEnd = 0, replyAt = 0, resetEnd = 0;
   uint32_t flush = 0, top = 0, top2 = 0, tear = 0, frames = 0;
   bool startWaits = false, sending = false, started = false, dma = false;   // started: the frame on the link is a START's
+  uint64_t freeAt = 0;                 // after a CTL reset: when a START goes without a TE
+  bool bound = true;                   // a CTL reset reaches INTF1
+  uint32_t unlatched = 0;              // of kPathFlush, since the power-off
   std::vector<uint32_t> fifo;
   std::function<void()> interrupt;
   bool inHandler = false;
   // the panel
   unsigned hz = 60, level = 0, page = 0;
-  bool off = false, asleep = false;
+  bool off = false, asleep = false, tears = true;
   uint64_t offAt = 0, wokeAt = 0, wholeAt = 0;
   uint64_t onLink[2] = {}, memory[2] = {};   // the first pixel of each pipe's half, as physical addresses
   uint8_t identity[4] = {0x9c, 0x5e, 0x76, 0x01};
@@ -131,9 +140,13 @@ struct Phone {
       badStarts += sending || startWaits || autorefresh();
       if (ignoreStarts) --ignoreStarts;
       else startWaits = true;
+      bound |= whole(kFlushIntf);
     } else if (pa == kCtl0 + kCtlSwReset) {
-      sending = startWaits = hang = false;
-      flush = 0;
+      if (bound) {
+        sending = startWaits = hang = false;
+        freeAt = now + kResetWaitUs;
+      }
+      dropFlush();
       resetEnd = now + 30;
     } else if (pa == kMdp + kTopIntrClear) {
       top &= ~v;
@@ -169,8 +182,34 @@ struct Phone {
     interrupt();
     inHandler = false;
   }
+  // Every block of `mask` is in CTL_FLUSH, and in its sub-flush register.
+  bool whole(uint32_t mask) const
+  {
+    uint32_t f = flush;
+    if (!(reg(kCtl0 + kCtlDscFlush) & 1)) f &= ~kFlushDsc;
+    if (!(reg(kCtl0 + kCtlIntfFlush) & 2)) f &= ~kFlushIntf;
+    for (unsigned d = 0; d < 2; ++d)
+      if (!(reg(kCtl0 + kCtlDspp0Flush + 4 * d) & kDsppFlushPcc)) f &= ~kFlushDspp;
+    return (f & mask) == mask;
+  }
+  void dropFlush()
+  {
+    flush = 0;
+    for (uint32_t r : {kCtlDscFlush, kCtlIntfFlush, kCtlDspp0Flush, kCtlDspp0Flush + 4}) regs[kCtl0 + r] = 0;
+  }
+  // The display's power off, and its registers written back (DpuCold.h).
+  void powerCycle()
+  {
+    active.clear();
+    unlatched = kPathFlush;
+    bound = false;
+    freeAt = 0;
+    dropFlush();
+  }
   void begin()
   {
+    if (whole(kPathFlush)) unlatched = 0;
+    freeAt = 0;
     overlaps += dma;
     darkFrames += off;
     started = startWaits;
@@ -186,7 +225,7 @@ struct Phone {
     for (unsigned i = 0; i < 2; ++i) {
       const uint64_t b = kMdp + kPipes[i].base;
       const uint32_t at = active[b + kSrc0Addr] + (active[b + kSrcXy] & 0xffffu) * 4;
-      if (!smmu.translate(at, &onLink[i])) onLink[i] = 0;
+      if (unlatched || !smmu.translate(at, &onLink[i])) onLink[i] = 0;
     }
   }
   void end()
@@ -202,7 +241,7 @@ struct Phone {
   void pulse()
   {
     nextTe += 1000000 / hz;
-    if (asleep || !teConnected()) return;
+    if (!tears || !teConnected()) return;
     ++frames;
     if (reg(cmd::kTearIrqLine) == kPanelHeight + 1) tear |= cmd::kReadPointer;
     if (!sending && (autorefresh() || startWaits)) begin();
@@ -251,12 +290,16 @@ struct Phone {
       case 0x10:
         badTiming += !off || now - offAt < 20000;
         asleep = true;
+        tears = false;
         break;
       case 0x11:
         off = asleep = false;   // frames are for the panel's memory from here on
         wokeAt = now;
         break;
-      case 0x29: badTiming += now - wokeAt < 120000 || wholeAt < wokeAt; break;
+      case 0x29:
+        badTiming += now - wokeAt < 120000 || wholeAt < wokeAt;
+        tears = true;
+        break;
       case 0x51: level = unsigned(b[1]) << 8 | b[2]; break;
       case 0xff: page = b[3]; break;
       case 0xf2:
@@ -271,10 +314,12 @@ struct Phone {
       uint64_t next = std::min(target, nextTe);
       if (sending && !hang) next = std::min(next, sendEnd);
       if (dma) next = std::min(next, dmaEnd);
+      if (startWaits && freeAt) next = std::min(next, freeAt);
       now = std::max(now, next);
       const bool ended = sending && !hang && now >= sendEnd, taken = dma && now >= dmaEnd, te = now >= nextTe;
       if (ended) end();
       if (taken) take();
+      if (startWaits && freeAt && now >= freeAt) begin();
       if (te) pulse();
       if (ended || taken || te) raise();
       else if (now >= target) return;
@@ -330,7 +375,6 @@ struct HostHw {
   bool irqLive() const { return attached; }
   void irqMiss() { ++misses; }
   void irqDelivered() {}
-  uint64_t irqCount() const { return gen; }
   uint32_t takeIrqBits() { return std::exchange(sticky, 0u); }
   void vsyncArm() { armed = gen; }
   bool waitVsync(uint32_t us)
@@ -405,17 +449,13 @@ struct Rig {
     Rig &r;
     bool stop()
     {
-      const bool free = r.f.link.ready() && r.f.link.stop(r.f.wholeFlush());
+      const bool free = r.f.link.ready() && r.f.link.stop();
       CHECK(!free || (!r.phone.sending && !r.phone.startWaits && !r.phone.autorefresh()));
       return free;
     }
     void resume() { r.f.link.resume(); }
     void dark() { r.f.link.dark = true; }
-    bool show()
-    {
-      const bool whole = r.f.link.show(r.f.wholeFlush());
-      return stop() && whole;
-    }
+    bool show() { return r.f.link.show(); }
     void setTeCount(uint32_t clocks) { r.f.link.setTeCount(clocks); }
   } link{*this};
   // DpuSlices.cpp's KernelIo
@@ -456,8 +496,8 @@ struct Rig {
     if (before) before(*this);
     Survey s;
     survey(s, [&](uint64_t pa) { return phone.rd(pa); });
-    const SmmuSurvey m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-    CHECK(f.ladder(s, m, false));
+    const SmmuSurvey m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+    CHECK(f.ladder(s, m));
   }
   uint32_t show(FakeSurface *s)
   {
@@ -656,7 +696,8 @@ static void testOtherPanel()
   CHECK(r.show(&r.a) == kSm8750DpuFlipShown && r.f.link.demand && r.phone.clean());
 }
 
-// Off and on, from either state: nothing on the link while the display is off, a whole picture before the panel shows it.
+// Off and on, from either state, with the display's power off in between or not: nothing on the link while the display is off, a whole
+// picture before the panel shows it.
 static void testOffOn()
 {
   for (const bool flipping : {false, true}) {
@@ -665,6 +706,7 @@ static void testOffOn()
     for (unsigned k = 0; k < 3; ++k) {
       CHECK(!r.panel.off() && r.panel.isOff && r.phone.off && r.phone.asleep);
       CHECK(r.sentIn(1000) == 0 && !r.phone.autorefresh());
+      if (k) r.phone.powerCycle();
       CHECK(!r.panel.on() && !r.panel.isOff && !r.phone.off && r.phone.shows(flipping ? r.a.pages[0] : kSplash));
       CHECK(r.f.link.demand == flipping && r.phone.autorefresh() == !flipping);
       CHECK(r.show(flipping ? &r.a : nullptr) == kSm8750DpuFlipShown);
@@ -684,9 +726,11 @@ static void testOffOn()
   r.io.wr(kCtl0Flush, kFlushDspp);
   r.io.afterFlush();
   CHECK(!r.f.crashToBoot() && r.sentIn(200) == 0 && r.phone.starts == starts && r.phone.clean());
-  // The frame that turns the display on is lost: it is sent automatically, and the panel lit.
+  // The frame that turns the display on is lost: told, the picture goes out automatically, and the panel is lit.
   r.phone.loseDone = 1;
-  CHECK(!r.panel.on() && r.phone.autorefresh() && r.phone.shows(r.a.pages[0]) && r.phone.commands(0x29) == 1 && r.phone.clean());
+  CHECK(r.panel.on() && !r.panel.isOff && r.phone.autorefresh() && r.phone.commands(0x29) == 1);
+  r.ms(20);
+  CHECK(r.phone.shows(r.a.pages[0]) && r.phone.clean());
 }
 
 // The colour's flush rides on the next frame: one START of its own on demand, none otherwise.
@@ -698,7 +742,9 @@ static void testColour()
     const unsigned starts = r.phone.starts;
     const LivePath p = readPath(r.io);
     CHECK(p.ok && p.ctl == 0 && p.lms == 3 && p.dspps == 3);
-    const pcc::Apply a = pcc::apply(r.io, p, pcc::diagonal(pcc::kOne, pcc::kOne, pcc::kOne / 2), false);
+    pcc::Program half[kDsppCount];
+    for (pcc::Program &program : half) program = {pcc::pccWords({{{pcc::kOne, 0, 0}, {0, pcc::kOne, 0}, {0, 0, pcc::kOne / 2}}}), true};
+    const pcc::Apply a = pcc::applyPrograms(r.io, p, half);
     CHECK(a.ok && !a.refused && (r.phone.active[pccReg(0, 0)] & 1) && (r.phone.active[pccReg(1, 0)] & 1));
     CHECK(r.phone.starts == starts + flipping);
     CHECK(r.show(&r.b) == kSm8750DpuFlipShown && r.phone.clean());
@@ -743,6 +789,10 @@ static void testRefusals()
   refused(kCtl0 + kCtlTop, 0xf0000000, "the CTL is in video mode");
   refused(cmd::kTearCheckEn, 0, "INTF1's tear check is off");
   refused(cmd::kIntf + kIntfMux, 0xf, "INTF1 is not fed by PINGPONG0..3");
+  // A packet that finds the command FIFO taken is not sent, and changes nothing.
+  Rig busy;
+  busy.phone.regs[dsiReg(0, kDsiTpgCtrl)] = panel::kTpgFifo;
+  CHECK(busy.panel.setBrightness(9) && busy.phone.dcs.empty() && busy.phone.fifo.empty() && busy.sentIn(100) >= 5);
   CHECK(!storeAllowed(intfReg(1, kIntfEn), 1) && !storeAllowed(intfReg(1, kIntfConfig), 0) && !storeAllowed(dsiReg(1, kDsiTrigDma), 1));
   CHECK(!storeAllowed(kCtl0Start, 1) && !storeAllowed(cmd::kTearAutorefresh, 0) && storeAllowed(dsiReg(0, kDsiReadCtrl), 1));
 }

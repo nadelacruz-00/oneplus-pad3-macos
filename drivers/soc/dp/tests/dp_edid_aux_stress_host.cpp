@@ -57,6 +57,16 @@ void expectInvalid(std::span<const uint8_t> bytes, EdidStatus expected)
   CHECK(!buildDpExternalModes(info, {kDpHbr2Khz, 4}, DpPixelFormat::Rgb8).count);
 }
 
+// What cannot be read is left out: the display is the one whose EDID never had it.
+void expectSkipped(std::span<const uint8_t> bytes, std::span<const uint8_t> without)
+{
+  EdidInfo info, rest;
+  CHECK(parseEdid(bytes.data(), bytes.size(), info) == EdidStatus::Ok);
+  CHECK(parseEdid(without.data(), without.size(), rest) == EdidStatus::Ok);
+  info.extensionCount = rest.extensionCount;
+  CHECK(info == rest);
+}
+
 void testEdidFraming()
 {
   for (bool type7 : {false, true}) {
@@ -86,7 +96,15 @@ void testEdidFraming()
       for (size_t block = 0; block <= i; ++block) {
         auto corrupt = bytes;
         corrupt[block * kEdidBlockBytes + kChecksum] ^= 1;
-        expectInvalid(corrupt, EdidStatus::BadChecksum);
+        if (!block) {
+          expectInvalid(corrupt, EdidStatus::BadChecksum);
+          continue;
+        }
+        auto without = bytes;
+        without.erase(without.begin() + block * kEdidBlockBytes, without.begin() + (block + 1) * kEdidBlockBytes);
+        --without[126];
+        ++without[kChecksum];
+        expectSkipped(corrupt, without);
       }
     }
 
@@ -98,11 +116,11 @@ void testEdidFraming()
     Block missingSection = did;
     missingSection[4] = 1;
     checksum(missingSection, 1, 5 + missingSection[2]);
-    expectInvalid(makeEdid(kHd60, {kCtaWithHdmi, missingSection}), EdidStatus::BadExtension);
+    expectSkipped(makeEdid(kHd60, {kCtaWithHdmi, missingSection}), makeEdid(kHd60, {kCtaWithHdmi, did}));
 
     Block badInnerChecksum = did;
     badInnerChecksum[5 + did[2]] ^= 1;
-    expectInvalid(makeEdid(kHd60, {kCtaWithHdmi, badInnerChecksum}), EdidStatus::BadChecksum);
+    expectSkipped(makeEdid(kHd60, {kCtaWithHdmi, badInnerChecksum}), makeEdid(kHd60, {kCtaWithHdmi}));
 
     // Reseal each truncated data-block collection, including sub-header sizes.
     for (size_t length = 1; length < did[2]; ++length) {
@@ -110,14 +128,14 @@ void testEdidFraming()
       truncated[2] = uint8_t(length);
       std::fill(truncated.begin() + 5 + length, truncated.end(), 0);
       checksum(truncated, 1, 5 + length);
-      expectInvalid(makeEdid(kHd60, {kCtaWithHdmi, truncated}), EdidStatus::BadExtension);
+      expectSkipped(makeEdid(kHd60, {kCtaWithHdmi, truncated}), makeEdid(kHd60, {kCtaWithHdmi}));
     }
 
     for (size_t active : {12, 20}) {
       Block badTiming = did;
       badTiming[active] = badTiming[active + 1] = 0xff; // decode would exceed a uint16_t
       checksum(badTiming, 1, 5 + did[2]);
-      expectInvalid(makeEdid(kHd60, {badTiming}), EdidStatus::BadTiming);
+      expectSkipped(makeEdid(kHd60, {badTiming}), makeEdid(kHd60));
     }
   }
 }
@@ -127,7 +145,7 @@ void testCtaFraming()
   for (uint8_t length = 0; length < 31; ++length) {
     Block cta{2, 3, uint8_t(5 + length), 0, uint8_t(0x40 | (length + 1))};
     std::fill_n(cta.begin() + 5, length, 16);
-    expectInvalid(makeEdid(kHd60, {cta}), EdidStatus::BadExtension);
+    expectSkipped(makeEdid(kHd60, {cta}), makeEdid(kHd60));
   }
 
   const Block full = kCtaWithHdmi;
@@ -136,20 +154,25 @@ void testCtaFraming()
     cta[2] = uint8_t(9 + length);
     cta[8] = uint8_t(0x60 | length);
     std::fill(cta.begin() + cta[2], cta.end(), 0);
-    expectInvalid(makeEdid(kHd60, {cta}), EdidStatus::BadExtension);
+    expectSkipped(makeEdid(kHd60, {cta}), makeEdid(kHd60, {Block{2, 3, 8, 0, 0x43, 0x90, 97, 95}}));
   }
 
+  const auto noModes = [](const Descriptor &only) {
+    const auto bytes = makeEdid(only);
+    EdidInfo info;
+    CHECK(parseEdid(bytes.data(), bytes.size(), info) == EdidStatus::Ok && !info.modeCount && !info.modes[0].preferred);
+  };
   Descriptor bad = kHd60;
   bad[0] = bad[1] = 0;
-  expectInvalid(makeEdid(bad), EdidStatus::BadTiming);
+  noModes(bad);
   bad = kHd60;
   bad[2] = 0;
   bad[4] &= 0x0f;
-  expectInvalid(makeEdid(bad), EdidStatus::BadTiming);
+  noModes(bad);
   bad = kHd60;
   bad[5] = 0;
   bad[7] &= 0x0f;
-  expectInvalid(makeEdid(bad), EdidStatus::BadTiming);
+  noModes(bad);
 }
 
 void testAdmission()
@@ -197,7 +220,9 @@ void testAdmission()
   for (uint32_t clock : {kDpMaxPixelKhz, kDpMaxPixelKhz + 1}) {
     info.modes[0].timing.pixelKhz = clock;
     CHECK(dpStreamFits(info.modes[0].timing, hbr3));
-    CHECK(buildDpExternalModes(info, hbr3, DpPixelFormat::Rgb8).count == (clock == kDpMaxPixelKhz));
+    const auto modes = buildDpExternalModes(info, hbr3, DpPixelFormat::Rgb8);
+    CHECK(modes.count == 1 && modes.modes[0].pixelHz == clock * 1000u);
+    CHECK(!buildDpExternalModes(info, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count);
   }
 }
 
@@ -207,6 +232,13 @@ enum class FaultAt { None, Caps, PatternWrite, StatusRead, PatternStop };
 constexpr std::array<DpLink, 12> kFallback{{
     {kDpHbr3Khz, 4}, {kDpHbr2Khz, 4}, {kDpHbrKhz, 4}, {kDpRbrKhz, 4},
     {kDpHbr3Khz, 2}, {kDpHbr2Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
+    {kDpHbr3Khz, 1}, {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
+}};
+
+// For 241.5 MHz: what carries it, the slowest first, then the rest.
+constexpr std::array<DpLink, 12> kQhd60Order{{
+    {kDpHbrKhz, 4}, {kDpHbr2Khz, 4}, {kDpHbr3Khz, 4}, {kDpRbrKhz, 4},
+    {kDpHbr2Khz, 2}, {kDpHbr3Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
     {kDpHbr3Khz, 1}, {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
 }};
 
@@ -293,8 +325,8 @@ struct StressSink {
         CHECK(pattern == Pattern::Tps1 || pattern == Pattern::Tps2);
         if (size == 1) {
           CHECK(!bytes[0] && ++attempt.stops == 1);
-          // A different cleanup fault must not overwrite the original status-read error.
-          if (faultAt == FaultAt::StatusRead) return Aux::IoError;
+          // The sink is gone. A different cleanup fault must not overwrite the original error.
+          if (faultAt == FaultAt::StatusRead || faultAt == FaultAt::PatternWrite) return Aux::IoError;
           return faultAt == FaultAt::PatternStop ? fault : Aux::Ack;
         }
         CHECK(size == 1 + attempt.link.lanes && bytes[0] == (pattern == Pattern::Tps1 ? 0x21 : 0x22));
@@ -345,6 +377,7 @@ struct StressSink {
     }
   }
 
+  bool compress(const Sm8750DpuDscConfig &) { return false; }
   bool startStream(DpLink link, const DpExternalTiming &mode)
   {
     CHECK(!streaming && ++starts == 1 && pattern == Pattern::Disabled);
@@ -415,13 +448,14 @@ void testNativeAuxErrors()
   }
 }
 
-void checkFallback(const StressSink &sink)
+void checkFallback(const StressSink &sink, const std::array<DpLink, 12> &order = kFallback)
 {
   CHECK(sink.attempts.size() == kFallback.size());
   CHECK(sink.probeReads == 1 && sink.pattern == Pattern::Disabled);
   for (size_t i = 0; i < kFallback.size(); ++i) {
     const auto &attempt = sink.attempts[i];
-    CHECK(attempt.link.rateKhz == kFallback[i].rateKhz && attempt.link.lanes == kFallback[i].lanes);
+    const DpLink &want = order[i];
+    CHECK(attempt.link.rateKhz == want.rateKhz && attempt.link.lanes == want.lanes);
     CHECK(attempt.stops == 1);
   }
 }
@@ -439,7 +473,7 @@ void testFallbackAndQmp()
       CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
       CHECK(port.link().rateKhz == kDpRbrKhz && port.link().lanes == 1 && port.modes().count == 1);
       CHECK(sink.edidReads == 32 && sink.edidOffset == edid.size());
-      checkFallback(sink);
+      checkFallback(sink, kQhd60Order);
       for (const auto &attempt : sink.attempts) {
         CHECK(attempt.crPolls == 1 && attempt.eqPolls == 6 && attempt.drive == sink.request);
         CHECK(attempt.driveChanges == unsigned(swing || preemphasis));
@@ -501,7 +535,7 @@ void testHpdStorm()
     CHECK(r.out.status() == Hotplug::Active);
     CHECK(r.out.link().rateKhz == kDpHbrKhz);
     CHECK(r.out.link().lanes == 2);
-    CHECK(r.m.plls == plls + 1 + (pin == 3 ? 7u : 3u));
+    CHECK(r.m.plls == plls + 1 + (pin == 3 ? 5u : 3u));   // 1080p fits HBR; the other display needs HBR2 at first
     CHECK(r.m.scanned.pixelKhz == 148500);
     CHECK(r.m.shown.modes[r.m.shown.current].timing == r.m.scanned);
     CHECK(r.link(kLinkActiveHorVer) == (1080u << 16 | 1920));

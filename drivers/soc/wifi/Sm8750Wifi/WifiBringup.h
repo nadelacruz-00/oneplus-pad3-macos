@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Sm8750Wifi levels 2 and 3 as one portable sequence: what is written, in which order, with which read-backs, waits and timeouts.
 // Every hardware access goes through the Hw callbacks (a window index and an offset inside it), so the host tests
-// (tests/wifi_host.cpp) run the whole ladder against register models and can make any step fail. Nothing here maps memory, sleeps
+// (tests/bringup_host.cpp) run the whole ladder against register models and can make any step fail. Nothing here maps memory, sleeps
 // by itself or touches an address outside the windows the owner mapped.
 //
-// Level 2 (power): the six PMU rails by RPMh (mode, voltage, enable, in piano's DT supply order), read back over the SPMI observer
-// before and after; PERST# driven low; CLKREQ# given to its PCIe function; WLAN_EN low 150 ms, then high, then the PMU's 50 ms.
+// Level 2 (power): the six PMU rails, which the shared rails helper (Sm8750WcnRails.h) turned on before, checked over the SPMI
+// observer; PERST# driven low; CLKREQ# given to its PCIe function; WLAN_EN low 150 ms, then high, then the PMU's 50 ms.
 // Level 3 (link): the two GDSCs out of collapse, the aux/rchng RCG sources, the branch votes (under the shared GCC vote lock), the
 // PHY's TCSR reference gate, the two block resets, the PARF set-up, the PHY sequence (WifiPhySeq.h), the BDF-to-SID entry of the
 // endpoint, the root port's bus numbers and target speed, PERST# released at least 100 ms after it went low, the LTSSM, the wait for
 // L0, the configuration window and the endpoint's `17cb:110e`, then the memory window, BAR0's size and its address.
 //
-// The rules every step keeps (docs/drivers/wifi.md section 8):
-//   - a vote only ever adds: a rail gets its mode and its enable, and a voltage only when that is not below what the PMIC reports;
-//     `vreg_l3g_1p2` and `vreg_l1f_0p88` (the UFS PHY's PLL and refgen) are read, never voted, never lowered;
+// The rules every step keeps:
+//   - `vreg_l3g_1p2` and `vreg_l1f_0p88` (the UFS PHY's PLL and refgen) are read, never voted, never lowered;
 //   - every register write goes through Hw::write with what it is and is read back where a read-back means anything;
 //   - every poll is bounded and its timeout is an error, never a retry loop; a failed step stops the ladder there and leaves the
 //     hardware as safe as it can: WLAN_EN low and PERST# asserted (`safeOff`);
-//   - nothing is written to a block whose power domain or interface clocks are off (level 1's gates, WifiSurvey.h).
+//   - nothing is written to a block whose power domain or interface clocks are off.
 #pragma once
 #include <stdint.h>
+#include "Sm8750TlmmConfig.h"
 #include "WifiHw.h"
 #include "WifiPhySeq.h"
 #include "WifiSurvey.h"
@@ -36,7 +36,7 @@ enum Step : int {
 };
 
 enum Error : int {
-  kErrNone = 0, kErrStopped = -1, kErrArgument = -2, kErrNoRpmh = -3, kErrRailRead = -4, kErrRailVote = -5, kErrRailDropped = -6,
+  kErrNone = 0, kErrArgument = -2, kErrRailRead = -4, kErrRailVote = -5, kErrRailDropped = -6,
   kErrPin = -7, kErrGdsc = -8, kErrRcg = -9, kErrBranch = -10, kErrClkRef = -11, kErrReset = -12, kErrParf = -13, kErrPhy = -14,
   kErrSid = -15, kErrLink = -16, kErrAtu = -17, kErrEndpoint = -18, kErrBar = -19,
 };
@@ -45,11 +45,9 @@ inline const char *errorName(int error)
 {
   switch (error) {
   case kErrNone: return "none";
-  case kErrStopped: return "stopped here on request";
   case kErrArgument: return "bad arguments";
-  case kErrNoRpmh: return "no RPMh path";
   case kErrRailRead: return "a rail's PMIC state could not be read";
-  case kErrRailVote: return "a rail vote was refused";
+  case kErrRailVote: return "a rail is not on";
   case kErrRailDropped: return "a rail came back lower or disabled";
   case kErrPin: return "a pin did not read back";
   case kErrGdsc: return "a power domain did not come up";
@@ -68,21 +66,6 @@ inline const char *errorName(int error)
   }
 }
 
-struct Options {
-  unsigned level = 0;                  // sm8750-wifi
-  unsigned gen = kDefaultGen;          // sm8750-wifi-gen: the target link speed (1..3; Gen3 needs cx/mx at NOM, which we do not vote)
-  unsigned physeq = 1;                 // sm8750-wifi-physeq=0: only the three frame writes of the PHY sequence
-  unsigned rcg = 1;                    // sm8750-wifi-rcg=0: leave the aux/rchng RCG sources as the boot stages left them
-  unsigned blind = 0;                  // sm8750-wifi-blind=1: vote a rail whose PMIC state could not be read (off: refuse)
-  unsigned release = 0;                // sm8750-wifi-release=1: on a failure, withdraw the enable of the rails this driver enabled
-  unsigned wlanEnLowMs = kWlanEnLowMs;
-  unsigned pmuMs = kPmuPowerUpMs;
-  unsigned linkMs = kLinkTrainMs;
-  int stopAfter = 0;                   // sm8750-wifi-stop=N: return after step N (debugging)
-};
-
-struct VrmCmd { uint32_t reg, value; };
-
 struct Hw {
   void *ctx = nullptr;
   uint32_t (*read)(void *ctx, unsigned win, uint32_t off) = nullptr;
@@ -93,8 +76,6 @@ struct Hw {
   uint64_t (*now_ms)(void *ctx) = nullptr;
   // Sm8750Gpu's sm8750_gcc_vote_owner around a read-modify-write of 0x52000 / 0x52008 / the collapse word. 0: taken (released).
   int (*vote_lock)(void *ctx, int take) = nullptr;
-  // Up to three commands of one VRM resource in one transaction of an ACTIVE TCS of apps DRV-2, under the DRV-2 lock. 0, or negative.
-  int (*vrm)(void *ctx, const char *resource, const VrmCmd *cmds, unsigned count, uint32_t *address) = nullptr;
   // One regulator read over the SPMI observer channel (never a PMIC write). 0, or negative.
   int (*pmic)(void *ctx, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts) = nullptr;
   void (*step)(void *ctx, int step, const char *what) = nullptr;   // one line as each step starts
@@ -104,21 +85,17 @@ struct Hw {
 };
 
 struct RailVote {
-  uint16_t ppid = 0;                   // filled by the owner from level 1's survey (0: the regulator was not found)
+  uint16_t ppid = 0;                   // filled by the owner (WifiSurvey.h findRegulators; 0: not found)
   uint32_t address = 0;                // the RPMh VRM address from cmd-db (the owner fills it; 0: not found)
-  int rc = 0;
   bool read = false, readAfter = false;
   uint8_t status = 0, enable = 0, mode = 0, statusAfter = 0, enableAfter = 0, modeAfter = 0;
   uint16_t millivolts = 0, millivoltsAfter = 0;
-  uint16_t voted = 0;                  // the set point sent (0: none sent)
-  bool sentEnable = false, keptVoltage = false, enabledByUs = false;
 };
 
 struct PowerState {
   RailVote rails[kRailCount];
   uint32_t wlanEnCfg = 0, wlanEnIo = 0, perstCfg = 0, perstIo = 0, clkreqCfg = 0, clkreqIo = 0, swCtrlIo = 0;
   uint64_t perstAssertedMs = 0;
-  unsigned voted = 0, kept = 0;
   int step = 0, error = 0;
 };
 
@@ -149,13 +126,7 @@ struct LinkState {
 };
 
 // ------------------------------------------------------------------------------------------------------------ small helpers
-// The TLMM control word of a pin state: pull (-1 down, 0 none, 1 up), function, drive in mA (2..16), output enable.
-inline uint32_t pinConfig(int pull, unsigned function, unsigned driveMa, bool output)
-{
-  const uint32_t pullBits = pull < 0 ? 1u : pull > 0 ? 3u : 0u;
-  const uint32_t drive = driveMa >= 2 && driveMa <= 16 ? driveMa / 2 - 1 : 0u;
-  return pullBits | (function & 0xfu) << 2 | (drive & 7u) << 6 | (output ? 1u << 9 : 0u);
-}
+using sm8750tlmm::pinConfig;
 
 // The BDF-to-SID hash of a requester ID: CRC-8, polynomial 0x07, MSB first, the high byte then the low one (PCI; PAGANI).
 inline uint8_t bdfHash(uint16_t bdf)
@@ -249,23 +220,14 @@ inline bool hwUsable(const Hw &hw)
 
 // PERST# asserted, then WLAN_EN low: where a failure of any step above level 1 leaves the hardware, and the endpoint's part of a
 // suspend. The order is Linux's qcom_pcie_host_deinit: PERST# held 1 ms (PERST_DELAY_US), then the endpoint's power goes (its
-// pwrctrl power-off). Rails keep their votes (a disable could cut a rail Bluetooth or another consumer needs);
-// sm8750-wifi-release=1 withdraws the enable of the rails this driver enabled itself, and nothing else.
-inline void safeOff(const Hw &hw, PowerState &p, const Options &opt)
+// pwrctrl power-off). Rails keep their votes (a disable could cut a rail Bluetooth or another consumer needs).
+inline void safeOff(const Hw &hw)
 {
   using namespace detail;
   if (!detail::hwUsable(hw)) return;
   setPin(hw, kPins[kPinPerst].gpio, pinConfig(-1, 0, 2, true), 0, "PERST# asserted (safe state)");
   hw.msleep(hw.ctx, kPerstDelayMs);
   setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low (safe state)");
-  if (!opt.release || !hw.vrm) return;
-  for (unsigned i = 0; i < kVotedRails; ++i) {
-    RailVote &r = p.rails[i];
-    if (!r.enabledByUs || !r.address) continue;
-    const VrmCmd off = {kVrmEnable, 0};
-    r.rc = hw.vrm(hw.ctx, kRails[i].cmdDb, &off, 1, &r.address);
-    r.enabledByUs = false;
-  }
 }
 
 // POLL_CFG_GDSCR bits at GDSCR + 0x4 per Linux drivers/clk/qcom/gdsc.c and gcc-sm8750.c.
@@ -426,11 +388,11 @@ struct PcieSuspend {
 // the PHY and the controller down with the NoC path withdrawn between the clocks and the power domain (pciePowerDown). The
 // endpoint itself is quiesced by its driver before this (ath12k_pci_power_down: MSI off, the chip's reset).
 template <class EndpointOff>
-inline PcieSuspend pcieSuspend(const Hw &hw, PowerState &p, const Options &opt, EndpointOff endpointOff)
+inline PcieSuspend pcieSuspend(const Hw &hw, EndpointOff endpointOff)
 {
   PcieSuspend s;
   s.l2 = pcieEnterL2(hw);
-  safeOff(hw, p, opt);
+  safeOff(hw);
   endpointOff();
   s.down = pciePowerDown(hw);
   return s;
@@ -450,12 +412,11 @@ inline bool wifiOffPins(const Hw &hw)
 }
 
 // ---- level 2 ----------------------------------------------------------------------------------------------------------------
-// The owner fills p.rails[i].ppid and .address (from level 1's PMIC survey and cmd-db lookup) before calling this.
-inline int powerUp(PowerState &p, const Hw &hw, const Options &opt)
+// The owner fills p.rails[i].ppid and .address (WifiSurvey.h) before calling this.
+inline int powerUp(PowerState &p, const Hw &hw)
 {
   using namespace detail;
   if (!hwUsable(hw)) return p.error = kErrArgument, p.step = -kStepRailsRead, kErrArgument;
-  if (!hw.vrm) return p.error = kErrNoRpmh, p.step = -kStepRailVote, kErrNoRpmh;
 
   auto readRail = [&](unsigned i, bool after) {
     RailVote &r = p.rails[i];
@@ -479,31 +440,24 @@ inline int powerUp(PowerState &p, const Hw &hw, const Options &opt)
   auto failed = [&](int step, int error) {
     p.step = -step;
     p.error = error;
-    safeOff(hw, p, opt);
+    safeOff(hw);
     return error;
   };
 
-  // Every rail (and the two PHY LDOs, read only) as the PMIC has them now. A rail whose state cannot be read is not voted unless
-  // sm8750-wifi-blind=1: a voltage command sent blind could be below what another consumer holds.
+  // Every rail (and the two PHY LDOs) as the PMIC has them now.
   announce(hw, kStepRailsRead, "the rails as the PMIC has them (SPMI observer reads)");
   for (unsigned i = 0; i < kRailCount; ++i) readRail(i, false);
   for (unsigned i = 0; i < kVotedRails; ++i) {
-    if (!p.rails[i].address) return failed(kStepRailsRead, kErrRailVote);          // no cmd-db resource: nothing to vote
-    if (!p.rails[i].read && !opt.blind) return failed(kStepRailsRead, kErrRailRead);
+    if (!p.rails[i].address) return failed(kStepRailsRead, kErrRailVote);   // no cmd-db resource: nothing turned it on
+    if (!p.rails[i].read) return failed(kStepRailsRead, kErrRailRead);
   }
   p.step = kStepRailsRead;
-  if (opt.stopAfter == kStepRailsRead) return p.error = kErrStopped, kErrStopped;
 
   // The shared PMU owner completed the rail transaction before powerUp.
   // Check it here without replaying votes from the same DRV.
-  for (unsigned i = 0; i < kVotedRails; ++i) {
-    if (!p.rails[i].read || !(p.rails[i].enable & 0x80u))
-      return failed(kStepRailVote, kErrRailVote);
-    p.rails[i].keptVoltage = true;
-    ++p.kept;
-  }
+  for (unsigned i = 0; i < kVotedRails; ++i)
+    if (!(p.rails[i].enable & 0x80u)) return failed(kStepRailVote, kErrRailVote);
   p.step = kStepRailVote;
-  if (opt.stopAfter == kStepRailVote) return p.error = kErrStopped, kErrStopped;
 
   // Read every rail back, the two PHY LDOs with them: no rail may have come back lower or disabled, and `vreg_l3g_1p2` (the UFS
   // PHY's PLL) and `vreg_l1f_0p88` must be exactly as they were.
@@ -515,7 +469,6 @@ inline int powerUp(PowerState &p, const Hw &hw, const Options &opt)
       return failed(kStepRailsCheck, kErrRailDropped);
   }
   p.step = kStepRailsCheck;
-  if (opt.stopAfter == kStepRailsCheck) return p.error = kErrStopped, kErrStopped;
 
   // PERST# low before anything can train, CLKREQ# to the controller's function (an input with its pull-up).
   announce(hw, kStepPerst, "PERST# low, CLKREQ# to its PCIe function");
@@ -526,42 +479,34 @@ inline int powerUp(PowerState &p, const Hw &hw, const Options &opt)
   p.perstIo = rd(hw, kWinTlmm, kPins[kPinPerst].gpio * kTlmmStride + 4);
   p.clkreqCfg = rd(hw, kWinTlmm, kPins[kPinClkReq].gpio * kTlmmStride);
   p.clkreqIo = rd(hw, kWinTlmm, kPins[kPinClkReq].gpio * kTlmmStride + 4);
-  if (decodePin(p.perstCfg, p.perstIo).out) return failed(kStepPerst, kErrPin);
+  if (p.perstIo & kPinOutHigh) return failed(kStepPerst, kErrPin);
   p.step = kStepPerst;
-  if (opt.stopAfter == kStepPerst) return p.error = kErrStopped, kErrStopped;
 
   // WLAN_EN: low long enough for an earlier start to have stopped, then high, then the PMU's power-up time. SW_CTRL is the chip's
   // answer; it is reported, not required (no boot has shown yet what it reads on piano).
   announce(hw, kStepWlanEn, "WLAN_EN low, then high; the PMU's power-up time; SW_CTRL read");
   setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low");
-  hw.msleep(hw.ctx, opt.wlanEnLowMs);
+  hw.msleep(hw.ctx, kWlanEnLowMs);
   setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 1, "WLAN_EN high");
-  hw.msleep(hw.ctx, opt.pmuMs);
+  hw.msleep(hw.ctx, kPmuPowerUpMs);
   p.wlanEnCfg = rd(hw, kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride);
   p.wlanEnIo = rd(hw, kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4);
   p.swCtrlIo = rd(hw, kWinTlmm, kPins[kPinSwCtrl].gpio * kTlmmStride + 4);
-  if (!decodePin(p.wlanEnCfg, p.wlanEnIo).out) return failed(kStepWlanEn, kErrPin);
+  if (!(p.wlanEnIo & kPinOutHigh)) return failed(kStepWlanEn, kErrPin);
   p.step = kStepWlanEn;
-  if (opt.stopAfter == kStepWlanEn) return p.error = kErrStopped, kErrStopped;
   return kErrNone;
 }
 
 // ---- level 3 ----------------------------------------------------------------------------------------------------------------
-inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
+inline int linkUp(LinkState &l, const PowerState &p, const Hw &hw)
 {
   using namespace detail;
   if (!hwUsable(hw)) return l.error = kErrArgument, l.step = -kStepGdsc, kErrArgument;
   auto failed = [&](int step, int error) {
     l.step = -step;
     l.error = error;
-    safeOff(hw, p, opt);
+    safeOff(hw);
     return error;
-  };
-  auto stop = [&](int step) {
-    l.step = step;
-    if (opt.stopAfter != step) return false;
-    l.error = kErrStopped;
-    return true;
   };
 
   // The two power domains: a set bit in the collapse word keeps one collapsed (PCIe0 bit 0, its PHY bit 2). The word is shared, so
@@ -584,20 +529,18 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   l.phyGdsc = rd(hw, kWinGcc, kGccPcie0PhyGdsc);
   l.phyGdscCfg = rd(hw, kWinGcc, kGccPcie0PhyGdsc + 4);
   if (!up || !gdscOn(l.gdsc) || !gdscOn(l.phyGdsc)) return failed(kStepGdsc, kErrGdsc);
-  if (stop(kStepGdsc)) return kErrStopped;
+  l.step = kStepGdsc;
 
   // Sources first (an RCG takes a new CFG when CMD bit 0 is set), the pipe mux parked on the TCXO until the PHY drives its pipe
   // clock, then the branch votes (bits only ever set, under the lock word), then the PHY's reference clock gate in TCSR.
   announce(hw, kStepClocks, "the aux/rchng sources, the pipe mux on TCXO, the branch votes, the TCSR reference gate");
-  if (opt.rcg) {
-    wr(hw, kWinGcc, kGccPcie0AuxRcg + 4, kAuxCfgTcxo, "GCC pcie0 aux RCG: TCXO");
-    setBits(hw, kWinGcc, kGccPcie0AuxRcg, kRcgUpdate, "GCC pcie0 aux RCG update");
-    wr(hw, kWinGcc, kGccPcie0RchngRcg + 4, kRchngCfg100MHz, "GCC pcie0 rchng RCG: 100 MHz");
-    setBits(hw, kWinGcc, kGccPcie0RchngRcg, kRcgUpdate, "GCC pcie0 rchng RCG update");
-    // The roots are off here (nothing votes them yet), so an update may stay pending; it is judged again after the votes.
-    (void)waitClear(hw, kWinGcc, kGccPcie0AuxRcg, kRcgUpdate, 100, 10, nullptr);
-    (void)waitClear(hw, kWinGcc, kGccPcie0RchngRcg, kRcgUpdate, 100, 10, nullptr);
-  }
+  wr(hw, kWinGcc, kGccPcie0AuxRcg + 4, kAuxCfgTcxo, "GCC pcie0 aux RCG: TCXO");
+  setBits(hw, kWinGcc, kGccPcie0AuxRcg, kRcgUpdate, "GCC pcie0 aux RCG update");
+  wr(hw, kWinGcc, kGccPcie0RchngRcg + 4, kRchngCfg100MHz, "GCC pcie0 rchng RCG: 100 MHz");
+  setBits(hw, kWinGcc, kGccPcie0RchngRcg, kRcgUpdate, "GCC pcie0 rchng RCG update");
+  // The roots are off here (nothing votes them yet), so an update may stay pending; it is judged again after the votes.
+  (void)waitClear(hw, kWinGcc, kGccPcie0AuxRcg, kRcgUpdate, 100, 10, nullptr);
+  (void)waitClear(hw, kWinGcc, kGccPcie0RchngRcg, kRcgUpdate, 100, 10, nullptr);
   wr(hw, kWinGcc, kGccPcie0PipeMux, (rd(hw, kWinGcc, kGccPcie0PipeMux) & ~3u) | kPipeMuxTcxo, "GCC pcie0 pipe mux: TCXO");
   l.voteLock = hw.vote_lock ? hw.vote_lock(hw.ctx, 1) : 0;
   if (l.voteLock) return failed(kStepClocks, kErrBranch);
@@ -629,11 +572,11 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   for (unsigned i = 0; i < kBranchCount; ++i)
     if (!kBranches[i].hwcg && i != kPipe) mustRun |= 1u << i;
   if (l.branchOff & mustRun) return failed(kStepClocks, kErrBranch);
-  if (stop(kStepClocks)) return kErrStopped;
+  l.step = kStepClocks;
 
   // The controller's and the PHY's block resets, pulsed.
   announce(hw, kStepResets, "the PCIe0 and PCIe0 PHY block resets, pulsed");
-  const uint32_t bcrs[2] = {kResets[kResetPcie0].bcr, kResets[kResetPcie0Phy].bcr};
+  const uint32_t bcrs[2] = {kGccPcie0Bcr, kGccPcie0PhyBcr};
   for (unsigned i = 0; i < 2; ++i) {
     setBits(hw, kWinGcc, bcrs[i], kBcrAssert, "GCC block reset asserted");
     hw.udelay(hw.ctx, 1000);
@@ -642,7 +585,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
     l.bcr[i] = rd(hw, kWinGcc, bcrs[i]);
     if (resetAsserted(l.bcr[i])) return failed(kStepResets, kErrReset);
   }
-  if (stop(kStepResets)) return kErrStopped;
+  l.step = kStepResets;
 
   // The wrapper: a root complex, the PHY out of its test power-down, where the DBI and the iATU are, the slave address space, then
   // the power-management bits (PCI = mainline's cfg_1_9_0 sequence; PAGANI has the same offsets and order).
@@ -668,17 +611,12 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   if ((l.parfDeviceType & 0xf) != kParfDeviceTypeRc || (l.parfPhyCtrl & kParfPhyTestPwrDown) ||
       l.parfDbiBase != uint32_t(kDbi) || l.parfAtuBase != uint32_t(kAtu))
     return failed(kStepParf, kErrParf);
-  if (stop(kStepParf)) return kErrStopped;
+  l.step = kStepParf;
 
   // The PHY: the sequence up to the reset release, the pipe clock taken from the PHY, then the last two writes, then PHYSTATUS low.
   announce(hw, kStepPhy, "the QMP v7 PHY sequence, the pipe clock from the PHY, PHYSTATUS");
-  if (opt.physeq) {
-    for (unsigned i = 0; i + kPhyFrameTail < kPhySequenceCount; ++i) {
-      wr(hw, kWinPhy, kPhySequence[i].offset, kPhySequence[i].value, "PHY sequence");
-      ++l.phyWrites;
-    }
-  } else {
-    wr(hw, kWinPhy, kPcs + kPcsPowerDown, 3, "PHY power-down control (frame only)");
+  for (unsigned i = 0; i + kPhyFrameTail < kPhySequenceCount; ++i) {
+    wr(hw, kWinPhy, kPhySequence[i].offset, kPhySequence[i].value, "PHY sequence");
     ++l.phyWrites;
   }
   wr(hw, kWinGcc, kGccPcie0PipeMux, (rd(hw, kWinGcc, kGccPcie0PipeMux) & ~3u) | kPipeMuxPhy, "GCC pcie0 pipe mux: the PHY");
@@ -692,7 +630,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   l.pipeMux = rd(hw, kWinGcc, kGccPcie0PipeMux);
   l.pipeCbcr = rd(hw, kWinGcc, kBranches[kPipe].cbcr);
   if (!ready) return failed(kStepPhy, kErrPhy);
-  if (stop(kStepPhy)) return kErrStopped;
+  l.step = kStepPhy;
 
   // Which SMMU stream the endpoint's requests carry: the requester-ID hash table, used once the bypass bit is clear. The root port
   // (requester 0) hashes to entry 0 with offset 0, which the zeroed table already says.
@@ -705,7 +643,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   l.sidEntry = rd(hw, kWinParf, kParfBdfToSidTable + 4u * l.sidHash);
   l.sidCfg = rd(hw, kWinParf, kParfBdfToSidCfg);
   if (l.sidEntry != entry || (l.sidCfg & kParfBdfToSidBypass)) return failed(kStepSid, kErrSid);
-  if (stop(kStepSid)) return kErrStopped;
+  l.step = kStepSid;
 
   // The root port: bus numbers 0/1/1, memory decoding and bus mastering, the window it forwards, and the target link speed.
   announce(hw, kStepRootPort, "the root port: bus numbers, memory window, target link speed");
@@ -736,16 +674,15 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
     if ((w & 0xffu) == 0x10) { l.expCap = cap; break; }
     cap = (w >> 8) & 0xfcu;
   }
-  const unsigned gen = opt.gen >= 1 && opt.gen <= kMaxGen ? opt.gen : kDefaultGen;
   if (l.expCap) {
-    wr(hw, kWinDbi, l.expCap + kExpLinkCtl2, (rd(hw, kWinDbi, l.expCap + kExpLinkCtl2) & ~0xfu) | gen,
+    wr(hw, kWinDbi, l.expCap + kExpLinkCtl2, (rd(hw, kWinDbi, l.expCap + kExpLinkCtl2) & ~0xfu) | kLinkGen,
        "DBI link control 2: target link speed");
     l.linkCtl2 = rd(hw, kWinDbi, l.expCap + kExpLinkCtl2);
   }
   l.busNumbers = rd(hw, kWinDbi, kDbiBusNumbers);
   l.rootCommand = rd(hw, kWinDbi, kDbiCommand);
   if (l.busNumbers != 0x00010100u) return failed(kStepRootPort, kErrParf);
-  if (stop(kStepRootPort)) return kErrStopped;
+  l.step = kStepRootPort;
 
   // PERST# released at least 100 ms after it went low, then the LTSSM. Nothing sleeps between the release and the poll.
   announce(hw, kStepLtssm, "PERST# released (>= 100 ms low), then the LTSSM enabled");
@@ -757,12 +694,12 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   setBits(hw, kWinParf, kParfLtssm, kParfLtssmEnable, "PARF LTSSM enable");
   l.parfLtssm = rd(hw, kWinParf, kParfLtssm);
   if (!(l.parfLtssm & kParfLtssmEnable)) return failed(kStepLtssm, kErrParf);
-  if (stop(kStepLtssm)) return kErrStopped;
+  l.step = kStepLtssm;
 
   announce(hw, kStepLink, "link training to L0");
   const uint64_t start = hw.now_ms(hw.ctx);
   bool trained = false;
-  for (unsigned ms = 0; ms < opt.linkMs; ++ms) {
+  for (unsigned ms = 0; ms < kLinkTrainMs; ++ms) {
     l.debug0 = rd(hw, kWinDbi, kPortDebug0);
     l.debug1 = rd(hw, kWinDbi, kPortDebug1);
     if ((l.debug1 & kPortDebug1LinkUp) && (l.debug0 & kLtssmMask) == kLtssmL0) { trained = true; break; }
@@ -771,7 +708,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   l.linkMs = uint32_t(hw.now_ms(hw.ctx) - start);
   if (l.expCap) l.linkStatus = rd(hw, kWinDbi, l.expCap + kExpLinkCtlSta);
   if (!trained) return failed(kStepLink, kErrLink);
-  if (stop(kStepLink)) return kErrStopped;
+  l.step = kStepLink;
 
   // The first request that leaves the SoC: outbound iATU region 0 turns the 1 MiB configuration window into type 0 accesses to
   // bus 1, device 0.
@@ -803,7 +740,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
     if ((w & 0xffu) == 0x05) l.endpointMsiCap = ecap;
     ecap = (w >> 8) & 0xfcu;
   }
-  if (stop(kStepEndpoint)) return kErrStopped;
+  l.step = kStepEndpoint;
 
   // The memory window (iATU region 1, CPU = PCI addresses), then BAR0: sized by the all-ones probe, placed at the first address of
   // the window aligned to its own size, memory decoding and bus mastering on.

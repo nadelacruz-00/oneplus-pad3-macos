@@ -5,6 +5,4 @@
 #pragma once
 #include "AwRegisters.h"
 
-static inline bool aw88261_sysst_ready(unsigned value) {
-    return (value & AW88261_BIT_PLL_CHECK) == AW88261_BIT_PLL_CHECK;
-}
+constexpr unsigned aw88261_ready = AW88261_BIT_PLL_CHECK;

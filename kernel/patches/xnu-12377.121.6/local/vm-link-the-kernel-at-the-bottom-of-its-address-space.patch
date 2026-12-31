@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 02:17:44 +0800
+Subject: [PATCH] vm: link the kernel at the bottom of its address space
+
+With 4 KiB pages a kernel address has 39 bits, and the kernel map hands out
+the 48 GiB from LOW_GLOBAL_BASE_ADDRESS up. The kernel was linked there
+too, so its collection, the physical aperture with its random slide and the
+boot's own mappings came out of the heap: about 15 GiB with 16 GB of memory.
+The compressor gets half of what the zones and the other claims leave, which
+was 136,424 segments of 68 KiB. A segment that has gone to the swap file
+keeps its place in that range, so programs were killed for want of segments
+while the disk was empty.
+
+The 64 GiB below, from VM_MIN_KERNEL_ADDRESS, were reserved and never used.
+Link the kernel there, at the same offset. Everything whose size depends on
+the memory now lies below the heap: the heap keeps its 48 GiB, and the
+compressor gets about 255,000 segments, on every size of memory. The heap
+and the compressor's packed pointers start where they did.
+
+The kernel map then reserves one range below the heap instead of three. The
+aperture of the memory outside the span ends at the low globals, and the
+boot stops if its mappings would reach that far. The low globals no longer
+share an L1 entry with the kernel, so their table comes after the L2 tables
+of the dynamic range.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 488bc4b..b376dfe 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -437,8 +437,9 @@ CFLAGS_X86_64H = $(CFLAGS_X86_64)
+ 
+ # By default, all ARM64 targets use the small memory config
+ ARM64_LARGE_MEMORY = 0
+-ARM64_PLKSEG_ADDR  = 0xfffffff004004000
+-ARM64_LINK_ADDR    = 0xfffffff007004000
++# (the bottom of the kernel's address space: osfmk/arm64/arm_vm_layout.h)
++ARM64_PLKSEG_ADDR  = 0xffffffe004004000
++ARM64_LINK_ADDR    = 0xffffffe007004000
+ 
+ # Use ARM_LARGE_MEMORY config for all MacOSX targets.
+ ifneq ($(filter $(PLATFORM),MacOSX),)
+@@ -1028,11 +1029,10 @@ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ # 23355738 - put __PRELINK_TEXT first. We reserve enough room
+ # for 0x0000000003000000 = 48MB of kexts
+ #
+-# 0xfffffff000000000 (32MB range for low globals)
+-# 0xfffffff002000000 (32MB range to allow for large page physical slide)
+-# 0xfffffff004000000 (16KB range to reserve the first available page)
+-# 0xfffffff004004000 (48MB range for kexts)
+-# 0xfffffff007004000 (Start of xnu proper).
++# 0xffffffe000000000 (64MB range to allow for large page physical slide)
++# 0xffffffe004000000 (16KB range to reserve the first available page)
++# 0xffffffe004004000 (48MB range for kexts)
++# 0xffffffe007004000 (Start of xnu proper).
+ LDFLAGS_KERNEL_GENARM64 = \
+ 	-Wl,-pie \
+ 	-Wl,-static \
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index b249373..b028253 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2704,18 +2704,12 @@ pmap_virtual_region(
+ 		ret = TRUE;
+ 	}
+ #else /* !defined(ARM_LARGE_MEMORY) */
+-	unsigned long low_global_vr_mask = 0;
+-	vm_map_size_t low_global_vr_size = 0;
++	static_assert(VM_KERNEL_LINK_ADDRESS - VM_MIN_KERNEL_ADDRESS < ARM_TT_L1_SIZE);
+ 
+ 	if (region_select == 0) {
+-		/* Round to avoid overlapping with the V=P area; round to at least the L2 block size. */
+-		if (!TEST_PAGE_SIZE_4K) {
+-			*startp = gVirtBase & 0xFFFFFFFFFE000000;
+-			*size = ((virtual_space_start - (gVirtBase & 0xFFFFFFFFFE000000)) + ~0xFFFFFFFFFE000000) & 0xFFFFFFFFFE000000;
+-		} else {
+-			*startp = gVirtBase & 0xFFFFFFFFFF800000;
+-			*size = ((virtual_space_start - (gVirtBase & 0xFFFFFFFFFF800000)) + ~0xFFFFFFFFFF800000) & 0xFFFFFFFFFF800000;
+-		}
++		/* All that lies below the heap (arm64/arm_vm_layout.h); the low globals have an L2 block of their own. */
++		*startp = VM_MIN_KERNEL_ADDRESS;
++		*size = LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE - *startp;
+ 		ret = TRUE;
+ 	}
+ 	if (region_select == 1) {
+@@ -2723,29 +2717,6 @@ pmap_virtual_region(
+ 		*size = VREGION1_SIZE;
+ 		ret = TRUE;
+ 	}
+-	/* We need to reserve a range that is at least the size of an L2 block mapping for the low globals */
+-	if (!TEST_PAGE_SIZE_4K) {
+-		low_global_vr_mask = 0xFFFFFFFFFE000000;
+-		low_global_vr_size = 0x2000000;
+-	} else {
+-		low_global_vr_mask = 0xFFFFFFFFFF800000;
+-		low_global_vr_size = 0x800000;
+-	}
+-
+-	if (((gVirtBase & low_global_vr_mask) != LOW_GLOBAL_BASE_ADDRESS) && (region_select == 2)) {
+-		*startp = LOW_GLOBAL_BASE_ADDRESS;
+-		*size = low_global_vr_size;
+-		ret = TRUE;
+-	}
+-
+-	if (region_select == 3) {
+-		/* In this config, we allow the bootstrap mappings to occupy the same
+-		 * page table pages as the heap.
+-		 */
+-		*startp = VM_MIN_KERNEL_ADDRESS;
+-		*size = LOW_GLOBAL_BASE_ADDRESS - *startp;
+-		ret = TRUE;
+-	}
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+ 	return ret;
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 0f306d5..3286445 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -42,6 +42,7 @@ extern volatile unsigned long long port_crumb; /* port bring-up breadcrumb (link
+ 
+ #include <machine/atomic.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/arm_vm_layout.h>
+ #include <arm64/lowglobals.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
+@@ -395,11 +396,8 @@ SECURITY_READ_ONLY_LATE(static uint64_t)                  arm_vm_excluded_size;
+  * returns them: a vm_page from the zone, found by page number through the radix tree. Until then the kernel does
+  * not touch them. The span [arm_vm_outside_base, arm_vm_outside_end) covers the runs, aligned to the twig size;
+  * it has one entry in the physical aperture's table, mapped page by page as pages are adopted, and one entry per
+- * page at the end of the pmap's per-page tables. Its addresses [arm_vm_outside_va, arm_vm_outside_va_end) lie below
+- * the kernel's static region, in the part of the kernel's address space the kernel map reserves and never hands out
+- * (VM_MIN_KERNEL_AND_KEXT_ADDRESS up to the first dynamic address): behind the managed span's aperture they came out
+- * of the addresses the kernel map's ranges share, 2 GiB of about 3 GiB on a board with 6 GiB, and allocations failed
+- * with KERN_NO_SPACE. memory-outside=0 leaves the memory alone.
++ * page at the end of the pmap's per-page tables. Its addresses [arm_vm_outside_va, arm_vm_outside_va_end) lie right
++ * below the low globals (arm_vm_layout.h). memory-outside=0 leaves the memory alone.
+  */
+ #define ARM_VM_OUTSIDE_RANGES 128
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)                   arm_vm_outside_base;
+@@ -2169,7 +2167,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	tt_entry_t       *cpu_l2_tte;
+ 	pmap_paddr_t     boot_ttep;
+ 	tt_entry_t       *boot_tte;
+-	uint64_t         mem_segments;
+ 	vm_offset_t      ptpage_vaddr;
+ 	vm_map_address_t dynamic_memory_begin;
+ 
+@@ -2245,20 +2242,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+ 	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+ 	arm_vm_outside_init();
+-	if (arm_vm_outside_end != 0) {
+-		/*
+-		 * The aperture's addresses for the memory outside the span: below the static region, 4 GiB and the
+-		 * span's own length (to a whole L1 entry) under it, far above the low globals' alias at the bottom.
+-		 */
+-		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_L1_OFFMASK)) - ((vm_map_address_t)4 << 30);
+-		const vm_map_size_t length = arm_vm_outside_end - arm_vm_outside_base;
+-
+-		arm_vm_outside_va = under - ROUND_L1(length);
+-		arm_vm_outside_va_end = arm_vm_outside_va + length;
+-		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {
+-			panic("%s: no addresses below the static region for the memory outside the span", __func__);
+-		}
+-	}
++	arm_vm_outside_va = arm_vm_outside_start(LOW_GLOBAL_BASE_ADDRESS, arm_vm_outside_end - arm_vm_outside_base, ARM_TT_L1_SIZE);
++	arm_vm_outside_va_end = arm_vm_outside_va + (arm_vm_outside_end - arm_vm_outside_base);
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -2279,7 +2264,12 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+     iofilter_stacks_end = (void*)dynamic_memory_begin;
+ #endif
+ #endif
++	const uint64_t framebuffer = round_page(args->Video.v_height * args->Video.v_rowBytes);
++#if defined(ARM_LARGE_MEMORY)
+ 	if (dynamic_memory_begin > VM_MAX_KERNEL_ADDRESS) {
++#else
++	if (arm_vm_boot_end(ROUND_TWIG(dynamic_memory_begin), mem_size, framebuffer) > arm_vm_outside_va) {
++#endif
+ 		panic("Unsupported memory configuration %lx", mem_size);
+ 	}
+ 
+@@ -2503,18 +2493,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	arm_vm_prot_init(args);
+ 	port_crumb = 36;
+ 
+-	/*
+-	 * Initialize the page tables for the low globals:
+-	 *   cover this address range:
+-	 *     LOW_GLOBAL_BASE_ADDRESS + 2MB
+-	 */
+-	va_l1 = va_l2 = LOW_GLOBAL_BASE_ADDRESS;
+-	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
+-	cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+-	ptpage_vaddr = alloc_ptpage(TRUE);
+-	*cpu_l2_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
+-	bzero((void *)ptpage_vaddr, ARM_PGBYTES);
+-
+ 	/*
+ 	 * Initialize l2 page table pages :
+ 	 *   cover this address range:
+@@ -2535,6 +2513,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	port_crumb = 37;
+ #endif
+ 
++	/*
++	 * Initialize the page tables for the low globals:
++	 *   cover this address range:
++	 *     LOW_GLOBAL_BASE_ADDRESS + 2MB
++	 */
++	va_l1 = va_l2 = LOW_GLOBAL_BASE_ADDRESS;
++	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
++	cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
++	ptpage_vaddr = alloc_ptpage(TRUE);
++	*cpu_l2_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
++	bzero((void *)ptpage_vaddr, ARM_PGBYTES);
++
+ #if KASAN
+ 	/* record the extent of the physmap */
+ 	physmap_vbase = physmap_base;
+@@ -2661,17 +2651,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	disable_preemption();
+ 
+ 	/*
+-	 * Initialize l3 page table pages :
+-	 *   cover this address range:
+-	 *    2MB + FrameBuffer size + 10MB for each 256MB segment
++	 * Initialize l3 page table pages for what the boot maps before there is a kernel map.
+ 	 */
+-
+-	mem_segments = (mem_size + 0x0FFFFFFF) >> 28;
+-
+ 	va_l1 = dynamic_memory_begin;
+-	va_l1_end = va_l1 + ((2 + (mem_segments * 10)) << 20);
+-	va_l1_end += round_page(args->Video.v_height * args->Video.v_rowBytes);
+-	va_l1_end = (va_l1_end + 0x00000000007FFFFFULL) & 0xFFFFFFFFFF800000ULL;
++	va_l1_end = arm_vm_boot_end(va_l1, mem_size, framebuffer);
+ 
+ 	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
+ 
+diff --git a/osfmk/arm64/arm_vm_layout.h b/osfmk/arm64/arm_vm_layout.h
+new file mode 100644
+index 0000000..2497beb
+--- /dev/null
++++ b/osfmk/arm64/arm_vm_layout.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * The kernel's address space without ARM_LARGE_MEMORY and without a locked-down text region, from the bottom up:
++ *
++ *   VM_MIN_KERNEL_ADDRESS      the kernel collection and what the loader left behind it (VM_KERNEL_LINK_ADDRESS)
++ *                              the physical aperture, slid by up to 1 GiB
++ *                              what the boot maps before there is a kernel map
++ *                              the aperture of the memory outside the managed span, up to the low globals
++ *   LOW_GLOBAL_BASE_ADDRESS    the low globals
++ *                              the heap: all the kernel map hands out
++ *   VREGION1_START             the CPU windows
++ *
++ * The heap begins where the compressor's packed pointers count from (C_SLOT_PACKED_PTR_BASE), so what grows with the
++ * memory lies below it and takes nothing from the zones, the compressor and kmem. Plain inline C: host tests compile
++ * the same arithmetic.
++ */
++#ifndef _ARM64_ARM_VM_LAYOUT_H_
++#define _ARM64_ARM_VM_LAYOUT_H_
++
++#include <stdint.h>
++
++/*
++ * The end of the addresses the boot maps before there is a kernel map, which get their L3 tables up front: 2 MiB, the
++ * frame buffer and 10 MiB for each 256 MiB of memory, to a multiple of 8 MiB.
++ */
++static inline uint64_t
++arm_vm_boot_end(uint64_t start, uint64_t memory, uint64_t framebuffer)
++{
++	const uint64_t segments = (memory + 0x0FFFFFFF) >> 28;
++
++	return (start + ((2 + segments * 10) << 20) + framebuffer + 0x7FFFFF) & ~0x7FFFFFULL;
++}
++
++/* Where the aperture of the memory outside the span starts: it takes whole L1 entries below the low globals. */
++static inline uint64_t
++arm_vm_outside_start(uint64_t low_globals, uint64_t length, uint64_t l1_size)
++{
++	return low_globals - ((length + l1_size - 1) & ~(l1_size - 1));
++}
++
++#endif /* _ARM64_ARM_VM_LAYOUT_H_ */
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index 5d37f9c..d0b7cc2 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -240,11 +240,11 @@ extern int PAGE_SHIFT_CONST;
+  * | 0xffff_fffc_0000_0000 |  -16GB |  112GB | KASAN_SHADOW_MIN       |
+  * |                       |        |        | VM_MAX_KERNEL_ADDRESS  |
+  * +-----------------------+--------+--------+------------------------+
+- * | 0xffff_fff0_0700_4000 |        |        | VM_KERNEL_LINK_ADDRESS |
+- * +-----------------------+--------+--------+------------------------+
+  * | 0xffff_fff0_0000_0000 |  -64GB |   64GB | LOW_GLOBALS            |
+  * |                       |        |        | PMAP_HEAP_RANGE_START  | <= H8
+  * +-----------------------+--------+--------+------------------------+
++ * | 0xffff_ffe0_0700_4000 |        |        | VM_KERNEL_LINK_ADDRESS |
++ * +-----------------------+--------+--------+------------------------+
+  * | 0xffff_ffe0_0000_0000 | -128GB |    0GB | VM_MIN_KERNEL_ADDRESS  | <= H8
+  * +-----------------------+--------+--------+------------------------+
+  * | 0xffff_ffdc_0000_0000 | -144GB |    0GB | VM_MIN_KERNEL_ADDRESS  | >= H9

@@ -156,6 +156,32 @@ static void test_handoff_menu_policy(void)
     d = boot_apply_handoff_policy(triple_ids, 6, 0, 0, &h);
     assert(d.menu_countdown_sec == -1 && d.notice != NULL && strstr(d.notice, "cleared") != NULL);
 
+    /* Started by the charger alone and without Android: the installer environment's charging screen, whatever
+     * failed before. A volume key, a request or a config without the installer starts as always. */
+    {
+        const char *const ids[] = {"macos", "linux", "installer", "reset"};
+        const struct boot_guard failed = { 0U, 0U, 2U, 0U };
+        memset(&h, 0, sizeof(h));
+        h.boot_mode = STAGE0_MODE_CHARGER;
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, &failed, 0);
+        assert(d.charging && d.default_index == 2 && d.menu_countdown_sec == 0 && d.notice == NULL);
+        d = boot_apply_handoff_policy(ids, 2, 0, 5, &h);
+        assert(!d.charging && d.default_index == 0 && d.menu_countdown_sec == 5);
+        h.keys = STAGE0_KEY_VOL_UP;
+        d = boot_apply_handoff_policy(ids, 4, 0, 5, &h);
+        assert(!d.charging && d.default_index == 0 && d.menu_countdown_sec == -1);
+        h.keys = 0;
+        h.target = STAGE0_ID_LINUX;
+        d = boot_apply_handoff_policy(ids, 4, 0, 5, &h);
+        assert(!d.charging && d.default_index == 1 && d.menu_countdown_sec == 0);
+        h.target = STAGE0_ID_NONE;
+        h.flags = STAGE0_HF_HAVE_ANDROID;
+        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, &h).charging);
+        h.flags = 0;
+        h.boot_mode = STAGE0_MODE_NORMAL;
+        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, &h).charging && !boot_apply_handoff_policy(ids, 4, 0, 5, NULL).charging);
+    }
+
     /* A request that stage 0 could not clear pauses at the menu with an explanation
      * and never switches default_index to the uncleared request target. */
     memset(&h, 0, sizeof(h));

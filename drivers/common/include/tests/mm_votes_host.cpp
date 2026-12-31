@@ -8,9 +8,9 @@
 //   - failures: a refused transaction leaves the words as they were (a retry sends again); a level no table entry reaches; a
 //     resource without an address; the lock held past the bound (busy, nothing changed); a lost lock; bad arguments;
 //   - real threads: both clients update in loops: never two transactions at once, the model always holds the votes the words say,
-//     the lock free at the end;
-//   - the cmd-db reader: a synthetic database with ARCs (a dummy one among them) and a BCM: addresses, level tables, the errors.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. mm_votes_host.cpp -o /tmp/mm_votes_host && /tmp/mm_votes_host
+//     the lock free at the end.
+//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../rpmh mm_votes_host.cpp -o /tmp/mm_votes_host && /tmp/mm_votes_host
+#include "CmdDb.h"
 #include "Sm8750MmVotes.h"
 #include <atomic>
 #include <cstdio>
@@ -54,11 +54,11 @@ static uint32_t opAddress(void *c, unsigned r)
 }
 static int opLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl)
 {
-  Sm8750MmArc a{};
+  Sm8750CmdDbArc a{};
   const uint16_t *t = r == SM8750_MM_MXC ? kMxcTable : kMmcxTable;
   a.count = 10;
   for (unsigned i = 0; i < 10; ++i) a.vlvl[i] = t[i];
-  return sm8750_mm_arc_level(&a, vlvl, hlvl);
+  return sm8750_cmd_db_level(&a, vlvl, hlvl);
 }
 static int opSend(void *c, const Sm8750MmCmd *cmds, unsigned n)
 {
@@ -217,7 +217,7 @@ static void testTwoUsers()
   CHECK(sm8750_mm_holders(&camera.v, SM8750_MM_MXC) == 0 && sm8750_mm_holders(&camera.v, SM8750_MM_MM1) == 0);
   CHECK(lock == 0 && words[SM8750_MM_TRANSACTIONS] == d.log.size());
 
-  // The highest floor wins: the video core with sm8750-video-mmcx-floor=0 never takes MMCX below the camera's floor.
+  // The highest floor wins: a client that declares none never takes MMCX below the camera's floor.
   {
     volatile uint32_t w2[SM8750_MM_WORDS] = {};
     volatile uint32_t l2 = 0;
@@ -355,53 +355,6 @@ static void testThreads()
   CHECK(words[SM8750_MM_UPDATES] == video.v.updates + camera.v.updates && words[SM8750_MM_TRANSACTIONS] == d.log.size());
 }
 
-// A synthetic cmd-db: slave 3 (ARC) with mxc.lvl, mmcx.lvl and a dummy ARC; slave 5 (BCM) with MM1.
-static std::vector<uint8_t> cmdDb()
-{
-  std::vector<uint8_t> db(4096, 0);
-  auto w16 = [&](size_t at, uint32_t v) {
-    db[at] = uint8_t(v);
-    db[at + 1] = uint8_t(v >> 8);
-  };
-  w16(4, 0x30db);
-  w16(6, 0x0c03);
-  // slave records at 8: id, table offset, data offset, count (offsets from byte 144)
-  w16(8, 3), w16(10, 0), w16(12, 512), w16(14, 3);
-  w16(24, 5), w16(26, 256), w16(28, 1024), w16(30, 1);
-  auto entry = [&](size_t at, const char *name, uint32_t addr, uint32_t auxLen, uint32_t auxOff) {
-    for (unsigned i = 0; i < 8 && name[i]; ++i) db[at + i] = uint8_t(name[i]);
-    w16(at + 16, addr & 0xffff);
-    w16(at + 18, addr >> 16);
-    w16(at + 20, auxLen);
-    w16(at + 22, auxOff);
-  };
-  entry(144 + 0, "mxc.lvl", kMxcAddr, 20, 0);
-  entry(144 + 24, "mmcx.lvl", kMmcxAddr, 32, 32);
-  entry(144 + 48, "dummy.lv", 0x30030, 2, 64);
-  entry(144 + 256, "MM1", kMm1Addr, 0, 0);
-  for (unsigned i = 0; i < 10; ++i) w16(144 + 512 + 2 * i, kMxcTable[i]);
-  for (unsigned i = 0; i < 10; ++i) w16(144 + 512 + 32 + 2 * i, kMmcxTable[i]);   // 16 slots, the last 6 zero padding
-  return db;
-}
-
-static void testCmdDb()
-{
-  const std::vector<uint8_t> db = cmdDb();
-  Sm8750MmArc mxc{}, mmcx{}, dummy{};
-  CHECK(sm8750_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "mxc.lvl", &mxc) == 0 && mxc.addr == kMxcAddr && mxc.count == 10);
-  CHECK(sm8750_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "mmcx.lvl", &mmcx) == 0 && mmcx.count == 10 && mmcx.vlvl[8] == 0x140);
-  CHECK(sm8750_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "dummy.lv", &dummy) == -3);
-  uint32_t a = 0, h = 0;
-  CHECK(sm8750_mm_cmd_db(db.data(), uint32_t(db.size()), "MM1", SM8750_MM_SLAVE_BCM, &a, nullptr, nullptr) == 0 && a == kMm1Addr);
-  CHECK(sm8750_mm_cmd_db(db.data(), uint32_t(db.size()), "MM1", SM8750_MM_SLAVE_ARC, &a, nullptr, nullptr) == -3);
-  CHECK(sm8750_mm_cmd_db(db.data(), uint32_t(db.size()), "MM0", SM8750_MM_SLAVE_BCM, &a, nullptr, nullptr) == -2);
-  CHECK(sm8750_mm_cmd_db_arc(db.data(), 100, "mxc.lvl", &mxc) == -1);
-  CHECK(sm8750_mm_arc_level(&mmcx, 0x140, &h) == 0 && h == 8);
-  CHECK(sm8750_mm_arc_level(&mmcx, 0x41, &h) == 0 && h == 4);
-  CHECK(sm8750_mm_arc_level(&mmcx, 0, &h) == 0 && h == 0);
-  CHECK(sm8750_mm_arc_level(&mmcx, 0x181, &h) == -3);
-}
-
 int main()
 {
   // Saturation must hold even when the unsaturated sum would overflow uint32_t.
@@ -412,7 +365,6 @@ int main()
   testTwoUsers();
   testFailures();
   testThreads();
-  testCmdDb();
   if (failures) {
     std::printf("mm_votes_host: %d check(s) FAILED\n", failures);
     return 1;

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Sm8750Wifi's network boundary (level 8, docs/drivers/wifi.md section 13.7): the two interfaces through which frames and keys
+/* Sm8750Wifi's network boundary (level 8): the two interfaces through which frames and keys
  * cross between Sm8750Wifi (the kext that owns the chip and its data path) and the rest of macOS. C, no other header than
  * <stdint.h>, so that user space includes the same file the kexts do.
  *
@@ -33,7 +33,7 @@ extern "C" {
  * given to `input`, on Sm8750Wifi's own thread, only while the link is up; `flush` submits the queued batch at the end of a
  * poll or before an EAPOL handoff. The frame lives only during `input` (copy it). `csum_valid` carries SM8750_WIFI_CSUM_*
  * bits verified by hardware.
- * Sent frames: sm8750_wifi_net_send / sm8750_wifi_net_send_mbuf copy the frame into Sm8750Wifi's queue and return at once; the
+ * Sent frames: sm8750_wifi_net_send_mbuf copies the frame into Sm8750Wifi's queue and returns at once; the
  * queue is drained by Sm8750Wifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
  * The link: `link(ctx, SM8750_WIFI_LINK_DATA, mac, rate_mbps)` when the port is authorized (open networks: right after
  * the association; WPA2/WPA3/Enterprise: when the 802.1X client sends SM8750_WIFI_8021X_AUTHORIZE),
@@ -67,21 +67,18 @@ struct sm8750_wifi_net_client {
   void (*link)(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);            /* SM8750_WIFI_LINK_*, MAC (6 B), rate */
 };
 
-/* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
- * this returns (the link callback first, with the state at that moment). */
-int sm8750_wifi_net_attach(const struct sm8750_wifi_net_client *client);
-/* Queue-aware clients receive these calls under the same detach barrier as input/link. */
-enum sm8750_wifi_queue_action { SM8750_WIFI_TX_RESUME, SM8750_WIFI_TX_DROP_COUNT, SM8750_WIFI_RX_EAP_LISTENER };
+enum sm8750_wifi_queue_action { SM8750_WIFI_TX_RESUME, SM8750_WIFI_RX_EAP_LISTENER };
 typedef uint32_t (*sm8750_wifi_queue_handler)(void *ctx, enum sm8750_wifi_queue_action action);
+/* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
+ * this returns (the link callback first, with the state at that moment), the handler under the same detach barrier. */
 int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client *client, sm8750_wifi_queue_handler handler);
 struct __mbuf;
-/* Copies the mbuf without consuming it. EAGAIN lets IOBasicOutputQueue retain and retry it. */
+/* Copies the mbuf without consuming it. 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped),
+ * EMSGSIZE (shorter than 14 bytes or longer than SM8750_WIFI_NET_FRAME_MAX), EAGAIN (can_retry: IOBasicOutputQueue keeps the
+ * frame and offers it again). Any thread, never blocks for long (a short lock). */
 int sm8750_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry, uint32_t csum_flags);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void sm8750_wifi_net_detach(void *ctx);
-/* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer
- * than SM8750_WIFI_NET_FRAME_MAX). Any thread, never blocks for long (a short lock). */
-int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length);
 
 /* ============================================================================== 2. the 802.1X port (kernel <-> user space)
  * The socket:  int s = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
@@ -195,14 +192,6 @@ enum {
   SM8750_WIFI_8021X_STATE_ASSOCIATED = 1,  /* associated, the port closed: the handshake's turn */
   SM8750_WIFI_8021X_STATE_AUTHORIZED = 2   /* the port is open */
 };
-
-/* The BSD link is usable for DHCP only after the 802.1X port is authorized.
- * Keep this predicate beside the wire contract so the Ethernet personality and
- * host tests share the same gate. */
-static inline int sm8750_wifi_net_link_is_up(uint32_t state)
-{
-  return state == SM8750_WIFI_8021X_STATE_AUTHORIZED;
-}
 
 static inline int sm8750_wifi_post_join_disconnect_grace(uint64_t now_ms, uint64_t authorized_ms)
 {

@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: stmtc233 <stmtc233@163.com>
+Date: Sun, 27 Dec 2026 16:00:00 +0800
+Subject: [PATCH] console: go on from the boot loader's progress bar
+
+DarwinLoader draws the progress bar while it reads the kernel, at the place
+and size of this console's own. The console started again from 0, and saved
+the loader's bar as the background to blend its own bar with.
+
+Start from /chosen/darwinboot-progress-start, as an x86 kernel starts from
+the booter's bootProgressMeterStart, and take the background to be the black
+the loader cleared the screen to. The timer then goes on to
+kProgressMeterEnd as before.
+
+Co-Authored-By: Gemini 3 Pro <noreply@google.com>
+
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 15b5964..61cd1e9 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -102,6 +102,7 @@
+ #include <machine/machine_cpu.h>
+ 
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ #include <sys/kdebug.h>
+ 
+ #include "iso_font.c"
+@@ -3082,8 +3083,18 @@ vcattach(void)
+ 		vc_progress_meter_end   = kProgressMeterEnd;
+ 	}
+ #else
++	DTEntry chosen;
++	void const *start = NULL;
++	unsigned int size = 0;
++
+ 	vc_progress_meter_start = 0;
+ 	vc_progress_meter_end   = kProgressMeterEnd;
++	/* How far the boot loader drew the bar, as bootProgressMeterStart says on x86. */
++	if (kSuccess == SecureDTLookupEntry(0, "/chosen", &chosen) &&
++	    kSuccess == SecureDTGetProperty(chosen, "darwinboot-progress-start", &start, &size) &&
++	    size == sizeof(uint32_t) && *(const uint32_t *)start < kProgressMeterEnd) {
++		vc_progress_meter_start = *(const uint32_t *)start;
++	}
+ #endif /* defined(__x86_64__ */
+ #endif /* defined(CONFIG_VC_PROGRESS_METER_SUPPORT) */
+ 	simple_lock_init(&vc_progress_lock, 0);
+@@ -3222,9 +3233,23 @@ internal_enable_progressmeter(int new_value)
+ 		if (new_value) {
+ 			if (kProgressMeterOff == vc_progressmeter_enable) {
+ 				vc_progressmeter_backbuffer = new_buffer;
+-				vc_draw_progress_meter(kDataAlpha | kSave | flags, 0, (kProgressBarWidth * vc_uiscale), 0);
+ 				new_buffer = NULL;
+ 				vc_progressmeter_drawn = 0;
++#if defined(__arm64__)
++				if (kProgressMeterKernel == new_value && vc_progress_meter_start > 0) {
++					/* The boot loader's bar is on the screen: what is behind it is the black it cleared to. */
++					bzero(vc_progressmeter_backbuffer, (kProgressBarWidth * vc_uiscale) *
++					    (kProgressBarHeight * vc_uiscale) * sizeof(int));
++					vc_progressmeter_enable = new_value;
++					internal_set_progressmeter((int)vc_progress_meter_start);
++					/* Keep the loader fill visible while drawing the remaining track. */
++					vc_draw_progress_meter(kDataAlpha | flags, vc_progressmeter_drawn,
++					    kProgressBarWidth * vc_uiscale, 0);
++				} else
++#endif
++				{
++					vc_draw_progress_meter(kDataAlpha | kSave | flags, 0, (kProgressBarWidth * vc_uiscale), 0);
++				}
+ 			}
+ 			vc_progressmeter_enable = new_value;
+ 		} else if (vc_progressmeter_backbuffer) {

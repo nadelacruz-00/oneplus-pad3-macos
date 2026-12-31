@@ -66,7 +66,10 @@ struct SwapChainTimeline {
     uint64_t reconciled = 0;   // outstanding swaps an idle pipeline finished without their own completion
     uint64_t vblankCount = 0;
     uint64_t lastVblankTimestampNs = 0;
+    uint32_t shownSwapID = 0;      // the swap whose frame the display reads
+    uint32_t forgottenSwapID = 0;  // the last one submitted when the client forgot its buffers' swaps
     bool hasSubmitted = false;
+    bool forgotten = false;        // none of the frames submitted since is on screen yet
 
     constexpr void reset()
     {
@@ -137,6 +140,26 @@ struct SwapChainTimeline {
         }
     }
 
+    constexpr void noteShown(uint32_t swapID)
+    {
+        shownSwapID = swapID;
+        if (forgotten && (!forgottenSwapID || seqAfter(swapID, forgottenSwapID)))
+            forgotten = false;
+    }
+
+    // WindowServer, before a mode change: it waits for every swap, then clears its buffers' swap IDs (QuartzCore 27.3
+    // CA::WindowServer::IOMFBDisplay::idle) and draws into any of them unasked, the one on screen too.
+    constexpr void noteWaitForAll(uint32_t swapID, uint32_t options)
+    {
+        if (swapID || options != kSwapWaitAllCompleted)
+            return;
+        forgotten = true;
+        forgottenSwapID = hasSubmitted ? submittedSwapID : 0;
+    }
+
+    // The submission returns only once the swap is on screen: until then the client's next frame could land in the one that is.
+    constexpr bool holds(uint32_t swapID, bool frame) const { return forgotten && swapID && frame; }
+
     // Nothing queued, in flight or being submitted: whatever is still outstanding finished unseen.
     constexpr void reconcileIdleQueue()
     {
@@ -189,12 +212,14 @@ private:
         const uint32_t mode = options & kSwapWaitModeMask;
 
         if (targetSwapID != 0) {
-            // A finished swapID succeeds at once across all SkyLight option modes and flag bits.
-            if (retired(targetSwapID)) {
+            // A finished swapID succeeds at once across all SkyLight option modes and flag bits, but the buffer on screen is not
+            // released before another one replaces it (swap_wait_gated: mode 0 of the swap completed last goes on waiting).
+            const bool onScreen = mode == kSwapWaitBufferReleased && targetSwapID == shownSwapID;
+            if (retired(targetSwapID) && !onScreen) {
                 out.verdict = WaitVerdict::CompleteNow;
                 return out;
             }
-            const bool inFlight = isOutstanding(targetSwapID) ||
+            const bool inFlight = onScreen || isOutstanding(targetSwapID) ||
                                   (queueActive && (!hasSubmitted || seqAtLeast(submittedSwapID, targetSwapID)));
             if (inFlight) {
                 if (nonBlocking) {

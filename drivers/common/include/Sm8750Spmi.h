@@ -2,9 +2,7 @@
 // The SPMI transaction lock and the arbiter's channel primitives every native kext uses: one transaction at a time on piano's SPMI
 // PMIC arbiter (v7, DT spmi@c400000, EE 0, the application processor) across Sm8750Power (gauges' charger reads, the complex watch,
 // the charger writes, the RTC), Sm8750Thermal (the ADC's conversions), Sm8750Wifi, Sm8750Bluetooth, Sm8750Camera, Sm8750Dwc3 (the eUSB2
-// repeater, the restart reason), Sm8750Torch, ErhaiButtons and Sm8750UsbHost. Include it as <Sm8750Spmi.h> (tooling/k27/build-native-
-// kext.py puts package/include on every kext's include path) or as "../include/Sm8750Spmi.h" from a kext's own header (the host
-// tests of the kexts compile with their own directory only).
+// repeater, the restart reason), Sm8750Torch, ErhaiButtons and Sm8750UsbHost.
 //
 // Why (2026-11-12/13, RAM boots of the same payload): with charging at level 2 and Sm8750Thermal's ADC on the bus, Sm8750Wifi's level 1
 // regulator survey failed at random where ESP v3.2 (no Sm8750Thermal, charging level 1) read every regulator: TYPE reads ending with

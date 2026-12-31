@@ -322,7 +322,7 @@ def evict(path, kernel_path, keep, descriptors):
     kept = build['dependency_closure'](info, roots, stand_ins) & set(kc.entries)
     held = kept | (stand_ins & set(kc.entries)) | {'com.apple.kernel'}
     kernel = build['Macho'](kernel_path.read_bytes())
-    span = [(kc.base + s['va'] - build['NEW_BASE'], kc.base + s['va'] - build['NEW_BASE'] + s['size'], s['name'])
+    span = [(kc.base + s['va'] - kernel.base, kc.base + s['va'] - kernel.base + s['size'], s['name'])
             for s in kernel.segments if s['size'] and s['name'] != '__LINKEDIT']
     segments = {name: [s for s in kc.macho(name)['segments'] if s['size'] and s['name'] != '__LINKEDIT']
                 for name in kc.entries}

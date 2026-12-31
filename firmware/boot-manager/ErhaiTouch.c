@@ -2,7 +2,8 @@
 // The boot menu's touch input: starts the NT36536 with the protocol the system driver uses and reports presses through
 // EFI_ABSOLUTE_POINTER_PROTOCOL in the display's landscape pixels.
 // Pins as in drivers/board/erhai/touch/Nt36536.cpp ErhaiTouchHID::start(). There is no timer: gBS->WaitForEvent runs the notify
-// function of WaitForInput on every pass, and that reads a report once GPIO162's falling edge is latched.
+// function of WaitForInput on every pass. That first starts the controller, a slice at a time so that the keys are heard meanwhile,
+// and then reads a report once GPIO162's falling edge is latched.
 #include "Internal.h"
 
 #include "Checkpoint.h"
@@ -11,7 +12,6 @@
 #include "TouchSpiTlmm.h"
 
 static inline void touch_delay_us(unsigned us) { gBS->Stall(us); }
-static inline void touch_sleep_ms(unsigned ms) { gBS->Stall((UINTN)ms * 1000U); }
 
 #include "Nt36536Protocol.h"
 
@@ -22,15 +22,25 @@ static inline void touch_sleep_ms(unsigned ms) { gBS->Stall((UINTN)ms * 1000U); 
 #define INTR_CFG_OWNED    0x9fU
 #define INTR_CFG_FALLING  0x1aU
 
+// No key is heard while a slice runs: ErhaiButtonsDxe.c looks at the buttons every 20 ms.
+#define START_SLICE_MS  20U
+
 STATIC struct {
     volatile uint32_t *Regs;
     UINT32             Control, Output, Intr;
 } mPins[PIN_COUNT];
 
 STATIC struct touch_spi           mSpi;
-STATIC BOOLEAN                    mTried, mReady, mClaimed;
+STATIC struct nt36536_start       mStart;
+STATIC diag_u64                   mStartBegan, mStepDue;
+STATIC BOOLEAN                    mReady, mFailed, mClaimed;
 STATIC BOOLEAN                    mWide, mDown, mChanged;
 STATIC EFI_ABSOLUTE_POINTER_STATE mState;
+
+STATIC diag_u64 AfterMs(UINTN Ms)
+{
+    return counter() + Ms * frequency() / 1000U;
+}
 
 STATIC VOID ClaimPins(VOID)
 {
@@ -111,9 +121,38 @@ STATIC VOID ReadReport(VOID)
     mState.ActiveButtons = Down ? EFI_ABSP_TouchActive : 0;
 }
 
+STATIC VOID ContinueStart(VOID)
+{
+    diag_u64 SliceEnd = AfterMs(START_SLICE_MS);
+
+    while (mStart.step != NT36536_STARTED) {
+        if (counter() < mStepDue || counter() >= SliceEnd) {
+            return;
+        }
+        mStepDue = AfterMs(nt36536_start_step(&mSpi, mTouchFirmware, &mStart));
+    }
+    mFailed = mStart.failed != NULL;
+    mReady  = !mFailed;
+    mWide   = nt36536_wide_contacts(mStart.reply.bytes) != 0;
+    CHAR8 Line[64];
+    AsciiSPrint(Line, sizeof(Line), "Menu touch %a%a (%u ms)\n", mReady ? "ready" : "failed: ", mReady ? "" : mStart.failed,
+                (UINT32)((counter() - mStartBegan) * 1000U / frequency()));
+    MenuCheckpoint(Line);
+    if (mFailed) {
+        ErhaiTouchRelease();
+    }
+}
+
 STATIC VOID EFIAPI TouchWaitNotify(EFI_EVENT Event, VOID *Context)
 {
     (VOID)Context;
+    if (!mClaimed) {
+        return;
+    }
+    if (!mReady) {
+        ContinueStart();
+        return;
+    }
     if (!mChanged) {
         ReadReport();
     }
@@ -134,12 +173,14 @@ STATIC EFI_STATUS EFIAPI TouchGetState(EFI_ABSOLUTE_POINTER_PROTOCOL *This, EFI_
 }
 
 // A finger whose report has come in counts as held: only its release is still reported. One that has not been reported yet, as when
-// it rested on the screen while the firmware was loaded, is a press when it is.
+// it rested on the screen while the controller started, is a press when it is.
 STATIC EFI_STATUS EFIAPI TouchReset(EFI_ABSOLUTE_POINTER_PROTOCOL *This, BOOLEAN ExtendedVerification)
 {
     (VOID)This;
     (VOID)ExtendedVerification;
-    ReadReport();
+    if (mReady) {
+        ReadReport();
+    }
     mChanged = FALSE;
     return EFI_SUCCESS;
 }
@@ -150,49 +191,21 @@ STATIC EFI_ABSOLUTE_POINTER_MODE mMode = {
 };
 STATIC EFI_ABSOLUTE_POINTER_PROTOCOL mPointer = { .Reset = TouchReset, .GetState = TouchGetState, .Mode = &mMode };
 
-// Null, or the step that failed.
-STATIC CONST CHAR8 *StartController(VOID)
+EFI_ABSOLUTE_POINTER_PROTOCOL *ErhaiTouchStart(VOID)
 {
-    STATIC struct nt36536_reply Reply;
-    struct nt36536_trim         Trim;
-    struct touch_spi_levels     Levels = { 0, 0, 0 };
-
-    mSpi.half_cycle_ticks = touch_spi_half_cycle_ticks(frequency(), ERHAI_TOUCH_SPI_MAX_HZ);
-    ClaimPins();
-    // When the panel was powered up is not known here.
-    touch_sleep_ms(NT36536_SETTLE_MS);
-    if (!nt36536_read_trim(&mSpi, &Trim, &Levels)) {
-        return "trim";
+    if (mPointer.WaitForInput == NULL &&
+        EFI_ERROR(gBS->CreateEvent(EVT_NOTIFY_WAIT, TPL_CALLBACK, TouchWaitNotify, NULL, &mPointer.WaitForInput))) {
+        return NULL;
     }
-    CONST CHAR8 *Failed = nt36536_load(&mSpi, mTouchFirmware, &Reply);
-    if (Failed != NULL) {
-        return Failed;
-    }
-    mWide = nt36536_wide_contacts(Reply.bytes) != 0;
-    if (EFI_ERROR(gBS->CreateEvent(EVT_NOTIFY_WAIT, TPL_CALLBACK, TouchWaitNotify, NULL, &mPointer.WaitForInput))) {
-        return "event";
-    }
-    return NULL;
-}
-
-EFI_ABSOLUTE_POINTER_PROTOCOL *ErhaiEnsureTouchReady(UINTN *LoadMs)
-{
-    *LoadMs = 0;
-    if (!mTried) {
-        diag_u64     Start  = counter();
-        CONST CHAR8 *Failed = StartController();
-        mTried  = TRUE;
-        mReady  = Failed == NULL;
-        *LoadMs = (UINTN)((counter() - Start) * 1000U / frequency());
-        CHAR8 Line[64];
-        AsciiSPrint(Line, sizeof(Line), "Menu touch %a%a (%u ms)\n", mReady ? "ready" : "failed: ", mReady ? "" : Failed,
-                    (UINT32)*LoadMs);
-        MenuCheckpoint(Line);
-        if (!mReady) {
-            ErhaiTouchRelease();
-        }
-    } else if (mReady && !mClaimed) {
+    if (!mFailed && !mClaimed) {
         ClaimPins();
+        if (!mReady) {
+            // The first time, or a system was chosen during the last start. When the panel was powered up is not known here.
+            mSpi.half_cycle_ticks = touch_spi_half_cycle_ticks(frequency(), ERHAI_TOUCH_SPI_MAX_HZ);
+            ZeroMem(&mStart, sizeof(mStart));
+            mStartBegan = counter();
+            mStepDue    = AfterMs(NT36536_SETTLE_MS);
+        }
     }
-    return mReady ? &mPointer : NULL;
+    return mFailed ? NULL : &mPointer;
 }

@@ -209,6 +209,9 @@ int main() {
         Sim t; t.f.usb.ibusUA = 2100000; t.raise();
         t.f.port = {}; t.f.usb.online = false; t.tick();
         assert(t.m.lastCharge.path == Supply::Fixed9 && t.m.lastCharge.peakMw == 18900);
+        // The driver stops, as before a shutdown: back to 5 V, and no new contract.
+        Sim d; d.raise(); const size_t at = d.mark(); d.f.stop = true; d.run(30000, 1000);
+        assert(d.find(Pdo, 5000, at) >= 0 && d.find(Pdo, 9000, at) < 0 && !d.m.supply.raisedPath());
     }
     { // Property 6 may report SDP; property 7 says PD_SDP and UCSI has a fixed 9 V object.
         Sim s; s.tick();
@@ -246,6 +249,31 @@ int main() {
         s.f.usb.vbusUV = 9000000; s.tick(); s.f.usb.vbusUV = 5000000; s.tick();
         at = s.mark(); s.run(12000); assert(s.find(Pdo, 9000, at) < 0);
         s.run(8000); assert(s.find(Pdo, 9000, at) >= 0);
+    }
+    { // A monitor at 99.5 % that cuts VBUS 0.75 s after every 9 V request and is back 1.1 s later (issue #785): it is
+      // asked again after 15 s, then 30 s, not at once. A plug that was out for longer starts over.
+        Sim s; s.f.battery.capacity = 9950; s.f.battery.mv = 4450;
+        s.f.port.pdos = 5; s.f.port.pdo[1] = fixed(9000, 3000); s.f.port.pdo[2] = fixed(12000, 3000);
+        s.f.port.pdo[3] = fixed(15000, 3000); s.f.port.pdo[4] = fixed(20000, 3000);
+        auto away = [&](uint64_t ms) {
+            s.f.usb.online = false; s.f.usb.vbusUV = 45000; s.run(ms, 100);
+            s.f.usb.online = true; s.f.usb.vbusUV = 5000000;
+        };
+        auto asked = [&](uint64_t within) {
+            const size_t at = s.mark();
+            const uint64_t from = s.now;
+            while (s.now < from + within && s.find(Pdo, 9000, at) < 0) s.tick(100);
+            return s.find(Pdo, 9000, at) < 0 ? ~0ull : s.now - from;
+        };
+        assert(asked(1000) < 1000);
+        for (uint64_t backoff : {15000, 30000}) {
+            s.run(750, 100); away(1100);
+            assert(asked(backoff - 2000) == ~0ull && s.m.online && s.m.supply.path == Supply::Base);
+            assert(asked(2000) < 2000);
+        }
+        s.run(750, 100); away(3000); assert(asked(1000) < 1000);
+        // 9 V came: the cut after it is a removal, and the next request does not wait.
+        s.f.usb.vbusUV = 9000000; s.run(1000, 100); away(1100); assert(asked(1000) < 1000);
     }
     { // VBUS at or above 11 V: standby current, 5 V, then the saved limit.
         Sim s; s.raise(); const size_t at = s.mark();
@@ -335,6 +363,14 @@ int main() {
         at = s.mark(); s.run(100000); assert(s.find(ChgEn, 0, at) < 0); // 120 s on the second
         s.run(30000); assert(s.find(ChgEn, 0, at) >= 0 && s.m.cell.rearms == 2);
         at = s.mark(); s.f.battery.ma = 800; s.run(300000); assert(s.find(ChgEn, 0, at) < 0);
+    }
+    { // A dock's 9 V below the load: the cell gives the rest, and charging was never stopped.
+        Sim s; s.f.battery.ma = -740; s.raise(); size_t at = s.mark();
+        s.run(300000); assert(s.find(ChgEn, 0, at) < 0 && s.m.cell.rearms == 0);
+        // Under a load that comes and goes a stopped charge is found once the load is gone, and still backs off.
+        s.f.battery.ma = 0; s.run(68000); assert(s.m.cell.rearms == 1);
+        at = s.mark(); s.f.battery.ma = -740; s.run(8000); s.f.battery.ma = 0; s.run(100000);
+        assert(s.find(ChgEn, 0, at) < 0);
     }
     { // 80 % stop, 75 % resume, and the input stays at 9 V meanwhile.
         Sim s; s.raise(); s.f.limit = 80; size_t at = s.mark();
@@ -585,12 +621,12 @@ int main() {
             t.tick(100);
             assert(t.m.online != out && t.m.supply.pump.tail != out && t.m.supply.pump.evidence != out);
         }
-        // A USB device in place of the brick, the plug detected again: OTG ends the hold.
-        Sim o; o.m.otgBoostMa = 1250; o.brick(); o.f.usb.cidKnown = true; o.f.usb.cid = 1; o.tick(1000);
+        // A USB device in place of the brick, the plug detected again: the tablet supplies it, which ends the hold.
+        Sim o; o.brick(); o.f.usb.cidKnown = true; o.f.usb.cid = 1; o.tick(1000);
         o.f.pump.responded = o.f.pump.delivering = o.f.pump.needsBuckOff = true; o.tick(1000);
         o.f.usb.online = false; o.f.usb.vbusUV = 0; o.run(400, 200);
         assert(o.m.online && o.m.supply.pump.evidence);
-        o.m.otgRequest = true; o.run(200, 200);
+        o.f.port.connected = o.f.port.provider = true; o.f.port.sink = false; o.run(200, 200);
         assert(!o.m.online && !o.m.supply.pump.evidence);
         // The cable's far end moved to a computer within the hold: one silent session, then its evidence is gone.
         Sim f; f.brick(); f.f.usb.cidKnown = true; f.f.usb.cid = 1; f.tick(1000);
@@ -813,34 +849,16 @@ int main() {
         assert(!s.m.online && s.find(PpsEn, 0, at) >= 0 && s.find(Pdo, 5000, at) >= 0 && !s.m.supply.ppsDirty);
         at = s.mark(); s.run(20000); assert(s.mark() == at);
     }
-    { // The port as a USB source (qcom_battmgr_otg_init/otg_worker): source detection once, the boost only on the
-      // firmware's request and after charging stood down, the current limit first, off at once when the sink leaves.
-        Sim s; s.m.otgBoostMa = 1250; s.tick();
-        const int ap = s.find(OtgAp, 1), sw = s.find(OtgSwitch, 1);
-        assert(ap > s.find(ChgEn, 1) && sw > ap && s.m.otgReady && s.count(OtgVbus) == 0);
-        size_t at = s.mark(); s.run(20000); assert(s.count(OtgAp, at) == 0 && s.count(OtgVbus, at) == 0);
-        // A sink is attached: the charger input goes away, the firmware asks for VBUS.
-        s.f.usb.online = true; s.f.port.sink = false; s.f.port.pd = false; s.f.port.pdos = 0; s.f.usb.adapterType = 0;
-        s.m.otgRequest = true; at = s.mark(); s.run(8000);
-        const int ma = s.find(OtgMa, 1250, at), on = s.find(OtgVbus, 1, at);
-        assert(ma >= 0 && on > ma && s.m.otgVbus && !s.m.online);
-        assert(s.count(Pdo, unsigned(on)) == 0 && s.count(Icl, unsigned(on)) == 0);   // no charging writes on our own bus
-        at = s.mark(); s.run(20000); assert(s.mark() == at);
-        // The sink leaves: off first, nothing else before it.
-        s.m.otgRequest = false; s.f.usb.online = false; at = s.mark(); s.tick();
-        assert(s.seq(at, {{true, OtgVbus, 0}}) && !s.m.otgVbus);
-        // A refused boost is retried after the retry period, a refused current limit is not.
-        Sim r; r.m.otgBoostMa = 900; r.tick(); r.f.usb.online = false; r.run(8000);
-        r.m.otgRequest = true; r.results = {7, 0, 7}; at = r.mark(); r.tick();
-        assert(r.seq(at, {{true, OtgMa, 900}, {true, OtgVbus, 1}}) && r.m.otgVbus);
-        r.m.otgRequest = false; r.tick(); assert(r.count(OtgVbus) == 2 && r.m.otgVbus);   // off refused: still on
-        r.run(8000); assert(r.count(OtgVbus) == 3 && !r.m.otgVbus);
-        // A restarted firmware starts with the boost off: detection is enabled again.
-        r.m.firmwareReset(); at = r.mark(); r.tick();
-        assert(r.find(OtgAp, 1, at) >= 0 && r.find(OtgSwitch, 1, at) >= 0 && !r.m.otgVbus);
-        // Without a positive board limit (otgBoostMa == 0) nothing of this is written.
-        Sim n; n.m.otgRequest = true; n.run(20000);
-        assert(n.count(OtgAp) == 0 && n.count(OtgVbus) == 0 && n.count(OtgMa) == 0);
+    { // The tablet supplies the port: the firmware's online is its own VBUS, no input, also while UCSI's status is read again. A
+      // partner that supplies the tablet charges it.
+        Sim s; s.tick(); assert(s.m.online);
+        s.f.port.sink = false; s.f.port.provider = true; s.f.port.pd = false; s.f.port.pdos = 0; s.f.usb.adapterType = 0;
+        s.run(8000); assert(!s.m.online);
+        const size_t at = s.mark();
+        s.f.port.known = false; s.run(4000); s.f.port.known = true; s.run(20000);
+        assert(!s.m.online && s.mark() == at);
+        s.f.port.sink = true; s.f.port.provider = false; s.run(8000);
+        assert(s.m.online);
     }
     { // Runtime input suspend hold (erhai-input-suspend): suspends buck input with Icl=0,
       // keeps suspension even if firmware reports offline or after wake, and releases on 0.
@@ -848,10 +866,13 @@ int main() {
         size_t at = s.mark();
         s.f.inputSuspend = true; s.tick();
         assert(s.find(Icl, Supply::suspendUA, at) >= 0 && s.m.supply.suspended);
+        assert(s.m.needsAwake(s.f));              // asleep, nothing would end the hold
         // If firmware drops USB_ONLINE while suspended, suspension stays held (no releaseUA).
         at = s.mark();
         s.f.usb.online = false; s.tick();
         assert(s.m.supply.suspended && s.find(Icl, Supply::releaseUA, at) < 0);
+        assert(!s.m.online && s.m.needsAwake(s.f));
+        s.f.inputSuspend = false; assert(!s.m.needsAwake(s.f)); s.f.inputSuspend = true;
         // After a system sleep (wake() forgets acks), Icl=0 is reasserted while held.
         s.m.wake(1000); at = s.mark(); s.tick();
         assert(s.find(Icl, Supply::suspendUA, at) >= 0 && s.m.supply.suspended);
@@ -860,6 +881,136 @@ int main() {
         at = s.mark(); s.tick();
         assert(s.find(Icl, Supply::releaseUA, at) >= 0 && !s.m.supply.suspended);
         assert(s.find(Pdo, 9000, at) > s.find(Icl, Supply::releaseUA, at));
+    }
+    { // SUPERVOOC at the charge limit: the session goes on in bypass, pauses at limit + 1 % until limit - 1 % and for a
+      // warm cell until it is below 40 C, and stops for a sleep without a backoff; PD and QC keep their 9 V.
+        Sim s; s.brick(); s.f.limit = 80; s.f.battery.capacity = 7900; s.f.battery.mv = 4200;
+        s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc && !s.m.pumpWant.bypass);
+        s.f.pump.responded = s.f.pump.delivering = s.f.pump.needsBuckOff = true; s.f.usb.ibusUA = 0; s.tick(1000);
+        s.f.pump.buckReady = true; s.tick(1000);
+        const uint32_t openSeq = s.m.supply.pump.openSeq;
+        // At 80 % the open session goes over to the bypass, as a new want.
+        const uint32_t prevSeq = s.m.pumpWant.sequence;
+        s.f.battery.capacity = 8000; s.tick(1000);
+        assert(s.m.held && !s.m.bypassActive && s.m.pumpWant.session && s.m.pumpWant.bypass &&
+               s.m.pumpWant.sequence > prevSeq && s.m.supply.pump.openSeq == openSeq);
+        // Active once the session answered that want.
+        s.tick(1000);
+        assert(s.m.bypassActive);
+        // 81 % pauses it and releases the buck input; it stays paused at 80.5 and 80 % and goes on at 79 %.
+        size_t at = s.mark();
+        s.f.battery.capacity = 8100; s.tick(1000); s.tick(1000);
+        assert(s.m.bypassCapped && !s.m.pumpWant.session && !s.m.bypassActive && !s.m.supply.suspended &&
+               s.find(Icl, Supply::releaseUA, at) >= 0 && s.lastEnable() == 0);
+        s.f.battery.capacity = 8050; s.tick(1000);
+        assert(s.m.bypassCapped && !s.m.pumpWant.session);
+        s.f.battery.capacity = 8000; s.tick(1000);
+        assert(s.m.bypassCapped && !s.m.pumpWant.session);
+        s.f.battery.capacity = 7900; s.tick(1000);
+        assert(!s.m.bypassCapped && !s.m.bypassActive && s.m.pumpWant.session && s.m.pumpWant.bypass);
+        s.f.pump.delivering = s.f.pump.needsBuckOff = true; s.f.usb.ibusUA = 0; s.tick(1000);
+        s.f.pump.buckReady = true; s.tick(1000);
+        assert(s.m.bypassActive);
+        // A system sleep: the pump thread is parked and answers no further want. The session closes at once, with no
+        // timeout and no backoff; the buck input is released and charging stays off.
+        at = s.mark();
+        const unsigned closeTimeoutsBefore = s.m.pumpCloseTimeouts;
+        const uint32_t frozenSeen = s.f.pump.seen;
+        s.stuck = true;
+        s.f.pump.suspended = true; s.f.pump.end = PumpStatus::Idle;
+        s.f.pump.delivering = s.f.pump.needsBuckOff = s.f.pump.buckReady = false;
+        s.tick(1000); s.tick(1000);
+        assert(s.f.pump.seen == frozenSeen &&
+               !s.m.pumpWant.session && !s.m.supply.pump.open && !s.m.supply.pump.closing &&
+               s.m.pumpCloseTimeouts == closeTimeoutsBefore &&
+               !s.m.supply.pump.backoff && s.m.supply.pump.failures == 0 &&
+               !s.m.supply.pump.missing && !s.m.supply.suspended &&
+               s.find(Icl, Supply::releaseUA, at) >= 0 && s.lastEnable() == 0);
+        s.run(10000); assert(!s.m.pumpWant.session);
+        // The wake brings the bypass back.
+        s.stuck = false; s.f.pump.suspended = false; s.m.wake(60000); s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.bypass && !s.m.supply.pump.backoff);
+        // A stop that failed before the sleep is a failure like any other.
+        s.f.pump.delivering = s.f.pump.needsBuckOff = true; s.f.usb.ibusUA = 0; s.tick(1000);
+        s.f.pump.buckReady = true; s.tick(1000);
+        s.stuck = true; s.f.pump.suspended = true; s.f.pump.end = PumpStatus::Failed;
+        s.f.pump.delivering = s.f.pump.needsBuckOff = s.f.pump.buckReady = false;
+        s.tick(1000); s.tick(1000);
+        assert(s.m.supply.pump.failures > 0 && s.m.supply.pump.backoff);
+        // A warm cell beyond its curve pauses the bypass until it is below 40 C.
+        Sim tw; tw.brick(); tw.f.limit = 80; tw.f.battery.capacity = 8000; tw.f.battery.mv = 4200;
+        tw.tick(1000);
+        tw.f.pump.responded = tw.f.pump.delivering = tw.f.pump.needsBuckOff = true; tw.f.usb.ibusUA = 0; tw.tick(1000);
+        tw.f.pump.buckReady = true; tw.tick(1000);
+        assert(tw.m.bypassActive);
+        tw.f.battery.temp = 445; tw.f.battery.mv = 4130; tw.tick(1000); tw.tick(1000);
+        assert(tw.m.bypassWarm && !tw.m.pumpWant.session && tw.m.supply.reason == Supply::CellGate);
+        tw.f.battery.temp = 435; tw.f.battery.mv = 4100; tw.run(3000, 1000);
+        assert(tw.m.bypassWarm && !tw.m.pumpWant.session);
+        tw.f.battery.temp = PumpRoute::cooledTemp; tw.run(3000, 1000);
+        assert(tw.m.bypassWarm && !tw.m.pumpWant.session);
+        tw.f.battery.temp = PumpRoute::cooledTemp - 1; tw.run(5000, 1000);
+        assert(!tw.m.bypassWarm && tw.m.pumpWant.session && tw.m.pumpWant.bypass);
+        // The same where the pump session ends itself at 44.5 C.
+        Sim twp; twp.brick(); twp.f.limit = 80; twp.f.battery.capacity = 8000; twp.f.battery.mv = 4120;
+        twp.tick(1000);
+        twp.f.pump.responded = twp.f.pump.delivering = twp.f.pump.needsBuckOff = true; twp.f.usb.ibusUA = 0; twp.tick(1000);
+        twp.f.pump.buckReady = true; twp.tick(1000);
+        twp.f.battery.temp = 445; twp.f.pump.end = PumpStatus::Failed;
+        twp.f.pump.delivering = twp.f.pump.needsBuckOff = twp.f.pump.buckReady = false;
+        twp.tick(1000); twp.tick(1000);
+        assert(twp.m.bypassWarm && !twp.m.pumpWant.session);
+        twp.f.battery.temp = PumpRoute::cooledTemp; twp.run(35000, 1000);
+        assert(twp.m.bypassWarm && !twp.m.pumpWant.session);
+        twp.f.battery.temp = PumpRoute::cooledTemp - 1; twp.run(5000, 1000);
+        assert(!twp.m.bypassWarm && twp.m.pumpWant.session && twp.m.pumpWant.bypass);
+        // PPS ends at the charge limit. Stopped for a sleep, it is no failure, and no 9 V contract follows it.
+        Sim p; p.pps(3000); p.f.limit = 80; p.f.battery.capacity = 8000; p.f.battery.mv = 4200;
+        p.run(10000, 1000);
+        assert(p.m.held && !p.m.pumpWant.session && !p.m.bypassActive);
+        Sim ps; ps.pps(3000); ps.f.battery.capacity = 5000; ps.f.battery.mv = 4000;
+        ps.run(10000, 1000);
+        assert(ps.m.supply.pump.open && ps.m.supply.pump.kind == PumpWant::Pps);
+        ps.stuck = true; ps.f.pump.suspended = true; ps.f.pump.end = PumpStatus::Idle;
+        ps.f.pump.delivering = ps.f.pump.needsBuckOff = ps.f.pump.buckReady = false;
+        ps.tick(1000); ps.tick(1000);
+        assert(!ps.m.supply.pump.pps.fellBack && !ps.m.supply.pump.open && !ps.m.supply.pump.closing);
+        ps.f.usb.vbusUV = 5000000; ps.run(10000, 1000);
+        assert(!ps.m.supply.ppsDirty && ps.m.supply.path == Supply::Base);
+        // A PD or QC contract at 9 V stays through a sleep.
+        Sim fx; fx.run(2000, 1000); fx.f.usb.vbusUV = 9000000; fx.tick(1000);
+        assert(fx.m.supply.path == Supply::Fixed9);
+        fx.f.pump.suspended = true; fx.run(5000, 1000);
+        assert(fx.m.supply.path == Supply::Fixed9);
+        Sim qc; qc.dcp(); qc.f.usb.adapterType = 0x80; qc.f.usb.maxKnown = true; qc.f.usb.maxUA = 3500000;
+        qc.tick(1000); qc.f.usb.vbusUV = 8900000; qc.tick(1000);
+        assert(qc.m.supply.path == Supply::Qc9);
+        qc.f.pump.suspended = true; qc.run(5000, 1000);
+        assert(qc.m.supply.path == Supply::Qc9);
+        // A session that ends in the bypass closes and releases the buck input as before it ...
+        Sim ab; ab.brick(); ab.f.limit = 80; ab.f.battery.capacity = 7900; ab.f.battery.mv = 4200;
+        ab.tick(1000);
+        ab.f.pump.responded = ab.f.pump.delivering = ab.f.pump.needsBuckOff = true; ab.f.usb.ibusUA = 0; ab.tick(1000);
+        ab.f.pump.buckReady = true; ab.tick(1000);
+        const uint32_t abOpenSeq = ab.m.supply.pump.openSeq;
+        ab.f.battery.capacity = 8000; ab.tick(1000); ab.tick(1000);
+        assert(ab.m.pumpWant.bypass && ab.m.pumpWant.sequence > abOpenSeq && ab.f.pump.seen == ab.m.pumpWant.sequence);
+        ab.f.pump.end = PumpStatus::Failed; ab.f.pump.faulted = false;
+        ab.f.pump.delivering = ab.f.pump.needsBuckOff = ab.f.pump.buckReady = false;
+        ab.tick(1000); ab.tick(1000); ab.tick(1000);
+        assert(!ab.m.supply.pump.open && !ab.m.supply.pump.closing && !ab.m.supply.suspended && ab.m.supply.pump.failures > 0);
+        // ... and one whose first answer comes in the bypass has answered its open.
+        Sim ea; ea.brick(); ea.f.limit = 80; ea.f.battery.capacity = 7900; ea.f.battery.mv = 4200;
+        ea.stuckOnOpen = true; ea.tick(1000);
+        assert(ea.m.supply.pump.open && !ea.m.supply.pump.acked && !ea.m.pumpWant.bypass);
+        const uint32_t eaOpenSeq = ea.m.supply.pump.openSeq;
+        ea.f.battery.capacity = 8000; ea.tick(500);
+        assert(ea.m.pumpWant.bypass && ea.m.pumpWant.sequence > eaOpenSeq);
+        ea.stuck = ea.stuckOnOpen = false; ea.f.pump.end = PumpStatus::Running; ea.f.pump.responded = ea.f.pump.delivering = true;
+        ea.f.pump.seen = ea.m.pumpWant.sequence;
+        ea.run(5000, 1000);
+        assert(ea.m.supply.pump.open && ea.m.supply.pump.acked && ea.m.pumpOpenTimeouts == 0);
     }
     {   // The port's notifications: enabled, and every one acknowledged, also one that comes while a request is out or its answer is lost.
         UsbcPan pan; uint8_t out[UsbcPan::kRequestBytes], note[32] = {}, answer[16] = {};

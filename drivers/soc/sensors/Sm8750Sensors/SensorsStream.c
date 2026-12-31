@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
-/* Level 4's streams: see SensorsStream.h. */
+/* The streams: see SensorsStream.h. */
 #include "SensorsStream.h"
 #include "SensorsText.h"
 
@@ -36,15 +36,14 @@ int ss_accel_wanted(const SsConditions *c)
 
 const char *ss_accel_blocker(const SsConditions *c)
 {
-    return !c || !c->accel_consumer ? "no consumer" : c->display == 0 ? "display off"
-           : c->attached == 1 && !c->accel_with_cover ? "cover attached" : 0;
+    return c && c->accel_always ? 0 : !c || !c->accel_consumer ? "no consumer" : c->display == 0 ? "display off"
+           : c->attached == 1 ? "cover attached" : 0;
 }
 
 void ss_defaults(SsConfig *c)
 {
     SfxAxes gyro, mag;
     c->accel_hz = SS_ACCEL_HZ;
-    c->accel_batch_ms = 0;
     sfx_axes_identity(&c->axes);
     sfx_axes_identity(&gyro);
     sfx_axes_identity(&mag);
@@ -181,7 +180,6 @@ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config)
     else ss_defaults(&e->cfg);
     if (e->cfg.accel_hz < 1) e->cfg.accel_hz = 1;
     if (e->cfg.accel_hz > 100) e->cfg.accel_hz = 100;
-    if (e->cfg.accel_batch_ms > 1000) e->cfg.accel_batch_ms = 1000;
     pas_init(&e->light.stream, &e->cfg.stream);
     pas_init(&e->accel, &e->cfg.stream);
     sno_init(&e->orient);
@@ -309,7 +307,6 @@ static uint32_t build(const SsEngine *e, int i, int action, uint16_t txn, uint8_
     const SsChannel *ch = &e->ch[i];
     uint8_t payload[16], message[160];
     uint32_t n = 0, msg_id = SSC_MSG_DISABLE_REQ;
-    int64_t batch = -1;
     if (action == PAS_ACT_ENABLE) {
         if (i == SS_LIGHT && ch->on_change) {
             msg_id = SSC_MSG_ON_CHANGE_CONFIG;                   /* sns_std_sensor's on-change config: no payload */
@@ -317,10 +314,9 @@ static uint32_t build(const SsEngine *e, int i, int action, uint16_t txn, uint8_
             msg_id = SSC_MSG_SENSOR_CONFIG;                      /* sns_std_sensor_config {sample_rate} */
             n = ssc_build_sensor_config(payload, sizeof payload, ch->rate_bits);
             if (!n) return 0;
-            if (i == SS_ACCEL && e->cfg.accel_batch_ms) batch = (int64_t)e->cfg.accel_batch_ms * 1000;
         }
     }
-    const uint32_t m = ssc_build_request(message, sizeof message, &ch->suid, msg_id, SSC_DELIVERY_WAKEUP, payload, n, batch);
+    const uint32_t m = ssc_build_request(message, sizeof message, &ch->suid, msg_id, SSC_DELIVERY_WAKEUP, payload, n, -1);
     return m ? ssc_build_qmi_request(out, cap, txn, message, m, -1) : 0;
 }
 
@@ -363,7 +359,6 @@ static void observe(SsEngine *e, int i, uint64_t at)
         } else {
             snt_milli(&t, sfx_milli(ch->rate_bits));
             snt_str(&t, " Hz asked");
-            if (i == SS_ACCEL && e->cfg.accel_batch_ms) snt_kd(&t, "batch_ms", e->cfg.accel_batch_ms);
         }
         snt_str(&t, ")");
         snt_kd(&t, "session", s->sessions);

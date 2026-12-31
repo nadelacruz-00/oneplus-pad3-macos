@@ -77,13 +77,12 @@ class Link {
     return nullptr;
   }
 
-  // Around a CTL_FLUSH: the link free for it, then the frame. boot: the picture is the boot framebuffer. flush: every bit of the
-  // path, for a CTL that had to be reset.
-  void prepare(bool boot, uint32_t flush)
+  // Around a CTL_FLUSH: the link free for it, then the frame. boot: the picture is the boot framebuffer.
+  void prepare(bool boot)
   {
     if (stopped) return;
     if (demand) {
-      settle(flush);
+      settle();
     } else if (!boot && !failed && quiet()) {
       demand = true;
     }
@@ -100,10 +99,10 @@ class Link {
   }
 
   // The link for DCS: no frame on it from here to resume(). False: a frame does not end, and the picture goes on.
-  bool stop(uint32_t flush)
+  bool stop()
   {
     if (stopped) return true;
-    settle(flush);
+    settle();
     stopped = demand || quiet();
     return stopped;
   }
@@ -113,34 +112,34 @@ class Link {
     stopped = false;
     if (!demand) automatic();
   }
-  // The display turns on: one whole frame in the panel's memory before the panel shows it.
-  bool show(uint32_t flush)
+  // The display turns on: one whole frame in the panel's memory before the panel shows it, the link still stopped. The panel gives no
+  // TE from sleep-in to display-on, and the first frame after a CTL reset waits for none (36 ms on a PJZ110). The reset reaches INTF1
+  // only through a START, which a display that was powered off has not had: the first START is that one, and its frame never goes out.
+  bool show()
   {
     dark = failed = false;
-    resume();
-    if (demand) {
-      hw.wr(ctlReg(kCtlFlush), flush);
-      start();
-      if (waitDone()) return true;
-      fallBack(flush);
-    }
-    // Two TEs: the first frame that begins now ends before the second one's.
-    const uint32_t first = frames();
-    for (unsigned ms = 0; ms < kDoneTimeoutMs; ++ms) {
-      if (uint16_t(frames() - first) >= 2) return true;
-      hw.sleepMs(1);
-    }
-    return false;
+    hw.wr(ctlReg(kCtlFlush), whole());
+    start();
+    reset();
+    start();
+    const bool sent = waitDone();
+    if (!sent) giveUp();
+    return sent;
   }
 
   bool overdue() { return sending() && hw.nowUs() - startedUs >= kDoneTimeoutMs * 1000ull; }
   // The frame on its way over, or given up.
-  void settle(uint32_t flush)
+  void settle()
   {
-    if (demand && !waitDone()) fallBack(flush);
+    if (demand && !waitDone()) fallBack();
   }
-  // dpu_encoder_phys_cmd.c _dpu_encoder_phys_cmd_handle_ppdone_timeout and dpu_encoder_helper_hw_reset, then automatic for good.
-  void fallBack(uint32_t flush)
+  void fallBack()
+  {
+    giveUp();
+    automatic();
+  }
+  // dpu_encoder_phys_cmd.c _dpu_encoder_phys_cmd_handle_ppdone_timeout: automatic for good.
+  void giveUp()
   {
     ++st.lost;
     hw.note("a frame was not over in %u ms (line %u, flush %08x, %llu frames before it): automatic refresh until the display next turns on",
@@ -148,14 +147,10 @@ class Link {
     finished();
     demand = false;
     failed = true;
-    hw.wr(ctlReg(kCtlSwReset), 1);
-    hw.barrier();
-    for (uint32_t us = 0; (hw.rd(ctlReg(kCtlSwReset)) & 1u) && us < kResetTimeoutUs; us += 50) hw.delayUs(50);
-    hw.wr(ctlReg(kCtlFlush), flush);
-    automatic();
+    reset();
   }
 
-  // A crash, on the crashing CPU with interrupts off: a frame on its way gets its time, then the caller's flush and automatic.
+  // A crash, on the crashing CPU with interrupts off: a frame on its way gets its time, then the whole path and automatic.
   void crashWait()
   {
     for (uint32_t us = 0; sending() && us < kDoneTimeoutMs * 1000; us += 100) {
@@ -163,9 +158,9 @@ class Link {
       else hw.delayUs(100);
     }
   }
-  void crashShow(uint32_t flush)
+  void crashShow()
   {
-    hw.wr(ctlReg(kCtlFlush), flush);
+    hw.wr(ctlReg(kCtlFlush), whole());
     demand = stopped = false;
     finished();
     automatic();
@@ -192,6 +187,17 @@ class Link {
 
   uint64_t ctlReg(uint32_t off) const { return kMdp + kCtlBase + kCtlStride * ctl + off; }
 
+  uint32_t whole() { return armPath(hw, ctl, [this](uint64_t pa, uint32_t v) { hw.wr(pa, v); }); }
+
+  // dpu_encoder_helper_hw_reset. It drops the sub-flush registers and what no frame has taken yet: the next one takes the whole path.
+  void reset()
+  {
+    const uint32_t waiting = hw.rd(ctlReg(kCtlFlush));
+    hw.wr(ctlReg(kCtlSwReset), 1);
+    hw.barrier();
+    for (uint32_t us = 0; (hw.rd(ctlReg(kCtlSwReset)) & 1u) && us < kResetTimeoutUs; us += 50) hw.delayUs(50);
+    hw.wr(ctlReg(kCtlFlush), whole() | waiting);
+  }
   void automatic()
   {
     hw.barrier();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include "AmpChip.h"
 #include "AwSysst.h"
 
 #include <cstdio>
@@ -14,12 +15,12 @@
 
 int main() {
     // #171: amplifier 3 read SYSST 0x0811 (PLL locked, clock stable, boost over-current) before AMPPD was released.
-    CHECK(aw88261_sysst_ready(0x0811));
-    CHECK(aw88261_sysst_ready(0x0011));
-    CHECK(aw88261_sysst_ready(0x4019));   // UVLS, OCDS also set: Linux still counts the amplifier as ready
-    CHECK(!aw88261_sysst_ready(0x0000));
-    CHECK(!aw88261_sysst_ready(0x0001));  // PLL locked, clock not yet stable
-    CHECK(!aw88261_sysst_ready(0x0810));  // clock stable, PLL not locked
+    CHECK(erhai::ampReady(0x0811, aw88261_ready));
+    CHECK(erhai::ampReady(0x0011, aw88261_ready));
+    CHECK(erhai::ampReady(0x4019, aw88261_ready));   // UVLS, OCDS also set: Linux still counts the amplifier as ready
+    CHECK(!erhai::ampReady(0x0000, aw88261_ready));
+    CHECK(!erhai::ampReady(0x0001, aw88261_ready));  // PLL locked, clock not yet stable
+    CHECK(!erhai::ampReady(0x0810, aw88261_ready));  // clock stable, PLL not locked
     std::puts("aw88261 sysst: 6 checks");
     return 0;
 }

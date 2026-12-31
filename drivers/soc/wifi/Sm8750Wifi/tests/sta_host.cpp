@@ -351,11 +351,10 @@ static void testPeerMap()
 }
 
 // ================================================================================================ the choice of network
-static Sta chooser(const ScanList &list, const RegDomain *reg, uint32_t flags = kStaFlagsDefault)
+static Sta chooser(const ScanList &list, const RegDomain *reg)
 {
   Sta s;
   StaOptions o;
-  o.flags = flags;
   StaEnv env;
   env.ownMac = kOwn;
   env.scan = &list;
@@ -363,6 +362,14 @@ static Sta chooser(const ScanList &list, const RegDomain *reg, uint32_t flags = 
   staBegin(s, o, env, 0);
   CHECK(staSetProfile(s, kName, sizeof kName, Sm8750WifiSecWpa2Psk, nullptr));
   return s;
+}
+
+// The first candidate.
+static StaChoice choose(const Sta &s)
+{
+  StaChoice list[kStaCandidatesMax];
+  uint32_t total = 0, hidden = 0;
+  return stadetail::chooseAll(s, list, total, hidden) ? list[0] : StaChoice{};
 }
 
 static void testChoice()
@@ -384,32 +391,25 @@ static void testChoice()
   addToList(list, beacon(ap4, zeros, sizeof zeros, true, true, cap), 5765, -20);
   CHECK(list.count == 5 && list.entries[4].hidden);
   Sta s = chooser(list, nullptr);
-  StaChoice c = stadetail::choose(s);
+  StaChoice c = choose(s);
   CHECK(c.found && c.index == 2 && c.candidates == 2 && c.band5 && c.freq == 5200 && c.channel == 40 && !c.radar);
   // the 5 GHz one too weak: the 2.4 GHz one wins
   list.entries[2].rssi = -88;
-  c = stadetail::choose(s);
+  c = choose(s);
   CHECK(c.found && c.index == 1 && !c.band5 && c.channel == 2);
-  // without the 5 GHz preference the strongest wins
   list.entries[2].rssi = -50;
-  Sta plain = chooser(list, nullptr, kStaFlagsDefault & ~kStaFlagPrefer5);
-  c = stadetail::choose(plain);
-  CHECK(c.found && c.index == 1);
   // the profile's access point wins outright
   CHECK(staSetProfile(s, kName, sizeof kName, Sm8750WifiSecWpa2Psk, kAp24));
-  c = stadetail::choose(s);
+  c = choose(s);
   CHECK(c.found && c.index == 1);
-  // a radar channel (by the regulatory rules) is left out without bit 4
+  // a radar channel (by the regulatory rules) is joined passively
   RegDomain reg;
   reg.seen = true;
   reg.ruleCount = 2;
   reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
   reg.rule[1] = RegRule{5170, 5330, 80, 23, kRegRuleFlagRadar};
-  Sta r = chooser(list, &reg, kStaFlagsDefault & ~kStaFlagRadarOk);
-  c = stadetail::choose(r);
-  CHECK(c.found && c.index == 1 && c.excludedRadar == 1);
-  Sta rOk = chooser(list, &reg);
-  c = stadetail::choose(rOk);
+  Sta r = chooser(list, &reg);
+  c = choose(r);
   CHECK(c.found && c.index == 2 && c.radar && c.passive && c.powerDbm == 23);
   // A domain without that channel at all: it is never chosen, whatever the signal (a country's law)
   RegDomain only24;
@@ -417,15 +417,15 @@ static void testChoice()
   only24.ruleCount = 1;
   only24.rule[0] = RegRule{2402, 2482, 40, 20, 0};
   Sta dom = chooser(list, &only24);
-  c = stadetail::choose(dom);
+  c = choose(dom);
   CHECK(c.found && c.index == 1 && c.excludedDomain == 1 && c.candidates == 2);
   // nothing of the name
   ScanListWith<> empty;
   Sta e = chooser(empty, nullptr);
-  CHECK(!stadetail::choose(e).found);
+  CHECK(!choose(e).found);
   // the security check
   Sta sec = chooser(list, nullptr);
-  sec.choice = stadetail::choose(sec);
+  sec.choice = choose(sec);
   CHECK(stadetail::securityFits(sec) && sec.rsn && sec.akm == kRsnAkmPsk && sec.pairwise == kRsnCipherCcmp);
   sec.security = Sm8750WifiSecOpen;
   CHECK(!stadetail::securityFits(sec));                      // an open profile for a network with privacy
@@ -862,7 +862,7 @@ struct Model {
     reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
     reg.rule[1] = RegRule{5170, 5250, 80, 23, 0};
     reg.rule[2] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
-    chanListBuild(chanList, reg, true);
+    chanListBuild(chanList, reg);
   }
 };
 
@@ -870,7 +870,6 @@ static StaOptions fastOptions()
 {
   StaOptions o;
   o.profileWaitMs = 2000;
-  o.holdMs = 5000;
   o.stepMs = 500;
   o.scanWaitMs = 1000;
   return o;
@@ -891,14 +890,11 @@ static void testFiveGhzCandidates()
       if (!reversed) addToList(list, passive, 5260, signal);
       Sta s = chooser(list, nullptr);
       CHECK(staSetProfile(s, kName, sizeof kName, Sm8750WifiSecWpa2Enterprise, nullptr));
-      const auto c = stadetail::choose(s);
+      const auto c = choose(s);
       CHECK(c.found && c.freq == (signal > -73 ? 5260u : 5180u));
       CHECK(c.passive == (signal > -73) && c.radar == c.passive);
-      s.options.flags &= ~kStaFlagRadarOk;
-      CHECK(stadetail::choose(s).freq == 5180);
-      s.options.flags |= kStaFlagRadarOk;
       CHECK(staSetProfile(s, kName, sizeof kName, Sm8750WifiSecWpa2Enterprise, kAp5));
-      CHECK(stadetail::choose(s).freq == 5180);
+      CHECK(choose(s).freq == 5180);
     }
   }
   for (bool wrongSecurity : {true, false}) {
@@ -907,7 +903,7 @@ static void testFiveGhzCandidates()
     m.reg.ruleCount = 2;
     m.reg.rule[0] = RegRule{5170, 5250, 80, 23, 0};
     m.reg.rule[1] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
-    chanListBuild(m.chanList, m.reg, true);
+    chanListBuild(m.chanList, m.reg);
     for (uint8_t i = 0; i < 4; ++i) {
       const uint8_t other[6] = {0x3c, 0x52, 0x10, 0x22, 0x1b, i};
       const auto psk = beacon(other, kName, sizeof kName, true, true, cap);
@@ -1021,14 +1017,14 @@ static void testJoinOpen()
 {
   Model m;
   addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss | kDot11CapShortSlot), 2437, -45);
-  StaOptions o = fastOptions();
-  o.holdMs = 800;
-  m.begin(o, true, Sm8750WifiSecOpen);
-  CHECK(m.run() == kStaDone);
+  m.begin(fastOptions(), true, Sm8750WifiSecOpen);
+  while (m.sta.step != kStaAssociated) m.turn();
+  staStop(m.sta, m.now, 300);
+  CHECK(m.run() == kStaStopped);
   CHECK(!m.sta.rsn && m.authorizeValue == 1 && m.sta.authorized);
   CHECK(m.startMode == kWmiModeLegacy24 && m.peerAssocMode == kWmiModeLegacy24);
   CHECK((m.peerAssocFlags & kWmiPeerFlagAuth) && !(m.peerAssocFlags & kWmiPeerFlagNeedPtk4Way));
-  // the watch ran out: our own deauthentication (reason 3) before the station went down
+  // the owner's stop: our own deauthentication (reason 3) before the station went down
   CHECK(m.sta.disconnect == kStaDiscNone && m.deauthFrame.size() == kDot11HeaderBytes + 2);
   CHECK(m.deauthFrame[kDot11HeaderBytes] == kDot11ReasonLeaving && m.down && m.peerDeleted && m.stopped);
   size_t deauthAt = 0, downAt = 0;
@@ -1070,14 +1066,6 @@ static void testFailures()
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone && m.sta.aid == 5 && m.sta.candAt == 1);
     CHECK(std::memcmp(m.upBssid, kAp24, 6) == 0 && m.startFreq == 2437 && m.sta.candResult[0] == kStaErrNoAnswer);
-    // without bit 10 the first one's silence ends the join
-    Model one;
-    one.networks();
-    one.silentAuth.push_back(std::vector<uint8_t>(kAp5, kAp5 + 6));
-    StaOptions o = fastOptions();
-    o.flags &= ~kStaFlagNextAp;
-    one.begin(o);
-    CHECK(one.run() == kStaStopped && one.sta.error == kStaErrNoAnswer && one.sta.candAt == 0);
   }
   {   // the association refused (17: no room)
     Model m;
@@ -1102,7 +1090,7 @@ static void testFailures()
     m.reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
     m.reg.rule[1] = RegRule{5170, 5250, 80, 23, 0};
     m.reg.rule[2] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
-    chanListBuild(m.chanList, m.reg, true);
+    chanListBuild(m.chanList, m.reg);
     m.begin(fastOptions());
     CHECK(m.run() == kStaStopped && m.sta.error == kStaErrNotFound);
     CHECK(m.scans == 3 && m.commands.size() == 3 && !m.peerCreated && m.scanLog.size() == 3);
@@ -1124,7 +1112,7 @@ static void testFailures()
     m.reg.ruleCount = 2;
     m.reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
     m.reg.rule[1] = RegRule{5170, 5250, 80, 23, 0};
-    chanListBuild(m.chanList, m.reg, true);
+    chanListBuild(m.chanList, m.reg);
     const uint8_t nothing[1] = {};
     addToList(m.list, beacon(kAp5, nothing, 0, true, true, kDot11CapEss | kDot11CapPrivacy), 5200, -42);
     CHECK(m.list.count == 1 && m.list.entries[0].hidden);
@@ -1141,7 +1129,7 @@ static void testFailures()
     m.reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
     m.reg.rule[1] = RegRule{5170, 5250, 80, 23, 0};
     m.reg.rule[2] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
-    chanListBuild(m.chanList, m.reg, true);
+    chanListBuild(m.chanList, m.reg);
     std::vector<uint8_t> b = beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy);
     b.push_back(kDot11ElementDsParams);
     b.push_back(1);
@@ -1159,7 +1147,7 @@ static void testFailures()
     m.reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
     m.reg.rule[1] = RegRule{5170, 5250, 80, 23, 0};
     m.reg.rule[2] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
-    chanListBuild(m.chanList, m.reg, true);
+    chanListBuild(m.chanList, m.reg);
     const uint8_t apRadar[6] = {0x3c, 0x52, 0xa1, 0x10, 0x20, 0x40};
     const uint16_t cap = kDot11CapEss | kDot11CapPrivacy;
     addToList(m.list, beacon(kAp24, kName, sizeof kName, true, false, cap), 2437, -30);
@@ -1180,7 +1168,7 @@ static void testFailures()
     m.reg.ruleCount = 2;
     m.reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
     m.reg.rule[1] = RegRule{5170, 5250, 80, 23, 0};
-    chanListBuild(m.chanList, m.reg, true);
+    chanListBuild(m.chanList, m.reg);
     m.deauthAfterUpMs = 100;
     m.begin(fastOptions());
     for (unsigned i = 0; i < 20; ++i) m.turn();
@@ -1218,25 +1206,17 @@ static void testFailures()
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && !m.sta.peerMapped && m.hasReport(kStaRepPeerMap, 0xffffffffu) && m.sta.aid == 5);
   }
-  {   // the firmware's kickout while associated, sm8750-wifi-kickout-ends=1: the association ends
-    Model m;
-    m.networks();
-    m.kickoutAfterUpMs = 300;
-    StaOptions o = fastOptions();
-    o.kickoutEnds = true;
-    m.begin(o);
-    CHECK(m.run() == kStaDone && m.sta.disconnect == kStaDiscKickout && m.sta.disconnectReason == 1 && m.peerDeleted);
-    CHECK(!m.hasReport(kStaRepKickoutKept, 1));
-  }
-  {   // 2026-11-20: by default the kickout is reported and the association kept (the hold's own end follows)
+  {   // the firmware's kickout while associated: reported, the association kept
     Model m;
     m.networks();
     m.kickoutAfterUpMs = 300;
     m.begin(fastOptions());
-    CHECK(m.run() == kStaDone && m.sta.disconnect == kStaDiscNone && m.sta.kickouts == 1 && m.sta.lastKickoutReason == 1);
-    CHECK(m.hasReport(kStaRepKickoutKept, 1) && m.peerDeleted);
+    while (m.sta.step != kStaAssociated) m.turn();
+    for (unsigned i = 0; i < 500; ++i) m.turn();
+    CHECK(m.sta.step == kStaAssociated && m.sta.disconnect == kStaDiscNone);
+    CHECK(m.sta.kickouts == 1 && m.sta.lastKickoutReason == 1 && m.hasReport(kStaRepKickoutKept, 1));
   }
-  {   // 2026-11-20: a rejoin after an end that was not ours: one scan of our own first (its number 0), then the usual join
+  {   // a rejoin after an end that was not ours: one scan of our own first (its number 0), then the usual join
     Model m;
     m.networks();
     m.deauthAfterUpMs = 100;
@@ -1258,32 +1238,6 @@ static void testFailures()
     staStop(m.sta, m.now, 50);
     CHECK(m.run() == kStaStopped && m.sta.error == kStaErrStopped && m.sta.failedStep == kStaAuth);
     CHECK(m.peerDeleted && m.stopped && !m.down && m.sta.options.stepMs == 50);
-  }
-  {   // the dry run: chosen and reported, nothing created
-    Model m;
-    m.networks();
-    StaOptions o = fastOptions();
-    o.flags |= kStaFlagNoJoin;
-    m.begin(o);
-    CHECK(m.run() == kStaDone && m.commands.empty() && m.hasReport(kStaRepChosen, 1));
-  }
-  {   // without the peer data and the parameters: straight from the peer to the start
-    Model m;
-    m.networks();
-    m.deauthAfterUpMs = 100;
-    StaOptions o = fastOptions();
-    o.flags &= ~(kStaFlagPeerData | kStaFlagParams);
-    m.begin(o);
-    CHECK(m.run() == kStaDone && m.tids.empty() && m.vdevParams.empty() && m.commands[0] == kWmiCmdPeerCreate);
-  }
-  {   // native Wi-Fi frames instead of 802.3 (the A/B of bit 6)
-    Model m;
-    m.networks();
-    m.deauthAfterUpMs = 100;
-    StaOptions o = fastOptions();
-    o.flags |= kStaFlagNativeWifi;
-    m.begin(o);
-    CHECK(m.run() == kStaDone && m.vdevParams.size() == 3 && m.vdevParams[0].second == kWmiTxRxNativeWifi);
   }
   {   // no window memory for the queues: refused before anything is made
     Model m;
@@ -1314,8 +1268,7 @@ static void testUserStopCycles()
   for (unsigned i = 0; i < 3; ++i) {
     Model m;
     addToList(m.list, beacon(kAp24, kName, sizeof kName, false, false, kDot11CapEss), 2437, -45);
-    StaOptions o = fastOptions(); o.holdMs = 0;
-    m.begin(o, true, Sm8750WifiSecOpen);
+    m.begin(fastOptions(), true, Sm8750WifiSecOpen);
     for (unsigned n = 0; n < 5000 && m.sta.step != kStaAssociated; ++n) m.turn();
     CHECK(m.sta.authorized && m.sta.vdevUp);
     CHECK(staAppleAssociateResult(m.sta) == 1);
@@ -1467,7 +1420,7 @@ static void testNameScan()
     m.list.count = 0;
     addToList(m.list, beacon(kAp5, nothing, 0, true, true, cap), 5200, -42);
     m.begin(fastOptions());
-    CHECK(!stadetail::choose(m.sta).found);
+    CHECK(!choose(m.sta).found);
   }
   {   // a domain without a 5 GHz channel to transmit on: only the 2.4 GHz scan (no passive scan in its place: it names nobody)
     Model m;
@@ -1475,11 +1428,26 @@ static void testNameScan()
     m.reg.ruleCount = 2;
     m.reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
     m.reg.rule[1] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
-    chanListBuild(m.chanList, m.reg, true);
+    chanListBuild(m.chanList, m.reg);
     NameScan n;
     beginFor(n, {std::vector<uint8_t>(kName, kName + sizeof kName)});
     CHECK(runNameScan(m, n) == kNameScanOver && m.nameScans == 1 && n.ran == 1);
     CHECK(!m.scanLog[0].passive && m.scanLog[0].ssid == name && m.scanLog[0].channels == 13);
+
+    // A firmware timeout ends the only band before the host deadline, with no scan to publish.
+    beginFor(n, {name});
+    WmiScanRequest req;
+    CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanSend);
+    nameScanSent(n, req, m.now);
+    WmiScanEvent ev;
+    ev.scanId = req.scanId;
+    ev.type = kWmiScanEvCompleted;
+    ev.reason = kWmiScanReasonTimedOut;
+    CHECK(nameScanEvent(n, ev) && n.done);
+    CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanOver);
+    CHECK(n.ran == 0 && n.late == 0 && n.refused == 0);
+    LiveAsks asks;
+    CHECK(liveAskScanEnded(asks, 1, n.ran != 0) == 1 && asks.result == kLiveNoScanError);
   }
   {   // a firmware that never ends them: each scan runs out of its time, the next band follows, nothing ran
     Model m;
@@ -1566,7 +1534,7 @@ static void testLiveScans()
     void tick(const Radio &r)
     {
       cache += scanListChanged(ends, r.published) ? 1 : 0;
-      posted += scanEndsFromRadio(ends, r.asks.answered);
+      posted += scanEndsFromRadio(ends, st, r.asks.answered);
     }
   };
   {   // a live scan for every network (type 1, no name) is a scan on the air; its SCAN_DONE only once that scan ended

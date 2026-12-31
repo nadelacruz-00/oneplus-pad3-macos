@@ -7,88 +7,55 @@
 #include <stdint.h>
 
 namespace sm8750wifi {
-// Serialized with the profile store. Native control is sticky across radio
-// restarts, while every accepted SET20 grants exactly one station attempt.
+// Serialized with the profile store. Every accepted SET20 grants exactly one station attempt.
 struct WifiJoinRequest {
   // Join/four-way timeout (Sm8750Wifi80211::kAssociateWaitMs + 1.5 s margin) and cold startup budget
   // from Sm8750Wifi.cpp / WifiUserControl.h.
   static constexpr uint64_t kTimeoutMs = 9500;
   static constexpr uint64_t kAcceptTimeoutMs = 22000;
-  bool nativeOwner = false;
   uint32_t generation = 0;
-  uint32_t radioRestart = 0;
   uint64_t deadline = 0;
   bool consumed = false;
   bool enterpriseEap = false;
   uint32_t terminal = 2;
 
-  void accept(uint32_t gen, uint64_t now, uint32_t restart) {
-    nativeOwner = true;
+  void accept(uint32_t gen, uint64_t now) {
     generation = gen;
-    radioRestart = restart;
     deadline = now + kAcceptTimeoutMs;
     consumed = false;
     enterpriseEap = false;
     terminal = 0;
   }
-  void cancel() { nativeOwner = true; enterpriseEap = false; terminal = 2; }
-  // The same request again on the pass that runs it (a wake's restart, a rejoin after the access point
-  // ended the association): its receipt belongs to that pass.
-  void rearm(uint64_t now, uint32_t restart) {
-    if (!nativeOwner || !generation) return;
-    radioRestart = restart;
+  void cancel() { enterpriseEap = false; terminal = 2; }
+  // The same request again (a wake's restart, a rejoin after the access point ended the association).
+  void rearm(uint64_t now) {
+    if (!generation) return;
     deadline = now + kAcceptTimeoutMs;
     consumed = false;
     enterpriseEap = false;
     terminal = 0;
   }
   uint32_t result(uint64_t now) const { return (!terminal && !enterpriseEap && now >= deadline) ? 9u : terminal; }
-  bool canStart(uint64_t now) const { return !nativeOwner || (!consumed && !result(now)); }
-  void consume(uint64_t now) {
-    if (nativeOwner) { consumed = true; enterpriseEap = false; deadline = now + kTimeoutMs; }
-  }
+  bool canStart(uint64_t now) const { return !consumed && !result(now); }
+  void consume(uint64_t now) { consumed = true; enterpriseEap = false; deadline = now + kTimeoutMs; }
   // Once an enterprise 802.11 association is live, native eapolclient and airportd own EAP and any
   // interactive certificate-trust dialog (canceling via SET 22 on abort/failure, matching stock
   // IO80211Family). Suspend the driver-side join timeout until PMK arrival arms the four-way budget.
   void enterEnterpriseEap(uint32_t gen) {
-    if (!nativeOwner || !consumed || terminal || gen != generation) return;
+    if (!consumed || terminal || gen != generation) return;
     enterpriseEap = true;
   }
   // Once eapolclient delivers a PMK, restore the four-way handshake budget.
   void armFourWay(uint32_t gen, uint64_t now) {
-    if (!nativeOwner || !consumed || terminal || gen != generation) return;
+    if (!consumed || terminal || gen != generation) return;
     enterpriseEap = false;
     deadline = now + kTimeoutMs;
   }
-  bool finish(uint32_t gen, uint32_t status, uint64_t now, uint32_t restart) {
+  bool finish(uint32_t gen, uint32_t status, uint64_t now) {
     if (!gen || gen != generation || terminal) return false;
     terminal = (status == 1u) ? 1u : (!enterpriseEap && now >= deadline ? 9u : status);
-    // A request queued during a restart belongs to the new pass once it authorizes there.
-    if (terminal == 1) radioRestart = restart;
     return terminal != 0;
   }
-  uint32_t currentReceipt(uint64_t now, uint32_t restart, uint32_t stationGeneration,
-                          bool stationActive, bool stationAuthorized) const {
-    if (!nativeOwner || radioRestart != restart) return 0;
-    const uint32_t status = result(now);
-    const bool sameStation = consumed && stationGeneration == generation;
-    if (status == 0 && (!consumed || (sameStation && stationActive))) return generation;
-    if (status == 1 && sameStation && stationAuthorized) return generation;
-    return 0;
-  }
-};
-
-struct WifiUserControl;
-// SET19 and SET20 carry no user-origin bit. Keep boot safety until a root-
-// controlled arm explicitly enables physical OFF. Neither startup ON nor
-// automatic joins can establish that the user requested a power change.
-struct WifiBootPower {
-  uint32_t armed = 0;
-  bool enabled = true; // configured once, before publishing the driver
-  void arm() { __atomic_store_n(&armed, 1u, __ATOMIC_RELEASE); }
-  bool isArmed() const { return __atomic_load_n(&armed, __ATOMIC_ACQUIRE) != 0; }
-  bool suppressOff() const { return enabled && !isArmed(); }
-  bool setPower(WifiUserControl &owner, bool on) const;
 };
 
 struct WifiUserControl {
@@ -110,8 +77,7 @@ struct WifiUserControl {
   uint32_t setPower(bool on) {
     uint32_t old = read(), next;
     do {
-      // ON can reopen the station gate after a sleep-preparation SET22.
-      // Native callers still need a fresh association request.
+      // ON can reopen the station gate after a sleep-preparation SET22; an association still needs a fresh request.
       if (power(old) == on && (!on || (old & kJoin))) return old;
       next = on ? (old | kPower | kJoin) : ((old + kSerial) & ~(kPower | kJoin)) | kCycle;
     } while (!__atomic_compare_exchange_n(&word, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
@@ -144,10 +110,4 @@ struct WifiUserControl {
     stopped(w);
   }
 };
-inline bool WifiBootPower::setPower(WifiUserControl &owner, bool on) const
-{
-  if (!on && suppressOff()) return false;
-  owner.setPower(on);
-  return true;
-}
 }

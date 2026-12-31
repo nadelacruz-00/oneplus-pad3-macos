@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests for the NVRAM and computer name persistence daemon."""
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -50,7 +51,7 @@ esac
 HOST_TOOLS = (
     '/bin/mkdir', '/bin/chmod', '/bin/cat', '/bin/rm', '/bin/mv',
     '/usr/bin/awk', '/usr/bin/sed', '/usr/bin/cut', '/usr/bin/tr',
-    '/usr/bin/head', '/usr/bin/touch', '/usr/bin/cmp',
+    '/usr/bin/head', '/usr/bin/touch', '/usr/bin/cmp', '/usr/bin/printf',
 )
 
 
@@ -243,6 +244,11 @@ class PersistNvram(unittest.TestCase):
                 self.assertEqual((db / 'nvram.txt').read_text(), self.old)
                 self.assertEqual((db / 'session').read_text(), 'old-boot\n')
                 self.assertFalse((root / 'restored').exists())
+
+    def test_launch_daemon_does_not_bind_stdio_to_dev_console(self):
+        plist = plistlib.loads(SCRIPT.with_name('org.erhai.persist.plist').read_bytes())
+        self.assertNotEqual(plist.get('StandardOutPath'), '/dev/console')
+        self.assertNotEqual(plist.get('StandardErrorPath'), '/dev/console')
 
 
 if __name__ == '__main__':

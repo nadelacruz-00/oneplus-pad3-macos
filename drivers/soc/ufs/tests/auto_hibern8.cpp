@@ -13,7 +13,6 @@
 #include <cstring>
 #include <initializer_list>
 
-#include "RootDiagnostics.h"
 #include "TransferPoll.h"
 #include "UfsAsyncQueue.h"
 #include "UfsReset.h"
@@ -88,6 +87,8 @@ struct FakeAsyncPort {
   uint32_t readOcs (unsigned s) const { return ocs[s]; }
   void wakeDirect (unsigned s, int status, uint32_t, bool) { woken[s] = true; wakeStatus[s] = status; }
   void scheduleDelivery (unsigned) { ++deliveries; }
+  void prepareDeliveryWait () {}
+  void deliveryWait () {}
   void armTimeout (uint64_t) {}
   void cancelTimeout () {}
   void lockTimeout () {}
@@ -144,7 +145,7 @@ IOReturn hostNop () { return kIOReturnSuccess; }
 void hostCpuQosQuiesce () {}
 void hostCpuQosResume () {}
 void hostAsyncDisarmTimeout () {}
-bool hostPowerGateClocks (const char **, uint32_t *gated) { *gated = 9; return true; }
+void hostPowerGateClocks () {}
 bool hostPowerRestoreClocks (const char **) { return true; }
 bool hostPowerClocksUp () { return true; }
 
@@ -347,7 +348,7 @@ void testSuspendResumeAndAbortTransitions ()
     hostAutoHibernateStart ();
     gHc.is = 0x40U;
     assert (!hostSuspend ());
-    assert (gPower.abortKind == UfsAbort::Link && gPower.state == UfsPower::On);
+    assert (gPower.aborts == 1 && gPower.state == UfsPower::On);
     assert (gHc.ahit == 0xc96U && gEngine.isAutoHibern8 ());
   }
 
@@ -422,7 +423,7 @@ using IOReturn = int;
 constexpr IOReturn kIOReturnNotReady = 1, kIOReturnBusy = 2, kIOReturnIOError = 3, kIOReturnTimeout = 4;
 constexpr unsigned kMillisecondScale = 1;
 struct FakeHost { uintptr_t hc = 1; uint64_t phys = 0x880000000ULL; } gHost;
-UfsRootDiagnostics gRootDiagnostic;
+const char *gRootStage = "";
 uint32_t gIs = 0, gHcs = 0x00000208U;  // UCRDY=1, UPMCRS=2 (not PWR_LOCAL -> forces hostLinkCommand error after linkBit latches)
 uint64_t gTick = 0;
 bool gManualActive = false;
@@ -443,7 +444,6 @@ void hostWrite (unsigned off, uint32_t v)
     gIs |= 0x400U | (v == 0x17U ? 0x40U : v == 0x18U ? 0x20U : 0U);
   }
 }
-void recordTransport (IOReturn, uint32_t) {}
 void rootStage (const char *) {}
 uint64_t mach_absolute_time () { return ++gTick; }
 void clock_interval_to_deadline (unsigned ms, unsigned, uint64_t *dl) { *dl = gTick + ms + 10; }
@@ -468,8 +468,7 @@ void testManualHibern8GuardClearsLinkBitOnError ()
     gLinkBitClearedBeforeUnmask = false;
     const char *why = "";
     assert (!hostLinkCommand (cmd, 0, &why));
-    assert ((gRootDiagnostic.linkStatus & expectedBit) == expectedBit);  // diagnostic kept the latched bit
-    assert (gLinkBitClearedBeforeUnmask);                                // cleared before unmasking UHES/UHXS
+    assert (gLinkBitClearedBeforeUnmask);  // cleared before unmasking UHES/UHXS
     assert ((gIs & expectedBit) == 0 && !gManualActive);
   }
   (void) &hostStopQueue;

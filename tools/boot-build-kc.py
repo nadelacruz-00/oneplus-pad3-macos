@@ -19,8 +19,6 @@ ROOT = Path(__file__).resolve().parents[1]
 BOARD = runpy.run_path(str(ROOT / "tools/board.py"))
 ADT = ROOT / "boot/adt"
 FIRMWARE = BOARD["CONFIG"]["boot"]["firmware"]
-BASE_ARGS = (f"-v pstore-console=0x{FIRMWARE['ramoops_base'] + FIRMWARE['console_offset']:X}"
-             f" pstore-console-size=0x{FIRMWARE['console_size']:X}")
 # The build carries no tablet's identity. XNU derives the hardware UUID (and the Bluetooth address) from
 # /chosen/unique-chip-id: the loader replaces this placeholder, and board.toml's mac-address-wifi0, with the values the
 # installer wrote to EFI/DARWIN/IDENTITY.BIN on the ESP. A boot without that file keeps both placeholders.
@@ -142,14 +140,20 @@ def split_boot_args(text):
     return head, tail
 
 
-def write_identity_with_tail(src, dst, tail, persistent=False):
+def write_identity_with_tail(src, dst, tail, persistent=False, product=None):
     """Copy board identity and inject firmware versions, /chosen/erhai-boot, and optional boot arguments.
 
     persistent: the Data volume survives reboots (data-persist other than 0). Without payload.adt.persistent_data the
     device tree says /chosen/ephemeral-storage = 1, and usermanagerd then skips its persona manager and aborts.
+    product: the tablet's name where it is not the board's.
     """
     text = src.read_text()
     cfg = tomllib.loads(text)
+    if product:
+        named = f'product-name = {json.dumps(cfg["adt"]["product"]["string"]["product-name"])}\n'
+        if text.count(named) != 1:
+            raise ValueError(f'missing {named.strip()} in {src}')
+        text = text.replace(named, f'product-name = {json.dumps(product)}\n')
     if "erhai-boot" in cfg.get("adt", {}).get("chosen", {}):
         raise ValueError(f"{src}: /chosen/erhai-boot is derived from [boot.stage0]; do not duplicate it")
     if persistent:
@@ -191,7 +195,6 @@ def main():
     for name in ("kc", "fd", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--dtb", type=Path, help="the device tree for the bootloader, on a board whose image carries one")
-    parser.add_argument("--adt-tools", type=Path, default=ADT)
     parser.add_argument("--board-config", type=Path, default=BOARD["TOML"])
     parser.add_argument("--root-volume-uuid")
     parser.add_argument("--abl-splash-region", action="store_true",
@@ -200,13 +203,14 @@ def main():
                         help="write the payload separately for EFI/DARWIN/BOOT.BIN and package only shim + FD")
     parser.add_argument("--shim", type=Path, help=f"the {ESP_SHIM} compile_esp_parts made for --fd (with --esp-bundle)")
     parser.add_argument("--board-dtb", type=Path, help=f"the {BOARD_DTB} compile_esp_parts made")
-    parser.add_argument("--boot-args")
+    parser.add_argument("--boot-args", required=True)
     parser.add_argument("--data-seed", type=Path)
     parser.add_argument("--project-image", type=Path,
                         help="packed project image; carried after the Data seed and mounted by the kernel (project-image=1)")
     parser.add_argument("--trust-cache", type=Path)
     parser.add_argument("--root-image", type=Path)
     parser.add_argument("--trust-inventory", type=Path)
+    parser.add_argument("--product", help="the tablet's name, of [[variants]] in board.toml (default: the board's)")
     parser.add_argument("--unique-chip-id", default=PLACEHOLDER_ECID, metavar="HEX",
                         help="ECID in the device tree (default: a placeholder the loader replaces from the ESP)")
     args = parser.parse_args()
@@ -221,13 +225,6 @@ def main():
     if args.shim and not args.esp_bundle:
         parser.error("--shim is the loader of an ESP bundle: an embedded payload changes its size")
     config_path = args.board_config.resolve()
-    board = tomllib.loads(config_path.read_text())
-    if args.boot_args is None:
-        if args.data_seed and args.trust_cache:
-            args.boot_args = (BASE_ARGS + " sheng-smp=1 erhai-reset-after=300 erhai-fbdump=1 droidvm-timebase-hz=24000000 native-ufs-root=1"
-                              " offline-apfs-load=1 data-persist=2 rootauth=0 stdio-log=apfs_boot_util")
-        else:
-            args.boot_args = BASE_ARGS + " erhai-reset-after=60"
     if args.project_image and "project-image=1" not in args.boot_args.split():
         args.boot_args += " project-image=1"
     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
@@ -241,17 +238,14 @@ def main():
         for sub in ("tooling/adt", "configs"):
             (device / sub).mkdir(parents=True)
         generator = device / "tooling/adt/make-erhai-adt.py"
-        src_gen = args.adt_tools / "make-erhai-adt.py"
-        if not src_gen.is_file():
-            src_gen = args.adt_tools / "make-sm8750-adt.py"
-        shutil.copyfile(src_gen, generator)
+        shutil.copyfile(ADT / "make-erhai-adt.py", generator)
         try:
             command, boot_args_tail = split_boot_args(args.boot_args)
         except ValueError as err:
             parser.error(str(err))
         identity_path = work / "board-identity.toml"
         persistent = any(a.startswith("data-persist=") and a != "data-persist=0" for a in args.boot_args.split())
-        write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent)
+        write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent, args.product)
         (device / "board.toml").symlink_to(identity_path)
         (device / "configs/k27-gop-display.toml").symlink_to(BOARD["GOP"])
         stage_adt_sources(work)
@@ -259,7 +253,7 @@ def main():
         hardware = args.board_dtb or board_dtb(work, work / BOARD_DTB)
         subprocess.run([sys.executable, generator, tree, "--dtb-in", hardware, "--identity", identity_path,
                         *(["--root-volume-uuid", args.root_volume_uuid] if args.root_volume_uuid else []),
-                        "--unique-chip-id", args.unique_chip_id, "--no-bt-address",
+                        "--unique-chip-id", args.unique_chip_id,
                         *(["--data"] if args.data_seed else []), *(["--trust"] if args.trust_cache else [])],
                        check=True, env=dict(os.environ, UNIXNU_RESEARCH=str(work), PYTHONDONTWRITEBYTECODE="1"))
         fields = [path.read_bytes() if path else b"" for path in (args.kc, tree, args.data_seed, args.trust_cache)]

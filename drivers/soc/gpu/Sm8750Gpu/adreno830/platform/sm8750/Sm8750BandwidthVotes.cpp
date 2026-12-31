@@ -18,11 +18,11 @@ Sm8750BandwidthRate Sm8750BandwidthVotes::wanted(const Sm8750BandwidthRate (&of)
 }
 IOReturn Sm8750BandwidthVotes::start(const Sm8750RpmhIo *drv2,const Sm8750RpmhResources *resources)
 {
-    if(!sending_.init() || !lock_.init() || !(now_=a830CallAllocate(call,this)) || !(later_=a830CallAllocate(call,this)))
+    if(!sending_.init() || !lock_.init() || !(now_=GpuCallAllocate(call,this)) || !(later_=GpuCallAllocate(call,this)))
         return kIOReturnNoMemory;
     Sm8750RpmhHostInit(&host_,drv2,resources);
-    window_=a830NsToAbs(uint64_t(WindowMs)*1000000);
-    hold_=a830NsToAbs(uint64_t(HoldMs)*1000000);
+    window_=GpuNsToAbs(uint64_t(WindowMs)*1000000);
+    hold_=GpuNsToAbs(uint64_t(HoldMs)*1000000);
     return change(Running)?kIOReturnIOError:kIOReturnSuccess;
 }
 
@@ -56,8 +56,8 @@ void Sm8750BandwidthVotes::armLocked()
     }
     if(at==armed_)return;
     armed_=at;
-    if(at==UINT64_MAX)a830CallCancel(later_);
-    else a830CallEnterDelayed(later_,at);
+    if(at==UINT64_MAX)GpuCallCancel(later_);
+    else GpuCallEnterDelayed(later_,at);
 }
 void Sm8750BandwidthVotes::need(unsigned user,Sm8750BandwidthRate rate)
 {
@@ -69,7 +69,7 @@ void Sm8750BandwidthVotes::need(unsigned user,Sm8750BandwidthRate rate)
     bool send;
     {
         GpuHeld held(lock_);
-        const uint64_t now=a830Now();
+        const uint64_t now=GpuNow();
         const Sm8750BandwidthRate before=vote_;
         lookLocked(now);                               /* what lasted until now counts, although it ends */
         hearLocked(now,user,rate);
@@ -77,7 +77,7 @@ void Sm8750BandwidthVotes::need(unsigned user,Sm8750BandwidthRate rate)
         armLocked();
         send=!(vote_==before);
     }
-    if(send)a830CallEnter(now_);
+    if(send)GpuCallEnter(now_);
 }
 
 /* Under lock_. */
@@ -85,7 +85,7 @@ bool Sm8750BandwidthVotes::nextLocked(uint64_t now,Sm8750BandwidthRate *send)
 {
     if(state_==Boot)return false;
     if(state_==Running)lookLocked(now);
-    *send=state_==Parked?parked_:vote_;
+    *send=state_==Parked?Sm8750BandwidthRate{}:vote_;
     return !sent_valid_ || !(*send==report_.sent);
 }
 int Sm8750BandwidthVotes::settle()
@@ -96,7 +96,7 @@ int Sm8750BandwidthVotes::settle()
     for(Sm8750BandwidthRate rate;;) {
         {
             GpuHeld held(lock_);
-            const uint64_t now=a830Now();
+            const uint64_t now=GpuNow();
             const bool send=nextLocked(now,&rate);
             if(!send || status) {
                 retry_=send?now+hold_:UINT64_MAX;
@@ -129,15 +129,10 @@ int Sm8750BandwidthVotes::change(State state)
     }
     return settle();
 }
-int Sm8750BandwidthVotes::park(bool scanning)
+int Sm8750BandwidthVotes::park()
 {
-    if(__atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Boot)return Sm8750RpmhOk;
-    {
-        GpuHeld held(lock_);
-        const Sm8750BandwidthRate scanned[SM8750_BANDWIDTH_USERS]={needOf(SM8750_BANDWIDTH_DISPLAY),needOf(SM8750_BANDWIDTH_EXTERNAL)};
-        parked_=scanning?wanted(scanned):Sm8750BandwidthRate{};
-    }
-    return change(Parked);
+    if(needOf(SM8750_BANDWIDTH_DISPLAY).average || needOf(SM8750_BANDWIDTH_EXTERNAL).average)return Sm8750RpmhBusy;
+    return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Boot?int(Sm8750RpmhOk):change(Parked);
 }
 int Sm8750BandwidthVotes::unpark()
 {

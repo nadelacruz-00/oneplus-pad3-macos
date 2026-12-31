@@ -7,17 +7,20 @@
 static uint8_t image[IMAGE_BYTES];
 static struct touch_spi *waiting;
 static inline void touch_delay_us(unsigned us) { waiting->select_held = waiting->select_out && us >= 2; }
-static inline void touch_sleep_ms(unsigned ms) { waiting->slept_ms += ms; }
 
-static const char *load(struct touch_spi *s, struct nt36536_reply *reply)
+static const char *load(struct touch_spi *s, struct nt36536_start *start)
 {
-    struct nt36536_trim trim;
-    struct touch_spi_levels levels = {0, 0, 0};
+    memset(start, 0, sizeof(*start));
     waiting = s;
-    assert(nt36536_read_trim(s, &trim, &levels) && s->trim_cleared);
-    assert(!memcmp(trim.id, s->trim, sizeof(trim.id)));
-    assert(!levels.mismatched && (levels.high & 0xe) == 0xe && (levels.low & 0xe) == 0xe);
-    return nt36536_load(s, image, reply);
+    while (start->step != NT36536_STARTED) {
+        const unsigned before = s->edges;
+        s->slept_ms += nt36536_start_step(s, image, start);
+        /* At the most the page, the register and 1 KiB of the image. */
+        assert(s->edges - before <= 16 * (3 + 1 + 1024));
+    }
+    assert(s->trim_cleared && !memcmp(start->trim.id, s->trim, sizeof(s->trim)));
+    assert(!start->levels.mismatched && (start->levels.high & 0xe) == 0xe && (start->levels.low & 0xe) == 0xe);
+    return start->failed;
 }
 
 static void test_download(void)
@@ -27,52 +30,52 @@ static void test_download(void)
         {0x00, 0x00, 0x00, 0, 0x43, 0xfe, 0x01, 0, 0xae, 0x63, 0xb8, 0xa6},
         {0x00, 0x00, 0x10, 0, 0xf7, 0x59, 0x01, 0, 0x7e, 0xad, 0x14, 0xdf},
     };
-    struct nt36536_reply reply;
+    struct nt36536_start start;
+    const struct nt36536_reply *reply = &start.reply;
     struct touch_spi s = chip();
     for (unsigned n = 0; n < IMAGE_BYTES; ++n) image[n] = (uint8_t)(n * 2654435761u >> 13);
-    assert(!load(&s, &reply));
+    assert(!load(&s, &start));
     assert(s.boot_ready && s.uploaded == 0x1fe44 + 0x159f8 + 0x200);
     assert(!memcmp(s.crc, crc, sizeof(crc)));
     assert(!memcmp(sram, image + 0x250, 0x1fe44));
     assert(!memcmp(sram + 0x100000, image + 0x22000, 0x159f8));
     assert(!memcmp(sram + 0x1159f8, image, 0x200));
-    assert(reply.length == NT36536_INFO_BYTES && reply.bytes[0] == 0x12 && nt36536_wide_contacts(reply.bytes));
+    assert(reply->length == NT36536_INFO_BYTES && reply->bytes[0] == 0x12 && nt36536_wide_contacts(reply->bytes));
 }
 
 static void test_failures(void)
 {
-    struct nt36536_reply reply;
-    struct nt36536_trim trim;
-    struct touch_spi_levels levels = {0, 0, 0};
+    struct nt36536_start start;
+    const struct nt36536_reply *reply = &start.reply;
     for (unsigned n = 0; n < 6; ++n) {
         struct touch_spi s = chip();
-        waiting = &s;
         s.trim[n] ^= 0x40;
-        assert(nt36536_read_trim(&s, &trim, &levels) == (n == 2));
-        assert(!s.uploaded);
+        const char *failed = load(&s, &start);
+        if (n == 2) assert(!failed);
+        else assert(!strcmp(failed, "trim") && !reply->length && s.resets == 1 && !s.uploaded);
     }
 
     struct touch_spi s = chip();
     s.cascade = 1;
-    assert(!strcmp(load(&s, &reply), "cascade") && reply.length == 1 && reply.bytes[0] == 1 && s.resets == 1);
+    assert(!strcmp(load(&s, &start), "cascade") && reply->length == 1 && reply->bytes[0] == 1 && s.resets == 1);
 
     s = chip();
     s.copy_polls = 201;
-    assert(!strcmp(load(&s, &reply), "SRAM copy") && reply.bytes[0] == 0x56 && s.copy_reads == 200 && !s.boot_ready);
+    assert(!strcmp(load(&s, &start), "SRAM copy") && reply->bytes[0] == 0x56 && s.copy_reads == 200 && !s.boot_ready);
     s = chip();
     s.copy_polls = 200;
-    assert(!load(&s, &reply));
+    assert(!load(&s, &start));
 
     s = chip();
     s.state_polls = 12;
-    assert(!strcmp(load(&s, &reply), "boot state") && reply.length == 1 && s.state_reads == 11);
+    assert(!strcmp(load(&s, &start), "boot state") && reply->length == 1 && s.state_reads == 11);
     s = chip();
     s.state_polls = 11;
-    assert(!load(&s, &reply));
+    assert(!load(&s, &start));
 
     s = chip();
     s.version_bar = 0xec;
-    assert(!strcmp(load(&s, &reply), "firmware info") && reply.length == NT36536_INFO_BYTES && reply.bytes[1] == 0xec);
+    assert(!strcmp(load(&s, &start), "firmware info") && reply->length == NT36536_INFO_BYTES && reply->bytes[1] == 0xec);
 }
 
 static void test_running(void)

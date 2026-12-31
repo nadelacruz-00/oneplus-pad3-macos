@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:10:00 +0800
+Subject: [PATCH] arm64: record a sleep in the PMIC
+
+Eight bytes of the PMK8550's SDAM2 (SM8750_SLEEP_SDAM_OFFSET, 0x68) hold the
+seconds asleep, the number of passes of the loop, the interrupt and the reason
+of the wake, and whether CX, the DDR and the AOP went down and the loop came
+back from its first idle. They are written at the entry, at every feed of the
+watchdog and at the end, so a reset in the middle of a sleep leaves how far it
+got.
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 682b8e8..9d1aa35 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -65,8 +65,26 @@
+ _Static_assert(SM8750_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
+     "printf line limit must match XNU SERIAL_CONS_BUF_SIZE");
+ 
++/* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x68 from boards/erhai/board.toml. */
++#define SM8750_SDAM2_PPID 0x071u
++#ifndef SM8750_SLEEP_SDAM_OFFSET
++#define SM8750_SLEEP_SDAM_OFFSET 0x68u
++#endif
++
++static bool sm8750_sdam2_ready;
++
+ struct sm8750_irq_crumb sm8750_irq_crumbs[MAX_CPUS];
+ 
++static bool
++sm8750_sdam2_ensure_ready(void)
++{
++	if (SM8750_SLEEP_SDAM_OFFSET != 0 && !sm8750_sdam2_ready) {
++		uint8_t probe = 0u;
++		sm8750_sdam2_ready = sm8750_sdam_read8(SM8750_SDAM2_PPID, (uint8_t)SM8750_SLEEP_SDAM_OFFSET, &probe) == 0;
++	}
++	return sm8750_sdam2_ready;
++}
++
+ extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
+     void *context, uint32_t *readback, uint64_t *router);
+ extern kern_return_t armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+@@ -2051,6 +2069,80 @@ sm8750_handle_spmi_irq(void)
+ 	return SM8750_WAKE_IRQ;
+ }
+ 
++static void
++sm8750_rpmh_read_counts(uint32_t out[3])
++{
++	out[0] = 0u;
++	out[1] = 0u;
++	out[2] = 0u;
++	if (sm8750_rpmh_stats == NULL) {
++		return;
++	}
++	for (int r = 0; r < 3; r++) {
++		const volatile uint32_t *rec = sm8750_rpmh_stats + (SM8750_RPMH_RECORDS + 32 * r) / 4;
++		const uint32_t name = rec[0];
++		const uint32_t count = rec[1];
++		if (name == 0x64736f61u) {        /* "aosd" */
++			out[0] = count;
++		} else if (name == 0x64737863u) { /* "cxsd" */
++			out[1] = count;
++		} else if ((name & 0x00ffffffu) == 0x00726464u) { /* "ddr" */
++			out[2] = count;
++		}
++	}
++}
++
++static uint8_t
++sm8750_sdam2_collapse_flags(const uint32_t rpmh0[3], bool exited)
++{
++	uint32_t rpmh1[3] = { 0u, 0u, 0u };
++	sm8750_rpmh_read_counts(rpmh1);
++	uint8_t flags = 0x10u; /* v1 packed layout in existing 0x68..0x6f slot */
++	if (rpmh1[1] > rpmh0[1]) {
++		flags |= 0x01u; /* cxsd_inc */
++	}
++	if (rpmh1[2] > rpmh0[2]) {
++		flags |= 0x02u; /* ddr_inc */
++	}
++	if (rpmh1[0] > rpmh0[0]) {
++		flags |= 0x04u; /* aosd_inc */
++	}
++	if (exited) {
++		flags |= 0x08u; /* clean loop exit */
++	}
++	return flags;
++}
++
++static void
++sm8750_sdam2_write_forensics(uint32_t elapsed_s, uint32_t poll_count, uint32_t wake_irq, int reason, uint8_t flags)
++{
++	if (!sm8750_sdam2_ready) {
++		return;
++	}
++	const uint16_t e16 = elapsed_s > 0xffffu ? 0xffffu : (uint16_t)elapsed_s;
++	const uint16_t p16 = poll_count > 0xffffu ? 0xffffu : (uint16_t)poll_count;
++	const uint16_t q16 = wake_irq > 0xffffu ? 0xffffu : (uint16_t)wake_irq;
++	const uint8_t r8 = reason > 0 && reason <= (uint8_t)~ERHAI_RESET_MASK ? (uint8_t)reason : 0u;
++	const uint8_t buf[8] = {
++		(uint8_t)(e16 & 0xffu),
++		(uint8_t)((e16 >> 8) & 0xffu),
++		(uint8_t)(p16 & 0xffu),
++		(uint8_t)((p16 >> 8) & 0xffu),
++		(uint8_t)(q16 & 0xffu),
++		(uint8_t)((q16 >> 8) & 0xffu),
++		r8,
++		flags,
++	};
++	/* drivers/nvmem/qcom-spmi-sdam.c: persist packed v1 forensics in SDAM2 0x68..0x6f across reset. The wake reason takes the
++	 * low half of its byte: the high half is how the last session ended (erhai_reset_cause.h), which this does not touch. */
++	_Static_assert(SM8750_WAKE_CANCELLED <= (uint8_t)~ERHAI_RESET_MASK, "a wake reason fits the low half of its byte");
++	for (unsigned i = 0; i < sizeof(buf); i++) {
++		const uint8_t reg = (uint8_t)(SM8750_SLEEP_SDAM_OFFSET + i);
++		(void)(i == 6 ? sm8750_sdam_update8(SM8750_SDAM2_PPID, reg, (uint8_t)~ERHAI_RESET_MASK, buf[i]) :
++		    sm8750_sdam_write8(SM8750_SDAM2_PPID, reg, buf[i]));
++	}
++}
++
+ static void
+ sm8750_rpmh_log(const char *when, uint32_t n)
+ {
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index 973a0c2..f89cc41 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -74,6 +74,9 @@ void sm8750_reboot_begin(int halt, int panic);
+ /* erhai-psci-halt, PE_halt_restart through PSCI; machdep.erhai_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
+ int erhai_psci_halt_get(void);
+ int erhai_psci_halt_set(int on);
++/* Serialized SPMI EE0 PMIC SDAM read/write helpers (defined in machine_routines.c). */
++int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
++int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
+ /* The bits of MASK only, the others kept, for a byte two users share. */
+ int sm8750_sdam_update8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val);
+ /* The same for a path that resets the tablet next: a bounded wait for the SPMI lock, no mapping; -8 when it gave up. */

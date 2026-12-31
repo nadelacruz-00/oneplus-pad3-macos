@@ -53,8 +53,15 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
     const int32_t *v = b.value;
     PowerValues p = {};
     p.percent = (int64_t(v[PbmCapacity]) + 50) / 100;
+    p.voltageMv = v[PbmVoltage] / 1000;
+#ifdef ERHAI_GAUGE_PINS
     p.fullMah = v[PbmFull] / 1000; p.designMah = v[PbmDesign] / 1000;
-    p.rawMah = v[PbmChargeCounter] / 1000; p.voltageMv = v[PbmVoltage] / 1000;
+    p.rawMah = v[PbmChargeCounter] / 1000;
+#else
+    // The firmware's charge counter starts at 0 with every start of the ADSP, and its capacities are not the pack's.
+    p.fullMah = p.designMah = kCell.capacityMah;
+    p.rawMah = int64_t(v[PbmCapacity]) * p.fullMah / 10000;
+#endif
     p.valid = p.percent >= 0 && p.percent <= 100 && p.fullMah >= 4000 && p.fullMah <= 20000 &&
         p.designMah >= 4000 && p.designMah <= 20000 && p.rawMah >= 0 &&
         p.rawMah <= p.fullMah + p.fullMah / 20 && p.voltageMv >= 2500 && p.voltageMv <= 5000;

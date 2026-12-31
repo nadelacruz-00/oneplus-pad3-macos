@@ -312,23 +312,38 @@ void testStorageBoost()
     // The floor holds for as long as commands are in flight, and the next switch after them lowers the clock.
     clockNow = 500000;
     boostStorage(true);
-    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
+    CHECK(hw.mmio == perf.levels[wantPerf].key && !hw.mmio1 && !tracker.boostFloorKhz(1, clockNow));
     governor::ThreadLoad light{clockNow, 0, 0, 0, 0};
     perfcontrol_thread_data waiter{PERFCONTROL_CLASS_NONUI, &light};
     clockNow += 5000000;
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &waiter, nullptr, nullptr);
     CHECK(schedState.sched[0].nextLevel == wantPerf);
+
+    // Prime joins with its first command; the next ones write nothing.
+    boostStoragePrime();
+    CHECK(hw.mmio1 == prime.levels[wantPrime].key && tracker.boostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
+    boostStoragePrime();
+    CHECK(schedState.levelChanges[1] == 1);
+
     boostStorage(false);
     CHECK(schedState.sched[0].nextLevel == wantPerf && tracker.boostFloorKhz(0, clockNow) == 0u);
+    CHECK(tracker.boostFloorKhz(1, clockNow) == 0u);
     clockNow += 10000;
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &waiter, nullptr, nullptr, nullptr);
     CHECK(schedState.sched[0].nextLevel < wantPerf);
 
+    // Prime's commands do not carry over to the next hold.
+    boostStorage(true);
+    CHECK(tracker.boostFloorKhz(0, clockNow) && !tracker.boostFloorKhz(1, clockNow));
+    boostStorage(false);
+
     // Not while the governor is off.
     cpuMode = 1;
-    hw.mmio = 0;
+    schedState.sched[0].nextLevel = schedState.sched[1].nextLevel = 0;
+    hw.mmio = hw.mmio1 = 0;
     boostStorage(true);
-    CHECK(hw.mmio == 0);
+    boostStoragePrime();
+    CHECK(hw.mmio == 0 && hw.mmio1 == 0);
     boostStorage(false);
     cpuMode = 2;
 }

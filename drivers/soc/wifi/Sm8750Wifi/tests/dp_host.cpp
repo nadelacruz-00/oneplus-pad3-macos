@@ -110,10 +110,9 @@ int main()
   Arena arena;
   arenaInit(arena, window, 0x1'2340'0000ull, bytes);
   HttRx rx;
-  CHECK(httPlan(rx, arena, true));
+  CHECK(httPlan(rx, arena));
   const uint32_t httUsed = arena.used;
   httFill(rx);
-  CHECK(rx.rbm == kRxBufRbmSw1);
   for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) CHECK(rx.refillVa[i] && rx.refillVa[i] == window + (rx.refillBus[i] - arena.bus));
   Dp dp;
   CHECK(dpPlan(dp, arena, &rx));
@@ -121,14 +120,14 @@ int main()
   CHECK(kDpTclEntries == 512 && kDpTxCompEntries == 1024 && kDpReoEntries == 2048);
   CHECK(kDpReoExcEntries == 128 && kDpRelEntries == 16384 && kDpIdleEntries == 32768 && kDpTxBuffers == 1023);
   CHECK(kDpLinkReturnEntries == 64 && dp.linkReturn.entries == 64 && dp.linkReturn.words == 8);
-  CHECK(httUsed == 17264640u && arena.used == 27260928u && arena.used < kDmaWindowBytesL5);
+  CHECK(httUsed == 17264640u && arena.used == 27260928u && arena.used < kDmaWindowBytes);
   CHECK(dp.planned && dp.linkDescs == kDpIdleEntries - 1);
   CHECK((dp.linkBus & 127) == 0);
   Chip chip;
   ChipIo io{&chip, chipRead, chipWrite};
   chip.regs[kDpReoMiscCtrl] = 0xffffffffu;   // what is there already: only the fragment and BAR fields change
   chip.regs[kDpReoGenEnable] = 0x1;
-  dpProgram(dp, io, kMsiAddress);
+  dpProgramBlocks(dp, io, kMsiAddress, [](uint32_t) {});
   CHECK(dp.programmed);
   // The rings the chip produces into interrupt, with ath12k's thresholds (an entry is eight words; the timer counts 8 us).
   const struct { uint32_t r0, entries, us; } interrupts[] = {
@@ -249,6 +248,8 @@ int main()
   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     got.push_back({kind, length, csumValid, std::vector<uint8_t>(frame, frame + length)});
   };
+  constexpr uint64_t nearWrap = (1ull << 32) - 100;
+  dp.st.rxBytes = nearWrap;
   CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     CHECK(rx.refillPosted == postedBefore && *refill.head == refillBefore * refill.entryWords);
     deliver(kind, frame, length, csumValid);
@@ -257,6 +258,7 @@ int main()
   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
   CHECK(got[1].kind == kDpRxEthernet && got[1].length == ip.size() && got[1].bytes == ip);
   CHECK(dp.st.rxEapol == 1 && dp.st.rxFrames == 2 && dp.st.lastEapolLength == 99 && dp.st.rxRecycled == 2);
+  CHECK(dp.st.rxBytes == nearWrap + eapol.size() + ip.size());
   CHECK(chip.regs[kDpReo2Sw1R2 + 4] == 2 * 8);          // our tail, in words
   CHECK(refill.ours == (refillBefore + 2) % refill.entries);
   CHECK(*refill.head == refill.ours * refill.entryWords);
@@ -362,6 +364,53 @@ int main()
     CHECK(got.size() == 1 && got[0].kind == kDpRxEthernet && got[0].bytes == arp);
     CHECK(dp.st.relDelivered == 1 && dp.st.rxFrames == frames + 1 && dp.st.relRecycled == 3);
     CHECK(chip.regs[kDpWbm2Sw0R2 + 3 * 8 + 4] == 4 * 8);
+
+    // the access point's group frames: the one just read, and those the receive DMA could not decrypt, which keep their
+    // 802.11 header; its unicast ones, another network's and those with another error are not counted
+    CHECK(dp.st.groupRead == 1 && dp.st.groupMissed == 0);
+    std::memcpy(dp.bssid, kAp, 6);
+    const uint32_t bad = kRxDescMcbc | 1u << 29;
+    const auto released = [&](uint8_t fc, uint32_t error, uint32_t info13, uint8_t lastOfBssid = kAp[5], uint8_t key = 2) {
+      const uint32_t header = (fc & 0x80) ? 26 : 24;
+      std::vector<uint8_t> raw(header + 60, 0x44);
+      raw[0] = fc;
+      raw[1] = 0x42;   // from the distribution system, protected
+      std::memset(&raw[4], (info13 & kRxDescMcbc) ? 0xff : 0x02, 6);
+      std::memcpy(&raw[10], kAp, 6);
+      raw[15] = lastOfBssid;
+      raw[header + 3] = uint8_t(key << 6 | 0x20);
+      fillRx(rx, 22, raw, 2, info13, true, kRxDecapRaw);
+      uint8_t *r = dp.rel3.va + dp.rel3.ours * dp.rel3.words * 4;
+      put32(r, uint32_t(rx.refillBus[22]));
+      put32(r + 4, (uint32_t(rx.refillBus[22] >> 32) & 0xffu) | kDpRbmSw1 << 8 | 22u << 12);
+      put32(r + 8, kDpRelSrcRxdma | error << 19);
+      *dp.rel3.theirs = (dp.rel3.ours + 1) % dp.rel3.entries * dp.rel3.words;
+      const uint32_t missed = dp.st.groupMissed;
+      CHECK(dpPoll(dp, io, deliver) == 1);
+      return dp.st.groupMissed - missed;
+    };
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, bad) == 1 && dp.st.groupMissedKey == 2);
+    CHECK(released(0x88, kDpRxdmaErrDecrypt, bad, kAp[5], 3) == 1 && dp.st.groupMissedKey == 3);   // QoS data
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, 1u << 29) == 0);
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, bad, kAp[5] ^ 1) == 0);
+    CHECK(released(0x08, 5, bad) == 0);   // an unencrypted one, which anybody can send
+    CHECK(dp.st.groupRead == 1 && got.size() == 1);
+    // while AWDL receives, a peer's group frame is not one read from the access point
+    fillRx(rx, 23, arp, 2, kRxDescMcbc);
+    put32(rx.refillVa[23] + kRxDescMpduInfo4, kRxMpduAddr2Valid);
+    std::memcpy(rx.refillVa[23] + kRxDescMpduAddr2, kOwn, 6);
+    fillRx(rx, 24, arp, 2, kRxDescMcbc);
+    put32(rx.refillVa[24] + kRxDescMpduInfo4, kRxMpduAddr2Valid);
+    std::memcpy(rx.refillVa[24] + kRxDescMpduAddr2, kAp, 6);
+    for (const uint32_t cookie : {23u, 24u}) {
+      uint8_t *r = dp.rel3.va + dp.rel3.ours * dp.rel3.words * 4;
+      put32(r, uint32_t(rx.refillBus[cookie]));
+      put32(r + 4, (uint32_t(rx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+      put32(r + 8, kDpRelSrcReo);
+      *dp.rel3.theirs = (dp.rel3.ours + 1) % dp.rel3.entries * dp.rel3.words;
+      CHECK(dpPoll(dp, io, deliver) == 1);
+      CHECK(dp.st.groupRead == (cookie == 23 ? 1u : 2u));
+    }
   }
   // ---- the exception ring: counted, its push reason and error kept, passed over
   {
@@ -453,6 +502,67 @@ int main()
     CHECK(get32(slotLast + 4) == ((uint32_t(bus2 >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | index2 << 12));
     CHECK(get32(slotLast + 8) == 0x44u);
     for (uint32_t w = 3; w < dp.linkReturn.words; ++w) CHECK(get32(slotLast + w * 4) == 0);
+    *dp.linkReturn.theirs = 0;
+  }
+
+  // ---- an exception whose buffers fill two link descriptors: it waits until SW2WBM0 has room for both
+  {
+    const uint32_t idxA = 10, idxB = 11;
+    uint8_t *linkA = dp.linkVa + idxA * kDpLinkDescBytes;
+    uint8_t *linkB = dp.linkVa + idxB * kDpLinkDescBytes;
+    std::memset(linkA, 0, kDpLinkDescBytes);
+    std::memset(linkB, 0, kDpLinkDescBytes);
+    auto fillMsdu = [&](uint8_t *link, uint32_t slot, uint32_t cookie) {
+      uint8_t *info = link + kDpLinkMsduAt + slot * kDpLinkMsduBytes;
+      put32(info, uint32_t(rx.refillBus[cookie]));
+      put32(info + 4, (uint32_t(rx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+    };
+    fillMsdu(linkA, 0, 40);
+    fillMsdu(linkA, 1, 41);
+    const uint64_t busA = dp.linkBus + idxA * kDpLinkDescBytes;
+    const uint64_t busB = dp.linkBus + idxB * kDpLinkDescBytes;
+    put32(linkA + kDpLinkNextAt + 0, uint32_t(busB));
+    put32(linkA + kDpLinkNextAt + 4, (uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12);
+    fillMsdu(linkB, 0, 42);
+
+    uint8_t *e = dp.reoExc.va + dp.reoExc.ours * dp.reoExc.words * 4;
+    put32(e + 0, uint32_t(busA));
+    put32(e + 4, (uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12);
+    put32(e + 28, kDpReoBufTypeLinkDesc | 2u << kDpReoPushShift | 7u << kDpReoErrShift);
+
+    // room for one of the two
+    const uint32_t excOursBefore = dp.reoExc.ours;
+    const uint32_t excEntriesBefore = dp.st.excEntries;
+    const uint32_t excLinksBefore = dp.st.excLinks;
+    const uint32_t excRetBefore = dp.st.excLinksReturned;
+    const uint32_t excFullBefore = dp.st.excLinkReturnFull;
+    const uint32_t excBufBefore = dp.st.excBufRecycled;
+    const uint32_t postedBefore = rx.refillPosted;
+    dp.linkReturn.ours = dp.linkReturn.entries - 2;
+    *dp.linkReturn.theirs = 0;
+    const uint32_t retStart = dp.linkReturn.ours;
+    *dp.reoExc.theirs = ((excOursBefore + 1) % dp.reoExc.entries) * dp.reoExc.words;
+    CHECK(!dpTrafficPending(dp) && dpWaitsForRoom(dp));
+    CHECK(dpPoll(dp, io, deliver) == 0);
+    CHECK(dp.reoExc.ours == excOursBefore && dp.st.excEntries == excEntriesBefore);
+    CHECK(dp.st.excLinkReturnFull == excFullBefore + 1 && dp.st.excLinksReturned == excRetBefore);
+    CHECK(dp.st.excBufRecycled == excBufBefore && rx.refillPosted == postedBefore);
+
+    // room for both
+    *dp.linkReturn.theirs = dp.linkReturn.words;
+    CHECK(dpTrafficPending(dp));
+    CHECK(dpPoll(dp, io, deliver) == 1);
+    CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+    CHECK(dp.reoExc.ours == (excOursBefore + 1) % dp.reoExc.entries);
+    CHECK(dp.st.excEntries == excEntriesBefore + 1);
+    CHECK(dp.st.excLinks == excLinksBefore + 2 && dp.st.excLinksReturned == excRetBefore + 2);
+    CHECK(dp.st.excBufRecycled == excBufBefore + 3 && rx.refillPosted == postedBefore + 3);
+    const uint8_t *cmdA = dp.linkReturn.va + retStart * dp.linkReturn.words * 4;
+    const uint8_t *cmdB = dp.linkReturn.va + ((retStart + 1) % dp.linkReturn.entries) * dp.linkReturn.words * 4;
+    CHECK(get32(cmdA + 0) == uint32_t(busA));
+    CHECK(get32(cmdA + 4) == ((uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12));
+    CHECK(get32(cmdB + 0) == uint32_t(busB));
+    CHECK(get32(cmdB + 4) == ((uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12));
     *dp.linkReturn.theirs = 0;
   }
 
@@ -603,7 +713,7 @@ int main()
     reoEntry(dp, slot, rx.refillBus[63], 63, uint32_t(rfc1042.size()), kDpMsduFirst);
     slot = (slot + 1) % dp.reo.entries;
     *dp.reo.theirs = slot * dp.reo.words;
-    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && !dp.rxAmsduActive);
+    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && dp.rxAmsdu.owner == kDpAmsduNone);
     reoEntry(dp, slot, rx.refillBus[64], 64, uint32_t(sub1.size()), 0);
     slot = (slot + 1) % dp.reo.entries;
     reoEntry(dp, slot, rx.refillBus[65], 65, uint32_t(sub2.size()), kDpMsduLast);
@@ -659,7 +769,8 @@ int main()
     reoEntry(dp, slot, rx.refillBus[75], 75, uint32_t(sub0.size()), kDpMsduFirst | kDpMsduLast);  // next MPDU
     slot = (slot + 1) % dp.reo.entries;
     *dp.reo.theirs = slot * dp.reo.words;
-    CHECK(dpPoll(dp, io, deliver) == 3 && !dp.rxInContinuation && !dp.rxAmsduActive && dp.st.rxMulti == multiCont + 3);
+    CHECK(dpPoll(dp, io, deliver) == 3 && !dp.rxInContinuation && dp.rxAmsdu.owner == kDpAmsduNone &&
+          dp.st.rxMulti == multiCont + 3);
     CHECK(got.size() == 1 && got[0].bytes == sub0);
 
     // 4. rel3 (WBM2SW3) never delivers A-MSDU subframes (neither multi-subframe nor 1-subframe AMSDU_PRESENT).
@@ -680,11 +791,11 @@ int main()
     *dp.rel3.theirs = rslot * dp.rel3.words;
     CHECK(dpPoll(dp, io, deliver) == 2 && got.empty() && dp.st.rxMulti == multiRel + 2);
 
-    // 5. dpTxStop clears rxInContinuation and rxAmsduActive so teardown cannot poison the next association.
+    // 5. dpTxStop clears rxInContinuation and rxAmsdu so teardown cannot poison the next association.
     dp.rxInContinuation = true;
-    dp.rxAmsduActive = true;
+    dp.rxAmsdu.owner = kDpAmsduEn0;
     dpTxStop(dp);
-    CHECK(!dp.rxInContinuation && !dp.rxAmsduActive);
+    CHECK(!dp.rxInContinuation && dp.rxAmsdu.owner == kDpAmsduNone);
   }
 
   // ---- the transmit side (MMIO-free staging + batched doorbell + checksum offload)
@@ -738,9 +849,11 @@ int main()
     const uint32_t c0 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
     const uint32_t c1 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4;
     const uint32_t c2 = SM8750_WIFI_CSUM_TCP6;
+    dp.st.txBytes = nearWrap;
     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c0));
     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c1));
     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c2));
+    CHECK(dp.st.txBytes == nearWrap + 3 * ip.size());
     CHECK(chip.writes.size() == writesBefore);  // strictly zero MMIO while staging
     CHECK(get32(dp.tcl.va + ((slotStart + 0) % dp.tcl.entries) * 32 + 16) ==
           (uint32_t(ip.size()) | kDpTclCksumIp4 | kDpTclCksumTcp4));
@@ -866,25 +979,16 @@ int main()
     Chip c2;
     ChipIo io2{&c2, chipRead, chipWrite};
     std::vector<std::pair<uint32_t, size_t>> traced;   // block, accesses before it
-    dpProgramBlocks(d2, io2, kMsiAddress, kDpBlockReo, [&](uint32_t block) { traced.push_back({block, c2.writes.size()}); });
-    CHECK(traced.size() == 4 && traced[0].first == kDpBlockProbe && traced[3].first == kDpBlockReo);
+    dpProgramBlocks(d2, io2, kMsiAddress, [&](uint32_t block) { traced.push_back({block, c2.writes.size()}); });
+    CHECK(traced.size() == kDpBlocks && traced[0].first == kDpBlockProbe && traced[3].first == kDpBlockReo && d2.programmed);
     CHECK(traced[0].second == 0 && traced[1].second == 0);   // block 0 only reads
-    CHECK(!d2.programmed && d2.blocksDone == 4);
-    CHECK(written(c2, kDpTcl1R0) && written(c2, kDpWbm2Sw0R0) && written(c2, kDpReo2Sw1R0));
-    CHECK(!written(c2, kDpReo2Sw0R0) && !written(c2, kDpIdleLinkR0) && !written(c2, kDpReoDestIx2));
+    CHECK(c2.regs[kDpReoDestIx3] == 0x11111111u);
     // each block's first write is inside the range the trace names
     for (size_t i = 1; i < traced.size(); ++i) {
       const DpBlockRange g = dpBlockRange(d2, traced[i].first);
       const uint32_t first = c2.writes[traced[i].second].first;
       CHECK(first >= g.first && first <= g.last);
     }
-    Dp d3;
-    CHECK(dpPlan(d3, a2, &rx));
-    Chip c3;
-    ChipIo io3{&c3, chipRead, chipWrite};
-    uint32_t calls = 0;
-    dpProgramBlocks(d3, io3, kMsiAddress, kDpBlocks - 1, [&](uint32_t) { ++calls; });
-    CHECK(calls == kDpBlocks && d3.programmed && d3.blocksDone == kDpBlocks && c3.regs[kDpReoDestIx3] == 0x11111111u);
     for (uint32_t b = 0; b < kDpBlocks; ++b) CHECK(dpBlockName(b)[0] != '?');
     std::free(w2);
   }
@@ -900,9 +1004,9 @@ int main()
   // ---- NAPI budget (64 entries per poll) and dpTrafficPending across full-ring bursts
   {
     arena.used = 0;
-    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+    CHECK(httPlan(rx, arena) && dpPlan(dp, arena, &rx));
     httFill(rx);
-    dpProgram(dp, io, kMsiAddress);
+    dpProgramBlocks(dp, io, kMsiAddress, [](uint32_t) {});
     HttRing &burstRefill = rx.ring[kHttRefill];
     burstRefill.announced = true;
     uint32_t produced = 0, delivered = 0;

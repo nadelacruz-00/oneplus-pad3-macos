@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Leo Zhang.
 #include "Sm8750VideoVTContract.h"
 #include "HEVCFixture.h"
+#include "VideoFixture.h"
 #include "../VideoZeroCopy.h"
 #include <cstdio>
 #include <cstdlib>

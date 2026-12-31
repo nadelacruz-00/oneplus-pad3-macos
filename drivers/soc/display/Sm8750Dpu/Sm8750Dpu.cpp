@@ -9,12 +9,8 @@
 //                the panel ID pin, the apps SMMU's entries for the DPU's streams 0x800-0x803 and their context bank; then the
 //                refresh, measured from INTF1/INTF2's frame counters read twice; then the path and what a zero-copy flip would
 //                write. Nothing is written: every MMIO access of this level is a load (DpuSurvey.h has no store at all).
-// Other arguments: sm8750-dpu-smmu=N (0 skip the SMMU, 1 its global pages only, 2 (default) also the bank's registers, 3 also walk
-// the bank's own translation of the splash framebuffer in the boot loader's page tables: loads from memory XNU does not own),
-// sm8750-dpu-measure=MS (the counter interval, default 1000, 20..10000), sm8750-dpu-delay=S (wait S s first, default 0),
-// sm8750-dpu-repeat=S with sm8750-dpu-samples=N (re-measure every S s, N times, default 3: one line each, to see a change after
-// WindowServer starts or the display sleeps). Without sm8750-dpu the driver declines in probe() and maps nothing. NativeGopDisplay is
-// not touched: this driver never registers a display.
+// Without sm8750-dpu the driver declines in probe() and maps nothing. NativeGopDisplay is not touched: this driver never registers a
+// display.
 //   sm8750-dpu-ahb-vote=N (default 0 at level 1: it stores nothing at all; 1 at level 2, since 2026-11-12) the GCC display AHB branch
 //                before the survey (DpuAhbVote.h): 1 its
 //                CLK_ENABLE set if clear (under Sm8750Gpu's GCC vote lock) and the gate's GCC check by Linux's rule (enabled and
@@ -22,9 +18,9 @@
 //                level 1, all to GCC_DISP_AHB_CBCR, undone after the survey unless a later stage reads MDSS.
 //   sm8750-dpu=2  level 1, then B1b, the zero-copy flips (DpuFlip.cpp: sm8750-dpu-flip=N, the ladder of docs/drivers/dpu.md section 8);
 //                the service is registered so that NativeGopDisplay (native-gop-display-flip=1) finds its "Sm8750DpuFlip" function.
-// The writing slices B1d (sm8750-dpu-pcc) and B1e (sm8750-dpu-panel) are DpuSlices.cpp's: their own thread,
-// page maps and store guard, started here after the survey's thread and waiting for it (at any level >= 1); their platform functions
-// come through callPlatformFunction below. Without their arguments nothing of them runs.
+// The writers (Night Light, a command-mode panel, the display through system sleep) are DpuSlices.cpp's: their own thread, page maps and
+// store guard, started here after the survey's thread and waiting for it (at any level >= 1); their platform functions come through
+// callPlatformFunction below.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -32,15 +28,13 @@
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
-#include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include "BootArg.h"
 #include "DpuSurvey.h"
 #include "DpuAhbVote.h"
-#if !SM8750_DPU_COMMAND_PANEL
-#include "DpuColdLink.h"
-#endif
 #include "DpuFlipKernel.h"
 #include "DpuPanel.h"
+#include "SleepScanout.h"
 #include "Sm8750DpuFlipClient.h"
 #include "Sm8750DpuOutput.h"
 #include "Sm8750DpuSteady.h"
@@ -53,7 +47,6 @@ bool dpuSlicesWanted();
 void dpuSlicesReadArgs();
 void dpuSlicesStart(IOService *dpu);
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
-void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
@@ -95,34 +88,23 @@ void sm8750dpu::externalBandwidth(const Sm8750DpuTiming &t)
 }
 #endif
 
+static IOLock *gPowerLock;
+static bool gPowered = true;
+void sm8750dpu::displayPowerTake() { IOLockLock(gPowerLock); }
+void sm8750dpu::displayPowerGive() { IOLockUnlock(gPowerLock); }
+void sm8750dpu::displayPowerSet(bool on) { __atomic_store_n(&gPowered, on, __ATOMIC_RELEASE); }
+bool sm8750dpu::displayPowered() { return __atomic_load_n(&gPowered, __ATOMIC_ACQUIRE); }
+
 namespace {
 
 struct Args {
-  uint32_t level, smmu, measure, delay, repeat, samples, ahbVote;
+  uint32_t level, ahbVote;
 };
 Args gArgs;
-
-uint32_t bootArg(const char *name, uint32_t fallback)
-{
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
-}
 
 void readArgs()
 {
   gArgs.level = bootArg("sm8750-dpu", 0);
-  gArgs.smmu = bootArg("sm8750-dpu-smmu", 2);
-  if (gArgs.smmu > 3) gArgs.smmu = 3;
-  gArgs.measure = bootArg("sm8750-dpu-measure", 1000);
-  if (gArgs.measure < 20) gArgs.measure = 20;
-  if (gArgs.measure > 10000) gArgs.measure = 10000;
-  gArgs.delay = bootArg("sm8750-dpu-delay", 0);
-  if (gArgs.delay > 600) gArgs.delay = 600;
-  gArgs.repeat = bootArg("sm8750-dpu-repeat", 0);
-  if (gArgs.repeat > 3600) gArgs.repeat = 3600;
-  gArgs.samples = bootArg("sm8750-dpu-samples", 3);
-  if (gArgs.samples > 100) gArgs.samples = 100;
   // B1b's levels (sm8750-dpu=2) need the survey's path, which needs the gate open: the AHB vote's rule 1 by default there (2026-11-12:
   // dpu-ahb1 passed with it; it writes nothing while CLK_ENABLE reads set, as on the tablet). Level 1 keeps 0, loads only.
   gArgs.ahbVote = bootArg("sm8750-dpu-ahb-vote", gArgs.level >= 2 ? 1 : 0);
@@ -190,8 +172,6 @@ uint32_t load(uint64_t pa)
   return rd32(va + uintptr_t(pa & 0xfff));
 }
 
-uint64_t load64(uint64_t pa) { return uint64_t(load(pa)) | uint64_t(load(pa + 4)) << 32; }
-
 // sm8750-dpu-ahb-vote's store (DpuAhbVote.h): GCC_DISP_AHB_CBCR only, into the page its load mapped, never a new mapping.
 uint64_t gStores;
 void gccStore(uint64_t pa, uint32_t v)
@@ -238,55 +218,6 @@ uint64_t nowNs()
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   return ns;
-}
-
-constexpr uint64_t kSleepPages[] = {
-    (kGcc + kGccDispAhb) & ~0xfffull,
-    (kDispCc + kCcAhb) & ~0xfffull,
-    (kDispCc + kCcMdssGdsc) & ~0xfffull,
-    panel::intfReg(1, 0) & ~0xfffull,
-    panel::intfReg(2, 0) & ~0xfffull,
-};
-constexpr unsigned kSleepPageCount = sizeof(kSleepPages) / sizeof(kSleepPages[0]);
-Page gSleepPages[kSleepPageCount];
-uint32_t gSleepSeq;
-
-void mapSleepPages()
-{
-  for (unsigned i = 0; i < kSleepPageCount; ++i) {
-    if (gSleepPages[i].va) continue;
-    IODeviceMemory *m = IODeviceMemory::withRange(kSleepPages[i], 0x1000);
-    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (m) m->release();
-    if (map) gSleepPages[i] = {kSleepPages[i], map, uintptr_t(map->getVirtualAddress())};
-  }
-}
-
-uint32_t sleepLoad(uint64_t pa)
-{
-  const uint64_t base = pa & ~0xfffull;
-  for (unsigned i = 0; i < kSleepPageCount; ++i) {
-    if (gSleepPages[i].pa == base && gSleepPages[i].va) return rd32(gSleepPages[i].va + uintptr_t(pa & 0xfffull));
-  }
-  return 0xffffffffu;
-}
-
-void logSleepEntry()
-{
-  const unsigned seq = __atomic_add_fetch(&gSleepSeq, 1u, __ATOMIC_RELAXED);
-  bool started = false, displayOff = false, panelManaged = false, scanoutFlag = true;
-  const char *panelState = "unmanaged";
-  dpuSlicesSleepStatus(&started, &displayOff, &panelManaged, &panelState, &scanoutFlag);
-  const panel::SleepStatus st = panel::readSleepStatus(sleepLoad);
-  const char *displayPower = panelManaged ? (displayOff ? "off" : "on")
-                                          : (displayOff ? "off" : "unmanaged");
-  const char *scanoutState = "unknown";
-  if (started) scanoutState = scanoutFlag ? "running" : "stopped";
-  else if (st.intfRead) scanoutState = ((st.intfEn[0] & 1u) || (st.intfEn[1] & 1u)) ? "running" : "stopped";
-  else if (st.gccOk && st.dispccRead && !st.gdscPowered) scanoutState = "stopped";
-  char body[245];
-  panel::formatSleepStatus(body, sizeof(body), seq, displayPower, panelState, scanoutState, st);
-  note("%s", body);
 }
 
 // ------------------------------------------------------------------------------------------------------------- the report
@@ -528,33 +459,6 @@ void reportDsi(const Survey &s)
 }
 
 #if !SM8750_DPU_COMMAND_PANEL
-// The link image the cold path writes (DpuColdLink.h), computed from the mode the boot chain runs, against the words the survey
-// just read (no load of its own): every word equal means the cold path reprograms exactly what the boot left.
-void reportColdImage(const Survey &s)
-{
-  if (!s.dsiRead[0] || !s.dsiRead[1]) return;
-  const int m = matchMode(viewDsi(s.dsi[0]), true);
-  cold::Image im{};
-  if (m < 0 || !cold::image(kModes[m], &im)) {
-    note("cold image: no panel mode to compute it from");
-    return;
-  }
-  uint32_t differ = 0;
-  for (unsigned l = 0; l < 2; ++l) {
-    const DsiRegs &d = s.dsi[l];
-    const IntfRegs &f = s.intfs[1 + l];
-    const DscRegs &c = s.dscs[l];
-    for (unsigned e = 0; e < 2; ++e)
-      differ |= cold::differences(im, {d.activeH, d.activeV, d.total, d.activeHsync, d.vsyncVpos, d.compress},
-                                  {f.hsyncCtl, f.vsyncPeriod, f.vsyncWidth, f.dispVStart, f.dispVEnd, f.dispHctl, f.dataHctl},
-                                  {c.mainConf[e], c.picSize[e], c.sliceSize[e]});
-  }
-  note("cold image: %u Hz: %u of %u words equal the boot's on both links (differ %04x); pclk %llu byte %llu bit %llu Hz, "
-       "pll dec %u frac %05x inverters %02x vco-config %02x, pixel divider %u (bit clock) or %u (half)",
-       kModes[m].hz, cold::kWords - unsigned(__builtin_popcount(differ)), cold::kWords, differ, im.rate.pclkHz, im.rate.byteHz,
-       im.rate.bitHz, im.pll.decimal, im.pll.fraction, im.pll.clockInverters, im.pll.vcoConfig1, im.pll.pixDivBit, im.pll.pixDivByTwo);
-}
-
 // The cold path's words the boot never showed (DpuSurvey.h: the DSI compression word, the PHYs' common, lane and PLL words, the DSC
 // encoders' rate-control words), as offset=value pairs from the block's base, 13 a line (IOLog cuts a line at 255 characters).
 void noteWords(const char *block, const uint16_t *off, const uint32_t *v, unsigned n)
@@ -637,41 +541,17 @@ void reportSmmu(const SmmuSurvey &m)
   if (m.more) note("SMMU: %u more matching groups not listed", m.more);
 }
 
-// smmu level 3: the bank's own translation of the splash (first and last page) and of 0, 1, 2 and 3 GiB.
-void reportWalk(const SmmuSurvey &m)
-{
-  const SmmuEntry *e = nullptr;
-  for (unsigned i = 0; i < m.count && !e; ++i)
-    if (smrCovers(m.found[i].smr, kStreamDpu) && m.found[i].bank.read) e = &m.found[i];
-  if (!e || !(e->bank.sctlr & 1u)) {
-    note("walk: skipped (%s)", !e ? "no translating bank read for 0x800" : "the bank's translation is off: IOVA = PA");
-    return;
-  }
-  const uint64_t table = ttbr0Base(e->bank);
-  if (table >= (1ull << 40)) {
-    note("walk: skipped (table %#llx out of range)", (unsigned long long)table);
-    return;
-  }
-  const uint64_t iovas[] = {kSplash, kSplash + kSplashBytes - 0x1000, 0x0, 0x40000000, 0x80000000, 0xc0000000};
-  for (uint64_t iova : iovas) {
-    const Walk w = walk(e->bank, iova, load64);
-    note("walk: iova %#llx -> %s %#llx (level %u, %u loads: %016llx %016llx %016llx %016llx)%s%s", (unsigned long long)iova,
-         w.ok ? "pa" : "no translation at", (unsigned long long)(w.ok ? w.pa : 0), w.level, w.loads,
-         (unsigned long long)w.desc[0], (unsigned long long)w.desc[1], (unsigned long long)w.desc[2], (unsigned long long)w.desc[3],
-         w.error ? ": " : (w.ok && w.pa == iova ? " (identity)" : ""), w.error ? w.error : "");
-  }
-}
-
 struct Refresh {
   uint64_t milliHz[2] = {0, 0}, dtNs = 0;
   Counters a, b;
 };
-Refresh measure(uint32_t ms)
+constexpr uint32_t kMeasureMs = 1000;
+Refresh measure()
 {
   Refresh r;
   const uint64_t t0 = nowNs();
   r.a = readCounters(load);
-  IOSleep(ms);
+  IOSleep(kMeasureMs);
   r.b = readCounters(load);
   r.dtNs = nowNs() - t0;
   for (unsigned i = 0; i < 2; ++i) r.milliHz[i] = refreshMilliHz(r.a.frame[i], r.b.frame[i], r.dtNs);
@@ -755,9 +635,9 @@ bool Sm8750Dpu::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   gBandwidthLock = IOLockAlloc();
-  if (!gBandwidthLock) return false;
-  note("start: sm8750-dpu=%u smmu=%u measure=%u ms delay=%u repeat=%u samples=%u (MDSS %#llx, DPU %#llx, DSI %#llx/%#llx)", gArgs.level,
-       gArgs.smmu, gArgs.measure, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kMdss, (unsigned long long)kMdp,
+  gPowerLock = IOLockAlloc();
+  if (!gBandwidthLock || !gPowerLock) return false;
+  note("start: sm8750-dpu=%u (MDSS %#llx, DPU %#llx, DSI %#llx/%#llx)", gArgs.level, (unsigned long long)kMdss, (unsigned long long)kMdp,
        (unsigned long long)kDsi[0], (unsigned long long)kDsi[1]);
   if (gArgs.level > 2) note("sm8750-dpu=%u: levels 1 and 2 exist (docs/drivers/dpu.md section 8); running level 2", gArgs.level);
   if (gArgs.ahbVote)
@@ -766,8 +646,8 @@ bool Sm8750Dpu::start(IOService *provider)
          gArgs.level >= 2 ? "; then B1b (sm8750-dpu=2): the flips of sm8750-dpu-flip" : "");
   else note("level 1: loads only, nothing written%s", gArgs.level >= 2 ? "; then B1b (sm8750-dpu=2): the flips of sm8750-dpu-flip" : "");
   setProperty("sm8750-dpu", gArgs.level, 32);
-  mapSleepPages();
-  setProperty("IOPlatformSleepAction", 90000u, 32);
+  setProperty("IOPlatformSleepAction", sleep_scanout::kPlatformActionPriority, 32);
+  setProperty("IOPlatformWakeAction", sleep_scanout::kPlatformActionPriority, 32);
 #if SM8750_DPU_COMMAND_PANEL
   setProperty("IOPlatformPanicAction", 90000u, 32);   // the boot framebuffer on a panel that shows only what it is sent
 #endif
@@ -788,7 +668,7 @@ IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *
   IOReturn result = kIOReturnUnsupported;
 #if SM8750_DPU_COMMAND_PANEL
   if (name && name->isEqualTo("IOPlatformPanicAction")) {
-    if (uint32_t(uintptr_t(p1)) == kPEPanicBegin) flipCrash();
+    if (uint32_t(uintptr_t(p2)) == kPEPanicBegin) flipCrash();   // p1 is the action's priority
     return kIOReturnSuccess;
   }
 #endif
@@ -798,17 +678,15 @@ IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *
     return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1));
 #if !SM8750_DPU_COMMAND_PANEL
   if (name && name->isEqualTo(kSm8750DpuModeFunction)) return modeFunction(unsigned(uintptr_t(p1)));
+  if (name && name->isEqualTo(kSm8750DpuModeNowFunction)) {
+    *static_cast<uint32_t *>(p1) = modeNow();
+    return kIOReturnSuccess;
+  }
   if (name && name->isEqualTo(kSm8750DpuSteadyFunction)) return steadyFunction(p1 != nullptr);
 #endif
 #if SM8750_DPU_EXTERNAL
   if (name && name->isEqualTo(kSm8750DpuOutputFunction)) return outputFunction(static_cast<Sm8750DpuOutputRequest *>(p1));
 #endif
-  if (name && name->isEqualTo("IOPlatformSleepAction")) {
-    IOReturn r = kIOReturnSuccess;
-    dpuSlicesPlatformFunction(name, p1, p2, p3, &r);
-    logSleepEntry();
-    return r;
-  }
   if (dpuSlicesPlatformFunction(name, p1, p2, p3, &result)) return result;
   return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
@@ -821,10 +699,6 @@ void Sm8750Dpu::thread(void *self, wait_result_t)
 
 void Sm8750Dpu::run()
 {
-  if (gArgs.delay) {
-    note("waiting %u s", gArgs.delay);
-    IOSleep(gArgs.delay * 1000);
-  }
   static Survey s;   // ~3 KiB: not on the thread's stack
   GccLock lock;
   AhbVote vote;
@@ -851,7 +725,6 @@ void Sm8750Dpu::run()
     reportIntfs(s);
     reportDsi(s);
 #if !SM8750_DPU_COMMAND_PANEL
-    reportColdImage(s);
     reportColdWords(s);
 #endif
     const int m = s.dsiRead[0] ? matchMode(viewDsi(s.dsi[0]), true) : -1;
@@ -859,43 +732,20 @@ void Sm8750Dpu::run()
   } else {
     stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
   }
-  SmmuSurvey m;
-  if (gArgs.smmu) {
-    stage(3, gArgs.smmu >= 3 ? "SMMU streams 0x800-0x803, their bank and its translation of the splash (read only)"
-                             : "SMMU streams 0x800-0x803 and their bank (read only)");
-    m = surveySmmu(gArgs.smmu, [](uint32_t off) { return load(kSmmu + off); });
-    reportSmmu(m);
-    if (gArgs.smmu >= 3 && !m.error) reportWalk(m);
-  }
+  stage(3, "SMMU streams 0x800-0x803 and their bank (read only)");
+  const SmmuSurvey m = surveySmmu([](uint32_t off) { return load(kSmmu + off); });
+  reportSmmu(m);
   Refresh r;
   char summary[240] = "gate closed";
   if (s.clocks.readable) {
     stage(4, "refresh: INTF1/INTF2 frame counters read twice");
-    r = measure(gArgs.measure);
+    r = measure();
     reportRefresh(s, r);
     reportPath(s, m, r, summary, sizeof summary);
     if (r.milliHz[0]) setProperty("sm8750-dpu-refresh-mhz", r.milliHz[0], 64);
-    if (!dpuSlicesWanted()) {
-      const panel::SleepStatus st = panel::readSleepStatus(load);
-      const bool active = st.intfRead && ((st.intfEn[0] & 1u) || (st.intfEn[1] & 1u));
-      setProperty("sm8750-display-scanout", active ? kOSBooleanTrue : kOSBooleanFalse);
-    }
   }
   setProperty("sm8750-dpu-survey", summary);
   note("summary: %s", summary);
-  for (uint32_t i = 1; gArgs.repeat && s.clocks.readable && i <= gArgs.samples; ++i) {
-    IOSleep(gArgs.repeat * 1000);
-    const Refresh again = measure(gArgs.measure);
-    const Path p = viewPath(s);
-    uint32_t addr[2] = {0, 0};
-    unsigned k = 0;
-    for (unsigned q = 0; q < kPipeCount && k < 2; ++q)
-      if ((p.splashPipes >> q) & 1u) addr[k++] = load(kMdp + kPipes[q].base + kSrc0Addr);
-    note("sample %u (+%u s): %llu.%03llu Hz, intf1 status %08x, splash pipes' SRC0 now %08x %08x, ctl%d flush %08x", i, i * gArgs.repeat,
-         (unsigned long long)(again.milliHz[0] / 1000), (unsigned long long)(again.milliHz[0] % 1000),
-         load(kMdp + kIntfBase + kIntfStride + kIntfStatus), addr[0], addr[1], p.ctl,
-         p.ctl >= 0 ? load(kMdp + kCtlBase + kCtlStride * unsigned(p.ctl) + kCtlFlush) : 0);
-  }
   if (vote.setEnable || vote.clearedHwCtl) {
     // B1b (sm8750-dpu=2) and the writing slices read MDSS after this: the vote stays for the boot; else the found bits come back.
     if (gArgs.level >= 2 || dpuSlicesWanted()) {
@@ -912,5 +762,5 @@ void Sm8750Dpu::run()
   note("done: %llu MMIO loads, %llu stores%s; %u pages mapped, %u map failures", (unsigned long long)gLoads,
        (unsigned long long)gStores, gStores ? " (sm8750-dpu-ahb-vote's, GCC_DISP_AHB_CBCR only)" : "", gPageCount, gMapFailures);
   unmapAll();
-  if (gArgs.level >= 2 && s.clocks.readable) flipRun(this, s, m, gArgs.smmu);   // B1b: DpuFlip.cpp, its own mappings and stores
+  if (gArgs.level >= 2 && s.clocks.readable) flipRun(this, s, m);   // B1b: DpuFlip.cpp, its own mappings and stores
 }

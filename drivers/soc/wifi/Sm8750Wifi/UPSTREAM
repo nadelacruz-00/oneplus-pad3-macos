@@ -56,8 +56,8 @@ bb40a62361e06870348cd66eecca0634fb0e48d36a60afcb3f3acb0035ab3cd2):
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoPower/SpmiObserver.h (sha256 4805d4fb7af91c210d75b9791e125f3789b7671e895afe6f80af27a36a849b07) -> SpmiObserver.h:
     copied, namespace pianowifi and the include guard changed, one provenance line added.
-  package/PianoKeyboard/CmdDb.h (sha256 794cf39c76e2c903d79cc1146ae25d946946862daa9b8848d616e9ad8107c716): cmdDbFind re-expressed
-    in WifiSurvey.h (same layout, 64-bit sizes), and its way of reading cmd-db (one mapping, copied out word by word).
+  package/PianoKeyboard/CmdDb.h (sha256 794cf39c76e2c903d79cc1146ae25d946946862daa9b8848d616e9ad8107c716): its way of
+    reading cmd-db (one mapping, copied out word by word: drivers/common/rpmh/CmdDbCopy.h).
   package/PianoPower/QcomQrtr.c (sha256 ac9800cc8faf6f0bdd59a95df398df3c7d996986f001f4013e8e38e043b6f257) and QcomQrtr.h
     (sha256 d82bb7ba7ce870258c227c513e8e297cf71b6be9855b80f00e4804c0460c51fa) -> WifiQrtr.c / WifiQrtr.h: copied with the include
     guard changed, provenance lines added, and two additions marked "PianoWifi addition" in both files (level 5's link is the
@@ -107,7 +107,7 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
 Specifications only for level 5 (behaviour and wire facts; no code, comment or table copied): the Ubuntu kernel
 yzddmr6/linux-sm8750-piano piano/dev 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01 (GPL-2.0), read for what the WLAN firmware expects
 and in which order — drivers/net/wireless/ath/ath12k/qmi.c and qmi.h (the WLFW message identifiers, each field's tag and type, the
-order of the exchange, the memory-region types and the "ask again in smaller pieces" fallback, the board-file and trace-configuration
+order of the exchange, the memory-region types, the board-file and trace-configuration
 segmentation at 6144 bytes, the host capability bits of a platform with an internal sleep clock, the feature bits of this chip's
 entry), ath12k/wifi7/mhi.c (this chip's MHI configuration: the two IPC router channels 20 and 21, 64 elements each, on the second
 event ring, 8 KiB buffers), ath12k/wifi7/ce.c and ath12k/wifi7/hw.c (the nine copy-engine pipes, the fourteen service-to-pipe
@@ -162,7 +162,7 @@ comment or table copied), the same Ubuntu kernel and commit:
     qns_pcie_mem_noc (8 bytes wide), whose bus clock manager is SN4 and not keep-alive; that pcie-qcom votes that path before the
     controller's clocks and at width x the lane rate once the link is up; drivers/interconnect/qcom/bcm-voter.c and icc-rpmh.c:
     the BCM command's bits and how a bandwidth becomes a vote (the aux data's unit and width, the scale of 1000, a small vote
-    never rounded to 0). WifiHw.h's bcmVote/bcmCommand and WifiSurvey.h's cmdDbEntry/cmdDbBcm are this repository's own.
+    never rounded to 0). WifiHw.h's bcmVote/bcmCommand are this repository's own.
   drivers/net/wireless/ath/ath12k/pci.c and pci.h: the chip-side reset of every power-up (the PCIe interrupt clear, the warm-boot
     entry word, the reset cause, the SoC global reset at BAR0 + 0x3008 and its 10 ms, MHICTRL's reset), for
     piano-wifi-socreset=1 (then PianoWifi.cpp chipSocReset; from the fourth round the whole recipe, WifiPbl.h, below).

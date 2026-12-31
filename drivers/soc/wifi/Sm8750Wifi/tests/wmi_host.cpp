@@ -848,15 +848,14 @@ struct Host {
     h.steps.push_back({step, what});
   }
 
-  // The receive rings, planned and filled the way the kext does it when sm8750-wifi-l6pre asks for them (P23); withHtt=false
-  // is the level 6 of the first two tablet boots (four pipes, no rings).
-  bool start(bool withHtt = true, bool rbmSw1 = false)
+  // The receive rings, planned and filled the way the kext does it; withHtt=false is a window with no room for them.
+  bool start(bool withHtt = true)
   {
     arenaInit(arena, device.memory.data(), kBusBase, uint32_t(device.memory.size()));
     if (!cePlan(ce, arena, withHtt ? kCePipeMaskWithHtt : kCePipeMaskLevel6)) return false;
     ceProgram(ce, device.io(), kMsiAddress);
     for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(ce, device.io(), i);
-    hasHtt = withHtt && httPlan(htt, arena, rbmSw1);
+    hasHtt = withHtt && httPlan(htt, arena);
     if (hasHtt) httFill(htt);
     firmware.device = &device;
     link.note = &Host::note;
@@ -1009,8 +1008,8 @@ static void testLadder()
   LinkOptions options;
   h.begin(options);
   h.firmware.sendReady();
-  CHECK(h.run() == kLinkDone);
-  CHECK(h.link.error == kLinkErrNone && linkFinished(h.link));
+  CHECK(h.run() == kLinkHandOff);
+  CHECK(h.link.error == kLinkErrNone);
   // The transport's handshake.
   CHECK(h.firmware.connectSeen && h.firmware.setupSeen);
   CHECK(h.link.htc.credits == h.firmware.credits && h.link.htc.creditSize == h.firmware.creditSize);
@@ -1052,17 +1051,16 @@ static void testLadder()
   CHECK(h.link.scan.entries[1].hidden && h.link.scan.entries[1].ssidLength == 0 && h.link.scan.entries[1].freq == 5180);
   CHECK(std::string(h.link.scan.entries[2].ssid) == "sm8750-probe" && h.link.scan.entries[2].probes == 1);
   CHECK(h.link.scan.dropped == 0 && h.link.scan.ignored == 0);
-  // The teardown: nothing to stop (the scan ended by itself), the virtual device deleted.
-  CHECK(!h.firmware.stopSeen && h.firmware.deleteSeen);
+  // Nothing to stop (the scan ended by itself), and the virtual device is the station's now.
+  CHECK(!h.firmware.stopSeen && !h.firmware.deleteSeen);
   CHECK(h.link.unexpected == 0 && h.ce.dropped == 0 && h.ce.refused == 0);
   // Every step was announced, in the ladder's order: 601, the data interface (625), 602 to 606, the radio's set-up (620-623,
   // whose numbers are above the ladder's so that the older ones keep their meaning), 607 to 609, the statistics (626), the
-  // data interface's version and the receive rings (627, 628), the second round (608, 609, 626), the teardown and done.
+  // data interface's version and the receive rings (627, 628), the second round (608, 609, 626) and the hand-off.
   static const int expected[] = {kLinkTransport, kLinkConnectHtt, kLinkConnect,    kLinkSetup,      kLinkCapability,
                                  kLinkInit,      kLinkReadyWait,  kLinkHwMode,     kLinkPdevParams, kLinkChanList,
                                  kLinkVdev,      kLinkScanStart,  kLinkScanning,   kLinkStats,      kLinkHttVersion,
-                                 kLinkRxRings,   kLinkScanStart,  kLinkScanning,   kLinkStats,      kLinkTeardown,
-                                 kLinkDone};
+                                 kLinkRxRings,   kLinkScanStart,  kLinkScanning,   kLinkStats,      kLinkHandOff};
   CHECK(h.steps.size() == sizeof expected / sizeof expected[0]);
   for (unsigned i = 0; i < h.steps.size() && i < sizeof expected / sizeof expected[0]; ++i) CHECK(h.steps[i].first == expected[i]);
   // The address in a log line: masked unless the owner asked for all of it.
@@ -1081,7 +1079,7 @@ static void testRadioSetup()
     CHECK(h.start());
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(h.firmware.hwModeSeen && h.firmware.hwModeIndex == kWmiHwModeDbs && h.firmware.hwModePdev == kWmiPdevIdSoc);
     CHECK(h.firmware.hwModeBands == 0);
     CHECK(h.link.hwModeSent && h.link.hwModeAnswered && h.link.hwModeStatus == 0);
@@ -1129,7 +1127,7 @@ static void testRadioSetup()
     h.firmware.regExtended = true;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(h.link.reg.seen && h.link.reg.extended && h.link.reg.ruleCount == 3);
     CHECK(h.link.chanListFromEvent && h.link.chanList.count == 21 && h.link.chanList.radar == 4);
   }
@@ -1141,7 +1139,7 @@ static void testRadioSetup()
     options.regWaitMs = 60;
     h.begin(options);
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(!h.link.reg.seen && h.link.chanListSent && !h.link.chanListFromEvent);
     CHECK(h.link.chanList.count == kAssocChannelCount && h.link.chanList.radar > 0);
     CHECK(h.firmware.chanListCount == kAssocChannelCount);
@@ -1151,7 +1149,7 @@ static void testRadioSetup()
     CHECK(h.start());
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(std::memcmp(h.firmware.vdevMac, h.firmware.mac, 6) == 0);
     CHECK(std::string(h.link.vdevMacFrom).find("ready event") != std::string::npos);
   }
@@ -1162,7 +1160,7 @@ static void testRadioSetup()
     h.firmware.extraMacs = 1;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(h.link.ready.extraMacSeen);
     CHECK(std::memcmp(h.firmware.vdevMac, h.firmware.extraMac, 6) == 0);
   }
@@ -1172,34 +1170,9 @@ static void testRadioSetup()
     std::memset(h.firmware.mac, 0, sizeof h.firmware.mac);
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(std::memcmp(h.firmware.vdevMac, kLocalMac, 6) == 0);
     CHECK((h.firmware.vdevMac[0] & 0x3) == 0x2);   // locally administered, not a group address
-  }
-  {   // every piece off: the ladder is the one of the first level 6 boot (a device straight after the ready event)
-    Host h;
-    CHECK(h.start());
-    LinkOptions options;
-    options.pre = 0;
-    h.begin(options);
-    h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
-    CHECK(!h.firmware.hwModeSeen && h.firmware.paramsSeen == 0 && !h.firmware.chanListSeen);
-    // (the MAC configuration the extended capability announced goes out whatever bit 0 says)
-    CHECK(h.firmware.commandOrder[1] == uint32_t(kWmiCmdPdevSetHwMode) + 1);
-    CHECK(h.firmware.commandOrder[2] == uint32_t(kWmiCmdVdevCreate));
-  }
-  {   // bit 6: no scan at all — the device is created, the level holds, then the teardown deletes it
-    Host h;
-    CHECK(h.start());
-    LinkOptions options;
-    options.pre = kPreDefault | kPreNoScan;
-    options.holdMs = 60;
-    h.begin(options);
-    h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
-    CHECK(h.firmware.vdevSeen && !h.firmware.scanSeen && h.firmware.deleteSeen);
-    CHECK(h.link.scan.count == 0 && h.link.error == kLinkErrNone);
   }
   {   // a hardware mode the firmware refuses: logged, and the ladder goes on (its own host does not wait for the answer)
     Host h;
@@ -1207,7 +1180,7 @@ static void testRadioSetup()
     h.firmware.hwModeStatus = 1;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(h.link.hwModeAnswered && h.link.hwModeStatus == 1 && h.link.error == kLinkErrNone);
   }
   {   // kLinkSendHwMode sends DBS whatever mode the firmware advertises
@@ -1221,7 +1194,7 @@ static void testRadioSetup()
       CHECK(h.link.step == kLinkReadyWait);
       h.link.caps.phyMap = c[0];
       h.link.caps.hwMode = c[1];
-      CHECK(h.run(800) == kLinkDone);
+      CHECK(h.run(800) == kLinkHandOff);
       CHECK(h.firmware.hwModeSeen && h.firmware.hwModeIndex == kWmiHwModeDbs);
     }
   }
@@ -1237,7 +1210,7 @@ static void testRadioSetup()
     h.turn();
     h.turn();
     CHECK(h.link.unknownEvents == 1 && h.link.unknownEvent[0] == 0x04044);
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
   }
 }
 
@@ -1249,7 +1222,7 @@ static void testReceiveBuffers()
     CHECK(h.start());
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(1200) == kLinkDone);
+    CHECK(h.run(1200) == kLinkHandOff);
     CHECK(h.link.error == kLinkErrNone);
     // the data interface, before the message interface, then its version
     CHECK(h.firmware.httConnectSeen && h.link.httEndpoint == int(h.firmware.httEndpoint) && !h.link.httRefused);
@@ -1277,8 +1250,8 @@ static void testReceiveBuffers()
     CHECK(h.link.rounds[1].ran && h.link.rounds[1].completed && h.link.rounds[1].mgmtFrames == 4);
     CHECK(h.link.rounds[1].networks == 3 && h.link.scan.count == 3);
     CHECK(h.firmware.framesDropped == 4 && h.firmware.framesDelivered == 4 && h.firmware.scansSeen == 2);
-    // the buffers the firmware took are the refill ring's; the manager they return to is the firmware's own by default
-    CHECK(h.firmware.refillRbm == kRxBufRbmFw && h.firmware.refillCookieMax < kRxRefillEntries);
+    // the buffers the firmware took are the refill ring's; they return to software ring 1
+    CHECK(h.firmware.refillRbm == kRxBufRbmSw1 && h.firmware.refillCookieMax < kRxRefillEntries);
     // the status buffers the hardware took were given back, and so was every error entry
     CHECK(h.firmware.statusTaken > 0 && h.htt.statusRecycled == h.firmware.statusTaken);
     CHECK(h.htt.errorsSeen == 1);   // the one error entry of the second round (no ring existed in the first)
@@ -1301,23 +1274,13 @@ static void testReceiveBuffers()
     CHECK(chanInfo == 4 * 21 && mgmt == 4 && stats == 2 && h.link.eventKindsDropped == 0);
     CHECK(h.link.unexpected == 0 && h.link.unknownEvents == 0 && h.ce.dropped == 0);
   }
-  {   // bit 9: the buffers return to software ring 1, as the chip's own host has them
-    Host h;
-    CHECK(h.start(true, true));
-    LinkOptions options;
-    options.pre = kPreDefault | kPreRbmSw1;
-    h.begin(options);
-    h.firmware.sendReady();
-    CHECK(h.run(1200) == kLinkDone);
-    CHECK(h.firmware.refillRbm == kRxBufRbmSw1 && h.link.rounds[1].mgmtFrames == 4);
-  }
   {   // a firmware that refuses the data interface: no rings, one round, and the level still finishes
     Host h;
     CHECK(h.start());
     h.firmware.answerHtt = false;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(1200) == kLinkDone);
+    CHECK(h.run(1200) == kLinkHandOff);
     CHECK(h.link.httRefused && h.link.httEndpoint < 0 && h.firmware.srngSeen == 0);
     CHECK(!h.link.rounds[1].ran && h.link.rounds[0].mgmtFrames == 0 && h.firmware.scansSeen == 1);
   }
@@ -1329,27 +1292,16 @@ static void testReceiveBuffers()
     options.statsWaitMs = 40;
     h.begin(options);
     h.firmware.sendReady();
-    CHECK(h.run(1200) == kLinkDone);
+    CHECK(h.run(1200) == kLinkHandOff);
     CHECK(!h.link.rounds[0].stats.seen && h.firmware.statsRequests == 1);
     CHECK(h.link.rounds[1].mgmtFrames == 4);
   }
-  {   // without bit 7: no data interface, four pipes' worth of messages, one round
-    Host h;
-    CHECK(h.start());
-    LinkOptions options;
-    options.pre = kPreDefault & ~kPreRxRings;
-    h.begin(options);
-    h.firmware.sendReady();
-    CHECK(h.run(1200) == kLinkDone);
-    CHECK(!h.firmware.httConnectSeen && h.link.httEndpoint < 0 && h.firmware.scansSeen == 1);
-    CHECK(h.link.rounds[0].stats.seen && h.link.rounds[0].mgmtFrames == 0);
-  }
-  {   // the first two tablet boots' level 6 (no pipe 4, no rings planned): the bit alone changes nothing
+  {   // no room for the rings, and so no pipe 4: no data interface, one round
     Host h;
     CHECK(h.start(false));
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run(1200) == kLinkDone);
+    CHECK(h.run(1200) == kLinkHandOff);
     CHECK(!h.firmware.httConnectSeen && h.firmware.scansSeen == 1 && !h.ce.pipes[4].hasSrc);
   }
   {   // the rings themselves: full before they are announced, one entry always free, the cookies naming their buffers
@@ -1375,20 +1327,8 @@ static void testReceiveBuffers()
     Arena tiny;
     std::vector<uint8_t> little(256 * 1024, 0);
     arenaInit(tiny, little.data(), kBusBase, uint32_t(little.size()));
-    CHECK(!httPlan(small, tiny, false));
+    CHECK(!httPlan(small, tiny));
   }
-}
-
-static void testOneBand()
-{
-  Host h;
-  CHECK(h.start());
-  LinkOptions options;
-  options.with5GHz = false;
-  h.begin(options);
-  h.firmware.sendReady();
-  CHECK(h.run() == kLinkDone);
-  CHECK(h.firmware.scanChannels == kScanChannelCount24);
 }
 
 // ============================================================== level 7's hand-off: the device kept, the transport its
@@ -1406,17 +1346,16 @@ static void testHandOff()
   Host h;
   CHECK(h.start());
   LinkOptions options;
-  options.handOff = true;
   const uint8_t own[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x07};
   options.ownMacSet = true;
   std::memcpy(options.ownMac, own, 6);
   h.begin(options);
   h.firmware.sendReady();
   CHECK(h.run() == kLinkHandOff);
-  CHECK(linkFinished(h.link) && h.link.error == kLinkErrNone);
+  CHECK(h.link.step == kLinkHandOff && h.link.error == kLinkErrNone);
   // both rounds ran, nothing was deleted, and the device took the profile's address
   CHECK(h.firmware.scansSeen == 2 && !h.firmware.deleteSeen);
-  CHECK(std::memcmp(h.firmware.vdevMac, own, 6) == 0 && std::string(h.link.vdevMacFrom) == "the join profile's address");
+  CHECK(std::memcmp(h.firmware.vdevMac, own, 6) == 0 && std::string(h.link.vdevMacFrom) == "the owner");
   CHECK(h.steps.back().first == kLinkHandOff);
   // the hook sees the events first; one it takes goes nowhere else, one it leaves is the ladder's
   h.link.hook = &handOffHook;
@@ -1448,12 +1387,6 @@ static void testHandOff()
   }
   h.settle();
   CHECK(idle && h.firmware.deleteSeen);
-  // without the hand-off the same ladder tears down as before
-  Host plain;
-  CHECK(plain.start());
-  plain.begin(LinkOptions{});
-  plain.firmware.sendReady();
-  CHECK(plain.run() == kLinkDone && plain.firmware.deleteSeen);
 }
 
 
@@ -1475,7 +1408,7 @@ static void testCountry()
     std::memcpy(options.country, "US", 3);
     h.begin(options);
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(h.link.countryResult == kCountrySet && std::string(h.link.countryAsked) == "US");
     CHECK(h.firmware.countriesAsked.size() == 1 && h.firmware.countriesAsked[0] == "US");
     CHECK(std::string(h.link.reg.alpha2) == "US" && h.link.regAccepted == 2 && h.link.regApplied == 2);
@@ -1499,7 +1432,7 @@ static void testCountry()
     h.firmware.refuseCountry = 1;
     h.begin(options);
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(h.link.countryResult == kCountryRefused && h.link.countryStatus == 1 && h.link.regRefused == 1);
     CHECK(std::string(h.link.reg.alpha2) == "CN" && std::string(h.link.regEvent.alpha2) == "CN" && h.link.regEvent.status == 1);
     CHECK(h.firmware.chanListSeen && !chanListHas(h.firmware, 5500) && chanListHas(h.firmware, 5180));
@@ -1513,7 +1446,7 @@ static void testCountry()
     h.firmware.answerCountry = false;
     h.begin(options);
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(h.link.countryResult == kCountryTimeout && std::string(h.link.reg.alpha2) == "CN");
     CHECK(h.firmware.chanListSeen && !chanListHas(h.firmware, 5500));
   }
@@ -1524,20 +1457,19 @@ static void testCountry()
     std::memcpy(options.country, "CN", 3);
     h.begin(options);
     h.firmware.sendReady();
-    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.run(800) == kLinkHandOff);
     CHECK(h.link.countryResult == kCountryAlready && h.firmware.countriesAsked.empty());
     Host none;
     CHECK(none.start());
     none.begin(LinkOptions{});
     none.firmware.sendReady();
-    CHECK(none.run(800) == kLinkDone);
+    CHECK(none.run(800) == kLinkHandOff);
     CHECK(none.link.countryResult == kCountryNone && none.firmware.countriesAsked.empty());
   }
   {   // level 7: a change on the hand-off; done only once the new domain's list went out
     Host h;
     CHECK(h.start());
     LinkOptions options;
-    options.handOff = true;
     h.begin(options);
     h.firmware.sendReady();
     CHECK(h.run() == kLinkHandOff && h.firmware.chanLists == 1);
@@ -1713,7 +1645,7 @@ static void testFaults()
     h.firmware.badFrameLength = true;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run() == kLinkDone);
+    CHECK(h.run() == kLinkHandOff);
     CHECK(h.link.scan.count == 0 && h.link.unexpected >= 4);
   }
   {   // a frame that ends in the middle of its body: no entry, and the frame is counted as one this driver cannot read
@@ -1722,7 +1654,7 @@ static void testFaults()
     h.firmware.shortBeacon = true;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run() == kLinkDone);
+    CHECK(h.run() == kLinkHandOff);
     CHECK(h.link.scan.ignored == 2 && h.link.scan.count == 2);
   }
   {   // more networks than the list holds: the rest are counted, nothing is overwritten
@@ -1731,7 +1663,7 @@ static void testFaults()
     h.firmware.manyNetworks = true;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run() == kLinkDone);
+    CHECK(h.run() == kLinkHandOff);
     CHECK(h.link.scan.count == kScanEntriesMax && h.link.scan.dropped >= 4);
     CHECK(std::string(h.link.scan.entries[0].ssid) == "sm8750-test");
   }
@@ -1741,7 +1673,7 @@ static void testFaults()
     h.firmware.wrongStepEvent = true;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run() == kLinkDone);
+    CHECK(h.run() == kLinkHandOff);
     CHECK(h.link.unexpected == 2);   // one in each scan round
   }
   {   // a firmware that sends no extended capability event: the initialisation goes out when the short wait is over
@@ -1752,7 +1684,7 @@ static void testFaults()
     options.extWaitMs = 40;
     h.begin(options);
     h.firmware.sendReady();
-    CHECK(h.run() == kLinkDone);
+    CHECK(h.run() == kLinkHandOff);
     CHECK(h.link.extEvents == 0 && h.firmware.initSeen && h.link.error == kLinkErrNone);
   }
   {   // frames the firmware's own checks failed on: counted, and no network of theirs is believed
@@ -1761,7 +1693,7 @@ static void testFaults()
     h.firmware.badStatus = true;
     h.begin(LinkOptions{});
     h.firmware.sendReady();
-    CHECK(h.run() == kLinkDone);
+    CHECK(h.run() == kLinkHandOff);
     CHECK(h.link.scan.count == 0 && h.link.scan.badFrames == 4 && h.link.scan.ignored == 0);
   }
   {   // a message the transport cannot read is dropped and counted, and the ladder goes on
@@ -1775,7 +1707,7 @@ static void testFaults()
     h.device.toHost.push_back({2, rubbish});
     h.turn();
     CHECK(h.link.badMessages == 1 && h.link.error == kLinkErrNone);
-    CHECK(h.run() == kLinkDone);   // and the ladder finishes all the same
+    CHECK(h.run() == kLinkHandOff);   // and the ladder finishes all the same
   }
   {   // the owner gives up in the middle: the scan is stopped, the device deleted, the rings disabled
     Host h;
@@ -1829,8 +1761,7 @@ static void testTransport()
   CHECK(htcParseConnectResp(htc, answer, sizeof answer, connect));
   CHECK(connect.endpoint == 2 && connect.maxMessage == 2048 && !connect.refused);
   CHECK(htcEndpointOpen(htc, connect, 3, 2, true, htc.credits));
-  CHECK(htcEndpointOf(htc, uint16_t(kSvcWmiControl)) == 2);
-  CHECK(htc.ep[2].credits == 4);
+  CHECK(htc.ep[2].service == uint16_t(kSvcWmiControl) && htc.ep[2].credits == 4);
   // A refused service, and an answer naming an endpoint this driver cannot use.
   uint8_t refused[12] = {};
   put32(refused, uint32_t(kHtcMsgConnectServiceResp) | uint32_t(kSvcWmiControl) << kHtcServiceShift);
@@ -1916,10 +1847,8 @@ static void testCodec()
   CHECK(none.overflow && wmiEnd(none) == 0);
   // The scan channel list of the two bands.
   WmiScanRequest request;
-  wmiScanChannels(request, true);
+  wmiScanChannels(request);
   CHECK(request.channelCount == kScanChannelMax);
-  wmiScanChannels(request, false);
-  CHECK(request.channelCount == kScanChannelCount24);
   // The events' parsers refuse a message that is too short.
   WmiServiceReady caps;
   WmiReady ready;
@@ -2150,11 +2079,33 @@ static void testScanAddRenameAndHidden()
         3, 1, 36,
         5, 4, 0, 3, 0, 0,   // TIM (DTIM period = 3)
         48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0,
+        kDot11ElementRsnxe, 1, kRsnxeSaeH2e,
     };
     const auto fOld = buildFrame(wpa2Ies);
     ScanEntry *e = scanAdd(list, makeRx(fOld, -40));
     CHECK(e && list.count == 1 && e->ssidLength == 6 && std::memcmp(e->ssidRaw, "OldNet", 6) == 0);
     CHECK(e->security.rsn && e->rsnElementLength > 0 && e->dtimPeriod == 3);
+
+    // The same name without security: only a whole, named beacon says that OldNet has none any more.
+    const std::vector<uint8_t> bareIes = {0, 6, 'O', 'l', 'd', 'N', 'e', 't', 3, 1, 36};
+    const auto secured = [&](const std::vector<uint8_t> &frame) {
+      return scanAdd(list, makeRx(frame)) == e && e->security.rsn && e->security.akm == (1u << kRsnAkmPsk) &&
+             e->security.pairwise == (1u << kRsnCipherCcmp) && e->rsnElementLength == 22 &&
+             e->rsnElement[0] == kDot11ElementRsn && e->rsnxeLength == 3 && !e->rsnxeMalformed;
+    };
+    CHECK(secured(buildFrame(bareIes, kDot11SubtypeProbeResponse, kDot11CapEss)));
+    CHECK(secured(buildFrame({0, 0}, kDot11SubtypeBeacon, kDot11CapEss)));
+    auto cut = buildFrame(bareIes, kDot11SubtypeBeacon, kDot11CapEss);
+    cut.push_back(kDot11ElementRsn);   // an element without its length, then without its body
+    CHECK(secured(cut));
+    cut.push_back(20);
+    CHECK(secured(cut));
+    for (const uint8_t cap : {uint8_t(kDot11CapEss), uint8_t(kDot11CapEss | kDot11CapPrivacy)}) {   // open, then WEP
+      CHECK(scanAdd(list, makeRx(buildFrame(bareIes, kDot11SubtypeBeacon, cap))) == e && list.count == 1);
+      CHECK(!e->security.rsn && !e->security.wpa1 && !e->security.akm && !e->security.pairwise && e->capability == cap);
+      CHECK(!e->rsnElementLength && !e->rsnElement[0] && !e->rsnxeLength && !e->rsnxe[0] && !e->rsnxeMalformed);
+      CHECK(secured(fOld));
+    }
 
     const std::vector<uint8_t> openIes = {0, 6, 'N', 'e', 'w', 'N', 'e', 't', 3, 1, 36};
     const auto fNew = buildFrame(openIes, kDot11SubtypeBeacon, 0x01);
@@ -2215,7 +2166,6 @@ int main()
   testLadder();
   testRadioSetup();
   testReceiveBuffers();
-  testOneBand();
   testHandOff();
   testFaults();
   testExpire();

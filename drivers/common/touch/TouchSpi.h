@@ -7,7 +7,6 @@
 #include "TouchSpiTlmm.h"
 
 static inline void touch_delay_us(unsigned us) { IODelay(us); }
-static inline void touch_sleep_ms(unsigned ms) { IOSleep(ms); }
 
 namespace sm8750touch {
 

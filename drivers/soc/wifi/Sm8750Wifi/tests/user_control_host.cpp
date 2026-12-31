@@ -45,52 +45,26 @@ static void radioCycles()
   }
 }
 
-static void joinReceipt()
+// The same request run again: on a wake's restart, and after an association that ended by itself.
+static void rearm()
 {
   WifiJoinRequest request;
-  request.cancel();
-  CHECK(!request.currentReceipt(1, 0, 0, false, false));
-  request.accept(1, 2, 0);
-  CHECK(request.currentReceipt(2, 0, 0, false, false) == 1); // airportd pending at boot
-  request.consume(3);
-  CHECK(request.currentReceipt(3, 0, 1, true, false) == 1);
-  CHECK(!request.currentReceipt(3, 0, 1, false, false)); // loss before authorization
-  CHECK(!request.currentReceipt(3 + WifiJoinRequest::kTimeoutMs, 0, 1, true, false));
-  CHECK(request.finish(1, 1, 4, 0));
-  CHECK(request.currentReceipt(4, 0, 1, true, true) == 1); // live duplicate, including PS-only change
-  CHECK(!request.currentReceipt(5, 0, 0, true, true)); // another station's generation
-  CHECK(!request.currentReceipt(5, 0, 1, false, false)); // link loss without a new radio pass
-  request.cancel(); // SET19 OFF
-  CHECK(request.generation == 1 && !request.currentReceipt(6, 0, 1, true, true));
-  CHECK(!request.currentReceipt(7, 1, 0, false, false)); // radio ready after ON
-  request.accept(2, 8, 1);
-  request.consume(8);
-  CHECK(request.finish(2, 1, 9, 1));
-  CHECK(request.currentReceipt(10, 1, 2, true, true) == 2); // radio retained on sleep/wake
-  CHECK(!request.currentReceipt(11, 2, 2, true, true)); // old receipt across parked sleep/wake
-  request.accept(3, 12, 2);
-  CHECK(!request.currentReceipt(13, 3, 0, false, false)); // pending receipt across a restart
-  request.consume(13);
-  CHECK(request.finish(3, 1, 14, 3)); // queued request establishes a live association on the new pass
-  CHECK(request.currentReceipt(14, 3, 3, true, true) == 3);
-  request.accept(4, 15, 3);
-  request.consume(15);
-  CHECK(request.finish(4, 2, 16, 3));
-  CHECK(!request.currentReceipt(16, 3, 4, true, false));
-  // A request the driver runs again on a later pass (a wake's restart, a rejoin) is current on that pass.
-  request.accept(5, 17, 3);
+  request.rearm(1);
+  CHECK(!request.canStart(1));   // nothing was asked for
+  request.accept(5, 17);
   request.consume(18);
-  CHECK(request.finish(5, 1, 19, 3) && request.currentReceipt(20, 3, 5, true, true) == 5);
-  request.rearm(21, 4);
-  CHECK(request.currentReceipt(21, 4, 5, false, false) == 5 && !request.currentReceipt(21, 3, 5, true, true));
+  CHECK(request.finish(5, 1, 19) && !request.canStart(20));
+  request.rearm(21);
+  CHECK(request.canStart(21) && request.result(21) == 0);
+  CHECK(!request.canStart(21 + WifiJoinRequest::kAcceptTimeoutMs));
   request.consume(22);
-  CHECK(request.finish(5, 1, 23, 4) && request.currentReceipt(24, 4, 5, true, true) == 5);
+  CHECK(request.finish(5, 1, 23) && request.result(24) == 1);
 }
 
 int main()
 {
   radioCycles();
-  joinReceipt();
+  rearm();
   WifiUserControl u;
   CHECK(u.allowed(u.read()));
   // Sleep preparation can disconnect without changing logical radio power.
@@ -136,30 +110,30 @@ int main()
   // SET20 is one attempt per generation. Neither ON, retained profiles, nor
   // a canceled authorization can start or resurrect that attempt.
   WifiJoinRequest request;
-  CHECK(request.canStart(100)); // RAM-only profile mode
+  CHECK(!request.canStart(100) && request.result(100) == 2);
   request.cancel();
-  CHECK(request.nativeOwner && !request.canStart(100) && request.result(100) == 2);
-  request.accept(10, 100, 0);
+  CHECK(!request.canStart(100) && request.result(100) == 2);
+  request.accept(10, 100);
   CHECK(request.canStart(100) && request.result(100) == 0);
   request.consume(100);
   CHECK(!request.canStart(101) && request.result(9599) == 0);
-  CHECK(request.result(9600) == 9 && request.finish(10, 1, 9600, 0));
+  CHECK(request.result(9600) == 9 && request.finish(10, 1, 9600));
   CHECK(request.result(9601) == 1 && !request.canStart(9601));
-  request.accept(11, 9700, 0);
-  CHECK(!request.finish(10, 1, 9700, 0) && request.result(9700) == 0);
+  request.accept(11, 9700);
+  CHECK(!request.finish(10, 1, 9700) && request.result(9700) == 0);
   request.consume(9700);
-  CHECK(request.finish(11, 1, 9701, 0) && request.result(9701) == 1);
+  CHECK(request.finish(11, 1, 9701) && request.result(9701) == 1);
   CHECK(!request.canStart(20000)); // wake/link loss cannot replay it
   request.cancel();             // SET22, or physical OFF
   CHECK(request.result(20001) == 2 && !request.canStart(20001));
-  CHECK(!request.finish(11, 1, 20002, 0) && request.result(20002) == 2);
-  request.accept(12, 20003, 0);
+  CHECK(!request.finish(11, 1, 20002) && request.result(20002) == 2);
+  request.accept(12, 20003);
   CHECK(request.canStart(20003) && request.result(20003) == 0);
   request.consume(20003);
-  CHECK(request.finish(12, 2, 20004, 0) && request.result(20004) == 2);
+  CHECK(request.finish(12, 2, 20004) && request.result(20004) == 2);
   // Enterprise EAP suspends the driver join timeout while eapolclient/airportd own interactive EAP
   // and certificate trust, restores the 9.5 s four-way budget once PMK arrives, and cancels on SET 22.
-  request.accept(13, 30000, 0);
+  request.accept(13, 30000);
   request.consume(30000);
   request.enterEnterpriseEap(13);
   CHECK(request.enterpriseEap && request.result(30500 + WifiJoinRequest::kTimeoutMs + 1000) == 0);

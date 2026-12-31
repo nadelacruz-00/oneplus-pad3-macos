@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include "controller.h"
 
@@ -65,7 +66,8 @@ static const struct {
 } services = {stall, signal_event, create_event}, *gBS = &services;
 
 static diag_u64 frequency(void) { return 19200000; }
-static diag_u64 counter(void) { return now_us * 96 / 5; }
+static diag_u64 counter(void);
+static void ZeroMem(void *memory, size_t size) { memset(memory, 0, size); }
 static void MenuCheckpoint(const char *message) { snprintf(logged, sizeof(logged), "%s", message); }
 static void AsciiSPrint(char *out, size_t size, const char *format, const char *a, const char *b, UINT32 ms)
 {
@@ -83,10 +85,13 @@ static uint32_t touch_tlmm_gpio(uint32_t found, unsigned drive, int output)
 static EFI_STATUS stall(UINTN us)
 {
     now_us += us;
-    mSpi.slept_ms += (unsigned)(us / 1000);
     mSpi.select_held = mSpi.select_out && us >= 2;
     return EFI_SUCCESS;
 }
+
+/* What was waited, and the transfers. */
+static diag_u64 counter(void) { return now_us * 96 / 5 + mSpi.edges * mSpi.half_cycle_ticks; }
+static UINT64 clock_us(void) { return counter() * 5 / 96; }
 
 enum { TLMM_WORDS = 163 * 1024 };
 static uint32_t *tlmm, found[TLMM_WORDS];
@@ -103,7 +108,8 @@ static void boot(void)
     pin(162)[3] = 0;
     memcpy(found, tlmm, sizeof(found));
     mSpi = chip();
-    mTried = mReady = mClaimed = FALSE;
+    mReady = mFailed = mClaimed = FALSE;
+    mPointer.WaitForInput = NULL;
     now_us = 0;
 }
 
@@ -125,12 +131,35 @@ static void report(unsigned contacts, unsigned x, unsigned y)
     pin(162)[3] = 1;
 }
 
-static EFI_ABSOLUTE_POINTER_PROTOCOL *start(void)
+/* A pass of gBS->WaitForEvent, then its sleep until the next interrupt. */
+static void pass(unsigned sleep_ms)
 {
-    UINTN ms = 1;
-    EFI_ABSOLUTE_POINTER_PROTOCOL *touch = ErhaiEnsureTouchReady(&ms);
-    /* The waits alone: this clock does not count the transfers, 219708 bytes of 16 half cycles, which take 0.4 s or more. */
-    assert(ms == now_us / 1000 && ms >= 500 && ms < 1000);
+    const UINT64 before = clock_us();
+    assert(!waited());
+    /* What keeps the keys waiting: START_SLICE_MS and the 1 KiB that was under way, 1028 bytes with its page and register. */
+    assert(clock_us() - before <= 20000 + 1028 * 16 * 2 * 5 / 96);
+    now_us += sleep_ms * 1000;
+    mSpi.slept_ms += sleep_ms;
+}
+
+static EFI_ABSOLUTE_POINTER_PROTOCOL *begin(void)
+{
+    const UINT64 before = clock_us();
+    EFI_ABSOLUTE_POINTER_PROTOCOL *touch = ErhaiTouchStart();
+    assert(touch && clock_us() == before);
+    /* A new menu's reset leaves a controller alone that has not started. */
+    const unsigned edges = mSpi.edges;
+    pin(162)[3] = 1;
+    touch->Reset(touch, FALSE);
+    assert(mSpi.edges == edges);
+    logged[0] = 0;
+    return touch;
+}
+
+static EFI_ABSOLUTE_POINTER_PROTOCOL *start(unsigned sleep_ms)
+{
+    EFI_ABSOLUTE_POINTER_PROTOCOL *touch = begin();
+    while (!logged[0]) pass(sleep_ms);
     assert(mSpi.settled_ms >= 500);
     return touch;
 }
@@ -138,8 +167,12 @@ static EFI_ABSOLUTE_POINTER_PROTOCOL *start(void)
 static void test_start(void)
 {
     boot();
-    EFI_ABSOLUTE_POINTER_PROTOCOL *touch = start();
-    assert(touch && !strncmp(logged, "ready 5", 7));
+    start(1);
+    assert(!strncmp(logged, "ready ", 6));
+    boot();
+    /* ArmPkg's TimerDxe interrupts every 10 ms (PcdTimerPeriod). */
+    EFI_ABSOLUTE_POINTER_PROTOCOL *touch = start(10);
+    assert(!strncmp(logged, "ready ", 6) && atoi(logged + 6) < 1500);
     assert(mSpi.boot_ready && !memcmp(sram, mTouchFirmware + 0x250, 0x1fe44));
     assert(touch->Mode->AbsoluteMaxX == 3391 && touch->Mode->AbsoluteMaxY == 2399);
     for (unsigned gpio = 48; gpio < 52; ++gpio) assert((pin(gpio)[0] & 0x23f) == (gpio == 48 ? 0 : 0x200));
@@ -148,45 +181,68 @@ static void test_start(void)
     assert((pin(162)[2] & 0x9f) == 0x1a);
 
     /* Once only; the pins come back as they were and are claimed again without another start. */
-    UINTN ms = 1;
     const UINT64 before = now_us;
-    assert(ErhaiEnsureTouchReady(&ms) == touch && !ms);
+    assert(ErhaiTouchStart() == touch);
     for (unsigned gpio = 48; gpio < 52; ++gpio) pin(gpio)[1] ^= 2;      /* the model drives its own levels */
     ErhaiTouchRelease();
     check_pins_back();
     ErhaiTouchRelease();
     check_pins_back();
-    assert(ErhaiEnsureTouchReady(&ms) == touch && !ms && now_us == before && mSpi.resets == 2);
+    assert(ErhaiTouchStart() == touch && !waited() && now_us == before && mSpi.resets == 2);
     assert((pin(162)[2] & 0x9f) == 0x1a && (pin(51)[0] & 0x200));
+}
+
+/* A system chosen during the start gets the pins as they were. The menu that comes back after it starts again. */
+static void test_interrupted(void)
+{
+    static const uint32_t sent[] = {0, 1, 100000, 219708};
+    for (unsigned n = 0; n < 4; ++n) {
+        boot();
+        EFI_ABSOLUTE_POINTER_PROTOCOL *touch = begin();
+        while (mSpi.uploaded < sent[n]) pass(10);
+        assert(!logged[0]);
+        for (unsigned gpio = 48; gpio < 52; ++gpio) pin(gpio)[1] ^= 2;
+        ErhaiTouchRelease();
+        check_pins_back();
+        const unsigned edges = mSpi.edges;
+        assert(!waited() && mSpi.edges == edges);
+        mSpi.selected = 0;
+        mSpi.slept_ms = 0;
+        assert(start(10) == touch && !strncmp(logged, "ready ", 6));
+        report(1, 100, 200);
+        assert(waited());
+    }
 }
 
 static void test_failures(void)
 {
-    static const char *const steps[] = {"trim", "cascade", "SRAM copy", "boot state", "firmware info", "event"};
-    for (unsigned n = 0; n < 6; ++n) {
+    static const char *const steps[] = {"trim", "cascade", "SRAM copy", "boot state", "firmware info"};
+    for (unsigned n = 0; n < 5; ++n) {
         boot();
         if (n == 0) mSpi.trim[0] ^= 1;
         if (n == 1) mSpi.cascade = 1;
         if (n == 2) mSpi.copy_polls = 1000;
         if (n == 3) mSpi.state_polls = 1000;
         if (n == 4) mSpi.version_bar ^= 1;
-        event_fails = n == 5;
-        assert(!start());
+        start(10);
         assert(!strncmp(logged, "failed: ", 8) && !strncmp(logged + 8, steps[n], strlen(steps[n])));
         check_pins_back();
-        const UINT64 before = now_us;
-        UINTN ms = 1;
-        assert(!ErhaiEnsureTouchReady(&ms) && !ms && now_us == before);
+        const unsigned edges = mSpi.edges;
+        assert(!waited() && !ErhaiTouchStart() && mSpi.edges == edges);
         check_pins_back();
     }
+    boot();
+    event_fails = 1;
+    assert(!ErhaiTouchStart());
     event_fails = 0;
+    check_pins_back();
 }
 
 static void test_reports(void)
 {
     EFI_ABSOLUTE_POINTER_STATE state;
     boot();
-    EFI_ABSOLUTE_POINTER_PROTOCOL *touch = start();
+    EFI_ABSOLUTE_POINTER_PROTOCOL *touch = start(10);
     assert(!waited() && touch->GetState(touch, &state) == EFI_NOT_READY);
 
     report(1, 100, 200);
@@ -252,6 +308,7 @@ int main(void)
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     assert(tlmm == (void *)ERHAI_TOUCH_TLMM);
     test_start();
+    test_interrupted();
     test_failures();
     test_reports();
     puts("boot menu touch: passed");

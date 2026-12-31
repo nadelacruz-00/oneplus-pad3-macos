@@ -47,7 +47,7 @@ static std::map<unsigned, unsigned> inputReports(const uint8_t *d, unsigned n)
 
 static HidCommand parse(const char *s) { return parseHidCommand(s); }
 
-// hid_input_host FILE: every line of FILE must parse (tooling/native/test_sm8750_input.py feeds it what erhai-buttons.py sends).
+// hid_input_host FILE: every line of FILE must parse.
 static int parseFile(const char *path)
 {
   FILE *f = std::fopen(path, "r");

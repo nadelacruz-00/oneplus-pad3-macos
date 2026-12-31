@@ -104,36 +104,28 @@ void erhai_wifi_release_firmware()
     if (input) input->release();
 }
 
-int sm8750_wifi_firmware_open(const char **partition)
-{
-    if (!__atomic_load_n(&images, __ATOMIC_ACQUIRE)) return Sm8750WifiFwNotReady;
-    if (partition) *partition = "System";
-    return Sm8750WifiFwOk;
-}
-
-static const OSData *fileData(const char *name)
+static int fileData(const char *name, const OSData *&data)
 {
     auto *input = __atomic_load_n(&images, __ATOMIC_ACQUIRE);
-    return input && name ? OSDynamicCast(OSData, input->getObject(name)) : nullptr;
+    if (!input) return Sm8750WifiFwNotReady;
+    data = OSDynamicCast(OSData, input->getObject(name));
+    return data ? Sm8750WifiFwOk : Sm8750WifiFwNotFound;
 }
 
-int sm8750_wifi_firmware_stat(const char *name, uint32_t *size, const char **directory)
+int sm8750_wifi_firmware_stat(const char *name, uint32_t *size)
 {
-    const auto *data = fileData(name);
-    if (!data) return Sm8750WifiFwNotFound;
-    if (size) *size = data->getLength();
-    if (directory) *directory = "WCN7860";
-    return Sm8750WifiFwOk;
+    const OSData *data = nullptr;
+    const int rc = fileData(name, data);
+    if (!rc) *size = data->getLength();
+    return rc;
 }
 
 int sm8750_wifi_firmware_read(const char *name, uint64_t offset, void *output, size_t length)
 {
-    const auto *data = fileData(name);
-    if (!data) return Sm8750WifiFwNotFound;
+    const OSData *data = nullptr;
+    if (const int rc = fileData(name, data)) return rc;
     if (offset > data->getLength() || length > data->getLength() - offset || (length && !output))
         return Sm8750WifiFwRange;
     if (length) memcpy(output, static_cast<const uint8_t *>(data->getBytesNoCopy()) + offset, length);
     return Sm8750WifiFwOk;
 }
-
-void sm8750_wifi_firmware_close() {}

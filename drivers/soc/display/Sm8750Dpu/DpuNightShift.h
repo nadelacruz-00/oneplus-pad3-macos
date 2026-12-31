@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The composed location-9 white-point matrix (True Tone and Night Shift) and independent brightness correction on 27.3.
-// This opt-in path applies macOS's matrix directly and restores the captured base PCC on identity.
+// The matrix is for linear light: the pipes' UCSC applies it (DpuUcsc.h). The correction scales the captured base PCC.
 #pragma once
-#include "DpuPcc.h"
+#include "DpuUcsc.h"
 
 namespace sm8750dpu::pcc {
 
@@ -18,8 +18,8 @@ class NightShift {
 
   Input setMatrix(const uint64_t raw[9])
   {
-    const Decoded d = decodeS3132(raw, false);
-    if (!d.ok) return Input::invalid;
+    Matrix m;
+    if (!decodeS3132(raw, m)) return Input::invalid;
     bool blank = true, identityInput = true;
     for (unsigned k = 0; k < 9; ++k) {
       blank &= raw[k] == 0;
@@ -30,7 +30,7 @@ class NightShift {
     // Live OPD2413 logs (#592) showed corebrightnessd sends exact identity when True Tone (Harmony)
     // and Night Shift (BLR) are both OFF, and ramps location 9 during LoginWindow boot. Apply the
     // composed matrix directly so neither a mid-ramp frame nor True Tone locks a wrong baseline.
-    matrix_ = identityInput ? identity() : d.m;
+    matrix_ = identityInput ? identity() : m;
     if (identityInput) correction_ = kOne;
     return Input::accepted;
   }
@@ -38,10 +38,12 @@ class NightShift {
   void setCorrection(uint32_t gain) { correction_ = gain; }
   bool neutral() const { return isIdentity(matrix_) && correction_ == kOne; }
 
-  Matrix corrected(const Matrix &base = identity()) const
+  ucsc::Words ucsc() const { return isIdentity(matrix_) ? ucsc::Words{} : ucsc::words(matrix_); }
+  bool corrects() const { return correction_ != kOne; }
+
+  Matrix corrected(const Matrix &base) const
   {
-    // Each dot product has three terms with two inputs bounded by 4. Clamp to the PCC range after applying the gain.
-    Matrix m = multiply(base, matrix_, 48 * kOne);
+    Matrix m = base;
     for (auto &row : m.m)
       for (int32_t &q : row) {
         const int64_t scaled = int64_t(q) * correction_;
@@ -59,11 +61,12 @@ class NightShift {
 struct PanelPcc {
   unsigned dspps = 0;
   Program dspp[kDsppCount]{};
+  ucsc::Words ucsc{};
 };
 
 inline bool same(const PanelPcc &a, const PanelPcc &b)
 {
-  if (a.dspps != b.dspps) return false;
+  if (a.dspps != b.dspps || a.ucsc != b.ucsc) return false;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
     if (a.dspp[d].enabled != b.dspp[d].enabled) return false;
@@ -96,9 +99,9 @@ bool capturePanelPcc(Io &io, const LivePath &p, PanelPcc &base)
 
 inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state)
 {
-  if (state.neutral()) return base;
-  PanelPcc result{};
-  result.dspps = base.dspps;
+  PanelPcc result = base;
+  result.ucsc = state.ucsc();
+  if (!state.corrects()) return result;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((base.dspps >> d) & 1u)) continue;
     Matrix baseMatrix = identity();
@@ -107,13 +110,14 @@ inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state
         for (unsigned i = 0; i < 3; ++i)
           baseMatrix.m[o][i] = pccSignedQ15(base.dspp[d].words.w[o][i]) * 2;
     }
-    result.dspp[d] = {pccWords(state.corrected(baseMatrix), true), true};
+    result.dspp[d] = {pccWords(state.corrected(baseMatrix)), true};
   }
   return result;
 }
 
 struct NightShiftApply {
   Apply result;
+  ucsc::Staged pipes;
   bool attempted = false, restored = false;
 };
 
@@ -122,10 +126,24 @@ NightShiftApply updateNightShift(Io &io, const LivePath &path, const PanelPcc &w
 {
   NightShiftApply update;
   if (!validPanelDspps(path) || path.dspps != wanted.dspps || (!replay && same(wanted, last))) return update;
+  const auto put = [&](const PanelPcc &c) {
+    update.pipes = ucsc::stage(io, unsigned(path.ctl), c.ucsc);
+    Apply a;
+    if (update.pipes.refused) {
+      a.why = "a UCSC store was refused";
+      return a;
+    }
+    a = applyPrograms(io, path, c.dspp, update.pipes.flush);
+    if (a.ok && !ucsc::holds(io, update.pipes, c.ucsc)) {
+      a.ok = false;
+      a.why = "a UCSC control word did not read back";
+    }
+    return a;
+  };
   update.attempted = true;
-  update.result = applyPrograms(io, path, wanted.dspp);
+  update.result = put(wanted);
   if (update.result.ok) last = wanted;
-  else update.restored = applyPrograms(io, path, last.dspp).ok;
+  else update.restored = put(last).ok;
   return update;
 }
 

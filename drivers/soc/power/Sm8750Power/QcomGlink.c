@@ -351,20 +351,12 @@ static void note_ack(QcomGlinkIntentStats *s, uint32_t granted)
     s->acks++;
     if (granted) s->ack_granted++; else s->ack_refused++;
 }
-/* Independent implementation of the requested-size allocation behaviour. Bounds cover the whole edge,
- * not just one channel. The fixed pool and its default-off grant decision are unchanged. */
+/* A buffer of the size the remote asks for, beside the channel's fixed pool. The bounds cover the whole edge, not one channel. */
 static unsigned requested_intent(QcomGlink *g, QcomGlinkChannel *c, uint32_t size, const char **reason)
 {
     const unsigned none = QCOM_GLINK_MAX_LOCAL_INTENTS;
     if (!c) {*reason = "unknown-channel"; return none;}
     if (!c->up) {*reason = "channel-down"; return none;}
-    if (!g->dynamic_intents) {
-        if (size > c->intent_size) {*reason = "exceeds-fixed-size"; return none;}
-        for (unsigned k = 0; k < c->intent_count; ++k)
-            if (!c->local[k].advertised && !c->local[k].busy) {*reason = "fixed-idle"; return k;}
-        *reason = "no-idle-unadvertised";
-        return none;
-    }
     if (!size) {*reason = "zero-size"; return none;}
     if (size > QCOM_GLINK_DYNAMIC_INTENT_MAX) {*reason = "size-cap"; return none;}
     if (c->intent_count == QCOM_GLINK_MAX_LOCAL_INTENTS) {*reason = "slot-cap"; return none;}

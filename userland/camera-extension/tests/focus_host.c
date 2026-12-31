@@ -112,7 +112,8 @@ static Rig rig(uint32_t exposure)
 static void run(Rig *r, const Scene *s, double ms)
 {
   for (const double end = r->now + ms; r->now < end; r->now += 1000. / 30) {
-    const Sm8750CameraLiveFrame frame = {.height = kH, .exposure = r->exposure, .sofTicks = (uint64_t)(r->now * 1e3)};
+    const Sm8750CameraLiveFrame frame = {.height = kH, .exposure = r->exposure, .sofTicks = (uint64_t)(r->now * 1e3),
+                                         .lineNs = 10417};
     const double open = r->now + (kH / 4 - (double)r->exposure) * .010417;
     const double at = open < r->lens.movedTicks * 1e-3 + 10.7 ? r->before : r->lens.position;
     const double shake = s->shaking ? .2 + .4 * rand() / RAND_MAX : 1;

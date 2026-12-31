@@ -150,7 +150,7 @@ waitForInterrupt();
 ### 7. 该查清硬件事实的地方，放了一个默认关闭的开关（规则 2、3）
 
 ```cpp
-// native-ufs-gdsc-sleep=1 (default 0): also collapse the UFS GDSCs, keeping RETAIN_FF.
+// Boot-arg, default 0: also collapse the UFS GDSCs, keeping RETAIN_FF.
 static uint32_t gGdscSleepArg = 0;
 /* ... on resume: */
 const bool retained = hce == saved.hce && utrlba == saved.utrlba;

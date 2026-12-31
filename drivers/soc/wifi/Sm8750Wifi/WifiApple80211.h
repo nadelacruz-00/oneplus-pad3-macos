@@ -156,9 +156,7 @@ static_assert(sizeof(LinkEvent) == 32 && __builtin_offsetof(LinkEvent, involunta
 
 constexpr uint32_t kBsdEventHeaderSize = 24, kBsdEventNameSize = 16;
 constexpr uint32_t kBsdEventMaxSize = 288; // MLEN in the pinned 27.3 kernel
-constexpr uint32_t kBsdScanDoneStatus[] = {1, 0}; // diagnostic {version, status}
 static_assert(kBsdEventHeaderSize + kBsdEventNameSize + sizeof(LinkEvent) <= kBsdEventMaxSize, "link kernel event fits");
-static_assert(kBsdEventHeaderSize + kBsdEventNameSize + sizeof(kBsdScanDoneStatus) <= kBsdEventMaxSize, "scan kernel event fits");
 
 struct BsdEventPayload {
   const void *data;
@@ -187,7 +185,7 @@ static_assert(sizeof(DriverAvailability) == 0xf8 && __builtin_offsetof(DriverAva
 static_assert(kBsdEventHeaderSize + kBsdEventNameSize + sizeof(DriverAvailability) <= kBsdEventMaxSize,
               "driver availability kernel event fits");
 
-inline BsdEventPayload bsdEventPayload(uint32_t code, const LinkEvent &link, bool scanStatus, const Power *power = nullptr,
+inline BsdEventPayload bsdEventPayload(uint32_t code, const LinkEvent &link, const Power *power = nullptr,
                                        const DriverAvailability *availability = nullptr)
 {
   if (code == kEvLinkChanged) return {&link, sizeof link};
@@ -195,7 +193,6 @@ inline BsdEventPayload bsdEventPayload(uint32_t code, const LinkEvent &link, boo
   // stall once blamed on its absence was the locationd wait: LOCATIOND-SSID.md.)
   if (code == kEvPowerChanged && power) return {power, sizeof *power};
   if (code == kEvDriverAvailable && availability) return {availability, sizeof *availability};
-  if (code == kEvScanDone && scanStatus) return {kBsdScanDoneStatus, sizeof kBsdScanDoneStatus};
   return {nullptr, 0};
 }
 
@@ -307,6 +304,14 @@ constexpr int kErrEndOfResults = 5;
 constexpr int kErrUnsupported = 102;  // EOPNOTSUPP on Darwin
 constexpr int kErrInval = 22, kErrFault = 14;
 constexpr int kErrAccess = 13;        // EACCES, IO80211's answer to a caller without the Wi-Fi entitlement
+
+// The errors a client gets all day long (no association, the end of the scan list, the radio off, a request we do not answer).
+// Seen logs each once; they are no failure of the client's call.
+inline bool isExpectedStatusErrno(bool set, int32_t type, int error)
+{
+  if (error == kErrUnsupported || error == kErrPowerOff) return true;
+  return !set && (error == kErrNotAssociated || (type == kScanResult && error == kErrEndOfResults));
+}
 
 // ---------------------------------------------------------------------------------------------------------- who may ask
 // The Wi-Fi entitlement of IO80211Family 1200.13.1 (the pinned collection): IO80211APIUserClient::initWithTask refuses a task
@@ -568,49 +573,16 @@ inline void fillScanResult(ScanResult &r, const Bss &b)
 }
 
 // ----------------------------------------------------------------------------------------------------------- the handler
-// The accept modes (machdep.sm8750_wifi_a80211, sm8750-wifi-apple80211-accept=N): what the requests airportd asks on the tablet,
-// whose layouts we do not have, get. Each one switchable at run time, so one boot compares them (docs/drivers/wifi-menu.md 6).
-enum : uint32_t {
-  kAcceptInfraEnumerated = 0x1,   // INFRA_ENUMERATED (512) set: accepted (airportd's own value; its result was found ignored)
-  kAcceptUnknownSets = 0x2,       // any other set without a handler: accepted (0), the value ignored
-  kAcceptUnknownGets = 0x4,       // any other get without a handler: a zeroed buffer of the asked length (0 in req_val without one)
-  kAcceptVirtualRole = 0x8,       // VIRTUAL_IF_ROLE (96) get: 0 in req_val (else refused: an answer may make the interface virtual)
-};
-enum : uint32_t {
-  kGapChannelsInfo = 1u << 0,
-  kGapCountryCode = 1u << 1,
-  kGapAll = kGapChannelsInfo | kGapCountryCode,
-};
-constexpr uint32_t kGapDefault = kGapAll;
-constexpr uint32_t kAcceptDefault = kAcceptInfraEnumerated;
-
-// The UniXNU-sheng binding bits (`sm8750-wifi-sheng=MASK` at boot, `machdep.sm8750_wifi_sheng` at run time; each bit its own
-// A/B, docs/drivers/wifi-menu.md section 9): what their macOS-27.3 en0 binding — hardware-verified on our exact OS build
-// 26C5035r — does that ours does not (private/host-checks/20261115-unixnu-sheng/STUDY.md section 1). Their WifiNet.cpp /
-// ShengEthernet.cpp are BSD-2-Clause-Patent prior art; nothing of their code is used here, the values and layouts are
-// calibration data. The kext implements 0x1/0x2/0x8/0x10/0x20 around this header.
+// The binding bits of `sm8750-wifi-sheng=MASK`: what UniXNU-sheng's macOS 27.3 en0 binding does (WifiNet.cpp and
+// ShengEthernet.cpp, BSD-2-Clause-Patent; only its values and layouts are used). The bits not named here change nothing.
 enum : uint32_t {
   kShengMedium = 0x1,    // SIOCGIFMEDIA answers IEEE 802.11 auto ("the framework lists wireless interfaces by this media
                          // type"): the medium dictionary carries kIOMediumIEEE80211Auto and it is the selected medium
-  kShengEvents = 0x2,    // retained boot-argument bit; link and identity events are unconditional
-  // 0x4 is retired: CARD_CAPABILITIES bit 46 is always set (kCapScanDoneEvent), the scan's end being reported when it ends
   kShengUcKernel = 0x8,  // a user-client request's data rides inside the structure itself (a kernel buffer): byte replies
                          // are memcpy'd, not copyout'd (their macOS-27.3 EFAULT fix)
-  kShengGrant = 0x10,    // NativeSandboxGrantProcess = "airportd" (their "airportd,sharingd,wifivelocityd" cannot match:
-                         // our kernel's native_sandbox_grant compares the whole property with one process name)
   kShengMediaFilter = 0x20,  // SIOCGIFMEDIA answered in the interface filter outright (their non-macOS if_ioctl form), for
                              // the case the family's answer lags the selected medium
-  kShengInterfaceBinding = 0x40, // interface primary/class/name/grant plus controller discovery identity A/B
-  kShengInterfaceUc = 0x80,     // interface-side IOUserClientClass / open path
-  kShengAssocState = 0x100,      // supplicant association state, request answers and transition kevs
 };
-constexpr uint32_t kShengAll = kShengMedium | kShengEvents | kShengUcKernel | kShengGrant | kShengMediaFilter |
-                                kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState;
-
-// sm8750-wifi-ifnet2-old=1 selects the pre-D.1 synchronous/preassigned path for one A/B boot.
-// The default (0, including an omitted argument) is D.1's asynchronous registration path.
-constexpr uint32_t kIfnet2Old = 1u;
-constexpr bool useIfnet2Old(uint32_t mode) { return (mode & kIfnet2Old) != 0; }
 
 struct Association {
   bool associated = false;
@@ -647,11 +619,15 @@ inline uint32_t activePhyMode(const Association &a)
   return a.frequency >= 4900 ? kPhy11a : kPhy11g;
 }
 
-// Event ordering shared by the kernel front end and its host contract.  The
-// custom 802.1X path reports ASSOC_DONE as soon as 802.11 association is
-// complete, while SSID/BSSID/LINK-up wait for the private port's AUTHORIZE.
-// That lets airportd observe the 540-byte completion without advertising a
-// DHCP-capable link before the WPA2 keys are installed.
+// An enterprise network is up for the system at association: the 802.1X
+// client then talks to the user for as long as they take. A personal one is up
+// with its keys. IFF_RUNNING, and with it DHCP, waits for the keys in both.
+inline bool associationUp(const Association &a)
+{
+  return a.associated && (a.authorized || sm8750_wifi_auth_type_is_enterprise(a.authType));
+}
+
+// Event ordering shared by the kernel front end and its host contract.
 struct AssociationTransition {
   bool assocDone = false;
   bool connected = false;
@@ -665,8 +641,7 @@ inline AssociationTransition associationTransition(const Association &old, const
   for (unsigned i = 0; i < sizeof old.bssid; ++i) bssidChanged = bssidChanged || old.bssid[i] != next.bssid[i];
   for (unsigned i = 0; i < kSsidMax; ++i) ssidChanged = ssidChanged || old.ssid[i] != next.ssid[i];
   t.assocDone = next.associated && (!old.associated || bssidChanged || ssidChanged);
-  t.connected = next.associated && next.authorized &&
-                (!old.associated || !old.authorized || bssidChanged || ssidChanged);
+  t.connected = associationUp(next) && (!associationUp(old) || bssidChanged || ssidChanged);
   t.disconnected = !next.associated && (old.associated || old.authorized);
   return t;
 }
@@ -702,6 +677,15 @@ inline AssociationEvents associationEvents(const Association &old, const Associa
   return events;
 }
 
+// A thread's place in the scan list. The framework reads the list to its end in one call of one thread, and airportd reads it on
+// several threads at once. More slots than there are such callers; when all are taken, the first one is taken over.
+constexpr uint32_t kScanReadersMax = 8;
+struct ScanReader {
+  uint64_t thread = 0;
+  uint32_t cursor = 0;            // the next SCAN_RESULT; 0: not in the middle of the list, the slot is free
+  bool waitedFor = false;         // an association tick left the list to this thread already
+};
+
 // The interface's apple80211 state (one per interface; the kext keeps it under its lock). No pointer in it: the kext keeps it in
 // a data allocation.
 struct State {
@@ -710,16 +694,14 @@ struct State {
   Association eventAssociation;   // last notified state: GET polling never consumes an event
   bool eventPower = true;
   LinkEvent linkEvent = {};        // event4 and GET156 agree, including a voluntary leave
-  uint32_t cursor = 0;            // the next SCAN_RESULT
+  ScanReader scanReaders[kScanReadersMax];
   bool cacheCleared = false;      // SCANCACHE_CLEAR since the last SCAN_REQ: no result until the next scan
   ScanSnapshot scan;              // the scan list as of the last refresh
   uint8_t mac[6] = {};
   char country[3] = {'X', 'X', 0};   // XX until Sm8750Wifi publishes the firmware regulatory alpha2
-  uint32_t gaps = kGapDefault;       // A/B bits for this round's 207 and 51 responses
   uint32_t scanRequests = 0, resultsServed = 0, listEnds = 0, powerSets = 0;
-  uint32_t accept = kAcceptDefault;   // kAccept*: how requests without a layout of ours are answered (a runtime switch, M1b)
-  uint32_t acceptedUnknown = 0;   // requests answered only because of `accept`
-  uint32_t sheng = 0;             // kSheng*: the UniXNU-sheng binding bits above (a runtime switch)
+  uint32_t sheng = 0;             // kSheng*, set once before the interface is published
+  uint64_t thread = 0;            // the request's thread (thread_tid)
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
   bool awdlEnabled = false;       // true when Sm8750AirLink has registered a VIRTUAL_IF_CREATE handler
 };
@@ -752,8 +734,6 @@ inline void reset(State &s)
   s.eventPower = true;
   s.country[0] = 'X';
   s.country[1] = 'X';
-  s.gaps = kGapDefault;
-  s.accept = kAcceptDefault;
   s.sheng = 0;
 }
 
@@ -795,7 +775,7 @@ struct Answer {
   int error = 0;           // the ioctl's result (0 or an errno)
   uint32_t effects = 0;    // kDo*
   uint32_t wrote = 0;      // bytes copied out (the log line's "wrote")
-  bool accepted = false;   // answered by an accept mode, not by a handler of ours
+  uint32_t records = 0;    // at the end of the scan list: the records this reader had of it
   bool associationProfile = false;  // SET 20 parsed into associationProfileData below
   bool cipherKeyClear = false;      // kDoCipherKey: keyLength == 0 (invalidate pending PMK)
   bool cipherKeyHasPmk = false;     // kDoCipherKey: keyLength == 64 (PMK at rq.data + sizeof(NativeMskHeader))
@@ -869,24 +849,6 @@ inline int bytes(Req &rq, const UserIo &io, const void *src, uint32_t size, Answ
   const int e = n ? io.copyOut(io.ctx, src, rq.data, n) : 0;
   if (!e) a.wrote = n;
   return e ? kErrFault : 0;
-}
-// A zeroed answer of the asked length (kAcceptUnknownGets), in scratch-sized pieces; 0 in req_val when no buffer is given.
-inline int zeros(Req &rq, const UserIo &io, uint8_t *scratch, uint32_t scratchBytes, Answer &a)
-{
-  if (rq.length == 0 || !rq.data) {
-    rq.value = 0;
-    return 0;
-  }
-  zero(scratch, scratchBytes);
-  const uint32_t total = clip(rq.length, 64 * 1024);
-  for (uint32_t at = 0; at < total;) {
-    const uint32_t n = clip(total - at, scratchBytes);
-    if (io.copyOut(io.ctx, scratch, rq.data + at, n)) return kErrFault;
-    at += n;
-  }
-  a.wrote = total;
-  rq.length = total;   // what was written, as bytes() does (review F8: a request over 64 KiB is clipped)
-  return 0;
 }
 inline int copyIn(const Req &rq, const UserIo &io, void *dst, uint32_t size)
 {
@@ -1094,6 +1056,33 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct s
   return kChannelsInfoBytes;
 }
 
+// The slot of the request's thread, or one for it to begin the list in.
+inline ScanReader &scanReader(State &s)
+{
+  ScanReader *slot = nullptr;
+  for (ScanReader &r : s.scanReaders) {
+    if (r.cursor && r.thread == s.thread) return r;
+    if (!r.cursor && !slot) slot = &r;
+  }
+  if (!slot) slot = &s.scanReaders[0];
+  *slot = {s.thread};
+  return *slot;
+}
+
+inline void forgetScanReaders(State &s)
+{
+  for (ScanReader &r : s.scanReaders) r = {};
+}
+
+// Whether a thread (one other than the request's) is in the middle of the list, which must stay as it is until its end: records
+// that move under a reader are served twice or not at all.
+inline bool scanListHeld(const State &s, bool byOther = false)
+{
+  for (const ScanReader &r : s.scanReaders)
+    if (r.cursor && !(byOther && r.thread == s.thread)) return true;
+  return false;
+}
+
 // One request. `scratch` holds kScratchBytes. The kext refreshes s.scan first for a SCAN_REQ / SCAN_REQ_MULTIPLE set.
 inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const UserIo &io, uint8_t *scratch,
                      const struct sm8750_wifi_reg_channels *regulatory = nullptr)
@@ -1122,7 +1111,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       }
       // Accepted at once; the answer is the whole list, read after the scan's end (ScanEnds). A live scan runs on the radio
       // meanwhile (scanAskLive, scanAskProbes), and the list is read again at its end. The held results are the list now.
-      s.cursor = 0;
+      scanReader(s).cursor = 0;
       s.cacheCleared = false;
       ++s.scanRequests;
       a.effects |= kDoScanStarted;
@@ -1130,7 +1119,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     }
     case kScanCacheClear:
       s.scan.count = 0;
-      s.cursor = 0;
+      forgetScanReaders(s);
       s.cacheCleared = true;
       return a;
     case kCountryCode: {
@@ -1179,7 +1168,8 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         if ((a.error = copyIn(rq, io, leave, bytes))) return a;
         if (leave[0] != 1) { a.error = kErrInval; return a; }
         if (rq.type == kDisassociate && leave[2]) {
-          s.scan.count = s.cursor = 0;
+          s.scan.count = 0;
+          forgetScanReaders(s);
           s.cacheCleared = true;
         }
       }
@@ -1257,20 +1247,9 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.effects |= kDoVirtualIfCreate;
       return a;
     }
-    case kInfraEnumerated:
-      if (s.accept & kAcceptInfraEnumerated) {
-        a.accepted = true;
-        ++s.acceptedUnknown;
-        return a;
-      }
-      a.error = kErrUnsupported;
+    case kInfraEnumerated:   // airportd's own mark; it ignores the result
       return a;
     default:
-      if (s.accept & kAcceptUnknownSets) {
-        a.accepted = true;
-        ++s.acceptedUnknown;
-        return a;
-      }
       a.error = kErrUnsupported;
       return a;
     }
@@ -1397,27 +1376,10 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   case kAssociateResult:
     a.error = value(rq, io, s.association.result, a);
     return a;
-  case kVirtualIfRole:   // an answer may make airportd take the interface for a virtual one: refused unless kAcceptVirtualRole
-    if (s.accept & kAcceptVirtualRole) {
-      a.accepted = true;
-      ++s.acceptedUnknown;
-      a.error = value(rq, io, 0, a);
-      return a;
-    }
-    a.error = kErrUnsupported;
-    return a;
   case kCountryCode:
-    if (!(s.gaps & kGapCountryCode)) {
-      a.error = kErrUnsupported;
-      return a;
-    }
     a.error = bytes(rq, io, s.country, 3, a);
     return a;
   case kChannelsInfo:
-    if (!(s.gaps & kGapChannelsInfo)) {
-      a.error = kErrUnsupported;
-      return a;
-    }
     a.error = copyOut(rq, io, scratch, fillChannelsInfo(scratch, kScratchBytes, regulatory), a);
     return a;
   case kSupportedChannels:
@@ -1428,32 +1390,30 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     return a;
   }
   case kScanResult: {
+    ScanReader &reader = scanReader(s);
     if (!s.power) {
+      reader.cursor = 0;
       a.error = kErrPowerOff;
       return a;
     }
-    if (s.cacheCleared || s.cursor >= s.scan.count) {
-      s.cursor = 0;
+    if (s.cacheCleared || reader.cursor >= s.scan.count) {
+      a.records = reader.cursor;
+      reader.cursor = 0;
       ++s.listEnds;
       a.error = kErrEndOfResults;
       return a;
     }
     ScanResult *r = reinterpret_cast<ScanResult *>(scratch);
-    fillScanResult(*r, s.scan.bss[s.cursor]);
+    fillScanResult(*r, s.scan.bss[reader.cursor]);
     stampScanResult(scratch, s.nowNs);
     a.error = copyOut(rq, io, r, resultBytes(*r), a);
     if (a.error) return a;   // the cursor stays where it is: a faulted record is asked for again (review 2026-11-14 F9)
-    ++s.cursor;
+    ++reader.cursor;
     ++s.resultsServed;
     return a;
   }
+  case kVirtualIfRole:   // an answer may make airportd take the interface for a virtual one
   default:
-    if (s.accept & kAcceptUnknownGets) {
-      a.accepted = true;
-      ++s.acceptedUnknown;
-      a.error = zeros(rq, io, scratch, kScratchBytes, a);
-      return a;
-    }
     a.error = kErrUnsupported;
     return a;
   }
@@ -1554,13 +1514,30 @@ struct ScanEnds {
   uint32_t radioAsked = 0, radioDone = 0;  // the last serial asked of the radio, the last one whose end went out
   uint32_t listSeen = 0;                   // the published lists counted at the last look
   bool listKnown = false;
-  bool pendingList = false;
+  bool pendingList = false;                // a list was published that no thread has been given yet
 
   bool refreshBeforeRead(const State &s) const
   {
-    return pendingList && s.power && !s.cacheCleared && !s.cursor;
+    return pendingList && s.power && !s.cacheCleared && !scanListHeld(s);
   }
 };
+
+// An association tick that wants to replace the list: whether it may. A thread in the middle of the list has until the next
+// such tick, a quarter of a second for what takes milliseconds; one that is still there then left it unread.
+inline bool scanListFree(State &s)
+{
+  bool free = true;
+  for (ScanReader &r : s.scanReaders) {
+    if (!r.cursor) continue;
+    if (r.waitedFor) {
+      r = {};
+    } else {
+      r.waitedFor = true;
+      free = false;
+    }
+  }
+  return free;
+}
 
 inline ScanEndKind scanEndKind(uint32_t scanType, bool radioAsked)
 {
@@ -1576,13 +1553,15 @@ inline void scanEndOwed(ScanEnds &e, ScanEndKind kind, uint32_t serial)
   e.radioAsked = serial;
 }
 
-// The radio's last ended ask (`done`): the number of the radio's scans whose ends are due now (each ask's serial is one more
-// than the one before; a serial at or before the last one posted is nothing new).
-inline uint32_t scanEndsFromRadio(ScanEnds &e, uint32_t done)
+// Each association tick, with the radio's last ended ask (`done`): the number of the radio's scans whose ends go out now (each
+// ask's serial is one more than the one before; a serial at or before the last one posted is nothing new). The list is replaced
+// with them, so they wait for the threads in the middle of it; a published list waits the same way for its next reader.
+inline uint32_t scanEndsFromRadio(ScanEnds &e, State &s, uint32_t done)
 {
   const uint32_t ahead = e.radioAsked - e.radioDone;   // asks owed
   const uint32_t moved = done - e.radioDone;
-  if (!moved || moved > ahead) return 0;
+  const bool due = moved && moved <= ahead;
+  if ((!due && !e.pendingList) || !scanListFree(s) || !due) return 0;
   e.radioDone = done;
   return moved;
 }
@@ -1620,11 +1599,6 @@ struct Seen {
   static constexpr uint32_t kMax = 192;
   uint64_t keys[kMax] = {};
   uint32_t count = 0, overflow = 0;
-  void clear()
-  {
-    for (uint32_t i = 0; i < kMax; ++i) keys[i] = 0;
-    count = overflow = 0;
-  }
   // true the first time a kind is seen (and remembered); false after (and when the table is full: counted in overflow)
   bool first(int32_t type, bool set, uint32_t length, int error)
   {

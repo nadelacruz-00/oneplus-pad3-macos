@@ -1,0 +1,1217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:10:01 +0800
+Subject: [PATCH] arm64: the wake sources of a suspend
+
+Once CX has collapsed only an interrupt that goes through the PDC reaches the
+CPUs. A suspend arms the PMIC arbiter's line (PDC pin 1), which brings the power
+key and the RTC's alarm, the hall sensor's pin and the keyboard cover's, and
+takes their interrupts by hand. If the power key does not arm there is no
+suspend, as nothing could be sure to end it.
+
+- Cover: both edges are armed whatever it reads at the start, and the level
+  decides: closed, then open. So one that closed during the sleep wakes too.
+- Keyboard cover: its line is a UART and moves for a report of the cover's
+  battery as well. A key, or a press of the touchpad, is a second edge a repeat
+  after the first, by the timers of the cover's firmware 1.1.4. The log has the
+  times of the last edges of each sleep, to check other versions by. The line
+  stays on at the interrupt controller, where the empty handler takes what is
+  left of a burst, and the PDC's enable bit is the gate. gpio96 is PDC pin 129
+  (Linux pinctrl-sm8750.c).
+- USB-C: power that starts to come in, or stops going out to a dock. Power flows
+  when a partner is attached, has passed the CC debounce and VBUS is up; a port
+  with nothing in it goes through the first two by itself. The log has the
+  status byte from before the sleep and at such a wake. The port has no
+  interrupt here and is read when the loop runs anyway, every 10 s.
+- A wake that a program scheduled: a driver passes its time to
+  sm8750_sleep_alarm().
+
+The IPCC's line is a doorbell of the ADSP and the AOP and no wake source: its
+signals are cleared and counted (Linux qcom_ipcc_irq_fn). An interrupt of a
+channel this side does not own is left alone.
+
+Co-Authored-By: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Co-Authored-By: Gemini 4 Carbon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro e6b67916
+
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 278be13..afe5906 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -253,6 +253,7 @@ OSMetaClassDefineReservedUnused(IOCPU, 7);
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ #if !USE_APPLEARMSMP
++extern "C" void sm8750_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ void
+ IOCPUSleepKernel(void)
+ {
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b42199..69beb43 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -529,6 +529,8 @@ enum {
+ };
+ 
+ static IOPMrootDomain * gRootDomain;
++extern "C" void sm8750_s2idle_cancel_window(bool fresh, bool lid_sleep);
++extern "C" void sm8750_s2idle_lid_opened(void);
+ static IORootParent *   gPatriarch;
+ static IONotifier *     gSysPowerDownNotifier = NULL;
+ static UInt32           gSleepOrShutdownPending = 0;
+@@ -4511,6 +4513,10 @@ void
+ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+ {
+ 	if (SLEEP_STATE == newPowerState) {
++		sm8750_s2idle_cancel_window(true, lastSleepReason == kIOPMSleepReasonClamshell);
++		if (!clamshellClosed) {
++			sm8750_s2idle_lid_opened();
++		}
+ 		notifierThread = current_thread();
+ 
+ #if HIBERNATION
+@@ -8897,6 +8903,9 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 		// Update our internal state and tell general interest clients
+ 		clamshellClosed = false;
+ 		clamshellExists = true;
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		sm8750_s2idle_lid_opened();
++#endif
+ 
+ 		// Don't issue a hid tickle when lid is open and polled on wake
+ 		if (msg & kIOPMSetValue) {
+@@ -9231,6 +9240,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
+ 
+ 	case kStimulusDemandSystemSleep:
+ 		DLOG("evaluatePolicy( %d, 0x%x )\n", stimulus, arg);
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		/* The lid can reopen while the demand-sleep stimulus is in the PM queue. */
++		if (arg == kIOPMSleepReasonClamshell && sm8750_sleep_enabled() && !clamshellClosed) {
++			break;
++		}
++#endif
+ 		displayIdleForDemandSleep = true;
+ 		if (wrangler && wranglerIdleSettings) {
+ 			// Request wrangler idle only when demand sleep is triggered
+diff --git a/osfmk/arm64/sm8750_ipcc.h b/osfmk/arm64/sm8750_ipcc.h
+new file mode 100644
+index 0000000..abaace9
+--- /dev/null
++++ b/osfmk/arm64/sm8750_ipcc.h
+@@ -0,0 +1,58 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * SM8750 IPCC doorbell draining for s2idle (SPI 229 / GIC INTID 261).
++ * Hardware spec: Linux arch/arm64/boot/dts/qcom/sm8750.dtsi (ipcc: mailbox@406000,
++ * interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH>) and drivers/mailbox/qcom-ipcc.c.
++ */
++#ifndef _ARM64_SM8750_IPCC_H_
++#define _ARM64_SM8750_IPCC_H_
++
++#include <stdint.h>
++
++/* Linux arch/arm64/boot/dts/qcom/sm8750.dtsi (ipcc: mailbox@406000) */
++#define SM8750_IPCC_PHYS                 0x00406000ULL
++#define SM8750_IPCC_SIZE                 0x1000u
++#define SM8750_IPCC_INTID                (32u + 229u)    /* GIC_SPI 229 */
++
++/* Linux drivers/mailbox/qcom-ipcc.c */
++#define SM8750_IPCC_RECV_ID              0x10u
++#define SM8750_IPCC_RECV_SIGNAL_CLEAR    0x1cu
++#define SM8750_IPCC_NO_PENDING_IRQ       (~0u)
++#define SM8750_IPCC_DRAIN_MAX            64u
++
++#if defined(__aarch64__) && defined(KERNEL)
++static inline void
++sm8750_ipcc_dsb(void)
++{
++	__builtin_arm_dsb(DSB_SY);
++}
++#else
++static inline void
++sm8750_ipcc_dsb(void)
++{
++}
++#endif
++
++/*
++ * Drain pending APPS IPCC signals using the read-ID, clear-signal sequence from
++ * Linux drivers/mailbox/qcom-ipcc.c (qcom_ipcc_irq_fn). Returns the number of
++ * signals cleared (bounded by SM8750_IPCC_DRAIN_MAX).
++ */
++static inline uint32_t
++sm8750_ipcc_drain_signals(uint32_t (*rd)(void *, uint32_t), void (*wr)(void *, uint32_t, uint32_t), void *ctx)
++{
++	uint32_t cleared = 0u;
++	for (uint32_t i = 0u; i < SM8750_IPCC_DRAIN_MAX; i++) {
++		uint32_t hwirq = rd(ctx, SM8750_IPCC_RECV_ID);
++		if (hwirq == SM8750_IPCC_NO_PENDING_IRQ) {
++			break;
++		}
++		wr(ctx, SM8750_IPCC_RECV_SIGNAL_CLEAR, hwirq);
++		sm8750_ipcc_dsb();
++		cleared++;
++	}
++	return cleared;
++}
++
++#endif /* _ARM64_SM8750_IPCC_H_ */
+diff --git a/osfmk/arm64/sm8750_pdc.h b/osfmk/arm64/sm8750_pdc.h
+new file mode 100644
+index 0000000..357495e
+--- /dev/null
++++ b/osfmk/arm64/sm8750_pdc.h
+@@ -0,0 +1,248 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ * Copyright (c) 2026 yzddmr6.
++ *
++ * Pure inline C helpers and SM8750/PMK8550 hardware register models for unified PDC wakeup
++ * (Hall GPIO 97, PMK8550 RTC alarm, PMK8550 PON power key) over ArmCpu SPIs and SPMI PIC v7.
++ * Sources (Linux erhai-v1.0.2):
++ *   - drivers/irqchip/qcom-pdc.c & arch/arm64/boot/dts/qcom/sm8750.dtsi (pdc@b220000, spi_cfg@164400f0)
++ *   - drivers/pinctrl/qcom/pinctrl-sm8750.c & pinctrl-msm.c (TLMM INTR_CFG wakeup_enable_bit)
++ *   - drivers/spmi/spmi-pmic-arb.c (pmic_arb_v7 PIC OWNER_ACC_STATUS / CHNLS / qpnpint)
++ *   - drivers/rtc/rtc-pm8xxx.c (pmk8350_regs) & drivers/input/misc/pm8941-pwrkey.c
++ */
++
++#ifndef _ARM64_SM8750_PDC_H_
++#define _ARM64_SM8750_PDC_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* SM8750 PDC v3.2 (sm8750.dtsi pdc@b220000, drivers/irqchip/qcom-pdc.c pdc_v3_2) */
++#define SM8750_PDC_BASE_PA           0x0B220000ULL
++#define SM8750_PDC_SIZE              0x10000u
++#define SM8750_PDC_SPI_CFG_PAGE_PA   0x16440000ULL /* page containing 0x164400f0 (+0xf0..+0x154) */
++#define SM8750_PDC_SPI_CFG_PAGE_OFF  0xF0u
++#define SM8750_PDC_SPI_CFG_SIZE      0x64u
++
++#define SM8750_PDC_VERSION_REG       0x1000u
++#define SM8750_PDC_MIN_VERSION       0x00030200u   /* PDC_VERSION_3_2 */
++#define SM8750_PDC_IRQ_CFG_BASE      0x110u        /* pdc_v3_2.irq_cfg_reg */
++#define SM8750_PDC_TYPE_MASK         0x7u
++#define SM8750_PDC_EDGE_FALLING      2u
++#define SM8750_PDC_LEVEL_HIGH        4u
++#define SM8750_PDC_EDGE_RISING       6u
++#define SM8750_PDC_EDGE_DUAL         7u
++#define SM8750_PDC_IRQ_ENABLE        (1u << 3)     /* pdc_cfg_v3_2.irq_enable */
++#define SM8750_PDC_GPIO_MASK         (1u << 4)     /* pdc_cfg_v3_2.gpio_irq_mask */
++#define SM8750_PDC_GPIO_STS          (1u << 5)     /* pdc_cfg_v3_2.gpio_irq_sts */
++
++#define SM8750_PDC_SPMI_PIN          1u            /* sm8750.dtsi spmi@c400000 <&pdc 1 IRQ_TYPE_LEVEL_HIGH> */
++#define SM8750_PDC_SPMI_INTID        778u          /* qcom,pdc-ranges <0 745 51>: 745 + 1 + 32 = 778 */
++#define SM8750_PDC_HALL_GPIO         97u           /* sm8750-erhai.dts switch-lid gpio97 */
++#define SM8750_PDC_HALL_PIN          100u          /* pinctrl-sm8750.c { 97, 100 } */
++#define SM8750_PDC_HALL_INTID        643u          /* qcom,pdc-ranges <98 609 32>: 609 + (100 - 98) + 32 = 643 */
++#define SM8750_PDC_KBD_GPIO          96u
++#define SM8750_PDC_KBD_PIN           129u          /* pinctrl-sm8750.c { 96, 129 } */
++#define SM8750_PDC_KBD_INTID         672u          /* qcom,pdc-ranges <98 609 32>: 609 + (129 - 98) + 32 = 672 */
++
++/* Hall switch contact bounce filter (drivers/input/keyboard/gpio_keys.c) */
++#define ERHAI_HALL_DEBOUNCE_US      5000u
++
++/* SM8750 TLMM GPIO INTR_CFG / INTR_STATUS (drivers/pinctrl/qcom/pinctrl-sm8750.c) */
++#define SM8750_TLMM_INTR_CFG_OFF     0x08u
++#define SM8750_TLMM_INTR_STS_OFF     0x0Cu
++#define SM8750_TLMM_INTR_ENABLE      (1u << 0)
++#define SM8750_TLMM_INTR_POL_HIGH    (1u << 1)
++#define SM8750_TLMM_INTR_DET_SHIFT   2u
++#define SM8750_TLMM_INTR_DET_MASK    (3u << 2)
++#define SM8750_TLMM_INTR_DET_RISING  (1u << 2)
++#define SM8750_TLMM_INTR_DET_FALLING (2u << 2)
++#define SM8750_TLMM_INTR_RAW_STS     (1u << 4)
++#define SM8750_TLMM_WAKEUP_PRESENT   (1u << 6)     /* pinctrl-sm8750.c intr_wakeup_present_bit */
++#define SM8750_TLMM_WAKEUP_ENABLE    (1u << 7)     /* pinctrl-sm8750.c intr_wakeup_enable_bit */
++#define SM8750_TLMM_TARGET_MASK      (7u << 8)
++#define SM8750_TLMM_TARGET_KPSS      (3u << 8)     /* pinctrl-sm8750.c intr_target_kpss_val = 3 */
++
++/* PMK8550 SPMI peripherals & PIC (pmk8550.dtsi + drivers/spmi/spmi-pmic-arb.c v7) */
++#define SM8750_SPMI_INTR_PA          0x0C4C0000ULL /* sm8750.dtsi spmi@c400000 "intr" */
++#define SM8750_SPMI_CHNLS_PA         0x0C500000ULL /* sm8750.dtsi spmi@c400000 "chnls" */
++#define SM8750_SPMI_CHNL_STRIDE      0x1000u       /* spmi-pmic-arb.c pmic_arb_offset_v7 */
++#define SM8750_SPMI_PIC_ACC_ENABLE   0x100u        /* pmic_arb_acc_enable_v7 */
++#define SM8750_SPMI_PIC_IRQ_STATUS   0x104u        /* pmic_arb_irq_status_v7 */
++#define SM8750_SPMI_PIC_IRQ_CLEAR    0x108u        /* pmic_arb_irq_clear_v7 */
++#define SM8750_SPMI_PIC_ACC_EN_BIT   (1u << 0)     /* SPMI_PIC_ACC_ENABLE_BIT */
++#define SM8750_SPMI_MAX_WORDS        32u           /* up to 1024 APIDs */
++
++/* PMIC peripheral QPNPINT registers (drivers/spmi/spmi-pmic-arb.c enum qpnpint_regs) */
++#define SM8750_QPNPINT_SET_TYPE      0x11u
++#define SM8750_QPNPINT_POL_HIGH      0x12u
++#define SM8750_QPNPINT_POL_LOW       0x13u
++#define SM8750_QPNPINT_LATCHED_CLR   0x14u
++#define SM8750_QPNPINT_EN_SET        0x15u
++#define SM8750_QPNPINT_EN_CLR        0x16u
++
++/* PMK8550 PON & RTC (pmk8550.dtsi + drivers/rtc/rtc-pm8xxx.c pmk8350_regs) */
++#define SM8750_PPID_PON              0x013u        /* pmk8550_pon: pon@1300 */
++#define SM8750_PON_PWRKEY_IRQ_BIT    (1u << 7)     /* pmk8550.dtsi pon_pwrkey interrupts <0x0 0x13 0x7> */
++#define SM8750_PPID_RTC_READ         0x061u        /* pmk8550_rtc reg 0x6100 */
++#define SM8750_RTC_READ_OFF          0x48u         /* pmk8350_regs.read & 0xff */
++#define SM8750_PPID_RTC_ALARM        0x062u        /* pmk8550_rtc reg 0x6200 */
++#define SM8750_RTC_ALARM_RW_OFF      0x40u         /* pmk8350_regs.alarm_rw & 0xff */
++#define SM8750_RTC_ALARM_CTRL_OFF    0x46u         /* pmk8350_regs.alarm_ctrl & 0xff */
++#define SM8750_RTC_ALARM_EN_BIT      (1u << 7)     /* pmk8350_regs.alarm_en */
++#define SM8750_RTC_ALARM_CTRL2_OFF   0x48u         /* pmk8350_regs.alarm_ctrl2 & 0xff */
++#define SM8750_RTC_ALARM_CLR_BIT     (1u << 0)     /* rtc-pm8xxx.c PM8xxx_RTC_ALARM_CLEAR */
++#define SM8750_RTC_ALARM_IRQ_BIT     (1u << 1)     /* pmk8550.dtsi pmk8550_rtc interrupts <0x0 0x62 0x1> */
++
++struct sm8750_pdc_range {
++	uint32_t pin_base;
++	uint32_t spi_base;
++	uint32_t count;
++};
++
++/* sm8750.dtsi qcom,pdc-ranges -> GIC INTID (SPI + 32) */
++static inline uint32_t
++sm8750_pdc_pin_to_intid(uint32_t pin)
++{
++	static const struct sm8750_pdc_range ranges[] = {
++		{ 0u,   745u, 51u },
++		{ 51u,  527u, 47u },
++		{ 98u,  609u, 32u },
++		{ 130u, 717u, 12u },
++		{ 142u, 251u,  5u },
++		{ 147u, 796u, 16u },
++	};
++	for (uint32_t i = 0; i < (uint32_t)(sizeof(ranges) / sizeof(ranges[0])); i++) {
++		if (pin >= ranges[i].pin_base && pin - ranges[i].pin_base < ranges[i].count) {
++			return ranges[i].spi_base + (pin - ranges[i].pin_base) + 32u;
++		}
++	}
++	return 0u;
++}
++
++static inline uint32_t
++sm8750_tlmm_gpio_to_pdc_pin(uint32_t gpio)
++{
++	if (gpio == SM8750_PDC_HALL_GPIO) {
++		return SM8750_PDC_HALL_PIN;
++	}
++	if (gpio == SM8750_PDC_KBD_GPIO) {
++		return SM8750_PDC_KBD_PIN;
++	}
++	return 0u;
++}
++
++/* drivers/irqchip/qcom-pdc.c spi_configure_type: 0 = edge, 1 = level */
++static inline bool
++sm8750_pdc_spi_cfg_pos(uint32_t intid, uint32_t *word_off, uint32_t *bit_mask)
++{
++	if (intid < 32u) {
++		return false;
++	}
++	const uint32_t spi = intid - 32u;
++	const uint32_t off = (spi / 32u) * 4u;
++	if (off >= SM8750_PDC_SPI_CFG_SIZE || SM8750_PDC_SPI_CFG_SIZE - off < 4u) {
++		return false;
++	}
++	*word_off = SM8750_PDC_SPI_CFG_PAGE_OFF + off;
++	*bit_mask = 1u << (spi % 32u);
++	return true;
++}
++
++static inline uint32_t
++sm8750_pdc_irq_cfg_arm(uint32_t cur, uint32_t type, bool is_gpio)
++{
++	uint32_t v = (cur & ~SM8750_PDC_TYPE_MASK) | (type & SM8750_PDC_TYPE_MASK);
++	v |= SM8750_PDC_IRQ_ENABLE;
++	if (is_gpio) {
++		v &= ~(SM8750_PDC_GPIO_MASK | SM8750_PDC_GPIO_STS);
++	}
++	return v;
++}
++
++static inline uint32_t
++sm8750_pdc_irq_cfg_disarm(uint32_t cur, bool is_gpio)
++{
++	uint32_t v = cur & ~SM8750_PDC_IRQ_ENABLE;
++	if (is_gpio) {
++		v |= SM8750_PDC_GPIO_MASK;
++	}
++	return v;
++}
++
++/*
++ * Linux drivers/pinctrl/qcom/pinctrl-msm.c msm_gpio_irq_reqres & msm_gpio_irq_set_type:
++ * set intr_wakeup_enable_bit (7) if and only if intr_wakeup_present_bit (6) is set.
++ */
++static inline uint32_t
++sm8750_tlmm_intr_cfg_arm(uint32_t cur, bool rising)
++{
++	uint32_t v = cur;
++	v |= SM8750_TLMM_INTR_RAW_STS;
++	v &= ~(SM8750_TLMM_INTR_DET_MASK | SM8750_TLMM_INTR_POL_HIGH | SM8750_TLMM_TARGET_MASK);
++	v |= rising ? SM8750_TLMM_INTR_DET_RISING : SM8750_TLMM_INTR_DET_FALLING;
++	v |= SM8750_TLMM_INTR_POL_HIGH | SM8750_TLMM_TARGET_KPSS;
++	if ((v & SM8750_TLMM_WAKEUP_PRESENT) != 0u) {
++		v |= SM8750_TLMM_WAKEUP_ENABLE;
++	}
++	v &= ~SM8750_TLMM_INTR_ENABLE; /* PDC handles wake delivery while suspended */
++	return v;
++}
++
++static inline uint32_t
++sm8750_tlmm_intr_cfg_disarm(uint32_t cur)
++{
++	return cur & ~(SM8750_TLMM_WAKEUP_ENABLE | SM8750_TLMM_INTR_ENABLE);
++}
++
++static inline uint32_t
++sm8750_rtc_le32(const uint8_t b[4])
++{
++	return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++}
++
++/* Linux drivers/rtc/rtc-pm8xxx.c pm8xxx_rtc_read_raw: retry when LSB wraps between 4-byte read and LSB verify. */
++static inline bool
++sm8750_rtc_needs_retry(const uint8_t first_read[4], uint8_t verify_lsb)
++{
++	return verify_lsb < first_read[0];
++}
++
++/*
++ * A CPU that acknowledged an interrupt takes no other until it ends it, so whoever takes one by hand ends it there. Only the
++ * PMIC arbiter's stays open, while a wake source of it is armed: its line has to drop first (sm8750_handle_spmi_irq).
++ */
++static inline bool
++sm8750_irq_left_open(uint32_t intid, bool spmi_armed)
++{
++	return intid == SM8750_PDC_SPMI_INTID && spmi_armed;
++}
++
++/*
++ * Linux drivers/spmi/spmi-pmic-arb.c pmic_arb_chained_irq:
++ * the owned RTC alarm and PON APIDs in OWNER_ACC_STATUS; the others are their drivers'.
++ */
++static inline void
++sm8750_spmi_dispatch_owned(const uint32_t *acc_words, uint32_t num_words,
++    int rtc_apid, uint32_t rtc_irq_sts, int pon_apid, uint32_t pon_irq_sts,
++    bool *rtc_hit, bool *pon_hit)
++{
++	*rtc_hit = false;
++	*pon_hit = false;
++	for (uint32_t w = 0; w < num_words; w++) {
++		uint32_t bits = acc_words[w];
++		while (bits != 0u) {
++			uint32_t b = (uint32_t)__builtin_ctz(bits);
++			bits &= ~(1u << b);
++			int apid = (int)(w * 32u + b);
++			if (rtc_apid >= 0 && apid == rtc_apid) {
++				*rtc_hit = (rtc_irq_sts & SM8750_RTC_ALARM_IRQ_BIT) != 0u;
++			} else if (pon_apid >= 0 && apid == pon_apid) {
++				*pon_hit = (pon_irq_sts & SM8750_PON_PWRKEY_IRQ_BIT) != 0u;
++			}
++		}
++	}
++}
++
++#endif /* _ARM64_SM8750_PDC_H_ */
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index a1d65d7..cd4bba4 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -67,6 +67,10 @@ _Static_assert(SM8750_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
+ 
+ struct sm8750_irq_crumb sm8750_irq_crumbs[MAX_CPUS];
+ 
++extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
++    void *context, uint32_t *readback, uint64_t *router);
++extern kern_return_t armcpu_spi_set_enabled(uint32_t intid, bool enabled);
++
+ #if defined(XNU_VM_GUEST)
+ 
+ extern uint32_t ml_psci_conduit;          /* k27 0053: 1 HVC, 2 SMC (the ADT's /psci method) */
+@@ -1287,6 +1291,563 @@ sm8750_cpuidle_init(void)
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, sm8750_cpuidle_init);
+ 
++#define SPMI_ARB_CORE           0x0C400000ULL
++#define SPMI_ARB_CNFG           0x0C42D000ULL
++#define SPMI_ARB_OBSV           0x0C440000ULL
++#define SM8750_PON_RT_STS        0x10
++#define SM8750_TLMM              0x0F100000ULL
++
++static uint32_t sm8750_sleep_wake = SM8750_SRC_POWER; /* sm8750-sleep-wake */
++static uint32_t sm8750_sleep_max_s;                /* wake after S s (0 never): 30 with erhai-reset-after, a boot nobody attends */
++static uint32_t sm8750_sleep_alarm_utc;            /* the scheduled wake, a second of wall time (0 none) */
++static uint32_t sm8750_sleep_timer_s;              /* this suspend: the earlier of the two, from its start (0 never) */
++static uint32_t sm8750_gpio_hall, sm8750_gpio_kbd_status;     /* sm8750-sleep-{hall,kbd}-gpio (0: the board has none) */
++
++static volatile uint32_t *sm8750_spmi_core, *sm8750_spmi_cnfg, *sm8750_spmi_obsv;
++static volatile uint32_t *sm8750_spmi_intr, *sm8750_pon_chnl, *sm8750_rtc_alarm_chnl, *sm8750_ipcc;
++static volatile uint8_t *sm8750_pdc_base;
++static volatile uint32_t *sm8750_pdc_spicfg;
++static uint32_t sm8750_spmi_count;
++static int sm8750_pon_apid = -1, sm8750_typec_apid = -1;
++static int sm8750_rtc_read_apid = -1, sm8750_rtc_alarm_apid = -1;
++static volatile uint32_t *erhai_hall, *sm8750_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
++static bool sm8750_sleep_hw_ready;
++
++/* Unified PDC wakeup state (Linux drivers/irqchip/qcom-pdc.c, spmi-pmic-arb.c, rtc-pm8xxx.c). */
++static uint32_t sm8750_pdc_version;
++static bool sm8750_pdc_ok;
++static bool sm8750_pdc_hall_attached, sm8750_pdc_kbd_attached, sm8750_pdc_spmi_attached;
++static bool sm8750_pdc_hall_armed, sm8750_pdc_kbd_armed, sm8750_pdc_pon_armed, sm8750_pdc_rtc_armed;
++static uint32_t sm8750_pdc_hall_irqs, sm8750_pdc_kbd_irqs, sm8750_pdc_pon_irqs, sm8750_pdc_rtc_irqs, sm8750_pdc_foreign_spmi;
++
++static void
++sm8750_pdc_spi_handler(void *ctx __unused)
++{
++	/* Captured by sm8750_take_pending while s2idle IRQs are masked; fallback handler when unmasked. */
++}
++
++static inline uint32_t
++sm8750_pdc_rd32(uint32_t off)
++{
++	return *(const volatile uint32_t *)(const volatile void *)(sm8750_pdc_base + off);
++}
++
++static inline void
++sm8750_pdc_wr32(uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(volatile void *)(sm8750_pdc_base + off) = val;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void
++sm8750_sleep_alarm(uint32_t utc)
++{
++	os_atomic_store(&sm8750_sleep_alarm_utc, utc, relaxed);
++}
++
++/* ---- the wake sources: the PMICs through the SPMI arbiter, the cover's pins through the TLMM and the PDC ---- */
++
++static bool
++sm8750_spmi_done(volatile uint32_t *status, int spins)
++{
++	for (int i = 0; i < spins; i++) {
++		uint32_t st = status[0];
++		if (st & 1) {
++			return (st & 0xe) == 0;
++		}
++	}
++	return false;
++}
++
++static int
++sm8750_spmi_read(int apid, uint8_t reg, uint8_t *value, unsigned n)
++{
++	if (apid < 0 || sm8750_spmi_obsv == NULL || n == 0 || n > 8) {
++		return -1;
++	}
++	volatile uint32_t *ch = sm8750_spmi_obsv + (0x20 >> 2) * (uint32_t)apid;
++	/* A command another reader (ErhaiButtons, Sm8750Power) had in flight when its thread stopped finishes first. */
++	(void)sm8750_spmi_done(&ch[2], 2000);
++	ch[0] = (1u << 27) | ((uint32_t)reg << 4) | (n - 1);
++	if (!sm8750_spmi_done(&ch[2], 100000)) {
++		return -1;
++	}
++	uint32_t lo = ch[6], hi = n > 4 ? ch[7] : 0;
++	for (unsigned b = 0; b < n; b++) {
++		value[b] = (uint8_t)((b < 4 ? lo : hi) >> (8 * (b & 3)));
++	}
++	return 0;
++}
++
++static int
++sm8750_spmi_write(volatile uint32_t *chnl, uint8_t reg, const uint8_t *value, unsigned n)
++{
++	if (chnl == NULL || n == 0u || n > 8u) {
++		return -1;
++	}
++	/* Linux drivers/spmi/spmi-pmic-arb.c pmic_arb_wait_for_done */
++	(void)sm8750_spmi_done(&chnl[2], 2000);
++	uint32_t lo = 0u, hi = 0u;
++	for (unsigned b = 0u; b < n; b++) {
++		if (b < 4u) {
++			lo |= (uint32_t)value[b] << (8u * b);
++		} else {
++			hi |= (uint32_t)value[b] << (8u * (b - 4u));
++		}
++	}
++	chnl[4] = lo; /* PMIC_ARB_WDATA0 (+0x10) */
++	if (n > 4u) {
++		chnl[5] = hi; /* PMIC_ARB_WDATA1 (+0x14) */
++	}
++	__builtin_arm_dsb(DSB_SY);
++	/* PMIC_ARB_OP_EXT_WRITEL = 0 */
++	chnl[0] = ((uint32_t)reg << 4) | (n - 1u);
++	return sm8750_spmi_done(&chnl[2], 100000) ? 0 : -1;
++}
++
++static volatile uint32_t *
++sm8750_spmi_map_ee0_chnl(int apid)
++{
++	if (apid < 0 || sm8750_spmi_cnfg == NULL || (sm8750_spmi_cnfg[apid] & 7u) != 0u) {
++		return NULL;
++	}
++	return (volatile uint32_t *)ml_io_map(
++	    SM8750_SPMI_CHNLS_PA + (uint64_t)(uint32_t)apid * SM8750_SPMI_CHNL_STRIDE, 0x1000);
++}
++
++static bool
++sm8750_rtc_read_raw(uint32_t *secs_out)
++{
++	if (sm8750_rtc_read_apid < 0) {
++		return false;
++	}
++	uint8_t val[4] = { 0, 0, 0, 0 };
++	uint8_t lsb2 = 0u;
++	if (sm8750_spmi_read(sm8750_rtc_read_apid, SM8750_RTC_READ_OFF, val, 4u) != 0 ||
++	    sm8750_spmi_read(sm8750_rtc_read_apid, SM8750_RTC_READ_OFF, &lsb2, 1u) != 0) {
++		return false;
++	}
++	if (sm8750_rtc_needs_retry(val, lsb2)) {
++		if (sm8750_spmi_read(sm8750_rtc_read_apid, SM8750_RTC_READ_OFF, val, 4u) != 0) {
++			return false;
++		}
++	}
++	*secs_out = sm8750_rtc_le32(val);
++	return true;
++}
++
++static int
++sm8750_qpnpint_config_edge_rising(int apid, volatile uint32_t *chnl, uint8_t irq_bit)
++{
++	if (apid < 0 || chnl == NULL) {
++		return -1;
++	}
++	uint8_t t[3] = { 0, 0, 0 };
++	if (sm8750_spmi_read(apid, SM8750_QPNPINT_SET_TYPE, t, 3u) != 0) {
++		return -1;
++	}
++	t[0] |= irq_bit;
++	t[1] |= irq_bit;
++	t[2] &= (uint8_t)~irq_bit;
++	return sm8750_spmi_write(chnl, SM8750_QPNPINT_SET_TYPE, t, 3u);
++}
++
++static void
++sm8750_qpnpint_unmask(int apid, volatile uint32_t *chnl, uint8_t irq_bit)
++{
++	if (apid < 0 || chnl == NULL) {
++		return;
++	}
++	chnl[SM8750_SPMI_PIC_ACC_ENABLE >> 2] = SM8750_SPMI_PIC_ACC_EN_BIT;
++	chnl[SM8750_SPMI_PIC_IRQ_CLEAR >> 2] = irq_bit;
++	__builtin_arm_dsb(DSB_SY);
++	uint8_t en = 0u;
++	if (sm8750_spmi_read(apid, SM8750_QPNPINT_EN_SET, &en, 1u) != 0 || (en & irq_bit) == 0u) {
++		const uint8_t pair[2] = { irq_bit, irq_bit }; /* LATCHED_CLR then EN_SET */
++		(void)sm8750_spmi_write(chnl, SM8750_QPNPINT_LATCHED_CLR, pair, 2u);
++	} else {
++		(void)sm8750_spmi_write(chnl, SM8750_QPNPINT_LATCHED_CLR, &irq_bit, 1u);
++	}
++}
++
++static void
++sm8750_qpnpint_mask_clear(volatile uint32_t *chnl, uint8_t irq_bit)
++{
++	if (chnl == NULL) {
++		return;
++	}
++	(void)sm8750_spmi_write(chnl, SM8750_QPNPINT_EN_CLR, &irq_bit, 1u);
++	(void)sm8750_spmi_write(chnl, SM8750_QPNPINT_LATCHED_CLR, &irq_bit, 1u);
++	chnl[SM8750_SPMI_PIC_IRQ_CLEAR >> 2] = irq_bit;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++sm8750_pdc_set_spi_level(uint32_t intid, bool level)
++{
++	uint32_t off = 0u, mask = 0u;
++	if (sm8750_pdc_spicfg == NULL || !sm8750_pdc_spi_cfg_pos(intid, &off, &mask)) {
++		return;
++	}
++	uint32_t v = sm8750_pdc_spicfg[off >> 2];
++	if (level) {
++		v |= mask;
++	} else {
++		v &= ~mask;
++	}
++	sm8750_pdc_spicfg[off >> 2] = v;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++/* The APID of a PPID; one owned by EE 0 wins (observer reads need no ownership). */
++static int
++sm8750_spmi_apid(uint32_t ppid)
++{
++	int found = -1;
++	uint32_t owner = 8;
++	for (uint32_t i = 0; i < sm8750_spmi_count; i++) {
++		uint32_t map = sm8750_spmi_core[(0x2000 >> 2) + i];
++		if (map == 0 || ((map >> 8) & 0xfff) != ppid) {
++			continue;
++		}
++		uint32_t o = sm8750_spmi_cnfg[i] & 7;
++		if (found < 0 || (o == 0 && owner != 0)) {
++			found = (int)i;
++			owner = o;
++		}
++	}
++	return found;
++}
++
++/* The charger PMIC's Type-C block (drivers/soc/power ChargerPmic.h): SID 7, the lowest TYPE 0x02 block with
++ * SUBTYPE 0x7f, 0xa8 or 0xba is the charger, Type-C is 0x600 above it (0x900 for SUBTYPE 0xba..0xc4); +0x0b bit 0 attached. */
++static int
++sm8750_typec_find(void)
++{
++	bool have = false;
++	uint16_t best = 0;
++	uint8_t subtype = 0;
++	for (uint32_t i = 0; i < sm8750_spmi_count; i++) {
++		uint32_t map = sm8750_spmi_core[(0x2000 >> 2) + i];
++		uint32_t ppid = (map >> 8) & 0xfff;
++		if (map == 0 || (ppid >> 8) != 7) {
++			continue;
++		}
++		uint16_t address = (uint16_t)((ppid & 0xff) << 8);
++		if (have && address >= best) {
++			continue;
++		}
++		uint8_t kind[2] = { 0, 0 };
++		if (sm8750_spmi_read((int)i, 4, kind, 2) != 0 || !sm8750_pm_charger_kind(kind[0], kind[1])) {
++			continue;
++		}
++		best = address;
++		subtype = kind[1];
++		have = true;
++	}
++	if (!have) {
++		return -1;
++	}
++	uint16_t typec = sm8750_pm_typec_address(best, subtype);
++	return sm8750_spmi_apid((7u << 8) | (typec >> 8));
++}
++
++/*
++ * A driver's handler may have the line while the system is awake (ErhaiButtons: the PMIC arbiter's). A suspend enables the line
++ * itself and takes its interrupts by hand, whoever attached it; the driver sets it up again at its wake.
++ */
++static bool
++sm8750_pdc_line_take(uint32_t intid, bool edge)
++{
++	const kern_return_t kr = armcpu_spi_attach(intid, edge, sm8750_pdc_spi_handler, NULL, NULL, NULL);
++	if (kr != KERN_SUCCESS && kr != kIOReturnExclusiveAccess) {
++		return false;
++	}
++	(void)armcpu_spi_set_enabled(intid, false);
++	return true;
++}
++
++static void
++sm8750_sleep_hw_setup(void)
++{
++	if (sm8750_sleep_hw_ready) {
++		return;
++	}
++	sm8750_sleep_hw_ready = true;
++	sm8750_spmi_core = (volatile uint32_t *)ml_io_map(SPMI_ARB_CORE, 0x3000);
++	sm8750_spmi_cnfg = (volatile uint32_t *)ml_io_map(SPMI_ARB_CNFG, 0x1000);
++	sm8750_spmi_obsv = (volatile uint32_t *)ml_io_map(SPMI_ARB_OBSV, 0x20 * 1024);
++	if (sm8750_spmi_core != NULL && sm8750_spmi_cnfg != NULL && sm8750_spmi_obsv != NULL) {
++		uint32_t version = sm8750_spmi_core[0], count = sm8750_spmi_core[1] & 0x7ff;
++		if ((version >> 28) == 7 && count != 0 && count <= 1024) {
++			sm8750_spmi_count = count;
++			sm8750_pon_apid = sm8750_spmi_apid(SM8750_PPID_PON);
++			sm8750_rtc_read_apid = sm8750_spmi_apid(SM8750_PPID_RTC_READ);
++			sm8750_rtc_alarm_apid = sm8750_spmi_apid(SM8750_PPID_RTC_ALARM);
++			sm8750_pon_chnl = sm8750_spmi_map_ee0_chnl(sm8750_pon_apid);
++			sm8750_rtc_alarm_chnl = sm8750_spmi_map_ee0_chnl(sm8750_rtc_alarm_apid);
++			if (sm8750_sleep_wake & SM8750_SRC_USB) {
++				sm8750_typec_apid = sm8750_typec_find();
++			}
++		} else {
++			printf("sm8750-sleep: SPMI arbiter version %#x, %u APIDs: not v7, no power key wake and so no sleep\n", version, count);
++		}
++	}
++	/* A pin without a line of its own to the PDC cannot wake. */
++	if (sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_hall) != 0u) {
++		erhai_hall = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_hall * 0x1000ULL, 0x1000);
++	}
++	if (sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_kbd_status) != 0u) {
++		sm8750_kbd_status = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_kbd_status * 0x1000ULL, 0x1000);
++	}
++	sm8750_pdc_base = (volatile uint8_t *)ml_io_map(SM8750_PDC_BASE_PA, SM8750_PDC_SIZE);
++	sm8750_pdc_spicfg = (volatile uint32_t *)ml_io_map(SM8750_PDC_SPI_CFG_PAGE_PA, 0x1000);
++	sm8750_spmi_intr = (volatile uint32_t *)ml_io_map(SM8750_SPMI_INTR_PA, 0x1000);
++	sm8750_ipcc = (volatile uint32_t *)ml_io_map(SM8750_IPCC_PHYS, SM8750_IPCC_SIZE);
++	if (sm8750_pdc_base != NULL) {
++		sm8750_pdc_version = sm8750_pdc_rd32(SM8750_PDC_VERSION_REG);
++		sm8750_pdc_ok = sm8750_pdc_version != 0xffffffffu && sm8750_pdc_version >= SM8750_PDC_MIN_VERSION &&
++		    sm8750_pdc_spicfg != NULL;
++	}
++	if (sm8750_pdc_ok) {
++		uint32_t hall_pin = sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_hall);
++		if (hall_pin != 0u && sm8750_pdc_pin_to_intid(hall_pin) == SM8750_PDC_HALL_INTID && erhai_hall != NULL) {
++			sm8750_pdc_hall_attached = sm8750_pdc_line_take(SM8750_PDC_HALL_INTID, true);
++		}
++		const uint32_t kbd_pin = sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_kbd_status);
++		if ((sm8750_sleep_wake & SM8750_SRC_KEYBOARD) != 0u && sm8750_kbd_status != NULL && kbd_pin != 0u &&
++		    sm8750_pdc_pin_to_intid(kbd_pin) == SM8750_PDC_KBD_INTID) {
++			/*
++			 * A key is a burst of edges, and a new trigger type may bring one of its own (Linux qcom-pdc.c clears it).
++			 * An edge pending at a line that is off would end the next suspend at once: the type is set before the line
++			 * is attached, the line stays on, and the PDC's enable bit alone lets edges through (sm8750_pdc_kbd_arm).
++			 */
++			const uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * kbd_pin);
++			sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * kbd_pin,
++			    sm8750_pdc_irq_cfg_disarm((pcfg & ~SM8750_PDC_TYPE_MASK) | SM8750_PDC_EDGE_FALLING, true));
++			sm8750_pdc_set_spi_level(SM8750_PDC_KBD_INTID, false);
++			sm8750_pdc_kbd_attached = armcpu_spi_attach(SM8750_PDC_KBD_INTID, true, sm8750_pdc_spi_handler,
++			    NULL, NULL, NULL) == KERN_SUCCESS;
++		}
++		if (sm8750_spmi_intr != NULL && sm8750_pdc_pin_to_intid(SM8750_PDC_SPMI_PIN) == SM8750_PDC_SPMI_INTID) {
++			sm8750_pdc_spmi_attached = sm8750_pdc_line_take(SM8750_PDC_SPMI_INTID, false);
++		}
++	}
++	/* Pre-map SPMI SDAM2 channel while VM/MMU allocation is still legal (before s2idle masks IRQs). */
++	(void)sm8750_sdam2_ensure_ready();
++	printf("sm8750-sleep: wake sources: PON APID %d (ee0 %d), RTC r/a APID %d/%d (ee0 %d), cover gpio%u IO %#x, "
++	    "keyboard gpio%u INTR_CFG %#x, Type-C APID %d, PDC v%#x (%s, spi hall:%d kbd:%d spmi:%d)\n",
++	    sm8750_pon_apid, sm8750_pon_chnl != NULL ? 1 : 0, sm8750_rtc_read_apid, sm8750_rtc_alarm_apid,
++	    sm8750_rtc_alarm_chnl != NULL ? 1 : 0, sm8750_gpio_hall, erhai_hall ? erhai_hall[1] : 0,
++	    sm8750_gpio_kbd_status, sm8750_kbd_status ? sm8750_kbd_status[2] : 0, sm8750_typec_apid,
++	    sm8750_pdc_version, sm8750_pdc_ok ? "v3.2+" : "refused",
++	    sm8750_pdc_hall_attached ? 1 : 0, sm8750_pdc_kbd_attached ? 1 : 0, sm8750_pdc_spmi_attached ? 1 : 0);
++}
++
++static uint32_t sm8750_rtc_final_s;   /* the RTC second of the timed wake; 0: none */
++#define SM8750_RTC_FEED_S 10u          /* the Gunyah watchdog's feed (bark 30 s, bite 32 s): as the loop's vtimer feed */
++#define SM8750_RTC_FEED   (-1)         /* sm8750_handle_spmi_irq: a feed alarm, the suspend goes on */
++
++/* Program the alarm for the next feed or the final wake, whichever is first; true when armed. */
++static bool
++sm8750_rtc_alarm_next(uint32_t now_s)
++{
++	const uint32_t target_s = sm8750_s2idle_rtc_target(now_s, sm8750_rtc_final_s, sm8750_watchdog_enabled(),
++	    SM8750_RTC_FEED_S);
++	if (target_s == 0u) {
++		return false;
++	}
++	const uint8_t target_le[4] = {
++		(uint8_t)(target_s & 0xffu),
++		(uint8_t)((target_s >> 8) & 0xffu),
++		(uint8_t)((target_s >> 16) & 0xffu),
++		(uint8_t)((target_s >> 24) & 0xffu),
++	};
++	uint8_t ctrl = 0u, ctrl2 = 0u;
++	if (sm8750_spmi_read(sm8750_rtc_alarm_apid, SM8750_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0 ||
++	    sm8750_spmi_read(sm8750_rtc_alarm_apid, SM8750_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u) != 0 ||
++	    sm8750_spmi_write(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_RW_OFF, target_le, 4u) != 0) {
++		return false;
++	}
++	ctrl2 &= (uint8_t)~SM8750_RTC_ALARM_CLR_BIT;
++	ctrl |= SM8750_RTC_ALARM_EN_BIT;
++	(void)sm8750_spmi_write(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u);
++	if (sm8750_spmi_write(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0) {
++		return false;
++	}
++	sm8750_qpnpint_unmask(sm8750_rtc_alarm_apid, sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_IRQ_BIT);
++	return true;
++}
++
++/* The keyboard cover's line to the PDC and through it, or neither. */
++static void
++sm8750_pdc_kbd_arm(bool on)
++{
++	const uint32_t reg = SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_KBD_PIN;
++	const uint32_t cfg = sm8750_kbd_status[SM8750_TLMM_INTR_CFG_OFF >> 2];
++	if (on) {
++		sm8750_kbd_status[SM8750_TLMM_INTR_CFG_OFF >> 2] = sm8750_tlmm_intr_cfg_arm(cfg, false);
++		sm8750_pdc_wr32(reg, sm8750_pdc_irq_cfg_arm(sm8750_pdc_rd32(reg), SM8750_PDC_EDGE_FALLING, true));
++	} else {
++		sm8750_pdc_wr32(reg, sm8750_pdc_irq_cfg_disarm(sm8750_pdc_rd32(reg), true));
++		sm8750_kbd_status[SM8750_TLMM_INTR_CFG_OFF >> 2] = sm8750_tlmm_intr_cfg_disarm(cfg);
++		__builtin_arm_dsb(DSB_SY);
++	}
++	sm8750_pdc_kbd_armed = on;
++}
++
++/* Every wake source to the PDC, interrupts off. False: the power key did not arm, and no sleep begins that it could not end. */
++static bool
++sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
++{
++	if ((b->src & SM8750_SRC_LID) != 0u) {
++		uint32_t cfg = erhai_hall[SM8750_TLMM_INTR_CFG_OFF >> 2];
++		erhai_hall[SM8750_TLMM_INTR_CFG_OFF >> 2] = sm8750_tlmm_intr_cfg_arm(cfg, true);
++		erhai_hall[SM8750_TLMM_INTR_STS_OFF >> 2] = 1u;
++		__builtin_arm_dsb(DSB_SY);
++		uint32_t pin = sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_hall);
++		uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin);
++		sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin,
++		    sm8750_pdc_irq_cfg_arm(pcfg, SM8750_PDC_EDGE_DUAL, true));
++		sm8750_pdc_set_spi_level(SM8750_PDC_HALL_INTID, false);
++		if (armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, true) == KERN_SUCCESS) {
++			sm8750_pdc_hall_armed = true;
++		}
++	}
++	if (sm8750_pdc_spmi_attached) {
++		if (sm8750_pon_chnl != NULL &&
++		    sm8750_qpnpint_config_edge_rising(sm8750_pon_apid, sm8750_pon_chnl, SM8750_PON_PWRKEY_IRQ_BIT) == 0) {
++			sm8750_qpnpint_unmask(sm8750_pon_apid, sm8750_pon_chnl, SM8750_PON_PWRKEY_IRQ_BIT);
++			sm8750_pdc_pon_armed = true;
++		}
++		/*
++		 * The PMIC RTC alarm through the PDC is the timed wake that survives CX collapse; the vtimer (a
++		 * CPU timer PPI) does not reach a collapsed SoC. It is armed for a timed wake and, while the
++		 * Gunyah watchdog is on for the suspend, for each 10 s feed before that (Linux stops the watchdog
++		 * instead, gunyah_wdt_suspend; here it stays the backstop of a suspend that never comes back).
++		 */
++		sm8750_rtc_final_s = 0u;
++		if ((sm8750_sleep_timer_s != 0u || sm8750_watchdog_enabled()) && sm8750_rtc_alarm_chnl != NULL && sm8750_rtc_read_apid >= 0) {
++			uint32_t now_s = 0u;
++			if (sm8750_rtc_read_raw(&now_s) &&
++			    sm8750_qpnpint_config_edge_rising(sm8750_rtc_alarm_apid, sm8750_rtc_alarm_chnl,
++			    SM8750_RTC_ALARM_IRQ_BIT) == 0) {
++				sm8750_rtc_final_s = sm8750_sleep_timer_s != 0u ? now_s + sm8750_sleep_timer_s : 0u;
++				sm8750_pdc_rtc_armed = sm8750_rtc_alarm_next(now_s);
++			}
++		}
++		if (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed) {
++			uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_SPMI_PIN);
++			sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_SPMI_PIN,
++			    sm8750_pdc_irq_cfg_arm(pcfg, SM8750_PDC_LEVEL_HIGH, false));
++			sm8750_pdc_set_spi_level(SM8750_PDC_SPMI_INTID, true);
++			if (armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, true) != KERN_SUCCESS) {
++				sm8750_pdc_pon_armed = false;
++				sm8750_pdc_rtc_armed = false;
++			}
++		}
++	}
++	return sm8750_pdc_pon_armed;
++}
++
++static void
++sm8750_rtc_alarm_disarm(void)
++{
++	if (sm8750_rtc_alarm_chnl == NULL || sm8750_rtc_alarm_apid < 0) {
++		return;
++	}
++	uint8_t ctrl = 0u, ctrl2 = 0u;
++	if (sm8750_spmi_read(sm8750_rtc_alarm_apid, SM8750_RTC_ALARM_CTRL_OFF, &ctrl, 1u) == 0) {
++		ctrl &= (uint8_t)~SM8750_RTC_ALARM_EN_BIT;
++		(void)sm8750_spmi_write(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_CTRL_OFF, &ctrl, 1u);
++	}
++	if (sm8750_spmi_read(sm8750_rtc_alarm_apid, SM8750_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u) == 0) {
++		ctrl2 &= (uint8_t)~SM8750_RTC_ALARM_CLR_BIT;
++		(void)sm8750_spmi_write(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u);
++	}
++	sm8750_qpnpint_mask_clear(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_IRQ_BIT);
++}
++
++static void
++sm8750_pdc_disarm_s2idle(void)
++{
++	if (sm8750_pdc_hall_attached) {
++		(void)armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, false);
++		uint32_t pin = sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_hall);
++		if (sm8750_pdc_ok && pin != 0u) {
++			uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin);
++			sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin, sm8750_pdc_irq_cfg_disarm(pcfg, true));
++		}
++		if (erhai_hall != NULL && sm8750_pdc_hall_armed) {
++			uint32_t cfg = erhai_hall[SM8750_TLMM_INTR_CFG_OFF >> 2];
++			erhai_hall[SM8750_TLMM_INTR_CFG_OFF >> 2] = sm8750_tlmm_intr_cfg_disarm(cfg);
++			erhai_hall[SM8750_TLMM_INTR_STS_OFF >> 2] = 1u;
++			__builtin_arm_dsb(DSB_SY);
++		}
++	}
++	if (sm8750_pdc_kbd_armed) {
++		sm8750_pdc_kbd_arm(false);
++	}
++	if (sm8750_pdc_spmi_attached) {
++		(void)armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, false);
++		if (sm8750_pdc_ok) {
++			uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_SPMI_PIN);
++			sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_SPMI_PIN,
++			    sm8750_pdc_irq_cfg_disarm(pcfg, false));
++		}
++		if (sm8750_pdc_pon_armed) {
++			sm8750_qpnpint_mask_clear(sm8750_pon_chnl, SM8750_PON_PWRKEY_IRQ_BIT);
++		}
++		if (sm8750_pdc_rtc_armed) {
++			sm8750_rtc_alarm_disarm();
++		}
++	}
++	sm8750_pdc_hall_armed = false;
++	sm8750_pdc_pon_armed = false;
++	sm8750_pdc_rtc_armed = false;
++}
++
++/* What the sources read before the suspend (thread context, interrupts on): an edge from there wakes. */
++static void
++sm8750_wake_baseline(struct sm8750_pm_wake *b)
++{
++	uint8_t misc = 0;
++	const bool usb_ok = sm8750_typec_apid >= 0 && sm8750_spmi_read(sm8750_typec_apid, SM8750_TYPEC_MISC_STATUS, &misc, 1) == 0;
++	sm8750_pm_wake_arm(b, sm8750_sleep_wake, sm8750_pdc_hall_attached, sm8750_pdc_hall_attached ? erhai_hall[1] : 0,
++	    sm8750_pdc_kbd_attached, sm8750_pdc_kbd_attached ? sm8750_kbd_status[2] : 0, usb_ok, misc);
++	if ((b->src & SM8750_SRC_KEYBOARD) != 0u) {
++		sm8750_pdc_kbd_arm(true);       /* interrupts are still on: an edge of the arming itself goes to the empty handler */
++	}
++}
++
++/* The USB-C port has no line to the PDC. The loop looks when it runs anyway, for the watchdog: a charger may take 10 s to be seen. */
++static bool
++sm8750_usb_changed(struct sm8750_pm_wake *b)
++{
++	uint8_t misc = 0;
++	return (b->src & SM8750_SRC_USB) != 0u && sm8750_spmi_read(sm8750_typec_apid, SM8750_TYPEC_MISC_STATUS, &misc, 1) == 0 &&
++	       sm8750_pm_wake_usb(b, misc);
++}
++
++/* What the sources of suspend N read: the USB-C port's status byte when it was the port, and the last edges of the keyboard cover's
++ * line in ms after START_MS, also of a sleep that they did not end. */
++static void
++sm8750_wake_sources_log(uint32_t n, const struct sm8750_pm_wake *b, int reason, uint64_t start_ms)
++{
++	char at_ms[SM8750_KBD_LOGGED * sizeof(" 18446744073709551615")];
++	size_t at = 0;
++	if (reason == SM8750_WAKE_USB) {
++		printf("sm8750-sleep: suspend %u USB-C status 0x%02x, then 0x%02x\n", n, b->typec_was, b->typec_now);
++	}
++	if (b->kbd_edges == 0) {
++		return;
++	}
++	for (uint32_t i = b->kbd_edges > SM8750_KBD_LOGGED ? b->kbd_edges - SM8750_KBD_LOGGED : 0; i < b->kbd_edges; i++) {
++		at += scnprintf(at_ms + at, sizeof(at_ms) - at, " %llu", b->kbd_ms[i % SM8750_KBD_LOGGED] - start_ms);
++	}
++	printf("sm8750-sleep: suspend %u keyboard: %u edges, the last at ms%s\n", n, b->kbd_edges, at_ms);
++}
++
+ /* ---- the Gunyah watchdog across the suspend: a holder of it (machine_routines.c sm8750_watchdog_*) ---- */
+ 
+ /* ---- what a CPU that stopped answering was doing, from memory alone ---- */
+@@ -1414,6 +1975,83 @@ sm8750_stuck_dump(const char *who, uint32_t mask, bool poke)
+ 	}
+ }
+ 
++static uint32_t
++sm8750_ipcc_mmio_rd(void *ctx, uint32_t off)
++{
++	volatile uint32_t *base = (volatile uint32_t *)ctx;
++	return base[off >> 2];
++}
++
++static void
++sm8750_ipcc_mmio_wr(void *ctx, uint32_t off, uint32_t val)
++{
++	volatile uint32_t *base = (volatile uint32_t *)ctx;
++	base[off >> 2] = val;
++}
++
++/* Either edge, or none: the PDC may report one as it is armed (Linux qcom-pdc.c). The line decides. */
++static int
++sm8750_handle_hall_irq(struct sm8750_pm_wake *b)
++{
++	sm8750_pdc_hall_irqs++;
++	erhai_hall[SM8750_TLMM_INTR_STS_OFF >> 2] = 1u;
++	__builtin_arm_dsb(DSB_SY);
++	const uint32_t reg = SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_HALL_PIN;
++	sm8750_pdc_wr32(reg, sm8750_pdc_irq_cfg_arm(sm8750_pdc_rd32(reg), SM8750_PDC_EDGE_DUAL, true));
++	/* Hall switch contact bounce filter (drivers/input/keyboard/gpio_keys.c: 5 ms debounce). */
++	delay(ERHAI_HALL_DEBOUNCE_US);
++	const bool opened = sm8750_pm_wake_cover(b, erhai_hall[1]);
++	if (b->closed && sm8750_pdc_kbd_armed) {
++		sm8750_pdc_kbd_arm(false);      /* its keys press against the glass now, and opening it wakes */
++	}
++	return opened ? SM8750_WAKE_LID : 0;
++}
++
++static int
++sm8750_handle_spmi_irq(void)
++{
++	uint32_t words[SM8750_SPMI_MAX_WORDS];
++	uint32_t nwords = (sm8750_spmi_count + 31u) / 32u;
++	if (nwords > SM8750_SPMI_MAX_WORDS) {
++		nwords = SM8750_SPMI_MAX_WORDS;
++	}
++	for (uint32_t i = 0u; i < nwords; i++) {
++		words[i] = sm8750_spmi_intr != NULL ? sm8750_spmi_intr[i] : 0u;
++	}
++	uint32_t rtc_sts = sm8750_rtc_alarm_chnl != NULL ?
++	    sm8750_rtc_alarm_chnl[SM8750_SPMI_PIC_IRQ_STATUS >> 2] : 0u;
++	uint32_t pon_sts = sm8750_pon_chnl != NULL ?
++	    sm8750_pon_chnl[SM8750_SPMI_PIC_IRQ_STATUS >> 2] : 0u;
++	bool rtc_hit = false, pon_hit = false;
++	sm8750_spmi_dispatch_owned(words, nwords,
++	    sm8750_pdc_rtc_armed ? sm8750_rtc_alarm_apid : -1, rtc_sts,
++	    sm8750_pdc_pon_armed ? sm8750_pon_apid : -1, pon_sts,
++	    &rtc_hit, &pon_hit);
++	if (rtc_hit) {
++		sm8750_pdc_rtc_irqs++;
++		sm8750_rtc_alarm_disarm();
++		uint32_t now_s = 0u;
++		const bool feed = sm8750_rtc_read_raw(&now_s) &&
++		    sm8750_s2idle_rtc_is_feed(now_s, sm8750_rtc_final_s, sm8750_watchdog_enabled()) && sm8750_rtc_alarm_next(now_s);
++		__builtin_arm_wsr64(ICC_EOIR1_EL1, SM8750_PDC_SPMI_INTID);
++		__builtin_arm_isb(ISB_SY);
++		return feed ? SM8750_RTC_FEED : SM8750_WAKE_TIMER;
++	}
++	if (pon_hit) {
++		sm8750_pdc_pon_irqs++;
++		sm8750_qpnpint_mask_clear(sm8750_pon_chnl, SM8750_PON_PWRKEY_IRQ_BIT);
++		__builtin_arm_wsr64(ICC_EOIR1_EL1, SM8750_PDC_SPMI_INTID);
++		__builtin_arm_isb(ISB_SY);
++		return SM8750_WAKE_POWER_KEY;
++	}
++	/* Foreign SPMI APID: never clear or misattribute; disable our line before EOI to prevent a level storm. */
++	sm8750_pdc_foreign_spmi++;
++	(void)armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, false);
++	__builtin_arm_wsr64(ICC_EOIR1_EL1, SM8750_PDC_SPMI_INTID);
++	__builtin_arm_isb(ISB_SY);
++	return SM8750_WAKE_IRQ;
++}
++
+ static void
+ sm8750_rpmh_log(const char *when, uint32_t n)
+ {
+@@ -1493,6 +2131,11 @@ sm8750_cpuidle_latency_release(int handle __unused)
+ {
+ }
+ 
++void
++sm8750_sleep_alarm(uint32_t utc __unused)
++{
++}
++
+ uint32_t sm8750_rpmh_drv2_owner = 0;
+ 
+ kern_return_t
+diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+index d1fcf77..fcd6a64 100644
+--- a/osfmk/arm64/sm8750_pm_policy.h
++++ b/osfmk/arm64/sm8750_pm_policy.h
+@@ -103,4 +103,123 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+ 	return reserved_ways == 0x7fffffffu && bonus_ways == 0;
+ }
+ 
++/* ---- the wake sources ---- */
++
++#define SM8750_SRC_POWER         0x01
++#define SM8750_SRC_LID           0x02
++#define SM8750_SRC_USB           0x04
++#define SM8750_SRC_KEYBOARD      0x10
++
++#define SM8750_PON_KPDPWR        0x80    /* PMK8550 PON INT_RT_STS: the power key */
++#define SM8750_TLMM_RAW_STATUS   0x10    /* INTR_CFG: edges latched into INTR_STATUS */
++#define SM8750_TYPEC_MISC_STATUS 0x0b    /* the charger PMIC's Type-C block */
++#define SM8750_TYPEC_ATTACHED    0x01
++#define SM8750_TYPEC_DEBOUNCED   0x08    /* TCCDEBOUNCE_DONE (Qualcomm's smb5-reg.h): the partner stayed */
++#define SM8750_TYPEC_VBUS        0x20
++#define SM8750_TYPEC_SOURCE      0x40    /* the port's role: it supplies the partner */
++
++/*
++ * The keyboard cover's timers while the tablet sleeps, from the code of its firmware KA030_B_1.1.4 (in POGOPIN_KB.bin of the stock
++ * system): it lets go of the line 13 ms after its last frame (0x201cf2) and leaves 55 ms between two frames (0x201994). Other
++ * versions are not known to keep them: the wake's line in the log has the edges of the sleep to tell by.
++ */
++#define SM8750_KBD_RELEASE_MS    13
++#define SM8750_KBD_REPEAT_MS     55
++#define SM8750_KBD_LOGGED        8      /* edges kept for the log */
++
++/* The sources a suspend armed next to the power key, and what they last read. */
++struct sm8750_pm_wake {
++	uint32_t src;
++	bool     power_in, power_out;   /* the USB-C port takes or gives power */
++	uint8_t  typec_was, typec_now;  /* its status byte as the suspend began and as last read, for the log */
++	bool     closed;                /* the cover */
++	uint64_t kbd_first_ms;          /* the edge of the keyboard cover's line that the next ones are measured from */
++	uint32_t kbd_edges;             /* its edges and the times of the last ones, for the log */
++	uint64_t kbd_ms[SM8750_KBD_LOGGED];
++};
++
++/* A reading of the USB-C port's status: did power start to come in, to be charged with, or stop going out, to be turned off? */
++static inline bool
++sm8750_pm_wake_usb(struct sm8750_pm_wake *b, uint8_t typec_misc)
++{
++	/* A port with nothing in it looks for a partner by turns: its role and its attached bit come and go. */
++	const uint8_t partner = SM8750_TYPEC_ATTACHED | SM8750_TYPEC_DEBOUNCED | SM8750_TYPEC_VBUS;
++	const bool powered = (typec_misc & partner) == partner, source = (typec_misc & SM8750_TYPEC_SOURCE) != 0;
++	const bool in = b->power_in, out = b->power_out;
++	b->typec_now = typec_misc;
++	b->power_in = powered && !source;
++	b->power_out = powered && source;
++	return (b->power_in && !in) || (out && !b->power_out);
++}
++
++/* Arm the wanted sources from their first readings (an *_ok false: that source is not there). The cover (the hall line low: closed)
++ * wakes by opening, also when it closed after the suspend began; the keyboard cover's line only with the cover open and a cover
++ * that its driver left ready for a key (raw status set). */
++static inline void
++sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool hall_ok, uint32_t hall_io, bool kbd_ok, uint32_t kbd_cfg,
++    bool usb_ok, uint8_t typec_misc)
++{
++	b->src = wanted;
++	b->kbd_first_ms = 0;
++	b->kbd_edges = 0;
++	b->power_in = b->power_out = false;
++	(void)sm8750_pm_wake_usb(b, usb_ok ? typec_misc : 0);
++	b->typec_was = b->typec_now;
++	b->closed = hall_ok && (hall_io & 1) == 0;
++	if (!hall_ok) {
++		b->src &= ~(uint32_t)SM8750_SRC_LID;
++	}
++	if (!hall_ok || b->closed || !kbd_ok || (kbd_cfg & SM8750_TLMM_RAW_STATUS) == 0) {
++		b->src &= ~(uint32_t)SM8750_SRC_KEYBOARD;
++	}
++	if (!usb_ok) {
++		b->src &= ~(uint32_t)SM8750_SRC_USB;
++	}
++}
++
++/* A settled reading of the hall line: did the cover open? */
++static inline bool
++sm8750_pm_wake_cover(struct sm8750_pm_wake *b, uint32_t hall_io)
++{
++	const bool was_closed = b->closed;
++	b->closed = (hall_io & 1) == 0;
++	return was_closed && !b->closed;
++}
++
++/*
++ * An edge of the keyboard cover's line at NOW_MS: is it a key? Only while the cover is open, as keys touch the screen of a closed
++ * one. The line is the cover's UART. The cover sends a key's press and release twice each, a press of its touchpad as three
++ * frames and a change of its battery once, and letting go of the line may be an edge too. So a key or a press is an edge that
++ * follows another by a repeat, not by a release: from halfway between the two to two repeats, in case the first was of something
++ * else.
++ */
++static inline bool
++sm8750_pm_wake_key(struct sm8750_pm_wake *b, uint32_t hall_io, uint64_t now_ms)
++{
++	b->kbd_ms[b->kbd_edges++ % SM8750_KBD_LOGGED] = now_ms;
++	if ((b->src & SM8750_SRC_KEYBOARD) == 0 || (hall_io & 1) == 0) {
++		return false;
++	}
++	const uint64_t since = now_ms - b->kbd_first_ms;
++	if (since > 2 * SM8750_KBD_REPEAT_MS) {
++		b->kbd_first_ms = now_ms;
++		return false;
++	}
++	return since >= (SM8750_KBD_RELEASE_MS + SM8750_KBD_REPEAT_MS) / 2;
++}
++
++/* The charger PMIC (SID 7): a charger block is TYPE 0x02 with SUBTYPE 0x7f, 0xa8 or 0xba; its Type-C block is 0x600 above it,
++ * 0x900 for SUBTYPE 0xba..0xc4 (drivers/soc/power ChargerPmic.h). */
++static inline bool
++sm8750_pm_charger_kind(uint8_t type, uint8_t subtype)
++{
++	return type == 0x02 && (subtype == 0x7f || subtype == 0xa8 || subtype == 0xba);
++}
++
++static inline uint16_t
++sm8750_pm_typec_address(uint16_t charger, uint8_t subtype)
++{
++	return (uint16_t)(charger + (subtype >= 0xba && subtype <= 0xc4 ? 0x300 : 0) + 0x600);
++}
++
+ #endif /* SM8750_PM_POLICY_H */

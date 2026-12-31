@@ -84,10 +84,19 @@ static int parse_target(const char *s, const char **canonical, unsigned *id_out)
 
 static int parse_cli(int argc, char **argv, struct cli_opts *o)
 {
-    int under_pkexec = getenv("PKEXEC_UID") != NULL;
     memset(o, 0, sizeof(*o));
     if (argc < 2) return -1;
     if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) { usage(stdout); exit(0); }
+#ifdef __linux__
+    /* The policy asks no password for what the desktop entries do: a restart into another system, and nothing else. */
+    const char *name;
+    unsigned id;
+    if (getenv("PKEXEC_UID") && (argc != 3 || strcmp(argv[1], "next") != 0 || parse_target(argv[2], &name, &id) != 0 ||
+                                 !stage0_id_is_os(id))) {
+        fprintf(stderr, "boot-switch: pkexec runs only next <macos|linux|android>; use sudo for the rest\n");
+        return -1;
+    }
+#endif
     o->cmd = argv[1];
     int i = 2;
 #ifdef __linux__
@@ -108,11 +117,11 @@ static int parse_cli(int argc, char **argv, struct cli_opts *o)
         const char *arg = argv[i++];
         if (strcmp(arg, "--no-reboot") == 0) o->no_reboot = 1;
 #ifdef __linux__
-        else if (!under_pkexec && strcmp(arg, "--config") == 0 && i < argc) o->config_path = argv[i++];
-        else if (!under_pkexec && strcmp(arg, "--mailbox-file") == 0 && i < argc) o->mailbox_file = argv[i++];
-        else if (!under_pkexec && strcmp(arg, "--nvram-file") == 0 && i < argc) o->nvram_file = argv[i++];
+        else if (strcmp(arg, "--config") == 0 && i < argc) o->config_path = argv[i++];
+        else if (strcmp(arg, "--mailbox-file") == 0 && i < argc) o->mailbox_file = argv[i++];
+        else if (strcmp(arg, "--nvram-file") == 0 && i < argc) o->nvram_file = argv[i++];
 #endif
-        else { (void)under_pkexec; return -1; }
+        else return -1;
     }
     return 0;
 }

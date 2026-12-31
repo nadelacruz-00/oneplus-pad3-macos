@@ -26,11 +26,4 @@ constexpr NativeAdrenoPciBytes NativeAdrenoPciLe32(uint32_t v)
     return NativeAdrenoPciBytes{{uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)}};
 }
 
-/* The device id published for a chip id: the chip id itself (0x44050001 for the A830), 0 when the chip is unknown (no device-id is
- * then published, only the vendor, as on an Apple AGXAccelerator). */
-constexpr uint32_t NativeAdrenoPciDeviceId(uint32_t chip_id)
-{
-    return chip_id;
-}
-
 #endif

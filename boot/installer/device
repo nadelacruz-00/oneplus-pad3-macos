@@ -20,13 +20,17 @@ sdam_nvmem() {
     return 1
 }
 
-# macos_nvram by GPT type and name: the boot guard counters (boot/guard/boot_guard.h).
+# The number of the partition named $1 now: the by-partlabel links are of the table this session started with.
+number() {
+    n=$(sgdisk --print "$DISK" | awk -v name="$1" '$NF == name {print $1}')
+    [ -n "$n" ] && echo "$n"
+}
+
+# NVRAM by GPT type and name: the boot guard counters (boot/guard/boot_guard.h).
 nvram_part() {
-    n=$(sgdisk --print "$DISK" | awk '$NF == "macos_nvram" {print $1}')
-    [ -n "$n" ] || return 1
+    n=$(number "$NVRAM") || return 1
     type=$(sgdisk --info="$n" "$DISK" | awk '/^Partition GUID code:/ {print toupper($4)}')
-    [ "$type" = 7E0056A9-C6BC-4A77-BDBA-D5535F1C827B ] || return 1
-    printf '%s%s\n' "$DISK" "$n"
+    [ "$type" = "$NVRAM_TYPE" ] && echo "$DISK$n"
 }
 
 # Both 4 KiB guard slots: slot 0 holds the record given as printf escapes ($1, empty for none), the rest zeros.
@@ -48,6 +52,7 @@ inspect)
     printf 'MODEL='; tr -d '\000' </sys/firmware/devicetree/base/model; echo
     printf 'CMDLINE='; cat /proc/cmdline
     printf 'SECTOR='; blockdev --getss "$DISK"
+    python3 /opt/erhai/src/tools/installer/slots.py
     echo TABLE
     sgdisk --print "$DISK"
     for n in $(sgdisk --print "$DISK" | awk '$1 ~ /^[0-9]+$/ {print $1}'); do
@@ -57,30 +62,31 @@ inspect)
     cat /proc/mounts
     ;;
 boot-info)
-    for name in boot_a init_boot_a vendor_boot_a; do
+    # The table of some model may lack one of the bootloader's.
+    for name in $BOOT $BOOTLOADER; do
         path="/dev/disk/by-partlabel/$name"
+        [ -e "$path" ] || continue
         printf '%s ' "$name"; blockdev --getsize64 "$path"
         sha256sum "$path"
     done
     ;;
 android-archive)
     mkdir -p /run/linux
-    n=$(sgdisk --print "$DISK" | awk '$NF == "linux_rootfs" {print $1}')
-    test -n "$n"
+    n=$(number "$LINUX_ROOTFS")
     mount -t ext4 -o ro,noload "$DISK$n" /run/linux
     trap 'cd /; umount /run/linux 2>/dev/null || :' EXIT
     cd /run/linux/var/lib/erhai/switch/android
     sha256sum -c SHA256SUMS
-    for name in boot init_boot vendor_boot; do
-        test "$(stat -c %s "$name.img")" = "$(blockdev --getsize64 /dev/disk/by-partlabel/${name}_a)"
+    for name in $BOOT; do
+        test "$(stat -c %s "${name%_a}.img")" = "$(blockdev --getsize64 "/dev/disk/by-partlabel/$name")"
     done
     trap - EXIT
     ;;
 sensors)
-    # This tablet's sensor registry and SoC identity, for its sensor pack. persist is mounted
-    # read-only without journal replay; only sensors/registry leaves it. The steps run in a worker
-    # whose output goes to a file; a step that fails or hangs (even in uninterruptible sleep) ends
-    # this operation within 60 seconds, and the installer goes on without the pack.
+    # This tablet's sensor registry, its speakers' factory calibration where the board has one, and its SoC
+    # identity, for its sensor pack. persist is mounted read-only without journal replay; nothing else
+    # leaves it. The steps run in a worker whose output goes to a file; a step that fails or hangs (even in
+    # uninterruptible sleep) ends this operation within 60 seconds, and the installer goes on without the pack.
     rm -rf /run/sensors; mkdir -p /run/sensors /run/persist
     (
         [ -e /sys/devices/soc0/soc_id ] || insmod /lib/modules/socinfo.ko
@@ -91,7 +97,8 @@ sensors)
         done
         blockdev --setro /dev/disk/by-partlabel/persist
         mount -t ext4 -o ro,noload /dev/disk/by-partlabel/persist /run/persist
-        tar -C /run/persist -cf /run/sensors/persist.tar sensors/registry || { umount /run/persist; exit 1; }
+        speakers=$(cd /run/persist && ls media/aw_cali.bin media/aw_cali_f0.bin 2>/dev/null) || :
+        tar -C /run/persist -cf /run/sensors/persist.tar sensors/registry $speakers || { umount /run/persist; exit 1; }
         umount /run/persist
     ) >/run/sensors/report 2>&1 &
     worker=$!
@@ -107,8 +114,7 @@ sensors)
     ;;
 version)
     mkdir -p /run/esp
-    n=$(sgdisk --print "$DISK" | awk '$NF == "macos_esp" {print $1}')
-    test -n "$n"
+    n=$(number "$ESP")
     mount -t vfat -o ro "$DISK$n" /run/esp
     if [ -f /run/esp/EFI/DARWIN/VERSION ]; then cat /run/esp/EFI/DARWIN/VERSION; else echo unknown; fi
     umount /run/esp

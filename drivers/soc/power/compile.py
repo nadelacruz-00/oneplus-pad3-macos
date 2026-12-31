@@ -13,6 +13,7 @@ CELL = ('series', 'capacity_mah', 'temp_bounds', 'fv_mv', 'full_mv', 'recharge_m
         'unqualified_fv_mv', 'unqualified_full_mv', 'unqualified_recharge_mv', 'unqualified_ma', 'overvoltage_mv',
         'aged_cycles', 'aged_drop_mv', 'ffc_temp_bounds', 'ffc_skip_mv', 'ffc_fv_mv', 'ffc_ma', 'ffc_full_mv', 'ffc_full_ma')
 WIRED = ('gear_mv', 'gear_drop_mv', 'fcc_ma')
+ADSP_PUMP = ('temp_min', 'temp_max', 'warm_temp', 'warm_soc', 'warm_mv', 'max_soc')
 
 
 def literal(value):
@@ -42,12 +43,15 @@ def write_board_header(board_toml, output):
         f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}',
         f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}',
         f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}',
-        # ErhaiPower needs them; the charge model's host tests build from board files without them.
+        # Only boards with a gauge the AP reads have [power.gauge].
         *([f'#define ERHAI_GAUGE_TLMM {gauge["tlmm"]:#x}ULL',
            f'#define ERHAI_GAUGE_PINS {{{gauge["pins"][0]}, {gauge["pins"][1]}}}'] if gauge else []),
         'namespace erhaipower {',
         *constant('CellData', 'kCell', board['cell'], CELL),
         *(constant('WiredData', 'kWired', board['wired'], WIRED) if 'wired' in board else []),
+        # Only boards whose charger firmware runs the fast charge itself have [power.adsp_pump].
+        f'constexpr bool kFirmwarePump = {str("adsp_pump" in board).lower()};',
+        *constant('AdspPumpData', 'kAdspPump', board.get('adsp_pump', dict.fromkeys(ADSP_PUMP, 0)), ADSP_PUMP),
         '}', '']))
     return board
 
@@ -66,8 +70,8 @@ def main():
     drivers['compile_driver'](
         'ErhaiPower',
         [here / 'ErhaiPower.cpp', here / 'AppleSMCBridge.cpp', here / 'PowerSource.cpp', here / 'protocol/BatteryBattmgr.c'],
-        [here, here / 'protocol', work, here / 'Sm8750Power', limit, here.parents[1] / 'common/tlmm'],
-        descriptor=here / 'ErhaiPower.json')
+        [here, here / 'protocol', work, here / 'Sm8750Power', limit, here.parents[1] / 'common/tlmm', drivers['INCLUDE']],
+        ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=here / 'ErhaiPower.json')
 
 
 if __name__ == '__main__':

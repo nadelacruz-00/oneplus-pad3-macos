@@ -327,11 +327,4 @@ inline uint32_t htcPrepare(Htc &htc, uint8_t endpoint, uint8_t *buffer, uint32_t
   return payload + kHtcHeaderBytes;
 }
 
-inline int htcEndpointOf(const Htc &htc, uint16_t service)
-{
-  for (unsigned i = 0; i < kHtcEndpoints; ++i)
-    if (htc.ep[i].used && htc.ep[i].service == service) return int(i);
-  return -1;
-}
-
 }  // namespace sm8750wifi

@@ -13,7 +13,7 @@ Licences
   kernel/patches (XNU-derived)     APSL-2.0
   IONetworkingFamily headers       APSL-1.1
   Code from Linux and VoodooInput  GPL-2.0-only
-  Mesa patches                     MIT
+  Adreno 830 driver                MIT
   Boot picker bitmap font subset   OFL-1.1
   Bundled stock firmware           LicenseRef-OnePlus-C34-Stock and
                                    LicenseRef-LICENSE.qcom
@@ -32,9 +32,9 @@ Source only; build outputs must not be distributed
   extensions: drivers/board/erhai/keyboard (ErhaiKeyboard.cpp,
   PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h,
   BleContacts.h, BleReports.h),
-  drivers/soc/audio/Aw88261.cpp and AwRegisters.h,
+  drivers/soc/audio/SpeakerAmps.cpp, Aw88261.cpp, Aw88461.cpp and AwRegisters.h,
   drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/qmp-sm8750-dp.tbl,
-  DpSource.h and DpStreamMath.h, drivers/soc/camera/SmartSens.h, SmartSensTables.h
+  DpSource.h, DpStreamMath.h and DpDsc.h, drivers/soc/camera/SmartSens.h, SmartSensTables.h
   and CameraTables.h, drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h,
   drivers/board/erhai/charge/ChargeEnvelope.h,
@@ -122,21 +122,20 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
     patches/xnu-12377/nojop-all-pac-keys-off.patch;
   veil/0050 through 0052, native kernel prerequisites, from lenzhang/veil
     79f4c48623217077700f8a8510936fd2ae26efea, patches/;
-  sm8750/k27/0053 through 0070 and sm8750/k273/0001 from
-    lenzhang/UniXNU-xiaomipad8pro
-    2438556c77c90c22c7b76e57eb8b40c44b35f1af, patches/k27 and patches/k273;
-  sm8750/k27/0075 and 0076 from lenzhang/UniXNU-xiaomipad8pro
-    751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb, patches/k27;
-  sm8750/k273/0002 and 0003 from lenzhang/UniXNU-xiaomipad8pro
-    e6b679160c2bb81d7886ca931bb0d906323fd80b, patches/k273.
+  sm8750/k27/0053, 0054, 0059 and 0065 from lenzhang/UniXNU-xiaomipad8pro
+    2438556c77c90c22c7b76e57eb8b40c44b35f1af, patches/k27.
   Each file is the upstream patch with an Origin: line naming its source
   repository and commit. Original author names, dates and messages are
-  retained. Mailboxes without email addresses (0067 through 0070) use the
-  placeholder noreply@unixnu-piano.invalid; the unformatted syscall diff
-  (k273/0001) carries the attribution recorded when it was imported
-  (UniXNU-piano, 2026-11-18).
-  Local patches append the retained console, framebuffer capture and desktop
-  resource configuration without rewriting the imported changes.
+  retained.
+  Patches in local/ also take in changes of lenzhang/UniXNU-xiaomipad8pro,
+  reworked and merged by subject. Each names their author and has an Origin:
+  line for every one of them:
+  patches/k27/0055 through 0058, 0060 through 0064, 0066, 0067, 0069 and 0070
+    and patches/k273/0001 at 2438556c77c90c22c7b76e57eb8b40c44b35f1af;
+  patches/k27/0075 and 0076 at 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb;
+  patches/k273/0002 and 0003 at e6b679160c2bb81d7886ca931bb0d906323fd80b.
+  Where the upstream patch has no email address, the placeholder is
+  noreply@unixnu-piano.invalid.
   The PMIC RTC carry retry check adapts patches/k27/0060 from
   lenzhang/UniXNU-xiaomipad8pro e6b679160c2bb81d7886ca931bb0d906323fd80b.
   The orderly reboot restart-reason policy adapts patches/k27/0080 from
@@ -184,8 +183,8 @@ Native build inputs
   UniXNU-xiaomipad8pro (Leo Zhang), 2438556c77c90c22c7b76e57eb8b40c44b35f1af:
   drivers/soc/usb holds package/PianoDwc3, package/PianoUsbHost/SmmuIdentity.h,
   package/common/PianoIrq.h and package/PianoBacklight/PianoBacklightClient.h
-  of this revision, imported unchanged without the package/ prefix
-  (drivers/soc/usb/ORIGIN.toml); later commits carry the local changes.
+  of this revision, imported without the package/ prefix and since renamed;
+  later commits carry the local changes.
   The local changes there (BSD-2-Clause-Patent) adapt the retained console
   reader and USB repeater tuning in PianoDwc3, set the repeater's host mode
   and the board's tuning while the controller is lent, and arm each serial
@@ -201,7 +200,7 @@ Native build inputs
   package/include headers it uses come from UniXNU-xiaomipad8pro
   5ba8df86d8957842d5f6e7a26b22b492b1e2746e (adreno830/ and kits/ MIT,
   board/ BSD-2-Clause-Patent). drivers/soc/gpu holds both without the
-  package/ prefix (drivers/soc/gpu/ORIGIN.toml), and the local changes
+  package/ prefix, and the local changes
   adapt them to this board (the error contract ports fence rollover, wire
   cancellation and GBIF SCACHE readback verification from UniXNU-xiaomipad8pro
   e6b679160c2bb81d7886ca931bb0d906323fd80b).
@@ -212,19 +211,11 @@ Native build inputs
   Copyright (c) 1998-2008, 2021 Apple Inc.; section 7 of that licence also
   permits use under APSL-2.0).
 
-  The Metal driver's backend and shader compiler build Mesa (MIT)
-  410402205e4a54f6b596f30afbfa48903b2a574b from
-  https://gitlab.freedesktop.org/mesa/mesa (pins/mesa.lock.toml) with the
-  series in userland/metal/mesa (MIT, as the Mesa files). Three of its
-  patches take changes, each with an Origin: line naming its source: 0006
-  from lenzhang/UniXNU-xiaomipad8pro
-  2438556c77c90c22c7b76e57eb8b40c44b35f1af (Leo Zhang), 0007 and 0010 from
-  Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 (HuJK), and 0007
-  also from Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a12387c5
-  (Thxsry).
-  The shader compiler contains the bitcode reader of LLVM 21.1.8
-  (Apache-2.0 WITH LLVM-exception), built unchanged from the release
-  archives in pins/metal-compiler.lock.toml.
+  The Metal driver, its shader compiler and the core of the GPU kernel
+  driver come from TurnipMetal (BSD-2-Clause-Patent, kernel MIT) at the
+  commit in pins/turnipmetal.lock.toml, which the build fetches. Its NOTICE
+  names what it takes from other work, Mesa (MIT), LLVM (Apache-2.0 WITH
+  LLVM-exception) and ArmSmmu4K (MIT) among it.
 
   Graphics and userland arm64e linking runs natively on Linux inside the
   container using cctools-port ld64-957.1 and apple-libtapi 1600.0.11.8.
@@ -312,8 +303,9 @@ UEFI firmware build inputs
 
 Project-SunUEFI (slwyts), e195e1c7f11a2beb89648abf5c74b72d9071a66d,
 BSD-2-Clause-Patent
-  firmware/ufs-loader/PianoUfsDmaLayout.c, PianoUfsDmaLayout.h, PianoGpt.c
-  and PianoGpt.h are uefi/core/storage files at that revision, unchanged.
+  firmware/ufs-loader/UfsDmaLayout.c, UfsDmaLayout.h, UfsGpt.c and UfsGpt.h
+  are the uefi/core/storage files PianoUfsDmaLayout and PianoGpt at that
+  revision, renamed, without the commands the loader does not send.
   The local reader
   supplies the Erhai DMA mapping, read-only ESP window and Darwin bundle handoff.
 
@@ -338,13 +330,21 @@ ErhaiStatus
   pins/erhaistatus.lock.toml and re-signs the app to add the Accessibility
   entitlement; the app is otherwise unchanged.
 
+Virtual machines
+  krunkit (containers/krunkit, Apache-2.0), libkrun (libkrun/libkrun,
+  Apache-2.0, with files under BSD-3-Clause) and the UEFI firmware of its
+  guests (slp/edk2, branch krun-support, BSD-2-Clause-Patent) are fetched at
+  the commits in pins/krunkit.lock.toml. krunkit is unchanged;
+  userland/virt/patches holds the changes to the other two. The crates that
+  the two Cargo.lock files name are linked in, each under its own licence.
+
 WCN7860 Wi-Fi and macOS network services
   lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent:
   drivers/soc/wifi holds the WCN7860 driver promoted from
   3365412ecd7bfe63fd7a7c83e309a25c8bec6119 and renamed to Sm8750Wifi /
   Sm8750WifiEthernet; userland/wifi-services holds the vendored macOS
-  userland services (sm8750-wifi-supplicant, sm8750-wifi-controls,
-  sm8750-wifi-join, sm8750-airportd-kick) under BSD-2-Clause-Patent.
+  userland services (sm8750-wifi-supplicant, sm8750-airportd-kick) under
+  BSD-2-Clause-Patent.
   drivers/soc/wifi adapts board resources, power, firmware delivery, WLAN
   configuration, PMF (802.11w) / BIP-CMAC-128, and WPA3-SAE Group 19 H&P/H2E
   (importing WifiBip.h and WifiSae.h from 8980e9c353acecf7e3165be9b76bea5ffc78d0c4
@@ -353,8 +353,7 @@ WCN7860 Wi-Fi and macOS network services
   userland/wifi-services/sm8750-wifi-supplicant adds BSD-2-Clause-Patent
   AES-128-CMAC, KDF-384, IGTK KDE, and NIST P-256 WPA3-SAE Group 19 H&P/H2E
   support (SaeP256.h, SaeCrypto.h) per IEEE 802.11-2020 section 12.4/12.7,
-  RFC 4493, RFC 5869, and RFC 9380; sm8750-wifi-join adds WPA3-Personal
-  saved-profile provisioning.
+  RFC 4493, RFC 5869, and RFC 9380.
   The local changes in drivers/soc/wifi also carry the upstream fixes 84efb729
   (join receipts scoped to the current association) and fb0c440f (radio OFF
   acknowledgements across a same-cycle ON).
@@ -410,16 +409,15 @@ UniXNU-xiaomipad8pro (Leo Zhang), revision 3365412ecd7bfe63fd7a7c83e309a25c8bec6
   yzddmr6/onepluspad-2pro-mainline 7b862f9066dbc53f8646e7513188c7adb4400280
   (BSD-3-Clause).
   drivers/soc/power holds the package/PianoPower files these drivers build and
-  package/include of that revision without the package/ prefix
-  (drivers/soc/power/ORIGIN.toml);
+  package/include of that revision without the package/ prefix;
   PianoPower/Sm8750Scm.{c,h} are MIT.
-  drivers/soc/audio holds package/PianoAudio of that revision unchanged
-  without the package/ prefix (drivers/soc/audio/ORIGIN.toml).
+  drivers/soc/audio holds package/PianoAudio of that revision without the
+  package/ prefix.
 
 Linux SM8750, revision 658c139dd9f3f51acd019545febb65f7a7956be2, GPL-2.0-only
   drivers/soc/audio/AwRegisters.h retains Awinic's register definitions
-  from sound/soc/codecs/aw88261.h. Aw88261.cpp adapts the calibration and
-  amplifier power sequencing of sound/soc/codecs/aw88261.c to the board's
+  from sound/soc/codecs/aw88261.h. Aw88261.cpp and SpeakerAmps.cpp adapt the
+  calibration and amplifier power sequencing of sound/soc/codecs/aw88261.c to the board's
   stock ACF profiles.
   Original codec authors: Jimmy Zhang and Weidong Wang (Awinic).
   drivers/soc/power/ChargeCell.h and
@@ -461,7 +459,7 @@ Linux SM8750, revision 658c139dd9f3f51acd019545febb65f7a7956be2, GPL-2.0-only
 
 OnePlus Pad 2 Pro stock C.34 model audio firmware
   The ACF contains Awinic's model-wide Music register profiles. Member paths,
-  hashes and license provenance are recorded in pins/audio.lock.toml.
+  hashes and license provenance are recorded in pins/vendor-firmware.lock.toml.
 
 Native battery and USB-C contract reporting
   IssacL04/UniXNU-Pagani-Drivers, c888efd3ce1b817d13f28783a77cf689cb2255c9,
@@ -472,7 +470,7 @@ Native battery and USB-C contract reporting
   3365412ecd7bfe63fd7a7c83e309a25c8bec6119, provides the IOPMPowerSource
   publication pattern of its PianoBattery.cpp, adapted in
   drivers/soc/power/PowerSource.cpp, and the ChargeContract.h UCSI codec in
-  drivers/soc/power/PianoPower, imported from that revision.
+  drivers/soc/power/Sm8750Power, imported from that revision.
 
 Erhai panel backlight
   The software I2C transport, the NativeGopDisplay brightness notification and
@@ -493,20 +491,20 @@ Erhai panel backlight
 
 USB Ethernet transmit flow control
   UniXNU-xiaomipad8pro (Leo Zhang), revision 9ee6020c9d1b36b39664c0a4ed61d5bb787f5a3a,
-  BSD-2-Clause-Patent. drivers/soc/usb/PianoDwc3 carries the transmit queue,
+  BSD-2-Clause-Patent. drivers/soc/usb/Sm8750Dwc3 carries the transmit queue,
   link lifecycle and host model of package/PianoDwc3 at this revision: Ncm.h,
   PianoDwc3.cpp, PianoUsbNet.cpp, UsbNet.h and tests/ncm_host.cpp, as that
   commit changes them on 2438556c77c90c22c7b76e57eb8b40c44b35f1af.
 
 USB device controller recovery and lid policy hardening
   UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent.
-  drivers/soc/usb/PianoDwc3 carries 6c8d15bc (EP0 left with SET STALL, a
+  drivers/soc/usb/Sm8750Dwc3 carries 6c8d15bc (EP0 left with SET STALL, a
   wedged core recovered by a soft reset) and the controller recovery of
   75faca5e in PianoDwc3.cpp. drivers/common/policy/
   PianoPolicy carries PianoPolicy's part of 9cea58ce. Both start
   from 2438556c77c90c22c7b76e57eb8b40c44b35f1af.
-  drivers/common/policy holds package/PianoPolicy of that commit unchanged
-  without the package/ prefix (drivers/common/policy/ORIGIN.toml).
+  drivers/common/policy holds package/PianoPolicy of that commit without the
+  package/ prefix.
 
 Erhai keyboard cover
   The frame codec, GPIO power and half-duplex direction, attach and heartbeat
@@ -555,15 +553,14 @@ Erhai built-in microphone
   packaging/erhai-audio/tree/usr/share/alsa/ucm2/Qualcomm/sm8750/OnePlus-Pad-2-Pro/HiFi.conf
   in yzddmr6/onepluspad-2pro-mainline
   7b862f9066dbc53f8646e7513188c7adb4400280, BSD-3-Clause. The native AudioReach transport
-  and input frontend come from drivers/soc/audio/PianoAudio.
+  and input frontend come from drivers/soc/audio/Sm8750Audio.
 
 Erhai physical buttons (PianoInput)
   drivers/soc/input adapts Leo Zhang's PianoInput (package/PianoInput,
   BSD-2-Clause-Patent) at the pinned native driver revision to read the board's
   PON (KPDPWR/RESIN) and PM8550 GPIO6 button mapping from boards/erhai/board.toml.
   drivers/soc/input holds package/PianoInput and
-  package/common/PianoIrq.h unchanged without the package/ prefix
-  (drivers/soc/input/ORIGIN.toml); the three package/include headers
+  package/common/PianoIrq.h without the package/ prefix; the three package/include headers
   it uses are those of drivers/soc/power, the same files.
 
 Native DPU and display interface
@@ -571,12 +568,12 @@ Native DPU and display interface
   lenzhang/UniXNU-xiaomipad8pro at 2438556c77c90c22c7b76e57eb8b40c44b35f1af
   (pins/kernel.lock.toml, origin "native"). package/PianoDpu and its tests,
   package/common/PianoIrq.h and tooling/k27/kext/PianoDpu.json. See
-  drivers/soc/display/PianoDpu/LICENSE and UPSTREAM.
+  drivers/soc/display/Sm8750Dpu/LICENSE and UPSTREAM.
   drivers/soc/display holds package/NativeGopDisplay, package/PianoDpu,
   package/include, package/common/PianoIrq.h, package/PianoDp/DpFake.h,
   package/PianoBacklight/PianoBacklightClient.h and
-  package/PianoTouch/PianoTouchClient.h of this revision, imported unchanged
-  without the package/ prefix (drivers/soc/display/ORIGIN.toml). The display
+  package/PianoTouch/PianoTouchClient.h of this revision, imported
+  without the package/ prefix. The display
   adapter supplies the XN242 geometry, timings, SMMU lock and managed-memory checks.
   The full-panel QSEED4 scaling in drivers/soc/display (by Jack,
   BSD-2-Clause-Patent) uses the register specifications of
@@ -604,9 +601,9 @@ USB host controller and Type-C observations
   come from https://github.com/lenzhang/UniXNU-xiaomipad8pro
   at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
   drivers/soc/usb/host holds the files the build takes at this revision,
-  imported unchanged without the package/ prefix: PianoUsbHost, PianoXhciHost,
-  common, data/usb-xhci and the ABI tooling (drivers/soc/usb/host/ORIGIN.toml);
-  the PianoDwc3 headers it uses are those of drivers/soc/usb/PianoDwc3, and the
+  imported without the package/ prefix: PianoUsbHost, PianoXhciHost, common,
+  data/usb-xhci and the ABI tooling;
+  the PianoDwc3 headers it uses are those of drivers/soc/usb/Sm8750Dwc3, and the
   PianoPower and include headers those of drivers/soc/power, the same files.
   Local changes select the SBU switch, serialize SMMU setup, borrow the
   gadget's domain and keep the nub's interrupt deliverable when Apple's driver
@@ -637,8 +634,8 @@ Sensor driver, FastRPC file pack and orientation and light policies
   Copyright (c) 2026, UniXNU contributors and Leo Zhang. BSD-2-Clause-Patent.
   See the LICENSE and UPSTREAM files in drivers/soc/sensors for individual credits.
   drivers/soc/sensors holds package/PianoSensors and package/PianoAuto of
-  that commit without the package/ prefix, with this project's changes
-  (drivers/soc/sensors/ORIGIN.toml); the sensor driver and the rotation
+  that commit without the package/ prefix, with this project's changes;
+  the sensor driver and the rotation
   agent are built from them. package/include is the one in
   drivers/soc/power, the same files.
 
@@ -662,6 +659,11 @@ Native peripheral and display integration:
   drivers/soc/gpu adapts holding CM3 in reset,
   collapsing GX before CX power-off, checking CX collapse completion, and
   performing at most one cold restart per recovery or revive attempt.
+- huanmeng (zus12873), https://github.com/UniXNU/UniXNU-sheng, pull request 288:
+  the time a dock may lose the link while it changes mode, which
+  drivers/soc/dp/DpHotplug.h waits for, was measured there. UniXNU-sheng's
+  external display code and QcomDwc3's pull requests 5 and 6 were read before
+  drivers/soc/dp was written; it carries no code of theirs.
 - https://github.com/yzddmr6/linux-sm8750,
   658c139dd9f3f51acd019545febb65f7a7956be2 and
   91cf63eb6f80c6dec942f7bdc95cb6b031677387, GPL-2.0-only:
@@ -678,6 +680,10 @@ Native peripheral and display integration:
   e87020348141086978e542fcd9661fbf4359e82a; DpSource.h's first form is
   hvp4cjj6yj's DpBridge, https://github.com/yzddmr6/onepluspad-2pro-macos
   pull request 533);
+  drivers/soc/dp/DpDsc.h (from drivers/gpu/drm/display/drm_dsc_helper.c,
+  copyright 2018 Intel Corp, MIT, and msm/dp/dp_panel.c of Qualcomm's display
+  driver, copyright 2012-2021 The Linux Foundation and 2022-2024 Qualcomm
+  Innovation Center, Inc.);
   drivers/soc/camera/SmartSens.h and SmartSensTables.h,
   adapted sc1300cs.c/sc820cs.c register sequences with the original
   MediaTek gain encoding attribution retained in the source files. The gain
@@ -702,8 +708,7 @@ Native peripheral and display integration:
   Display qualification and panel power contract headers are from
   751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb of the same repository.
 - NativeKeyStoreEvents contributors, https://github.com/UniXNU/AppleKeyStoreState,
-  58e5461ed3b751e4c91426b72d8686419abe9550, BSD-2-Clause-Patent
-  (pins/keystore.lock.toml):
+  58e5461ed3b751e4c91426b72d8686419abe9550, BSD-2-Clause-Patent:
   drivers/common/platform/KeyStoreStandIn.cpp adapts NativeKeyStoreEvents.cpp,
   replacing its local SHA-256 implementation with XNU libkern SHA-256, wiring
   IOMemoryDescriptor input/output buffers, gating callers with a capability
@@ -715,7 +720,9 @@ Native peripheral and display integration:
   (drivers/common/crypto/ORIGIN.toml):
   drivers/common/crypto holds NativeAES.cpp, OriginalAESABI.h and LICENSE of
   that revision, replacing the older copy from UniXNU-xiaomipad8pro, and its
-  local changes add UID1-derived FairPlay selectors 0x89c and 0x89d.
+  local changes add UID1-derived FairPlay selectors 0x89c and 0x89d. The
+  per-device wrapping key of selector 0x899 there is by huanmeng (zus12873),
+  https://github.com/UniXNU/SoftwareAES/pull/3.
 
 Measuring tools
   userland/bench/snapdragon-hackintosh holds, at their upstream paths,

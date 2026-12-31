@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// System-wide CoreMediaIO camera extension for OnePlus Pad 2 Pro (erhai).
-// Bridges Sm8750CameraUserClient ABI 2 live RAW10 frames directly into
+// System-wide CoreMediaIO camera extension.
+// Bridges Sm8750CameraUserClient live RAW10 frames directly into
 // IOSurface-backed BT.709 420v / BGRA CMSampleBuffers for macOS apps.
 
 #import <AVFoundation/AVError.h>
@@ -16,9 +16,8 @@
 #include <errno.h>
 #include <unistd.h>
 
+#include "CameraFrame.h"
 #include "ErhaiCameraFocus.h"
-#include "ErhaiCameraIsp.h"
-#include "Sm8750CameraABI.h"
 
 static os_log_t gLog;
 
@@ -30,8 +29,7 @@ enum {
   kErhaiFormatCount = 4,
 };
 
-// SC1300CS (2104x1560) and SC820CS (1632x1224) 2x2 binned live modes stream at fixed 30.0 fps
-// (drivers/soc/camera/SmartSens.h, CameraTables.h).
+// The sensors' modes are 30 frames a second (drivers/soc/camera/SensorChip.h).
 enum {
   kErhaiFps = 30,
   kErhaiPoolBuffers = 24,
@@ -455,7 +453,7 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
   IOServiceClose(session->conn);
   memset(session, 0, sizeof(*session));
   os_log(gLog,
-         "ABI 2 live stream stopped sensor=%u sent=%llu stopRc=0x%x state=%u step=%u cleanOff=%u produced=%llu dropped=%llu",
+         "live stream stopped sensor=%u sent=%llu stopRc=0x%x state=%u step=%u cleanOff=%u produced=%llu dropped=%llu",
          _sensor, (unsigned long long)sessionSent, kr, st.state, st.failedStep, st.cleanOff,
          (unsigned long long)st.produced, (unsigned long long)st.dropped);
 
@@ -490,7 +488,7 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
     const mach_vm_address_t ringAddr = session.ringAddr;
     const mach_vm_size_t ringLen = session.ringLen;
 
-    os_log(gLog, "ABI 2 live stream started sensor=%u ring=%llu bytes", _sensor, (unsigned long long)ringLen);
+    os_log(gLog, "live stream started sensor=%u ring=%llu bytes", _sensor, (unsigned long long)ringLen);
 
     ErhaiIspAwbState awb = {0};
     ErhaiFocus focus = {0};
@@ -519,14 +517,8 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
         }
 
         const uint64_t offset = (uint64_t)f.slot * kSm8750CameraSlotBytes;
-        const BOOL valid = (fSize == sizeof(f) && f.version == kSm8750CameraLiveVersion &&
-                            f.sensor == _sensor && erhaiIspSensorParams(f.sensor) != NULL &&
-                            f.slot < kSm8750CameraSlots && f.width >= 8 && f.height >= 8 &&
-                            (f.width & 3u) == 0 && (f.height & 1u) == 0 && f.bayer < 4u && f.black < 1023u &&
-                            f.stride >= (uint64_t)(f.width / 4u) * 5u &&
-                            (uint64_t)f.stride * f.height <= f.bytes &&
-                            f.bytes <= kSm8750CameraSlotBytes &&
-                            offset <= ringLen && f.bytes <= ringLen - offset);
+        const BOOL valid = fSize == sizeof(f) && f.sensor == _sensor && offset <= ringLen &&
+                           erhaiCameraFrameValid(&f, (size_t)(ringLen - offset));
 
         if (valid && [self isActiveGeneration:gen]) {
           if (haveSeq && f.sequence > prevSeq + 1u) hadDrop = YES;
@@ -575,10 +567,8 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
               }
 
               const uint8_t *rawPtr = (const uint8_t *)(uintptr_t)(ringAddr + offset);
-              const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
-              int ispRc = erhaiIspRenderSensor(_sensor, rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
-                                               linBuf, linCap, &awb, sensorGain, f.exposure, &denoiseBuf,
-                                               spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
+              int ispRc = erhaiIspRender(&f, rawPtr, f.bytes, linBuf, linCap, &awb, &denoiseBuf, spec->is420v, p0, s0, p1, s1,
+                                         spec->width, spec->height);
               CVPixelBufferUnlockBaseAddress(pb, 0);
 
               if (ispRc == 0) {
@@ -608,11 +598,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
                   consecutiveReconnects = 0;
                   if (sessionSent == 1 || (sessionSent % 150) == 0) {
                     os_log_debug(gLog,
-                                 "delivered frames=%llu sensor=%u src=%ux%u dst=%ux%u fmt=%lu exp=%u gain=%u(%.2fx) "
+                                 "delivered frames=%llu sensor=%u src=%ux%u turn=%u dst=%ux%u fmt=%lu exp=%u gain=%u(%.2fx) "
                                  "awb=%.2f/%.2f dig=%.2f",
-                                 (unsigned long long)totalSent, _sensor, f.width, f.height, spec->width, spec->height,
-                                 (unsigned long)fmtIdx, f.exposure, f.gain, (double)sensorGain, awb.gainR, awb.gainB,
-                                 awb.digital);
+                                 (unsigned long long)totalSent, _sensor, f.width, f.height, f.turn, spec->width, spec->height,
+                                 (unsigned long)fmtIdx, f.exposure, f.gain, (double)erhaiIspSensorGain(f.gain, f.gainUnit),
+                                 awb.gainR, awb.gainB, awb.digital);
                   }
                 } else {
                   hadDrop = YES;
@@ -765,7 +755,7 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
 {
   (void)outError;
   CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
-  if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"OnePlus Pad 2 Pro";
+  if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @ERHAI_PRODUCT;
   if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
     p.transportType = @(_transportType);
   if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
@@ -829,6 +819,7 @@ static const ErhaiDeviceSpec kDevices[] = {
   NSMutableArray<ErhaiCameraDeviceSource *> *devs = [NSMutableArray arrayWithCapacity:deviceCount];
   for (NSUInteger i = 0; i < deviceCount; ++i) {
     const ErhaiDeviceSpec *spec = &kDevices[i];
+    if (!erhaiIspOptics(spec->sensor)) continue;
     NSUUID *devId = [[NSUUID alloc] initWithUUIDString:spec->deviceUUID];
     NSUUID *strId = [[NSUUID alloc] initWithUUIDString:spec->streamUUID];
     ErhaiCameraDeviceSource *dev = [[ErhaiCameraDeviceSource alloc] initWithLocalizedName:spec->name
@@ -876,7 +867,8 @@ static const ErhaiDeviceSpec kDevices[] = {
   (void)outError;
   CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
   if ([properties containsObject:CMIOExtensionPropertyProviderName]) p.name = @"Erhai Camera";
-  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"OnePlus Pad 2 Pro";
+  // -[AVCaptureDALDevice deviceType] is BuiltInWideAngleCamera only for a 'bltn' device whose maker starts with "Apple".
+  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"Apple Inc.";
   return p;
 }
 

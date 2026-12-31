@@ -3,11 +3,11 @@
 // key handshake of a station joining the owner's own network, as IEEE 802.11-2020 section 12.7 describes it, over the kernel
 // control socket org.erhai.driver.Sm8750Wifi.8021x (package/Sm8750Wifi/Sm8750WifiNet.h is the whole contract).
 //
-//   sm8750-wifi-supplicant [--profile FILE] [--once]   run as root (a LaunchDaemon); FILE defaults to the root-only join profile
+//   sm8750-wifi-supplicant                             run as root (a LaunchDaemon)
 //   sm8750-wifi-supplicant --self-test                 the crypto against published vectors and a full exchange against a model
 //
-// What it does: reads the join profile (ssid=, security=wpa2-psk|wpa3-sae, psk=) from a root:wheel mode-600 file in a
-// mode-700 root directory (or receives an ephemeral menu profile over the 802.1X socket), connects to the port and waits.
+// What it does: connects to the port and waits; the kext sends the credential of the network the system asked for with each
+// association.
 // For WPA3-SAE (AKM 00-0F-AC:8, group 19 H&P and H2E), runs the pre-association Dragonfly Commit/Confirm exchange over
 // AUTH_TX/AUTH_RX and derives the PMK and PMKID. On LINK state 1, runs the four-way handshake (AKM 2 PSK/HMAC-SHA1-128,
 // AKM 6 PSK-SHA256/AES-128-CMAC, AKM 8 SAE/AES-128-CMAC), verifies AP RSNE and RSNXE against the beacon, installs PTK,
@@ -21,7 +21,7 @@
 #include <CommonCrypto/CommonKeyDerivation.h>
 #include <CommonCrypto/CommonSymmetricKeywrap.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -31,17 +31,15 @@
 #include <sys/ioctl.h>
 #include <sys/kern_control.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/sys_domain.h>
-#include <sys/time.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../../drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h"
 #include "EnterpriseState.h"
+#include "HandshakeTimeout.h"
 #include "SaeCrypto.h"
-
-#define DEFAULT_PROFILE "/private/var/db/sm8750-wifi/profile"
 
 static bool gSyslog;
 
@@ -571,67 +569,6 @@ static bool sae_password_valid(const uint8_t *pw, size_t len)
   return !(len == 64 && all_hex);
 }
 
-static int read_profile(const char *path, struct profile *p)
-{
-  memset(p, 0, sizeof *p);
-  char dir[1024];
-  snprintf(dir, sizeof dir, "%s", path);
-  char *slash = strrchr(dir, '/');
-  if (!slash) return -1;
-  *slash = 0;
-  struct stat sd, sf;
-  if (lstat(dir, &sd) != 0) { say("no join profile yet (its directory is not there)"); return -1; }
-  if (!S_ISDIR(sd.st_mode) || sd.st_uid != 0 || (sd.st_mode & 0077)) { say("the profile's directory is not root-only (mode 700): refused"); return -1; }
-  int fd = open(path, O_RDONLY | O_NOFOLLOW);
-  if (fd < 0 || fstat(fd, &sf) != 0 || !S_ISREG(sf.st_mode) || sf.st_uid != 0 || (sf.st_mode & 0077) || sf.st_size > 4096) {
-    if (fd >= 0) close(fd);
-    say("the profile is missing or not a root-only file (mode 600, at most 4 KiB): refused");
-    return -1;
-  }
-  char buf[4097];
-  ssize_t n = read(fd, buf, sizeof buf - 1);
-  close(fd);
-  if (n <= 0) return -1;
-  if (buf[n - 1] != '\n') {   // a file still being written (writers replace it by a rename): not taken until it is whole
-    wipe(buf, sizeof buf);
-    say("the profile's last line has no newline (a file still being written?): not taken yet");
-    return -1;
-  }
-  buf[n] = 0;
-  for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
-    size_t ll = strlen(line);
-    if (ll && line[ll - 1] == '\r') line[--ll] = 0;
-    if (!strncmp(line, "ssid=", 5)) { p->ssid_len = strlen(line + 5); if (p->ssid_len > 32) p->ssid_len = 0; else memcpy(p->ssid, line + 5, p->ssid_len); }
-    else if (!strncmp(line, "psk=", 4)) {
-      size_t pl = strlen(line + 4);
-      if (pl <= 64) { memcpy(p->psk, line + 4, pl); p->psk[pl] = 0; p->psk_len = pl; }
-    } else if (!strncmp(line, "security=", 9)) {
-      if (!strcmp(line + 9, "wpa2-psk")) p->security = 1;
-      else if (!strcmp(line + 9, "wpa3-sae")) p->security = 2;
-      else p->security = 0;
-    }
-  }
-  wipe(buf, sizeof buf);
-  if (!p->ssid_len || (p->security != 1 && p->security != 2)) {
-    say("the profile lacks a name or WPA2-PSK/WPA3-SAE security");
-    wipe(p, sizeof *p);
-    return -1;
-  }
-  if (p->security == 1 && p->psk_len < 8) {
-    say("the WPA2-PSK profile lacks a passphrase of 8-64 characters");
-    wipe(p, sizeof *p);
-    return -1;
-  }
-  if (p->security == 2 && !sae_password_valid((const uint8_t *)p->psk, p->psk_len)) {
-    say("the WPA3-SAE profile carries an invalid passphrase");
-    wipe(p, sizeof *p);
-    return -1;
-  }
-  say("profile read: a network name of %zu byte(s), %s, a passphrase of %zu character(s)",
-      p->ssid_len, p->security == 2 ? "WPA3-SAE" : "WPA2-PSK", p->psk_len);
-  return 0;
-}
-
 static int pmk_of_profile(const struct profile *p, uint8_t pmk[32])
 {
   size_t pl = p->psk_len;
@@ -642,48 +579,15 @@ static int pmk_of_profile(const struct profile *p, uint8_t pmk[32])
   return pmk_from_passphrase(p->psk, p->ssid, p->ssid_len, pmk);
 }
 
-// Cached credential from the profile file (reloaded on inode/size/mtime change) or ephemeral menu profile.
+// The credential of the current association.
 struct pmk_state {
   bool have;           // PBKDF2-SHA1 PMK valid (WPA2-PSK / PSK-SHA256)
   bool have_sae;       // raw passphrase + SSID valid (WPA3-SAE)
   uint8_t pmk[32];
   struct profile sae_prof;
-  ino_t ino;
-  off_t size;
-  struct timespec mtime;
 };
 
-static bool load_pmk(const char *path, struct pmk_state *ps)
-{
-  struct stat st;
-  bool stamped = lstat(path, &st) == 0;
-  if (stamped && (ps->have || ps->have_sae) && st.st_ino == ps->ino && st.st_size == ps->size &&
-      st.st_mtimespec.tv_sec == ps->mtime.tv_sec && st.st_mtimespec.tv_nsec == ps->mtime.tv_nsec)
-    return true;
-  wipe(ps->pmk, sizeof ps->pmk);
-  wipe(&ps->sae_prof, sizeof ps->sae_prof);
-  ps->have = false;
-  ps->have_sae = false;
-  struct profile prof;
-  if (!stamped || read_profile(path, &prof) != 0) return false;
-  if (prof.security == 2) {
-    ps->sae_prof = prof;
-    ps->have_sae = true;
-    wipe(&prof, sizeof prof);
-  } else {
-    bool ok = pmk_of_profile(&prof, ps->pmk) == 0;
-    wipe(&prof, sizeof prof);
-    if (!ok) { say("the PMK could not be derived"); wipe(ps->pmk, sizeof ps->pmk); return false; }
-    ps->have = true;
-  }
-  ps->ino = st.st_ino;
-  ps->size = st.st_size;
-  ps->mtime = st.st_mtimespec;
-  return true;
-}
-
-// A menu association has no profile file. The kext sends the validated credential over the privileged 802.1X socket;
-// keep it in this process only, with the same length-only logging as the file path.
+// The kext sends the validated credential over the privileged 802.1X socket; it is kept in this process only.
 static bool profile_from_wire(const struct sm8750_wifi_8021x_profile *wire, struct profile *out)
 {
   if (!wire || wire->version != SM8750_WIFI_8021X_PROFILE_VERSION || wire->ssid_len < 1 || wire->ssid_len > 32 ||
@@ -718,9 +622,6 @@ static bool set_pmk_profile(const struct profile *prof, struct pmk_state *ps)
   } else {
     return false;
   }
-  ps->ino = 0;
-  ps->size = 0;
-  memset(&ps->mtime, 0, sizeof ps->mtime);
   return true;
 }
 
@@ -815,10 +716,12 @@ static bool link_arms_handshake(uint32_t state, uint8_t security)
   return state == SM8750_WIFI_8021X_STATE_ASSOCIATED && security != 0;
 }
 
-static int run(const char *profile_path, bool once)
+// Stands still while the machine sleeps, as poll(2)'s timeout does.
+static uint64_t uptime_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
+
+static int run(void)
 {
   struct pmk_state ps = {0};
-  load_pmk(profile_path, &ps);   // a profile already there is ready before the first association; none is no reason to exit
   for (int tries = 0; (gSock = open_port()) < 0; tries++) {
     if (tries % 30 == 0) say("the 802.1X port is not there yet (%s): waiting", strerror(-gSock));
     sleep(2);
@@ -834,22 +737,22 @@ static int run(const char *profile_path, bool once)
   struct profile menu_profile = {0};
   bool menu_profile_valid = false;
   uint32_t menu_profile_generation = 0;
-  struct timeval tv = { .tv_sec = 1 };
-  setsockopt(gSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-  time_t associated_at = 0;
+  uint64_t associated_at = 0;   // uptime_ms() since when message 1 is awaited; 0: it is not
   uint32_t nopmk_generation = 0;   // the association whose EAPOL frames found no profile (said once)
   for (;;) {
-    uint8_t msg[SM8750_WIFI_8021X_MSG_MAX];
-    ssize_t n = recv(gSock, msg, sizeof msg, 0);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (h.state == 0 && associated_at && time(NULL) - associated_at > 10) {
-        say("no four-way message 1 within 10 s of the association: leaving (reason 15)");
-        sock_send(NULL, SM8750_WIFI_8021X_LEAVE, &(struct sm8750_wifi_8021x_request){ .generation = h.generation, .reason = 15 },
-                  sizeof(struct sm8750_wifi_8021x_request), NULL, 0);
-        associated_at = 0;
-      }
+    const int wait_ms = supplicant_m1_wait_ms(h.state, associated_at, uptime_ms());
+    if (wait_ms == 0) {
+      say("no four-way message 1 within 10 s of the association: leaving (reason 15)");
+      sock_send(NULL, SM8750_WIFI_8021X_LEAVE, &(struct sm8750_wifi_8021x_request){ .generation = h.generation, .reason = 15 },
+                sizeof(struct sm8750_wifi_8021x_request), NULL, 0);
+      associated_at = 0;
       continue;
     }
+    struct pollfd port = { .fd = gSock, .events = POLLIN };
+    const int ready = poll(&port, 1, wait_ms);
+    if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+    uint8_t msg[SM8750_WIFI_8021X_MSG_MAX];
+    const ssize_t n = ready < 0 ? -1 : recv(gSock, msg, sizeof msg, 0);
     if (n <= 0) { say("the port closed (%s)", n < 0 ? strerror(errno) : "end"); break; }
     if ((size_t)n < sizeof(struct sm8750_wifi_8021x_hdr)) continue;
     struct sm8750_wifi_8021x_hdr hd;
@@ -898,19 +801,15 @@ static int run(const char *profile_path, bool once)
             say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): enterprise 802.1X (waiting for PMK)",
                 l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
           } else {
-            associated_at = (l.akm == 8 && l.aid == 0) ? 0 : time(NULL);
+            associated_at = (l.akm == 8 && l.aid == 0) ? 0 : uptime_ms();
             say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): %s",
                 l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm,
                 (l.akm == 8 && l.aid == 0) ? "WPA3-SAE pre-association" : "the four-way handshake's turn");
-            bool cred_ok = false;
-            if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.security) {
-              cred_ok = set_pmk_profile(&menu_profile, &ps);
-              if (!cred_ok) {
-                menu_profile_valid = false;
-                say("the menu join profile's key could not be derived (generation %u)", l.generation);
-              }
-            } else {
-              cred_ok = load_pmk(profile_path, &ps);
+            const bool given = menu_profile_valid && menu_profile_generation == l.generation && menu_profile.security;
+            const bool cred_ok = set_pmk_profile(given ? &menu_profile : NULL, &ps);
+            if (given && !cred_ok) {
+              menu_profile_valid = false;
+              say("the menu join profile's key could not be derived (generation %u)", l.generation);
             }
             if (l.akm == 8) {
               if (cred_ok && ps.have_sae) {
@@ -938,7 +837,7 @@ static int run(const char *profile_path, bool once)
         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
         if (l.aid != 0 && h.state == 0 &&
             (!ent_akm_is_enterprise(l.akm) || (ent.pmk_ready && ent.pmk_generation == l.generation)))
-          associated_at = time(NULL);
+          associated_at = uptime_ms();
         say("link refreshed (generation %u, AID %u, own_rsn %zu bytes, AKM %u)",
             l.generation, l.aid, h.own_rsn_len, l.akm);
       } else if (l.state == SM8750_WIFI_8021X_STATE_AUTHORIZED) {
@@ -974,7 +873,6 @@ static int run(const char *profile_path, bool once)
         sae_pmk_generation = 0;
         ent_state_wipe(&ent);
         h.state = 0; associated_at = 0;
-        if (once && h.generation) break;
       }
     } else if (hd.type == SM8750_WIFI_8021X_PMK && body_len == sizeof(struct sm8750_wifi_8021x_pmk)) {
       struct sm8750_wifi_8021x_pmk wire;
@@ -983,7 +881,7 @@ static int run(const char *profile_path, bool once)
         h.bad_mic = 0;
         wipe(h.next_ptk, sizeof h.next_ptk);
         h.have_next_ptk = false;
-        if (h.state == 0) associated_at = time(NULL);
+        if (h.state == 0) associated_at = uptime_ms();
         say("enterprise PMK received (generation %u, AKM %u)", h.generation, h.akm);
         uint8_t early[SM8750_WIFI_8021X_EAPOL_MAX];
         size_t early_len = 0;
@@ -1064,7 +962,6 @@ static int run(const char *profile_path, bool once)
         }
       } else {
         if (!ps.have && menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
-        if (!ps.have) load_pmk(profile_path, &ps);
         if (ps.have) use_pmk = ps.pmk;
       }
       if (!use_pmk) {
@@ -1560,16 +1457,10 @@ static int self_test(void)
 
 int main(int argc, char **argv)
 {
-  const char *profile = DEFAULT_PROFILE;
-  bool once = false;
-  for (int i = 1; i < argc; i++) {
-    if (!strcmp(argv[i], "--self-test")) return self_test();
-    if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
-    else if (!strcmp(argv[i], "--once")) once = true;
-    else { fprintf(stderr, "usage: sm8750-wifi-supplicant [--profile FILE] [--once] | --self-test\n"); return 64; }
-  }
+  if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
+  if (argc != 1) { fprintf(stderr, "usage: sm8750-wifi-supplicant [--self-test]\n"); return 64; }
   if (geteuid() != 0) { fprintf(stderr, "sm8750-wifi-supplicant: run as root\n"); return 1; }
   openlog("sm8750-wifi-supplicant", LOG_PID, LOG_DAEMON);
   gSyslog = true;
-  return run(profile, once);
+  return run();
 }

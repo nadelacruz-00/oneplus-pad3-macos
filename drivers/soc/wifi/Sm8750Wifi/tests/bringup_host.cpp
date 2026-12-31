@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of Sm8750Wifi levels 2, 3 and 4 (WifiBringup.h, WifiPhySeq.h, WifiMhi.h) against register, PMIC/RPMh and MHI device
+// Host test of the radio's power, link and boot (WifiBringup.h, WifiPhySeq.h, WifiMhi.h) against register, PMIC/RPMh and MHI device
 // models. What it holds the code to:
-//   level 2: the six PMU rails are voted in piano's DT supply order, each with mode NPM, a voltage and an enable in one
-//            transaction; the voltage asked for is piano's DT minimum when the PMIC reads lower, the PMIC's own value when it reads
-//            higher inside the range, and no voltage command at all when it reads above the range; no rail is ever disabled or
-//            lowered; the PHY's two LDOs (one of them the UFS PHY's PLL) get no command at all; a rail that cannot be read, or has
-//            no cmd-db address, stops level 2 before any vote; WLAN_EN goes low, waits 150 ms and goes high after PERST# is low;
+//   level 2: a PMU rail that is off, low, in a low mode, unreadable or without an address stops it, and so does one that sags
+//            between the two reads; WLAN_EN goes low, waits 150 ms and goes high after PERST# is low;
 //   level 3: the order of the whole sequence (domains, clocks, resets, PARF, the PHY table, BDF-to-SID, root port, PERST# release,
 //            LTSSM, L0, the configuration window, BAR0), the pipe mux switched to the PHY between the table's body and its last two
 //            writes, PERST# low for at least 100 ms, the endpoint's capability walk, BAR0's size and placement, the root port's
@@ -16,9 +13,9 @@
 //            answer), the receive vector block cleared and nothing else, MSI programmed off-then-on with one vector for 32- and
 //            64-bit capabilities and refused where the sink cannot be reached, the RAS DES capability found behind other
 //            capabilities and the counters' deltas (an unsupported counter, a wrap), the contexts given only at READY; SHA-256 on
-//            the standard vectors, in pieces across block boundaries and through a bounce buffer, and the two pins;
+//            the standard vectors, in pieces across block boundaries and through a bounce buffer;
 //   every injected fault (a domain that stays off, a branch that does not start, an RCG update that hangs, PHYSTATUS stuck, no L0,
-//            an iATU that will not enable, the wrong endpoint, an impossible BAR mask, a refused rail vote, an unreadable rail, a
+//            an iATU that will not enable, the wrong endpoint, an impossible BAR mask, a
 //            BHI error, a BHIe error, a system error, a crash dump, a timeout) must make the level fail at that step and leave
 //            WLAN_EN low and PERST# asserted.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. bringup_host.cpp -o /tmp/bringup_host && /tmp/bringup_host
@@ -42,14 +39,11 @@ static uint64_t key(unsigned win, uint32_t off) { return uint64_t(win) << 32 | o
 struct Model {
   struct Store { unsigned win; uint32_t off, value; std::string what; uint64_t ms; };
   struct RailModel { uint8_t status = 0x80, enable = 0, mode = 0; uint16_t mv = 0; bool readable = true; };
-  struct VrmCall { std::string resource; uint32_t reg, value; };
 
   std::map<uint64_t, uint32_t> regs;
   std::vector<Store> writes;
   std::map<uint16_t, RailModel> rails;
-  std::vector<VrmCall> vrm;
-  std::map<std::string, int> vrmFail;
-  std::map<uint16_t, uint16_t> dropAfterVotes;   // a rail the model makes sag once the votes are in (an injected fault)
+  std::map<uint16_t, uint16_t> sagsTo;   // a rail that reads this many mV from its second read on (an injected fault)
   uint64_t ms = 1000;
   unsigned voteLocks = 0, badAccess = 0, pmicReads = 0, cfgPolls = 0;
   // what the model does
@@ -69,7 +63,7 @@ struct Model {
     regs[key(kWinDbi, kDbiCapPtr)] = 0x70;
     regs[key(kWinDbi, 0x70)] = 0x10;              // the root port's PCI Express capability, last in the list
     regs[key(kWinDbi, 0x70 + kExpLinkCtlSta)] = 0x00120000u;   // Gen2 x1 once trained
-    for (unsigned i = 0; i < kRailCount; ++i) rails[uint16_t(0x100 + i)] = RailModel{};
+    for (unsigned i = 0; i < kRailCount; ++i) rail(i, kRails[i].minMv, 0x80);   // as the shared rails helper leaves them
   }
   void rail(unsigned i, uint16_t mv, uint8_t enable) { rails[uint16_t(0x100 + i)] = RailModel{0x80, enable, 7, mv, true}; }
 
@@ -171,26 +165,6 @@ static int mVoteLock(void *ctx, int take)
   if (take) ++static_cast<Model *>(ctx)->voteLocks;
   return 0;
 }
-static int mVrm(void *ctx, const char *resource, const VrmCmd *cmds, unsigned count, uint32_t *address)
-{
-  Model &m = *static_cast<Model *>(ctx);
-  if (address) *address = 0x1000;
-  auto fail = m.vrmFail.find(resource);
-  if (fail != m.vrmFail.end()) return fail->second;
-  for (unsigned i = 0; i < count; ++i) m.vrm.push_back({resource, cmds[i].reg, cmds[i].value});
-  // the model's PMIC follows the votes, as RPMh would
-  for (unsigned i = 0; i < kRailCount; ++i) {
-    if (std::strcmp(kRails[i].cmdDb, resource)) continue;
-    Model::RailModel &r = m.rails[uint16_t(0x100 + i)];
-    for (unsigned k = 0; k < count; ++k) {
-      if (cmds[k].reg == kVrmVoltage) r.mv = uint16_t(cmds[k].value);
-      if (cmds[k].reg == kVrmEnable) r.enable = cmds[k].value ? 0x80 : 0;
-      if (cmds[k].reg == kVrmMode) r.mode = uint8_t(cmds[k].value);
-    }
-  }
-  for (const auto &drop : m.dropAfterVotes) m.rails[drop.first].mv = drop.second;
-  return 0;
-}
 static int mPmic(void *ctx, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *mv)
 {
   Model &m = *static_cast<Model *>(ctx);
@@ -201,6 +175,7 @@ static int mPmic(void *ctx, uint16_t ppid, uint8_t *status, uint8_t *enable, uin
   if (enable) *enable = it->second.enable;
   if (mode) *mode = it->second.mode;
   if (mv) *mv = it->second.mv;
+  if (const auto sag = m.sagsTo.find(ppid); sag != m.sagsTo.end()) it->second.mv = sag->second;
   return 0;
 }
 static Hw hwOf(Model &m)
@@ -213,7 +188,6 @@ static Hw hwOf(Model &m)
   hw.msleep = mMsleep;
   hw.now_ms = mNow;
   hw.vote_lock = mVoteLock;
-  hw.vrm = mVrm;
   hw.pmic = mPmic;
   return hw;
 }
@@ -232,67 +206,17 @@ static void checkSafeOff(const Model &m)
   CHECK(en && en->value == 0);
   CHECK(perst && perst->value == 0);
 }
-// No rail is ever disabled or lowered, and the PHY's LDOs are never written at all.
-static void checkVotesOnlyAdd(const Model &m, const uint16_t before[kRailCount])
-{
-  for (const Model::VrmCall &c : m.vrm) {
-    CHECK(std::strcmp(c.resource.c_str(), "ldog3") != 0);   // the UFS PHY's PLL
-    CHECK(std::strcmp(c.resource.c_str(), "ldof1") != 0);
-    if (c.reg == kVrmEnable) CHECK(c.value == 1);
-    if (c.reg == kVrmMode) CHECK(c.value == kVrmModeNpm);
-    if (c.reg != kVrmVoltage) continue;
-    for (unsigned i = 0; i < kRailCount; ++i)
-      if (!std::strcmp(kRails[i].cmdDb, c.resource.c_str())) CHECK(c.value >= before[i]);
-  }
-}
-
 // ----------------------------------------------------------------------------------------------------------------- level 2
 static void testPowerUp()
 {
   Model m;
-  m.rail(0, 1800, 0x80);   // ldof3 already on at its only voltage
-  m.rail(1, 0, 0);         // ldof2 off at 0 mV
-  m.rail(2, 500, 0);       // smpf5 at the stock minimum: must be raised to 876
-  m.rail(3, 1036, 0);      // smpd4 above what the chip needs but inside the range: kept at 1036
-  m.rail(4, 1400, 0x80);   // smpi7 above its range: no voltage command at all
-  m.rail(5, 0, 0);
-  m.rail(6, 880, 0x80);    // the PHY's LDOs, read only
-  m.rail(7, 1200, 0x80);
-  uint16_t before[kRailCount];
-  for (unsigned i = 0; i < kRailCount; ++i) before[i] = m.rails[uint16_t(0x100 + i)].mv;
+  m.rail(3, 1036, 0x80);   // above what the chip needs: another consumer's vote, left alone
   const Hw hw = hwOf(m);
-  Options opt;
   PowerState p;
   fillState(p);
-  CHECK(powerUp(p, hw, opt) == kErrNone);
+  CHECK(powerUp(p, hw) == kErrNone);
   CHECK(p.step == kStepWlanEn && p.error == kErrNone);
-  checkVotesOnlyAdd(m, before);
-
-  // Every voted rail got mode and enable; the voltages are the ones above.
-  unsigned seen = 0;
-  for (unsigned i = 0; i < kVotedRails; ++i) {
-    bool mode = false, enable = false;
-    for (const Model::VrmCall &c : m.vrm) {
-      if (std::strcmp(kRails[i].cmdDb, c.resource.c_str())) continue;
-      mode = mode || c.reg == kVrmMode;
-      enable = enable || c.reg == kVrmEnable;
-    }
-    CHECK(mode && enable);
-    ++seen;
-  }
-  CHECK(seen == kVotedRails);
-  CHECK(p.rails[2].voted == 876 && p.rails[3].voted == 1036 && p.rails[5].voted == 1864);
-  CHECK(p.rails[4].voted == 0 && p.rails[4].keptVoltage);          // above its range: left alone
-  CHECK(p.voted == 5 && p.kept == 1);
-  CHECK(p.rails[1].enabledByUs && !p.rails[0].enabledByUs);
-
-  // The order: ldof3, ldof2, smpf5, smpd4, smpi7, smpg3 (piano's DT supply order).
-  std::vector<std::string> order;
-  for (const Model::VrmCall &c : m.vrm)
-    if (order.empty() || order.back() != c.resource) order.push_back(c.resource);
-  const char *expected[kVotedRails] = {"ldof3", "ldof2", "smpf5", "smpd4", "smpi7", "smpg3"};
-  CHECK(order.size() == kVotedRails);
-  for (unsigned i = 0; i < kVotedRails && i < order.size(); ++i) CHECK(order[i] == expected[i]);
+  CHECK(m.pmicReads == 2 * kRailCount);
 
   // PERST# is asserted before WLAN_EN rises, and WLAN_EN is low for at least 150 ms before it goes high.
   const int perst = m.indexOf(kWinTlmm, kPins[kPinPerst].gpio * kTlmmStride + 4);
@@ -300,8 +224,8 @@ static void testPowerUp()
   const int enLast = m.lastIndexOf(kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4);
   CHECK(perst >= 0 && enFirst > perst && enLast > enFirst);
   CHECK(m.writes[size_t(enFirst)].value == 0 && m.writes[size_t(enLast)].value == 2);
-  CHECK(m.writes[size_t(enLast)].ms - m.writes[size_t(enFirst)].ms >= opt.wlanEnLowMs);
-  CHECK(p.perstAssertedMs && m.ms - p.perstAssertedMs >= opt.wlanEnLowMs + opt.pmuMs);
+  CHECK(m.writes[size_t(enLast)].ms - m.writes[size_t(enFirst)].ms >= kWlanEnLowMs);
+  CHECK(p.perstAssertedMs && m.ms - p.perstAssertedMs >= kWlanEnLowMs + kPmuPowerUpMs);
   // CLKREQ# got its PCIe function and no output enable.
   const Model::Store *clkreq = m.last(kWinTlmm, kPins[kPinClkReq].gpio * kTlmmStride);
   CHECK(clkreq && (clkreq->value & 3u) == 3u && ((clkreq->value >> 2) & 0xfu) == 1u && !(clkreq->value & (1u << 9)));
@@ -310,123 +234,40 @@ static void testPowerUp()
 
 static void testPowerFaults()
 {
-  {   // a rail whose PMIC state cannot be read: nothing is voted at all
-    Model m;
-    m.rails[uint16_t(0x100 + 4)].readable = false;
+  const auto fails = [](Model &m, int error, int step, bool address = true) {
     const Hw hw = hwOf(m);
-    Options opt;
     PowerState p;
     fillState(p);
-    CHECK(powerUp(p, hw, opt) == kErrRailRead);
-    CHECK(p.step == -kStepRailsRead && m.vrm.empty());
-    checkSafeOff(m);
-    // sm8750-wifi-blind=1 goes ahead
-    Model n;
-    n.rails[uint16_t(0x100 + 4)].readable = false;
-    const Hw hw2 = hwOf(n);
-    Options blind;
-    blind.blind = 1;
-    PowerState q;
-    fillState(q);
-    CHECK(powerUp(q, hw2, blind) == kErrNone);
-    CHECK(!n.vrm.empty());
-  }
-  {   // no cmd-db address for a rail
-    Model m;
-    const Hw hw = hwOf(m);
-    Options opt;
-    PowerState p;
-    fillState(p);
-    p.rails[3].address = 0;
-    CHECK(powerUp(p, hw, opt) == kErrRailVote);
-    CHECK(p.step == -kStepRailsRead && m.vrm.empty());
-  }
-  {   // a refused vote stops level 2 at that rail
-    Model m;
-    const Hw hw = hwOf(m);
-    Options opt;
-    PowerState p;
-    fillState(p);
-    m.vrmFail["smpd4"] = -16;
-    CHECK(powerUp(p, hw, opt) == kErrRailVote);
-    CHECK(p.step == -kStepRailVote);
-    CHECK(m.last(kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4) != nullptr);   // safeOff still drove the pins
+    if (!address) p.rails[3].address = 0;
+    CHECK(powerUp(p, hw) == error && p.step == -step);
     checkSafeOff(m);
     CHECK(wifiOffPins(hw));
-    const uint32_t wlanIo = kPins[kPinWlanEn].gpio * kTlmmStride + 4;
-    hw.write(hw.ctx, kWinTlmm, wlanIo, 2, "stuck high");
+  };
+  { Model m; m.rails[uint16_t(0x100 + 4)].readable = false; fails(m, kErrRailRead, kStepRailsRead); }
+  { Model m; fails(m, kErrRailVote, kStepRailsRead, false); }                                    // no cmd-db address
+  { Model m; m.rail(3, kRails[3].minMv, 0); fails(m, kErrRailVote, kStepRailVote); }             // off
+  { Model m; m.rail(2, kRails[2].minMv - 1, 0x80); fails(m, kErrRailDropped, kStepRailsCheck); }
+  { Model m; m.rails[uint16_t(0x100 + 1)].mode = 0; fails(m, kErrRailDropped, kStepRailsCheck); }
+  { Model m; m.sagsTo[uint16_t(0x100 + 5)] = 1700; fails(m, kErrRailDropped, kStepRailsCheck); }
+  {   // the pins' check sees a WLAN_EN somebody else drives, and the safe state puts it back
+    Model m;
+    const Hw hw = hwOf(m);
+    safeOff(hw);
+    hw.write(hw.ctx, kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4, 2, "stuck high");
     CHECK(!wifiOffPins(hw));
-    safeOff(hw, p, opt);
+    safeOff(hw);
     CHECK(wifiOffPins(hw));
-    for (const Model::VrmCall &c : m.vrm) CHECK(c.resource != "smpi7" && c.resource != "smpg3");   // nothing after it
-  }
-  {   // a rail that reads above what the chip needs is kept there, never lowered
-    Model m;
-    m.rail(2, 900, 0x80);
-    const Hw hw = hwOf(m);
-    Options opt;
-    PowerState p;
-    fillState(p);
-    CHECK(powerUp(p, hw, opt) == kErrNone);
-    CHECK(p.rails[2].voted == 900);
-  }
-  {   // a rail that sags once the votes are in: the check after them must catch it and stop level 2
-    Model m;
-    m.rail(5, 1900, 0x80);
-    m.dropAfterVotes[uint16_t(0x100 + 5)] = 1700;
-    const Hw hw = hwOf(m);
-    Options opt;
-    PowerState p;
-    fillState(p);
-    CHECK(powerUp(p, hw, opt) == kErrRailDropped);
-    CHECK(p.step == -kStepRailsCheck);
-    checkSafeOff(m);
-  }
-  {   // the UFS PHY's PLL dropping behind our back stops level 2 as well, although we never vote it
-    Model m;
-    m.rail(7, 1200, 0x80);
-    m.dropAfterVotes[uint16_t(0x100 + 7)] = 1100;
-    const Hw hw = hwOf(m);
-    Options opt;
-    PowerState p;
-    fillState(p);
-    CHECK(powerUp(p, hw, opt) == kErrRailDropped);
-    for (const Model::VrmCall &c : m.vrm) CHECK(c.resource != "ldog3");
-  }
-  {   // sm8750-wifi-release=1: on a failure the enables this driver added are withdrawn, and nothing else is
-    Model m;
-    const Hw hw = hwOf(m);
-    Options opt;
-    opt.release = 1;
-    m.vrmFail["smpg3"] = -16;
-    PowerState p;
-    fillState(p);
-    CHECK(powerUp(p, hw, opt) == kErrRailVote);
-    unsigned offs = 0;
-    for (const Model::VrmCall &c : m.vrm)
-      if (c.reg == kVrmEnable && c.value == 0) ++offs;
-    CHECK(offs == 5);   // the five rails it enabled before the refused one
-    checkSafeOff(m);
-  }
-  {   // sm8750-wifi-stop
-    Model m;
-    const Hw hw = hwOf(m);
-    Options opt;
-    opt.stopAfter = kStepRailsRead;
-    PowerState p;
-    fillState(p);
-    CHECK(powerUp(p, hw, opt) == kErrStopped && m.vrm.empty());
   }
 }
 
 // ----------------------------------------------------------------------------------------------------------------- level 3
-static int runLink(Model &m, LinkState &l, const Options &opt = Options{})
+static int runLink(Model &m, LinkState &l)
 {
   const Hw hw = hwOf(m);
   PowerState p;
   fillState(p);
-  CHECK(powerUp(p, hw, opt) == kErrNone);
-  return linkUp(l, p, hw, opt);
+  CHECK(powerUp(p, hw) == kErrNone);
+  return linkUp(l, p, hw);
 }
 
 static void testLink()
@@ -450,14 +291,14 @@ static void testLink()
   CHECK(l.barBytes == 0x200000 && l.barAddress == barPlace(kMem32, kMem32Bytes, 0x200000) && l.barAddress == 0x40400000);
   CHECK((l.command & (kCommandMemory | kCommandMaster)) == (kCommandMemory | kCommandMaster));
   CHECK(l.memBaseLimit == memBaseLimit(kMem32, kMem32Bytes));
-  CHECK(l.expCap == 0x70 && (l.linkCtl2 & 0xf) == kDefaultGen);
+  CHECK(l.expCap == 0x70 && (l.linkCtl2 & 0xf) == kLinkGen);
   CHECK(m.voteLocks >= 1);
   CHECK(m.badAccess == 0);
 
   // the order of the sequence
   const int collapse = m.indexOf(kWinGcc, kGccCollapse);
   const int vote = m.indexOf(kWinGcc, kGccVote8);
-  const int reset = m.indexOf(kWinGcc, kResets[kResetPcie0].bcr);
+  const int reset = m.indexOf(kWinGcc, kGccPcie0Bcr);
   const int parf = m.indexOf(kWinParf, kParfDeviceType);
   const int phyFirst = m.indexOf(kWinPhy, kPhySequence[0].offset);
   const int pipe = m.lastIndexOf(kWinGcc, kGccPcie0PipeMux);
@@ -541,11 +382,9 @@ static void testLinkFaults()
   {   // no L0
     Model m;
     m.trains = false;
-    Options opt;
-    opt.linkMs = 50;
     LinkState l;
-    CHECK(runLink(m, l, opt) == kErrLink && l.step == -kStepLink);
-    CHECK(l.linkMs >= opt.linkMs && l.linkMs < 4 * opt.linkMs);
+    CHECK(runLink(m, l) == kErrLink && l.step == -kStepLink);
+    CHECK(l.linkMs == kLinkTrainMs);
     CHECK(m.indexOf(kWinAtu, kAtuCtrl2) < 0);   // the configuration window was never opened
     checkSafeOff(m);
   }
@@ -607,28 +446,18 @@ static void testBarArithmetic()
 static void testFirmwareLayout()
 {
   FwLayout out;
-  std::vector<uint8_t> head(kMhiSblBytes + 8, 0);
+  const uint8_t elf[4] = {0x7f, 'E', 'L', 'F'}, other[4] = {0, 0, 0, 0};
   // one image (WCN7850): nothing that looks like an ELF after the boot loader
-  CHECK(firmwareLayout(head.data(), uint32_t(head.size()), 2 * kMhiSblBytes, kMhiSblBytes, out));
+  CHECK(firmwareLayout(other, 2 * kMhiSblBytes, kMhiSblBytes, out));
   CHECK(!out.split && out.imageOffset == 0 && out.imageBytes == 2 * kMhiSblBytes && out.sblBytes == kMhiSblBytes);
   // a boot loader and a second ELF (peach)
-  head[kMhiSblBytes] = 0x7f;
-  head[kMhiSblBytes + 1] = 'E';
-  head[kMhiSblBytes + 2] = 'L';
-  head[kMhiSblBytes + 3] = 'F';
-  CHECK(firmwareLayout(head.data(), uint32_t(head.size()), 6930496, kMhiSblBytes, out));
+  CHECK(firmwareLayout(elf, 6930496, kMhiSblBytes, out));
   CHECK(out.split && out.imageOffset == kMhiSblBytes && out.imageBytes == 6930496 - kMhiSblBytes);
   // a file smaller than the boot loader: one image, no second part
-  CHECK(firmwareLayout(head.data(), uint32_t(head.size()), 1024, kMhiSblBytes, out));
+  CHECK(firmwareLayout(nullptr, 1024, kMhiSblBytes, out));
   CHECK(!out.split && out.sblBytes == 1024 && out.imageBytes == 1024);
-  CHECK(!firmwareLayout(nullptr, 0, 0, kMhiSblBytes, out));
-  CHECK(!firmwareLayout(head.data(), 16, 6930496, kMhiSblBytes, out));   // not enough of the head to judge
-  // the same from the four bytes alone
-  const uint8_t elf[4] = {0x7f, 'E', 'L', 'F'}, other[4] = {0, 0, 0, 0};
-  CHECK(firmwareLayoutFromMagic(elf, 6930496, kMhiSblBytes, out) && out.split);
-  CHECK(firmwareLayoutFromMagic(other, 6930496, kMhiSblBytes, out) && !out.split);
-  CHECK(!firmwareLayoutFromMagic(nullptr, 6930496, kMhiSblBytes, out));
-  CHECK(firmwareLayoutFromMagic(nullptr, 1024, kMhiSblBytes, out) && !out.split && out.sblBytes == 1024);
+  CHECK(!firmwareLayout(nullptr, 0, kMhiSblBytes, out));
+  CHECK(!firmwareLayout(nullptr, 6930496, kMhiSblBytes, out));   // the four bytes could not be read
 }
 
 static void testArena()
@@ -1026,9 +855,6 @@ static void testSha256()
   CHECK(sha256Same(whole, parts) && copies == 11 + 21 + 1);
   parts[31] ^= 1;
   CHECK(!sha256Same(whole, parts));
-  // the pins are the manifest's (xiaomipad-8pro-mainline firmware/sm8750-wlan.json) and the boot loader's
-  CHECK(hex(kAmssStockSha256) == "02bbc028f73229c96ccede7474b230d39d2186dc5d9db7737f69381b8dd33cac");
-  CHECK(hex(kAmssStockSblSha256) == "c0e4bb917b2979f57790922860aa01a52ca7772db62e0f9597e0bd56ff79d708");
 }
 
 // The chip's registers as chipPowerOnReset reaches them: an LTSSM word that takes a few writes, a reset cause that clears on read.

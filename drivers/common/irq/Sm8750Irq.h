@@ -239,14 +239,8 @@ inline uint64_t nowMs()
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   return ns / 1000000;
 }
-inline uint32_t bootArg(const char *name, uint32_t fallback)
-{
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
-}
-// sm8750-wake-log=S: the period of every converted driver's wake-up line, in seconds (default 60, 0 none).
-inline uint32_t wakeLogMs() { return bootArg("sm8750-wake-log", 60) * 1000; }
+// The period of every converted driver's wake-up line.
+constexpr uint32_t kWakeLogMs = 60000;
 
 // One mapping of device memory (uncached), kept for the life of the kext.
 inline uintptr_t mapDevice(uint64_t pa, uint64_t bytes)

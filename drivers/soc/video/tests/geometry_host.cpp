@@ -11,6 +11,7 @@ using namespace sm8750video;
 using namespace sm8750video::session;
 static unsigned failures;
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL %u: %s\n", __LINE__, #x); ++failures; } } while (0)
+constexpr uint32_t k256MiB = 256u << 20;
 struct Vector {
   uint32_t w, h, stride, rows, uv, raw, dpb, bin, comv4, comv16, non, line;
 };
@@ -90,18 +91,20 @@ static void verifyArena(const Layout &l) {
   shortened.used -= 2;
   CHECK(buildArena(t, shortened, pages.data()));
   CHECK(!vsmmu::walk(t, kArenaBase + last * 4096));
+  pages[0] |= 1;   // not a page of XNU's RAM
+  CHECK(!buildArena(t, l, pages.data()));
 }
 static void hevcTests() {
   CHECK(kArenaBase + kArenaBytes == kIovaLimit);
   CHECK(vsmmu::kTablePages == 4);
   CHECK(vsmmu::kMaxSessionTablePages == 1284);
-  CHECK(vsmmu::tablePagesForRange(kIovaBase, uint64_t(kIovaBase) + kAvcArenaBytes + kUcRegionBytes) == 132);
+  CHECK(vsmmu::tablePagesForRange(kIovaBase, uint64_t(kIovaBase) + k256MiB + kUcRegionBytes) == 132);
   CHECK(vsmmu::tablePagesForRange(kIovaBase, kIovaLimit) == 771);
   for (const auto &v : hevcVectors) {
     Layout l;
     CHECK(l.initCodec(caps::CodecId::Hevc, v.w, v.h, v.depth));
     const auto &g = l.geo;
-    CHECK(l.general && l.codec == caps::CodecId::Hevc && l.arenaLimit() == kArenaBytes);
+    CHECK(l.codec == caps::CodecId::Hevc);
     CHECK(l.arenaBytes() >= l.bytes && l.arenaBytes() - l.bytes < 2097152);
     CHECK(!(l.arenaBytes() & 2097151));
     CHECK(g.width == v.w && g.height == v.h && g.bitDepth == v.depth);
@@ -120,7 +123,7 @@ static void hevcTests() {
   for (const auto &v : invalid) {
     Layout l;
     CHECK(!l.initCodec(caps::CodecId::Hevc, v[0], v[1], v[2]));
-    CHECK(!l.general && !l.used && !l.bytes && !l.geo.width);
+    CHECK(!l.used && !l.bytes && !l.geo.width);
   }
 }
 static void multiCodecDynamicTests() {
@@ -129,7 +132,7 @@ static void multiCodecDynamicTests() {
     Layout l;
     CHECK(l.initCodec(caps::CodecId::Avc, 3840, 2160, 8));
     CHECK(l.codec == caps::CodecId::Avc && l.dpbCount == 16 && l.rawCount == 4);
-    CHECK(l.arenaBytes() > kAvcArenaBytes && l.arenaBytes() <= kArenaBytes);
+    CHECK(l.arenaBytes() > k256MiB && l.arenaBytes() <= kArenaBytes);
     CHECK(l.find(Comv, 0) && l.find(NonComv, 0) && l.find(Partial, 0));
     verifyLayout(l);
     verifyArena(l);
@@ -153,7 +156,7 @@ static void multiCodecDynamicTests() {
   {
     Layout l16, l4, l1;
     CHECK(l16.initCodec(caps::CodecId::Avc, 1920, 1088, 8, 16));
-    CHECK(l16.dpbCount == 20 && l16.rawCount == 4 && l16.maxN() == 20 && l16.arenaBytes() <= kAvcArenaBytes);
+    CHECK(l16.dpbCount == 20 && l16.rawCount == 4 && l16.maxN() == 20 && l16.arenaBytes() <= k256MiB);
     CHECK(l16.find(Dpb, 19) && !l16.find(Dpb, 20));
     verifyLayout(l16);
     verifyArena(l16);
@@ -203,7 +206,7 @@ static void multiCodecDynamicTests() {
   {
     Layout lTooLarge;
     CHECK(!lTooLarge.initCodec(caps::CodecId::Hevc, 8192, 4352, 10, 16));
-    CHECK(!lTooLarge.general && !lTooLarge.used);
+    CHECK(!lTooLarge.used);
     std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
     for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + 0x1000000 + uint64_t(i) * 4096;
     vsmmu::Tables t{words.data(), kXnuDramBase + 0x2000000, vsmmu::kMaxSessionTablePages};
@@ -270,7 +273,7 @@ int main() {
   for (const auto &v : vectors) {
     Layout l;
     CHECK(l.initCodec(caps::CodecId::Avc, v.w, v.h, 8));
-    CHECK(l.general && l.maxN() == 16 && l.used == 33);
+    CHECK(l.maxN() == 16 && l.used == 33);
     CHECK(l.geo.width == v.w && l.geo.height == v.h);
     CHECK(l.geo.stride == v.stride && l.geo.scanlines == v.rows);
     CHECK(l.uvOffset() == v.uv && l.rawBytes() == v.raw && l.dpbBytes() == v.dpb);
@@ -279,18 +282,13 @@ int main() {
     CHECK(l.scratchSize(4,4) > 0);
     CHECK(l.find(Raw,3) && !l.find(Raw,4) && l.find(Dpb,15) && !l.find(Dpb,16) && l.find(Partial,0));
     verifyLayout(l);
-    CHECK(l.arenaBytes() <= kAvcArenaBytes); // 1080p AVC fits < 256 MiB
+    CHECK(l.arenaBytes() <= k256MiB); // 1080p AVC fits < 256 MiB
   }
-  Layout legacy;
-  CHECK(legacy.init() && !legacy.general && legacy.used == 141);
-  CHECK(legacy.maxN() == 64 && legacy.find(Partial,1));
-  CHECK(legacy.rawBytes() == 147456 && legacy.dpbBytes() == 155648 && legacy.uvOffset() == 98304);
-  verifyLayout(legacy);
-  verifyArena(legacy);
   const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{8194,4352},{8192,4608},{UINT32_MAX,UINT32_MAX}};
   for (const auto &v : invalid) {
-    CHECK(!legacy.initCodec(caps::CodecId::Avc, v[0], v[1], 8));
-    CHECK(!legacy.general && !legacy.used && !legacy.bytes && !legacy.geo.width);
+    Layout l;
+    CHECK(!l.initCodec(caps::CodecId::Avc, v[0], v[1], 8));
+    CHECK(!l.used && !l.bytes && !l.geo.width);
   }
   hevcTests();
   multiCodecDynamicTests();

@@ -9,7 +9,6 @@ namespace sm8750wifi {
 
 constexpr uint8_t kHeExtensionId = 255, kHeExtCapId = 35, kHeExtOpId = 36;
 constexpr uint8_t kHePhyCap0Bw80 = 0x04, kHePhyCap0Bw160 = 0x08, kHePhyCap0Bw80p80 = 0x10;
-constexpr uint32_t kWmiHe80Mode = 18, kWmiHe160Mode = 20;
 
 struct HeCaps {
   uint8_t mac[6] = {}, phy[11] = {};

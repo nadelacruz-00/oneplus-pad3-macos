@@ -5,13 +5,6 @@
 // Copyright (C) 2016-2018 Linaro Ltd.
 #pragma once
 #include <stdint.h>
-struct CameraTableMode { const char sensor[12], name[12]; uint32_t width,height,a,b,c,d; };
-static constexpr CameraTableMode kCameraTableModes[] = {
- {"sc1300cs","2104x1560",2104,1560,1250,3200,1000,5},
- {"sc1300cs","4160x3120",4160,3120,1250,3200,1000,5},
- {"sc820cs","1632x1224",1632,1224,1760,2500,2500,4},
- {"sc820cs","3264x2448",3264,2448,1760,2500,2500,4},
-};
 struct CsiphyLaneReg {
   uint16_t offset;
   uint8_t value, kind;

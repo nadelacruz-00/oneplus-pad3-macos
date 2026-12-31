@@ -180,6 +180,23 @@ static inline size_t appendHex(char *out, size_t cap, size_t pos, uint32_t v)
     return pos;
 }
 
+// A resource by its address, a VRM's register as its base's name and the offset; "?" when cmd-db has none.
+static inline void resourceName(const uint8_t *db, uint32_t addr, char (&out)[13])
+{
+    Sm8750CmdDbCursor at = {};
+    Sm8750CmdDbEntry e;
+    uint32_t offset = 16u;
+    (void)appendStr(out, sizeof(out), 0u, "?");
+    while (offset && sm8750_cmd_db_next(db, &at, &e) > 0) {
+        if (addr - e.addr >= (e.slave == Sm8750CmdDbSlaveVrm ? offset : 1u)) continue;
+        offset = addr - e.addr;
+        size_t n = 0u;
+        while (n < 8u && e.name[n]) out[n] = char(e.name[n]), ++n;
+        out[n] = '\0';
+        if (offset) (void)appendHex(out, sizeof(out), appendStr(out, sizeof(out), n, "+"), offset);
+    }
+}
+
 struct LinePacker {
     char line[256];
     size_t cap;
@@ -234,7 +251,7 @@ struct LinePacker {
 
 } // namespace a830_rscc_fmt
 
-static inline void a830FormatRsccSnap(const A830RsccSnap *snap, const Sm8750CmdDb *db, uint32_t suspend_n,
+static inline void a830FormatRsccSnap(const A830RsccSnap *snap, const uint8_t *db, uint32_t suspend_n,
                                       size_t max_body_len, void (*emit)(void *ctx, const char *line), void *ctx)
 {
     if (!emit) return;
@@ -314,8 +331,8 @@ static inline void a830FormatRsccSnap(const A830RsccSnap *snap, const Sm8750CmdD
         packer.start();
         for (uint32_t i = 0; i < count && i < A830RsccMaxSlots; ++i) {
             const A830RsccSlot &s = slots[i];
-            char name[24] = "?";
-            (void)Sm8750CmdDbDecodeAddr(db, s.addr, name, sizeof(name));
+            char name[13];
+            a830_rscc_fmt::resourceName(db, s.addr, name);
             char item[80];
             size_t p = a830_rscc_fmt::appendStr(item, sizeof(item), 0u, "tcs");
             p = a830_rscc_fmt::appendU32(item, sizeof(item), p, s.tcs);

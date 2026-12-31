@@ -28,24 +28,20 @@ static bool hostStopQueue (const char **why)
   // Confirm the firmware has no active transfer/task before changing its
   // request list or the storage stream's SMMU routing.
   if (!(read32 (gHost.hc, 0x34) & 1) || (read32 (gHost.hc, 0x30) & 0x0f) != 0x0f) {
-    recordTransport (kIOReturnNotReady, 15);
     *why = "controller not ready for takeover";
     return false;
   }
   if (read32 (gHost.hc, 0x58) || read32 (gHost.hc, 0x78)) {
-    recordTransport (kIOReturnBusy, 15);
     *why = "firmware request outstanding";
     return false;
   }
   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
-    recordTransport (kIOReturnIOError, 15);
     *why = "firmware controller error";
     return false;
   }
   hostWrite (0x24, 0);
   hostWrite (0x60, 0);
   if (!hostWaitRegister (0x60, 1, 0)) {
-    recordTransport (kIOReturnTimeout, 15);
     *why = "request list stop";
     return false;
   }
@@ -59,11 +55,7 @@ static uint64_t gUtrlPhys = 0;
 // bit 6) where the exit has UHXS (bit 5), and the same HCS.UPMCRS = PWR_LOCAL check; 0x18 and DME_GET (0x01) are unchanged.
 static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **why, uint32_t *result = nullptr)
 {
-  gRootDiagnostic.linkCommand = command;
-  gRootDiagnostic.linkResult = 0xffffffff;
-  gRootDiagnostic.linkStatus = read32 (gHost.hc, 0x20);
   if (!hostWaitRegister (0x30, 8, 8)) {
-    recordTransport (kIOReturnTimeout, 15);
     *why = "UIC command not ready";
     return false;
   }
@@ -81,17 +73,16 @@ static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **w
   hostWrite (0x9c, 0);
   hostWrite (0x90, command);
   bool done = hostWaitRegister (0x20, 0x400, 0x400);
-  gRootDiagnostic.linkResult = read32 (gHost.hc, 0x98) & 0xff;
+  const uint32_t linkResult = read32 (gHost.hc, 0x98) & 0xff;
   // UHXS (UHES) may arrive after UCCS; allow the link transition its own bounded wait.
-  if (done && !gRootDiagnostic.linkResult && linkBit &&
+  if (done && !linkResult && linkBit &&
       !(read32 (gHost.hc, 0x20) & (kUfsFatalStatus | 4))) {
     done = hostWaitRegister (0x20, linkBit, linkBit, 500);
   }
-  gRootDiagnostic.linkStatus = read32 (gHost.hc, 0x20);
-  if (result) *result = gRootDiagnostic.linkResult;
-  if (!done || (!result && gRootDiagnostic.linkResult) || (gRootDiagnostic.linkStatus & (kUfsFatalStatus | 4)) ||
+  const uint32_t linkStatus = read32 (gHost.hc, 0x20);
+  if (result) *result = linkResult;
+  if (!done || (!result && linkResult) || (linkStatus & (kUfsFatalStatus | 4)) ||
       (linkBit && ((read32 (gHost.hc, 0x30) >> 8) & 7) != 1)) {
-    recordTransport (done ? kIOReturnIOError : kIOReturnTimeout, 15);
     // Clear any latched manual Hibern8 completion bit before ~ManualHibern8Guard() unmasks UHES/UHXS.
     if (linkBit) hostWrite (0x20, linkBit);
     *why = "UIC link command failed";
@@ -103,12 +94,10 @@ static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **w
 
 static bool hostWakeLink (const char **why)
 {
-  gRootDiagnostic.stage = "link state";
+  gRootStage = "link state";
   // Keep the link awake between the state query and the first transfer.
-  gRootDiagnostic.linkAhit = read32 (gHost.hc, 0x18);
-  if (gRootDiagnostic.linkAhit) hostWrite (0x18, 0);
+  if (read32 (gHost.hc, 0x18)) hostWrite (0x18, 0);
   if (read32 (gHost.hc, 0x18)) {
-    recordTransport (kIOReturnIOError, 15);
     *why = "auto hibernation disable";
     return false;
   }
@@ -131,11 +120,8 @@ static bool hostStartQueue (const char **why)
 {
   if (!hostWakeLink (why)) return false;
   // Single-slot polling must not inherit firmware's completion aggregation policy.
-  gRootDiagnostic.iacrBefore = read32 (gHost.hc, 0x4c);
   hostWrite (0x4c, 0);
-  gRootDiagnostic.iacr = read32 (gHost.hc, 0x4c);
-  if (gRootDiagnostic.iacr & 0x80000000U) {
-    recordTransport (kIOReturnIOError, 15);
+  if (read32 (gHost.hc, 0x4c) & 0x80000000U) {
     *why = "interrupt aggregation disable";
     return false;
   }
@@ -144,15 +130,12 @@ static bool hostStartQueue (const char **why)
   hostWrite (0x54, static_cast<uint32_t> (list >> 32));
   if (read32 (gHost.hc, 0x50) != uint32_t (list) ||
       read32 (gHost.hc, 0x54) != uint32_t (list >> 32)) {
-    recordTransport (kIOReturnIOError, 15);
     *why = "request list address";
     return false;
   }
-  gRootDiagnostic.isBefore = read32 (gHost.hc, 0x20);
-  hostWrite (0x20, gRootDiagnostic.isBefore);
+  hostWrite (0x20, read32 (gHost.hc, 0x20));
   hostWrite (0x60, 1);
   if (!hostWaitRegister (0x60, 1, 1) || !hostWaitRegister (0x30, 3, 3)) {
-    recordTransport (kIOReturnTimeout, 15);
     *why = "request list ready";
     return false;
   }

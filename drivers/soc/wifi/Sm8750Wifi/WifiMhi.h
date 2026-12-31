@@ -11,8 +11,6 @@
 //   3. the device reports READY; the host gives it its MHI context arrays and asks for M0;
 //   4. the secondary boot loader runs (EE = SBL); BHIe takes the rest of the image as a table of 512 KiB segments;
 //   5. the device reaches mission mode (EE = AMSS). Level 4 stops there: channels, QRTR and QMI are level 5 and up.
-// The firmware file is read at run time from the tablet's own `modem_a` FAT (`image/peach/amss20.bin`); nothing is ever staged in
-// this repository, and the image is dropped from memory when level 4 ends.
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
@@ -60,35 +58,15 @@ inline void mb()
 // second ELF; on WCN7850 the file is one image and BHIe carries all of it. The test is the four bytes at `sblBytes` (facts: the
 // vendor MHI host's `tme_supported_image` and mainline's firmware loader both look at exactly that).
 struct FwLayout {
-  uint32_t sblOffset = 0, sblBytes = 0, imageOffset = 0, imageBytes = 0;
+  uint32_t sblBytes = 0, imageOffset = 0, imageBytes = 0;
   bool split = false;
 };
 constexpr unsigned kElfMagicBytes = 4;
-inline bool firmwareLayout(const uint8_t *head, uint32_t headBytes, uint32_t bytes, uint32_t sblBytes, FwLayout &out)
+// The caller reads only the four bytes at `sblBytes` (no 7 MiB copy of the image is ever on the heap): `magic` is those four
+// bytes, or a null pointer when the file ends before them.
+inline bool firmwareLayout(const uint8_t *magic, uint32_t bytes, uint32_t sblBytes, FwLayout &out)
 {
   if (!bytes || !sblBytes) return false;
-  out.sblOffset = 0;
-  out.sblBytes = bytes < sblBytes ? bytes : sblBytes;
-  out.imageOffset = 0;
-  out.imageBytes = bytes;
-  out.split = false;
-  if (bytes <= sblBytes || bytes - out.sblBytes < kElfMagicBytes) return true;
-  if (!head || headBytes < sblBytes + kElfMagicBytes) return false;
-  const uint8_t *at = head + sblBytes;
-  if (at[0] == 0x7f && at[1] == 'E' && at[2] == 'L' && at[3] == 'F') {
-    out.imageOffset = sblBytes;
-    out.imageBytes = bytes - sblBytes;
-    out.split = true;
-  }
-  return true;
-}
-
-// The same rule when the caller has only the four bytes at `sblBytes` (the kext reads them from the file, so that no 7 MiB copy of
-// the image is ever on the heap): `magic` is those four bytes, or a null pointer when the file ends before them.
-inline bool firmwareLayoutFromMagic(const uint8_t *magic, uint32_t bytes, uint32_t sblBytes, FwLayout &out)
-{
-  if (!bytes || !sblBytes) return false;
-  out.sblOffset = 0;
   out.sblBytes = bytes < sblBytes ? bytes : sblBytes;
   out.imageOffset = 0;
   out.imageBytes = bytes;
@@ -422,9 +400,7 @@ inline uint32_t mhiTimedOut(MhiBoot &m)
 // ---------------------------------------------------------------------------------------------------- the MHI context arrays
 // 128 channel contexts left disabled, two event rings (control: 32 elements on MSI vector 1; data: 256 on vector 2) and the
 // primary command ring, in the arena; then the registers that point the device at them, and the host address range it may reach.
-// The driver of this chip family gives the device its contexts before the boot loader starts and again once the loader has reset
-// the registers (SHENG saw the loader refuse an image otherwise); since 2026-11-12 this driver gives them only at READY, as the
-// MHI host does (sm8750-wifi-ctxearly=1 restores the early write).
+// The device gets them only at READY, as the MHI host does it.
 //
 // The layout inside the 32 KiB (2026-11-12, after wifi-4a): the channel contexts at +0, the event ring contexts at +0x2000 and the
 // command ring's at +0x3000, each array on a page of its own as the MHI host allocates them; then the rings, each one's base a

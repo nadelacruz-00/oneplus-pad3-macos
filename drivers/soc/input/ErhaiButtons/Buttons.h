@@ -36,31 +36,58 @@ inline uint8_t decodeKeys(uint8_t pon, uint8_t gpio)
   return uint8_t(power | volUp | volDown);
 }
 
-// A key changes state after its new state has been read for kDebounceMs. A sample that could not be read counts as all keys up,
-// so a bus fault longer than the debounce releases everything instead of leaving a key stuck down. A key down in the first
-// stable state (held at start, or a level that reads as held when it is not) is reported only after it has been up once.
+// The RESIN key is left at 0 degrees, then top, right and bottom as the panel turns clockwise (TouchRotation.h).
+struct VolumeKeys {
+  static constexpr uint8_t both = kKeyVolumeUp | kKeyVolumeDown;
+  bool swapped = false;
+
+  template <class Rotation>
+  void latch(uint8_t down, uint8_t previous, Rotation rotation)
+  {
+    const uint8_t volume = down & both;
+    // Overlapping holds share the mapping so that a turn cannot reverse a held key.
+    if (volume && !(volume & previous)) {
+      const uint32_t degrees = rotation();
+      swapped = degrees == 0 || degrees == 270;
+    }
+  }
+
+  uint8_t map(uint8_t down) const
+  {
+    const uint8_t volume = down & both;
+    return swapped && volume && volume != both ? uint8_t(down ^ both) : down;
+  }
+};
+
+// A key changes state after its new state has been read for kDebounceMs. A sample that could not be read says nothing and changes
+// nothing: a released power key would put the tablet to sleep. A key down in the first stable state (held at start, or a level
+// that reads as held when it is not) is reported only after it has been up once.
 struct Debounce {
   uint8_t candidate = 0, stable = 0, armed = 0;
-  bool primed = false, settled = false;   // settled: `stable` holds a debounced state
-  uint64_t since = 0;
+  bool primed = false;
+  uint64_t since[3]{};   // one per physical key, in report bit order
 
   // Returns the keys to report as down after the sample taken at `ms` (milliseconds, any origin).
   uint8_t update(bool valid, uint8_t keys, uint64_t ms)
   {
-    keys = valid ? uint8_t(keys & kKeysAll) : 0;
-    if (!primed || keys != candidate || ms < since) {
-      candidate = keys;
-      since = ms;
-      primed = true;
-    } else if (ms - since >= kDebounceMs) {
-      stable = candidate;
-      settled = true;
+    if (!valid) return uint8_t(stable & armed);
+    keys &= kKeysAll;
+    uint8_t bit = 1;
+    for (uint64_t &start : since) {
+      if (!primed || ((keys ^ candidate) & bit) || ms < start) {
+        start = ms;
+      } else if (ms - start >= kDebounceMs) {
+        stable = uint8_t((stable & ~bit) | (keys & bit));
+        if (!(keys & bit)) armed |= bit;
+      }
+      bit <<= 1;
     }
-    if (settled) armed |= uint8_t(~stable & kKeysAll);
+    candidate = keys;
+    primed = true;
     return uint8_t(stable & armed);
   }
   // A key reads down, is held down, or a change is being debounced: sample every kPollMs.
-  bool busy() const { return candidate || stable || !settled; }
+  bool busy() const { return candidate || stable || armed != kKeysAll; }
 };
 
 // After a sample: how long to wait for the next one, unless an interrupt ends it. again: a report is still to be delivered.

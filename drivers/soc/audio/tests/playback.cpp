@@ -23,7 +23,10 @@ static struct Dsp {
     std::map<uint32_t, std::deque<std::vector<uint8_t>>> payloads;
     unsigned inFlight = 0, handle = 0x70;
     uint32_t refuse = 0, refuseTokens = 0;               // this opcode of that playback, once
+    unsigned questions = 0;
+    bool silent = false;                                 // questions get no answer
     uint32_t badWrite = 0;                               // the next WRITE_DONE to this port reports an error
+    bool stuck = false;                                  // nothing gets an answer
 
     static bool isDisplay(uint32_t token) { return token >= kDisplayTokens; }
     void reply(const GprPacket &q, uint32_t opcode, const void *payload, uint32_t bytes) {
@@ -39,6 +42,7 @@ static struct Dsp {
     void send(const uint8_t *bytes, unsigned size) {
         GprPacket q;
         CHECK(gpr_decode(bytes, size, &q) == GprOk);
+        if (stuck) return;
         if (q.opcode == AR_OP_WRITE) {
             const bool display = q.src_port == AR_PORT_DATA + 2;
             CHECK(isDisplay(q.token) == display && (le32(bytes + GPR_HEADER_BYTES) - 0x40000000) / (64 * 1024) == (display ? 2 : 0));
@@ -49,6 +53,12 @@ static struct Dsp {
         CHECK(++inFlight == 1);   // one command at a time, whoever's
         uint32_t w[2] = {q.opcode, 0};
         if (q.opcode == refuse && isDisplay(q.token) == isDisplay(refuseTokens)) { w[1] = 1; refuse = 0; }
+        if (q.opcode == AR_OP_GET_CFG) {
+            ++questions;
+            if (!silent) reply(q, AR_OP_RSP_GET_CFG, w + 1, 4);
+            else --inFlight;
+            return;
+        }
         if (q.opcode == AR_OP_MEM_MAP && !w[1]) { w[0] = ++handle; reply(q, AR_OP_MEM_MAP_DONE, w, 4); }
         else reply(q, GPR_OP_BASIC_RESULT, w, 8);
     }
@@ -62,6 +72,11 @@ static struct Dsp {
             writes.pop_front();
             payloads[port].pop_front();
         }
+    }
+    void hang() {
+        queued.clear();
+        payloads.clear();
+        stuck = true;
     }
 } dsp;
 
@@ -93,6 +108,8 @@ struct Route {
     void closed(const ArSeq &, bool) {}
     void cleaned() {}
     void lost() {}
+    unsigned ask(uint8_t *, unsigned, uint32_t) { return 0; }
+    bool answered(const uint8_t *, unsigned) { return true; }
     unsigned fill(void *slot, const Sm8750OutputSink &sink, uint64_t hostTime) { return sink.pull(sink.context, slot, periodFrames, hostTime); }
     static int done(void *) { return 0; }
 };
@@ -100,7 +117,12 @@ struct Speaker : Route {
     static constexpr const char *kName = "speaker", *kTag = "", *kProperties = "Playback";
     static constexpr uint32_t kTokens = 0, kPort = AR_PORT_DATA;
     static constexpr unsigned kOffset = 0;
-    void plan(ArPlaybackPlan &p) { ar_speaker_defaults(&p); p.sink_on = p.sink_off = done; }
+    unsigned answers = 0, unanswered = 0, offs = 0;
+    bool content = true;                                 // with the answers
+    unsigned ask(uint8_t *out, unsigned capacity, uint32_t token) { return ar_get_speaker_state(out, capacity, AR_PORT_APM, token); }
+    bool answered(const uint8_t *, unsigned size) { ++(size ? answers : unanswered); return content; }
+    static int off(void *self) { ++static_cast<Speaker *>(self)->offs; return 0; }
+    void plan(ArPlaybackPlan &p) { ar_speaker_defaults(&p); p.sink_on = done; p.sink_off = off; p.owner = this; }
     // The clock is held: no PRM command, which the model does not know.
     const ArStep *steps(bool, unsigned *n) { return ar_speaker_steps_held(1, 1, n); }
 };
@@ -288,6 +310,73 @@ static void testCleanupSilent() {
     CHECK(r.displayDevice.ready == 2);
 }
 
+// The DSP hangs with a command of the display: the speaker's amplifiers do not wait for that answer.
+static void testHangs() {
+    Rig r;
+    r.speaker.requestLocked(true);
+    r.turns(20);
+    dsp.hang();
+    r.display.requestLocked(true);
+    r.turns(51);
+    CHECK(r.display.commandPending() && r.speaker.route.offs == 1);
+}
+
+// Twice a second while it plays, never beside another command; a question without an answer holds the next commands for as long as any.
+static void testAsk() {
+    Rig r;
+    r.bothPlay();
+    r.undisturbed([&] {
+        const unsigned before = dsp.questions;
+        r.turns(500);
+        CHECK(dsp.questions - before == 10 && r.speaker.route.answers == dsp.questions);
+        dsp.silent = true;
+        r.turns(150);
+        const unsigned asked = dsp.questions;
+        r.turns(300);
+        CHECK(dsp.questions == asked && r.speaker.commandPending() && !r.speaker.route.unanswered);
+        dsp.silent = false;
+        r.turns(200);
+        CHECK(dsp.questions > asked && r.speaker.route.unanswered == 1);
+        r.display.requestLocked(false);
+        r.turns(10);
+        CHECK(!r.display.active());
+    });
+    const unsigned asked = dsp.questions;
+    r.speaker.requestLocked(false);
+    r.turns(200);
+    CHECK(!r.speaker.active() && dsp.questions == asked);
+}
+
+// An answer the route cannot go on with ends the graph, and the stream gets another.
+static void testNotContent() {
+    Rig r;
+    r.bothPlay();
+    r.speaker.route.content = false;
+    for (unsigned i = 0; i < 100 && !r.speaker.route.offs; ++i) r.turn();
+    r.speaker.route.content = true;
+    r.turns(20);
+    CHECK(r.speaker.route.offs == 1 && r.speakerDevice.ready == 2 && r.displayDevice.ready == 1);
+}
+
+// The DSP hangs or dies with a question out: the amplifiers do not wait for its answer.
+static void testQuestionLeftBehind(bool dies) {
+    Rig r;
+    r.speaker.requestLocked(true);
+    r.turns(20);
+    dsp.silent = true;
+    const unsigned asked = dsp.questions;
+    while (dsp.questions == asked) r.turn();
+    dsp.hang();
+    if (dies) {
+        r.dspReady = false;
+        r.speaker.lost();
+        r.turn();
+    } else r.turns(51);
+    CHECK(r.speaker.route.offs == 1);
+    r.turns(500);
+    CHECK(!r.speaker.route.unanswered);   // that says nothing about a graph already given up
+}
+
 // The DSP restarted under both.
 static void testLost() {
     Rig r;
@@ -312,6 +401,11 @@ int main() {
     testPeriodError();
     testSilent();
     testCleanupSilent();
+    testHangs();
+    testAsk();
+    testNotContent();
+    testQuestionLeftBehind(false);
+    testQuestionLeftBehind(true);
     testLost();
     puts("PASS playback");
 }

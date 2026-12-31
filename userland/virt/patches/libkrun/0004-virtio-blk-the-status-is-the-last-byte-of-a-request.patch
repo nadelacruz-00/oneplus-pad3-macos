@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:50:00 +0700
+Subject: [PATCH] virtio/blk: the status is the last byte of a request
+
+A read that failed took nothing from the guest's buffer, so the status went
+to where the data begins, and the byte the guest looks at kept its value. For
+Linux that is most often 0: it took the failed read for a good one.
+
+The status now has a writer of its own. split_at() gave the first part the
+end of a descriptor that it cuts, not the beginning.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/devices/src/virtio/block/worker.rs     | 13 +++++++++++--
+ src/devices/src/virtio/descriptor_utils.rs | 10 +++++++++-
+ 2 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/devices/src/virtio/block/worker.rs b/src/devices/src/virtio/block/worker.rs
+index ad91fc9..0c9e96b 100644
+--- a/src/devices/src/virtio/block/worker.rs
++++ b/src/devices/src/virtio/block/worker.rs
+@@ -174,6 +174,15 @@ impl BlockWorker {
+                     continue;
+                 }
+             };
++            // The status is the last byte, also after a read that failed or was short.
++            let status_at = writer.available_bytes().saturating_sub(1);
++            let mut status_writer = match writer.split_at(status_at) {
++                Ok(w) => w,
++                Err(e) => {
++                    error!("invalid descriptor chain: {e:?}");
++                    continue;
++                }
++            };
+             let request_header: RequestHeader = match reader.read_obj() {
+                 Ok(h) => h,
+                 Err(e) => {
+@@ -191,7 +200,7 @@ impl BlockWorker {
+                     }
+                 };
+ 
+-            if let Err(e) = writer.write_obj(status) {
++            if let Err(e) = status_writer.write_obj(status) {
+                 error!("Failed to write virtio block status: {e:?}")
+             }
+ 
+@@ -219,7 +228,7 @@ impl BlockWorker {
+     ) -> result::Result<usize, RequestError> {
+         match request_header.request_type {
+             VIRTIO_BLK_T_IN => {
+-                let data_len = writer.available_bytes() - 1;
++                let data_len = writer.available_bytes();
+                 if !data_len.is_multiple_of(512) {
+                     Err(RequestError::InvalidDataLength)
+                 } else {
+diff --git a/src/devices/src/virtio/descriptor_utils.rs b/src/devices/src/virtio/descriptor_utils.rs
+index 1a40642..ba44f24 100644
+--- a/src/devices/src/virtio/descriptor_utils.rs
++++ b/src/devices/src/virtio/descriptor_utils.rs
+@@ -156,7 +156,7 @@ impl<'a> DescriptorChainConsumer<'a> {
+                 // its `size` value in the call to `position` above.
+                 let front = other.pop_front().expect("empty VecDeque after split");
+                 self.buffers
+-                    .push_back(front.offset(rem).map_err(Error::VolatileMemoryError)?);
++                    .push_back(front.subslice(0, rem).map_err(Error::VolatileMemoryError)?);
+                 other.push_front(front.offset(rem).map_err(Error::VolatileMemoryError)?);
+             }
+ 
+@@ -840,11 +840,19 @@ mod tests {
+             0,
+         )
+         .expect("create_descriptor_chain failed");
++        for i in 0..128u8 {
++            memory
++                .write_obj(i, GuestAddress(0x100 + u64::from(i)))
++                .unwrap();
++        }
+         let mut reader = Reader::new(&memory, chain).expect("failed to create Reader");
+ 
+         let other = reader.split_at(24).expect("failed to split Reader");
+         assert_eq!(reader.available_bytes(), 24);
+         assert_eq!(other.available_bytes(), 104);
++        let mut first = [0; 24];
++        reader.read_exact(&mut first).unwrap();
++        assert!(first.iter().copied().eq(0..24));
+     }
+ 
+     #[test]

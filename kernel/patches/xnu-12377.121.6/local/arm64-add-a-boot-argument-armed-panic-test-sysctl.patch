@@ -14,10 +14,10 @@ boot argument the write is refused.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index 274e5bc..1461eec 100644
+index 3242b05..877e347 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -15,6 +15,7 @@
+@@ -16,6 +16,7 @@
  #include <kern/zalloc.h>
  #include <libkern/libkern.h>
  #include <pexpert/device_tree.h>
@@ -25,9 +25,9 @@ index 274e5bc..1461eec 100644
  #include <kern/task.h>
  #include <vm/vm_protos.h>
  
-@@ -210,6 +211,36 @@ SYSCTL_PROC(_machdep, OID_AUTO, sm8750_last_reset,
-     0, 0, sysctl_erhai_last_reset, "A",
-     "piano: how the last macOS session ended (erhai-reset-cause-sdam)");
+@@ -199,6 +200,36 @@ SYSCTL_PROC(_machdep, OID_AUTO, sm8750_last_console,
+     0, 0, sysctl_erhai_last_console, "A",
+     "piano: the last console output of the previous session, '?' for bytes that are not text (root)");
  
 +/*
 + * piano: a deliberate panic, so what a panic leaves behind on the tablet (the reset-cause byte, the panic record, the
@@ -59,6 +59,6 @@ index 274e5bc..1461eec 100644
 +    0, 0, sysctl_erhai_panic_test, "I",
 +    "piano: 1 when erhai-panic-test=1 armed it; writing 1 then panics the kernel");
 +
- /* piano (k27 0069): a restart has begun (the boot guard no longer writes the restart reason); PE_halt_restart through PSCI */
+ /* a restart has begun (the boot guard no longer writes the restart reason); PE_halt_restart through PSCI */
  extern void sm8750_restart_begin(const char *who, int wait);
  extern int sm8750_restart_started(void);

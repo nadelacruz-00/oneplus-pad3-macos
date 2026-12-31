@@ -9,7 +9,7 @@ kc = collection['kc_build_module']()
 
 
 def image_uuid(bundle='test.driver', message=b'Enable', offset=0, version=b'1.0', target=0, code=0):
-    base = kc['NEW_BASE']
+    base = 0xffffffe007004000
     reserve = kc['NATIVE_HEADER_RESERVE']
     segments = {name: {'va': base + i * kc['PAGE'], 'data': b'', 'sections': []}
                 for i, name in enumerate(kc['kc_native'].SEGMENT_ORDER)}
@@ -20,7 +20,7 @@ def image_uuid(bundle='test.driver', message=b'Enable', offset=0, version=b'1.0'
     data = segments['__DATA']
     data['data'] = bytes(80) + version.ljust(64, b'\0') + bytes(64)
     sites = [(data['va'] + 180, segments['__TEXT_EXEC']['va'] + target, True, 0xe4fe, False, 0)]
-    return kc['native_uuid'](bundle, segments, sites)
+    return kc['native_uuid'](bundle, segments, sites, base)
 
 
 class NativeUUID(unittest.TestCase):

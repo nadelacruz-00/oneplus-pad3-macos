@@ -6,6 +6,7 @@
 #include <Sm8750UsbcPort.h>
 #include "DpHotplug.h"
 #include "DpSource.h"
+#include "DpTestSink.h"
 
 namespace sm8750dp {
 
@@ -13,18 +14,16 @@ struct DpDemand {
   Sm8750PortDisplay port{};
   bool client = false;     // one to show the display to
   bool on = true;          // the client's display does not sleep
-  Sm8750DpuTiming mode{};  // the one it chose
+  Sm8750DpuTiming mode{};  // one it asks for since the last pass
+  uint32_t asked = 0;      // and how many times it asked so far
 };
-
-// CVT reduced blanking, as the monitors that have these sizes send them.
-constexpr DpExternalTiming kTest1440p60{{2720, 2560, 32, 80, 48, true}, {1481, 1440, 5, 33, 3, false}, 241500000, 3928919};
-constexpr DpExternalTiming kTest2160p60{{4000, 3840, 32, 80, 48, true}, {2222, 2160, 5, 54, 3, false}, 533250000, 3931939};
 
 // Host supplies DpSource's Hw and
 //   hold()                                        the display subsystem's power; false: not yet, another pass comes for it
-//   scanout(Sm8750DpuOutputOp, timing or null)    the DPU's start, stop and release; false: it did not
+//   scanout(Sm8750DpuOutputOp, timing or null, compression)   the DPU's start, stop and release; false: it did not
 //   power(on)                                     the controller's
-//   plugged(display), unplugged()                 the client
+//   plugged(display), scans(on), unplugged()      the client
+//   served(asked, timing)                         a pass ended: what the client's display runs in, or will once awake; {}: it has none
 //   sound(Sm8750DpSound, display), soundAsked()   the client of its sound
 template <class Host>
 class DpOutput {
@@ -33,10 +32,10 @@ class DpOutput {
   DpOutput(const DpOutput &) = delete;
   DpOutput &operator=(const DpOutput &) = delete;
 
-  const DpExternalTiming *test = nullptr;   // streamed on an open link in place of what the port has
+  DpTestDisplay test = DpTestDisplay::None;   // DpTestSink.h's, which answers in place of the one on the port
 
   DpHotplugStatus status() const { return status_; }
-  DpLink link() const { return test ? kTestLink : hotplug_.link(); }
+  DpLink link() const { return hotplug_.link(); }
   const DpSource<Host> &source() const { return source_; }
   const Sm8750DpDisplay &display() const { return shown_; }
   Sm8750DpSound sound() const { return sound_; }
@@ -45,15 +44,24 @@ class DpOutput {
   void clientChanged() { announced_ = false; }
   void soundClientChanged() { sound_ = kSm8750DpSoundNone; }
 
+  // One pass. Whichever way it ends, whoever waits for the mode it took hears of it here.
   void reconcile(const DpDemand &demand)
   {
-    Sm8750PortDisplay port = demand.port;
-    if (test) port = {.lanes = kTestLink.lanes, .orientation = 0, .hpd = true, .awake = port.awake, .plugs = 0, .irqs = 0};
+    pass(demand);
+    host_.served(demand.asked, announced_ ? shown_.modes[shown_.current].timing : Sm8750DpuTiming{});
+  }
+
+  void pass(const DpDemand &demand)
+  {
+    const Sm8750PortDisplay &port = demand.port;
     bool on = demand.on;
     Sm8750DpuTiming mode = demand.mode;
     if (!port.hpd || port.plugs != plugs_ || port.orientation != orientation_ || port.lanes != lanes_) {
-      withdraw();
+      // The sink of the unplug notification may return the old scanout to its producer.
+      // Stop sound on the live clock and stop the stream before delivering it.
+      soundIs(kSm8750DpSoundNone);
       down();
+      withdraw();
       hotplug_.hpd(*this, false, false, 0);
       failed_ = false;
       on = true;
@@ -65,10 +73,10 @@ class DpOutput {
     const bool irq = port.irqs != irqs_;
     irqs_ = port.irqs;
     if (!port.hpd) return;
+    if (mode.width) hotplug_.choose(mode);
     if (!on || !demand.client || !port.awake) {
-      down();
       failed_ = false;
-      return;
+      return resting(mode);
     }
     if (!up_) {
       if (failed_ && !irq) return;
@@ -80,12 +88,7 @@ class DpOutput {
         return;
       }
     }
-    if (test) {
-      if (status_ != DpHotplugStatus::Active) status_ = testStream() ? DpHotplugStatus::Active : DpHotplugStatus::StreamFailed;
-    } else {
-      if (mode.width) hotplug_.choose(mode);
-      status_ = hotplug_.hpd(*this, true, irq, lanes_);
-    }
+    status_ = hotplug_.hpd(*this, true, irq, lanes_);
     if (status_ == DpHotplugStatus::Active) {
       announce();
       if (!shown_.audio) return;
@@ -93,14 +96,27 @@ class DpOutput {
       asked ? source_.audioOn() : source_.audioOff();
       return soundIs(asked ? kSm8750DpSoundOn : kSm8750DpSoundReady);
     }
+    if (!host_.wanted()) return resting(mode);   // cut short, which says nothing of the display: the next pass begins anew
     withdraw();
-    if (!host_.wanted()) down();   // cut short: the next pass begins anew
   }
 
   // What DpHotplug asks.
-  DpAuxStatus auxRead(uint32_t address, uint8_t *bytes, size_t size) { return source_.auxRead(address, bytes, size); }
-  DpAuxStatus auxWrite(uint32_t address, const uint8_t *bytes, size_t size) { return source_.auxWrite(address, bytes, size); }
-  DpAuxStatus readEdid(size_t offset, uint8_t *bytes, size_t size) { return source_.readEdid(offset, bytes, size); }
+  DpAuxStatus auxRead(uint32_t address, uint8_t *bytes, size_t size)
+  {
+    if (test == DpTestDisplay::None) return source_.auxRead(address, bytes, size);
+    for (size_t i = 0; i < size; ++i) bytes[i] = dpTestDpcd(address + uint32_t(i));
+    return DpAuxStatus::Ack;
+  }
+  DpAuxStatus auxWrite(uint32_t address, const uint8_t *bytes, size_t size)
+  {
+    return test != DpTestDisplay::None ? DpAuxStatus::Ack : source_.auxWrite(address, bytes, size);
+  }
+  DpAuxStatus readEdid(size_t offset, uint8_t *bytes, size_t size)
+  {
+    if (test == DpTestDisplay::None) return source_.readEdid(offset, bytes, size);
+    for (size_t i = 0; i < size; ++i) bytes[i] = dpTestEdid(test, offset + i);
+    return DpAuxStatus::Ack;
+  }
   bool setPhy(uint32_t rateKhz, unsigned lanes, bool enhanced, unsigned swing, unsigned preemphasis)
   {
     return source_.setPhy(rateKhz, lanes, enhanced, swing, preemphasis);
@@ -108,10 +124,13 @@ class DpOutput {
   void setPattern(DpTrainingPattern pattern) { source_.setPattern(pattern); }
   void delayUs(unsigned us) { source_.delayUs(us); }
   bool wanted() { return host_.wanted(); }
+  bool compress(const Sm8750DpuDscConfig &dsc) { return source_.compress(dsc); }
   bool startStream(DpLink link, const DpExternalTiming &timing)
   {
     const Sm8750DpuTiming scanned = dpuTiming(timing);
-    return black_ = scanning_ = source_.videoOn(link, timing) && host_.scanout(kSm8750DpuOutputStart, &scanned);
+    black_ = scanning_ = source_.videoOn(link, timing) && host_.scanout(kSm8750DpuOutputStart, &scanned, source_.dsc());
+    if (scanning_) host_.scans(true);
+    return scanning_;
   }
   // msm's order: the sound stopped while the link still takes it, the sink told, the DPU stopped at a frame's end, then the clocks it ran on.
   void teardown()
@@ -119,13 +138,15 @@ class DpOutput {
     if (sound_ > kSm8750DpSoundSilent) soundIs(kSm8750DpSoundSilent);
     source_.audioOff();
     source_.videoIdle();
-    if (scanning_) host_.scanout(kSm8750DpuOutputStop, nullptr);
+    if (scanning_) {
+      host_.scanout(kSm8750DpuOutputStop, nullptr);
+      host_.scans(false);
+    }
     scanning_ = false;
     source_.linkOff();
   }
 
  private:
-  static constexpr DpLink kTestLink{kDpHbr3Khz, 2};
   static constexpr unsigned kCapsTries = 15, kCapsRetryMs = 150;   // dp_display.c DP_SINK_CAPS_RETRIES, _DELAY_MS
   static constexpr uint32_t kSetPower = 0x600;
 
@@ -145,17 +166,16 @@ class DpOutput {
   {
     up_ = true;
     if (!host_.power(true) || !source_.open(lanes_, orientation_ == 1)) return false;
-    if (test) return true;
     // msm_dp_display_process_hpd_high; msm_dp_aux_link_power_up.
     uint8_t revision = 0, power = 0;
-    for (unsigned i = 0; source_.auxRead(0, &revision, 1) != DpAuxStatus::Ack || !revision; ++i) {
+    for (unsigned i = 0; auxRead(0, &revision, 1) != DpAuxStatus::Ack || !revision; ++i) {
       if (i == kCapsTries || !host_.wanted()) return false;
       host_.sleepMs(kCapsRetryMs);
     }
-    if (revision >= 0x11 && source_.auxRead(kSetPower, &power, 1) == DpAuxStatus::Ack) {
+    if (revision >= 0x11 && auxRead(kSetPower, &power, 1) == DpAuxStatus::Ack) {
       power = uint8_t((power & ~7u) | 1);
       for (unsigned i = 0; i < 3; ++i) {
-        const DpAuxStatus woke = source_.auxWrite(kSetPower, &power, 1);
+        const DpAuxStatus woke = auxWrite(kSetPower, &power, 1);
         host_.sleepMs(1);
         if (woke == DpAuxStatus::Ack) break;
       }
@@ -166,8 +186,7 @@ class DpOutput {
   void down()
   {
     if (!up_) return;
-    if (test) teardown();
-    else hotplug_.suspend(*this);
+    hotplug_.suspend(*this);
     status_ = DpHotplugStatus::Disconnected;
     source_.close();
     host_.power(false);
@@ -175,11 +194,15 @@ class DpOutput {
     up_ = false;
   }
 
-  bool testStream()
+  // Down with the display still there: the next pass that runs it takes MODE, which its client has from here on.
+  void resting(const Sm8750DpuTiming &mode)
   {
-    if (source_.setPhy(kTestLink.rateKhz, kTestLink.lanes, true, 0, 0) && startStream(kTestLink, *test)) return true;
-    teardown();
-    return false;
+    down();
+    for (uint32_t i = 0; announced_ && i < shown_.count; ++i) {
+      if (!(shown_.modes[i].timing == mode)) continue;
+      shown_.current = i;
+      host_.plugged(shown_);
+    }
   }
 
   void soundIs(Sm8750DpSound sound)
@@ -198,26 +221,28 @@ class DpOutput {
   void announce()
   {
     Sm8750DpDisplay d{};
-    auto add = [&d](const DpExternalTiming &t, uint32_t id) { d.modes[d.count++] = {dpuTiming(t), id, t.refresh16_16}; };
-    if (test) {
-      d = {.vendor = "TST", .name = "DisplayPort", .audio = true};
-      add(*test, DpExternalModes::kFirstTimingId);
-    } else {
-      const EdidInfo &e = hotplug_.edid();
-      const DpExternalModes &m = hotplug_.modes();
-      static_assert(sizeof d.vendor == sizeof e.manufacturer && sizeof d.name == sizeof e.name && DpExternalModes::kMaxModes == d.kModes);
-      for (size_t i = 0; i < sizeof d.vendor; ++i) d.vendor[i] = e.manufacturer[i];
-      for (size_t i = 0; i < sizeof d.name; ++i) d.name[i] = e.name[i];
-      d.product = e.productCode;
-      d.serial = e.serial;
-      d.week = e.week;
-      d.year = e.year;
-      d.audio = e.audio;
-      d.widthMm = e.widthMm;
-      d.heightMm = e.heightMm;
-      for (size_t i = 0; i < m.count; ++i) add(m.modes[i], m.timingId(i));
-      d.current = uint32_t(hotplug_.mode());
-    }
+    const EdidInfo &e = hotplug_.edid();
+    const DpExternalModes &m = hotplug_.modes();
+    static_assert(sizeof d.vendor == sizeof e.manufacturer && sizeof d.name == sizeof e.name && DpExternalModes::kMaxModes == d.kModes);
+    for (size_t i = 0; i < sizeof d.vendor; ++i) d.vendor[i] = e.manufacturer[i];
+    for (size_t i = 0; i < sizeof d.name; ++i) d.name[i] = e.name[i];
+    d.product = e.productCode;
+    d.serial = e.serial;
+    d.week = e.week;
+    d.year = e.year;
+    d.audio = e.audio;
+    d.widthMm = e.widthMm;
+    d.heightMm = e.heightMm;
+    // NativeGopDisplay takes the native size from the first entry. Keep the EDID-order IDs and actual scanout. macOS drops the modes of
+    // a display that refused one until it is plugged in again: without that mode this is another display, so it is.
+    auto publish = [&](size_t i) {
+      if (hotplug_.refused(dpuTiming(m.modes[i]))) return;
+      if (i == hotplug_.mode()) d.current = d.count;
+      d.modes[d.count++] = {dpuTiming(m.modes[i]), m.timingId(i), m.modes[i].refresh16_16};
+    };
+    publish(m.preferred);
+    for (size_t i = 0; i < m.count; ++i)
+      if (i != m.preferred) publish(i);
     shown_.current = d.current;
     const bool known = announced_ && d == shown_;
     if (known && !black_) return;

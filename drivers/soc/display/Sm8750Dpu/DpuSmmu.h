@@ -225,9 +225,8 @@ struct BankPlan {
   uint32_t cbar = 0, cba2r = 0, idr0 = 0, idr2 = 0;
   unsigned pasize = 0;        // TCR2 PASize (stage 1) / TCR PS (stage 2) encoding
 };
-// From the survey (level 2: the bank's registers read) and IDR0/IDR2: what the bank is and whether it can be ours. A bank with
-// translation on (the boot loader's tables) is taken only when the caller walked those tables and found the splash identity-mapped.
-inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool identityVerified)
+// From the survey and IDR0/IDR2: what the bank is and whether it can be ours.
+inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2)
 {
   BankPlan p;
   p.route = route(s);
@@ -237,9 +236,8 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
   for (unsigned i = 0; i < s.count && !e; ++i)
     if (smrCovers(s.found[i].smr, kStreamDpu)) e = &s.found[i];
   if (p.route != Route::bankOff && p.route != Route::bankOn) {
-    p.why = p.route == Route::bankUnread ? "the bank's registers were not read (sm8750-dpu-smmu=2 reads them)"
-            : p.route == Route::other  ? "the DPU's bank is neither stage 1 nor stage 2 alone"
-                                       : "no translating bank of the DPU's own to reprogram (its route would have to move: reset risk)";
+    p.why = p.route == Route::other ? "the DPU's bank is neither stage 1 nor stage 2 alone"
+                                    : "no translating bank of the DPU's own to reprogram (its route would have to move: reset risk)";
     if (p.route == Route::other && e && ((e->bank.cbar >> 16) & 3u) == 0) p.why = nullptr;   // stage 2 only: ours too
     if (p.why) return p;
   }
@@ -255,8 +253,8 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
     p.why = "the bank's registers were not read";
     return p;
   }
-  if (type == 0 && (e->bank.sctlr & kSctlrM)) {
-    p.why = "a stage 2 bank with translation on: not the boot loader's expected state";
+  if (e->bank.sctlr & kSctlrM) {
+    p.why = "translation is on: not the state the boot loader is expected to leave";
     return p;
   }
   if (!(p.cba2r & 1u)) {
@@ -275,10 +273,6 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
   p.pasize = oas > 5 ? 5 : oas;
   if ((dramEnd() - 1) >> kPaBits[p.pasize]) {
     p.why = "the output size does not cover XNU's RAM";
-    return p;
-  }
-  if ((e->bank.sctlr & kSctlrM) && !identityVerified) {
-    p.why = "translation is on with the boot loader's tables: walk them first (sm8750-dpu-smmu=3) and find the splash identity-mapped";
     return p;
   }
   p.ok = true;
@@ -334,13 +328,12 @@ void clearFault(Io &io, uint32_t cb)
   if (fsr & kFsrFaults) io.wr(cb + kFsr, fsr & kFsrFaults);
 }
 
-// Back as found: translation off first (the identity table and the boot loader's agree on the splash), the registers, the fault
-// cleared, the TLB, then the found SCTLR (its M as found). True when the readback says so.
+// Back as found: translation off first, then the registers, the fault cleared, the TLB. True when the readback says so.
 template <class Io>
 bool restoreBank(const BankPlan &p, const BankRegs &found, Io &io)
 {
   const uint32_t cb = p.cb;
-  io.wr(cb + kSctlr, found.sctlr & ~kSctlrM);
+  io.wr(cb + kSctlr, found.sctlr);
   clearFault(io, cb);
   io.wr(cb + kTtbr0Lo, found.ttbr0lo);
   io.wr(cb + kTtbr0Hi, found.ttbr0hi);
@@ -350,14 +343,12 @@ bool restoreBank(const BankPlan &p, const BankRegs &found, Io &io)
   }
   io.wr(cb + kTcr, found.tcr);
   const bool synced = tlbSync(io, cb);
-  if (found.sctlr & kSctlrM) io.wr(cb + kSctlr, found.sctlr);
-  return synced && io.rd(cb + kTtbr0Lo) == found.ttbr0lo && io.rd(cb + kTcr) == found.tcr &&
-         (io.rd(cb + kSctlr) & kSctlrM) == (found.sctlr & kSctlrM);
+  return synced && io.rd(cb + kTtbr0Lo) == found.ttbr0lo && io.rd(cb + kTcr) == found.tcr && !(io.rd(cb + kSctlr) & kSctlrM);
 }
 
-// In place: (translation off if the boot loader's was on), our TTBR0/TCR/TCR2/MAIR, readback, fault cleared, TLB synced, then
-// SCTLR.M; the display's own fetches (the splash through the identity blocks) watched for watchUs in 500 us steps. Any failure puts
-// the bank back as found. The stream's group, S2CR, CBAR and CBA2R are not written.
+// In place: our TTBR0/TCR/TCR2/MAIR, readback, fault cleared, TLB synced, then SCTLR.M; the display's own fetches (the splash through
+// the identity blocks) watched for watchUs in 500 us steps. Any failure puts the bank back as found. The stream's group, S2CR, CBAR
+// and CBA2R are not written.
 template <class Io>
 EnableResult enableBank(const BankPlan &p, const BankRegs &found, uint64_t tablePa, uint32_t watchUs, Io &io)
 {
@@ -369,10 +360,6 @@ EnableResult enableBank(const BankPlan &p, const BankRegs &found, uint64_t table
     r.restored = restoreBank(p, found, io);
     return r;
   };
-  if (found.sctlr & kSctlrM) {
-    io.wr(cb + kSctlr, found.sctlr & ~kSctlrM);
-    if (!tlbSync(io, cb)) return fail("TLB sync timeout (translation off)");
-  }
   io.wr(cb + kTtbr0Lo, want.ttbr0lo);
   io.wr(cb + kTtbr0Hi, want.ttbr0hi);
   if (p.stage == Stage::s1) {

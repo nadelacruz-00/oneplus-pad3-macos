@@ -43,24 +43,18 @@ static void guard(void)
     SgGuard g;
     SgConfig c;
     sg_defaults(&c);
-    c.settle_ms = 5000;
     sg_init(&g, &c);
     SgDsp d = healthy();
-    // nothing before the DSP and its charger domain are up, and not before they settled
+    // nothing before the DSP and its charger domain are up
     d.dsp_up = 0;
     CHECK(sg_observe(&g, &d, 1000) == SG_WAIT && !sg_may_request(&g, 1000));
     d = healthy();
     d.charger_state = 0;
     CHECK(sg_observe(&g, &d, 2000) == SG_WAIT);
-    d = healthy();
-    CHECK(sg_observe(&g, &d, 3000) == SG_WAIT && !sg_may_request(&g, 3000));
-    d.charger_state = 0;   // the charger domain went down: the settling starts over
-    CHECK(sg_observe(&g, &d, 10000) == SG_WAIT);
+    CHECK(!sg_may_request(&g, 2000));
     d.charger_state = SG_CHARGER_UP;
-    CHECK(sg_observe(&g, &d, 11000) == SG_WAIT);
-    CHECK(sg_observe(&g, &d, 11000 + c.settle_ms - 1) == SG_WAIT);
-    CHECK(sg_observe(&g, &d, 11000 + c.settle_ms) == SG_RUN);
-    uint64_t t = 11000 + c.settle_ms;
+    uint64_t t = 11000;
+    CHECK(sg_observe(&g, &d, t) == SG_RUN);
     // the bucket: 8 at once, then 4 per second
     for (unsigned i = 0; i < c.bucket; ++i) CHECK(sg_may_request(&g, t));
     CHECK(!sg_may_request(&g, t));
@@ -78,16 +72,15 @@ static void guard(void)
     // the backoff saturates at 64 s
     sg_init(&g, &c);
     sg_observe(&g, &d, 0);
-    sg_observe(&g, &d, c.settle_ms);
-    t = c.settle_ms;
+    t = 0;
     for (unsigned i = 0; i < 40; ++i) {t += 180000; sg_result(&g, 0, t);}
     CHECK(g.state == SG_BACKOFF && g.backoff_ms == c.backoff_max_ms);
-    // the fatal bit, a crash reason, the charger domain or the link down: wait for them; a new generation of either: settle again
+    // the fatal bit, a crash reason, the charger domain or the link down: wait for them; a new generation of either starts over
     for (int k = 0; k < 6; ++k) {
         sg_init(&g, &c);
         d = healthy();
-        sg_observe(&g, &d, 0);
-        CHECK(sg_observe(&g, &d, c.settle_ms) == SG_RUN);
+        CHECK(sg_observe(&g, &d, 0) == SG_RUN);
+        CHECK(sg_may_request(&g, 0));
         static const char reason[] = "err_qdi.c:1215:EF:qsh_process:0x4:UTIMER_CLIENT_4:0x1000002f:sns_watchdog.c:84";
         if (k == 0) d.fatal = 1;
         if (k == 1) d.crash = reason;
@@ -96,31 +89,25 @@ static void guard(void)
         if (k == 4) d.link_generation++;
         if (k == 5) d.dsp_up = 0;
         static const int want[] = {SG_REASON_FATAL, SG_REASON_CRASH, SG_REASON_NONE, SG_REASON_CHARGER, SG_REASON_NONE, SG_REASON_LINK};
-        CHECK(sg_observe(&g, &d, c.settle_ms + 5) == SG_WAIT && g.reason == want[k]);
+        CHECK(sg_observe(&g, &d, 5) == (want[k] == SG_REASON_NONE ? SG_RUN : SG_WAIT) && g.reason == want[k]);
+        CHECK(g.requests == (want[k] == SG_REASON_NONE ? 0u : 1u));
         CHECK(sg_serve_files(&g) == (want[k] == SG_REASON_NONE));
         d.fatal = 0;
         d.crash = NULL;
         d.charger_state = SG_CHARGER_UP;
         d.dsp_up = 1;
-        CHECK(sg_observe(&g, &d, 2 * c.settle_ms + 5) == SG_RUN);
+        CHECK(sg_observe(&g, &d, 10) == SG_RUN);
     }
-    // a DSP that is already dead is never touched, not even before the settling
+    // a DSP that is already dead is never touched
     sg_init(&g, &c);
     d = healthy();
     d.fatal = 1;
     CHECK(sg_observe(&g, &d, 0) == SG_WAIT && g.reason == SG_REASON_FATAL);
-    // the charger may restart before we start (Sm8750Power's own business): we only begin from its newest generation
-    sg_init(&g, &c);
-    d = healthy();
-    sg_observe(&g, &d, 0);
-    d.charger_ups = 2;   // a new generation: the settling starts over
-    CHECK(sg_observe(&g, &d, c.settle_ms) == SG_WAIT && sg_observe(&g, &d, 2 * c.settle_ms - 1) == SG_WAIT);
-    CHECK(sg_observe(&g, &d, 2 * c.settle_ms) == SG_RUN && g.charger_ups0 == 2);
     CHECK(sg_crash_is_sensors("err_qdi.c:EF:qsh_process:0x4") && sg_crash_is_sensors("sns_watchdog.c:84:thread idx 1"));
     CHECK(!sg_crash_is_sensors("charger_pd: battmngr") && !sg_crash_is_sensors(NULL));
     for (int s = 0; s <= SG_BACKOFF; ++s) CHECK(strcmp(sg_state_name(s), "?"));
     for (int r = 0; r <= SG_REASON_LINK; ++r) CHECK(strcmp(sg_reason_name(r), "?"));
-    printf("PASS guard: waiting, settling, tokens, backoff, what makes it wait\n");
+    printf("PASS guard: waiting, tokens, backoff, what makes it wait\n");
 }
 
 // ---------------------------------------------------------------- policy
@@ -426,7 +413,7 @@ static void fastrpc(void)
     memset(arena, 0, SSR_ARENA_BYTES);
     uint8_t *shadow = malloc(SSR_SHADOW_BYTES);
     CHECK(shadow);
-    const SsrConfig cfg = {arena, ARENA_PA, SSR_ARENA_BYTES, bounce, 5, PS_CONTEXT_BANK, 0, 0, 0, 0, shadow};
+    const SsrConfig cfg = {arena, ARENA_PA, SSR_ARENA_BYTES, bounce, 5, PS_CONTEXT_BANK, 0, 0, shadow};
     clock_ms = 1;
     ssr_core_init(&core, &ops, &cfg);
     ssr_core_channel(&core, 1);

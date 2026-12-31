@@ -5,9 +5,9 @@
 
 ## 支持哪些机型
 
-一加平板 2 Pro（OPD2413）的 12 GB 和 16 GB 内存版本，256 GB 和 512 GB 存储都可以装；8 GB 内存的版本不支持。刷了海外版 OxygenOS 的 OPD2413（项目号 24976）也能装。安装器从平板读出容量和内存，不用另外选择。要求的完整清单见[准备](INSTALL.md#准备)。
+支持三个型号：一加平板 2 Pro（OPD2413）、OPPO Pad 4 Pro（OPD2409）和 OnePlus Pad 3（OPD2415），8 GB、12 GB 和 16 GB 内存、256 GB 和 512 GB 存储都可以装。刷了海外版 OxygenOS 的 OPD2413（项目号 24976）也能装。要求的完整清单见[准备](INSTALL.md#准备)。
 
-OPPO Pad 4 Pro（OPD2409）和 OnePlus Pad 3（OPD2415）是社区适配的型号，维护者没有实机验证。它们和一加平板 2 Pro 是同一块主板，平板上的安装器自动认出型号；电脑路线构建时分别加 `--model opd2409`、`--model opd2415`。
+三个型号是同一块主板，用同一个 `installer.img`，安装器从平板读出型号、容量和内存，不用另外选择。电脑路线构建时，OPD2409 加 `--model opd2409`，OPD2415 加 `--model opd2415`。装好以后，“关于本机”里的机型名在三个型号上都是 OnePlus Pad 2 Pro。
 
 安装器怎么认型号：项目号跟着刷入的 Android 版本走（刷了海外版 OxygenOS 的 OPD2413 也报 24976），不能用来区分型号；原厂分区表里 `super` 分区的结束位置各型号不同，在系统里更新不会改它，安装器按它认型号，再核对项目号是不是这个型号的。平板上安装时，欢迎屏的“型号”一行就是认出的型号。电脑路线的安装包按型号构建，型号不符时安装器拒绝并提示该加的 `--model`。
 
@@ -19,7 +19,7 @@ OPPO Pad 4 Pro（OPD2409）和 OnePlus Pad 3（OPD2415）是社区适配的型�
 | OPPO Pad 4 Pro（OPD2409） | 24924、24926、24976 | 3643623 |
 | OnePlus Pad 3（OPD2415） | 24976、24926 | 3228633 |
 
-例外是从电脑刷过另一型号整包的平板：有一台 OPD2415 刷过国行 OPD2413 的系统，再刷回 OxygenOS，分区表仍是 OPD2413 的（#572）。安装器会把它认成 OPD2413。分区按实际的分区表处理，不会写错位置；差别是 Wi‑Fi 会用 OPD2413 的射频板级文件，信号可能受影响。
+例外是从电脑刷过另一型号整包的平板：有一台 OPD2415 刷过国行 OPD2413 的系统，再刷回 OxygenOS，分区表仍是 OPD2413 的（#572）。安装器会把它认成 OPD2413。分区按实际的分区表处理，不会写错位置；差别是 Wi‑Fi 会用 OPD2413 的射频板级文件，信号可能受影响。在一台 OPD2415 的原厂 Android 上实测过一次（5 GHz，信号较弱处，两份文件各 10 次），没有测到稳定的差别，但还不能下结论：用 OPD2413 的文件时下行低 4.3%，约 95% 的置信区间是 −16.8% 到 +7.8%。
 
 安装器只认这几种机型和它们的原厂分区表，别的设备都会被拒绝。别的 SM8750 设备也不能直接装：代码把芯片通用的部分和每块板子的部分分开了，移植到别的设备要写这块板子的参数和驱动，见[架构](ARCHITECTURE.md)和[参与贡献](../CONTRIBUTING.md)。
 
@@ -48,10 +48,12 @@ Release 的预构建包不含 Apple 文件，也没有和 Apple 内核扩展链�
 
 ## 平板连不上 GitHub 或下载很慢怎么办
 
-平板安装器自己联网下载：从 GitHub Releases 下载本版的预构建包和 `installer.img`（约 120 MiB），从 Apple 的服务器下载系统文件（约 13 GiB）。本项目不提供镜像，网络能否访问这些地址需要自己解决：
+平板安装器自己联网下载：从 GitHub Releases 下载本版的预构建包和 `installer.img`（约 110 MiB），从 Apple 的服务器下载系统文件（约 13 GiB）。本项目不提供镜像，网络能否访问这些地址需要自己解决：
 
 - 换一个能访问 GitHub 的网络，例如在路由器上配置了代理的网络，或开着代理的电脑、手机共享出来的热点；
 - 或者在电脑、手机上运行代理软件并允许局域网连接，在安装器 Wi‑Fi 屏的“HTTP 代理（可选）”里填它的地址和端口（例如 `192.168.1.10:7890`），这次的所有下载都经过它。只支持 HTTP 代理，多数代理软件的 HTTP 端口或混合端口都可以。
+
+检查更新失败时，提示下面有“更换网络或代理”：回到 Wi‑Fi 屏，连上后自动重新检查。下载开始以后也可以换：点进度屏上的“更换网络或代理”，回到 Wi‑Fi 屏。
 
 网络没有提供 DNS 时，Wi‑Fi 屏会直接提示。按 IP 地址填写的 HTTP 代理由代理解析域名，这时平板不需要 DNS。
 
@@ -61,15 +63,29 @@ Release 的预构建包不含 Apple 文件，也没有和 Apple 内核扩展链�
 
 系统在线更新不能用：系统是安装时按固定的 macOS 版本组装的。本项目换 macOS 版本时，新版本安装环境里的“更新”会连 macOS 一起换并保留数据，见[换 macOS 版本](INSTALL.md#换-macos-版本)。所以系统也不再用红点和通知提示有新的 macOS；XProtect 等安全数据照常在后台更新。
 
-应用可以从开发者的网站下载 arm64 版本安装，包括只有 ad-hoc 签名的应用。x86 应用不能运行。
+应用可以从开发者的网站下载 arm64 版本安装，包括只有 ad-hoc 签名的应用。x86 应用不能运行。App Store 里“为 iPhone 设计”和“为 iPad 设计”的应用能下载但打不开：它们带有 Apple 的加密，解开它的密钥只在 Apple 芯片里。
+
+## App 加不进“辅助功能”权限怎么办
+
+这是 macOS 27.3 的新规则，Mac 上也一样：没有 Apple 辅助技术资格的 app 请求这项权限时，系统不再弹窗，也不把它放进“辅助功能”列表。到“系统设置 → 隐私与安全性 → 系统与App保护覆盖”，点“+”，在“最近请求”里选这个 app 或者用“选取App…”找到它，再选“覆盖系统保护”。这样的 app 能看到和控制所有内容，只给信得过的。
 
 ## 能用时间机器备份吗
 
-时间机器是系统自带的功能，本项目没有改动它，也没有停用它要用的服务，但没有做过完整的备份和恢复测试。先用不重要的数据备份、恢复一次，再决定要不要依赖它。
+时间机器是系统自带的功能，本项目没有改动它，也没有停用它要用的服务。依赖它之前，先用不重要的数据备份、恢复一次。
 
 - **备份到哪里**：局域网里的 SMB 共享（Mac 或 NAS），或者接在 USB-C 口的硬盘。
 - **能恢复什么**：和 Apple 芯片的 Mac 一样，时间机器不恢复系统本身。系统用本项目的安装器重装，账户、应用和文件再用“迁移助理”从备份里取回。
 - **什么时候需要**：在平板上选“更新”会保留 macOS 的用户数据；“重装 macOS”和“全新安装”会清空，之前先备份。
+
+## “迁移助理”传完后每次开机都要求重启怎么办
+
+从另一台 Mac 迁移时，数据传完先放在暂存区，重启之后才由系统搬到位。停在“重新启动”那一页时，先等几分钟，让它搬完，再按 Command-Q 退出这一页进入桌面。下一次开机还出现，在“终端”里运行下面这条命令，把输出附在 Issue 里：
+
+```sh
+grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
+```
+
+有 `Shove failed` 的，说明数据没有搬成功。
 
 ## 默认账户和密码是什么
 
@@ -79,7 +95,7 @@ Release 的预构建包不含 Apple 文件，也没有和 Apple 内核扩展链�
 
 ## 装坏了怎么救
 
-安装器出错就停下，写盘之前已经把分区表和启动分区备份到 ESP 上。原厂引导程序不会被改动，平板总能进 fastboot，总能再运行一次 `fastboot boot installer.img`，中断的安装从停下的地方接着做。按平板现在的状态，在[恢复](INSTALL.md#恢复)里找对应的一节；出错屏怎么看见[出错时](INSTALL.md#出错时)。自己解决不了时，带上出错屏的原因和 `EFI/erhai-installer/install.log` 提 Issue，见[怎么取日志](#怎么取日志)。
+安装器出错就停下，写盘之前已经把分区表和启动分区备份到 ESP 上。本项目不改动原厂引导程序：按[进入 fastboot](INSTALL.md#进入-fastboot)核对后，可以再运行一次 `fastboot boot installer.img`，中断的安装从停下的地方接着做。按平板现在的状态，在[恢复](INSTALL.md#恢复)里找对应的一节；出错屏怎么看见[出错时](INSTALL.md#出错时)。自己解决不了时，带上出错屏的原因和 `EFI/erhai-installer/install.log` 提 Issue，见[怎么取日志](#怎么取日志)。
 
 ## 开机停在 fastboot，或者没有启动菜单、直接进了 Android
 
@@ -97,6 +113,13 @@ fastboot reboot
 
 第一种情况恢复后又能启动 7 次。布局里有 Android 的，从启动菜单进一次 Android 的桌面，它会写上“启动成功”的标记，之后不再计数；没有 Android 的，用 0.15.0 或更新的版本[更新](INSTALL.md#升级)一次，它会写上这个标记，数据保留。
 
+## 安装器说 Android 在 B 槽，或者系统更新没有完成
+
+- **`Android is in slot B`**：Android 现在在 B 槽，A 槽的启动分区是旧版本，装完后 Android 会黑屏。没有写入任何内容。请先启动 Android，用本地安装装一次同版本的完整包，让系统换到 A 槽，再来安装。
+- **`Android has not finished a system update`**：Android 的系统更新还没完成，一部分还在 `userdata` 里，擦掉以后 Android 起不来。没有写入任何内容。请先启动 Android，等更新完成，再来安装。
+
+两条只针对含 Android 的全新安装。macOS 布局、更新和“重装 macOS”不受影响；自制系统的 vbmeta 没有描述系统分区或者关了校验时，不作这个判断。“恢复 Android”不受第一条限制，见[恢复 Android](INSTALL.md#恢复-android)。
+
 ## 哪些不能用，有哪些限制
 
 不能用：
@@ -104,16 +127,17 @@ fastboot reboot
 - 依赖 Apple 安全芯片的 iCloud 高级数据保护（基础 iCloud 服务可用，见[上文](#能用-app-store-和-icloud-吗)）；
 - 系统在线更新；
 - FileVault 磁盘加密；
-- x86 应用。
+- x86 应用；
+- 第三方内核扩展，例如 Tuxera NTFS、部分虚拟网卡和安全软件：它们要在 Mac 的恢复模式里降低安全级别才能装，这台平板的启动方式没有这一步。请改用不装内核扩展的方案；
+- 用 Apple 虚拟化接口（Hypervisor、Virtualization）的应用，例如 MuMu 等安卓模拟器和 Parallels Desktop；
+- App Store 里为 iPhone 和 iPad 设计的应用，原因见[上文](#能用-app-store-和-icloud-吗)。
 
 已知限制：
 
-- 睡眠时系统不在后台更新数据（Mac 上的“电能小憩”）：平板只在你按电源键、打开键盘盖、插上充电器，或到了应用、`pmset` 预约的时间时醒来。
-- 外接显示器最高 4K 60 Hz，没有 4K 120 Hz；平板只有一个 USB-C 口，要同时接显示器、外设和充电，需要带供电的扩展坞。
+- 睡眠时系统不在后台更新数据（Mac 上的“电能小憩”）：平板只在你按电源键、打开键盘盖、按键盘盖上的键、插上充电器，或到了应用、`pmset` 预约的时间时醒来。
+- 外接显示器同时只能接一台；平板只有一个 USB-C 口，要同时接显示器、外设和充电，需要带供电的扩展坞。
 - 用平板上的“屏幕共享”连接别的 Mac 时请选“标准”：“高性能”用 4:4:4 的视频，这块芯片只能解码 4:2:0，画面是黑的。
-- 要求低延迟码率控制的应用创建 H.264 编码器会失败，它们的屏幕共享因此没有画面：macOS 只对 Apple 自己的编码器开放这项功能。
-- 8 GB 内存的版本不支持。
-- 没有 Ubuntu 的多系统布局，装好后不能改启动菜单的默认系统和倒计时，见[启动菜单](INSTALL.md#启动菜单)。
+- 没有 Ubuntu 时，可以从「安装与更新」修改默认系统，但不能改倒计时，见[启动菜单](INSTALL.md#启动菜单)。
 - 应用不能创建每次使用都要确认密码或生物识别的 `SecureEnclave` 密钥，创建时会报错；不带这类条件的可以创建，由软件保护，见[安全说明](../SECURITY.md)。
 
 ## 登录了 Apple 账户，隔空投送和“接力”能用吗
@@ -126,7 +150,7 @@ fastboot reboot
 sudo defaults write /Library/Preferences/com.apple.Sharing PINPairingAirDrop -bool true
 ```
 
-“接力”、通用剪贴板和 iMessage 仍然不能用：它们只认账户设备列表里的设备，本机的设置改变不了。
+“接力”、通用剪贴板和 iMessage 仍然不能用：它们只认账户设备列表里的设备，本机的设置改变不了。登录账户后打开“家庭”，只有背景，看不到家庭和配件：它同样要把平板登记进这份列表。
 
 ## 能用 GPU 跑 PyTorch 和大模型吗
 
@@ -147,8 +171,9 @@ sudo defaults write /Library/Preferences/com.apple.Sharing PINPairingAirDrop -bo
 | 账户的 SecureToken | 纯软件实现 | 默认账户与在“用户与群组”里新建的账户均使用纯软件的 SecureToken（无安全芯片保护，见 [SECURITY](../SECURITY.md)），以便“查找我的 Mac”等 LocalAuthentication 策略校验本机密码 |
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
 | 隔空投送的配对码 | 关闭 | 用配对码时，同一个 Apple 账户的设备互相看不到，见[上文](#登录了-apple-账户隔空投送和接力能用吗) |
+| Apple Music 的 HLS 串流（`noHLS`） | 关闭 | “音乐”默认用的 HLS 串流需要 Apple 的安全芯片，在平板上播放不了；关闭后，歌曲改用 Apple 的 256 kbps AAC 文件，仍由系统校验订阅。只通过 HLS 提供的无损和杜比全景声不能用 |
 | 蓝牙 GATT MTU | 512（原生 527） | 官方键盘取下后走蓝牙时，它的 HID 报告描述符有 567 字节，超过 ATT 属性 512 字节的上限；MTU 为 517 时系统只读到前 516 字节，键盘和触控板都用不了。每次开机检查一遍 |
-| 后台服务：watchdogd、mobileactivationd、prngseedd、xprotectd、endpointsecurityd，下载 Apple 智能模型的 modelcatalogd 和 ModelCatalogAgent，以及提示 macOS 更新的 SoftwareUpdateNotificationManager | 关闭 | 前五个在这台平板上跑起来有害：反复重启、让调用它们的程序一直等待，或者退出时让内核出错。macOS 把所有不是虚拟机的 Mac 都算作支持 Apple 智能，会给这里没有的神经网络引擎下载几 GB 的模型，所以不下载模型，Apple 智能的功能显示为模型不可用；Spotlight 和 Siri 照常可用。macOS 的更新在这里装不了，所以不提示。触控 ID、NFC、蜂窝等服务照常运行，自己发现没有硬件，和没有这些硬件的 Mac 一样。清单和每项的原因见 `image/disabled-jobs`。升级时也会在开机时关闭；新版本不再关闭的服务，升级后开机时重新打开 |
+| 后台服务：watchdogd、mobileactivationd、prngseedd，下载 Apple 智能模型的 modelcatalogd 和 ModelCatalogAgent，以及提示 macOS 更新的 SoftwareUpdateNotificationManager | 关闭 | 前三个在这台平板上跑起来有害：反复重启、让调用它们的程序一直等待，或者退出时让内核出错。macOS 把所有不是虚拟机的 Mac 都算作支持 Apple 智能，会给这里没有的神经网络引擎下载几 GB 的模型，所以不下载模型，Apple 智能的功能显示为模型不可用；Spotlight 和 Siri 照常可用。macOS 的更新在这里装不了，所以不提示。触控 ID、NFC、蜂窝等服务照常运行，自己发现没有硬件，和没有这些硬件的 Mac 一样。清单和每项的原因见 `image/disabled-jobs`。升级时也会在开机时关闭；新版本不再关闭的服务，升级后开机时重新打开 |
 
 新账户的默认壁纸是系统自带的静态壁纸 Mac Blue：动态壁纸常驻约 164 MB 内存，其中约 100 MB 是显存。动态壁纸都还在，可以在系统设置里换回。屏幕保护程序、唤醒时要不要密码和 Spotlight 都和原生一样。安全方面的不同见[安全说明](../SECURITY.md)。
 
@@ -188,6 +213,14 @@ hidutil property --matching "${cover:?}" --set '{"UserKeyMapping":[]}'
 
 没有看到提示，或者点了“取消”，把键盘盖取下再吸附一次。不想再用，在“系统设置 › 蓝牙”里忽略这个设备。
 
+## 没有键盘怎么打字、怎么截图
+
+手指点进文本框，屏幕键盘就升起；应用自己把光标放进文本框，或打字时取下键盘，它都不出来，点一下那个文本框就好；在 Chrome 一类应用里要点光标所在的那一行。锁屏和登录页上它一直在屏幕顶部，接着或连着键盘时先收起，手指点一下屏幕就升起。用鼠标点文本框不会升起，菜单栏的键盘图标随时可以打开或收起它。横屏时长按右下角的收起键，键盘分成左右两半，再长按一次合回整条。
+
+同时短按电源键和旁边的音量键，截取全屏，等于按 ⇧⌘3。
+
+锁屏和登录页上的键盘如果没有出现或按不动，同时短按这两个键，换成系统自带的辅助功能键盘，再按一次换回来。
+
 ## 手写笔写不出来怎么办
 
 手写笔要先经蓝牙收到平板的指令，才向屏幕发信号。登录后运行的应用 ErhaiPen 负责这一步：
@@ -218,8 +251,8 @@ hidutil property --matching "${cover:?}" --set '{"UserKeyMapping":[]}'
 - **系统日志**：问题出现后尽快运行 `log show --last 10m --style compact > ~/Desktop/system-log.txt`，附上这个文件。
 - **应用崩溃**：崩溃报告在 `/Library/Logs/DiagnosticReports` 和 `~/Library/Logs/DiagnosticReports`。
 - **内核日志**：`sudo dmesg > ~/Desktop/kernel-log.txt`。
-- **平板自己重启了**：重启后尽快运行 `sudo sysctl -n machdep.sm8750_last_reset machdep.sm8750_last_panic > ~/Desktop/last-reset.txt` 和 `sudo sysctl -n machdep.sm8750_last_console > ~/Desktop/last-console.txt`，附上这两个文件：前者写明上一次是怎么结束的（正常重启、内核 panic、看门狗或启动守卫的复位），后者是重启前的内核日志。
-- **充电慢或充不进**：拔下充电器后、重启之前，运行 `ioreg -r -c ErhaiPower -d 1 | grep LastCharge > ~/Desktop/last-charge.txt`，附上这个文件，写明充电器的型号。它记着最近一次充电走的通路、最高功率、时长和充电器报告的档位。
+- **平板自己重启或关机了**：再开机后尽快运行 `sudo sysctl -n machdep.sm8750_last_reset machdep.sm8750_last_panic > ~/Desktop/last-reset.txt` 和 `sudo sysctl -n machdep.sm8750_last_console > ~/Desktop/last-console.txt`，附上这两个文件：前者写明上一次是怎么结束的（正常重启、内核 panic、启动守卫的复位），以及电源芯片记下的最近三次复位（软件或看门狗、供电电压下降、过流、过温、电源故障、长按按键）、关机后由什么开机（电源键、充电器、定时），以及这份记录是否从头开始（可能是电池断开或耗尽过），后者是重启前的内核日志。
+- **充电慢或充不进**：拔下充电器后、重启之前，运行 `ioreg -r -c ErhaiPower -d 1 | grep LastCharge > ~/Desktop/last-charge.txt`，附上这个文件，写明充电器的型号。它记着最近一次充电走的通路、最高功率、时长和充电器报告的档位。接着扩展坞充电中途停下时，再附上 `sudo dmesg | grep "ErhaiPower: port" > ~/Desktop/port.txt`：供电方向每次改变时，它记下改变之前发生了什么。
 - **桌面突然退回登录界面**：这是窗口服务器退出，不是重启。0.14.1 及更早版本的图形驱动会引起它，先更新到 0.15.0 或更新的版本。更新后仍然出现的，附上 `/Library/Logs/DiagnosticReports` 里时间对得上的 `WindowServer` 报告和这时段的系统日志。
 - **安装或升级出错**：附上出错屏的“停在”和原因，以及 ESP 上的 `EFI/erhai-installer/install.log`（取法见[提 Issue](INSTALL.md#提-issue)）；电脑路线附上 `tools/install` 在终端里的完整输出。不要附上备份文件。
 

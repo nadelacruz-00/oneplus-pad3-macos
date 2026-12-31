@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Sm8750Wifi80211Uc: the IOUserClient side of the apple80211 front end (docs/drivers/wifi-menu.md section 7, milestone M1b),
-// included by Sm8750Wifi80211.h. Off unless asked for (`sm8750-wifi-apple80211-uc=N`, `sysctl machdep.sm8750_wifi_a80211_uc`), so
-// wm2's behaviour stays the default.
+// included by Sm8750Wifi80211.h.
 //
 // Why: on wm1/wm2 every apple80211 ioctl was answered and airportd's legacy half drove the interface (discovery, power, scans),
 // but its corewifi/WiFiManager half never built its per-interface object (`wdutil`: Interface Name (null); CoreWLAN's scan empty),
@@ -44,18 +43,6 @@ enum : uint32_t {
   kUcSelDkSupport = 7,    // one byte out: DriverKit support
   kUcSelMapBuffer = 8,
   kUcSelMax = 16,
-};
-
-// The user-client switches (`sm8750-wifi-apple80211-uc`, `machdep.sm8750_wifi_a80211_uc`), each tried on its own boot or turned on
-// at run time; 0 is wm2's behaviour (no client offered at all).
-enum : uint32_t {
-  kUcOffer = 0x1,         // newUserClient answers: a client is made (and every open is logged, even without this)
-  kUcControllerName = 0x2,   // the controller also carries IOInterfaceName / IO80211InterfaceRole, so user space's lookup by
-                             // IOInterfaceName (any class) can find the controller and open it
-  kUcEventPayloads = 0x4,    // the events carry 27.3-shaped payloads instead of none (wm2-diag Rank 3)
-  kUcOverride = 0x8,         // IOClassNameOverride = "IO80211Controller" on the controller (ADOPTION.md P0, wm3's stage 1)
-  kUcUsePipe = 0x10,         // selector 5 answers 1 (the event pipe) instead of 0
-  kUcOverrideIf = 0x20,      // the same override on the interface object too
 };
 
 }  // namespace a80211
@@ -125,7 +112,7 @@ bool Sm8750Wifi80211Uc::start(IOService *provider)
 
 IOReturn Sm8750Wifi80211Uc::clientClose()
 {
-  if (fOwner) fOwner->noteUserClient("closed", fTask, fType, fCalls);
+  if (fOwner) fOwner->noteUserClient("closed", fTask, fType, __atomic_load_n(&fCalls, __ATOMIC_RELAXED));
   terminate();
   return kIOReturnSuccess;
 }
@@ -141,7 +128,8 @@ void Sm8750Wifi80211Uc::free()
 // EventMonitoringInit falls back to it), so the port is only logged.
 IOReturn Sm8750Wifi80211Uc::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
 {
-  if (fOwner) fOwner->noteUserClient("asked for a notification port", fTask, uint32_t(type), fCalls);
+  if (fOwner)
+    fOwner->noteUserClient("asked for a notification port", fTask, uint32_t(type), __atomic_load_n(&fCalls, __ATOMIC_RELAXED));
   const IOReturn result = IOUserClient::registerNotificationPort(port, type, refCon);
   if (fOwner && result != kIOReturnSuccess)
     fOwner->noteUcFailure("notification port registration failed", nullptr, ~0u, 0, 0, ~0u, 0, result);
@@ -157,7 +145,7 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
     fOwner->noteUcFailure("externalMethod arguments are null", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnNotReady);
     return kIOReturnNotReady;
   }
-  ++fCalls;
+  const uint64_t call = __atomic_add_fetch(&fCalls, 1u, __ATOMIC_RELAXED);
   const uint32_t inBytes = args->structureInputSize;
   const uint32_t inDescriptorBytes = args->structureInputDescriptor
                                          ? (args->structureInputDescriptor->getLength() > UINT32_MAX
@@ -187,8 +175,8 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
   case kUcSelUseIouc:
   case kUcSelDkSupport:
   case kUcSelUsePipe: {
-    // One byte out: prefer this client (1), no DriverKit (0), the event pipe only when asked for (kUcUsePipe).
-    const uint8_t value = selector == kUcSelUseIouc ? 1 : selector == kUcSelUsePipe ? ((fOwner->ucMode() & kUcUsePipe) ? 1 : 0) : 0;
+    // One byte out: prefer this client (1), no DriverKit (0), no event pipe (0).
+    const uint8_t value = selector == kUcSelUseIouc ? 1 : 0;
     if (args->structureOutput && outBytes >= 1) {
       *static_cast<uint8_t *>(args->structureOutput) = value;
       answered = 1;
@@ -206,10 +194,9 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
     fOwner->noteUcFailure("unsupported user-client selector", args, ~0u, 0, 0, requestType, 0, result);
     break;
   }
-  const bool first = selector < kUcSelMax && !(fSeen & (1u << selector));
-  if (selector < kUcSelMax) fSeen |= 1u << selector;
-  if (first || result != kIOReturnSuccess)
+  // Once per selector: every failure has its own line (noteUcFailure).
+  if (selector < kUcSelMax && !(__atomic_fetch_or(&fSeen, 1u << selector, __ATOMIC_RELAXED) & (1u << selector)))
     fOwner->noteSelector(selector, inBytes, inDescriptorBytes, outBytes, outDescriptorBytes, args->scalarInputCount,
-                         args->scalarOutputCount, requestType, answered, result, fCalls);
+                         args->scalarOutputCount, requestType, answered, result, call);
   return result;
 }

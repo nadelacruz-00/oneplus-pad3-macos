@@ -140,7 +140,5 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
     return false;
   }
   if (nvrams != 1) layout->nvram = {};
-  gRootDiagnostic.first = layout->macos.first;
-  gRootDiagnostic.last = layout->macos.last;
   return true;
 }

@@ -78,18 +78,10 @@ struct FakeIntf {
   }
 };
 
-static void testPolicyAndGate()
+static void testGate()
 {
   // Priority ordering: Sm8750Dpu PreSleep runs before Sm8750Gpu (100000); PostResume runs after Sm8750Gpu.
   CHECK(kPlatformActionPriority < 100000u);
-
-  // Display policy checks
-  CHECK(evaluatePolicy({false, false, false, false}) == PolicyAction::KeepRunning);
-  CHECK(evaluatePolicy({true, false, false, false}) == PolicyAction::KeepRunning); // lit screen: NEVER stop!
-  CHECK(evaluatePolicy({true, true, true, false}) == PolicyAction::KeepRunning);   // external display active
-  CHECK(evaluatePolicy({true, true, true, true}) == PolicyAction::KeepRunning);    // external active overrides panel sleep
-  CHECK(evaluatePolicy({true, true, false, true}) == PolicyAction::AlreadyStopped);
-  CHECK(evaluatePolicy({true, true, false, false}) == PolicyAction::StopEngines);
 
   // Clock gate checks (including hardware-gated GCC_DISP_AHB_CBCR = 0x88000003)
   const char *why = nullptr;
@@ -299,7 +291,7 @@ static void testMeasureRateAndFormat()
 
 int main()
 {
-  testPolicyAndGate();
+  testGate();
   testStopResumeLifecycle();
   testMeasureRateAndFormat();
   if (gFailures) {

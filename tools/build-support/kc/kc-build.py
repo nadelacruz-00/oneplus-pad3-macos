@@ -29,7 +29,6 @@ import kc_native  # noqa: E402
 import kc_reloc  # noqa: E402
 
 PAGE = 0x4000
-NEW_BASE = 0xfffffff007004000        # VM_KERNEL_LINK_ADDRESS of the iOS-layout kernel (makedefs/MakeInc.def ARM64_LINK_ADDR)
 MH_DYLIB_IN_CACHE = 0x80000000
 NATIVE_HEADER_RESERVE = 0x1000   # a native kext's Mach-O header, before its __TEXT (DroidVMGpu's sections need more than 2 KiB)
 LC_SEGMENT_64, LC_SYMTAB, LC_DYSYMTAB, LC_UNIXTHREAD, LC_SPLIT_INFO, LC_FUNCTION_STARTS = 0x19, 2, 0xb, 5, 0x1e, 0x26
@@ -76,6 +75,7 @@ class Macho:
                 self.segments.append({'name': cstr(name), 'va': va, 'size': size_, 'fileoff': fileoff, 'filesize': filesize, 'sections': sections})
             elif cmd == LC_SYMTAB:
                 self.symtab = struct.unpack_from('<4I', raw, 8)
+        self.base = self.segment('__TEXT')['va'] - PAGE   # the collection's, whose header is the page before
 
     def segment(self, name):
         return next(s for s in self.segments if s['name'] == name)
@@ -134,11 +134,12 @@ def dependency_closure(info, roots, exclude=()):
 def build(args):
     kc = fileset_kc.Kernelcache(Path(args.kc).read_bytes())
     old_base = kc.base
-    shift = NEW_BASE - old_base
     kernel = Macho(Path(args.kernel).read_bytes())
+    new_base = kernel.base
+    shift = new_base - old_base
     image = bytearray(kc.data)
     old_off = lambda va: va - old_base            # noqa: E731  flat offset of an old address
-    new_off = lambda va: va - NEW_BASE            # noqa: E731  flat offset of an address in the new collection
+    new_off = lambda va: va - new_base            # noqa: E731  flat offset of an address in the new collection
 
     prelink = next(s for s in kc.segments if s['name'] == '__PRELINK_INFO')
     section = prelink['sections'][0]
@@ -182,7 +183,7 @@ def build(args):
             raise SystemExit(f'{segment["name"]} {segment["va"]:#x} lies outside the collection')
         if segment['name'] == '__LINKINFO':
             at = old_off(old_link_info['va'])
-            segment = dict(segment, va=NEW_BASE + at)
+            segment = dict(segment, va=new_base + at)
         image[at:at + segment['size']] = bytes(segment['size'])
         image[at:at + segment['filesize']] = kernel.data[segment['fileoff']:segment['fileoff'] + segment['filesize']]
         placed.append(segment)
@@ -324,7 +325,7 @@ def build(args):
                     got[segment] = (size, align)
                     if len(got) == len(kc_native.SEGMENT_ORDER):
                         raise Sized()
-                    return NEW_BASE
+                    return new_base
 
                 try:
                     kc_native.link(json.loads(Path(spec['objects']).read_text()), lambda name: None, measure, NATIVE_HEADER_RESERVE, 0xd0,
@@ -353,7 +354,7 @@ def build(args):
                 if size != planned:
                     raise SystemExit(f'{current["bundle"]}: its {segment} is {size:#x} bytes, the dry link gave {planned:#x}')
                 used.append((at, at + size))
-                return NEW_BASE + at
+                return new_base + at
             low, high = regions[segment]
             cursor = low
             for start, end in sorted(used):
@@ -365,7 +366,7 @@ def build(args):
             if cursor + size > high:
                 raise SystemExit(f'{current["bundle"]}: no room for its {size:#x}-byte native {segment} ({room(segment, used)})')
             used.append((cursor, cursor + size))
-            return NEW_BASE + cursor
+            return new_base + cursor
 
         current, native_exports = {}, {}
         for spec in natives:
@@ -396,7 +397,7 @@ def build(args):
                 'CFBundleShortVersionString': spec.get('version', '1.0.0'), 'CFBundlePackageType': 'KEXT', 'CFBundleExecutable': spec['name'],
                 'CFBundleInfoDictionaryVersion': '6.0', 'OSBundleCompatibleVersion': '1.0.0', 'OSBundleRequired': 'Root',
                 'OSBundleLibraries': spec['libraries'], 'IOKitPersonalities': spec['personalities'],
-                'OSBundleUUID': native_uuid(spec['bundle'], segs, linked['sites']),
+                'OSBundleUUID': native_uuid(spec['bundle'], segs, linked['sites'], new_base),
                 '_PrelinkBundlePath': f'/System/Library/Extensions/{spec["name"]}.kext', '_PrelinkExecutableRelativePath': f'Contents/MacOS/{spec["name"]}',
                 '_PrelinkExecutableLoadAddr': to_signed(text_va), '_PrelinkExecutableSourceAddr': to_signed(text_va),
                 '_PrelinkExecutableSize': len(segs['__TEXT']['data']), '_PrelinkKmodInfo': to_signed(data_va)}))
@@ -409,9 +410,9 @@ def build(args):
     # 4. Chains: every pointer of the collection is a format-8 chained rebase, encoded per page.
     sites = {}
     for va, target, auth, diversity, addr_div, key in kernel_sites + kext_sites:
-        if not 0 <= target - NEW_BASE < 1 << 30:
+        if not 0 <= target - new_base < 1 << 30:
             raise SystemExit(f'pointer at {va:#x} targets {target:#x}, outside the 1 GiB collection window')
-        sites[va] = (target - NEW_BASE, auth, diversity, addr_div, key)
+        sites[va] = (target - new_base, auth, diversity, addr_div, key)
 
     data_const_start, data_start = DATA_CONST_START, DATA_START
     seg_end = {s['name']: old_off(s['va']) + s['size'] for s in kc.segments}
@@ -540,13 +541,13 @@ def build(args):
         kernel.segment('__TEXT')['sections'][0]['fileoff'] - len(header))
     kmod_info = {e['CFBundleIdentifier']: e['_PrelinkKmodInfo'] for e in plist_entries_original if '_PrelinkKmodInfo' in e}
     for text_va, segs, entry in native_commands:
-        header = kext_header(segs, entry['OSBundleUUID'], shared_start, linkedit_end)
+        header = kext_header(segs, entry['OSBundleUUID'], new_base, shared_start, linkedit_end)
         if len(header) > NATIVE_HEADER_RESERVE:
             raise SystemExit('native kext header outgrew its reserve')
         image[new_off(text_va):new_off(text_va) + len(header)] = header
     for name in keep:
         try:
-            shift_entry(kc, image, name, old_off, shift, shared_start, linkedit_end)
+            shift_entry(kc, image, name, old_off, shift, new_base, shared_start, linkedit_end)
         except struct.error as problem:
             raise SystemExit(f'{name}: its header could not be moved: {problem}')
         # kmod_info_t is packed: address sits at +156 and is the one raw (unchained) absolute address a kext carries; OSKext adds the slide to it
@@ -561,7 +562,7 @@ def build(args):
         if cmd == LC_SEGMENT_64:
             name = cstr(raw[8:24])
             if name == '__LINKEDIT':
-                raw = segment_command(name, NEW_BASE + linkedit_start, linkedit_end - linkedit_start, linkedit_start, linkedit_end - linkedit_start, raw)
+                raw = segment_command(name, new_base + linkedit_start, linkedit_end - linkedit_start, linkedit_start, linkedit_end - linkedit_start, raw)
             elif name not in layout:
                 # A top-level segment that only Apple's kernel and dropped kexts use (the 27.3 mac17j collection's __DATA_SPTM and
                 # __TEXT_BOOT_EXEC, SPTM kernel parts): left out, once it is clear that nothing kept or linked lies in it.
@@ -576,7 +577,7 @@ def build(args):
                 continue
             else:
                 start, size = layout[name]
-                raw = segment_command(name, NEW_BASE + start, size, start, size, raw)
+                raw = segment_command(name, new_base + start, size, start, size, raw)
                 raw = patch_sections(raw, lambda sec: dict(sec, addr=sec['addr'] + shift, size=info_size if name == '__PRELINK_INFO' else sec['size']))
         elif cmd == LC_FILESET_ENTRY:
             entry = cstr(raw[struct.unpack_from('<I', raw, 24)[0]:])
@@ -600,7 +601,7 @@ def build(args):
         raise SystemExit('collection header does not fit its page')
     image[0:0x4000] = head + blob_cmds + bytes(0x4000 - 32 - len(blob_cmds))
     Path(args.output).write_bytes(image)
-    print(f'wrote {args.output}: {len(image):#x} bytes, base {NEW_BASE:#x}, {len(sites)} chained pointers')
+    print(f'wrote {args.output}: {len(image):#x} bytes, base {new_base:#x}, {len(sites)} chained pointers')
 
 
 def stand_in(kc, image, keep, stand_ins, kext_sites, kext_targets, shift, old_off):
@@ -696,10 +697,10 @@ def to_signed(value):
     return value - (1 << 64) if value >> 63 else value
 
 
-def native_uuid(bundle, segs, sites):
+def native_uuid(bundle, segs, sites, base):
     # Unified logging looks up format strings by image UUID and offset. Include section
     # placement even when the strings match. Exclude the UUID itself and shared LINKEDIT.
-    digest = hashlib.sha256(kext_header(segs, bytes(16), 0, 0))
+    digest = hashlib.sha256(kext_header(segs, bytes(16), base, 0, 0))
     for name in kc_native.SEGMENT_ORDER:
         digest.update(segs[name]['data'])
     # Pointer targets live outside the segment bytes until chains are encoded.
@@ -707,7 +708,7 @@ def native_uuid(bundle, segs, sites):
     return uuid.uuid5(uuid.NAMESPACE_URL, f'{bundle}:{digest.hexdigest()}').bytes
 
 
-def kext_header(segs, uuid_bytes, shared_start, linkedit_end):
+def kext_header(segs, uuid_bytes, base, shared_start, linkedit_end):
     """Mach-O header of a kext we linked: MH_KEXT_BUNDLE with its four segments, the collection's shared LINKEDIT and no symbols."""
     prot = {'__TEXT': 1, '__TEXT_EXEC': 5, '__DATA': 3, '__DATA_CONST': 3}
     commands = []
@@ -716,11 +717,11 @@ def kext_header(segs, uuid_bytes, shared_start, linkedit_end):
         sections = b''
         for sect, va, size, flags in seg['sections']:
             zerofill = flags & 0xff in (1, 0xc, 0x12)
-            sections += struct.pack('<16s16s2Q8I', sect.encode(), name.encode(), va, size, 0 if zerofill else va - NEW_BASE, 4, 0, 0, flags, 0, 0, 0)
+            sections += struct.pack('<16s16s2Q8I', sect.encode(), name.encode(), va, size, 0 if zerofill else va - base, 4, 0, 0, flags, 0, 0, 0)
         size = len(seg['data'])
-        commands.append(struct.pack('<II16s4Q4I', LC_SEGMENT_64, 72 + len(sections), name.encode(), seg['va'], size, seg['va'] - NEW_BASE, size,
+        commands.append(struct.pack('<II16s4Q4I', LC_SEGMENT_64, 72 + len(sections), name.encode(), seg['va'], size, seg['va'] - base, size,
                                     prot[name], prot[name], len(seg['sections']), 0) + sections)
-    commands.append(struct.pack('<II16s4Q4I', LC_SEGMENT_64, 72, b'__LINKEDIT', NEW_BASE + shared_start, linkedit_end - shared_start, shared_start,
+    commands.append(struct.pack('<II16s4Q4I', LC_SEGMENT_64, 72, b'__LINKEDIT', base + shared_start, linkedit_end - shared_start, shared_start,
                                 linkedit_end - shared_start, 1, 1, 0, 0))
     commands.append(struct.pack('<IIIIII', LC_SYMTAB, 24, shared_start, 0, shared_start, 0))
     commands.append(struct.pack('<II16s', 0x1b, 24, uuid_bytes))
@@ -791,12 +792,12 @@ def build_kernel_header(kernel, placed, shared_start, linkedit_end, symoff, nsym
             va, size = struct.unpack_from('<2Q', out, 24)
             if name == '__LINKEDIT':
                 start = shared_start
-                struct.pack_into('<4Q', out, 24, NEW_BASE + start, linkedit_end - start, start, linkedit_end - start)
+                struct.pack_into('<4Q', out, 24, kernel.base + start, linkedit_end - start, start, linkedit_end - start)
             else:
                 if name == '__LINKINFO':
                     va = placed_by_name[name]['va']
                     struct.pack_into('<Q', out, 24, va)
-                struct.pack_into('<2Q', out, 40, va - NEW_BASE, size)           # flat file offset, filesize = vmsize
+                struct.pack_into('<2Q', out, 40, va - kernel.base, size)           # flat file offset, filesize = vmsize
                 for index, section in enumerate(parse_sections(raw)):
                     at = 72 + index * 80
                     flags = section['flags'] & 0xff
@@ -805,7 +806,7 @@ def build_kernel_header(kernel, placed, shared_start, linkedit_end, symoff, nsym
                         sva = va + (section['addr'] - struct.unpack_from('<Q', raw, 24)[0])
                         struct.pack_into('<Q', out, at + 32, sva)
                     zerofill = flags in (1, 0xc, 0x12)
-                    struct.pack_into('<I', out, at + 48, 0 if zerofill else sva - NEW_BASE)
+                    struct.pack_into('<I', out, at + 48, 0 if zerofill else sva - kernel.base)
                     struct.pack_into('<II', out, at + 56, 0, 0)                  # no relocations
             commands.append(bytes(out))
         elif cmd == LC_SYMTAB:
@@ -822,7 +823,7 @@ def build_kernel_header(kernel, placed, shared_start, linkedit_end, symoff, nsym
     return struct.pack('<8I', 0xfeedfacf, 0x100000c, kernel.subtype, 2, len(commands), len(body), kernel.flags | MH_DYLIB_IN_CACHE, 0) + body
 
 
-def shift_entry(kc, image, name, old_off, shift, shared_start, linkedit_end):
+def shift_entry(kc, image, name, old_off, shift, base, shared_start, linkedit_end):
     """Move a kept kext's Mach-O header (segment/section addresses, LINKEDIT extent) and its defined symbol values by SHIFT."""
     entry = kc.entries[name]
     at = old_off(entry['va'])
@@ -834,7 +835,7 @@ def shift_entry(kc, image, name, old_off, shift, shared_start, linkedit_end):
         if cmd == LC_SEGMENT_64:
             vmaddr, = struct.unpack_from('<Q', image, offset + 24)
             if cstr(image[offset + 8:offset + 24]) == '__LINKEDIT':
-                struct.pack_into('<QQQQ', image, offset + 24, NEW_BASE + shared_start, linkedit_end - shared_start, shared_start, linkedit_end - shared_start)
+                struct.pack_into('<QQQQ', image, offset + 24, base + shared_start, linkedit_end - shared_start, shared_start, linkedit_end - shared_start)
             else:
                 struct.pack_into('<Q', image, offset + 24, vmaddr + shift)
                 for index in range(struct.unpack_from('<I', image, offset + 64)[0]):

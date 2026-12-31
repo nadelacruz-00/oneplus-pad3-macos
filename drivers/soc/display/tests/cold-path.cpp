@@ -5,6 +5,8 @@
 // branches switch, VBIF acknowledges its halt, the command FIFO decodes each DCS packet; an MMCX collapse resets every word. The
 // MDP and AHB sources switch, and their branches run, only with the DISPCC PLL they select running; stopping a PLL a source still
 // selects is a violation.
+// Built for both kinds of panel: the tablet's two video links, and one command-mode link (command-panel/board.toml), whose panel is
+// asleep before the power-off and is not touched here.
 // The boot words are the tablet's (the PHY, PLL and DSI words of a boot readout, the MDP source's CFG) where they matter, a pattern
 // elsewhere. The tablet's MDP source is on PLL0; its AHB source's parent was never read, so both XO (PLL1 unused and off) and PLL1
 // are run.
@@ -30,6 +32,7 @@ static unsigned gChecks, gFailures;
   } while (0)
 
 using Bytes = std::vector<uint8_t>;
+static const std::vector<unsigned> kPinList(kPins, kPins + kPinCount);
 constexpr uint32_t kTpgPowerOn = 0x00000004;   // a host's TEST_PATTERN_GEN_CTRL after a power-on (the tablet's: TPG_DMA_FIFO_MODE)
 // The command engine words the tablet's boot chain sets (CMD_CFG0, CMD_CFG1, CMD_MODE_MDP_CTRL2) and the values a power-on leaves
 // in them, as the tablet read them; DMA_CMD_OFFSET, the boot chain's last command buffer (not rebuilt, not compared).
@@ -43,6 +46,7 @@ struct Model {
   std::map<uint64_t, uint32_t> reg;
   uint64_t now = 0;
   bool mmcx = true, vddioOn = true;
+  bool ucscWriteOnly = false;   // the UCSC's coefficients read as 0: nothing says that they read back
   bool failDsiPll = false, failVbif = false, failDcs = false;
   uint32_t slaveAtStart[4] = {};   // the slave's OUTDIV_RATE, CLK_CFG0, CLK_CFG1 DSICLK_SEL, PERF_OPTIMIZE as the master PLL starts
   std::vector<std::string> violations;
@@ -103,9 +107,12 @@ struct Model {
   uint32_t rd(uint64_t pa)
   {
     check(pa, "load");
+    if (ucscWriteOnly)
+      for (uint64_t block : ucsc::kBlocks)
+        if (pa > block && pa < block + 4 * kUcscWords) return 0;
     return get(pa);
   }
-  bool wr(uint64_t pa, uint32_t v, int = -1)
+  bool wr(uint64_t pa, uint32_t v)
   {
     if (!storeAllowed(pa)) {
       char what[96];
@@ -134,7 +141,7 @@ struct Model {
   void store(uint64_t pa, uint32_t v)
   {
     if (dispcc(pa)) return storeCc(uint32_t(pa - kDispCc), v);
-    for (unsigned g : kPins)
+    for (unsigned g : kPinList)
       if (pa == pinIo(g)) events.push_back({now, int(g), (v & kPinOut) != 0});
     if (pa == kVbif + kVbifAxiHalt0) reg[kVbif + kVbifAxiHalt1] = failVbif ? 0 : v & 1u;
     for (unsigned l = 0; l < 2; ++l) {
@@ -209,7 +216,10 @@ struct Model {
       const bool on = !(v & kGdscCollapse);
       reg[pa] = (v & 0x7fffffffu) | (on ? 1u << 31 : 0);
       reg[kDispCc + kCcGdscCfg] = on ? kGdscCfgUp : kGdscCfgDown;
-      if (!on) collapseGdsc();
+      if (!on) {   // a fetch still under way at the memory port is never answered after the rebuild
+        if (!(get(kVbif + kVbifAxiHalt1) & 1u)) violations.push_back("the GDSC off with VBIF's AXI port open");
+        collapseGdsc();
+      }
       return;
     }
     for (uint32_t p : kCcPll)
@@ -300,7 +310,8 @@ static const std::map<uint32_t, uint32_t> kPll0 = {
     {0x258, 0x01}, {0x260, 0x22}};
 static const uint32_t kLane[5][7] = {{0, 0, 0x0a, 0, 0, 3, 0x40}, {0, 0, 0x0a, 0, 0, 0, 0x40}, {0, 0, 0x0a, 0, 0, 0, 0x40},
                                      {0, 0, 0x0a, 0, 0, 0, 0x46}, {0, 0, 0x8a, 0, 0, 0, 0x41}};
-constexpr uint32_t kCtrlVideo = 0x1f7;
+constexpr uint32_t kCtrlOn = kPanelCommand ? 0x175 : 0x1f7, kPathPipes = kPanelCommand ? 0x30000 : 0xf0000, kPathMixers = kPanelCommand ? 3 : 0xf,
+                   kPathDsc = kPanelCommand ? 1 : 3;
 
 constexpr uint32_t kMdpCfg = 0x00100105;                    // the boot readout's: PLL0, divider 3
 constexpr uint32_t kAhbOnXo = 0x00000000, kAhbOnPll1 = 0x41f;   // XO; PLL1 main / 16 (dispcc-sm8750's 37.5 MHz)
@@ -309,7 +320,7 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
 {
   Boot b;
   const bool pll1 = ccPllOf(false, ahbCfg) == 1;
-  for (unsigned g : kPins) {
+  for (unsigned g : kPinList) {
     m.reg[pinCfg(g)] = kPinOe | 0x1c0u;   // GPIO, output, 16 mA
     b.set(m, pinIo(g), kPinOut);
   }
@@ -326,21 +337,23 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
     m.reg[kDispCc + kCcPll[p] + kPllMode] = used ? kPllLockDet | kPllResetN | 2u | kPllOutctrl : kPllPcalNotDone;
   }
   for (unsigned r = 0; r < kRcgCount; ++r) {   // the parked (shared) sources have no M/N/D the rebuild writes
+    if (kPanelLinks == 1 && (r == kRcgEsc1 || r == kRcgByte1 || r == kRcgPclk1)) continue;
     m.reg[kDispCc + kRcgCmd[r]] = 0;
     for (unsigned k = 1; k <= (r < kRcgVsync ? 1u : 4u); ++k)
       b.set(m, kDispCc + kRcgCmd[r] + 4 * k, pattern(kDispCc + kRcgCmd[r] + 4 * k) & 0xffffu);
   }
   b.set(m, kDispCc + kRcgCmd[kRcgMdp] + 4, kMdpCfg);
   b.set(m, kDispCc + kRcgCmd[kRcgAhb] + 4, ahbCfg);
-  for (uint32_t d : kCcByteDiv) b.set(m, kDispCc + d, 1);
-  for (uint32_t br : {kCcAhb, kCcMdp, kCcMdpLut, kCcVsync, kCcEsc[0], kCcEsc[1], kCcByte[0], kCcByte[1], kCcByteIntf[0],
-                      kCcByteIntf[1], kCcPclk[0], kCcPclk[1]})
-    b.set(m, kDispCc + br, kCbcrEnable);
+  for (uint32_t br : {kCcAhb, kCcMdp, kCcMdpLut, kCcVsync}) b.set(m, kDispCc + br, kCbcrEnable);
+  for (unsigned l = 0; l < kPanelLinks; ++l) {
+    b.set(m, kDispCc + kCcByteDiv[l], 1);
+    for (uint32_t br : {kCcEsc[l], kCcByte[l], kCcByteIntf[l], kCcPclk[l]}) b.set(m, kDispCc + br, kCbcrEnable);
+  }
   b.set(m, kDispCc + kCcMdssGdsc, 0x80000000u | 0x00222800u);
   m.reg[kDispCc + kCcGdscCfg] = kGdscCfgUp;
   for (uint32_t a : kCcAon) b.set(m, kDispCc + a, a == 0xf000 ? 0x10 : 1);
   b.set(m, kGcc + kGccDispHfAxi, 1);
-  // VBIF, MDSS UBWC, the DPU: a pattern; CTL0 drives the bonded pair from four pipes, four mixers, two DSC cores.
+  // VBIF, MDSS UBWC, the DPU: a pattern; CTL0 drives the panel from a pipe and a mixer for each quarter of its lines.
   m.reg[kVbif + kVbifClkOn] = 0;
   b.words[kVbif + kVbifClkOn] = 0;
   for (unsigned k = 0; k < kVbifWords; ++k) b.set(m, kVbif + vbifWord(k), pattern(kVbif + vbifWord(k)));
@@ -349,17 +362,17 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
   for (unsigned c = 0; c < kCtlCount; ++c) b.set(m, kMdp + kCtlBase + kCtlStride * c + kCtlIntfActive, 0);
   b.set(m, ctl0 + kCtlIntfActive, slices::kIntfFlushDsi);
   b.set(m, ctl0 + kCtlIntfMaster, slices::kDsiIntfMaster);
-  b.set(m, ctl0 + kCtlPipeActive, 0xf0000);
-  b.set(m, ctl0 + kCtlFetchActive, 0xf0000);
-  b.set(m, ctl0 + kCtlLayerActive, 0xf);
-  b.set(m, ctl0 + kCtlDscActive, 0x3);
+  b.set(m, ctl0 + kCtlPipeActive, kPathPipes);
+  b.set(m, ctl0 + kCtlFetchActive, kPathPipes);
+  b.set(m, ctl0 + kCtlLayerActive, kPathMixers);
+  b.set(m, ctl0 + kCtlDscActive, kPathDsc);
   b.set(m, ctl0 + kCtlMerge3dActive, 0);
   b.set(m, kMdp + kTopIntrEn, 0);
   b.set(m, kMdp + kTopIntr2En, 0);
   // The DSI hosts (the boot readout's words where it has them) and PHYs.
-  for (unsigned l = 0; l < 2; ++l) {
+  for (unsigned l = 0; l < kPanelLinks; ++l) {
     for (unsigned k = 0; k < kDsiWordCount; ++k) b.set(m, kDsi[l] + kDsiWords[k], pattern(kDsi[l] + kDsiWords[k]) & 0xffffu);
-    b.set(m, kDsi[l] + kDsiCtrl, kCtrlVideo);
+    b.set(m, kDsi[l] + kDsiCtrl, kCtrlOn);
     b.set(m, kDsi[l] + kDsiVidCfg0, 0x22009130);
     b.set(m, kDsi[l] + kDsiActiveH, 0x02960060);
     b.set(m, kDsi[l] + kDsiTotal, 0x0a6102c7);
@@ -385,11 +398,12 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
   }
   for (uint32_t o : kPllOrder) b.words[kDsiPll[0] + o] = kPll0.at(o);
   b.words[kDsiPll[0] + kPllSystemMuxes] = kPllBiasOn;
-  b.words[kDsiPll[1] + kPllSystemMuxes] = kPllBiasOn;
+  if (kPanelLinks == 2) b.words[kDsiPll[1] + kPllSystemMuxes] = kPllBiasOn;
   b.words[kDsiPhy[0] + kPhyPllCntrl] = 1;
   return b;
 }
 
+#if !SM8750_DPU_COMMAND_PANEL
 // What a link rebuild gives the slave instead of the boot chain's words: dsi_pll_v7_2_program_slave's, from the master's.
 static void slaveAsLinux(Boot &b)
 {
@@ -398,6 +412,8 @@ static void slaveAsLinux(Boot &b)
   b.words[kDsiPhy[1] + kPhyClkCfg0] = (kPhy0.at(kPhyClkCfg0) & 0xf0u) | 1u;
   b.words[kDsiPhy[1] + kPhyClkCfg1] = (b.words[kDsiPhy[1] + kPhyClkCfg1] & ~3u) | (kPhy0.at(kPhyClkCfg1) & 3u);
 }
+
+#endif
 
 static unsigned differences(const Model &m, const Boot &b, bool print)
 {
@@ -410,6 +426,7 @@ static unsigned differences(const Model &m, const Boot &b, bool print)
   return n;
 }
 
+#if !SM8750_DPU_COMMAND_PANEL
 static std::vector<Bytes> expectedOn()
 {
   std::vector<Bytes> v;
@@ -420,6 +437,8 @@ static std::vector<Bytes> expectedOn()
   return v;
 }
 
+#endif
+
 static void noViolations(const Model &m)
 {
   CHECK(m.violations.empty());
@@ -427,6 +446,46 @@ static void noViolations(const Model &m)
 }
 
 // ------------------------------------------------------------------------------------------------------- the tests
+#if SM8750_DPU_COMMAND_PANEL
+// Off and on again behind a sleeping panel: every word as before, the whole path armed for the frame that turns the display on, not one
+// packet sent, and no store to the second link, which this board does not have.
+static void behindTheCommandPanel(bool vbifFails)
+{
+  Model m;
+  Boot b = boot(m);
+  Snapshot s;
+  const char *why = "";
+  CHECK(capture(m, s, &why) && s.valid);
+  m.failVbif = vbifFails;
+  const Report off = powerOff(m, s);
+  m.failVbif = false;
+  CHECK(off.ok != vbifFails && off.reached == (vbifFails ? kLink : kMdssOff) && !off.refused);
+  if (off.ok) {
+    CHECK(!m.gdscOn());
+    m.collapseMmcx();
+  }
+  const Report on = powerOn(m, s, off.reached);
+  CHECK(on.ok && !on.refused && !on.dcsSent && !off.dcsSent && m.dcs[0].empty());
+  CHECK(differences(m, b, true) == 0 && m.get(kDsi[0] + kDsiCtrl) == kCtrlOn);
+  if (off.ok) {
+    const uint64_t ctl0 = kMdp + kCtlBase;
+    CHECK(m.get(ctl0 + kCtlFlush) == (kFlushCtl | kFlushDsc | kFlushDspp | kFlushIntf | 1u << kPipes[0].flushBit | 1u << kPipes[1].flushBit |
+                                      1u << kLmFlushBit[0] | 1u << kLmFlushBit[1]));
+    CHECK(m.get(ctl0 + kCtlIntfFlush) == 2 && m.get(ctl0 + kCtlDscFlush) == 1 && m.get(ctl0 + kCtlDspp0Flush) == kDsppFlushPcc &&
+          m.get(ctl0 + kCtlDspp0Flush + 4) == kDsppFlushPcc);
+  }
+  CHECK(m.storesIn(kDsi[1], kDsi[1] + 0x2000) == 0 && m.storesIn(kTlmm, kTlmm + 0x100000) == 0);
+  noViolations(m);
+}
+
+int main()
+{
+  behindTheCommandPanel(false);
+  behindTheCommandPanel(true);
+  std::printf("cold-path, a command-mode panel: %u checks, %u failures\n", gChecks, gFailures);
+  return gFailures ? 1 : 0;
+}
+#else
 static void packets()
 {
   panel::Packet p;
@@ -440,9 +499,6 @@ static void packets()
   CHECK(panel::dcsWrite(seventeen, 17, &p) && p.count == 6 && p.bytes == 24 && p.words[5] == 0xffffffa1u);
   uint8_t big[29] = {};
   CHECK(!panel::dcsWrite(big, 29, &p) && !panel::dcsWrite(big, 0, &p));
-  // The light sleep's guard is unchanged: only its four commands.
-  Model m;
-  CHECK(!panel::sendDcs(m, 0x51, panel::Options()).ok && m.reg.empty());
 }
 
 static void guard()
@@ -454,36 +510,34 @@ static void guard()
   CHECK(storeAllowed(kDsiPll[1] + kPllSystemMuxes) && storeAllowed(kDsiPhy[1] + kDsiPhyLanes + 4 * kDsiPhyLaneStride + 0x18));
 }
 
-static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
+static void cycle(uint32_t ahbCfg)
 {
   Model m;
   Boot b = boot(m, ahbCfg);
-  if (depth >= kLink) slaveAsLinux(b);
+  slaveAsLinux(b);
   const bool pll1 = ahbCfg != kAhbOnXo;
   Snapshot s;
   const char *why = "";
-  CHECK(capture(m, depth, s, &why) && s.valid);
-  if (depth >= kMdssDepth) CHECK(s.ccUse == (pll1 ? 3u : 1u) && s.ccRefused < 0);
+  CHECK(capture(m, s, &why) && s.valid);
+  CHECK(s.ccUse == (pll1 ? 3u : 1u) && s.ccRefused < 0);
   const Report off = powerOff(m, s);
-  CHECK(off.ok && off.reached == depth && !off.refused);
+  CHECK(off.ok && off.reached == kMdssOff && !off.refused);
   CHECK(!m.vddioOn);
   for (unsigned g : kPins) CHECK(!(m.get(pinIo(g)) & kPinOut));
-  if (depth >= kLink) CHECK(!(m.get(kDsiPll[0] + kPllStatusOne) & 1u) && m.get(kDsiPhy[0] + kPhyCtrl0) == 0 && !m.branchOn(kCcByte[0]));
-  if (depth >= kMdssDepth) {
-    CHECK(!m.gdscOn() && m.get(kDispCc + kCcPll[0] + kPllOpmode) == 0 && !(m.get(kDispCc + kCcPll[1] + kPllMode) & kPllOutctrl));
-    CHECK(!(m.get(kGcc + kGccDispHfAxi) & kCbcrEnable));
-    m.mmcx = false;
-    m.collapseMmcx();
-    m.mmcx = true;   // the caller's completed ACTIVE vote
-  }
+  CHECK(!(m.get(kDsiPll[0] + kPllStatusOne) & 1u) && m.get(kDsiPhy[0] + kPhyCtrl0) == 0 && !m.branchOn(kCcByte[0]));
+  CHECK(!m.gdscOn() && m.get(kDispCc + kCcPll[0] + kPllOpmode) == 0 && !(m.get(kDispCc + kCcPll[1] + kPllMode) & kPllOutctrl));
+  CHECK(!(m.get(kGcc + kGccDispHfAxi) & kCbcrEnable));
+  m.mmcx = false;
+  m.collapseMmcx();
+  m.mmcx = true;   // the caller's completed ACTIVE vote
   for (unsigned l = 0; l < 2; ++l) CHECK(m.dcs[l] == std::vector<Bytes>({{panel::kDcsDisplayOff}, {panel::kDcsSleepIn}}));
   for (auto &d : m.dcs) d.clear();
   const size_t first = m.events.size();
-  const Report on = powerOn(m, s, depth);
+  const Report on = powerOn(m, s, off.reached);
   CHECK(on.ok && !on.refused && on.dcsSent == kPanelOnCount + 2 && !on.dcsFailed);
   interruptsOn(m, s);
   for (unsigned l = 0; l < 2; ++l) CHECK(m.dcs[l] == expectedOn());
-  CHECK(m.vddioOn && m.get(kDsi[0] + kDsiCtrl) == kCtrlVideo && m.get(kDsi[1] + kDsiCtrl) == kCtrlVideo);
+  CHECK(m.vddioOn && m.get(kDsi[0] + kDsiCtrl) == kCtrlOn && m.get(kDsi[1] + kDsiCtrl) == kCtrlOn);
   CHECK(differences(m, b, true) == 0);
   CHECK(!(m.get(kDsi[0] + kDsiIntrCtrl) & kDsiIntrMasks) && !(m.get(kDsi[1] + kDsiIntrCtrl) & kDsiIntrMasks));
   // csot_xn242_power_on and _reset: vddio, 2 ms, VSP, 8 ms, VSN, 10 ms, reset high 10 ms, low 5 ms, high 10 ms, then commands.
@@ -496,28 +550,44 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   }
   // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL and the boot chain's words it changed reported, every configuration
   // word back as the boot chain left it (the command engine's as the tablet's boot chain sets them), DMA_CMD_OFFSET left alone.
-  if (depth >= kLink) {
-    CHECK(on.dsiChecked && on.tpgFound[0] == (depth >= kMdssDepth ? kTpgPowerOn : 0u) && on.tpgFound[1] == on.tpgFound[0]);
-    const unsigned reset = depth >= kMdssDepth ? 3u : 0u;
-    CHECK(on.resetDiffer[0] == reset && on.resetDiffer[1] == reset && on.resets == 2 * reset);
-    if (reset) CHECK(on.reset[0].off == 0x040 && on.reset[0].was == 0x06100006u && on.reset[0].now == 0x06100008u);
-    CHECK(on.dsiDiffer[0] == 0 && on.dsiDiffer[1] == 0 && on.diffs == 0);
-    for (unsigned l = 0; l < 2; ++l) {
-      CHECK(m.get(kDsi[l] + 0x040) == 0x06100008u && (m.get(kDsi[l] + 0x040) & 0xfu) == 8u);   // CMD_CFG0 DST_FORMAT RGB888
-      CHECK(m.get(kDsi[l] + 0x044) == 0x00013c2cu);   // CMD_CFG1: 0x2c, 0x3c, INSERT_DCS_COMMAND
-      CHECK(m.get(kDsi[l] + 0x1b8) == 0x00110006u);   // CMD_MODE_MDP_CTRL2: BURST_MODE, DATABUS_WIDEN
-      CHECK(!std::count(m.stored.begin(), m.stored.end(), kDsi[l] + kDmaCmdOffset));
-    }
-  } else {
-    CHECK(!on.dsiChecked);
+  CHECK(on.dsiChecked && on.tpgFound[0] == kTpgPowerOn && on.tpgFound[1] == kTpgPowerOn);
+  CHECK(on.resetDiffer[0] == 3 && on.resetDiffer[1] == 3 && on.resets == 6);
+  CHECK(on.reset[0].off == 0x040 && on.reset[0].was == 0x06100006u && on.reset[0].now == 0x06100008u);
+  CHECK(on.dsiDiffer[0] == 0 && on.dsiDiffer[1] == 0 && on.diffs == 0);
+  for (unsigned l = 0; l < 2; ++l) {
+    CHECK(m.get(kDsi[l] + 0x040) == 0x06100008u && (m.get(kDsi[l] + 0x040) & 0xfu) == 8u);   // CMD_CFG0 DST_FORMAT RGB888
+    CHECK(m.get(kDsi[l] + 0x044) == 0x00013c2cu);   // CMD_CFG1: 0x2c, 0x3c, INSERT_DCS_COMMAND
+    CHECK(m.get(kDsi[l] + 0x1b8) == 0x00110006u);   // CMD_MODE_MDP_CTRL2: BURST_MODE, DATABUS_WIDEN
+    CHECK(!std::count(m.stored.begin(), m.stored.end(), kDsi[l] + kDmaCmdOffset));
   }
-  if (depth >= kMdssDepth) {
-    CHECK(m.pllRuns(0) && m.pllRuns(1) == pll1);
-    // An unused PLL is neither stopped nor rebuilt.
-    if (!pll1) CHECK(m.storesIn(kDispCc + kCcPll[1], kDispCc + kCcPll[1] + 0x40) == 0);
-    CHECK(m.get(kMdp + kCtlBase + kCtlFlush) == 0xa04603c7u);
-    CHECK(m.get(kMdp + kCtlBase + kCtlIntfFlush) == slices::kIntfFlushDsi && m.get(kMdp + kCtlBase + kCtlDscFlush) == 3);
-  }
+  CHECK(m.pllRuns(0) && m.pllRuns(1) == pll1);
+  // An unused PLL is neither stopped nor rebuilt.
+  if (!pll1) CHECK(m.storesIn(kDispCc + kCcPll[1], kDispCc + kCcPll[1] + 0x40) == 0);
+  CHECK(m.get(kMdp + kCtlBase + kCtlFlush) == 0xa04603c7u);
+  CHECK(m.get(kMdp + kCtlBase + kCtlIntfFlush) == slices::kIntfFlushDsi && m.get(kMdp + kCtlBase + kCtlDscFlush) == 3);
+  noViolations(m);
+}
+
+// True Tone's matrix on through a sleep: every pipe's UCSC comes back as the driver wrote it, also if only its control word reads back.
+static void ucscKept()
+{
+  Model m;
+  Boot b = boot(m);
+  slaveAsLinux(b);
+  m.ucscWriteOnly = true;
+  pcc::Matrix warm = pcc::identity();
+  warm.m[0][1] = pcc::kOne / 8;
+  warm.m[2][2] = pcc::kOne / 2;
+  const ucsc::Words words = ucsc::words(warm);
+  for (uint64_t block : ucsc::kBlocks)
+    for (unsigned k = 0; k < kUcscWords; ++k) b.set(m, block + 4 * k, words.w[k]);
+  Snapshot s;
+  const char *why = "";
+  CHECK(capture(m, s, &why));
+  s.setUcsc(words);
+  CHECK(powerOff(m, s).ok);
+  m.collapseMmcx();
+  CHECK(powerOn(m, s, kMdssOff).ok && differences(m, b, true) == 0);
   noViolations(m);
 }
 
@@ -526,24 +596,22 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
 // then the master PLL started. The slave's own words, kept or lost with the GDSC, are not what it gets back.
 static void slavePll()
 {
-  for (unsigned depth : {kLink, kMdssDepth}) {
-    Model m;
-    boot(m);
-    m.reg[kDsiPll[0] + 0x154] = 0x01;
-    m.reg[kDsiPhy[1] + kPhyClkCfg0] = 0x52;
-    m.reg[kDsiPll[1] + 0x260] = 0x24;
-    Snapshot s;
-    const char *why = "";
-    CHECK(capture(m, depth, s, &why));
-    CHECK(powerOff(m, s).ok);
-    if (depth >= kMdssDepth) m.collapseMmcx();
-    CHECK(powerOn(m, s, depth).ok);
-    const uint32_t want[4] = {0x01, 0x31, 0x01, 0x22};
-    for (unsigned k = 0; k < 4; ++k) CHECK(m.slaveAtStart[k] == want[k]);
-    CHECK(m.get(kDsiPll[1] + 0x154) == 0x01 && m.get(kDsiPhy[1] + kPhyClkCfg0) == 0x31 && m.get(kDsiPhy[1] + kPhyClkCfg1) == 0x35 &&
-          m.get(kDsiPll[1] + 0x260) == 0x22);
-    noViolations(m);
-  }
+  Model m;
+  boot(m);
+  m.reg[kDsiPll[0] + 0x154] = 0x01;
+  m.reg[kDsiPhy[1] + kPhyClkCfg0] = 0x52;
+  m.reg[kDsiPll[1] + 0x260] = 0x24;
+  Snapshot s;
+  const char *why = "";
+  CHECK(capture(m, s, &why));
+  CHECK(powerOff(m, s).ok);
+  m.collapseMmcx();
+  CHECK(powerOn(m, s, kMdssOff).ok);
+  const uint32_t want[4] = {0x01, 0x31, 0x01, 0x22};
+  for (unsigned k = 0; k < 4; ++k) CHECK(m.slaveAtStart[k] == want[k]);
+  CHECK(m.get(kDsiPll[1] + 0x154) == 0x01 && m.get(kDsiPhy[1] + kPhyClkCfg0) == 0x31 && m.get(kDsiPhy[1] + kPhyClkCfg1) == 0x35 &&
+        m.get(kDsiPll[1] + 0x260) == 0x22);
+  noViolations(m);
 }
 
 // A DSI PLL that does not lock: the rebuild stops there, with no access to the hosts behind their never-started clocks.
@@ -553,32 +621,35 @@ static void pllFails()
   boot(m);
   Snapshot s;
   const char *why = "";
-  CHECK(capture(m, kMdssDepth, s, &why));
+  CHECK(capture(m, s, &why));
   CHECK(powerOff(m, s).ok);
   m.collapseMmcx();
   m.failDsiPll = true;
-  const Report on = powerOn(m, s, kMdssDepth);
+  const Report on = powerOn(m, s, kMdssOff);
   CHECK(!on.ok && std::string(on.failed) == "the DSI PLL did not lock" && std::string(on.step) == "PLL on");
   CHECK(m.dcs[0].size() == 2 && !(m.get(kDsiPhy[0] + kPhyPllCntrl) & 1u));
   noViolations(m);
 }
 
-// A power-off step that fails (VBIF never acknowledges) stops there; the undo from Report::reached gives the boot's state back.
+// A power-off step that fails (VBIF never acknowledges) releases the halt and stays at kLink; the undo rebuilds only the link and
+// panel without touching MDP or VBIF on the uncollapsed MDSS GDSC, giving the boot's state back.
 static void offFailsUndo()
 {
   Model m;
   Boot b = boot(m);
+  b.set(m, kMdp + kTopIntrEn, 0x100);
   slaveAsLinux(b);
   Snapshot s;
   const char *why = "";
-  CHECK(capture(m, kMdssDepth, s, &why));
+  CHECK(capture(m, s, &why));
   m.failVbif = true;
   const Report off = powerOff(m, s);
-  CHECK(!off.ok && off.reached == kMdssDepth && std::string(off.failed) == "VBIF's AXI port did not halt" && m.gdscOn());
+  CHECK(!off.ok && off.reached == kLink && std::string(off.failed) == "VBIF's AXI port did not halt" && m.gdscOn());
+  CHECK(!(m.get(kVbif + kVbifAxiHalt0) & 1u) && m.get(kVbif + kVbifClkOn) == 0);
   m.failVbif = false;
+  m.stored.clear();
   const Report undo = powerOn(m, s, off.reached);
-  interruptsOn(m, s);
-  CHECK(undo.ok && differences(m, b, true) == 0);
+  CHECK(undo.ok && m.storesIn(kMdp, kMdp + kMdpBytes) == 0 && m.storesIn(kVbif, kVbif + 0x1000) == 0 && differences(m, b, true) == 0);
   noViolations(m);
 }
 
@@ -589,7 +660,7 @@ static void dcsFailsUndo()
   const Boot b = boot(m);
   Snapshot s;
   const char *why = "";
-  CHECK(capture(m, kMdssDepth, s, &why));
+  CHECK(capture(m, s, &why));
   m.failDcs = true;
   const Report off = powerOff(m, s);
   CHECK(!off.ok && off.reached == kHosts && off.dcsFailed == 1 && off.lastDcs == panel::kDcsDisplayOff && m.vddioOn);
@@ -609,47 +680,45 @@ static void refusals()
     Model m;
     boot(m);
     m.reg[pinCfg(kPanelVsnGpio)] = 1u << 2;   // a function other than GPIO
-    CHECK(!capture(m, kPanel, s, &why) && !s.valid);
+    CHECK(!capture(m, s, &why) && !s.valid);
   }
   {
     Model m;
     boot(m);
     m.reg[kDsiPll[0] + kPllStatusOne] = 0x50;
-    CHECK(!capture(m, kLink, s, &why) && std::string(why) == "the DSI PLL is not locked");
-    CHECK(capture(m, kPanel, s, &why));   // the panel alone does not need it
+    CHECK(!capture(m, s, &why) && std::string(why) == "the DSI PLL is not locked");
   }
   {
     Model m;
     boot(m);
     m.reg[kDispCc + kCcByte[1]] = kCbcrOff;
-    CHECK(!capture(m, kPanel, s, &why) && std::string(why) == "a DSI link clock is off");
+    CHECK(!capture(m, s, &why) && std::string(why) == "a DSI link clock is off");
     noViolations(m);
   }
   // The DISPCC PLL gate: only the PLLs the MDP and AHB sources select, and their words kept for the log.
   {
     Model m;   // the tablet's sleep entries: PLL1 off, the AHB source on XO
     boot(m);
-    CHECK(capture(m, kMdssDepth, s, &why) && s.ccUse == 1u && !m.pllRuns(1) && s.ccMode[1] == kPllPcalNotDone);
+    CHECK(capture(m, s, &why) && s.ccUse == 1u && !m.pllRuns(1) && s.ccMode[1] == kPllPcalNotDone);
   }
   {
     Model m;
     boot(m);
     m.reg[kDispCc + kCcPll[0] + kPllOpmode] = 0;
-    CHECK(!capture(m, kMdssDepth, s, &why) && std::string(why) == "a DISPCC PLL in use is not running and locked");
+    CHECK(!capture(m, s, &why) && std::string(why) == "a DISPCC PLL in use is not running and locked");
     CHECK(s.ccRefused == 0 && s.ccRead && s.ccOpmode[0] == 0 && s.ccMode[0] == (kPllLockDet | kPllResetN | 2u | kPllOutctrl));
-    CHECK(capture(m, kLink, s, &why));   // the link alone does not need it
   }
   {
     Model m;
     boot(m, kAhbOnPll1);
     m.reg[kDispCc + kCcPll[1] + kPllUserCtl] |= kPllVote;
-    CHECK(!capture(m, kMdssDepth, s, &why) && std::string(why) == "a DISPCC PLL in use is in FSM voting mode" && s.ccRefused == 1);
+    CHECK(!capture(m, s, &why) && std::string(why) == "a DISPCC PLL in use is in FSM voting mode" && s.ccRefused == 1);
   }
   {
     Model m;
     boot(m);
     m.reg[kDispCc + kRcgCmd[kRcgMdp] + 4] = 0x00100205;   // source 2: not a parent of the MDP source
-    CHECK(!capture(m, kMdssDepth, s, &why) && std::string(why) == "the MDP or AHB source selects no parent dispcc-sm8750 gives it");
+    CHECK(!capture(m, s, &why) && std::string(why) == "the MDP or AHB source selects no parent dispcc-sm8750 gives it");
     noViolations(m);
   }
   {
@@ -664,8 +733,9 @@ int main()
 {
   packets();
   guard();
-  for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
-  cycle(kMdssDepth, kAhbOnPll1);
+  cycle(kAhbOnXo);
+  cycle(kAhbOnPll1);
+  ucscKept();
   slavePll();
   pllFails();
   offFailsUndo();
@@ -674,3 +744,4 @@ int main()
   std::printf("cold-path: %u checks, %u failures\n", gChecks, gFailures);
   return gFailures ? 1 : 0;
 }
+#endif

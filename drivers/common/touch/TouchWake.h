@@ -18,9 +18,9 @@ static constexpr unsigned kMaxDrainFrames = 8;
 
 // Linux drivers/input/touchscreen/nt36536/nt36536.h NVT_TOUCH_ESD_CHECK_PERIOD (1500 ms).
 static constexpr uint32_t kAwakeCheckMs = 1500;
-// Bounded idle wait in healthy Active state when the interrupt is live (Sm8750Irq.h wakeLogMs 60 s).
+// Bounded idle wait in healthy Active state when the interrupt is live (Sm8750Irq.h kWakeLogMs 60 s).
 static constexpr uint32_t kActiveIdleWaitMs = 60000;
-// Sm8750Irq.h wakeLogMs 60 s idle window; zero SPI or GPIO polling while display is asleep.
+// Sm8750Irq.h kWakeLogMs 60 s idle window; zero SPI or GPIO polling while display is asleep.
 static constexpr uint32_t kAsleepWaitMs = 60000;
 // Sm8750Irq.h waitFor 20 ms fallback poll when the TLMM summary SPI is unavailable.
 static constexpr uint32_t kFallbackPollMs = 20;

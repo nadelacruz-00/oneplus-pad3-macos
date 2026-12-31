@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Wifi80211: Sm8750WifiEthernet as a Wi-Fi interface for airportd (docs/drivers/wifi-menu.md section 5, milestone M1), behind
-// sm8750-wifi-apple80211=1 (default off: Sm8750WifiEthernet, the Ethernet-like path, stays the default and the control).
+// Sm8750Wifi80211: Sm8750WifiEthernet as a Wi-Fi interface for airportd, with sm8750-wifi-apple80211=1.
 // Included once, at the end of Sm8750WifiEthernet.cpp: it derives from Sm8750WifiEthernet (declared there) and changes nothing of
 // it — the interface, its data path and the link are Sm8750WifiEthernet's own.
 //
@@ -17,12 +16,13 @@
 //   - the apple80211 kernel events (power, scan, link and association transitions) with kev_post_msg, as UniXNU-sheng's WifiNet.cpp does;
 //   - the controller registered (registerService) once the filter answers, so that launchd's IOKit match for airportd
 //     (IOProviderClass IO80211Controller) can fire only when the requests are answered.
-// One log line per distinct request (number, direction, length, result), a summary every 60 s while anything changed. Never a
-// network's name or address in the log.
+// One log line per distinct request (number, direction, length, result), a summary once after the start and once at the stop.
+// Never a network's name or address in the log.
 #pragma once
 #include <IOKit/IOLocks.h>
 #include <LogLine.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -67,7 +67,6 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
 
   using State = sm8750wifi::a80211::State;
   using Seen = sm8750wifi::a80211::Seen;
-  static constexpr unsigned kReportMs = 60000;
   static constexpr unsigned kAssociationTickMs = 250;
   static constexpr unsigned kAssociateWaitMs = 8000, kAssociateWaitStepMs = 20;   // ASSOCIATE's bounded wait for an outcome
   static constexpr uint32_t kScanLinesMax = 400;   // two lines a scan: about 200 scans, the first half hour of a boot
@@ -84,7 +83,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   thread_call_t fAttachCall = nullptr, fReportCall = nullptr, fAssociationCall = nullptr;
   char fIfName[16] = {};
   IONotifier *fPublished = nullptr;   // the interface's publications: the last one comes with its BSD name
-  bool fSubtypeTaken = false, fRegistered = false, fSysctl = false;
+  bool fSubtypeTaken = false, fRegistered = false;
   int fAirportdPid = 0;
   int fDriverAvailablePosted = -1;   // the last DRIVER_AVAILABLE value posted (-1: none yet); guarded by fLock
   int32_t fLinkQuality = 0;   // the last metric the interface took (0: none yet); under fSyncLock
@@ -94,15 +93,11 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   uint32_t fEventCodesLogged = 0;
   uint32_t fPolledGeneration = 0, fPolledResult = 0;
   volatile uint32_t fCallsArmed = 0, fCallsInside = 0;   // thread calls armed / inside their callback (review F4)
-  uint32_t fUcMode = 0;            // kUc*: the user-client switches (docs/drivers/wifi-menu.md section 7)
   uint64_t fUcOpens = 0, fUcRefused = 0, fUcSelectors = 0;   // newUserClient calls answered / refused, selectors served
   uint32_t fUcClients = 0;         // clients alive now
-  uint32_t fUcScanRecords = 0;     // records in the current selector-0 scan
-  bool fUcScanActive = false;
   uint32_t fUcFailureLogs = 0;     // rate limit for raw user-client failure diagnostics
   uint32_t fScanLines = 0;   // the scans logged one by one (with the asking process), at most kScanLinesMax
   uint64_t fScanSerial = 0;  // every SCAN_REQ gets one (ADOPTION.md 6.1 item 3): the 15 ms CoreWLAN scan is found by it
-  uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
   sm8750wifi::a80211::ScanEnds fScanEnds;   // the scans' ends owed and the lists published (guarded by fLock): the
                                            // association tick posts them
   uint64_t fRadioAskAt = 0;                 // mach_continuous_time of the last ask of the radio (the log)
@@ -120,7 +115,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   static int userOut(void *, const void *from, uint64_t to, uint32_t length) { return copyout(from, to, length); }
   // The user client's copies (sheng bit 0x8): the data of a client's request may ride inside the structure itself — kernel
   // memory — where copyout faults (their macOS-27.3 EFAULT fix); a copy that faults and whose target lies inside the
-  // structure is answered with memcpy. The context is a UcIo (below), its `sheng` a snapshot taken before the request's lock.
+  // structure is answered with memcpy. The context is a UcIo (below), its `sheng` the binding bits.
   static int ucIn(void *ctx, uint64_t from, void *to, uint32_t length);
   static int ucOut(void *ctx, const void *from, uint64_t to, uint32_t length);
 
@@ -137,12 +132,9 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   void report(const char *why);
   void syncAssociation(bool emit = true, bool powerSetAccepted = false);
   void noteIdentity(const char *why);
-  void setOverride(bool on, bool onInterface);
-  void applyInterfaceBinding(bool on);
+  void applyInterfaceBinding();
   void linkChanged(bool up) override;
   errno_t mediaIoctl(struct ifmediareq *m);
-  void applyMedium();
-  void applyGrant(bool on);
 
   // Armed only while the driver runs, and counted: stop() waits for every call to be out of its callback (review F4).
   void arm(thread_call_t call, unsigned ms)
@@ -172,29 +164,19 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
 
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
-  uint32_t acceptMode();
-  uint32_t shengMode();
-  static int sysctlAccept(struct sysctl_oid *, void *, int, struct sysctl_req *req);
-  static int sysctlSheng(struct sysctl_oid *, void *, int, struct sysctl_req *req);
-  void setAcceptMode(uint32_t mode, const char *why);
-  void setShengMode(uint32_t mode, const char *why);
+  // Set once, before the interface is published (start): read without a lock.
+  uint32_t shengMode() const { return fState->sheng; }
   bool start(IOService *provider) override;
   void stop(IOService *provider) override;
   // the user client's side (Sm8750Wifi80211Uc.h)
   IOReturn newUserClient(task_t owningTask, void *security, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
   IOReturn ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType);
-  uint32_t ucMode();
   void noteUserClient(const char *what, task_t task, uint32_t type, uint64_t calls);
   void noteSelector(uint32_t selector, uint32_t inBytes, uint32_t inDescriptorBytes, uint32_t outBytes,
                     uint32_t outDescriptorBytes, uint32_t scalarIn, uint32_t scalarOut, uint32_t requestType, uint32_t answered,
                     IOReturn result, uint64_t calls);
   void noteUcFailure(const char *reason, const IOExternalMethodArguments *args, uint32_t cmd, uint32_t length, uint64_t data,
                      uint32_t type, int32_t value, IOReturn result);
-  static int sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req);
-  static int sysctlGaps(struct sysctl_oid *, void *, int, struct sysctl_req *req);
-  void setUcMode(uint32_t mode, const char *why);
-  uint32_t gapMode();
-  void setGapMode(uint32_t mode, const char *why);
   void refreshRegulatoryCountry();
   void countryChanged(bool force);
   // The country generation (sm8750_wifi_country) COUNTRY_CODE_CHANGED was last posted for; guarded by fLock
@@ -248,129 +230,6 @@ void note80211(const char *fmt, ...)
   erhai_log::vlogf("Sm8750Wifi80211: ", fmt, ap);
   va_end(ap);
 }
-// machdep.sm8750_wifi_a80211 (root to write): the accept mode, read and set at run time. Filled in at run time rather than by
-// SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e (Sm8750Wifi.cpp's pattern).
-// The object behind it is held by a retain of its own and by a gate (review 2026-11-14 F1): the handler takes the gate, which
-// the unregister closes and then waits to be empty, so a handler in flight can never meet a freed driver.
-IOSimpleLock *gA80211Gate;             // guards the two words below
-Sm8750Wifi80211 *gA80211;               // retained while set
-unsigned gA80211Busy;                  // handlers inside the gate
-struct sysctl_oid gA80211Oid, gA80211UcOid, gA80211ShengOid, gA80211GapsOid;
-
-// The driver for a sysctl handler, retained for the call (nullptr once the unregister has closed the gate).
-Sm8750Wifi80211 *a80211Enter()
-{
-  if (!gA80211Gate) return nullptr;
-  const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gA80211Gate);
-  Sm8750Wifi80211 *self = gA80211;
-  if (self) ++gA80211Busy;
-  IOSimpleLockUnlockEnableInterrupt(gA80211Gate, state);
-  return self;
-}
-void a80211Leave()
-{
-  const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gA80211Gate);
-  if (gA80211Busy) --gA80211Busy;
-  IOSimpleLockUnlockEnableInterrupt(gA80211Gate, state);
-}
-}  // namespace
-
-SYSCTL_DECL(_machdep);
-
-int Sm8750Wifi80211::sysctlAccept(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-  Sm8750Wifi80211 *self = a80211Enter();
-  struct Leave {
-    Sm8750Wifi80211 *held;
-    ~Leave()
-    {
-      if (held) a80211Leave();
-    }
-  } leave{self};
-  int value = self ? int(self->acceptMode()) : -1;
-  int err = SYSCTL_OUT(req, &value, sizeof value);
-  if (err || !req->newptr) return err;
-  int incoming = 0;
-  err = SYSCTL_IN(req, &incoming, sizeof incoming);
-  if (err) return err;
-  if (!self) return ENODEV;
-  self->setAcceptMode(uint32_t(incoming), "machdep.sm8750_wifi_a80211");
-  return 0;
-}
-
-namespace {
-bool registerAcceptSysctl(Sm8750Wifi80211 *self)
-{
-  gA80211Gate = IOSimpleLockAlloc();
-  if (!gA80211Gate) return false;
-  self->retain();   // given back by unregisterAcceptSysctl
-  gA80211 = self;
-  gA80211Busy = 0;
-  bzero(&gA80211Oid, sizeof gA80211Oid);
-  gA80211Oid.oid_parent = &sysctl__machdep_children;
-  gA80211Oid.oid_number = OID_AUTO;
-  gA80211Oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gA80211Oid.oid_name = "sm8750_wifi_a80211";
-  gA80211Oid.oid_handler = Sm8750Wifi80211::sysctlAccept;
-  gA80211Oid.oid_fmt = "I";
-  gA80211Oid.oid_descr = "Sm8750Wifi80211's accept mode for apple80211 requests without a layout (docs/drivers/wifi-menu.md 6)";
-  gA80211Oid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gA80211Oid);
-  bzero(&gA80211UcOid, sizeof gA80211UcOid);
-  gA80211UcOid.oid_parent = &sysctl__machdep_children;
-  gA80211UcOid.oid_number = OID_AUTO;
-  gA80211UcOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gA80211UcOid.oid_name = "sm8750_wifi_a80211_uc";
-  gA80211UcOid.oid_handler = Sm8750Wifi80211::sysctlUc;
-  gA80211UcOid.oid_fmt = "I";
-  gA80211UcOid.oid_descr = "Sm8750Wifi80211's user-client switches (docs/drivers/wifi-menu.md section 7)";
-  gA80211UcOid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gA80211UcOid);
-  bzero(&gA80211ShengOid, sizeof gA80211ShengOid);
-  gA80211ShengOid.oid_parent = &sysctl__machdep_children;
-  gA80211ShengOid.oid_number = OID_AUTO;
-  gA80211ShengOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gA80211ShengOid.oid_name = "sm8750_wifi_sheng";
-  gA80211ShengOid.oid_handler = Sm8750Wifi80211::sysctlSheng;
-  gA80211ShengOid.oid_fmt = "I";
-  gA80211ShengOid.oid_descr = "Sm8750Wifi80211's UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9)";
-  gA80211ShengOid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gA80211ShengOid);
-  bzero(&gA80211GapsOid, sizeof gA80211GapsOid);
-  gA80211GapsOid.oid_parent = &sysctl__machdep_children;
-  gA80211GapsOid.oid_number = OID_AUTO;
-  gA80211GapsOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gA80211GapsOid.oid_name = "sm8750_wifi_a80211_gaps";
-  gA80211GapsOid.oid_handler = Sm8750Wifi80211::sysctlGaps;
-  gA80211GapsOid.oid_fmt = "I";
-  gA80211GapsOid.oid_descr = "Sm8750Wifi80211's 207/51 gap fixes (bit 0 CHANNELS_INFO, bit 1 COUNTRY_CODE)";
-  gA80211GapsOid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gA80211GapsOid);
-  return true;
-}
-// The gate closed, every handler inside it waited for, then the retain given back: after this the driver may be freed.
-void unregisterAcceptSysctl()
-{
-  sysctl_unregister_oid(&gA80211Oid);
-  sysctl_unregister_oid(&gA80211UcOid);
-  sysctl_unregister_oid(&gA80211ShengOid);
-  sysctl_unregister_oid(&gA80211GapsOid);
-  if (!gA80211Gate) return;
-  const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gA80211Gate);
-  Sm8750Wifi80211 *self = gA80211;
-  gA80211 = nullptr;
-  IOSimpleLockUnlockEnableInterrupt(gA80211Gate, state);
-  for (unsigned waited = 0; waited < 500; ++waited) {
-    const IOInterruptState inner = IOSimpleLockLockDisableInterrupt(gA80211Gate);
-    const unsigned busy = gA80211Busy;
-    IOSimpleLockUnlockEnableInterrupt(gA80211Gate, inner);
-    if (!busy) break;
-    IOSleep(10);
-  }
-  IOSimpleLockFree(gA80211Gate);
-  gA80211Gate = nullptr;
-  if (self) self->release();
-}
 }  // namespace
 
 // Only with sm8750-wifi-apple80211=1; otherwise Sm8750WifiEthernet (the same match category, a lower score) starts instead.
@@ -400,12 +259,7 @@ bool Sm8750Wifi80211::configureInterface(IONetworkInterface *netif)
   // Sm8750WifiEthernet registers the interface before Sm8750Wifi80211::start
   // can return. Install the grant while the interface is still configured so
   // an immediate airportd open sees it.
-  if (fState && (fState->sheng & sm8750wifi::a80211::kShengGrant)) applyGrant(true);
-  if (fUcMode & sm8750wifi::a80211::kUcOffer) applyInterfaceBinding(true);
-  else if (fState && (fState->sheng & sm8750wifi::a80211::kShengInterfaceBinding)) applyInterfaceBinding(true);
-  // The production form of ADOPTION.md P0: the override is on both services before this interface registers, so CoreWiFi cannot
-  // see the child before the controller's identity is there (the sysctl's late set is the A/B of the same thing).
-  if (fUcMode & sm8750wifi::a80211::kUcOverride) setOverride(true, (fUcMode & sm8750wifi::a80211::kUcOverrideIf) != 0);
+  applyInterfaceBinding();
   note80211("the interface is a Wi-Fi one: subfamily 3 %s, IO80211InterfaceRole Infrastructure",
             fSubtypeTaken ? "taken" : "REFUSED (the interface was attached already)");
   return true;
@@ -430,29 +284,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
   fWifi = provider;
   fWifi->retain();
   reset(*fState);
-  uint32_t accept = 0;
-  if (PE_parse_boot_argn("sm8750-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
-  uint32_t gaps = kGapDefault;
-  if (PE_parse_boot_argn("sm8750-wifi-apple80211-gaps", &gaps, sizeof gaps)) fState->gaps = gaps & kGapAll;
-  // The UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): what their hardware-verified macOS-27.3 en0 binding
-  // does that ours does not, each its own A/B on this one front end. The medium bit was already applied where the dictionary
-  // is published (Sm8750WifiEthernet::start read the same argument); the grant is installed during interface configuration.
-  uint32_t sheng = 0;
-  if (PE_parse_boot_argn("sm8750-wifi-sheng", &sheng, sizeof sheng)) fState->sheng = sheng & sm8750wifi::a80211::kShengAll;
-  // The production form of ADOPTION.md P0, confirmed on the tablet (wm3b, 2026-11-14: with the override airportd created its
-  // CWFApple80211 and its SystemConfiguration objects for en2; without it, "Did NOT find matching WiFi interface"): the override
-  // on the controller by default, set in configureInterface before the interface registers. sm8750-wifi-apple80211-uc=0 is the
-  // control without it.
-  // The raw Apple80211 path is the normal binding when this front end is enabled.  The
-  // explicit boot argument remains an A/B override for older experiments.
-  uint32_t uc = sm8750wifi::a80211::kUcOffer | sm8750wifi::a80211::kUcControllerName |
-                sm8750wifi::a80211::kUcOverride | sm8750wifi::a80211::kUcOverrideIf;
-  if (PE_parse_boot_argn("sm8750-wifi-apple80211-uc", &uc, sizeof uc)) uc &= 0x3f;
-  // The next binding A/B routes discovery through the controller service, the only service we can offer a tested client
-  // from without inventing an IOEthernetInterface subclass/vtable.  Interface registry facts are installed before its
-  // synchronous registration in Sm8750WifiEthernet::start.
-  if (fState->sheng & (kShengInterfaceBinding | kShengInterfaceUc)) uc |= kUcOffer | kUcControllerName | kUcOverride | kUcOverrideIf;
-  fUcMode = uc;
+  // The medium bit is applied where the dictionary is published (Sm8750WifiEthernet::start reads the same argument).
+  PE_parse_boot_argn("sm8750-wifi-sheng", &fState->sheng, sizeof fState->sheng);
   if (!Sm8750WifiEthernet::start(provider)) return false;   // Sm8750WifiEthernet: the interface, its data path, the link down
   IOEthernetAddress mac = {};
   getHardwareAddress(&mac);
@@ -464,17 +297,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
   setProperty("sm8750-wifi-apple80211", true);
   note80211("started (sm8750-wifi-apple80211=1): %u network(s) in Sm8750Wifi's scan list; waiting for the BSD interface",
             unsigned(networks));
-  fSysctl = registerAcceptSysctl(this);
-  note80211("user-client mode %#x (machdep.sm8750_wifi_a80211_uc changes it at run time: 0x1 a client offered, 0x2 the controller "
-            "carries IOInterfaceName, 0x4 event payloads, 0x8 the interface's class IO80211Interface (boot only), 0x10 the event "
-            "pipe)", unsigned(fUcMode));
-  note80211("accept mode %#x (machdep.sm8750_wifi_a80211 changes it at run time: 0x1 INFRA_ENUMERATED set, 0x2 any other set, "
-            "0x4 any other get zeroed, 0x8 VIRTUAL_IF_ROLE answered)", unsigned(fState->accept));
-  note80211("gap switches %#x (machdep.sm8750_wifi_a80211_gaps changes it at run time: bit 0 CHANNELS_INFO, bit 1 COUNTRY_CODE)",
-            unsigned(fState->gaps));
-  note80211("sheng mode %#x (machdep.sm8750_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, "
-            "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
-            unsigned(fState->sheng));
+  note80211("sheng mode %#x: 0x1 medium, 0x8 kernel-buffer user-client copies, 0x20 filter media",
+            unsigned(shengMode()));
   // The interface registers at the boot, long before configd names it; the network stack registers it again once it has
   // attached it under its BSD name (IONetworkStack::attachNetworkInterfaceToBSD). Each publication runs the attach step,
   // which goes on once the ifnet is there.
@@ -530,15 +354,7 @@ void Sm8750Wifi80211::attachStep()
             "type %u, family %u, subfamily %u; IOInterfaceName %s", fIfName, unsigned(ifnet_unit(ifp)),
             unsigned(ifnet_type(ifp)), unsigned(ifnet_family(ifp)), unsigned(ifnet_subfamily(ifp)),
             named ? "the family's" : "set here");
-  if (fUcMode & sm8750wifi::a80211::kUcControllerName) {
-    // The lookup user space makes by IOInterfaceName takes any class: with these the controller can be what it finds and opens.
-    setProperty("IOInterfaceName", fIfName);
-    setProperty("IO80211InterfaceRole", "Infrastructure");
-    setProperty("IOInterfaceNamePrefix", "en");
-    note80211("%s: the controller carries IOInterfaceName and the Infrastructure role too (user-client mode 0x2)", fIfName);
-  }
-  if (fUcMode & sm8750wifi::a80211::kUcOffer) applyInterfaceBinding(true);
-  else if (shengMode() & sm8750wifi::a80211::kShengInterfaceBinding) applyInterfaceBinding(true);
+  applyInterfaceBinding();   // again, with the BSD name
   noteIdentity("at the filter's attach");
   registerService();
   fRegistered = true;
@@ -552,7 +368,7 @@ void Sm8750Wifi80211::attachStep()
   postEvent(sm8750wifi::a80211::kEvLinkChanged, down);
   postEvent(sm8750wifi::a80211::kEvSsidChanged);
   postEvent(sm8750wifi::a80211::kEvBssidChanged);
-  arm(fReportCall, 5000);   // the first summary soon (who matched the controller), then every minute
+  arm(fReportCall, 5000);   // who matched the controller
 }
 
 void Sm8750Wifi80211::attachTick(thread_call_param_t p, thread_call_param_t)
@@ -585,7 +401,7 @@ errno_t Sm8750Wifi80211::filterIoctl(void *cookie, ifnet_t, protocol_family_t, u
   if (cmd == SIOCGIFMEDIA && (self->shengMode() & sm8750wifi::a80211::kShengMediaFilter)) {
     const errno_t e = self->mediaIoctl(static_cast<struct ifmediareq *>(arg));
     static unsigned said;
-    if (said++ < 8) note80211("%s: SIOCGIFMEDIA answered in the filter (%d): IEEE 802.11 auto (sheng 0x20)", self->fIfName, e);
+    if (said++ < 8) note80211("%s: SIOCGIFMEDIA answered in the filter (%d): IEEE 802.11 auto", self->fIfName, e);
     return e ? e : EJUSTRETURN;
   }
   self->noteOtherIoctl(cmd);
@@ -625,7 +441,7 @@ void Sm8750Wifi80211::filterDetached(void *cookie, ifnet_t)
 }
 
 // The user client's copy pair's context (sheng bit 0x8, ucRequest below): the two structure buffers the client call carries —
-// kernel memory — and the sheng snapshot taken before the request, so ucIn/ucOut can fall back to memcpy for a copy whose
+// kernel memory — and the binding bits, so ucIn/ucOut can fall back to memcpy for a copy whose
 // address lies inside one of them (WifiApple80211.h shengKernelBuffer; their macOS-27.3 EFAULT fix).
 struct UcIo {
   uint8_t *inBase = nullptr;    // the client's structure buffers: kernel memory, written by the memcpy fallback
@@ -723,8 +539,10 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   uint32_t probes = 0;
   bool live = false;
   IOLockLock(fLock);
-  // A background publication needs no SCAN_DONE. Pick it up at the next list boundary.
-  if (scanSet || (!set && type == kScanResult && fScanEnds.refreshBeforeRead(*fState))) refreshScanLocked();
+  fState->thread = thread_tid(current_thread());
+  // A background publication needs no SCAN_DONE. Pick it up when no thread is in the middle of the list.
+  if (scanSet && scanListHeld(*fState, true)) fScanEnds.pendingList = true;
+  else if (scanSet || (!set && type == kScanResult && fScanEnds.refreshBeforeRead(*fState))) refreshScanLocked();
   if (scanSet) {
     scanReqInfo(rq, io, ask, fScratch);
     live = scanAskLive(*fState, ask);
@@ -746,7 +564,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
     fPolledResult = result;
   }
   ++fRequests;
-  const uint32_t networks = fState->scan.count, cursor = fState->cursor;
+  const uint32_t networks = fState->scan.count;
   IOLockUnlock(fLock);
   const uint32_t asked = ask.nameCount, askedType = ask.scanType;
   scanAskWipe(ask);   // (the names stay in `probe` until the radio has them)
@@ -826,7 +644,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
     syncAssociation(true, powerSetAccepted);
   }
   if (a.effects & kDoVirtualIfCreate) {
-    a.error = sm8750_wifi_airlink_request_create(a.virtualIfMac, a.virtualIfRole);
+    a.error = sm8750_wifi_airlink_request_create(fIfName, a.virtualIfMac, a.virtualIfRole);
     note80211("%s: Sm8750WifiVirtualIfCreateV1 SET94 role=%u -> %d", fIfName, unsigned(a.virtualIfRole), a.error);
   }
   IOLockLock(fLock);
@@ -836,13 +654,11 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   if (first) {
     char extra[64] = "";
     if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), asked ? ", a directed scan" : "");
-    else if (type == kScanResult && !set) snprintf(extra, sizeof extra, "; cursor %u of %u", unsigned(cursor), unsigned(networks));
     if (type == kCardCapabilities && !set)
       note80211("%s: Sm8750WifiMixedSecurityCaps advertises TKIP bit 1, WPA bit 13, WPA2 bit 14, MFP bit 48, WPA3-SAE bit 75",
                 fIfName);
-    note80211("%s: %s %d %s len %u val %d -> %d (wrote %u, len %u, val %d)%s%s", fIfName, set ? "set" : "get", int(type),
-              requestName(type), unsigned(length), int(value), a.error, unsigned(a.wrote), unsigned(rq.length), int(rq.value), extra,
-              a.accepted ? " [accept mode]" : "");
+    note80211("%s: %s %d %s len %u val %d -> %d (wrote %u, len %u, val %d)%s", fIfName, set ? "set" : "get", int(type),
+              requestName(type), unsigned(length), int(value), a.error, unsigned(a.wrote), unsigned(rq.length), int(rq.value), extra);
   }
   if (!set && type == kPower && !a.error) {
     char caller[32] = {};
@@ -872,22 +688,10 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   // Every scan request and every list end, with a serial and the asking process (ADOPTION.md 6.1 item 3): that is how a
   // client's scan through airportd — CoreWLAN's, which came back empty in 15 ms — is told from airportd's own scheduled ones.
   if (scanSet || (!set && type == kScanResult)) {
-    uint64_t serial = 0;
-    uint32_t records = 0;
-    bool end = false;
+    const bool end = !scanSet && a.error == kErrEndOfResults;
     IOLockLock(fLock);
-    if (scanSet) {
-      serial = ++fScanSerial;
-      fScanRecords = 0;
-    } else {
-      serial = fScanSerial;
-      if (a.error == kErrEndOfResults) {
-        end = true;
-        records = fScanRecords;
-      } else if (!a.error) {
-        ++fScanRecords;
-      }
-    }
+    if (scanSet) ++fScanSerial;
+    const uint64_t serial = fScanSerial;
     IOLockUnlock(fLock);
     if ((scanSet || end) && __atomic_fetch_add(&fScanLines, 1u, __ATOMIC_RELAXED) < kScanLinesMax) {
       char proc[32] = "?";
@@ -899,7 +703,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
                   unsigned(networks), asked ? ", a directed scan" : "");
       else
         note80211("%s: scan %llu read to its end by %s[%d]: %u record(s) served, the list end answered %d", fIfName, serial, proc,
-                  proc_selfpid(), unsigned(records), a.error);
+                  proc_selfpid(), unsigned(a.records), a.error);
     }
   }
   // Sm8750WifiLiveScanV1: every live scan, whatever the scan-line budget (counts only, never a name)
@@ -990,8 +794,7 @@ void Sm8750Wifi80211::postEvent(uint32_t code, const sm8750wifi::a80211::LinkEve
     availability.available = fDriverAvailablePosted > 0 ? 1u : 0u;
     IOLockUnlock(fLock);
   }
-  const auto payload = bsdEventPayload(code, link, code == kEvScanDone && (ucMode() & kUcEventPayloads),
-                                       code == kEvPowerChanged ? &power : nullptr,
+  const auto payload = bsdEventPayload(code, link, code == kEvPowerChanged ? &power : nullptr,
                                        code == kEvDriverAvailable ? &availability : nullptr);
   struct kev_msg m = {};
   m.vendor_code = KEV_VENDOR_APPLE;
@@ -1096,12 +899,9 @@ void Sm8750Wifi80211::radioScanEnds()
   const uint32_t done = sm8750_wifi_scan_done(&result, &published);
   IOLockLock(fLock);
   const bool changed = scanListChanged(fScanEnds, published);
-  uint32_t due = scanEndsFromRadio(fScanEnds, done);
+  uint32_t due = scanEndsFromRadio(fScanEnds, *fState, done);
   const uint64_t askedAt = fRadioAskAt;
-  if (due) {
-    refreshScanLocked();
-    fState->cursor = 0;
-  }
+  if (due) refreshScanLocked();
   const bool power = fState->power;
   const uint32_t networks = fState->scan.count;
   IOLockUnlock(fLock);
@@ -1129,14 +929,6 @@ void Sm8750Wifi80211::noteOtherIoctl(unsigned long cmd)
   if (first)
     note80211("%s: ioctl %#lx (group '%c', number %lu, %lu bytes) passed on", fIfName, cmd, char((cmd >> 8) & 0xff), cmd & 0xff,
               (cmd >> 16) & 0x1fff);
-}
-
-uint32_t Sm8750Wifi80211::ucMode()
-{
-  IOLockLock(fLock);
-  const uint32_t mode = fUcMode;
-  IOLockUnlock(fLock);
-  return mode;
 }
 
 // The discovery identity 27.3's CoreWiFi reads, on one line (ADOPTION.md 6.1 item 2): the controller's override, the
@@ -1168,64 +960,26 @@ void Sm8750Wifi80211::noteIdentity(const char *why)
             "BSD %s", why, override, ifClass, ifOverride, role, name, prefix, unit, fIfName[0] ? fIfName : "(none yet)");
 }
 
-// IOClassNameOverride = "IO80211Controller" (ADOPTION.md P0): the one discovery input of 27.3's CoreWiFi that we lack. CoreWiFi
-// reads registry properties (it imports no IOObjectConformsTo), so the class-name chain that satisfies launchd and
-// SystemConfiguration says nothing to it.
-void Sm8750Wifi80211::setOverride(bool on, bool onInterface)
+// The identity 27.3's user space looks for, on the controller and on the interface, before either is registered. CoreWiFi reads
+// registry properties, not classes (it imports no IOObjectConformsTo), so IOClassNameOverride names the classes for it: without
+// the controller's, airportd finds no Wi-Fi interface; with the controller's class on the interface CoreWiFi logs "not a valid
+// 80211 interface". The library's lookup by IOInterfaceName takes any class, so the controller, which offers the user client,
+// carries the name too. The kernel's native_sandbox_grant compares NativeSandboxGrantProcess whole with one process name.
+void Sm8750Wifi80211::applyInterfaceBinding()
 {
-  if (on) setProperty("IOClassNameOverride", "IO80211Controller");
-  else removeProperty("IOClassNameOverride");
-  if (fNetif) {
-    // The controller override is the cache-adoption A/B.  When the sheng interface-binding
-    // A/B is enabled, keep the child typed as an IO80211Interface: configureInterface()
-    // installs that property before this helper runs, and replacing it with the controller
-    // class makes CoreWiFi log "not a valid 80211 interface" even though en0 is matched.
-    if (onInterface) {
-      if (shengMode() & sm8750wifi::a80211::kShengInterfaceBinding)
-        fNetif->setProperty("IOClassNameOverride", "IO80211Interface");
-      else
-        fNetif->setProperty("IOClassNameOverride", "IO80211Controller");
-    } else if (!(shengMode() & sm8750wifi::a80211::kShengInterfaceBinding)) {
-      fNetif->removeProperty("IOClassNameOverride");
-    }
-  }
-}
-
-// The clean negative creates CWFApple80211 but then rejects en0 as a non-802.11 interface and cannot find its network service.
-// Public sheng facts put the interface identity and grant on the interface before registration (its primary flag is the
-// family's: built-in provider, unit 0).  This switch applies those facts and makes the controller's already-tested user
-// client discoverable; it does not invent virtual-interface wire layouts or claim an IOEthernetInterface subclass.
-void Sm8750Wifi80211::applyInterfaceBinding(bool on)
-{
-  if (on) {
-    setProperty(kIOBuiltin, true);
-    if (fUcMode & sm8750wifi::a80211::kUcOffer)
-      setProperty("IOUserClientClass", "Sm8750Wifi80211Uc");
-    setProperty("IO80211InterfaceRole", "Infrastructure");
-    if (fIfName[0]) setProperty("IOInterfaceName", fIfName);
-    setProperty("IOInterfaceNamePrefix", "en");
-    setProperty("NativeSandboxGrantProcess", "airportd");
-    if (fNetif) {
-      fNetif->setProperty("IO80211InterfaceRole", "Infrastructure");
-      fNetif->setProperty("IOInterfaceNamePrefix", "en");
-      fNetif->setProperty("IOClassNameOverride", "IO80211Interface");
-      fNetif->setProperty("NativeSandboxGrantProcess", "airportd");
-      if (fUcMode & sm8750wifi::a80211::kUcOffer)
-        fNetif->setProperty("IOUserClientClass", "Sm8750Wifi80211Uc");
-    }
-  } else {
-    removeProperty("IOUserClientClass");
-    if (!(fUcMode & sm8750wifi::a80211::kUcControllerName)) removeProperty("IOInterfaceName");
-    if (fNetif) {
-      if (!(fUcMode & sm8750wifi::a80211::kUcOverrideIf)) fNetif->removeProperty("IOClassNameOverride");
-      fNetif->removeProperty("IOUserClientClass");
-    }
-    if (!(shengMode() & sm8750wifi::a80211::kShengGrant)) applyGrant(false);
-  }
-  const bool primary = fNetif && fNetif->getProperty(kIOPrimaryInterface) == kOSBooleanTrue;
-  note80211("%s: interface binding %s (primary=%s, interface IOClassNameOverride=%s, controller user client %s)", fIfName,
-            on ? "enabled" : "disabled", primary ? "true" : "false", on ? "IO80211Interface" : "absent",
-            on ? "offered" : "unchanged");
+  setProperty(kIOBuiltin, true);
+  setProperty("IOClassNameOverride", "IO80211Controller");
+  setProperty("IOUserClientClass", "Sm8750Wifi80211Uc");
+  setProperty("IO80211InterfaceRole", "Infrastructure");
+  if (fIfName[0]) setProperty("IOInterfaceName", fIfName);
+  setProperty("IOInterfaceNamePrefix", "en");
+  setProperty("NativeSandboxGrantProcess", "airportd");
+  if (!fNetif) return;
+  fNetif->setProperty("IO80211InterfaceRole", "Infrastructure");
+  fNetif->setProperty("IOInterfaceNamePrefix", "en");
+  fNetif->setProperty("IOClassNameOverride", "IO80211Interface");
+  fNetif->setProperty("NativeSandboxGrantProcess", "airportd");
+  fNetif->setProperty("IOUserClientClass", "Sm8750Wifi80211Uc");
 }
 
 // The sheng path posts the link event together with the SSID/BSSID state
@@ -1234,9 +988,6 @@ void Sm8750Wifi80211::applyInterfaceBinding(bool on)
 // Ethernet personality.
 void Sm8750Wifi80211::linkChanged(bool up)
 {
-  // Association state is part of the normal menu contract; the sheng A/B bit
-  // only controls the extra interface-binding probes, not whether GET 13/21
-  // and completion events are kept coherent.
   (void)up;
   syncAssociation(true);
 }
@@ -1288,7 +1039,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   powerChanged = powerEventRequired(*fState, raw.power != 0, powerSetAccepted);
   old = observeAssociation(*fState, next, raw.power != 0, emit);
   LinkEvent link = {};
-  link.down = next.authorized ? 0 : 1;
+  link.down = associationUp(next) ? 0 : 1;
   link.rssi = next.rssi;
   link.noise = uint16_t(next.noise);
   link.involuntary = raw.user_stop ? 0 : 1;
@@ -1317,8 +1068,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   if (powerChanged) postEvent(kEvPowerChanged);
   syncDriverAvailable(false, nullptr);
   if (!changed) { IOLockUnlock(fSyncLock); return; }
-  // Emit the association notice before the public link-up sequence, which
-  // waits for AUTHORIZE so configd cannot start DHCP early.
+  // Emit the association notice before the public link-up sequence.
   const auto events = associationEvents(old, next, raw.user_stop);
   for (unsigned i = 0; i < events.count; ++i) postEvent(events.codes[i], link);
   note80211("%s: association state %s (channel %u, %u MHz, phy %u, mcs %u, nss %u, rssi %d, rate %u; events emitted)",
@@ -1351,83 +1101,6 @@ errno_t Sm8750Wifi80211::mediaIoctl(struct ifmediareq *m)
   m->ifm_active = IFM_IEEE80211 | IFM_AUTO;
   m->ifm_count = 1;
   return 0;
-}
-
-// sheng bit 0x1: the 802.11 medium is selected while the bit is on, the Ethernet one otherwise (both stay published — the
-// dictionary was built with them in Sm8750WifiEthernet::start). The family answers SIOCGIFMEDIA from the selection, so the
-// re-select announces the link status again with the chosen medium, as a link change does.
-void Sm8750Wifi80211::applyMedium()
-{
-  const bool on11 = (shengMode() & sm8750wifi::a80211::kShengMedium) != 0 && fMedium11 != nullptr;
-  if (!setMedium11(on11)) return;
-  note80211("%s: the selected medium is %s (the family's SIOCGIFMEDIA answer follows it)", fIfName,
-            on11 ? "IEEE 802.11 auto" : "Ethernet auto full duplex");
-}
-
-// sheng bit 0x10: their NativeSandboxGrantProcess on the interface (ShengEthernet.cpp:283), the kernel-side grant that stands
-// in for the sandbox's verdict when the named process opens the service's user client. Ours is exactly "airportd": our kernel's
-// native_sandbox_grant (the k27 IOUserClient patch) compares the whole property with one process name, so their
-// "airportd,sharingd,wifivelocityd" would never match here. The controller carries it too — it is the service our user client is
-// offered on, and what a lookup by IOInterfaceName (user-client mode 0x2) finds.
-void Sm8750Wifi80211::applyGrant(bool on)
-{
-  if (on) {
-    setProperty("NativeSandboxGrantProcess", "airportd");
-    if (fNetif) fNetif->setProperty("NativeSandboxGrantProcess", "airportd");
-  } else {
-    removeProperty("NativeSandboxGrantProcess");
-    if (fNetif) fNetif->removeProperty("NativeSandboxGrantProcess");
-  }
-  note80211("%s: NativeSandboxGrantProcess %s (the kernel's native_sandbox_grant stands in for the sandbox verdict at the open)",
-            fIfName, on ? "= airportd" : "removed");
-}
-
-void Sm8750Wifi80211::setUcMode(uint32_t mode, const char *why)
-{
-  IOLockLock(fLock);
-  const uint32_t was = fUcMode;
-  fUcMode = mode & 0x3f;
-  IOLockUnlock(fLock);
-  using namespace sm8750wifi::a80211;
-  if ((fUcMode & (kUcOverride | kUcOverrideIf)) != (was & (kUcOverride | kUcOverrideIf)))
-    setOverride((fUcMode & kUcOverride) != 0, (fUcMode & kUcOverrideIf) != 0);
-  // kUcControllerName takes effect at once; the interface's class is decided when the interface is made (a boot argument only).
-  const bool name = (fUcMode & sm8750wifi::a80211::kUcControllerName) != 0;
-  if (name != ((was & sm8750wifi::a80211::kUcControllerName) != 0)) {
-    if (name) {
-      setProperty("IOInterfaceName", fIfName);
-      setProperty("IO80211InterfaceRole", "Infrastructure");
-      setProperty("IOInterfaceNamePrefix", "en");
-    } else {
-      removeProperty("IOInterfaceName");
-    }
-  }
-  note80211("%s: stage mode %#x (was %#x, %s): 0x1 a user client offered, 0x2 the controller carries IOInterfaceName%s, "
-            "0x4 event payloads, 0x8 IOClassNameOverride on the controller, 0x10 the event pipe, 0x20 the override on the "
-            "interface too", fIfName, unsigned(fUcMode), unsigned(was), why, name ? " (set now)" : "");
-  noteIdentity(why);
-}
-
-uint32_t Sm8750Wifi80211::gapMode()
-{
-  IOLockLock(fLock);
-  const uint32_t mode = fState->gaps;
-  IOLockUnlock(fLock);
-  return mode;
-}
-
-void Sm8750Wifi80211::setGapMode(uint32_t mode, const char *why)
-{
-  using namespace sm8750wifi::a80211;
-  const uint32_t masked = mode & kGapAll;
-  IOLockLock(fLock);
-  const uint32_t was = fState->gaps;
-  fState->gaps = masked;
-  fSeen->clear();
-  IOLockUnlock(fLock);
-  note80211("%s: gap switches %#x (was %#x, %s): CHANNELS_INFO %s, COUNTRY_CODE %s",
-            fIfName, unsigned(masked), unsigned(was), why, (masked & kGapChannelsInfo) ? "on" : "off",
-            (masked & kGapCountryCode) ? "on" : "off");
 }
 
 // Sm8750Wifi publishes the alpha2 from the firmware regulatory event on its
@@ -1465,21 +1138,11 @@ void Sm8750Wifi80211::countryChanged(bool force)
 }
 
 // Every open logged, whoever asks and whatever it asks for: that is the question wm3 answers.
-IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt32 type, OSDictionary *properties,
-                                       IOUserClient **handler)
+IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *, UInt32 type, OSDictionary *, IOUserClient **handler)
 {
-  const uint32_t mode = ucMode();
   if (!handler) {
     noteUcFailure("newUserClient handler pointer is null", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnBadArgument);
     return kIOReturnBadArgument;
-  }
-  if (!(mode & sm8750wifi::a80211::kUcOffer)) {
-    IOLockLock(fLock);
-    ++fUcRefused;
-    IOLockUnlock(fLock);
-    noteUserClient("refused (no client offered: mode 0x1 is off)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient offer is disabled", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnUnsupported);
-    return Sm8750WifiEthernet::newUserClient(owningTask, security, type, properties, handler);
   }
   if (!sm8750wifi::a80211::mayOpenClient(wifiCaller(owningTask, false))) {
     IOLockLock(fLock);
@@ -1698,29 +1361,9 @@ IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large,
   ++fUcSelectors;
   IOLockUnlock(fLock);
   // The driver's own errno reaches user space here (which the ioctl path cannot do): 5 ends a scan's result list.
-  if (e == EJUSTRETURN || e == 0) {
-    if (cmd == kUcGetCmd && type == kScanResult) {
-      IOLockLock(fLock);
-      if (fUcScanActive) ++fUcScanRecords;
-      IOLockUnlock(fLock);
-    } else if (cmd == kUcSetCmd && (type == kScanReq || type == kScanReqMultiple)) {
-      IOLockLock(fLock);
-      fUcScanActive = true;
-      fUcScanRecords = 0;
-      IOLockUnlock(fLock);
-    }
-    return kIOReturnSuccess;
-  }
-  if (cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults) {
-    uint32_t records = 0;
-    IOLockLock(fLock);
-    records = fUcScanRecords;
-    fUcScanActive = false;
-    IOLockUnlock(fLock);
-    note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
-  }
+  if (e == EJUSTRETURN || e == 0) return kIOReturnSuccess;
   const IOReturn result = e > 0 ? IOReturn(e) : kIOReturnError;
-  if (!(cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults))
+  if (!isExpectedStatusErrno(cmd == kUcSetCmd, int32_t(type), e))
     noteUcFailure("apple80211 returned an unhandled error", args, cmd, length, data, type, val, result);
   return result;
 }
@@ -1773,124 +1416,6 @@ void Sm8750Wifi80211::noteUcFailure(const char *reason, const IOExternalMethodAr
             unsigned(result), unsigned(cmd), unsigned(length), where, unsigned(type), int(value));
 }
 
-int Sm8750Wifi80211::sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-  Sm8750Wifi80211 *self = a80211Enter();
-  struct Leave {
-    Sm8750Wifi80211 *held;
-    ~Leave()
-    {
-      if (held) a80211Leave();
-    }
-  } leave{self};
-  int value = self ? int(self->ucMode()) : -1;
-  int err = SYSCTL_OUT(req, &value, sizeof value);
-  if (err || !req->newptr) return err;
-  int incoming = 0;
-  err = SYSCTL_IN(req, &incoming, sizeof incoming);
-  if (err) return err;
-  if (!self) return ENODEV;
-  self->setUcMode(uint32_t(incoming), "machdep.sm8750_wifi_a80211_uc");
-  return 0;
-}
-
-int Sm8750Wifi80211::sysctlGaps(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-  Sm8750Wifi80211 *self = a80211Enter();
-  struct Leave {
-    Sm8750Wifi80211 *held;
-    ~Leave()
-    {
-      if (held) a80211Leave();
-    }
-  } leave{self};
-  int value = self ? int(self->gapMode()) : -1;
-  int err = SYSCTL_OUT(req, &value, sizeof value);
-  if (err || !req->newptr) return err;
-  int incoming = 0;
-  err = SYSCTL_IN(req, &incoming, sizeof incoming);
-  if (err) return err;
-  if (!self) return ENODEV;
-  self->setGapMode(uint32_t(incoming), "machdep.sm8750_wifi_a80211_gaps");
-  return 0;
-}
-
-uint32_t Sm8750Wifi80211::acceptMode()
-{
-  IOLockLock(fLock);
-  const uint32_t mode = fState->accept;
-  IOLockUnlock(fLock);
-  return mode;
-}
-
-// A new accept mode: the kind table starts again, so the log shows every kind airportd asks from now on with the new answers.
-void Sm8750Wifi80211::setAcceptMode(uint32_t mode, const char *why)
-{
-  IOLockLock(fLock);
-  const uint32_t was = fState->accept;
-  fState->accept = mode & 0xf;
-  fSeen->clear();
-  IOLockUnlock(fLock);
-  note80211("%s: accept mode %#x (was %#x, %s): every request kind is logged again from here", fIfName, unsigned(mode & 0xf),
-            unsigned(was), why);
-}
-
-uint32_t Sm8750Wifi80211::shengMode()
-{
-  IOLockLock(fLock);
-  const uint32_t mode = fState->sheng;
-  IOLockUnlock(fLock);
-  return mode;
-}
-
-// A new set of the UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): each bit its own A/B, the ones with a state
-// beyond the answers applied at once — the medium re-selected (0x1), the grant property set or removed (0x10). The kind table
-// starts again so every request is re-logged with the new answers (bit 0x4 changes CARD_CAPABILITIES).
-void Sm8750Wifi80211::setShengMode(uint32_t mode, const char *why)
-{
-  using namespace sm8750wifi::a80211;
-  const uint32_t masked = mode & kShengAll;
-  IOLockLock(fLock);
-  const uint32_t was = fState->sheng;
-  fState->sheng = masked;
-  fSeen->clear();
-  IOLockUnlock(fLock);
-  if (((masked ^ was) & kShengMedium) && fMedium11) applyMedium();
-  if ((masked ^ was) & kShengGrant) applyGrant((masked & kShengGrant) != 0);
-  if ((masked ^ was) & (kShengInterfaceBinding | kShengInterfaceUc)) {
-    const bool on = (masked & kShengInterfaceBinding) != 0;
-    applyInterfaceBinding(on);
-    if (masked & kShengInterfaceUc)
-      setUcMode(ucMode() | kUcOffer | kUcControllerName | kUcOverride | kUcOverrideIf, "sheng interface user client");
-  }
-  note80211("%s: sheng mode %#x (was %#x, %s): 0x1 the 802.11 medium selected, 0x2 SSID/BSSID events beside link ones, 0x4 card "
-            "caps bit 46, 0x8 kernel-buffer copies for user-client requests, 0x10 NativeSandboxGrantProcess, 0x20 SIOCGIFMEDIA "
-            "in the filter, 0x40 interface identity, 0x80 interface user client, 0x100 association state; every request kind is "
-            "logged again from here",
-            fIfName, unsigned(masked), unsigned(was), why);
-}
-
-int Sm8750Wifi80211::sysctlSheng(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-  Sm8750Wifi80211 *self = a80211Enter();
-  struct Leave {
-    Sm8750Wifi80211 *held;
-    ~Leave()
-    {
-      if (held) a80211Leave();
-    }
-  } leave{self};
-  int value = self ? int(self->shengMode()) : -1;
-  int err = SYSCTL_OUT(req, &value, sizeof value);
-  if (err || !req->newptr) return err;
-  int incoming = 0;
-  err = SYSCTL_IN(req, &incoming, sizeof incoming);
-  if (err) return err;
-  if (!self) return ENODEV;
-  self->setShengMode(uint32_t(incoming), "machdep.sm8750_wifi_sheng");
-  return 0;
-}
-
 void Sm8750Wifi80211::report(const char *why)
 {
   IOLockLock(fLock);
@@ -1898,7 +1423,7 @@ void Sm8750Wifi80211::report(const char *why)
   const uint32_t kinds = fSeen->count, overflow = fSeen->overflow, scans = fState->scanRequests, results = fState->resultsServed;
   const uint32_t ends = fState->listEnds, networks = fState->scan.count, powerSets = fState->powerSets;
   const bool power = fState->power;
-  const uint32_t accept = fState->accept, accepted = fState->acceptedUnknown, ucMode = fUcMode, ucClients = fUcClients;
+  const uint32_t ucClients = fUcClients;
   const uint64_t ucOpens = fUcOpens, ucRefused = fUcRefused, ucSelectors = fUcSelectors, serial = fScanSerial;
   const uint64_t stamp = requests + events + other;
   const bool changed = stamp != fReported;
@@ -1916,13 +1441,12 @@ void Sm8750Wifi80211::report(const char *why)
     it->release();
   }
   // The client line goes first and alone: in wm2 four of six summaries were cut by interleaving and this tail was lost.
-  note80211("%s (%s): the controller's clients: %u (%s); user clients: %llu opened, %llu refused, %u alive, %llu selector call(s); "
-            "modes accept %#x uc %#x", fIfName, why, clients, names, ucOpens, ucRefused, unsigned(ucClients), ucSelectors,
-            unsigned(accept), unsigned(ucMode));
-  note80211("%s (%s): %llu request(s) of %u kind(s)%s, %llu unknown, %u answered by the accept mode; %u scan(s) (serial %llu), %u "
+  note80211("%s (%s): the controller's clients: %u (%s); user clients: %llu opened, %llu refused, %u alive, %llu selector call(s)",
+            fIfName, why, clients, names, ucOpens, ucRefused, unsigned(ucClients), ucSelectors);
+  note80211("%s (%s): %llu request(s) of %u kind(s)%s, %llu unknown; %u scan(s) (serial %llu), %u "
             "result(s) served, %u list end(s), %u network(s); power %s (%u set(s)); %llu event(s), %llu refused; %llu other "
             "ioctl(s)",
-            fIfName, why, requests, unsigned(kinds), overflow ? " (the kind table is full)" : "", unknown, unsigned(accepted),
+            fIfName, why, requests, unsigned(kinds), overflow ? " (the kind table is full)" : "", unknown,
             unsigned(scans), serial, unsigned(results), unsigned(ends), unsigned(networks), power ? "on" : "off",
             unsigned(powerSets), events, eventErrors, other);
 }
@@ -1933,7 +1457,6 @@ void Sm8750Wifi80211::reportTick(thread_call_param_t p, thread_call_param_t)
   Tick tick(self);
   if (!tick.run) return;
   self->report("summary");
-  self->arm(self->fReportCall, kReportMs);
 }
 
 // Every thread call out of its callback and none armed: fStopping is already set, so no callback arms another (review F4).
@@ -1957,8 +1480,6 @@ void Sm8750Wifi80211::stop(IOService *provider)
   if (fPublished) fPublished->remove();   // no publication arms the attach step from here on
   fPublished = nullptr;
   fStopping = true;
-  if (fSysctl) unregisterAcceptSysctl();
-  fSysctl = false;
   quiesceCalls();
   // Only a filter the stack has not freed itself may be detached (review F2): fFilterGone / fFilter are set by the detached
   // callback, which the stack calls for its own teardown too.

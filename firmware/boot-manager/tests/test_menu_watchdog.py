@@ -16,8 +16,8 @@ LINKED = [HERE.parent / "ErhaiBootBridge.c", HERE.parent / "ErhaiTouch.c", HERE.
 FUNCTION = re.compile(r"^(?:[A-Za-z_][\w ]*[ *])?(\w+) ?\((?!.*;\s*$)")
 MAX_STALL_US = 1000000
 FEEDERS = {"MenuWait", "UniXNUBootEntry"}
-# What Nt36536Protocol.h waits with, NT36536_SETTLE_MS at the longest. Its only start takes about a second with the transfers.
-DELAYS = {"touch_delay_us", "touch_sleep_ms"}
+# TouchSpiTiming.h waits 2 us with it at each end of a transfer.
+DELAYS = {"touch_delay_us"}
 
 
 def post_image(patch):

@@ -1,0 +1,681 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 14:51:02 +0800
+Subject: [PATCH] arm64: activate the system cache, and say what keeps the SoC
+ awake
+
+Linux activates the slices of the last-level cache when llcc-qcom probes and
+when the GPU starts. Nothing did here, so the traffic of the CPUs, the SMMUs and
+the GPU went to the DRAM without it. The slices of both are written at early
+boot, as they have to be before a driver starts the ADSP, and with them the
+island slice (SCID 12), without which the CPU subsystem may not go down. The
+registers and their values are those of llcc-qcom.c (sm8750_data,
+_qcom_llcc_cfg_program_v6): the attributes through the broadcast OR view, the
+status through the broadcast AND view, the number of banks from bank 0.
+
+The sleep counters that each subsystem keeps in SMEM (Linux qcom_stats.c) are
+printed before and after a sleep, next to the AOP's, and are in
+machdep.sm8750_sleep: a subsystem that did not sleep is the one that kept the
+SoC awake.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 2265876..ef3c61f 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -155,6 +155,21 @@ SYSCTL_PROC(_machdep, OID_AUTO, sm8750_cpuidle_level,
+     0, 0, sysctl_sm8750_cpuidle_level, "I",
+     "sm8750-cpuidle: the deepest level in force (0 WFI .. the boot argument's level)");
+ 
++static int
++sysctl_sm8750_sleep SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t len = 2048;
++	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t n = sm8750_sleep_format(buf, len);
++	int error = SYSCTL_OUT(req, buf, n + 1);
++	kfree_data(buf, len);
++	return error;
++}
++
+ /* the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
+ extern size_t erhai_boot_guard_format(char *buf, size_t len);
+ 
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index a134df3..02973fb 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -211,6 +211,244 @@ sm8750_rpmh_line(char *buf, size_t len)
+ 	return n;
+ }
+ 
++/*
++ * SMEM subsystem sleep stats (Linux drivers/soc/qcom/qcom_stats.c and drivers/soc/qcom/smem.c):
++ * prints each present subsystem as "<name> <count>/<sec>.<ms>s[*]", where "*" marks a subsystem
++ * currently in sleep (last_entered_at > last_exited_at, accumulated adjusted by now - entered).
++ */
++static size_t
++sm8750_smem_sleep_line(char *buf, size_t len)
++{
++	if (sm8750_smem == NULL) {
++		size_t n = 0;
++		sm8750_append_fmt(&n, len, snprintf(buf, len, "not mapped"));
++		return n;
++	}
++	const uint64_t now = sm8750_counter();
++	size_t n = 0;
++	unsigned shown = 0;
++	for (size_t i = 0; i < SM8750_SMEM_SUBSYS_COUNT; i++) {
++		const struct sm8750_smem_subsys_desc *d = &sm8750_smem_subsystems[i];
++		struct sm8750_smem_sleep_stat st;
++		if (!sm8750_smem_read_sleep_stat(sm8750_smem, SM8750_SMEM_SIZE, d->pid, d->item, now, &st)) {
++			continue;
++		}
++		const uint64_t ms = st.accumulated / 19200ULL;
++		sm8750_append_fmt(&n, len, snprintf(buf + n, len > n ? len - n : 0, "%s%s %u/%llu.%03llus%s",
++		    shown ? " " : "", d->name, st.count, ms / 1000ULL, ms % 1000ULL, st.in_sleep ? "*" : ""));
++		shown++;
++	}
++	if (shown == 0) {
++		struct sm8750_smem_part gpart;
++		const bool has_toc = sm8750_smem_find_partition(sm8750_smem, SM8750_SMEM_SIZE,
++		    SM8750_SMEM_GLOBAL_HOST, SM8750_SMEM_GLOBAL_HOST, &gpart);
++		sm8750_append_fmt(&n, len, snprintf(buf, len, "%s", has_toc ? "none" : "no-toc"));
++	}
++	return n;
++}
++
++/*
++ * The LLCC island slice, which any ss3 needs. Ubuntu on this SoC found that with the island slice's ways only as bonus ways (the
++ * upstream SM8750 table), every system sleep that reached CX collapse reset the SoC (PS_HOLD), and that reserving them (the
++ * downstream table) cured it. The boot chain leaves them as bonus ways. LLCC v6 (SM8750): slice n's TRP_ATTR0 (reserved ways) at
++ * 0x41000 + 64 n and TRP_ATTR1 (bonus ways) at +8, through the broadcast base 0x26800000; ISLAND1 is SCID 12 and needs reserved
++ * ways 0x7fffffff and no bonus ways.
++ */
++#define SM8750_LLCC_BROADCAST    0x26800000ULL
++#define SM8750_LLCC_TRP_ATTR     0x41000ULL
++#define SM8750_LLCC_ISLAND1      12
++
++static const volatile uint32_t *sm8750_llcc_trp;   /* the TRP_ATTR page */
++
++/*
++ * LLCC ISLAND1 (SCID 12) reservation at EARLY_BOOT, before any
++ * kext starts ADSP PAS, matching Linux CONFIG_QCOM_LLCC=y probe order (drivers/soc/qcom/llcc-qcom.c
++ * sm8750_data / _qcom_llcc_cfg_program_v6, arch/arm64/boot/dts/qcom/sm8750.dtsi): writes and ATTR0..3
++ * go through the broadcast OR view, num_banks comes from bank0 COMMON_STATUS0, and TRP_STATUS uses
++ * the broadcast AND view.
++ */
++static void
++sm8750_llcc_reserve_island(volatile uint32_t *trp)
++{
++	const volatile uint32_t *hw_page = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_OR_PA + SM8750_LLCC_V6_HW_INFO_OFF, 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	const volatile uint32_t *stat_page = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_AND_PA + (SM8750_LLCC_ISLAND1_STAT & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	const volatile uint32_t *bank0_page = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BANK0_PA + (SM8750_LLCC_V6_STATUS0_OFF & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	if (hw_page == NULL || stat_page == NULL || bank0_page == NULL) {
++		printf("sm8750-pm: LLCC ISLAND1 (SCID 12) at boot: auxiliary windows failed to map; nothing written\n");
++		goto out_unmap;
++	}
++	const uint32_t attr_base = (SM8750_LLCC_ISLAND1 * 64u) / 4u;
++	const uint32_t hw_info = hw_page[0];
++	const uint32_t status0 = bank0_page[(SM8750_LLCC_V6_STATUS0_OFF & 0xfffu) / 4u];
++	const uint32_t trp_stat = stat_page[(SM8750_LLCC_ISLAND1_STAT & 0xfffu) / 4u];
++	const uint32_t or_attr0 = trp[attr_base + 0u];
++	const uint32_t or_attr1 = trp[attr_base + 2u];
++	const uint32_t or_attr2 = trp[attr_base + 4u];
++	const uint32_t or_attr3 = trp[attr_base + 5u];
++	const struct sm8750_llcc_plan plan = sm8750_llcc_plan_island1(
++	    hw_info, status0, trp_stat, or_attr0, or_attr1, or_attr2, or_attr3);
++	printf("sm8750-pm: LLCC ISLAND1 (SCID 12) at boot: pre-ADSP hw-info %#x, status0 %#x (%u banks), "
++	    "trp_status(AND) %#x, ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x\n",
++	    hw_info, status0, plan.banks, trp_stat, or_attr0, or_attr1, or_attr2, or_attr3);
++	if (plan.status == SM8750_LLCC_PLAN_ALREADY_RESERVED) {
++		printf("sm8750-pm: LLCC ISLAND1 (SCID 12) at boot: already reserved; nothing written\n");
++		goto out_unmap;
++	}
++	if (plan.status != SM8750_LLCC_PLAN_PROGRAM) {
++		const char *why = plan.status == SM8750_LLCC_PLAN_ACTIVE ? "SCID 12 active" :
++		    plan.status == SM8750_LLCC_PLAN_BAD_BANKS ? "invalid bank count" : "LLCC v6 not accessible";
++		printf("sm8750-pm: LLCC ISLAND1 (SCID 12) at boot: refused (%s); nothing written\n", why);
++		goto out_unmap;
++	}
++	trp[attr_base + 0u] = plan.attr0_want;
++	__builtin_arm_dsb(DSB_SY);
++	trp[attr_base + 2u] = plan.attr1_want;
++	__builtin_arm_dsb(DSB_SY);
++	if (plan.write_attr2) {
++		trp[attr_base + 4u] = plan.attr2_want;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (plan.write_attr3) {
++		trp[attr_base + 5u] = plan.attr3_want;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	const uint32_t rb_or0 = trp[attr_base + 0u];
++	const uint32_t rb_or1 = trp[attr_base + 2u];
++	const uint32_t rb_or2 = trp[attr_base + 4u];
++	const uint32_t rb_or3 = trp[attr_base + 5u];
++	if (sm8750_llcc_verify_island1(&plan, rb_or0, rb_or1, rb_or2, rb_or3)) {
++		printf("sm8750-pm: LLCC ISLAND1 (SCID 12) at boot: programmed and verified: "
++		    "ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x\n",
++		    rb_or0, rb_or1, rb_or2, rb_or3);
++		goto out_unmap;
++	}
++	printf("sm8750-pm: LLCC ISLAND1 (SCID 12) at boot: readback mismatch "
++	    "(ATTR0 %#x, ATTR1 %#x, ATTR2 %#x, ATTR3 %#x); restoring\n",
++	    rb_or0, rb_or1, rb_or2, rb_or3);
++	if (plan.write_attr3) {
++		trp[attr_base + 5u] = or_attr3;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (plan.write_attr2) {
++		trp[attr_base + 4u] = or_attr2;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	trp[attr_base + 2u] = or_attr1;
++	__builtin_arm_dsb(DSB_SY);
++	trp[attr_base + 0u] = or_attr0;
++	__builtin_arm_dsb(DSB_SY);
++out_unmap:
++	if (bank0_page != NULL) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)bank0_page, 0x1000);
++	}
++	if (stat_page != NULL) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)stat_page, 0x1000);
++	}
++	if (hw_page != NULL) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)hw_page, 0x1000);
++	}
++}
++
++/*
++ * The slices of llcc-qcom.c sm8750_data that something here uses: those Linux activates at probe, and the GPU's two. Until a
++ * slice is active its traffic goes to the DRAM uncached, and nothing before the kernel activates one.
++ */
++static const struct {
++	const char *name;
++	uint32_t id, kib;
++	bool fixed, write_scid, write_cacheable;
++} sm8750_llcc_slices[] = {
++	{ "CPUSS", 1, 5120, .write_scid = true },
++	{ "GPU", 9, 5632, .fixed = true, .write_scid = true, .write_cacheable = true },
++	{ "GPUHTW", 11, 512, .fixed = true },
++	{ "MMUHWT", 18, 768, .fixed = true },
++	{ "WRCACHE", 31, 512, .fixed = true },
++};
++
++static void
++sm8750_llcc_activate(void)
++{
++	const volatile uint32_t *bank0 = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BANK0_PA + (SM8750_LLCC_V6_STATUS0_OFF & ~0xfffu), 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	const volatile uint32_t *every = (const volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_AND_PA, 0x20000, VM_WIMG_IO, VM_PROT_READ, true);
++	volatile uint32_t *any = (volatile uint32_t *)io_map(
++	    SM8750_LLCC_BCAST_OR_PA, 0x43000, VM_WIMG_IO, VM_PROT_READ | VM_PROT_WRITE, true);
++	const uint32_t banks = bank0[(SM8750_LLCC_V6_STATUS0_OFF & 0xfffu) / 4u] >> 28;
++
++	for (size_t i = 0; banks != 0 && i < sizeof(sm8750_llcc_slices) / sizeof(sm8750_llcc_slices[0]); i++) {
++		const uint32_t id = sm8750_llcc_slices[i].id;
++		volatile uint32_t *attr = any + (0x41000u + 64u * id) / 4u, *control = any + id * 0x1000u / 4u;
++		const uint32_t found = control[1];
++		uint32_t us = 0;
++
++		attr[0] = 0;                                                    /* reserved ways */
++		attr[2] = 0xffffffffu;                                          /* bonus ways */
++		attr[4] = (sm8750_llcc_slices[i].fixed ? 1u << 8 : 0u) | 1u << 12;      /* fixed size, priority 1 */
++		attr[5] = sm8750_llcc_slices[i].kib * 1024u / banks / 64u;
++		if (sm8750_llcc_slices[i].write_scid) {
++			any[0x42080u / 4u] |= 1u << id;
++		}
++		if (sm8750_llcc_slices[i].write_cacheable) {
++			any[0x42088u / 4u] |= 1u << id;
++		}
++		__builtin_arm_dsb(DSB_SY);
++		control[0] = 1u << 1 | 1u << 0;                                 /* activate, trigger */
++		__builtin_arm_dsb(DSB_SY);
++		control[0] = 1u << 1;
++		__builtin_arm_dsb(DSB_SY);
++		/* Complete on every bank, inactive on none. */
++		while ((!(every[id * 0x1000u / 4u + 1] & 1u << 4) || (control[1] & 1u << 1)) && us++ < 100) {
++			delay(1);
++		}
++		printf("sm8750-pm: LLCC %s (SCID %u) %u KiB: status %#x -> %#x after %u us\n", sm8750_llcc_slices[i].name, id,
++		    sm8750_llcc_slices[i].kib, found, control[1], us);
++		control[2] = 1;                                                 /* clear the completion */
++		__builtin_arm_dsb(DSB_SY);
++	}
++	ml_io_unmap((vm_offset_t)any, 0x43000);
++	ml_io_unmap((vm_offset_t)every, 0x20000);
++	ml_io_unmap((vm_offset_t)bank0, 0x1000);
++}
++
++/* Whether the slice is reserved now, with its two words for the console. A suspend asks at its entry: ss3 without it resets the SoC. */
++static bool
++sm8750_llcc_island(uint32_t *reserved_ways, uint32_t *bonus_ways)
++{
++	*reserved_ways = sm8750_llcc_trp ? sm8750_llcc_trp[(SM8750_LLCC_ISLAND1 * 64) / 4] : 0;
++	*bonus_ways = sm8750_llcc_trp ? sm8750_llcc_trp[(SM8750_LLCC_ISLAND1 * 64 + 8) / 4] : 0;
++	return sm8750_pm_llcc_island_ok(*reserved_ways, *bonus_ways);
++}
++
++/* EARLY_BOOT, before the ADSP starts. */
++static void
++sm8750_llcc_init(void)
++{
++	volatile uint32_t *trp = (volatile uint32_t *)ml_io_map(SM8750_LLCC_BROADCAST + SM8750_LLCC_TRP_ATTR, 0x1000);
++	if (trp == NULL) {
++		printf("sm8750-pm: the LLCC broadcast window does not map: ss3 stays off\n");
++		return;
++	}
++	sm8750_llcc_reserve_island(trp);
++	sm8750_llcc_activate();
++	sm8750_llcc_trp = trp;
++	uint32_t reserved_ways, bonus_ways;
++	const bool ok = sm8750_llcc_island(&reserved_ways, &bonus_ways);
++	printf("sm8750-pm: LLCC ISLAND1 (SCID 12): reserved ways %#x, bonus ways %#x: %s\n", reserved_ways, bonus_ways, ok ?
++	    "reserved, as CX collapse needs" : "NOT reserved: a CX collapse in sleep would reset the SoC (as Ubuntu found); no ss3");
++}
++
++static size_t
++sm8750_llcc_line(char *buf, size_t len)
++{
++	uint32_t reserved_ways, bonus_ways;
++	const bool ok = sm8750_llcc_island(&reserved_ways, &bonus_ways);
++	return (size_t)snprintf(buf, len, "LLCC island %s (%#x/%#x)", ok ? "reserved" : "not reserved", reserved_ways, bonus_ways);
++}
++
+ static void
+ sm8750_pm_probe(void)
+ {
+diff --git a/osfmk/arm64/sm8750_pm_blockers.h b/osfmk/arm64/sm8750_pm_blockers.h
+new file mode 100644
+index 0000000..1aa5458
+--- /dev/null
++++ b/osfmk/arm64/sm8750_pm_blockers.h
+@@ -0,0 +1,378 @@
++/*
++ * Copyright (c) 2026 yzddmr6. Modifications to XNU under the Apple Public Source License 2.0.
++ *
++ * Pure inline C decoders and guards for SM8750 sleep blocker observation and pre-ADSP LLCC ISLAND1
++ * setup (no kernel headers, host-testable):
++ *   1. SMEM@0x81d00000 (0x200000 bytes, Linux arch/arm64/boot/dts/qcom/sm8750.dtsi and
++ *      drivers/soc/qcom/smem.c + drivers/soc/qcom/qcom_stats.c): read-only partition lookup and
++ *      subsystem sleep_stats decoding with live-sleep duration adjustment.
++ *   2. LLCC ISLAND1 (SCID 12, Linux drivers/soc/qcom/llcc-qcom.c sm8750_data /
++ *      _qcom_llcc_cfg_program_v6 and sm8750.dtsi system-cache-controller@24800000): pre-ADSP
++ *      programming preconditions and OR/AND readback verification.
++ */
++#ifndef SM8750_PM_BLOCKERS_H
++#define SM8750_PM_BLOCKERS_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* ---- 1. SMEM subsystem sleep_stats (Linux smem.c & qcom_stats.c) ---- */
++
++#define SM8750_SMEM_PA              0x81D00000ULL /* arch/arm64/boot/dts/qcom/sm8750.dtsi smem@81d00000 */
++#define SM8750_SMEM_SIZE            0x200000u
++
++#define SM8750_SMEM_TOC_MAGIC       0x434F5424u   /* "$TOC" */
++#define SM8750_SMEM_PART_MAGIC      0x54525024u   /* "$PRT" */
++#define SM8750_SMEM_CANARY          0xA5A5u
++#define SM8750_SMEM_TOC_HEADER      32u
++#define SM8750_SMEM_TOC_ENTRY       48u
++#define SM8750_SMEM_PART_HEADER     32u
++#define SM8750_SMEM_ENTRY_HEADER    16u
++#define SM8750_SMEM_LOCAL_HOST      0u
++#define SM8750_SMEM_GLOBAL_HOST     0xFFFEu
++#define SM8750_SMEM_HOST_ANY        0xFFFFu
++
++struct sm8750_smem_part {
++	uint32_t offset;
++	uint32_t size;
++	uint32_t cacheline;
++};
++
++struct sm8750_smem_subsys_desc {
++	const char *name;
++	uint16_t    item;
++	uint16_t    pid;
++};
++
++/*
++ * Linux drivers/soc/qcom/qcom_stats.c subsystems[] table, ordered with APSS and the primary
++ * SM8750 subsystems first so they stay visible even in bounded log lines; absent items are skipped.
++ */
++static const struct sm8750_smem_subsys_desc sm8750_smem_subsystems[] = {
++	{ "apss",        631u, SM8750_SMEM_HOST_ANY },
++	{ "adsp",        606u, 2u  },
++	{ "adsp_island", 613u, 2u  },
++	{ "cdsp",        607u, 5u  },
++	{ "soccp",       607u, 19u },
++	{ "modem",       605u, 1u  },
++	{ "gpu",         609u, 0u  },
++	{ "display",     610u, 0u  },
++	{ "wpss",        605u, 13u },
++	{ "slpi",        608u, 3u  },
++	{ "slpi_island", 613u, 3u  },
++	{ "cdsp1",       607u, 12u },
++	{ "gpdsp0",      607u, 17u },
++	{ "gpdsp1",      607u, 18u },
++	{ "dcp",         607u, 22u },
++};
++
++#define SM8750_SMEM_SUBSYS_COUNT \
++	(sizeof(sm8750_smem_subsystems) / sizeof(sm8750_smem_subsystems[0]))
++
++struct sm8750_smem_sleep_stat {
++	uint32_t stat_type;
++	uint32_t count;
++	uint64_t last_entered;
++	uint64_t last_exited;
++	uint64_t accumulated;
++	bool     in_sleep;
++};
++
++static inline uint32_t
++sm8750_smem_rd32(const volatile uint32_t *smem_words, uint32_t byte_off)
++{
++	return smem_words[byte_off >> 2];
++}
++
++static inline bool
++sm8750_smem_fits(uint64_t at, uint64_t len, uint64_t limit)
++{
++	return at <= limit && len <= limit - at;
++}
++
++static inline uint32_t
++sm8750_smem_align_up(uint32_t val, uint32_t align)
++{
++	return (val + align - 1u) & ~(align - 1u);
++}
++
++static inline bool
++sm8750_smem_find_partition(const volatile uint32_t *smem, uint32_t smem_size,
++    uint16_t host, uint16_t remote, struct sm8750_smem_part *out)
++{
++	if (smem == NULL || smem_size < 0x2000u || (smem_size & 0xfffu) != 0u) {
++		return false;
++	}
++	const uint32_t toc = smem_size - 0x1000u;
++	if (sm8750_smem_rd32(smem, toc) != SM8750_SMEM_TOC_MAGIC ||
++	    sm8750_smem_rd32(smem, toc + 4u) != 1u) {
++		return false;
++	}
++	const uint32_t count = sm8750_smem_rd32(smem, toc + 8u);
++	if (count > (0x1000u - SM8750_SMEM_TOC_HEADER) / SM8750_SMEM_TOC_ENTRY) {
++		return false;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		const uint32_t e = toc + SM8750_SMEM_TOC_HEADER + i * SM8750_SMEM_TOC_ENTRY;
++		const uint32_t off = sm8750_smem_rd32(smem, e);
++		const uint32_t sz = sm8750_smem_rd32(smem, e + 4u);
++		const uint32_t hosts = sm8750_smem_rd32(smem, e + 12u);
++		const uint32_t cl = sm8750_smem_rd32(smem, e + 16u);
++		const uint16_t h0 = (uint16_t)(hosts & 0xffffu);
++		const uint16_t h1 = (uint16_t)(hosts >> 16);
++		if (off == 0u || sz == 0u) {
++			continue;
++		}
++		if (!((h0 == host && h1 == remote) || (h0 == remote && h1 == host))) {
++			continue;
++		}
++		if (!sm8750_smem_fits(off, sz, toc) || sz < SM8750_SMEM_PART_HEADER + 2u * SM8750_SMEM_ENTRY_HEADER ||
++		    (off & 7u) != 0u || (sz & 3u) != 0u) {
++			return false;
++		}
++		if (cl != 0u && (cl & (cl - 1u)) != 0u) {
++			return false;
++		}
++		if (sm8750_smem_rd32(smem, off) != SM8750_SMEM_PART_MAGIC ||
++		    sm8750_smem_rd32(smem, off + 4u) != hosts ||
++		    sm8750_smem_rd32(smem, off + 8u) != sz) {
++			return false;
++		}
++		const uint32_t free_u = sm8750_smem_rd32(smem, off + 12u);
++		const uint32_t free_c = sm8750_smem_rd32(smem, off + 16u);
++		if (free_u < SM8750_SMEM_PART_HEADER || free_u > free_c || free_c > sz) {
++			return false;
++		}
++		out->offset = off;
++		out->size = sz;
++		out->cacheline = cl != 0u ? cl : 8u;
++		return true;
++	}
++	return false;
++}
++
++static inline bool
++sm8750_smem_find_in_part(const volatile uint32_t *smem, const struct sm8750_smem_part *p,
++    uint16_t item, uint32_t *item_off, uint32_t *item_size)
++{
++	/* Uncached list: forward from PART_HEADER to offset_free_uncached (smem.c qcom_smem_get_private). */
++	const uint32_t end_u = sm8750_smem_rd32(smem, p->offset + 12u);
++	if (end_u >= SM8750_SMEM_PART_HEADER && end_u <= p->size) {
++		uint32_t at = SM8750_SMEM_PART_HEADER;
++		while (at < end_u && (at & 3u) == 0u) {
++			if (!sm8750_smem_fits(at, SM8750_SMEM_ENTRY_HEADER, end_u)) {
++				break;
++			}
++			const uint32_t w0 = sm8750_smem_rd32(smem, p->offset + at);
++			const uint32_t bytes = sm8750_smem_rd32(smem, p->offset + at + 4u);
++			const uint32_t pads = sm8750_smem_rd32(smem, p->offset + at + 8u);
++			if ((w0 & 0xffffu) != SM8750_SMEM_CANARY) {
++				break;
++			}
++			const uint32_t pad_data = pads & 0xffffu;
++			const uint32_t pad_hdr = pads >> 16;
++			const uint64_t step = (uint64_t)SM8750_SMEM_ENTRY_HEADER + pad_hdr + bytes;
++			if (step > (uint64_t)(end_u - at) || pad_data > bytes) {
++				break;
++			}
++			if ((w0 >> 16) == item) {
++				const uint32_t off = p->offset + at + SM8750_SMEM_ENTRY_HEADER + pad_hdr;
++				if ((off & 3u) != 0u) {
++					return false;
++				}
++				*item_off = off;
++				*item_size = bytes - pad_data;
++				return true;
++			}
++			at += (uint32_t)step;
++		}
++	}
++	/* Cached list: backward from end of partition to offset_free_cached (smem.c qcom_smem_get_private). */
++	const uint32_t end_c = sm8750_smem_rd32(smem, p->offset + 16u);
++	const uint32_t hdr = sm8750_smem_align_up(SM8750_SMEM_ENTRY_HEADER, p->cacheline);
++	if (hdr >= SM8750_SMEM_ENTRY_HEADER && hdr <= p->size && end_c <= p->size) {
++		uint32_t e = p->size - hdr;
++		while (e > end_c && (e & 3u) == 0u) {
++			const uint32_t w0 = sm8750_smem_rd32(smem, p->offset + e);
++			const uint32_t bytes = sm8750_smem_rd32(smem, p->offset + e + 4u);
++			const uint32_t pads = sm8750_smem_rd32(smem, p->offset + e + 8u);
++			const uint32_t pad_data = pads & 0xffffu;
++			if ((w0 & 0xffffu) != SM8750_SMEM_CANARY || bytes > e ||
++			    e - bytes < SM8750_SMEM_PART_HEADER || pad_data > bytes) {
++				break;
++			}
++			if ((w0 >> 16) == item) {
++				const uint32_t off = p->offset + e - bytes;
++				if ((off & 3u) != 0u) {
++					return false;
++				}
++				*item_off = off;
++				*item_size = bytes - pad_data;
++				return true;
++			}
++			if ((uint64_t)bytes + hdr > e) {
++				break;
++			}
++			e -= bytes + hdr;
++		}
++	}
++	return false;
++}
++
++/*
++ * Resolve an SMEM item using Linux __qcom_smem_get() rules (drivers/soc/qcom/smem.c:680-699):
++ * if a private partition exists for (APPS=0, pid), search only that partition; otherwise search
++ * the global partition (0xFFFE, 0xFFFE).
++ */
++static inline bool
++sm8750_smem_lookup_item(const volatile uint32_t *smem, uint32_t smem_size,
++    uint16_t pid, uint16_t item, uint32_t *item_off, uint32_t *item_size)
++{
++	struct sm8750_smem_part part;
++	if (pid != SM8750_SMEM_HOST_ANY &&
++	    sm8750_smem_find_partition(smem, smem_size, SM8750_SMEM_LOCAL_HOST, pid, &part)) {
++		return sm8750_smem_find_in_part(smem, &part, item, item_off, item_size);
++	}
++	if (sm8750_smem_find_partition(smem, smem_size, SM8750_SMEM_GLOBAL_HOST, SM8750_SMEM_GLOBAL_HOST, &part)) {
++		return sm8750_smem_find_in_part(smem, &part, item, item_off, item_size);
++	}
++	return false;
++}
++
++/*
++ * Read a 32-byte struct sleep_stats from SMEM (drivers/soc/qcom/qcom_stats.c:80-101) with
++ * retry consistency across the 32-bit words and live-sleep duration adjustment using NOW_TICKS
++ * (19.2 MHz arch timer).
++ */
++static inline bool
++sm8750_smem_read_sleep_stat(const volatile uint32_t *smem, uint32_t smem_size,
++    uint16_t pid, uint16_t item, uint64_t now_ticks, struct sm8750_smem_sleep_stat *out)
++{
++	uint32_t off = 0, sz = 0;
++	if (!sm8750_smem_lookup_item(smem, smem_size, pid, item, &off, &sz)) {
++		return false;
++	}
++	if (sz < 32u || (off & 3u) != 0u || !sm8750_smem_fits(off, 32u, smem_size)) {
++		return false;
++	}
++	uint32_t w[8] = { 0 };
++	for (int attempt = 0; attempt < 4; attempt++) {
++		for (uint32_t i = 0; i < 8u; i++) {
++			w[i] = sm8750_smem_rd32(smem, off + i * 4u);
++		}
++		if (sm8750_smem_rd32(smem, off + 4u) == w[1] &&
++		    sm8750_smem_rd32(smem, off + 12u) == w[3] &&
++		    sm8750_smem_rd32(smem, off + 20u) == w[5] &&
++		    sm8750_smem_rd32(smem, off + 28u) == w[7]) {
++			break;
++		}
++	}
++	out->stat_type = w[0];
++	out->count = w[1];
++	out->last_entered = ((uint64_t)w[3] << 32) | w[2];
++	out->last_exited = ((uint64_t)w[5] << 32) | w[4];
++	out->accumulated = ((uint64_t)w[7] << 32) | w[6];
++	out->in_sleep = out->last_entered > out->last_exited;
++	if (out->in_sleep && now_ticks >= out->last_entered) {
++		out->accumulated += now_ticks - out->last_entered;
++	}
++	return true;
++}
++
++/* ---- 2. LLCC ISLAND1 (SCID 12) pre-ADSP reservation plan (Linux llcc-qcom.c) ---- */
++
++#define SM8750_LLCC_BCAST_OR_PA     0x26800000ULL /* sm8750.dtsi llcc_broadcast_base */
++#define SM8750_LLCC_BCAST_AND_PA    0x26C00000ULL /* sm8750.dtsi llcc_broadcast_and_base */
++#define SM8750_LLCC_BANK0_PA        0x24800000ULL /* sm8750.dtsi llcc0_base */
++#define SM8750_LLCC_V6_HW_INFO_OFF  0x64000u      /* llcc_v6_reg_offset[LLCC_COMMON_HW_INFO] */
++#define SM8750_LLCC_V6_STATUS0_OFF  0x6400Cu      /* llcc_v6_reg_offset[LLCC_COMMON_STATUS0] */
++#define SM8750_LLCC_ISLAND1_SCID    12u           /* sm8750_data LLCC_ISLAND1 */
++#define SM8750_LLCC_ISLAND1_STAT    (SM8750_LLCC_ISLAND1_SCID * 0x1000u + 4u)
++#define SM8750_LLCC_V6_MIN_VER      0x06000000u   /* LLCC_VERSION_6_0_0_0 */
++#define SM8750_LLCC_ISLAND1_RES     0x7FFFFFFFu   /* sm8750_data .res_ways (commit fe4e21aecb0b) */
++#define SM8750_LLCC_ISLAND1_BONUS   0u
++#define SM8750_LLCC_ISLAND1_CAP_KIB 7936u         /* sm8750_data .max_cap */
++#define SM8750_LLCC_ISLAND1_ATTR2   ((1u << 8) | (7u << 12)) /* fixed_size=1, priority=7 */
++
++enum sm8750_llcc_plan_status {
++	SM8750_LLCC_PLAN_ALREADY_RESERVED = 0,
++	SM8750_LLCC_PLAN_PROGRAM          = 1,
++	SM8750_LLCC_PLAN_BAD_HW           = 2,
++	SM8750_LLCC_PLAN_ACTIVE           = 3,
++	SM8750_LLCC_PLAN_BAD_BANKS        = 4,
++};
++
++struct sm8750_llcc_plan {
++	enum sm8750_llcc_plan_status status;
++	uint32_t banks;
++	uint32_t attr0_want;
++	uint32_t attr1_want;
++	uint32_t attr2_want;
++	uint32_t attr3_want;
++	bool     write_attr2;
++	bool     write_attr3;
++};
++
++static inline uint32_t
++sm8750_llcc_island1_attr3(uint32_t banks)
++{
++	/* llcc-qcom.c: MAX_CAP_TO_BYTES(max_cap) / num_banks >> CACHE_LINE_SIZE_SHIFT (6). */
++	return banks != 0u ? (uint32_t)(((uint64_t)SM8750_LLCC_ISLAND1_CAP_KIB * 1024ULL / banks) >> 6) : 0u;
++}
++
++static inline struct sm8750_llcc_plan
++sm8750_llcc_plan_island1(uint32_t hw_info, uint32_t status0, uint32_t trp_status,
++    uint32_t or_attr0, uint32_t or_attr1, uint32_t or_attr2, uint32_t or_attr3)
++{
++	struct sm8750_llcc_plan plan = {
++		.status = SM8750_LLCC_PLAN_BAD_HW,
++		.banks = (status0 >> 28) & 0xfu,
++		.attr0_want = SM8750_LLCC_ISLAND1_RES,
++		.attr1_want = SM8750_LLCC_ISLAND1_BONUS,
++		.attr2_want = SM8750_LLCC_ISLAND1_ATTR2,
++		.attr3_want = or_attr3,
++		.write_attr2 = or_attr2 == 0u,
++		.write_attr3 = or_attr3 == 0u,
++	};
++	if (hw_info == 0xffffffffu || hw_info < SM8750_LLCC_V6_MIN_VER ||
++	    (or_attr0 == 0xffffffffu && or_attr1 == 0xffffffffu)) {
++		plan.status = SM8750_LLCC_PLAN_BAD_HW;
++		return plan;
++	}
++	if (or_attr0 == SM8750_LLCC_ISLAND1_RES && or_attr1 == SM8750_LLCC_ISLAND1_BONUS) {
++		plan.status = SM8750_LLCC_PLAN_ALREADY_RESERVED;
++		return plan;
++	}
++	if ((trp_status & 1u) != 0u) {
++		plan.status = SM8750_LLCC_PLAN_ACTIVE;
++		return plan;
++	}
++	if (plan.write_attr3) {
++		if (plan.banks == 0u || plan.banks > 15u) {
++			plan.status = SM8750_LLCC_PLAN_BAD_BANKS;
++			return plan;
++		}
++		plan.attr3_want = sm8750_llcc_island1_attr3(plan.banks);
++	}
++	plan.status = SM8750_LLCC_PLAN_PROGRAM;
++	return plan;
++}
++
++static inline bool
++sm8750_llcc_verify_island1(const struct sm8750_llcc_plan *plan, uint32_t or_attr0,
++    uint32_t or_attr1, uint32_t or_attr2, uint32_t or_attr3)
++{
++	if (or_attr0 != plan->attr0_want || or_attr1 != plan->attr1_want) {
++		return false;
++	}
++	if (plan->write_attr2 && or_attr2 != plan->attr2_want) {
++		return false;
++	}
++	if (plan->write_attr3 && or_attr3 != plan->attr3_want) {
++		return false;
++	}
++	return true;
++}
++
++#endif /* SM8750_PM_BLOCKERS_H */

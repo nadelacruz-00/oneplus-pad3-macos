@@ -242,9 +242,7 @@ static size_t findWrite(const PcieSleepModel &m, unsigned win, uint32_t off, siz
 
 static PcieSuspend runSuspend(PcieSleepModel &m, unsigned *endpointCalls)
 {
-  PowerState power;
-  Options opt;
-  return pcieSuspend(m.hw(), power, opt, [&m, endpointCalls] {
+  return pcieSuspend(m.hw(), [&m, endpointCalls] {
     ++*endpointCalls;
     m.endpointAt = m.writes.size();
   });

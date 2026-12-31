@@ -55,6 +55,11 @@ inline bool needsClockGatingOff(uint32_t gsnpsid, uint32_t gversion)
 {
   return gsnpsid >> 16 == kIpDwc31 && gversion == kDwc31Version200a;
 }
+// Matches linux-sm8750 @ e87020348141 drivers/usb/dwc3/core.c:1599-1609 (DWC3_IP_IS(DWC31) && maximum_speed == USB_SPEED_SUPER).
+inline bool needsForceGen1(uint32_t gsnpsid, bool boardForceGen1 = false)
+{
+  return boardForceGen1 && gsnpsid >> 16 == kIpDwc31;
+}
 inline bool knownIp(uint32_t gsnpsid)
 {
   const uint32_t ip = gsnpsid >> 16;
@@ -62,9 +67,9 @@ inline bool knownIp(uint32_t gsnpsid)
 }
 
 struct CoreWords {
-  uint32_t gctl = 0, gsts = 0, guctl1 = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
+  uint32_t gctl = 0, gsts = 0, guctl1 = 0, gusb2 = 0, gusb3 = 0, lluctl = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
 };
-template <class Hal> CoreWords readCoreWords(Hal &h)
+template <class Hal> CoreWords readCoreWords(Hal &h, uint32_t gsnpsid = 0, bool forceGen1 = false)
 {
   using namespace sm8750hw;
   CoreWords w;
@@ -73,6 +78,7 @@ template <class Hal> CoreWords readCoreWords(Hal &h)
   w.guctl1 = h.rd(kDwc3 + kGuctl1);
   w.gusb2 = h.rd(kDwc3 + kGusb2PhyCfg);
   w.gusb3 = h.rd(kDwc3 + kGusb3PipeCtl);
+  if (needsForceGen1(gsnpsid, forceGen1)) w.lluctl = h.rd(kDwc3 + kLluCtl);
   w.gevntsiz = h.rd(kDwc3 + kGevntSiz);
   w.dctl = h.rd(kDwc3 + kDctl);
   w.dsts = h.rd(kDwc3 + kDsts);
@@ -88,7 +94,7 @@ struct SwitchResult {
   const char *why = "";
   uint32_t gsnpsid = 0, gversion = 0;
   CoreWords found, now;
-  bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, overrideCleared = false, hostMode = false, clockGatingOff = false;   // clockGatingOff: GCTL.DSBLCLKGTNG set by the switch (it was found clear)
+  bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, overrideCleared = false, hostMode = false, clockGatingOff = false, forceGen1 = false;   // clockGatingOff: GCTL.DSBLCLKGTNG set by the switch (it was found clear)
   uint32_t haltUs = 0, csftrstUs = 0, curmodUs = 0;
   unsigned stores = 0, glueStores = 0;
 };
@@ -102,19 +108,26 @@ template <class Hal> bool glueStore(Hal &h, uint32_t off, uint32_t v, unsigned &
   ++glueStores;
   return true;
 }
+template <class Hal> bool glueModify(Hal &h, uint32_t off, uint32_t clear, uint32_t set, unsigned &stores, unsigned &glueStores)
+{
+  if (!h.glueClocked()) return false;
+  const uint32_t next = (h.rd(sm8750hw::kQscratch + off) & ~clear) | set;
+  return glueStore(h, off, next, stores, glueStores);
+}
 // The core's PIPE clock: the USB 3 PHY's, or the UTMI clock in its place (dwc3-qcom's sequence: the PIPE clock off, both selects, the
 // PIPE clock on, 100 us each).
 template <class Hal> bool selectPipeClock(Hal &h, bool usb3, unsigned &stores, unsigned &glueStores)
 {
   using namespace sm8750hw;
+  if (!h.glueClocked()) return false;
   const uint64_t cfg = kQscratch + kQsGeneralCfg;
   const uint32_t selects = usb3 ? 0 : kUtmiAsPipe;
-  if ((h.rd(cfg) & kUtmiAsPipe) == selects) return true;
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  if ((h.rd(cfg) & (kUtmiAsPipe | kQsPipeUtmiClkDis)) == selects) return true;
+  if (!glueModify(h, kQsGeneralCfg, 0, kQsPipeUtmiClkDis, stores, glueStores)) return false;
   h.delayUs(100);
-  if (!glueStore(h, kQsGeneralCfg, (h.rd(cfg) & ~kUtmiAsPipe) | selects, stores, glueStores)) return false;
+  if (!glueModify(h, kQsGeneralCfg, kUtmiAsPipe, selects, stores, glueStores)) return false;
   h.delayUs(100);
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) & ~kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  if (!glueModify(h, kQsGeneralCfg, kQsPipeUtmiClkDis, 0, stores, glueStores)) return false;
   return true;
 }
 
@@ -123,7 +136,7 @@ template <class Hal> bool selectPipeClock(Hal &h, bool usb3, unsigned &stores, u
 // soft reset, which needs it); the device-side soft reset (DCTL.CSFTRST, as Linux's core init from a non-host role); GCTL.CORESOFTRESET
 // by Linux's rule; the PHY suspend bits off; PRTCAPDIR = host (with the clock gating off on DWC_usb31 2.00a) and
 // RESUME_OPMODE_HS_HOST; GSTS.CURMOD read back as host.
-template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
+template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3, bool forceGen1 = false)
 {
   using namespace sm8750hw;
   SwitchResult r;
@@ -142,7 +155,7 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
     r.why = "GSNPSID is not a DWC_usb3x core's: nothing written";
     return r;
   }
-  r.found = readCoreWords(h);
+  r.found = readCoreWords(h, r.gsnpsid, forceGen1);
   const uint32_t mode = prtcap(r.found.gctl);
   if (mode != kPrtcapHost) {
     wr(kGevntSiz, r.found.gevntsiz | kGevntSizIntMask);
@@ -157,21 +170,19 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
   }
   if (mode != kPrtcapHost && !r.devHalted) {
     r.why = "device halt unconfirmed: host switch refused";
-    r.now = readCoreWords(h);
+    r.now = readCoreWords(h, r.gsnpsid, forceGen1);
     return r;
   }
   if ((r.found.qsHs & kOverrideHs) || (r.found.qsSs & kOverrideSs)) {
-    if (!glueStore(h, kQsSsPhyCtrl, h.rd(kQscratch + kQsSsPhyCtrl) & ~kOverrideSs, r.stores, r.glueStores) ||
-        !glueStore(h, kQsHsPhyCtrl, h.rd(kQscratch + kQsHsPhyCtrl) & ~kOverrideHs, r.stores, r.glueStores)) {
+    if (!glueModify(h, kQsSsPhyCtrl, kOverrideSs, 0, r.stores, r.glueStores) ||
+        !glueModify(h, kQsHsPhyCtrl, kOverrideHs, 0, r.stores, r.glueStores)) {
       r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-      r.now = readCoreWords(h);
       return r;
     }
     r.overrideCleared = true;
   }
   if (!selectPipeClock(h, usb3, r.stores, r.glueStores)) {
     r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-    r.now = readCoreWords(h);
     return r;
   }
   if (mode != kPrtcapHost) {
@@ -179,7 +190,7 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
     r.csftrst = waitBits(h, kDwc3 + kDctl, kDctlCsftrst, 0, 250000, 1000, &r.csftrstUs);
     if (!r.csftrst) {
       r.why = "DCTL.CSFTRST did not clear within 250 ms (no PIPE clock?)";
-      r.now = readCoreWords(h);
+      r.now = readCoreWords(h, r.gsnpsid, forceGen1);
       return r;
     }
     h.sleepMs(50);   // the PHY-domain synchronisation DWC_usb31 1.80a and before need after the soft reset; harmless later
@@ -194,10 +205,18 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
   wr(kGusb3PipeCtl, rd(kGusb3PipeCtl) & ~(kGusb3PipeSusphy | kGusb3PipeUxExitPx));   // dwc3_ss_phy_setup
   const uint32_t gating = needsClockGatingOff(r.gsnpsid, r.gversion) ? kGctlDsblClkGtng : 0;
   r.clockGatingOff = gating && !(rd(kGctl) & kGctlDsblClkGtng);
+  if (needsForceGen1(r.gsnpsid, forceGen1)) {
+    // Write before GCTL.PRTCAPDIR = host, matching dwc3_core_init() -> dwc3_core_init_mode() (core.c:1599-1609).
+    const uint32_t llu = rd(kLluCtl);
+    if (!(llu & kLluCtlForceGen1)) {
+      r.forceGen1 = true;
+      wr(kLluCtl, llu | kLluCtlForceGen1);
+    }
+  }
   wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | gating);
   wr(kGuctl1, rd(kGuctl1) | kGuctl1ResumeOpmodeHsHost);
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
-  r.now = readCoreWords(h);
+  r.now = readCoreWords(h, r.gsnpsid, forceGen1);
   if (prtcap(r.now.gctl) != kPrtcapHost) {
     r.why = "GCTL.PRTCAPDIR does not read host";
     return r;
@@ -249,17 +268,17 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw)
   wr(kGusb2PhyCfg, sw.found.gusb2);
   wr(kGusb3PipeCtl, sw.found.gusb3);
   wr(kGuctl1, sw.found.guctl1);
+  if (sw.forceGen1) wr(kLluCtl, rd(kLluCtl) & ~kLluCtlForceGen1);   // clear only FORCE_GEN1, keeping post-reset bits
   if (sw.clockGatingOff) wr(kGctl, rd(kGctl) & ~kGctlDsblClkGtng);   // as found, once the core no longer reads host
   if (sw.overrideCleared) {
-    if (!glueStore(h, kQsSsPhyCtrl, h.rd(kQscratch + kQsSsPhyCtrl) | (sw.found.qsSs & kOverrideSs), b.stores, b.glueStores) ||
-        !glueStore(h, kQsHsPhyCtrl, h.rd(kQscratch + kQsHsPhyCtrl) | (sw.found.qsHs & kOverrideHs), b.stores, b.glueStores)) {
+    if (!glueModify(h, kQsSsPhyCtrl, 0, sw.found.qsSs & kOverrideSs, b.stores, b.glueStores) ||
+        !glueModify(h, kQsHsPhyCtrl, 0, sw.found.qsHs & kOverrideHs, b.stores, b.glueStores)) {
       b.why = "the glue clocks read off before a QSCRATCH store: the override is not restored (K:7dffd78b342d)";
-      b.now = readCoreWords(h);
       return b;
     }
     b.overrideRestored = true;
   }
-  b.now = readCoreWords(h);
+  b.now = readCoreWords(h, sw.gsnpsid, sw.forceGen1);
   b.ok = prtcap(b.now.gctl) == back;
   if (!b.ok) b.why = "GCTL.PRTCAPDIR does not read the device role";
   return b;

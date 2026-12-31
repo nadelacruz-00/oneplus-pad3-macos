@@ -13,10 +13,8 @@
  *   MX at LOW_SVS, where Linux holds it on this tablet with the panel, UFS, USB and PCIe at work. */
 enum : uint32_t {A830PanelCxVlvl=0x140,A830HostMxVlvl=0x40};
 
-struct A830IdleConfig {
-    uint32_t idleMs=1000;      /* sm8750-gpu-idle-ms */
-    uint32_t windowMs=250;     /* the DCVS window while nothing runs; a submission wakes the DCVS anyway */
-};
+/* 4 s of quiet keeps a pause between taps from slumbering and waking the GPU, and still ends before the 5 s an idle display settles. */
+constexpr uint32_t A830IdleSlumberMs=4000,A830IdleWindowMs=250;   /* the window: the DCVS's while nothing runs */
 
 /* Which transitions get a console line of their own: the first 8, then every 10th, 100th, ...; the rest go into the minute's summary. */
 static inline bool A830IdleLogged(uint32_t count)
@@ -48,8 +46,7 @@ struct A830IdleEvent {
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Board hooks (board/Sm8750GpuBoard.cpp, Sm8750Gpu.cpp); weak defaults in Adreno830Start.cpp. */
-void adreno830_board_idle(A830IdleConfig *config);
+/* The board's (Sm8750Gpu.cpp); a weak default in Adreno830Start.cpp. */
 void adreno830_board_idle_event(const A830IdleEvent *event);
 #ifdef __cplusplus
 }

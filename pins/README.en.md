@@ -6,7 +6,6 @@
 Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settings hashes cover only SDKSettings.json, not the entire SDK. Apple inputs stay outside this repository.
 
 - [apple.lock.toml](apple.lock.toml)
-- [audio.lock.toml](audio.lock.toml)
 - [erhaistatus.lock.toml](erhaistatus.lock.toml)
 - [firmware.lock.toml](firmware.lock.toml)
 - [image-tools.lock.toml](image-tools.lock.toml)
@@ -15,14 +14,16 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [kernel-build.lock.toml](kernel-build.lock.toml)
 - [kernel.lock.toml](kernel.lock.toml)
 - [keyboard.lock.toml](keyboard.lock.toml)
-- [mesa.lock.toml](mesa.lock.toml)
-- [metal-compiler.lock.toml](metal-compiler.lock.toml)
+- [krunkit.lock.toml](krunkit.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
 - [sensors.lock.toml](sensors.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
+- [turnipmetal.lock.toml](turnipmetal.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 
-The builder pinned in kernel-build.lock.toml supplies its own locks for the XNU host toolchain and related build dependencies. mesa.lock.toml pins the Mesa that the Metal driver and its shader compiler share, metal-compiler.lock.toml the LLVM the compiler reads bitcode with.
+The builder pinned in kernel-build.lock.toml supplies its own locks for the XNU host toolchain and related build dependencies. turnipmetal.lock.toml pins [TurnipMetal](https://github.com/yzddmr6/TurnipMetal), the Metal driver, whose own `pins/` has the Mesa and LLVM it uses.
+
+krunkit.lock.toml pins the sources of [krunkit](https://github.com/containers/krunkit), the virtual machine tool, of libkrun and of the guests' UEFI firmware, and the Rust toolchain that compiles the first two; the crates they use are pinned by SHA-256 in the `Cargo.lock` each source carries and are not listed here.
 
 erhaistatus.lock.toml pins the release of [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus), the menu bar app; the build re-signs it with rcodesign and adds the Accessibility entitlement.
 

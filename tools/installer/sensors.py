@@ -3,18 +3,20 @@
 # Qualcomm's Android socinfo driver: The Linux Foundation, Linaro Ltd. and Qualcomm Innovation Center.
 # Origin: https://github.com/MiCode/Xiaomi_Kernel_OpenSource
 # 45fb9bd6ae5ba2942fc1d53e4b6b46ef76992f71, drivers/soc/qcom/socinfo.c (tables and show functions).
-"""This tablet's sensor pack: its persist registry and SoC identity with the bundled stock configuration."""
+"""This tablet's sensor pack: its persist registry, its speakers' calibration and its SoC identity with the bundled stock configuration."""
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tarfile
 
 REPO = Path(__file__).resolve().parents[2]
-ROM = REPO / 'firmware/vendor/erhai/sensors'
+ROM = runpy.run_path(str(REPO / 'tools/board.py'))['FIRMWARE'] / 'sensors'
 GENERATOR = REPO / 'drivers/soc/sensors/make-erhai-sensor-pack.py'
 PACK = 'EFI/DARWIN/erhai-sensors.pack'
+SPEAKERS = [('media', 'aw_cali.bin'), ('media', 'aw_cali_f0.bin')]
 
 HW_PLATFORM = {0: 'Unknown', 1: 'Surf', 2: 'FFA', 3: 'Fluid', 4: 'SVLTE_FFA', 5: 'SLVTE_SURF',
                7: 'MDM_MTP_NO_DISPLAY', 8: 'MTP', 9: 'Liquid', 10: 'Dragon', 11: 'QRD', 13: 'HRD', 14: 'DTV',
@@ -49,11 +51,12 @@ def soc0(text):
 
 
 def unpack_registry(archive, root):
-    """Regular files and directories under sensors/registry only."""
+    """Regular files and directories under sensors/registry, and the speakers' two files."""
     with tarfile.open(archive) as source:
         for member in source.getmembers():
             path = PurePosixPath(member.name)
-            need(not path.is_absolute() and '..' not in path.parts and path.parts[:2] == ('sensors', 'registry'),
+            need(not path.is_absolute() and '..' not in path.parts and
+                 (path.parts[:2] == ('sensors', 'registry') or path.parts in SPEAKERS and member.isfile()),
                  f'Unexpected sensor registry entry {member.name}')
             need(member.isfile() or member.isdir(), f'Sensor registry entry {member.name} is not a regular file')
             target = root.joinpath(*path.parts)
@@ -76,7 +79,7 @@ def build(text, stage):
     shutil.copytree(ROM, stage / 'rom', ignore=shutil.ignore_patterns('*.license'))
     pack = stage / 'erhai-sensors.pack'
     result = subprocess.run([sys.executable, '-I', GENERATOR, '--rom-config', stage / 'rom',
-                             '--persist', stage / 'persist/sensors', '--soc0', stage / 'soc0', '--out', pack],
+                             '--persist', stage / 'persist', '--soc0', stage / 'soc0', '--out', pack],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     need(result.returncode == 0, 'Sensor pack: ' + result.stdout.strip())
     print(result.stdout.strip(), flush=True)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "CameraClient.h"
+#include "CameraOptics.h"
 #include <stdatomic.h>
 @interface CameraApp : NSObject <NSApplicationDelegate>
 @end
@@ -21,7 +22,10 @@
     _view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [_window.contentView addSubview:_view];
     _sensor = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(16,12,140,28) pullsDown:NO];
-    [_sensor addItemsWithTitles:@[@"Rear camera", @"Front camera"]];
+    for (size_t i = 0; i < sizeof kCameraOptics / sizeof *kCameraOptics; ++i) {
+        [_sensor addItemWithTitle:kCameraOptics[i].position == kSm8750CameraRear ? @"Rear camera" : @"Front camera"];
+        _sensor.lastItem.tag = kCameraOptics[i].position;
+    }
     _sensor.target=self; _sensor.action=@selector(switchCamera:);
     [_window.contentView addSubview:_sensor];
     NSButton *photo = [NSButton buttonWithTitle:@"Take photo" target:self action:@selector(takePhoto:)];
@@ -37,7 +41,7 @@
 - (void)switchCamera:(id)sender {
     (void)sender;
     unsigned generation=atomic_fetch_add(&_generation,1)+1;
-    unsigned sensor=(unsigned)_sensor.indexOfSelectedItem+1;
+    unsigned sensor=(unsigned)_sensor.selectedTag;
     _latest=nil; _view.image=nil; _status.stringValue=@"Starting camera…";
     dispatch_async(_queue, ^{
         @autoreleasepool {

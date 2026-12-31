@@ -43,6 +43,46 @@ class ControlSocket(unittest.TestCase):
             thread.join(5)
             server.close()
 
+    def test_quotes_and_backslashes_reach_both_passphrase_fields_literally(self):
+        net = load()
+        wpa = mock.Mock()
+        wpa.request.side_effect = lambda command: '0' if command == 'ADD_NETWORK' else 'OK'
+        wpa.status.return_value = {'wpa_state': 'COMPLETED'}
+        with mock.patch.object(net.subprocess, 'run', return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(net, 'check_names'), mock.patch.object(net, 'set_clock'):
+            net.connect(wpa, 'home', r'abc"def\ghi')
+        wpa.request.assert_any_call(r'SET_NETWORK 0 psk "abc"def\ghi"')
+        wpa.request.assert_any_call(r'SET_NETWORK 0 sae_password "abc"def\ghi"')
+
+    def test_events_arriving_during_request_are_buffered(self):
+        net = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            net.CTRL = Path(tmp)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            server.bind(str(net.CTRL / 'wlan0'))
+
+            def answer():
+                # 1) STATUS receives an unsolicited WRONG_KEY event ahead of its reply.
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'STATUS')
+                server.sendto(b'<3>CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid="home" auth_failures=1 reason=WRONG_KEY', sender)
+                server.sendto(b'wpa_state=SCANNING\n', sender)
+                # 2) SCAN receives CTRL-EVENT-SCAN-RESULTS ahead of OK.
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'SCAN')
+                server.sendto(b'<3>CTRL-EVENT-SCAN-RESULTS', sender)
+                server.sendto(b'OK\n', sender)
+
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            wpa = net.Supplicant('wlan0')
+            self.assertEqual(wpa.status(), {'wpa_state': 'SCANNING'})
+            self.assertIn('reason=WRONG_KEY', wpa.event())
+            self.assertEqual(wpa.request('SCAN'), 'OK')
+            self.assertEqual(wpa.event(), 'CTRL-EVENT-SCAN-RESULTS')
+            thread.join(5)
+            server.close()
+
 
 class Names(unittest.TestCase):
     def test_a_lease_without_dns_needs_a_proxy_given_by_address(self):

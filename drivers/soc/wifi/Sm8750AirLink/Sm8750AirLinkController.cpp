@@ -12,8 +12,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/network/IONetworkMedium.h>
 #include <LogLine.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <net/if.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/errno.h>
@@ -117,7 +120,7 @@ private:
   void stopReporting();
   bool startFailed(const char *stage);
 
-  static int onVirtualIfCreate(void *ctx, const uint8_t mac[6], uint32_t role);
+  static int onVirtualIfCreate(void *ctx, const char *parent, const uint8_t mac[6], uint32_t role);
   static void onCreateWake(OSObject *owner, IOInterruptEventSource *source, int count);
   static IOReturn retireInterfaceAction(OSObject *owner, void *, void *, void *, void *);
 
@@ -138,6 +141,7 @@ private:
   bool stopping_ = false;
   bool pendingCreate_ = false;
   uint8_t pendingMac_[6]{};
+  char pendingParent_[IFNAMSIZ]{};
 
   Sm8750AirLinkInfra *infraInterface_ = nullptr;
   Sm8750AirLinkInterface *awdlInterface_ = nullptr;
@@ -196,6 +200,18 @@ bool Sm8750AirLinkController::start(IOService *provider)
   if (!loop || !getWorkQueue() || !getIO80211CommandGate()) {
     IO80211Controller::stop(provider);
     return startFailed("missing-controller-resources");
+  }
+
+  // The family answers SIOCGIFMEDIA from this dictionary: the one medium awdl0 is registered with.
+  OSDictionary *media = OSDictionary::withCapacity(1);
+  IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(sm8750_airlink::kMediaWifiAuto), 0);
+  const bool mediumPublished = media && medium && IONetworkMedium::addMedium(media, medium) &&
+                               publishMediumDictionary(media) && setSelectedMedium(medium);
+  OSSafeReleaseNULL(media);
+  OSSafeReleaseNULL(medium);
+  if (!mediumPublished) {
+    IO80211Controller::stop(provider);
+    return startFailed("medium-unavailable");
   }
 
   auto *infra = new Sm8750AirLinkInfra;
@@ -429,10 +445,10 @@ IOReturn Sm8750AirLinkController::getHardwareAddress(IOEthernetAddress *address)
 
 // Handoff invoked by Sm8750Wifi80211 on SET VIRTUAL_IF_CREATE (IOC 94).
 // Always dispatches asynchronously onto getWorkLoop() so awdl0 activation never nests in the ioctl.
-int Sm8750AirLinkController::onVirtualIfCreate(void *ctx, const uint8_t mac[6], uint32_t role)
+int Sm8750AirLinkController::onVirtualIfCreate(void *ctx, const char *parent, const uint8_t mac[6], uint32_t role)
 {
   auto *self = static_cast<Sm8750AirLinkController *>(ctx);
-  if (!self || !mac || role != sm8750_airlink::kAwdlRole || !sm8750_airlink::isNonZeroMac(mac)) {
+  if (!self || !parent || !mac || role != sm8750_airlink::kAwdlRole || !sm8750_airlink::isNonZeroMac(mac)) {
     return EINVAL;
   }
   if (__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE) || !self->createLock_ || !self->createWake_) {
@@ -440,6 +456,7 @@ int Sm8750AirLinkController::onVirtualIfCreate(void *ctx, const uint8_t mac[6], 
   }
   IOLockLock(self->createLock_);
   memcpy(self->pendingMac_, mac, sizeof(self->pendingMac_));
+  strlcpy(self->pendingParent_, parent, sizeof(self->pendingParent_));
   self->pendingCreate_ = true;
   IOLockUnlock(self->createLock_);
   self->createWake_->interruptOccurred(nullptr, nullptr, 0);
@@ -452,10 +469,12 @@ void Sm8750AirLinkController::onCreateWake(OSObject *owner, IOInterruptEventSour
   if (!self || __atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE) || !self->createLock_) return;
 
   uint8_t mac[6]{};
+  char parent[IFNAMSIZ]{};
   IOLockLock(self->createLock_);
   const bool doCreate = self->pendingCreate_;
   if (doCreate) {
     memcpy(mac, self->pendingMac_, sizeof(mac));
+    strlcpy(parent, self->pendingParent_, sizeof(parent));
     self->pendingCreate_ = false;
   }
   IOLockUnlock(self->createLock_);
@@ -474,6 +493,13 @@ void Sm8750AirLinkController::onCreateWake(OSObject *owner, IOInterruptEventSour
 
   IOWorkLoop *loop = self->getWorkLoop();
   if (!loop) return;
+
+  // The name must be there before awdl0 is published: wifip2pd reads VIRTUAL_IF_PARENT as soon as it matches.
+  if (!self->infraInterface_->adoptBSDName(parent)) {
+    erhai_log::logf("Sm8750AirLinkController: ", "no BSD interface %s to parent awdl0", parent);
+    self->setProperty("Sm8750AirLinkCreateError", uint32_t(kIOReturnNotAttached), 32);
+    return;
+  }
 
   auto *iface = new Sm8750AirLinkInterface;
   if (!iface) {

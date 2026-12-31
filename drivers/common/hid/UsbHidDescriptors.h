@@ -19,7 +19,7 @@
 namespace sm8750_hid {
 
 // Vendor 0x1AF4 is ErhaiButtons's (that of the IOHIDDevice class ErhaiKeyboardHID shares with it, UPSTREAM); the product 'PK' is
-// ErhaiKeyboard's own, shared by both devices. tooling/k27/kext/ErhaiKeyboard.json's codeless
+// ErhaiKeyboard's own, shared by both devices. ErhaiKeyboard.json's codeless
 // IOHIDEventDriver personality matches the pair.
 constexpr uint32_t kVendorId = 0x1af4, kProductId = 0x504b;
 

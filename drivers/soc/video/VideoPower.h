@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Sm8750Video V1 (sm8750-video=2): the video core powered on and off in Linux's VPU 3.5 order, at the lowest operating point (PLL0
+// The video core powered on and off in Linux's VPU 3.5 order, at the lowest operating point (PLL0
 // 720 MHz, mvs0 / 3 = 240 MHz, MXC svs). Portable (host tests in tests/bringup_host.cpp against a register model that refuses an
 // access to a block whose rail, GDSC or clock is off, and that can make every wait fail).
 //
@@ -20,7 +20,7 @@
 //      PLL0 / 1 (forced root, CFG, UPDATE (0.5 ms)); the mvs0 divider must give 240 MHz; MVS0C free-running, MVS0C (halt 0.2 ms)
 //   16 codec GDSC MVS0, as 14                                                     17 codec clocks: GCC AXI0, MVS0 free-running
 //      (memory enable + ack, then the branch), MVS0
-//   18 WRAPPER_CORE_CLOCK_CONFIG = 0 (the core clock runs). The A2H/watchdog interrupt stays masked: V1-V3 poll.
+//   18 WRAPPER_CORE_CLOCK_CONFIG = 0 (the core clock runs). The A2H/watchdog interrupt stays masked until the core is up.
 // Off (Linux's order; each part only for what is on; a wait that fails is reported and the rest still runs, as Linux does):
 //   20 codec: if CORE_POWER_STATUS says powered: clock config, the four pipes idle (20 ms), the MVP NoC low-power handshake (1000
 //      tries), its ack (2 ms), the AHB bridge reset; then MVS0 out of hardware mode, MVS0 collapsed (2 ms), MVS0 off, MVS0 free-running
@@ -32,9 +32,14 @@
 #pragma once
 #include <stdint.h>
 #include "VideoRpmh.h"
-#include "VideoSurvey.h"
 
 namespace sm8750video {
+
+// A hardware-gated branch keeps CLK_OFF asserted while idle even with CLK_ENABLE set, so its halt bit says nothing about it.
+inline bool branchOn(uint32_t cbcr) { return (cbcr & kCbcrEnable) && (!(cbcr & kCbcrOff) || (cbcr & kCbcrHwcg)); }
+inline bool gdscOn(uint32_t gdscr) { return (gdscr >> 31) & 1u; }   // GDSCR bit 31: PWR_ON
+// PLL0's output (Taycan ELU: XO x (L + alpha / 2^16), 16-bit alpha).
+inline uint64_t pllHz(uint32_t l, uint32_t alpha) { return kXoHz * (l & 0xffffu) + kXoHz * (alpha & 0xffffu) / 65536; }
 
 struct PowerState {
   bool pasUnloaded = false; // PAS shutdown revokes CPU_CS access on this board.
@@ -62,13 +67,11 @@ class Power {
   const rpmh::Resources &res;
   rpmh::Votes &votes;
   PowerState &st;
-  int stopAt = 0;   // sm8750-video-stop: power everything down after this step
-  bool traceOff = false;   // V3 only: raw observations, no change to the V2 power contract
 
   bool controllerReadable() const { return st.ctrlGdsc && st.axi1 && st.ctrlFreerun && st.ctrlClk; }
   // VIDEO_CC can be read (its rails voted, its probe-time set-up done: GCC's video AHB is on from step 12).
   bool ccReadable() const { return st.ccConfigured && st.railsUp; }
-  // A GDSC out of collapse by software request, whoever made it so.
+  // A GDSC out of collapse by software request, whoever made it so: the power-off collapses it.
   bool requestedOn(uint32_t gdscr) { return ccReadable() && !(ops.rd(kVideoCc + gdscr) & kGdscCollapse); }
   bool codecReadable() const { return controllerReadable() && st.codecGdsc && st.axi0 && st.codecFreerun && st.codecClk; }
 
@@ -121,7 +124,6 @@ class Power {
     if (st.ccConfigured && st.railsUp && branchOn(ops.rd(kGcc + kGccVideoAhb))) {
       step(kStepOffCheck, "both GDSCs collapsed");
       const uint32_t c = ops.rd(kVideoCc + kCcMvs0cGdsc), d = ops.rd(kVideoCc + kCcMvs0Gdsc);
-      if (traceOff && ops.hw.ladder()) ops.hw.note("V3 power-off GDSCs mvs0c %08x mvs0 %08x collapsed %u", c, d, unsigned(!gdscOn(c) && !gdscOn(d)));
       if (gdscOn(c) || gdscOn(d)) {
         ops.hw.note("power: a GDSC is still on after the power-off: mvs0c %08x mvs0 %08x", c, d);
         rc = kErrOffCheck;
@@ -151,7 +153,6 @@ class Power {
     st.lastWarning = what;
     ops.hw.note("power-off: %s (going on, as Linux does)", what);
   }
-  bool stopHere(int n) const { return stopAt && stopAt == n; }
 
   // clk_branch_wait's kinds: BRANCH_HALT_SKIP, BRANCH_HALT, BRANCH_HALT_VOTED; hwcg: the branch has hardware clock gating at bit 1
   // of its CBCR (then, with that bit set, its halt is not checked).
@@ -159,24 +160,21 @@ class Power {
   // A branch on: CLK_ENABLE, then (halt checked) CLK_OFF clear or the NoC FSM on, within 200 us.
   bool branchEnable(uint64_t pa, Halt halt, bool hwcg, const char *what, uint32_t *last)
   {
-    const uint32_t before = ops.rd(pa);
-    if (ops.hw.ladder()) ops.hw.note("power: branch %s raw before %08x", what, before);
-    ops.set(pa, kCbcrEnable, what);
+    ops.set(pa, kCbcrEnable);
     const uint32_t after = ops.rd(pa);
     if (halt == kHaltSkip || (hwcg && (after & kCbcrHwcg))) {
       if (last) *last = after;
-      if (ops.hw.ladder()) ops.hw.note("power: branch %s raw after %08x (halt check skipped)", what, after);
       return true;
     }
     const bool ok = ops.pollFor(pa, [](uint32_t v) { return !(v & kCbcrOff) || ((v >> kCbcrNocFsmShift) & 7u) == kCbcrNocFsmOn; },
                                 kBranchHaltUs, 1, last);
-    if (!ok || ops.hw.ladder()) ops.hw.note("power: branch %s raw after %08x (%s)", what, last ? *last : ops.rd(pa), ok ? "running" : "halt timeout");
+    if (!ok) ops.hw.note("power: branch %s: halt timeout, raw %08x", what, last ? *last : ops.rd(pa));
     return ok;
   }
   // A branch off: CLK_ENABLE cleared; a halt-checked branch must show CLK_OFF within 200 us, a voted one gets 10 us.
   void branchDisable(uint64_t pa, Halt halt, bool hwcg, const char *what)
   {
-    ops.clear(pa, kCbcrEnable, what);
+    ops.clear(pa, kCbcrEnable);
     if (halt == kHaltSkip || (hwcg && (ops.rd(pa) & kCbcrHwcg))) return;
     if (halt == kHaltVoted) {
       ops.hw.delayUs(kBranchVotedOffUs);
@@ -186,28 +184,25 @@ class Power {
   }
   bool gdscEnable(uint32_t off, const char *name, uint32_t *last)
   {
-    const uint32_t before = ops.rd(kVideoCc + off);
-    if (ops.hw.ladder()) ops.hw.note("power: GDSC %s raw before %08x", name, before);
-    ops.clear(kVideoCc + off, kGdscCollapse, name);
-    const bool ok = ops.poll(kVideoCc + off + kGdscCfg, kGdscPowerUpComplete, kGdscPowerUpComplete, kGdscPollUs, 1, last);
-    const uint32_t after = ops.rd(kVideoCc + off);
-    if (!ok || ops.hw.ladder()) ops.hw.note("power: GDSC %s raw after %08x cfg %08x (%s)", name, after, last ? *last : ops.rd(kVideoCc + off + kGdscCfg),
-                ok ? "power-up complete" : "power-up timeout");
-    if (!ok) return false;
+    ops.clear(kVideoCc + off, kGdscCollapse);
+    if (!ops.poll(kVideoCc + off + kGdscCfg, kGdscPowerUpComplete, kGdscPowerUpComplete, kGdscPollUs, 1, last)) {
+      ops.hw.note("power: GDSC %s: power-up timeout, raw %08x cfg %08x", name, ops.rd(kVideoCc + off), *last);
+      return false;
+    }
     ops.hw.delayUs(1);
-    ops.set(kVideoCc + off, kGdscRetainFf, name);
+    ops.set(kVideoCc + off, kGdscRetainFf);
     return true;
   }
   void gdscDisable(uint32_t off, const char *name)
   {
-    ops.set(kVideoCc + off, kGdscCollapse, name);
+    ops.set(kVideoCc + off, kGdscCollapse);
     if (!ops.poll(kVideoCc + off + kGdscCfg, kGdscPowerDownComplete, kGdscPowerDownComplete, kGdscPollUs, 1)) warn(name);
   }
-  void reset(uint64_t pa, const char *what)
+  void reset(uint64_t pa)
   {
-    ops.set(pa, kCbcrAres, what);
+    ops.set(pa, kCbcrAres);
     ops.hw.delayUs(1);
-    ops.clear(pa, kCbcrAres, what);
+    ops.clear(pa, kCbcrAres);
   }
 
   bool pllRunning()
@@ -221,11 +216,11 @@ class Power {
     if (ops.rd(p + kPllUserCtl) & kPllEnableVoteRun)   // FSM mode: the vote is the hardware's; wait for the lock
       return ops.poll(p, kPllLockDet, kPllLockDet, kPllLockUs, 1, last);
     if (pllRunning()) return true;
-    ops.set(p, kPllResetN, "pll0 MODE: RESET_N");
-    ops.wr(p + kPllOpmode, kPllRun, "pll0 OPMODE: run");
+    ops.set(p, kPllResetN);
+    ops.wr(p + kPllOpmode, kPllRun);
     if (!ops.poll(p, kPllLockDet, kPllLockDet, kPllLockUs, 1, last)) return false;
-    ops.set(p + kPllUserCtl, kPllOutMask, "pll0 USER_CTL: outputs on");
-    ops.set(p, kPllOutctrl, "pll0 MODE: OUTCTRL");
+    ops.set(p + kPllUserCtl, kPllOutMask);
+    ops.set(p, kPllOutctrl);
     return true;
   }
   // _alpha_pll_lucid_evo_disable (no reset)
@@ -233,9 +228,9 @@ class Power {
   {
     const uint64_t p = kVideoCc + kCcPll0;
     if (ops.rd(p + kPllUserCtl) & kPllEnableVoteRun) return;
-    ops.clear(p, kPllOutctrl, "pll0 MODE: OUTCTRL off");
-    ops.clear(p + kPllUserCtl, kPllOutMask, "pll0 USER_CTL: outputs off");
-    ops.wr(p + kPllOpmode, kPllStandby, "pll0 OPMODE: standby");
+    ops.clear(p, kPllOutctrl);
+    ops.clear(p + kPllUserCtl, kPllOutMask);
+    ops.wr(p + kPllOpmode, kPllStandby);
   }
   // alpha_pll_lucid_5lpe_set_rate -> __alpha_pll_trion_set_rate (clk-alpha-pll.c:1811-1840):
   // live glitch-free Taycan ELU / Lucid EVO rate change via LATCH_INPUT / ACK_LATCH.
@@ -243,14 +238,14 @@ class Power {
   {
     const uint64_t p = kVideoCc + kCcPll0;
     if (ops.rd(p + kPllUserCtl) & kPllEnableVoteRun) return false;
-    ops.update(p + kPllL, kPllLValMask, targetL & kPllLValMask, "pll0 L_VAL: OPP");
-    ops.wr(p + kPllAlpha, targetAlpha & 0xffffu, "pll0 ALPHA_VAL: OPP");
-    ops.set(p, kPllLatchInput, "pll0 MODE: LATCH_INPUT");
+    ops.update(p + kPllL, kPllLValMask, targetL & kPllLValMask);
+    ops.wr(p + kPllAlpha, targetAlpha & 0xffffu);
+    ops.set(p, kPllLatchInput);
     ops.hw.delayUs(1); // clk-alpha-pll.c:1820: wait 2 ref cycles before checking ACK_LATCH
     const uint32_t mode = ops.rd(p);
     if (last) *last = mode;
     const bool acked = (mode & kPllAckLatch) != 0;
-    ops.clear(p, kPllLatchInput, "pll0 MODE: LATCH_INPUT clear");
+    ops.clear(p, kPllLatchInput);
     if (!acked) return false;
     if (pllRunning()) {
       if (!ops.poll(p, kPllLockDet, kPllLockDet, kPllLockUs, 1, last)) return false;
@@ -266,8 +261,6 @@ class Power {
     if (!st.on || !st.pll || !st.railsUp || !ccReadable()) return kErrArgument;
     if (target >= kVideoOppCount) target = kVideoOppCount - 1u;
     if (!st.pllDirty && target == st.oppIndex && target == st.railOppIndex) return kOk;
-    const unsigned prevPll = st.oppIndex;
-    const VideoOpp &curPll = kVideoOpps[prevPll];
     const VideoOpp &curRail = kVideoOpps[st.railOppIndex];
     const VideoOpp &dst = kVideoOpps[target];
     uint32_t last = 0;
@@ -281,7 +274,7 @@ class Power {
       st.pllDirty = true;
       if (!pllSetRate(dst.pllL, dst.pllAlpha, &last)) {
         ops.hw.note("power: PLL0 OPP %u -> %u (%u MHz) latch/lock failed (mode %08x); railOpp=%u kept",
-                    prevPll, target, dst.coreMHz, last, st.railOppIndex);
+                    st.oppIndex, target, dst.coreMHz, last, st.railOppIndex);
         return kErrPll;
       }
       st.oppIndex = target;
@@ -293,23 +286,21 @@ class Power {
       if (rpmh::railsLevel(ops, res, votes, dst.mxcVlvl, dst.mmcxVlvl)) return kErrRpmh;
     }
     st.railOppIndex = target;
-    if (ops.hw.ladder()) ops.hw.note("power: OPP %u -> %u (%u -> %u MHz, PLL0 L %#x alpha %#x, MXC %#x MMCX %#x)",
-                prevPll, target, curPll.coreMHz, dst.coreMHz, dst.pllL, dst.pllAlpha, dst.mxcVlvl, dst.mmcxVlvl);
     return kOk;
   }
   // clk_rcg2_shared_enable with the 720 MHz entry / clk_rcg2_shared_disable (parked on XO).
-  bool rcgSet(uint32_t cfg, const char *what, uint32_t *last)
+  bool rcgSet(uint32_t cfg, uint32_t *last)
   {
     const uint64_t r = kVideoCc + kCcMvs0Rcg;
-    ops.set(r, kRcgRootEn, "mvs0_clk_src CMD: ROOT_EN (forced on)");
+    ops.set(r, kRcgRootEn);
     bool ok = ops.poll(r, kRcgRootOff, 0, kRcgUpdateUs, 1, last);
     if (ok) {
       const uint32_t old = ops.rd(r + 4);
-      ops.wr(r + 4, cfg == kRcgCfgXo ? kRcgCfgXo : (old & ~kRcgCfgMask) | cfg, what);
-      ops.set(r, kRcgUpdate, "mvs0_clk_src CMD: UPDATE");
+      ops.wr(r + 4, cfg == kRcgCfgXo ? kRcgCfgXo : (old & ~kRcgCfgMask) | cfg);
+      ops.set(r, kRcgUpdate);
       ok = ops.poll(r, kRcgUpdate, 0, kRcgUpdateUs, 1, last);
     }
-    ops.clear(r, kRcgRootEn, "mvs0_clk_src CMD: ROOT_EN released");
+    ops.clear(r, kRcgRootEn);
     return ok;
   }
 
@@ -318,72 +309,60 @@ class Power {
     st.pasUnloaded = false;
     uint32_t last = 0;
     // 10, 11: the votes
-    step(kStepRails, "rails: MXC svs, MMCX at the display floor (RPMh, DRV-2 lock)");
+    step(kStepRails, "rails: MXC svs, MMCX at the display floor (RPMh)");
     if (!st.railsUp) {
-      if (rpmh::railsUp(ops, res, votes)) return fail(kStepRails, kErrRpmh, votes.last.status);
+      if (rpmh::railsUp(ops, res, votes)) return fail(kStepRails, kErrRpmh, 0);
       st.railsUp = true;
       st.railOppIndex = 0;
     }
-    if (stopHere(kStepRails)) return fail(kStepRails, kErrStopped, 0);
     step(kStepBus, "bus: BCM MM1 on");
     if (!st.busOn) {
-      if (rpmh::bus(ops, res, votes, true)) return fail(kStepBus, kErrRpmh, votes.last.status);
+      if (rpmh::bus(ops, res, votes, true)) return fail(kStepBus, kErrRpmh, 0);
       st.busOn = true;
     }
-    if (stopHere(kStepBus)) return fail(kStepBus, kErrStopped, 0);
     // 12: GCC's video AHB/XO (critical in Linux)
     step(kStepGcc, "GCC video AHB and XO branches");
     const uint32_t gccCritical[] = {kGccVideoAhb, kGccVideoXo};
     for (uint32_t o : gccCritical) {
       const uint32_t v = ops.rd(kGcc + o);
-      if (branchOn(v) && (v & kCbcrEnable)) continue;
+      if (branchOn(v)) continue;
       if (!branchEnable(kGcc + o, kHaltSkip, false, o == kGccVideoAhb ? "gcc_video_ahb_clk: on" : "gcc_video_xo_clk: on", &last))
         return fail(kStepGcc, kErrGcc, last);
       (o == kGccVideoAhb ? st.gccAhbOn : st.gccXoOn) = true;
     }
-    if (stopHere(kStepGcc)) return fail(kStepGcc, kErrStopped, 0);
     // 13: VIDEO_CC as its probe leaves it
     step(kStepCcInit, "VIDEO_CC set-up (PLL0 configuration, critical branches, GDSC wait values)");
     if (!st.ccConfigured) {
       const uint64_t p = kVideoCc + kCcPll0;
       if (!pllRunning()) {
-        ops.wr(p + kPllL, kPllConfigL | kPllCalL, "pll0 L_VAL: 0x25 (720 MHz), CAL_L 0x44");
-        ops.wr(p + kPllAlpha, kPllConfigAlpha, "pll0 ALPHA_VAL: 0x8000");
-        ops.wr(p + kPllConfigCtl, kPll0ConfigCtl, "pll0 CONFIG_CTL");
-        ops.wr(p + kPllConfigCtlU, kPll0ConfigCtlU, "pll0 CONFIG_CTL_U");
-        ops.wr(p + kPllConfigCtlU1, kPll0ConfigCtlU1, "pll0 CONFIG_CTL_U1");
-        ops.wr(p + kPllUserCtlU, kPll0UserCtlU, "pll0 USER_CTL_U");
-        ops.clear(p, kPllOutctrl, "pll0 MODE: OUTCTRL off");
-        ops.wr(p + kPllOpmode, kPllStandby, "pll0 OPMODE: standby");
-        ops.set(p, kPllResetN, "pll0 MODE: RESET_N");
-      } else {
-        if (ops.hw.ladder()) ops.hw.note("power: PLL0 already runs (L %#x): its configuration is left as found", ops.rd(p + kPllL) & 0xffffu);
+        ops.wr(p + kPllL, kPllConfigL | kPllCalL);   // pll0 L_VAL: 0x25 (720 MHz), CAL_L 0x44
+        ops.wr(p + kPllAlpha, kPllConfigAlpha);   // pll0 ALPHA_VAL: 0x8000
+        ops.wr(p + kPllConfigCtl, kPll0ConfigCtl);
+        ops.wr(p + kPllConfigCtlU, kPll0ConfigCtlU);
+        ops.wr(p + kPllConfigCtlU1, kPll0ConfigCtlU1);
+        ops.wr(p + kPllUserCtlU, kPll0UserCtlU);
+        ops.clear(p, kPllOutctrl);
+        ops.wr(p + kPllOpmode, kPllStandby);
+        ops.set(p, kPllResetN);
       }
       const uint32_t critical[] = {kCcAhbClk, kCcSleepClk, kCcXoClk};
-      for (uint32_t o : critical) ops.set(kVideoCc + o, kCbcrEnable, "critical branch: CLK_EN (Linux probe)");
-      ops.set(kVideoCc + kCcShifterDoneMvs0, kCcShifterDoneBits, "mvs0 DLY_ACCU_RED_SHIFTER_DONE 0xf (Linux probe)");
-      ops.set(kVideoCc + kCcShifterDoneMvs0c, kCcShifterDoneBits, "mvs0c DLY_ACCU_RED_SHIFTER_DONE 0xf (Linux probe)");
-      ops.set(kVideoCc + kCcSpare9f24, 1, "0x9f24 bit 0 (Linux probe)");
+      for (uint32_t o : critical) ops.set(kVideoCc + o, kCbcrEnable);   // critical branch: CLK_EN (Linux probe)
+      ops.set(kVideoCc + kCcShifterDoneMvs0, kCcShifterDoneBits);   // mvs0 DLY_ACCU_RED_SHIFTER_DONE 0xf (Linux probe)
+      ops.set(kVideoCc + kCcShifterDoneMvs0c, kCcShifterDoneBits);   // mvs0c DLY_ACCU_RED_SHIFTER_DONE 0xf (Linux probe)
+      ops.set(kVideoCc + kCcSpare9f24, 1);   // 0x9f24 bit 0 (Linux probe)
       const uint32_t gdscs[] = {kCcMvs0cGdsc, kCcMvs0Gdsc};
       for (uint32_t g : gdscs) {
-        ops.update(kVideoCc + g, kGdscHwControl | kGdscSwOverride | kGdscWaitMask, kGdscWaits, "GDSC: wait values, HW control off");
-        if (gdscOn(ops.rd(kVideoCc + g))) ops.set(kVideoCc + g, kGdscRetainFf, "GDSC (found on): RETAIN_FF");
-        // Out of hardware control, a GDSC whose SW_COLLAPSE is clear is requested on; the power-off (and any failure) collapses
-        // every GDSC it finds requested on, ours or not (requestedOn below).
-        if (!(ops.rd(kVideoCc + g) & kGdscCollapse))
-          if (ops.hw.ladder()) ops.hw.note("power: the %s GDSC was found requested on (SW_COLLAPSE clear): the power-off collapses it",
-                      g == kCcMvs0cGdsc ? "controller" : "codec");
+        ops.update(kVideoCc + g, kGdscHwControl | kGdscSwOverride | kGdscWaitMask, kGdscWaits);   // GDSC: wait values, HW control off
+        if (gdscOn(ops.rd(kVideoCc + g))) ops.set(kVideoCc + g, kGdscRetainFf);
       }
       st.ccConfigured = true;
     }
-    if (stopHere(kStepCcInit)) return fail(kStepCcInit, kErrStopped, 0);
     // 14: the controller's GDSC
     step(kStepCtrlGdsc, "controller GDSC MVS0C on");
     if (!st.ctrlGdsc) {
       st.ctrlGdsc = true;   // from the first write on: the off path collapses it again
       if (!gdscEnable(kCcMvs0cGdsc, "mvs0c GDSC: out of collapse", &last)) return fail(kStepCtrlGdsc, kErrGdsc, last);
     }
-    if (stopHere(kStepCtrlGdsc)) return fail(kStepCtrlGdsc, kErrStopped, 0);
     // 15: the controller's clocks (iris_vpu35_vpu4x_power_on_controller: AXI1, CTRL_FREERUN, CTRL), the RCG and PLL0 under them
     step(kStepCtrlClocks, "controller clocks: GCC AXI1, PLL0 720 MHz, mvs0_clk_src, MVS0C free-running, MVS0C");
     if (!st.axi1) {
@@ -398,8 +377,8 @@ class Power {
         // recovering cleanly even if a prior OPP latch or controllerOff() restore failed.
         if ((ops.rd(p + kPllL) & kPllLValMask) != kPllConfigL ||
             (ops.rd(p + kPllAlpha) & 0xffffu) != kPllConfigAlpha || st.pllDirty) {
-          ops.wr(p + kPllL, kPllConfigL | kPllCalL, "pll0 L_VAL: 0x25 (720 MHz), CAL_L 0x44");
-          ops.wr(p + kPllAlpha, kPllConfigAlpha, "pll0 ALPHA_VAL: 0x8000");
+          ops.wr(p + kPllL, kPllConfigL | kPllCalL);   // pll0 L_VAL: 0x25 (720 MHz), CAL_L 0x44
+          ops.wr(p + kPllAlpha, kPllConfigAlpha);   // pll0 ALPHA_VAL: 0x8000
         }
       }
       if (ops.rd(p) & kPllPcalNotDone) {   // _alpha_pll_lucid_evo_prepare: one enable/disable for the calibration
@@ -420,7 +399,7 @@ class Power {
     }
     if (!st.rcg) {
       st.rcg = true;
-      if (!rcgSet(kMvs0Cfg720, "mvs0_clk_src CFG: PLL0 / 1 (720 MHz)", &last)) return fail(kStepCtrlClocks, kErrRcg, last);
+      if (!rcgSet(kMvs0Cfg720, &last)) return fail(kStepCtrlClocks, kErrRcg, last);
     }
     const uint32_t div = ops.rd(kVideoCc + kCcMvs0Div) & 0xfu;
     if (div != kMvs0DivFor240) {
@@ -438,14 +417,12 @@ class Power {
       if (!branchEnable(kVideoCc + kCcMvs0cClk, kHalt, false, "video_cc_mvs0c_clk: on", &last))
         return fail(kStepCtrlClocks, kErrBranch, last);
     }
-    if (stopHere(kStepCtrlClocks)) return fail(kStepCtrlClocks, kErrStopped, 0);
     // 16: the codec's GDSC
     step(kStepCodecGdsc, "codec GDSC MVS0 on");
     if (!st.codecGdsc) {
       st.codecGdsc = true;
       if (!gdscEnable(kCcMvs0Gdsc, "mvs0 GDSC: out of collapse", &last)) return fail(kStepCodecGdsc, kErrGdsc, last);
     }
-    if (stopHere(kStepCodecGdsc)) return fail(kStepCodecGdsc, kErrStopped, 0);
     // 17: the codec's clocks (iris_vpu35_power_on_hw: AXI (gcc axi0), HW_FREERUN, HW)
     step(kStepCodecClocks, "codec clocks: GCC AXI0, MVS0 free-running, MVS0 (240 MHz)");
     if (!st.axi0) {
@@ -454,7 +431,7 @@ class Power {
     }
     if (!st.codecFreerun) {
       st.codecFreerun = true;
-      ops.clear(kVideoCc + kCcMvs0FreerunMem, kMemEnable, "video_cc_mvs0_freerun_clk memory: enabled (bit 3 cleared)");
+      ops.clear(kVideoCc + kCcMvs0FreerunMem, kMemEnable);   // video_cc_mvs0_freerun_clk memory: enabled (bit 3 cleared)
       if (!ops.pollFor(kVideoCc + kCcMvs0FreerunMem, [](uint32_t v) { return (v & kMemAck) != 0; }, kBranchHaltUs, 1, &last))
         return fail(kStepCodecClocks, kErrBranch, last);
       if (!branchEnable(kVideoCc + kCcMvs0Freerun, kHalt, false, "video_cc_mvs0_freerun_clk: on", &last))
@@ -465,11 +442,9 @@ class Power {
       if (!branchEnable(kVideoCc + kCcMvs0Clk, kHaltVoted, true, "video_cc_mvs0_clk: on", &last))
         return fail(kStepCodecClocks, kErrBranch, last);
     }
-    if (stopHere(kStepCodecClocks)) return fail(kStepCodecClocks, kErrStopped, 0);
     // 18: the core's own preset
     step(kStepPreset, "WRAPPER_CORE_CLOCK_CONFIG = 0 (the core clock runs)");
-    ops.wr(kIris + kCoreClockConfig, 0, "WRAPPER_CORE_CLOCK_CONFIG: run");
-    if (stopHere(kStepPreset)) return fail(kStepPreset, kErrStopped, 0);
+    ops.wr(kIris + kCoreClockConfig, 0);
     return kOk;
   }
 
@@ -478,7 +453,7 @@ class Power {
   {
     if (codecReadable() && (ops.rd(kIris + kCorePowerStatus) & kCorePowered)) {
       do {
-        if (ops.rd(kIris + kCoreClockConfig)) ops.wr(kIris + kCoreClockConfig, 0, "WRAPPER_CORE_CLOCK_CONFIG: run");
+        if (ops.rd(kIris + kCoreClockConfig)) ops.wr(kIris + kCoreClockConfig, 0);
         bool idle = true;
         for (unsigned i = 0; i < kVppPipes && idle; ++i)
           idle = ops.poll(kIris + kVcodecIdleStatus + 4 * i, kVcodecIdle, kVcodecIdle, kIdlePollUs, kIdleStepUs);
@@ -489,13 +464,13 @@ class Power {
         uint32_t v = 0;
         bool done = false, busy = false;
         for (unsigned n = 0; n < kLpiRetries; ++n) {
-          ops.wr(kIris + kAonNocLpiCtl, kLpiReq, "AON MVP NoC LPI: power-down request");
+          ops.wr(kIris + kAonNocLpiCtl, kLpiReq);
           ops.hw.delayUs(kLpiRetryUsCodec);
           v = ops.rd(kIris + kAonNocLpiStatus);
           done = v & kLpiDone;
           busy = v & (kLpiDeny | kLpiActive);
           if (done || !busy) break;
-          ops.wr(kIris + kAonNocLpiCtl, 0, "AON MVP NoC LPI: request withdrawn");
+          ops.wr(kIris + kAonNocLpiCtl, 0);
           ops.hw.delayUs(kLpiRetryUsCodec);
         }
         if (!done && busy) warn("the MVP NoC low-power handshake was denied 1000 times");
@@ -503,17 +478,17 @@ class Power {
           warn("the MVP NoC low-power ack did not come");
           break;
         }
-        ops.wr(kIris + kAonNocLpiCtl, 0, "AON MVP NoC LPI: request withdrawn");
+        ops.wr(kIris + kAonNocLpiCtl, 0);
         if (!st.pasUnloaded) {
-          ops.wr(kIris + kAhbBridgeSyncReset, kBridgeSwReset | kBridgeHwResetDisable, "AHB bridge: sw reset");
-          ops.wr(kIris + kAhbBridgeSyncReset, kBridgeHwResetDisable, "AHB bridge: hw reset disabled");
-          ops.wr(kIris + kAhbBridgeSyncReset, 0, "AHB bridge: released");
+          ops.wr(kIris + kAhbBridgeSyncReset, kBridgeSwReset | kBridgeHwResetDisable);
+          ops.wr(kIris + kAhbBridgeSyncReset, kBridgeHwResetDisable);
+          ops.wr(kIris + kAhbBridgeSyncReset, 0);
         }
       } while (false);
     }
     // disable_power: iris_vpu_power_off_hw
     if (st.hwMode) {
-      ops.clear(kVideoCc + kCcMvs0Gdsc, kGdscHwControl, "mvs0 GDSC: software mode");
+      ops.clear(kVideoCc + kCcMvs0Gdsc, kGdscHwControl);
       ops.hw.delayUs(1);
       if (!ops.poll(kVideoCc + kCcMvs0Gdsc + kGdscCfg, kGdscPowerUpComplete, kGdscPowerUpComplete, kGdscPollUs, 1))
         warn("mvs0 GDSC did not report on after leaving hardware mode");
@@ -528,7 +503,7 @@ class Power {
       st.codecClk = false;
     }
     if (st.codecFreerun) {
-      ops.set(kVideoCc + kCcMvs0FreerunMem, kMemEnable, "video_cc_mvs0_freerun_clk memory: disabled (bit 3 set)");
+      ops.set(kVideoCc + kCcMvs0FreerunMem, kMemEnable);   // video_cc_mvs0_freerun_clk memory: disabled (bit 3 set)
       branchDisable(kVideoCc + kCcMvs0Freerun, kHalt, false, "video_cc_mvs0_freerun_clk: off");
       st.codecFreerun = false;
     }
@@ -543,28 +518,28 @@ class Power {
   {
     if (controllerReadable()) {
       do {
-        ops.wr(kIris + kX2Rpmh, kX2RpmhMaskAll, "X2RPMH: both masked");
-        ops.wr(kIris + kCpuNocLpiCtl, kLpiReq, "CPU NoC LPI: power-down request");
+        ops.wr(kIris + kX2Rpmh, kX2RpmhMaskAll);
+        ops.wr(kIris + kCpuNocLpiCtl, kLpiReq);
         if (!ops.poll(kIris + kCpuNocLpiStatus, kLpiDone, kLpiDone, kLpiPollUs, kLpiStepUs)) {
           warn("the CPU NoC low-power ack did not come");
           // The request register survives the controller GDSC collapse.  Linux's timeout path jumps straight to
           // disable_power, but leaving the request asserted poisons the next power-up after a firmware run: clear it
           // while the wrapper is still accessible before disabling the clocks and domain.
-          ops.wr(kIris + kCpuNocLpiCtl, 0, "CPU NoC LPI: request withdrawn after timeout (cycle-safe)");
+          ops.wr(kIris + kCpuNocLpiCtl, 0);
           ops.hw.note("power-off: CPU NoC request readback %08x after timeout (cycle-safe)", ops.rd(kIris + kCpuNocLpiCtl));
           break;
         }
-        ops.wr(kIris + kCpuNocLpiCtl, 0, "CPU NoC LPI: request withdrawn");
+        ops.wr(kIris + kCpuNocLpiCtl, 0);
         uint32_t v = 0;
         bool done = false, busy = false;
         for (unsigned n = 0; n < kLpiRetries; ++n) {
-          ops.wr(kIris + kAonVideoCtlNocLpiCtl, kLpiReq, "video-ctl NoC LPI: power-down request");
+          ops.wr(kIris + kAonVideoCtlNocLpiCtl, kLpiReq);
           ops.hw.delayUs(kLpiRetryUsCtl);
           v = ops.rd(kIris + kAonVideoCtlNocLpiStatus);
           done = v & kLpiDone;
           busy = v & (kLpiDeny | kLpiActive);
           if (done || !busy) break;
-          ops.wr(kIris + kAonVideoCtlNocLpiCtl, 0, "video-ctl NoC LPI: request withdrawn");
+          ops.wr(kIris + kAonVideoCtlNocLpiCtl, 0);
           ops.hw.delayUs(kLpiRetryUsCtl);
         }
         if (!done && busy) warn("the video-ctl NoC low-power handshake was denied 1000 times");
@@ -572,15 +547,12 @@ class Power {
           warn("the video-ctl NoC low-power ack did not come");
           break;
         }
-        ops.wr(kIris + kAonVideoCtlNocLpiCtl, 0, "video-ctl NoC LPI: request withdrawn");
-        ops.wr(kIris + kDebugBridgeLpiCtl, 0, "debug bridge LPI: none");
+        ops.wr(kIris + kAonVideoCtlNocLpiCtl, 0);
+        ops.wr(kIris + kDebugBridgeLpiCtl, 0);
         ops.poll(kIris + kDebugBridgeLpiStatus, ~0u, 0, kLpiPollUs, kLpiStepUs);   // result ignored, as Linux does
       } while (false);
     }
     // disable_power
-    if (traceOff && controllerReadable() && ops.hw.ladder())
-      ops.hw.note("V3 power-off NoC cpu request %08x status %08x video request %08x status %08x", ops.rd(kIris + kCpuNocLpiCtl),
-                  ops.rd(kIris + kCpuNocLpiStatus), ops.rd(kIris + kAonVideoCtlNocLpiCtl), ops.rd(kIris + kAonVideoCtlNocLpiStatus));
     if (st.ctrlClk) {
       branchDisable(kVideoCc + kCcMvs0cClk, kHalt, false, "video_cc_mvs0c_clk: off");
       st.ctrlClk = false;
@@ -590,7 +562,7 @@ class Power {
       st.ctrlFreerun = false;
     }
     if (st.rcg) {   // its last child went off: the shared RCG parks on XO
-      if (!rcgSet(kRcgCfgXo, "mvs0_clk_src CFG: XO (parked)", nullptr)) warn("mvs0_clk_src did not park on XO");
+      if (!rcgSet(kRcgCfgXo, nullptr)) warn("mvs0_clk_src did not park on XO");
       st.rcg = false;
     }
     if (st.pll) {
@@ -618,35 +590,20 @@ class Power {
       gdscDisable(kCcMvs0cGdsc, "mvs0c GDSC: collapse");
       st.ctrlGdsc = false;
       // reset_control_bulk_reset(bus0, bus1, core, vcodec0_core)
-      reset(kGcc + kGccVideoAxi0, "gcc_video_axi0 ARES (bus0)");
-      reset(kGcc + kGccVideoAxi1, "gcc_video_axi1 ARES (bus1)");
-      reset(kVideoCc + kCcMvs0cFreerun, "video_cc_mvs0c_freerun ARES (core)");
-      reset(kVideoCc + kCcMvs0Freerun, "video_cc_mvs0_freerun ARES (vcodec0_core)");
+      reset(kGcc + kGccVideoAxi0);   // gcc_video_axi0 ARES (bus0)
+      reset(kGcc + kGccVideoAxi1);   // gcc_video_axi1 ARES (bus1)
+      reset(kVideoCc + kCcMvs0cFreerun);   // video_cc_mvs0c_freerun ARES (core)
+      reset(kVideoCc + kCcMvs0Freerun);   // video_cc_mvs0_freerun ARES (vcodec0_core)
     }
   }
 
   // MVS0 to hardware control after the firmware boots (iris_vpu_set_hwmode: no poll) and back (in codecOff).
   void hardwareMode()
   {
-    ops.set(kVideoCc + kCcMvs0Gdsc, kGdscHwControl, "mvs0 GDSC: hardware mode");
+    ops.set(kVideoCc + kCcMvs0Gdsc, kGdscHwControl);
     ops.hw.delayUs(1);
     st.hwMode = true;
   }
 };
-
-// V1's check of a powered core (the level 1 survey's readout with the gate open): both domains read, the codec powered, words that
-// are not all ones (a bus error's pattern), no firmware (CTRL_STATUS 0), PLL0 locked and the core clock at the 240 MHz OPP. The
-// version word's layout is only inferred for VPU 3.5 (VideoHw.h), so a 0 there is recorded, not refused.
-inline const char *poweredVerdict(const Clocks &c, const Core &r)
-{
-  if (!c.controller || !r.controllerRead) return "the controller's gate is closed after the power-on";
-  if (!c.codec || !r.codecRead) return "the codec's gate is closed after the power-on";
-  if (!(r.powerStatus & kCorePowered)) return "CORE_POWER_STATUS does not report the codec powered";
-  if (r.hwVersion == 0xffffffffu || r.powerStatus == 0xffffffffu || r.intrMask == 0xffffffffu)
-    return "the core's words read all ones (a bus error?)";
-  if (r.ctrlStatus) return "CTRL_STATUS is not 0 (a firmware runs?)";
-  if (!pllLocked(c.pllMode) || oppIndex(mvs0Hz(c)) != 0) return "PLL0 is not locked or the core clock is not 240 MHz";
-  return nullptr;
-}
 
 }  // namespace sm8750video

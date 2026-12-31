@@ -12,7 +12,7 @@
 //   504 host capability            request 0x0034                   -> what this host is: one client, the chip's internal sleep
 //                                                                     clock, board-file and microcode support, the feature list
 //   505 the firmware asks for memory   indication 0x0035            <- a list of regions it wants in our memory
-//   506 answer with the addresses  request 0x0036                   -> one address per region (or "ask again in smaller pieces")
+//   506 answer with the addresses  request 0x0036                   -> one address per region
 //   507 the firmware's memory is ready indication 0x0037            <-
 //   508 capability of the chip     request 0x0024, empty            -> chip, board and firmware identities
 //   509 the regulatory database    request 0x0025 in 6 KiB segments -> regdb_xiaomi.bin from the stock partition
@@ -21,9 +21,8 @@
 //   512 the auxiliary microcode    request 0x005a {address, size}   -> aux_ucode20.elf, in our window (this chip asks for it)
 //   513 the trace configuration    request 0x0044 in 6 KiB segments -> qdss_trace_config_v2.cfg; this chip advertises QDSS support.
 //   514 the firmware is ready      indication 0x0038                <- **level 5's gate**
-//   515 the firmware's own options request 0x002f                   -> firmware logging on        (only with sm8750-wifi-mode=1)
-//   516 the host's configuration   request 0x0023                   -> the copy engine's pipes, the services' pipes, and the
-//                                                                     shadow registers when sm8750-wifi-shadow=1
+//   515 the firmware's own options request 0x002f                   -> firmware logging on
+//   516 the host's configuration   request 0x0023                   -> the copy engine's pipes and the services' pipes
 //   517 the mode                   request 0x0022 {normal}          -> the firmware starts its radio; level 6's doorway
 // No file is ever held whole: a download segment is read from the stock partition straight into the message being built, and the
 // two microcodes are read straight into the window the chip reads them from.
@@ -116,46 +115,6 @@ inline bool wlfwMemWanted(uint32_t type)
   return type == kMemHostDdr || type == kMemM3Dump || type == kMemCaldb || type == kMemPageable || type == kMemLpassShared;
 }
 
-// ------------------------------------------------------------------------------------------------- the shadow register list
-// A ring whose head pointer the firmware may shadow: the register's offset inside the chip's register space, and whether it is a
-// destination ring (whose tail pointer is the head pointer's offset plus four).
-struct ShadowRing {
-  uint32_t base = 0;        // the ring's head-pointer register (its unit's base plus the offset in it)
-  uint32_t stride = 0;      // between two rings of this kind
-  uint32_t count = 0;
-  bool destination = false;
-};
-// The list as the firmware reads it: one address per ring, in the order the host created them. Returns how many were written
-// (never more than the chip's 40 shadow registers, nor the capacity given).
-inline unsigned shadowList(uint32_t *out, unsigned capacity, const ShadowRing *rings, unsigned count)
-{
-  unsigned n = 0;
-  if (capacity > kShadowRegisters) capacity = kShadowRegisters;
-  for (unsigned i = 0; i < count && n < capacity; ++i)
-    for (uint32_t r = 0; r < rings[i].count && n < capacity; ++r)
-      out[n++] = rings[i].base + rings[i].stride * r + (rings[i].destination ? kShadowHpToTp : 0);
-  return n;
-}
-// The rings level 6 plans to create, as the chip's register map has them (WifiHw.h). Level 5 sends this list only with
-// sm8750-wifi-shadow=1: until level 6 creates the rings, a shadow register stands for nothing.
-constexpr ShadowRing kShadowRingsPlanned[] = {
-  {kUnitReo + kReo1RingHp, kReo2RingHp - kReo1RingHp, 8, true},    // the receive reorder's destination rings
-  {kUnitReo + kReoSw0RingHp, 0, 1, true},                          // its exception ring
-  {kUnitReo + kSw2ReoHp, 0, 1, false},                             // reinjection
-  {kUnitReo + kReoCmdHp, 0, 1, false},
-  {kUnitReo + kReoStatusHp, 0, 1, true},
-  {kUnitTcl + kTcl1RingHp, kTcl2RingHp - kTcl1RingHp, 5, false},   // the transmit command rings
-  {kUnitTcl + kTclRingHp, 0, 1, false},
-  {kUnitTcl + kTclStatusHp, 0, 1, true},
-  {kUnitWbm + kWbmIdleLinkHp, 0, 1, false},
-  {kUnitWbm + kWbmSwReleaseHp, 0, 1, false},
-  {kUnitWbm + kWbm0ReleaseHp, kWbm1ReleaseHp - kWbm0ReleaseHp, 8, true},
-  {kUnitCe0Src + kCeDstRingHp, kUnitCe1Src - kUnitCe0Src, kCePipeCount, false},
-  {kUnitCe0Dst + kCeDstRingHp, kUnitCe1Dst - kUnitCe0Dst, kCePipeCount, false},
-  {kUnitCe0Dst + kCeDstStatusRingHp, kUnitCe1Dst - kUnitCe0Dst, kCePipeCount, true},
-};
-constexpr unsigned kShadowRingsPlannedCount = sizeof kShadowRingsPlanned / sizeof kShadowRingsPlanned[0];
-
 // ------------------------------------------------------------------------------------------------------------- the client
 struct WlfwMemRegion {
   uint32_t size = 0, type = 0;
@@ -200,7 +159,6 @@ struct WlfwClient {
   uint16_t transaction = 0, pending = 0, pendingMessage = 0;
   uint16_t result = 0, resultError = 0;
   bool waiting = false;                  // a request is out and its answer has not come
-  unsigned mode = 0, shadow = 0;         // sm8750-wifi-mode, sm8750-wifi-shadow
   // what the firmware told us
   uint8_t radios = 0, macs = 0;
   bool singleChipMlo = false;
@@ -213,7 +171,6 @@ struct WlfwClient {
   // the memory the firmware asked for
   WlfwMemRegion regions[kWlfwMaxMemSegments];
   uint32_t regionCount = 0, regionBytes = 0, regionGiven = 0, memRequests = 0;
-  bool memDelayed = false;
   // The firmware does not have to wait for our answer before it speaks: an indication may arrive while the response of the step
   // before it is still outstanding. Each of the three is remembered, and the step that waits for it then finds it already there.
   bool pendingMemRequest = false, pendingMemReady = false, pendingFwReady = false;
@@ -229,8 +186,6 @@ struct WlfwClient {
   bool timedOutWaiting = false;          // the step that timed out had a request out (its fields above say which)
   // counters for the log
   unsigned requests = 0, responses = 0, indications = 0, segments = 0, unexpected = 0;
-  uint32_t shadowCount = 0;
-  uint32_t shadowRegisters[kShadowRegisters] = {};
 };
 
 // The file the board-file step sends, and why (for the log). The stock images carry no board-2 container, so every board identifier
@@ -393,8 +348,8 @@ inline bool byAddress(WlfwClient &c, uint16_t message, const char *name)
 }  // namespace wlfwdetail
 
 // The configuration message's TLVs, so that the host tests can read them back on their own: the host version string, the chip's
-// nine copy-engine pipes, the fourteen service-to-pipe entries, and the shadow registers when there are any.
-inline void wlfwBuildCfg(QmiWriter &w, const uint32_t *shadow, unsigned shadowCount)
+// nine copy-engine pipes and the fourteen service-to-pipe entries.
+inline void wlfwBuildCfg(QmiWriter &w)
 {
   qmiString(w, 0x10, kHostVersionString, 16);
   qmiTlvBegin(w, 0x11);
@@ -415,35 +370,25 @@ inline void wlfwBuildCfg(QmiWriter &w, const uint32_t *shadow, unsigned shadowCo
     qmiLe(w, service.pipe, 4);
   }
   qmiTlvEnd(w);
-  if (shadowCount && shadow) {
-    qmiTlvBegin(w, 0x17);
-    qmiLe(w, shadowCount, 1);
-    for (unsigned i = 0; i < shadowCount; ++i) qmiLe(w, shadow[i], 4);
-    qmiTlvEnd(w);
-  }
 }
 
-// The answer to the firmware's memory request: one entry per region with the address it was given, or — when a region this driver
-// does answer did not fit the window and is larger than the service's chunk limit — the empty form, which asks the firmware to
-// request the same memory again in smaller pieces (its own driver's fallback, and the only one that can work here: the window is
-// one contiguous range this driver never grows).
+// The answer to the firmware's memory request: one entry per region with the address it was given.
 inline void wlfwBuildRespondMem(QmiWriter &w, const WlfwClient &c)
 {
   qmiTlvBegin(w, 0x01);
-  qmiLe(w, c.memDelayed ? 0u : c.regionCount, 1);
-  if (!c.memDelayed)
-    for (uint32_t i = 0; i < c.regionCount; ++i) {
-      qmiLe(w, c.regions[i].address, 8);
-      qmiLe(w, c.regions[i].size, 4);
-      qmiLe(w, c.regions[i].type, 4);
-      qmiLe(w, 0, 1);                      // restore: this driver never reuses a region across a firmware restart
-    }
+  qmiLe(w, c.regionCount, 1);
+  for (uint32_t i = 0; i < c.regionCount; ++i) {
+    qmiLe(w, c.regions[i].address, 8);
+    qmiLe(w, c.regions[i].size, 4);
+    qmiLe(w, c.regions[i].type, 4);
+    qmiLe(w, 0, 1);                      // restore: this driver never reuses a region across a firmware restart
+  }
   qmiTlvEnd(w);
 }
 
 // Starts the exchange: the step machine's first request. One exchange per boot (a restart would mean a firmware that has been
 // reloaded, which level 5 does not do).
-inline bool wlfwStart(WlfwClient &c, const WlfwIo &io, unsigned mode, unsigned shadow)
+inline bool wlfwStart(WlfwClient &c, const WlfwIo &io)
 {
   if (c.step != kWlfwStepIdle) {
     wlfwdetail::fail(c, kWlfwErrState);
@@ -451,8 +396,6 @@ inline bool wlfwStart(WlfwClient &c, const WlfwIo &io, unsigned mode, unsigned s
   }
   renew(c);
   c.io = io;
-  c.mode = mode;
-  c.shadow = shadow;
   c.step = kWlfwStepPhyCap;
   if (c.io.step) c.io.step(c.io.ctx, c.step, wlfwStepName(c.step));
   return wlfwdetail::request(c, kWlfwPhyCap, [](QmiWriter &) {});
@@ -514,8 +457,7 @@ inline bool wlfwEnter(WlfwClient &c, int step)
   case kWlfwStepIni:
     return request(c, kWlfwWlanIni, [](QmiWriter &w) { qmiU8(w, 0x10, 1); });   // the firmware's own log on
   case kWlfwStepCfg:
-    c.shadowCount = c.shadow ? shadowList(c.shadowRegisters, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount) : 0;
-    return request(c, kWlfwWlanCfg, [&c](QmiWriter &w) { wlfwBuildCfg(w, c.shadowRegisters, c.shadowCount); });
+    return request(c, kWlfwWlanCfg, wlfwBuildCfg);
   case kWlfwStepMode:
     return request(c, kWlfwWlanMode, [](QmiWriter &w) {
       qmiU32(w, 0x01, kFirmwareModeNormal);
@@ -532,7 +474,7 @@ inline bool wlfwEnter(WlfwClient &c, int step)
   case kWlfwStepFwReady:
     if (!c.pendingFwReady) return true;
     c.pendingFwReady = false;
-    return wlfwEnter(c, c.mode ? kWlfwStepIni : kWlfwStepDone);
+    return wlfwEnter(c, kWlfwStepIni);
   case kWlfwStepDone:
     return true;
   default:
@@ -607,7 +549,6 @@ inline bool readMemRequest(WlfwClient &c, const QmiMessage &m)
   c.regionCount = 0;
   c.regionBytes = 0;
   c.regionGiven = 0;
-  c.memDelayed = false;
   for (uint32_t i = 0; i < count; ++i) {
     WlfwMemRegion region;
     region.size = uint32_t(qmiTake(r, 4));
@@ -623,15 +564,8 @@ inline bool readMemRequest(WlfwClient &c, const QmiMessage &m)
     c.regionBytes += region.size;
     if (region.size && wlfwMemWanted(region.type)) {
       region.address = c.io.memory(c.io.ctx, region.size, &region.va);
-      if (!region.address) {
-        if (region.size > kWlfwChunkLimit) {
-          c.memDelayed = true;   // too big for the window: ask the firmware to come back with smaller pieces
-        } else {
-          return fail(c, kWlfwErrMemory), false;
-        }
-      } else {
-        c.regionGiven += region.size;
-      }
+      if (!region.address) return fail(c, kWlfwErrMemory), false;
+      c.regionGiven += region.size;
     }
     c.regions[c.regionCount++] = region;
   }
@@ -738,13 +672,7 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
     wlfwEnter(c, kWlfwStepMemRequest);
     return c.step;
   case kWlfwStepRespondMem:
-    if (!resultOk(c, m)) {
-      // The empty form is refused on purpose: the firmware comes back with smaller regions.
-      if (!c.memDelayed) return fail(c, kWlfwErrResult), c.step;
-      c.memDelayed = false;
-      wlfwEnter(c, kWlfwStepMemRequest);
-      return c.step;
-    }
+    if (!resultOk(c, m)) return fail(c, kWlfwErrResult), c.step;
     wlfwEnter(c, kWlfwStepMemReady);
     return c.step;
   case kWlfwStepChipCap:
@@ -797,6 +725,5 @@ inline int wlfwTimedOut(WlfwClient &c)
   return c.step;
 }
 
-inline bool wlfwFinished(const WlfwClient &c) { return c.step == kWlfwStepDone; }
 
 }  // namespace sm8750wifi

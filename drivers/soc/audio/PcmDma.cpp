@@ -141,13 +141,13 @@ bool preparePcmWindow() {
 }
 bool preparePlaybackHardware() {
     if (!preparePcmWindow()) return false;
-    if (!speakerPinsPrepared) speakerPinsPrepared = tdmPins(true);
-    if (!speakerPinsPrepared) IOLog("ErhaiAudio: TDM pin setup failed\n");
+    if (!speakerPinsPrepared) speakerPinsPrepared = linkPins(true);
+    if (!speakerPinsPrepared) IOLog("ErhaiAudio: amplifier link pin setup failed\n");
     return speakerPinsPrepared;
 }
 void releasePlaybackHardware() {
     if (speakerPinsPrepared) {
-        tdmPins(false);
+        linkPins(false);
         speakerPinsPrepared = false;
     }
 }

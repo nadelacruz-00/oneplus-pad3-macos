@@ -17,8 +17,8 @@
 /* Battery: status 0, health 1, present 2, charge type 3, capacity 4 (hundredths of a percent), voltage now 7 (uV), current now 9 (uA,
  * discharge positive), charge control limit 10 (uA), then by layout: temperature (hundredths of a degree), charge counter (uAh), cycles,
  * design and full capacity (uAh), time to full and to empty (s); OPLUS BATT_CHG_EN 24. USB: online 0, voltage now 1 (uV), current now
- * 3 (uA), current max 4, input current limit 5 (uA), type 6, adapter type 7 (POWER_SUPPLY_USB_TYPE), real type 11; OPLUS USB 21 is
- * the connector's plug detection (CID), 26 the firmware's fast-charge classification, 33 the PPS source's status (output voltage in
+ * 3 (uA), current max 4, input current limit 5 (uA), type 6, adapter type 7 (POWER_SUPPLY_USB_TYPE), real type 11; OPLUS USB 15 is
+ * the state of the firmware's own fast charge, 21 the connector's plug detection (CID), 26 the firmware's fast-charge classification, 33 the PPS source's status (output voltage in
  * 20 mV, bits 15:0, and current in 50 mA, bits 23:16) and 36 its PPS current grant (mA, 0 when it gave none). Battery 11 is the charge current rating (uA);
  * OPLUS 30 and 40 are the gauge authentication results (1: genuine). The OPLUS battery properties 25 and 26 are write-only commands
  * there and are never read. */
@@ -56,6 +56,7 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
     [PbmUsbFastType] = {PBM_OP_USB_GET, 26, NA, F_LAYOUT},
     [PbmUsbPpsStatus] = {PBM_OP_USB_GET, 33, NA, F_LAYOUT},
     [PbmUsbPpsMax] = {PBM_OP_USB_GET, 36, NA, F_LAYOUT},
+    [PbmUsbVooc] = {PBM_OP_USB_GET, 15, NA, F_LAYOUT},
 };
 
 static void header(uint8_t *out, uint32_t type, uint32_t opcode)
@@ -189,12 +190,14 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
                           property == PbmPropOplusPpsCurr || property == PbmPropOplusPpsMosCtrl ||
                           property == PbmPropOplusPpsCpModeInit || property == PbmPropOplusPpsEnable ||
                           property == PbmPropOplusOtgApEnable || property == PbmPropOplusOtgSwitch ||
-                          property == PbmPropOplusOtgVbus || property == PbmPropOplusOtgCurrent));
+                          property == PbmPropOplusOtgVbus || property == PbmPropOplusOtgCurrent ||
+                          property == PbmPropOplusVoocEnable));
     if (opcode != PBM_OP_BATTERY_SET) return 0;
     if (property == PbmPropFloatVoltage || property == PbmPropChargeControlLimit) return 1;
     return oplus && (property == PbmPropOplusChargeEnable || property == PbmPropOplusSetPdo ||
                      property == PbmPropOplusFullPara || property == PbmPropOplusSetFull ||
-                     property == PbmPropOplusSetQc || property == PbmPropOplusFastchgAllow);
+                     property == PbmPropOplusSetQc || property == PbmPropOplusFastchgAllow ||
+                     property == PbmPropOplusMatchTemp);
 }
 
 int pagani_bm_set(PbmState *b, uint32_t opcode, uint32_t property, uint32_t value, uint32_t tag)

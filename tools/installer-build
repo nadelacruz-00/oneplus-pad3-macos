@@ -245,6 +245,13 @@ def extract_sysroot(work):
         extract(work / 'inputs' / deb['filename'], work / 'sysroot')
     for deb in lock['build']:
         extract(work / 'inputs' / deb['filename'], work / 'build-sysroot')
+    extract_tools(work)
+
+
+def extract_tools(work):
+    """What builds the kernel modules."""
+    lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
     for tool in lock['tool']:
         extract(work / 'inputs' / tool['filename'], work / 'tools')
     for tool in lock['kernel_tool']:
@@ -283,8 +290,8 @@ def same_config(kernel, tree):
 
 
 def modules(work):
-    """socinfo and linux-apfs-rw built against the released kernel: its source at the pinned commit, the
-    configuration the Image carries (IKCONFIG) and its release string."""
+    """MODULES, and linux-apfs-rw where WORK has it, built against the released kernel: its source at the pinned commit,
+    the configuration the Image carries (IKCONFIG) and its release string."""
     options = json.loads((work / 'options.json').read_text())
     image = (work / 'Image').read_bytes()
     start = image.index(b'IKCFG_ST') + 8
@@ -319,8 +326,9 @@ def modules(work):
     for module in MODULES:
         shutil.copyfile(obj / module, out / Path(module).name)
     apfs = work / 'linux-apfs-rw'
-    subprocess.run([*make, f'M={apfs}', 'modules'], check=True, env=env)
-    shutil.copyfile(apfs / 'apfs.ko', out / 'apfs.ko')
+    if apfs.is_dir():
+        subprocess.run([*make, f'M={apfs}', 'modules'], check=True, env=env)
+        shutil.copyfile(apfs / 'apfs.ko', out / 'apfs.ko')
     for ko in out.glob('*.ko'):
         subprocess.run(['aarch64-linux-gnu-strip', '--strip-debug', ko], check=True, env=env)
     (out / 'release').write_text(release + '\n')
@@ -451,9 +459,11 @@ def native(work):
     (root / 'etc/installer-board').write_text(
         f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
         f'SDAM_OF_SUFFIX={stage0["sdam_of_suffix"]}\nSDAM_HEADER_OFFSET={stage0["sdam_header_offset"]}\n'
-        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={stage0["sdam_offset"]}\nSESSION_SECONDS={seconds}\n')
+        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={stage0["sdam_offset"]}\nSESSION_SECONDS={seconds}\n'
+        + LAYOUT['names']())
     kernel = (work / 'Image').read_bytes()
-    dtb = hook['list_socs']((work / 'linux.dtb').read_bytes())
+    dtb = hook['place_ramoops'](hook['list_socs']((work / 'linux.dtb').read_bytes()),
+                                BOARD['CONFIG']['boot']['firmware']['ramoops_base'])
     # Deterministic gzip: ABL inflates a gzip kernel, and the 66 MB Image would leave no room in boot_a.
     kernel_gz = gzip.compress(kernel, 9, mtime=0)
     version = (REPO / 'VERSION').read_text().strip()
@@ -523,6 +533,7 @@ def installer_version(session_seconds, prebuilt_sums=None, release_base=None):
         'installer': board['installer'],
         'stage0': board['boot']['stage0'],
         'socs': board['boot']['socs'],
+        'ramoops_base': board['boot']['firmware']['ramoops_base'],
         'prebuilt': hashlib.sha256(Path(prebuilt_sums).read_bytes()).hexdigest() if prebuilt_sums else None,
         'apfsprogs': tools['apfsprogs'],
         'release_base': release_base,
@@ -531,6 +542,36 @@ def installer_version(session_seconds, prebuilt_sums=None, release_base=None):
     paths = [REPO / 'tools/installer-build', REPO / 'boot/installer', *source_files()]
     PRODUCT_CACHE['hash_paths'](state, REPO, paths)
     return state.hexdigest()
+
+
+def in_container(build, inputs, stage, source, jobs, *steps):
+    """Run STEPS, functions of this file, on STAGE in the pinned build container, with the kernel's SOURCE."""
+    image = build['container_image'](inputs, stage)
+    script = ('import runpy; from pathlib import Path; work = Path("/work"); '
+              'build = runpy.run_path("/project/tools/installer-build"); ' +
+              '; '.join(f'build["{step}"](work)' for step in steps))
+    subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
+                    '--memory=14g', '--memory-swap=20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
+                    '-v', f'{REPO}:/project:ro', '-v', f'{stage}:/work', '-v', f'{source}:/work/linux:ro',
+                    '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'HOME=/work',
+                    '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c', script],
+                   check=True)
+
+
+def kernel_modules(build, inputs, kernel, source, directory, jobs):
+    """MODULES in DIRECTORY, for a board whose installation environment is its own and runs the same released KERNEL."""
+    lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    with tempfile.TemporaryDirectory(dir=directory.parent, prefix='.modules-') as tmp:
+        stage = Path(tmp)
+        (stage / 'inputs').mkdir()
+        for pin in lock['tool'] + lock['kernel_tool']:
+            build['stage_file'](pin, inputs, stage / 'inputs' / pin['filename'])
+        (stage / 'Image').write_bytes(kernel)
+        jobs = build['build_jobs'](jobs)
+        (stage / 'options.json').write_text(json.dumps(dict(jobs=int(jobs))))
+        in_container(build, inputs, stage, source, jobs, 'extract_tools', 'modules')
+        shutil.rmtree(directory, ignore_errors=True)
+        (stage / 'modules').replace(directory)
 
 
 def main():
@@ -609,16 +650,7 @@ def main():
             sources=[path.relative_to(REPO).as_posix() for path in source_files()],
             release_base=args.release_base or
             runpy.run_path(str(REPO / 'tools/build-support/prebuilt.py'))['DEFAULT_RELEASE_BASE'])))
-        image = build['container_image'](inputs_dir, stage)
-        script = ('import runpy; from pathlib import Path; work = Path("/work"); '
-                  'build = runpy.run_path("/project/tools/installer-build"); '
-                  'build["extract_sysroot"](work); build["modules"](work); build["native"](work)')
-        subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
-                        '--memory=14g', '--memory-swap=20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
-                        '-v', f'{REPO}:/project:ro', '-v', f'{stage}:/work', '-v', f'{source}:/work/linux:ro',
-                        '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'HOME=/work',
-                        '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c', script],
-                       check=True)
+        in_container(build, inputs_dir, stage, source, jobs, 'extract_sysroot', 'modules', 'native')
         (stage / 'installer.img').replace(sealed)
         (stage / 'build.json').replace(work / 'build.json')
         (stage / 'initramfs.list').replace(work / 'initramfs.list')

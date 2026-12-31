@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host tests of Sm8750Rotate's portable C (docs/drivers/sensors.md section 5a), synthetic inputs only, ASan/UBSan:
-//   touch    TouchRotation.h: the four rotations against CGDisplayRotation's definition (corners), round trips, clamping, the HID scale,
-//            the latch at touch-down
-//   rotate   AutoRotate.c over SensorsPolicy's ps_rotation_step: settle and interval, the cover (forced 0, held, at attach only,
-//            ignored, unknown), the detach hold and contact bounce, confirmation by reading back, refusal and backoff, giving up,
+//   touch    TouchRotation.h: which rotations are taken
+//   rotate   AutoRotate.c over SensorsPolicy's ps_rotation_step: settle and interval, the cover (forced 0, held,
+//            unknown), the detach hold and contact bounce, confirmation by reading back, refusal and backoff, giving up,
 //            rotations made by hand, the user's lock, observing only, touch retries, deadlines
 //   stream   (stream_tests.h) AutoStream.c, the sensor streams' off/on lifecycle
 #include "check.h"
@@ -12,61 +11,13 @@
 #include "AutoRotate.h"
 #include "stream_tests.h"
 
-enum {W = 3200, H = 2136};
-
 static void test_touch(void)
 {
-    // CGDisplayConfiguration.h: at 90 the display is turned clockwise, its bottom now on the left and its top on the right (so its left
-    // edge is up); 270 the other way (its right edge up).
-    static const struct {uint32_t deg; int32_t px, py, dx, dy, dw, dh;} corner[] = {
-        {0, 0, 0, 0, 0, W, H},                   {0, W - 1, H - 1, W - 1, H - 1, W, H},
-        {90, 0, H - 1, 0, 0, H, W},              // the panel's bottom-left corner is the desktop's top-left
-        {90, 0, 0, H - 1, 0, H, W},              // top-left -> top-right
-        {90, W - 1, H - 1, 0, W - 1, H, W},      // bottom-right -> bottom-left
-        {90, W - 1, 0, H - 1, W - 1, H, W},      // top-right -> bottom-right
-        {180, 0, 0, W - 1, H - 1, W, H},         {180, W - 1, H - 1, 0, 0, W, H},
-        {180, W - 1, 0, 0, H - 1, W, H},
-        {270, W - 1, 0, 0, 0, H, W},             // the panel's top-right corner is the desktop's top-left
-        {270, 0, 0, 0, W - 1, H, W},             // top-left -> bottom-left
-        {270, W - 1, H - 1, H - 1, 0, H, W},     // bottom-right -> top-right
-        {270, 0, H - 1, H - 1, W - 1, H, W},     // bottom-left -> bottom-right
-    };
-    for (unsigned i = 0; i < sizeof corner / sizeof corner[0]; ++i) {
-        const PatPoint p = pat_rotate(corner[i].deg, corner[i].px, corner[i].py, W, H);
-        CHECK(p.x == corner[i].dx && p.y == corner[i].dy && p.width == corner[i].dw && p.height == corner[i].dh);
-    }
-    // a finger moving right on the panel (+x) moves down the desktop at 90 (the panel's left edge is up) and up it at 270
-    CHECK(pat_rotate(90, 101, 500, W, H).y - pat_rotate(90, 100, 500, W, H).y == 1);
-    CHECK(pat_rotate(270, 101, 500, W, H).y - pat_rotate(270, 100, 500, W, H).y == -1);
-    // round trips over a grid, and every result inside the rotated desktop
-    static const uint32_t rotations[] = {0, 90, 180, 270};
-    for (unsigned r = 0; r < 4; ++r)
-        for (int32_t y = 0; y < H; y += 97)
-            for (int32_t x = 0; x < W; x += 131) {
-                const PatPoint p = pat_rotate(rotations[r], x, y, W, H);
-                CHECK(p.x >= 0 && p.x < p.width && p.y >= 0 && p.y < p.height);
-                const PatPoint q = pat_unrotate(rotations[r], p.x, p.y, W, H);
-                CHECK(q.x == x && q.y == y);
-            }
-    // out of range clamps (as tabletReport does); anything but the four rotations is 0
-    PatPoint p = pat_rotate(90, -5, H + 40, W, H);
-    CHECK(p.x == 0 && p.y == 0);
-    p = pat_rotate(45, 7, 9, W, H);
-    CHECK(p.x == 7 && p.y == 9 && p.width == W && p.height == H);
     CHECK(pat_valid(270) && !pat_valid(360) && !pat_valid(1));
-    // the HID report's scale (TouchHid.h tabletReport: v * 32767 / (size - 1)) of the rotated size reaches both ends
-    p = pat_rotate(90, 0, 0, W, H);
-    CHECK((int64_t)p.x * 32767 / (p.width - 1) == 32767 && (int64_t)p.y * 32767 / (p.height - 1) == 0);
-    // the latch: a request takes effect at the next touch-down only
-    PatRotation r;
-    pat_init(&r);
-    CHECK(pat_latch(&r, 1) == 0);
-    CHECK(pat_request(&r, 90) == 1);
-    CHECK(pat_latch(&r, 0) == 0);                // the contact that is down keeps its mapping
-    CHECK(pat_latch(&r, 1) == 90 && r.changes == 1);
-    CHECK(pat_request(&r, 45) == 0 && pat_latch(&r, 1) == 90);
-    CHECK(pat_request(&r, 270) == 1 && pat_request(&r, 0) == 1 && pat_latch(&r, 1) == 0 && r.changes == 2);
-    printf("PASS touch: the four rotations as CGDisplayRotation defines them, round trips, clamping, the HID scale, the touch-down latch\n");
+    PatRotation r = {0};
+    CHECK(pat_request(&r, 90) && r.requested == 90);
+    CHECK(!pat_request(&r, 45) && r.requested == 90);
+    printf("PASS touch: the four rotations, no other\n");
 }
 
 static ParAgent a;
@@ -112,7 +63,7 @@ static void test_rotate(void)
 {
     ParConfig c;
     par_defaults(&c);
-    CHECK(c.rot.degrees[PS_EDGE_LEFT] == 90 && c.rot.degrees[PS_EDGE_RIGHT] == 270 && c.cover_lock == PAR_LOCK_HOLD);
+    CHECK(c.rot.degrees[PS_EDGE_LEFT] == 90 && c.rot.degrees[PS_EDGE_RIGHT] == 270);
     CHECK(par_edge_of_degrees(&c, 90) == PS_EDGE_LEFT && par_edge_of_degrees(&c, 180) == PS_EDGE_BOTTOM &&
           par_edge_of_degrees(&c, 45) == PS_EDGE_NONE);
 
@@ -184,24 +135,6 @@ static void test_rotate(void)
     CHECK(at(4499).apply == -1 && at(4500).apply == -1 && at(5099).apply == -1);
     CHECK(at(5100).apply == 90);
 
-    // at attach only: attaching turns to 0, a rotation chosen while attached then stays
-    ParConfig once = c;
-    once.cover_lock = PAR_LOCK_AT_ATTACH;
-    start(&once);
-    turn(PS_EDGE_RIGHT, 1000, 270);
-    par_cover(&a, PAR_COVER_ATTACHED, 5000);
-    CHECK(at(5000).apply == 0);
-    par_applied(&a, 0, 1, 5000);
-    par_observed(&a, 0, 5100);
-    CHECK(a.force == 0);
-    par_observed(&a, 90, 7000);
-    CHECK(at(7000).apply == -1 && at(9000).apply == -1 && a.shown == 90);
-    // and the cover ignored: attached rotates like detached
-    ParConfig ignore = c;
-    ignore.cover_lock = PAR_LOCK_IGNORE;
-    start(&ignore);
-    par_cover(&a, PAR_COVER_ATTACHED, 500);
-    turn(PS_EDGE_LEFT, 1000, 90);
     // no ErhaiKeyboard: detached by default; or attached when configured so (then 0 is forced from the start)
     par_init(&a, &c);
     par_observed(&a, 0, 0);
@@ -263,13 +196,30 @@ static void test_rotate(void)
     par_lock(&a, 0);
     CHECK(at(6000).apply == 90);
 
-    // observing only (or the display asleep): wanted, not applied; later applied
+    // observing only (or display asleep / session off-console): wanted, not applied; once blocked, deadline drops to 0
+    // so the agent does not busy-spin until an unlock/wake/console event calls par_step with can_apply=1
     start(&c);
     par_edge(&a, PS_EDGE_BOTTOM, 1000);
-    CHECK(par_step(&a, 1000, 0).apply == -1);
+    CHECK(par_step(&a, 1000, 0).apply == -1 && par_deadline(&a, 1000) == 1600);
+    CHECK(par_step(&a, 1599, 0).apply == -1 && par_deadline(&a, 1600) == 1600);
     d = par_step(&a, 1600, 0);
-    CHECK(d.apply == -1 && d.want == 180);
+    CHECK(d.apply == -1 && d.want == 180 && par_deadline(&a, 1600) == 0 && par_deadline(&a, 1700) == 0);
     CHECK(par_step(&a, 2600, 1).apply == 180);
+    // cover attached while display is asleep: once min_interval passes under can_apply=0, deadline drops to 0 and applies on wake
+    start(&c);
+    turn(PS_EDGE_LEFT, 1000, 90);
+    par_cover(&a, PAR_COVER_ATTACHED, 3000);
+    d = par_step(&a, 3000, 0);
+    CHECK(d.apply == -1 && d.want == 0 && par_deadline(&a, 3000) == 0);
+    CHECK(par_step(&a, 4000, 1).apply == 0);
+    // settle_ms == 0 under can_apply == 0 still reaches d.want without dropping the first observation
+    ParConfig zeroSettle = c;
+    zeroSettle.rot.settle_ms = 0;
+    start(&zeroSettle);
+    par_edge(&a, PS_EDGE_BOTTOM, 2000);
+    CHECK(par_step(&a, 2000, 0).apply == -1 && par_deadline(&a, 2000) == 2000);
+    d = par_step(&a, 2000, 0);
+    CHECK(d.apply == -1 && d.want == 180 && par_deadline(&a, 2000) == 0);
 
     // touch: refused -> told again after touch_retry_ms
     start(&c);

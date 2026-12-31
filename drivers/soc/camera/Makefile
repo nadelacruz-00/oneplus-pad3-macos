@@ -3,9 +3,9 @@
 CXX ?= c++
 OUT ?= build
 BOARD ?= ../../../boards/erhai/board.toml
-CPPFLAGS += -I. -I$(OUT) -I../../common/rpmh -I../../common/include
+CPPFLAGS += -I. -Itests -I$(OUT) -I../../board/erhai/camera -I../../common/rpmh -I../../common/include
 CXXFLAGS += -std=c++20 -O2 -Wall -Wextra -Werror -pthread
-HEADERS := $(wildcard *.h)
+HEADERS := $(wildcard *.h tests/*.h ../../board/erhai/camera/*.h)
 .PHONY: test
 $(OUT)/ErhaiCameraBoard.h: board-header.py $(BOARD)
 	python3 board-header.py $(BOARD) $@

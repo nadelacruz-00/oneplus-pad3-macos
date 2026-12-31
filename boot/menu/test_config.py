@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host unit tests for boot/menu unixnu.toml generation and updates."""
 import contextlib
+from functools import partial
 import io
 from pathlib import Path
 import sys
@@ -29,10 +30,12 @@ from boot.menu import (  # noqa: E402
 )
 from boot.menu.config import main as cli_main  # noqa: E402
 
+generate = partial(generate_unixnu_toml, title="OnePlus Pad 2 Pro")
+
 
 class MenuConfigTests(unittest.TestCase):
     def test_single_os_hides_menu_by_default(self):
-        text = generate_unixnu_toml(LAYOUTS["macos"])
+        text = generate(LAYOUTS["macos"])
         doc = tomllib.loads(text)
         self.assertEqual(doc["version"], 1)
         self.assertEqual(doc["boot"]["default"], "macos")
@@ -57,7 +60,7 @@ class MenuConfigTests(unittest.TestCase):
             ),
         }
         for layout_name, (want_ids, want_timeout, has_linux) in expected.items():
-            text = generate_unixnu_toml(LAYOUTS[layout_name])
+            text = generate(LAYOUTS[layout_name])
             doc = tomllib.loads(text)
             self.assertEqual([e["id"] for e in doc["entry"]], want_ids)
             self.assertEqual(doc["boot"]["timeout"], want_timeout)
@@ -74,7 +77,7 @@ class MenuConfigTests(unittest.TestCase):
                 self.assertNotIn("driver", doc)
 
     def test_multi_os_mac_style_zero_timeout_and_android_action(self):
-        text = generate_unixnu_toml(
+        text = generate(
             ("android", "macos", "linux"),
             default="linux",
             timeout=0,
@@ -102,7 +105,7 @@ class MenuConfigTests(unittest.TestCase):
 
     def test_set_default_preserves_comments_drivers_and_custom_fields(self):
         initial = (
-            generate_unixnu_toml(
+            generate(
                 LAYOUTS["android-linux-macos"],
                 macos=MacosEntry(path="/EFI/DARWIN/BOOT.BIN", args="-v"),
                 linux=LinuxEntry(args="console=tty0"),
@@ -122,7 +125,7 @@ class MenuConfigTests(unittest.TestCase):
         self.assertEqual(by_id["macos"]["args"], "-v")
         self.assertEqual(by_id["linux"]["args"], "console=tty0")
 
-        macos_only = generate_unixnu_toml(LAYOUTS["macos"])
+        macos_only = generate(LAYOUTS["macos"])
         with self.assertRaises(ValueError):
             set_default_system(macos_only, "linux")
         with self.assertRaises(ValueError):
@@ -130,41 +133,41 @@ class MenuConfigTests(unittest.TestCase):
 
     def test_validation_errors(self):
         with self.assertRaises(ValueError):
-            generate_unixnu_toml(())
+            generate(())
         with self.assertRaises(ValueError):
-            generate_unixnu_toml(("windows",))
+            generate(("windows",))
         with self.assertRaises(ValueError):
-            generate_unixnu_toml(("macos", "macos"))
+            generate(("macos", "macos"))
         with self.assertRaises(ValueError):
-            generate_unixnu_toml(("macos",), default="android")
+            generate(("macos",), default="android")
         with self.assertRaises(ValueError):
-            generate_unixnu_toml(("macos",), macos=MacosEntry(path="relative/BOOT.BIN"))
+            generate(("macos",), macos=MacosEntry(path="relative/BOOT.BIN"))
         with self.assertRaises(ValueError):
-            generate_unixnu_toml(("linux",), linux=LinuxEntry(dtb="firmware"))
+            generate(("linux",), linux=LinuxEntry(dtb="firmware"))
         with self.assertRaises(ValueError):
-            generate_unixnu_toml(("macos",), timeout=-2)
+            generate(("macos",), timeout=-2)
         with self.assertRaises(ValueError):
-            generate_unixnu_toml(("macos",), fallback_timeout=0)
+            generate(("macos",), fallback_timeout=0)
 
-        custom_fb = parse_unixnu_toml(generate_unixnu_toml(("macos",), fallback_timeout=20))
+        custom_fb = parse_unixnu_toml(generate(("macos",), fallback_timeout=20))
         self.assertEqual(custom_fb["fallback_timeout"], 20)
 
     def test_debug_channel_on_and_off_in_place(self):
         for layout in LAYOUTS:
             with self.subTest(layout=layout):
-                plain = generate_unixnu_toml(LAYOUTS[layout])
+                plain = generate(LAYOUTS[layout])
                 on = set_debug_channel(plain, True)
                 self.assertFalse(debug_channel(plain))
                 self.assertTrue(debug_channel(on))
                 # The setter writes what generate writes for the same args, and off gives back the menu it started from.
-                self.assertEqual(on, generate_unixnu_toml(LAYOUTS[layout], macos=MacosEntry(args=DEBUG_ARGS)))
+                self.assertEqual(on, generate(LAYOUTS[layout], macos=MacosEntry(args=DEBUG_ARGS)))
                 self.assertEqual(set_debug_channel(on, True), on)
                 self.assertEqual(set_debug_channel(on, False), plain)
                 self.assertEqual(set_debug_channel(plain, False), plain)
 
         # Other macOS arguments, comments, the default and the other entries stay; a conflicting value of one of the
         # arguments is not on, and turning the channel on replaces it.
-        initial = generate_unixnu_toml(
+        initial = generate(
             LAYOUTS["android-linux-macos"], default="linux",
             macos=MacosEntry(args="-v sm8750-usb-shell=0 erhai-reset-after=180"),
             linux=LinuxEntry(args="console=tty0 erhai-touch-inject=1"),
@@ -193,7 +196,7 @@ class MenuConfigTests(unittest.TestCase):
             set_debug_channel(multiline, True)
 
     def test_installer_entry_added_and_moved_in_place(self):
-        plain = generate_unixnu_toml(LAYOUTS["android-linux-macos"], default="linux")
+        plain = generate(LAYOUTS["android-linux-macos"], default="linux")
         self.assertIsNone(installer_directory(plain))
         first = set_installer(plain, "EFI/erhai-installer")
         self.assertTrue(first.startswith(plain))
@@ -220,7 +223,7 @@ class MenuConfigTests(unittest.TestCase):
     def test_debug_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "unixnu.toml"
-            self.assertEqual(cli_main(["generate", "--layout", "linux-macos", "-o", str(cfg)]), 0)
+            self.assertEqual(cli_main(["generate", "--title", "Pad", "--layout", "linux-macos", "-o", str(cfg)]), 0)
             plain = cfg.read_text()
             for state, expected in (("on", True), ("on", True), ("off", False)):
                 self.assertEqual(cli_main(["debug", str(cfg), state]), 0)
@@ -234,10 +237,48 @@ class MenuConfigTests(unittest.TestCase):
     def test_cli_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "unixnu.toml"
-            self.assertEqual(cli_main(["generate", "--layout", "android-macos", "-o", str(cfg)]), 0)
+            self.assertEqual(cli_main(["generate", "--title", "Pad", "--layout", "android-macos", "-o", str(cfg)]), 0)
             self.assertEqual(parse_unixnu_toml(cfg.read_text())["default"], "macos")
             self.assertEqual(cli_main(["default", str(cfg), "android"]), 0)
             self.assertEqual(parse_unixnu_toml(cfg.read_text())["default"], "android")
+
+    def test_write_atomic_unlinks_temp_on_error(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "unixnu.toml"
+            self.assertEqual(cli_main(["generate", "--title", "Pad", "--layout", "android-macos", "-o", str(cfg)]), 0)
+            original = cfg.read_text(encoding="utf-8")
+
+            with mock.patch.object(Path, "replace", side_effect=OSError("rename failed")):
+                with self.assertRaisesRegex(OSError, "rename failed"):
+                    cli_main(["default", str(cfg), "android"])
+            self.assertEqual(cfg.read_text(encoding="utf-8"), original)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["unixnu.toml"])
+
+            real_ntf = tempfile.NamedTemporaryFile
+
+            class FailingWriter:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self.name = inner.name
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self._inner.__exit__(*args)
+
+                def write(self, _data):
+                    raise OSError("disk full")
+
+            with mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=lambda *a, **kw: FailingWriter(real_ntf(*a, **kw))):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    cli_main(["default", str(cfg), "android"])
+            self.assertEqual(cfg.read_text(encoding="utf-8"), original)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["unixnu.toml"])
 
 
 if __name__ == "__main__":

@@ -294,7 +294,7 @@ inline bool awdlParseActionFrame(const uint8_t *frame, uint32_t length, AwdlActi
 
 // Deterministic 16-slot multi-VDEV peer registry (matches QCC2072 kWmiCfgNumPeers = 16).
 // Enforces no duplicate MACs on the single pdev and requires BOTH HTT_PEER_UNMAP and
-// WMI_PEER_DELETE_RESP (plus txInFlight == 0) before releasing a peer slot for reuse.
+// WMI_PEER_DELETE_RESP before releasing a peer slot for reuse.
 enum class PeerState : uint8_t { Free = 0, Creating = 1, Active = 2, Flushing = 3, Deleting = 4 };
 
 struct PeerSlot {
@@ -304,7 +304,6 @@ struct PeerSlot {
   uint16_t peerId = 0xffffu;
   uint16_t hwPeerId = 0;
   uint16_t astHash = 0;
-  uint32_t txInFlight = 0;
   bool hasSearch = false;
   bool unmapSeen = false;
   bool deleteRespSeen = false;
@@ -317,22 +316,6 @@ struct WifiPeerTable {
   void reset()
   {
     for (uint32_t i = 0; i < kMaxPeers; ++i) slots[i] = PeerSlot{};
-  }
-
-  uint32_t usedCount() const
-  {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < kMaxPeers; ++i)
-      if (slots[i].state != PeerState::Free) ++n;
-    return n;
-  }
-
-  uint32_t vdevCount(uint32_t vdevId) const
-  {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < kMaxPeers; ++i)
-      if (slots[i].state != PeerState::Free && slots[i].vdevId == vdevId) ++n;
-    return n;
   }
 
   int findByMac(const uint8_t mac[6]) const
@@ -381,30 +364,14 @@ struct WifiPeerTable {
     const int idx = findByVdevMac(vdevId, mac);
     if (idx < 0) return false;
     PeerSlot &s = slots[idx];
-    if (s.state != PeerState::Creating && s.state != PeerState::Active) return false;
+    const bool hadNoPeerId = (s.peerId == 0xffffu);
     s.peerId = peerId;
     s.hwPeerId = hwPeerId;
     s.astHash = astHash;
     s.hasSearch = hasSearch;
-    s.state = PeerState::Active;
+    if (s.state == PeerState::Creating) s.state = PeerState::Active;
+    else if (s.state == PeerState::Deleting && hadNoPeerId) s.unmapSeen = false;
     return true;
-  }
-
-  bool canSubmitTx(int idx) const
-  {
-    return idx >= 0 && uint32_t(idx) < kMaxPeers && slots[idx].state == PeerState::Active;
-  }
-
-  void onTxSubmit(uint16_t peerId)
-  {
-    const int idx = findByPeerId(peerId);
-    if (idx >= 0) ++slots[idx].txInFlight;
-  }
-
-  void onTxComplete(uint16_t peerId)
-  {
-    const int idx = findByPeerId(peerId);
-    if (idx >= 0 && slots[idx].txInFlight > 0) --slots[idx].txInFlight;
   }
 
   // Step 1 of deterministic teardown: quiesce TX and request WMI_PEER_FLUSH_TIDS.
@@ -421,11 +388,10 @@ struct WifiPeerTable {
 
   bool readyForDelete(int idx) const
   {
-    return idx >= 0 && uint32_t(idx) < kMaxPeers && slots[idx].state == PeerState::Flushing &&
-           slots[idx].txInFlight == 0;
+    return idx >= 0 && uint32_t(idx) < kMaxPeers && slots[idx].state == PeerState::Flushing;
   }
 
-  // Step 2: send WMI_PEER_DELETE once txInFlight == 0.
+  // Step 2: send WMI_PEER_DELETE.
   bool beginDelete(int idx)
   {
     if (!readyForDelete(idx)) return false;

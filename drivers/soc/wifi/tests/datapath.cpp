@@ -22,7 +22,7 @@ struct Queue {
 
   NetOffer offer(uint8_t sequence, bool retry = true, bool open = true)
   {
-    return netOffer(q, open, false, retry, 64, [&](NetFrame &f) {
+    return netOffer(q, open, NetTraffic::data, retry, 64, [&](NetFrame &f) {
       f.bytes[0] = sequence;
       return true;
     });
@@ -37,11 +37,11 @@ void pressure()
     assert(test.offer(i) == NetOffer::queued);
     assert(netQueueWake(q) == (i == 0));
   }
-  assert(test.offer(7) == NetOffer::retry && q.stalled && q.highWater == 6);
+  assert(test.offer(7) == NetOffer::retry && q.stalled && netQueueCount(q) == 6);
   uint8_t rekey[64] = {6};
   assert(netQueuePut(q, rekey, sizeof rekey, true));  // one slot for the 802.1X port
   assert(test.offer(7, false) == NetOffer::full);
-  assert(test.offer(7) == NetOffer::retry && q.stalled && q.highWater == 7);
+  assert(test.offer(7) == NetOffer::retry && q.stalled && netQueueCount(q) == 7);
   unsigned processed = 0;
   auto send = [&] {
     if (!netQueuePeek(q)) return TxStep::empty;
@@ -50,18 +50,21 @@ void pressure()
     netQueuePop(q, true);
     return TxStep::advanced;
   };
-  assert(netDrain(2, send) == TxSlice::budget && processed == 2);
+  netDrain(2, send);
+  assert(processed == 2);
   assert(!netQueueResume(q));
   unsigned blockedCalls = 0;
-  assert(netDrain(32, [&] { ++blockedCalls; return TxStep::blocked; }) == TxSlice::blocked);
+  netDrain(32, [&] { ++blockedCalls; return TxStep::blocked; });
   assert(blockedCalls == 1 && netQueueCount(q) == 5 && q.sent == 2);
-  assert(netDrain(2, send) == TxSlice::budget && netQueueResume(q) && !netQueueResume(q));
+  netDrain(2, send);
+  assert(netQueueResume(q) && !netQueueResume(q));
   assert(test.offer(7) == NetOffer::queued);  // same family-owned head is now copied once
-  assert(netDrain(32, send) == TxSlice::empty && processed == 8 && q.sent == 8);
-  assert(netOffer(q, true, false, true, 64, [](NetFrame &) { return false; }) == NetOffer::badFrame);
+  netDrain(32, send);
+  assert(processed == 8 && q.sent == 8);
+  assert(netOffer(q, true, NetTraffic::data, true, 64, [](NetFrame &) { return false; }) == NetOffer::badFrame);
   assert(netQueueCount(q) == 0 && q.queued == 8);  // failed copy never publishes the slot
   NetQueue noStorage;
-  assert(netOffer(noStorage, true, false, true, 64, [](NetFrame &) { return true; }) == NetOffer::full);
+  assert(netOffer(noStorage, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }) == NetOffer::full);
   assert(!noStorage.stalled);
   Queue small;
   small.q.slots = 2;  // minimum usable allocation
@@ -74,9 +77,9 @@ void pressure()
   {
     Queue csum;
     const uint32_t allPlusJunk = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4 | (1u << 24);
-    assert(netOffer(csum.q, true, false, true, 64, [](NetFrame &) { return true; }, allPlusJunk) == NetOffer::queued);
+    assert(netOffer(csum.q, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }, allPlusJunk) == NetOffer::queued);
     assert(netQueuePeek(csum.q)->csumFlags == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
-    assert(netOffer(csum.q, true, true, false, 64, [](NetFrame &) { return true; }, allPlusJunk) == NetOffer::queued);
+    assert(netOffer(csum.q, true, NetTraffic::handshake, false, 64, [](NetFrame &) { return true; }, allPlusJunk) == NetOffer::queued);
     netQueuePop(csum.q, true);
     assert(csum.slots[0].csumFlags == 0);
     assert(netQueuePeek(csum.q)->isControl() && netQueuePeek(csum.q)->csumFlags == 0);
@@ -90,8 +93,8 @@ void pressure()
     fq.slots = kNetQueueSlots;
     assert(netDataCapacity(fq) == 510u);
     for (unsigned i = 0; i < 510u; ++i)
-      assert(netOffer(fq, true, false, true, 64, [](NetFrame &) { return true; }) == NetOffer::queued);
-    assert(netOffer(fq, true, false, true, 64, [](NetFrame &) { return true; }) == NetOffer::retry && fq.stalled);
+      assert(netOffer(fq, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }) == NetOffer::queued);
+    assert(netOffer(fq, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }) == NetOffer::retry && fq.stalled);
     for (unsigned i = 0; i < 254u; ++i) {
       netQueuePop(fq, true);
       assert(!netQueueResume(fq));

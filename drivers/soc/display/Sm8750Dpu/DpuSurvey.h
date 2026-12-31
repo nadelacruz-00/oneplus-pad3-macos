@@ -9,8 +9,7 @@
 // PCC/GC words, MERGE_3D, the 4 DSC cores with their rate-control words, INTF1 and INTF2 (the panel's; the DP INTFs 0 and 3 are not
 // read), each DSI controller only with its own byte and pixel clocks on, the two DSI PHYs' common and lane words, and each PHY's PLL
 // words only with that PLL powered. (3) The panel ID pin (TLMM, always readable). (4) The
-// apps SMMU's entries for the DPU's streams and their context banks. (5) Optionally (smmu level 3), the bank's own translation of
-// the splash framebuffer, walked in its page tables: loads from the table memory the boot loader left, which XNU does not own.
+// apps SMMU's entries for the DPU's streams and their context banks.
 #pragma once
 #include <stdint.h>
 #include "DpuCommand.h"
@@ -698,8 +697,7 @@ inline uint32_t flipFlushMask(unsigned pipes)
 // Every stream-match group covering one of the DPU's streams 0x800..0x803 (ARM SMMUv2: SMR valid 31, mask 30:16, id 14:0; S2CR
 // type 17:16: 0 translate through bank 7:0, 1 bypass, 2 fault), and for a translating group its bank: CBAR (GR1 +4b: type 17:16, 1 =
 // stage 1 with stage 2 bypass), CBA2R (GR1 0x800 +4b: bit 0 VA64), SCTLR (M bit 0), TCR2 (PASize 2:0, SEP 17:15), TTBR0, TCR (T0SZ
-// 5:0, TG0 15:14, EPD1 23), MAIR0, FSR. smmu level 1 reads the global pages only; level 2 also the bank's page (read only, as
-// Sm8750Wifi's survey on the same SMMU).
+// 5:0, TG0 15:14, EPD1 23), MAIR0, FSR (read only, as Sm8750Wifi's survey on the same SMMU).
 struct SmmuBank {
   uint32_t cbar = 0, cba2r = 0, sctlr = 0, tcr2 = 0, ttbr0lo = 0, ttbr0hi = 0, tcr = 0, mair0 = 0, fsr = 0;
   bool read = false;
@@ -722,7 +720,7 @@ inline bool smrCovers(uint32_t smr, uint16_t sid)
   return ((smr ^ sid) & 0x7fffu & ~mask) == 0;
 }
 template <class Read>
-SmmuSurvey surveySmmu(unsigned level, Read rd)   // rd(offset from kSmmu)
+SmmuSurvey surveySmmu(Read rd)   // rd(offset from kSmmu)
 {
   SmmuSurvey r;
   auto ld = [&](uint32_t off) {
@@ -758,7 +756,6 @@ SmmuSurvey surveySmmu(unsigned level, Read rd)   // rd(offset from kSmmu)
     if (type != 0 || bank >= r.banks) continue;
     e.bank.cbar = ld(0x1000 + 4 * bank);
     e.bank.cba2r = ld(0x1800 + 4 * bank);
-    if (level < 2) continue;
     const uint32_t cb = (r.pages + bank) * 4096;
     e.bank.sctlr = ld(cb + 0x00);
     e.bank.tcr2 = ld(cb + 0x10);
@@ -797,7 +794,6 @@ enum class Route : uint8_t {
   fault,         // S2CR fault
   bankOff,       // a stage-1 bank with translation off (SCTLR.M = 0): physical addresses
   bankOn,        // a stage-1 bank with translation on: the boot loader's page tables
-  bankUnread,    // a translating group whose bank page was not read (smmu level 1)
   other,         // a bank of another kind (stage 2, nested)
 };
 inline Route route(const SmmuSurvey &s)
@@ -811,7 +807,6 @@ inline Route route(const SmmuSurvey &s)
   if (type == 1) return Route::bypass;
   if (type != 0) return Route::fault;
   if (((e->bank.cbar >> 16) & 3u) != 1) return Route::other;
-  if (!e->bank.read) return Route::bankUnread;
   return (e->bank.sctlr & 1u) ? Route::bankOn : Route::bankOff;
 }
 inline const char *routeVerdict(Route r)
@@ -827,17 +822,15 @@ inline const char *routeVerdict(Route r)
     return "0x800 -> a stage-1 bank with translation off (IOVA = PA): ShengUfs's recipe applies: turn translation on in place "
            "with an identity map of 0x80000000-0xffffffff (the splash) plus IOSurface windows below 2 GiB";
   case Route::bankOn:
-    return "0x800 -> a stage-1 bank with translation on (the boot loader's tables): zero-copy must replace that table, keeping "
-           "whatever it maps (walk it: sm8750-dpu-smmu=3)";
-  case Route::bankUnread: return "0x800 -> a translating group; its bank was not read (sm8750-dpu-smmu=2 reads it)";
+    return "0x800 -> a stage-1 bank with translation on (the boot loader's tables): not taken over";
   case Route::other: return "0x800 -> a bank that is not stage 1 / stage 2 bypass: not what the boot loader is expected to leave";
   }
   return "";
 }
 
-// ------------------------------------------------------------------------------------------- the bank's translation (level 3)
-// A 4 KiB-granule stage-1 walk of one IOVA in the bank's TTBR0 tables, at most 4 loads, each a descriptor of the boot loader's
-// tables. Load64(pa) returns the 64-bit descriptor at a physical address. Stops at the first invalid or block/page descriptor.
+// ----------------------------------------------------------------------------------------------------- a table's translation
+// A 4 KiB-granule stage-1 walk of one IOVA in a bank's TTBR0 tables, at most 4 loads. Load64(pa) returns the 64-bit descriptor at a
+// physical address. Stops at the first invalid or block/page descriptor.
 struct Walk {
   bool ok = false;           // reached a block or page
   uint64_t pa = 0;           // the output address of the IOVA

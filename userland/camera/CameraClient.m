@@ -4,7 +4,7 @@
 #include "CameraFrame.h"
 #include <stdlib.h>
 #include <time.h>
-_Static_assert(sizeof(Sm8750CameraLiveFrame)==72, "Camera response ABI");
+_Static_assert(sizeof(Sm8750CameraLiveFrame)==80, "Camera response ABI");
 _Static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveReleaseArgs)==16, "Camera request ABI");
 
 static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
@@ -56,8 +56,8 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
     const uint64_t offset = (uint64_t)f.slot * kSm8750CameraSlotBytes;
     uint32_t w = 0, h = 0;
     if (size == sizeof f && offset <= _length &&
-        erhaiCameraFrameValid(&f, (size_t)(_length - offset)) &&
-        erhaiCameraDefaultSize(&f, &w, &h) == 0) {
+        erhaiCameraFrameValid(&f, (size_t)(_length - offset))) {
+        erhaiCameraDefaultSize(&f, &w, &h);
         if (!_fixedLens) {
             const uint64_t before = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
             erhaiFocusLive(&_focus, _connection, (const uint8_t *)(uintptr_t)(_ring + offset), &f);

@@ -1,5 +1,5 @@
 SPDX-License-Identifier: LicenseRef-OnePlus-C34-Stock
 Origin: OnePlus OPD2413_11.C.34_1340_202607031844, odm.img, /firmware/aw882xx_acf.bin
-Original vendor firmware. See pins/audio.lock.toml for provenance and license information.
+Original vendor firmware. See pins/vendor-firmware.lock.toml for provenance and license information.
 Taken unchanged from OnePlus OTA C.34; no separate redistribution license was found.
 LicenseRef-OnePlus-C34-Stock is a provenance label, not a permission grant.

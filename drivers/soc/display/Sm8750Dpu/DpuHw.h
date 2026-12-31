@@ -74,6 +74,10 @@ constexpr uint32_t kSrcSize = 0x00, kSrcXy = 0x08, kOutSize = 0x0c, kOutXy = 0x1
                    kSafeLut = 0x64, kQosCtrl = 0x6c, kAddrSwStatus = 0x70, kCreqLut0 = 0x74, kCreqLut1 = 0x78,
                    kCdpCntl = 0x134, kUbwcError = 0x138, kOutSizeRec1 = 0x160, kOutXyRec1 = 0x164, kSrcXyRec1 = 0x168,
                    kSrcSizeRec1 = 0x16c, kMultirect = 0x170, kSrcFormatRec1 = 0x174, kUnpackRec1 = 0x178, kOpModeRec1 = 0x17c;
+// UCSC v1.1, on every pipe, one block a rect (Qualcomm's sun-sde-common.dtsi qcom,sde-ucsc-*): the control word, then ten words of the
+// matrix's coefficients (DpuUcsc.h).
+constexpr uint32_t kUcsc[2] = {0x700, 0x1700};
+constexpr unsigned kUcscWords = 11;
 // Multirect (MULTIRECT_OPMODE): bit 0 rect 1 enabled (as written by msm: the rect index ORed in), bit 2 time-multiplexed (else
 // parallel). Rect 0 fetches from SRC0 (plane 0) / SRC2, rect 1 from SRC1 / SRC3; YSTRIDE0 = rect 1 pitch << 16 | rect 0 pitch.
 
@@ -88,8 +92,11 @@ constexpr uint32_t kCtlTop = 0x014, kCtlFlush = 0x018, kCtlStart = 0x01c, kCtlSw
                    kCtlIntfFlush = 0x110, kCtlPeriphFlush = 0x128, kCtlPipeActive = 0x12c, kCtlLayerActive = 0x130,
                    kCtlIntfMaster = 0x134, kCtlDspp0Flush = 0x13c;
 // CTL_TOP: bit 17 command mode (else video), bits 31:28 the VM group id (msm writes 0xf). CTL_FLUSH: LM0..7 bits 6,7,8,9,10,20,21,27;
-// bit 17 the CTL itself; 22 DSC, 23 MERGE_3D, 29 DSPP, 31 INTF (the sub-flush registers say which instance).
+// bit 17 the CTL itself; 22 DSC, 23 MERGE_3D, 29 DSPP, 30 PERIPH, 31 INTF (the sub-flush registers say which instance; bit 4 of a
+// DSPP's is PCC). The hardware clears a bit when its registers latched, at the next frame start in video mode.
 constexpr unsigned kLmFlushBit[8] = {6, 7, 8, 9, 10, 20, 21, 27};
+constexpr uint32_t kFlushCtl = 1u << 17, kFlushDsc = 1u << 22, kFlushMerge3d = 1u << 23, kFlushDspp = 1u << 29, kFlushPeriph = 1u << 30,
+                   kFlushIntf = 1u << 31, kDsppFlushPcc = 1u << 4;
 
 // --------------------------------------------------------------------------------------------------------------------- LM
 // LM0..7 at 0x44000 + 0x1000 n, pairs 0/1 2/3 4/5 6/7; LM n feeds PINGPONG n; LM0..3 have DSPP0..3 (msm catalog).
@@ -121,6 +128,35 @@ inline int32_t pccSignedQ15(uint32_t raw)
 {
   const int32_t word = int32_t(raw & kPccWordMask);
   return word & 0x20000 ? word - 0x40000 : word;
+}
+
+// Everything a CTL's path is made of, for its next frame to take: the sub-flush registers written, the CTL_FLUSH word returned. A
+// block missing here keeps what it had, which after a power-off is nothing.
+template <class Io, class Store>
+uint32_t armPath(Io &io, unsigned ctl, Store wr)
+{
+  const uint64_t b = kMdp + kCtlBase + kCtlStride * ctl;
+  const uint32_t pipes = io.rd(b + kCtlPipeActive) | io.rd(b + kCtlFetchActive), lms = io.rd(b + kCtlLayerActive);
+  uint32_t flush = kFlushIntf | kFlushCtl;
+  for (const Pipe &p : kPipes)
+    if (pipes & (1u << p.activeBit)) flush |= 1u << p.flushBit;
+  for (unsigned m = 0; m < kLmCount; ++m)
+    if (lms & (1u << m)) flush |= 1u << kLmFlushBit[m];
+  if (const uint32_t dsc = io.rd(b + kCtlDscActive)) {
+    wr(b + kCtlDscFlush, dsc);
+    flush |= kFlushDsc;
+  }
+  if (const uint32_t merge = io.rd(b + kCtlMerge3dActive)) {
+    wr(b + kCtlMerge3dFlush, merge);
+    flush |= kFlushMerge3d;
+  }
+  for (unsigned d = 0; d < kDsppCount; ++d)
+    if (lms & (1u << d)) {
+      wr(b + kCtlDspp0Flush + 4 * d, kDsppFlushPcc);
+      flush |= kFlushDspp;
+    }
+  wr(b + kCtlIntfFlush, io.rd(b + kCtlIntfActive));
+  return flush;
 }
 
 // ---------------------------------------------------------------------------------------------------------- MERGE_3D, DSC
@@ -167,6 +203,7 @@ constexpr uint32_t kDsiTimingFlush = 0x1e4, kDsiTimingDb = 0x1e8;
 constexpr uint32_t kDsiTimingWords[3] = {kDsiTimingFlush, kDsiTimingDb, 0x1ec};   // what the survey reads
 
 // ------------------------------------------------------------------------------------------------------- the panel's modes
+constexpr unsigned kStillHz = 30;   // the slowest rate of the stock device tree's dfps list
 constexpr unsigned modeHtotal(const Mode &m) { return kPanelWidth + m.hfp + m.hsync + m.hbp; }
 constexpr unsigned modeVtotal(const Mode &m) { return kPanelHeight + m.vfp + m.vsync + m.vbp; }
 // What the scanout reads of the DRAM, kB/s over all its channels, as Linux votes it: dpu_plane.c _dpu_plane_calc_bw for a frame of

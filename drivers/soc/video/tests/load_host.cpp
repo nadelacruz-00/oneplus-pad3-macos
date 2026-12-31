@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The core shared by its sessions: admission by summed macroblock load, the per-codec session limits of the capability table,
-// the clock that covers every session, and the IOVA ranges each session's arena and zero-copy window take.
+// the clock that covers every session, the sessions' IDs, and the IOVA ranges each session's arena and zero-copy window take.
 #include <cstdio>
 #include <cstdint>
 #include "VideoLoad.h"
@@ -117,6 +117,25 @@ static void clockTests()
   CHECK(enc.cycles() == 394813440u && vload::oppFor(enc.cycles()) == 2);
 }
 
+static void sessionIdTests()
+{
+  // Twice as many sessions as IDs, one open all the time and one that could not be released: no two share an ID.
+  vload::Sessions t;
+  uint32_t open = 0, poisoned = 0;
+  CHECK(!t.acquire(&open) && t.start(open));
+  CHECK(!t.acquire(&poisoned) && !t.closing(poisoned, false));
+  t.closed(poisoned, true);
+  unsigned refused = 0, shared = 0;
+  for (unsigned i = 0; i < 2 * 0xffffu; ++i) {
+    uint32_t id = 0;
+    if (t.acquire(&id)) { ++refused; continue; }
+    shared += id == open || id == poisoned || !(id & 0xffffu);
+    t.closing(id, false);
+    t.closed(id, false);
+  }
+  CHECK(!refused && !shared && t.index(open) >= 0);
+}
+
 static void iovaTests()
 {
   // First fit in 2 MiB granules; a freed range is reused; a request larger than what is left is refused.
@@ -134,6 +153,7 @@ int main()
   admissionTests();
   rateTests();
   clockTests();
+  sessionIdTests();
   iovaTests();
   std::printf("Sm8750Video load host: %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;

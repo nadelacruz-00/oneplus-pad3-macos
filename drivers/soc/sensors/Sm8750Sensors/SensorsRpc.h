@@ -21,7 +21,7 @@
  * Sm8750Sensors (UPSTREAM): Linux sends that metadata with every invoke, also with no buffers at all (16 zero fds and 64 zero crcs, the
  * message's addr/size its page with the bank above bit 32, size 4096: fastrpc_get_args runs for every invoke); PAG sent addr 0 size 0
  * then, and the tablet's adsp_listener answered such an init2 with AEE EBADPARM (0x8000040e, 2026-11-14; register took it). The framing
- * is a session property (SSR_FRAME_*): META (the default) is Linux's metadata page for every invoke; CTX4 numbers the ctx as Linux's
+ * is a session property (SSR_FRAME_*): META (always) is Linux's metadata page for every invoke; CTX4 numbers the ctx as Linux's
  * tree does (id << 4 | PD, PAG: id << 8 | PD); TID gives the messages a thread id of their own (Linux: the calling task's, never the
  * client id). An init2 the DSP answers with an error is tried again with the next framing (META, then + CTX4, then + TID); the one
  * that is answered 0 serves the rest of the session.
@@ -83,12 +83,10 @@ extern "C" {
 #define SSR_LIBRARY_PATH "/vendor/dsp/adsp;/vendor/dsp;/vendor/lib/rfsa/adsp;/odm/lib/rfsa/adsp;/vendor/dsp/sensors"
 #define SSR_LIBRARY_PATH_FILE "/.pagani/library_path"   /* in the pack: overrides it (Android's own ADSP_LIBRARY_PATH) */
 #define SSR_PACK_WAIT_MS 240000u        /* longest wait for the Data volume before going on with an empty pack */
-/* The framing of a session's messages (Sm8750Sensors, UPSTREAM; see above). SsrConfig.frame 0 is SSR_FRAME_DEFAULT, SSR_FRAME_PAG none. */
+/* The framing of a session's messages (Sm8750Sensors, UPSTREAM; see above): META first, the others after an init2 answered with an error. */
 #define SSR_FRAME_META 1u               /* a metadata page with every invoke, also with no buffers (Linux) */
 #define SSR_FRAME_CTX4 2u               /* ctx = id << 4 | PD (Linux's tree; else id << 8 | PD) */
 #define SSR_FRAME_TID 4u                /* the messages' tid = our process id + SSR_TID_OFFSET (else the process id) */
-#define SSR_FRAME_PAG 0x80u             /* PaganiSensors' framing: none of the above */
-#define SSR_FRAME_DEFAULT SSR_FRAME_META
 #define SSR_TID_OFFSET 1000u
 #define SSR_DEADLINE_MS 15000u          /* the attach answered -> the first next2 sent, at most (the PD's watchdog: about a minute) */
 
@@ -139,8 +137,6 @@ typedef struct {
     uint32_t bank;                     /* the context bank (SSR_CONTEXT_BANK; Linux takes the first free one, so 3 is worth a try too) */
     uint32_t log;                      /* 0 failures, 1 rationed, 2 more */
     /* Sm8750Sensors (UPSTREAM), 0 the defaults: */
-    uint32_t frame;                    /* the first framing: SSR_FRAME_* bits, SSR_FRAME_PAG for none; 0 SSR_FRAME_DEFAULT */
-    uint32_t no_ladder;                /* 1: an init2 answered with an error is not tried again with the next framing */
     uint32_t deadline_ms;              /* 0: SSR_DEADLINE_MS */
     uint8_t *shadow;                   /* SSR_SHADOW_BYTES of normal memory (required: without it the service stops before the attach) */
 } SsrConfig;

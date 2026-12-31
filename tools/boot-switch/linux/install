@@ -110,7 +110,7 @@ if [ -z "$root" ] && { [ -n "$ext4_dxe" ] || [ -e /dev/disk/by-partlabel/macos_e
   fi
   esp_mnt=$(mktemp -d "${TMPDIR:-/run}/erhai-esp.XXXXXX")
   if [ -n "$ext4_dxe" ]; then
-    mount -t vfat -o rw,nodev,noexec,nosuid "$esp_dev" "$esp_mnt"
+    mount -t vfat -o rw,dirsync,nodev,noexec,nosuid "$esp_dev" "$esp_mnt"
     mkdir -p "$esp_mnt/EFI/UniXNU"
     cp "$ext4_dxe" "$esp_mnt/EFI/UniXNU/Ext4Dxe.new"
     sync

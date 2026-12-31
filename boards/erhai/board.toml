@@ -66,10 +66,23 @@ fdr-product-type = "Mac17,11"
 # MobileGestalt_copy_productTypeDescForAnalytics_obj (apsd client-cert provisioning) and OSAnalytics modelCode read /product/sub-product-type.
 sub-product-type = "Mac17,11"
 
+[adt.product.audio.u32]
+# For MobileGestalt. The first two make Settings offer "Hey Siri"; the acoustic ID selects macOS's microphone tuning, and 44's
+# (Audio/Tunings/AID44, InputDSP_2mic_2refs_16KHz) is for two microphones and two speaker references, as here.
+supports-always-listening = 1
+supports-barge-in = 1
+acoustic-id = 44
+
 [usb.repeater]
 # Linux sm8750-erhai.dts: amplitude, disconnect threshold, squelch, pre-emphasis.
 # RES_FSDIF (0x52) has no board override and retains its inherited value.
 tuning = [[0x51, 0x0b], [0x53, 0x07], [0x54, 0x04], [0x57, 0x03]]
+
+[usb.gadget]
+# The development gadget's USB name, and the MAC addresses of its network but their last byte. Locally administered, derived
+# from nothing on the tablet.
+name = "erhai"
+mac = "02:50:49:41:4e"
 
 [usb.host]
 # SBU and D+/D- switch (qcom,wcd9395-usbss) on i2c3 (qup1_se3: SDA gpio44, SCL gpio45), supplied by L15B.
@@ -77,12 +90,11 @@ sbu_i2c_address = 0x0e
 sbu_i2c_pins = [44, 45]
 # The PMIC's orientation output, high for the reverse (Linux sm8750-erhai.dts pmic-glink orientation-gpios).
 orientation_gpio = 61
-# PMIC SDAM2 ([boot.stage0] sdam_ppid): the host hand-off's 4-byte trace across a reset (Sm8750UsbHost HostTrace.h).
-# 0x72..0x75: inside Linux's nvmem window 0x40..0x7f, after the boot-stage marker and before the stock alarm_log at 0x76.
+# PMIC SDAM2 ([boot.stage0] sdam_ppid): the host hand-off's 3-byte trace across a reset (Sm8750UsbHost HostTrace.h).
+# 0x72..0x74: inside Linux's nvmem window 0x40..0x7f, after the boot-stage marker and before the stock alarm_log at 0x76.
 trace_sdam_offset = 0x72
-# pmk8550 SDAM5 and SDAM6 (0x7400, 0x7500): the PMIC's PON log FIFO, read only (OnePlus sun-pmic-overlay.dtsi and
-# drivers/soc/qcom/pmic-pon-log.c; Gen3 PON has no reason registers, qpnp-power-on.c).
-pon_log_ppids = [0x074, 0x075]
+# The stock device tree sets the controller's maximum-speed to "super-speed" on every model of this board: hosts run at 5 Gbps.
+force_gen1 = true
 
 [display.panel]
 model = "CSOT XN242"
@@ -157,12 +169,14 @@ display_off_ms = 10
 sleep_in_ms = 65
 
 [display.hidpi]
-# Built-in Retina scaled modes (percent of the 3392x2400 panel, rounded to integer logical points
-# at 2x backing): native icon recommendations 250% -> 225% -> 200% (default) -> 175%, plus 150% in
-# the mode list. Vendor 0x610 and product 0x8750 match the DisplayVendorID-610 override directory.
+# The panel's five sizes in Displays, in points at 2x: 9 to 5 eighths of 1696x1200, so each has the panel's exact shape and Displays
+# lists all five. The largest is also the driver's render limit.
+# Vendor 0x610 and product 0x8750 match the DisplayVendorID-610 override directory.
 vendor_id = 0x610
 product_id = 0x8750
-scales_percent = [150, 175, 200, 225, 250]
+# The display's identity in macOS's saved arrangements.
+uuid = "4E474F50-4449-5350-0000-000000008750"
+logical_sizes = [[1908, 1350], [1696, 1200], [1484, 1050], [1272, 900], [1060, 750]]
 
 # The DisplayPort output of the USB-C port. The panel has mixers 0 to 3 with their DSPPs.
 [display.external]
@@ -291,13 +305,11 @@ smem_size = 0x200000
 mutex = 0x01f43000
 ipcc = 0x00406000
 aoss = 0x0c300000
-rsc_drv = 0x16520000
-rsc_tcs_offset = 0xd00
-cmd_db = 0x81c60000
-cmd_db_size = 0x20000
 # The SoCCP's carveout (sm8750.dtsi soccp_mem); its D-state register is the kernel's (sm8750_soccp_dstate).
 soccp_base = 0x9ec00000
 soccp_size = 0x180000
+# PMIC SDAM2 ([boot.stage0] sdam_ppid): names the SoCCP image while it starts; between the USB host trace and the stock alarm_log at 0x76.
+soccp_sdam_offset = 0x75
 
 [audio]
 tlmm = 0x0f100000
@@ -307,8 +319,11 @@ pcm_stream_groups = [[0x1001, 0x80], [0x1041, 0x20]]
 i2c_pins = [[72, 73], [80, 81]]
 # Each bus has amplifiers at 0x34, 0x35, 0x36 in ascending address order.
 amp_channels = [[3, 1, 5], [0, 2, 6]]
-tdm_pins = [121, 122, 123, 124]
-tdm_slots = 8
+# Their registers, by channel: the stock ACF in firmware/vendor.
+amp_profile = "audio/aw88261_acf.bin"
+# The secondary audio interface as TDM: bit clock, data out, frame sync, data in.
+link_pins = [121, 122, 123, 124]
+link_slots = 8
 slot_width = 32
 sample_rate = 48000
 # AudioReach MFC Q14 mixing table from the board speaker topology.
@@ -338,7 +353,7 @@ fixed_pd_mv = 9000
 fixed_pd_max_input_ua = 3000000
 # Input limit at 5 V for a charger known to speak SUPERVOOC (stock input-power-mw, 10 W).
 pump_source_5v_input_ua = 2000000
-# 5 V OTG boost current limit on the USB-C connector (OTG_BOOST_CURRENT_MA in qcom_battmgr.c at erhai-v0.12.2); 0 disables OTG source mode.
+# 5 V boost current limit on the USB-C connector (stock oplus-chg-erhai-common.dtsi, usbtemp_otg_cc_boot_current_limit); 0 disables OTG source mode.
 otg_boost_ma = 1250
 glink_channel = "PMIC_RTR_ADSP_APPS"
 ucsi_connector = 1
@@ -521,7 +536,8 @@ supply_mv = [0, 1800, 1200]
 ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
 
 [input]
-# Linux sm8750-erhai.dts: PON KPDPWR (power) + RESIN (volume up), PM8550 GPIO6 (volume down).
+# Linux sm8750-erhai.dts: PON KPDPWR (power) + RESIN (volume up), PM8550 GPIO6 (volume down). The volume key beside power, as a
+# bit of the buttons report (HidReports.h), is the RESIN one.
 pon_ppid = 0x013
 pon_power_bit = 0x80
 pon_vol_up_bit = 0x40
@@ -529,6 +545,7 @@ pon_vol_down_bit = 0x00
 gpio_ppid = 0x18d
 gpio_vol_down_bit = 0x01
 gpio_vol_up_bit = 0x00
+near_volume_bit = 0x02
 
 [touch]
 # Linux sm8750-erhai.dts nt36536@0: the SE4 pins (MISO, MOSI, CLK, CS), driven as GPIO, spi-max-frequency and the interrupt.
@@ -563,7 +580,7 @@ hall_active_low = true
 # Off until the open reading is confirmed on the device; then on by default.
 lid_enabled = true
 kbd_gpio = 96
-# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x51 one-shot request ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count (0x6e's high half the reset cause, [reset]), 0x72..0x75 USB host trace ([usb.host]).
+# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x51 one-shot request ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count (0x6e's high half the reset cause, [reset]), 0x72..0x74 USB host trace ([usb.host]), 0x75 the SoCCP image being started ([adsp]).
 sdam_poll_offset = 0x68
 
 [video]
@@ -626,7 +643,7 @@ reserved = [
     ["trust-ui-vm", 0xf3800000, 0x4400000],
     ["oem-vm", 0xf7c00000, 0x4c00000],
     ["llcc-lpi", 0xff800000, 0x800000],
-    ["ramoops", 0xafff00000, 0x100000],
+    ["ramoops", 0x9fff00000, 0x100000],
 ]
 
 [adt.chosen.erhai-torch.u64]
@@ -641,31 +658,48 @@ spmi-channels = 0x0c500000
 
 # Hardware reference: linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2, sm8750-erhai.dts.
 [camera]
-rear_address = 0x36
-rear_sda = 115
-rear_scl = 116
-rear_mclk = 1
-rear_mclk_gpio = 90
-rear_reset_ppid = 0x88c
-rear_phy = 4
-rear_link_hz = 600000000
-rear_lens_address = 0x0c     # CN3927 focus motor
-rear_eeprom_address = 0x50
-front_address = 0x10
-front_sda = 4
-front_scl = 5
-front_mclk = 4
-front_mclk_gpio = 93
-front_reset_gpio = 7
-front_phy = 5
-front_link_hz = 368000000
-mclk_hz = 24000000
-lanes = 4
-# cmd-db name, SPMI SID, LDO number, minimum millivolts
-rails = [["ldoi1", 8, 1, 1200], ["ldob4", 1, 4, 1800], ["ldob16", 1, 16, 2800],
-         ["ldob4", 1, 4, 1800], ["ldob11", 1, 11, 1200], ["ldob16", 1, 16, 2800],
-         ["ldob9", 1, 9, 2800],
-         ["ldog3", 6, 3, 1200], ["ldof1", 5, 1, 880], ["ldoi3", 8, 3, 880]]
+chips = ["SmartSens.h"]          # the headers with the SensorChip of each `chip` below
+
+[camera.rails]                   # cmd-db name = [SPMI SID, LDO number, minimum millivolts]
+ldoi1 = [8, 1, 1200]
+ldob4 = [1, 4, 1800]
+ldob16 = [1, 16, 2800]
+ldob11 = [1, 11, 1200]
+ldob9 = [1, 9, 2800]
+ldog3 = [6, 3, 1200]
+ldof1 = [5, 1, 880]
+ldoi3 = [8, 3, 880]
+
+[[camera.sensor]]
+position = "rear"
+chip = "SC1300CS"
+bus = "cci"
+address = 0x36
+sda = 115
+scl = 116
+mclk = 1
+mclk_gpio = 90
+reset_ppid = 0x88c
+phy = 4
+mount = 180                      # degrees clockwise that set the picture upright with the device's top edge up
+supplies = { dovdd = "ldob4", dvdd = "ldoi1", avdd = "ldob16" }
+phy_supplies = ["ldoi3", "ldog3"]
+lens = { address = 0x0c, eeprom = 0x50, supply = "ldob9" }   # CN3927 focus motor
+
+[[camera.sensor]]
+position = "front"
+chip = "SC820CS"
+bus = "gpio"
+address = 0x10
+sda = 4
+scl = 5
+mclk = 4
+mclk_gpio = 93
+reset_gpio = 7
+phy = 5
+mount = 180
+supplies = { dovdd = "ldob4", dvdd = "ldob11", avdd = "ldob16" }
+phy_supplies = ["ldof1", "ldog3"]
 
 [gpu]
 # What the GPU may hold (sm8750-gpu-mem-cap-mib, sm8750-gpu-mem-ws-reserve-mib): 0 auto-scales the total cap
@@ -802,16 +836,17 @@ product = "OnePlus Pad 2 Pro"
 project_ids = ["24926", "24976"]
 super_last_lba = 3617585
 
-# Community port, not verified by the maintainer: super from the tablet's GPT (github.com/cescqh-cloud/pad4pro-macos
+# super from the tablet's GPT (github.com/cescqh-cloud/pad4pro-macos
 # DEVICE_AUDIT.md 3.2). Every other board parameter and the stock firmware the build carries match the OPD2413 (its
-# HARDWARE_DIFF.md 1 and 2). Some OPD2413 carry this partition table, so its project IDs are accepted here too.
+# HARDWARE_DIFF.md 1 and 2). Some OPD2413 carry this partition table: with its project IDs the product is an OPD2413.
 [[variants]]
 name = "opd2409"
 product = "OPPO Pad 4 Pro"
+products = { 24926 = "OnePlus Pad 2 Pro", 24976 = "OnePlus Pad 2 Pro" }
 project_ids = ["24924", "24926", "24976"]
 super_last_lba = 3643623
 
-# Community port, not verified by the maintainer: super from OPD2415_EDL.zip IMAGES/rawprogram0.xml, confirmed on the
+# super from OPD2415_EDL.zip IMAGES/rawprogram0.xml, confirmed on the
 # tablet (github.com/nadelacruz-00/oneplus-pad3-macos PORT-OPD2415.md); the Wi-Fi board data of the OPD2415
 # 16.0.1.302(EX01) odm.img.
 [[variants]]
@@ -845,7 +880,7 @@ mailbox_base = 0x9cb00000
 # Linux nvmem range 0x40..0x7f; losing it only boots the default entry. The boot guard counters are in macos_nvram: the
 # stock firmware clears bit 0 of 0x55 at every boot. Avoids 0x40..0x44 (header), 0x48 (restart_reason),
 # 0x49/0x4e (non-zero), 0x58 (wr_thermal_flag), 0x5a..0x5f & 0x67 (rewritten across boots),
-# 0x68..0x6f (sleep telemetry), 0x72..0x75 (USB host trace), 0x76..0x7b (alarm_log), 0x7c (non-zero) and 0x7d (cleared at every boot).
+# 0x68..0x6f (sleep telemetry), 0x72..0x74 (USB host trace), 0x76..0x7b (alarm_log), 0x7c (non-zero) and 0x7d (cleared at every boot).
 sdam_ppid = 0x071
 sdam_offset = 0x50
 # 2-byte PMIC SDAM2 boot-stage marker (+0 current, +1 previous boot: 0xB1 Stage 0, 0xB2 UEFI, 0xB3 DarwinBoot, 0xB4 XNU); all-zero across boots and outside stock DT / firmware cells.
@@ -870,8 +905,8 @@ recovery_bootargs = ["oplusboot.mode=recovery", "androidboot.mode=recovery"]
 # Where ABL loads the UEFI image (firmware/erhai/uefi-erhai.patch is built for it) and its size.
 base = 0xA7000000
 size = 0x2A8000
-# The ramoops region of erhai.dts, and the console record in it.
-ramoops_base = 0xAFFF00000
+# The ramoops region of erhai.dts, and the console record in it. The boot menu gives Linux the same region.
+ramoops_base = 0x9FFF00000
 console_offset = 0xA0000
 console_size = 0x40000
 # SecParti.cfg of the vendor firmware, as the stock UEFI holds it.

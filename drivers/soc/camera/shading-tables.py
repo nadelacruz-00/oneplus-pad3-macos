@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Write ErhaiCameraShading.h from the lens shading tables of the stock camera tuning.
+"""Write a board's CameraShading.h from the lens shading tables of the stock camera tuning.
 
-  shading-tables.py com.qti.tuned.erhaimain.bin com.qti.tuned.erhaifront.bin ErhaiCameraShading.h
+  shading-tables.py FIRMWARE CameraShading.h rear=com.qti.tuned.erhaimain.bin front=com.qti.tuned.erhaifront.bin
 
-The two files are members of odm.img, /lib64/camera/ (pins/stock-license-status.lock.toml).
+The tuning files are members of odm.img, /lib64/camera/, of the stock FIRMWARE.
 """
 import hashlib
 from pathlib import Path
 import struct
 import sys
 
-LENS, DRC, EXPOSURE_RATIO, LED, LUX, CCT = 8, 2, 5, 100, 0, 6
+LED, LUX, CCT = 100, 0, 6
 D50, A = 5000, 2856
 
 
@@ -55,10 +55,12 @@ class Tuning:
         """{lux index range: [(CCT range, offset, gains of R, Gr, Gb, B)]} without the tables for the LED."""
         at = self.module(b'lsc502_tfe_v2')
         controls = [self.words(c, 1)[0] for c in self.array(at + 32, 4)]
-        if controls != [LENS, DRC, EXPOSURE_RATIO, LED, LUX, CCT]:
-            raise ValueError(f'{self.name}: triggers {controls}')
+        leaves = list(self.leaves(self.array(at + 388, 24), controls))
+        varied = {c for c in controls if len({trigger[c] for trigger, _ in leaves}) > 1}
+        if not varied <= {LED, LUX, CCT} or not {LED, LUX, CCT} <= set(controls):
+            raise ValueError(f'{self.name}: the tables depend on triggers {varied} of {controls}')
         ranges = {}
-        for trigger, offset in self.leaves(self.array(at + 388, 24), controls):
+        for trigger, offset in leaves:
             if trigger[LED] == (0, 0):
                 gains = self.words(offset, 884, 'f')
                 ranges.setdefault(trigger[LUX], []).append(
@@ -96,22 +98,25 @@ def render(name, source, table):
 
 
 def main():
-    rear, front = Tuning(Path(sys.argv[1])), Tuning(Path(sys.argv[2]))
+    firmware, output, *named = sys.argv[1:]
+    cameras = [(name.capitalize(), Tuning(Path(path))) for name, path in (arg.split('=', 1) for arg in named)]
     out = ['// SPDX-License-Identifier: LicenseRef-OnePlus-C34-Stock',
            '// Written by shading-tables.py from the lsc502_tfe_v2 module of the stock camera tuning in odm.img /lib64/camera/ of',
-           '// OPD2413_11.C.34_1340_202607031844:']
-    out += [f'//   {t.name}, SHA-256 {t.sha256}' for t in (rear, front)]
+           f'// {firmware}:']
+    out += [f'//   {t.name}, SHA-256 {t.sha256}' for _, t in cameras]
     out += ['// Each table has the gains of the sites R, Gr, Gb and B over the whole field, 17 columns by 13 rows in readout order,',
             '// scaled so that the smallest is 1.', '#pragma once', '']
-    for name, source, illuminants in (('Rear', rear, {'': D50}), ('Front', front, {'': D50, 'Warm': A})):
+    for name, source in cameras:
         ranges = source.shading()
-        for suffix, cct in illuminants.items():
-            out += render(f'kErhaiShading{name}{suffix}', source, pick(ranges[min(ranges)], cct))
-        knots = strengths(ranges, illuminants.values())
+        day, warm = (pick(ranges[min(ranges)], cct) for cct in (D50, A))
+        out += render(f'kShading{name}', source, day)
+        if warm is not day:
+            out += render(f'kShading{name}Warm', source, warm)
+        knots = strengths(ranges, (D50, A))
         out += [f'// {{lux index, share of (gain - 1) that the stock tables keep}}, {name.lower()}.',
-                f'static const float kErhaiShading{name}Lux[{len(knots)}][2] = {{',
+                f'static const float kShading{name}Lux[{len(knots)}][2] = {{',
                 '  ' + ', '.join(f'{{{lux:g}.f, {k:.3f}f}}' for lux, k in knots) + ',', '};', '']
-    Path(sys.argv[3]).write_text('\n'.join(out[:-1]) + '\n')
+    Path(output).write_text('\n'.join(out[:-1]) + '\n')
 
 
 if __name__ == '__main__':

@@ -4,12 +4,11 @@
 #include <string.h>
 
 namespace {
-bool arcUsable(const Sm8750RpmhArc &arc) {return arc.present && arc.count && arc.count<=Sm8750RpmhArcMaxLevels;}
-bool arcValid(const Sm8750RpmhArc &arc)
+bool arcUsable(const Sm8750CmdDbArc &arc) {return arc.count && arc.count<=Sm8750CmdDbMaxLevels;}
+bool arcValid(const Sm8750CmdDbArc &arc)
 {
-    if(!arc.present)return !arc.count;
-    if(arc.count>Sm8750RpmhArcMaxLevels)return false;
-    if(!arc.count)return true; // cmd-db dummy
+    if(!arc.count)return true;
+    if(arc.count>Sm8750CmdDbMaxLevels)return false;
     if(arc.vlvl[0])return false;
     for(unsigned i=1;i<arc.count;++i)if(arc.vlvl[i]<=arc.vlvl[i-1])return false;
     return true;
@@ -24,7 +23,7 @@ IOReturn refuse(A830VoteTables *out,uint32_t step,uint32_t value,uint32_t resour
 /* The GX (index = GMU level) and CX vote tables, ARCHITECTURE 4.7.7. */
 IOReturn voteTables(const Sm8750RpmhResources &res,const Adreno830Board &board,A830VoteTables *out)
 {
-    const Sm8750RpmhArc &secondary=A830Votes::gxSecondary(res);
+    const Sm8750CmdDbArc &secondary=A830Votes::gxSecondary(res);
     out->gx_secondary=&secondary==&res.gmxc?Sm8750RpmhResGmxc:Sm8750RpmhResMx;
     const bool linuxForm=out->options&A830VotesLinuxDependency;
     /* GMU level 0 is "off": no rail vote, no dependency, 0 Hz (KGSL setup_gx_arc_votes). */
@@ -84,7 +83,7 @@ IOReturn bwMessage(const Sm8750RpmhResources &res,const Adreno830Board &board,A8
 {
     if(!board.ddr_kbps || board.ddr_levels<2 || board.ddr_levels>A830VotesMaxDdr)
         return refuse(out,A830VotesStepDdr,board.ddr_levels,0,kIOReturnBadArgument);
-    if(!res.cn0.present)return refuse(out,A830VotesStepCnoc,0,Sm8750RpmhResCn0,kIOReturnBadArgument);
+    if(!res.cn0.addr)return refuse(out,A830VotesStepCnoc,0,Sm8750RpmhResCn0,kIOReturnBadArgument);
     uint32_t *b=out->bw;
     memset(b,0,sizeof out->bw);
     for(unsigned i=0;i<board.ddr_levels;++i) {
@@ -160,20 +159,15 @@ uint32_t optionsOf(const Adreno830Board &board)
 }
 }
 
-A830VoteInputs A830Votes::inputsFor(const Adreno830Board &board,uint32_t speedBin,uint32_t socCode)
-{
-    return {speedBin,socCode,board.knobs.speedbin?1u:0u,optionsOf(board)};
-}
-
 /* ---- the pieces ---------------------------------------------------------------------------------------------------- */
 
-const Sm8750RpmhArc &A830Votes::gxSecondary(const Sm8750RpmhResources &res)
+const Sm8750CmdDbArc &A830Votes::gxSecondary(const Sm8750RpmhResources &res)
 {
     /* KGSL build_dcvs_table: a gmxc.lvl in cmd-db that is not a dummy carries the GX secondary vote, else mx.lvl. */
     return arcUsable(res.gmxc)?res.gmxc:res.mx;
 }
 
-IOReturn A830Votes::arcVote(const Sm8750RpmhArc &primary,const Sm8750RpmhArc &secondary,uint32_t vlvl,uint32_t *vote)
+IOReturn A830Votes::arcVote(const Sm8750CmdDbArc &primary,const Sm8750CmdDbArc &secondary,uint32_t vlvl,uint32_t *vote)
 {
     if(!vote || !arcUsable(primary) || !arcUsable(secondary))return kIOReturnBadArgument;
     unsigned k=0;
@@ -186,7 +180,7 @@ IOReturn A830Votes::arcVote(const Sm8750RpmhArc &primary,const Sm8750RpmhArc &se
     return kIOReturnSuccess;
 }
 
-uint32_t A830Votes::dependencyVote(const Sm8750RpmhArc &mx,uint32_t vlvl,bool linuxForm)
+uint32_t A830Votes::dependencyVote(const Sm8750CmdDbArc &mx,uint32_t vlvl,bool linuxForm)
 {
     unsigned j=0;
     if(arcUsable(mx))
@@ -231,25 +225,17 @@ uint8_t A830Votes::levelAtOrAbove(const A830VoteTables &tables,uint32_t mhz)
     return 0;
 }
 
-uint8_t A830Votes::levelAtOrBelow(const A830VoteTables &tables,uint32_t mhz)
-{
-    uint8_t found=0;
-    for(unsigned g=1;g<=tables.levels;++g)
-        if(tables.level[g-1].khz<=uint64_t(mhz)*1000)found=uint8_t(g);
-    return found;
-}
-
 uint64_t A830Votes::statusAux(const Sm8750RpmhResources &res,uint64_t aux[6])
 {
     if(!aux)return 0;
-    auto count=[](const Sm8750RpmhArc &arc)->uint64_t {return arc.present?arc.count:0xff;};
+    auto count=[](const Sm8750CmdDbArc &arc)->uint64_t {return arc.count?arc.count:0xff;};
     aux[1]=count(res.gfx)|count(res.mx)<<8|count(res.cx)<<16|count(res.gmxc)<<24;
     aux[2]=res.sh0.unit|uint64_t(res.sh0.width)<<32;
     aux[3]=res.mc0.unit|uint64_t(res.mc0.width)<<32;
     aux[4]=res.acv.vcd|uint64_t(res.cn0.vcd)<<8;
     uint64_t valid=0;
-    if(res.gfx.present && res.mx.present && res.cx.present)valid|=A830S0Arc;
-    if(res.sh0.present && res.mc0.present && res.acv.present && res.cn0.present)valid|=A830S0Bcm;
+    if(res.gfx.count && res.mx.count && res.cx.count)valid|=A830S0Arc;
+    if(res.sh0.addr && res.mc0.addr && res.acv.addr && res.cn0.addr)valid|=A830S0Bcm;
     return valid;
 }
 
@@ -311,15 +297,15 @@ IOReturn A830Votes::build(const Sm8750RpmhResources &res,const Adreno830Board &b
     out->options=options;
     out->bin=-1;
     if(!arcValid(res.gfx) || !arcValid(res.mx) || !arcValid(res.cx) || !arcValid(res.gmxc) || !arcValid(res.gbx))
-        return refuse(out,A830VotesStepCmdDb,Sm8750RpmhCorrupt,Sm8750RpmhResGfx,kIOReturnBadArgument);
+        return refuse(out,A830VotesStepCmdDb,uint32_t(Sm8750CmdDbCorrupt),Sm8750RpmhResGfx,kIOReturnBadArgument);
     if(!arcUsable(res.gfx) || !arcUsable(res.mx) || !arcUsable(res.cx))
         return refuse(out,A830VotesStepCmdDb,Sm8750RpmhArgument,
                       !arcUsable(res.gfx)?Sm8750RpmhResGfx:!arcUsable(res.mx)?Sm8750RpmhResMx:Sm8750RpmhResCx,
                       kIOReturnBadArgument);
-    if(!res.sh0.present || !res.mc0.present || !res.acv.present || !res.cn0.present)
+    if(!res.sh0.addr || !res.mc0.addr || !res.acv.addr || !res.cn0.addr)
         return refuse(out,A830VotesStepCmdDb,Sm8750RpmhArgument,
-                      !res.sh0.present?Sm8750RpmhResSh0:!res.mc0.present?Sm8750RpmhResMc0:
-                      !res.acv.present?Sm8750RpmhResAcv:Sm8750RpmhResCn0,kIOReturnBadArgument);
+                      !res.sh0.addr?Sm8750RpmhResSh0:!res.mc0.addr?Sm8750RpmhResMc0:
+                      !res.acv.addr?Sm8750RpmhResAcv:Sm8750RpmhResCn0,kIOReturnBadArgument);
     if(!levels.count || levels.count>Adreno830LevelMax || levels.initial>=levels.count)
         return refuse(out,A830VotesStepLevels,levels.count,levels.initial,kIOReturnBadArgument);
     for(unsigned i=0;i<levels.count;++i)
@@ -337,12 +323,11 @@ IOReturn A830Votes::build(const Sm8750RpmhResources &res,const Adreno830Board &b
     return kIOReturnSuccess;
 }
 
-IOReturn A830Votes::build(const Sm8750CmdDb &db,const Adreno830Board &board,const A830VoteInputs &inputs,A830VoteTables *out)
+IOReturn A830Votes::build(const uint8_t *db,const Adreno830Board &board,const A830VoteInputs &inputs,A830VoteTables *out)
 {
     if(!out)return kIOReturnBadArgument;
-    /* The 128 KiB snapshot and the tables are the caller's (static); only the parsed resources live on the stack. */
     Sm8750RpmhResources res;
-    const int parsed=Sm8750RpmhResourcesParse(&db,&res);
+    const int parsed=Sm8750RpmhResourcesParse(db,&res);
     if(parsed!=Sm8750RpmhOk) {
         memset(out,0,sizeof *out);
         out->bin=-1;
@@ -363,7 +348,7 @@ IOReturn A830Votes::build(const Sm8750CmdDb &db,const Adreno830Board &board,cons
     return build(res,board,table,inputs.options,out);
 }
 
-IOReturn A830Votes::build(const Sm8750CmdDb &db,const Adreno830Board &board,A830VoteTables *out)
+IOReturn A830Votes::build(const uint8_t *db,const Adreno830Board &board,A830VoteTables *out)
 {
     const A830VoteInputs inputs={A830VotesNoFuse,0,board.knobs.speedbin,optionsOf(board)};
     return build(db,board,inputs,out);

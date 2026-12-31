@@ -282,7 +282,7 @@ static void testAwdlRx()
   arenaInit(arena, window, 0x1'2340'0000ull, bytes);
 
   HttRx rx;
-  assert(httPlan(rx, arena, true));
+  assert(httPlan(rx, arena));
   httFill(rx);
   // Simulate firmware having consumed initial refill descriptors so httRefillFlush reposts returned buffers.
   rx.ring[kHttRefill].announced = true;
@@ -291,7 +291,7 @@ static void testAwdlRx()
   assert(dpPlan(dp, arena, &rx));
   FakeIo fake;
   ChipIo io{&fake, FakeIo::rd, FakeIo::wr};
-  dpProgram(dp, io, 0x120c01000ull);
+  dpProgramBlocks(dp, io, 0x120c01000ull, [](uint32_t) {});
   assert(dp.programmed && !rx.errDstOwnedByDp);
   dpAwdlRx(dp, true);
   assert(rx.errDstOwnedByDp);
@@ -334,13 +334,14 @@ static void testAwdlRx()
 
   // WBM2SW3 RXDMA AWDL RX delivery, en0 isolation, error-bit rejection, and flush rejection.
   {
-    auto pushRel = [&](uint32_t c, uint32_t info0) {
-      const uint32_t slot = dp.rel3.ours;
+    auto pushRel = [&](uint32_t c, uint32_t info0, uint32_t info3 = 0u) {
+      const uint32_t slot = dpdetail::slotOf(dp.rel3, *dp.rel3.theirs);
       uint8_t *e = dp.rel3.va + slot * dp.rel3.words * 4;
       std::memset(e, 0, dp.rel3.words * 4);
       put32(e + 0, uint32_t(rx.refillBus[c] & 0xffffffffu));
       put32(e + 4, uint32_t((rx.refillBus[c] >> 32) & 0xffu) | (c << 12));
       put32(e + 8, info0);
+      put32(e + kDpRelInfo3At, info3);
       *dp.rel3.theirs = ((slot + 1u) % dp.rel3.entries) * dp.rel3.words;
     };
     auto prepRxBuf = [&](uint32_t c, uint32_t info13, uint16_t info5) {
@@ -387,9 +388,9 @@ static void testAwdlRx()
       assert(seenOther == 0u);
     }
 
-    // (d) Continuation buffer (!first && !last) on WBM2SW3 MUST be rejected.
+    // (d) A buffer whose MSDU goes on in the next one MUST be rejected.
     prepRxBuf(12u, 0u, 0u);
-    pushRel(12u, kDpRelSrcRxdma | (0u << 17));
+    pushRel(12u, kDpRelSrcRxdma | (0u << 17), kDpRelContinuation);
     seenOther = 0;
     dpPollEx(
         dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, true);
@@ -502,6 +503,32 @@ static void testAwdlRx()
                dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, false) == 1u);
     assert(seenOther == 0u && dp.st.errDstLinks == 4u && dp.st.errDstBufRecycled == 4u);
     assert(dp.st.excLinksReturned == linksBefore + 4u);
+    // A group frame of the station's access point that did not decrypt comes this way too while AWDL receives: counted for
+    // the stale group key (WifiSta.h staGroupFrames); another network's is not.
+    std::memset(dp.bssid, 0x3c, 6);
+    for (const uint8_t from : {uint8_t(0x3c), uint8_t(0x3d)}) {
+      prepRxBuf(23u, 0u, kRxDescFirstMsdu | kRxDescLastMsdu);
+      uint8_t *b = rx.refillVa[23u];
+      put32(b + kRxDescInfo10, 80u);
+      put32(b + kRxDescInfo13, kRxDescMcbc | 1u << 29);
+      uint8_t *raw = b + kRxDescBytes;
+      std::memset(raw, 0, 80u);
+      raw[0] = 0x08;
+      raw[1] = 0x42;
+      std::memset(raw + 4, 0xff, 6);
+      std::memset(raw + 10, from, 6);
+      uint8_t *ent = errors.va + errors.ours * errors.entryWords * 4;
+      std::memset(ent, 0, errors.entryWords * 4);
+      put32(ent + 0, uint32_t(rx.refillBus[23u]));
+      put32(ent + 4, (uint32_t(rx.refillBus[23u] >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (23u << 12));
+      put32(ent + kDpEntrInfo1At, kDpEntrPushErrDetected | kDpRxdmaErrDecrypt << kDpEntrRxdmaErrShift);
+      *errors.head = ((errors.ours + 1u) % errors.entries) * errors.entryWords;
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      const uint32_t missed = dp.st.groupMissed;
+      assert(dpPollEx(
+                 dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, false) == 1u);
+      assert(dp.st.groupMissed == missed + (from == 0x3c ? 1u : 0u) && seenOther == 0u);
+    }
 
     // Clean hardware-decrypted AP->STA Ethernet MSDU (push=ROUTING_INSTRUCTION, err=0, decap=Ethernet, 0 errors)
     // in kHttErrDst sets meta.fromErrDst=true and MUST pass fail-closed dpAllowEn0Frame(); unencrypted/spoofed/
@@ -566,7 +593,7 @@ static void testAwdlRx()
     assert(seenEth == 1u && seenEapol == 1u && rejectedEn0 == 3u && seenOther == 0u);
     assert(dp.st.excLinksReturned == linksBefore + 10u);
 
-    // Sparse link descriptor (slot 0 = 0, slot 1 = valid) + >16-link chain (20 links) must return all links & buffers.
+    // A chain of 20 links returns every link and buffer; an empty slot ends a link's list, so what follows it is left alone.
     const uint32_t recBefore = dp.st.errDstBufRecycled;
     const uint32_t retBefore = dp.st.excLinksReturned;
     constexpr uint32_t kChainLen = 20u;
@@ -582,13 +609,15 @@ static void testAwdlRx()
         put32(lk + kDpLinkNextAt + 0, uint32_t(nb));
         put32(lk + kDpLinkNextAt + 4, (uint32_t(nb >> 32) & 0xffu) | (kDpRbmIdleDescDev0 << 8) | (nextLid << 12));
       }
-      // Put the MSDU in slot 1 (leaving slot 0 empty) on even links to exercise sparse link descriptors!
-      const uint32_t mSlot = (i % 2u == 0u) ? 1u : 0u;
-      uint8_t *det = lk + kDpLinkMsduAt + mSlot * kDpLinkMsduBytes;
-      const uint64_t mb = rx.refillBus[bufC];
-      put32(det + 0, uint32_t(mb));
-      put32(det + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (bufC << 12));
-      put32(det + kDpLinkMsduInfoAt, kDpMsduFirst | kDpMsduLast);
+      auto putDet = [&](uint32_t slot, uint32_t c) {
+        uint8_t *det = lk + kDpLinkMsduAt + slot * kDpLinkMsduBytes;
+        const uint64_t mb = rx.refillBus[c];
+        put32(det + 0, uint32_t(mb));
+        put32(det + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (c << 12));
+        put32(det + kDpLinkMsduInfoAt, kDpMsduFirst | kDpMsduLast);
+      };
+      putDet(0u, bufC);
+      if (i == 0u) putDet(2u, 60u);   // an entry of an earlier use, whose buffer the hardware holds
     }
     {
       uint8_t *ent = errors.va + errors.ours * errors.entryWords * 4;
@@ -655,13 +684,14 @@ static void testAwdlRx()
           put32(det + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (c << 12));
           put32(det + kDpLinkMsduInfoAt, msdus[s].second);
         }
-        uint8_t *ent = errors.va + errors.ours * errors.entryWords * 4;
+        const uint32_t head = httdetail::slotOf(errors, *errors.head);
+        uint8_t *ent = errors.va + head * errors.entryWords * 4;
         std::memset(ent, 0, errors.entryWords * 4);
         const uint64_t lb = dp.linkBus + uint64_t(lid) * kDpLinkDescBytes;
         put32(ent + 0, uint32_t(lb));
         put32(ent + 4, (uint32_t(lb >> 32) & 0xffu) | (kDpRbmIdleDescDev0 << 8) | (lid << 12));
         put32(ent + kDpEntrInfo1At, kDpEntrPushRouting);
-        *errors.head = ((errors.ours + 1u) % errors.entries) * errors.entryWords;
+        *errors.head = ((head + 1u) % errors.entries) * errors.entryWords;
         *dp.linkReturn.theirs = dp.linkReturn.ours * dp.linkReturn.words;
         *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
       };
@@ -675,6 +705,155 @@ static void testAwdlRx()
         put32(e + 16, msduFlags);
         *dp.reo.theirs = ((head + 1u) % dp.reo.entries) * dp.reo.words;
       };
+
+      // Only sub0 has rx_mpdu_start. An orphan after LAST or in another errDst entry must not inherit it.
+      AwdlRxFilter filter;
+      filter.enabled = true;
+      macCopy(filter.selfMac, staSelf);
+      auto prepAwdlSub = [&](uint32_t c, bool first, bool last, uint8_t tag, uint16_t extraInfo5 = 0u) {
+        prepAmsduSub(c, first, last, first ? kRxMpduCoreAddrValid : 0u, staSelf, srcMac, kAwdlDefaultBssid,
+                     0x0088u, first ? 7u : 0u, 3u, 0u, extraInfo5, 0u, 0u, kAwdlSnapAndDataBytes + 1u);
+        uint8_t *b = rx.refillVa[c];
+        put32(b + kRxDescInfo11, kRxDecap8023 << kRxDescDecapShift);
+        put32(b + kRxDescPpduTsLo, tag);
+        uint8_t *frame = b + kRxDescBytes;
+        macCopy(frame, staSelf);
+        macCopy(frame + 6, srcMac);
+        std::memcpy(frame + 14, kAwdlAppleSnap, sizeof(kAwdlAppleSnap));
+        uint8_t *data = frame + 14 + sizeof(kAwdlAppleSnap);
+        data[0] = 0x03u;
+        data[1] = 0x04u;
+        data[6] = 0x86u;
+        data[7] = 0xddu;
+        data[kAwdlDataHdrBytes] = tag;
+      };
+      for (bool errDst : {false, true}) {
+        uint32_t delivered = 0;
+        auto receive = [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t len) {
+          assert(kind == kDpRxOther && meta.fromErrDst == errDst);
+          awdlForEachRxData(meta, frame, len, filter, [&](const AwdlRxData &view) {
+            ++delivered;
+            assert(meta.peerId == 7u && meta.ppduTs == delivered);
+            assert(view.payloadLen == 1u && view.payload[0] == delivered);
+          });
+        };
+        prepAwdlSub(64u, true, false, 1u);
+        prepAwdlSub(65u, false, true, 2u);
+        prepAwdlSub(66u, false, true, 3u);
+        if (errDst) {
+          enqueueErrLink(64u, {{64u, kDpMsduFirst}, {65u, kDpMsduLast}, {66u, kDpMsduLast}});
+          assert(dpPollEx(dp, io, receive, true) == 1u);
+        } else {
+          pushReo(64u, kDpMsduFirst);
+          assert(dpPollEx(dp, io, receive, true) == 1u && delivered == 1u && dp.rxAmsdu.owner == kDpAmsduAwdl);
+          pushReo(65u, kDpMsduLast);
+          pushReo(66u, kDpMsduLast);
+          assert(dpPollEx(dp, io, receive, true) == 2u);
+        }
+        assert(delivered == 2u);
+        if (errDst) {
+          prepAwdlSub(67u, true, false, 3u);
+          prepAwdlSub(68u, false, true, 4u);
+          enqueueErrLink(65u, {{67u, kDpMsduFirst}});
+          enqueueErrLink(66u, {{68u, kDpMsduLast}});
+          assert(dpPollEx(dp, io, receive, true) == 2u && delivered == 3u);
+        } else {
+          prepAwdlSub(67u, true, false, 3u);
+          prepAwdlSub(68u, false, false, 4u);
+          prepAwdlSub(69u, false, true, 5u);
+          put16(rx.refillVa[68u] + kRxDescInfo7, kRxDescAmsduParserErr);
+          pushReo(67u, kDpMsduFirst);
+          pushReo(68u, 0u);
+          pushReo(69u, kDpMsduLast);
+          assert(dpPollEx(dp, io, receive, true) == 3u && delivered == 3u);
+        }
+
+        // FromDS in sub1's msdu_end still disqualifies it despite sub0's valid AWDL header.
+        prepAwdlSub(84u, true, false, 4u);
+        prepAwdlSub(85u, false, true, 5u, kRxDescInfo5FromDs);
+        if (errDst) {
+          enqueueErrLink(67u, {{84u, kDpMsduFirst}, {85u, kDpMsduLast}});
+          assert(dpPollEx(dp, io, receive, true) == 1u && delivered == 4u);
+        } else {
+          pushReo(84u, kDpMsduFirst);
+          pushReo(85u, kDpMsduLast);
+          assert(dpPollEx(dp, io, receive, true) == 2u && delivered == 4u);
+
+          // A split MSDU interrupts the active aggregate before the next complete subframe.
+          prepAwdlSub(86u, true, false, 5u);
+          prepAwdlSub(87u, false, false, 6u);
+          prepAwdlSub(88u, false, false, 7u);
+          prepAwdlSub(89u, false, true, 8u);
+          pushReo(86u, kDpMsduFirst);
+          assert(dpPollEx(dp, io, receive, true) == 1u && delivered == 5u && dp.rxAmsdu.owner == kDpAmsduAwdl);
+          pushReo(87u, kDpMsduContinuation);
+          pushReo(88u, 0u);
+          pushReo(89u, kDpMsduLast);
+          assert(dpPollEx(dp, io, receive, true) == 3u && delivered == 5u && dp.rxAmsdu.owner == kDpAmsduNone);
+        }
+      }
+
+      // The receive DMA's releases: an A-MSDU's middle MSDU is no continuation, and the turn may end between two of them.
+      {
+        std::vector<uint8_t> got;
+        auto receive = [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t len) {
+          assert(kind == kDpRxOther && !meta.fromErrDst);
+          awdlForEachRxData(meta, frame, len, filter, [&](const AwdlRxData &view) {
+            assert(meta.peerId == 7u && view.payloadLen == 1u);
+            got.push_back(view.payload[0]);
+          });
+        };
+        auto release = [&](uint32_t c, bool first, bool last, uint32_t info3 = 0u) {
+          prepAwdlSub(c, first, last, uint8_t(c));
+          pushRel(c, kDpRelSrcRxdma, info3);
+        };
+        release(64u, true, false);
+        assert(dpPollEx(dp, io, receive, true) == 1u && dp.relAmsdu.owner == kDpAmsduAwdl);
+        release(65u, false, false);
+        release(66u, false, true);
+        release(67u, false, true);   // after the last one: an orphan
+        assert(dpPollEx(dp, io, receive, true) == 3u && got == std::vector<uint8_t>({64u, 65u, 66u}));
+
+        // A split MSDU, another unit's release or a flush between two of them ends it, and so does the end of AWDL's receive.
+        got.clear();
+        release(68u, true, false);
+        release(69u, false, false, kDpRelContinuation);
+        release(70u, false, true);
+        assert(dpPollEx(dp, io, receive, true) == 3u && got == std::vector<uint8_t>({68u}));
+        for (uint32_t between : {kDpRelSrcReo | (1u << 24), kDpRelSrcRxdma | (2u << 17)}) {
+          got.clear();
+          release(71u, true, false);
+          prepAwdlSub(72u, false, false, 72u);
+          pushRel(72u, between);
+          release(73u, false, true);
+          assert(dpPollEx(dp, io, receive, true) == 3u && got == std::vector<uint8_t>({71u}));
+        }
+        release(74u, true, false);
+        assert(dpPollEx(dp, io, receive, true) == 1u && dp.relAmsdu.owner == kDpAmsduAwdl);
+        dpAwdlRx(dp, false);
+        assert(dp.relAmsdu.owner == kDpAmsduNone);
+        dpAwdlRx(dp, true);
+      }
+
+      // An A-MSDU does not go on under another owner: no en0 MSDU after AWDL's first one, and none of AWDL's after en0's.
+      for (bool errDst : {false, true}) {
+        uint32_t en0 = 0, awdl = 0, orphans = 0;
+        auto receive = [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t len) {
+          if (kind != kDpRxOther) ++en0;
+          else if (!meta.first) assert(++orphans == 1u && !meta.addrValid);
+          else awdlForEachRxData(meta, frame, len, filter, [&](const AwdlRxData &) { ++awdl; });
+        };
+        prepAwdlSub(64u, true, false, 1u);
+        prepAmsduSub(65u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 3u, 0x11u, 0u, 0u, 0u, 0x0800u);
+        prepAmsduSub(66u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 3u, 0x11u, 0u, 0u, 0u, 0x0800u);
+        prepAwdlSub(67u, false, true, 2u);
+        const std::vector<std::pair<uint32_t, uint32_t>> msdus = {
+            {64u, kDpMsduFirst}, {65u, kDpMsduLast}, {66u, kDpMsduFirst}, {67u, kDpMsduLast}};
+        if (errDst) enqueueErrLink(64u, msdus);
+        else for (const auto &m : msdus) pushReo(m.first, m.second);
+        assert(dpPollEx(dp, io, receive, true) == (errDst ? 1u : 4u));
+        assert(awdl == 1u && en0 == 1u && orphans == 1u && dp.rxAmsdu.owner == kDpAmsduNone);
+      }
 
       // (f2.1) 3-subframe encrypted AP->STA A-MSDU on kHttErrDst: sub1/sub2 have mpduInfo4=0 and poisoned stale
       // addr1/2/3/fctrl/peerId/tid -> all 3 inherit sub0's DpMpduMeta and pass dpAllowEn0Frame.
@@ -801,7 +980,7 @@ static void testAwdlRx()
                    }
                  }, true) == kDpRxBudget);
       assert(allowed == kDpRxBudget && rejected == 0u && gotTags.size() == 1u && gotTags[0] == 0xa1u);
-      assert(dp.rxAmsduActive && dp.rxAmsduMpdu.encrypted && dp.rxAmsduMpdu.addrValid);
+      assert(dp.rxAmsdu.owner == kDpAmsduEn0 && dp.rxAmsdu.mpdu.encrypted && dp.rxAmsdu.mpdu.addrValid);
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
       assert(dpPollEx(
                  dp, io,
@@ -814,7 +993,7 @@ static void testAwdlRx()
                    else
                      ++rejected;
                  }, true) == 2u);
-      assert(rejected == 0u && !dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      assert(rejected == 0u && dp.rxAmsdu.owner == kDpAmsduNone && !dp.rxAmsdu.mpdu.addrValid);
       assert(gotTags.size() == 3u && gotTags[0] == 0xa1u && gotTags[1] == 0xa2u && gotTags[2] == 0xa3u);
 
       // (f2.6) Mid-A-MSDU deliverBuffer failure on sub1 (kRxDescAmsduParserErr) on REO2SW1 drops poisoned valid sub2.
@@ -833,16 +1012,16 @@ static void testAwdlRx()
                    assert(dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true));
                    gotTags.push_back(frame[14]);
                  }, true) == 3u);
-      assert(gotTags.size() == 1u && gotTags[0] == 0xb1u && !dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      assert(gotTags.size() == 1u && gotTags[0] == 0xb1u && dp.rxAmsdu.owner == kDpAmsduNone && !dp.rxAmsdu.mpdu.addrValid);
 
-      // (f2.7) dpTxStop clears saved rxAmsduMpdu so a subsequent orphaned sub1 (even poisoned valid) is dropped.
+      // (f2.7) dpTxStop clears the saved rxAmsdu so a subsequent orphaned sub1 (even poisoned valid) is dropped.
       prepAmsduSub(176u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xc1u, 0u, 0u, 0u, 0x0800u);
       pushReo(176u, kDpMsduFirst);
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
       assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {}, true) == 1u);
-      assert(dp.rxAmsduActive && dp.rxAmsduMpdu.addrValid);
+      assert(dp.rxAmsdu.owner == kDpAmsduEn0 && dp.rxAmsdu.mpdu.addrValid);
       dpTxStop(dp);
-      assert(!dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      assert(dp.rxAmsdu.owner == kDpAmsduNone && !dp.rxAmsdu.mpdu.addrValid);
       prepAmsduSub(177u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xc2u, 0u, 0u, 0u, 0x0800u);
       pushReo(177u, kDpMsduLast);
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
@@ -850,7 +1029,7 @@ static void testAwdlRx()
       assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 1u);
       assert(calls == 0u);
 
-      // (f2.8) Cross-mode dpAwdlRx(dp, false / true) transition clears rxAmsduActive/rxAmsduMpdu so a sub0 rejected by
+      // (f2.8) Cross-mode dpAwdlRx(dp, false / true) transition clears rxAmsdu so a sub0 rejected by
       // dpAllowEn0Frame at a poll boundary cannot leak sub1 into unfiltered dpPoll (and vice versa).
       prepAmsduSub(178u, true, false, kRxMpduCoreAddrValid | kRxMpduFromDs, staSelf, apBssid, srcMac, 0x0288u, 7u, 0u,
                    0xd1u, 0u, 0u, 0u, 0x0800u);
@@ -863,9 +1042,9 @@ static void testAwdlRx()
                    assert(!dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true));
                    ++rejected;
                  }, true) == 1u);
-      assert(rejected == 1u && dp.rxAmsduActive);
+      assert(rejected == 1u && dp.rxAmsdu.owner == kDpAmsduEn0);
       dpAwdlRx(dp, false);
-      assert(!dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      assert(dp.rxAmsdu.owner == kDpAmsduNone && !dp.rxAmsdu.mpdu.addrValid);
       prepAmsduSub(179u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xd2u, 0u, 0u, 0u, 0x0800u);
       pushReo(179u, kDpMsduLast);
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
@@ -879,9 +1058,9 @@ static void testAwdlRx()
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
       calls = 0;
       assert(dpPoll(dp, io, [&](uint32_t, const uint8_t *, uint32_t, uint32_t) { ++calls; }) == 1u);
-      assert(calls == 1u && dp.rxAmsduActive);
+      assert(calls == 1u && dp.rxAmsdu.owner == kDpAmsduEn0);
       dpAwdlRx(dp, true);
-      assert(!dp.rxAmsduActive && !dp.rxAmsduMpdu.addrValid);
+      assert(dp.rxAmsdu.owner == kDpAmsduNone && !dp.rxAmsdu.mpdu.addrValid);
       prepAmsduSub(181u, false, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xd4u, 0u, 0u, 0u, 0x0800u);
       pushReo(181u, kDpMsduLast);
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
@@ -908,7 +1087,7 @@ static void testAwdlRx()
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
       calls = 0;
       assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 2u);
-      assert(calls == 1u && dp.rxAmsduActive && dp.rxAmsduMpdu.addrValid);
+      assert(calls == 1u && dp.rxAmsdu.owner == kDpAmsduEn0 && dp.rxAmsdu.mpdu.addrValid);
       prepAmsduSub(184u, false, true, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0xe3u, 0u, 0u, 0u, 0x0800u);
       pushReo(184u, kDpMsduLast);
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
@@ -918,7 +1097,7 @@ static void testAwdlRx()
                  [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *, uint32_t) {
                    if (dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true)) ++calls;
                  }, true) == 1u);
-      assert(calls == 1u && !dp.rxAmsduActive);
+      assert(calls == 1u && dp.rxAmsdu.owner == kDpAmsduNone);
 
       prepAmsduSub(185u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0xe4u, 0u, 0u, 0u, 0x0800u);
       prepAmsduSub(186u, false, false, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0xe5u, 0u, 0u, 0u, 0x0800u);
@@ -927,7 +1106,7 @@ static void testAwdlRx()
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
       calls = 0;
       assert(dpPollEx(dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++calls; }, true) == 2u);
-      assert(calls == 1u && dp.rxAmsduActive && dp.rxAmsduMpdu.addrValid);
+      assert(calls == 1u && dp.rxAmsdu.owner == kDpAmsduEn0 && dp.rxAmsdu.mpdu.addrValid);
       prepAmsduSub(187u, false, true, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0xe6u, 0u, 0u, 0u, 0x0800u);
       pushReo(187u, kDpMsduLast);
       *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
@@ -937,7 +1116,7 @@ static void testAwdlRx()
                  [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *, uint32_t) {
                    if (dpAllowEn0Frame(kind, meta, true, true, apBssid, staSelf, true)) ++calls;
                  }, true) == 1u);
-      assert(calls == 1u && !dp.rxAmsduActive);
+      assert(calls == 1u && dp.rxAmsdu.owner == kDpAmsduNone);
     }
 
     // (g) Multi-buffer kDpMsduContinuation raw A-MSDU coalescing + 1-buffer raw A-MSDU deaggregation.
@@ -1137,29 +1316,22 @@ static void testDeterministicPeerLifecycle()
   // Duplicate MAC across VDEVs rejected.
   assert(t.beginCreate(1, staAp) < 0);
 
-  // AWDL peer create -> active -> TX in flight -> flush blocks delete until drained -> BOTH unmap + deleteResp required.
+  // AWDL peer create -> active -> flush -> delete -> BOTH unmap + deleteResp required.
   const int awdlIdx = t.beginCreate(1, macA);
   assert(awdlIdx == 1);
-  assert(!t.canSubmitTx(awdlIdx));
+  assert(!t.readyForDelete(awdlIdx));
   assert(t.onPeerMap(1, macA, 2, 0x20, 0x3, true));
-  assert(t.canSubmitTx(awdlIdx));
-  t.onTxSubmit(2);
-  t.onTxSubmit(2);
+  assert(t.slots[awdlIdx].state == PeerState::Active);
   assert(t.beginFlush(1, macA));
-  assert(!t.canSubmitTx(awdlIdx));
-  assert(!t.readyForDelete(awdlIdx));
-  t.onTxComplete(2);
-  assert(!t.readyForDelete(awdlIdx));
-  t.onTxComplete(2);
   assert(t.readyForDelete(awdlIdx));
   assert(t.beginDelete(awdlIdx));
 
   // Arrival of only HTT_PEER_UNMAP2 does NOT free the slot yet.
   assert(!t.onPeerUnmap(2, macA));
-  assert(t.vdevCount(1) == 1u);
+  assert(t.findByMac(macA) == awdlIdx);
   // Arrival of WMI_PEER_DELETE_RESP completes teardown and frees the slot; STA peer untouched.
   assert(t.onPeerDeleteResp(1, macA));
-  assert(t.vdevCount(1) == 0u && t.vdevCount(0) == 1u);
+  assert(t.findByMac(macA) < 0 && t.findByMac(staAp) == staIdx);
 
   // Reverse arrival order (WMI_PEER_DELETE_RESP first, then HTT_PEER_UNMAP2) also frees cleanly.
   const int idx2 = t.beginCreate(1, macA);
@@ -1167,7 +1339,30 @@ static void testDeterministicPeerLifecycle()
   assert(t.beginFlush(1, macA) && t.beginDelete(idx2));
   assert(!t.onPeerDeleteResp(1, macA));
   assert(t.onPeerUnmap(3, macA));
-  assert(t.vdevCount(1) == 0u && t.usedCount() == 1u);
+  assert(t.findByMac(macA) < 0 && t.findByMac(staAp) == staIdx);
+
+  // Late HTT_PEER_MAP arriving while Flushing must keep TX blocked and still wait for HTT_PEER_UNMAP.
+  const uint8_t macB[6] = {0x02, 0xaa, 0x05, 0x06, 0x07, 0x08};
+  const int idx3 = t.beginCreate(1, macB);
+  assert(idx3 >= 0 && t.beginFlush(1, macB));
+  assert(t.onPeerMap(1, macB, 4, 0x22, 0x5, true));
+  assert(t.slots[idx3].state == PeerState::Flushing);
+  assert(t.beginDelete(idx3));
+  assert(!t.onPeerDeleteResp(1, macB));
+  assert(t.findByMac(macB) == idx3);
+  assert(t.onPeerUnmap(4, macB));
+  assert(t.findByMac(macB) < 0 && t.findByMac(staAp) == staIdx);
+
+  // Late HTT_PEER_MAP arriving after beginDelete() clears premature unmapSeen=true and waits for HTT_PEER_UNMAP.
+  const uint8_t macC[6] = {0x02, 0xaa, 0x09, 0x0a, 0x0b, 0x0c};
+  const int idx4 = t.beginCreate(1, macC);
+  assert(idx4 >= 0 && t.beginFlush(1, macC) && t.beginDelete(idx4));
+  assert(t.onPeerMap(1, macC, 5, 0x23, 0x6, true));
+  assert(t.slots[idx4].state == PeerState::Deleting);
+  assert(!t.onPeerDeleteResp(1, macC));
+  assert(t.findByMac(macC) == idx4);
+  assert(t.onPeerUnmap(5, macC));
+  assert(t.findByMac(macC) < 0 && t.findByMac(staAp) == staIdx);
 }
 
 }  // namespace

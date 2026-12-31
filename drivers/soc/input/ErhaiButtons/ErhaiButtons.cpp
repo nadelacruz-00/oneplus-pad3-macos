@@ -15,6 +15,7 @@
 #include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <libkern/c++/OSString.h>
@@ -23,13 +24,17 @@
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
-#include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include "BootArg.h"
 #include "Sm8750SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
+#include "KeyCombo.h"
 #include "PowerKey.h"
+#include "Sm8750DisplayFollow.h"
 #include "Sm8750PmicIrq.h"
+#include "TouchRotation.h"
+#include "../../../common/privilege/CallerPrivilege.h"
 #include <Sm8750PowerContract.h>
 
 using namespace erhaibuttons;
@@ -42,17 +47,13 @@ volatile int32_t erhai_buttons_stage = 0;
 
 namespace {
 
+constexpr const char *kButtonsRotation = "erhai-buttons-rotation";
+constexpr const char *kScreenshots = "erhai-buttons-screenshots";   // a count, and the one property change this service messages
+
 struct Args {
   uint32_t level;   // erhai-buttons
 };
 Args gArgs;
-
-uint32_t bootArg(const char *name, uint32_t fallback)
-{
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
-}
 
 void readArgs()
 {
@@ -199,12 +200,16 @@ class ErhaiButtons : public IOService {
   volatile uint32_t fTaken = 0;   // the peripherals whose interrupt came since the thread last cleared their latches
   bool fInterrupt = false;        // both peripherals' interrupts arrive
   Debounce fFilter;
+  VolumeKeys fVolume;
   uint8_t fDown = 0, fSent = 0, fPon = 0, fGpio = 0;
   uint64_t fSamples = 0, fStartMs = 0;
   uint32_t fReadErrors = 0, fEdges = 0, fReports = 0, fSendErrors = 0;
+  KeyCombo fCombo;
+  uint32_t fScreenshots = 0;
+  sm8750display::Follow fDisplay;
   // the power key with Sm8750Policy (PowerKey.h)
   PowerKey fPower;
-  IOService *fPolicy = nullptr;   // Sm8750Policy, looked up at each power key press until found, then kept
+  IOService *fPolicy = nullptr;   // Sm8750Policy, looked up until found, then kept
   uint32_t fPolicyTaken = 0, fPolicyPassed = 0;
   // system sleep: the thread parks between kOff and kOn
   IOLock *fLock = nullptr;
@@ -228,6 +233,7 @@ class ErhaiButtons : public IOService {
 public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn setProperties(OSObject *properties) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
@@ -252,6 +258,7 @@ bool ErhaiButtons::start(IOService *provider)
   stage(5, "key thread");
   fStartMs = nowMs();
   fLock = IOLockAlloc();
+  (void)fDisplay.start(nullptr, nullptr);
   thread_t thread = nullptr;
   if (!fLock || kernel_thread_start(keyThread, this, &thread) != KERN_SUCCESS) {
     stage(-5, "key thread: kernel_thread_start");
@@ -451,12 +458,13 @@ void ErhaiButtons::keyThread(void *self, wait_result_t)
 {
   ErhaiButtons *input = static_cast<ErhaiButtons *>(self);
   uint64_t nextDescribe = 15000;
-  sm8750irq::WakeStats wakes = sm8750irq::wakeStats(sm8750irq::wakeLogMs());
+  sm8750irq::WakeStats wakes = sm8750irq::wakeStats(sm8750irq::kWakeLogMs);
   input->fInterrupt = input->arm();
   for (;;) {
     const uint32_t seen = input->fWake.now();
     if (input->park()) {   // woken from a system sleep: the keys read afresh, as at start
       input->fFilter = Debounce();
+      input->fCombo.reset();
       input->fPower.reset();
       input->fInterrupt = input->arm();
       note("wake %u: the keys are read afresh (a key down now is reported only after it has been up once)", input->fSleeps);
@@ -483,6 +491,19 @@ void ErhaiButtons::keyThread(void *self, wait_result_t)
   }
 }
 
+IOReturn ErhaiButtons::setProperties(OSObject *properties)
+{
+  auto *dict = OSDynamicCast(OSDictionary, properties);
+  auto *value = dict ? dict->getObject(kButtonsRotation) : nullptr;
+  if (!value) return IOService::setProperties(properties);
+  auto *number = OSDynamicCast(OSNumber, value);
+  if (!number || dict->getCount() != 1) return kIOReturnBadArgument;
+  if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
+  const uint64_t degrees = number->unsigned64BitValue();
+  if (degrees > 270 || !pat_valid(uint32_t(degrees))) return kIOReturnBadArgument;
+  return setProperty(kButtonsRotation, degrees, 32) ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
 // One look at the keys. False: they could not be read, or a report did not get through.
 bool ErhaiButtons::sample()
 {
@@ -500,10 +521,19 @@ bool ErhaiButtons::sample()
     fPon = pon;
     fGpio = gpio;
   } else if (++fReadErrors <= 5 || fReadErrors % 1000 == 0) {
-    note("read error %u: %s %s (status %08x); counted as all keys up", fReadErrors, which, resultName(result), status);
+    note("read error %u: %s %s (status %08x); the keys stay as they were", fReadErrors, which, resultName(result), status);
   }
-  const uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0, nowMs());
+  const uint64_t at = nowMs();
+  const uint8_t down = fFilter.update(valid, decodeKeys(pon, gpio), at);
   if (const uint8_t changed = down ^ fDown) {
+    fVolume.latch(down, fDown, [this] {
+      OSObject *value = copyProperty(kButtonsRotation);
+      auto *angle = OSDynamicCast(OSNumber, value);
+      // Before the first confirmed angle keep the board's original usages.
+      const uint32_t degrees = angle ? angle->unsigned32BitValue() : UINT32_MAX;
+      OSSafeReleaseNULL(value);
+      return degrees;
+    });
     fDown = down;
     for (uint8_t bit = 1; bit & kKeysAll; bit = uint8_t(bit << 1)) {
       if (!(changed & bit)) continue;
@@ -512,14 +542,22 @@ bool ErhaiButtons::sample()
         note("key %s %s (PON [10] %02x, GPIO6 [10] %02x)", keyName(bit), down & bit ? "down" : "up", fPon, fGpio);
     }
   }
+  // In the dark the power key turns the screen on, whatever is down with it.
+  const ComboStep combo = fCombo.update(down, !fDisplay.dark() && policy(), at);
+  if (combo.screenshot) {
+    fPower.reset();
+    setProperty(kScreenshots, uint64_t(++fScreenshots), 32);
+    messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kScreenshots));
+    note("power and volume: screenshot %u", fScreenshots);
+  }
   // The power key (PowerKey.h): with Sm8750Policy there at the press it is held back; a short press is Sm8750Policy's to take.
-  const bool power = down & kKeyPower;
+  const bool power = combo.keys & kKeyPower;
   const bool hold = fPower.starts(power) && policy();
   uint32_t heldMs = 0;
-  const uint64_t at = nowMs();
   const uint32_t longs = fPower.longPresses();
   const PowerStep step = fPower.update(power, hold, at, &heldMs);
-  const uint8_t report = fPower.report(down, kKeysAll);
+  const uint8_t report = fPower.report(fVolume.map(combo.keys), kKeysAll);
+  if (combo.pulseNear) send(uint8_t(report | fVolume.map(kKeyNearVolume)));
   if (step == PowerStep::ask) askPolicy(heldMs, report);
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
@@ -527,7 +565,7 @@ bool ErhaiButtons::sample()
   return valid && report == fSent;
 }
 
-// Sm8750Policy's service by class (no link dependency): looked up at a power key press until found, then kept (a kext of the
+// Sm8750Policy's service by class (no link dependency): looked up while a key is down until found, then kept (a kext of the
 // collection never unloads). Absent (sm8750-policy=0: it does not probe), the power key is reported as it happens.
 IOService *ErhaiButtons::policy()
 {

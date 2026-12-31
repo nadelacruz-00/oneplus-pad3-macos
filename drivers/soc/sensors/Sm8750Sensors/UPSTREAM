@@ -5,7 +5,8 @@ UniXNU-Pagani-Drivers (github.com/Shad0w23333/UniXNU-Pagani-Drivers, 3d570b7653b
 board record for that device names), BSD-2-Clause-Patent (LICENSE sha256 5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b,
 the same text as UniXNU-sheng's). Host-tested there only ("nothing here has met the hardware yet"); its facts come from Qualcomm's BSD-3
 sources (qualcomm/sensinghub, qualcomm/fastrpc), Linux and hexagonrpc read for facts only. drivers/PaganiSensors/:
-  Taken unchanged (sha256 of the copies here = of the originals):
+  Taken unchanged (sha256 of the originals; SensorsPb and SensorsSsc have since lost the parsers of the proximity event and of repeated
+  varints, which nothing here reads):
     SensorsPb.c      fb20086114de8fb2c48399c2082f2f1f3d65cc5640d9129baff15146490f7dda   SensorsPb.h      a3b60ae40dc924efad16e0b461809b61fd96f3b2beb07488b6918b44e0231a8e
     SensorsSsc.c     0e7e2e60532463fcdfa9b37fa194f8e4ad76ca3964c0c2e38d726f82b7c8fd47   SensorsSsc.h     7dc21d2824c2f0dcbb531133769dfe7d1b8d4301369a5ab9c5527b9c70abddef
     SensorsPack.c    92359204eafd700e1110ccd6864bbecb389f153fa59b222e37ba29e278ab7964   SensorsPack.h    5bb9342cadb2b2873573ab9b15e34534f2a9e8fa8ee95d7a7f0cd4e949583553
@@ -23,12 +24,12 @@ sources (qualcomm/sensinghub, qualcomm/fastrpc), Linux and hexagonrpc read for f
       each call of the DSP before it is served (0: answered at once with SSR_EUNSUPPORTED and no out buffers), and a declined counter at
       the end of SsrStatus. PianoSensors' guard declines every call once it is off, so the DSP never waits. After the tablet's first
       S2 (2026-11-14, docs/drivers/sensors.md 8.2): the framing of a session (SSR_FRAME_*: Linux's metadata page also with an invoke
-      without buffers, the default; Linux's ctx numbering; a thread id of its own) with SsrConfig's frame, no_ladder and deadline_ms at
+      without buffers, always; Linux's ctx numbering; a thread id of its own) with SsrConfig's deadline_ms at
       its end, the init2 ladder over them; Linux's INIT_RELEASE (handle 1, method 1) before every stop after an answered attach, gated
       by a tellable op at the end of SsrOps; a deadline between the attach and the listening; ssr_core_bringing_up, ssr_core_overdue,
       ssr_core_abort, ssr_frame_name; frame, inits and release at the end of SsrStatus. The rest unchanged.
     Test/rpc.c (dd1a71762a127d344fbc65248cc011f538ef9feff812c7a791175f73e1381edc) -> tests/rpc.c: its SsrOps initializer gains the
-      admit and tellable fields (0: every call served, always told) and its SsrConfig the three new ones (0: the defaults); the simulated
+      admit and tellable fields (0: every call served, always told) and its SsrConfig the new one (0: the default); the simulated
       DSP takes Linux's metadata page with every invoke (it required addr 0 size 0 for an invoke without buffers, PAG's framing, not
       Linux's), answers the release and counts it; the open-refused scenario runs with a 60 s deadline (PAG's 16 tries), one more runs
       the default deadline; the attach-refused, open-refused and next2-failing scenarios check what was released. Otherwise unchanged.
@@ -37,7 +38,7 @@ sources (qualcomm/sensinghub, qualcomm/fastrpc), Linux and hexagonrpc read for f
       PaganiAdsp's qcom_qrtr_frame, so the vector checks the router piano really uses.
     Test/check-pagani-sensors-host.py (only its build lines, re-written) -> tests/run-host-tests.py.
   Not taken: SensorsCore.c/.h (the sensor manager: SUID lookups, attributes, streams, retries) and Test/core.c, Test/stack.c: they
-    depend on PaganiSensors.h's iOS kinds and PaganiAdsp's router ports. Levels 3 and 4 are written here instead (SensorsClient.c,
+    depend on PaganiSensors.h's iOS kinds and PaganiAdsp's router ports. The list and the streams are written here instead (SensorsClient.c,
     SensorsStream.c) with SensorsCore's shape as the template: one request at a time, lookups then attributes, streams by SUID.
     SensorsHid.c, PaganiSensors*.cpp: iOS only.
 
@@ -51,14 +52,14 @@ This repository's own packages, copied because their owners do not change them f
   The partition reader in PianoSensors.cpp is PianoWifi's WifiFirmware.c partitionRead (NativeUfs's 4096-byte block reads, one block
   cached for the ends of a range), the wait/wake pattern PianoPower's PianoAdsp.cpp waitEvents.
 
-New here (UniXNU-piano): PianoSensors.cpp (the kext: levels 1-4 on PianoPower's client contract), SensorsGuard.c/.h (the safety
+New here (UniXNU-piano): PianoSensors.cpp (the kext on PianoPower's client contract), SensorsGuard.c/.h (the safety
 governor), SensorsHealth.h (PianoPower's health report as the guard's observation), SensorsPolicy.c/.h (piano's facts, the arena check,
-the light curve, the rotation policy), SensorsClient.c/.h (level 3's SNS client: lookups and attributes), SensorsStream.c/.h (level 4's
+the light curve, the rotation policy), SensorsClient.c/.h (the SNS client: lookups and attributes), SensorsStream.c/.h (the
 streams), SensorsColour.h (a colour temperature as XYZ), SensorsLoad.c/.h (the pack from the ESP), tests/erhai_board.c, tests/bringup.c,
 tests/streams.c and tests/load.c (their tests and the independent cross-checks), tests/qrtr_frame.h, tests/run-host-tests.py.
 
 This repository's own code compiled in from its package (not copied): package/PianoAuto/AutoStream.c/.h (a stream's off/on rules),
-linked into the kext for level 4.
+linked into the kext.
 
 Specification only, no code or text taken (facts as in docs/drivers/sensors.md sections 3 and 5c): Linux drivers/misc/fastrpc.c and the
 SM8750 devicetree (GPL-2.0, the piano kernel tree v1.1.0); linux-msm/hexagonrpc 598b591a and the Ubuntu project's seven patches to it

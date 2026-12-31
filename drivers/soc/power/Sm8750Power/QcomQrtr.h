@@ -63,8 +63,6 @@ void qcom_qrtr_start(QcomQrtr *q);
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
 /* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
-/* Index of a remote service in the list, -1 when not announced. */
-int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service);
 /* UniXNU-piano (Sm8750Wifi's P21 change ported): a flow-control answer (RESUME_TX) the link refused when it was due, sent again (the
  * owner calls this on every turn). Returns 1 when one went out, 0 when none was owed, -1 when the link refused it again (it stays
  * owed). qcom_qrtr_receive sends the answer for every data packet whose header asks for it: it names our port (the packet's

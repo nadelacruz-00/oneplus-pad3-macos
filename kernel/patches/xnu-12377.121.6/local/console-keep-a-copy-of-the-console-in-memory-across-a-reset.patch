@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:10:38 +0800
+Subject: [PATCH] console: keep a copy of the console in memory across a reset
+
+pstore-console=<physical address> names memory that nothing else writes. The
+console goes there from its first line on, in the format of Linux's ramoops
+console zone, so the next system can read it. The first 32 KiB wait in the
+kernel until the memory is mapped.
+
+A writer moves and wakes the word of a reader that follows the ring, in the
+contexts where logwakeup() wakes the reader of the message buffer. A line
+written with interrupts or preemption off waits for the next one or for the
+reader's own timer.
+
+Co-Authored-By: leozhang <zwj8727@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: gpt-6.2-astra <noreply@openai.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Origin: https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/2438556c77c90c22c7b76e57eb8b40c44b35f1af/patches/k27/0055-k27-pstore-console-phys-the-console-mirrored-into-a-RAM-mail.patch
+Origin: https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/2438556c77c90c22c7b76e57eb8b40c44b35f1af/patches/k27/0058-k27-pstore-console-header-stored-11-times-too-DBGR.patch
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index f7f387e..01b5e3a 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -31,6 +31,7 @@ extern volatile unsigned long long port_crumb; /* port bring-up breadcrumb (link
+ #include <debug.h>
+ 
+ #include <kern/assert.h>
++#include <console/serial_protos.h>
+ #include <kern/misc_protos.h>
+ #include <kern/monotonic.h>
+ #include <mach/vm_types.h>
+@@ -2354,6 +2355,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		cpu_l1_tte++;
+ 	}
+ 
++	/* The bootstrap VA allocator and its L3 tables now support ml_io_map. */
++	console_pstore_init();
++
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ 	/*
+ 	 * In this configuration, the bootstrap mappings (arm_vm_init) and
+diff --git a/osfmk/arm64/sptm/arm_init_sptm.c b/osfmk/arm64/sptm/arm_init_sptm.c
+index 2c8dc4c..23b6341 100644
+--- a/osfmk/arm64/sptm/arm_init_sptm.c
++++ b/osfmk/arm64/sptm/arm_init_sptm.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <console/serial_protos.h>
+ #include <arm64/lowglobals.h>
+ #include <kern/ecc.h>
+ #include <kern/timer_queue.h>
+@@ -1026,6 +1027,7 @@ arm_init(boot_args *args, sptm_bootstrap_args_xnu_t *sptm_boot_args)
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+ 
+ 	arm_vm_init(xmaxmem, args);
++	console_pstore_init();
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 11d9eb4..b58f83b 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -44,6 +44,7 @@
+ #include <console/serial_protos.h>
+ #include <kern/startup.h>
+ #include <kern/thread.h>
++#include <kern/debug.h>
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+ #include <libkern/section_keywords.h>
+@@ -55,6 +56,8 @@
+ 
+ #ifdef CONFIG_XNUPOST
+ #include <tests/xnupost.h>
++#include <pexpert/pexpert.h>
++#include <os/atomic_private.h>
+ kern_return_t console_serial_test(void);
+ kern_return_t console_serial_parallel_log_tests(void);
+ #endif
+@@ -511,6 +514,143 @@ console_resume()
+ 	console_suspended = false;
+ }
+ 
++/* Linux persistent_ram_buffer, shared with the firmware and boot loader. */
++#define PSTORE_SIG 0x43474244u
++#define PSTORE_EARLY_BYTES (32u * 1024u)
++
++struct pstore_buffer {
++	uint32_t signature;
++	uint32_t start;
++	uint32_t size;
++	uint8_t data[];
++};
++
++static volatile struct pstore_buffer *console_pstore;
++static uint32_t console_pstore_cap;
++static uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
++static uint32_t console_pstore_early_len;
++static bool console_pstore_wanted = true;
++static bool console_pstore_busy;
++static volatile uint32_t *console_pstore_reader;        /* the wake-up word of a thread that follows the ring */
++
++static void
++console_pstore_append(const char *str, uint32_t len)
++{
++	volatile struct pstore_buffer *buf = console_pstore;
++	uint32_t cap = console_pstore_cap;
++	uint32_t pos = buf->start;
++	if (pos == cap) {
++		pos = 0;
++	}
++	if (len > cap) {
++		str += len - cap;
++		len = cap;
++	}
++	for (uint32_t i = 0; i < len; i++) {
++		buf->data[pos++] = (uint8_t)str[i];
++		if (pos == cap) {
++			pos = 0;
++		}
++	}
++	/* ml_io_map gives us an uncached mapping. Commit data before metadata. */
++	__builtin_arm_dsb(0xf);
++	buf->size = MIN(buf->size + len, cap);
++	buf->start = pos;
++	__builtin_arm_dsb(0xf);
++}
++
++static void
++console_pstore_put(const char *str, int size)
++{
++	if (!console_pstore_wanted || size <= 0) {
++		return;
++	}
++	if (console_pstore == NULL) {
++		/* Only the boot CPU runs until the mapping is installed. */
++		for (int i = 0; i < size && console_pstore_early_len < PSTORE_EARLY_BYTES; i++) {
++			console_pstore_early[console_pstore_early_len++] = (uint8_t)str[i];
++		}
++		return;
++	}
++	boolean_t irq = ml_set_interrupts_enabled(FALSE);
++	while (!os_atomic_cmpxchg(&console_pstore_busy, false, true, acquire)) {
++		/* A debugger can have stopped the CPU holding the writer lock. */
++		if (debug_mode_active() || panic_active()) {
++			ml_set_interrupts_enabled(irq);
++			return;
++		}
++	}
++	console_pstore_append(str, (uint32_t)size);
++#if __arm64__
++	erhai_console_mirror(str, (uint32_t)size);
++#endif
++	os_atomic_store(&console_pstore_busy, false, release);
++	ml_set_interrupts_enabled(irq);
++
++	/* As logwakeup(): only where the scheduler's locks may be taken. The reader's own timer covers the rest. */
++	volatile uint32_t *reader = os_atomic_load(&console_pstore_reader, acquire);
++	if (reader != NULL && oslog_is_safe()) {
++		os_atomic_inc(reader, release);
++		thread_wakeup((event_t)(uintptr_t)reader);
++	}
++}
++
++/* Every write to the ring moves *WORD and wakes the threads that wait on it, until another word or NULL replaces it. */
++void console_pstore_follow(volatile uint32_t *word);
++void
++console_pstore_follow(volatile uint32_t *word)
++{
++	os_atomic_store(&console_pstore_reader, word, release);
++}
++
++/* Rotate a partially filled ring back to append order if a previous
++ * writer left a split record that persistent_ram_save_old can decode. */
++static void
++pstore_reverse(volatile uint8_t *data, uint32_t len)
++{
++	for (uint32_t i = 0; i < len / 2; i++) {
++		uint8_t c = data[i];
++		data[i] = data[len - 1 - i];
++		data[len - 1 - i] = c;
++	}
++}
++
++void
++console_pstore_init(void)
++{
++	uint64_t base = 0, bytes = 0x40000;
++	if (!PE_parse_boot_argn("pstore-console", &base, sizeof(base)) || base == 0) {
++		console_pstore_wanted = false;
++		return;
++	}
++	(void)PE_parse_boot_argn("pstore-console-size", &bytes, sizeof(bytes));
++	if ((base & 3) || bytes < 0x10000 || bytes > 0x1000000 || base > UINT64_MAX - bytes) {
++		console_pstore_wanted = false;
++		return;
++	}
++	vm_offset_t offset = base & PAGE_MASK;
++	vm_offset_t va = ml_io_map(base - offset, round_page(bytes + offset));
++	if (va == 0) {
++		console_pstore_wanted = false;
++		return;
++	}
++	volatile struct pstore_buffer *buf = (volatile struct pstore_buffer *)(va + offset);
++	console_pstore_cap = (uint32_t)bytes - sizeof(*buf);
++	if (buf->signature != PSTORE_SIG || buf->size > console_pstore_cap || buf->start > buf->size) {
++		buf->size = 0;
++		buf->start = 0;
++		buf->signature = PSTORE_SIG;
++	} else if (buf->size < console_pstore_cap && buf->start != buf->size) {
++		uint32_t start = buf->start, size = buf->size;
++		pstore_reverse(buf->data, start);
++		pstore_reverse(buf->data + start, size - start);
++		pstore_reverse(buf->data, size);
++		buf->start = size;
++	}
++	console_pstore = buf;
++	console_pstore_append((const char *)console_pstore_early, console_pstore_early_len);
++}
++
+ /**
+  * Write a string of characters to the underlying video or serial console in a
+  * synchronized manner. By synchronizing access to a global console buffer, this
+@@ -532,6 +672,8 @@ console_resume()
+ void
+ console_write(char *str, int size)
+ {
++	console_pstore_put(str, size);
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+@@ -617,6 +759,7 @@ console_write(char *str, int size)
+ void
+ console_write_unbuffered(char c)
+ {
++	console_pstore_put(&c, 1);
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+diff --git a/osfmk/console/serial_protos.h b/osfmk/console/serial_protos.h
+index b4b6b74..8cabfe4 100644
+--- a/osfmk/console/serial_protos.h
++++ b/osfmk/console/serial_protos.h
+@@ -87,6 +87,7 @@ extern bool disable_iolog_serial_output;
+ extern bool enable_dklog_serial_output;
+ 
+ void console_init(void);
++void console_pstore_init(void);
+ 
+ int _serial_getc(bool wait);
+ int _vcgetc(bool wait);

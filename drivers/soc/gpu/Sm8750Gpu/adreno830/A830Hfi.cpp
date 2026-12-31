@@ -1,10 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830Hfi.h"
 #include "Adreno830Status.h"
-#ifndef ADRENO830_HOST_TEST
-#include <IOKit/IOLib.h>
-#include <kern/clock.h>
-#endif
 
 namespace {
 /* The shared region is Normal non-cacheable on both sides (CPU write-combined, GMU NC): queue data and indexes are
@@ -48,20 +44,6 @@ constexpr uint32_t KgslQueueHeaders=A830HfiKgslQueueHeaders;   /* 3 default + 14
 constexpr uint32_t KgslDbgPriority=A830HfiKgslDbgPriority;
 constexpr uint16_t StepTransport=0x10;             /* S5: the HFI itself (queue state, not a start message) */
 
-uint32_t windowRead(void *context,uint32_t dword)
-{
-    return *reinterpret_cast<volatile const uint32_t *>(static_cast<uint8_t *>(context)+(4u*dword-A830HfiGmuWindowBias));
-}
-void windowWrite(void *context,uint32_t dword,uint32_t value)
-{
-    *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(context)+(4u*dword-A830HfiGmuWindowBias))=value;
-#if defined(__aarch64__)
-    __asm__ volatile("dsb sy" ::: "memory");
-#else
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-}
-
 uint16_t clampStatus(uint32_t status) {return status>0xfffe?uint16_t(0xfffe):uint16_t(status);}
 
 /* The bw bits of a vote without AB: KGSL's 0xFFFF0000. */
@@ -69,22 +51,6 @@ constexpr uint32_t noAbBits() {return A830_HFI_BW_NO_AB;}
 }
 
 /* ---- set-up ---------------------------------------------------------------------------------------------------------- */
-
-void A830HfiBindGmuWindow(A830HfiIo *io,volatile uint8_t *gmuWindow)
-{
-    if(!io || !gmuWindow)return;
-    io->context=const_cast<uint8_t *>(gmuWindow);
-    io->read=windowRead;
-    io->write=windowWrite;
-}
-
-A830HfiStartOptions A830Hfi::startOptions(const Adreno830Board &board,uint8_t level,uint8_t bus,uint32_t hfiVersion)
-{
-    uint32_t flags=A830HfiStartDefault;
-    if(board.knobs.acd)flags|=A830HfiStartAcd;
-    if(board.knobs.hfi&2u)flags|=A830HfiStartDeferStart;
-    return {flags,level,bus,A830_HFI_IFPC_HYSTERESIS,hfiVersion};
-}
 
 void A830Hfi::setIo(const A830HfiIo &io) {io_=io;}
 
@@ -539,70 +505,6 @@ IOReturn A830Hfi::perfVote(uint8_t level,uint8_t bus,uint32_t ab_kbps)
     return result;
 }
 
-IOReturn A830Hfi::perfVoteBw(uint8_t level,uint32_t bw)
-{
-    lock();
-    const IOReturn result=voteLocked(level,bw);
-    unlock();
-    return result;
-}
-
-IOReturn A830Hfi::prepareSlumber(uint8_t level,uint8_t bus)
-{
-    lock();
-    IOReturn result;
-    if(!ready_ || !started_) {
-        result=fail(A830_HFI_H2F_PREPARE_SLUMBER,A830ReasonUnexpectedState,kIOReturnNotReady,0,0);
-    } else if(!level || level>=gx_levels_ || !bus || bus>=bus_levels_) {
-        result=fail(A830_HFI_H2F_PREPARE_SLUMBER,A830ReasonArgument,kIOReturnBadArgument,0,level|uint32_t(bus)<<8);
-    } else {
-        /* {hdr, bw, freq} at the default levels (KGSL gen8_gmu_notify_slumber); bw = bus | 0xFFFF0000 as ARCHITECTURE 4.17 P1
-         * writes it: the slumber sequence drops every GMU vote, an AB release adds nothing. */
-        const uint32_t payload[2]={A830_HFI_BW_NO_AB|bus,level};
-        result=transact(A830_HFI_H2F_PREPARE_SLUMBER,payload,2,nullptr,A830_HFI_H2F_PREPARE_SLUMBER,0,false);
-        if(result==kIOReturnSuccess)started_=false;
-    }
-    unlock();
-    return result;
-}
-
-IOReturn A830Hfi::featureCtrl(uint32_t feature,uint32_t enable,uint32_t data,A830HfiAck *ack)
-{
-    const uint32_t payload[3]={feature,enable,data};
-    lock();
-    const IOReturn result=transact(A830_HFI_H2F_FEATURE_CTRL,payload,3,ack,A830_HFI_H2F_FEATURE_CTRL,0,false);
-    unlock();
-    return result;
-}
-
-IOReturn A830Hfi::sendAcd(const A830VoteTables &tables)
-{
-    lock();
-    const IOReturn result=acdLocked(tables);
-    unlock();
-    return result;
-}
-
-IOReturn A830Hfi::getValue(uint32_t type,uint32_t subtype,uint32_t *value)
-{
-    const uint32_t payload[2]={type,subtype};
-    A830HfiAck ack;
-    lock();
-    const IOReturn result=transact(A830_HFI_H2F_GET_VALUE,payload,2,&ack,A830_HFI_H2F_GET_VALUE,0,false);
-    unlock();
-    if(result==kIOReturnSuccess && value)*value=ack.v5?ack.value:(ack.dwords>2?ack.words[2]:0);
-    return result;
-}
-
-IOReturn A830Hfi::setValue(uint32_t type,uint32_t subtype,uint32_t data)
-{
-    const uint32_t payload[3]={type,subtype,data};
-    lock();
-    const IOReturn result=transact(A830_HFI_H2F_SET_VALUE,payload,3,nullptr,A830_HFI_H2F_SET_VALUE,0,false);
-    unlock();
-    return result;
-}
-
 IOReturn A830Hfi::drainDebug()
 {
     lock();
@@ -610,36 +512,3 @@ IOReturn A830Hfi::drainDebug()
     unlock();
     return result;
 }
-
-/* ---- kernel services ------------------------------------------------------------------------------------------------ */
-
-#ifndef ADRENO830_HOST_TEST
-namespace {
-IOLock *hfiLock;
-void kernelSleep(void *,uint32_t microseconds) {IODelay(microseconds);}   /* blocks above the platform spin threshold */
-uint64_t kernelNow(void *)
-{
-    uint64_t nanoseconds=0;
-    absolutetime_to_nanoseconds(mach_absolute_time(),&nanoseconds);
-    return nanoseconds/1000;
-}
-void kernelLock(void *) {IOLockLock(hfiLock);}
-void kernelUnlock(void *) {IOLockUnlock(hfiLock);}
-}
-
-IOReturn A830HfiKernelServices(A830HfiIo *io)
-{
-    if(!io)return kIOReturnBadArgument;
-    if(!__atomic_load_n(&hfiLock,__ATOMIC_ACQUIRE)) {
-        IOLock *lock=IOLockAlloc();
-        if(!lock)return kIOReturnNoMemory;
-        IOLock *expected=nullptr;
-        if(!__atomic_compare_exchange_n(&hfiLock,&expected,lock,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))IOLockFree(lock);
-    }
-    io->sleep=kernelSleep;
-    io->now=kernelNow;
-    io->lock=kernelLock;
-    io->unlock=kernelUnlock;
-    return kIOReturnSuccess;
-}
-#endif

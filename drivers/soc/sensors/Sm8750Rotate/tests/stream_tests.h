@@ -173,7 +173,7 @@ static void test_stream(void)
     pas_response(&st, 1, t + 1);
     CHECK(st.state == PAS_ON);
 
-    // 20 off/on cycles (the S4 test on the host): every session's readings resume, each first sample marked
+    // 20 off/on cycles (the tablet test on the host): every session's readings resume, each first sample marked
     pas_init(&st, &c);
     t = 0;
     for (unsigned cycle = 0; cycle < 20; ++cycle) {

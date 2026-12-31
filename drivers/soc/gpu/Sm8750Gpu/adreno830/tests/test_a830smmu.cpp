@@ -153,7 +153,7 @@ static void faultAndReleaseCases()
 {
     Adreno830Status status{};
     A830SmmuHostPlatform host;
-    host.fenced=true;host.completed=7;host.issued=9;
+    host.fenced=true;host.ring=2;host.completed=7;host.issued=9;
     model.boot(31);
     A830Smmu smmu;
     CHECK(smmu.init(A830SmmuBoardConfig(model,host,&status))==0 && smmu.survey(nullptr)==0);
@@ -165,20 +165,40 @@ static void faultAndReleaseCases()
     CHECK(smmu.routeStream(smmu.gmuStream())==0);
     CHECK(smmu.claimStream(smmu.gpuStream())==0 && smmu.programContext(0,gpuImage,0x303,uint64_t(1)<<48|0x9A300000,&rb)==0);
     CHECK(smmu.routeStream(smmu.gpuStream())==0);
-    uint32_t route=0;
-    CHECK(smmu.lpacRouted(&route)!=0 && smmu.attachLpac(3,1,0)==0 && smmu.lpacRouted(&route)==0 && route==0x300);
-    CHECK(smmu.apertureState(nullptr)==0 && smmu.grantAperture(0)==0 && smmu.apertureState(nullptr)==1);
+    CHECK(smmu.attachLpac(3,1,0)==0 && model.at(0xC00+12)==0x300);
+    CHECK(smmu.grantAperture(0)==0);
     smmu.fillStatus(&status);
     CHECK((status.aux[3]>>A830StatusApertureShift)==(A830StatusAperture(1)>>A830StatusApertureShift));
 
     model.fault(0,0x2,0x123456000,1);
     CHECK(host.fire(710)==1 && status.smmu_faults==1 && host.notifies==1);
+    host.ring=0;host.completed=host.issued=0;   /* another ring by the time the worker drains */
     std::vector<A830SmmuFault> seen;
     CHECK(smmu.drainFaults(fault,&seen)==1 && seen.size()==1 && smmu.drainFaults(fault,&seen)==0);
     CHECK(seen[0].far==0x123456000 && (seen[0].fsr&2) && seen[0].cb==0 && seen[0].sid==1 && !seen[0].polled);
     CHECK(seen[0].sampled && seen[0].completed==7 && seen[0].issued==9);
     char line[A830SmmuFaultLineBytes];
-    A830SmmuFaultLine(line,{0x123456000,0x40000402,0x11,0,1,0,0,0,0,0});
+    A830SmmuFaultLine(line,seen[0]);
+    CHECK(std::strstr(line," ring 0x2 completed 0x7 issued 0x9"));
+
+    model.fault(0,0x2,0x1000,0);
+    CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
+    A830SmmuFaultLine(line,seen.back());
+    CHECK(std::strstr(line," ring 0x0 completed 0x0 issued 0x0"));
+    host.attached=false;
+    model.fault(0,0x2,0x1000,0);
+    CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
+    A830SmmuFaultLine(line,seen.back());
+    CHECK(!seen.back().sampled && !std::strstr(line," ring"));
+    host.attached=true;
+    model.fault(2,0x2,0x1000,5);
+    CHECK(host.fire(712)==1 && smmu.drainFaults(fault,&seen)==1 && host.fence_reads==3);
+    CHECK(!seen.back().sampled);
+
+    A830SmmuFaultLine(line,{UINT64_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT16_MAX,255,0,1,255,UINT32_MAX,UINT32_MAX});
+    CHECK(!std::strcmp(line,"gpu fault cb255 far 0xffffffffffffffff fsr 0xffffffff syn 0xffffffff 0xffffffff sid 0xffff"
+        " ring 0xff completed 0xffffffff issued 0xffffffff"));
+    A830SmmuFaultLine(line,{0x123456000,0x40000402,0x11,0,1,0,0,0,0,0,0});
     CHECK(!std::strcmp(line,"gpu fault cb0 far 0x123456000 fsr 0x40000402 syn 0x11 0x0 sid 0x1"));
 
     /* The VM's transactions clear EPD1: still the same context. */
@@ -195,8 +215,7 @@ static void faultAndReleaseCases()
     ++cases;
 }
 
-/* ARCHITECTURE 4.12.1 storm guard: 64 handlings without progress mask CFIE and the SPI and the bank is polled; restoreIrqs turns
- * them back on. A bank whose interrupt is not wired is polled from the start. */
+/* ARCHITECTURE 4.12.1 storm guard: 64 handlings without progress mask CFIE and the SPI and the bank is polled. A bank whose interrupt is not wired is polled from the start. */
 static void stormAndPollCases()
 {
     Adreno830Status status{};
@@ -211,6 +230,10 @@ static void stormAndPollCases()
     A830SmmuReadback rb;
     CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && !rb.mismatch && rb.sctlr==kSctlrRead && rb.tcr2==0x38071);
     CHECK(smmu.routeStream({0,0,0})==kIOReturnSuccess);
+    model.fault(0,0x2,0x1000,0);
+    CHECK(host.fire(710)==1);
+    std::vector<A830SmmuFault> seen;
+    CHECK(smmu.drainFaults(fault,&seen)==1 && !seen.back().sampled);
     /* A level line nobody clears (the status stays the same fault): 64 times and it is off. */
     CHECK(host.fire(710,63)==63 && !(status.irq_off&A830SmmuIrqOffGpu));
     for(unsigned i=0;i<63;++i)model.fault(0,0x2,0x1000,0);
@@ -223,11 +246,7 @@ static void stormAndPollCases()
     const uint32_t before=status.smmu_faults;
     smmu.poll();
     CHECK(status.smmu_faults==before+1 && !(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE));
-    std::vector<A830SmmuFault> seen;
-    smmu.drainFaults(fault,&seen);
-    CHECK(!seen.empty() && seen.back().polled && seen.back().far==0x2000);
-    CHECK(smmu.restoreIrqs()==1 && host.lines[0].enabled && !(status.irq_off&A830SmmuIrqOffGpu) && host.enables==1);
-    CHECK(model.at(A830SmmuModel::cb(0))&A830_SMMU_SCTLR_CFIE);
+    CHECK(smmu.drainFaults(fault,&seen)==1 && seen.back().polled && seen.back().far==0x2000 && !seen.back().sampled);
     /* No SPI interface: nothing wired, both banks polled. */
     model.boot(42);
     Adreno830Status quiet{};
@@ -298,6 +317,7 @@ static void readbackCases()
     A830SmmuReadback rb;
     CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && rb.actlr==actlr && actlr!=0x303);
     CHECK(smmu.bankState(0)->actlr_read==actlr && smmu.bankState(0)->enabled);
+    CHECK((actlr&0x20) || smmu.discardPage(0,0x9A400000)==kIOReturnUnsupported);
     /* Route before the bank is programmed is refused; the S2CR keeps FAULT. */
     A830Smmu early;
     model.boot(62);
@@ -322,7 +342,7 @@ static void readbackCases()
     ++cases;
 }
 
-/* Slumber with CX collapsed (M13): the SMMU comes back with boot values; routesIntact says so and restore() replays the
+/* Slumber with CX collapsed (M13): the SMMU comes back with boot values and restore() replays the
  * take-over from the recorded images over the unchanged tables. */
 static void restoreCases()
 {
@@ -339,18 +359,21 @@ static void restoreCases()
     CHECK(smmu.routeStream(smmu.gmuStream())==0);
     CHECK(smmu.claimStream(smmu.gpuStream())==0 && smmu.programContext(0,gpuImage,0x303,uint64_t(1)<<48|0x9A300000,&rb)==0);
     CHECK(smmu.routeStream(smmu.gpuStream())==0 && smmu.attachLpac(3,1,0)==0 && smmu.grantAperture(0)==0);
-    CHECK(smmu.routesIntact() && smmu.save()==kIOReturnSuccess);
+    /* The page whose writes are lost: its address, then the bit beside what the bank's ACTLR has. */
+    CHECK(smmu.discardPage(0,0x9A400800)==kIOReturnBadArgument && smmu.discardPage(1,0x9A400000)==kIOReturnBadArgument);
+    CHECK(smmu.discardPage(0,0x89A400000)==kIOReturnSuccess);
+    CHECK(model.at64(0x6008)==0x89A400000 && model.at(A830SmmuModel::cb(0)+4)==0x323 && model.at(A830SmmuModel::cb(2)+4)==0x303);
+    CHECK(smmu.save()==kIOReturnSuccess);
     const uint32_t cb0=A830SmmuModel::cb(0),cb2=A830SmmuModel::cb(2);
     const uint64_t ttbr1=uint64_t(1)<<48|0x9A300000;
     CHECK(model.at(cb0+0x30)==tcrOf(0) && model.at64(cb0+0x28)==ttbr1 && model.at(cb0+0x38)==kMair0);
     model.boot(72);   /* CX collapsed: boot values again */
-    CHECK(!smmu.routesIntact());
     const unsigned apertures=host.apertures;
-    CHECK(smmu.restore()==kIOReturnSuccess && smmu.routesIntact() && host.apertures==apertures+1);
+    CHECK(smmu.restore()==kIOReturnSuccess && host.apertures==apertures+1);
     CHECK(model.at(0xC00)==0x300 && model.at(0xC00+4)==0x302 && model.at(0xC00+12)==0x300 && model.at(0x800+12)==0x80000001);
     CHECK(model.at(cb0+0x30)==tcrOf(0) && model.at64(cb0+0x20)==gpuImage.ttbr0 && model.at(cb0)==kSctlrRead);
     CHECK(model.at64(cb0+0x28)==ttbr1 && model.at(cb2+0x30)==tcrOf(2) && model.at(cb2)==kSctlrRead && model.at(cb2+0x38)==kMair0);
-    CHECK(model.at(cb2+4)==0x303 && model.at(cb0+4)==0x303);
+    CHECK(model.at(cb2+4)==0x303 && model.at(cb0+4)==0x323 && model.at64(0x6008)==0x89A400000);
     CHECK(model.at64(cb2+0x20)==gmuImage.ttbr0 && model.aborts==0 && model.violations==0);
     /* Releasing one stream: FAULT and its bank off, its TLB invalidated. */
     CHECK(smmu.release(smmu.gmuStream())==kIOReturnSuccess && model.at(0xC00+4)==0x20300 && !model.at(cb2));

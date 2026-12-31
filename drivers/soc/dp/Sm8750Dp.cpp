@@ -10,23 +10,29 @@
 #include <Sm8750DpClient.h>
 #include <Sm8750MmVotes.h>
 #include <Sm8750UsbcPort.h>
+#include <kern/thread.h>
+#include <sys/sysctl.h>
+#include "CmdDbCopy.h"
 #include "DpBoard.h"
 #include "DpOutput.h"
 #include "Sm8750RpmhVote.h"
 
+SYSCTL_DECL(_machdep);
+
 extern "C" {   // Sm8750Gpu
 extern volatile uint32_t sm8750_mm_votes_owner;
 extern volatile uint32_t sm8750_mm_votes[32];
+// A level on a rail beside the other votes of DRV-2, 0 to take it back (osfmk/arm64/sm8750_pm.c).
+int sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
 }
 
 namespace {
 
 using namespace sm8750dp;
 
-constexpr uint64_t kCmdDb = 0x81c60000;
-constexpr uint32_t kCmdDbBytes = 0x20000;
 constexpr uint32_t kMmTag = 0x44505458;     // "DPTX"
 constexpr uint32_t kMmcxNeed = 0x140;       // NOM_L1, the display subsystem's own (DpuSlices.cpp kMmcxNeed)
+constexpr uint32_t kMxHbr3 = 0x180;         // TURBO, qcom,pll-supply-entries
 
 struct Window {
     uint64_t base;
@@ -45,9 +51,12 @@ struct DpHost {
     volatile bool soundOn = false;
     void (*withdrawn)(IOService *) = nullptr;
     IOService *owner = nullptr;
+    uint32_t answered = 0;          // under lock: the Selects a pass has ended for, and
+    Sm8750DpuTiming running = {};   // what the client's display runs in since
     // DpBlock's order.
     Window windows[3] = {{0x0af00000, 0x9000}, {0x088e8000, 0x4000}, {0x0af54000, 0x3000}};
-    Sm8750MmArc mmcx = {};
+    Sm8750CmdDbArc mmcx = {}, mx = {};
+    uint32_t mxVote = 0;
     Sm8750MmVotes votes = {};
     bool prepared = false;
 
@@ -65,8 +74,19 @@ struct DpHost {
     void sleepMs(unsigned ms) { IOSleep(ms); }
     bool wanted() { return !sm8750_port_stale(); }
     bool phy(bool on, uint8_t lanes, bool reverse) { return sm8750_port_phy(on, lanes, reverse); }
+    bool pllRail(bool turbo)
+    {
+        uint32_t level = 0;
+        if (turbo && sm8750_cmd_db_level(&mx, kMxHbr3, &level)) return false;
+        if (level != mxVote && sm8750_rpmh_proxy_arc(kMmTag, mx.addr, level)) return false;
+        mxVote = level;
+        return true;
+    }
 
-    bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing) { return request(op, timing) == kIOReturnSuccess; }
+    bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing, const Sm8750DpuDscConfig &dsc = {})
+    {
+        return request(op, timing, dsc) == kIOReturnSuccess;
+    }
     // One wait, of a second at most: the panel may stay dark for long, and the port has a USB session to look after.
     bool hold()
     {
@@ -74,7 +94,7 @@ struct DpHost {
         if (r == kIOReturnNotReady) sm8750_port_kick();
         return r == kIOReturnSuccess;
     }
-    IOReturn request(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing)
+    IOReturn request(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing, const Sm8750DpuDscConfig &dsc = {})
     {
         IOService *service = __atomic_load_n(&dpu, __ATOMIC_ACQUIRE);
         if (!service) return kIOReturnNoDevice;
@@ -83,15 +103,25 @@ struct DpHost {
         r.version = kSm8750DpuOutputVersion;
         r.op = op;
         if (timing) r.timing = *timing;
+        r.dsc = dsc;
         return service->callPlatformFunction(kSm8750DpuOutputFunction, false, &r, nullptr, nullptr, nullptr);
     }
     bool power(bool on);
     bool prepare();
     void plugged(const Sm8750DpDisplay &display) { client.plugged(context, &display); }
+    void scans(bool on) { client.scans(context, on); }
     void unplugged()
     {
         client.unplugged(context);
         withdrawn(owner);
+    }
+    void served(uint32_t asked, const Sm8750DpuTiming &timing)
+    {
+        IOLockLock(lock);
+        answered = asked;
+        running = timing;
+        IOLockWakeup(lock, &answered, false);
+        IOLockUnlock(lock);
     }
     bool soundAsked() { return __atomic_load_n(&soundOn, __ATOMIC_ACQUIRE); }
     void sound(Sm8750DpSound sound, const Sm8750DpDisplay &display)
@@ -107,7 +137,7 @@ const Sm8750MmVotesOps kMmOps = {
     nullptr,
     [](void *context, unsigned r) { return r == SM8750_MM_MMCX ? static_cast<DpHost *>(context)->mmcx.addr : 0; },
     [](void *context, unsigned r, uint32_t vlvl, uint32_t *hlvl) {
-        return r == SM8750_MM_MMCX ? sm8750_mm_arc_level(&static_cast<DpHost *>(context)->mmcx, vlvl, hlvl) : -3;
+        return r == SM8750_MM_MMCX ? sm8750_cmd_db_level(&static_cast<DpHost *>(context)->mmcx, vlvl, hlvl) : -3;
     },
     [](void *, const Sm8750MmCmd *cmds, unsigned count) {
         sm8750_rpmh_cmd c[SM8750_MM_RESOURCES];
@@ -118,7 +148,7 @@ const Sm8750MmVotesOps kMmOps = {
     nullptr,
 };
 
-// Once: the register windows, and MMCX's levels from AOP's command database.
+// Once: the register windows, and the rails' levels from AOP's command database.
 bool DpHost::prepare()
 {
     for (Window &w : windows) {
@@ -128,18 +158,9 @@ bool DpHost::prepare()
         if (!map) return false;
         w.va = uintptr_t(map->getVirtualAddress());
     }
-    IODeviceMemory *memory = IODeviceMemory::withRange(kCmdDb, kCmdDbBytes);
-    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    OSSafeReleaseNULL(memory);
-    uint8_t *db = map ? static_cast<uint8_t *>(IOMallocData(kCmdDbBytes)) : nullptr;
-    bool found = db;
-    if (db) {
-        const auto *words = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
-        for (uint32_t i = 0; i < kCmdDbBytes / 4; ++i) reinterpret_cast<uint32_t *>(db)[i] = words[i];
-        found = sm8750_mm_cmd_db_arc(db, kCmdDbBytes, "mmcx.lvl", &mmcx) == 0;
-        IOFreeData(db, kCmdDbBytes);
-    }
-    OSSafeReleaseNULL(map);
+    uint8_t *db = sm8750CmdDbCopy();
+    const bool found = !sm8750_cmd_db_arc(db, "mmcx.lvl", &mmcx) && !sm8750_cmd_db_arc(db, "mx.lvl", &mx);
+    sm8750CmdDbFree(db);
     votes = {.words = sm8750_mm_votes, .lock = &sm8750_mm_votes_owner, .tag = kMmTag, .client = SM8750_MM_DP};
     votes.floor[SM8750_MM_MMCX] = kMmcxNeed;
     static Sm8750MmVotesOps ops = kMmOps;
@@ -188,12 +209,17 @@ private:
     DpOutput<DpHost> *output;
     // Under host.lock.
     DpDemand demand;
+    thread_t passes;   // the port's, once it ran one
     bool clientFresh, soundClientFresh;
+    Sm8750PortDisplay testPort = {.lanes = 2, .hpd = true};   // the port of the test
 
     static bool dpuPublished(void *self, void *, IOService *dpu, IONotifier *);
     static void withdrawn(IOService *self);
     static void pass(void *self, const Sm8750PortDisplay *port);
     void publish();
+    IOReturn select(const Sm8750DpuTiming &timing);
+    static int testPlug(struct sysctl_oid *oid, void *self, int, struct sysctl_req *req);
+    void registerTestPlug();
 };
 OSDefineMetaClassAndStructors(Sm8750Dp, IOService)
 
@@ -223,7 +249,10 @@ void Sm8750Dp::pass(void *context, const Sm8750PortDisplay *port)
     auto *self = static_cast<Sm8750Dp *>(context);
     IOLockLock(self->host.lock);
     DpDemand demand = self->demand;
-    demand.port = *port;
+    self->demand.mode = {};
+    self->passes = current_thread();
+    demand.port = self->output->test != DpTestDisplay::None ? self->testPort : *port;
+    demand.port.awake = port->awake;
     demand.client = self->host.client.plugged;
     const bool fresh = self->clientFresh, soundFresh = self->soundClientFresh;
     self->clientFresh = self->soundClientFresh = false;
@@ -246,8 +275,8 @@ void Sm8750Dp::publish()
     char text[200];
     if (active) {
         const Sm8750DpuTiming &t = d.modes[d.current].timing;
-        snprintf(text, sizeof text, "%s: %s %ux%u, %u kHz, %u lanes at %u Mbit/s, sink %02x %02x %02x %02x %02x", name(status), d.name,
-                 t.width, t.height, t.pixelKhz, link.lanes, link.rateKhz / 100, s[0], s[1], s[2], s[3], s[4]);
+        snprintf(text, sizeof text, "%s: %s %ux%u, %u kHz%s, %u lanes at %u Mbit/s, sink %02x %02x %02x %02x %02x", name(status), d.name,
+                 t.width, t.height, t.pixelKhz, output->source().dsc().slices ? " compressed" : "", link.lanes, link.rateKhz / 100, s[0], s[1], s[2], s[3], s[4]);
     } else if (status == DpHotplugStatus::Disconnected && !failure && !fault.address) {
         snprintf(text, sizeof text, "%s", name(status));
     } else {
@@ -269,12 +298,30 @@ void Sm8750Dp::publish()
     setProperty("sm8750-dp-aux-errors", output->source().auxErrors, 32);
 }
 
+// Waits for the end of a pass that began after the wish: every pass ends, and tells so in one place (DpOutput::reconcile).
+IOReturn Sm8750Dp::select(const Sm8750DpuTiming &timing)
+{
+    IOLockLock(host.lock);
+    if (!passes || passes == current_thread()) {   // no pass would ever come
+        IOLockUnlock(host.lock);
+        return kIOReturnNotPermitted;
+    }
+    demand.mode = timing;
+    const uint32_t ask = ++demand.asked;
+    sm8750_port_kick();
+    while (int32_t(host.answered - ask) < 0) IOLockSleep(host.lock, &host.answered, THREAD_UNINT);
+    const bool runs = host.running == timing;
+    IOLockUnlock(host.lock);
+    return runs ? kIOReturnSuccess : kIOReturnIOError;
+}
+
 IOReturn Sm8750Dp::callPlatformFunction(const OSSymbol *function, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
     if (!function || !function->isEqualTo(kSm8750DpDisplayFunction)) return IOService::callPlatformFunction(function, wait, p1, p2, p3, p4);
     const auto *r = static_cast<const Sm8750DpDisplayRequest *>(p1);
     if (!r || r->size != sizeof *r || r->version != kSm8750DpDisplayVersion) return kIOReturnBadArgument;
     if (!output) return kIOReturnUnsupported;
+    if (r->op == kSm8750DpSelect) return select(r->timing);
     IOReturn result = kIOReturnSuccess;
     IOLockLock(host.lock);
     switch (r->op) {
@@ -283,7 +330,6 @@ IOReturn Sm8750Dp::callPlatformFunction(const OSSymbol *function, bool wait, voi
             host.context = r->context;
             clientFresh = true;
             break;
-        case kSm8750DpSelect: demand.mode = r->timing; break;
         case kSm8750DpPower: demand.on = r->on; break;
         case kSm8750DpAttachSound:
             host.soundClient = *r->soundClient;
@@ -298,6 +344,38 @@ IOReturn Sm8750Dp::callPlatformFunction(const OSSymbol *function, bool wait, voi
     return result;
 }
 
+int Sm8750Dp::testPlug(struct sysctl_oid *oid, void *context, int, struct sysctl_req *req)
+{
+    auto *self = static_cast<Sm8750Dp *>(context);
+    const auto shown = [self] { return self->testPort.hpd ? int(self->output->test) : 0; };
+    int in = shown();
+    const int error = sysctl_handle_int(oid, &in, 0, req);
+    if (error || !req->newptr) return error;
+    if (in < 0 || in > int(DpTestDisplay::Qhd)) return EINVAL;
+    IOLockLock(self->host.lock);
+    self->testPort.plugs += in && in != shown();
+    self->testPort.hpd = in;
+    if (in) self->output->test = DpTestDisplay(in);
+    IOLockUnlock(self->host.lock);
+    sm8750_port_kick();
+    return 0;
+}
+
+void Sm8750Dp::registerTestPlug()
+{
+    static struct sysctl_oid oid;   // filled in here: its parent and handler are signed pointers
+    oid.oid_parent = &sysctl__machdep_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_arg1 = this;
+    oid.oid_name = "sm8750_dp_test_plug";
+    oid.oid_handler = testPlug;
+    oid.oid_fmt = "I";
+    oid.oid_descr = "Test only (sm8750-dp=2): 0 pulls the made-up display, 1 plugs the one of 3840x2160 in, 2 the one of 2560x1440";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+}
+
 bool Sm8750Dp::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
@@ -310,8 +388,10 @@ bool Sm8750Dp::start(IOService *provider)
         output = IONewZero(DpOutput<DpHost>, 1);
         if (!output) return false;
         new (output) DpOutput<DpHost>(host);
-        if (mode == kSm8750DpTest1440p60) output->test = &kTest1440p60;
-        if (mode == kSm8750DpTest2160p60) output->test = &kTest2160p60;
+        if (mode == kSm8750DpTest) {
+            output->test = DpTestDisplay::Uhd;
+            registerTestPlug();
+        }
         retain();   // the port's passes have no end
         sm8750_port_display(pass, this);
         if (OSDictionary *dpu = serviceMatching("Sm8750Dpu")) {

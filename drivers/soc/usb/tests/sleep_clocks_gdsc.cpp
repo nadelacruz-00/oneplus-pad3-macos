@@ -5,6 +5,7 @@
 //     Linux drivers/usb/dwc3/gadget.c dwc3_gadget_soft_disconnect / dwc3_gadget_run_stop).
 //  2) UsbSleep.h sleepPowerDown() / sleepPowerUp() for the 8 SM8750 USB30/PHY GCC branch clocks,
 //     both PWRSTS_RET_ON GDSCs (0x39004, 0x50018), and TCSR USB2/USB3 clkref gates.
+#include "../Sm8750Dwc3/tests/UsbTestBoard.h"
 #include "Dwc3Gadget.h"
 #include "UsbSleep.h"
 #include "Sm8750UsbHw.h"

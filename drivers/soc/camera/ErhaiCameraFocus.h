@@ -17,7 +17,6 @@
 
 enum { kErhaiFocusOff, kErhaiFocusWait, kErhaiFocusCoarse, kErhaiFocusCheck, kErhaiFocusFine, kErhaiFocusHeld };
 enum { kErhaiFocusCoarseSteps = 9 };
-#define ERHAI_FOCUS_LINE_NS 10417.0    // SmartSens.h mode(): 3200 lines in 1/30 s
 #define ERHAI_FOCUS_SETTLE_NS 14.3e6   // one lens period (LensMotor.h); the move itself takes three quarters of it
 #define ERHAI_FOCUS_PEAK 1.15f         // a peak stands this far above its foot
 #define ERHAI_FOCUS_ENOUGH .95f        // of the best sharpness seen: not worth another move
@@ -201,7 +200,7 @@ static inline int erhaiFocusDue(ErhaiFocus *f, const Sm8750CameraLiveFrame *fram
     f->coarse = coarse;
     erhaiFocusRestart(f);
   }
-  const double open = (double)frame->sofTicks * nsPerTick + ((double)(frame->height / 4u) - frame->exposure) * ERHAI_FOCUS_LINE_NS;
+  const double open = (double)frame->sofTicks * nsPerTick + ((double)(frame->height / 4u) - frame->exposure) * frame->lineNs;
   return lens->position == f->want && open >= (double)lens->movedTicks * nsPerTick + ERHAI_FOCUS_SETTLE_NS;
 }
 

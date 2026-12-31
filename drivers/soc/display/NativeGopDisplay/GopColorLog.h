@@ -68,44 +68,15 @@ inline const char *shapeName(Shape s)
 // Whether a call is logged: the first 16 changes, then every 100th (the console stays readable on a Night Shift ramp).
 inline bool logged(uint32_t changes) { return changes <= 16 || changes % 100 == 0; }
 
-// Decision for NativeGopDisplay::swap_set_color_matrix before DPU PCC dispatch.
-enum class SwapColorMatrixAction : uint8_t { unsupported, noopIdentity, forwardToPcc };
-constexpr uint32_t kSwapColorFunctions = 16;   // matches sm8750dpu::pcc::State::kFunctions (DpuSlices.cpp)
-
-// Unpacks an IOMFBColorFixedMatrix into 9 row-major S31.32 words (null defaults to identity) and decides whether to
-// reject it, accept it as a hardware no-op, or forward it to Sm8750Dpu's PCC.
-// When hasOffsets is true (NATIVE_GOP_IOMFB_ABI == 2: 120-byte struct with pre_offset[3] at +0, 3x3 S31.32 at +24,
-// post_offset[3] at +96), any non-zero offset is rejected because Sm8750Dpu's 3x3 PCC interface does not program
-// constant offsets.
-inline SwapColorMatrixAction planSwapColorMatrix(const void *matrix, bool hasOffsets, bool hasPcc,
-                                                 uint32_t function, unsigned int arg, uint64_t raw[9])
+// Whether swap_set_color_matrix's 120 bytes (none counts as the identity) change nothing: no offsets and the identity 3x3.
+constexpr uint32_t kSwapColorFunctions = 16;
+inline bool isIdentitySwapMatrix(const void *matrix, uint32_t function, unsigned int arg)
 {
-  const uint64_t identity[9] = {
-    1ull << 32, 0, 0,
-    0, 1ull << 32, 0,
-    0, 0, 1ull << 32,
-  };
-  if (!matrix) {
-    memcpy(raw, identity, sizeof(identity));
-  } else {
-    const uint8_t *bytes = static_cast<const uint8_t *>(matrix);
-    if (hasOffsets) {
-      uint64_t offsets[6];
-      memcpy(offsets, bytes, 24);
-      memcpy(offsets + 3, bytes + 96, 24);
-      for (uint64_t o : offsets)
-        if (o)
-          return SwapColorMatrixAction::unsupported;
-      memcpy(raw, bytes + 24, sizeof(identity));
-    } else {
-      memcpy(raw, bytes, sizeof(identity));
-    }
-  }
-  if (!hasPcc)
-    return (function < kSwapColorFunctions && arg == 0 && shape(raw) == Shape::identity)
-               ? SwapColorMatrixAction::noopIdentity
-               : SwapColorMatrixAction::unsupported;
-  return SwapColorMatrixAction::forwardToPcc;
+  if (function >= kSwapColorFunctions || arg) return false;
+  if (!matrix) return true;
+  uint64_t w[15];
+  memcpy(w, matrix, sizeof w);
+  return !(w[0] | w[1] | w[2] | w[12] | w[13] | w[14]) && shape(w + 3) == Shape::identity;
 }
 
 }  // namespace gopcolor

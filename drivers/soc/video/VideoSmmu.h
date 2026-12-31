@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Sm8750Video V3 (sm8750-video=4), the memory part: the video streams 0x1940 and 0x1947 through a stage-1 context bank of their own
+// The memory of the video core: the streams 0x1940 and 0x1947 through a stage-1 context bank of their own
 // on the apps SMMU, with our table mapping the UC region (queue table, three queues, SFR) at IOVA 0x80000000. Portable (host tests
 // in tests/bringup_host.cpp: the plan against SMMU models, the table walked as the SMMU would, the routes, the teardown, and a
 // firmware model that reaches the queues only through this table).
@@ -14,7 +14,7 @@
 // family, non-cacheable walks over tables cleaned to the PoC, the fault registers). Re-expressed for this case:
 //   - two streams, each an exact stream-match group (mask 0, as the DT gives them), both translating through one fresh bank; the
 //     groups are taken from the highest free ones down (the other kexts take the lowest), and a video stream that already has an
-//     entry (level 1 lists it) is refused, never replaced;
+//     entry is refused, never replaced;
 //   - the table maps the UC region and session arena's 4 KiB pages (any physical pages of XNU's RAM) read-write, Normal
 //     inner/outer write-back read/write-allocate (MAIR0 attribute 1 = 0xff), inner shareable, AF set, executable (matching
 //     Linux arm-smmu + io-pgtable-arm for dma-coherent SM8750 Iris, with coherent inner-shareable WBWA table walks); the rest
@@ -115,7 +115,7 @@ Plan plan(Read rd)
       continue;
     }
     if (covers(smr, kStreamFirst) || covers(smr, kStreamSecond)) {
-      p.error = "a video stream already has a stream-match entry (sm8750-video=1 lists it): not replaced";
+      p.error = "a video stream already has a stream-match entry: not replaced";
       return p;
     }
     const uint32_t s2cr = rd(s2crOffset(i));
@@ -303,12 +303,12 @@ inline uint64_t walk(const Tables &t, uint32_t iova)
 
 // ------------------------------------------------------------------------------------------------------- the bank and routes
 // The bank programmed completely, translation on, then each stream's S2CR and SMR; TLBs maintained. nullptr on success, else what
-// failed (the caller then tears down what was written). The Ops write offsets from kSmmu (logged once each).
+// failed (the caller then tears down what was written). The Ops write offsets from kSmmu.
 template <class O>
 bool tlbSync(O &ops, uint32_t cb)
 {
-  ops.wr(kSmmu + cb + kTlbiAll, 0xffffffffu, "smmu bank TLBIALL");
-  ops.wr(kSmmu + cb + kTlbSync, 0xffffffffu, "smmu bank TLBSYNC");
+  ops.wr(kSmmu + cb + kTlbiAll, 0xffffffffu);
+  ops.wr(kSmmu + cb + kTlbSync, 0xffffffffu);
   uint32_t last = 0;
   const bool ok = ops.poll(kSmmu + cb + kTlbStatus, 1, 0, kSyncPolls, 1, &last);
   if (!ok) ops.hw.note("smmu: bank sync cb %#x timed out, status %08x", cb, last);
@@ -317,11 +317,11 @@ bool tlbSync(O &ops, uint32_t cb)
 template <class O>
 bool globalSync(O &ops)
 {
-  ops.wr(kSmmu + kTlbiAllNsnh, 0xffffffffu, "smmu TLBIALLNSNH");
-  ops.wr(kSmmu + kTlbGsync, 0xffffffffu, "smmu sTLBGSYNC");
+  ops.wr(kSmmu + kTlbiAllNsnh, 0xffffffffu);
+  ops.wr(kSmmu + kTlbGsync, 0xffffffffu);
   uint32_t last = 0;
   const bool ok = ops.poll(kSmmu + kTlbGstatus, 1, 0, kSyncPolls, 1, &last);
-  if (!ok || ops.hw.ladder()) ops.hw.note("smmu: global sync result %u status %08x", unsigned(ok), last);
+  if (!ok) ops.hw.note("smmu: global sync timed out, status %08x", last);
   return ok;
 }
 
@@ -389,8 +389,7 @@ template <class O>
 bool verify(O &ops, const char *word, uint64_t pa, uint32_t want, uint32_t mask)
 {
   const uint32_t got = ops.rd(pa), mismatch = (want ^ got) & mask;
-  if (mismatch || ops.hw.ladder()) ops.hw.note("smmu: verify %s want %08x got %08x mask %08x mismatch %08x %s", word, want, got, mask, mismatch,
-              mismatch ? "FAIL" : "PASS");
+  if (mismatch) ops.hw.note("smmu: verify %s want %08x got %08x mask %08x mismatch %08x FAIL", word, want, got, mask, mismatch);
   return !mismatch;
 }
 
@@ -403,31 +402,31 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   const char *conflict = available(p, ops);
   uint64_t before = 0, after = 0;
   if (!conflict) conflict = owners(p, ops, before);
-  if (conflict || ops.hw.ladder()) ops.hw.note("smmu: V3 recheck %s bank %u ASID %u owners %016llx", conflict ? conflict : "clear", p.bank,
-              p.asid, (unsigned long long)before);
-  if (conflict) return conflict;
+  if (conflict) {
+    ops.hw.note("smmu: recheck: %s: bank %u ASID %u owners %016llx", conflict, p.bank, p.asid, (unsigned long long)before);
+    return conflict;
+  }
   const uint32_t cb = p.cb();
   done.bank = true;
-  ops.wr(kSmmu + cb + kSctlr, 0, "smmu bank SCTLR: translation off while programmed");
+  ops.wr(kSmmu + cb + kSctlr, 0);   // SCTLR: translation off while programmed
   if (!verify(ops, "SCTLR-off", kSmmu + cb + kSctlr, 0, kSctlrM)) return "bank translation did not stop";
-  ops.wr(kSmmu + cba2rOffset(p.bank), kCba2rVa64, "smmu CBA2R: VA64");
-  ops.wr(kSmmu + cbarOffset(p.bank), kCbarStage1, "smmu CBAR: stage 1, stage 2 bypass");
-  ops.wr(kSmmu + cb + kTcr2, tcr2For(p.pasize), "smmu bank TCR2: PASize, SEP upstream");
-  ops.wr(kSmmu + cb + kTcr, kTcrVideo, "smmu bank TCR: T0SZ 32, 4 KiB, coherent WBWA ISH walks");
-  ops.wr(kSmmu + cb + kTtbr0Lo, uint32_t(tablePa), "smmu bank TTBR0 low: our table");
-  ops.wr(kSmmu + cb + kTtbr0Hi, ttbrHi(tablePa, p.asid), "smmu bank TTBR0 high: PA and own ASID");
-  ops.wr(kSmmu + cb + kTtbr1Lo, 0, "smmu bank TTBR1 low: none");
-  ops.wr(kSmmu + cb + kTtbr1Hi, ttbrHi(0, p.asid), "smmu bank TTBR1 high: own ASID, EPD1");
-  ops.wr(kSmmu + cb + kContextIdr, 0, "smmu bank CONTEXTIDR");
-  ops.wr(kSmmu + cb + kMair0, kMair0Video, "smmu bank MAIR0: Linux LPAE attrs (idx1 WB-RWA)");
-  ops.wr(kSmmu + cb + kMair1, 0, "smmu bank MAIR1");
+  ops.wr(kSmmu + cba2rOffset(p.bank), kCba2rVa64);
+  ops.wr(kSmmu + cbarOffset(p.bank), kCbarStage1);
+  ops.wr(kSmmu + cb + kTcr2, tcr2For(p.pasize));   // TCR2: PASize, SEP upstream
+  ops.wr(kSmmu + cb + kTcr, kTcrVideo);   // TCR: T0SZ 32, 4 KiB, coherent WBWA ISH walks
+  ops.wr(kSmmu + cb + kTtbr0Lo, uint32_t(tablePa));
+  ops.wr(kSmmu + cb + kTtbr0Hi, ttbrHi(tablePa, p.asid));   // TTBR0 high: PA and own ASID
+  ops.wr(kSmmu + cb + kTtbr1Lo, 0);
+  ops.wr(kSmmu + cb + kTtbr1Hi, ttbrHi(0, p.asid));   // TTBR1 high: own ASID, EPD1
+  ops.wr(kSmmu + cb + kContextIdr, 0);
+  ops.wr(kSmmu + cb + kMair0, kMair0Video);   // MAIR0: Linux LPAE attrs (idx1 WB-RWA)
+  ops.wr(kSmmu + cb + kMair1, 0);
   const uint32_t fsr = ops.rd(kSmmu + cb + kFsr);
-  if ((fsr & kFsrFaults) || ops.hw.ladder()) ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
-              unsigned((fsr & kFsrFaults) != 0));
-  if (fsr & kFsrSs) ops.wr(kSmmu + cb + kResume, 1, "smmu bank RESUME: terminate a stalled transaction");
-  if (fsr & kFsrFaults) ops.wr(kSmmu + cb + kFsr, fsr & kFsrFaults, "smmu bank FSR: stale faults cleared");
+  if (fsr & kFsrFaults) ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3);
+  if (fsr & kFsrSs) ops.wr(kSmmu + cb + kResume, 1);   // RESUME: terminate a stalled transaction
+  if (fsr & kFsrFaults) ops.wr(kSmmu + cb + kFsr, fsr & kFsrFaults);
   if (!tlbSync(ops, cb)) return "the bank's TLB sync did not finish";
-  ops.wr(kSmmu + cb + kSctlr, kSctlrVideo, "smmu bank SCTLR: M TRE AFE CFRE, optional ASIDPNE");
+  ops.wr(kSmmu + cb + kSctlr, kSctlrVideo);
   bool ok = true;
   auto check = [&](const char *word, uint32_t off, uint32_t want, uint32_t mask = 0xffffffffu) {
     ok = verify(ops, word, kSmmu + off, want, mask) && ok;   // Do not short-circuit the evidence.
@@ -437,9 +436,6 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   check("CBAR", cbarOffset(p.bank), kCbarStage1);
   check("TCR", cb + kTcr, kTcrVideo);
   check("TCR2", cb + kTcr2, tcr2For(p.pasize), kTcr2Fields);
-  const uint32_t tcr2 = ops.rd(kSmmu + cb + kTcr2);
-  if (ops.hw.ladder()) ops.hw.note("smmu: TCR2 fields PASize %u SEP %u AS %u TBI %02x tolerated %02x", tcr2 & 7, (tcr2 >> 15) & 7,
-              (tcr2 >> 4) & 1, tcr2 & kTcr2Tbi, kTcr2Tbi);
   check("TTBR0-lo", cb + kTtbr0Lo, uint32_t(tablePa));
   check("TTBR0-hi", cb + kTtbr0Hi, ttbrHi(tablePa, p.asid));
   check("TTBR1-lo", cb + kTtbr1Lo, 0);
@@ -448,8 +444,6 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   check("MAIR1", cb + kMair1, 0);
   if (!ok) return "the S1 bank fields do not read back (see verify FAIL)";
   conflict = owners(p, ops, after);
-  if (ops.hw.ladder()) ops.hw.note("smmu: owners before-routes %016llx->%016llx ASID %u result %u", (unsigned long long)before,
-              (unsigned long long)after, p.asid, unsigned(!conflict && before == after));
   if (conflict || before != after) return conflict ? conflict : "other SMMU owners changed during bank apply";
   // Recheck the selected groups immediately before publishing. Program and verify BOTH S2CRs before either SMR.
   for (unsigned k = 0; k < 2; ++k) {
@@ -460,15 +454,13 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   for (unsigned k = 0; k < 2; ++k) {
     const unsigned g = p.group[k];
     done.group[k] = true;
-    ops.wr(kSmmu + s2crOffset(g), p.bank, "smmu S2CR: translate through our bank");
+    ops.wr(kSmmu + s2crOffset(g), p.bank);
     if (!verify(ops, "S2CR", kSmmu + s2crOffset(g), p.bank, kS2crFields))
       return "a stream's S2CR type/bank do not read back";
   }
   for (unsigned k = 0; k < 2; ++k) {
     const unsigned g = p.group[k];
-    if (ops.hw.ladder()) ops.hw.note("smmu: S2CR group %u TYPE/bank verified attributes want 00000000 got %08x", g,
-                ops.rd(kSmmu + s2crOffset(g)) & kS2crAttrs);
-    ops.wr(kSmmu + smrOffset(g), 0x80000000u | kStreams[k], "smmu SMR: valid, the video stream, mask 0");
+    ops.wr(kSmmu + smrOffset(g), 0x80000000u | kStreams[k]);
     if (!verify(ops, "SMR", kSmmu + smrOffset(g), 0x80000000u | kStreams[k], 0xffffffffu))
       return "a stream's SMR does not read back";
   }
@@ -498,7 +490,7 @@ bool teardown(const Plan &p, O &ops, Routed &done)
   if (!done.bank && !done.group[0] && !done.group[1]) return true;
   for (unsigned k = 0; k < 2; ++k) {
     if (!done.group[k]) continue;
-    ops.wr(kSmmu + smrOffset(p.group[k]), p.smrFound[k] & ~0x80000000u, "smmu release SMR: invalid");
+    ops.wr(kSmmu + smrOffset(p.group[k]), p.smrFound[k] & ~0x80000000u);
     if (!verify(ops, "release-SMR", kSmmu + smrOffset(p.group[k]), p.smrFound[k] & ~0x80000000u, 0xffffffffu)) return false;
   }
   // Do not bypass/fault-probe a live route. Only after BOTH matches are confirmed invalid may the S2CR change.
@@ -507,7 +499,7 @@ bool teardown(const Plan &p, O &ops, Routed &done)
     const unsigned g = p.group[k];
     const bool restore = s2crRestorable(p.s2crFound[k], p.banks);
     const uint32_t want = restore ? p.s2crFound[k] : kS2crFault;
-    ops.wr(kSmmu + s2crOffset(g), want, restore ? "smmu release S2CR: legal as found" : "smmu release S2CR: fault, illegal baseline discarded");
+    ops.wr(kSmmu + s2crOffset(g), want);
     const uint32_t got = ops.rd(kSmmu + s2crOffset(g));
     // Known Qualcomm FAULT emulation may leave the already accepted translation. Never accept an arbitrary/illegal value.
     const bool fallback = !restore && (got & (kS2crFields)) == p.bank;
@@ -525,13 +517,13 @@ bool teardown(const Plan &p, O &ops, Routed &done)
   }
   if (done.bank) {
     const uint32_t cb = p.cb();
-    ops.wr(kSmmu + cb + kSctlr, 0, "smmu release SCTLR: translation off");
+    ops.wr(kSmmu + cb + kSctlr, 0);
     if (!verify(ops, "release-SCTLR", kSmmu + cb + kSctlr, 0, kSctlrM)) return false;
     if (!tlbSync(ops, cb)) return false;
     const bool restore = cbarRestorable(p.cbarFound, p.idr0) && p.cba2rFound == kCba2rVa64;
     if (restore) {
-      ops.wr(kSmmu + cbarOffset(p.bank), p.cbarFound, "smmu release CBAR: supported as found");
-      ops.wr(kSmmu + cba2rOffset(p.bank), p.cba2rFound, "smmu release CBA2R: legal VA64 as found");
+      ops.wr(kSmmu + cbarOffset(p.bank), p.cbarFound);
+      ops.wr(kSmmu + cba2rOffset(p.bank), p.cba2rFound);
     }
     // A partial apply must also have left a legal S1 pair before being called clean.
     const uint32_t cbar = ops.rd(kSmmu + cbarOffset(p.bank)), cba2r = ops.rd(kSmmu + cba2rOffset(p.bank));

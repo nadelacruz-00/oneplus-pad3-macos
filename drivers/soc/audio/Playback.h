@@ -10,6 +10,8 @@
 //   steps(cleanup, count), plan(plan)
 //   closed(seq, uncertain), cleaned(), lost()   what is left of the graph
 //   fill(dst, sink, hostTime)     a period out of the device, returns its frames
+//   ask(out, capacity, token)     a question to the DSP twice a second while periods run, 0 for none
+//   answered(bytes, size)         its answer, empty if none came; false: this graph is not to go on
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -26,9 +28,9 @@
 namespace erhai {
 // Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).
 // A frame is 8 bytes to the DSP either way: four 16-bit channels, or two of 24 bits in 32.
-constexpr unsigned periodFrames=480, frameBytes=8, periodBytes=periodFrames*frameBytes, depth=4, slots=16;
+constexpr unsigned periodFrames=480, frameBytes=8, periodBytes=periodFrames*frameBytes, depth=4, slots=8;
 // Linux audioreach_send_cmd_sync and q6apm_send_cmd_sync wait 5 s for an answer.
-constexpr unsigned answerMs=5000;
+constexpr unsigned answerMs=5000, askMs=500;
 
 template<class Env, class Route> class Playback {
 public:
@@ -52,7 +54,7 @@ public:
 
     // The rest is the worker's.
     bool active() const { return started; }
-    bool commandPending() const { return started && seq.state==ArSeqWaiting; }
+    bool commandPending() const { return started && (seq.state==ArSeqWaiting || asked); }
     void lost() {
         route.lost();
         if(started) abort(ArSeqErrDspDown,true);
@@ -60,6 +62,7 @@ public:
     void back() { leftovers.reset(); }
     void slept(uint64_t ms) {
         if(deadline) deadline+=ms;
+        askAt+=ms;
         for(unsigned s=0;s<AR_PUMP_MAX_SLOTS;++s)
             if(pump.busy[s]) pump.sent_ms[s]+=uint32_t(ms);
     }
@@ -90,6 +93,11 @@ public:
     void packet(const uint8_t *bytes,unsigned size,uint64_t rxTime,const ArAnswer &answer,int kind) {
         if(started && seq.state==ArSeqWaiting && answer.token==seq.pending_token &&
            answer.dst_port==seq.pending_port) ar_seq_receive(&seq,bytes,size);
+        if(asked && answer.token==asked && answer.dst_port==AR_PORT_APM) {
+            askAt-=answerMs-askMs;
+            answered(bytes,size,ArSeqErrStatus);
+            return;
+        }
         if(!streaming || answer.opcode!=AR_OP_WRITE_DONE || answer.dst_port!=Route::kPort ||
            answer.token<pump.token_base || answer.token-pump.token_base>=slots) return;
         if(kind!=ArWriteDone || ar_pump_done(&pump,&answer)<0) { abort(ArSeqErrAnswer,false); return; }
@@ -125,6 +133,8 @@ private:
     bool priming=false, haveBase=false, readyNotified=false;
     uint32_t epoch=0, opened=0, attempted=~0u, failed=0;
     unsigned generation=0, starts=0, stops=0;
+    uint32_t asked=0, questions=0;   // the token of the question the DSP has
+    uint64_t askAt=0;                // when the next one goes out, or when that one is given up
     uint64_t deadline=0, primeBase=0, lastDone=0, periodTicks=0, irqStart[3]={};
     struct Stats {
         uint64_t periods, zeroPadPeriods, missingFrames, droppedFrames, maxReturnUs, lastReturnUs;
@@ -156,6 +166,11 @@ private:
     void abort(int error,bool disconnected) {
         ar_seq_abort(&seq,error,disconnected);
         setStreaming(false);
+    }
+    // It says nothing any more about a graph already on its way down.
+    void answered(const uint8_t *bytes,unsigned size,int error) {
+        asked=0;
+        if(seq.state==ArSeqUp && !route.answered(bytes,size)) abort(error,false);
     }
     void fill(unsigned slot,bool pullNow) {
         auto *dst=static_cast<uint8_t *>(Env::at(Route::kOffset+slot*periodBytes));
@@ -196,6 +211,7 @@ private:
         } else ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,tokens,&plan);
         Env::irqs(irqStart);
         priming=haveBase=readyNotified=cut=false;
+        asked=0;
         started=true;
         setStreaming(false);
         return true;
@@ -254,11 +270,13 @@ private:
     void advance(uint64_t now,bool output,bool allowCommand,uint32_t current) {
         uint8_t message[GPR_MAX_PACKET];
         if(seq.state==ArSeqWaiting && now>=deadline) ar_seq_timeout(&seq);
+        if(asked && now>=askAt) answered(nullptr,0,ArSeqErrTimeout);
+        allowCommand=allowCommand && !asked;
         if(!cleaning && seq.state==ArSeqUp && !output && (!streaming||!pump.in_flight)) {
             ar_seq_stop(&seq);
             setStreaming(false);
         }
-        uint32_t n=allowCommand?ar_seq_next(&seq,message,sizeof message):0;
+        uint32_t n=ar_seq_next(&seq,allowCommand?message:nullptr,sizeof message);
         if(n) {
             if(Env::send(message,n)) ar_seq_timeout(&seq);
             deadline=now+answerMs;
@@ -272,6 +290,7 @@ private:
             pump.token_base=Route::kTokens+0x4000u+((generation-1)&0xffu)*slots;
             priming=true; haveBase=readyNotified=false;
             setStreaming(true);
+            askAt=now+askMs;
             property("GraphStarts",++starts);
             Env::log("%s graph running, handle %#x, period %u frames, starts %u",Route::kName,seq.handle,periodFrames,starts);
         }
@@ -284,6 +303,12 @@ private:
                 if(!n || Env::send(message,n)) { abort(ArSeqErrAnswer,false); return; }
             }
             if(ar_pump_check(&pump,uint32_t(now))) { abort(ArSeqErrTimeout,false); return; }
+            if(output && allowCommand && now>=askAt) {
+                const uint32_t token=Route::kTokens+0x30000+(questions++&0xfff);
+                askAt=now+askMs;
+                n=route.ask(message,sizeof message,token);
+                if(n && !Env::send(message,n)) { asked=token; askAt=now+answerMs; }
+            }
         }
         if(seq.state==ArSeqDown || seq.state==ArSeqFailed) close(current);
     }

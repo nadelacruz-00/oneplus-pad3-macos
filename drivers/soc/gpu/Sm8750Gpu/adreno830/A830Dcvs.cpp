@@ -2,7 +2,7 @@
 #include "A830Dcvs.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
 #include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 #endif
@@ -31,7 +31,7 @@ void threadBody(void *argument) {static_cast<A830Dcvs *>(argument)->run();}
 IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,const A830PowerIo &io,const A830PowerEnv &env,
                         const A830DcvsOps &ops,A830PowerState *power,A830Recovery *recovery,const Sm8750TsensIo *tsens)
 {
-    if(!power || !io.read32 || !env.nowNs || !env.wake || !env.lock || !env.unlock || !ops.perfVote)return kIOReturnBadArgument;
+    if(!power || !io.read32 || !env.nowNs || !env.lock || !env.unlock || !ops.perfVote)return kIOReturnBadArgument;
     if(!table.levels || !table.count || table.count>Adreno830LevelMax || !table.ddrKbps || !table.ddrLevels)
         return kIOReturnBadArgument;
     for(unsigned i=0;i<table.count;++i) {
@@ -50,12 +50,10 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     level_=config.initialLevel;bus_=config.initialBus;
     floor_=levelAtLeast(config.minMhz*1000u);
     setAcd(config.acd);
-    __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     governor_=A830Governor{};
     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
     submits_=seenSubmits_=inputEvents_=inputSeen_=0;
     lastSubmitNs_=touchUntil_=0;
-    boostKhz_=boostCapKhz_=0;boostUntilNs_=boostCapUntilNs_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
@@ -110,7 +108,7 @@ void A830Dcvs::run()
 {
     for(;;) {
         const uint64_t now=env_.nowNs(env_.context);
-        env_.wait(env_.context,serviceTick(now));
+        power_->waitService(serviceTick(now));
     }
 }
 
@@ -141,7 +139,6 @@ uint8_t A830Dcvs::ceiling() const
 {
     uint8_t ceiling=knobCeiling_;
     if(externalCeiling_)ceiling=min8(ceiling,externalCeiling_);
-    if(const uint32_t cap=boostCap(env_.nowNs(env_.context)))ceiling=min8(ceiling,levelAtMost(cap));
     return ceiling?ceiling:1;
 }
 
@@ -184,63 +181,38 @@ void A830Dcvs::noteSubmit()
     const bool burst=now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
     else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
-    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
+    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))power_->wakeService();
 }
 
 void A830Dcvs::noteInput()
 {
     __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
-    env_.wake(env_.context);
+    power_->wakeService();
 }
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
 {
+    governor_.shown(done);
+    if(!due)return;
     /* The frame before this one was the GPU's work until then. */
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
-    if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;   /* worked on at two clocks */
-    const uint32_t ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
+    const bool two=since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE);
+    const uint32_t ran=two?0:khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
     governor_.frame(ran,khz(ceiling()),since,done,due,period);
-#if !defined(ADRENO830_HOST_TEST)
-    if(done>since && due>since)
+#if !defined(GPU_HOST_TEST)
+    if(ran && done>since && due>since)
         erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFrame,ran/1000,uint32_t((done-since)/1000),uint32_t((due-since)/1000));
 #endif
 }
 
-uint32_t A830Dcvs::boostCap(uint64_t now) const
-{
-    const uint32_t cap=__atomic_load_n(&boostCapKhz_,__ATOMIC_ACQUIRE);
-    return cap && now<__atomic_load_n(&boostCapUntilNs_,__ATOMIC_ACQUIRE)?cap:0;
-}
-
-void A830Dcvs::requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz)
-{
-    if(!khz)khz=config_.touchBoostKhz;
-    if(!holdMs)holdMs=config_.touchHoldMs;
-    if(holdMs>5000)holdMs=5000;
-    const uint64_t now=env_.nowNs(env_.context),until=now+ms(holdMs);
-    if(capKhz) {
-        /* the lowest cap of the caps in force, until the latest of their ends */
-        const uint32_t held=boostCap(now);
-        __atomic_store_n(&boostCapKhz_,held && held<capKhz?held:capKhz,__ATOMIC_RELEASE);
-        if(until>__atomic_load_n(&boostCapUntilNs_,__ATOMIC_ACQUIRE))__atomic_store_n(&boostCapUntilNs_,until,__ATOMIC_RELEASE);
-    }
-    /* Racing callers are benign: at worst a request's floor is the other's for its hold. */
-    const uint64_t end=__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
-    const uint32_t floor=__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE);
-    __atomic_store_n(&boostKhz_,now>=end?khz:(khz>floor?khz:floor),__ATOMIC_RELEASE);
-    if(until>end)__atomic_store_n(&boostUntilNs_,until,__ATOMIC_RELEASE);
-    __atomic_fetch_add(&stats_.boostRequests,1u,__ATOMIC_RELAXED);
-    env_.wake(env_.context);
-}
-
 void A830Dcvs::park()
 {
-    if(!__atomic_exchange_n(&parked_,1u,__ATOMIC_ACQ_REL))env_.wake(env_.context);
+    if(!__atomic_exchange_n(&parked_,1u,__ATOMIC_ACQ_REL))power_->wakeService();
 }
 
 void A830Dcvs::noteCeiling() {
-    env_.wake(env_.context);
+    power_->wakeService();
 }
 
 /* ---- service thread ------------------------------------------------------------------------------------------------ */
@@ -248,14 +220,15 @@ void A830Dcvs::noteCeiling() {
 uint64_t A830Dcvs::serviceTick(uint64_t now)
 {
     if(!initialized_)return now+ms(1000);
+    account(now);
     /* 1. A pending recovery first: nothing else may touch the GPU meanwhile. */
     if(recovery_ && recovery_->pending()) {
         recovery_->runPending();
         haveSample_=false;   /* the GMU busy counter restarted with the GMU */
         now=env_.nowNs(env_.context);
+        account(now);
     }
     if(recovery_ && recovery_->lost()) {
-        publishThermal(false);
         if(now>=nextStatus_)nextStatus_=now+ms(config_.statusMs);
         return nextStatus_;
     }
@@ -284,7 +257,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     if(active) {
         /* After a wake or a recovery the GMU runs what it was started with. */
         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
-            account(now);
             bus_=power_->votedBus();
             __atomic_store_n(&level_,power_->votedLevel(),__ATOMIC_RELEASE);
             __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
@@ -303,15 +275,12 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
         lookAt(lastSample_+period());
         lookAt(touchUntil_);
-        lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
         /* A submission that still saw the GPU busy woke nobody. */
         if(idle_ && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
     } else {
         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
         haveSample_=false;
-        account(now);
-        publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
         governor_.pause();
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
@@ -352,14 +321,19 @@ uint64_t A830Dcvs::readBusy()
 
 void A830Dcvs::account(uint64_t now)
 {
-    if(now>lastAccount_) {
-        const uint64_t ns=now-lastAccount_;
-        const uint8_t at=power_->phase()==A830PowerActive && level_<=Adreno830LevelMax?level_:0;
+    const auto charge=[&](uint8_t at,uint64_t until) {
+        if(until<=lastAccount_)return;
+        const uint64_t ns=until-lastAccount_;
         residencyNs_[at]+=ns;
         stats_.levelNs[at]+=ns;
         khzNs_+=khz(level_)*ns;
-    }
-    lastAccount_=now;
+        lastAccount_=until;
+    };
+    const bool active=power_->phase()==A830PowerActive;
+    /* A submission wakes the GPU between two ticks: it was down until then. */
+    const uint64_t up=power_->upSince();
+    if(active)charge(0,up<now?up:now);
+    charge(active && level_<=Adreno830LevelMax?level_:0,now);
 }
 
 bool A830Dcvs::measure(uint64_t now,uint32_t *clock)
@@ -407,7 +381,6 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
     if(!config_.governor)return fixedLevel();
     uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
-    if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
     return min8(level,ceiling());
 }
 
@@ -425,7 +398,7 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         bw=abQuantize(uint32_t(uint64_t(ddr)*A830_DDR_CHANNELS*busyPermille/1000),table_.ddrKbps[table_.ddrLevels-1])|bus;
     }
     power_->lock();
-    IOReturn result=A830ReturnNotResponding;
+    IOReturn result=kIOReturnNotResponding;
     /* Under the mutex no power transition runs; only an Active GMU takes a vote (asleep: target recorded above). */
     const bool active=power_->phase()==A830PowerActive;
     if(active)result=ops_.perfVote(ops_.context,level,bw);
@@ -436,9 +409,9 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         ++stats_.voteFailures;
         adreno830_status_add32(&adreno830_status.vote_failures,1);
         /* The GPU stays at the level the GMU acknowledged last (Linux a6xx_gmu_set_freq: dev_err, gmu->freq unchanged). No answer
-         * at all (no ACK, a GMU fault: A830ReturnNotResponding from the perfVote op) is a GMU failure: the recovery's. An error
+         * at all (no ACK, a GMU fault: kIOReturnNotResponding from the perfVote op) is a GMU failure: the recovery's. An error
          * answer is logged by the op; the next window's decision votes again. */
-        if(result==A830ReturnNotResponding && recovery_) {
+        if(result==kIOReturnNotResponding && recovery_) {
             ++stats_.voteTimeouts;
             recovery_->report(A830FaultHfi,uint32_t(result));
             return;
@@ -451,7 +424,7 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     bus_=bus;
     __atomic_store_n(&level_,level,__ATOMIC_RELEASE);
     __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
     erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
 #endif
     ++stats_.votes;
@@ -466,26 +439,6 @@ void A830Dcvs::sampleThermal()
     if(thermal_.ever_valid)stats_.tempDeci=thermal_.last_deci;
     stats_.zone=uint8_t(thermal_.zone);
     stats_.limiting=externalCeiling_ && externalCeiling_<knobCeiling_;
-    publishThermal(true);
-}
-
-void A830Dcvs::publishThermal(bool active)
-{
-    uint32_t flags=0;
-    if(active && thermal_.zone!=Sm8750ThermalUnknown) {
-        flags|=A830ThermalValid;
-        if(stats_.limiting)flags|=A830ThermalLimiting;
-        if(thermal_.zone==Sm8750ThermalCritical)flags|=A830ThermalEmergency;
-    }
-    const int32_t deci=thermal_.ever_valid?thermal_.last_deci:0;
-    __atomic_store_n(&published_,uint32_t(uint16_t(int16_t(deci)))|flags<<16,__ATOMIC_RELEASE);
-}
-
-int32_t A830Dcvs::thermalState(uint32_t *flags) const
-{
-    const uint32_t word=__atomic_load_n(&published_,__ATOMIC_ACQUIRE);
-    if(flags)*flags=word>>16;
-    return int16_t(uint16_t(word));
 }
 
 void A830Dcvs::periodic(uint64_t now)
@@ -515,7 +468,7 @@ void A830Dcvs::periodic(uint64_t now)
     if(thermal_.ever_valid)adreno830_status_temperature(stats_.tempDeci);   /* " <t>C" at the end of the RUN row */
     adreno830_status_dcvs(khz(level_)/1000,stats_.busyPermille,level_,bus_,khz(floor_)/1000,khz(ceiling())/1000,1,table_.count,
                           residency);
-#if !defined(ADRENO830_HOST_TEST)
+#if !defined(GPU_HOST_TEST)
     erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level_)/1000,stats_.busyPermille,uint32_t(level_)|uint32_t(bus_)<<8);
 #endif
 }
@@ -525,35 +478,6 @@ void A830Dcvs::periodic(uint64_t now)
 extern "C" void adreno830_dcvs_frame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteFrame(since,done,due,period);
-}
-
-extern "C" int adreno830_dcvs_boost(uint32_t mhz_or_level,uint32_t hold_ms)
-{
-    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
-    if(!dcvs)return -1;
-    uint32_t khz=0;
-    if(mhz_or_level && mhz_or_level<=Adreno830LevelMax)khz=dcvs->khz(uint8_t(mhz_or_level));
-    else if(mhz_or_level)khz=mhz_or_level*1000u;
-    dcvs->requestBoost(khz,hold_ms);
-    return 0;
-}
-
-extern "C" int adreno830_dcvs_boost_capped(uint32_t mhz_or_level,uint32_t hold_ms,uint32_t cap_mhz)
-{
-    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
-    if(!dcvs)return -1;
-    if(cap_mhz && (cap_mhz<160 || cap_mhz>1100))return -2;
-    uint32_t khz=0;
-    if(mhz_or_level && mhz_or_level<=Adreno830LevelMax)khz=dcvs->khz(uint8_t(mhz_or_level));
-    else if(mhz_or_level)khz=mhz_or_level*1000u;
-    dcvs->requestBoost(khz,hold_ms,cap_mhz*1000u);
-    return 0;
-}
-
-extern "C" uint32_t adreno830_dcvs_boost_requests(void)
-{
-    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
-    return dcvs?__atomic_load_n(&dcvs->stats().boostRequests,__ATOMIC_RELAXED):0;
 }
 
 extern "C" bool adreno830_dcvs_busy(A830DcvsBusy *out)
@@ -600,17 +524,4 @@ extern "C" void adreno830_dcvs_set_ceiling(uint32_t khz)
 {
     if(__atomic_exchange_n(&gExternalCeilingKhz,khz,__ATOMIC_ACQ_REL)==khz)return;
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteCeiling();
-}
-
-/* PaganiArmCpu's governor (pagani-cpufreq=2) reads these from its own thread every 20 ms; ArmCpu.cpp has weak defaults. */
-extern "C" int32_t adreno830_thermal_state(uint32_t *flags)
-{
-    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->thermalState(flags);
-    if(flags)*flags=0;
-    return 0;
-}
-
-extern "C" uint32_t adreno830_cpu_hint(void)
-{
-    return uint32_t(__atomic_load_n(&adreno830_status.submits,__ATOMIC_RELAXED));
 }

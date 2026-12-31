@@ -22,7 +22,7 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
     package/PianoKeyboard/PianoKeyboard.cpp (sha256 f8af7f4e7b70b4f5b12871a8306a2bad562ab26090858a1c0fc92473a96c0293): the VRM
     transaction on apps DRV-2 (vrmLocked / voteLocked: an idle ACTIVE TCS, its commands, the trigger, 100 ms of 1 ms polls, the TCS
     reclaimed or left), the lock-word acquire/release with 10 us steps, the hardware-window write log (one line per kind, then
-    counted), re-expressed in BtRpmh.h and Sm8750Bluetooth.cpp. PianoWifi itself is not modified and not linked against.
+    counted), re-expressed in Sm8750Bluetooth.cpp (the transaction itself is gone since: the votes go through the RPMh service). PianoWifi itself is not modified and not linked against.
   package/PianoWifi/WifiHw.h and WifiBringup.h at main 2026-11-11 (sha256 c38af5f43665b5d2da1a3b6fd580f6682796595f227c082a1c0ab5b8e21be6ee,
     4f7cca6f37bd9b312959af4fe86bb66a26901422e59ef0b583c1ddd54c63d1b7): the six PMU rails and two PHY LDOs (names, cmd-db names,
     SIDs, pages, DT voltage ranges, order) and level 2's rail rules (only add; keep a higher voltage within range; none above it;

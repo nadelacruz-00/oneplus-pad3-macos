@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "OutputVolume.h"
+#include "Sm8750Audio/AudioCapture.h"
 #include "Sm8750Audio/AudioLevelDictionary.h"
 
 #include <cmath>
@@ -154,6 +155,8 @@ int main()
     const int16_t scaled6 = erhai_output_scale_sample(32767, erhai_output_volume_q15(6));
     CHECK(scaled6 == 50);
     CHECK(std::fabs(20.0 * std::log10(double(scaled6) / 32767.0) - (-56.4)) < 0.1);
+    CHECK(erhai_output_scale_sample(31, erhai_output_volume_q15(50)) == 1);
+    CHECK(erhai_output_scale_sample(-31, erhai_output_volume_q15(50)) == -1);
 
     delete range;
     delete map;
@@ -171,8 +174,14 @@ int main()
         range = map->items[0];
         CHECK(range->numbers["start int value"] == 0 && range->numbers["integer steps"] == 100);
         const double first = decodeFixed64(range->numbers["start db value"]);
-        const float last = float(first + 100 * decodeFixed64(range->numbers["db per step"]));
+        const double step = decodeFixed64(range->numbers["db per step"]);
+        const float last = float(first + 100 * step);
         CHECK(first == -36.0 && last <= 0.0f && last > -5e-6f);
+        for (int raw = 0; raw <= 100; ++raw) {
+            const double db = first + raw * step;
+            const int32_t gain = sm8750_audio_input_q15(raw);
+            CHECK(erhai_output_scale_sample(32767, gain) == (raw ? std::lround(32767 * std::pow(10.0, db / 20.0)) : 0));
+        }
         delete range;
         delete map;
         dict->release();

@@ -30,11 +30,11 @@
 //   the client: the whole exchange against a simulated firmware — the radio's capability, the indication registration, the host
 //             capability, the memory request answered out of the window, the chip's capability, the regulatory database and the
 //             board file in 6 KiB segments with the right total/segment/end fields and the right bytes, the two microcodes by
-//             address, the trace configuration, the ready indication (level 5's gate), then with sm8750-wifi-mode=1 the options,
-//             the configuration (nine pipes, fourteen services, the shadow list with sm8750-wifi-shadow=1) and the mode;
-//   its faults: a refused request, a missing file, a region larger than the window (the "ask again smaller" form, and the smaller
-//             request answered), a response with the wrong transaction, an indication in the wrong step, and a timeout; the
-//             required trace configuration refused, unanswered or absent, each reported at its download step;
+//             address, the trace configuration, the ready indication (level 5's gate), then the options,
+//             the configuration (nine pipes, fourteen services) and the mode;
+//   its faults: a refused request, a missing file, a region larger than the window, a response with the wrong transaction, an
+//             indication in the wrong step, and a timeout; the required trace configuration refused, unanswered or absent, each
+//             reported at its download step;
 //   the board: the file identifier is the chip capability's board (0xff without one, the radio capability's only noted), the
 //             board file's kind from its own magic, bdwlan.elf for 0xff; every answer reaches the owner with its codes;
 //   the window: the plan's choice of group and bank, the table's descriptors and the translation of every block, the apply order
@@ -63,12 +63,14 @@ static void testCodec()
   QmiWriter w;
   qmiBegin(w, buffer, sizeof buffer, kQmiRequest, 0x1234, 0x0034);
   qmiU8(w, 0x10, 0x5a);
-  qmiU16(w, 0x11, 0xbeef);
   qmiU32(w, 0x12, 0xdeadbeef);
   qmiU64(w, 0x13, 0x0123456789abcdefull);
   qmiString(w, 0x14, "WIN", 16);
   const uint8_t payload[5] = {1, 2, 3, 4, 5};
-  qmiBytes(w, 0x15, payload, sizeof payload, 2);
+  qmiTlvBegin(w, 0x15);
+  qmiLe(w, sizeof payload, 2);
+  for (uint8_t b : payload) qmiLe(w, b, 1);
+  qmiTlvEnd(w);
   const uint32_t length = qmiEnd(w);
   CHECK(length == w.length && length > kQmiHeaderBytes);
   CHECK(buffer[0] == kQmiRequest && buffer[1] == 0x34 && buffer[2] == 0x12 && buffer[3] == 0x34 && buffer[4] == 0x00);
@@ -78,11 +80,9 @@ static void testCodec()
   CHECK(qmiParse(buffer, length, m));
   CHECK(m.type == kQmiRequest && m.transaction == 0x1234 && m.message == 0x0034);
   uint8_t u8 = 0;
-  uint16_t u16 = 0;
   uint32_t u32 = 0;
   uint64_t u64 = 0;
   CHECK(qmiReadU8(m, 0x10, &u8) && u8 == 0x5a);
-  CHECK(qmiReadU16(m, 0x11, &u16) && u16 == 0xbeef);
   CHECK(qmiReadU32(m, 0x12, &u32) && u32 == 0xdeadbeef);
   CHECK(qmiReadU64(m, 0x13, &u64) && u64 == 0x0123456789abcdefull);
   uint32_t size = 0;
@@ -366,8 +366,7 @@ struct Firmware {
   uint32_t m3Bytes = 0, auxBytes = 0;
   std::vector<uint64_t> regionAddresses;
   std::vector<uint32_t> regionSizes;
-  unsigned memRequests = 0, respondEmpty = 0;
-  std::vector<uint32_t> shadow;
+  unsigned memRequests = 0;
   unsigned pipes = 0, services = 0;
   uint32_t mode = 0xffffffffu;
   bool iniSeen = false, cfgSeen = false, ready = false, memReadySent = false;
@@ -582,15 +581,6 @@ struct Firmware {
       QmiTlvReader r = qmiTlvReader(m, 0x01);
       CHECK(!r.bad);
       const uint32_t count = uint32_t(qmiTake(r, 1));
-      if (!count) {
-        ++respondEmpty;
-        respond(m.transaction, m.message, 1, 0);   // the firmware refuses the empty form and asks again, smaller
-        const uint32_t sizes[2] = {kWlfwChunkLimit, 64 * 1024};
-        const uint32_t types[2] = {kMemHostDdr, kMemCaldb};
-        bigRegion = 0;
-        requestMemory(sizes, types, 2);
-        return;
-      }
       regionAddresses.clear();
       regionSizes.clear();
       for (uint32_t i = 0; i < count; ++i) {
@@ -747,13 +737,6 @@ struct Firmware {
         CHECK(qmiTake(serviceReader, 4) == kCeServices[i].pipe);
       }
       CHECK(!serviceReader.bad && serviceReader.used == serviceReader.size);
-      shadow.clear();
-      QmiTlvReader shadowReader = qmiTlvReader(m, 0x17);
-      if (!shadowReader.bad) {
-        const unsigned count = unsigned(qmiTake(shadowReader, 1));
-        for (unsigned i = 0; i < count; ++i) shadow.push_back(uint32_t(qmiTake(shadowReader, 4)));
-        CHECK(!shadowReader.bad && shadowReader.used == shadowReader.size);
-      }
       cfgSeen = true;
       respond(m.transaction, m.message, kQmiResultSuccess, 0);
       return;
@@ -953,7 +936,7 @@ struct Host {
     CHECK(ipcrRxPosted(transport) == 0);   // channel 21 is not running yet: nothing is posted into its ring
     CHECK(ipcrStart(transport, device.io(), kChanIpcrIn));
     turn();
-    CHECK(ipcrRunning(transport));
+    CHECK(transport.started[0] && transport.started[1]);
     CHECK(ipcrRxPosted(transport) == kIpcrRxBuffers);   // the walk after 21's start posted them, once 21 ran
     CHECK(ipcrPostRx(transport, device.io()) == 0);
     qcom_qrtr_start(&router);
@@ -1024,7 +1007,7 @@ static void testTransport()
   CHECK(h.transport.started[0] && !h.transport.started[1]);
   CHECK(ipcrStart(h.transport, h.device.io(), kChanIpcrIn));
   h.turn();
-  CHECK(ipcrRunning(h.transport));
+  CHECK(h.transport.started[0] && h.transport.started[1]);
   CHECK(h.device.commandsSeen == 3 && h.transport.commands == 3 && h.transport.commandErrors == 0);
   CHECK(ipcrChanState(h.transport.out) == kChanStateRunning && ipcrChanState(h.transport.in) == kChanStateRunning);
   // The M0 answer: both event rings, and both running channels, rung again with what their contexts hold.
@@ -1121,7 +1104,7 @@ static void testRings()
     CHECK(h.side->staleDoorbells == 0);   // not even a doorbell for the channel that is not running
     CHECK(ipcrStart(h.transport, h.device.io(), kChanIpcrIn));
     h.turn();
-    CHECK(ipcrRunning(h.transport) && ipcrRxPosted(h.transport) == kIpcrRxBuffers);
+    CHECK(h.transport.started[0] && h.transport.started[1] && ipcrRxPosted(h.transport) == kIpcrRxBuffers);
     const uint8_t *in = mhiChannelCtx(h.contexts, kChanIpcrIn);
     const uint64_t wp = h.transport.in.bus + uint64_t(kIpcrRxBuffers) * kMhiElement;
     CHECK(get64(in + kChanWp) == wp && h.device.reg64(h.device.chdb + 8 * kChanIpcrIn) == wp && h.transport.in.doorbells == 1);
@@ -1366,9 +1349,9 @@ static void testClient()
   Host h;
   h.bring();
   const WlfwIo io = ioOf(h);
-  CHECK(wlfwStart(h.client, io, 1, 1));   // sm8750-wifi-mode=1 sm8750-wifi-shadow=1: the whole exchange
+  CHECK(wlfwStart(h.client, io));
   CHECK(h.run() == kWlfwStepDone);
-  CHECK(wlfwFinished(h.client) && h.client.error == kWlfwErrNone);
+  CHECK(h.client.step == kWlfwStepDone && h.client.error == kWlfwErrNone);
   // What the firmware told us.
   CHECK(h.client.radios == 2 && h.client.singleChipMlo && h.client.boardId == 0x21);
   CHECK(h.client.chipId == 0x20 && h.client.chipFamily == 0x4b && h.client.socId == 0x400);
@@ -1376,7 +1359,7 @@ static void testClient()
   CHECK(h.client.macs == 1 && h.client.voltageMv == 950 && h.client.otpVersion == 0x11 && h.client.fwCaps == 0x81);
   CHECK(h.client.fwStatus == 0x1234);
   // The memory the firmware asked for, and what it got.
-  CHECK(h.firmware.memRequests == 1 && h.firmware.respondEmpty == 0);
+  CHECK(h.firmware.memRequests == 1);
   CHECK(h.client.regionCount == 4 && h.client.regionBytes == (1u << 20) + (512u << 10) + (64u << 10) + (32u << 10));
   CHECK(h.client.regionGiven == (1u << 20) + (512u << 10) + (64u << 10));   // the board-file region is not ours to answer
   CHECK(h.client.regions[3].address == 0 && h.client.regions[3].type == kMemBdf);
@@ -1395,7 +1378,6 @@ static void testClient()
   // The configuration and the mode.
   CHECK(h.firmware.iniSeen && h.firmware.cfgSeen && h.firmware.ready);
   CHECK(h.firmware.pipes == kCePipeCount && h.firmware.services == kCeServiceCount);
-  CHECK(h.firmware.shadow.size() == h.client.shadowCount && h.client.shadowCount == kShadowRegisters);
   CHECK(h.firmware.mode == kFirmwareModeNormal);
   CHECK(h.client.unexpected == 0 && h.sendRefusals == 0);
   CHECK(h.client.requests == h.client.responses);
@@ -1449,7 +1431,7 @@ static void testFlowControl()
     h.bring();
     stockFiles(h);
     h.refuseResumes = 2;
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(256) == kWlfwStepRegdb);
     CHECK(h.client.waiting && h.client.requests == 9 && h.client.responses == 8 && h.client.indications == 2);
     CHECK(h.client.segments == 4 && h.firmware.regdbSegments == 4);   // the chip has the whole file
@@ -1464,7 +1446,7 @@ static void testFlowControl()
     h.bring();
     stockFiles(h);
     h.refuseResumes = 2;
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(256) == kWlfwStepRegdb);
     std::vector<uint8_t> old(QCOM_QRTR_HEADER + 20, 0);
     put32(old.data(), 1);
@@ -1489,7 +1471,7 @@ static void testFlowControl()
     h.bring();
     stockFiles(h);
     h.refuseResumes = 1;
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(512) == kWlfwStepDone);
     CHECK(h.client.error == kWlfwErrNone && h.resumeRefusals == 1 && !h.router.resume_owed);
     CHECK(h.firmware.regdbSegments == 4 && h.firmware.boardSegments == 21 && h.firmware.qdssSegments == 2);
@@ -1506,7 +1488,7 @@ static void testFlowControl()
     Host h;
     h.bring();
     stockFiles(h);
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(512) == kWlfwStepDone);
     CHECK(h.client.boardId == 0xff && h.firmware.lastFileId == 0xff && h.client.phyBoardId == 0xff);
     const char *why = nullptr;
@@ -1519,7 +1501,7 @@ static void testFlowControl()
     h.bring();
     stockFiles(h);
     if (shipped) h.files["bdwlang.elf"] = h.files["bdwlan.elf"] + "g";
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(512) == kWlfwStepDone);
     CHECK(h.firmware.board == h.files[shipped ? "bdwlang.elf" : "bdwlan.elf"]);
     gSimChip = 0x20;
@@ -1528,7 +1510,7 @@ static void testFlowControl()
     gSimCapBoard = false;
     Host h;
     h.bring();
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(256) == kWlfwStepDone);
     CHECK(h.client.boardId == kBoardIdDefault && !h.client.haveCapBoard && h.client.havePhyBoard && h.client.phyBoardId == 0x21);
     CHECK(h.firmware.lastFileId == kBoardIdDefault);
@@ -1539,7 +1521,7 @@ static void testFlowControl()
     h.bring();
     stockFiles(h);
     h.firmware.refuseQdss = true;
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(512) == kWlfwStepStopped && h.client.failedStep == kWlfwStepQdss);
     CHECK(h.client.error == kWlfwErrResult && h.client.resultError == 0x2f && h.firmware.qdssSegments == 1);
   }
@@ -1547,7 +1529,7 @@ static void testFlowControl()
     Host h;
     h.bring();
     h.firmware.ignoreQdss = true;
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(256) == kWlfwStepQdss && h.client.waiting);
     CHECK(wlfwTimedOut(h.client) == kWlfwStepStopped && h.client.failedStep == kWlfwStepQdss);
     CHECK(h.client.error == kWlfwErrTimeout && h.client.pendingMessage == kWlfwQdssDownload);
@@ -1556,21 +1538,10 @@ static void testFlowControl()
     Host h;
     h.bring();
     h.files.erase(kQdssName);
-    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(wlfwStart(h.client, ioOf(h)));
     CHECK(h.run(256) == kWlfwStepStopped && h.client.failedStep == kWlfwStepQdss);
     CHECK(h.client.error == kWlfwErrFile && h.firmware.qdssSegments == 0);
   }
-}
-
-static void testClientGate()
-{
-  // Without sm8750-wifi-mode the client stops at the ready indication: nothing of the data path is configured.
-  Host h;
-  h.bring();
-  CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
-  CHECK(h.run() == kWlfwStepDone);
-  CHECK(!h.firmware.iniSeen && !h.firmware.cfgSeen && h.firmware.mode == 0xffffffffu);
-  CHECK(h.client.shadowCount == 0);
 }
 
 // A link that is up with the firmware's service announced: the common ground of the fault tests.
@@ -1586,7 +1557,7 @@ static void testClientFaults()
   {   // a refused request ends level 5 at that step
     Host *h = linked();
     h->firmware.refuseHostCap = true;
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     CHECK(h->run() == kWlfwStepStopped);
     CHECK(h->client.error == kWlfwErrResult && h->client.failedStep == kWlfwStepHostCap && h->client.result == 1);
     delete h;
@@ -1594,7 +1565,7 @@ static void testClientFaults()
   {   // a refused download, in the middle of a file
     Host *h = linked();
     h->firmware.refuseBoard = true;
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     CHECK(h->run() == kWlfwStepStopped);
     CHECK(h->client.error == kWlfwErrResult && h->client.failedStep == kWlfwStepBoard);
     delete h;
@@ -1602,34 +1573,24 @@ static void testClientFaults()
   {   // a firmware file that is not on the partition
     Host *h = linked();
     h->files.erase("aux_ucode20.elf");
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     CHECK(h->run() == kWlfwStepStopped);
     CHECK(h->client.error == kWlfwErrFile && h->client.failedStep == kWlfwStepAuxUc);
     delete h;
   }
   {   // a partition that stops answering in the middle of a download
     Host *h = linked();
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     for (unsigned i = 0; i < 64 && h->client.step != kWlfwStepRegdb; ++i) h->turn();
     h->fileFails = true;
     CHECK(h->run() == kWlfwStepStopped);
     CHECK(h->client.error == kWlfwErrFile);
     delete h;
   }
-  {   // a region larger than the window: the empty form, then the smaller request answered
+  {   // a region the window has no room for: the level stops instead of leaving the firmware without the memory it asked for
     Host *h = linked();
     h->firmware.bigRegion = 32u << 20;   // more than the window the test gives
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
-    CHECK(h->run(128) == kWlfwStepDone);
-    CHECK(h->firmware.respondEmpty == 1 && h->firmware.memRequests == 2 && h->client.memRequests == 2);
-    CHECK(!h->client.memDelayed && h->client.regionCount == 2);
-    delete h;
-  }
-  {   // a region this driver must answer, smaller than the service's chunk limit (so there is no "ask again" fallback) and no
-      // room left in the window: the level stops instead of leaving the firmware without the memory it asked for
-    Host *h = linked();
-    h->arena.used = h->arena.bytes;   // nothing of the window is left
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     CHECK(h->run() == kWlfwStepStopped);
     CHECK(h->client.error == kWlfwErrMemory && h->client.failedStep == kWlfwStepMemRequest);
     delete h;
@@ -1637,7 +1598,7 @@ static void testClientFaults()
   {   // an answer with the wrong transaction is counted and ignored, and the step then times out
     Host *h = linked();
     h->firmware.wrongTransaction = true;
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     CHECK(h->run() == kWlfwStepPhyCap);
     CHECK(h->client.unexpected >= 1 && h->client.waiting);
     CHECK(wlfwTimedOut(h->client) == kWlfwStepStopped && h->client.error == kWlfwErrTimeout &&
@@ -1650,7 +1611,7 @@ static void testClientFaults()
       h->firmware.earlyMemRequest = which == 0;
       h->firmware.earlyMemReady = which == 1;
       h->firmware.earlyFwReady = which == 2;
-      CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+      CHECK(wlfwStart(h->client, ioOf(*h)));
       CHECK(h->run(128) == kWlfwStepDone);
       CHECK(h->client.error == kWlfwErrNone && h->client.unexpected == 0);
       CHECK(!h->client.pendingMemRequest && !h->client.pendingMemReady && !h->client.pendingFwReady);
@@ -1659,7 +1620,7 @@ static void testClientFaults()
   }
   {   // an indication in the wrong step is counted, never acted on
     Host *h = linked();
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     h->turn();                                  // the first request is out: the firmware knows our port
     h->firmware.indicate(kWlfwFwReadyInd);      // and now says "ready" far too early
     for (unsigned i = 0; i < 4; ++i) h->turn();
@@ -1669,44 +1630,25 @@ static void testClientFaults()
   {   // a firmware that refuses to say how many radios it has: not a failure
     Host *h = linked();
     h->firmware.answerPhyCap = false;
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     CHECK(h->run() == kWlfwStepDone);
     CHECK(h->client.radios == 0 && h->client.error == kWlfwErrNone);   // the owner then uses the chip's default
     delete h;
   }
   {   // a second exchange in one boot is refused
     Host *h = linked();
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
-    CHECK(!wlfwStart(h->client, ioOf(*h), 0, 0) && h->client.error == kWlfwErrState);
+    CHECK(wlfwStart(h->client, ioOf(*h)));
+    CHECK(!wlfwStart(h->client, ioOf(*h)) && h->client.error == kWlfwErrState);
     delete h;
   }
   {   // a message that does not parse
     Host *h = linked();
-    CHECK(wlfwStart(h->client, ioOf(*h), 0, 0));
+    CHECK(wlfwStart(h->client, ioOf(*h)));
     const uint8_t rubbish[3] = {kQmiResponse, 1, 0};
     CHECK(wlfwReceive(h->client, rubbish, sizeof rubbish) == kWlfwStepStopped);
     CHECK(h->client.error == kWlfwErrMessage);
     delete h;
   }
-}
-
-static void testShadowList()
-{
-  uint32_t list[kShadowRegisters] = {};
-  const unsigned n = shadowList(list, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount);
-  CHECK(n == kShadowRegisters);                       // the chip has 40 of them: the list fills up
-  CHECK(list[0] == kUnitReo + kReo1RingHp + kShadowHpToTp);        // a destination ring shadows its tail pointer
-  CHECK(list[1] == kUnitReo + kReo2RingHp + kShadowHpToTp);
-  CHECK(list[7] == kUnitReo + kReo1RingHp + 7 * (kReo2RingHp - kReo1RingHp) + kShadowHpToTp);
-  CHECK(list[8] == kUnitReo + kReoSw0RingHp + kShadowHpToTp);
-  CHECK(list[9] == kUnitReo + kSw2ReoHp);                          // a source ring shadows its head pointer
-  // A smaller capacity stops the list where it runs out, and a ring list of none gives none.
-  uint32_t few[4] = {};
-  CHECK(shadowList(few, 4, kShadowRingsPlanned, kShadowRingsPlannedCount) == 4);
-  CHECK(shadowList(list, kShadowRegisters, kShadowRingsPlanned, 0) == 0);
-  // Never more than the chip's own count, whatever the capacity says.
-  uint32_t many[kShadowMax] = {};
-  CHECK(shadowList(many, kShadowMax, kShadowRingsPlanned, kShadowRingsPlannedCount) == kShadowRegisters);
 }
 
 // ===================================================================================== the 32-bit window for stream 0x1401
@@ -1742,12 +1684,10 @@ static void testWindow()
     const uint64_t iova = kIovaWindowBase + uint64_t(block) * kIovaBlockBytes;
     CHECK(iova::translate(w, iova) == arenaPa + uint64_t(block) * kIovaBlockBytes);
     CHECK(iova::translate(w, iova + 0x1000) == arenaPa + uint64_t(block) * kIovaBlockBytes + 0x1000);
-    CHECK(iova::busOf(w, uint64_t(block) * kIovaBlockBytes) == iova);
   }
   CHECK(iova::translate(w, kIovaWindowBase - 0x1000) == 0);                    // just below the window
   CHECK(iova::translate(w, kIovaWindowBase + w.bytes) == 0);                   // just above it
   CHECK(iova::translate(w, 0x40000000) == 0);                                  // another gigabyte: nothing is mapped
-  CHECK(iova::busOf(w, w.bytes) == 0);
   // Default non-coherent VMSAv8-64 block descriptor pairs with default apply(coherent=false, MAIR0=0x44):
   // UXN(54)|PXN(53)|AF(10)|AP_RW(6)|AttrIndx0(0)|Block(0).
   CHECK(iova::blockDesc(arenaPa) == (arenaPa | 0x0060000000000441ull));
@@ -2150,10 +2090,8 @@ int main()
   testRddm();
   testRouter();
   testClient();
-  testClientGate();
   testClientFaults();
   testFlowControl();
-  testShadowList();
   testWindow();
   std::printf(failures ? "qmi_host: %d check(s) failed\n" : "qmi_host: all passed\n", failures);
   return failures ? 1 : 0;

@@ -39,7 +39,7 @@ uint16_t A830Recovery::reasonOf(uint8_t cause)
 IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &io,const A830PowerEnv &env,const A830PowerOps &ops,
                             const A830RecoveryOps &recoveryOps,A830PowerState *power)
 {
-    if(!power || !io.read32 || !io.write32 || !io.barrier || !env.nowNs || !env.sleepUs || !env.wake)return kIOReturnBadArgument;
+    if(!power || !io.read32 || !io.write32 || !io.barrier || !env.nowNs || !env.sleepUs)return kIOReturnBadArgument;
     if(!ops.gmuForceOff || !ops.gmuStart || !ops.cpStart || !ops.secureResume || !ops.lastSubmitted || !ops.retired)
         return kIOReturnBadArgument;
     if(!recoveryOps.gate || !recoveryOps.plan)return kIOReturnBadArgument;
@@ -75,7 +75,7 @@ void A830Recovery::report(uint8_t cause,uint64_t detail)
     }
     __atomic_store_n(&pendingDetail_,detail,__ATOMIC_RELAXED);
     __atomic_store_n(&pendingCause_,cause,__ATOMIC_RELEASE);
-    env_.wake(env_.context);
+    power_->wakeService();
 }
 
 IOReturn A830Recovery::runPending()
@@ -102,24 +102,6 @@ IOReturn A830Recovery::recover(uint8_t cause,uint64_t detail)
     const IOReturn result=recoverLocked(cause,detail);
     power_->unlock();
     return result;
-}
-
-void A830Recovery::declareLost(uint8_t cause,uint64_t detail,IOReturn result)
-{
-    if(!initialized_)return;
-    power_->lock();
-    if(!lost()) {
-        __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
-        rops_.gate(rops_.context,A830GateRecovering);
-        power_->beginRecovery();
-        capture(cause,detail,&snapshot_);
-        if(snapshot_.gxOn) {wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_INT_0_MASK),0);io_.barrier(io_.context);}
-        if(rops_.snapshot)rops_.snapshot(rops_.context,&snapshot_);
-        loseLocked(cause,A830SRunning,cause,result);
-        adreno830_status_add32(&adreno830_status.faults,1);
-        if(hangClass(cause))adreno830_status_add32(&adreno830_status.hangs,1);
-    }
-    power_->unlock();
 }
 
 /* ---- the recovery --------------------------------------------------------------------------------------------- */
@@ -237,7 +219,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
     if(lost()) {
         if(faultPending())__atomic_store_n(&pendingCause_,uint8_t(A830FaultNone),__ATOMIC_RELEASE);
         __atomic_store_n(&running_,false,__ATOMIC_RELEASE);
-        return A830ReturnNotResponding;
+        return kIOReturnNotResponding;
     }
     __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
     const uint64_t begin=env_.nowNs(env_.context);
@@ -333,11 +315,6 @@ bool A830Recovery::watchdogTick(uint64_t now)
 }
 
 /* ---- C entry points ------------------------------------------------------------------------------------------------ */
-
-extern "C" void adreno830_recovery_report(uint8_t cause,uint64_t detail)
-{
-    if(A830Recovery *recovery=__atomic_load_n(&gRecovery,__ATOMIC_ACQUIRE))recovery->report(cause,detail);
-}
 
 extern "C" bool adreno830_recovery_stats(A830RecoveryStats *out)
 {

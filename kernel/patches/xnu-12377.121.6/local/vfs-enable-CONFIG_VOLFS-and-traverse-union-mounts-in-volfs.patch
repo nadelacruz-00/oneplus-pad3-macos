@@ -31,7 +31,7 @@ Enable config_volfs in config/MASTER.arm64.bcm2837 and add the
 CONFIG_UNION_MOUNTS fallback to vfs_getrealpath_with_vp().
 
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
-index da50e08..1576e83 100644
+index da50e08..51957cd 100644
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
 @@ -2593,6 +2593,9 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
@@ -44,7 +44,7 @@ index da50e08..1576e83 100644
  	/* Get the target vnode. */
  	if (ino == 2) {
  		struct vfs_attr vfsattr;
-@@ -2616,7 +2619,26 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+@@ -2616,7 +2619,23 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
  	} else {
  		error = VFS_VGET(mp, ino, &vp, ctx);
  	}
@@ -52,9 +52,6 @@ index da50e08..1576e83 100644
 +	if (error == ENOENT && (mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP) {
 +		/*
 +		 * Match vnode_getfromid() (bsd/vfs/vfs_syscalls.c): if the fileid
-+		 * is not on a union mount, check the mounted-on volume (needed
-+		 * when union-hide-lower=1 reports the upper mount's fsid for files
-+		 * on the covered lower root volume).
 +		 */
 +		struct mount *tmp = mp;
 +		mp = vnode_mount(tmp->mnt_vnodecovered);
@@ -71,16 +68,3 @@ index da50e08..1576e83 100644
  	if (error) {
  		goto out;
  	}
-diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
-index 42e3f02..7055fe2 100644
---- a/config/MASTER.arm64.bcm2837
-+++ b/config/MASTER.arm64.bcm2837
-@@ -34,7 +34,7 @@
- #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str config_imgsrc_access ]
- #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
- #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
--#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_file_leases ]
-+#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_mnt_suid config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases ]
- #  FILESYS_RELEASE= [ FILESYS_BASE ]
- #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
- #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]

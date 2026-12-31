@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for ErhaiCameraIsp.h (RAW10 unpack, 5x5 Malvar-He-Cutler demosaic,
-// row-normalized 3x3 CCM, filmic tone LUT, warm-preserving AWB, 180-deg flip, lens shading, 420v/BGRA, bounds).
+// row-normalized 3x3 CCM, filmic tone LUT, warm-preserving AWB, turning upright, lens shading, 420v/BGRA, bounds).
 #include "CameraFrame.h"
-#include "ErhaiCameraIsp.h"
+#include "isp_frame.h"
 
 #include <assert.h>
 #include <math.h>
@@ -42,11 +42,6 @@ static void fill_bggr_color(uint8_t *raw, uint32_t w, uint32_t h, uint32_t strid
 
 static void test_ccm_and_tone_lut_invariants(void)
 {
-  // Every CCM row must sum strictly to 256 so neutral gray has zero color shift.
-  assert(ERHAI_CCM_RR + ERHAI_CCM_RG + ERHAI_CCM_RB == 256);
-  assert(ERHAI_CCM_GR + ERHAI_CCM_GG + ERHAI_CCM_GB == 256);
-  assert(ERHAI_CCM_BR + ERHAI_CCM_BG + ERHAI_CCM_BB == 256);
-
   const uint8_t *lut = erhaiIspToneLut4096();
   assert(lut[0] == 0);
   assert(lut[4095] == 255);
@@ -54,18 +49,18 @@ static void test_ccm_and_tone_lut_invariants(void)
     assert(lut[i] >= lut[i - 1u]);
   }
 
-  // Every adaptive CCM level (including out-of-range inputs clamped to 256) must preserve exact row sum == 256.
-  for (uint32_t nl = 0; nl <= 256u; nl += 32u) {
-    ErhaiIspCcm m = erhaiIspBuildCcm(nl);
-    assert(m.rr + m.rg + m.rb == 256);
-    assert(m.gr + m.gg + m.gb == 256);
-    assert(m.br + m.bg + m.bb == 256);
+  // Every CCM row sums to 256 at every noise level, so neutral gray has zero color shift; levels past 256 count as 256.
+  for (size_t i = 0; i < sizeof(kCameraOptics) / sizeof(kCameraOptics[0]); ++i) {
+    const ErhaiIspCcm base = kCameraOptics[i].ccm;
+    assert(base.rr + base.rg + base.rb == 256 && base.gr + base.gg + base.gb == 256 && base.br + base.bg + base.bb == 256);
+    for (uint32_t nl = 0; nl <= 256u; nl += 32u) {
+      const ErhaiIspCcm m = erhaiIspAdaptCcm(base, nl);
+      assert(m.rr + m.rg + m.rb == 256 && m.gr + m.gg + m.gb == 256 && m.br + m.bg + m.bb == 256);
+    }
+    const ErhaiIspCcm top = erhaiIspAdaptCcm(base, 256u), past = erhaiIspAdaptCcm(base, 500u);
+    assert(memcmp(&top, &past, sizeof top) == 0);
   }
-  const ErhaiIspCcm mMax = erhaiIspBuildCcm(256u);
-  const ErhaiIspCcm mClamped = erhaiIspBuildCcm(500u);
-  assert(mClamped.rr == mMax.rr && mClamped.rg == mMax.rg && mClamped.rb == mMax.rb);
-  assert(mClamped.gr == mMax.gr && mClamped.gg == mMax.gg && mClamped.gb == mMax.gb);
-  assert(mClamped.br == mMax.br && mClamped.bg == mMax.bg && mClamped.bb == mMax.bb);
+  const ErhaiIspCcm ccm = kCameraOptics[0].ccm;
 
   // BT.709 video-range Cb/Cr conversion must map neutral gray (R == G == B) to exact 128/128.
   {
@@ -77,7 +72,7 @@ static void test_ccm_and_tone_lut_invariants(void)
         lin, lut, yBuf, uvBuf, 8u, 8u,
         16u, 16u, 0u, 0u, 16u, 16u,
         8u, 8u, 3u,
-        3215u, 3215u, 3215u, erhaiIspBuildCcm(0u),
+        3215u, 3215u, 3215u, ccm,
         1u, 1, 0,
     };
     erhaiIspRenderBlocks(&job, 0u, 4u);
@@ -88,19 +83,19 @@ static void test_ccm_and_tone_lut_invariants(void)
   // Exact neutral invariance through erhaiIspShadePixel with equal gains.
   for (uint32_t v = 0; v <= 959u; v += 37u) {
     uint8_t r8 = 0, g8 = 0, b8 = 0;
-    erhaiIspShadePixel(v, v, v, 3215u, 3215u, 3215u, lut, &r8, &g8, &b8);
+    erhaiIspShadePixel(v, v, v, 3215u, 3215u, 3215u, &ccm, lut, &r8, &g8, &b8);
     assert(r8 == g8 && g8 == b8);
   }
 
   // Highlight clip protection: saturated sensor white under strong indoor AWB gains
   // must stay near-white (no magenta dip on G).
   uint8_t hr = 0, hg = 0, hb = 0;
-  erhaiIspShadePixel(959u, 959u, 959u, 5200u, 3900u, 7800u, lut, &hr, &hg, &hb);
+  erhaiIspShadePixel(959u, 959u, 959u, 5200u, 3900u, 7800u, &ccm, lut, &hr, &hg, &hb);
   assert(hr == 255u && hb == 255u && hg >= 245u);
 
   // CCM improves channel separation for a desaturated raw skin/red tone (R=500, G=350, B=260).
   uint8_t sr = 0, sg = 0, sb = 0;
-  erhaiIspShadePixel(500u, 350u, 260u, 3215u, 3215u, 3215u, lut, &sr, &sg, &sb);
+  erhaiIspShadePixel(500u, 350u, 260u, 3215u, 3215u, 3215u, &ccm, lut, &sr, &sg, &sb);
   assert(sr > sg + 25u && sg > sb + 25u);
 }
 
@@ -149,8 +144,8 @@ static void test_bggr_rotation_and_colors(void)
   uint8_t *bgra = (uint8_t *)calloc((size_t)dw * dh * 4u, 1);
   assert(bgra);
   ErhaiIspAwbState awb = {0};
-  int rc = erhaiIspRender(raw, rawBytes, sw, sh, stride, 3u /* BGGR */, 64u, 1 /* rotate180 */,
-                          lin, (size_t)sw * sh, &awb, 0 /* BGRA */, bgra, (size_t)dw * 4u, NULL, 0, dw, dh);
+  int rc = renderPlain(raw, rawBytes, sw, sh, stride, 3u /* BGGR */, 2u, lin, (size_t)sw * sh, &awb, 1.0f, NULL,
+                       0 /* BGRA */, bgra, (size_t)dw * 4u, NULL, 0, dw, dh);
   assert(rc == 0);
 
   // Top-left pixel (10, 10) corresponds to bottom-right of raw -> bright and R > G > B!
@@ -182,9 +177,8 @@ static void test_warm_awb_and_sc820cs_420v_bounds(void)
   assert(yPlane && uvPlane);
 
   ErhaiIspAwbState awb = {0};
-  int rc = erhaiIspRender(raw, rawBytes, sw, sh, stride, 3u, 64u, 1,
-                          lin, (size_t)sw * sh, &awb, 1 /* 420v */,
-                          yPlane, dw, uvPlane, dw, dw, dh);
+  int rc = renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awb, 1.0f, NULL, 1 /* 420v */,
+                       yPlane, dw, uvPlane, dw, dw, dh);
   assert(rc == 0);
   const uint8_t midY = yPlane[(dh / 2u) * dw + (dw / 2u)];
   const uint8_t midCb = uvPlane[(dh / 4u) * dw + (dw / 2u)];
@@ -197,19 +191,23 @@ static void test_warm_awb_and_sc820cs_420v_bounds(void)
   // AWB strongly corrects blue upward while retaining gentle warm ambience.
   fill_bggr_color(raw, sw, sh, stride, 464, 364, 214);
   ErhaiIspAwbState warmAwb = {0};
-  rc = erhaiIspRender(raw, rawBytes, sw, sh, stride, 3u, 64u, 1,
-                      lin, (size_t)sw * sh, &warmAwb, 1,
-                      yPlane, dw, uvPlane, dw, dw, dh);
+  rc = renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &warmAwb, 1.0f, NULL, 1, yPlane, dw,
+                   uvPlane, dw, dw, dh);
   assert(rc == 0);
   assert(warmAwb.gainB > 1.5f && warmAwb.gainB < 2.0f); // corrected upward, but not over-cooled to 2.0
   assert(warmAwb.gainR > 0.70f && warmAwb.gainR < 0.90f);
 
   // 3) Bounds rejections
-  assert(erhaiIspRender(raw, rawBytes - 1, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awb, 1, yPlane, dw, uvPlane, dw, dw, dh) != 0);
-  assert(erhaiIspRender(raw, rawBytes, sw, sh, stride, 4u, 64u, 1, lin, (size_t)sw * sh, &awb, 1, yPlane, dw, uvPlane, dw, dw, dh) != 0);
-  assert(erhaiIspRender(raw, rawBytes, sw, sh, stride, 3u, 1023u, 1, lin, (size_t)sw * sh, &awb, 1, yPlane, dw, uvPlane, dw, dw, dh) != 0);
-  assert(erhaiIspRender(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh - 1, &awb, 1, yPlane, dw, uvPlane, dw, dw, dh) != 0);
-  assert(erhaiIspRender(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awb, 1, yPlane, dw, NULL, dw, dw, dh) != 0);
+  assert(renderPlain(raw, rawBytes - 1, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awb, 1.0f, NULL, 1, yPlane,
+                     dw, uvPlane, dw, dw, dh) != 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 4u, 2u, lin, (size_t)sw * sh, &awb, 1.0f, NULL, 1, yPlane, dw,
+                     uvPlane, dw, dw, dh) != 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 4u, lin, (size_t)sw * sh, &awb, 1.0f, NULL, 1, yPlane, dw,
+                     uvPlane, dw, dw, dh) != 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh - 1, &awb, 1.0f, NULL, 1, yPlane,
+                     dw, uvPlane, dw, dw, dh) != 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awb, 1.0f, NULL, 1, yPlane, dw,
+                     NULL, dw, dw, dh) != 0);
 
   free(raw);
   free(lin);
@@ -277,9 +275,9 @@ static void test_denoise_2d_3d_edge_and_motion(void)
 
   // Baseline without denoise at 16x gain
   ErhaiIspAwbState awb0 = {0};
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awb0, 16.0f, NULL,
-                          1, yNoDn, dw, uvNoDn, dw, dw, dh) == 0);
-  // Note: rotate180 flips raw left (dim noisy) -> output right half [dw/2+8 .. dw-8].
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awb0, 16.0f, NULL, 1, yNoDn, dw,
+                     uvNoDn, dw, dw, dh) == 0);
+  // Turned by 180 degrees: raw left (dim noisy) -> output right half [dw/2+8 .. dw-8].
   const double varRaw = plane_variance(yNoDn, dw, dw / 2u + 8u, dw - 8u, 8u, dh - 8u);
 
   // With 2D+3D denoise over 6 noisy frames of the same static scene
@@ -288,8 +286,8 @@ static void test_denoise_2d_3d_edge_and_motion(void)
   double varF1 = 0.0, varF6 = 0.0;
   for (int f = 0; f < 6; ++f) {
     fill_noisy_bggr_with_edge(raw, sw, sh, stride, &rng, 0);
-    assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awb1, 16.0f, &dn,
-                            1, yDn, dw, uvDn, dw, dw, dh) == 0);
+    assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awb1, 16.0f, &dn, 1, yDn, dw,
+                       uvDn, dw, dw, dh) == 0);
     double v = plane_variance(yDn, dw, dw / 2u + 8u, dw - 8u, 8u, dh - 8u);
     if (f == 0) varF1 = v;
     if (f == 5) varF6 = v;
@@ -306,8 +304,8 @@ static void test_denoise_2d_3d_edge_and_motion(void)
 
   // Motion test 1 (high contrast): suddenly darken bright half -> immediate transition, zero ghosting.
   fill_noisy_bggr_with_edge(raw, sw, sh, stride, &rng, 1);
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awb1, 16.0f, &dn,
-                          1, yDn, dw, uvDn, dw, dw, dh) == 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awb1, 16.0f, &dn, 1, yDn, dw,
+                     uvDn, dw, dw, dh) == 0);
   const uint8_t movedLeft = yDn[(dh / 2u) * dw + 16u];
   const uint8_t staticRight = yDn[(dh / 2u) * dw + (dw - 16u)];
   assert(erhaiIspAbsI32((int32_t)movedLeft - (int32_t)staticRight) < 16);
@@ -317,16 +315,16 @@ static void test_denoise_2d_3d_edge_and_motion(void)
   ErhaiIspAwbState awbLow = {0};
   erhaiIspDenoiseReset(&dn);
   for (int f = 0; f < 4; ++f) {
-    assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awbLow, 16.0f, &dn,
-                            1, yDn, dw, uvDn, dw, dw, dh) == 0);
+    assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awbLow, 16.0f, &dn, 1, yDn, dw,
+                       uvDn, dw, dw, dh) == 0);
   }
   // Now shift the frame slightly brighter by only +35 raw counts (~+16 Y counts in sRGB)
   fill_bggr_color(raw, sw, sh, stride, 199, 199, 199);
   ErhaiIspAwbState awbRef = awbLow;
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awbRef, 16.0f, NULL,
-                          1, yNoDn, dw, uvNoDn, dw, dw, dh) == 0);
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awbLow, 16.0f, &dn,
-                          1, yDn, dw, uvDn, dw, dw, dh) == 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awbRef, 16.0f, NULL, 1, yNoDn, dw,
+                     uvNoDn, dw, dw, dh) == 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awbLow, 16.0f, &dn, 1, yDn, dw,
+                     uvDn, dw, dw, dh) == 0);
   const uint8_t refY = yNoDn[(dh / 2u) * dw + (dw / 2u)];
   const uint8_t dnY = yDn[(dh / 2u) * dw + (dw / 2u)];
   printf("low-contrast motion: refY=%u dnY=%u delta=%d\n", refY, dnY, erhaiIspAbsI32((int32_t)refY - (int32_t)dnY));
@@ -335,11 +333,11 @@ static void test_denoise_2d_3d_edge_and_motion(void)
   // Format switch (resize + BGRA + back to 420v) must reallocate/reset cleanly under ASan.
   uint8_t *bgra = (uint8_t *)calloc(80u * 60u * 4u, 1);
   assert(bgra);
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awb1, 16.0f, &dn,
-                          0, bgra, 80u * 4u, NULL, 0, 80u, 60u) == 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awb1, 16.0f, &dn, 0, bgra,
+                     80u * 4u, NULL, 0, 80u, 60u) == 0);
   assert(dn.prevValid == 0);
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 1, lin, (size_t)sw * sh, &awb1, 16.0f, &dn,
-                          1, yDn, dw, uvDn, dw, dw, dh) == 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 2u, lin, (size_t)sw * sh, &awb1, 16.0f, &dn, 1, yDn, dw,
+                     uvDn, dw, dw, dh) == 0);
   assert(dn.prevValid == 1);
 
   erhaiIspDenoiseFree(&dn);
@@ -361,7 +359,7 @@ static void test_edge_cases_strides_and_sanitization(void)
   assert(raw && lin);
   fill_bggr_color(raw, sw, sh, stride, 364, 364, 364);
 
-  // 1) Non-finite sensorGain and corrupted AWB state must be sanitized cleanly without NaN propagation.
+  // 1) A gain below 1x and corrupted AWB state must be sanitized cleanly without NaN propagation.
   const uint32_t dw = 32, dh = 24;
   const size_t padStride = dw + 16u;
   uint8_t *yPad = (uint8_t *)malloc(padStride * dh);
@@ -372,9 +370,8 @@ static void test_edge_cases_strides_and_sanitization(void)
 
   ErhaiIspAwbState badAwb = {NAN, -1.0f, INFINITY, 1.0f, 1};
   ErhaiIspDenoiseBuf dn = {0};
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 0 /* rotate180=0 */,
-                          lin, (size_t)sw * sh, &badAwb, NAN, &dn, 1,
-                          yPad, padStride, uvPad, padStride, dw, dh) == 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 0u, lin, (size_t)sw * sh, &badAwb, 0.0f, &dn, 1, yPad,
+                     padStride, uvPad, padStride, dw, dh) == 0);
   assert(isfinite(badAwb.gainR) && badAwb.gainR > 0.0f);
   assert(isfinite(badAwb.gainB) && badAwb.gainB > 0.0f);
   assert(isfinite(badAwb.digital) && badAwb.digital > 0.0f);
@@ -388,9 +385,8 @@ static void test_edge_cases_strides_and_sanitization(void)
 
   // 2) Padded stride with denoise enabled (high gain), huge finite AWB clamp, and minimum 4x4 output geometry.
   ErhaiIspAwbState hugeAwb = {1e30f, 1e30f, 1e30f, 1.0f, 1};
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 0,
-                          lin, (size_t)sw * sh, &hugeAwb, 16.0f, &dn, 1,
-                          yPad, padStride, uvPad, padStride, dw, dh) == 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 0u, lin, (size_t)sw * sh, &hugeAwb, 16.0f, &dn, 1, yPad,
+                     padStride, uvPad, padStride, dw, dh) == 0);
   assert(hugeAwb.gainR <= 16.0f && hugeAwb.gainB <= 16.0f && hugeAwb.digital <= 16.0f);
   for (uint32_t y = 0; y < dh; ++y) {
     assert(yPad[(size_t)y * padStride + dw] == 0xA5);
@@ -401,9 +397,8 @@ static void test_edge_cases_strides_and_sanitization(void)
 
   uint8_t yMin[4 * 4] = {0};
   uint8_t uvMin[4 * 2] = {0};
-  assert(erhaiIspRenderEx(raw, rawBytes, sw, sh, stride, 3u, 64u, 0,
-                          lin, (size_t)sw * sh, &badAwb, 16.0f, &dn, 1,
-                          yMin, 4u, uvMin, 4u, 4u, 4u) == 0);
+  assert(renderPlain(raw, rawBytes, sw, sh, stride, 3u, 0u, lin, (size_t)sw * sh, &badAwb, 16.0f, &dn, 1, yMin, 4u,
+                     uvMin, 4u, 4u, 4u) == 0);
   assert(yMin[0] >= 16u && yMin[0] <= 235u);
 
   erhaiIspDenoiseFree(&dn);
@@ -434,12 +429,18 @@ static void test_camera_app_matches_extension_bgra(void)
   f.black = 64u;
   f.bytes = (uint32_t)rawBytes;
   uint32_t defW = 0, defH = 0;
-  assert(erhaiCameraDefaultSize(&f, &defW, &defH) == 0 && defW == 816u && defH == 612u);
+  erhaiCameraDefaultSize(&f, &defW, &defH);
+  assert(defW == 816u && defH == 612u);
+  f.turn = 1u;
+  erhaiCameraDefaultSize(&f, &defW, &defH);
+  assert(defW == 612u && defH == 816u);
+  f.turn = 2u;
   Sm8750CameraLiveFrame rearF = f;
   rearF.sensor = kSm8750CameraRear;
   rearF.width = 2104u;
   rearF.height = 1560u;
-  assert(erhaiCameraDefaultSize(&rearF, &defW, &defH) == 0 && defW == 1052u && defH == 780u);
+  erhaiCameraDefaultSize(&rearF, &defW, &defH);
+  assert(defW == 1052u && defH == 780u);
 
   // Feed identical multi-frame sequences (normal 3x gain, high 12x gain, and gainUnit=0 fallback)
   // at both the app's 816x612 resolution and the extension's 640x480 BGRA format (with padded stride).
@@ -465,10 +466,8 @@ static void test_camera_app_matches_extension_bgra(void)
 
       assert(erhaiCameraRenderBgra(&f, raw, rawBytes, linApp, (size_t)sw * sh, &awbApp,
                                    bgraApp, bgraStride, dw, dh) == 0);
-      const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
-      assert(erhaiIspRenderSensor(f.sensor, raw, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
-                                  linExt, (size_t)sw * sh, &awbExt, sensorGain, f.exposure, &dnExt,
-                                  0 /* BGRA */, bgraExt, bgraStride, NULL, 0, dw, dh) == 0);
+      assert(erhaiIspRender(&f, raw, f.bytes, linExt, (size_t)sw * sh, &awbExt, &dnExt, 0 /* BGRA */, bgraExt, bgraStride,
+                            NULL, 0, dw, dh) == 0);
 
       assert(memcmp(bgraApp, bgraExt, bgraStride * dh) == 0);
       assert(memcmp(&awbApp, &awbExt, sizeof(awbApp)) == 0);
@@ -489,7 +488,9 @@ static void test_camera_app_matches_extension_bgra(void)
   assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
   bad = f;
   bad.height = 4u;
-  assert(erhaiCameraDefaultSize(&bad, &defW, &defH) != 0);
+  assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+  bad = f;
+  bad.black = 1023u;
   assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
   assert(erhaiCameraRenderBgra(&f, raw, rawBytes - 1u, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
 
@@ -500,23 +501,9 @@ static void test_camera_app_matches_extension_bgra(void)
 
 static void test_sensor_table_and_rear_formats(void)
 {
-  // Invalid sensor IDs must return NULL and be rejected by erhaiIspRenderSensor / erhaiCameraFrameValid.
-  assert(erhaiIspSensorParams(0u) == NULL);
-  assert(erhaiIspSensorParams(3u) == NULL);
-  assert(erhaiIspSensorParams(UINT32_MAX) == NULL);
-
-  const uint32_t sensors[2] = {kSm8750CameraRear, kSm8750CameraFront};
-  for (unsigned i = 0; i < 2u; ++i) {
-    const ErhaiIspSensorParams *sp = erhaiIspSensorParams(sensors[i]);
-    assert(sp != NULL);
-    assert(sp->rotate180 == 1);
-    for (uint32_t nl = 0u; nl <= 256u; nl += 32u) {
-      ErhaiIspCcm m = erhaiIspAdaptCcm(sp->ccm, nl);
-      assert(m.rr + m.rg + m.rb == 256);
-      assert(m.gr + m.gg + m.gb == 256);
-      assert(m.br + m.bg + m.bb == 256);
-    }
-  }
+  // A position without a camera has no parameters, and its frames are rejected.
+  assert(erhaiIspOptics(0u) == NULL && erhaiIspOptics(3u) == NULL && erhaiIspOptics(UINT32_MAX) == NULL);
+  assert(erhaiIspOptics(kSm8750CameraRear) && erhaiIspOptics(kSm8750CameraFront));
 
   // Full-resolution SC1300CS 2x2 binned rear frame (2104x1560, stride 2640, BGGR) with asymmetric
   // bright red bottom-right quadrant (rotates 180 degrees to top-left).
@@ -561,9 +548,8 @@ static void test_sensor_table_and_rear_formats(void)
       uint8_t *yPlane = (uint8_t *)calloc((size_t)dw * dh, 1);
       uint8_t *uvPlane = (uint8_t *)calloc((size_t)dw * (dh / 2u), 1);
       assert(yPlane && uvPlane);
-      assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
-                                  lin, (size_t)sw * sh, &awb, 12.0f, 0u, &dn, 1,
-                                  yPlane, dw, uvPlane, dw, dw, dh) == 0);
+      assert(renderAs(kSm8750CameraRear, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, lin, (size_t)sw * sh,
+                      &awb, 12.0f, 0u, &dn, 1, yPlane, dw, uvPlane, dw, dw, dh) == 0);
       const uint8_t tlY = yPlane[(dh / 6u) * dw + (dw / 6u)];
       const uint8_t brY = yPlane[((dh * 5u) / 6u) * dw + ((dw * 5u) / 6u)];
       const uint8_t tlCr = uvPlane[(dh / 12u) * dw + ((dw / 6u) & ~1u) + 1u];
@@ -577,9 +563,8 @@ static void test_sensor_table_and_rear_formats(void)
       uint8_t *bgraSensor = (uint8_t *)calloc(bgraStride * dh, 1);
       uint8_t *bgraApp = (uint8_t *)calloc(bgraStride * dh, 1);
       assert(bgraSensor && bgraApp);
-      assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
-                                  lin, (size_t)sw * sh, &awb, 3.0f, 0u, &dn, 0,
-                                  bgraSensor, bgraStride, NULL, 0, dw, dh) == 0);
+      assert(renderAs(kSm8750CameraRear, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, lin, (size_t)sw * sh,
+                      &awb, 3.0f, 0u, &dn, 0, bgraSensor, bgraStride, NULL, 0, dw, dh) == 0);
       const uint8_t *tl = bgraSensor + ((size_t)(dh / 6u) * dw + (dw / 6u)) * 4u;
       const uint8_t *br = bgraSensor + ((size_t)((dh * 5u) / 6u) * dw + ((dw * 5u) / 6u)) * 4u;
       assert(tl[3] == 255u && br[3] == 255u);
@@ -597,6 +582,8 @@ static void test_sensor_table_and_rear_formats(void)
       rearF.gain = 3072u;
       rearF.gainUnit = 1024u;
       rearF.bytes = (uint32_t)rawBytes;
+      rearF.turn = 2u;
+      rearF.lineNs = 10416u;
       ErhaiIspAwbState awbApp = {0};
       assert(erhaiCameraFrameValid(&rearF, rawBytes) == 1);
       assert(erhaiCameraRenderBgra(&rearF, raw, rawBytes, lin, (size_t)sw * sh, &awbApp,
@@ -604,9 +591,8 @@ static void test_sensor_table_and_rear_formats(void)
       assert(memcmp(bgraSensor, bgraApp, bgraStride * dh) == 0);
 
       // Invalid sensor IDs must be rejected by both helpers.
-      assert(erhaiIspRenderSensor(0u, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, 64u,
-                                  lin, (size_t)sw * sh, &awbApp, 3.0f, 0u, NULL, 0,
-                                  bgraApp, bgraStride, NULL, 0, dw, dh) != 0);
+      assert(renderAs(0u, raw, rawBytes, sw, sh, stride, kSm8750CameraBGGR, lin, (size_t)sw * sh, &awbApp, 3.0f, 0u,
+                      NULL, 0, bgraApp, bgraStride, NULL, 0, dw, dh) != 0);
       rearF.sensor = 0u;
       assert(erhaiCameraFrameValid(&rearF, rawBytes) == 0);
       assert(erhaiCameraRenderBgra(&rearF, raw, rawBytes, lin, (size_t)sw * sh, &awbApp,
@@ -691,12 +677,12 @@ static void test_lens_shading(void)
     ErhaiIspAwbState awb;
     double keep;
   } kCases[] = {
-      {"rear", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 1.0f, 500u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 1.0},
-      {"rear dim", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 16.0f, 3195u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 0.416},
-      {"rear dark", kErhaiShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 16.0f, 3195u,
+      {"rear", kShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 1.0f, 500u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 1.0},
+      {"rear dim", kShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 16.0f, 3195u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 0.416},
+      {"rear dark", kShadingRear, kSm8750CameraRear, 2104u, 1560u, 2640u, 2080.0, 16.0f, 3195u,
        {1.0f, 1.0f, 2.0f, 16.0f, 1}, 0.0},
-      {"front", kErhaiShadingFront, kSm8750CameraFront, 1632u, 1224u, 2048u, 1632.0, 1.0f, 1000u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 1.0},
-      {"front warm", kErhaiShadingFrontWarm, kSm8750CameraFront, 1632u, 1224u, 2048u, 1632.0, 1.0f, 1000u,
+      {"front", kShadingFront, kSm8750CameraFront, 1632u, 1224u, 2048u, 1632.0, 1.0f, 1000u, {0.0f, 0.0f, 0.0f, 0.0f, 0}, 1.0},
+      {"front warm", kShadingFrontWarm, kSm8750CameraFront, 1632u, 1224u, 2048u, 1632.0, 1.0f, 1000u,
        {1.24f, 2.40f, 1.0f, 1.0f, 1}, 1.0},
   };
   const uint32_t dw = 1280u, dh = 720u, block = 8u;
@@ -711,9 +697,9 @@ static void test_lens_shading(void)
     const double level = 800.0;
     fill_shaded(kCases[n].table, w, h, kCases[n].stride, kCases[n].field, level, raw, gain);
     ErhaiIspAwbState awb = kCases[n].awb;
-    assert(erhaiIspRenderSensor(kCases[n].sensor, raw, (size_t)kCases[n].stride * h, w, h, kCases[n].stride,
-                                kSm8750CameraBGGR, 64u, lin, (size_t)w * h, &awb, kCases[n].gain, kCases[n].exposure,
-                                NULL, 1, yuv, dw, yuv + (size_t)dw * dh, dw, dw, dh) == 0);
+    assert(renderAs(kCases[n].sensor, raw, (size_t)kCases[n].stride * h, w, h, kCases[n].stride, kSm8750CameraBGGR,
+                    lin, (size_t)w * h, &awb, kCases[n].gain, kCases[n].exposure, NULL, 1, yuv, dw,
+                    yuv + (size_t)dw * dh, dw, dw, dh) == 0);
     double worst = 0.0;
     for (uint32_t y = 0; y < h; y += block) {
       for (uint32_t x = 0; x < w; x += block) {
@@ -733,18 +719,88 @@ static void test_lens_shading(void)
     assert(worst < 0.01);
   }
 
+  // Zero-strength shading in dark rear and front scenes skips building the shading mesh entirely.
+  {
+    const ErhaiIspShadingTable *rear = &erhaiIspOptics(kSm8750CameraRear)->shading;
+    const ErhaiIspShadingTable *front = &erhaiIspOptics(kSm8750CameraFront)->shading;
+    ErhaiIspAwbState darkAwb = {1.0f, 1.0f, 2.0f, 16.0f, 1};
+    ErhaiIspShading scratch;
+    assert(erhaiIspShadingPrepare(rear, 2104u, 1560u, 16.0f, 3195u * 10416.0f, &darkAwb, &scratch) == 0);
+    assert(erhaiIspShadingPrepare(rear, 2104u, 1560u, 1.0f, 500u * 10416.0f, &darkAwb, &scratch) == 1);
+    assert(erhaiIspShadingPrepare(front, 1632u, 1224u, 64.0f, 10000u * 13333.0f, &darkAwb, &scratch) == 0);
+    assert(erhaiIspShadingPrepare(front, 1632u, 1224u, 1.0f, 1000u * 13333.0f, &darkAwb, &scratch) == 1);
+  }
+
   // A clipped site stays at the clipping level, so that a blown highlight in a corner stays white.
   memset(raw, 0xff, (size_t)2640u * 1560u);
   ErhaiIspAwbState awb = {0};
-  assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, (size_t)2640u * 1560u, 2104u, 1560u, 2640u, kSm8750CameraBGGR, 64u,
-                              lin, (size_t)2104u * 1560u, &awb, 1.0f, 500u, NULL, 1,
-                              yuv, dw, yuv + (size_t)dw * dh, dw, dw, dh) == 0);
+  assert(renderAs(kSm8750CameraRear, raw, (size_t)2640u * 1560u, 2104u, 1560u, 2640u, kSm8750CameraBGGR, lin,
+                  (size_t)2104u * 1560u, &awb, 1.0f, 500u, NULL, 1, yuv, dw, yuv + (size_t)dw * dh, dw, dw, dh) == 0);
   for (size_t i = 0; i < (size_t)2104u * 1560u; ++i) assert(lin[i] == 1023u - 64u);
 
   free(raw);
   free(lin);
   free(gain);
   free(yuv);
+}
+
+// Whatever way up the sensor is, the upright picture is the same: the same scene seen through each colour order in each of the
+// four directions gives the same samples and the same picture as the frame that needs no turning.
+static void test_turns(void)
+{
+  enum { W = 160, H = 120, SITES = W * H };
+  static uint16_t scene[H][W][3], lin[SITES], row[W];
+  static uint8_t raw[W * W / 4 * 5], upright[2][SITES * 4];
+  uint32_t rng = 0x2468aceu;
+  for (uint32_t y = 0; y < H; ++y)
+    for (uint32_t x = 0; x < W; ++x)
+      for (uint32_t c = 0; c < 3u; ++c)
+        scene[y][x][c] = (uint16_t)(100u + (x * (c + 1u) + y * (3u - c)) % 600u + lcg_next(&rng) % 32u);
+  for (uint32_t bayer = 0; bayer < 4u; ++bayer) {
+    for (uint32_t turn = 0; turn < 4u; ++turn) {
+      const uint32_t w = (turn & 1u) ? H : W, h = (turn & 1u) ? W : H, stride = w / 4u * 5u;
+      for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+          // Where sensor site (x, y) lies in the picture once it is turned clockwise by `turn` quarters.
+          const uint32_t ux = turn == 0u ? x : turn == 1u ? h - 1u - y : turn == 2u ? w - 1u - x : y;
+          const uint32_t uy = turn == 0u ? y : turn == 1u ? x : turn == 2u ? h - 1u - y : w - 1u - x;
+          row[x] = scene[uy][ux][sm8750BayerChannel(bayer, y, x)];
+        }
+        pack_raw10_row(raw + (size_t)y * stride, row, w);
+      }
+      ErhaiIspAwbState awb = {0};
+      assert(renderPlain(raw, (size_t)stride * h, w, h, stride, bayer, turn, lin, SITES, &awb, 1.0f, NULL, 0, upright[0],
+                         W * 4u, NULL, 0, W, H) == 0);
+      const uint32_t turned = sm8750BayerTurned(bayer, turn);
+      for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x)
+          assert(lin[y * W + x] == scene[y][x][sm8750BayerChannel(turned, y, x)] - 64u);
+      for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) row[x] = scene[y][x][sm8750BayerChannel(turned, y, x)];
+        pack_raw10_row(raw + (size_t)y * (W / 4 * 5), row, W);
+      }
+      ErhaiIspAwbState plain = {0};
+      assert(renderPlain(raw, (size_t)(W / 4 * 5) * H, W, H, W / 4 * 5, turned, 0u, lin, SITES, &plain, 1.0f, NULL, 0,
+                         upright[1], W * 4u, NULL, 0, W, H) == 0);
+      assert(memcmp(upright[0], upright[1], SITES * 4u) == 0);
+    }
+  }
+
+  // The frame after the tablet was turned must not be blended with the one before.
+  static uint8_t yuv[2][64 * 64 * 3 / 2];
+  ErhaiIspAwbState a = {0}, b = {0};
+  ErhaiIspDenoiseBuf kept = {0}, fresh = {0};
+  for (uint32_t turn = 2u; turn < 4u; ++turn) {
+    fill_noisy_bggr_with_edge(raw, W, H, W / 4 * 5, &rng, 0);
+    erhaiIspDenoiseReset(&fresh);
+    assert(renderPlain(raw, (size_t)(W / 4 * 5) * H, W, H, W / 4 * 5, 3u, turn, lin, SITES, &a, 16.0f, &kept, 1, yuv[0], 64u,
+                       yuv[0] + 64 * 64, 64u, 64u, 64u) == 0);
+    assert(renderPlain(raw, (size_t)(W / 4 * 5) * H, W, H, W / 4 * 5, 3u, turn, lin, SITES, &b, 16.0f, &fresh, 1, yuv[1], 64u,
+                       yuv[1] + 64 * 64, 64u, 64u, 64u) == 0);
+    assert(memcmp(yuv[0], yuv[1], sizeof yuv[0]) == 0);
+  }
+  erhaiIspDenoiseFree(&kept);
+  erhaiIspDenoiseFree(&fresh);
 }
 
 int main(void)
@@ -758,6 +814,7 @@ int main(void)
   test_camera_app_matches_extension_bgra();
   test_sensor_table_and_rear_formats();
   test_lens_shading();
+  test_turns();
   puts("erhai-camera-isp-host: PASS");
   return 0;
 }

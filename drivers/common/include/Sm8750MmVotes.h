@@ -3,14 +3,14 @@
 // NoC's BCM MM1 ("MM1"). One RPMh vote per resource per DRV: a DRV-2 vote replaces that DRV's earlier one, so two drivers voting the
 // same resource from DRV-2 overwrite each other, and one's release would drop the other's need. This helper reference-counts them:
 // every client records the level it needs of each resource, the vote sent is the maximum over the clients (with the display's floor
-// for a rail), and only what changes is sent. Include it as <Sm8750MmVotes.h> (tooling/k27/build-native-kext.py puts package/include on
-// every kext's include path). docs/drivers/camera.md §4.3.1 is the reference.
+// for a rail), and only what changes is sent.
+// docs/drivers/camera.md §4.3.1 is the reference.
 //
 // Who votes what (2026-11-12): Sm8750Video (V1-V3: MXC svs, MMCX low_svs, MM1 on while the core is powered) and Sm8750Camera (levels
 // 2-3: MXC low_svs for CAMCC, MMCX no need of its own (the boot display's vote covers CAMCC's low_svs) but its floor declared, MM1 on
 // for the camera NoC's qnm_camnoc_hf while a level 3 stream runs). The boot
 // framebuffer's need (ABL left MMCX at NOM_L1) is the MMCX floor every
-// client declares (Sm8750Video's sm8750-video-mmcx-floor, Sm8750Camera's sm8750-camera-mmcx-floor, both 0x140 by default); the floor word
+// client declares (Sm8750Video and Sm8750Camera: 0x140); the floor word
 // keeps the highest floor any client declared, so no client's vote ever goes below another's floor. Sm8750Gpu votes CX, MX, the DDR
 // BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three: it only defines the words. Sm8750Dpu (its cold path) and Sm8750Dp
 // (the DisplayPort controller, while it runs) need MMCX.
@@ -18,7 +18,7 @@
 // The words (defined by Sm8750Gpu in board/Sm8750Gpu.cpp next to sm8750_scm_owner and the WCN rails' words, for the same reason:
 // Sm8750Gpu links before every user, whose descriptors name org.erhai.driver.Sm8750Gpu as a library, so the KC resolves every import
 // to that one copy):
-//   sm8750_mm_votes_owner      0 free, else the holder's tag (Sm8750MmTagVideo "VIDE", Sm8750MmTagCamera "CAM1": their DRV-2 tags)
+//   sm8750_mm_votes_owner      0 free, else the holder's tag (Sm8750MmTagVideo "VIDE", Sm8750MmTagCamera "CAM1")
 //   sm8750_mm_votes[32]        need[r][c] at 4 r + c: client c's need of resource r (a rail: the vlvl, 0 = none; MM1: the BCM command
 //                             word, 0 = none); floor[r] at 12 + r (a rail's floor vlvl, the highest declared); sent[r] at 16 + r (a
 //                             rail: the hlvl DRV-2 holds from us; MM1: the word sent) with word 20's bit r saying sent[r] is valid;
@@ -26,8 +26,7 @@
 //
 // The protocol (this file implements it; nothing else writes the words):
 //   lock     compare-exchange 0 -> tag, 1 ms between tries (sleep_ms), at most bound_ms (default 5000); past it the update answers
-//            Sm8750MmBusy and changes nothing. Lock order: this lock, then the DRV-2 lock (taken inside ops->send). Never held across
-//            anything but one update.
+//            Sm8750MmBusy and changes nothing. Never held across anything but one update.
 //   update   for the resources in `mask`: the client's needs replaced; the floor raised to the client's; each resource's vote is the
 //            maximum (a rail: max(floor, every need), as its first hlvl reaching it; MM1: valid when any client needs it, x the sum
 //            and y the maximum of the needs' x/y, commit set; off = commit only) and is sent when it differs from what was sent, or
@@ -61,7 +60,7 @@ enum {
     SM8750_MM_WORDS = 32,
 };
 enum {
-    Sm8750MmTagVideo = 0x56494445u,            // "VIDE" (Sm8750Video's DRV-2 tag)
+    Sm8750MmTagVideo = 0x56494445u,            // "VIDE" (Sm8750Video)
     Sm8750MmTagCamera = 0x43414d31u,           // "CAM1" (Sm8750Camera's)
     Sm8750MmDefaultBoundMs = 5000,
 };
@@ -108,8 +107,7 @@ typedef struct Sm8750MmVotesOps {
     uint32_t (*address)(void *context, unsigned resource);
     // A rail: the first hlvl whose vlvl reaches `vlvl` (vlvl 0: hlvl 0). 0, or negative (no level reaches it).
     int (*arc_level)(void *context, unsigned resource, uint32_t vlvl, uint32_t *hlvl);
-    // One transaction of `count` (1..3) commands through an idle ACTIVE TCS of apps DRV-2, every command waited for; the callee
-    // takes the DRV-2 lock (sm8750_rpmh_drv2_owner) around it. 0, or negative.
+    // One batch of `count` (1..3) commands of the kernel's RPMh service, every command waited for. 0, or negative.
     int (*send)(void *context, const Sm8750MmCmd *cmds, unsigned count);
     void (*sleep_ms)(void *context, uint32_t ms);           // blocks (thread context)
     void (*report)(void *context, uint32_t event, uint32_t a, uint32_t b);   // optional
@@ -310,84 +308,6 @@ static inline int sm8750_mm_votes_bus(Sm8750MmVotes *v, int on)
 {
     const uint32_t need[SM8750_MM_RESOURCES] = {0, 0, on ? SM8750_MM_BCM_ON : 0u};
     return sm8750_mm_votes_update(v, 1u << SM8750_MM_MM1, need);
-}
-
-// ------------------------------------------------------------------------------------------------- cmd-db, for the rails
-// The AOP command database (Linux drivers/soc/qcom/cmd-db.c's layout: a 144-byte header with eight 16-byte slave records, 24-byte
-// entries, aux data from the data area) read for a client that has no reader of its own: a rail's address and its level table
-// (u16 vlvl per hlvl, zero padded; hlvl 0 may be 0), and a BCM's address. As Sm8750Video's VideoRpmh.h reads it.
-typedef struct Sm8750MmArc {
-    uint32_t addr;
-    uint16_t vlvl[16];
-    unsigned count;
-} Sm8750MmArc;
-enum { SM8750_MM_SLAVE_ARC = 3, SM8750_MM_SLAVE_BCM = 5 };
-static inline uint32_t sm8750_mm_le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
-// 0 and the entry's address/aux, -1 not a cmd-db, -2 no such entry, -3 corrupt (or of another slave type, or not unique).
-static inline int sm8750_mm_cmd_db(const uint8_t *db, uint32_t bytes, const char *name, unsigned slave, uint32_t *addr,
-                                  uint32_t *auxOffset, uint32_t *auxLen)
-{
-    if (!db || bytes < 144 || (sm8750_mm_le16(db + 4) | sm8750_mm_le16(db + 6) << 16) != 0x0c0330dbu) return -1;
-    uint8_t key[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    unsigned length = 0;
-    while (length < 8 && name[length]) {
-        key[length] = (uint8_t)name[length];
-        ++length;
-    }
-    if (!length || name[length]) return -2;
-    unsigned matches = 0;
-    uint32_t a = 0, s = 0, ao = 0, al = 0;
-    for (unsigned k = 0; k < 8; ++k) {
-        const uint8_t *h = db + 8 + 16 * k;
-        const uint32_t id = sm8750_mm_le16(h), table = 144 + sm8750_mm_le16(h + 2), data = 144 + sm8750_mm_le16(h + 4),
-                       count = sm8750_mm_le16(h + 6);
-        if (!id) break;
-        if (table > bytes || count > (bytes - table) / 24 || data > bytes) return -3;
-        for (uint32_t n = 0; n < count; ++n) {
-            const uint8_t *p = db + table + 24 * n;
-            int same = 1;
-            for (unsigned i = 0; i < 8 && same; ++i) same = p[i] == key[i];
-            if (!same) continue;
-            ++matches;
-            s = id;
-            a = sm8750_mm_le16(p + 16) | sm8750_mm_le16(p + 18) << 16;
-            al = sm8750_mm_le16(p + 20);
-            ao = data + sm8750_mm_le16(p + 22);
-        }
-    }
-    if (!matches) return -2;
-    if (matches != 1 || s != slave || (a >> 16) != slave || (a & 3) || ao > bytes || al > bytes - ao) return -3;
-    *addr = a;
-    if (auxOffset) *auxOffset = ao;
-    if (auxLen) *auxLen = al;
-    return 0;
-}
-static inline int sm8750_mm_cmd_db_arc(const uint8_t *db, uint32_t bytes, const char *name, Sm8750MmArc *arc)
-{
-    uint32_t addr = 0, ao = 0, al = 0;
-    const int rc = sm8750_mm_cmd_db(db, bytes, name, SM8750_MM_SLAVE_ARC, &addr, &ao, &al);
-    if (rc) return rc;
-    const uint32_t entries = al / 2;
-    if (!entries || entries > 16) return -3;
-    arc->addr = addr;
-    for (unsigned i = 0; i < 16; ++i) arc->vlvl[i] = i < entries ? (uint16_t)sm8750_mm_le16(db + ao + 2 * i) : 0;
-    arc->count = 1;
-    while (arc->count < entries && arc->vlvl[arc->count]) arc->count++;
-    return arc->count < 2 ? -3 : 0;   // a dummy ARC: nothing to vote
-}
-// The first hlvl whose vlvl reaches the request (vlvl 0: hlvl 0). 0, or -3 when every level is lower.
-static inline int sm8750_mm_arc_level(const Sm8750MmArc *arc, uint32_t vlvl, uint32_t *hlvl)
-{
-    if (!vlvl) {
-        *hlvl = 0;
-        return 0;
-    }
-    for (uint32_t h = 0; h < arc->count; ++h)
-        if (arc->vlvl[h] >= vlvl) {
-            *hlvl = h;
-            return 0;
-        }
-    return -3;
 }
 
 #ifdef __cplusplus

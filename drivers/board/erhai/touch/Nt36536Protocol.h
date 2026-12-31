@@ -10,6 +10,8 @@
 
 /* nt36536.c msleep(500): from the panel's power-up or reset to the first transfer. */
 #define NT36536_SETTLE_MS       500u
+/* nt36536.c nvt_bootloader_reset. */
+#define NT36536_RESET_MS        5u
 
 #define NT36536_REPORT          0x130900u
 #define NT36536_HOST_COMMAND    0x130950u
@@ -32,6 +34,20 @@ struct nt36536_trim {
 struct nt36536_reply {
     uint8_t bytes[NT36536_INFO_BYTES];
     unsigned length;
+};
+
+enum nt36536_step {
+    NT36536_RESET, NT36536_IDENTIFY, NT36536_DESCRIBE, NT36536_UPLOAD, NT36536_COPY, NT36536_BOOT, NT36536_STARTED
+};
+
+/* How far nt36536_start_step() has got: all zero at first. */
+struct nt36536_start {
+    enum nt36536_step step;     /* the next one */
+    unsigned part, count;       /* of the image; bytes of that part sent, or polls made */
+    const char *failed;         /* the step that failed, with the answer it failed on in reply */
+    struct nt36536_trim trim;
+    struct touch_spi_levels levels;
+    struct nt36536_reply reply; /* NT36536_FIRMWARE_INFO of a controller that has started */
 };
 
 struct nt36536_contact {
@@ -82,19 +98,11 @@ static inline void nt36536_read(struct touch_spi *spi, uint32_t address, uint8_t
     touch_spi_end(spi);
 }
 
-/* nt36536.c nvt_bootloader_reset. */
-static inline void nt36536_bootloader_reset(struct touch_spi *spi)
-{
-    nt36536_write_word(spi, NT36536_BOOTLOADER, 0x69, 1);
-    touch_sleep_ms(5);
-}
-
-/* The first step after NT36536_SETTLE_MS; 0 if the chip is another one. levels collects the bus during the address byte,
- * the idle chip select included. */
+/* After a reset; 0 if the chip is another one. levels collects the bus during the address byte, the idle chip select
+ * included. */
 static inline int nt36536_read_trim(struct touch_spi *spi, struct nt36536_trim *trim, struct touch_spi_levels *levels)
 {
     const uint8_t zeros[6] = {0, 0, 0, 0, 0, 0};
-    nt36536_bootloader_reset(spi);
     nt36536_write(spi, 0x1fb104, zeros, sizeof(zeros));
     /* Linux leaves the trim page selected between the dummy write and read. */
     touch_spi_sample(spi, levels, 1u << TOUCH_SPI_CS);
@@ -113,9 +121,16 @@ static inline int nt36536_reset_complete(uint8_t state)
     return state >= 0xa0 && state <= 0xaf;
 }
 
-/* Downloads the 258048-byte image after nt36536_read_trim() and starts it. Returns null with NT36536_FIRMWARE_INFO in reply,
- * or the name of the step that failed with the answer it failed on. */
-static inline const char *nt36536_load(struct touch_spi *spi, const uint8_t *image, struct nt36536_reply *reply)
+static inline unsigned nt36536_start_failed(struct nt36536_start *start, const char *step)
+{
+    start->failed = step;
+    start->step = NT36536_STARTED;
+    return 0;
+}
+
+/* Starts the controller, NT36536_SETTLE_MS after its power-up, with the 258048-byte image: one step per call, none longer than
+ * a block of the image takes. Returns how many milliseconds have to pass before the next call. NT36536_STARTED is the end. */
+static inline unsigned nt36536_start_step(struct touch_spi *spi, const uint8_t *image, struct nt36536_start *start)
 {
     static const struct {
         uint32_t address, offset, size, crc;
@@ -123,46 +138,66 @@ static inline const char *nt36536_load(struct touch_spi *spi, const uint8_t *ima
         {0, 0x250, 0x1fe44, 0xa6b863ae}, {0x100000, 0x22000, 0x159f8, 0xdf14ad7e},
         {0x1159f8, 0, 0x100, 0}, {0x115af8, 0x100, 0x100, 0},
     };
-    uint8_t *state = reply->bytes;
+    enum { BLOCK_BYTES = 1024 };
+    uint8_t *state = start->reply.bytes;
 
-    reply->length = 1;
-    nt36536_read(spi, 0x1fb12c, state, 1);
-    if (*state & 1) return "cascade";
-    nt36536_bootloader_reset(spi);
-    for (unsigned i = 0; i < 2; ++i) {
-        const uint32_t reg = 0x1fcc30 + 16 * i;
-        nt36536_write_word(spi, reg, parts[i].address, 3);
-        nt36536_write_word(spi, reg + 4, parts[i].size - 1, 3);
-        nt36536_write_word(spi, reg + 8, parts[i].crc, 4);
-    }
-    nt36536_write_word(spi, NT36536_AUTO_COPY, 0x56, 1);
-    for (unsigned i = 0; i < 4; ++i) {
-        for (uint32_t n = 0; n < parts[i].size; n += 1024) {
-            const uint32_t left = parts[i].size - n;
-            nt36536_write(spi, parts[i].address + n, image + parts[i].offset + n, left < 1024 ? left : 1024);
+    switch (start->step) {
+    case NT36536_RESET:
+        nt36536_write_word(spi, NT36536_BOOTLOADER, 0x69, 1);
+        start->step = NT36536_IDENTIFY;
+        return NT36536_RESET_MS;
+    case NT36536_IDENTIFY:
+        if (!nt36536_read_trim(spi, &start->trim, &start->levels)) return nt36536_start_failed(start, "trim");
+        start->reply.length = 1;
+        nt36536_read(spi, 0x1fb12c, state, 1);
+        if (*state & 1) return nt36536_start_failed(start, "cascade");
+        nt36536_write_word(spi, NT36536_BOOTLOADER, 0x69, 1);
+        start->step = NT36536_DESCRIBE;
+        return NT36536_RESET_MS;
+    case NT36536_DESCRIBE:
+        for (unsigned i = 0; i < 2; ++i) {
+            const uint32_t reg = 0x1fcc30 + 16 * i;
+            nt36536_write_word(spi, reg, parts[i].address, 3);
+            nt36536_write_word(spi, reg + 4, parts[i].size - 1, 3);
+            nt36536_write_word(spi, reg + 8, parts[i].crc, 4);
         }
+        nt36536_write_word(spi, NT36536_AUTO_COPY, 0x56, 1);
+        start->step = NT36536_UPLOAD;
+        return 0;
+    case NT36536_UPLOAD: {
+        const uint32_t sent = start->count, left = parts[start->part].size - sent;
+        nt36536_write(spi, parts[start->part].address + sent, image + parts[start->part].offset + sent,
+                      left < BLOCK_BYTES ? left : BLOCK_BYTES);
+        start->count += BLOCK_BYTES;
+        if (left <= BLOCK_BYTES) {
+            start->count = 0;
+            if (++start->part == 4) start->step = NT36536_COPY;
+        }
+        return 0;
     }
-    /* nt36536.c nvt_check_tx_auto_copy: 200 polls, 1 ms after each that is not done. */
-    *state = 0xff;
-    for (unsigned n = 0; n < 200 && *state; ++n) {
+    case NT36536_COPY:
+        /* nt36536.c nvt_check_tx_auto_copy: 200 polls, 1 ms apart. */
         nt36536_read(spi, NT36536_AUTO_COPY, state, 1);
-        if (*state) touch_sleep_ms(1);
-    }
-    if (*state) return "SRAM copy";
-    /* nt36536.c nvt_fw_crc_enable, then nvt_boot_ready. */
-    nt36536_write_word(spi, NT36536_RESET_STATE, 0, 1);
-    nt36536_write_word(spi, NT36536_HOST_COMMAND, 0xae, 1);
-    nt36536_write_word(spi, 0x1fb50d, 1, 1);
-    /* nt36536.c nvt_check_fw_reset_state: 11 polls, 10 ms before each. */
-    for (unsigned n = 0; n < 11; ++n) {
-        touch_sleep_ms(10);
+        if (*state) return ++start->count < 200 ? 1 : nt36536_start_failed(start, "SRAM copy");
+        /* nt36536.c nvt_fw_crc_enable, then nvt_boot_ready. */
+        nt36536_write_word(spi, NT36536_RESET_STATE, 0, 1);
+        nt36536_write_word(spi, NT36536_HOST_COMMAND, 0xae, 1);
+        nt36536_write_word(spi, 0x1fb50d, 1, 1);
+        start->count = 0;
+        start->step = NT36536_BOOT;
+        return 10;
+    case NT36536_BOOT:
+        /* nt36536.c nvt_check_fw_reset_state: 11 polls, 10 ms before each. */
         nt36536_read(spi, NT36536_RESET_STATE, state, 1);
-        if (nt36536_reset_complete(*state)) break;
+        if (!nt36536_reset_complete(*state)) return ++start->count < 11 ? 10 : nt36536_start_failed(start, "boot state");
+        start->reply.length = NT36536_INFO_BYTES;
+        nt36536_read(spi, NT36536_FIRMWARE_INFO, state, NT36536_INFO_BYTES);
+        if ((unsigned)state[0] + state[1] != 255) return nt36536_start_failed(start, "firmware info");
+        start->step = NT36536_STARTED;
+        return 0;
+    case NT36536_STARTED:
+        break;
     }
-    if (!nt36536_reset_complete(*state)) return "boot state";
-    reply->length = NT36536_INFO_BYTES;
-    nt36536_read(spi, NT36536_FIRMWARE_INFO, reply->bytes, NT36536_INFO_BYTES);
-    if ((unsigned)reply->bytes[0] + reply->bytes[1] != 255) return "firmware info";
     return 0;
 }
 

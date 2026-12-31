@@ -50,19 +50,6 @@ inline void qmiBegin(QmiWriter &w, uint8_t *buffer, uint32_t capacity, uint8_t t
   w.length = kQmiHeaderBytes;
 }
 
-// Raw bytes into the open TLV (or nothing at all when the message has already overflowed).
-inline void qmiRaw(QmiWriter &w, const void *from, uint32_t bytes)
-{
-  if (w.overflow) return;
-  if (!w.open || bytes > w.capacity - w.length) {
-    w.overflow = true;
-    return;
-  }
-  const uint8_t *p = static_cast<const uint8_t *>(from);
-  for (uint32_t i = 0; i < bytes; ++i) w.buffer[w.length + i] = p[i];
-  w.length += bytes;
-}
-
 inline void qmiLe(QmiWriter &w, uint64_t value, unsigned bytes)
 {
   if (w.overflow) return;
@@ -107,12 +94,6 @@ inline void qmiU8(QmiWriter &w, uint8_t type, uint8_t value)
   qmiLe(w, value, 1);
   qmiTlvEnd(w);
 }
-inline void qmiU16(QmiWriter &w, uint8_t type, uint16_t value)
-{
-  qmiTlvBegin(w, type);
-  qmiLe(w, value, 2);
-  qmiTlvEnd(w);
-}
 inline void qmiU32(QmiWriter &w, uint8_t type, uint32_t value)
 {
   qmiTlvBegin(w, type);
@@ -132,15 +113,6 @@ inline void qmiString(QmiWriter &w, uint8_t type, const char *text, uint32_t lim
   for (uint32_t i = 0; i < limit && text && text[i]; ++i) qmiLe(w, uint8_t(text[i]), 1);
   qmiTlvEnd(w);
 }
-// A TLV holding bytes (the file segments of the board-file and configuration downloads).
-inline void qmiBytes(QmiWriter &w, uint8_t type, const void *from, uint32_t bytes, unsigned countBytes)
-{
-  qmiTlvBegin(w, type);
-  if (countBytes) qmiLe(w, bytes, countBytes);
-  qmiRaw(w, from, bytes);
-  qmiTlvEnd(w);
-}
-
 // Writes the payload length into the header; returns the whole message's length, or 0 when anything overflowed or a TLV was left
 // open (a programming error the host tests catch).
 inline uint32_t qmiEnd(QmiWriter &w)
@@ -181,13 +153,6 @@ inline bool qmiReadU8(const QmiMessage &m, uint8_t type, uint8_t *out)
   uint64_t v = 0;
   if (!qmiScalar(m, type, 1, &v)) return false;
   if (out) *out = uint8_t(v);
-  return true;
-}
-inline bool qmiReadU16(const QmiMessage &m, uint8_t type, uint16_t *out)
-{
-  uint64_t v = 0;
-  if (!qmiScalar(m, type, 2, &v)) return false;
-  if (out) *out = uint16_t(v);
   return true;
 }
 inline bool qmiReadU32(const QmiMessage &m, uint8_t type, uint32_t *out)

@@ -24,7 +24,7 @@ typedef struct {
 
 typedef struct {
     QrtrPort port[SM8750_QRTR_MAX_PORTS];
-    uint32_t opened, closed, delivered, refused;
+    uint32_t opened, closed;
 } QrtrPorts;
 
 /* One server change to report: up 0 (gone: the old place) or 1 (appeared: the new one). */

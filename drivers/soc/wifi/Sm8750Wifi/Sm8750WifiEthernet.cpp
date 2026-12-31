@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750WifiEthernet: the macOS side of the Wi-Fi path as docs/drivers/wifi.md section 5.2 B settles it — **an Ethernet-like
-// interface, not a Wi-Fi one**: an IOEthernetController whose interface is the tablet's built-in primary en0, as a MacBook's
-// Wi-Fi is. With Sm8750Wifi's level 8 it carries the station's frames (802.3 both ways) through Sm8750Wifi's network boundary
-// (Sm8750WifiNet.h): it attaches with sm8750_wifi_net_attach, its output goes to sm8750_wifi_net_send, Sm8750Wifi's thread hands it
-// the received frames and the link's state (up once the port is authorized, down when the association ends). EAPOL frames
-// never come here: they are the 802.1X port's (docs §13.7).
+// Sm8750WifiEthernet: the macOS side of the Wi-Fi path, an Ethernet-like interface: an IOEthernetController whose interface is
+// the tablet's built-in primary en0, as a MacBook's Wi-Fi is. It carries the station's frames (802.3 both ways) through
+// Sm8750Wifi's network boundary (Sm8750WifiNet.h): its output goes to sm8750_wifi_net_send_mbuf, Sm8750Wifi's thread hands it
+// the received frames and the link's state (up once the port is authorized, down when the association ends).
 //
 // Why a separate kext: the controller needs IONetworkingFamily, and Sm8750Wifi — which owns the chip, the rails and the DMA
 // window — needs nothing of it. Its provider is Sm8750Wifi, the Wi-Fi function, which carries what a Mac's device tree carries
@@ -61,7 +59,6 @@ class Sm8750WifiEthernet : public IOEthernetController {
 
   IOEthernetInterface *fInterface = nullptr;
   // Direct output callers take errno; the family queue takes an IOOutputStatus.
-  bool fTxErrno = true;
   // A work loop of its own (Sm8750UsbNet's pattern). Boot 10g: without one the controller had its provider's (IOResources,
   // none), the family's command gate never ran, and en0 was UP and RUNNING in ifconfig while enable() was never called and
   // not one frame reached outputPacket.
@@ -71,7 +68,7 @@ class Sm8750WifiEthernet : public IOEthernetController {
   IOBasicOutputQueue *fQueue = nullptr;   // owned by IONetworkController
   bool fQueueEnabled = false, fQueueLink = false, fQueueRunning = false;  // fWorkLoop only
   int fLinkState = SM8750_WIFI_LINK_DOWN;                                 // fWorkLoop only
-  enum class QueueOp : uintptr_t { enable, link, medium, service };
+  enum class QueueOp : uintptr_t { enable, link, service };
   static IOReturn queueWorkLoopAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
   void runQueueOp(QueueOp op, uintptr_t value = 0, uintptr_t extra = 0, void *out = nullptr);
   UInt32 sendPacket(mbuf_t packet, bool queued);
@@ -100,19 +97,19 @@ class Sm8750WifiEthernet : public IOEthernetController {
   // the hook for the sheng event pair.
   virtual void linkChanged(bool) {}
   void syncRunning(bool authorized, bool force = false);
-  bool setMedium11(bool on11);
 
   // The link's medium, for Sm8750Wifi80211 (the subclass included at the end of this file): the Ethernet one is always there,
   // the IEEE 802.11 one (sm8750-wifi-sheng bit 0x1, the UniXNU-sheng macOS fact: "the framework lists wireless interfaces by
   // this media type" — their en0's SIOCGIFMEDIA answer, ShengEthernet.cpp:271-277) beside it while the apple80211 front end
-  // runs, and which of the two is the selected medium is a run-time switch (machdep.sm8750_wifi_sheng re-selects).
-  // fMedium11On, fLinkUp and fLinkSpeed are mutated strictly on fWorkLoop; fLinkUp uses acquire/release for lockless reads.
+  // runs. fSelectedMedium, one of the two, is set once before the link can change.
+  // fLinkUp and fLinkSpeed are mutated strictly on fWorkLoop; fLinkUp uses acquire/release for lockless reads.
   IONetworkMedium *fMedium = nullptr;
   IONetworkMedium *fMedium11 = nullptr;
+  IONetworkMedium *fSelectedMedium = nullptr;
   UInt64 fLinkSpeed = 0;
-  bool fMedium11On = false, fLinkUp = false;
+  bool fLinkUp = false;
 
- protected:   // Sm8750Wifi80211's free() reaches the chain (the medium members above too: applyMedium re-selects them)
+ protected:   // Sm8750Wifi80211's free() reaches the chain
   IOOutputQueue *createOutputQueue() override
   {
     fQueue = IOBasicOutputQueue::withTarget(this, static_cast<IOOutputAction>(&Sm8750WifiEthernet::queuedOutput), 0);
@@ -255,13 +252,12 @@ void Sm8750WifiEthernet::netLink(void *ctx, int state, const uint8_t *mac, uint3
     state = SM8750_WIFI_LINK_DOWN;
   const bool queueOpen = state != SM8750_WIFI_LINK_DOWN;
   const bool dataUp = state == SM8750_WIFI_LINK_DATA;
-  // The station takes en0's address unless a join profile names one of its own (WifiProfile.h, mac=); en0 then takes the
-  // station's, as a Mac's Wi-Fi interface takes a private address, so that its frames carry the source the station joined with.
+  // The frames must carry the address the station joined with: where the two differ, en0 takes the station's.
   if (mac && queueOpen && memcmp(mac, self->fAddress.bytes, sizeof self->fAddress.bytes) != 0) {
     ifnet_t ifp = self->fInterface ? self->fInterface->getIfnet() : nullptr;
     const errno_t rc = ifp ? ifnet_set_lladdr(ifp, mac, sizeof self->fAddress.bytes) : ENXIO;
     if (!rc) memcpy(self->fAddress.bytes, mac, sizeof self->fAddress.bytes);
-    note("the station joined with an address of its own (a join profile names one): the interface %s (%d)",
+    note("the station joined with an address of its own: the interface %s (%d)",
          rc ? "cannot take it, its frames carry the wrong source" : "takes it", rc);
   }
   bool stateChanged = false;
@@ -304,13 +300,6 @@ void Sm8750WifiEthernet::syncRunning(bool authorized, bool force)
   }
 }
 
-bool Sm8750WifiEthernet::setMedium11(bool on11)
-{
-  bool changed = false;
-  runQueueOp(QueueOp::medium, on11 ? 1u : 0u, 0, &changed);
-  return changed;
-}
-
 void Sm8750WifiEthernet::runQueueOp(QueueOp op, uintptr_t value, uintptr_t extra, void *out)
 {
   if (!fWorkLoop) return;
@@ -319,8 +308,8 @@ void Sm8750WifiEthernet::runQueueOp(QueueOp op, uintptr_t value, uintptr_t extra
                        reinterpret_cast<void *>(extra), out);
 }
 
-// All IOBasicOutputQueue control calls (setCapacity/start/stop/flush/service) and link/medium status updates run
-// under fWorkLoop, matching IOBasicOutputQueue.h and preventing concurrent netLink()/applyMedium() races.
+// All IOBasicOutputQueue control calls (setCapacity/start/stop/flush/service) and the link's status updates run
+// under fWorkLoop, matching IOBasicOutputQueue.h.
 IOReturn Sm8750WifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3)
 {
   auto *self = static_cast<Sm8750WifiEthernet *>(owner);
@@ -329,17 +318,6 @@ IOReturn Sm8750WifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, vo
   const bool value = rawValue != 0;
   if (op == QueueOp::service) {
     if (self->fQueue && self->fQueueRunning) self->fQueue->IOBasicOutputQueue::service(IOBasicOutputQueue::kServiceAsync);
-    return kIOReturnSuccess;
-  }
-  if (op == QueueOp::medium) {
-    IONetworkMedium *chosen = value ? self->fMedium11 : self->fMedium;
-    if (!chosen || !self->fMedium11 || value == self->fMedium11On) return kIOReturnSuccess;
-    self->fMedium11On = value;
-    self->setSelectedMedium(chosen);
-    const bool up = self->fLinkUp;
-    self->setLinkStatus(up ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen,
-                        up ? self->fLinkSpeed : 0);
-    if (arg3) *static_cast<bool *>(arg3) = true;
     return kIOReturnSuccess;
   }
   const int state = int(rawValue);
@@ -368,8 +346,7 @@ IOReturn Sm8750WifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, vo
       __atomic_store_n(&self->fLinkUp, dataUp, __ATOMIC_RELEASE);
       self->fLinkSpeed = speed;
       if (dataChanged) ++self->fLinkChanges;
-      IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
-      self->setLinkStatus(dataUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium, speed);
+      self->setLinkStatus(dataUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, self->fSelectedMedium, speed);
     }
     if (arg3) *static_cast<bool *>(arg3) = stateChanged;
   }
@@ -407,7 +384,7 @@ UInt32 Sm8750WifiEthernet::sendPacket(mbuf_t packet, bool queued)
   else if (rc == EMSGSIZE) ++fTxSize;
   else ++fTxRefused;
   fLastRefusal = rc;
-  return !queued && fTxErrno ? UInt32(rc) : kIOReturnOutputDropped;
+  return queued ? kIOReturnOutputDropped : UInt32(rc);
 }
 
 uint32_t Sm8750WifiEthernet::queueAction(void *ctx, sm8750_wifi_queue_action action)
@@ -419,8 +396,6 @@ uint32_t Sm8750WifiEthernet::queueAction(void *ctx, sm8750_wifi_queue_action act
     return 0;
   case SM8750_WIFI_RX_EAP_LISTENER:
     return __atomic_load_n(&self->fEapListeners, __ATOMIC_ACQUIRE) != 0;
-  case SM8750_WIFI_TX_DROP_COUNT:
-    return self->fQueue ? self->fQueue->IOBasicOutputQueue::getDropCount() : 0;
   }
   return 0;
 }
@@ -432,18 +407,13 @@ bool Sm8750WifiEthernet::start(IOService *provider)
     note("cannot install the family output queue");
     return false;
   }
-  uint32_t txErrno = 1;
-  if (!PE_parse_boot_argn("sm8750-wifi-txerr", &txErrno, sizeof txErrno)) txErrno = 1;
-  fTxErrno = txErrno != 0;
   // The address Sm8750Wifi gives its function (Sm8750Wifi::start always sets it), read before attachInterface publishes it.
   if (OSData *mac = OSDynamicCast(OSData, provider->getProperty("local-mac-address")))
     if (mac->getLength() == sizeof fAddress.bytes) memcpy(fAddress.bytes, mac->getBytesNoCopy(), sizeof fAddress.bytes);
 
   // The medium: Ethernet auto full duplex (what the interface has been until now), and — while the apple80211 front end runs
   // — an IEEE 802.11 auto one beside it, the UniXNU-sheng macOS-verified form (their en0's SIOCGIFMEDIA answer; the family
-  // answers that ioctl from this dictionary, ShengEthernet.cpp:271-277). sm8750-wifi-sheng bit 0x1 selects the 802.11 one from
-  // the start; both stay published either way, so the run-time switch (machdep.sm8750_wifi_sheng, Sm8750Wifi80211::applyMedium)
-  // only re-selects, never re-publishes.
+  // answers that ioctl from this dictionary, ShengEthernet.cpp:271-277). sm8750-wifi-sheng bit 0x1 selects the 802.11 one.
   uint32_t apple80211On = 0, sheng = 0;
   PE_parse_boot_argn("sm8750-wifi-apple80211", &apple80211On, sizeof apple80211On);
   PE_parse_boot_argn("sm8750-wifi-sheng", &sheng, sizeof sheng);
@@ -464,15 +434,14 @@ bool Sm8750WifiEthernet::start(IOService *provider)
   }
   media->release();
   fMedium = medium;   // kept for the link's changes (released in stop)
-  fMedium11On = apple80211On != 0 && (sheng & sm8750wifi::a80211::kShengMedium) != 0 && fMedium11 != nullptr;
-  IONetworkMedium *selected = fMedium11On ? fMedium11 : medium;
-  setSelectedMedium(selected);
+  fSelectedMedium = fMedium11 && (sheng & sm8750wifi::a80211::kShengMedium) ? fMedium11 : fMedium;
+  setSelectedMedium(fSelectedMedium);
   // The interface exists and is valid, but there is no link until Sm8750Wifi's port is authorized.
-  setLinkStatus(kIONetworkLinkValid, selected, 0);
+  setLinkStatus(kIONetworkLinkValid, fSelectedMedium, 0);
   if (fMedium11)
     note("the medium dictionary carries an IEEE 802.11 auto medium beside the Ethernet one (sm8750-wifi-apple80211): %s is "
-         "selected (sm8750-wifi-sheng bit 0x1, machdep.sm8750_wifi_sheng re-selects at run time)",
-         fMedium11On ? "the 802.11 one" : "the Ethernet one");
+         "selected (sm8750-wifi-sheng bit 0x1)",
+         fSelectedMedium == fMedium11 ? "the 802.11 one" : "the Ethernet one");
   if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
     note("cannot attach the interface");
     return false;
@@ -510,6 +479,7 @@ void Sm8750WifiEthernet::stop(IOService *provider)
     detachInterface(fInterface);
     OSSafeReleaseNULL(fInterface);
   }
+  fSelectedMedium = nullptr;
   OSSafeReleaseNULL(fMedium);
   OSSafeReleaseNULL(fMedium11);
   IOEthernetController::stop(provider);

@@ -1,16 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef SM8750_RPMH_H
 #define SM8750_RPMH_H
-#include <stddef.h>
 #include <stdint.h>
+#include "CmdDb.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* Host side of RPMh for the SM8750 (A830) GPU driver, ARCHITECTURE 4.1.1 and 4.3:
- *  - a snapshot of the AOP command DB (DT reserved memory cmd-db@81c60000, 0x20000 bytes),
- *    taken with aligned 32-bit reads, and name lookups of ARC (slave 3), VRM (slave 4) and
- *    BCM (slave 5) entries with their aux data;
+ *  - the GPU's resources out of the AOP command DB (CmdDb.h);
  *  - ARC level selection and BCM vote encoding;
  *  - ACTIVE votes through the kernel's RPMh transport (Sm8750RpmhVote.h);
  *  - the votes this driver holds itself on apps DRV-2 (mx/cx, CN0, DDR), with HLOS semantics,
@@ -18,7 +16,7 @@ extern "C" {
  * Two BCM encoders exist on purpose and must not be mixed (4.3.2): the GMU bandwidth table
  * (HFI M2, voted by the GMU through the GPU RSC; Linux a8xx: valid 0 at 0 kBps, ACV BIT(2)) and
  * the host votes (Linux HLOS interconnect: SH0/MC0/CN0 keepalive, never valid 0; ACV BIT(0)).
- * Formats follow Linux drivers/soc/qcom/cmd-db.c, rpmh-rsc.c, include/soc/qcom/tcs.h,
+ * Formats follow Linux drivers/soc/qcom/rpmh-rsc.c, include/soc/qcom/tcs.h,
  * interconnect/qcom/bcm-voter.c, sm8750.c and KGSL adreno_rpmh.c. No allocation and no logging. Only the ACTIVE set is ever
  * written; sleep/wake TCSes are never touched. */
 
@@ -32,30 +30,16 @@ typedef struct Sm8750RpmhIo {
     void (*delay)(void *context, unsigned microseconds);
 } Sm8750RpmhIo;
 
-/* Return codes: 0 or a negative errno value, the same numbers the SoC kit uses. */
+/* Return codes: 0, a negative errno value, the same numbers the SoC kit uses, or CmdDb.h's. */
 enum {
     Sm8750RpmhOk = 0,
     Sm8750RpmhIoError = -5,         /* a TCS register did not read back what was written */
     Sm8750RpmhBusy = -16,           /* no idle ACTIVE TCS, or the DRV-2 lock was not free within 2 s */
-    Sm8750RpmhNotFound = -19,       /* bad cmd-db magic, or no entry of that name */
     Sm8750RpmhArgument = -22,
-    Sm8750RpmhRange = -34,          /* requested level above every level of the ARC */
-    Sm8750RpmhNoData = -61,         /* dummy ARC: no level above the first one */
-    Sm8750RpmhCorrupt = -71,        /* malformed cmd-db, wrong slave type, duplicate name, bad aux */
     Sm8750RpmhTimeout = -110,       /* TCS not complete after 2000 x 1 ms; that TCS is retained */
 };
 
 enum {
-    /* cmd-db layout */
-    Sm8750CmdDbBytes = 0x20000,
-    Sm8750CmdDbMagic = 0x0c0330db,          /* bytes db 30 03 0c at +4 */
-    Sm8750CmdDbSlaves = 8,                  /* 16-byte slave headers from +8 */
-    Sm8750CmdDbDataOffset = 144,            /* entry tables and aux data are relative to here */
-    Sm8750CmdDbEntryBytes = 24,
-    Sm8750CmdDbSlaveArc = 3,
-    Sm8750CmdDbSlaveVrm = 4,
-    Sm8750CmdDbSlaveBcm = 5,
-    Sm8750RpmhArcMaxLevels = 16,
     Sm8750RpmhMaxCommands = 16,
 
     Sm8750RpmhLockOwnerGpu = 0x41383330,    /* 'A830' */
@@ -73,58 +57,18 @@ enum {
     Sm8750RpmhAcvHlosEnable = 1 << 0,       /* host ACV: Linux sm8750.c bcm_acv.enable_mask */
     Sm8750RpmhBcmVoteMask = 0x3fff,
     Sm8750RpmhDdrDefaultLevel = 11,         /* pagani-gpu-ddr default (author's measured vote); floor = same */
-
-    Sm8750RpmhKernelStackBytes = 16384,     /* XNU kernel thread stack */
 };
-
-/* Snapshot of the whole reserved region; only the snapshot is parsed. 128 KiB: a static object
- * or a one-time heap allocation at S0, never a local variable (the static assertion below says
- * why; build with -Wframe-larger-than to catch a stack copy). */
-typedef struct Sm8750CmdDb {
-    uint8_t snapshot[Sm8750CmdDbBytes];
-    uint32_t bytes;                         /* Sm8750CmdDbBytes once copied, else 0 */
-} Sm8750CmdDb;
-#ifdef __cplusplus
-static_assert(sizeof(Sm8750CmdDb) > 4 * Sm8750RpmhKernelStackBytes, "Sm8750CmdDb never fits a kernel stack");
-#else
-_Static_assert(sizeof(Sm8750CmdDb) > 4 * Sm8750RpmhKernelStackBytes, "Sm8750CmdDb never fits a kernel stack");
-#endif
-
-typedef struct Sm8750CmdDbEntry {
-    uint32_t addr;                          /* RPMh address: slave type in [31:16] (checked), offset in [15:0] */
-    uint32_t slave;                         /* slv_id of the slave header holding the entry */
-    uint32_t aux_offset;                    /* byte offset of the aux data in the snapshot */
-    uint32_t aux_len;
-} Sm8750CmdDbEntry;
-
-typedef struct Sm8750RpmhArc {
-    uint32_t addr;
-    uint16_t vlvl[Sm8750RpmhArcMaxLevels];  /* aux table: vlvl[hlvl], zero padded */
-    uint8_t count;                          /* usable levels (KGSL adreno_rpmh_arc_cmds); 0 when absent */
-    uint8_t present;                        /* 0: not in cmd-db, or a dummy entry */
-    uint16_t aux_len;
-} Sm8750RpmhArc;
-
-typedef struct Sm8750RpmhBcm {
-    uint32_t addr;
-    uint32_t unit;                          /* aux le32 */
-    uint16_t width;                         /* aux le16 */
-    uint8_t vcd;
-    uint8_t present;
-    uint16_t aux_len;                       /* aux bytes; below 8 only for CN0, whose unit/width/vcd then stay 0 */
-} Sm8750RpmhBcm;
 
 enum {
     Sm8750RpmhResNone, Sm8750RpmhResGfx, Sm8750RpmhResMx, Sm8750RpmhResCx, Sm8750RpmhResGmxc,
     Sm8750RpmhResGbx, Sm8750RpmhResSh0, Sm8750RpmhResMc0, Sm8750RpmhResAcv, Sm8750RpmhResCn0,
 };
 
-/* Everything S0 needs from cmd-db. gfx/mx/cx and SH0/MC0/ACV/CN0 are required; gmxc and gbx
- * are optional, and a dummy gmxc counts as absent (KGSL build_dcvs_table). */
+/* Everything S0 needs from cmd-db. gfx/mx/cx and SH0/MC0/ACV/CN0 are required; gmxc and gbx are optional
+ * (count 0), and a dummy gmxc counts as absent (KGSL build_dcvs_table). */
 typedef struct Sm8750RpmhResources {
-    uint32_t version;                       /* cmd-db word 0, diagnostics only */
-    Sm8750RpmhArc gfx, mx, cx, gmxc, gbx;
-    Sm8750RpmhBcm sh0, mc0, acv, cn0;
+    Sm8750CmdDbArc gfx, mx, cx, gmxc, gbx;
+    Sm8750CmdDbBcm sh0, mc0, acv, cn0;
     uint32_t failed;                        /* Sm8750RpmhRes* of the first resource that failed */
 } Sm8750RpmhResources;
 
@@ -152,49 +96,20 @@ typedef struct Sm8750RpmhResult {
     uint32_t step;                          /* Sm8750RpmhStep reached, or where it failed */
 } Sm8750RpmhResult;
 
-/* --- cmd-db ------------------------------------------------------------------------------ */
-
-/* Copy the whole region with aligned 32-bit reads (Device memory: no memcpy). Checks the magic
- * first and reads nothing else when it is wrong. */
-int Sm8750CmdDbCopy(const Sm8750RpmhIo *db, Sm8750CmdDb *out);
-
-/* Find a unique entry by name (1..8 bytes, compared zero padded like Linux cmd_db_get_header)
- * in a slave of type `slave`. Slave headers end at the first slv_id 0; every entry table must
- * lie inside the snapshot; a name present twice is Corrupt; the entry's address must carry the
- * slave type in bits [31:16] and be 4-byte aligned; its aux data must lie inside the snapshot. */
-int Sm8750CmdDbFind(const Sm8750CmdDb *db, const char *name, unsigned slave, Sm8750CmdDbEntry *entry);
-
-/* ARC: vlvl table and usable level count. Dummy (all levels after the first are 0) returns
- * NoData with count 0 and the table filled. More than 16 usable levels is Corrupt. */
-int Sm8750CmdDbArc(const Sm8750CmdDb *db, const char *name, uint32_t *addr,
-    uint16_t vlvl[Sm8750RpmhArcMaxLevels], unsigned *count);
-/* BCM: aux {le32 unit, le16 width, u8 vcd, u8 reserved}; fewer than 8 aux bytes is Corrupt. */
-int Sm8750CmdDbBcm(const Sm8750CmdDb *db, const char *name, uint32_t *addr, uint32_t *unit,
-    uint16_t *width, uint8_t *vcd);
-/* VRM: base address, 16-byte aligned (voltage +0, enable +4, mode +8). */
-int Sm8750CmdDbVrm(const Sm8750CmdDb *db, const char *name, uint32_t *addr);
-/* Decode an RPMh address back to its cmd-db resource name (or VRM base+0xN), writing "?" if absent. */
-int Sm8750CmdDbDecodeAddr(const Sm8750CmdDb *db, uint32_t addr, char *out, size_t out_len);
-
-/* Parse every resource of Sm8750RpmhResources. SH0, MC0 and ACV need their 8-byte aux, and SH0/MC0
- * a nonzero unit and width (their votes scale by the width and divide by the unit). CN0 needs only
- * its entry: the host vote and the GMU CNOC rows are constants, and the parser of the author's
- * PKX110-qualified build accepted a CN0 without aux; its aux is recorded when it has 8 bytes. The
- * resources found must have distinct addresses. On failure `out` keeps what was parsed and `failed`
- * names the resource (for a repeated address, the later one). */
-int Sm8750RpmhResourcesParse(const Sm8750CmdDb *db, Sm8750RpmhResources *out);
+/* Look up every resource of Sm8750RpmhResources. SH0, MC0 and ACV need their aux data, and SH0/MC0 a width
+ * (their votes scale by the width and divide by the unit). CN0 needs only its entry: the host vote and the
+ * GMU CNOC rows are constants. The resources found must have distinct addresses. On failure `out` keeps what
+ * was found and `failed` names the resource (for a repeated address, the later one). */
+int Sm8750RpmhResourcesParse(const uint8_t *db, Sm8750RpmhResources *out);
 
 /* --- levels and encoding ------------------------------------------------------------------ */
 
-/* First hlvl whose vlvl >= `vlvl` (LOW_SVS 0x40 for pagani-gpu-rails=0; 1 gives the lowest
- * nonzero level); Range when every level is lower. */
-int Sm8750RpmhArcLevel(const Sm8750RpmhArc *arc, uint32_t vlvl, uint32_t *hlvl);
 /* The lowest level an ARC is enabled at: the first hlvl whose vlvl is neither 0 nor RETENTION (16). Linux rpmhpd.c
  * rpmhpd_update_level_mapping's enable_corner, the level a power domain gets when it is powered on without a performance
- * state; Range when the table has none. */
-int Sm8750RpmhArcEnableLevel(const Sm8750RpmhArc *arc, uint32_t *hlvl);
+ * state; NoLevel when the table has none. */
+int Sm8750RpmhArcEnableLevel(const Sm8750CmdDbArc *arc, uint32_t *hlvl);
 /* hlvl of the highest vlvl (pagani-gpu-rails=1, the default). */
-int Sm8750RpmhArcTop(const Sm8750RpmhArc *arc, uint32_t *hlvl);
+int Sm8750RpmhArcTop(const Sm8750CmdDbArc *arc, uint32_t *hlvl);
 
 /* BCM_TCS_CMD: commit<<30 | valid<<29 | (x & 0x3fff)<<14 | (y & 0x3fff). */
 uint32_t Sm8750BcmCommand(int commit, int valid, uint32_t x, uint32_t y);

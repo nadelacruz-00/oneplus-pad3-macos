@@ -1,0 +1,742 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:47:05 +0700
+Subject: [PATCH] vmm: a backend for the Gunyah hypervisor on macOS
+
+For machines whose macOS runs at EL1 below Qualcomm's Gunyah, where
+Hypervisor.framework has nothing to run on. Gunyah's driver has a user space
+library, the crate gunyah, which the build puts in src/gunyah.
+
+Gunyah has more in common with KVM than with Hypervisor.framework: it runs
+the interrupt controller, the timers and PSCI, starts all vCPUs at once and
+returns for MMIO only. So the feature gunyah selects a vstate and an
+interrupt chip of its own.
+
+The machine starts when start_vcpus() is called, after everything is in
+guest memory. That memory is the driver's, wired and fixed: no balloon, no
+shared regions. Gunyah has only MMIO below 1 GiB, and a page of its resource
+manager is at 1 GiB, so the firmware is at 0x40200000 and RAM at 2 GiB, for
+which the firmware has to be built.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Cargo.lock                            |  10 ++
+ src/arch/Cargo.toml                   |   1 +
+ src/arch/src/aarch64/layout.rs        |  16 +-
+ src/arch/src/aarch64/mod.rs           |   5 +-
+ src/devices/Cargo.toml                |   2 +
+ src/devices/src/legacy/gunyahgicv3.rs |  83 ++++++++++
+ src/devices/src/legacy/mod.rs         |   4 +
+ src/libkrun/Cargo.toml                |   1 +
+ src/vmm/Cargo.toml                    |   2 +
+ src/vmm/src/builder.rs                |  83 +++++++---
+ src/vmm/src/gunyah/mod.rs             |   1 +
+ src/vmm/src/gunyah/vstate.rs          | 221 ++++++++++++++++++++++++++
+ src/vmm/src/lib.rs                    |  13 +-
+ 13 files changed, 419 insertions(+), 23 deletions(-)
+ create mode 100644 src/devices/src/legacy/gunyahgicv3.rs
+ create mode 100644 src/vmm/src/gunyah/mod.rs
+ create mode 100644 src/vmm/src/gunyah/vstate.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4a2703b..802ad1d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -501,6 +501,14 @@ version = "0.3.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
+ 
++[[package]]
++name = "gunyah"
++version = "1.0.0"
++dependencies = [
++ "libc",
++ "vm-fdt",
++]
++
+ [[package]]
+ name = "hashbrown"
+ version = "0.16.1"
+@@ -684,6 +692,7 @@ dependencies = [
+  "bitflags 1.3.2",
+  "caps",
+  "crossbeam-channel",
++ "gunyah",
+  "imago",
+  "krun-arch",
+  "krun-display",
+@@ -807,6 +816,7 @@ dependencies = [
+  "bzip2",
+  "crossbeam-channel",
+  "flate2",
++ "gunyah",
+  "iocuddle",
+  "kbs-types",
+  "krun-arch",
+diff --git a/src/arch/Cargo.toml b/src/arch/Cargo.toml
+index 8ae325e..bf7d9b0 100644
+--- a/src/arch/Cargo.toml
++++ b/src/arch/Cargo.toml
+@@ -12,6 +12,7 @@ tee = []
+ amd-sev = [ "tee" ]
+ tdx = [ "tee", "dep:tdx" ]
+ efi = []
++gunyah = []
+ 
+ [dependencies]
+ libc = ">=0.2.39"
+diff --git a/src/arch/src/aarch64/layout.rs b/src/arch/src/aarch64/layout.rs
+index 401925d..3ba28d9 100644
+--- a/src/arch/src/aarch64/layout.rs
++++ b/src/arch/src/aarch64/layout.rs
+@@ -50,7 +50,11 @@
+ // Taken from (http://infocenter.arm.com/help/topic/com.arm.doc.den0001c/DEN0001C_principles_of_arm_memory_maps.pdf).
+ 
+ /// Start of RAM on 64 bit ARM when loading an EFI firmware.
++#[cfg(not(feature = "gunyah"))]
+ pub const DRAM_MEM_START_EFI: u64 = 0x4000_0000; // 1 GB.
++/// Gunyah's resource manager maps a page of its own at 1 GB.
++#[cfg(feature = "gunyah")]
++pub const DRAM_MEM_START_EFI: u64 = 0x8000_0000; // 2 GB.
+ /// Start of RAM on 64 bit ARM when loading a kernel.
+ pub const DRAM_MEM_START_KERNEL: u64 = 0x8000_0000; // 2 GB.
+ /// The maximum addressable RAM address.
+@@ -75,7 +79,11 @@ pub const FDT_MAX_SIZE: usize = 0x20_0000;
+ pub const IRQ_BASE: u32 = 32;
+ 
+ /// Last usable interrupt on aarch64.
++#[cfg(not(feature = "gunyah"))]
+ pub const IRQ_MAX: u32 = 159;
++/// The driver has 32 doorbells for a machine.
++#[cfg(feature = "gunyah")]
++pub const IRQ_MAX: u32 = 63;
+ 
+ /// Timer interrupts
+ pub const GTIMER_SEC: u32 = 13;
+@@ -89,10 +97,14 @@ pub const VTIMER_IRQ: u32 = GTIMER_VIRT + 16;
+ pub const MAPPED_IO_START: u64 = 0x0a00_0000;
+ 
+ /// The address to put the SMBIOS contents, if present.
+-pub const SMBIOS_START: u64 = 0x4000_F000;
++pub const SMBIOS_START: u64 = DRAM_MEM_START_EFI + 0xF000;
+ 
+ /// Where the PC register will point after a reset.
+-pub const RESET_VECTOR: u64 = 0x0;
++pub const RESET_VECTOR: u64 = FIRMWARE_START;
+ 
+ /// The address to load the firmware, if present.
++#[cfg(not(feature = "gunyah"))]
+ pub const FIRMWARE_START: u64 = 0;
++/// Gunyah has only MMIO below 1 GB.
++#[cfg(feature = "gunyah")]
++pub const FIRMWARE_START: u64 = 0x4020_0000;
+diff --git a/src/arch/src/aarch64/mod.rs b/src/arch/src/aarch64/mod.rs
+index 34f8038..dc7f301 100644
+--- a/src/arch/src/aarch64/mod.rs
++++ b/src/arch/src/aarch64/mod.rs
+@@ -82,7 +82,10 @@ pub fn arch_memory_regions(
+     let regions = if let Some(firmware_size) = firmware_size {
+         vec![
+             // Space for loading the firmware
+-            (GuestAddress(0u64), align_upwards!(firmware_size, page_size)),
++            (
++                GuestAddress(FIRMWARE_START),
++                align_upwards!(firmware_size, page_size),
++            ),
+             (GuestAddress(ram_start_addr), dram_size),
+         ]
+     } else {
+diff --git a/src/devices/Cargo.toml b/src/devices/Cargo.toml
+index ffa766c..dd7607c 100644
+--- a/src/devices/Cargo.toml
++++ b/src/devices/Cargo.toml
+@@ -20,6 +20,7 @@ snd = ["pw", "thiserror"]
+ input = ["zerocopy", "krun_input"]
+ virgl_resource_map2 = []
+ aws-nitro = []
++gunyah = ["dep:gunyah", "arch/gunyah"]
+ test_utils = []
+ 
+ [dependencies]
+@@ -45,6 +46,7 @@ rutabaga_gfx = { package = "krun-rutabaga-gfx", version = "=0.1.0-1.19.8", path
+ imago = { version = "0.2.6", features = ["sync-wrappers"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
++gunyah = { path = "../gunyah", optional = true }
+ hvf = { package = "krun-hvf", version = "=0.1.0-1.19.8", path = "../hvf" }
+ lru = ">=0.9"
+ 
+diff --git a/src/devices/src/legacy/gunyahgicv3.rs b/src/devices/src/legacy/gunyahgicv3.rs
+new file mode 100644
+index 0000000..60515ae
+--- /dev/null
++++ b/src/devices/src/legacy/gunyahgicv3.rs
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: Apache-2.0
++
++use std::io;
++use std::sync::Arc;
++
++use crate::bus::BusDevice;
++use crate::legacy::gic::GICDevice;
++use crate::legacy::irqchip::IrqChipT;
++use crate::Error as DeviceError;
++
++use gunyah::{Gic, Machine};
++use utils::eventfd::EventFd;
++
++const ARCH_GIC_V3_MAINT_IRQ: u32 = 9;
++
++/// The interrupt controller of the Gunyah hypervisor, which raises an SPI for each doorbell.
++pub struct GunyahGicV3 {
++    machine: Arc<Machine>,
++    gic: Gic,
++}
++
++impl GunyahGicV3 {
++    pub fn new(machine: Arc<Machine>, vcpu_count: u64) -> Self {
++        Self {
++            machine,
++            gic: Gic::below(arch::MMIO_MEM_START, vcpu_count as u32),
++        }
++    }
++}
++
++impl IrqChipT for GunyahGicV3 {
++    fn get_mmio_addr(&self) -> u64 {
++        0
++    }
++
++    fn get_mmio_size(&self) -> u64 {
++        0
++    }
++
++    fn set_irq(
++        &self,
++        irq_line: Option<u32>,
++        _interrupt_evt: Option<&EventFd>,
++    ) -> Result<(), DeviceError> {
++        irq_line
++            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "IRQ line not configured"))
++            .and_then(|irq| self.machine.ring(irq))
++            .map_err(DeviceError::FailedSignalingUsedQueue)
++    }
++}
++
++impl BusDevice for GunyahGicV3 {
++    fn read(&mut self, _vcpuid: u64, _offset: u64, _data: &mut [u8]) {
++        unreachable!("MMIO operations are managed by the hypervisor");
++    }
++
++    fn write(&mut self, _vcpuid: u64, _offset: u64, _data: &[u8]) {
++        unreachable!("MMIO operations are managed by the hypervisor");
++    }
++}
++
++impl GICDevice for GunyahGicV3 {
++    fn device_properties(&self) -> Vec<u64> {
++        let redists = self.vcpu_count() * Gic::REDIST_BYTES;
++        vec![self.gic.dist, Gic::DIST_BYTES, self.gic.redists, redists]
++    }
++
++    fn vcpu_count(&self) -> u64 {
++        self.gic.vcpus.into()
++    }
++
++    fn fdt_compatibility(&self) -> String {
++        "arm,gic-v3".to_string()
++    }
++
++    fn fdt_maint_irq(&self) -> u32 {
++        ARCH_GIC_V3_MAINT_IRQ
++    }
++
++    fn version(&self) -> u32 {
++        7
++    }
++}
+diff --git a/src/devices/src/legacy/mod.rs b/src/devices/src/legacy/mod.rs
+index 9fc38ee..c7679ad 100644
+--- a/src/devices/src/legacy/mod.rs
++++ b/src/devices/src/legacy/mod.rs
+@@ -9,6 +9,8 @@ pub mod aia;
+ pub mod gic;
+ #[cfg(target_os = "macos")]
+ mod gicv3;
++#[cfg(feature = "gunyah")]
++mod gunyahgicv3;
+ #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+ mod hvfgicv3;
+ #[cfg(target_arch = "x86_64")]
+@@ -51,6 +53,8 @@ pub use self::cmos::Cmos;
+ pub use self::gicv3::GicV3;
+ #[cfg(target_arch = "aarch64")]
+ pub use self::gpio::Gpio;
++#[cfg(feature = "gunyah")]
++pub use self::gunyahgicv3::GunyahGicV3;
+ #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+ pub use self::hvfgicv3::HvfGicV3;
+ #[cfg(target_arch = "x86_64")]
+diff --git a/src/libkrun/Cargo.toml b/src/libkrun/Cargo.toml
+index a7782a8..5307be7 100644
+--- a/src/libkrun/Cargo.toml
++++ b/src/libkrun/Cargo.toml
+@@ -19,6 +19,7 @@ blk = ["devices/blk", "vmm/blk"]
+ efi = ["blk", "net", "vmm/efi", "devices/efi"]
+ gpu = ["vmm/gpu", "devices/gpu", "krun_display"]
+ snd = ["vmm/snd", "devices/snd"]
++gunyah = ["blk", "net", "vmm/gunyah"]
+ input = ["krun_input", "vmm/input", "devices/input"]
+ virgl_resource_map2 = ["devices/virgl_resource_map2"]
+ aws-nitro = ["vmm/aws-nitro", "devices/aws-nitro", "dep:aws-nitro", "dep:nitro-enclaves"]
+diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+index e3e07cb..6924c54 100644
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -19,6 +19,7 @@ gpu = ["devices/gpu", "krun_display"]
+ snd = ["devices/snd"]
+ input = ["devices/input", "krun_input"]
+ aws-nitro = []
++gunyah = ["blk", "net", "dep:gunyah", "devices/gunyah"]
+ 
+ [dependencies]
+ crossbeam-channel = ">=0.5.15"
+@@ -58,6 +59,7 @@ kvm-bindings = { version = "0.12", features = ["fam-wrappers"] }
+ kvm-ioctls = "0.22"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
++gunyah = { path = "../gunyah", optional = true }
+ hvf = { package = "krun-hvf", version = "=0.1.0-1.19.8", path = "../hvf" }
+ 
+ [dev-dependencies]
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index e5a756f..c8464d2 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -3,11 +3,11 @@
+ 
+ //! Enables pre-boot setup, instantiation and booting of a Firecracker VMM.
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(all(target_os = "macos", not(feature = "gunyah")))]
+ use crossbeam_channel::unbounded;
+ use crossbeam_channel::Sender;
+ use kernel::cmdline::Cmdline;
+-#[cfg(target_os = "macos")]
++#[cfg(all(target_os = "macos", not(feature = "gunyah")))]
+ use std::collections::HashMap;
+ use std::fmt::{Display, Formatter};
+ use std::fs::File;
+@@ -39,9 +39,11 @@ use devices::legacy::KvmAia;
+ #[cfg(target_arch = "x86_64")]
+ use devices::legacy::KvmIoapic;
+ use devices::legacy::Serial;
+-#[cfg(target_os = "macos")]
++#[cfg(feature = "gunyah")]
++use devices::legacy::GunyahGicV3;
++#[cfg(all(target_os = "macos", not(feature = "gunyah")))]
+ use devices::legacy::VcpuList;
+-#[cfg(target_os = "macos")]
++#[cfg(all(target_os = "macos", not(feature = "gunyah")))]
+ use devices::legacy::{GicV3, HvfGicV3};
+ #[cfg(target_arch = "x86_64")]
+ use devices::legacy::{IoApic, IrqChipT};
+@@ -72,7 +74,9 @@ use crate::vstate::map_guest_ram_in_blocks;
+ use crate::vstate::KvmContext;
+ #[cfg(all(target_os = "linux", feature = "tee"))]
+ use crate::vstate::MeasuredRegion;
+-use crate::vstate::{Error as VstateError, Vcpu, VcpuConfig, Vm};
++#[cfg(not(feature = "gunyah"))]
++use crate::vstate::VcpuConfig;
++use crate::vstate::{Error as VstateError, Vcpu, Vm};
+ use arch::{ArchMemoryInfo, InitrdConfig};
+ use device_manager::shm::ShmManager;
+ #[cfg(feature = "gpu")]
+@@ -819,7 +823,7 @@ pub fn build_microvm(
+         (arch::IRQ_BASE, arch::IRQ_MAX),
+     );
+ 
+-    #[cfg(target_os = "macos")]
++    #[cfg(all(target_os = "macos", not(feature = "gunyah")))]
+     let vcpu_list = {
+         let cpu_count = vm_resources.vm_config().vcpu_count.unwrap();
+         Arc::new(VcpuList::new(cpu_count as u64))
+@@ -913,7 +917,35 @@ pub fn build_microvm(
+         )?;
+     }
+ 
+-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    #[cfg(feature = "gunyah")]
++    {
++        intc = Arc::new(Mutex::new(IrqChipDevice::new(Box::new(GunyahGicV3::new(
++            vm.machine().clone(),
++            vcpu_config.vcpu_count.into(),
++        )))));
++
++        vcpus = (0..vcpu_config.vcpu_count)
++            .map(|id| Ok(Vcpu::new(id, &vm, exit_evt.try_clone()?)))
++            .collect::<io::Result<Vec<_>>>()
++            .map_err(Error::EventFd)
++            .map_err(StartMicrovmError::Internal)?;
++
++        attach_legacy_devices(
++            &vm,
++            &mut mmio_device_manager,
++            &mut kernel_cmdline,
++            intc.clone(),
++            serial_devices,
++            event_manager,
++            _shutdown_efd,
++        )?;
++    }
++
++    #[cfg(all(
++        target_arch = "aarch64",
++        target_os = "macos",
++        not(feature = "gunyah")
++    ))]
+     {
+         intc = {
+             // If the system supports the in-kernel GIC, use it. Otherwise, fall back to the
+@@ -999,15 +1031,18 @@ pub fn build_microvm(
+         setup_terminal_raw_mode(&mut vmm, Some(serial_tty), false);
+     }
+ 
++    // Guest memory is wired for Gunyah, so there is nothing to give back.
+     #[cfg(not(feature = "tee"))]
+-    attach_balloon_device(
+-        &mut vmm,
+-        event_manager,
+-        intc.clone(),
+-        vm_resources.balloon_free_page_reporting_mode,
+-        #[cfg(target_os = "macos")]
+-        _sender.clone(),
+-    )?;
++    if cfg!(not(feature = "gunyah")) {
++        attach_balloon_device(
++            &mut vmm,
++            event_manager,
++            intc.clone(),
++            vm_resources.balloon_free_page_reporting_mode,
++            #[cfg(target_os = "macos")]
++            _sender.clone(),
++        )?;
++    }
+     #[cfg(not(feature = "tee"))]
+     attach_rng_device(&mut vmm, event_manager, intc.clone())?;
+     let mut console_id = 0;
+@@ -1157,8 +1192,13 @@ pub fn build_microvm(
+         println!("Starting TEE/microVM.");
+     }
+ 
+-    vmm.start_vcpus(vcpus)
+-        .map_err(StartMicrovmError::Internal)?;
++    if let Err(e) = vmm.start_vcpus(vcpus) {
++        // They give the terminal its mode back.
++        for observer in &vmm.exit_observers {
++            observer.lock().unwrap().on_vmm_exit();
++        }
++        return Err(StartMicrovmError::Internal(e));
++    }
+ 
+     // Clippy thinks we don't need Arc<Mutex<...
+     // but we don't want to change the event_manager interface
+@@ -1457,6 +1497,7 @@ fn load_payload(
+ }
+ 
+ pub struct PayloadConfig {
++    #[cfg_attr(feature = "gunyah", allow(dead_code))]
+     entry_addr: GuestAddress,
+     initrd_config: Option<InitrdConfig>,
+     kernel_cmdline: Option<String>,
+@@ -1503,6 +1544,8 @@ pub fn create_guest_memory(
+     StartMicrovmError,
+ > {
+     let mem_size = mem_size << 20;
++    #[cfg(feature = "gunyah")]
++    let mem_size = mem_size.next_multiple_of(gunyah::RAM_UNIT as usize);
+ 
+     #[cfg(not(feature = "efi"))]
+     let (firmware_data, firmware_size) = if let Some(firmware) = &vm_resources.firmware_config {
+@@ -1862,7 +1905,11 @@ fn create_vcpus_aarch64(
+     Ok(vcpus)
+ }
+ 
+-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[cfg(all(
++    target_arch = "aarch64",
++    target_os = "macos",
++    not(feature = "gunyah")
++))]
+ fn create_vcpus_aarch64(
+     _vm: &Vm,
+     vcpu_config: &VcpuConfig,
+diff --git a/src/vmm/src/gunyah/mod.rs b/src/vmm/src/gunyah/mod.rs
+new file mode 100644
+index 0000000..ab96286
+--- /dev/null
++++ b/src/vmm/src/gunyah/mod.rs
+@@ -0,0 +1 @@
++pub mod vstate;
+diff --git a/src/vmm/src/gunyah/vstate.rs b/src/vmm/src/gunyah/vstate.rs
+new file mode 100644
+index 0000000..d845747
+--- /dev/null
++++ b/src/vmm/src/gunyah/vstate.rs
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: Apache-2.0
++
++//! Virtual machines on Qualcomm's Gunyah hypervisor under macOS. It runs the interrupt controller,
++//! the timers and PSCI itself, so a vCPU comes back for MMIO only, and all of them start at once.
++
++use std::fmt::{Display, Formatter};
++use std::io;
++use std::ops::Range;
++use std::sync::Arc;
++use std::thread;
++
++use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
++use crate::vmm_config::machine_config::CpuFeaturesTemplate;
++
++use arch::aarch64::layout::{DRAM_MEM_START_EFI, FIRMWARE_START};
++use arch::ArchMemoryInfo;
++use crossbeam_channel::{unbounded, Receiver, Sender};
++use gunyah::{Config, Exit, Gic, Machine};
++use utils::eventfd::EventFd;
++use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
++
++#[derive(Debug)]
++pub enum Error {
++    /// Gunyah's driver refused.
++    Machine(io::Error),
++    /// Only a firmware and RAM can be guest memory.
++    MemoryLayout,
++    /// Cannot spawn a new vCPU thread.
++    VcpuSpawn(io::Error),
++}
++
++impl Display for Error {
++    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
++        match self {
++            Error::Machine(e) => write!(f, "{e}"),
++            Error::MemoryLayout => write!(f, "The guest needs a firmware, and no shared regions"),
++            Error::VcpuSpawn(e) => write!(f, "Cannot spawn a new vCPU thread: {e}"),
++        }
++    }
++}
++
++pub type Result<T> = std::result::Result<T, Error>;
++
++pub struct Vm {
++    machine: Arc<Machine>,
++    ram: Range<u64>,
++    firmware_bytes: usize,
++}
++
++impl Vm {
++    pub fn new(_info: &mut ArchMemoryInfo, _nested_enabled: bool) -> Result<Self> {
++        Ok(Vm {
++            machine: Arc::new(Machine::new().map_err(Error::Machine)?),
++            ram: 0..0,
++            firmware_bytes: 0,
++        })
++    }
++
++    pub fn machine(&self) -> &Arc<Machine> {
++        &self.machine
++    }
++
++    /// Puts the driver's memory in place of RAM, which holds nothing yet.
++    pub fn memory_init(&mut self, guest_mem: &GuestMemoryMmap) -> Result<()> {
++        for region in guest_mem.iter() {
++            let start = region.start_addr();
++            match start.0 {
++                FIRMWARE_START => self.firmware_bytes = region.len() as usize,
++                DRAM_MEM_START_EFI => {
++                    let host = guest_mem.get_host_address(start).unwrap();
++                    // SAFETY: the region is a mapping of its own.
++                    unsafe { self.machine.map_ram(host, region.len()) }.map_err(Error::Machine)?;
++                    self.ram = start.0..start.0 + region.len();
++                }
++                _ => return Err(Error::MemoryLayout),
++            }
++        }
++        if self.firmware_bytes == 0 || self.ram.is_empty() {
++            return Err(Error::MemoryLayout);
++        }
++        Ok(())
++    }
++
++    /// Starts the machine, with what is in guest memory now. The firmware is copied.
++    pub fn start(&self, guest_mem: &GuestMemoryMmap, vcpus: usize) -> Result<()> {
++        let mut firmware = vec![0; self.firmware_bytes];
++        guest_mem
++            .read_slice(&mut firmware, GuestAddress(FIRMWARE_START))
++            .unwrap();
++        let config = Config {
++            gic: Gic::below(arch::MMIO_MEM_START, vcpus as u32),
++            irqs: arch::IRQ_BASE..arch::IRQ_MAX + 1,
++            ram: self.ram.clone(),
++            image: FIRMWARE_START,
++        };
++        self.machine
++            .start(&config, &firmware)
++            .map_err(Error::Machine)
++    }
++
++    // Guest memory is fixed once the machine runs.
++
++    pub fn add_mapping(&self, reply: Sender<bool>, _host_addr: u64, _guest_addr: u64, _len: u64) {
++        reply.send(false).unwrap();
++    }
++
++    pub fn remove_mapping(&self, reply: Sender<bool>, _guest_addr: u64, _len: u64) {
++        reply.send(false).unwrap();
++    }
++
++    pub fn reclaim_memory(&self, _mem: &GuestMemoryMmap, _addr: u64, _len: u64) -> Result<bool> {
++        Ok(false)
++    }
++}
++
++pub fn map_guest_ram_in_blocks(_mem: &GuestMemoryMmap, _ram: Range<u64>) -> io::Result<()> {
++    Err(io::ErrorKind::Unsupported.into())
++}
++
++#[derive(Debug, Eq, PartialEq)]
++pub struct VcpuConfig {
++    pub vcpu_count: u8,
++    pub ht_enabled: bool,
++    pub cpu_template: Option<CpuFeaturesTemplate>,
++}
++
++pub struct Vcpu {
++    id: u8,
++    machine: Arc<Machine>,
++    mmio_bus: devices::Bus,
++    exit_evt: EventFd,
++    response_sender: Sender<VcpuResponse>,
++    response_receiver: Receiver<VcpuResponse>,
++}
++
++impl Vcpu {
++    pub fn new(id: u8, vm: &Vm, exit_evt: EventFd) -> Self {
++        let (response_sender, response_receiver) = unbounded();
++        Vcpu {
++            id,
++            machine: vm.machine.clone(),
++            mmio_bus: devices::Bus::new(),
++            exit_evt,
++            response_sender,
++            response_receiver,
++        }
++    }
++
++    pub fn register_kick_signal_handler() {}
++
++    pub fn get_mpidr(&self) -> u64 {
++        self.id.into()
++    }
++
++    pub fn set_mmio_bus(&mut self, mmio_bus: devices::Bus) {
++        self.mmio_bus = mmio_bus;
++    }
++
++    pub fn start_threaded(self) -> Result<VcpuHandle> {
++        let response_receiver = self.response_receiver.clone();
++        thread::Builder::new()
++            .name(format!("fc_vcpu {}", self.id))
++            .spawn(move || self.run())
++            .map_err(Error::VcpuSpawn)?;
++        Ok(VcpuHandle { response_receiver })
++    }
++
++    fn run(&self) {
++        let id = u64::from(self.id);
++        let mut answer = 0;
++        let response = loop {
++            match self.machine.run(self.id.into(), answer) {
++                Ok(Exit::Read { address, bytes }) => {
++                    let mut data = [0; 8];
++                    self.mmio_bus.read(id, address, &mut data[..bytes]);
++                    answer = u64::from_le_bytes(data);
++                }
++                Ok(Exit::Write {
++                    address,
++                    bytes,
++                    value,
++                }) => {
++                    self.mmio_bus
++                        .write(id, address, &value.to_le_bytes()[..bytes]);
++                    answer = 0;
++                }
++                Ok(Exit::Off) => break VcpuResponse::Exited(FC_EXIT_CODE_OK),
++                Ok(Exit::Reset) => break VcpuResponse::Reset,
++                Ok(Exit::Failed) => {
++                    error!("The virtual machine crashed");
++                    break VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR);
++                }
++                Err(e) => {
++                    error!("vCPU {id}: {e}");
++                    break VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR);
++                }
++            }
++        };
++        self.response_sender.send(response).unwrap();
++        if let Err(e) = self.exit_evt.write(1) {
++            error!("Failed signaling vcpu exit event: {e}");
++        }
++    }
++}
++
++#[derive(Debug, Eq, PartialEq)]
++pub enum VcpuResponse {
++    Exited(u8),
++    /// The guest asked for a reset.
++    Reset,
++}
++
++pub struct VcpuHandle {
++    response_receiver: Receiver<VcpuResponse>,
++}
++
++impl VcpuHandle {
++    pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
++        &self.response_receiver
++    }
++}
+diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
+index c73b9e2..a34ab30 100644
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -28,12 +28,16 @@ pub mod vmm_config;
+ mod linux;
+ #[cfg(target_os = "linux")]
+ use crate::linux::vstate;
+-#[cfg(target_os = "macos")]
++#[cfg(feature = "gunyah")]
++mod gunyah;
++#[cfg(all(target_os = "macos", not(feature = "gunyah")))]
+ mod macos;
+ mod terminal;
+ pub mod worker;
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(feature = "gunyah")]
++use self::gunyah::vstate;
++#[cfg(all(target_os = "macos", not(feature = "gunyah")))]
+ use macos::vstate;
+ 
+ use std::fmt::{Display, Formatter};
+@@ -235,6 +239,11 @@ impl Vmm {
+ 
+         self.vcpus_handles.reserve(vcpu_count);
+ 
++        #[cfg(feature = "gunyah")]
++        self.vm
++            .start(&self.guest_memory, vcpu_count)
++            .map_err(Error::Vm)?;
++
+         for mut vcpu in vcpus.drain(..) {
+             vcpu.set_mmio_bus(self.mmio_device_manager.bus.clone());
+ 

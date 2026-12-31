@@ -22,6 +22,20 @@ inline BaseGeometry resolve(BaseGeometry g, uint32_t sw, uint32_t sh, uint32_t d
   return g;
 }
 
+// Layer 0 or 1 of a desktop told at twice the mode's size (GopExternal.h), where the mode has it: its size does not change as it moves.
+constexpr BaseGeometry halved(BaseGeometry g)
+{
+  Rect &d = g.destination;
+  d = {d.x >> 1, d.y >> 1, (d.w + 1) >> 1, (d.h + 1) >> 1};
+  return g;
+}
+// Such a frame is a column short of twice its place. Its last one counts twice, so that every pixel is made of its own two.
+constexpr BaseGeometry wholePixels(BaseGeometry g)
+{
+  if (g.source.w + 1 == int64_t(g.destination.w) * 2) ++g.source.w;
+  return g;
+}
+
 inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
 {
   // Allocation padding beyond an unshifted native ROI is not a scale operation.
@@ -30,10 +44,10 @@ inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t d
 
 inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job,
                  const BaseGeometry &geometry, const Rect &cursor, const Rect &whole,
-                 bool scaled, bool flipEnabled, bool retryPending, bool damageOk, bool hwCursor = false)
+                 bool scaled, bool flipEnabled, bool retryPending, bool damageOk)
 {
   if (!scaled)
-    return gopcompose::planJob(panel, job, cursor, whole, damageOk, hwCursor, flipEnabled && retryPending);
+    return gopcompose::planJob(panel, job, cursor, whole, damageOk, flipEnabled && retryPending);
   // A refresh of an already-presented hardware-scaled surface needs no copy or cache clean.
   // A newer frame delayed by a GPU fence timeout (retryPending) still retries hardware scanout.
   if (panel.flipped && job.refresh && !retryPending)
@@ -44,18 +58,17 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
   const bool fullJob = job.kind == gopcompose::Job::kFull;
   if (fullJob || panel.flipped || (!panel.current && job.base) || retryPending) {
     if (panel.flipped && !fullJob && !retryPending) {
-      if (cursor.empty() && (!hwCursor || panel.cursor.empty()))
+      if (cursor.empty() && panel.cursor.empty())
         return draw;
-      if (hwCursor && flipEnabled && job.flip && !job.refresh) {
+      if (flipEnabled && job.flip && !job.refresh) {
         draw.tryFlip = true;
         draw.cursorOnlyFlip = true;
       }
     }
-    const bool canFlip = flipEnabled && job.base && (hwCursor || cursor.empty()) && geometry.destination == whole;
+    const bool canFlip = flipEnabled && job.base && gopcompose::intersect(geometry.destination, whole) == geometry.destination;
     // Try DPU scaling on swaps and post-fence-timeout retries, never on post-fallback VBL refreshes.
     if (canFlip && ((!job.refresh && job.flip && fullJob) || (job.refresh && retryPending)))
       draw.tryFlip = true;
-    draw.cursorForced = !hwCursor && (job.flip || (flipEnabled && retryPending)) && !cursor.empty();
     draw.rect[0] = whole;
     draw.count = 1;
     draw.full = true;
@@ -86,14 +99,37 @@ inline Axis axis(int32_t d, int32_t origin, int32_t length, int32_t start, int32
 
 inline uint32_t lerp(uint32_t a, uint32_t b, uint32_t w)
 {
-  const uint32_t rb = ((((a & 0x00ff00ffu) * (256 - w) + (b & 0x00ff00ffu) * w + 0x00800080u) >> 8) & 0x00ff00ffu);
-  const uint32_t gg = ((((a & 0x0000ff00u) * (256 - w) + (b & 0x0000ff00u) * w + 0x00008000u) >> 8) & 0x0000ff00u);
-  return 0xff000000u | rb | gg;
+  const uint32_t rb = ((a & 0x00ff00ffu) * (256 - w) + (b & 0x00ff00ffu) * w + 0x00800080u) >> 8 & 0x00ff00ffu;
+  const uint32_t ag = ((a >> 8 & 0x00ff00ffu) * (256 - w) + (b >> 8 & 0x00ff00ffu) * w + 0x00800080u) & 0xff00ff00u;
+  return ag | rb;
 }
 
+// The two source rows an output row lies between, kept for the next one: a source row is read once.
 struct Rows {
   uint32_t *a = nullptr, *b = nullptr;
   int32_t ya = -1, yb = -1;
+  // a holds row y.lo; returns row y.hi. load(uint32_t *out, uint32_t y) reads one.
+  template <typename Load> const uint32_t *fetch(const Axis &y, Load load)
+  {
+    if (ya != int32_t(y.lo)) {
+      if (yb == int32_t(y.lo)) {
+        uint32_t *const row = a;
+        a = b;
+        b = row;
+        yb = ya;
+      } else {
+        load(a, y.lo);
+      }
+      ya = int32_t(y.lo);
+    }
+    if (y.hi == y.lo)
+      return a;
+    if (yb != int32_t(y.hi)) {
+      load(b, y.hi);
+      yb = int32_t(y.hi);
+    }
+    return b;
+  }
 };
 
 inline void loadRow(uint32_t *out, void *raw, const RowSource &s, uint32_t y, const Tables &t)
@@ -104,7 +140,6 @@ inline void loadRow(uint32_t *out, void *raw, const RowSource &s, uint32_t y, co
 }
 
 // xmap is indexed by panel x and prepared once per worker; raw holds s.width * 8 bytes.
-// Rows are retained across output rows so an upscaled source row is not re-read for each output row.
 inline void row(uint32_t *out, void *raw, int32_t y, int32_t x0, int32_t x1, const RowSource &s,
                 const BaseGeometry &g, const Axis *xmap, Rows &cache, const Tables &t)
 {
@@ -117,31 +152,69 @@ inline void row(uint32_t *out, void *raw, int32_t y, int32_t x0, int32_t x1, con
   if (right <= left)
     return;
   const Axis yy = axis(y, g.destination.y, g.destination.h, g.source.y, g.source.h);
-  if (cache.ya != int32_t(yy.lo)) {
-    if (cache.yb == int32_t(yy.lo)) {
-      auto *p = cache.a;
-      cache.a = cache.b;
-      cache.b = p;
-      const int32_t q = cache.ya;
-      cache.ya = cache.yb;
-      cache.yb = q;
-    } else {
-      loadRow(cache.a, raw, s, yy.lo, t);
-      cache.ya = int32_t(yy.lo);
-    }
-  }
-  const uint32_t *second = cache.a;
-  if (yy.hi != yy.lo) {
-    if (cache.yb != int32_t(yy.hi)) {
-      loadRow(cache.b, raw, s, yy.hi, t);
-      cache.yb = int32_t(yy.hi);
-    }
-    second = cache.b;
-  }
+  const uint32_t *second = cache.fetch(yy, [&](uint32_t *line, uint32_t at) { loadRow(line, raw, s, at, t); });
   for (int32_t x = left; x < right; ++x) {
     const Axis xx = xmap[x];
     out[x] = lerp(lerp(cache.a[xx.lo], cache.a[xx.hi], xx.weight),
                   lerp(second[xx.lo], second[xx.hi], xx.weight), yy.weight);
+  }
+}
+
+// Layer 1's rectangles, checked: the surface as it is, at the origin given, when they make no sense.
+inline BaseGeometry cursorGeometry(BaseGeometry g, uint32_t w, uint32_t h)
+{
+  if (g.source.empty() || g.source.x < 0 || g.source.y < 0 || g.source.right() > w || g.source.bottom() > h)
+    g.source = gopcompose::panelRect(w, h);
+  if (g.destination.empty() || g.destination.w > 65536 || g.destination.h > 65536) {
+    g.destination.w = g.source.w;
+    g.destination.h = g.source.h;
+  }
+  return g;
+}
+
+inline bool sameSize(const BaseGeometry &g) { return g.source.w == g.destination.w && g.source.h == g.destination.h; }
+
+// Where a glyph (surface coordinates) is in the scaled picture, whose (0, 0) is the destination's corner: with the pixel around it that
+// blends its edge.
+inline Rect scaledGlyph(const Rect &glyph, const BaseGeometry &g)
+{
+  const Rect in = gopcompose::intersect(glyph, g.source);
+  if (in.empty())
+    return {};
+  const auto low = [](int64_t v, int32_t to, int32_t from) { return v * to / from - 1; };
+  const auto high = [](int64_t v, int32_t to, int32_t from) { return (v * to + from - 1) / from + 1; };
+  return gopcompose::intersect(gopcompose::makeRect(low(in.x - g.source.x, g.destination.w, g.source.w),
+                                                    low(in.y - g.source.y, g.destination.h, g.source.h),
+                                                    high(in.right() - g.source.x, g.destination.w, g.source.w),
+                                                    high(in.bottom() - g.source.y, g.destination.h, g.source.h)),
+                               gopcompose::panelRect(uint32_t(g.destination.w), uint32_t(g.destination.h)));
+}
+
+// That part of the scaled picture, out's (0, 0) being its corner. s: premultiplied 'BGRA'; rows: 2 * s.width words.
+inline void scaleGlyph(uint32_t *out, uint32_t outWidth, const Rect &part, const Rect &glyph, const RowSource &s,
+                       const BaseGeometry &g, uint32_t *rows)
+{
+  const Rect in = gopcompose::intersect(glyph, g.source);
+  Rows cache;
+  cache.a = rows;
+  cache.b = rows + s.width;
+  for (int32_t y = part.y; y < part.bottom(); ++y, out += outWidth) {
+    const Axis yy = axis(y, 0, g.destination.h, g.source.y, g.source.h);
+    const uint32_t *second = cache.fetch(yy, [&](uint32_t *line, uint32_t at) {
+      // The filter reaches past the glyph. Only the glyph belongs to this cursor.
+      if (int64_t(at) < in.y || int64_t(at) >= in.bottom()) {
+        memset(line, 0, size_t(s.width) * 4);
+        return;
+      }
+      memset(line, 0, size_t(in.x) * 4);
+      memcpy(line + in.x, s.bytes + uint64_t(at) * s.rowBytes + size_t(in.x) * 4, size_t(in.w) * 4);
+      memset(line + in.right(), 0, size_t(s.width - in.right()) * 4);
+    });
+    for (int32_t x = part.x; x < part.right(); ++x) {
+      const Axis xx = axis(x, 0, g.destination.w, g.source.x, g.source.w);
+      out[x - part.x] = lerp(lerp(cache.a[xx.lo], cache.a[xx.hi], xx.weight),
+                             lerp(second[xx.lo], second[xx.hi], xx.weight), yy.weight);
+    }
   }
 }
 

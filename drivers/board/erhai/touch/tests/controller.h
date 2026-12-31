@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* A model of the NT36536 that sees only the pins. The including file defines TouchSpiTiming.h's two delays. */
+/* A model of the NT36536 that sees only the pins. The including file defines TouchSpiTiming.h's delay. */
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
@@ -13,6 +13,7 @@ struct touch_spi {
     int level[4];
     uint8_t rx[8 + 1024];       /* the bytes of this chip select */
     unsigned bytes, bits, shift;
+    unsigned edges;             /* of the clock, so the half cycles all transfers took */
     uint32_t page;
     int paced;                  /* since the last clock edge: 1 queued, 2 behind a barrier */
     int needs_barrier;          /* the transfer returns data */
@@ -64,11 +65,13 @@ static void chip_write(struct touch_spi *s, uint32_t address, uint8_t value)
         assert(value == 0x69);
         ++s->resets;
         s->slept_ms = 0;
+        s->copy_armed = 0;
+        memset(written, 0, sizeof(written));
     } else if (address >= 0x1fb104 && address < 0x1fb10a) {
         assert(!value && s->slept_ms >= 5);
         s->trim_cleared = 1;
     } else if (address >= 0x1fcc30 && address < 0x1fcc50) {
-        assert(s->resets == 2 && s->slept_ms >= 5 && !s->copy_armed && (address & 15) < 12);
+        assert(s->resets % 2 == 0 && s->slept_ms >= 5 && !s->copy_armed && (address & 15) < 12);
         s->crc[(address - 0x1fcc30) / 16][address & 15] = value;
     } else if (address == 0x1fc825) {
         assert(value == 0x56);
@@ -135,6 +138,7 @@ static inline void touch_spi_set(struct touch_spi *s, enum touch_spi_pin pin, in
             }
         }
         s->paced = 0;
+        ++s->edges;
     }
     s->level[pin] = high;
 }

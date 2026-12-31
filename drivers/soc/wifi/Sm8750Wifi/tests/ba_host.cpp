@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of the receive block-ack agreements (WifiBa.h, boot 10s): an ADDBA request and a DELBA read as the air sends them,
-// the decision under each sm8750-wifi-rxba value, the ADDBA response read back field by field, the queue descriptor of an
+// the decision, the ADDBA response read back field by field, the queue descriptor of an
 // agreement's window and the firmware's command for it, and the queue memory pool that never hands an address out twice
 // before it starts again.
 #include <cstdio>
@@ -75,26 +75,22 @@ int main()
   r.window = 64;
   r.amsdu = true;
   r.immediate = true;
-  BaAnswer a = baDecide(r, kBaModeOff);
-  CHECK(!a.answer);
-  a = baDecide(r, kBaModeDecline);
-  CHECK(a.answer && !a.accept && a.status == kDot11StatusDeclined);
-  a = baDecide(r, kBaModeAccept);
-  CHECK(a.answer && a.accept && a.status == 0 && a.window == 64 && !a.amsdu);
-  a = baDecide(r, kBaModeAcceptAmsdu);
-  CHECK(a.accept && a.amsdu);
+  BaAnswer a = baDecide(r, false);
+  CHECK(a.accept && a.status == 0 && a.window == 64 && a.amsdu);
+  r.amsdu = false;
+  CHECK(!baDecide(r, false).amsdu);
   r.window = 0;
-  CHECK(baDecide(r, kBaModeAccept).window == 64);           // 0: the recipient chooses
+  CHECK(baDecide(r, false).window == 64);           // 0: the recipient chooses
   r.window = 256;
-  CHECK(baDecide(r, kBaModeAccept).window == 64);           // HE's sizes: ours is 64
+  CHECK(baDecide(r, false).window == 64);           // an HT or VHT association's limit
   r.window = 16;
-  CHECK(baDecide(r, kBaModeAccept).window == 16);
+  CHECK(baDecide(r, false).window == 16);
   r.immediate = false;
-  a = baDecide(r, kBaModeAccept);
-  CHECK(a.answer && !a.accept && a.status == kDot11StatusDeclined);
+  a = baDecide(r, false);
+  CHECK(!a.accept && a.status == kDot11StatusDeclined);
   r.immediate = true;
   r.tid = 9;
-  CHECK(!baDecide(r, kBaModeAccept).accept);
+  CHECK(!baDecide(r, false).accept);
 
   // ---- the response, read back
   r = BaRequest{};
@@ -104,7 +100,7 @@ int main()
   r.amsdu = true;
   r.immediate = true;
   r.timeout = 3000;
-  a = baDecide(r, kBaModeAccept);
+  a = baDecide(r, false);
   uint8_t resp[kBaFrameSlot];
   n = baBuildResponse(resp, sizeof resp, kOwn, kAp, 77, r, a);
   CHECK(n == 33);
@@ -114,10 +110,12 @@ int main()
   CHECK(resp[24] == 3 && resp[25] == 1 && resp[26] == 42);
   CHECK(resp[27] == 0 && resp[28] == 0);                    // success
   const uint32_t params = uint32_t(resp[29] | resp[30] << 8);
-  CHECK((params & 1) == 0 && (params & 2) && ((params >> 2) & 0xf) == 6 && ((params >> 6) & 0x3ff) == 64);
+  CHECK((params & 1) && (params & 2) && ((params >> 2) & 0xf) == 6 && ((params >> 6) & 0x3ff) == 64);
   CHECK(uint32_t(resp[31] | resp[32] << 8) == 3000);
   // declined: the status, no window
-  a = baDecide(r, kBaModeDecline);
+  BaRequest delayed = r;
+  delayed.immediate = false;
+  a = baDecide(delayed, false);
   n = baBuildResponse(resp, sizeof resp, kOwn, kAp, 78, r, a);
   CHECK(n == 33 && uint32_t(resp[27] | resp[28] << 8) == 37 && ((uint32_t(resp[29] | resp[30] << 8) >> 6) & 0x3ff) == 0);
   CHECK(baBuildResponse(resp, 32, kOwn, kAp, 1, r, a) == 0);
@@ -185,17 +183,17 @@ int main()
   heReq.timeout = 0;
   heReq.ssn = 0x321;
   heReq.window = 256;
-  CHECK(baDecide(heReq, kBaModeAccept, false).window == 64);
-  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
+  CHECK(baDecide(heReq, false).window == 64);
+  CHECK(baDecide(heReq, true).window == 256);
   heReq.window = 0;
-  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
+  CHECK(baDecide(heReq, true).window == 256);
   heReq.window = 512;
-  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
+  CHECK(baDecide(heReq, true).window == 256);
   heReq.window = 128;
-  CHECK(baDecide(heReq, kBaModeAccept, true).window == 128);
+  CHECK(baDecide(heReq, true).window == 128);
 
   heReq.window = 256;
-  const BaAnswer heAns = baDecide(heReq, kBaModeAccept, true);
+  const BaAnswer heAns = baDecide(heReq, true);
   uint8_t heResp[kBaFrameSlot];
   CHECK(baBuildResponse(heResp, sizeof heResp, kOwn, kAp, 99, heReq, heAns) == 33);
   const uint32_t heParams = uint32_t(heResp[29] | heResp[30] << 8);
@@ -271,7 +269,7 @@ int main()
     uint8_t pResp[kBaFrameSlot];
     std::memset(pResp, 0xdd, sizeof pResp);
     uint64_t txPn = 41;
-    const BaAnswer pAns = baDecide(r, kBaModeAcceptAmsdu, true);
+    const BaAnswer pAns = baDecide(r, true);
     const uint32_t rn = baBuildResponse(pResp, sizeof pResp, kOwn, kAp, 55, r, pAns, true, &txPn);
     CHECK(rn == 49 && txPn == 42);
     CHECK(pResp[0] == kDot11Action && pResp[1] == 0x40u);

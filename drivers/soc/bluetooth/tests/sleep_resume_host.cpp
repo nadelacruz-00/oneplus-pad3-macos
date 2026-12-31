@@ -35,6 +35,7 @@ struct SleepBoard {
   std::deque<uint32_t> txFifo;
   std::deque<uint8_t> rxFifo, chipTx;
   static constexpr size_t kRxBytes = 64;
+  std::deque<uint8_t> onCancel;
   Sim chip;
   bool powered = false, railsOn = false;
   uint64_t poweredAt = 0;
@@ -262,6 +263,8 @@ struct SleepBoard {
       break;
     case kSCmdCtrl:
       if (v & (kCmdCancel | kCmdAbort)) {
+        rxFifo.insert(rxFifo.end(), onCancel.begin(), onCancel.end());
+        onCancel.clear();
         sActive = false;
         sIrq |= (v & kCmdCancel) ? kIrqCmdCancel : kIrqCmdAbort;
       }
@@ -413,6 +416,53 @@ static void testFrameBegunBeforeSleepIsSentWhole()
   CHECK(portSend(gB.port, frame, sizeof frame, 1000) == kBtCancelled && gB.port.txBytes == before + sizeof frame);
 }
 
+static void testParkWithBlockedReader()
+{
+  SleepBoard b;
+  const Hw hw = hwFor(b);
+  const Options o = level4Options();
+  gB = Bringup{};
+  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  const unsigned resets = b.chip.resets;
+  Port &p = gB.port;
+  p.raw = gStream;
+  p.rawHave = p.rawCap = sizeof gStream - kSleepRxTail;
+  const size_t limit = p.rawCap;
+  const uint8_t event[] = {0x04, 0x0e, 0x04, 0x01, 0x01, 0x10, 0x00};
+  b.rxFifo = {event[0], event[1], event[2], event[3]};
+  b.onCancel = {event[4], event[5], event[6]};
+  CHECK(portPoll(p) == 0 && b.rxFifo.size() == 4);
+  for (unsigned cycle = 0; cycle < 2; ++cycle) {
+    CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
+    CHECK(b.rxFifo.empty() && p.rawHave == limit + sizeof event);
+    b.rxFifo.clear();
+    b.se.clear();
+    CHECK(uartResume(gB, hw, o) == kBtOk);
+    CHECK(b.sActive && !b.rfrReady() && p.rawCap == limit);
+    CHECK(!std::memcmp(gStream + limit, event, sizeof event));
+  }
+  auto consume = [&](size_t n) {
+    std::memmove(gStream, gStream + n, p.rawHave - n);
+    portConsumeRaw(p, n);
+  };
+  b.chipTx.push_back(kH4Event);
+  consume(sizeof event - 1);
+  b.tick();
+  CHECK(p.rawHave == limit + 1 && !b.rfrReady() && b.rxFifo.empty());
+  consume(1);
+  CHECK(p.rawHave == limit && b.rfrReady());
+  consume(limit - sizeof event);
+  CHECK(portPoll(p) == 1 && p.rawHave == sizeof event + 1);
+  CHECK(!std::memcmp(gStream, event, sizeof event) && gStream[sizeof event] == kH4Event);
+
+  p.rawHave = limit - sizeof event;
+  b.rxFifo.assign(event, event + sizeof event);
+  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk && p.rawHave == limit);
+  CHECK(uartResume(gB, hw, o) == kBtOk && b.rfrReady());
+  CHECK(!std::memcmp(gStream + limit - sizeof event, event, sizeof event));
+  CHECK(b.powered && b.chip.resets == resets && !b.railsPuts && !b.unclocked);
+}
+
 static void testUartSuspendResumePreservesControllerAndState()
 {
   SleepBoard b;
@@ -424,7 +474,7 @@ static void testUartSuspendResumePreservesControllerAndState()
 
   // Attach runtime raw stream and populate shim controller state (as after bluetoothd init + LE connect).
   gB.port.raw = gStream;
-  gB.port.rawCap = sizeof gStream;
+  gB.port.rawCap = sizeof gStream - kSleepRxTail;
   gB.port.rawHave = 0;
   ErhaiBtHciShim shim;
   shim.resetController();
@@ -436,11 +486,8 @@ static void testUartSuspendResumePreservesControllerAndState()
   CHECK(fwd == sizeof leFeatReply && shim.hasLeFeatures);
   fwd = shim.forwardRealRx(leConnEv, sizeof leConnEv, [](const uint8_t *, size_t n) { return n; });
   CHECK(fwd == sizeof leConnEv && shim.isLeHandle(0x0001));
-  const uint8_t setRand[6] = {1, 2, 3, 4, 5, 0xc0};
-  uint8_t randCopy[6];
-  std::memcpy(randCopy, setRand, 6);
-  shim.sanitizeStandardCmd(0x2005u, randCopy, 6u);
-  CHECK(shim.hasRandomAddress);
+  shim.randomAddressSet = true;
+  CHECK(shim.hasRandomAddress());
 
   // Buffer 3 RX bytes in SE6 FIFO before suspend.
   b.rxFifo.push_back(0x04);
@@ -451,9 +498,9 @@ static void testUartSuspendResumePreservesControllerAndState()
   const unsigned railsPutsBefore = b.railsPuts;
   b.writeOrder.clear();
 
-  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
   // Idempotent second suspend must do nothing and touch no unclocked SE6.
-  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
   CHECK(b.unclocked == 0);
   CHECK(!gB.uart.clocked && !gB.uart.engineUp && gB.uart.added == 0);
   CHECK(b.g(kGccQup2Vote) == 0);
@@ -491,7 +538,7 @@ static void testUartSuspendResumePreservesControllerAndState()
   CHECK(b.chip.resets == resetsBefore);
   CHECK(b.powered && gB.power.high && gB.power.railsHeld);
   CHECK(gB.port.rawHave == 3);
-  CHECK(shim.hasLeFeatures && shim.hasRandomAddress && shim.isLeHandle(0x0001));
+  CHECK(shim.hasLeFeatures && shim.hasRandomAddress() && shim.isLeHandle(0x0001));
   for (unsigned i = kPinCts; i <= kPinRx; ++i)
     CHECK(pinAsDt(kPins[i], decodePin(b.tlmm[kPins[i].gpio * kTlmmStride], 0)));
   // RFR must be released AFTER START_READ.
@@ -513,7 +560,7 @@ static void testUartSuspendResumePreservesControllerAndState()
   CHECK(gStream[3] == kH4Event && gStream[4] == kEvCommandComplete && gStream[6] == 0x01 && gStream[7] == 0x01 && gStream[8] == 0x10);
 
   // Branch failure during uartResume must withdraw votes cleanly and report kBtBranch.
-  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
   b.stuckBranch = true;
   CHECK(uartResume(gB, hw, o) == kBtBranch);
   CHECK(!gB.uart.clocked && gB.uart.added == 0 && b.g(kGccQup2Vote) == 0);
@@ -536,7 +583,7 @@ static void testUartSuspendResumePreservesControllerAndState()
   Bringup db;
   const Hw dhw = hwFor(dfsBoard);
   CHECK(bringUp(db, dhw, o, fwFor(dfsBoard), gNvm, sizeof gNvm) == kBtOk);
-  CHECK(uartSuspend(db, dhw) == kBtOk);
+  CHECK(uartSuspend(db, dhw, 0) == kBtOk);
   dfsBoard.se.clear();
   CHECK(uartResume(db, dhw, o) == kBtOk);
   CHECK(dfsBoard.hostBaud() == 3200000 && dfsBoard.unclocked == 0);
@@ -548,6 +595,7 @@ int main()
   testTtyBlockingWriteAndSelect();
   testSleepModeSelection();
   testFrameBegunBeforeSleepIsSentWhole();
+  testParkWithBlockedReader();
   testUartSuspendResumePreservesControllerAndState();
   if (failures) {
     std::printf("sleep_resume_host: %d failure(s)\n", failures);

@@ -13,7 +13,6 @@
 //   - the sensor tables' header (generated from data/camera by the build) against data/camera/MANIFEST's counts.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../ErhaiKeyboard -I<gen> camera_host.cpp -o /tmp/camera_host && /tmp/camera_host
 #include "CameraPower.h"
-#include "CameraRpmh.h"
 #include "CameraSurvey.h"
 #include "CameraStream.h"
 #include "CameraIsp.h"
@@ -21,7 +20,7 @@
 #include "CameraTables.h"
 #include "CameraReset.h"
 #include "CameraLease.h"
-#include "ErhaiCameraIsp.h"
+#include "isp_frame.h"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -34,6 +33,13 @@
 #include <vector>
 
 using namespace sm8750camera;
+using erhaicamera::Supply;
+constexpr const Sensor &kRear = *sensorAt(kSm8750CameraRear), &kFront = *sensorAt(kSm8750CameraFront);
+constexpr unsigned railOf(const Sensor &s, Supply w) { return s.supply[unsigned(w)]; }
+constexpr unsigned kRailRearVddio = railOf(kRear, Supply::dovdd), kRailRearVddd = railOf(kRear, Supply::dvdd),
+                   kRailRearAfvdd = railOf(kRear, Supply::avdd), kRailRearLens = kRear.lens.rail;
+constexpr unsigned kRailFrontVddio = railOf(kFront, Supply::dovdd), kRailFrontDvdd = railOf(kFront, Supply::dvdd),
+                   kRailFrontAvdd = railOf(kFront, Supply::avdd);
 static int failures;
 #define CHECK(c)                                                                 \
   do {                                                                           \
@@ -167,7 +173,23 @@ struct PmicLdo {
   int apid;
 };
 
+// CAMCC's: what the survey reads, level 3's others and the sensors' CSIPHYs.
+static std::vector<uint32_t> camcc(bool rcgs) {
+  std::vector<uint32_t> v;
+  if (rcgs) for (const Reg &c : kCcRcgs) v.push_back(c.off);
+  else {
+    for (const Reg &b : kCcBranches) v.push_back(b.off);
+    v.insert(v.end(), {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo});
+  }
+  for (const Sensor &s : kSensors) {
+    if (rcgs) v.push_back(csiTimerRcg(s.phy));
+    else v.insert(v.end(), {csiTimerBranch(s.phy), csiphyBranch(s.phy)});
+  }
+  return v;
+}
+
 struct Board {
+  const std::vector<uint32_t> ccBranches = camcc(false), ccRcgs = camcc(true);
   std::map<uint64_t, uint32_t> r;   // every register's value
   std::vector<std::string> violations;
   uint64_t now = 0;
@@ -294,10 +316,10 @@ struct Board {
       r[kCamCc + g.off] = 0x00222001;
       r[kCamCc + g.off + 4] = kGdscCfgDownDone;
     }
-    for (const Reg &b : kCcBranches) r[kCamCc + b.off] = 0x80000000u;
-    for (const Reg &c : kCcRcgs) {
-      r[kCamCc + c.off] = 0x80000000u;
-      r[kCamCc + c.off + 4] = 0;
+    for (uint32_t b : ccBranches) r[kCamCc + b] = 0x80000000u;
+    for (uint32_t c : ccRcgs) {
+      r[kCamCc + c] = 0x80000000u;
+      r[kCamCc + c + 4] = 0;
     }
     r[kCamCc + kCcSlowAhbRcg + 4] = 0x0000020f;   // found on a PLL source: level 2 must switch it to the XO and back
     for (unsigned n = 0; n < kMclkCount; ++n) {
@@ -331,16 +353,14 @@ struct Board {
     r[kSmmu + 0x24] = 6u << 28 | 83;   // the tablet's (Sm8750Video's survey: 128 pages, 83 banks)
     r[kSmmu + 0x28] = 2u << 4 | 1u << 12;
     r[kSmmu] = 0x002d0406;             // c1's SCR0 (USFCFG set: an unmatched stream faults)
-    // Level 3's other CAMCC branches, PLL0 off
-    for (uint32_t o : {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo}) r[kCamCc + o] = 0x80000000u;
+    // PLL0 off
     for (uint32_t o = 0; o <= 0x30; o += 4) r[kCamCc + kCcPll0 + o] = 0;
-    // PMIC: the camera LDOs off; the CSIPHY ones on. L1I and L3I at the SM8550 page (0x40 + n - 1), the rest at 0xc0 + n.
+    // PMIC: the camera LDOs off. L1I and L3I at the SM8550 page (0x40 + n - 1), the rest at 0xc0 + n.
     int apid = 100;
     for (unsigned i = 0; i < kRailCount; ++i) {
       const Rail &t = kRails[i];
       PmicLdo l{t.sid, t.sid == 8 ? ldoPageAlt(t.ldo) : ldoPage(t.ldo), 0x31, 1800, 0x05, 0, apid++};
-      l.mv = t.voted ? 1504 : t.mv;
-      l.en = t.voted ? 0 : 0x80;
+      l.mv = 1504;
       ldo.push_back(l);
     }
     rearSlave.address=0x36;
@@ -643,7 +663,7 @@ struct Board {
       // The update completes at once, if the configured source runs (a CAMCC PLL0 output: only with PLL0 locked, outputs on).
       const unsigned src = rcgSource(v(pa + kRcgCfg));
       bool camcc = false;   // level 3's sources only (level 2's found-on-a-PLL slow AHB keeps its old model)
-      for (const L3Rcg &l : kL3Rcgs) camcc = camcc || pa == kCamCc + (l.off ? l.off : kCcRearTimerRcg) || pa == kCamCc + kCcFrontTimerRcg;
+      for (const L3Rcg &l : kL3Rcgs) camcc = camcc || pa == kCamCc + (l.off ? l.off : csiTimerRcg(kRear.phy)) || pa == kCamCc + csiTimerRcg(kFront.phy);
       uint32_t x = (value & kRcgUpdate) && camcc && src >= 1 && src <= 3 && !pll0Running() ? value : value & ~kRcgUpdate;
       if ((value & kRcgRootEn) && !(inRange(pa, kMclkCc, kMclkCcBytes) && src == 0 && !mclkXo())) x &= ~kRcgRootOff;
       else x |= kRcgRootOff;
@@ -671,18 +691,16 @@ struct Board {
   {
     for (uint32_t o : {kGccCameraAhb, kGccCameraXo, kGccMclkAhb, kGccCameraHfAxi})
       if (pa == kGcc + o) return true;
-    for (const Reg &b : kCcBranches)
-      if (pa == kCamCc + b.off) return true;
-    for (uint32_t o : {kCcCamnocNrtAxi, kCcCamnocRtIfeLite, kCcQdssDebugXo})
-      if (pa == kCamCc + o) return true;
+    for (uint32_t b : ccBranches)
+      if (pa == kCamCc + b) return true;
     for (unsigned n = 0; n < kMclkCount; ++n)
       if (pa == kMclkCc + mclkBranch(n)) return true;
     return false;
   }
   bool isRcgCmd(uint64_t pa) const
   {
-    for (const Reg &c : kCcRcgs)
-      if (pa == kCamCc + c.off) return true;
+    for (uint32_t c : ccRcgs)
+      if (pa == kCamCc + c) return true;
     for (unsigned n = 0; n < kMclkCount; ++n)
       if (pa == kMclkCc + mclkRcg(n)) return true;
     return false;
@@ -709,9 +727,9 @@ struct Board {
   static uint32_t rcgOfBranch(uint32_t off)
   {
     switch (off) {
-    case kCcRearPhy: case kCcFrontPhy: case kCcIfeLiteCphyRx: case kCcCsidCsiphyRx: return kCcCphyRxRcg;
-    case kCcRearTimer: return kCcRearTimerRcg;
-    case kCcFrontTimer: return kCcFrontTimerRcg;
+    case csiphyBranch(kRear.phy): case csiphyBranch(kFront.phy): case kCcIfeLiteCphyRx: case kCcCsidCsiphyRx: return kCcCphyRxRcg;
+    case csiTimerBranch(kRear.phy): return csiTimerRcg(kRear.phy);
+    case csiTimerBranch(kFront.phy): return csiTimerRcg(kFront.phy);
     case kCcCamnocRtAxi: case kCcCamnocNrtAxi: return kCcCamnocRtAxiRcg;
     case kCcIfeLite: case kCcCamnocRtIfeLite: return kCcIfeLiteRcg;
     case kCcIfeLiteCsid: return kCcIfeLiteCsidRcg;
@@ -786,7 +804,7 @@ struct Board {
   {
     const uint64_t b = csiphyBase(n), cm = b + kCsiphyTableCommon;
     if (v(cm + 4 * 5) != 0xd5 || v(cm + 4 * 6) != 1 || v(cm + 4 * 7) != 2) return false;
-    const uint8_t settle = csiphySettle(kSensors[n == 4 ? 0 : 1].linkHz, 400000000);
+    const uint8_t settle = csiphySettle((n == kRear.phy ? kRear : kFront).chip->linkHz, 400000000);
     for (const CsiphyLaneReg &e : kCsiphyLaneRegs) {
       if (e.kind == 7) continue;
       if (v(b + e.offset) != (e.kind == 2 ? settle : e.value)) {
@@ -1015,8 +1033,8 @@ struct Board {
           bytes.push_back(uint8_t(queue[q][word] >> (8 * (b % 4))));
         }
         i += (count + 1 + 3) / 4 - 1;
-        if (address == ERHAI_CAMERA_REAR_LENS_ADDRESS && lensWrite(bytes)) continue;
-        if (address == ERHAI_CAMERA_REAR_EEPROM_ADDRESS && sensorReady(true)) {
+        if (address == kRear.lens.address && lensWrite(bytes)) continue;
+        if (address == kRear.lens.eeprom && sensorReady(true)) {
           if (bytes.size() != 2) violations.push_back("a write to the module's EEPROM");
           eepromPointer = uint16_t(bytes[0] << 8 | bytes[1]);
           continue;
@@ -1033,7 +1051,7 @@ struct Board {
         for (unsigned b = 2; b < count; ++b) rearSlave.reg[rearSlave.pointer++] = bytes[b];
       } else if (cmd == kCciRead) {
         const unsigned count = (w >> 4) & 0xf;
-        const bool stored = address == ERHAI_CAMERA_REAR_EEPROM_ADDRESS;
+        const bool stored = address == kRear.lens.eeprom;
         if (!cciPinsPulled || (address != rearSlave.address && !stored) || !sensorReady(true)) {
           error = true;
           status |= cciNack(m, q) | (1u << 13);
@@ -1099,7 +1117,7 @@ struct Board {
       if (cmds[i].reg==kVrmEnable && !cmds[i].value) violations.push_back("shared rail disabled");
     PmicLdo &l = ldo[rail];
     char line[96];
-    std::string s = kRails[rail].cmdDb;
+    std::string s = kRails[rail].name;
     for (unsigned i = 0; i < n; ++i) {
       std::snprintf(line, sizeof line, " %u=%u", cmds[i].reg, cmds[i].value);
       s += line;
@@ -1126,9 +1144,6 @@ struct Board {
         }
       }
     }
-    for (unsigned j=0;j<ldo.size();++j) if (kRails[j].sid==kRails[rail].sid && kRails[j].ldo==kRails[rail].ldo) {
-      ldo[j].en=l.en; ldo[j].mv=l.mv; ldo[j].mode=l.mode;
-    }
     vrmLog.push_back(s);
     return 0;
   }
@@ -1152,8 +1167,8 @@ struct TestOps {
     explicit SmmuGuard(TestOps &o): b(o.b) { CHECK(!b.smmuHeld); b.smmuHeld=true; }
     ~SmmuGuard() { b.smmuHeld=false; }
   };
-  bool rearReset(bool high) {
-    CHECK(ERHAI_CAMERA_REAR_RESET_PPID==0x88c);
+  bool pmicReset(unsigned ppid, bool high) {
+    CHECK(ppid==0x88c);
     bool ok=erhaicamera::pmicReset(high,
       [&](uint8_t reg,uint8_t &value) { value=b.resetRegs[reg]; return true; },
       [&](uint8_t reg,uint8_t value) { b.resetRegs[reg]=value; return true; });
@@ -1353,14 +1368,17 @@ struct TestOps {
     LiveSlotState state[3]={slotWriting,slotFree,slotFree}; Sm8750CameraLiveFrame frames[3]={};
     // Model the UserClient's private CPU copy; clients never map the DMA target.
     std::vector<uint8_t> payload(raw,raw+result.frameBytes);
-    frames[0]=describeLiveFrame(result.which==Sensor::rear ? kSm8750CameraRear:kSm8750CameraFront,
-        0,result.width,result.height,result.frameBytes,result.exposure,result.gain,seq,sof,missing);
+    frames[0]=describeLiveFrame(*result.which,0,result.width,result.height,result.frameBytes,result.exposure,result.gain,seq,sof,missing,
+        uprightTurn(*result.which,0));
     state[0]=slotReady;
     const unsigned slot=leaseOldest(state,frames); CHECK(slot==0);
     const auto &f=frames[slot];
-    CHECK(f.bytes==payload.size() && f.stride*f.height==f.bytes && f.bayer==kSm8750CameraBGGR && f.black==64);
-    CHECK(sm8750Raw10(payload.data(),0)>f.black);
-    CHECK(releaseLease(state,frames,{2,slot,seq}));
+    CHECK(f.bytes==payload.size() && f.stride*f.height==f.bytes && f.bayer==kSm8750CameraBGGR && f.black==64 && f.turn==2);
+    CHECK(f.sensor==result.which->position && f.lineNs==(f.sensor==kSm8750CameraRear ? 10416u : 13333u));
+    uint32_t pixels[4];
+    sm8750Raw10Group(payload.data(),pixels);
+    CHECK(pixels[0]>f.black);
+    CHECK(releaseLease(state,frames,{kSm8750CameraLiveVersion,slot,seq}));
     ++liveFrames;
     if (liveFrameDelayUs && (!liveFrameDelayAt || liveFrames == liveFrameDelayAt)) udelay(liveFrameDelayUs);
     if (muteAfter && liveFrames == muteAfter) b.sensorMute = true;
@@ -1447,7 +1465,7 @@ static int bCmdDb(void *c, const char *name, uint32_t *address)
 {
   Board *b = static_cast<Board *>(c);
   for (unsigned i = 0; i < kRailCount; ++i)
-    if (!std::strcmp(kRails[i].cmdDb, name)) {
+    if (!std::strcmp(kRails[i].name, name)) {
       if (b->noCmdDb[i]) return -2;
       *address = 0x30000u + 0x100u * i;
       return 0;
@@ -1462,7 +1480,7 @@ struct Rig {
   Pmic pmic{&b, bApid, bPmicRead, bCmdDb};
   SurveyOptions so;
   Survey survey() { return sm8750camera::survey(loader, pmic, so); }
-  SensorResult run(Sensor w, const PowerOptions &po)
+  SensorResult run(const Sensor &w, const PowerOptions &po)
   {
     Survey s = survey();
     Session<TestOps> session(ops, po);
@@ -1476,51 +1494,65 @@ static void verify(const Board &b) {
   CHECK(!b.smmuHeld);
 }
 static void testBoard() {
-  CHECK(kSensors[0].address==0x36 && kSensors[0].idValue==0xc658 && kSensors[0].csiphy==4);
-  CHECK(kSensors[1].address==0x10 && kSensors[1].idValue==0xd154 && kSensors[1].csiphy==5);
-  CHECK(kSensors[0].mclkHz==24000000 && kSensors[1].mclkHz==24000000);
+  CHECK(kSensorCount==2 && kRear.address==0x36 && kRear.chip->id==0xc658 && kRear.phy==4 && kRear.lens.address);
+  CHECK(kFront.address==0x10 && kFront.chip->id==0xd154 && kFront.phy==5 && !kFront.lens.address);
+  CHECK(!sensorAt(0) && !sensorAt(3));
   CHECK(csiphyBase(4)==0xadb1000 && csiphyBase(5)==0xadb3000);
   CHECK(csiTimerRcg(4)==0x10084 && csiTimerBranch(5)==0x100bc && csiphyBranch(5)==0x100c0);
   Rig r; auto before=r.b.stores; auto survey=r.survey();
   CHECK(r.b.stores==before && survey.mclk.read); verify(r.b);
 }
+static bool sensorRailsOff(const Board &b) {
+  for (unsigned i=0;i<kRailCount;++i) if (!kRails[i].phy && b.railOn(i)) return false;
+  return true;
+}
+static bool phyRailsOn(const Board &b, const Sensor &s) { return b.railOn(s.phyRails[0]) && b.railOn(s.phyRails[1]); }
 static void testSensors() {
-  for (auto which:{Sensor::rear,Sensor::front}) for (bool gpio:{false,true}) {
-    Rig r; PowerOptions po; po.rearCci=!gpio;
-    auto res=r.run(which,po);
-    if (!res.idOk) printf("L2 sensor=%u failure=%s step=%d id=%x\n",unsigned(which),failureName(res.failure),res.failedStep,res.id);
-    CHECK(res.idOk && res.cleanOff && res.mclkHz==24000000 && res.sensorWrites==0);
-    CHECK(!r.b.rearReleased && !r.b.pinHigh(7));
-    for (unsigned i=0;i<kRailCsiphy1p2;++i) CHECK(!r.b.railOn(i));
-    CHECK(r.b.railOn(kRailCsiphy1p2) && r.b.railOn(which==Sensor::rear ? kRailL3i:kRailL1f));
+  for (const Sensor &sensor:kSensors) for (bool cci:{true,false}) for (unsigned mclkHz:{24000000u,unsigned(kXoHz)}) {
+    if (cci && !sensor.cci) continue;   // CCI0's pins are the rear's
+    Sensor which=sensor; which.cci=cci;
+    erhaicamera::SensorChip chip=*sensor.chip; chip.mclkHz=mclkHz; which.chip=&chip;
+    Rig r; auto res=r.run(which,PowerOptions{});
+    if (!res.idOk) printf("L2 sensor=%u failure=%s step=%d id=%x\n",which.position,failureName(res.failure),res.failedStep,res.id);
+    CHECK(res.idOk && res.cleanOff && res.mclkHz==mclkHz && res.sensorWrites==0);
+    CHECK((r.b.mclkPllConfigWrites==0)==(mclkHz==kXoHz));   // the crystal's own rate needs no PLL
+    CHECK(!r.b.rearReleased && !r.b.pinHigh(7) && sensorRailsOff(r.b) && phyRailsOn(r.b,which));
     verify(r.b);
   }
-  for (int failedRail:{int(kRailRearVddd),int(kRailRearVddio),int(kRailRearAfvdd),int(kRailL3i),int(kRailCsiphy1p2)}) {
-    Rig r; r.b.vrmFail=failedRail; auto res=r.run(Sensor::rear,PowerOptions{});
-    CHECK(!res.idOk); CHECK(!r.b.rearReleased);
-    for (unsigned i=0;i<kRailCsiphy1p2;++i) CHECK(!r.b.railOn(i));
+  for (unsigned failedRail:{kRailRearVddd,kRailRearVddio,kRailRearAfvdd,unsigned(kRear.phyRails[0]),unsigned(kRear.phyRails[1])}) {
+    Rig r; r.b.vrmFail=int(failedRail); auto res=r.run(kRear,PowerOptions{});
+    CHECK(!res.idOk && !r.b.rearReleased && sensorRailsOff(r.b));
     verify(r.b);
   }
   for(int stop: {211,212,213,214,215,216}) {
     Rig r; PowerOptions po; po.stopAt=stop;
-    auto result=r.run(Sensor::rear,po);
+    auto result=r.run(kRear,po);
     CHECK(result.failure==Failure::stopped && result.failedStep==-stop && result.cleanOff);
-    CHECK(!r.b.rearReleased); for(unsigned i=0;i<kRailCsiphy1p2;++i) CHECK(!r.b.railOn(i)); verify(r.b);
+    CHECK(!r.b.rearReleased && sensorRailsOff(r.b)); verify(r.b);
   }
-  Rig bad; bad.b.rearId=0x1234; CHECK(!bad.run(Sensor::rear,PowerOptions{}).idOk); verify(bad.b);
+  Rig bad; bad.b.rearId=0x1234; CHECK(!bad.run(kRear,PowerOptions{}).idOk); verify(bad.b);
 }
-static void testStream(bool front, bool live, bool full=false) {
+// The picture is upright whichever edge of the device is up: a quarter turn of the device clockwise, as its user sees it, turns the
+// rear sensor's scene the other way and the front sensor's with it.
+static void testTurns() {
+  for (unsigned edge=0;edge<4;++edge) {
+    CHECK(uprightTurn(kRear,edge)==(2+edge)%4 && uprightTurn(kFront,edge)==(6-edge)%4);
+    Sensor phone=kFront; phone.mount=3;
+    CHECK(uprightTurn(phone,edge)==(7-edge)%4);
+  }
+}
+static void testStream(bool front, bool live) {
   Rig r; Survey survey=r.survey(); PowerOptions po; Session<TestOps> session(r.ops,po);
-  StreamOptions opt; opt.pattern=false; opt.ae=false; opt.frames=2; opt.live=live; opt.full=full;
+  StreamOptions opt; opt.ae=false; opt.frames=2; opt.live=live;
   if (live) r.ops.liveLimit=4;
   r.ops.stepHook=[&](int step) { if(step==kStepL3Stream) CHECK(r.b.phyOf()==(front ? 5u:4u)); };
   Stream<TestOps> stream(r.ops,session,opt);
-  const auto &res=stream.run(front ? Sensor::front:Sensor::rear,r.loader,r.pmic,r.so,survey);
+  const auto &res=stream.run(front ? kFront:kRear,r.loader,r.pmic,r.so,survey);
   if (!res.ok) { printf("L3 front=%u live=%u failedStep=%d\n",front,live,res.failedStep); for(auto &s:r.ops.notes) puts(s.c_str()); }
   CHECK(res.ok && res.cleanOff && res.bufferFreed && r.b.frees==1);
   CHECK(r.b.smmuStores>0 && !r.b.windowLive());
   CHECK(!r.b.rearReleased && !r.b.pinHigh(7));
-  CHECK(r.b.railOn(kRailCsiphy1p2) && r.b.railOn(front ? kRailL1f:kRailL3i));
+  CHECK(phyRailsOn(r.b,front ? kFront:kRear));
   const auto &reg=front ? r.b.frontSlave.reg:r.b.rearSlave.reg;
   CHECK(reg.at(0x3221)==0 && reg.at(0x0100)==0);
   CHECK(reg.at(front ? 0x3e08:0x3e09)==0 && reg.at(0x3e07)==128);
@@ -1530,9 +1562,9 @@ static void testStream(bool front, bool live, bool full=false) {
     std::vector<uint16_t> lin(size_t(res.width)*res.height);
     std::vector<uint8_t> bgra(size_t(ow)*oh*4u);
     ErhaiIspAwbState awb{};
-    CHECK(erhaiIspRenderEx(r.ops.kept.data(),r.ops.kept.size(),res.width,res.height,res.stats.stride,
-                           kSensorBayer,64,1,lin.data(),lin.size(),&awb,1.0f,nullptr,
-                           0,bgra.data(),size_t(ow)*4u,nullptr,0,ow,oh)==0);
+    CHECK(renderPlain(r.ops.kept.data(), r.ops.kept.size(), res.width, res.height, res.stats.stride,
+                      res.which->chip->bayer, 2u, lin.data(), lin.size(), &awb, 1.0f, nullptr, 0, bgra.data(),
+                      size_t(ow)*4u, nullptr, 0, ow, oh)==0);
     const uint8_t *mid=bgra.data()+((size_t)(oh/2u)*ow+(ow/2u))*4u;
     CHECK(mid[3]==255 && mid[0]>0);
     // Warm-preserving AWB (+3.5% R, -3.5% B) amplified by CCM keeps neutral mid-gray within +-24 counts.
@@ -1549,10 +1581,10 @@ static void testFailures() {
     if(which==2) r.b.memPa=0;
     if(which==3) r.b.csidResetStuck=true;
     Stream<TestOps> stream(r.ops,session,opt);
-    const auto &res=stream.run(Sensor::rear,r.loader,r.pmic,r.so,survey);
+    const auto &res=stream.run(kRear,r.loader,r.pmic,r.so,survey);
     CHECK(!res.ok && res.failedStep && !r.b.rearReleased);
     CHECK(!r.b.railOn(kRailRearVddd) && !r.b.railOn(kRailRearVddio) && !r.b.railOn(kRailRearAfvdd));
-    CHECK(r.b.railOn(kRailL3i) && r.b.railOn(kRailCsiphy1p2));
+    CHECK(phyRailsOn(r.b,kRear));
     CHECK(!r.b.windowLive() && r.b.allocs==r.b.frees);
     verify(r.b);
   }
@@ -1564,11 +1596,11 @@ static void testClient() {
   LiveSlotState states[3]={slotReady,slotReady,slotReady}; Sm8750CameraLiveFrame frames[3]={};
   frames[0].sequence=10; frames[1].sequence=12; frames[2].sequence=11;
   CHECK(leaseOldest(states,frames)==0); CHECK(leaseOldest(states,frames)==2);
-  CHECK(!releaseLease(states,frames,{2,0,9})); CHECK(states[0]==slotHeld);
-  CHECK(releaseLease(states,frames,{2,0,10})); CHECK(!releaseLease(states,frames,{2,0,10}));
+  CHECK(!releaseLease(states,frames,{kSm8750CameraLiveVersion,0,9})); CHECK(states[0]==slotHeld);
+  CHECK(releaseLease(states,frames,{kSm8750CameraLiveVersion,0,10})); CHECK(!releaseLease(states,frames,{kSm8750CameraLiveVersion,0,10}));
   CHECK(leaseOldest(states,frames)==1); CHECK(leaseOldest(states,frames)==3);
-  CHECK(!releaseLease(states,frames,{1,1,12})); CHECK(!releaseLease(states,frames,{2,3,12}));
-  CHECK(releaseLease(states,frames,{2,2,11})); CHECK(releaseLease(states,frames,{2,1,12}));
+  CHECK(!releaseLease(states,frames,{kSm8750CameraLiveVersion-1,1,12})); CHECK(!releaseLease(states,frames,{kSm8750CameraLiveVersion,3,12}));
+  CHECK(releaseLease(states,frames,{kSm8750CameraLiveVersion,2,11})); CHECK(releaseLease(states,frames,{kSm8750CameraLiveVersion,1,12}));
   for (auto state:states) CHECK(state==slotFree);
 }
 // --------------------------------------------------------------------------------------- alternating live DMA targets
@@ -1587,6 +1619,17 @@ static void testPairLayout() {
   CHECK(!pairLayout(4160, 3120, full) && !pairLayout(3264, 2448, full));
 }
 
+// A mode too large for two targets: the front sensor's, with a larger window.
+static const erhaicamera::SensorChip kLargeChip = [] {
+  erhaicamera::SensorChip c = erhaicamera::SC820CS;
+  c.width = 3264;
+  c.height = 2448;
+  c.configure = [](const erhaicamera::RegisterBus &bus) {
+    return erhaicamera::SC820CS.configure(bus) && bus.write(0x3208, 2, 3264) && bus.write(0x320a, 2, 2448);
+  };
+  return c;
+}();
+
 // One live run with its own rig (strict write-master rule enabled), configured before run().
 struct LiveRun {
   Rig r;
@@ -1596,10 +1639,10 @@ struct LiveRun {
   std::unique_ptr<Session<TestOps>> session;
   std::unique_ptr<Stream<TestOps>> stream;
   bool front;
-  explicit LiveRun(bool f) : front(f)
+  Sensor sensor;
+  explicit LiveRun(bool f) : front(f), sensor(f ? kFront : kRear)
   {
     survey = r.survey();
-    opt.pattern = false;
     opt.ae = false;
     opt.live = true;
     r.b.strictWmOff = true;
@@ -1609,7 +1652,7 @@ struct LiveRun {
   {
     session = std::make_unique<Session<TestOps>>(r.ops, po);
     stream = std::make_unique<Stream<TestOps>>(r.ops, *session, opt);
-    return stream->run(front ? Sensor::front : Sensor::rear, r.loader, r.pmic, r.so, survey);
+    return stream->run(sensor, r.loader, r.pmic, r.so, survey);
   }
   bool quarantined() const { return r.ops.logIndex("dma quarantine") >= 0; }
 };
@@ -1656,9 +1699,9 @@ static void testLiveTargets() {
     CHECK(l.r.b.framesDropped == 0 && l.r.ops.missingSum == 0);
     verify(l.r.b);
   }
-  {   // T6b: single-target fallback (full readout) drops a sensor frame under the same 40 ms delay
+  {   // T6b: a single target drops a sensor frame under the same 40 ms delay
     LiveRun l(true);
-    l.opt.full = true;
+    l.sensor.chip = &kLargeChip;
     l.r.ops.liveLimit = 3;
     l.r.ops.liveFrameDelayUs = 40000;
     l.r.ops.liveFrameDelayAt = 2;
@@ -1708,14 +1751,6 @@ static void testLiveTargets() {
     CHECK(l.r.ops.liveFrames > 0);
     verify(l.r.b);
   }
-  {   // T10: full readout stays single
-    LiveRun l(false);
-    l.opt.full = true;
-    l.r.ops.liveLimit = 3;
-    const auto &res = l.run();
-    CHECK(res.ok && res.liveTargets == 1 && res.liveDrained == 0 && l.r.ops.liveFrames == 3);
-    verify(l.r.b);
-  }
   for (bool front : {false, true}) {   // T12: the exposure loop reads only the CPU's target
     LiveRun l(front);
     l.opt.ae = true;
@@ -1752,7 +1787,6 @@ static void testLiveTargets() {
     PowerOptions po;
     Session<TestOps> session(r.ops, po);
     StreamOptions opt;
-    opt.pattern = false;
     opt.ae = true;
     opt.frames = 1;
     unsigned wholeFrameInvalidates = 0, partialInvalidates = 0;
@@ -1770,7 +1804,7 @@ static void testLiveTargets() {
       else if (n < frameBytes) ++partialInvalidates;
     };
     Stream<TestOps> stream(r.ops, session, opt);
-    const auto &res = stream.run(Sensor::rear, r.loader, r.pmic, r.so, survey);
+    const auto &res = stream.run(kRear, r.loader, r.pmic, r.so, survey);
     CHECK(res.ok && res.aeCount > 0 && wholeFrameInvalidates == res.aeCount && partialInvalidates == 0);
     verify(r.b);
   }
@@ -1874,7 +1908,7 @@ static void testPllStandbyReopen() {
   // 1) Cold open zeroes non-zero USER_CTL_U / CONFIG_CTL_U2, configures Rivian ELU, and parks it in standby on close.
   r.b.r[kMclkCc + kMclkPll + 0x18] = 0x12345678u;
   r.b.r[kMclkCc + kMclkPll + 0x28] = 0x87654321u;
-  const auto res1 = r.run(Sensor::front, po);
+  const auto res1 = r.run(kFront, po);
   CHECK(res1.idOk && res1.cleanOff && res1.mclkHz == 24000000);
   CHECK((r.b.v(kMclkCc + kMclkPll) & 7u) == 6u && (r.b.v(kMclkCc + kMclkPll) & kPllLockDet) == 0);
   CHECK(r.b.v(kMclkCc + kMclkPll + 4) == 0 && r.b.v(kMclkCc + kMclkPll + kPllRivianL) == 0x32);
@@ -1885,7 +1919,7 @@ static void testPllStandbyReopen() {
   // 2) Reopen from standby must reuse existing config with zero config writes and zero RESET_N clears.
   r.b.mclkPllConfigWrites = 0;
   r.b.mclkPllResetClears = 0;
-  const auto res2 = r.run(Sensor::front, po);
+  const auto res2 = r.run(kFront, po);
   CHECK(res2.idOk && res2.cleanOff && res2.mclkHz == 24000000);
   CHECK(r.b.mclkPllConfigWrites == 0 && r.b.mclkPllResetClears == 0);
   verify(r.b);
@@ -1896,7 +1930,7 @@ static void testPllStandbyReopen() {
   r.b.r[kMclkCc + kMclkPll + kPllRivianL] = 0x20u;
   r.b.mclkPllConfigWrites = 0;
   r.b.mclkPllResetClears = 0;
-  const auto res3 = r.run(Sensor::front, po);
+  const auto res3 = r.run(kFront, po);
   CHECK(res3.idOk && res3.cleanOff && r.b.v(kMclkCc + kMclkPll + kPllRivianL) == 0x32);
   CHECK(r.b.mclkPllResetClears == 1 && r.b.mclkPllConfigWrites == 6);
   verify(r.b);
@@ -1910,7 +1944,7 @@ static void testPllStandbyReopen() {
     so.ae = false;
     so.frames = 1;
     Stream<TestOps> st(sr.ops, session, so);
-    return st.run(Sensor::front, sr.loader, sr.pmic, sr.so, s);
+    return st.run(kFront, sr.loader, sr.pmic, sr.so, s);
   };
   const auto s1 = runStream();
   CHECK(s1.ok && s1.cleanOff && sr.b.camPll0ConfigWrites == 7 && sr.b.camPll0ResetClears == 0);
@@ -1955,18 +1989,21 @@ static void testAntiBanding() {
   CHECK(aeBandLines(2500, 31884, 55) == 0);
 
   uint32_t e = 0, g = 0;
+  // In bright light only the rear sensor must shorten five lines to four and make up the difference in gain.
+  CHECK(aeSplit(erhaicamera::SC1300CS, 3194, 5318, e, g, 960) && e == 4 && g == 1330);
+  CHECK(aeSplit(erhaicamera::SC820CS, 2352, 5318, e, g, 784) && e == 5 && g == 1064);
   // Bright outdoor scene well below one 10 ms half-period stays continuous.
-  CHECK(aeSplit(kFrontExposure, 2352, 300ull * 1024, e, g, 784) && e == 300 && g == 1024);
+  CHECK(aeSplit(erhaicamera::SC820CS, 2352, 300ull * 1024, e, g, 784) && e == 300 && g == 1024);
   // Just below one half-period (>= 5/6) snaps up to one full half-period at minimum gain.
-  CHECK(aeSplit(kFrontExposure, 2352, 700ull * 1024, e, g, 784) && e == 784 && g == 1024);
+  CHECK(aeSplit(erhaicamera::SC820CS, 2352, 700ull * 1024, e, g, 784) && e == 784 && g == 1024);
   // Between 1x and 2x snaps down to 1x and compensates in analogue gain.
-  CHECK(aeSplit(kFrontExposure, 2352, 1100ull * 1024, e, g, 784) && e == 784 && g >= 1430 && g <= 1445);
+  CHECK(aeSplit(erhaicamera::SC820CS, 2352, 1100ull * 1024, e, g, 784) && e == 784 && g >= 1430 && g <= 1445);
   // Between 2x and 3x snaps down to 2x and compensates in analogue gain.
-  CHECK(aeSplit(kFrontExposure, 2352, 1900ull * 1024, e, g, 784) && e == 1568 && g >= 1235 && g <= 1250);
+  CHECK(aeSplit(erhaicamera::SC820CS, 2352, 1900ull * 1024, e, g, 784) && e == 1568 && g >= 1235 && g <= 1250);
   // High EV stays on 3x half-period and raises gain.
-  CHECK(aeSplit(kFrontExposure, 2352, 2352ull * 4096, e, g, 784) && e == 2352 && g == 4096);
+  CHECK(aeSplit(erhaicamera::SC820CS, 2352, 2352ull * 4096, e, g, 784) && e == 2352 && g == 4096);
   // Band larger than eMax falls back cleanly without aborting.
-  CHECK(aeSplit(kFrontExposure, 500, 300ull * 1024, e, g, 784) && e == 300 && g == 1024);
+  CHECK(aeSplit(erhaicamera::SC820CS, 500, 300ull * 1024, e, g, 784) && e == 300 && g == 1024);
 
   // Live AE latches the measured frame period (quick at >=6 frames, refined at >=30) for 50 Hz and 60 Hz.
   for (unsigned hz : {50u, 60u}) {
@@ -1981,7 +2018,7 @@ static void testAntiBanding() {
       const uint32_t expectedBand = front ? (hz == 50u ? 750u : 625u) : (hz == 50u ? 960u : 800u);
       CHECK(res.ok && res.cleanOff && res.exposure >= expectedBand && (res.exposure % expectedBand) == 0);
       if (!front) CHECK((res.exposure & 1u) == 0);
-      CHECK(l.r.ops.logIndex("abi2 live anti-banding stage=2") >= 0);
+      CHECK(l.r.ops.logIndex("live: anti-banding stage=2") >= 0);
       verify(l.r.b);
     }
   }
@@ -2060,7 +2097,7 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
     // Before any capture session starts, zero bytes of DMA or page-table RAM are wired.
     CHECK(r.b.allocs == 0 && r.b.frees == 0 && r.b.liveAllocatedBytes == 0 && r.b.peakAllocatedBytes == 0);
 
-    const Sensor seq[4] = {Sensor::front, Sensor::rear, Sensor::front, Sensor::rear};
+    const Sensor *const seq[4] = {&kFront, &kRear, &kFront, &kRear};
     const uint64_t wantArena[4] = {6u << 20, 10u << 20, 6u << 20, 10u << 20};
     for (unsigned i = 0; i < 4; ++i) {
       const unsigned prevCtxSyncs = r.b.tlbContextSyncs;
@@ -2068,7 +2105,6 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
       Survey survey = r.survey();
       PowerOptions po;
       StreamOptions opt;
-      opt.pattern = false;
       opt.ae = false;
       opt.live = true;
       r.ops.liveFrames = 0;
@@ -2079,7 +2115,7 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
       r.b.strictWmOff = true;
       Session<TestOps> session(r.ops, po);
       Stream<TestOps> stream(r.ops, session, opt);
-      const auto &res = stream.run(seq[i], r.loader, r.pmic, r.so, survey);
+      const auto &res = stream.run(*seq[i], r.loader, r.pmic, r.so, survey);
       CHECK(res.ok && res.cleanOff && res.bufferFreed);
       CHECK(res.failure == StreamFailure::none && !(res.fault.fsr & iova::kFsrFaults));
       CHECK(res.bytes == wantArena[i] && r.ops.liveFrames == 4);
@@ -2118,7 +2154,6 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
     Survey survey = sr.survey();
     PowerOptions po;
     StreamOptions opt;
-    opt.pattern = false;
     opt.ae = false;
     opt.frames = 1;
     sr.ops.stepHook = [&](int step) {
@@ -2126,20 +2161,113 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
     };
     Session<TestOps> session(sr.ops, po);
     Stream<TestOps> stream(sr.ops, session, opt);
-    const auto &res = stream.run(Sensor::front, sr.loader, sr.pmic, sr.so, survey);
+    const auto &res = stream.run(kFront, sr.loader, sr.pmic, sr.so, survey);
     CHECK(res.release.error != nullptr && std::strcmp(res.release.error, "context TLB sync timeout") == 0);
     CHECK(!res.cleanOff && !res.bufferFreed && res.offWarnings >= 1 && sr.b.allocs == 1 && sr.b.frees == 0);
     verify(sr.b);
   }
 }
 
+static void testCciWaitPastErrors() {
+  struct FakeCci {
+    uint32_t irq = 0;
+    unsigned polls = 0;
+    bool delayAck = false;
+    bool sawResetBeforeHalt = false;
+    uint32_t pendingAck = 0;
+    unsigned ackAfter = 0;
+    bool clearedRstDone = false;
+    std::vector<uint32_t> writes;
+    static uint32_t rd(void *c, uint32_t off) {
+      auto *f = static_cast<FakeCci *>(c);
+      if (off == kCciHwVersion) return 0x10020000u;
+      if (off == kCciIrqStatus) {
+        ++f->polls;
+        if (f->pendingAck && f->polls >= f->ackAfter) {
+          f->irq |= f->pendingAck;
+          f->pendingAck = 0;
+        }
+        return f->irq;
+      }
+      return 0;
+    }
+    static void wr(void *c, uint32_t off, uint32_t v, const char *) {
+      auto *f = static_cast<FakeCci *>(c);
+      f->writes.push_back(off);
+      if (off == kCciIrqClear) {
+        if ((v & kCciRstDone) && (f->irq & kCciRstDone)) f->clearedRstDone = true;
+        f->irq &= ~v;
+      } else if (off == kCciHaltReq) {
+        if (f->delayAck) {
+          f->irq = cciErrors(kCciMaster);
+          f->pendingAck = cciHaltAck(kCciMaster);
+          f->ackAfter = f->polls + 2;
+        } else {
+          f->irq |= cciHaltAck(kCciMaster);
+        }
+      } else if (off == kCciResetCmd) {
+        if (v == kCciResetM1 && f->delayAck && f->pendingAck == cciHaltAck(kCciMaster))
+          f->sawResetBeforeHalt = true;
+        if (f->delayAck) {
+          f->irq = cciErrors(kCciMaster);
+          f->pendingAck = kCciRstDone;
+          f->ackAfter = f->polls + 2;
+        } else {
+          f->irq |= kCciRstDone;
+        }
+      }
+    }
+    static void udelay(void *, unsigned) {}
+  };
+  FakeCci f;
+  f.delayAck = true;
+  CciMaster cci(CciIo{&f, FakeCci::rd, FakeCci::wr, FakeCci::udelay});
+  CciTiming t{};
+  CHECK(cci.init(t) == CciResult::ok);
+  CHECK(f.clearedRstDone);
+  // Queue NACK triggers recover() on a fresh state with error bits arriving before halt ack and reset done.
+  FakeCci fr;
+  fr.delayAck = true;
+  CciMaster rc(CciIo{&fr, FakeCci::rd, FakeCci::wr, FakeCci::udelay});
+  rc.ready = true;
+  uint8_t val[3] = {0x00, 0x01, 0x5a};
+  fr.irq = cciNack(kCciMaster, 0);
+  CHECK(rc.write(0x36, val, 3) == CciResult::nack);
+  CHECK(!fr.sawResetBeforeHalt);
+  CHECK(fr.clearedRstDone);
+}
+
+static void testRearEvenExposureCeiling() {
+  LiveRun l(false);
+  l.opt.ae = true;
+  l.opt.antiBandingHz = 0;
+  l.r.b.scene[0] = 1;
+  l.r.ops.liveLimit = 36;
+  const auto &res = l.run();
+  dumpOnFailure(l, res, "RearEvenExposureCeiling");
+  CHECK(res.ok && res.cleanOff && res.exposure == 3194 && res.gain == 16384);
+  const unsigned settledWrites = l.r.b.exposureWrites;
+  // Re-run with a longer capture: once settled at even ceiling 3194 and max gain 16384, no more exposure writes happen.
+  LiveRun longer(false);
+  longer.opt.ae = true;
+  longer.opt.antiBandingHz = 0;
+  longer.r.b.scene[0] = 1;
+  longer.r.ops.liveLimit = 72;
+  const auto &resLong = longer.run();
+  dumpOnFailure(longer, resLong, "RearEvenExposureCeilingLong");
+  CHECK(resLong.ok && resLong.cleanOff && resLong.exposure == 3194 && resLong.gain == 16384);
+  CHECK(longer.r.b.exposureWrites == settledWrites);
+}
+
 int main() {
-  testBoard(); testSensors(); testClient(); testFailures();
-  testStream(false,false); testStream(true,false); testStream(false,true); testStream(true,true); testStream(false,false,true); testStream(true,false,true);
+  testBoard(); testSensors(); testTurns(); testClient(); testFailures();
+  testStream(false,false); testStream(true,false); testStream(false,true); testStream(true,true);
   testPairLayout(); testLiveTargets(); testLens();
   testPllStandbyReopen();
   testAntiBanding();
+  testRearEvenExposureCeiling();
   testSmmuL3ScatterGatherAndLifecycle();
-  printf("camera_host: %s (%d failures)\n",failures ? "FAILED":"L1-L4, failure cleanup, full readout, UserClient leases, L3 SMMU and alternating live targets passed",failures);
+  testCciWaitPastErrors();
+  printf("camera_host: %s (%d failures)\n",failures ? "FAILED":"L1-L4, failure cleanup, UserClient leases, L3 SMMU and alternating live targets passed",failures);
   return failures ? 1:0;
 }

@@ -49,10 +49,4 @@ struct CeilingSlots {
   }
 };
 
-// DCVS converts a boost's MHz to kHz in a uint32_t.
-inline bool boostArgumentsFit(uintptr_t mhzOrLevel, uintptr_t holdMs, uintptr_t capMhz)
-{
-  return mhzOrLevel <= UINT32_MAX / 1000u && holdMs <= UINT32_MAX && capMhz <= UINT32_MAX / 1000u;
-}
-
 }  // namespace sm8750gpu

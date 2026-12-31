@@ -9,12 +9,12 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import runpy
 import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import tomllib
 import unittest
@@ -399,35 +399,62 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_linker_changes_invalidate_local_and_shared_graphics(self):
-        repo = cloned_repo(self.root, ['tools'])
+    def test_graphics_are_built_again_for_another_container_or_turnipmetal(self):
+        repo = cloned_repo(self.root, ['pins', 'tools'])
         build = runpy.run_path(str(repo / 'tools/build'))
-        out = self.root / 'out'
-        out.mkdir()
-        artifact = out / 'linked'
-        artifact.write_bytes(b'linked')
-        items = [('linked', artifact)]
-        image = 'sha256:' + '1' * 64
-        initial = build['graphics_versions'](image=image)
-        with patch.dict(build['PIN']['container'], image='erhai-macos-build:' + 'a' * 16):
-            upgraded = build['graphics_versions'](image=image)
-        for name in ('metal-compiler', 'graphics'):
-            self.assertNotEqual(initial[name], upgraded[name])
-            stamp = out / f'{name}.inputs.sha256'
-            inputs = self.root / f'inputs-{name}'
-            stamp.write_text(f'{initial[name]}\n{image}')
-            product_cache.store_tree(product_cache.resolve(inputs), name, initial[name], items)
-            rebuilt = []
-            with patch.dict(build['PIN']['container'], image='erhai-macos-build:' + 'a' * 16):
-                build['graphics_product'](out, inputs, name, items, image, rebuilt.append)
-            self.assertEqual(rebuilt, [image])
-            self.assertEqual(stamp.read_text(), f'{upgraded[name]}\n{image}')
+        out, inputs, built = self.root / 'out', self.root / 'inputs', []
 
-    def test_desktop_recipe_changes_invalidate_utilities_and_rotate(self):
+        def turnipmetal_build(program, _, work, *arguments):
+            built.append(program)
+            (work / 'TurnipMetal.bundle').mkdir(parents=True, exist_ok=True)
+
+        def graphics_compile(output, *_):
+            for name in ('adreno-firmware', 'erhai-metal-probe'):
+                (output / 'graphics' / name).write_bytes(b'linked')
+
+        def graphics():
+            with patch.dict(build['graphics'].__globals__, run=turnipmetal_build, graphics_compile=graphics_compile,
+                            graphics_image=lambda *_, **__: 'sha256:' + '1' * 64, ensure_mac_sdk=lambda *_: self.root,
+                            turnipmetal_source=lambda *_: self.root), patch.dict(os.environ):
+                os.environ.pop('TURNIPMETAL_DIR', None)
+                build['graphics'](out, inputs)
+            return len(built)
+
+        out.mkdir()
+        self.assertEqual([graphics(), graphics()], [1, 1])
+        shutil.rmtree(out / 'graphics')
+        self.assertEqual(graphics(), 1)
+        with patch.dict(build['PIN']['container'], image='erhai-macos-build:' + 'a' * 16):
+            self.assertEqual([graphics(), graphics()], [2, 2])
+        pin = repo / 'pins/turnipmetal.lock.toml'
+        pin.write_text(re.sub('commit = ".*"', f'commit = "{"2" * 40}"', pin.read_text()))
+        self.assertEqual([graphics(), graphics()], [3, 3])
+
+    def test_a_local_turnipmetal_stands_in_keys_as_its_content(self):
+        local = self.root / 'TurnipMetal'
+        local.mkdir()
+        (local / '.gitignore').write_text('build/\n')
+        subprocess.run(['git', 'init', '-q', local], check=True)
+        header = local / 'gpu_abi.h'
+        header.write_text('1\n')
+
+        def versions():
+            with patch.dict(os.environ, TURNIPMETAL_DIR=str(local)):
+                build = runpy.run_path(str(REPO / 'tools/build'))
+                return build['graphics_version'](), build['gpu_version'](), build['display_version']()
+
+        before = versions()
+        (local / 'build').mkdir()
+        (local / 'build/product').write_text('')
+        self.assertEqual(versions(), before)
+        header.write_text('2\n')
+        self.assertTrue(all(new != old for new, old in zip(versions(), before)))
+
+    def test_desktop_recipe_changes_invalidate_userland(self):
         repo = cloned_repo(self.root, ['tools'])
         versions = {
             name: runpy.run_path(str(repo / f'tools/build-support/{name}.py'))['version']
-            for name in ('utilities', 'rotate')
+            for name in ('utilities', 'rotate', 'krunkit')
         }
         before = {name: version() for name, version in versions.items()}
         for name in versions:
@@ -445,7 +472,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         def snap():
             return {
-                'graphics': build_mod['graphics_versions']()['graphics'],
+                'graphics': build_mod['graphics_version'](),
                 'torch': build_mod['extra_version']('torch'),
                 'dp': build_mod['extra_version']('dp'),
                 'camera': build_mod['extra_version']('camera'),
@@ -479,7 +506,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.panel] active edit')
 
         # 4. Changing [camera] affects camera, not graphics/torch/dp.
-        board_path.write_text(original.replace('rear_link_hz = 600000000', 'rear_link_hz = 500000000'))
+        board_path.write_text(original.replace('mclk_gpio = 90', 'mclk_gpio = 91'))
         s = snap()
         self.assertNotEqual(s['camera'], base['camera'])
         for k in ('graphics', 'torch', 'dp', 'thermal'):
@@ -506,11 +533,22 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         board_path.write_text(original)
         base_digests = recipe_digests()
-        modes = plistlib.loads((self.root / 'display-override.plist').read_bytes())['scale-resolutions']
+        override = plistlib.loads((self.root / 'display-override.plist').read_bytes())
+        modes = override['scale-resolutions']
         self.assertEqual([struct.unpack('>II', m) for m in modes],
-                         [(4522, 3200), (3876, 2742), (3392, 2400), (3016, 2134), (2714, 1920)])
-        board_path.write_text(original.replace('scales_percent = [150, 175, 200, 225, 250]',
-                                               'scales_percent = [150, 200, 250]'))
+                         [(3816, 2700), (3392, 2400), (2968, 2100), (2544, 1800), (2120, 1500)])
+        self.assertEqual((override['DisplayRedPointX'], override['DisplayRedPointY']), (0.680, 0.320))
+        self.assertEqual((override['DisplayGreenPointX'], override['DisplayGreenPointY']), (0.265, 0.690))
+        self.assertEqual((override['DisplayBluePointX'], override['DisplayBluePointY']), (0.150, 0.060))
+        self.assertEqual((override['DisplayWhitePointX'], override['DisplayWhitePointY']), (0.3127, 0.3290))
+        board_path.write_text(original.replace('red = [0.680, 0.320]', 'red = [0.679, 0.320]'))
+        s = snap()
+        digests = recipe_digests()
+        self.assertEqual(plistlib.loads((self.root / 'display-override.plist').read_bytes())['DisplayRedPointX'], 0.679)
+        self.assertNotEqual(s['display'], base['display'])
+        self.assertNotEqual(digests['Project'], base_digests['Project'])
+        self.assertEqual(digests['Data'], base_digests['Data'])
+        board_path.write_text(original.replace('[1908, 1350], ', ''))
         s = snap()
         digests = recipe_digests()
         self.assertNotEqual(s['display'], base['display'])
@@ -518,55 +556,6 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(digests['Data'], base_digests['Data'])
         for k in ('graphics', 'torch', 'dp', 'camera', 'thermal'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
-
-    def test_each_part_of_the_metal_driver_rebuilds_only_what_holds_it(self):
-        repo = cloned_repo(self.root, ['drivers', 'pins', 'tools', 'userland'])
-        versions = runpy.run_path(str(repo / 'tools/build'))['graphics_versions']
-        backend, compiler, everything = {'metal-backend', 'graphics'}, {'metal-compiler', 'graphics'}, {'metal-backend', 'metal-compiler', 'graphics'}
-        for name, rebuilt in (('userland/metal/driver/Device.mm', {'graphics'}),
-                              ('userland/metal-probe/main.m', {'graphics'}),
-                              ('userland/metal/compiler/air.cpp', compiler),
-                              ('pins/metal-compiler.lock.toml', compiler),
-                              ('userland/metal/backend/queue.cc', backend),
-                              ('drivers/soc/gpu/Sm8750Gpu/gpu_abi.h', backend),
-                              ('userland/metal/mesa/series', everything),
-                              ('pins/mesa.lock.toml', everything),
-                              ('userland/metal/shader_abi.h', everything)):
-            with self.subTest(name):
-                before = versions()
-                file = repo / name
-                file.write_bytes(file.read_bytes() + b'\n')
-                after = versions()
-                self.assertEqual({stage for stage in after if after[stage] != before[stage]}, rebuilt)
-
-    def test_ninja_trees_of_the_metal_driver_start_over_with_another_toolchain_or_llvm(self):
-        def ninja_tree(script, tree, make):
-            """Whether MAKE, a build in TREE, kept what an earlier one left there."""
-            def run(*command, **_):
-                tree.mkdir(parents=True, exist_ok=True)
-                (tree / 'compile_commands.json').write_text('[]')
-
-            def kept(toolchain):
-                with patch.dict(script['main'].__globals__, run=run, ROOT=self.root), patch.dict(os.environ, TOOLCHAIN=toolchain):
-                    make(script)
-                left = (tree / 'object.o').is_file()
-                (tree / 'object.o').write_bytes(b'')
-                return left
-            return kept
-
-        support = REPO / 'tools/build-support'
-        archive = self.root / 'llvm/llvm.sha256'
-        archive.parent.mkdir()
-        archive.write_text('1' * 64)
-        compiler = ninja_tree(runpy.run_path(str(support / 'metal_compiler.py')), self.root / 'llvm-build',
-                              lambda script: script['build_llvm']('/macos-sdk', [], '1'))
-        backend = ninja_tree(runpy.run_path(str(support / 'metal_backend.py')), self.root / 'driver',
-                             lambda script: script['Build'](self.root / 'mesa', self.root / 'driver', []))
-        for kept in (compiler, backend):
-            self.assertEqual([kept('image-a sdk'), kept('image-a sdk'), kept('image-b sdk'), kept('image-b sdk')],
-                             [False, True, False, True])
-        archive.write_text('2' * 64)
-        self.assertEqual([compiler('image-b sdk'), compiler('image-b sdk')], [False, True])
 
     def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])
@@ -863,6 +852,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(len(r0), 64)
         self.assertIn('usr/local/libexec/erhai-osk', util['REQUIRED'])
         self.assertIn('Library/LaunchAgents/org.erhai.osk.plist', util['REQUIRED'])
+        self.assertIn('Library/LaunchAgents/org.erhai.touchkeyboard.plist', util['REQUIRED'])
         self.assertIn('Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard', util['BINARIES'])
         self.assertIn('usr/local/libexec/erhai-panel-rate', util['REQUIRED'])
         self.assertIn('Library/LaunchAgents/org.erhai.panel-rate.plist', util['REQUIRED'])
@@ -896,6 +886,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/abi-probe/erhai-abi-probe.c',
             'userland/video-service/build.py',
             'drivers/soc/camera/Sm8750CameraABI.h',
+            'drivers/board/erhai/camera/CameraOptics.h',
             'drivers/soc/video/vt/Sm8750VideoCaps.h',
             'drivers/soc/video/vt/Sm8750VideoVTContract.h',
         ):
@@ -920,6 +911,26 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         source = repo / 'drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m'
         source.write_text(source.read_text() + '\n')
         self.assertNotEqual(rot['version'](), r0)
+
+        # krunkit tracks the library and the patches libkrun and its firmware are built with.
+        krunkit = runpy.run_path(str(repo / 'tools/build-support/krunkit.py'))['version']
+        for source in (repo / 'userland/virt/gunyah/src/lib.rs', *sorted((repo / 'userland/virt/patches').glob('*/*.patch'))):
+            before = krunkit()
+            source.write_text(source.read_text() + '\n')
+            self.assertNotEqual(krunkit(), before, source.name)
+
+    def test_a_program_names_only_moved_files_that_keep_a_link(self):
+        relocate = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))['relocate']
+        program = self.root / 'program'
+        for named, link in (('usr/local/lib/library.dylib', True), ('usr/local/libexec/helper', False)):
+            program.write_bytes(b'\xcf\xfa\xed\xfe/' + named.encode())
+            files = [dict(source=str(program), path=path, volume='Project', mode=0o755) for path in ('usr/local/bin/program', named)]
+            with self.subTest(named):
+                if link:
+                    relocate(files, self.root / 'work')
+                    self.assertEqual([f['path'] for f in files if f['volume'] == 'Data'], ['usr/local/bin/program', named])
+                else:
+                    self.assertRaisesRegex(ValueError, 'change its source', relocate, files, self.root / 'work')
 
     def test_wifi_firmware_of_each_model(self):
         wifi = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))
@@ -1060,6 +1071,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=True)
         id_cfg = tomllib.loads(id_out.read_text())
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u32'], {'installed-os': 0})
+        with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
+            kc_mod['write_identity_with_tail'](board_file, id_out, None, product='OPPO Pad 4 Pro')
+        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['product']['string'],
+                         tomllib.loads(orig_board)['adt']['product']['string'] | {'product-name': 'OPPO Pad 4 Pro'})
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
                          {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x70})
 
@@ -1071,6 +1086,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         memory = runpy.run_path(str(repo / 'tools/erhai-memory.py'))
         header = memory['render_board_reserved_header'](tomllib.loads(adsp_board.read_text()))
         self.assertIn('{0x9ee00000ULL, 0xa3f00000ULL}', header)
+
+        board_file.write_text(orig_board.replace('display-scale = 2', 'display-scale = 1'))
+        self.assertNotEqual(build_mod['firmware_version'](False), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp)
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True), fw0_esp)
@@ -1125,9 +1144,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         # LaunchAgent plist is staged into the Project volume and invalidates project_cache_key.
         fake_out = self.root / 'desk-out'
-        for sub in ('wifi/install', 'rotate/install', 'utilities/install', 'graphics/TurnipMetal.bundle'):
+        for sub in ('wifi/install', 'rotate/install', 'krunkit/install', 'utilities/install', 'graphics/TurnipMetal.bundle'):
             (fake_out / sub).mkdir(parents=True)
-        for mod_name, sub in (('wifi.py', 'wifi/install'), ('rotate.py', 'rotate/install')):
+        for mod_name, sub in (('wifi.py', 'wifi/install'), ('rotate.py', 'rotate/install'), ('krunkit.py', 'krunkit/install')):
             for entry_path, _ in runpy.run_path(str(repo / 'tools/build-support' / mod_name))['install_entries'](fake_out / sub):
                 entry_path.parent.mkdir(parents=True, exist_ok=True)
                 entry_path.write_bytes(b'stub')
@@ -1145,6 +1164,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotIn('opt/erhai/libexec/erhai-offline-services', staged)
         self.assertNotIn('erhai-offline-services', prof0.read_text())
         self.assertNotIn('com.apple.security.cryptexd', prof0.read_text())
+        self.assertEqual({path: f['mode'] for path, f in staged.items() if 'krun' in path.lower() and f['volume'] == 'Project'},
+                         {'opt/erhai/bin/krunkit': 0o755, 'opt/erhai/lib/libkrun.1.dylib': 0o755,
+                          'opt/erhai/share/krunkit/KRUN_EFI.silent.fd': 0o644})
         pk0 = vol_mod['project_cache_key'](desk_mod['_recipe_volume_digests'](prof0)['Project'], tools_lock)
         plist.write_text(orig_plist + '<!-- changed -->\n')
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
@@ -1239,7 +1261,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         bsd_c_patch.write_text(orig_bsd_c)
 
         # Conversely, changing a kernel patch that touches a .h / osfmk / iokit header invalidates display_abi_version() and drivers.
-        hdr_patch = repo / 'kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch'
+        hdr_patch = repo / 'kernel/patches/xnu-12377.121.6/local/arm64-activate-the-system-cache-and-say-what-keeps-the-SoC-a.patch'
         orig_hdr = hdr_patch.read_text()
         hdr_patch.write_text(orig_hdr + '\n')
         self.assertNotEqual(build_mod['display_abi_version'](), base_display_abi)

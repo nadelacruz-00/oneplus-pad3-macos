@@ -62,21 +62,20 @@ struct Clocks {
   unsigned dfsLevel = 0;
   bool seOn = false;   // all five branches running: SE6's and the wrapper's registers may be loaded
 };
-// A branch runs when its CLK_OFF bit is clear; with `hwcg`, an AHB branch under hardware gating (HW_CTL) whose vote bit is set
-// counts as running too (Sm8750Wifi's sm8750-wifi-hwcg rule: off by default).
-inline bool branchRuns(const Branch &b, uint32_t cbcr, uint32_t vote, bool hwcg)
+// A branch the bring-up has voted for runs when its CLK_OFF bit is clear, or when it is an AHB branch under hardware gating (HW_CTL).
+inline bool branchRuns(const Branch &b, uint32_t cbcr, uint32_t vote)
 {
   if (!(cbcr & kCbcrClkOff)) return true;
-  return hwcg && b.hwcg && (cbcr & kCbcrHwCtl) && (vote & b.vote);
+  return b.hwcg && (cbcr & kCbcrHwCtl) && (vote & b.vote);
 }
-template <class Load> Clocks surveyClocks(Load &&load, bool hwcg)
+template <class Load> Clocks surveyClocks(Load &&load)
 {
   Clocks c;
   c.vote = load(kGcc + kGccQup2Vote);
   c.seOn = true;
   for (unsigned i = 0; i < kBranchCount; ++i) {
     c.cbcr[i] = load(kGcc + kBranches[i].cbcr);
-    c.on[i] = branchRuns(kBranches[i], c.cbcr[i], c.vote, hwcg);
+    c.on[i] = !(c.cbcr[i] & kCbcrClkOff);
     c.seOn = c.seOn && c.on[i];
   }
   const uint64_t r = kGcc + kGccS6Rcg;

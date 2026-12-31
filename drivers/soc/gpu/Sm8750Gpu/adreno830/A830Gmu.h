@@ -26,7 +26,7 @@
 
 class A830Gmu;
 
-/* Time and CPU services. The kernel set is A830GmuKernelOs() (NativeAdrenoKernelTime); host tests inject a model. */
+/* Time and CPU services; host tests inject a model. */
 struct A830GmuOs {
     void *cookie;
     uint64_t (*now_us)(void *cookie);              /* monotonic microseconds */
@@ -111,7 +111,6 @@ struct A830GmuReport {
     uint32_t boots,boot_attempts,force_offs,rscc_sleeps,rscc_wakes,slumbers,slumber_aborts,faults,storms;
     uint32_t hfi_irqs,ao_irqs,works,polls;
     uint32_t irq_readback[2];            /* attach read back of 336, 337 */
-    uint32_t fenced_retries;             /* fencedWrite rewrites since boot */
 };
 
 /* Callbacks into the HFI layer and the recovery owner. Any may be null (then that part is skipped). */
@@ -131,8 +130,7 @@ struct A830GmuHooks {
     void *gx_cookie;
 };
 
-/* Interrupt plumbing (ARCHITECTURE 4.12.1). The kernel set is A830GmuKernelIrqOps(): armcpu_spi_attach/disable/enable of
- * PaganiArmCpu and a kernel-high, once-only thread_call. disable/enable may be null (device-side masking only). */
+/* Interrupt plumbing (ARCHITECTURE 4.12.1). disable/enable may be null (device-side masking only). */
 struct A830GmuIrqOps {
     IOReturn (*attach)(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router);
     IOReturn (*disable)(uint32_t intid);
@@ -152,8 +150,7 @@ struct A830GmuSlumberOps {
 
 struct A830GmuConfig {
     uint32_t chip_id;            /* GENERAL_10: A830_GMU_CHIPID (0x08000100) */
-    uint32_t ahb_fence_range;    /* AHB_FENCE_RANGE_0: A830_AHB_FENCE_RANGE_KGSL (lower bound 0x8A0, 1.3 #12; the Linux 0x8C0
-                                    form is the P2 alternative) */
+    uint32_t ahb_fence_range;    /* AHB_FENCE_RANGE_0: A830_AHB_FENCE_RANGE_VALUE */
     uint32_t idle_level;         /* RPMH_POWER_STATE the GMU idles at: A830_GMU_RPMH_POWER_STATE_ACTIVE (IFPC off, P0/P1)
                                     or _IFPC (P2) */
     uint32_t diag;               /* pagani-gpu-diag: B6 read back and recorded */
@@ -164,11 +161,6 @@ struct A830GmuConfig {
 };
 /* The design defaults. */
 void A830GmuDefaultConfig(A830GmuConfig *config);
-/* CM3_FW_INIT_RESULT criterion of B7 (Linux a6xx_gmu_start): core > 0x20010004 → (v & 0x1FF) == 0x100, else
- * v == 0xBABEFACE. */
-bool A830GmuInitDone(uint32_t core,uint32_t value);
-/* B8 limit for HFI_CTRL_STATUS bit0: A830_T_HFI_INIT_US (100 ms, ARCHITECTURE 4.7.3 B8). */
-uint32_t A830GmuHfiInitUs();
 
 /* Temporary GX vote through apps DRV-2 for force-off step 6 (A830GmuHooks::gx_vote, cookie = this object): on votes
  * gfx.lvl (and gmxc.lvl when present) at the lowest nonzero level, off votes level 0. Not one of the host votes of
@@ -261,13 +253,6 @@ public:
     IOReturn slumber(const A830GmuSlumberOps &ops);
     /* P2 (IFPC): the RPMH idle level slumber waits for (A830_GMU_RPMH_POWER_STATE_ACTIVE or _IFPC). */
     void setIdleLevel(uint32_t level) {config_.idle_level=level;}
-    /* P2: GMUCX PWR_COL_KEEPALIVE (the GPU interrupt service holds it while it reads GX registers). */
-    IOReturn keepalive(bool on);
-    /* P2: AHB_FENCE_CTRL == 0 (allow), polled every 1 us at most `polls` times (KGSL: 100). */
-    IOReturn waitFenceAllow(uint32_t polls=100);
-    /* KGSL gen8_fenced_write (4.13.2): write, dsb, AHB_FENCE_STATUS bit0 (WRITEDROPPED0) set → 10 us and write again, at
-     * most 200 times; kIOReturnTimeout after that. *retries (may be null) gets the rewrites. */
-    IOReturn fencedWrite(unsigned window,uint32_t offset,uint32_t value,uint32_t *retries);
     /* Attach 336 (HFI) and 337 (AO), level triggered (4.12.2: optional, after B8). A missing attach, an error or an
      * unexpected read back is recorded in irq_off (bits 1 and 2 of adreno830_status.irq_off) and the GMU fatal bits are then
      * polled (pollFatal). kIOReturnSuccess even then; kIOReturnBusy when already attached. */
@@ -301,15 +286,4 @@ public:
 enum : uint32_t {A830GmuStormLimit=64,A830GmuIrqHfi=1u<<0,A830GmuIrqAo=1u<<1};
 /* adreno830_status.irq_off bits of the two GMU interrupts (ARCHITECTURE 8.2). */
 enum : uint32_t {A830StatusIrqOffHfi=1u<<1,A830StatusIrqOffGmu=1u<<2};
-
-/* A GPU-space dword offset (A8XX_GMUCX_*, A8XX_GMUAO_*, A8XX_GMU_CM3_*TCM*, A8XX_CX_MISC_*, A8XX_RSCC_* is not one: it is
- * RSCC-relative) as the window and byte offset of A830GmuIo: GMU dwords to Gmu, CX_MISC dwords to CxMisc, the rest of the
- * first 0x40000 bytes to Gpu. false when the dword is in none (for adapters such as A830HfiIo, which speaks dwords). */
-bool A830GmuDwordWindow(uint32_t dword,unsigned *window,uint32_t *offset);
-int A830GmuReadDword(const A830GmuIo &io,uint32_t dword,uint32_t *value);
-int A830GmuWriteDword(const A830GmuIo &io,uint32_t dword,uint32_t value);
-
-/* Kernel services (defined in kernel builds only). */
-const A830GmuOs *A830GmuKernelOs();
-const A830GmuIrqOps *A830GmuKernelIrqOps();
 #endif

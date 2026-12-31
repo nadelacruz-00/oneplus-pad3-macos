@@ -206,9 +206,9 @@ static const A830HfiIo io={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,
 
 static A830VoteTables tables;
 
-static void arc(Sm8750RpmhArc &a,uint32_t addr,const std::vector<uint16_t> &levels)
+static void arc(Sm8750CmdDbArc &a,uint32_t addr,const std::vector<uint16_t> &levels)
 {
-    a={};a.addr=addr;a.present=1;a.count=uint8_t(levels.size());
+    a={};a.addr=addr;a.count=uint32_t(levels.size());
     for(size_t i=0;i<levels.size();++i)a.vlvl[i]=levels[i];
 }
 
@@ -218,10 +218,10 @@ static void makeTables()
     arc(res.gfx,0x30020,{0x0,0x30,0x32,0x34,0x38,0x3c,0x40,0x50,0x80,0x90,0xc0,0xe0,0x100,0x140,0x1a0,0x1c4});
     arc(res.mx,0x30010,{0x0,0x10,0x30,0x40,0x80,0xc0,0x100,0x140,0x180,0x1a0});
     arc(res.cx,0x30000,{0x0,0x10,0x30,0x38,0x40,0x50,0x60,0x80,0x90,0xc0,0xe0,0x100,0x120,0x140,0x180,0x1a0});
-    res.sh0={0x50008,4800000,64,1,1,8};
-    res.mc0={0x50004,4800000,16,0,1,8};
-    res.acv={0x50000,1,1,0,1,8};
-    res.cn0={0x5000c,1000,4,2,1,8};
+    res.sh0={0x50008,4800000,64,1};
+    res.mc0={0x50004,4800000,16,0};
+    res.acv={0x50000,1,1,0};
+    res.cn0={0x5000c,1000,4,2};
     Adreno830Board board={};
     board.ddr_kbps=Sm8750DtDdrKbps;board.ddr_levels=Sm8750DtDdrLevels;
     board.cnoc_levels[0]=0;board.cnoc_levels[1]=100;
@@ -293,8 +293,7 @@ static void testInitLayouts()
     CHECK(bare.init(nullptr,Iova)==kIOReturnBadArgument && bare.init(shm,Iova+4)==kIOReturnBadArgument);
     CHECK(bare.init(shm,0xFFFFF000ull)==kIOReturnBadArgument);
     CHECK(bare.resetQueues()==kIOReturnNotReady);
-    uint32_t value;
-    CHECK(bare.getValue(1,0,&value)==kIOReturnNotReady && bare.drainDebug()==kIOReturnNotReady);
+    CHECK(bare.drainDebug()==kIOReturnNotReady);
 }
 
 /* P0: M1, M2, M5 {9,0,0}, M6, M7, M8, M9, headers with sequence 1..7. */
@@ -470,16 +469,9 @@ static void testMessages()
     fw.scripts[40].status=3;
     CHECK(hfi.send(40,payload,2,&ack)==kIOReturnIOError && ack.error==3 && hfi.failure().step==40);
     CHECK(hfi.send(40,nullptr,2,&ack)==kIOReturnBadArgument);
-    /* GET/SET_VALUE and FEATURE_CTRL in the v5 form. */
-    fw.scripts[A830_HFI_H2F_GET_VALUE]={false,1,{},{},0,0x1234,false,false,0,0};
-    uint32_t value=0;
-    CHECK(hfi.getValue(122,0,&value)==kIOReturnSuccess && value==0x1234);
-    fw.scripts[A830_HFI_H2F_GET_VALUE].status=8;
-    CHECK(hfi.getValue(122,0,&value)==kIOReturnIOError);
-    fw.scripts[A830_HFI_H2F_SET_VALUE]={false,1,{},{},0,0,false,false,0,0};
-    CHECK(hfi.setValue(A830_HFI_VALUE_LOG_EVENT_ON,44,0)==kIOReturnSuccess);
-    CHECK(fw.received.back()==Words({fw.received.back()[0],112,44,0}) && A830_HFI_HDR_ID(fw.received.back()[0])==13);
-    CHECK(hfi.featureCtrl(9,0,0,&ack)==kIOReturnSuccess && ack.v5 && ack.error==0);
+    /* FEATURE_CTRL in the v5 form. */
+    const uint32_t feature[3]={9,0,0};
+    CHECK(hfi.send(A830_HFI_H2F_FEATURE_CTRL,feature,3,&ack)==kIOReturnSuccess && ack.v5 && ack.error==0);
     CHECK(lockState.violations==0);
 }
 
@@ -492,12 +484,13 @@ static void testVersions()
     fw.v5=false;
     fw.scripts[A830_HFI_H2F_FEATURE_CTRL].status=5;
     A830HfiAck ack;
-    CHECK(hfi.featureCtrl(12,1,0,&ack)==kIOReturnIOError && !ack.v5 && ack.error==5 && ack.dwords==3);
+    const uint32_t feature[3]={12,1,0};
+    CHECK(hfi.send(A830_HFI_H2F_FEATURE_CTRL,feature,3,&ack)==kIOReturnIOError && !ack.v5 && ack.error==5 && ack.dwords==3);
     /* HFI 2.6.1 (minor 6 > 4): v5 answers. */
     boot(hfi);
     fw.version=0x20060001;
     CHECK(hfi.start(tables,2,2)==kIOReturnSuccess && hfi.version()==0x20060001);
-    CHECK(hfi.featureCtrl(12,1,0,&ack)==kIOReturnSuccess && ack.v5 && ack.dwords==4);
+    CHECK(hfi.send(A830_HFI_H2F_FEATURE_CTRL,feature,3,&ack)==kIOReturnSuccess && ack.v5 && ack.dwords==4);
     boot(hfi);
     fw.version=0x20050001;
     CHECK(hfi.start(tables,2,2)==kIOReturnUnsupported && fw.received.empty() && hfi.failure().value==0x20050001);
@@ -542,24 +535,21 @@ static void testPerfVote()
     expectCommand(n++,0x00B0041E,{1,7,q<<16|1u<<8|6u});
     CHECK(hfi.perfVote(A830HfiNoVote,A830HfiNoVote,0)==kIOReturnSuccess);   /* AB 0 is a vote */
     expectCommand(n++,0x00C0041E,{1,0xFF,0x000001FFu});
-    /* The raw bw word of A830Dcvs: bus byte normalized, AB bits kept for a GMU that takes AB. */
-    CHECK(hfi.perfVoteBw(4,A830Votes::bwWord(3,true,1000000,18597656))==kIOReturnSuccess);
+    CHECK(hfi.perfVote(4,3,1000000)==kIOReturnSuccess);
     expectCommand(n++,0x00D0041E,{1,4,A830Votes::bwWord(3,true,1000000,18597656)});
-    CHECK(hfi.perfVoteBw(4,0xFFFF0040u)==kIOReturnSuccess);   /* bus 64: out of range, unchanged */
+    CHECK(hfi.perfVote(4,64)==kIOReturnSuccess);   /* bus 64: out of range, unchanged */
     expectCommand(n++,0x00E0041E,{1,4,0xFFFF00FFu});
-    CHECK(hfi.perfVoteBw(A830HfiNoVote,A830_HFI_BW_UNCHANGED)==kIOReturnSuccess && fw.received.size()==n);
-    CHECK(hfi.perfVoteBw(0,0xFFFF0002u)==kIOReturnBadArgument && fw.received.size()==n);
     /* A refused vote is counted and keeps the level. */
     fw.scripts[A830_HFI_H2F_GX_BW_PERF_VOTE].status=1;
     CHECK(hfi.perfVote(3,2)==kIOReturnIOError && hfi.currentLevel()==4 && hfi.stats().vote_failures==1);
     fw.scripts[A830_HFI_H2F_GX_BW_PERF_VOTE].status=0;
     n=fw.received.size();
     /* PREPARE_SLUMBER {bw, freq}: afterwards the HFI is stopped and votes are only remembered. */
-    CHECK(hfi.prepareSlumber(2,2)==kIOReturnSuccess);
+    const uint32_t slumber[2]={0xFFFF0002u,2};
+    CHECK(hfi.send(A830_HFI_H2F_PREPARE_SLUMBER,slumber,2,nullptr)==kIOReturnSuccess);
     expectCommand(n++,A830_HFI_HDR(33,0,3,A830_HFI_HDR_SEQ(fw.received.back()[0])),{0xFFFF0002u,2});
     CHECK(!hfi.started() && hfi.perfVote(8,6)==kIOReturnSuccess && fw.received.size()==n && hfi.pending(&level,&bus) &&
           level==8 && bus==6);
-    CHECK(hfi.prepareSlumber(2,2)==kIOReturnNotReady);
     /* The next boot: queues reset, sequence from 1, the remembered vote in M9. */
     CHECK(hfi.resetQueues()==kIOReturnSuccess);
     for(unsigned i=0;i<3;++i)CHECK(shm[6+12*i+10]==0 && shm[6+12*i+11]==0);
@@ -571,15 +561,10 @@ static void testPerfVote()
     CHECK(!hfi.started() && hfi.perfVote(9,8)==kIOReturnSuccess && hfi.pending(nullptr,nullptr));
     boot(hfi);
     CHECK(hfi.start(tables,2,2)==kIOReturnSuccess);
-    CHECK(hfi.prepareSlumber(0,2)==kIOReturnBadArgument && hfi.prepareSlumber(2,0)==kIOReturnBadArgument);
-    /* Without AB support the AB bits of a raw word are dropped. */
+    /* Without AB support the bandwidth is dropped. */
     n=fw.received.size();
-    CHECK(!hfi.abSupported() && hfi.perfVoteBw(5,0x12340105u)==kIOReturnSuccess);
+    CHECK(!hfi.abSupported() && hfi.perfVote(5,5,1000000)==kIOReturnSuccess);
     expectCommand(n++,A830_HFI_HDR(30,0,4,A830_HFI_HDR_SEQ(fw.received.back()[0])),{1,5,0xFFFF0005u});
-    /* PREPARE_SLUMBER through send() (A830PowerState) stops the HFI as well. */
-    const uint32_t slumber[2]={0xFFFF0002u,2};
-    CHECK(hfi.send(A830_HFI_H2F_PREPARE_SLUMBER,slumber,2,nullptr)==kIOReturnSuccess && !hfi.started());
-    CHECK(hfi.perfVoteBw(6,0xFFFF0004u)==kIOReturnSuccess && hfi.pending(&level,&bus) && level==6 && bus==4);
     CHECK(lockState.violations==0);
 }
 
@@ -660,35 +645,9 @@ static void testDebugQueue()
     CHECK(lockState.violations==0 && !lockState.held);
 }
 
-/* Knob mapping and the gmu-window binding (byte offset = 4 * dword - 0x37000). */
-static void testHelpers()
-{
-    Adreno830Board board={};
-    Adreno830KnobDefaults(&board.knobs);
-    A830HfiStartOptions o=A830Hfi::startOptions(board,2,2,0x20070001);
-    CHECK(o.flags==A830HfiStartQueryAb && o.level==2 && o.bus==2 && o.ifpc_hysteresis==0x1680 && o.hfi_version==0x20070001);
-    board.knobs.acd=1;board.knobs.hfi=2;
-    o=A830Hfi::startOptions(board,7,6,0);
-    CHECK(o.flags==(A830HfiStartQueryAb|A830HfiStartAcd|A830HfiStartDeferStart) && !(o.flags&A830HfiStartIfpc));
-    board.knobs.hfi=1;   /* bit0 is the dependency-vote form, a votes option, not a start option */
-    CHECK(!(A830Hfi::startOptions(board,2,2,0).flags&A830HfiStartDeferStart));
-    static std::vector<uint32_t> window(A830_GMU_BYTES/4,0);
-    A830HfiIo bound={};
-    A830HfiBindGmuWindow(&bound,reinterpret_cast<volatile uint8_t *>(window.data()));
-    CHECK(bound.read && bound.write && bound.context==window.data());
-    bound.write(bound.context,A8XX_GMUCX_HOST2GMU_INTR_SET,1);
-    CHECK(window[(4*A8XX_GMUCX_HOST2GMU_INTR_SET-0x37000)/4]==1 && (4*A8XX_GMUCX_HOST2GMU_INTR_SET-0x37000)==0x47650);
-    window[(4*A8XX_GMU_DTCM_HFI_VERSION-0x37000)/4]=0x20070001;
-    CHECK(bound.read(bound.context,A8XX_GMU_DTCM_HFI_VERSION)==0x20070001 && (4*A8XX_GMU_DTCM_HFI_VERSION-0x37000)==0x3DFF0);
-    window[(4*A8XX_GMUAO_AO_HOST_INTERRUPT_STATUS-0x37000)/4]=0x29;
-    CHECK(bound.read(bound.context,A8XX_GMUAO_AO_HOST_INTERRUPT_STATUS)==0x29);
-    A830HfiBindGmuWindow(nullptr,nullptr);
-}
-
 int main()
 {
     makeTables();
-    testHelpers();
     testInitLayouts();
     testStartP0(A830HfiLayoutLinux);
     testStartP0(A830HfiLayoutKgsl);

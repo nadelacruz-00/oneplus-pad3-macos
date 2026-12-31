@@ -150,7 +150,7 @@ waitForInterrupt();
 ### 7. A default-off switch where a hardware fact was needed (rules 2, 3)
 
 ```cpp
-// native-ufs-gdsc-sleep=1 (default 0): also collapse the UFS GDSCs, keeping RETAIN_FF.
+// Boot-arg, default 0: also collapse the UFS GDSCs, keeping RETAIN_FF.
 static uint32_t gGdscSleepArg = 0;
 /* ... on resume: */
 const bool retained = hce == saved.hce && utrlba == saved.utrlba;

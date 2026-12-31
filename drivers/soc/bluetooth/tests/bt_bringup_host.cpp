@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Host tests of Sm8750Bluetooth levels 2..4 (BtBringup.h) and the RSC transaction (BtRpmh.h), the whole ladder against models:
+// Host tests of Sm8750Bluetooth levels 2..4 (BtBringup.h), the whole ladder against models:
 //   - the board: GCC (the QUP2 vote word, five branches that run only when voted, the SE6 RCG with its update bit and DFS registers),
 //     TLMM (the four UART pins), the QUP2 wrapper and SE6 as a GENI UART (TX command and FIFO, RX sequencer and FIFO with its
 //     status, cancel/abort, internal loopback, manual RFR, CTS masking, the serial clock from the source and the divider), BT_EN's
@@ -19,7 +19,6 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../ErhaiKeyboard -I../../include bt_bringup_host.cpp -o /tmp/bt_bringup_host
 #include "BtBringup.h"
 #include "Address.h"
-#include "BtRpmh.h"
 #include "Sm8750WcnRails.h"
 #include "QcaSim.h"
 #include <cstdio>
@@ -49,12 +48,13 @@ struct Rails {
       mv[t.cmd_db] = t.min_mv;
       byPpid[uint16_t(t.sid << 8 | (t.smps ? sm8750_wcn_smps_page(t.smps) : sm8750_wcn_ldo_page(t.ldo)))] = t.cmd_db;
     }
+    enabled[SM8750_WCN_REF_CLOCK] = false;
   }
   bool allOn() const
   {
     for (const Sm8750WcnRail &t : sm8750_wcn_rail_table)
       if (t.order && !enabled.at(t.cmd_db)) return false;
-    return true;
+    return enabled.at(SM8750_WCN_REF_CLOCK);
   }
 };
 
@@ -584,10 +584,10 @@ static void testLevels()
 static void testWifiFirst()
 {
   Board b;
-  CHECK(sm8750_wcn_rails_get(&b.wifi, SM8750_WCN_WLAN) == Sm8750WcnOk && b.rails.txs == 6);
+  CHECK(sm8750_wcn_rails_get(&b.wifi, SM8750_WCN_WLAN) == Sm8750WcnOk && b.rails.txs == 7);
   const Hw hw = hwFor(b);
   const Options o = options(4);
-  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.rails.txs == 6);   // a read-back, no vote
+  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.rails.txs == 7);   // a read-back, no vote
   CHECK(b.railState == (SM8750_WCN_WLAN | SM8750_WCN_BT | SM8750_WCN_UP | (0x3fu << SM8750_WCN_ADDED_SHIFT)));
   safeOff(gB, hw, o);   // Bluetooth sleeps: Wi-Fi still owns the rails, nothing withdrawn
   CHECK(b.rails.allOn() && b.railState == (SM8750_WCN_WLAN | SM8750_WCN_UP | (0x3fu << SM8750_WCN_ADDED_SHIFT)) && !b.powered);
@@ -602,7 +602,7 @@ static void testWifiFirst()
 static void testUartSuspendResume()
 {
   Board b;
-  CHECK(sm8750_wcn_rails_get(&b.wifi, SM8750_WCN_WLAN) == Sm8750WcnOk && b.rails.txs == 6);
+  CHECK(sm8750_wcn_rails_get(&b.wifi, SM8750_WCN_WLAN) == Sm8750WcnOk && b.rails.txs == 7);
   const Hw hw = hwFor(b);
   const Options o = options(4);
   CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
@@ -612,7 +612,7 @@ static void testUartSuspendResume()
 
   // Wi-Fi drops its rail owner bit for sleep; Bluetooth parks only the UART and keeps rails + BT_EN alive.
   CHECK(sm8750_wcn_rails_put(&b.wifi, SM8750_WCN_WLAN) == SM8750_WCN_BT);
-  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(uartSuspend(gB, hw, 0) == kBtOk);
   CHECK(b.rails.allOn() && b.powered && b.pmicWrites.size() == pmicBefore && b.rails.txs == railsTxsBefore);
 
   // Wake: Wi-Fi verifies rails, Bluetooth restores UART at 3.2 Mbps with 0 rail txs and 0 PMIC writes.
@@ -720,20 +720,97 @@ static void testRawBackpressure()
   const uint8_t acl[] = {2, 1, 0x20, 3, 0, 0xaa, 0xbb, 0xcc};
   for (uint8_t byte : acl) b.rxFifo.push_back(byte);
   const uint64_t received = gB.port.rxBytes;
+  CHECK(!portRxReady(gB.port));
   CHECK(portPoll(gB.port) == 0 && b.rxFifo.size() == sizeof acl);
   CHECK(gB.port.rawHave == sizeof capture - 4 && gB.port.backpressurePolls == 1);
   gB.port.rawHave = sizeof capture - sizeof acl;
+  CHECK(portRxReady(gB.port));
   CHECK(portPoll(gB.port) == sizeof acl && b.rxFifo.empty());
   CHECK(gB.port.rawHave == sizeof capture && !memcmp(capture + sizeof capture - sizeof acl, acl, sizeof acl));
   CHECK(gB.port.rxBytes == received + sizeof acl && gB.port.droppedPackets == 0);
   // Include a last partial word in the reservation calculation.
   b.rxFifo.push_back(0x04); b.rxFifo.push_back(0x10); b.rxFifo.push_back(0x01);
+  CHECK(!portRxReady(gB.port));
   CHECK(portPoll(gB.port) == 0 && b.rxFifo.size() == 3);
+  gB.port.rawHave = sizeof capture - 2;
+  CHECK(!portRxReady(gB.port));
   gB.port.rawHave = sizeof capture - 3;
+  CHECK(portRxReady(gB.port));
   CHECK(portPoll(gB.port) == 3 && b.rxFifo.empty());
   CHECK(capture[61] == 4 && capture[62] == 0x10 && capture[63] == 1);
   gB.port.raw = nullptr;
   gB.port.rawHave = 0;
+  safeOff(gB, hw, options(3));
+}
+
+static void testRuntimeTxWait()
+{
+  Board b;
+  const Hw hw = hwFor(b);
+  CHECK(bringUp(gB, hw, options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  Port &p = gB.port;
+  uint8_t capture[64] = {};
+  p.raw = capture;
+  p.rawCap = sizeof capture;
+  p.txDepth = 1;
+  const uint8_t frame[] = {2, 1, 0x20, 3, 0, 0xaa, 0xbb, 0xcc};
+  const uint8_t rx[] = {4, 0x10, 1};
+  const uint64_t sent = p.txBytes, firstDeadline = b.us + 1000000;
+  const unsigned onWire = b.toChip;
+  unsigned waits = 0;
+  auto send = [&](const uint8_t *bytes, size_t count, unsigned timeout, auto wait, bool attached = true) {
+    struct Irq {
+      bool attached;
+      decltype(wait) callback;
+      void waitTx(Port &, bool done, uint64_t deadline) { callback(done, deadline); }
+    } irq{attached, wait};
+    return portSendRuntime(p, bytes, count, timeout, irq);
+  };
+  b.rtsStuck = true;
+  b.cancelAtToChip = onWire + 1;
+  CHECK(send(frame, sizeof frame, 1000, [&](bool done, uint64_t deadline) {
+    CHECK(!done && deadline == firstDeadline);
+    if (++waits == 1) {
+      // RX alone wakes the blocked sender; CTS remains deasserted.
+      for (uint8_t byte : rx) b.rxFifo.push_back(byte);
+      return;
+    }
+    CHECK(p.rawHave == sizeof rx && !memcmp(capture, rx, sizeof rx));
+    b.rtsStuck = false;
+    b.tick();
+  }) == kBtOk);
+  CHECK(waits == 2 && p.txBytes == sent + sizeof frame && b.toChip == onWire + sizeof frame);
+  // Cancellation during the first frame must not truncate it; the next frame is refused.
+  CHECK(send(frame, sizeof frame, 1000, [&](bool, uint64_t) { ++waits; }) == kBtCancelled && waits == 2);
+  b.cancelAtToChip = 0;
+
+  const uint8_t cmd[] = {1, 3, 12, 0};
+  b.rtsStuck = true;
+  const uint64_t doneDeadline = b.us + 1000000;
+  waits = 0;
+  CHECK(send(cmd, sizeof cmd, 1000, [&](bool done, uint64_t deadline) {
+    CHECK(done && deadline == doneDeadline);
+    ++waits;
+    b.rtsStuck = false;
+    b.tick();
+  }) == kBtOk && waits == 1);
+
+  b.rtsStuck = true;
+  const uint64_t before = p.txBytes;
+  const unsigned timeouts = p.txTimeouts, cancels = p.cancels;
+  waits = 0;
+  CHECK(send(cmd, sizeof cmd, 1000, [&](bool done, uint64_t deadline) {
+    CHECK(done);
+    ++waits;
+    b.us = deadline;
+  }) == kBtTx);
+  CHECK(waits == 1 && p.txBytes == before && p.txTimeouts == timeouts + 1 && p.cancels == cancels + 1);
+  // No registered IRQ: the same runtime entry uses the pre-existing polled timeout, without calling a waiter.
+  waits = 0;
+  CHECK(send(cmd, sizeof cmd, 1, [&](bool, uint64_t) { ++waits; }, false) == kBtTx);
+  CHECK(waits == 0 && p.txTimeouts == timeouts + 2 && p.cancels == cancels + 2);
+  p.raw = nullptr;
+  p.rawHave = 0;
   safeOff(gB, hw, options(3));
 }
 
@@ -749,86 +826,6 @@ static void testAddress()
   CHECK(!addressValid(first));
 }
 
-// The RSC transaction against a TCS model: an idle TCS taken (2 first), the commands, the trigger, completion, the TCS back to idle;
-// a TCS that never completes is left and skipped next time.
-struct RscModel {
-  std::map<uint32_t, uint32_t> regs;
-  RscLayout l = sm8750_rpmh::rscLayout(0x00030000);
-  bool complete = true;
-  unsigned triggers = 0, sleeps = 0, delays = 0, delayedUs = 0;
-  uint32_t lastAddr = 0, lastData = 0, lastWait = 0;
-};
-static void testRsc()
-{
-  RscModel m;
-  for (unsigned t = 0; t < 3; ++t) m.regs[m.l.tcsStride * t + m.l.status] = 1;   // idle
-  RscIo io;
-  io.ctx = &m;
-  io.rd = [](void *c, uint32_t off) {
-    RscModel *x = static_cast<RscModel *>(c);
-    auto it = x->regs.find(off);
-    return it == x->regs.end() ? 0u : it->second;
-  };
-  io.wr = [](void *c, uint32_t off, uint32_t v) {
-    RscModel *x = static_cast<RscModel *>(c);
-    x->regs[off] = v;
-    for (unsigned t = 0; t < 3; ++t) {
-      const uint32_t at = x->l.tcsStride * t;
-      if (off == at + x->l.control && v == (kAmcEnable | kAmcTrigger)) {
-        ++x->triggers;
-        x->lastAddr = x->regs[at + x->l.cmdAddr];
-        x->lastData = x->regs[at + x->l.cmdData];
-        x->lastWait = x->regs[at + x->l.waitForCmpl];
-        if (x->complete) x->regs[x->l.irqStatus] |= 1u << t;
-      }
-      if (off == x->l.irqClear) x->regs[x->l.irqStatus] &= ~v;
-    }
-  };
-  io.sleepMs = [](void *c, unsigned) { ++static_cast<RscModel *>(c)->sleeps; };
-  Rsc rsc;
-  rsc.layout = m.l;
-  const Sm8750WcnVrmCmd cmds[3] = {{Sm8750WcnVrmMode, 7}, {Sm8750WcnVrmVoltage, 1800}, {Sm8750WcnVrmEnable, 1}};
-  VrmResult res;
-  CHECK(vrmSend(rsc, io, 0x30100, cmds, 3, res) == 0 && res.tcs == 2 && res.done && m.triggers == 1);
-  const uint32_t at = m.l.tcsStride * 2;
-  CHECK(m.regs[at + m.l.cmdAddr] == 0x30108 && m.regs[at + m.l.cmdStride * 2 + m.l.cmdAddr] == 0x30104);
-  CHECK(m.regs[at + m.l.cmdStride + m.l.cmdData] == 1800 && m.lastWait == 0 && m.regs[at + m.l.control] == 0);
-  // the reclaim leaves CMD_ENABLE, WAIT_FOR_CMPL and CONTROL at 0: what Sm8750Gpu's idle test reads
-  CHECK(m.regs[at + m.l.cmdEnable] == 0 && m.regs[at + m.l.waitForCmpl] == 0 && !(m.regs[m.l.irqStatus] & 4u));
-  m.complete = false;
-  CHECK(vrmSend(rsc, io, 0x30100, cmds, 1, res) == -60 && res.tcs == 2 && rsc.stuck[2] && res.waited == kTcsPollMs);
-  CHECK(m.sleeps == kTcsPollMs && res.waitedUs == kTcsPollMs * 1000);   // no delayUs: the 1 ms fallback
-  {   // with delayUs (what every owner gives): a busy poll of 10 us steps, never a sleep under the DRV-2 lock
-    RscModel b;
-    for (unsigned t = 0; t < 3; ++t) b.regs[b.l.tcsStride * t + b.l.status] = 1;
-    RscIo bio = io;
-    bio.ctx = &b;
-    bio.sleepMs = [](void *c, unsigned) { ++static_cast<RscModel *>(c)->sleeps; };
-    bio.delayUs = [](void *c, unsigned us) {
-      RscModel *x = static_cast<RscModel *>(c);
-      ++x->delays;
-      x->delayedUs += us;
-    };
-    Rsc r2;
-    r2.layout = b.l;
-    b.complete = false;
-    CHECK(vrmSend(r2, bio, 0x30100, cmds, 1, res) == -60 && r2.stuck[2] && b.sleeps == 0);
-    CHECK(b.delays == kTcsPollMs * 1000 / kTcsPollUs && b.delayedUs == kTcsPollMs * 1000 && res.waited == kTcsPollMs);
-    b.complete = true;
-    CHECK(vrmSend(r2, bio, 0x30100, cmds, 1, res) == 0 && res.tcs == 1 && b.sleeps == 0 && res.waitedUs == 0);
-    RscIo none = bio;
-    none.sleepMs = nullptr;
-    none.delayUs = nullptr;
-    CHECK(vrmSend(r2, none, 0x30100, cmds, 1, res) == -22);
-  }
-  m.complete = true;
-  CHECK(vrmSend(rsc, io, 0x30100, cmds, 1, res) == 0 && res.tcs == 1);   // the stuck one is skipped
-  m.regs[m.l.tcsStride * 1 + m.l.status] = 0;
-  m.regs[m.l.tcsStride * 0 + m.l.status] = 0;
-  CHECK(vrmSend(rsc, io, 0x30100, cmds, 1, res) == -16);
-  CHECK(vrmSend(rsc, io, 0, cmds, 1, res) == -22 && vrmSend(rsc, io, 0x30100, cmds, 4, res) == -22);
-}
-
 int main()
 {
   testSuccess(false);
@@ -837,8 +834,8 @@ int main()
   testWifiFirst();
   testUartSuspendResume();
   testFaults();
-  testRsc();
   testRawBackpressure();
+  testRuntimeTxWait();
   testAddress();
   if (failures) {
     std::printf("bt_bringup_host: %d failure(s)\n", failures);

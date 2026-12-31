@@ -3,6 +3,8 @@
 #include <IOKit/IOService.h>
 #include "HardwareJobs.h"
 #include "CapturePipeline.h"
+#include "OutputVolume.h"
+#include "Sm8750Audio/AudioCapture.h"
 #include "Sm8750Gpr.h"
 #include "Sm8750PowerContract.h"
 #include "Hardware.h"
@@ -43,9 +45,8 @@ void startJob(bool on) {
 }
 void sendStep(ArSeq &s,uint64_t now,bool allow) {
     if(s.state==ArSeqWaiting && now>=deadline) ar_seq_timeout(&s);
-    if(!allow) return;
     uint8_t message[GPR_MAX_PACKET];
-    unsigned size=ar_seq_next(&s,message,sizeof(message));
+    unsigned size=ar_seq_next(&s,allow?message:nullptr,sizeof(message));
     if(size) {
         deadline=now+answerMs;
         if(sm8750_adsp_send(channel,message,size)) ar_seq_timeout(&s);
@@ -222,7 +223,10 @@ unsigned popLocked(int16_t *dst,unsigned count) {
     if(n>first) memcpy(dst+first*channels,fifo,(n-first)*sizeof(fifo[0]));
     rd=(rd+n)%fifoFrames; frames-=n;
     if(mute) bzero(dst,n*sizeof(fifo[0]));
-    else if(level!=100) for(unsigned i=0;i<n*channels;++i) dst[i]=int(dst[i])*int(level)/100;
+    else if(level!=100) {
+        const int32_t gain=sm8750_audio_input_q15(level);
+        for(unsigned i=0;i<n*channels;++i) dst[i]=erhai_output_scale_sample(dst[i],gain);
+    }
     return n;
 }
 void controlLocked(int gain,int muted) {

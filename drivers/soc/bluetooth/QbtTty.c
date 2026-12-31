@@ -17,7 +17,6 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/select.h>
-#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <kern/locks.h>
@@ -56,8 +55,8 @@ struct bt_termios64 {
 _Static_assert(sizeof(struct bt_termios64) == 72, "27.3 termios64 ABI");
 static struct qbt_transport_ops bt_ops;
 /* Kernel STARTUP records are not run for this kext. Initialize before any
- * sysctl or cdev can expose the transport, and retain the lock while its
- * worker and device callbacks exist (stop only unregisters the sysctls). */
+ * cdev can expose the transport, and retain the lock while its worker and
+ * device callbacks exist. */
 static lck_grp_t *bt_tty_grp;
 static lck_mtx_t bt_tty_lock;
 static unsigned bt_tty_init_claimed;
@@ -76,17 +75,10 @@ static struct {
     int boot;           /* -1 pending, 0 ready, else errno */
     bool power_pending;
     int power_result;
-    char firmware[64];
     uint64_t rx_dropped;
 } bt_tty={.major=-1,.boot=-1,.speed=115200};
 
-/* Native stack activity: power requests, boot-state reads, opens, speed requests. */
-volatile uint32_t qbt_transport_activity[4];
 volatile uint32_t qbt_transport_drain_waiters;
-static inline void bt_tty_count(unsigned index)
-{
-    (void)__atomic_add_fetch(&qbt_transport_activity[index],1u,__ATOMIC_RELAXED);
-}
 static void bt_kick(void)
 {
     if(bt_ops.wake)bt_ops.wake(bt_ops.context);
@@ -248,7 +240,6 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
     while(bt_tty.boot<0 && !error)error=msleep(&bt_tty.boot,&bt_tty_lock,PZERO|PCATCH,"btopen",&timeout);
     boot=bt_tty.boot;
     lck_mtx_unlock(&bt_tty_lock);
-    bt_tty_count(2);
     /* A client on a stopped controller restarts it. */
     if(!error && boot>0)error=bt_tty_power_on();
     BT_LOG("[bluetooth tty] open pid=%d boot=%d error=%d",proc_pid(p),boot,error);
@@ -393,7 +384,6 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     case BT_IOSSIOSPEED: {
         uint64_t speed;memcpy(&speed,data,sizeof(speed));
         bt_tty.termios.ispeed=bt_tty.termios.ospeed=speed;
-        bt_tty_count(3);
         BT_LOG("[bluetooth tty] speed request %llu, line %u",speed,bt_tty.speed);
         break;
     }
@@ -447,63 +437,6 @@ static void bt_tty_node_thread(void *context __unused,wait_result_t result __unu
     thread_terminate(current_thread());
 }
 
-static int bt_tty_boot_sysctl SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp,arg1,arg2)
-    int error=0,value;
-    bt_tty_count(1);
-    lck_mtx_lock(&bt_tty_lock);
-    struct timespec timeout={30,0};
-    while(bt_tty.boot<0 && !error) error=msleep(&bt_tty.boot,&bt_tty_lock,PZERO|PCATCH,"btboot",&timeout);
-    value=bt_tty.boot;
-    lck_mtx_unlock(&bt_tty_lock);
-    return error?error:SYSCTL_OUT(req,&value,sizeof(value));
-}
-
-/* A sandboxed client cannot write sysctls, so reading this value requests startup and waits for the worker's result. */
-static int bt_tty_power_on_sysctl SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp,arg1,arg2)
-    int result=0;
-    if(req->newptr)return EPERM;
-    if(!req->oldptr)return SYSCTL_OUT(req,&result,sizeof(result));
-    bt_tty_count(0);
-    result=bt_tty_power_on();
-    return SYSCTL_OUT(req,&result,sizeof(result));
-}
-/* XNU's node macros make permanent OIDs for kernel startup. Kexts register
- * non-permanent, versioned OIDs at run time and unregister them on stop. */
-SYSCTL_DECL(_machdep);
-static struct sysctl_oid bt_boot_oid,bt_firmware_oid,bt_power_on_oid;
-static bool bt_sysctls_registered;
-static void bt_tty_register_oid(struct sysctl_oid *oid,const char *name,int type,
-                               sysctl_handler_t handler,const char *format,const char *description)
-{
-    bzero(oid,sizeof(*oid));
-    oid->oid_parent=&sysctl__machdep_children;
-    oid->oid_number=OID_AUTO;
-    oid->oid_kind=type|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2;
-    oid->oid_name=name;
-    oid->oid_handler=handler;
-    oid->oid_fmt=format;
-    oid->oid_descr=description;
-    oid->oid_version=SYSCTL_OID_VERSION;
-    if(type==CTLTYPE_STRING) {
-        oid->oid_arg1=bt_tty.firmware;
-        oid->oid_arg2=sizeof(bt_tty.firmware);
-    }
-    sysctl_register_oid(oid);
-}
-void qbt_transport_unregister_sysctls(void)
-{
-    if(!bt_sysctls_registered)return;
-    /* Unregistration waits for active handlers; do not hold bt_tty_lock. */
-    sysctl_unregister_oid(&bt_power_on_oid);
-    sysctl_unregister_oid(&bt_firmware_oid);
-    sysctl_unregister_oid(&bt_boot_oid);
-    bt_sysctls_registered=false;
-}
-
 int qbt_transport_init(const struct qbt_transport_ops *ops)
 {
     if(!ops || !ops->wake || !ops->power)return EINVAL;
@@ -521,11 +454,6 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
     bt_ops=*ops;
     bool start=!bt_tty.node_thread;bt_tty.node_thread=true;
     lck_mtx_unlock(&bt_tty_lock);
-    bt_tty_register_oid(&bt_boot_oid,"sm8750_bt_boot",CTLTYPE_INT,bt_tty_boot_sysctl,"I","WCN7860 kernel bring-up result");
-    bt_tty_register_oid(&bt_firmware_oid,"sm8750_bt_firmware",CTLTYPE_STRING,sysctl_handle_string,"A","WCN7860 firmware build label");
-    bt_tty_register_oid(&bt_power_on_oid,"sm8750_bt_power_on",CTLTYPE_INT,bt_tty_power_on_sysctl,"I","WCN7860 startup request");
-    bt_sysctls_registered=true;
-    BT_LOG("Sm8750Bluetooth: bt-path2: runtime sysctls registered");
     if(start && !bt_tty_make_node()) {
         thread_t thread=THREAD_NULL;
         if(kernel_thread_start(bt_tty_node_thread,NULL,&thread)==KERN_SUCCESS)thread_deallocate(thread);
@@ -539,7 +467,6 @@ void qbt_transport_power_result(bool enabled,int error,const char *firmware,uint
 {
     (void)bt_tty_make_node();
     lck_mtx_lock(&bt_tty_lock);
-    if(firmware) strlcpy(bt_tty.firmware,firmware,sizeof(bt_tty.firmware));
     if(enabled && !error){bt_tty.speed=speed;if(!bt_tty.open)bt_tty_termios_default();}
     bt_tty.boot=error?error:enabled?0:ENETDOWN;
     if(!enabled || error) {

@@ -22,15 +22,6 @@ constexpr uint32_t kIntfStride = 0x1000u, kIntfTe = 0x000u, kIntfCountEn = 0x0a8
 // Software confirmation windows (> 1 frame at 90/120 Hz) for Linux drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c enable_timing(0/1).
 constexpr uint32_t kPollMaxMs = 40u, kConfirmWindowUs = 12000u;
 
-struct DisplayPolicy { bool internalKnown = false, internalOff = false, externalActive = false, panelAlreadyStopped = false; };
-enum class PolicyAction : uint8_t { KeepRunning = 0, AlreadyStopped = 1, StopEngines = 2 };
-
-inline PolicyAction evaluatePolicy(const DisplayPolicy &p)
-{
-  if (!p.internalKnown || !p.internalOff || p.externalActive) return PolicyAction::KeepRunning;
-  return p.panelAlreadyStopped ? PolicyAction::AlreadyStopped : PolicyAction::StopEngines;
-}
-
 inline bool branchUsable(uint32_t cbcr) { return cbcr != 0xffffffffu && (!(cbcr & 0x80000000u) || (cbcr & 3u) == 3u); }
 inline bool gdscOn(uint32_t gdscr) { return gdscr != 0xffffffffu && (gdscr & 0x80000000u) != 0; }
 

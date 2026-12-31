@@ -162,13 +162,13 @@ static void test_oplus(void)
     clear_asked(&f);
     f.usb[21] = 1; f.usb[26] = 0x13; f.usb[33] = 0x3c01a4; f.usb[36] = 3000;
     pagani_bm_refresh(&b, 0);
-    CHECK(run_cycle(&b, &f) == 24);   /* 12 battery and 12 USB fields */
+    CHECK(run_cycle(&b, &f) == 25);   /* 12 battery and 13 USB fields */
     CHECK(!f.asked_battery[1] && !f.asked_battery[15] && !f.asked_battery[16] && !f.asked_battery[17]);
     CHECK(f.asked_usb[11] == 1 && b.value[PbmUsbCid] == 1 && b.value[PbmUsbFastType] == 0x13);
     CHECK(f.asked_usb[33] == 1 && f.asked_usb[36] == 1 && b.value[PbmUsbPpsStatus] == 0x3c01a4 && b.value[PbmUsbPpsMax] == 3000);
     CHECK(pagani_bm_has(&b, PbmFull) && pagani_bm_has(&b, PbmDesign));   /* kept from the slow cycle */
     pagani_bm_refresh(&b, 1);
-    CHECK(run_cycle(&b, &f) == 31);   /* and health, cycles, design, full, rating, authentication */
+    CHECK(run_cycle(&b, &f) == 32);   /* and health, cycles, design, full, rating, authentication */
     CHECK(f.asked_battery[11] && f.asked_battery[30] && f.asked_battery[40] && !f.asked_battery[25] && !f.asked_battery[26]);
 }
 

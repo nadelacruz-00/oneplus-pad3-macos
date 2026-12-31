@@ -5,6 +5,7 @@
 #include "DpuColdLink.h"
 
 #include <cstdio>
+#include <cstring>
 
 using namespace sm8750dpu;
 using namespace sm8750dpu::cold;
@@ -39,12 +40,8 @@ static void boot120()
   const DsiWords dsi{0x02960060, 0x0a4800e8, 0x0a6102c7, 0x00200000, 0x00020000, im.dsi.compression};
   const IntfWords intf{0x02c80020, 0x001ce090, 0x00000590, 0x00028540, 0x001c983f, 0x02950060, 0x017a0060};
   const DscWords dsc{0x20120258, 2400u << 16 | 1696u, 20u << 16 | 848u};
-  CHECK(differences(im, dsi, intf, dsc) == 0);
+  CHECK(!std::memcmp(&im.dsi, &dsi, sizeof dsi) && !std::memcmp(&im.intf, &intf, sizeof intf) && !std::memcmp(&im.dsc, &dsc, sizeof dsc));
   CHECK(im.timing.htotal == 712 && im.timing.active == 566 && im.timing.vtotal == 2658 && im.timing.dataWidth == 283);
-  // Every word is compared: a changed reading names its bit.
-  IntfWords off = intf;
-  off.dataHctl ^= 1;
-  CHECK(differences(im, dsi, off, dsc) == 1u << 12);
   // VIDEO_COMPRESSION_MODE_CTRL: 1696 bytes in one packet, compressed pixel stream, one byte at the line's end, enabled.
   CHECK(im.dsi.compression == (1696u << 16 | 0x0bu << 8 | 1u << 4 | 1u));
 }

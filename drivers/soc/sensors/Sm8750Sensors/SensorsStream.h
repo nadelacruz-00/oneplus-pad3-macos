@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
-/* Level 4 of Sm8750Sensors (docs/drivers/sensors.md section 5c): the two streams macOS's consumers need, each on a QMI client of its own
+/* The streams of Sm8750Sensors (docs/drivers/sensors.md section 5c): the two streams macOS's consumers need, each on a QMI client of its own
  * (its own QRTR port: libssc and Android's sensors HAL keep one client per sensor) of the hub's sensor client service 400:
  *
  *   light  the board's light sensor on change (request 514, no payload; 513 at its lowest advertised rate if its attributes
  *          say it is a streaming sensor), wanted while a native HID consumer has the ALS service open, the display is on and any cover
  *          lid is open. Each sample (event 1025) carries calibrated lux as a float, rounded to integer lux via sfx_lux(bits, 1000):
- *          "ambient_light" in data[0]; "rgb" in data[9], with the colour temperature the hub computed in data[0].
+ *          "ambient_light" in data[0]; "rgb" and "wise_rgb" in data[9], with the colour temperature the hub computed in data[0].
  *   accel  the default "accel" sensor streaming at 10 Hz (request 513 {sample_rate}), wanted while the rotation agent reads the edge,
- *          the display is on and the keyboard cover is detached. Each sample (event 1025, data[0..2] = m/s^2) goes through
+ *          the display is on and the keyboard cover is detached, or while a camera streams. Each sample (event 1025, data[0..2] = m/s^2) goes through
  *          ps_accel_sample (SensorsFixed's axis map, SensorsOrient's state machine) into the output edge (ps_edge_of).
- *   Both are switched off with message 10 (disable, no payload). The stream's request goes to its sensor's SUID (the level-3 list,
+ *   Both are switched off with message 10 (disable, no payload). The stream's request goes to its sensor's SUID (the sensor list,
  *   SensorsClient.h, found it); every request goes out only with the guard's token (SensorsGuard.h's sg_may_request) and every
  *   outcome is told to it (a response, a refusal, a missing response, an error event).
  *
@@ -41,7 +41,8 @@ enum {SS_OUT_LUX = 1, SS_OUT_COLOUR = 2, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8
 #define SS_LOG_BURST 8u
 #define SS_LOG_REFILL_MS 30000u
 
-/* The "rgb" sensor's data (stock sensors.qsh.so, oplus_rgb::handle_oplus_rgb_event, which refuses fewer than ten). */
+/* The "rgb" sensor's data (stock sensors.qsh.so, oplus_rgb::handle_oplus_rgb_event, which refuses fewer than ten), and the start of
+ * "wise_rgb"'s, a light sensor under an OLED panel (oplus_high_pwm_light::handle_oplus_wise_rgb_event). */
 enum {SS_RGB_KELVIN = 0, SS_RGB_LUX = 9, SS_RGB_COUNT = 10};
 
 typedef struct {
@@ -75,21 +76,20 @@ typedef struct {
 } SsOps;
 
 typedef struct {
-    uint32_t accel_hz;                   /* SS_ACCEL_HZ (sm8750-sensors-accel-hz) */
-    uint32_t accel_batch_ms;             /* 0: no batching (as libssc); else the hub may hold samples this long */
-    SfxAxes axes;                        /* PS_ACCEL_AXES (sm8750-sensors-axes) */
+    uint32_t accel_hz;                   /* SS_ACCEL_HZ */
+    SfxAxes axes;                        /* PS_ACCEL_AXES */
     PasConfig stream;                    /* AutoStream's defaults */
-    int light_rgb;                       /* PS_LIGHT_RGB: the light sensor is "rgb" */
+    int light_rgb;                       /* PS_LIGHT_RGB: the light sensor tells the colour */
 } SsConfig;
 void ss_defaults(SsConfig *c);
 
 typedef struct {
-    int light_consumer;                  /* the ALS HID service has an open client (sm8750-sensors-als) */
-    int accel_consumer;                  /* the edge is read (sm8750-sensors-rotate, sm8750-rotated) */
+    int light_consumer;                  /* the ALS HID service has an open client */
+    int accel_consumer;                  /* the edge is read (sm8750-rotated) */
     int display;                         /* NativeGopDisplay's sm8750-display-power: 1 on, 0 off, -1 unknown (counts as on) */
     int lid;                             /* ErhaiKeyboard's erhai-keyboard-hall: 1 open, 0 closed, -1 unknown (counts as open) */
     int attached;                        /* ErhaiKeyboard's erhai-keyboard-attached: 1 attached, anything else detached */
-    int accel_with_cover;                /* explicit bench acquisition only; the glue requires a forced consumer */
+    int accel_always;                    /* a consumer of the edge whatever the display and the cover do: a streaming camera */
 } SsConditions;
 
 typedef struct {
@@ -102,7 +102,7 @@ typedef struct {
     int open;                            /* the glue has a port for it (0 after ss_force_off until ss_port_opened) */
     int up;                              /* the port's view of service 400 */
     uint32_t generation;
-    int found;                           /* the level-3 list has its default sensor */
+    int found;                           /* the sensor list has its default sensor */
     SscSuid suid;
     int on_change;                       /* light: 514 (1) or 513 at rate_bits (0) */
     uint32_t rate_bits;                  /* 513's sample_rate (float bits) */
@@ -148,20 +148,20 @@ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config);
 void ss_port_opened(SsEngine *e, int stream);
 /* The port's view of service 400 (sm8750_qrtr_server): a new generation starts the stream over (the hub forgot it). */
 void ss_service(SsEngine *e, int stream, int up, uint32_t generation);
-/* The level-3 list's default sensor for the stream: found 0 or its SUID, its attributes' stream type (SSC_STREAM_*, -1 not read) and
+/* The sensor list's default sensor for the stream: found 0 or its SUID, its attributes' stream type (SSC_STREAM_*, -1 not read) and
  * its lowest advertised rate (float bits, 0 none). A different SUID starts the stream over. */
 void ss_sensor(SsEngine *e, int stream, int found, const SscSuid *suid, int64_t stream_type, uint32_t lowest_rate_bits);
-/* ss_sensor for both streams from the level-3 list: a sensor counts once its lookup is answered, it is found and its attributes are
+/* ss_sensor for both streams from the sensor list: a sensor counts once its lookup is answered, it is found and its attributes are
  * read or given up (the request depends on them), and not when its attributes say it is unavailable. */
 void ss_from_list(SsEngine *e, const ScClient *list);
 /* The consumers' and the hardware's state (repeating it is harmless). */
 void ss_conditions(SsEngine *e, const SsConditions *c);
 /* 1 for a non-negative finite IEEE-754 float (including -0.0f); 0 for negative, NaN or infinity. */
 int ss_lux_valid(uint32_t bits);
-/* The level-4 ambient light gate: consumer, display on, and lid not closed. */
+/* The ambient light gate: consumer, display on, and lid not closed. */
 int ss_light_wanted(const SsConditions *c);
 const char *ss_light_blocker(const SsConditions *c);
-/* The level-4 accelerometer gate: consumer, display on, and MCU cover detached (or explicit bench acquisition). */
+/* The accelerometer's gate: the rotation agent while the display is on and the cover detached, or accel_always. */
 int ss_accel_wanted(const SsConditions *c);
 /* The actual condition holding acquisition, or null when wanted. Sleep/guard are applied separately. */
 const char *ss_accel_blocker(const SsConditions *c);

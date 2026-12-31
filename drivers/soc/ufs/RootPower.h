@@ -19,28 +19,12 @@
 //   UIC 0x17 DME_HIBERNATE_ENTER / 0x18 DME_HIBERNATE_EXIT: UCCS (IS bit 10) with UCMDARG2[7:0] = 0, then UHES (IS bit 6) / UHXS
 //   (bit 5), and HCS.UPMCRS (bits 10:8) = 1 PWR_LOCAL (what ufshcd_uic_pwr_ctrl requires of both); entered with the doorbells clear.
 //   MPHY TX_FSM_STATE (attribute 0x41, TX lane 0) = 1: the lane is in HIBERN8 (ufs-qcom's check of a hibernated link).
-// NativeUfs holds no clock, GDSC, regulator, RPMh or interconnect vote: UEFI's UFS driver left the controller, the PHY and their
-// clocks on, and nothing here writes GCC, TCSR, the PHY or the PMIC (Erhai.h). In Hibern8 they stay as UEFI left them.
+// UEFI's UFS driver left the controller, the PHY and their clocks on. A system sleep gates the GCC branch clocks (UfsSleepClocks.h);
+// the GDSCs, regulators, TCSR, the PHY and the PMIC stay as UEFI left them.
 
 enum class UfsPower : uint32_t { On = 0, Suspended = 1, Failed = 2 };
-// Why the last suspend was aborted: native-ufs-suspend-cancel=1 asks the kernel (k27 0064,
-// sm8750-sleep-cancel=1) to cancel the whole system sleep for the kinds a sleep must not happen in: a power child's veto (the Data
-// store not synced: data not yet safe), I/O still in flight, the cache not synced, a link that could not go into Hibern8 (or whose
-// state could not be read). A precondition (the transport not up or down for good) is no reason: the disk is no worse asleep.
-enum class UfsAbort : uint8_t { None = 0, Precondition, Veto, InFlight, Sync, Link };
-static inline bool ufsCancelWanted (UfsAbort kind)
-{
-  return kind == UfsAbort::Veto || kind == UfsAbort::InFlight || kind == UfsAbort::Sync || kind == UfsAbort::Link;
-}
-static inline const char *ufsAbortName (UfsAbort kind)
-{
-  return kind == UfsAbort::Veto ? "the Data store is not synced" : kind == UfsAbort::InFlight ? "I/O in flight" :
-         kind == UfsAbort::Sync ? "the cache is not synced" : kind == UfsAbort::Link ? "the link cannot enter Hibern8" :
-         kind == UfsAbort::Precondition ? "the transport is not usable" : "none";
-}
 struct UfsPowerStatus {
   UfsPower state = UfsPower::On;
-  UfsAbort abortKind = UfsAbort::None;   // the last suspend's abort (None after a suspend that went down)
   uint32_t suspends = 0, aborts = 0, resumes = 0, resets = 0, vetoes = 0;
   uint32_t ahitRuntime = 0;          // AHIT while the system runs: 150 ms default (0xc96), or 0 if controller lacks/refuses AH8
   uint32_t ahitSaved = 0;            // AHIT as the last suspend found it (restored by the wake)
@@ -48,7 +32,6 @@ struct UfsPowerStatus {
   bool entered = false;              // the last suspend sent DME_HIBERNATE_ENTER (false: auto-hibernate had the link there)
   const char *lastStep = "", *lastWhy = "";
   uint64_t drainUs = 0, syncUs = 0, enterUs = 0, exitUs = 0, held = 0;
-  uint32_t clocksGated = 0;
   uint32_t hceSaved = 0, utrlbaSaved = 0, utrlbauSaved = 0, utrlrsrSaved = 0;
 };
 static UfsPowerStatus gPower;
@@ -244,35 +227,28 @@ static bool hostSuspend (void)
   const char *step = "preconditions", *why = nullptr;
   bool linkTouched = false;
   uint32_t drained = 0, tx = 0xffffffff;
-  UfsAbort kind = UfsAbort::Precondition;
-  gPower.abortKind = UfsAbort::None;
   gPower.entered = false;
   gPower.txBefore = gPower.txAfter = 0xffffffff;
   if (const char *veto = __atomic_exchange_n (&gPowerVeto, static_cast<const char *> (nullptr), __ATOMIC_ACQ_REL)) {
     ++gPower.vetoes;
     why = veto;
-    kind = UfsAbort::Veto;
   } else if (!gHost.ready || gHost.down || hostAsyncDown ()) {
     why = gHost.ready ? "the transport is down (a recovery failed)" : "the transport is not up";
   } else if (hostAsyncRecovering ()) {
     why = "the error handler is resetting the controller";
-    kind = UfsAbort::InFlight;
   }
   if (why) goto aborted;
   step = "queue hold";
   hostHoldSet (true);
   step = "drain";
-  kind = UfsAbort::InFlight;
   if (!hostDrain (kDrainMs, &drained)) { why = "commands still running after 1000 ms"; goto release; }
   gPower.drainUs = drained * 1000ULL;
   if (read32 (gHost.hc, 0x58) || read32 (gHost.hc, 0x78)) { why = "a doorbell is set with the queue drained"; goto release; }
-  kind = UfsAbort::Link;
   if (read32 (gHost.hc, 0x20) & hostFatalStatusMask ()) { why = "the controller reports a fatal error"; goto release; }
   // Flush the device write cache before entering Hibern8 when a writable store is open.
   if (storeMode () == 2 && gStoreRegionBlocks) {
     const uint64_t s0 = mach_absolute_time ();
     step = "cache sync";
-    kind = UfsAbort::Sync;
     if (hostSyncOn (ufsSlot (0)) != kIOReturnSuccess) { why = "SYNCHRONIZE CACHE failed"; goto release; }
     gPower.syncUs = hostMicros (mach_absolute_time () - s0);
   }
@@ -285,7 +261,6 @@ static bool hostSuspend (void)
     IOLockUnlock (gHost.lock);
     goto release;
   }
-  kind = UfsAbort::Link;
   step = "auto-hibernate off";
   gPower.ahitSaved = read32 (gHost.hc, 0x18);
   if (gPower.ahitSaved) {
@@ -313,13 +288,7 @@ static bool hostSuspend (void)
   gPower.txAfter = tx;
   gPower.hceSaved = read32 (gHost.hc, 0x34); gPower.utrlbaSaved = read32 (gHost.hc, 0x50);
   gPower.utrlbauSaved = read32 (gHost.hc, 0x54); gPower.utrlrsrSaved = read32 (gHost.hc, 0x60);
-  step = "clock gate";
-  if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
-    IOLockUnlock (gHost.lock);
-    if (!hostPowerClocksUp ()) { gPower.lastStep = step; gPower.lastWhy = why; hostLinkLost (number, "suspend clock rollback"); return false; }
-    linkTouched = true;
-    goto relink;
-  }
+  hostPowerGateClocks ();
   gPower.state = UfsPower::Suspended;
   IOLockUnlock (gHost.lock);
   hostPowerLog ("suspend %u: queue held and drained in %u ms, auto-hibernate %s, link %s (TX lane 0 %x -> %x) in %llu us; "
@@ -356,7 +325,6 @@ release:
   hostHoldSet (false);
 aborted:
   ++gPower.aborts;
-  gPower.abortKind = kind;
   gPower.lastStep = step;
   gPower.lastWhy = why;
   char link[64];
@@ -381,7 +349,6 @@ static bool hostResume (void)
     hostLinkLost (number, "resume");
     return false;
   }
-  gPower.clocksGated = 0;
   const uint32_t hce = read32 (gHost.hc, 0x34), utrlba = read32 (gHost.hc, 0x50),
                  utrlbau = read32 (gHost.hc, 0x54), utrlrsr = read32 (gHost.hc, 0x60);
   const bool retained = hce == gPower.hceSaved && utrlba == gPower.utrlbaSaved &&

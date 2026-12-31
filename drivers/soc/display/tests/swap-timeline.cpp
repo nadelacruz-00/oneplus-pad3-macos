@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #define CHECK(cond)                                                                                    \
     do {                                                                                               \
@@ -275,10 +276,153 @@ void testConcurrentInFlightWakeup()
     CHECK(observedTsNs == 816666666ULL);
 }
 
+// The buffer on screen is not released before another frame replaces it, whatever else completes.
+void testShownBufferStaysTaken()
+{
+    constexpr uint32_t poll = kSwapWaitNonBlocking | kSwapWaitBufferReleased;
+    SwapChainTimeline tl;
+    tl.noteSubmit(10u);
+    tl.noteShown(10u);
+    tl.noteFinished(10u);
+    CHECK(tl.evaluate(10u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(10u, poll, 0, 0, false).verdict == WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(10u, kSwapWaitBufferReleased, 0, 0, false).verdict == WaitVerdict::BlockForRetirement);
+    tl.noteSubmit(11u);   // a cursor move
+    tl.noteFinished(11u);
+    CHECK(tl.evaluate(10u, poll, 0, 0, false).verdict == WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(11u, poll, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+    tl.noteSubmit(12u);
+    CHECK(tl.evaluate(10u, poll, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    tl.noteShown(12u);
+    tl.noteFinished(12u);
+    CHECK(tl.evaluate(10u, poll, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+}
+
+// WindowServer's page flipping as QuartzCore 27.3 does it (CA::WindowServer::IOMFBDisplay can_update_, finish_update and idle), on a
+// display that shows a frame some refreshes after its submission. A page without a swap ID is taken without asking.
+struct PageFlipModel {
+    struct Swap {
+        uint32_t id;
+        int page;   // -1: the cursor alone
+        unsigned due;
+    };
+    unsigned pages, latency;
+    bool held;   // the driver holds the submission as it says
+    SwapChainTimeline tl;
+    uint32_t pageSwap[3]{};
+    unsigned next = 1, now = 0, waited = 0, overwrites = 0;
+    int shown = 0;
+    uint32_t id = 0;
+    std::vector<Swap> queue;
+
+    void refresh()
+    {
+        ++now;
+        bool frame = false;
+        for (size_t i = 0; i < queue.size();) {
+            const Swap s = queue[i];
+            if (s.due > now || (s.page >= 0 && frame)) {
+                frame |= s.page >= 0;
+                ++i;
+                continue;
+            }
+            if (s.page >= 0) {
+                frame = true;
+                shown = s.page;
+                tl.noteShown(s.id);
+            }
+            tl.noteFinished(s.id);
+            queue.erase(queue.begin() + long(i));
+        }
+    }
+    bool ready(uint32_t swapID, uint32_t options)
+    {
+        return tl.evaluate(swapID, options, 0, 0, !queue.empty()).verdict == WaitVerdict::CompleteNow;
+    }
+    void block(uint32_t swapID, uint32_t options)
+    {
+        for (waited = 0; !ready(swapID, options); ++waited) {
+            CHECK(waited < 100);
+            refresh();
+        }
+    }
+    bool submit(int page)
+    {
+        tl.noteSubmit(++id);
+        if (page == shown)   // the family drops a swap that shows what is on screen, as completed
+            tl.noteFinished(id);
+        else
+            queue.push_back({id, page, now + (page < 0 ? 1 : latency)});
+        return page != shown;
+    }
+    void idle()
+    {
+        tl.noteWaitForAll(0, kSwapWaitAllCompleted);
+        block(0, kSwapWaitAllCompleted);
+        for (uint32_t &swap : pageSwap)
+            swap = 0;
+    }
+    bool free(unsigned page)
+    {
+        const uint32_t own = pageSwap[page], after = pageSwap[(page + 1) % pages];
+        if (own && !(after > own ? ready(after, kSwapWaitNonBlocking | kSwapWaitCompleted)
+                                 : ready(own, kSwapWaitNonBlocking | kSwapWaitBufferReleased)))
+            return false;
+        pageSwap[page] = 0;
+        return true;
+    }
+    void draw()
+    {
+        while (!free(next))
+            refresh();
+        if (pages > 2)
+            free((next + 1) % pages);
+        bool taken = int(next) == shown;
+        for (const Swap &s : queue)
+            taken |= s.page == int(next);
+        overwrites += taken;
+        submit(int(next));
+        pageSwap[next] = id;
+        next = (next + 1) % pages;
+        if (held && tl.holds(id, true)) {
+            block(id, kSwapWaitCompleted);
+            CHECK(waited <= latency);
+        }
+    }
+};
+
+void testModeChangeKeepsShownBuffer()
+{
+    for (unsigned pages : {2u, 3u}) {
+        for (unsigned latency = 1; latency <= 4; ++latency) {
+            for (bool held : {false, true}) {
+                PageFlipModel m{pages, latency, held, {}, {}, 1, 0, 0, 0, 0, 0, {}};
+                m.idle();
+                unsigned heldFrames = 0;
+                uint32_t random = 1;
+                for (unsigned step = 0; step < 20000; ++step) {
+                    random = random * 1664525u + 1013904223u;
+                    switch (random >> 28) {
+                    case 0: m.idle(); break;   // a mode change, also right after another one
+                    case 1: case 2: m.refresh(); break;
+                    case 3: m.submit(-1); break;
+                    default:
+                        heldFrames += held && m.tl.forgotten;
+                        m.draw();
+                    }
+                }
+                CHECK(held ? m.overwrites == 0 && heldFrames < 2000 : m.overwrites > 0);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main()
 {
+    testShownBufferStaysTaken();
+    testModeChangeKeepsShownBuffer();
     testTripleBuffered();
     testCompletionOutOfSubmissionOrder();
     testWraparoundAndRollback();

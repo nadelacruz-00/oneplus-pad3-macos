@@ -14,7 +14,7 @@ namespace timing {
 
 using namespace slices;
 
-constexpr unsigned kStillHz = 30;      // the slowest rate of the stock device tree's dfps list
+using sm8750dpu::kStillHz;
 constexpr uint32_t kLatchUs = 84000;   // msm dpu_encoder_phys.h KICKOFF_TIMEOUT_MS
 // INTF_CONFIG2 (sde_hw_intf_setup_timing_engine for DPU 12): the peripherals latch with the flush, and at INTF_PROG_DR_START's line.
 constexpr uint32_t kDynamicRefresh = 1u << 24 | 1u << 28;
@@ -23,8 +23,14 @@ constexpr uint32_t kDynamicRefresh = 1u << 24 | 1u << 28;
 // programmable_fetch_get_num_lines() comes to the same line at 144 and 90 Hz, where the front porch is all there is to add.
 constexpr unsigned fetchLine(const cold::LinkTiming &t) { return t.vtotal - t.vfp + 1; }
 
+// sde_hw_intf_avr_setup extends the frame by whole lines before converting to pixel clocks.
+constexpr uint32_t stillPeriod(const cold::LinkTiming &t, unsigned hz)
+{
+  return uint32_t(uint64_t(t.vtotal) * hz / kStillHz * t.htotal);
+}
+
 template <class Io>
-void stage(Io &io, const cold::Image &to)
+void stage(Io &io, const cold::Image &to, unsigned hz)
 {
   // Qualcomm dsi_ctrl_async_timing_update(), the clock's master first.
   for (unsigned l = 0; l < kPanelLinks; ++l) {
@@ -40,6 +46,7 @@ void stage(Io &io, const cold::Image &to)
   for (unsigned i = 1; i <= kPanelLinks; ++i) {
     io.wr(intfReg(i, kIntfHsyncCtl), to.intf.hsyncCtl);
     io.wr(intfReg(i, kIntfVsyncPeriod), to.intf.vsyncPeriod);
+    io.wr(intfReg(i, kIntfAvrVtotal), stillPeriod(to.timing, hz));
     io.wr(intfReg(i, kIntfVsyncWidth), to.intf.vsyncWidth);
     io.wr(intfReg(i, kIntfDispVStart), to.intf.dispVStart);
     io.wr(intfReg(i, kIntfDispVEnd), to.intf.dispVEnd);
@@ -52,7 +59,7 @@ void stage(Io &io, const cold::Image &to)
   }
 }
 
-// Null once `to` is scanned out, else why not. The caller keeps every other flush of the CTL out.
+// Null once `to` is scanned out, else why not, and `from` runs on. The caller keeps every other flush of the CTL out.
 template <class Io>
 const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
 {
@@ -72,23 +79,44 @@ const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
     if (line >= first && line <= last) break;
     io.irqRestore(interrupts);
   }
-  stage(io, next);
-  io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
-  io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
+  const auto put = [&](const cold::Image &image, const Mode &mode) {
+    stage(io, image, mode.hz);
+    io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
+    io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
+  };
+  const auto taken = [&]() -> const char * {
+    // The frame's end, and dsi_ctrl_timing_db_update()'s longest wait after it.
+    Frames edge;
+    const bool ended = waitFrameEdge(io, kLatchUs, &edge);
+    io.sleepMs(2);
+    for (unsigned l = 0; l < kPanelLinks; ++l) {
+      io.wr(dsiReg(l, kDsiTimingFlush), 0);
+      io.wr(dsiReg(l, kDsiTimingDb), 0);
+    }
+    if (!ended) return "no frame followed";
+    return waitFlush(io, ctl, kFlushIntf, kLatchUs) < 0 ? "the timing engines did not take the mode" : nullptr;
+  };
+  put(next, to);
   io.irqRestore(interrupts);
-
-  // The frame's end, and dsi_ctrl_timing_db_update()'s longest wait after it.
-  Frames edge;
-  const bool ended = waitFrameEdge(io, kLatchUs, &edge);
-  io.sleepMs(2);
-  for (unsigned l = 0; l < kPanelLinks; ++l) {
-    io.wr(dsiReg(l, kDsiTimingFlush), 0);
-    io.wr(dsiReg(l, kDsiTimingDb), 0);
+  const char *why = taken();
+  if (why) {   // else the next wake starts the engines with the words of the mode that was refused
+    put(now, from);
+    taken();
   }
-  if (!ended) return "no frame followed";
-  if (waitFlush(io, ctl, kFlushIntf, kLatchUs) < 0) return "the timing engines did not take the mode";
-  if (scanoutKbps(to) < scanoutKbps(from)) io.bandwidth(scanoutKbps(to));
-  return nullptr;
+  const uint32_t runs = scanoutKbps(why ? from : to);
+  if (runs < scanoutKbps(from) || runs < scanoutKbps(to)) io.bandwidth(runs);
+  return why;
+}
+
+// A panel that is scanned out goes from `mode` to the one asked for by change(from, to). One that fails is asked for no more, so that
+// `asked` is what macOS may be told: the mode the panel runs in, or takes as it wakes.
+template <class Change>
+const char *take(unsigned &mode, unsigned &asked, Change change)
+{
+  const char *why = asked == mode ? nullptr : change(kModes[mode], kModes[asked]);
+  if (why) asked = mode;
+  else mode = asked;
+  return why;
 }
 
 // The engines' adaptive refresh (Qualcomm sde_hw_intf_avr_setup(), continuous): from here on a 1 in INTF_AVR_CONTROL stretches the
@@ -101,7 +129,7 @@ bool prepareStill(Io &io, unsigned ctl, const Mode &mode)
   for (unsigned l = 0; l < kPanelLinks; ++l) io.wr(dsiReg(l, kDsiVidCfg0), io.rd(dsiReg(l, kDsiVidCfg0)) | kDsiVidAvr);
   for (unsigned i = 1; i <= kPanelLinks; ++i) {
     io.wr(intfReg(i, kIntfAvrMode), 0);
-    io.wr(intfReg(i, kIntfAvrVtotal), now.intf.vsyncPeriod / kStillHz * mode.hz);   // pixel clocks: the same in every mode
+    io.wr(intfReg(i, kIntfAvrVtotal), stillPeriod(now.timing, mode.hz));
   }
   io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
   io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);

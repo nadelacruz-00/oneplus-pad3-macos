@@ -55,7 +55,7 @@ def ninja(obj, src, ui, cc, cflags, ldflags):
     lvgl = f'{src}/{LVGL}'
     local = Path(obj).parent / 'src' / LVGL
     sources = sorted(f'{lvgl}/{p.relative_to(local).as_posix()}' for p in (local / 'src').rglob('*.c'))
-    sources += [f'{src}/cjson/cJSON.c', f'{ui}/main.c', f'{ui}/ui.c']
+    sources += [f'{src}/cjson/cJSON.c', f'{ui}/charging.c', f'{ui}/main.c', f'{ui}/ui.c']
     flags = (f'-std=gnu11 -O2 -g0 -ffunction-sections -fdata-sections -DLV_CONF_INCLUDE_SIMPLE '
              f'-I{ui} -I{lvgl} -I{src}/cjson {cflags}')
     lines = [f'rule cc\n  command = {cc} {flags} -MD -MF $out.d -c $in -o $out\n  depfile = $out.d\n',

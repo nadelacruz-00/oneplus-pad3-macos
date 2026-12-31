@@ -14,10 +14,8 @@ struct qbt_transport_ops {
     int (*power)(void *, bool);
 };
 #define QBT_TTY_FIFO_BYTES 32768u
-extern volatile uint32_t qbt_transport_activity[4];
 extern volatile uint32_t qbt_transport_drain_waiters;
 int qbt_transport_init(const struct qbt_transport_ops *);
-void qbt_transport_unregister_sysctls(void);
 void qbt_transport_boot_pending(void);
 void qbt_transport_boot_result(int error, const char *firmware, uint32_t baud);
 void qbt_transport_power_result(bool enabled, int error, const char *firmware, uint32_t baud);

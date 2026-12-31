@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:47:05 +0700
+Subject: [PATCH] vmm: no shared region for a GPU that is not built in
+
+krunkit asks for a GPU always. Without the gpu feature no device is attached,
+but its region, up to the size of the host's memory, was still mapped into the
+guest.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/vmm/src/builder.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 0281dd0..e5a756f 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -1566,7 +1566,7 @@ pub fn create_guest_memory(
+                 .map_err(StartMicrovmError::ShmCreate)?;
+         }
+     }
+-    if vm_resources.gpu_virgl_flags.is_some() {
++    if cfg!(feature = "gpu") && vm_resources.gpu_virgl_flags.is_some() {
+         let size = vm_resources.gpu_shm_size.unwrap_or(1 << 33);
+         shm_manager
+             .create_gpu_region(size)

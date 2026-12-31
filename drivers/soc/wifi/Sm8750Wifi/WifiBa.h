@@ -27,7 +27,6 @@
 
 namespace sm8750wifi {
 
-constexpr uint8_t kDot11Action = 0xd0;              // the management subtype "action"
 constexpr uint8_t kBaCategory = 3;                  // block ack
 constexpr uint8_t kBaAddbaRequest = 0, kBaAddbaResponse = 1, kBaDelba = 2;
 constexpr uint8_t kBaNone = 0xff;                   // baParse: not a block-ack frame of ours
@@ -40,19 +39,6 @@ constexpr uint32_t kBaTids = 8;                     // the QoS user priorities a
 constexpr uint32_t kBaRequestBody = 9, kBaResponseBody = 9, kBaDelbaBody = 6;
 constexpr uint32_t kBaFrameSlot = 128;              // one response frame per TID in the action frame buffer
 constexpr uint32_t kBaDescBase = 0x0ba00000;        // the management frames' completion ids of the responses (TID in the low bits)
-// sm8750-wifi-rxba's values
-enum BaMode : uint32_t { kBaModeOff = 0, kBaModeAccept = 1, kBaModeDecline = 2, kBaModeAcceptAmsdu = 3 };
-
-inline const char *baModeName(uint32_t mode)
-{
-  switch (mode) {
-  case kBaModeOff: return "not answered";
-  case kBaModeAccept: return "accepted (no A-MSDU)";
-  case kBaModeDecline: return "declined";
-  case kBaModeAcceptAmsdu: return "accepted (A-MSDU as asked)";
-  default: return "?";
-  }
-}
 
 struct BaRequest {
   uint8_t dialog = 0, tid = 0;
@@ -146,26 +132,16 @@ inline uint8_t baParse(const uint8_t *f, uint32_t length, const uint8_t *own, co
   return result;
 }
 
-// What a request gets under sm8750-wifi-rxba: nothing (off), a decline, or an agreement with its window and A-MSDU bit.
+// What a request gets: a decline, or an agreement with its window and A-MSDU bit.
 struct BaAnswer {
-  bool answer = false, accept = false, amsdu = false;
+  bool accept = false, amsdu = false;
   uint16_t status = 0, window = 0;
   const char *why = "";
 };
 
-inline BaAnswer baDecide(const BaRequest &r, uint32_t mode, bool he = false)
+inline BaAnswer baDecide(const BaRequest &r, bool he)
 {
   BaAnswer a;
-  if (mode == kBaModeOff || mode > kBaModeAcceptAmsdu) {
-    a.why = "sm8750-wifi-rxba=0";
-    return a;
-  }
-  a.answer = true;
-  if (mode == kBaModeDecline) {
-    a.status = kDot11StatusDeclined;
-    a.why = "sm8750-wifi-rxba=2";
-    return a;
-  }
   if (r.tid >= kBaTids) {
     a.status = kDot11StatusDeclined;
     a.why = "a TID above 7";
@@ -179,7 +155,7 @@ inline BaAnswer baDecide(const BaRequest &r, uint32_t mode, bool he = false)
   const uint32_t limit = he ? kBaWindowHe : kBaWindowHt;
   a.accept = true;
   a.window = uint16_t(r.window == 0 || r.window > limit ? limit : r.window);
-  a.amsdu = mode == kBaModeAcceptAmsdu && r.amsdu;
+  a.amsdu = r.amsdu;
   return a;
 }
 

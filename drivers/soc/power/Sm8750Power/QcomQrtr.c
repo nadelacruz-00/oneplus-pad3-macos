@@ -88,12 +88,6 @@ void qcom_qrtr_start(QcomQrtr *q)
     if (!control(q, QCOM_QRTR_HELLO, 0)) q->hello_sent = 1;
 }
 
-int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service)
-{
-    for (uint32_t i = 0; i < q->remote_count; ++i) if (q->remote[i].service == service) return (int)i;
-    return -1;
-}
-
 static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
 {
     const uint32_t service = le32(w), instance = le32(w + 4), node = le32(w + 8), port = le32(w + 12);

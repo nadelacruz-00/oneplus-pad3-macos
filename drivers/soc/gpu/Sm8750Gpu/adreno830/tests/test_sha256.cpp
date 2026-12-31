@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* FIPS vectors, the driver's gen80000 pins, and a real pinned image when one is given (path, sha256); host file read only.
+/* FIPS vectors and what the firmware check refuses.
  * host-test: NativeAdrenoSha256.cpp NativeAdrenoFirmware.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoFirmware.h"
@@ -29,7 +29,7 @@ static void expect(const char *label,const char *message,const char *wanted)
         std::exit(1);
     }
 }
-int main(int argc,char **argv)
+int main()
 {
     uint8_t digest[32];
     NativeAdrenoSha256::hash(nullptr,0,digest);
@@ -45,77 +45,25 @@ int main(int argc,char **argv)
         CHECK(hex("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",empty,32)==0);
         CHECK(std::memcmp(digest,empty,32)==0);
     }
-    /* The driver's pins of the four gen80000 images (ARCHITECTURE 4.7.1, 4.9, 4.11; DEV scripts/data/sm8750-gpu-inputs.json). */
-    static const struct {const char *name;uint64_t bytes;const char *sha;uint32_t header;} pinned[NativeAdrenoFirmwareCount]={
-        {"gen80000_gmu.bin",88896,"1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5",0},
-        {"gen80000_sqe.fw",111892,"9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5",4},
-        {"gen80000_aqe.fw",25340,"f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20",4},
-        {"gen80000_zap.mbn",12088,"1aa7af120c4eda02a372c6b193f4eae9272d92e2494300a1b9bb0d5ad0d93c43",0}};
-    for(unsigned i=0;i<NativeAdrenoFirmwareCount;++i) {
-        const NativeAdrenoFirmwarePin *pin=NativeAdrenoFirmware::pin(i);
-        uint8_t sha[32];
-        CHECK(pin && !std::strcmp(pin->name,pinned[i].name) && pin->bytes==pinned[i].bytes && pin->header_bytes==pinned[i].header);
-        CHECK(hex(pinned[i].sha,sha,32)==0 && !std::memcmp(pin->sha256,sha,32));
-        NativeAdrenoFirmwareRules rules{};
-        CHECK(NativeAdrenoFirmware::pinnedRules(i,&rules)==kIOReturnSuccess && NativeAdrenoFirmware::matchesPin(i,rules));
-        rules.sha256[31]^=1;
-        CHECK(!NativeAdrenoFirmware::matchesPin(i,rules));
-        rules.sha256[31]^=1;rules.bytes+=4;
-        CHECK(!NativeAdrenoFirmware::matchesPin(i,rules));
-        /* A zero-length weak default or a wrong-length image is refused before hashing. */
-        NativeAdrenoFirmwareView view{};
-        const uint8_t zero[1]={0};
-        CHECK(NativeAdrenoFirmware::validatePinned(i,zero,0,&view)==kIOReturnBadArgument && !view.bytes);
-        CHECK(NativeAdrenoFirmware::validatePinned(i,zero,1,&view)==kIOReturnBadArgument);
-    }
-    CHECK(!NativeAdrenoFirmware::pin(NativeAdrenoFirmwareCount));
-    NativeAdrenoFirmwareRules none{};
-    CHECK(NativeAdrenoFirmware::pinnedRules(NativeAdrenoFirmwareCount,&none)==kIOReturnBadArgument &&
-          NativeAdrenoFirmware::pinnedRules(0,nullptr)==kIOReturnBadArgument && !NativeAdrenoFirmware::matchesPin(9,none));
-    /* Real firmware: exact length and the given digest, the driver's pin for that file, then refusals. */
-    if(argc==3) {
-        FILE *file=std::fopen(argv[1],"rb");
-        CHECK(file);
-        CHECK(std::fseek(file,0,SEEK_END)==0);
-        const long size=std::ftell(file);
-        CHECK(size>0);
-        CHECK(std::fseek(file,0,SEEK_SET)==0);
-        std::vector<uint8_t> image(static_cast<size_t>(size));
-        CHECK(std::fread(image.data(),1,image.size(),file)==image.size());
-        CHECK(std::fclose(file)==0);
-        NativeAdrenoFirmwareRules rules{};
-        rules.bytes=image.size();
-        CHECK(hex(argv[2],rules.sha256,32)==0);
-        NativeAdrenoFirmwareView view{};
-        CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&rules,&view)==kIOReturnSuccess);
-        CHECK(view.bytes==image.data() && view.length==image.size());
-        CHECK(!std::memcmp(view.sha256,rules.sha256,32));
-        /* The file the runner names must be one the driver pins, with the same digest. */
-        const char *base=std::strrchr(argv[1],'/');base=base?base+1:argv[1];
-        unsigned which=NativeAdrenoFirmwareCount;
-        for(unsigned i=0;i<NativeAdrenoFirmwareCount;++i)if(!std::strcmp(base,NativeAdrenoFirmware::pin(i)->name))which=i;
-        CHECK(which<NativeAdrenoFirmwareCount && NativeAdrenoFirmware::matchesPin(which,rules));
-        CHECK(NativeAdrenoFirmware::validatePinned(which,image.data(),image.size(),&view)==kIOReturnSuccess);
-        NativeAdrenoFirmwareRules wrong_size=rules;
-        wrong_size.bytes=image.size()-1;
-        CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&wrong_size,&view)==kIOReturnBadArgument);
-        CHECK(!view.bytes);
-        NativeAdrenoFirmwareRules wrong_hash=rules;
-        wrong_hash.sha256[0]^=1;
-        CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&wrong_hash,&view)==kIOReturnIOError);
-        CHECK(!view.bytes && !view.length);
-        std::vector<uint8_t> corrupt=image;
-        corrupt[corrupt.size()/2]^=1;
-        CHECK(NativeAdrenoFirmware::validate(corrupt.data(),corrupt.size(),&rules,&view)==kIOReturnIOError);
-        CHECK(NativeAdrenoFirmware::validatePinned(which,corrupt.data(),corrupt.size(),&view)==kIOReturnIOError);
-        CHECK(NativeAdrenoFirmware::validate(nullptr,image.size(),&rules,&view)==kIOReturnBadArgument);
-        CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),nullptr,&view)==kIOReturnBadArgument);
-        CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&rules,nullptr)==kIOReturnBadArgument);
-        CHECK(NativeAdrenoFirmware::validate(image.data(),0,&rules,&view)==kIOReturnBadArgument);
-        /* The line the runner pins (run-host-tests.py) for every image. */
-        std::printf("PASS: 4 FIPS vectors and the pinned GMU firmware (%ld bytes) validated, 6 malformed/limit refusals\n",
-            static_cast<long>(image.size()));
-    } else {
-        std::printf("PASS: 4 FIPS vectors; no firmware path supplied\n");
-    }
+    std::vector<uint8_t> image(4096);
+    for(size_t i=0;i<image.size();++i)image[i]=uint8_t(i*7);
+    NativeAdrenoFirmwareRules rules{};
+    rules.bytes=image.size();
+    NativeAdrenoSha256::hash(image.data(),image.size(),rules.sha256);
+    NativeAdrenoFirmwareView view{};
+    CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&rules,&view)==kIOReturnSuccess);
+    CHECK(view.bytes==image.data() && view.length==image.size() && !std::memcmp(view.sha256,rules.sha256,32));
+    NativeAdrenoFirmwareRules wrong=rules;
+    wrong.bytes=image.size()-1;
+    CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&wrong,&view)==kIOReturnBadArgument && !view.bytes);
+    wrong=rules;wrong.sha256[31]^=1;
+    CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&wrong,&view)==kIOReturnIOError && !view.bytes && !view.length);
+    std::vector<uint8_t> corrupt=image;
+    corrupt[corrupt.size()/2]^=1;
+    CHECK(NativeAdrenoFirmware::validate(corrupt.data(),corrupt.size(),&rules,&view)==kIOReturnIOError);
+    CHECK(NativeAdrenoFirmware::validate(nullptr,image.size(),&rules,&view)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),nullptr,&view)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoFirmware::validate(image.data(),image.size(),&rules,nullptr)==kIOReturnBadArgument);
+    CHECK(NativeAdrenoFirmware::validate(image.data(),0,&rules,&view)==kIOReturnBadArgument);
+    std::puts("PASS: 4 FIPS vectors, 1 image taken, 7 refused");
 }

@@ -62,7 +62,7 @@ static void testSurveyGates()
 {
   Soc s;
   s.clocks(false);
-  Clocks c = surveyClocks(loader(s), false);
+  Clocks c = surveyClocks(loader(s));
   CHECK(!c.seOn);
   Pins p = surveyPins(loader(s));
   Se se = surveySe(c, true, loader(s));
@@ -73,16 +73,13 @@ static void testSurveyGates()
   for (uint64_t pa : s.loads) CHECK((pa >= kGcc && pa < kGcc + 0x100000) || (pa >= kTlmm && pa < kTlmm + 0x200000));
   (void)p;
 
-  // Hardware-gated AHB branches: not running by default, running with the hwcg rule (their vote bits are set).
+  // Hardware-gated AHB branches: not running for the survey, running for the bring-up that voted for them.
   s.loads.clear();
   s.clocks(true, true);
-  c = surveyClocks(loader(s), false);
+  c = surveyClocks(loader(s));
   CHECK(!c.on[kBrMAhb] && !c.on[kBrSAhb] && c.on[kBrS6] && !c.seOn);
-  c = surveyClocks(loader(s), true);
-  CHECK(c.on[kBrMAhb] && c.on[kBrSAhb] && c.seOn);
-  s.regs[kGcc + kGccQup2Vote] = kVoteBits & ~kVoteMAhb;   // not voted: hardware gating alone does not count
-  c = surveyClocks(loader(s), true);
-  CHECK(!c.on[kBrMAhb] && !c.seOn);
+  CHECK(branchRuns(kBranches[kBrMAhb], c.cbcr[kBrMAhb], kVoteBits));
+  CHECK(!branchRuns(kBranches[kBrMAhb], c.cbcr[kBrMAhb], kVoteBits & ~kVoteMAhb));
 
   // All on: the SE is read, the FIFO windows never.
   s.loads.clear();
@@ -90,7 +87,7 @@ static void testSurveyGates()
   s.regs[kQup2 + kQupHwVersion] = 0x30090000;
   s.regs[kSe6 + kFwRevision] = 0x0204;
   s.regs[kSe6 + kHwParam0] = 0x20100000;   // 32-bit words, depth 16
-  c = surveyClocks(loader(s), false);
+  c = surveyClocks(loader(s));
   CHECK(c.seOn);
   se = surveySe(c, true, loader(s));
   CHECK(se.read);
@@ -125,13 +122,13 @@ static void testDecoders()
   s.regs[r + kRcgDfsPerf + 4] = (6u << 8) | (2u << 12) | 1u;
   s.regs[r + kRcgDfsM + 4] = 64;
   s.regs[r + kRcgDfsN + 4] = ~(375u - 64u);
-  Clocks c = surveyClocks(loader(s), false);
+  Clocks c = surveyClocks(loader(s));
   CHECK(c.dfs && c.dfsLevel == 3 && c.dfsHz[0] == 7372800 && c.dfsHz[1] == 51200000);
   uint32_t levels[16];
   CHECK(clockLevels(c, levels, 16) == 8);                      // levels 2..7 are TCXO (all-zero registers): 19.2 MHz
   s.regs[r + kRcgDfsCmd] = 0;
   s.loads.clear();
-  c = surveyClocks(loader(s), false);
+  c = surveyClocks(loader(s));
   CHECK(!c.dfs && s.in(r + kRcgDfsPerf, 0x80) == 0);
   CHECK(clockLevels(c, levels, 16) == 16 && levels[0] == 7372800 && levels[6] == 51200000);
   // FIFO geometry: the 6-bit depth before QUP 3.10, the 8-bit one from it on.
@@ -287,8 +284,8 @@ static void testH4()
 static std::vector<uint8_t> leMaskStream()
 {
   // bluetoothd's own order on 11-20 (pklg): Set Event Mask 0x0c01 (also 8 bytes), Page 2, LE Set Event Mask 0x101f, an ACL packet
-  // whose payload looks like an LE Set Event Mask, an IBS byte, the sleep mask 0x61a7b (bits already there), a mask without LE
-  // Connection Complete, an LE Set Event Mask with a wrong length (left alone), a 300-byte ACL packet, a SCO and an ISO packet.
+  // whose payload looks like an LE Set Event Mask, an IBS byte, the sleep mask 0x61a7b (missing bit 2 -> 0x61a7f), a mask without
+  // LE Connection Complete, an LE Set Event Mask with a wrong length (left alone), a 300-byte ACL packet, a SCO and an ISO packet.
   std::vector<uint8_t> s = {0x01, 0x01, 0x0c, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f,
                             0x01, 0x63, 0x0c, 0x08, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
                             0x01, 0x01, 0x20, 0x08, 0x1f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -308,7 +305,7 @@ static std::vector<uint8_t> leMaskStream()
 static void testLeMask()
 {
   const std::vector<uint8_t> in = leMaskStream();
-  // LE event mask normalization inside ErhaiBtHciShim: 0x101f -> 0x185f when bit 0 set, 0x61a7b/0x1002 untouched.
+  // LE event mask normalization inside ErhaiBtHciShim: 0x101f -> 0x185f and 0x61a7b -> 0x61a7f when bit 0 set, 0x1002 untouched.
   ErhaiBtHciShim shim;
   shim.resetController();
   size_t off = 0;
@@ -336,8 +333,8 @@ static void testLeMask()
     }
   }
   CHECK(shim.leMaskCount == 4);
-  CHECK(shim.leMaskPatched == 2 && froms[0] == 0x101f && tos[0] == 0x185f);
-  CHECK(tos[1] == 0x061a7b && tos[2] == 0x1002 && tos[3] == 0x185f);
+  CHECK(shim.leMaskPatched == 3 && froms[0] == 0x101f && tos[0] == 0x185f);
+  CHECK(froms[1] == 0x061a7b && tos[1] == 0x061a7f && tos[2] == 0x1002 && tos[3] == 0x185f);
 }
 
 // ------------------------------------------------------------------------------------------------------------ QCA codec

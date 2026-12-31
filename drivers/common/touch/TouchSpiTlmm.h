@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* TouchSpiTiming.h's pins on the TLMM, paced by cntvct_el0. C and C++; the including file defines the two delays. */
+/* TouchSpiTiming.h's pins on the TLMM, paced by cntvct_el0. C and C++; the including file defines the delay. */
 #ifndef SM8750_TOUCH_SPI_TLMM_H
 #define SM8750_TOUCH_SPI_TLMM_H
 #include "TouchSpiTiming.h"

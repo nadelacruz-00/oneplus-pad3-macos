@@ -6,24 +6,23 @@
 #include <string.h>
 #include "CameraPower.h"
 #include "CameraSmmu.h"
-#include "CameraTables.h"   // generated from data/camera (tooling/camera/sensor-tables.py header)
+#include "CameraTables.h"
 
 namespace sm8750camera {
+
+using erhaicamera::kFirstExposure;
+using erhaicamera::kGainOne;
 
 struct StreamOptions {
   unsigned frames = 2;            // BUF_DONEs to collect (1..8)
   bool live = false;              // one private DMA address queued at a time, until the owner cancels
   unsigned liveProbeFrames = 0;   // a bounded live run keeps its frames out of the client ring
   bool liveDiagnostics = false;
-  bool full = false;              // full sensor readout instead of binning
-  bool pattern = false;            // the rear's colour bars (0: the scene)
   unsigned timeoutMs = 3000;      // the stream's hard bound from stream-on (500..10000)
   unsigned firstFrameMs = 1000, frameMs = 200, lateMs = 100;
   unsigned staleUs = 1000;        // a BUF_DONE this soon after stream-on or the previous frame is stale, not a frame (30 fps: 33 ms)
-  unsigned gain = 1024;             // the rear's analogue gain code with its colour bars (32 = 1x)
   int stopAt = 0;                 // power down after this step (300..331; 0: none)
-  // The exposure loop (the scene: the front always, the rear without its colour bars): from the
-  // driver's defaults, a sample of every frame after a change, exposure x gain scaled toward aeTarget above black, aeSteps samples
+  // The exposure loop: from the driver's defaults, a sample of every frame after a change, exposure x gain scaled toward aeTarget above black, aeSteps samples
   // at most, aeSettle frames after each change before its sample (the sensors apply a new exposure a frame or two later).
   bool ae = true;
   unsigned aeTarget = 160, aeSteps = 8, aeSettle = 2;
@@ -110,24 +109,26 @@ inline uint32_t aeBandLines(uint32_t vts, uint32_t frameUs, unsigned mainsHz)
 // Exposure x gain as the two controls: the exposure first (as long as the frame allows, at the lowest gain), then the gain.
 // When `bandLines` is non-zero and exposure is near or above one flicker period, exposure snaps to an integer multiple of
 // `bandLines` and analogue gain absorbs the remainder so rolling-shutter scanlines integrate equal mains cycles.
-inline bool aeSplit(const ExposureFacts &f, uint32_t eMax, uint64_t ev, uint32_t &e, uint32_t &g,
+inline bool aeSplit(const erhaicamera::SensorChip &f, uint32_t eMax, uint64_t ev, uint32_t &e, uint32_t &g,
                     uint32_t bandLines = 0)
 {
-  if (!f.gMin || f.gMax < f.gMin || !f.eMin || eMax < f.eMin) return false;
-  uint64_t x = ev / f.gMin;
+  const uint32_t eMin = f.exposure.minimum;
+  if (eMax < eMin) return false;
+  uint64_t x = ev / kGainOne;
   if (x > eMax) x = eMax;
-  if (x < f.eMin) x = f.eMin;
+  if (x < eMin) x = eMin;
   if (bandLines && bandLines <= eMax) {
     if (x >= bandLines) {
       const uint64_t q = (x / bandLines) * bandLines;
-      if (q >= f.eMin) x = q;
+      if (q >= eMin) x = q;
     } else if (x * 6 >= uint64_t(bandLines) * 5) {
       x = bandLines;
     }
   }
+  x -= x % f.exposure.step;
   uint64_t y = ev / x + (ev % x >= (x + 1) / 2);
-  if (y < f.gMin) y = f.gMin;
-  if (y > f.gMax) y = f.gMax;
+  if (y < kGainOne) y = kGainOne;
+  if (y > f.gainMax) y = f.gainMax;
   e = uint32_t(x);
   g = uint32_t(y);
   return true;
@@ -206,7 +207,7 @@ struct FrameStats {
 
 struct StreamResult {
   bool attempted = false, streamed = false, ok = false, cleanOff = false, bufferFreed = false, wmStopped = false;
-  Sensor which = Sensor::rear;
+  const Sensor *which = &kSensors[0];
   int failedStep = 0;
   StreamFailure failure = StreamFailure::none;
   const char *why = nullptr;
@@ -275,21 +276,19 @@ constexpr bool frameLayout(uint32_t width, uint32_t height, FrameLayout &layout)
   return true;
 }
 
-constexpr bool largestModeFillsArena()
+constexpr bool everyModeFits()
 {
-  bool filled = false;
-  for (const CameraTableMode &m : kCameraTableModes) {
+  for (const Sensor &s : kSensors) {
     FrameLayout f;
-    if (!frameLayout(m.width, m.height, f)) return false;
-    filled = filled || f.arena == kMaxCameraArenaBytes;
+    if (!frameLayout(s.chip->width, s.chip->height, f)) return false;
   }
-  return filled;
+  return true;
 }
-static_assert(largestModeFillsArena(), "kMaxCameraArenaBytes is not the largest camera mode's arena");
+static_assert(everyModeFits(), "a sensor's frame and its guard are larger than kMaxCameraArenaBytes");
 
 // Two live targets in one window, each a frame and a guard: A at 0, its guard up to `second` (4 KiB aligned), B at `second`, its
-// guard up to `arena` (2 MiB aligned). The same 256 KiB guard minimum as frameLayout; a pair takes no more than the largest frame,
-// so a full readout has one target.
+// guard up to `arena` (2 MiB aligned). The same 256 KiB guard minimum as frameLayout; a mode too
+// large for a pair has one target.
 struct PairLayout {
   uint32_t payload = 0, second = 0, arena = 0;
 };
@@ -369,13 +368,7 @@ inline void frameStats(const uint8_t *buf, uint64_t bytes, uint32_t frameBytes, 
   s.done = true;
 }
 
-// The sensor tables' sections (the generated header).
-inline const CameraTableMode *tableMode(const char *sensor, unsigned width, unsigned height)
-{
-  for (const CameraTableMode &m : kCameraTableModes)
-    if (!strcmp(m.sensor, sensor) && m.width == width && m.height == height) return &m;
-  return nullptr;
-}
+inline const char *positionName(uint32_t position) { return position == kSm8750CameraRear ? "rear" : position == kSm8750CameraFront ? "front" : "?"; }
 
 // Bytes as hex digits (no printf in the portable part: the kernel and the host tests format the rest).
 inline const char *hexBytes(char *out, const uint8_t *p, unsigned n)
@@ -392,21 +385,20 @@ inline const char *hexBytes(char *out, const uint8_t *p, unsigned n)
 // Everything level 3 found, through ops.note: Stream::run logs it after the statistics and before its power-down, so that a fault in
 // the power-down cannot lose it; the kernel adds the power-down's lines.
 template <class O>
-inline void reportStream(O &ops, const StreamResult &r, bool pattern, unsigned gain)
+inline void reportStream(O &ops, const StreamResult &r)
 {
-  const SensorFacts &f = kSensors[r.which == Sensor::rear ? 0 : 1];
+  const Sensor &f = *r.which;
   const uint32_t bpl = raw10Bytes(r.width), padded = (bpl + 15u) & ~15u;
   if (r.failedStep)
-    ops.note("level 3 (before the power-down): %s %s %ux%u RAW10: FAILED at step %d: %s%s%s", f.name, f.part, r.width, r.height,
+    ops.note("level 3 (before the power-down): %s %s %ux%u RAW10: FAILED at step %d: %s%s%s", positionName(f.position), f.chip->name, r.width, r.height,
              -r.failedStep, streamFailureName(r.failure), r.why ? ": " : "", r.why ? r.why : "");
   else
-    ops.note("level 3 (before the power-down): %s %s %ux%u RAW10: %u frame(s) collected", f.name, f.part, r.width, r.height, r.bufDone);
+    ops.note("level 3 (before the power-down): %s %s %ux%u RAW10: %u frame(s) collected", positionName(f.position), f.chip->name, r.width, r.height, r.bufDone);
   ops.note("route: %s (%s); bus %#llx -> pa %#llx, %llu bytes (frame %u = %u x %u + a guard)", routeName(r.route), r.routeWhy ? r.routeWhy : "-",
            (unsigned long long)r.busAddr, (unsigned long long)r.pa, (unsigned long long)r.bytes, r.frameBytes, padded, r.height);
   ops.note("versions: csid-lite0 %08x tfe-lite0 %08x csiphy%u %08x; settle %u; lane table %u written, %u skipped; sensor %u table writes, "
-           "%u controls (pattern %u, gain %u)",
-           r.csidVersion, r.tfeVersion, f.csiphy, r.phyVersion, r.settle, r.phyWritten, r.phySkipped, r.tableWrites, r.controlWrites,
-           pattern ? 1u : 0u, gain);
+           "%u controls",
+           r.csidVersion, r.tfeVersion, f.phy, r.phyVersion, r.settle, r.phyWritten, r.phySkipped, r.tableWrites, r.controlWrites);
   if (!r.streamed) return;
   if (r.aeVerdict != AeVerdict::none)
     ops.note("ae: %u sample(s) over %u frames, %u control writes: %s; the frames below at exposure %u gain %u", r.aeCount, r.aeFrames,
@@ -426,7 +418,7 @@ inline void reportStream(O &ops, const StreamResult &r, bool pattern, unsigned g
   for (unsigned k = 0; k < 2; ++k) {
     const uint32_t *w = k ? r.phyStatus : r.phyStatusFirst;
     if (!k && !r.phyFirstRead) continue;
-    ops.note("csiphy%u status 0-10 %s: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x", f.csiphy,
+    ops.note("csiphy%u status 0-10 %s: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x", f.phy,
              k ? "at the end" : "at the first frame", w[0] & 0xff, w[1] & 0xff, w[2] & 0xff, w[3] & 0xff,
              w[4] & 0xff, w[5] & 0xff, w[6] & 0xff, w[7] & 0xff, w[8] & 0xff, w[9] & 0xff, w[10] & 0xff);
   }
@@ -465,7 +457,7 @@ class Stream {
   StreamOptions opt;
 
   // The result is the stream's own (valid while it lives; a StreamResult is 1.5 KiB, never copied onto the camera thread's stack).
-  const StreamResult &run(Sensor which, const Loader &loader, const Pmic &pmic, const SurveyOptions &so, Survey &survey)
+  const StreamResult &run(const Sensor &which, const Loader &loader, const Pmic &pmic, const SurveyOptions &so, Survey &survey)
   {
     if (u_.dma || quarantined_) return r_;   // an unsafe previous stop still owns this DMA
     renew(r_);
@@ -475,7 +467,6 @@ class Stream {
     renew(window_);
     rup_ = 0;
     wmEver_ = false;
-    mode_ = nullptr;
     aeStride_ = 0;
     sofTicks_ = sequence_ = completedSequence_ = 0;
     liveGuardIntact_ = true;
@@ -489,28 +480,9 @@ class Stream {
     second_ = 0;
     for (Target &t : target_) t = Target();
     r_.attempted = true;
-    r_.which = which;
-    if (which != Sensor::rear && which != Sensor::front) {
-      fail(kStepL3Sensor, StreamFailure::refused, "unknown sensor");
-      r_.cleanOff = true;
-      return r_;
-    }
-    rear_ = which == Sensor::rear;
-    f_ = &kSensors[rear_ ? 0 : 1];
-    const auto mode = erhaicamera::mode(rear_ ? erhaicamera::Sensor::rear : erhaicamera::Sensor::front, !opt.full);
-    r_.width = mode.width;
-    r_.height = mode.height;
-    if (opt.pattern) {
-      fail(kStepL3Sensor2, StreamFailure::refused, "SmartSens test pattern is not implemented");
-      r_.cleanOff = true;
-      return r_;
-    }
-    mode_ = tableMode(rear_ ? "sc1300cs" : "sc820cs", r_.width, r_.height);
-    if (!mode_) {
-      fail(kStepL3Sensor2, StreamFailure::table, "the mode's parameters are missing");
-      r_.cleanOff = true;
-      return r_;
-    }
+    r_.which = f_ = &which;
+    r_.width = which.chip->width;
+    r_.height = which.chip->height;
     if (up(which, loader, pmic, so, survey)) {
       stream();
       if (!quarantined_) stop();
@@ -528,19 +500,19 @@ class Stream {
         quarantineDma();
         fail(kStepL3Stats, StreamFailure::smmu, "live DMA translation fault; resources quarantined");
       } else if (opt.liveDiagnostics && r_.streamed && r_.wmStopped) {
-        ops.note("dma final sensor=%u phase=%s frames=%u guard=intact fsr=%08x", rear_ ? 1 : 2,
+        ops.note("dma final sensor=%u phase=%s frames=%u guard=intact fsr=%08x", f_->position,
                  livePhase(), r_.bufDone, r_.fault.fsr);
       }
     }
     if (!quarantined_) {
       if (r_.stats.done && r_.stats.guardIntact && !r_.failedStep && !(r_.fault.fsr & iova::kFsrFaults))
         ops.frameReady(d_.cpu, r_);
-      reportStream(ops, r_, opt.pattern, opt.gain);
+      reportStream(ops, r_);
       down();
     } else {
       // Keep the translating bank, tables, DMA lease, clocks and rails pinned.
       // No speculative clock/power teardown with unconfirmed bus ownership.
-      ops.note("dma quarantine sensor=%u pending=%u wm-stopped=%u bytes=%llu policy=live-dma-fence-v1", rear_ ? 1 : 2,
+      ops.note("dma quarantine sensor=%u pending=%u wm-stopped=%u bytes=%llu policy=live-dma-fence-v1", f_->position,
                targetPending_, r_.wmStopped, (unsigned long long)r_.bytes);
     }
     r_.sensor = s.result();
@@ -560,7 +532,7 @@ class Stream {
     }
     for (unsigned i = 0; i < kL3BranchCount; ++i)
       if (pa == kCamCc + branchOf(i)) return true;
-    const uint64_t phy = csiphyBase(f_->csiphy);
+    const uint64_t phy = csiphyBase(f_->phy);
     if (pa >= phy && pa < phy + kCsiphyBytes && !(pa & 3)) return true;
     if (pa >= kCsidLite0 && pa < kCsidLite0 + kCsidLiteBytes && !(pa & 3)) return true;
     if (pa == kTfeLite0 + kTfeCgcOverride || pa == kTfeLite0 + kTfeTestBus) return true;
@@ -620,7 +592,7 @@ class Stream {
 
   void checkpoint(int step)
   {
-    const unsigned sensor = rear_ ? 1 : 2;
+    const unsigned sensor = f_->position;
     switch (step) {
     case kStepL3Sensor:
       ops.note("checkpoint step=%d sensor=%u id=%04x mclk-hz=%u", step, sensor, s.result().id, s.result().mclkHz);
@@ -636,7 +608,7 @@ class Stream {
     case kStepL3Clocks:
       ops.note("checkpoint step=%d sensor=%u ife-lite=%08x csid=%08x phy=%08x timer-cfg=%08x", step, sensor,
                ops.rd(kCamCc + kCcIfeLite), ops.rd(kCamCc + kCcIfeLiteCsid),
-               ops.rd(kCamCc + csiphyBranch(f_->csiphy)), ops.rd(kCamCc + csiTimerRcg(f_->csiphy) + kRcgCfg));
+               ops.rd(kCamCc + csiphyBranch(f_->phy)), ops.rd(kCamCc + csiTimerRcg(f_->phy) + kRcgCfg));
       break;
     case kStepL3Versions:
       ops.note("checkpoint step=%d sensor=%u csid-version=%08x tfe-version=%08x", step, sensor, r_.csidVersion, r_.tfeVersion);
@@ -661,7 +633,7 @@ class Stream {
       break;
     case kStepL3Phy:
       ops.note("checkpoint step=%d sensor=%u phy=%u version=%08x ctrl5=%08x ctrl6=%08x settle=%u writes=%u", step, sensor,
-               f_->csiphy, r_.phyVersion, ops.rd(ctrl(5)), ops.rd(ctrl(6)), r_.settle, r_.phyWritten);
+               f_->phy, r_.phyVersion, ops.rd(ctrl(5)), ops.rd(ctrl(6)), r_.settle, r_.phyWritten);
       break;
     case kStepL3Sensor2:
       ops.note("checkpoint step=%d sensor=%u table-writes=%u controls=%u readback=%u exposure=%u gain=%u", step, sensor,
@@ -670,12 +642,12 @@ class Stream {
     }
   }
 
-  uint32_t rcgOf(unsigned i) const { return i == kL3RcgTimer ? csiTimerRcg(f_->csiphy) : kL3Rcgs[i].off; }
+  uint32_t rcgOf(unsigned i) const { return i == kL3RcgTimer ? csiTimerRcg(f_->phy) : kL3Rcgs[i].off; }
   uint32_t branchOf(unsigned i) const
   {
-    return i == kL3BranchPhy ? csiphyBranch(f_->csiphy) : i == kL3BranchTimer ? csiTimerBranch(f_->csiphy) : kL3Branches[i].off;
+    return i == kL3BranchPhy ? csiphyBranch(f_->phy) : i == kL3BranchTimer ? csiTimerBranch(f_->phy) : kL3Branches[i].off;
   }
-  uint64_t common() const { return csiphyBase(f_->csiphy) + kCsiphyTableCommon; }
+  uint64_t common() const { return csiphyBase(f_->phy) + kCsiphyTableCommon; }
   uint64_t ctrl(unsigned n) const { return common() + 4u * n; }
   uint64_t status(unsigned n) const { return common() + kCsiphyTableStatus + 4u * n; }
 
@@ -694,16 +666,16 @@ class Stream {
   }
 
   // --------------------------------------------------------------------------------------------------------------- up
-  bool up(Sensor which, const Loader &loader, const Pmic &pmic, const SurveyOptions &so, Survey &survey)
+  bool up(const Sensor &which, const Loader &loader, const Pmic &pmic, const SurveyOptions &so, Survey &survey)
   {
-    ops.step(kStepL3Sensor, "the sensor: level 2's power-up and chip ID (TITAN_TOP, CAMCC's domains, the rear's MCLK at 24 MHz)");
+    ops.step(kStepL3Sensor, "the sensor: level 2's power-up and chip ID (TITAN_TOP, CAMCC's domains, its MCLK)");
     if (!s.begin(which, loader, pmic, so, survey)) return fail(kStepL3Sensor, StreamFailure::sensor, failureName(s.result().failure));
     {   // the chip ID now (level 2's line comes after the power-down: c3rp/c3r never printed it)
       const SensorResult &id = s.result();
-      ops.note("%s %s: chip ID %#06x (expected %#06x): OK over %s after %u tr%s; MCLK %u Hz", f_->name, f_->part, id.id, f_->idValue, id.bus,
+      ops.note("%s %s: chip ID %#06x (expected %#06x): OK over %s after %u tr%s; MCLK %u Hz", positionName(f_->position), f_->chip->name, id.id, f_->chip->id, id.bus,
                id.tries, id.tries == 1 ? "y" : "ies", id.mclkHz);
     }
-    if (opt.live && s.viaCci()) ops.lensChanged(s.lens());
+    if (opt.live && s.hasLens()) ops.lensChanged(s.lens());
     if (!s.ownsTitan()) return fail(kStepL3Sensor, StreamFailure::refused, "TITAN_TOP was already on (someone else's CAMSS)");
     if (stopHere(kStepL3Sensor)) return false;
 
@@ -780,7 +752,7 @@ class Stream {
       return fail(kStepL3Memory, StreamFailure::memory, "the mode does not fit the guarded RAW10 window");
     r_.frameBytes = layout.payload;
     r_.bytes = layout.arena;
-    // Live with two targets (binning): A and B with their guards in the same window; full readout does not fit (single).
+    // Live with two targets where they fit: A and B with their guards in the same window.
     PairLayout pair;
     if (opt.live && pairLayout(r_.width, r_.height, pair)) {
       targets_ = 2;
@@ -832,7 +804,7 @@ class Stream {
                                     return ++spins > 10000;
                                   });
       if (opt.liveDiagnostics)
-        ops.note("dma context sensor=%u phase=%s bank=%u sctlr=%08x policy=terminate-poll applied=%u", rear_ ? 1 : 2,
+        ops.note("dma context sensor=%u phase=%s bank=%u sctlr=%08x policy=terminate-poll applied=%u", f_->position,
                  livePhase(), plan_.bank, ops.rd(kSmmu + plan_.window.cb + iova::kCbSctlr), !e);
       if (e) return fail(kStepL3Memory, StreamFailure::smmu, e);
       r_.busAddr = kIovaWindowBase;
@@ -867,7 +839,7 @@ class Stream {
 
     u_.csid = true;
     ops.step(kStepL3Csid, "CSID-lite0: RX (4 lanes, the PHY, lane map 3210), RDI0 RAW10 payload-only MIPI-packed, masks, AUP/RUP x2, start");
-    put(c + kCsidRxCfg0, csidRxCfg0(f_->lanes, f_->csiphy), "CSID RX_CFG0: lanes - 1, lane map, PHY + 1");
+    put(c + kCsidRxCfg0, csidRxCfg0(kLanes, f_->phy), "CSID RX_CFG0: lanes - 1, lane map, PHY + 1");
     put(c + kCsidRxCfg1, 1, "CSID RX_CFG1: ECC correction");
     put(c + kCsidRdiCfg0, kRdiCfg0Base, "CSID RDI0 CFG0: RAW10 (0x2b), payload only, VC 0, timestamps");
     if (opt.liveDiagnostics)
@@ -903,12 +875,12 @@ class Stream {
     put(ctrl(6), kCsiphyShowRevId, "CSIPHY CTRL6: SHOW_REV_ID");
     r_.phyVersion = (ops.rd(status(12)) & 0xffu) | (ops.rd(status(13)) & 0xffu) << 8 | (ops.rd(status(14)) & 0xffu) << 16 |
                     (ops.rd(status(15)) & 0xffu) << 24;
-    r_.settle = csiphySettle(f_->linkHz, kL3Rcgs[kL3RcgTimer].hz);
-    put(ctrl(5), csiphyLaneMask(f_->lanes), "CSIPHY CTRL5: clock enable, data lanes 0-3");
+    r_.settle = csiphySettle(f_->chip->linkHz, kL3Rcgs[kL3RcgTimer].hz);
+    put(ctrl(5), csiphyLaneMask(kLanes), "CSIPHY CTRL5: clock enable, data lanes 0-3");
     put(ctrl(6), kCsiphyPwrdnB, "CSIPHY CTRL6: COMMON_PWRDN_B");
     put(ctrl(7), kCsiphyCtrl7, "CSIPHY CTRL7: 2");
     put(ctrl(0), 0, "CSIPHY CTRL0: 0");
-    const uint64_t phy = csiphyBase(f_->csiphy);
+    const uint64_t phy = csiphyBase(f_->phy);
     for (const CsiphyLaneReg &e : kCsiphyLaneRegs) {
       if (e.kind == 4 || e.kind == 7) {   // dnp, skew calibration: not written (as the driver)
         ++r_.phySkipped;
@@ -921,10 +893,10 @@ class Stream {
     for (unsigned n = 11; n <= 21; ++n) putQuiet(ctrl(n), 0);
     ops.note("csiphy%u: version %08x; the lane table: %u entries written (settle %u for %u Hz), %u skipped (skew calibration); "
              "interrupts masked",
-             f_->csiphy, r_.phyVersion, r_.phyWritten, r_.settle, f_->linkHz, r_.phySkipped);
+             f_->phy, r_.phyVersion, r_.phyWritten, r_.settle, f_->chip->linkHz, r_.phySkipped);
     if (stopHere(kStepL3Phy)) return false;
 
-    ops.step(kStepL3Sensor2, "SmartSens mode, exposure, gain and stream on");
+    ops.step(kStepL3Sensor2, "sensor mode, exposure, gain and stream on");
     if (!sensorTables()) return false;
     return true;
   }
@@ -989,9 +961,9 @@ class Stream {
   }
   bool sensorTables()
   {
-    if (!s.configureSensor(!opt.full)) return fail(kStepL3Sensor2, StreamFailure::table, "SmartSens configuration");
-    r_.exposure = 1000;
-    r_.gain = 1024;
+    if (!s.configureSensor()) return fail(kStepL3Sensor2, StreamFailure::table, "the sensor's configuration");
+    r_.exposure = kFirstExposure;
+    r_.gain = kGainOne;
     r_.readBack = true;
     if (stopHere(kStepL3Sensor2)) {
       ops.note("stopped before stream-on (step %d): the tables and controls written, the stream-on table not", opt.stopAt);
@@ -1016,7 +988,7 @@ class Stream {
     r_.streamed = true;
     uint8_t on = 0;
     const bool readOn = s.sensorRead(0x0100, &on, 1);
-    ops.note("checkpoint step=312 sensor=%u event=stream-on reg0100=%02x readback=%u", rear_ ? 1 : 2, on, readOn);
+    ops.note("checkpoint step=312 sensor=%u event=stream-on reg0100=%02x readback=%u", f_->position, on, readOn);
     return true;
   }
 
@@ -1025,7 +997,7 @@ class Stream {
   void stream()
   {
     ops.step(kStepL3Stream, "the stream: an interrupt at each SOF and BUF_DONE, the write master re-armed after each frame");
-    ops.note("checkpoint step=320 sensor=%u event=wait-start top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x", rear_ ? 1 : 2,
+    ops.note("checkpoint step=320 sensor=%u event=wait-start top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x", f_->position,
              ops.rd(kCsidLite0 + kCsidTopStatus), ops.rd(kCsidLite0 + kCsidBufStatus),
              ops.rd(kCsidLite0 + kCsidRxStatus), ops.rd(kCsidLite0 + kCsidRdiStatus), ops.rd(kTfeLite0 + kWm0 + kWmCfg));
     t0_ = ops.nowUs();
@@ -1093,12 +1065,12 @@ class Stream {
     const uint32_t ping = ops.rd(c + kCsidRdiBytesPing), pong = ops.rd(c + kCsidRdiBytesPong);
     ops.note("dma frame sensor=%u phase=%s n=%u bus=%#llx payload=%u window=%llu wm=%08x addr=%08x incr=%08x size0=%08x size2=%08x "
              "consumed=%08x last=%08x fifo=%08x current=%08x",
-             rear_ ? 1 : 2, livePhase(), r_.bufDone, (unsigned long long)r_.busAddr, r_.frameBytes, (unsigned long long)r_.bytes,
+             f_->position, livePhase(), r_.bufDone, (unsigned long long)r_.busAddr, r_.frameBytes, (unsigned long long)r_.bytes,
              ops.rd(wm + kWmCfg), ops.rd(wm + kWmImageAddr), ops.rd(wm + kWmFrameIncr), ops.rd(wm + kWmImageCfg0),
              ops.rd(wm + kWmImageCfg2), ops.rd(wm + kWmLastConsumed), ops.rd(wm + kWmLastFrame), ops.rd(wm + kWmFifoCount),
              ops.rd(wm + kWmCurrentAddr));
     ops.note("dma rdi sensor=%u phase=%s n=%u lines=%u measure=%08x bytes-ping=%08x bytes-pong=%08x target=%u armed=%u",
-             rear_ ? 1 : 2, livePhase(), r_.bufDone, measure >> 16, measure, ping, pong, done_, armed_);
+             f_->position, livePhase(), r_.bufDone, measure >> 16, measure, ping, pong, done_, armed_);
   }
 
   // Called on the detecting thread before any error log, sensor transaction or
@@ -1115,10 +1087,10 @@ class Stream {
     if (!smmuGuard.held) { quarantined_ = true; return; }
     putQuiet(kSmmu + iova::s2crOffset(plan_.slot), kS2crFault);
     if (!(r_.fault.fsr & iova::kFsrFaults)) readDmaFault();
-    ops.note("dma fault sensor=%u fsr=%08x far=%08x%08x fsynr=%08x gfsr=%08x phase=%s frame=%u", rear_ ? 1 : 2,
+    ops.note("dma fault sensor=%u fsr=%08x far=%08x%08x fsynr=%08x gfsr=%08x phase=%s frame=%u", f_->position,
              r_.fault.fsr, r_.fault.farHi, r_.fault.farLo, r_.fault.fsynr0, r_.fault.gfsr, livePhase(), r_.bufDone);
     const uint32_t blocked = ops.rd(kSmmu + iova::s2crOffset(plan_.slot));
-    ops.note("dma fence sensor=%u wm-stopped=%u s2cr=%08x pending=%u guard-offset=%u value=%02x target=%u armed=%u", rear_ ? 1 : 2,
+    ops.note("dma fence sensor=%u wm-stopped=%u s2cr=%08x pending=%u guard-offset=%u value=%02x target=%u armed=%u", f_->position,
              r_.wmStopped, blocked, targetPending_, r_.stats.guardFirstBad, guardBadValue_, guardBadTarget_, armed_);
   }
 
@@ -1149,7 +1121,7 @@ class Stream {
     uint64_t firstSeq = 0;
     uint32_t liveBand = 0;
     unsigned bandStage = 0;   // 0: unlatched, 1: quick latch (>=6 frames), 2: final latch (>=30 frames)
-    ops.note("abi2 live %s mode %ux%u RAW10 stride %u targets=%u", f_->name, r_.width, r_.height,
+    ops.note("live %s mode %ux%u RAW10 stride %u targets=%u", positionName(f_->position), r_.width, r_.height,
              r_.frameBytes / r_.height, targets_);
     while (waitFrame(true)) {
       // BUF_DONE consumed the queued address. One target: it stays unarmed during cache synchronization, copy and AE sampling.
@@ -1176,8 +1148,7 @@ class Stream {
         current.exposure = r_.exposure;
         current.gain = r_.gain;
         aeSample(current);
-        const auto &f = xf();
-        const uint32_t vts = mode_ ? (rear_ ? mode_->b : mode_->c) : 0;
+        const auto &f = *f_->chip;
         if (opt.antiBandingHz && firstBufUs && r_.bufDone > 1 && last_ > firstBufUs) {
           const uint64_t spanFrames = (sequence_ > firstSeq) ? (sequence_ - firstSeq) : uint64_t(r_.bufDone - 1);
           const unsigned wantStage = spanFrames >= 30 ? 2u : spanFrames >= 6 ? 1u : 0u;
@@ -1185,21 +1156,21 @@ class Stream {
             const uint64_t frameUs64 = (last_ - firstBufUs) / spanFrames;
             if (frameUs64 >= 15000 && frameUs64 <= 60000) {
               const uint32_t frameUs = uint32_t(frameUs64);
-              liveBand = aeBandLines(vts, frameUs, opt.antiBandingHz);
-              if (rear_ && (liveBand & 1u)) liveBand = (liveBand + 1u) & ~1u;
+              const uint32_t step = f.exposure.step;
+              liveBand = (aeBandLines(f.lines, frameUs, opt.antiBandingHz) + step - 1u) / step * step;
               bandStage = wantStage;
-              ops.note("abi2 live anti-banding stage=%u %uHz span=%llu frameUs=%u band=%u",
+              ops.note("live: anti-banding stage=%u %uHz span=%llu frameUs=%u band=%u",
                        bandStage, opt.antiBandingHz, (unsigned long long)spanFrames, frameUs, liveBand);
             }
           }
         }
         const uint32_t band = liveBand;
         const uint32_t eCap =
-            (band && eMax() >= band && (eMax() / band) * band >= f.eMin) ? (eMax() / band) * band : eMax();
+            (band && eMax() >= band && (eMax() / band) * band >= f.exposure.minimum) ? (eMax() / band) * band : eMax();
         uint64_t ev = uint64_t(current.exposure) * current.gain, next = ev;
         const uint64_t prevEv = uint64_t(previous.exposure) * previous.gain;
-        r_.aeVerdict = aeRule(current, havePrevious ? &previous : nullptr, ev, prevEv, uint64_t(f.eMin) * f.gMin,
-                              uint64_t(eCap) * f.gMax, opt.aeTarget, next);
+        r_.aeVerdict = aeRule(current, havePrevious ? &previous : nullptr, ev, prevEv, uint64_t(f.exposure.minimum) * kGainOne,
+                              uint64_t(eCap) * f.gainMax, opt.aeTarget, next);
         ++r_.aeCount;
         const bool needSnap = band && band <= eCap &&
                               (current.exposure >= band || uint64_t(current.exposure) * 6 >= uint64_t(band) * 5) &&
@@ -1298,7 +1269,7 @@ class Stream {
           ++r_.staleBufDone;
         } else {
           if (!r_.firstFrameUs) {
-            ops.note("checkpoint step=320 sensor=%u event=first-done top=%08x buf=%08x rx=%08x rdi=%08x after-us=%llu", rear_ ? 1 : 2,
+            ops.note("checkpoint step=320 sensor=%u event=first-done top=%08x buf=%08x rx=%08x rdi=%08x after-us=%llu", f_->position,
                      top, buf, rx, rdi, (unsigned long long)at);
             r_.firstFrameUs = at;
             readPhyStatus(r_.phyStatusFirst);
@@ -1347,7 +1318,7 @@ class Stream {
       const uint64_t until = bounded && deadline_ < frameDeadline_ ? deadline_ : frameDeadline_;
       if (now >= until) {
         if (opt.live && targetPending_) quarantineDma();
-        ops.note("checkpoint step=320 sensor=%u event=timeout top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x passes=%u", rear_ ? 1 : 2,
+        ops.note("checkpoint step=320 sensor=%u event=timeout top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x passes=%u", f_->position,
                  top, buf, rx, rdi, ops.rd(wm + kWmCfg), r_.passes);
         fail(kStepL3Stream, r_.bufDone || r_.aeFrames ? StreamFailure::frameTimeout : StreamFailure::noFrame);
         return false;
@@ -1358,12 +1329,14 @@ class Stream {
   }
 
   // ------------------------------------------------------------------------------------------------------- exposure loop
-  bool aeOn() const { return opt.ae && (!rear_ || !opt.pattern); }
-  const ExposureFacts &xf() const { return rear_ ? kRearExposure : kFrontExposure; }
-  uint32_t eMax() const { return mode_ ? (rear_ ? mode_->b : mode_->c) - xf().eMargin : xf().eDefault; }
+  bool aeOn() const { return opt.ae; }
+  uint32_t eMax() const
+  {
+    const auto &e = f_->chip->exposure;
+    return (f_->chip->lines - e.margin) / e.step * e.step;
+  }
   bool aeApply(uint32_t e, uint32_t g)
   {
-    if (rear_) e &= ~1u;
     if (!s.controlSensor(e, g)) return false;
     r_.aeWrites += 2;
     r_.exposure = e;
@@ -1431,11 +1404,11 @@ class Stream {
   // stream's frames. False when the stream failed.
   bool exposureLoop()
   {
-    const ExposureFacts &f = xf();
-    const uint64_t evMin = uint64_t(f.eMin) * f.gMin, evMax = uint64_t(eMax()) * f.gMax;
+    const auto &f = *f_->chip;
+    const uint64_t evMin = uint64_t(f.exposure.minimum) * kGainOne, evMax = uint64_t(eMax()) * f.gainMax;
     ops.note("ae: the exposure loop: target %u above black (%u), at most %u samples, %u frames after each change; exposure %u..%u, "
              "gain %u..%u (%u = 1x)",
-             opt.aeTarget, kRawBlack, opt.aeSteps, opt.aeSettle, f.eMin, eMax(), f.gMin, f.gMax, f.gUnit);
+             opt.aeTarget, kRawBlack, opt.aeSteps, opt.aeSettle, f.exposure.minimum, eMax(), kGainOne, f.gainMax, kGainOne);
     unsigned wait = 1;
     for (unsigned k = 0; k < opt.aeSteps; ++k) {
       for (unsigned i = 0; i < wait; ++i)
@@ -1454,7 +1427,7 @@ class Stream {
       if (v == AeVerdict::none && k + 1 == opt.aeSteps) v = AeVerdict::steps;
       ops.note("ae %u: exposure %u gain %u (%u.%02ux): means %u/%u/%u/%u, %u above black; histogram %u %u %u %u %u %u %u %u; "
                "saturated %u.%u %%%s%s",
-               k + 1, st.exposure, st.gain, st.gain / f.gUnit, st.gain % f.gUnit * 100 / f.gUnit, st.mean[0], st.mean[1], st.mean[2],
+               k + 1, st.exposure, st.gain, st.gain / kGainOne, st.gain % kGainOne * 100 / kGainOne, st.mean[0], st.mean[1], st.mean[2],
                st.mean[3], st.above, st.hist[0], st.hist[1], st.hist[2], st.hist[3], st.hist[4], st.hist[5], st.hist[6], st.hist[7],
                st.satPermille / 10, st.satPermille % 10, v == AeVerdict::none ? "" : ": ", v == AeVerdict::none ? "" : aeVerdictShort(v));
       if (v != AeVerdict::none) {
@@ -1554,7 +1527,7 @@ class Stream {
       u_.csid = false;
       targetPending_ = false;
     }
-    ops.note("checkpoint step=330 sensor=%u wm=%08x stopped=%u rdi-ctrl=%08x phy-ctrl5=%08x late=%u", rear_ ? 1 : 2,
+    ops.note("checkpoint step=330 sensor=%u wm=%08x stopped=%u rdi-ctrl=%08x phy-ctrl5=%08x late=%u", f_->position,
              ops.rd(wm + kWmCfg), r_.wmStopped, ops.rd(c + kCsidRdiCtrl), ops.rd(ctrl(5)), r_.lateFrames);
   }
 
@@ -1640,7 +1613,7 @@ class Stream {
     r_.cleanOff = s.result().cleanOff && !u_.mm1 && !u_.hfAxi && !u_.pll && !u_.route && !u_.dma && !u_.streaming && !u_.phy && !u_.wm;
     for (bool b : u_.branch) r_.cleanOff = r_.cleanOff && !b;
     for (bool b : u_.rcg) r_.cleanOff = r_.cleanOff && !b;
-    ops.note("checkpoint step=340 sensor=%u route-released=%u dma-returned=%u clean=%u hf-axi=%08x", rear_ ? 1 : 2,
+    ops.note("checkpoint step=340 sensor=%u route-released=%u dma-returned=%u clean=%u hf-axi=%08x", f_->position,
              !u_.route, r_.bufferFreed, r_.cleanOff, ops.rd(kGcc + kGccCameraHfAxi));
   }
 
@@ -1651,9 +1624,7 @@ class Stream {
   iova::Window window_;
   uint32_t rup_ = 0;
   bool wmEver_ = false;
-  bool rear_ = true;
-  const SensorFacts *f_ = &kSensors[0];
-  const CameraTableMode *mode_ = nullptr;
+  const Sensor *f_ = &kSensors[0];
   uint32_t aeStride_ = 0;
   uint64_t sofTicks_ = 0, sequence_ = 0, completedSequence_ = 0;
   bool liveGuardIntact_ = true;

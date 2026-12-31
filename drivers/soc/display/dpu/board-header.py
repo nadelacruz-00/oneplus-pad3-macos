@@ -75,12 +75,7 @@ def generate(board):
     geometry = gop['u32']
     memory = gop['u64']
 
-    pw, ph = panel['active']
-    backing = []
-    for pct in hidpi['scales_percent']:
-        lw = (pw * 100 + pct // 2) // pct
-        lh = (ph * 100 + pct // 2) // pct
-        backing.append((2 * lw, 2 * lh))
+    backing = [(2 * w, 2 * h) for w, h in hidpi['logical_sizes']]
     max_render_w = (max(w for w, _ in backing) + 127) & ~127
     max_render_h = (max(h for _, h in backing) + 127) & ~127
 
@@ -116,7 +111,7 @@ def generate(board):
         f'constexpr uint32_t kSmmuSlotBytes = {slot_bytes:#x}u;',
         f'constexpr uint32_t kProductId = {product_id:#x}u;',
         f'constexpr uint64_t kBuiltinProductId = {builtin_product_id:#x}ULL;',
-        f'constexpr char kProductName[] = {json.dumps(cfg["adt"]["product"]["string"]["product-name"])};',
+        f'constexpr char kPanelUuid[] = {json.dumps(hidpi["uuid"])};',
         f'constexpr uint32_t kDscMinor = {dsc["version"][1]}u;',
         f'constexpr uint32_t kDscBpc = {dsc["bpc"]}u;',
         f'constexpr uint32_t kDscBpp = {dsc["bpp"]}u;',

@@ -1,8 +1,7 @@
-PianoVideo is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Level 1: a read-only survey; levels 2-4 (2026-11-11): the
-ladder's V1 power, V2 firmware through PAS 9, V3 the SMMU bank and the HFI handshake (docs/drivers/video.md section 12). What it
-takes from other work, and from where:
+PianoVideo is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE): the power, the firmware through PAS 9, the SMMU bank and the
+HFI handshake (docs/drivers/video.md section 12). What it takes from other work, and from where:
 
-Levels 2-4, copied byte for byte but for their provenance lines (tooling/k27/build-native-piano-video.sh checks it; their owners
+Copied byte for byte but for their provenance lines (tooling/k27/build-native-piano-video.sh checks it; their owners
 are not modified):
   package/PianoPower/FatVolume.c (sha256 a078920a1da5b073dad36817838cda66c7b1176399db48fb904776a5bd271932) and FatVolume.h
     (sha256 7e4107f10c6a157ac167575a4ac7c02cfdfc678d8077717490e015fffa85bf45) -> FatVolume.c / FatVolume.h (BSD-2-Clause-Patent;
@@ -14,14 +13,15 @@ are not modified):
     (sha256 0715cbd4e24162ab2b20dcc3c600d8a5d6a7a3f254814afc1983c2deaee1ac7b) -> Sm8750Scm.c / Sm8750Scm.h: Adreno830's SCM client
     (unixnu-research/Adreno830 main 1a1321056ffc5428ae925f4680093718b46ca7c2, platform/sm8750), MIT; the notice is in LICENSE.
 
-Levels 2-4, re-expressed (nothing linked; these files are BSD-2-Clause-Patent, this repository's):
+Re-expressed (nothing linked; these files are BSD-2-Clause-Patent, this repository's):
   package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c (sha256 2afbbe8c4b8d7fb6effa1e30bfc2a1a56fb94c6149e5af752b5bcbfa7c9692a5)
     and Sm8750Rpmh.h (sha256 ce528d8560e0c081019fb47b61407c8f6da0648d79ec18bade06cd51b75e2f54), MIT (Adreno830's, this repository's
     copy): the cmd-db layout and lookup rules (a unique name, its slave type in the address, the aux data inside the snapshot), the
     ARC table's count up to the zero padding, the corner rule (the first hlvl whose vlvl reaches the request), the BCM command
     encoding, and Sm8750RpmhWriteActive's protocol (the DRV-2 owner word, the version-selected layout, the idle-TCS test, the
     masked IRQ_ENABLE bit, MSGID/ADDR/DATA, WAIT_FOR_CMPL, CMD_ENABLE, AMC mode, read-backs, the trigger, the completion test, the
-    clean-up, a TCS that never completed left as evidence) -> VideoRpmh.h, written fresh around the video's three resources.
+    clean-up, a TCS that never completed left as evidence) -> VideoRpmh.h (cmd-db: drivers/common/rpmh/CmdDb.h),
+    written fresh around the video's three resources.
   package/PianoWifi/PianoWifi.cpp (sha256 a33ceb1d998a28b8c6ba597e42f49731b19f3b57caed07533d828f0b7fa51308) and
     package/PianoPower/PianoAdsp.cpp (sha256 9b90b3d9ed1f53c12baee6378f653b7143c1b0c19dca754f24aa85c52900918a): how a kext imports
     PianoA830's DRV-2 owner word and takes it (compare-exchange for its own tag, 10 us steps, at most 2 s), PianoAdsp.cpp's secure()
@@ -47,13 +47,10 @@ Levels 2-4, re-expressed (nothing linked; these files are BSD-2-Clause-Patent, t
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoDpu/PianoDpu.cpp (sha256 8f6cbd007f692b3408a738b45484266196c4eae397b80e018ffbc5443764dc40): the kext's shape (probe
-    gate on the boot argument, a survey thread, the post-mortem stage word, MMIO pages mapped on demand and loaded with an explicit
-    ldr, one summary property, repeated samples), re-written for this driver.
+    gate on the boot argument, the post-mortem stage word, MMIO pages mapped on demand and loaded with an explicit ldr), re-written
+    for this driver.
   package/PianoDpu/DpuSurvey.h (sha256 500323975dbba4d7baa0bb5a06750793a9530f9e1e0a943f599769c5ba5ef979): the clock-gate pattern
-    (branchOn/gdscOn) and surveySmmu / s2crType / cbarType, re-expressed for the video streams 0x1940..0x194f, with the free
-    stream-match groups, the banks in use and IDR0.CTTW added.
-  package/PianoDpu/tests/dpu_host.cpp (sha256 b768c18a2f7be03b281561cf850f85fba9b3e9cc63d7917636e50c97b656ca77): the register-model
-    harness (Soc, CHECK), re-used in tests/video_host.cpp.
+    (branchOn/gdscOn) -> VideoPower.h.
   package/include/PianoMmVotes.h: the shared MXC/MMCX/MM1 votes (with PianoCamera), included, not copied; its words are
     PianoA830's (board/PianoA830.cpp) -> VideoRpmh.h railsUp/railsDown/bus.
 
@@ -72,11 +69,9 @@ piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01):
     PLL0's configuration, the RCG tables, the GDSCs), gcc-sm8750.c (the video branches), clk-alpha-pll.c (the Taycan ELU register
     layout and rate), clk-rcg2.c, clk-branch.c, gdsc.c (field layouts);
   drivers/firmware/qcom/qcom_scm.c/.h (the SCM service and command numbers);
-  drivers/media/platform/qcom/venus/hfi_venus_io.h (sha256 eddecf2411a8fad132ecec02323ba8037a09360b1bc43b10746e4d3bfde68b38; the
-    wrapper version word's layout at the v6 base, inferred for VPU 3.5);
   drivers/iommu/arm/arm-smmu/arm-smmu.h (IDR0 fields), arch/arm64/boot/dts/qcom/sm8750.dtsi and sm8750-xiaomi-piano.dts (the node,
     the OPP table, the firmware name).
-  For levels 2-4, same tree and terms (sha256 of the files read): iris_vpu3x.c f0c17bc41ec68daa070a7249af54e387ff3c4f24e3a4d2282c2c96761498b68a
+  Same tree and terms (sha256 of the files read): iris_vpu3x.c f0c17bc41ec68daa070a7249af54e387ff3c4f24e3a4d2282c2c96761498b68a
     (iris_vpu35_power_on_hw/_off_hw, iris_vpu33_power_off_hardware), iris_vpu_common.c
     d217c2ca61cfc0de6715b54a582820f46de4d8bf237c56f062c89dd85e14f4a5 (power on/off, the VPU 3.5 controller sequences, the boot
     words, prepare-PC), iris_resources.c dabb614bece8ef7e84edc0ee2c7d7723a63e4c00e177c1b1ba7f5cb65788d221 (the bandwidth and power
@@ -115,9 +110,8 @@ Copyright (c) 2026 Leo Zhang. Protocol/size facts studied from third-party yzddm
 1c21cb9895d69c1c5e83ceae68952fedf522644a (iris_hfi_gen2_command/response/defines, iris_hfi_common, iris_buffer, iris_vpu_buffer,
 iris_hfi_gen2, iris_ctrls, iris_state, iris_common). UniXNU-sheng 0eea3a200aa426ab282b61a956c8013deb74b68a QcomIris
 IrisSession/IrisBuffers/IrisMedia was a read-only sequence comparison; no source text from either reference was copied.
-VideoFixture.h is our own libx264 encode of an internally generated constant YUV420P frame, with SEI removed. Exact reproduction,
-SPS fields and independent software NV12 SHA-256 are checked by tests/fixture_host.py. No third-party media, firmware, Apple payload
-or per-unit calibration is part of this fixture.
+tests/VideoFixture.h is our own libx264 encode of an internally generated constant YUV420P frame, with SEI removed. No third-party
+media, firmware, Apple payload or per-unit calibration is part of this fixture.
 
 Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
   package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded

@@ -22,8 +22,8 @@ WORK.mkdir(exist_ok=True)
 subprocess.run([sys.executable, ERHAI / 'board-header.py', driver['BOARD']['TOML'],
                 WORK / 'ErhaiWifiBoard.h'], check=True)
 includes = [WORK, WIFI, ERHAI / 'include', driver['INCLUDE']]
-driver['compile_driver']('Sm8750Wifi', [WIFI / 'Sm8750Wifi.cpp', ERHAI / 'WifiFirmware.cpp', WIFI / 'WifiQrtr.c',
-                        WIFI / 'WifiProfileFile.c'], includes, descriptor=ERHAI / 'Sm8750Wifi.json')
+driver['compile_driver']('Sm8750Wifi', [WIFI / 'Sm8750Wifi.cpp', ERHAI / 'WifiFirmware.cpp', WIFI / 'WifiQrtr.c'],
+                         includes, descriptor=ERHAI / 'Sm8750Wifi.json')
 driver['compile_driver']('Sm8750WifiEthernet', [WIFI / 'Sm8750WifiEthernet.cpp'], includes,
                          descriptor=ERHAI / 'Sm8750WifiEthernet.json')
 
@@ -54,6 +54,8 @@ subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750AirL
                 airlink_objs / 'Sm8750AirLinkInterface.o'], check=True)
 subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750AirLinkInfra',
                 airlink_objs / 'Sm8750AirLinkInfra.o'], check=True)
+subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750SkywalkPacketPool',
+                airlink_objs / 'Sm8750SkywalkQueues.o'], check=True)
 subprocess.run([sys.executable, AWDL_ABI, 'check-imports',
                 '--descriptor', ERHAI / 'Sm8750AirLink.json',
                 '--kernel', driver['WORK'] / 'out/k27/kernel.macho', BASE_KC,

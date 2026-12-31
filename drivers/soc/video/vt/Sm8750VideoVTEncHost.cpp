@@ -69,10 +69,9 @@ struct FrameSlot {
   uint64_t efrmReq = 0;
   uint64_t efrmDeadline = 0;
   uint64_t serial = 0;
-  bool forceKeyFrame = false;
   bool fullRange = false;
-  uint32_t dynBitrate = 0;
-  int32_t dynGop = -1;
+  sm8750video::session::EncFrame frame;
+  enc::PictureReport pictures;
 };
 
 struct EncHostSession {
@@ -86,14 +85,14 @@ struct EncHostSession {
   uint8_t avcC[enc::kMaxHvcC] = {};
   uint32_t avcCLen = 0;
 
-  uint32_t native = 0;
+  uint32_t native = 0;          // opened by esta; the worker's to prepare, use and close once it has started
+  sm8750video::session::EncParams params;   // what the worker prepares it with
   bool startedSession = false;  // esta completed
-  bool nativePrepared = false;  // HFI encoder started
-  bool efdsDone = false;        // Guest CMFormatDescription created
-  bool stopping = false;
-  bool invalidating = false;
+  bool workerStarted = false;   // by the first epfr or efrm, once: from then on a property changes only what a frame can carry
   bool workerRunning = false;
-  bool busyWake = false;
+  bool efdsDone = false;        // Guest CMFormatDescription created
+  bool stopping = false;        // failed or ended: nothing more is accepted
+  bool unread = false;          // the client went, or left its queue full: nothing more is sent
   bool hfiFullRange = false;
   int firstError = 0, closeError = 0;
 
@@ -101,23 +100,23 @@ struct EncHostSession {
   uint32_t pendingDynBitrate = 0;
   int32_t pendingDynGop = -1;
 
-  // Deferred esta completion awaiting Guest Epba reply.
-  bool estaPending = false;
-  uint64_t estaRequest = 0;
-  uint64_t epbaRequest = 0;
+  // Requests answered later: esta with the guest's answer to Epba, epfr once the encoder is prepared, ecfr once every frame is
+  // emitted, einv once the worker is gone and the guest owes no answer.
+  uint64_t estaRequest = 0, epbaRequest = 0;
+  uint64_t prepareRequest = 0, completeRequest = 0, invalidateRequest = 0;
+  unsigned unanswered = 0;      // requests to the guest it has not answered
 
   // Worker -> Guest synchronous host request state (Efds / Eemt).
   uint64_t nextRequest = 200;
   sm8750video::stream::Guest guest;
   int guestReplyErr = 0;
 
-  // Frame queue & CompleteFrames barrier.
+  // Frame queue.
   FrameSlot slots[kPendingCap] = {};
   uint64_t nextSerial = 0;
+  enc::ReferencePictures references;
   unsigned pendingCount = 0;
   unsigned framesIn = 0, framesOut = 0;
-  bool completeWanted = false;
-  uint64_t completeRequest = 0;
 
   unsigned surfaceDiagLogs = 0;
 
@@ -148,14 +147,35 @@ bool sendStatus(const enc::HostCallbacks &cb, const Header &h, int err)
   return sendWriter(cb, w, b);
 }
 
+// Caller holds s->lock. Answers a request that was kept waiting, if there is one.
+void answerHeld(EncHostSession *s, uint32_t type, uint64_t &request, int err)
+{
+  if (!request) return;
+  Header h;
+  h.type = type;
+  h.request = request;
+  memcpy(h.uuid, s->uuid, 16);
+  request = 0;
+  sendStatus(s->cb, h, err);
+}
+
+// Caller holds s->lock.
+void answerInvalidate(EncHostSession *s)
+{
+  if (!s->workerRunning && !s->unanswered)
+    answerHeld(s, cc("einv"), s->invalidateRequest, s->closeError ? kEncodeMalfunction : 0);
+}
+
+// The worker's: a session that failed takes nothing more. What goes wrong after the client ended it is no failure.
 void noteFailure(EncHostSession *s, uint32_t stage, int err)
 {
-  if (!s) return;
-  bool first = false;
   IOLockLock(s->lock);
-  if (!s->firstError) { s->firstError = err; first = true; }
+  const bool first = !s->stopping;
+  if (first) {
+    s->firstError = err;
+    s->stopping = true;
+  }
   IOLockUnlock(s->lock);
-  sm8750_video_native_wake();
   if (first)
     IOLog("Sm8750VideoVTEnc: first-error stage %u status %d session %08x pid %d\n",
           stage, err, s->native, s->cb.pid);
@@ -176,7 +196,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
     // The client submits a frame when its GPU work is scheduled, not when it is done.
     GpuFrame frame{{c.surface, nullptr}, UINT64_MAX, 0, 0, 0, 0};
     sm8750_gpu_frame_wait(&frame);
-    sm8750video::vtsurface::lock(c, sm8750video::vtsurface::kLockReadOnly);
+    if (sm8750video::vtsurface::lock(c, sm8750video::vtsurface::kLockReadOnly)) {
 #ifdef KERNEL
     struct PhysicalReadWindow {
       IOMemoryDescriptor *md;
@@ -231,6 +251,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
 #endif
     if (ok) surfFullRange = (v.format == cc("420f") || v.format == cc("xf20"));
     sm8750video::vtsurface::unlock(c);
+    }
     c.memory->complete();
   }
   if (!ok && s->surfaceDiagLogs < 4) {
@@ -275,23 +296,13 @@ FrameSlot *oldestInState(EncHostSession *s, FrameSlot::State want)
   return best;
 }
 
-bool answerEfrmAdmission(EncHostSession *s, FrameSlot &f, uint64_t reqId)
+uint32_t admission(const EncHostSession *s, uint64_t request, uint8_t (&b)[128])
 {
-  if (s->stopping || s->invalidating || s->firstError || f.state != FrameSlot::Admitting) return false;
-  uint8_t b[128];
   Writer w(b, sizeof b);
-  w.header(cc("efrm"), FlagReply, s->uuid, reqId);
+  w.header(cc("efrm"), FlagReply, s->uuid, request);
   w.s32(cc(",err"), 0);
   w.u32(cc(",inf"), 1u); // kVTEncodeInfo_Asynchronous
-  const bool sent = sendWriter(s->cb, w, b);
-  if (sent) {
-    f.state = FrameSlot::Queued;
-    f.efrmReq = 0;
-    f.efrmDeadline = 0;
-  } else {
-    s->stopping = true;
-  }
-  return sent;
+  return w.size();
 }
 
 uint64_t nextHostRequest(EncHostSession *s)
@@ -310,7 +321,7 @@ bool waitGuestReply(EncHostSession *s, uint64_t reqId, uint32_t type, int &reply
   for (;;) {
     const uint32_t seen = sm8750_video_native_event_seq();
     IOLockLock(s->lock);
-    const bool stop = s->stopping || s->invalidating || s->firstError;
+    const bool stop = s->stopping;
     const bool done = s->guest.type == type && s->guest.request == reqId && s->guest.replied;
     if (done) {
       replyErr = s->guestReplyErr;
@@ -319,69 +330,61 @@ bool waitGuestReply(EncHostSession *s, uint64_t reqId, uint32_t type, int &reply
     IOLockUnlock(s->lock);
     if (done) return true;
     if (stop || nowMs() >= endMs) return false;
-    uint64_t deadlineUs = endUs;
-    if (s->nativePrepared) {
-      const int prc = sm8750_video_native_enc_poll(s->native, nullptr);
-      if (prc < 0) { noteFailure(s, 32, prc); return false; }
-      const uint64_t natDl = sm8750_video_native_enc_deadline_us(s->native);
-      if (natDl < deadlineUs) deadlineUs = natDl;
-    }
+    const int prc = sm8750_video_native_enc_poll(s->native, nullptr);
+    if (prc < 0) { noteFailure(s, 32, prc); return false; }
+    const uint64_t natDl = sm8750_video_native_enc_deadline_us(s->native);
     // Bounded event-driven wait for Guest paravirtualized reply (kVTParavirtualizationDefaultReplyTimeout).
-    sm8750_video_native_wait(seen, deadlineUs);
+    sm8750_video_native_wait(seen, natDl < endUs ? natDl : endUs);
   }
 }
 
-bool sendWithBackpressure(EncHostSession *s, const uint8_t *bytes, uint32_t len)
+// The worker's messages: waits while the guest's queue (256 KiB, less than a large key frame) is full. In one step with the message
+// it counts the answer the guest then owes, and gives up the frame that it completes: whatever stops the session, einv waits for
+// that answer and the frame is not completed again.
+bool post(EncHostSession *s, const uint8_t *bytes, uint32_t len, bool owed, FrameSlot *completed = nullptr)
 {
   const uint64_t end = nowMs() + kQueueRetryWaitMs;
   for (;;) {
-    if (sendRaw(s->cb, bytes, len)) return true;
     IOLockLock(s->lock);
-    const bool stop = s->stopping || s->invalidating || s->firstError;
+    const bool sent = !s->unread && sendRaw(s->cb, bytes, len);
+    if (sent && owed) ++s->unanswered;
+    if (sent && completed) {
+      completed->state = FrameSlot::Free;
+      --s->pendingCount;
+    }
+    if (!sent && nowMs() >= end) s->unread = true;
+    const bool unread = s->unread;
     IOLockUnlock(s->lock);
-    if (stop || nowMs() >= end) return false;
-    // Retry while Guest dequeue thread drains IOSharedDataQueue (QueueBytes=256 KiB).
+    if (sent || unread) return sent;
     IOSleep(kWorkerPollMs);
   }
 }
 
-int ensureNativePrepared(EncHostSession *s)
+bool admitHeld(EncHostSession *s, FrameSlot &f)
 {
-  if (s->nativePrepared) return 0;
-  if (!s->native) {
-    const int openRc = sm8750_video_native_open(&s->native);
-    if (openRc) return openRc == -16 ? kEncoderBusy : kEncodeMalfunction;
-  }
+  uint8_t b[128];
+  if (!post(s, b, admission(s, f.efrmReq, b), false)) return false;
   IOLockLock(s->lock);
-  const auto params = s->settings.toHfiParams();
+  f.state = FrameSlot::Queued;
+  f.efrmReq = 0;
   IOLockUnlock(s->lock);
-  if (!s->geom.configure(params.width, params.height, params.stage1,
-                         params.rateControl == 2 || params.rateControl == 3, params.hevc, params.bitDepth)) {
-    sm8750_video_native_enc_close(s->native);
-    s->native = 0;
+  return true;
+}
+
+int prepareNative(EncHostSession *s)
+{
+  const auto &p = s->params;
+  if (!s->geom.configure(p.width, p.height, p.stage1, p.rateControl == 2 || p.rateControl == 3, p.hevc, p.bitDepth, p.ltrCount))
     return kParamErr;
-  }
-  const int prepRc = sm8750_video_native_enc_prepare(s->native, &params);
-  if (prepRc) {
-    sm8750_video_native_enc_close(s->native);
-    s->native = 0;
-    return prepRc == -16 ? kEncoderBusy : kEncodeMalfunction;
-  }
+  if (const int rc = sm8750_video_native_enc_prepare(s->native, &p)) return rc == -16 ? kEncoderBusy : kEncodeMalfunction;
   s->avccScratchCap = s->geom.bitstream;
-  s->sbufScratchCap = s->geom.bitstream + 4096u;
+  s->sbufScratchCap = s->geom.bitstream + 16384u; // the longest list of coded pictures takes 14.5 KiB
   s->avccScratch = static_cast<uint8_t *>(IOMalloc(s->avccScratchCap));
   s->sbufScratch = static_cast<uint8_t *>(IOMalloc(s->sbufScratchCap));
-  if (!s->avccScratch || !s->sbufScratch) {
-    if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
-    if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
-    sm8750_video_native_enc_close(s->native);
-    s->native = 0;
-    return kNoMemory;
-  }
-  s->nativePrepared = true;
+  if (!s->avccScratch || !s->sbufScratch) return kNoMemory;
   IOLog("Sm8750VideoVTEnc: HFI %s %u-bit encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
-        params.hevc ? "HEVC" : "H.264", params.bitDepth, s->native, params.width, params.height, params.fps, params.bitrate,
-        params.rateControl, params.gopFrames, params.stage1 ? 1u : 2u);
+        p.hevc ? "HEVC" : "H.264", p.bitDepth, s->native, p.width, p.height, p.fps, p.bitrate,
+        p.rateControl, p.gopFrames, p.stage1 ? 1u : 2u);
   return 0;
 }
 
@@ -390,30 +393,24 @@ void encWorker(void *arg, wait_result_t)
   EncHostSession *s = static_cast<EncHostSession *>(arg);
   thread_set_thread_name(current_thread(), "sm8750-video-enc");
 
+  if (const int err = prepareNative(s)) noteFailure(s, 53, err);
   for (;;) {
     const uint32_t seen = sm8750_video_native_event_seq();
-    bool didWork = false;
     bool rawFull = false;
     IOLockLock(s->lock);
-    const bool stop = s->stopping || s->firstError;
-    if (!stop) {
-      FrameSlot *adm = oldestInState(s, FrameSlot::Admitting);
-      if (adm && adm->efrmReq) {
-        if (nowMs() >= adm->efrmDeadline) {
-          IOLockUnlock(s->lock);
-          noteFailure(s, 40, kEncodeMalfunction);
-          break;
-        }
-        if (publishedCount(s) < kPublishedWindow && answerEfrmAdmission(s, *adm, adm->efrmReq))
-          didWork = true;
-      }
-    }
-    const bool stop2 = s->stopping || s->invalidating || s->firstError;
+    const bool stop = s->stopping;
+    FrameSlot *held = oldestInState(s, FrameSlot::Admitting);
+    const bool room = publishedCount(s) < kPublishedWindow;
     IOLockUnlock(s->lock);
-    if (stop || stop2) break;
+    if (stop) break;
+    if (held && (nowMs() >= held->efrmDeadline || (room && !admitHeld(s, *held)))) {
+      noteFailure(s, 40, kEncodeMalfunction);
+      break;
+    }
+    bool didWork = held && room;
 
     // 1. Poll HFI for completed BITSTREAM frames and emit Efds / Eemt.
-    if (s->nativePrepared) {
+    {
       sm8750video::native::EncOutput out;
       const int prc = sm8750_video_native_enc_poll(s->native, &out);
       if (prc < 0) { noteFailure(s, 41, prc); break; }
@@ -438,11 +435,11 @@ void encWorker(void *arg, wait_result_t)
 
         IOLockLock(s->lock);
         FrameSlot *slot = findSlotByToken(s, int64_t(out.token));
-        FrameSlot copy = slot ? *slot : FrameSlot{};
-        if (slot && copy.state == FrameSlot::Submitted) s->settings.fullRange = copy.fullRange;
+        const bool submitted = slot && slot->state == FrameSlot::Submitted;
+        if (submitted) s->settings.fullRange = slot->fullRange;
         const enc::EncSettings settingsSnap = s->settings;
         IOLockUnlock(s->lock);
-        if (!slot || copy.state != FrameSlot::Submitted) { noteFailure(s, 43, kBadData); break; }
+        if (!submitted) { noteFailure(s, 43, kBadData); break; }
 
         const bool psReady = isHevc ? s->hevcParamSets.valid() : s->paramSets.valid();
         if (!okConv || !psReady) { noteFailure(s, 44, kEncodeMalfunction); break; }
@@ -463,10 +460,9 @@ void encWorker(void *arg, wait_result_t)
           if (!efdsLen) { noteFailure(s, 46, kEncodeMalfunction); break; }
 
           IOLockLock(s->lock);
-          const bool admitted = !s->stopping && !s->invalidating && !s->firstError &&
-                                s->guest.begin(reqId, cc("Efds"), nowMs());
+          const bool admitted = !s->stopping && s->guest.begin(reqId, cc("Efds"), nowMs());
           IOLockUnlock(s->lock);
-          if (!admitted || !sendWithBackpressure(s, s->chunkBuf, efdsLen)) { noteFailure(s, 47, kEncodeMalfunction); break; }
+          if (!admitted || !post(s, s->chunkBuf, efdsLen, true)) { noteFailure(s, 47, kEncodeMalfunction); break; }
 
           int repErr = kEncodeMalfunction;
           if (!waitGuestReply(s, reqId, cc("Efds"), repErr) || repErr) {
@@ -479,36 +475,28 @@ void encWorker(void *arg, wait_result_t)
 
         const uint32_t sbufLen = enc::serializeSampleBuffer(
           s->avccScratch, avccLen, s->avcC, s->avcCLen,
-          s->geom.width, s->geom.height, copy.pts, copy.dur,
-          isSync, sendFdsc, &settingsSnap, s->sbufScratch, s->sbufScratchCap, isHevc);
+          s->geom.width, s->geom.height, slot->pts, slot->dur,
+          isSync, sendFdsc, &settingsSnap, s->sbufScratch, s->sbufScratchCap, isHevc, &slot->pictures);
         if (!sbufLen) { noteFailure(s, 49, kEncodeMalfunction); break; }
 
         const uint64_t eemtReq = nextHostRequest(s);
         IOLockLock(s->lock);
-        const bool admitted = !s->stopping && !s->invalidating && !s->firstError &&
-                              s->guest.begin(eemtReq, cc("Eemt"), nowMs());
+        const bool admitted = !s->stopping && s->guest.begin(eemtReq, cc("Eemt"), nowMs());
         IOLockUnlock(s->lock);
         if (!admitted) { noteFailure(s, 50, kEncodeMalfunction); break; }
 
         const bool sent = enc::emitEemt(
-          s->uuid, eemtReq, copy.token, 0, 1u, copy.inputUuid,
+          s->uuid, eemtReq, slot->token, 0, 1u, slot->inputUuid,
           s->sbufScratch, sbufLen, s->chunkBuf,
-          [&](const uint8_t *bytes, uint32_t len, bool) { return sendWithBackpressure(s, bytes, len); });
+          [&](const uint8_t *bytes, uint32_t len, bool last) { return post(s, bytes, len, last, last ? slot : nullptr); });
         if (!sent) { noteFailure(s, 51, kEncodeMalfunction); break; }
+        ++s->framesOut;
 
         int repErr = kEncodeMalfunction;
         if (!waitGuestReply(s, eemtReq, cc("Eemt"), repErr) || repErr) {
           noteFailure(s, 52, repErr ? repErr : kEncodeMalfunction);
           break;
         }
-
-        IOLockLock(s->lock);
-        if (FrameSlot *done = findSlotByToken(s, copy.token)) {
-          done->state = FrameSlot::Free;
-          if (s->pendingCount) --s->pendingCount;
-          ++s->framesOut;
-        }
-        IOLockUnlock(s->lock);
       }
     }
 
@@ -518,10 +506,6 @@ void encWorker(void *arg, wait_result_t)
     FrameSlot nextIn = q ? *q : FrameSlot{};
     IOLockUnlock(s->lock);
     if (q) {
-      if (!s->nativePrepared) {
-        const int prepErr = ensureNativePrepared(s);
-        if (prepErr) { noteFailure(s, 53, prepErr); break; }
-      }
       uint32_t rawIdx = 0, rawCap = 0;
       uint8_t *rawDst = nullptr;
       const int acq = sm8750_video_native_enc_acquire_input(s->native, &rawIdx, &rawDst, &rawCap);
@@ -534,16 +518,14 @@ void encWorker(void *arg, wait_result_t)
           noteFailure(s, 55, kBadData);
           break;
         }
-        uint32_t dynColorInfo = 0;
         IOLockLock(s->lock);
         if (surfFullRange != s->hfiFullRange) {
           s->hfiFullRange = surfFullRange;
-          dynColorInfo = s->settings.packedColorInfo(surfFullRange);
+          nextIn.frame.colorInfo = s->settings.packedColorInfo(surfFullRange);
         }
         IOLockUnlock(s->lock);
         const int subRc = sm8750_video_native_enc_submit_input(
-          s->native, rawIdx, uint64_t(nextIn.token), nextIn.forceKeyFrame,
-          nextIn.dynBitrate, nextIn.dynGop, dynColorInfo);
+          s->native, rawIdx, uint64_t(nextIn.token), &nextIn.frame);
         if (subRc) { noteFailure(s, 56, subRc); break; }
         IOLockLock(s->lock);
         if (FrameSlot *sf = findSlotByToken(s, nextIn.token)) {
@@ -557,15 +539,11 @@ void encWorker(void *arg, wait_result_t)
       }
     }
 
-    // 3. CompleteFrames (ecfr) barrier: reply once all pending frames have been emitted & ACKed.
+    // 3. Answer epfr, and ecfr once every frame is emitted; the guest has answered for each that is.
     IOLockLock(s->lock);
-    if (s->completeWanted && s->pendingCount == 0 && !s->stopping && !s->invalidating && !s->firstError) {
-      Header h;
-      h.type = cc("ecfr");
-      h.request = s->completeRequest;
-      memcpy(h.uuid, s->uuid, 16);
-      s->completeWanted = false;
-      sendStatus(s->cb, h, 0);
+    if (!s->stopping) {
+      answerHeld(s, cc("epfr"), s->prepareRequest, 0);
+      if (!s->pendingCount) answerHeld(s, cc("ecfr"), s->completeRequest, 0);
     }
     IOLockUnlock(s->lock);
 
@@ -574,9 +552,8 @@ void encWorker(void *arg, wait_result_t)
     // 4. Wait for Iris IRQ, guest reply, new frame, or deadline without busy polling.
     uint64_t deadlineUs = UINT64_MAX;
     IOLockLock(s->lock);
-    const bool wakeNow = s->stopping || s->invalidating || s->firstError ||
-                         (!rawFull && oldestInState(s, FrameSlot::Queued) != nullptr) ||
-                         (s->completeWanted && s->pendingCount == 0);
+    const bool wakeNow = s->stopping || s->prepareRequest || (s->completeRequest && !s->pendingCount) ||
+                         (!rawFull && oldestInState(s, FrameSlot::Queued) != nullptr);
     if (!wakeNow) {
       for (const auto &f : s->slots) {
         if (f.state == FrameSlot::Admitting && f.efrmReq) {
@@ -587,110 +564,77 @@ void encWorker(void *arg, wait_result_t)
     }
     IOLockUnlock(s->lock);
     if (wakeNow) continue;
-    if (s->nativePrepared) {
-      const uint64_t natDl = sm8750_video_native_enc_deadline_us(s->native);
-      if (natDl < deadlineUs) deadlineUs = natDl;
-    }
-    sm8750_video_native_wait(seen, deadlineUs);
+    const uint64_t natDl = sm8750_video_native_enc_deadline_us(s->native);
+    sm8750_video_native_wait(seen, natDl < deadlineUs ? natDl : deadlineUs);
   }
 
-  // Fail-closed cleanup on exit.
+  // Whatever ended the session, each accepted frame completes exactly once. An error reply alone would not retire the frame of a held
+  // async efrm (macOS 27.3): it is admitted first.
   IOLockLock(s->lock);
-  const bool invalidated = s->invalidating;
-  const int err = s->firstError ? s->firstError : kEncodeMalfunction;
-  s->stopping = true;
   s->guest.cancel();
-  const bool finishPending = s->completeWanted;
-  const uint64_t finishReq = s->completeRequest;
-  s->completeWanted = false;
+  IOLockUnlock(s->lock);
+  const int err = s->firstError;   // 0: the client ended it
   for (auto &f : s->slots) {
-    if (f.state == FrameSlot::Admitting && f.efrmReq) {
-      Header h;
-      h.type = cc("efrm");
-      h.request = f.efrmReq;
-      memcpy(h.uuid, s->uuid, 16);
-      f.state = FrameSlot::Free;
-      f.efrmReq = 0;
-      if (s->pendingCount) --s->pendingCount;
-      IOLockUnlock(s->lock);
-      sendStatus(s->cb, h, err);
-      IOLockLock(s->lock);
-    } else if (f.state != FrameSlot::Free) {
-      const FrameSlot drop = f;
-      f.state = FrameSlot::Free;
-      if (s->pendingCount) --s->pendingCount;
-      if (!invalidated) {
-        IOLockUnlock(s->lock);
-        (void)enc::emitEemt(
-          s->uuid, s->nextRequest++, drop.token, err, 3u, drop.inputUuid,
-          nullptr, 0, s->chunkBuf,
-          [&](const uint8_t *bytes, uint32_t len, bool) { return sendRaw(s->cb, bytes, len); });
-        IOLockLock(s->lock);
-      }
-    }
+    if (f.state == FrameSlot::Free || (f.efrmReq && !admitHeld(s, f))) continue;
+    (void)enc::emitEemt(s->uuid, nextHostRequest(s), f.token, err, 3u, f.inputUuid, nullptr, 0, s->chunkBuf,
+                        [&](const uint8_t *bytes, uint32_t len, bool) { return post(s, bytes, len, true, &f); });
   }
+  IOLockLock(s->lock);
+  answerHeld(s, cc("epfr"), s->prepareRequest, err ? err : kEncodeMalfunction);
+  answerHeld(s, cc("ecfr"), s->completeRequest, err ? err : kEncodeMalfunction);
   IOLockUnlock(s->lock);
 
-  if (finishPending) {
-    Header h;
-    h.type = cc("ecfr");
-    h.request = finishReq;
-    memcpy(h.uuid, s->uuid, 16);
-    sendStatus(s->cb, h, err);
-  }
-  if (s->native) {
-    sm8750_video_native_enc_cancel(s->native);
-    s->closeError = sm8750_video_native_enc_close(s->native);
-    IOLog("Sm8750VideoVTEnc: worker close session %08x status %d frames-in %u frames-out %u\n",
-          s->native, s->closeError, s->framesIn, s->framesOut);
-    s->native = 0;
-    s->nativePrepared = false;
-  }
-  if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
-  if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
+  sm8750_video_native_enc_cancel(s->native);
+  s->closeError = sm8750_video_native_enc_close(s->native);
+  IOLog("Sm8750VideoVTEnc: worker close session %08x status %d frames-in %u frames-out %u\n",
+        s->native, s->closeError, s->framesIn, s->framesOut);
+  if (s->avccScratch) IOFree(s->avccScratch, s->avccScratchCap);
+  if (s->sbufScratch) IOFree(s->sbufScratch, s->sbufScratchCap);
 
   IOLockLock(s->lock);
+  s->native = 0;
   s->workerRunning = false;
+  answerInvalidate(s);
   IOLockWakeup(s->lock, &s->workerRunning, false);
   IOLockUnlock(s->lock);
   thread_terminate(current_thread());
 }
 
-void teardownEncSession(EncHostSession *s)
-{
-  if (!s) return;
-  IOLockLock(s->lock);
-  s->invalidating = true;
-  s->stopping = true;
-  IOLockWakeup(s->lock, &s->busyWake, false);
-  sm8750_video_native_wake();
-  while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
-  IOLockUnlock(s->lock);
-  if (s->native) {
-    s->closeError = sm8750_video_native_enc_close(s->native);
-    s->native = 0;
-    s->nativePrepared = false;
-  }
-  if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
-  if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
-}
-
+// Caller holds s->lock.
 bool startEncWorker(EncHostSession *s)
 {
-  IOLockLock(s->lock);
-  if (s->workerRunning) { IOLockUnlock(s->lock); return true; }
-  s->workerRunning = true;
-  IOLockUnlock(s->lock);
+  if (s->workerStarted) return true;
+  s->params = s->settings.toHfiParams();
   thread_t t = nullptr;
-  if (kernel_thread_start(encWorker, s, &t) != KERN_SUCCESS) {
-    IOLockLock(s->lock);
-    s->workerRunning = false;
-    s->stopping = true;
-    IOLockUnlock(s->lock);
-    return false;
-  }
+  if (kernel_thread_start(encWorker, s, &t) != KERN_SUCCESS) return false;
   thread_deallocate(t);
+  s->workerStarted = s->workerRunning = true;
   return true;
+}
+
+// A worker that runs closes the encoder on its way out.
+void stopEncSession(EncHostSession *s)
+{
+  IOLockLock(s->lock);
+  s->stopping = true;
+  const uint32_t unused = s->workerRunning ? 0 : s->native;
+  if (unused) s->native = 0;
+  IOLockUnlock(s->lock);
+  if (unused) s->closeError = sm8750_video_native_enc_close(unused);
+  sm8750_video_native_wake();
+}
+
+// Caller holds s->lock. Once the worker has the encoder's parameters, a change goes with the next frame.
+int setProperty(EncHostSession *s, const char *key, const enc::PlistView &pv, uint64_t value)
+{
+  auto &e = s->settings;
+  const uint32_t bitrate = e.effectiveBitrate(), gop = e.effectiveGopFrames();
+  const int rc = e.applyProperty(key, pv, value, s->workerStarted);
+  if (s->workerStarted) {
+    if (e.effectiveBitrate() != bitrate) s->pendingDynBitrate = e.effectiveBitrate();
+    if (e.effectiveGopFrames() != gop) s->pendingDynGop = int32_t(e.effectiveGopFrames());
+  }
+  return rc;
 }
 
 } // namespace
@@ -711,7 +655,13 @@ void sm8750_video_vtenc_destroy(void **sessionSlot)
   if (!sessionSlot || !*sessionSlot) return;
   auto *s = static_cast<EncHostSession *>(*sessionSlot);
   *sessionSlot = nullptr;
-  teardownEncSession(s);
+  IOLockLock(s->lock);
+  s->unread = true;
+  IOLockUnlock(s->lock);
+  stopEncSession(s);
+  IOLockLock(s->lock);
+  while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
+  IOLockUnlock(s->lock);
   IOLockFree(s->lock);
   delete s;
 }
@@ -734,40 +684,31 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     if (!s || memcmp(s->uuid, h.uuid, 16) != 0) return -1;
     int32_t err = 0;
     paramS32(m, n, cc(",err"), err);
-    if (h.type == cc("Epba")) {
-      uint32_t dropSid = 0;
-      IOLockLock(s->lock);
-      const bool match = s->estaPending && s->epbaRequest == h.request && !s->stopping;
-      const uint64_t estaReq = s->estaRequest;
-      if (match) {
-        s->estaPending = false;
-        s->epbaRequest = 0;
-        if (!err) {
-          s->startedSession = true;
-        } else {
-          dropSid = s->native;
-          s->native = 0;
-        }
-      }
-      IOLockUnlock(s->lock);
-      if (dropSid) sm8750_video_native_enc_close(dropSid);
-      if (!match) return -1;
-      Header rep;
-      rep.type = cc("esta");
-      rep.request = estaReq;
-      memcpy(rep.uuid, s->uuid, 16);
-      sendStatus(*cb, rep, err);
-      return 0;
-    }
+    if (h.type != cc("Epba") && h.type != cc("Efds") && h.type != cc("Eemt")) return -1;
+    uint32_t refused = 0;
     IOLockLock(s->lock);
-    const bool expected = s->guest.matches(h.request, h.type) && !s->guest.expired(nowMs()) && !s->stopping;
-    if (expected) {
+    const bool owed = s->unanswered > 0;
+    if (owed) --s->unanswered;
+    const bool started = h.type == cc("Epba") && s->epbaRequest && s->epbaRequest == h.request;
+    if (started) {
+      s->epbaRequest = 0;
+      if (s->stopping) err = kBadState;
+      if (err) {
+        refused = s->native;
+        s->native = 0;
+      }
+      s->startedSession = !err;
+    } else if (!s->stopping && !s->guest.expired(nowMs()) && s->guest.reply(h.request, h.type)) {
       s->guestReplyErr = err;
-      s->guest.reply(h.request, h.type);
     }
     IOLockUnlock(s->lock);
-    if (expected) sm8750_video_native_wake();
-    return expected ? 0 : -1;
+    if (refused) sm8750_video_native_enc_close(refused);
+    IOLockLock(s->lock);
+    if (started) answerHeld(s, cc("esta"), s->estaRequest, err);
+    answerInvalidate(s);
+    IOLockUnlock(s->lock);
+    sm8750_video_native_wake();
+    return owed ? 0 : -1;
   }
 
   if (h.flags != FlagRequest && h.flags != 0) return kBadData;
@@ -827,15 +768,14 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
 
   switch (h.type) {
   case cc("esup"): {
-    Plist *p = new Plist();
+    auto *p = new vtwire::PlistMessage<2048>();
     if (!p) { sendStatus(*cb, h, kNoMemory); break; }
-    uint8_t b[2048];
     const int root = enc::supportedProperties(*p, s->settings.hevc);
-    Writer w(b, sizeof b);
+    Writer w(p->bytes, sizeof p->bytes);
     w.header(h.type, FlagReply, h.uuid, h.request);
     w.s32(cc(",err"), 0);
     w.plist(cc(",sup"), *p, root);
-    sendWriter(*cb, w, b);
+    sendWriter(*cb, w, p->bytes);
     delete p;
     break;
   }
@@ -880,15 +820,7 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       break;
     }
     IOLockLock(s->lock);
-    const bool profileLocked = s->nativePrepared;
-    const int rc = s->settings.applyProperty(key, pv, pv.topObject, profileLocked);
-    if (!rc && s->nativePrepared) {
-      if (!strcmp(key, "AverageBitRate") || !strcmp(key, "ConstantBitRate"))
-        s->pendingDynBitrate = s->settings.effectiveBitrate();
-      else if (!strcmp(key, "MaxKeyFrameInterval") || !strcmp(key, "MaxKeyFrameIntervalDuration") ||
-               !strcmp(key, "AllowTemporalCompression"))
-        s->pendingDynGop = int32_t(s->settings.effectiveGopFrames());
-    }
+    const int rc = setProperty(s, key, pv, pv.topObject);
     IOLockUnlock(s->lock);
     sendStatus(*cb, h, rc);
     break;
@@ -902,18 +834,10 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     }
     int firstRc = 0;
     IOLockLock(s->lock);
-    const bool profileLocked = s->nativePrepared;
     const bool walked = pv.forEachDict(pv.topObject, [&](const char *key, uint64_t valRef) {
-      const int rc = s->settings.applyProperty(key, pv, valRef, profileLocked);
+      const int rc = setProperty(s, key, pv, valRef);
       // Ignore unsupported optional keys in bulk set unless a known key is malformed or locked.
       if ((rc == kParamErr || rc == kPropReadOnly) && !firstRc) firstRc = rc;
-      if (!rc && s->nativePrepared) {
-        if (!strcmp(key, "AverageBitRate") || !strcmp(key, "ConstantBitRate"))
-          s->pendingDynBitrate = s->settings.effectiveBitrate();
-        else if (!strcmp(key, "MaxKeyFrameInterval") || !strcmp(key, "MaxKeyFrameIntervalDuration") ||
-                 !strcmp(key, "AllowTemporalCompression"))
-          s->pendingDynGop = int32_t(s->settings.effectiveGopFrames());
-      }
       return true;
     });
     IOLockUnlock(s->lock);
@@ -922,84 +846,61 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
   }
   case cc("esta"): {
     int32_t w = 0, ht = 0;
-    if (!paramWxh(m, n, cc(",vdi"), w, ht) || w < int32_t(sm8750video::session::EncGeometry::kMinWidth) ||
-        ht < int32_t(sm8750video::session::EncGeometry::kMinHeight) ||
-        w > int32_t(sm8750video::session::EncGeometry::kMaxWidth) ||
-        ht > int32_t(sm8750video::session::EncGeometry::kMaxHeight) || ((w | ht) & 1)) {
+    if (!paramWxh(m, n, cc(",vdi"), w, ht) ||
+        !sm8750video::session::EncGeometry::supports(uint32_t(w), uint32_t(ht), s->settings.bitDepth)) {
       sendStatus(*cb, h, kUnsupported);
       break;
     }
     IOLockLock(s->lock);
-    const bool busyState = s->startedSession || s->estaPending || s->stopping || s->native != 0;
+    const bool busyState = s->stopping || s->native != 0;
     IOLockUnlock(s->lock);
     if (busyState) {
       sendStatus(*cb, h, kBadState);
       break;
     }
-    uint32_t reservedSid = 0;
-    const int openRc = sm8750_video_native_open(&reservedSid);
+    uint32_t sid = 0;
+    const int openRc = sm8750_video_native_open(&sid);
     if (openRc) {
       sendStatus(*cb, h, openRc == -16 ? kEncoderBusy : kEncodeMalfunction);
       break;
     }
-    IOLockLock(s->lock);
-    if (s->startedSession || s->estaPending || s->stopping || s->native != 0) {
-      IOLockUnlock(s->lock);
-      sm8750_video_native_enc_close(reservedSid);
-      sendStatus(*cb, h, kBadState);
-      break;
-    }
-    s->native = reservedSid;
-    s->settings.width = uint32_t(w);
-    s->settings.height = uint32_t(ht);
-    const bool isHevc = s->settings.hevc;
-    const uint64_t epbaReq = s->nextRequest++;
-    s->estaPending = true;
-    s->estaRequest = h.request;
-    s->epbaRequest = epbaReq;
-    IOLockUnlock(s->lock);
 
     // Send Epba asynchronously; reply to esta when Guest ACKs Epba (no wait inside selector3).
-    Plist *p = new Plist();
-    if (!p) {
+    int err = kNoMemory;
+    if (Plist *p = new Plist()) {
+      uint8_t b[640];
+      const int pba = enc::pixelBufferAttributes(*p, uint32_t(w), uint32_t(ht), s->settings.hevc);
+      Writer wr(b, sizeof b);
       IOLockLock(s->lock);
-      s->estaPending = false;
-      s->epbaRequest = 0;
-      const uint32_t dropSid = s->native;
-      s->native = 0;
+      const uint64_t epba = s->nextRequest++;
+      wr.header(cc("Epba"), FlagHostRequest, s->uuid, epba);
+      wr.plist(cc(",pba"), *p, pba);
+      err = sendWriter(*cb, wr, b) ? 0 : kEncodeMalfunction;
+      if (!err) {
+        ++s->unanswered;
+        s->native = sid;
+        s->settings.width = uint32_t(w);
+        s->settings.height = uint32_t(ht);
+        s->estaRequest = h.request;
+        s->epbaRequest = epba;
+      }
       IOLockUnlock(s->lock);
-      if (dropSid) sm8750_video_native_enc_close(dropSid);
-      sendStatus(*cb, h, kNoMemory);
-      break;
+      delete p;
     }
-    uint8_t b[640];
-    const int pba = enc::pixelBufferAttributes(*p, uint32_t(w), uint32_t(ht), isHevc);
-    Writer wr(b, sizeof b);
-    wr.header(cc("Epba"), FlagHostRequest, s->uuid, epbaReq);
-    wr.plist(cc(",pba"), *p, pba);
-    const bool sent = sendWriter(*cb, wr, b);
-    delete p;
-    if (!sent) {
-      IOLockLock(s->lock);
-      s->estaPending = false;
-      s->epbaRequest = 0;
-      const uint32_t dropSid = s->native;
-      s->native = 0;
-      IOLockUnlock(s->lock);
-      if (dropSid) sm8750_video_native_enc_close(dropSid);
-      sendStatus(*cb, h, kEncodeMalfunction);
+    if (err) {
+      sm8750_video_native_enc_close(sid);
+      sendStatus(*cb, h, err);
     }
     break;
   }
   case cc("epfr"): {
     IOLockLock(s->lock);
-    const bool ready = s->startedSession && !s->stopping && !s->firstError;
+    int err = !s->startedSession || s->stopping || s->prepareRequest ? kBadState : 0;
+    if (!err && !startEncWorker(s)) err = kNoMemory;
+    if (!err) s->prepareRequest = h.request;
     IOLockUnlock(s->lock);
-    if (!ready) { sendStatus(*cb, h, kBadState); break; }
-    const int prepErr = ensureNativePrepared(s);
-    if (prepErr) { sendStatus(*cb, h, prepErr); break; }
-    if (!startEncWorker(s)) { sendStatus(*cb, h, kNoMemory); break; }
-    sendStatus(*cb, h, 0);
+    if (err) sendStatus(*cb, h, err);
+    else sm8750_video_native_wake();
     break;
   }
   case cc("efrm"): {
@@ -1012,26 +913,19 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
         surfaceCount < 1 || !surfaces || !surfaces[0]) {
       return kBadData;
     }
-    bool forceKey = false;
-    if (param(m, n, cc(",fpr"), fprParam) && fprParam.type == cc("=pls")) {
-      enc::PlistView pv;
-      if (pv.parse(fprParam.value, fprParam.size)) {
-        pv.forEachDict(pv.topObject, [&](const char *k, uint64_t vr) {
-          if (!strcmp(k, "ForceKeyFrame")) { bool b = false; if (pv.asBool(vr, b)) forceKey = b; }
-          return true;
-        });
-      }
-    }
+    enc::FrameOptions options;
+    enc::PlistView pv;
+    if (param(m, n, cc(",fpr"), fprParam) && fprParam.type == cc("=pls") && pv.parse(fprParam.value, fprParam.size))
+      options.parse(pv);
     IOLockLock(s->lock);
-    if (!s->startedSession || s->stopping || s->firstError || s->completeWanted ||
+    if (!s->startedSession || s->stopping || s->completeRequest ||
         s->pendingCount >= kPendingCap || findSlotByToken(s, token)) {
       IOLockUnlock(s->lock);
       return kBadState;
     }
-    if (!s->workerRunning) {
+    if (!startEncWorker(s)) {
       IOLockUnlock(s->lock);
-      if (!startEncWorker(s)) return kNoMemory;
-      IOLockLock(s->lock);
+      return kNoMemory;
     }
     FrameSlot *slot = nullptr;
     for (auto &f : s->slots) if (f.state == FrameSlot::Free) { slot = &f; break; }
@@ -1043,60 +937,54 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     slot->dur = dur;
     memcpy(slot->inputUuid, uuiParam.value, 16);
     slot->surfaceId = surfaces[0];
+    if (s->settings.clientControl && !s->references.code(options, s->settings.longTermSlots(), slot->frame, slot->pictures)) {
+      slot->state = FrameSlot::Free;
+      IOLockUnlock(s->lock);
+      return kParamErr;
+    }
+    if (!options.reportPictures) slot->pictures.count = 0;
     slot->serial = ++s->nextSerial;
-    slot->forceKeyFrame = forceKey;
-    slot->dynBitrate = s->pendingDynBitrate;
-    slot->dynGop = s->pendingDynGop;
+    slot->frame.key = options.key;
+    slot->frame.qp = options.qp;
+    slot->frame.layers = options.temporalId ? options.temporalId + 1 : 0;
+    slot->frame.bitrate = s->pendingDynBitrate;
+    slot->frame.gop = s->pendingDynGop;
     s->pendingDynBitrate = 0;
     s->pendingDynGop = -1;
     ++s->pendingCount;
     ++s->framesIn;
 
-    const bool defer = publishedCount(s) >= kPublishedWindow || oldestInState(s, FrameSlot::Admitting) != slot;
-    bool sent = false;
-    if (defer) {
+    // Over the window, behind an older held frame, or with the guest's queue full, the worker answers.
+    uint8_t b[128];
+    if (publishedCount(s) < kPublishedWindow && oldestInState(s, FrameSlot::Admitting) == slot &&
+        sendRaw(s->cb, b, admission(s, h.request, b))) {
+      slot->state = FrameSlot::Queued;
+    } else {
       slot->efrmReq = h.request;
       slot->efrmDeadline = nowMs() + kHoldReplyMs;
-    } else {
-      sent = answerEfrmAdmission(s, *slot, h.request);
     }
     IOLockUnlock(s->lock);
     sm8750_video_native_wake();
-    if (!defer && !sent) return kEncodeMalfunction;
     break;
   }
   case cc("ecfr"): {
     IOLockLock(s->lock);
-    if (!s->startedSession || s->invalidating) {
-      IOLockUnlock(s->lock);
-      sendStatus(*cb, h, kBadState);
-      break;
-    }
-    if (s->firstError) {
-      const int e = s->firstError;
-      IOLockUnlock(s->lock);
-      sendStatus(*cb, h, e);
-      break;
-    }
-    if (!s->workerRunning || s->pendingCount == 0) {
-      IOLockUnlock(s->lock);
-      sendStatus(*cb, h, 0);
-      break;
-    }
-    if (s->completeWanted) {
-      IOLockUnlock(s->lock);
-      sendStatus(*cb, h, kBadState);
-      break;
-    }
-    s->completeWanted = true;
-    s->completeRequest = h.request;
+    const int err = s->firstError ? s->firstError : !s->startedSession || s->stopping || s->completeRequest ? kBadState : 0;
+    const bool held = !err && s->workerRunning;
+    if (held) s->completeRequest = h.request;
     IOLockUnlock(s->lock);
-    sm8750_video_native_wake();
+    if (held) sm8750_video_native_wake();
+    else sendStatus(*cb, h, err);
     break;
   }
   case cc("einv"):
-    teardownEncSession(s);
-    sendStatus(*cb, h, s->closeError ? kEncodeMalfunction : 0);
+    IOLockLock(s->lock);
+    s->invalidateRequest = h.request;
+    IOLockUnlock(s->lock);
+    stopEncSession(s);
+    IOLockLock(s->lock);
+    answerInvalidate(s);
+    IOLockUnlock(s->lock);
     break;
   case cc("-enc"):
     sm8750_video_vtenc_destroy(sessionSlot);

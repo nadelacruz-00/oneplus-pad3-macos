@@ -6,9 +6,11 @@ namespace sm8750dpu::flip {
 
 constexpr uint32_t kSurfaceWriteCombined = 0x400;   // IOSurface's requested mode
 
+// The mode an IOBufferMemoryDescriptor was asked for, from its flags (XNU's kIOMemoryBufferCacheMask, bits 30:28), as IOMapTypes.h spells it.
+constexpr uint32_t bufferCacheMode(uint32_t flags) { return (flags >> 28 & 7) << 8; }
+
 enum class CleanReason : unsigned {
   eligible,
-  forced,
   handoff,
   unknownMode,
   mode,
@@ -20,7 +22,7 @@ enum class CleanReason : unsigned {
 
 inline const char *cleanReasonName(CleanReason reason)
 {
-  constexpr const char *names[] = {"eligible", "forced", "handoff", "unknown-mode", "mode", "attrs", "backing", "init-clean"};
+  constexpr const char *names[] = {"eligible", "handoff", "unknown-mode", "mode", "attrs", "backing", "init-clean"};
   static_assert(sizeof names / sizeof names[0] == unsigned(CleanReason::count));
   return names[unsigned(reason)];
 }

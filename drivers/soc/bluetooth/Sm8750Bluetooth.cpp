@@ -7,8 +7,8 @@
 // (QcaCodec.h: the rampatch and NVM from the tablet's own bluetooth_a, 3.2 Mbit/s, the unit's address), and publishes the POSIX H4
 // endpoint that the unmodified BlueTool and bluetoothd use. The first failure leaves everything safe (BtBringup.h safeOff); system
 // sleep takes the radio down the same way and the wake brings it back.
-// The host's LE Set Event Mask gets LE Data Length Change and LE PHY Update Complete ORed in: bluetoothd's type-zero mask lacks
-// both, and its LE link-ready state machine waits for them.
+// The host's LE Set Event Mask gets LE Connection Update Complete, LE Data Length Change, and LE PHY Update Complete ORed in:
+// bluetoothd's type-zero mask lacks the latter two, and its sleep mask (0x61a7b) clears bit 2 and stays active after wake.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -19,7 +19,6 @@
 #include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
-#include <pexpert/pexpert.h>
 #include <stdarg.h>
 #if __has_include(<new>)
 #include <new>
@@ -31,12 +30,13 @@ void *operator new(size_t, void *) noexcept;
 #define SM8750_WCN_RAILS_KERNEL
 #include <Sm8750RpmhVote.h>
 #include <Sm8750WcnRails.h>
+#include "BootArg.h"
 #include "BtBringup.h"
 #include "Address.h"
 #include "qbt_transport.h"
 #include <sys/errno.h>
 #include "BtFirmware.h"
-#include "BtRpmh.h"
+#include "CmdDbCopy.h"
 #include "ErhaiBtHciShim.h"
 #include "ErhaiBtUartIrq.h"
 #include "GeniUart.h"
@@ -59,13 +59,6 @@ struct Args {
   uint32_t delay;
 };
 Args gArgs;
-
-uint32_t bootArg(const char *name, uint32_t fallback)
-{
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
-}
 
 void readArgs()
 {
@@ -461,11 +454,10 @@ void hwStep(void *, int step, const char *what)
   note("step %d: %s", step, what);
 }
 
-// ---- Sm8750Gpu's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c; Sm8750Gpu is listed before this kext and named as a library in
-// Sm8750Bluetooth.json, so the KC linker resolves both to A830's single copy, as for Sm8750Wifi, ErhaiTouch, ErhaiKeyboard).
+// ---- Sm8750Gpu's lock word (Sm8750GpuPower.c; Sm8750Gpu is listed before this kext and named as a library in
+// Sm8750Bluetooth.json, so the KC linker resolves it to A830's single copy, as for Sm8750Wifi, ErhaiTouch, ErhaiKeyboard).
 extern "C" {
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 }
 constexpr uint32_t kTag = Sm8750WcnTagBt;   // "BTH1" in every lock word
 constexpr unsigned kLockStepUs = 10;
@@ -510,41 +502,32 @@ int hwVoteLock(void *, int take)
   return 0;
 }
 
-// ---- the rails: cmd-db for the six resources, one VRM transaction on apps DRV-2 under the DRV-2 lock (BtRpmh.h), the regulators over
+// ---- the rails: cmd-db for the six rails and the clock, the votes through sm8750_rpmh_write_batch, the regulators over
 // the observer channel. Wrapped by the shared helper (Sm8750WcnRails.h), whose words are Sm8750Gpu's.
-uint32_t gRailAddress[SM8750_WCN_VOTED_RAILS];
+struct { const char *name; uint32_t address; } gResource[SM8750_WCN_VOTED_RAILS + 1];   // the rails, then the reference clock
 bool gCmdDbRead;
 
 bool readCmdDb()
 {
   if (gCmdDbRead) return true;
-  uint8_t *copy = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
-  IODeviceMemory *m = copy ? IODeviceMemory::withRange(kCmdDb, kCmdDbBytes) : nullptr;
-  IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (m) m->release();
-  if (!map) {
-    if (copy) IOFreeData(copy, kCmdDbBytes);
-    note("cmd-db: cannot map %#llx or allocate its copy", (unsigned long long)kCmdDb);
+  uint8_t *db = sm8750CmdDbCopy();
+  if (!db) {
+    note("cmd-db: no copy");
     return false;
   }
-  const uintptr_t va = uintptr_t(map->getVirtualAddress());
-  for (uint32_t i = 0; i < kCmdDbBytes; i += 4) {
-    const uint32_t w = rd32(va + i);
-    memcpy(copy + i, &w, 4);
-  }
-  map->release();
   char line[300];
   size_t n = 0;
   bool all = true;
-  for (unsigned i = 0; i < SM8750_WCN_VOTED_RAILS && n < sizeof line; ++i) {
-    const char *name = sm8750_wcn_rail_table[i].cmd_db;
-    const int rc = sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, name, &gRailAddress[i]);
-    if (rc) gRailAddress[i] = 0;
+  for (unsigned i = 0; i <= SM8750_WCN_VOTED_RAILS && n < sizeof line; ++i) {
+    const char *name = i < SM8750_WCN_VOTED_RAILS ? sm8750_wcn_rail_table[i].cmd_db : SM8750_WCN_REF_CLOCK;
+    Sm8750CmdDbEntry vrm;
+    const int rc = sm8750_cmd_db_find(db, name, Sm8750CmdDbSlaveVrm, &vrm);
+    gResource[i] = {name, vrm.addr};
     all = all && !rc;
     n += size_t(rc ? snprintf(line + n, sizeof line - n, "%s%s none (%d)", i ? ", " : "", name, rc)
-                   : snprintf(line + n, sizeof line - n, "%s%s %#x", i ? ", " : "", name, gRailAddress[i]));
+                   : snprintf(line + n, sizeof line - n, "%s%s %#x", i ? ", " : "", name, vrm.addr));
   }
-  IOFreeData(copy, kCmdDbBytes);
+  sm8750CmdDbFree(db);
   note("cmd-db: %s", line);
   gCmdDbRead = true;
   return all;
@@ -560,8 +543,8 @@ int wcnVrm(void *, const char *resource, const Sm8750WcnVrmCmd *cmds, unsigned c
     }
   }
   uint32_t base = 0;
-  for (unsigned i = 0; i < SM8750_WCN_VOTED_RAILS; ++i)
-    if (!strncmp(sm8750_wcn_rail_table[i].cmd_db, resource, 8)) base = gRailAddress[i];
+  for (const auto &r : gResource)
+    if (r.name && !strncmp(r.name, resource, 8)) base = r.address;
   if (!base || !count || count > 3) {
     note("rsc: %s: no RPMh resource of that name (or invalid count %u), nothing sent", resource, count);
     return -19;
@@ -604,16 +587,12 @@ SM8750_WCN_KERNEL_RAILS(gWcn, Sm8750WcnTagBt, "Sm8750Bluetooth", wcnVrm, wcnPmic
 int hwPmuLock(void *, int take) { return sm8750_wcn_pmu_lock(&gWcn.rails, take); }
 int hwRailsGet(void *)
 {
-  gWcn.rails.blind = 0;   // shared rail changes require a valid PMIC reading
   if (!readCmdDb()) note("rails: not every resource is known; the helper refuses what it cannot vote");
   return sm8750_wcn_rails_get(&gWcn.rails, SM8750_WCN_BT);
 }
-// An unpatched Sm8750Wifi votes the rails without the helper and is no owner in its word: while
-// sm8750-wifi>=2 runs in this boot, nothing is withdrawn.
 unsigned hwRailsPut(void *, bool release)
 {
-  const bool wifiAlone = bootArg("sm8750-wifi", 0) >= 2 && !(sm8750_wcn_rails_owners(&gWcn.rails) & SM8750_WCN_WLAN);
-  return sm8750_wcn_rails_put(&gWcn.rails, SM8750_WCN_BT | (release && !wifiAlone ? unsigned(SM8750_WCN_RELEASE) : 0u));
+  return sm8750_wcn_rails_put(&gWcn.rails, SM8750_WCN_BT | (release ? unsigned(SM8750_WCN_RELEASE) : 0u));
 }
 
 // ---- BT_EN over SPMI: the observer channel for reads, its owner channel (EE 0 only) for the five registers of BtHw.h.
@@ -853,6 +832,7 @@ class Sm8750Bluetooth : public IOService {
   void transportResult();
   void pump();
   void linkEvent(const uint8_t *event, size_t bytes);
+  void noteTraffic();
   static void transportWake(void *);
   static int transportPower(void *, bool);
   static void thread(void *self, wait_result_t);
@@ -862,8 +842,8 @@ class Sm8750Bluetooth : public IOService {
   bool fTransport = false, fPowerRequest = false;
   int fBootError = EAGAIN;
   IOService *fRadio = nullptr;
-  uint64_t fNextStats = 0;
   uint64_t fTxPackets = 0, fRxPackets = 0, fCompletions = 0, fLeReports = 0, fShimRxDelivered = 0;
+  uint32_t fScanRefusals = 0;
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
   // Disconnection Complete; the first few are logged with status/handle/reason only (never an address).
   uint64_t fLeConnections = 0, fLeLengthChanges = 0, fLePhyUpdates = 0, fDisconnections = 0, fLinkEventsLogged = 0;
@@ -877,6 +857,8 @@ class Sm8750Bluetooth : public IOService {
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
   void stop(IOService *provider) override;
+  void free() override;
+  bool serializeProperties(OSSerialize *s) const override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
   void systemWillShutdown(IOOptionBits specifier) override;
   void quiesce(const char *why);
@@ -939,13 +921,17 @@ bool Sm8750Bluetooth::start(IOService *provider)
 void Sm8750Bluetooth::stop(IOService *provider)
 {
   fUartIrq.destroy();
-  if (fTransport) qbt_transport_unregister_sysctls();
+  IOService::stop(provider);
+}
+
+void Sm8750Bluetooth::free()
+{
   if (fShim) {
     fShim->~ErhaiBtHciShim();
     IOFreeData(fShim, sizeof(ErhaiBtHciShim));
     fShim = nullptr;
   }
-  IOService::stop(provider);
+  IOService::free();
 }
 
 void Sm8750Bluetooth::thread(void *self, wait_result_t)
@@ -1012,7 +998,7 @@ int Sm8750Bluetooth::transportPower(void *context, bool enabled)
 namespace {
 // The owner retains bytes the tty cannot take. portPoll refuses to pop a FIFO
 // snapshot unless it fits here, including when portSend polls RX while waiting.
-uint8_t gStream[QBT_TTY_FIFO_BYTES];
+uint8_t gStream[QBT_TTY_FIFO_BYTES + kSleepRxTail];
 }
 
 void Sm8750Bluetooth::transportResult()
@@ -1020,7 +1006,7 @@ void Sm8750Bluetooth::transportResult()
   if (!fBootError) {
     const bool freshBringup = (gB.port.raw != gStream);
     gB.port.raw = gStream;
-    gB.port.rawCap = sizeof gStream;
+    gB.port.rawCap = QBT_TTY_FIFO_BYTES;
     // Reset shim/stream state only on a fresh bring-up so a repeated healthy power query keeps live LE handles intact.
     if (freshBringup) {
       gB.port.rawHave = 0;
@@ -1074,7 +1060,7 @@ void Sm8750Bluetooth::linkEvent(const uint8_t *ev, size_t bytes)
     what = "voice link complete";
     status = ev[2];
     handle = le16(ev + 3) & 0xfffu;
-    extra = ev[18];   // Air_Mode: 2 CVSD, 3 transparent, which is what mSBC is on the air
+    extra = ev[18];   // Air_Mode: 2 CVSD, 3 transparent, 5 mSBC
   }
   if (what && (ev[0] == 0x2c || ++fLinkEventsLogged <= 32))
     note("bt-lemask1: %s status=%02x handle=%03x %s=%u", what, status, handle,
@@ -1111,6 +1097,9 @@ void Sm8750Bluetooth::pump()
           ++fCompletions;
           if (fCompletions <= 24)
             note("bt-path1: command complete opcode=%04x status=%02x", le16(packet + 3), bytes > 5 ? packet[5] : 255);
+          else if (bytes > 5 && packet[5] && ErhaiBtHciShim::scanCommand(le16(packet + 3)) && ++fScanRefusals <= 64)
+            note("bt-path1: the controller refused scan command %04x: status %02x, %s before it", le16(packet + 3), packet[5],
+                 fShim->leScanActive ? "scanning" : "not scanning");
         }
         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
         if (type == kH4Event) {
@@ -1131,7 +1120,7 @@ void Sm8750Bluetooth::pump()
       });
       if (!taken) break;
       memmove(gStream, gStream + taken, p.rawHave - taken);
-      p.rawHave -= taken;
+      portConsumeRaw(p, taken);
       fObserved -= taken;
       drainShimRx();
     }
@@ -1163,7 +1152,7 @@ void Sm8750Bluetooth::pump()
         note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
              (unsigned long long)fShim->lastLeMaskTo);
       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
-      const int rc = portSend(p, fShim->txBuf, n, 1000);
+      const int rc = portSendRuntime(p, fShim->txBuf, n, 1000, fUartIrq);
       if (rc == kBtCancelled) break;                   // the frame goes after the sleep
       if (rc) {
         note("bt-path1: H4 TX failed (%d); endpoint unavailable", rc);
@@ -1182,44 +1171,63 @@ void Sm8750Bluetooth::pump()
       if (wireIdle) (void)qbt_transport_wire_idle();
     }
   }
-  if (nowUs() >= fNextStats) {
-    fNextStats = nowUs() + 5000000;
-    setProperty("sm8750-bt-h4-rx-bytes", p.rxBytes, 64);
-    setProperty("sm8750-bt-h4-tx-bytes", p.txBytes, 64);
-    setProperty("sm8750-bt-h4-completions", fCompletions, 64);
-    setProperty("sm8750-bt-h4-le-reports", fLeReports, 64);
-    setProperty("sm8750-bt-h4-le-connections", fLeConnections, 64);
-    setProperty("sm8750-bt-h4-le-length-changes", fLeLengthChanges, 64);
-    setProperty("sm8750-bt-h4-le-phy-updates", fLePhyUpdates, 64);
-    setProperty("sm8750-bt-h4-disconnections", fDisconnections, 64);
-    setProperty("sm8750-bt-h4-le-masks", fShim->leMaskCount, 64);
-    setProperty("sm8750-bt-h4-le-masks-patched", fShim->leMaskPatched, 64);
-    setProperty("sm8750-bt-h4-le-mask-from", fShim->lastLeMaskFrom, 64);
-    setProperty("sm8750-bt-h4-le-mask-to", fShim->lastLeMaskTo, 64);
-    setProperty("sm8750-bt-h4-le-ready-synth", fShim->leReadySynth, 64);
-    setProperty("sm8750-bt-vsc-count", fShim->vscCount, 64);
-    setProperty("sm8750-bt-h4-le-pb-fixed", fShim->leAclPbFixed, 64);
-    setProperty("sm8750-bt-h4-adv-rand-replayed", fShim->advRandReplayed, 64);
-    fUartIrq.publish(this);
-    setProperty("sm8750-bt-h4-backpressure", p.backpressurePolls, 64);
+}
+
+// The counters are written when somebody reads the registry entry, and to the log when the link is given up.
+bool Sm8750Bluetooth::serializeProperties(OSSerialize *s) const
+{
+  auto *self = const_cast<Sm8750Bluetooth *>(this);
+  if (fShim) {
     const auto &framing = fRxDecoder.stats();
-    setProperty("sm8750-bt-h4-resyncs", framing.resyncs, 64);
-    setProperty("sm8750-bt-h4-oversized", framing.oversized, 64);
-    setProperty("sm8750-bt-h4-ibs", framing.ibs, 64);
-    note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu",
-         p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts,
-         framing.resyncs, framing.oversized, framing.ibs);
+    const struct {
+      const char *key;
+      uint64_t value;
+    } counters[] = {
+        {"sm8750-bt-h4-rx-bytes", gB.port.rxBytes},
+        {"sm8750-bt-h4-tx-bytes", gB.port.txBytes},
+        {"sm8750-bt-h4-completions", fCompletions},
+        {"sm8750-bt-h4-le-reports", fLeReports},
+        {"sm8750-bt-h4-le-connections", fLeConnections},
+        {"sm8750-bt-h4-le-length-changes", fLeLengthChanges},
+        {"sm8750-bt-h4-le-phy-updates", fLePhyUpdates},
+        {"sm8750-bt-h4-disconnections", fDisconnections},
+        {"sm8750-bt-h4-le-masks", fShim->leMaskCount},
+        {"sm8750-bt-h4-le-masks-patched", fShim->leMaskPatched},
+        {"sm8750-bt-h4-le-mask-from", fShim->lastLeMaskFrom},
+        {"sm8750-bt-h4-le-mask-to", fShim->lastLeMaskTo},
+        {"sm8750-bt-h4-le-ready-synth", fShim->leReadySynth},
+        {"sm8750-bt-vsc-count", fShim->vscCount},
+        {"sm8750-bt-h4-le-pb-fixed", fShim->leAclPbFixed},
+        {"sm8750-bt-h4-adv-rand-replayed", fShim->advRandReplayed},
+        {"sm8750-bt-irq-count", __atomic_load_n(&fUartIrq.irqCount, __ATOMIC_RELAXED)},
+        {"sm8750-bt-h4-backpressure", gB.port.backpressurePolls},
+        {"sm8750-bt-h4-resyncs", framing.resyncs},
+        {"sm8750-bt-h4-oversized", framing.oversized},
+        {"sm8750-bt-h4-ibs", framing.ibs},
+    };
+    for (const auto &c : counters) self->setProperty(c.key, c.value, 64);
   }
+  return IOService::serializeProperties(s);
+}
+
+void Sm8750Bluetooth::noteTraffic()
+{
+  const Port &p = gB.port;
+  const auto &framing = fRxDecoder.stats();
+  note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu "
+       "TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu",
+       p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls,
+       p.txTimeouts, framing.resyncs, framing.oversized, framing.ibs);
 }
 
 void Sm8750Bluetooth::survey()
 {
-  char line[300];
+  char line[360];
   const bool codecOk = codecSelfCheck(line, sizeof line);
   note("codec self check: %s", line);
 
   stage(1, "GCC: the QUP2 wrapper's and SE6's clocks, the SE6 clock source (read only)");
-  const Clocks c = surveyClocks(load, false);
+  const Clocks c = surveyClocks(load);
   reportClocks(c);
 
   stage(2, "TLMM: the UART's pins and the PMU's WLAN_EN (read only)");
@@ -1249,14 +1257,13 @@ void Sm8750Bluetooth::survey()
   const int level = btEnLevel(gBtEn);
   const FwRevision fw = decodeFwRevision(s.fwRevision);
   const PinDecode wlan = decodePin(p.pin[kPinWlanEn].cfg, p.pin[kPinWlanEn].io);
-  char summary[240];
-  snprintf(summary, sizeof summary, "bt_en %s owner %s | wlan_en %u | se6 %s%s | uart pins %s | smmu 0x423 %s | codec %s",
+  snprintf(line, sizeof line, "bt_en %s owner %s | wlan_en %u | se6 %s%s | uart pins %s | smmu 0x423 %s | codec %s",
            level < 0 ? "?" : level ? "high" : "low", gBtEn.read ? (gBtEn.owner == 0 ? "apps" : "other") : "?", wlan.out,
            c.seOn ? "clocked" : "unclocked", s.read ? (fw.protocol == kProtoUart ? " uart" : " NOT-uart") : "", pinsAsDt ? "as dt" : "not as dt",
            m.error ? "?" : !m.count ? "none" : ((m.found[0].s2cr >> 16) & 3u) == 1 ? "bypass" : "translate",
            codecOk ? "ok" : "FAILED");
-  setProperty("sm8750-bt-survey", summary);
-  note("summary: %s", summary);
+  setProperty("sm8750-bt-survey", line);
+  note("summary: %s", line);
   if (s.read && fw.protocol != kProtoUart)
     note("verdict: SE6 does not carry the UART protocol (protocol %u): stop; the boot chain configures SE6 differently than "
          "for Ubuntu", fw.protocol);
@@ -1268,11 +1275,9 @@ void Sm8750Bluetooth::survey()
   stage(6, "the survey is done");
   note("survey: %llu MMIO loads, 0 MMIO stores; %u SPMI observer reads; %u pages mapped, %u map failures", (unsigned long long)gLoads,
        gSpmiReads, gPageCount, gMapFailures);
-  {   // the SPMI lock every kext shares (Sm8750Spmi.h): this kext's transactions and waits, and every kext's
-    char lockLine[360];
-    sm8750spmi::format(lockLine, sizeof lockLine);
-    note("%s", lockLine);
-  }
+  // The SPMI lock every kext shares (Sm8750Spmi.h): this kext's transactions and waits, and every kext's.
+  sm8750spmi::format(line, sizeof line);
+  note("%s", line);
   unmapAll();
 }
 
@@ -1392,20 +1397,18 @@ void Sm8750Bluetooth::run()
       const bool rxPending = !fBootError && (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
       const bool attached = qbt_transport_active();
-      const bool txWork = attached && fShim->hasTxWork();
+      const bool txWork = attached && fShim->hasTxWork(qbt_transport_tx_pending() != 0);
       const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
-                        !gB.port.rawHave && !qbt_transport_tx_pending() &&
-                        !txWork && !fShim->hasDrainableRx() && !drainPending;
+                        !gB.port.rawHave && !txWork && !fShim->hasDrainableRx() && !drainPending;
       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
-      const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
-                         (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+      const bool rxNow = !slept && !fSuspended && gB.uart.clocked && portRxReady(gB.port);
       // Never put stalled/backpressured shim RX buffers into fastYield: let IOSleep(1) pace retries.
       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
-                             fShimRxDelivered != shimBefore || txWork ||
+                             fShimRxDelivered != shimBefore || (attached && fShim->hasTxWork()) ||
                              fWant || fPowerRequest || fSuspended ||
                              fUartIrq.wake.load() != obs ||
-                             (rxNow && gB.port.rawHave < gB.port.rawCap));
+                             rxNow);
     }
     if (!slept) {
       IOLockUnlock(fLock);
@@ -1418,6 +1421,7 @@ void Sm8750Bluetooth::run()
 void Sm8750Bluetooth::tearDownRadio(int err)
 {
   fUartIrq.mask(true);
+  if (err == EIO) noteTraffic();   // the link failed; a system sleep ends it with ENETDOWN
   safeOff(gB, gHw, bringupOptions(4, false));
   gB.port.raw = nullptr;
   gB.port.rawHave = 0;
@@ -1462,7 +1466,7 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
     }
     if (sleepMode(fTransport && !fBootError, gB.up, gB.power.high, gB.power.railsHeld, gB.port.baud) == SleepMode::kParkUart) {
       fUartIrq.mask(true);
-      const int rc = uartSuspend(gB, gHw);
+      const int rc = uartSuspend(gB, gHw, sizeof gStream);
       if (rc == kBtOk) {
         fSuspended = true;
         fUartSuspended = true;

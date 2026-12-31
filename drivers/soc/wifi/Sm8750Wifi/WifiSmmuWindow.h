@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Wifi level 5, the 32-bit question (docs/drivers/wifi.md section 10.11): a translating context bank for the endpoint's
-// stream (0x1401) whose window is a 32-bit address space mapping level 4's DMA window in 2 MiB blocks, so that every address the
-// chip is given fits 32 bits. Levels 3 and 4 give the stream a *bypass* bank, where a bus address is a physical address — and
-// piano's XNU memory is all above 4 GiB, so a bypassing stream can never produce a 32-bit address. The chip's own driver gives it
-// 36-bit addresses for the firmware's regions but 32-bit ones for the rings of the data path, which is why this exists before
-// level 6 needs it, and why level 5 can measure it early (sm8750-wifi-iova=1).
+// The 32-bit window of sm8750-wifi-iova=1: a translating context bank for the endpoint's stream (0x1401) that maps the DMA window
+// in 2 MiB blocks. XNU's memory on this SoC is all above 4 GiB, so with a bypassing stream, where a bus address is a physical
+// address, no address given to the chip fits 32 bits; the data path's rings take 32-bit ones.
 //
 // Reused by copying, with attribution (UPSTREAM has the sha256 of each; neither package is modified):
 //   package/Sm8750Dpu/DpuSmmu.h — the context bank register offsets and their fields, the VMSAv8-64 descriptor helpers (block,
@@ -125,12 +122,6 @@ inline uint64_t translate(const Window &w, uint64_t iova)
   const uint64_t l2 = w.l2[(iova >> 21) & 511];
   if ((l2 & 3) != kDescBlock) return 0;
   return (l2 & kOutMask & ~(uint64_t(kIovaBlockBytes) - 1)) | (iova & (kIovaBlockBytes - 1));
-}
-
-// The chip's address for an offset in the window (0 when it is outside what was mapped).
-inline uint64_t busOf(const Window &w, uint64_t offset)
-{
-  return offset < w.bytes ? uint64_t(w.base) + offset : 0;
 }
 
 // ---- the plan: a stream-match group and a context bank for the stream ----

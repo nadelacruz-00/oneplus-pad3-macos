@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Sm8750Video V3 (sm8750-video=4), the host-firmware interface: the queue table and its three queues in the UC region, packets of
+// Sm8750Video's host-firmware interface: the queue table and its three queues in the UC region, packets of
 // HFI gen2, the boot words and the system handshake. Portable (host tests in tests/bringup_host.cpp against a firmware model that
 // reads the command queue through our SMMU table and answers in the message and debug queues).
 //
@@ -346,41 +346,33 @@ inline void sfrText(const Mem &m, char *line, uint32_t cap)
 
 // --------------------------------------------------------------------------------------------------------- the boot words
 // iris_vpu_setup_ucregion_memory_map + iris_vpu35_vpu4x_program_bootup_registers + iris_vpu_boot_firmware. 0, kErrBoot with
-// *status = CTRL_STATUS. Preserve the bounded poll and acceptance rule; report actual reads/time, including the first value.
+// *status = CTRL_STATUS. The poll is bounded.
 template <class O>
 int boot(O &ops, uint32_t iova, uint32_t *status)
 {
   const uint64_t start = ops.hw.nowUs();
-  ops.wr(kIris + kUcRegionAddr, iova, "UC_REGION_ADDR: the queue table");
-  ops.wr(kIris + kUcRegionSize, kUcRegionBytes, "UC_REGION_SIZE: 4 MiB");
-  ops.wr(kIris + kQtblAddr, iova, "QTBL_ADDR");
-  ops.wr(kIris + kQtblInfo, 1, "QTBL_INFO: enabled");
-  ops.wr(kIris + kSfrAddr, iova + kSfrOffset + kSfrCoreArch, "SFR_ADDR: the SFR + VIDEO_ARCH_LX");
-  ops.wr(kIris + kWrapperSpare0, 1, "WRAPPER_SPARE_0: 1 (VPU 3.5 boot)");
-  ops.wr(kIris + kCtrlInit, 1, "CTRL_INIT: start the HFI");
-  ops.wr(kIris + kSciaCmdArg3, 1, "SCIACMDARG3: 1");
-  if (ops.hw.ladder()) ops.hw.note("hfi: boot readback uc %08x size %08x qtbl %08x info %08x sfr %08x spare0 %08x init %08x arg3 %08x",
-              ops.rd(kIris + kUcRegionAddr), ops.rd(kIris + kUcRegionSize), ops.rd(kIris + kQtblAddr), ops.rd(kIris + kQtblInfo),
-              ops.rd(kIris + kSfrAddr), ops.rd(kIris + kWrapperSpare0), ops.rd(kIris + kCtrlInit), ops.rd(kIris + kSciaCmdArg3));
+  ops.wr(kIris + kUcRegionAddr, iova);
+  ops.wr(kIris + kUcRegionSize, kUcRegionBytes);
+  ops.wr(kIris + kQtblAddr, iova);
+  ops.wr(kIris + kQtblInfo, 1);
+  ops.wr(kIris + kSfrAddr, iova + kSfrOffset + kSfrCoreArch);
+  ops.wr(kIris + kWrapperSpare0, 1);
+  ops.wr(kIris + kCtrlInit, 1);
+  ops.wr(kIris + kSciaCmdArg3, 1);
   uint32_t v = 0;
   unsigned reads = 0;
-  uint32_t previous = 0;
   const uint64_t pollStart = ops.hw.nowUs();
   const bool answered = ops.pollFor(kIris + kCtrlStatus, [&](uint32_t s) {
     ++reads;
-    if (ops.hw.ladder() && (reads == 1 || s != previous))
-      ops.hw.note("hfi: CTRL_STATUS sample %u value %08x elapsed %llu us", reads, s, (unsigned long long)(ops.hw.nowUs() - pollStart));
-    previous = s;
     return s != 0;
   }, kBootPolls * kBootPollUs, kBootPollUs, &v);
   *status = v;
-  if (!answered || (v & kCtrlStatusErrorMask) || ops.hw.ladder()) ops.hw.note("hfi: CTRL_STATUS final %08x answered %u init %u error %#x reads %u poll-us %llu boot-us %llu", v, unsigned(answered),
+  if (!answered || (v & kCtrlStatusErrorMask)) ops.hw.note("hfi: CTRL_STATUS final %08x answered %u init %u error %#x reads %u poll-us %llu boot-us %llu", v, unsigned(answered),
               unsigned((v & kCtrlStatusInitDone) != 0), v & kCtrlStatusErrorMask, reads,
               (unsigned long long)(ops.hw.nowUs() - pollStart), (unsigned long long)(ops.hw.nowUs() - start));
   if (!answered || (v & kCtrlStatusErrorMask) || !(v & kCtrlStatusInitDone)) return kErrBoot;
-  ops.wr(kIris + kH2xSoftIntEn, kH2xEnable, "H2XSOFTINTEN: host-to-firmware interrupt on");
-  ops.wr(kIris + kX2Rpmh, 0, "X2RPMH: unmasked");
-  if (ops.hw.ladder()) ops.hw.note("hfi: doorbell enable readback h2x %08x x2rpmh %08x", ops.rd(kIris + kH2xSoftIntEn), ops.rd(kIris + kX2Rpmh));
+  ops.wr(kIris + kH2xSoftIntEn, kH2xEnable);
+  ops.wr(kIris + kX2Rpmh, 0);
   return kOk;
 }
 

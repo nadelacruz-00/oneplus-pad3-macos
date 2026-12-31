@@ -13,7 +13,45 @@ enum {
     DARWIN_MLB_LEN = 17,
     DARWIN_ROM_LEN = 6,
     DARWIN_ADT_EXTRA_BYTES = 8192,
+    // XNU pexpert/pexpert/arm64/boot.h kBootVideoDepth*; pexpert/pexpert/pexpert.h knows no scale above kPEScaleFactor2x.
+    DARWIN_VIDEO_DEPTH_MASK = 0xFFU,
+    DARWIN_VIDEO_SCALE_SHIFT = 16U,
+    DARWIN_VIDEO_SCALE_MAX = 2U,
 };
+
+// Packs framebuffer bit depth and UI scale into Boot_Video.v_depth (scale stored as display_scale - 1).
+UINT64 darwin_boot_video_depth(UINT32 depth_bits, UINT32 display_scale);
+
+enum {
+    // Progress meter range matches XNU osfmk/console/video_console.c kProgressMeterMax (kernel owns 0..512).
+    DARWIN_PROGRESS_MAX = 1024U,
+    // Split the pre-userspace half evenly between bundle I/O and XNU.
+    DARWIN_PROGRESS_READ_END = DARWIN_PROGRESS_MAX / 4U,
+    // Geometry matches XNU osfmk/console/video_console.c and macOS Installer Progress.app (1x dimensions).
+    DARWIN_PBAR_WIDTH_1X = 234U,
+    DARWIN_PBAR_HEIGHT_1X = 18U,
+    DARWIN_PBAR_TRACK_TOP_1X = 6U,
+    DARWIN_PBAR_TRACK_H_1X = 6U,
+    DARWIN_PBAR_Y_PCT = 94U,
+    DARWIN_PBAR_Y_OFFSET_1X = 34U,
+};
+
+typedef struct {
+    UINT32 BarX;
+    UINT32 BarY;
+    UINT32 BarW;
+    UINT32 BarH;
+    UINT32 TrackY;
+    UINT32 TrackH;
+    UINT32 Scale;
+} DARWIN_PROGRESS_LAYOUT;
+
+BOOLEAN darwin_progress_compute_layout(UINT32 screen_w, UINT32 screen_h, UINT32 scale,
+                                       DARWIN_PROGRESS_LAYOUT *out);
+UINT32 darwin_progress_fill_px(UINT32 bar_w, UINT32 value_1024);
+UINT32 darwin_progress_scale_read(UINT64 done, UINT64 total, UINT32 max_val);
+BOOLEAN darwin_progress_render_bar_bgra(const DARWIN_PROGRESS_LAYOUT *layout,
+                                        UINT32 value_1024, UINT32 *bgra_out, UINTN pixel_cap);
 
 // This tablet's identity from EFI/DARWIN/IDENTITY.BIN (v2 layout in DarwinBundle.c). Present is FALSE when the file is
 // missing or invalid; the device tree then keeps the build's placeholders.
@@ -47,15 +85,20 @@ EFI_STATUS DarwinPingWatchdog(VOID);
 
 #define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
 
+typedef VOID (*DARWIN_PROGRESS_FN)(VOID *Ctx, UINT64 Done, UINT64 Total);
+
 // Reads only EFI/DARWIN/IDENTITY.BIN from a FAT volume (used when booting an embedded RAM bundle with an ESP).
 VOID DarwinReadIdentity(struct mailbox *Box, EFI_HANDLE VolumeHandle, DEVICE_IDENTITY *Identity);
 
 // Reads BundlePath (EFI/DARWIN/BOOT.BIN when NULL or empty) and the identity from the volume into allocated pages.
+// ProgressFn is called after each chunk.
 EFI_STATUS DarwinReadBundle(
     struct mailbox *Box,
     EFI_HANDLE VolumeHandle,
     CONST CHAR16 *BundlePath,
     const struct boot_bundle **Out,
     UINTN *OutPages,
-    DEVICE_IDENTITY *Identity);
+    DEVICE_IDENTITY *Identity,
+    DARWIN_PROGRESS_FN ProgressFn,
+    VOID *ProgressCtx);
 #endif

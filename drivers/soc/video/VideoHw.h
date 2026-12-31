@@ -3,9 +3,8 @@
 // Sm8750Video: the hardware facts of SM8750's video core (SM8750 Iris, VPU 3.5, "qcom,sm8750-iris"), each with its source. Every
 // number here is a fact read from a source, never code: the piano boot DT (out/inputs/sm8750-boot.dtb, "DT"), the Linux iris driver,
 // SM8750 clock controllers and SCM driver in the Ubuntu piano kernel (unixnu-research/ubuntu-ref/kernel, GPL-2.0, read as the
-// specification only: "iris", "videocc", "gcc", "scm"), the Venus driver of the same tree for the wrapper's version word ("venus",
-// marked inferred), and xiaomipad-8pro-mainline's firmware pin ("pin"). docs/drivers/video.md has the same facts with their state
-// (verified / inferred / needs-boot). Offsets are from the block's base; the absolute address is base + offset.
+// specification only: "iris", "videocc", "gcc", "scm"), and xiaomipad-8pro-mainline's firmware pin ("pin"). docs/drivers/video.md has
+// the same facts with their state (verified / inferred / needs-boot). Offsets are from the block's base; the absolute address is base + offset.
 #pragma once
 #include <stdint.h>
 #include "ErhaiVideoBoard.h"
@@ -23,9 +22,8 @@ constexpr uint64_t kGcc = 0x00100000;         // GCC (DpuHw.h, the same SoC bloc
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;   // apps SMMU (qcom,sm8750-smmu-500, dma-coherent in the DT)
 // The no-map video reservation comes from the board configuration.
 
-// The video core's SMMU streams: DT iommus = <&apps_smmu 0x1940 0>, <&apps_smmu 0x1947 0> (one Linux domain for both). The survey
-// lists every stream-match group covering 0x1940..0x194f, to see what else the boot stages or the hypervisor keep there.
-constexpr uint16_t kStreamFirst = 0x1940, kStreamSecond = 0x1947, kStreamScanLast = 0x194f;
+// The video core's SMMU streams: DT iommus = <&apps_smmu 0x1940 0>, <&apps_smmu 0x1947 0> (one Linux domain for both).
+constexpr uint16_t kStreamFirst = 0x1940, kStreamSecond = 0x1947;
 
 // --------------------------------------------------------------------------------------------------------------- GCC gate
 // gcc: gcc_video_ahb_clk 0x32004 and gcc_video_xo_clk 0x32038 are among the branches Linux keeps on at probe (critical, never gated
@@ -36,29 +34,25 @@ constexpr uint32_t kGccVideoAhb = 0x32004, kGccVideoXo = 0x32038, kGccVideoAxi0 
 // ------------------------------------------------------------------------------------------------------------- VIDEO_CC
 // videocc (videocc-sm8750.c), offsets from kVideoCc:
 constexpr uint32_t kCcPll0 = 0x0000;          // video_cc_pll0, Taycan ELU: MODE +0 (bit 31 LOCK_DET, 2 RESET_N, 1 BYPASSNL, 0
-constexpr uint32_t kPllOpmode = 0x04, kPllState = 0x08, kPllL = 0x10, kPllAlpha = 0x14;   // OUTCTRL), OPMODE (1 run), L, 16-bit alpha
+constexpr uint32_t kPllOpmode = 0x04, kPllL = 0x10, kPllAlpha = 0x14;   // OUTCTRL), OPMODE (1 run), L, 16-bit alpha
 constexpr uint32_t kPllConfigL = 0x25, kPllConfigAlpha = 0x8000;   // Linux's configuration: 19.2 MHz x (37 + 0.5) = 720 MHz
 constexpr uint32_t kCcMvs0Rcg = 0x8000;       // video_cc_mvs0_clk_src (CMD +0, CFG +4: source 10:8 (0 XO, 1 PLL0), divider 4:0);
                                               // its table: 720, 1014, 1260, 1332, 1600, 1710, 1890 MHz, all from PLL0
-constexpr uint32_t kCcAhbRcg = 0x8018;        // video_cc_ahb_clk_src (19.2 MHz from XO)
 constexpr uint32_t kCcMvs0cGdsc = 0x8034;     // video_cc_mvs0c_gdsc: the controller ("venus" power domain); GDSCR, CFG at +4
 constexpr uint32_t kCcMvs0cClk = 0x804c;      // video_cc_mvs0c_clk (the DT's "core"), voted branch
 constexpr uint32_t kCcMvs0cFreerun = 0x805c;  // video_cc_mvs0c_freerun_clk ("core_freerun")
-constexpr uint32_t kCcMvs0cDiv2 = 0x8060;     // video_cc_mvs0c_div2_div_clk_src (read-only divider, 4 bits: divide by value + 1)
 constexpr uint32_t kCcMvs0Gdsc = 0x8068;      // video_cc_mvs0_gdsc: the codec ("vcodec0"), child of mvs0c, hardware-controlled
 constexpr uint32_t kCcMvs0Clk = 0x807c;       // video_cc_mvs0_clk ("vcodec0_core"; the OPP clock), voted, hw clock gating bit 1
 constexpr uint32_t kCcMvs0Freerun = 0x808c;   // video_cc_mvs0_freerun_clk ("vcodec0_core_freerun"); its memory enable at 0x8090
 constexpr uint32_t kCcMvs0FreerunMem = 0x8090;
 constexpr uint32_t kCcMvs0Div = 0x809c;       // video_cc_mvs0_div_clk_src (read-only, 4 bits): the OPP rate = mvs0_clk_src / (v+1)
 constexpr uint32_t kCcAhbClk = 0x80a4, kCcXoClk = 0x80d4, kCcSleepClk = 0x80f8;   // the three branches Linux keeps on (critical)
-constexpr uint32_t kCcMvs0Shift = 0x80d8, kCcMvs0cShift = 0x80dc;
 constexpr uint32_t kGdscCfg = 0x4;            // GDSC CFG register: bit 16 POWER_UP_COMPLETE, bit 15 POWER_DOWN_COMPLETE
 constexpr uint64_t kXoHz = 19200000;          // bi_tcxo (PLL0's and the RCGs' XO parent)
 
 // The operating points (DT iris_opp_table, "vcodec0_core" rate) and the rails each needs (required-opps: MXC, MMCX):
 //   240 MHz svs / low_svs_d1, 338 svs / low_svs, 420 svs_l1 / svs, 444 svs_l1 / svs_l1, 533.333 svs_l1 / nom, 570 nom / nom_l1,
 //   630 nom / turbo. 240 MHz = PLL0's 720 MHz through the mvs0 divider of 3 (inferred from the two tables).
-constexpr uint32_t kOppMHz[7] = {240, 338, 420, 444, 533, 570, 630};
 
 // ------------------------------------------------------------------------------------------------------------- the core
 // iris_vpu_register_defines.h / iris_vpu_common.c / iris_vpu3x.c, offsets from kIris. Regions: VCODEC 0x00000 (the codec, MVS0
@@ -66,7 +60,7 @@ constexpr uint32_t kOppMHz[7] = {240, 338, 420, 444, 533, 570, 630};
 constexpr uint32_t kVcodecIdleStatus = 0x70;  // VCODEC_SS_IDLE_STATUSN + 4 x pipe (4 VPP pipes on SM8750); bit 22 idle
 constexpr unsigned kVppPipes = 4;
 constexpr uint32_t kAonNocResetReq = 0x1f000, kAonNocResetAck = 0x1f004;   // AON_WRAPPER_MVP_NOC_RESET_REQ/ACK (codec space)
-constexpr uint32_t kCpuCsA2hSoftIntClr = 0xa001c;   // write-to-clear: never loaded by the survey
+constexpr uint32_t kCpuCsA2hSoftIntClr = 0xa001c;   // write-to-clear
 constexpr uint32_t kClearXtensa2HostIntr = 1u << 0; // CLEAR_XTENSA2HOST_INTR (iris_vpu_register_defines.h)
 constexpr uint32_t kCtrlInit = 0xa0048;       // CTRL_INIT: bit 0 written by the host to start the firmware's HFI
 constexpr uint32_t kCtrlStatus = 0xa004c;     // CTRL_STATUS: bit 0 init done, 7:1 error (0x4: bad UC region), bit 8 PC_READY, bit 30
@@ -76,11 +70,9 @@ constexpr uint32_t kSciaCmdArg3 = 0xa0058;    // CPU_CS_SCIACMDARG3 (the host wr
 constexpr uint32_t kSfrAddr = 0xa005c;        // the subsystem-failure-reason buffer's IOVA (+ the core arch)
 constexpr uint32_t kUcRegionAddr = 0xa0064, kUcRegionSize = 0xa0068;   // the uncached region (queues + SFR), 1 MiB aligned
 constexpr uint32_t kH2xSoftIntEn = 0xa0148;   // CPU_CS_H2XSOFTINTEN: bit 0 host-to-firmware interrupt enable
-constexpr uint32_t kCpuIcSoftInt = 0xa0150;   // CPU_IC_SOFTINT: a write rings the firmware: never loaded by the survey
+constexpr uint32_t kCpuIcSoftInt = 0xa0150;   // CPU_IC_SOFTINT: a write rings the firmware
 constexpr uint32_t kAhbBridgeSyncReset = 0xa0160;
 constexpr uint32_t kX2Rpmh = 0xa0168;         // CPU_CS_X2RPMH: bit 0 mask the firmware's signal, bit 1 mask core power-on
-constexpr uint32_t kWrapperHwVersion = 0xb0000;   // venus WRAPPER_HW_VERSION at the v6 wrapper base (inferred for VPU 3.5):
-                                                  // major 30:28 (mask 0x78000000), minor 27:16, step 15:0
 constexpr uint32_t kWrapperIntrStatus = 0xb000c;  // bit 2 A2H (a message), bit 3 A2H watchdog
 constexpr uint32_t kWrapperIntrMask = 0xb0010;    // bit 2 / bit 3 masked when set
 constexpr uint32_t kWrapperIntrA2hCpu = 1u << 2;  // WRAPPER_INTR_STATUS_A2H_BMSK / WRAPPER_INTR_MASK_A2HCPU_BMSK
@@ -91,9 +83,7 @@ constexpr uint32_t kWrapperSpare0 = 0xb0078;      // VPU 3.5 boot register (the 
 constexpr uint32_t kCorePowerStatus = 0xb0080;    // bit 1: the codec (MVS0) is powered
 constexpr uint32_t kCoreClockConfig = 0xb0088;    // 0 = core clock runs (the host writes 0 at power-on)
 constexpr uint32_t kTzCpuStatus = 0xc0010;        // bit 0: the firmware's CPU is in WFI
-constexpr uint32_t kTzAxiClockConfig = 0xc0014, kTzQns4pdxFifoReset = 0xc0018;
 constexpr uint32_t kAonNocLpiCtl = 0xe0000, kAonNocLpiStatus = 0xe0004;
-constexpr uint32_t kAonNocCoreSwReset = 0xe0018, kAonNocCoreClkCtl = 0xe0020, kAonSpare = 0xe0028;
 constexpr uint32_t kAonVideoCtlNocLpiCtl = 0xe002c, kAonVideoCtlNocLpiStatus = 0xe0030;
 
 // ------------------------------------------------------------------------------------------------- firmware and the secure world
@@ -101,9 +91,9 @@ constexpr uint32_t kAonVideoCtlNocLpiCtl = 0xe002c, kAonVideoCtlNocLpiStatus = 0
 // entry (iris_platform_vpu3x.c, one for VPU 3.x) the SCM call MP_VIDEO_VAR (service 0x0c, command 0x08: SMC 0x42000c08, the SiP
 // owner and the SMC64 yielding convention of Sm8750Scm's other calls) with the content-protection ranges below; suspend/resume is
 // SET_REMOTE_STATE (service 1, command 0x0a) with (0|1, 0); unload is PAS shutdown(9).
-// Every one of these calls (from level 3; level 1 makes none) holds the kernel-wide secure-call lock (package/include/Sm8750ScmLock.h,
+// Every one of these calls holds the kernel-wide secure-call lock (package/include/Sm8750ScmLock.h,
 // docs/scm-lock.md, tag Sm8750ScmTagVideo): around each request through the Sm8750Scm ops, and once from init_image through
-// auth_and_reset and MP_VIDEO_VAR. Sm8750Video.json names Sm8750Gpu (the word's owner) as a library from then on.
+// auth_and_reset and MP_VIDEO_VAR. Sm8750Video.json names Sm8750Gpu (the word's owner) as a library.
 constexpr uint32_t kPasId = 9;
 // PAS 1/36 are Sm8750Power's ADSP images and PAS 13 is Sm8750Gpu's GPU ZAP.
 // Keep this guard next to the only video PAS constant so a copy/paste cannot
@@ -114,8 +104,7 @@ constexpr uint32_t kScmMpVideoVar = 0x42000c08;
 // The device address limit (iris_platform_vpu3x.c sm8750_data.dma_mask = 0xe0000000 - 1): every IOVA the core is given lies below.
 constexpr uint64_t kIovaLimit = 0xe0000000;
 
-
-// --------------------------------------------------------------------------------------------------------- HFI (level 4 = V3)
+// --------------------------------------------------------------------------------------------------------- HFI
 // iris_hfi_queue.h: one queue table (a 288-byte table header, then three 56-byte queue headers: command, message, debug; 456
 // bytes), then three queues of 1024 x 64 x 16 bytes (1 MiB each, variable-size packets in 32-bit words, read/write indices in words); the SFR is
 // 4 KiB. iris_hfi_gen2_packet.h: a 32-byte header {size, session_id, header_id, reserved[4], num_packets} followed by packets of
@@ -124,10 +113,10 @@ constexpr uint32_t kHfiQueueBytes = 1024u * 64u * 16u;
 constexpr uint32_t kHfiCmdInit = 0x01000001, kHfiPropImageVersion = 0x03000001;
 
 // ============================================================================================================================
-// Levels 2-4 of sm8750-video (the ladder's V1-V3). The facts the writes take, each with its source.
+// The facts the writes take, each with its source.
 // ============================================================================================================================
 
-// ------------------------------------------------------------------------------------------------- GCC: the video branches (V1)
+// ------------------------------------------------------------------------------------------------- GCC: the video branches
 // gcc: gcc_video_axi0_clk / gcc_video_axi1_clk are BRANCH_HALT_SKIP with hardware clock gating at bit 1 of the same register; their
 // resets "bus0" / "bus1" (DT resets <&gcc 0x1d>, <&gcc 0x1e> = GCC_VIDEO_AXI0_CLK_ARES / _AXI1_CLK_ARES) are bit 2 of those registers.
 // gcc_video_ahb_clk / gcc_video_xo_clk get CLK_EN at Linux's probe (qcom_branch_set_clk_en) and are never gated by Linux.
@@ -136,7 +125,7 @@ constexpr uint32_t kCbcrNocFsmShift = 28, kCbcrNocFsmOn = 2;   // clk-branch.h: 
 constexpr uint32_t kBranchHaltUs = 200;                        // clk_branch_wait: 200 x 1 us
 constexpr uint32_t kBranchVotedOffUs = 10;                     // a voted branch's disable: a 10 us delay instead of a poll
 
-// ------------------------------------------------------------------------------------------------------- VIDEO_CC (V1)
+// ------------------------------------------------------------------------------------------------------- VIDEO_CC
 // PLL0, Taycan ELU (clk-alpha-pll.c clk_alpha_pll_regs[TAYCAN_ELU], clk_lucid_evo_pll_configure, alpha_pll_lucid_evo_enable /
 // _disable / _prepare; clk_alpha_pll_taycan_elu_ops = clk_alpha_pll_lucid_evo_ops):
 constexpr uint32_t kPllStatus = 0x0c, kPllUserCtl = 0x18, kPllUserCtlU = 0x1c, kPllConfigCtl = 0x20, kPllConfigCtlU = 0x24,
@@ -173,7 +162,7 @@ constexpr uint32_t kCcSpare9f24 = 0x9f24;                           // bit 0 set
 // DT resets "core" <&videocc 5> = VIDEO_CC_MVS0C_FREERUN_CLK_ARES {0x805c, 2}, "vcodec0_core" <&videocc 4> = MVS0_FREERUN_CLK_ARES
 // {0x808c, 2}; reset_control_bulk_reset = assert, 1 us, deassert (qcom_reset).
 
-// ------------------------------------------------------------------------------------------------------- the core (V1, V3)
+// ------------------------------------------------------------------------------------------------------- the core
 // iris_vpu3x.c iris_vpu33_power_off_hardware (VPU 3.5's codec power-off), iris_vpu_common.c iris_vpu35_vpu4x_power_off_controller,
 // iris_vpu_set_preset_registers, iris_vpu_boot_firmware, iris_vpu_prepare_pc.
 constexpr uint32_t kVcodecIdle = 1u << 22;                          // VCODEC_SS_IDLE_STATUSN: readl_poll_timeout(.., 2000, 20000)
@@ -194,18 +183,11 @@ constexpr uint32_t kPcPollUs = 2500, kPcStepUs = 250;               // iris_vpu_
 constexpr uint32_t kUcRegionAlign = 1u << 20, kSfrBytes = 4096, kSfrCoreArch = 1;   // SFR_ADDR = SFR IOVA + VIDEO_ARCH_LX (1)
 constexpr uint32_t kH2xEnable = 1, kSoftIntH2a = 1;                 // HOST2XTENSA_INTR_ENABLE; 1 << CPU_IC_SOFTINT_H2A_SHFT (0)
 constexpr uint32_t kHfiResponseMs = 1000;                           // HW_RESPONSE_TIMEOUT_VALUE
-constexpr uint32_t kIdleCollapseMs = 1500;                          // AUTOSUSPEND_DELAY_VALUE = HW_RESPONSE_TIMEOUT_VALUE + 500
 
-// ------------------------------------------------------------------------------------------------------------- RPMh (V1)
-// The AOP command database (DT aop-cmd-db@81c60000, 0x20000, no-map) and the apps RSC's DRV-2 (DT rsc@16500000 "drv-2" at 0x16520000,
-// tcs-offset 0xd00, tcs-distance 0x2a0, three ACTIVE TCSes first): the same constants as Sm8750Gpu's Sm8750Rpmh.h and Sm8750Wifi.
-constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
-constexpr uint32_t kRscTcsBlock = 0xd00, kRscTcsStride = 0x2a0;
-constexpr unsigned kRscActiveTcs = 3;
+// ------------------------------------------------------------------------------------------------------------- RPMh
 // The resources (rpmhpd.c sm8750: mxc "mxc.lvl", mmcx_w_cx_parent "mmcx.lvl"; interconnect sm8750.c: BCM "MM1", enable_mask BIT(0)).
 constexpr const char *kArcMxc = "mxc.lvl", *kArcMmcx = "mmcx.lvl", *kBcmMm1 = "MM1";
-// Corners (RPMH_REGULATOR_LEVEL_*; DT rpmhpd opp table): what V1-V3 need. VIDEO_CC itself: MMCX and MXC at low_svs (its
+// Corners (RPMH_REGULATOR_LEVEL_*; DT rpmhpd opp table): what the core needs. VIDEO_CC itself: MMCX and MXC at low_svs (its
 // required-opps); the 240 MHz OPP: MXC svs (0x80), MMCX low_svs_d1 (0x38). So MXC >= 0x80, MMCX >= 0x40.
 constexpr uint32_t kVlvlLowSvsD1 = 0x38, kVlvlLowSvs = 0x40, kVlvlSvs = 0x80, kVlvlSvsL1 = 0xc0,
                    kVlvlNom = 0x100, kVlvlNomL1 = 0x140, kVlvlTurbo = 0x180;
@@ -235,17 +217,17 @@ constexpr VideoOpp kVideoOpps[kVideoOppCount] = {
 constexpr uint32_t kMmcxDisplayFloor = kVlvlNomL1;
 // BCM MM1 (qnm_video_mvp, qns_mem_noc_sf; bcm-voter.c bcm_aggregate_mask: x 0, y enable_mask when any of its nodes has bandwidth):
 // on = commit | valid | y 1, off = commit only (valid 0). The display rides MM0; the path's SH1 (qnm_mnoc_sf, also chm_apps: the
-// CPUs' own traffic, so necessarily on), SH0/MC0/ACV (DDR: Sm8750Gpu's host vote or the boot's, both above anything V1-V3 move) and
+// CPUs' own traffic, so necessarily on), SH0/MC0/ACV (DDR: Sm8750Gpu's host vote or the boot's, both above anything the core moves) and
 // CN0 (cpu-cfg: keepalive) are not voted here.
 constexpr uint32_t kBcmMm1On = 0x60000001, kBcmMm1Off = 0x40000000;
-constexpr uint32_t kDrv2Tag = 0x56494445;                           // "VIDE": Sm8750Video in sm8750_rpmh_drv2_owner
+constexpr uint32_t kLockTag = 0x56494445;                           // "VIDE": this driver in the lock words
 
-// ------------------------------------------------------------------------------------------------- the firmware file (V2)
+// ------------------------------------------------------------------------------------------------- the firmware file
 constexpr uint32_t kScmPilShutdownCmd = 0x06;                       // QCOM_SCM_PIL_PAS_SHUTDOWN
 constexpr uint32_t kScmMpVideoVarArgs = 4;                          // QCOM_SCM_ARGS(4, VAL, VAL, VAL, VAL)
 constexpr uint32_t kRemoteStateSuspend = 0, kRemoteStateResume = 1; // iris_set_hw_state: qcom_scm_set_remote_state(resume, 0)
 
-// ------------------------------------------------------------------------------------------------------ the SMMU bank (V3)
+// ------------------------------------------------------------------------------------------------------ the SMMU bank
 // The streams' own stage-1 bank: IOVAs from 0x80000000 (above the content-protection range MP_VIDEO_VAR declares, below the core's
 // 0xe0000000 limit); the UC region (queue table + three queues + the SFR) at its start, 1 MiB aligned, declared 4 MiB
 // (ALIGN(SFR + queues, 1 MiB) as iris_vpu_setup_ucregion_memory_map computes it).
@@ -267,7 +249,7 @@ constexpr uint32_t kUcRegionBytes = (kUcBytes + kUcRegionAlign - 1) & ~(kUcRegio
 static_assert(kUcRegionBytes == 0x400000, "the UC region the firmware is told about");
 static_assert(kIovaBase % kUcRegionAlign == 0 && kIovaBase + kUcRegionBytes <= kIovaLimit, "the window");
 
-// ---------------------------------------------------------------------------------------------------------- HFI gen2 (V3)
+// ---------------------------------------------------------------------------------------------------------- HFI gen2
 // iris_hfi_common.h / iris_hfi_gen2_defines.h / iris_hfi_gen2_packet.c / iris_hfi_queue.c / ubwc_config.c (sm8750_data).
 constexpr uint32_t kHfiHeaderBytes = 32, kHfiPacketBytes = 32, kHfiCorePacketBytes = 4096;   // IFACEQ_CORE_PKT_SIZE
 constexpr uint32_t kHfiCmdPowerCollapse = 0x01000002, kHfiCmdBegin = 0x01000000, kHfiCmdEnd = 0x01ffffff;

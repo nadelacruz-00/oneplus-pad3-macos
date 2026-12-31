@@ -19,6 +19,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <Sm8750DisplayFollow.h>
 #include <Sm8750TlmmIrq.h>
 #include <Sm8750TlmmPins.h>
 #include "PenLink.h"
@@ -36,9 +37,9 @@ using sm8750tlmm::kCtlEgpioPresent;
 using sm8750tlmm::kCtlPullUp;
 
 // Thread wait bounds matched to ErhaiPump.cpp and Sm8750Irq.h.
-constexpr uint32_t kSleepAckUs = 5000000u;    // ErhaiPump.cpp kSleepAckUs: 5 s sleep-notification budget
+constexpr uint32_t kSleepAckUs = 5000000u;    // covers the two kHboostTimeoutMs (512 ms) windows of Session::beginSuspend
 constexpr uint32_t kTelemetryMs = 1000u;      // ErhaiPump.cpp kTelemetryMs: 1 Hz IORegistry publish cap
-constexpr uint32_t kIdleWaitMs = 60000u;      // Sm8750Irq.h wakeLogMs / ErhaiPump.cpp kIdleWaitMs: 60 s bounded idle
+constexpr uint32_t kIdleWaitMs = 60000u;      // Sm8750Irq.h kWakeLogMs / ErhaiPump.cpp kIdleWaitMs: 60 s bounded idle
 
 uint64_t uptimeMs()
 {
@@ -119,6 +120,7 @@ class ErhaiPenCharger : public IOService {
     sm8750irq::Waiter own{};
     volatile uint32_t *word = nullptr;
     Session *session = nullptr;
+    sm8750display::Follow display;
     bool hardwareOk = false;
     bool irqAttached = false;
     Telemetry published{};
@@ -283,6 +285,7 @@ void ErhaiPenCharger::publishTelemetry(const Telemetry &t)
     p.flag("Charging", s.charging);
     p.flag("Full", s.full);
     p.flag("Mislocated", s.mislocated);
+    p.flag("Scan", s.scan);
     p.text("StopReason", stopReasonName(s.stopReason));
     p.num("FirmwareVersion", s.fwVersion);
     p.num("CalibrationTimes", s.caliTimes);
@@ -352,7 +355,7 @@ void ErhaiPenCharger::sleepUntil(uint32_t seen, uint64_t deadline)
     } else {
         const uint64_t now = mach_absolute_time();
         const uint64_t waitTicks = ticks(uint64_t(kIdleWaitMs) * 1000000ULL);
-        // Idle wait capped by Sm8750Irq.h wakeLogMs (60 s) with 1/8 leeway for timer coalescing.
+        // Idle wait capped by Sm8750Irq.h kWakeLogMs (60 s) with 1/8 leeway for timer coalescing.
         assert_wait_deadline_with_leeway(event, THREAD_UNINT,
                                          TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY,
                                          now + waitTicks, waitTicks / 8);
@@ -378,6 +381,7 @@ void ErhaiPenCharger::run()
 
     erhai_power_pen_attach(wakeEntry, this);
     sleepNotifier = registerSleepWakeInterest(sleepEntry, this);
+    display.start([](void *ctx, int) { wakeEntry(ctx); }, this);
 
     for (;;) {
         volatile uint32_t *w = __atomic_load_n(&word, __ATOMIC_ACQUIRE);
@@ -397,6 +401,7 @@ void ErhaiPenCharger::run()
 
         if (doSleep) session->beginSuspend(uptimeMs(), hb);
         else if (doResume) session->resume();
+        session->setDisplay(!display.dark());
 
         bool irqPending = false;
         if (session->status().phase == Phase::Running && irqPin.latched()) {
@@ -426,6 +431,7 @@ void ErhaiPenCharger::run()
         sleepUntil(seen, deadline);
     }
 
+    display.stop();
     if (sleepNotifier) {
         sleepNotifier->remove();
         sleepNotifier = nullptr;

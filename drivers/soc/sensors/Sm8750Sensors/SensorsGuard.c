@@ -5,7 +5,6 @@
 
 void sg_defaults(SgConfig *c)
 {
-    c->settle_ms = 0;
     c->backoff_first_ms = 1000;
     c->backoff_max_ms = 64000;
     c->bucket = 8;
@@ -42,7 +41,6 @@ int sg_observe(SgGuard *g, const SgDsp *d, uint64_t now_ms)
         g->reason = d->fatal ? SG_REASON_FATAL : (d->crash && d->crash[0]) ? SG_REASON_CRASH :
                     !d->dsp_up ? SG_REASON_LINK : d->charger_state != SG_CHARGER_UP ? SG_REASON_CHARGER : SG_REASON_NONE;
         g->state = SG_WAIT;
-        g->up_seen = 0;
         return SG_WAIT;
     }
     g->reason = SG_REASON_NONE;
@@ -50,17 +48,8 @@ int sg_observe(SgGuard *g, const SgDsp *d, uint64_t now_ms)
         g->state = running_state(g, now_ms);
         return g->state;
     }
-    /* the settling counts from the charger's newest generation (a restart we did not see as a down starts it over) */
-    if (!g->up_seen || d->charger_ups != g->charger_ups0) {
-        g->up_seen = 1;
-        g->up_since = now_ms;
-        g->charger_ups0 = d->charger_ups;
-    }
-    if (now_ms - g->up_since < g->cfg.settle_ms) {
-        g->state = SG_WAIT;
-        return SG_WAIT;
-    }
     g->started = 1;
+    g->charger_ups0 = d->charger_ups;
     g->link0 = d->link_generation;
     g->refill_at = now_ms;
     g->state = running_state(g, now_ms);

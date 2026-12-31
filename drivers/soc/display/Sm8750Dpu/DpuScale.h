@@ -18,8 +18,8 @@ constexpr uint32_t kQseed4Version = 0x3004;
 constexpr uint32_t kHalfSupportH = 5;
 constexpr uint32_t kHalfSupportV = 1;
 constexpr int64_t kInitPhaseRound = 0x4000;
-// RGB8, separable filter from the coefficient LUT, blend, scaler enabled; base is opaque.
-constexpr uint32_t kOpModeSeparableOpaque = (1u << 31) | (2u << 16) | (1u << 14) | 1u;
+// Separable filter from the coefficient LUT, blend, scaler enabled; base is opaque. Eight bits a colour: not MSM_FORMAT_IS_DX.
+constexpr uint32_t kOpModeSeparableOpaque = (1u << 31) | (2u << 16) | 1u, kOpModeEightBit = 1u << 14;
 constexpr uint32_t kPixelExtension = 1u << 31;   // SRC_OP_MODE: the explicit pixel-extension region
 constexpr uint32_t kLutY = 0x100, kLutCtrl = 0xa4c, kLutSwap = 1u;
 
@@ -89,8 +89,9 @@ inline bool axis(uint32_t source, uint32_t panel, uint32_t begin, uint32_t count
 constexpr uint32_t kRegs[] = {
   0x000, 0x008, 0x038, 0x100, 0x104, 0x108, 0x110, 0x114, 0x118, 0x120, 0x124, 0x128,
   0xa04, 0xa10, 0xa14, 0xa18, 0xa1c, 0xa20, 0xa40, 0xa44, 0xa48, 0xa90, 0xa94, 0xa98, 0xa9c,
+  0x00c, 0x010,
 };
-constexpr unsigned kCount = sizeof(kRegs) / sizeof(kRegs[0]);
+constexpr unsigned kCount = sizeof(kRegs) / sizeof(kRegs[0]), kOutSizeAt = kCount - 2, kOutXyAt = kCount - 1;
 
 struct Saved {
   uint32_t value[kCount] = {};
@@ -105,7 +106,7 @@ bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW, uint32_t panelH)
     return false;
   for (unsigned i = 0; i < kCount; ++i)
     s.value[i] = hw.rd(b + kRegs[i]);
-  const uint32_t src = s.value[0], xy = s.value[1], out = hw.rd(b + 0xc);
+  const uint32_t src = s.value[0], xy = s.value[1], out = s.value[kOutSizeAt];
   s.x = xy & 0xffff;
   s.y = xy >> 16;
   s.w = src & 0xffff;
@@ -123,19 +124,33 @@ void restore(Hw &hw, uint64_t b, const Saved &s)
     hw.wr(b + kRegs[i], s.value[i]);
 }
 
-inline bool supported(const Saved &s, uint32_t sw, uint32_t sh, uint32_t pw, uint32_t ph)
+// A place on the panel, in its pixels.
+struct Box {
+  uint32_t x = 0, y = 0, w = 0, h = 0;
+  constexpr bool operator==(const Box &) const = default;
+};
+// What of it lies in the pipe's part of the panel; empty: nothing.
+inline Box part(const Saved &s, const Box &to)
+{
+  const uint32_t left = to.x > s.x ? to.x : s.x, top = to.y > s.y ? to.y : s.y;
+  const uint32_t right = to.x + to.w < s.x + s.w ? to.x + to.w : s.x + s.w, bottom = to.y + to.h < s.y + s.h ? to.y + to.h : s.y + s.h;
+  return left < right && top < bottom ? Box{left, top, right - left, bottom - top} : Box{};
+}
+
+inline bool supported(const Saved &s, uint32_t sw, uint32_t sh, const Box &to)
 {
   Axis x, y;
-  return s.valid && axis(sw, pw, s.x, s.w, kHalfSupportH, x) && axis(sh, ph, s.y, s.h, kHalfSupportV, y);
+  const Box p = part(s, to);
+  return s.valid && (!p.w || (axis(sw, to.w, p.x - to.x, p.w, kHalfSupportH, x) && axis(sh, to.h, p.y - to.y, p.h, kHalfSupportV, y)));
 }
 
 // Returns the coefficient table written, kSepLuts if nothing was.
 template <class Hw>
-unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
-                 uint32_t pw, uint32_t ph, uint32_t sx, uint32_t sy)
+unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh, const Box &to, uint32_t sx, uint32_t sy, bool tenBit)
 {
   Axis x, y;
-  if (!axis(sw, pw, s.x, s.w, kHalfSupportH, x) || !axis(sh, ph, s.y, s.h, kHalfSupportV, y))
+  const Box p = part(s, to);
+  if (!p.w || !axis(sw, to.w, p.x - to.x, p.w, kHalfSupportH, x) || !axis(sh, to.h, p.y - to.y, p.h, kHalfSupportV, y))
     return kSepLuts;
   const uint32_t size = (y.count << 16) | x.count;
   const uint32_t reqSize = (y.req << 16) | x.req;
@@ -144,6 +159,8 @@ unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
   const uint32_t preload = (y.preload << 24) | (x.preload << 16) | (y.preload << 8) | x.preload;
   hw.wr(b + 0x000, size);
   hw.wr(b + 0x008, ((sy + y.first) << 16) | (sx + x.first));
+  hw.wr(b + 0x00c, p.h << 16 | p.w);
+  hw.wr(b + 0x010, s.value[kOutXyAt] + ((p.y - s.y) << 16 | (p.x - s.x)));
   hw.wr(b + 0x038, s.value[2] | kPixelExtension);
   for (unsigned c = 0; c < 3; ++c) {
     const uint32_t ext = 0x100 + c * 0x10;
@@ -158,7 +175,7 @@ unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
   hw.wr(b + 0xa20, preload);
   hw.wr(b + 0xa40, reqSize);
   hw.wr(b + 0xa44, reqSize);
-  hw.wr(b + 0xa48, (s.h << 16) | s.w);
+  hw.wr(b + 0xa48, p.h << 16 | p.w);
   hw.wr(b + 0xa90, x.phase);
   hw.wr(b + 0xa94, y.phase);
   hw.wr(b + 0xa98, x.phase);
@@ -169,7 +186,7 @@ unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
   for (unsigned i = 0; i < kSepLutWords; ++i)
     hw.wr(b + 0xa00 + kLutY + 4 * i, lut[i]);
   hw.wr(b + kLutCtrl, kLutSwap);
-  hw.wr(b + 0xa04, kOpModeSeparableOpaque);
+  hw.wr(b + 0xa04, kOpModeSeparableOpaque | (tenBit ? 0 : kOpModeEightBit));
   return row;
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb, adapted for XN242.
 // Version 2 of machdep.native_gop_display_shot: header followed by tightly packed little-endian pixels.
-// format is the IOSurface FourCC for a flip, or BGRA for the boot framebuffer.
+// format is the IOSurface FourCC of a flip's plain spelling, or BGRA for the boot framebuffer.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -15,9 +15,10 @@
 #define GOP_SHOT_CHUNK_BYTES 65536u
 #define GOP_SHOT_MAX_DIM 16383u           // 4-byte stride fits UINT16_MAX
 #define GOP_SHOT_BGRA8 0x42475241u        // 'BGRA', 8 bits per channel
-#define GOP_SHOT_BGA 0x26424741u          // '&BGA', plain BGRA8 rows
-#define GOP_SHOT_UBWC 0x55425743u         // 'UBWC', a compressed '&BGA' surface as it lies in memory (SurfacePixels.h)
+#define GOP_SHOT_UBWC 0x55425743u         // 'UBWC', a compressed surface as it lies in memory: ten bits a color, 0 to 1023 (SurfacePixels.h)
+#define GOP_SHOT_UBWC_XR 0x55425758u      // 'UBWX', the same with the codes of 'w30r'
 #define GOP_SHOT_ARGB2101010 0x6c313072u  // 'l10r', full-range little-endian ARGB2101010
+#define GOP_SHOT_BGR10_XR 0x77333072u     // 'w30r', the same rows: 384 is black and 894 white
 #define GOP_SHOT_FLAG_FLIPPED 1u          // boot framebuffer only: drawn into during the copy (may mix two frames)
 
 enum { GOP_SHOT_BOOT, GOP_SHOT_FLIP };

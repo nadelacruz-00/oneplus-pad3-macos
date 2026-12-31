@@ -10,10 +10,10 @@
 /* The GPU's clock: A830Governor's answer with the boosts input asks for, under the ceilings, voted to the GMU.
  *
  * Busy time: the GMU's XO power counter 0 (selected with countable 0x20 and enabled in S5): 19.2 MHz ticks while the GPU is busy.
- * Boosts: input holds at least touchBoostKhz until touchHoldMs after the last event; requestBoost() a floor and a cap of the caller's.
+ * Boost: input holds at least touchBoostKhz until touchHoldMs after the last event.
  * Ceiling: the selected table's top; without ACD the fastest level that needs none (setAcd). Below it the external one
  *   (adreno830_dcvs_set_ceiling: Sm8750Thermal and the power profile). This driver decides nothing from a temperature: it reads the GPU's
- *   sensors for the status rows and adreno830_thermal_state().
+ *   sensors for the status rows only.
  * Votes: GX_BW_PERF_VOTE {1, level, bus | 0xFFFF0000} when the level changes. An error answer is counted and logged and the level kept
  *   (Linux a6xx_gmu_set_freq); the next window votes again. No answer at all is a GMU failure and goes to the recovery (A830FaultHfi).
  *   While the GMU sleeps the target is recorded (A830PowerState::setTarget) and sent as HFI M9 at the next start.
@@ -56,7 +56,6 @@ struct A830DcvsOps {
 
 struct A830DcvsStats {
     uint32_t windows,votes,voteFailures,voteTimeouts;
-    uint32_t boostRequests;             /* requestBoost calls (sm8750-gpu-boost: input kexts, the CPU agent) */
     /* machdep.sm8750_gpu_busy: bursts begun (burstGapMs), submissions inside a burst while the lowest level was voted; GPU busy time in
      * all and at the lowest level (each window's busy time counted at the level voted when the window closes); time at each GMU level. */
     uint32_t burstStarts,lowSubmits;
@@ -88,12 +87,6 @@ public:
     /* A frame the display wanted by due, or else a refresh period later; since and done as in GpuRun. From the display's thread. */
     void noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
-    /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (sm8750-gpu-boost). Requests
-     * combine: the highest floor until the latest end; every ceiling (knob, thermal, guard, external slots, Low Power Mode) wins. */
-    void requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz=0);
-    /* A boost's cap (Android's launch hint: max_pwrlevel 2 = 967 MHz), in force until the boost ends;
-     * 0 = none. The lowest cap of overlapping requests wins. */
-    uint32_t boostCap(uint64_t now) const;
     uint32_t submissions() const {return __atomic_load_n(&submits_,__ATOMIC_RELAXED);}
     void park();                        /* a reset is coming: hold the lowest level and its bus from the next tick on */
     void setAcd(bool running);          /* ACD came up or went away: the knob ceiling and its reason (stats().ceilingWhy) */
@@ -109,23 +102,20 @@ public:
 
     uint8_t level() const {return level_;}
     uint8_t bus() const {return bus_;}
-    uint8_t ceiling() const;            /* min(knob/ACD ceiling, external ceiling, a boost's cap) */
+    uint8_t ceiling() const;            /* min(knob/ACD ceiling, external ceiling) */
     uint8_t knobCeiling() const {return knobCeiling_;}   /* the ACD-off ceiling */
     const A830DcvsStats &stats() const {return stats_;}
     const Sm8750Thermal &thermal() const {return thermal_;}
-    /* adreno830_thermal_state(): lock-free, any thread. */
-    int32_t thermalState(uint32_t *flags) const;
 
 private:
     /* Returns false when there is no earlier sample to measure from. */
     bool measure(uint64_t now,uint32_t *khz);
     void window(uint64_t now);
-    uint8_t wanted(uint64_t now) const;   /* the governor's level with the running boosts, under the ceilings */
+    uint8_t wanted(uint64_t now) const;   /* the governor's level with the input boost, under the ceilings */
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
     uint8_t fixedLevel() const;
     void updateWakeTargets();
-    void sampleThermal();   /* the GPU sensors for the status rows and adreno830_thermal_state() */
-    void publishThermal(bool active);   /* the word adreno830_thermal_state() reads */
+    void sampleThermal();   /* the GPU sensors for the status rows */
     void sampleInput(uint64_t now);
     void periodic(uint64_t now);
     uint64_t readBusy();
@@ -150,16 +140,13 @@ private:
     /* a vote the GMU refused: not sent again before the next window's decision */
     uint8_t refusedLevel_=0,refusedBus_=0;
     uint32_t refusedWindow_=0;
-    uint32_t published_=0;                    /* adreno830_thermal_state: deci-C (int16) | A830Thermal* flags << 16 */
     /* the running window */
     uint64_t lastTicks_=0,lastSample_=0;
     uint64_t khzNs_=0;                  /* the clock voted, over the window's time */
     bool haveSample_=false;
     uint32_t lastBusyPermille_=0;
     bool idle_=false;
-    /* boosts */
-    uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
-    uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* a boost's cap and its end */
+    /* the input boost */
     uint64_t touchUntil_=0;
     /* hooks */
     uint32_t submits_=0,seenSubmits_=0,inputEvents_=0,inputSeen_=0,parked_=0;
@@ -173,14 +160,9 @@ private:
 extern "C" {
 /* All are interrupt-safe and do nothing before S10. */
 void adreno830_dcvs_submit(void);
-/* A830Dcvs::noteFrame, in A830PowerEnv::nowNs's time. */
+/* A830Dcvs::noteFrame, in A830PowerEnv::nowNs's time; due 0: of a display whose deadlines the clock does not follow. From one thread at a
+ * time, any, but for those with due 0. */
 void adreno830_dcvs_frame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
-/* sm8750-gpu-boost (Sm8750GpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
- * hold, at most 5000. -1 before the DCVS runs. */
-int adreno830_dcvs_boost(uint32_t mhz_or_level,uint32_t hold_ms);
-/* The same with a cap in MHz for the hold (0 none; Android's launch cap 967). */
-int adreno830_dcvs_boost_capped(uint32_t mhz_or_level,uint32_t hold_ms,uint32_t cap_mhz);
-uint32_t adreno830_dcvs_boost_requests(void);
 /* machdep.sm8750_gpu_busy (A830DcvsStats); false before the DCVS runs. mhz: 0 asleep, else the level's clock and how long it was voted. */
 struct A830DcvsBusy {
     uint64_t busyNs,lowBusyNs;
@@ -205,17 +187,6 @@ void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
  * (pagani-screenoff bit 1, A830PowerConfig::screenSlumber) and nothing else. While the rule is on and the display off, input neither
  * boosts the GPU nor pre-wakes it. */
 extern volatile uint32_t pagani_screen_state;
-/* For PaganiArmCpu's governor (pagani-cpufreq=2; ArmCpu.cpp carries weak defaults returning 0), lock-free, any thread:
- *  - adreno830_thermal_state: the hottest GPU sensor of the last DCVS window in deci-degrees C (0 before a usable reading)
- *    and, in *flags (may be null), A830ThermalValid (a usable reading), A830ThermalLimiting (an external ceiling, the thermal
- *    control's or the power profile's, holds the GPU below its knob ceiling), A830ThermalEmergency (the sensor zone is critical:
- *    105 C until below 100 C; reported only, the decision is the thermal control's). While the GPU sleeps, is being recovered
- *    or is lost, the flags are 0 and the last temperature stays.
- *  - adreno830_cpu_hint: a free-running count of the times the GPU got jobs (adreno830_status.submits); a change means GPU
- *    work, and the CPU governor then keeps a mid level for 100 ms. */
-enum : uint32_t {A830ThermalValid=1u<<0,A830ThermalLimiting=1u<<1,A830ThermalEmergency=1u<<2};
-int32_t adreno830_thermal_state(uint32_t *flags);
-uint32_t adreno830_cpu_hint(void);
 }
 
 #endif

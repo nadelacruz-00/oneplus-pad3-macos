@@ -165,24 +165,5 @@ inline bool image(const Mode &m, Image *out)
   return true;
 }
 
-// Which computed words differ from what a running link holds (the survey's reading): bit n set = word n differs, in the order
-// DSI activeH, activeV, total, activeHsync, vsyncVpos, compression, INTF hsyncCtl, vsyncPeriod, vsyncWidth, dispVStart,
-// dispVEnd, dispHctl, dataHctl, DSC mainConf, picSize, sliceSize.
-constexpr unsigned kWords = 16;
-inline uint32_t differences(const Image &im, const DsiWords &dsi, const IntfWords &intf, const DscWords &dsc)
-{
-  const uint32_t want[kWords] = {im.dsi.activeH, im.dsi.activeV, im.dsi.total, im.dsi.activeHsync, im.dsi.vsyncVpos,
-                                 im.dsi.compression, im.intf.hsyncCtl, im.intf.vsyncPeriod, im.intf.vsyncWidth, im.intf.dispVStart,
-                                 im.intf.dispVEnd, im.intf.dispHctl, im.intf.dataHctl, im.dsc.mainConf, im.dsc.picSize,
-                                 im.dsc.sliceSize};
-  const uint32_t have[kWords] = {dsi.activeH, dsi.activeV, dsi.total, dsi.activeHsync, dsi.vsyncVpos, dsi.compression,
-                                 intf.hsyncCtl, intf.vsyncPeriod, intf.vsyncWidth, intf.dispVStart, intf.dispVEnd, intf.dispHctl,
-                                 intf.dataHctl, dsc.mainConf, dsc.picSize, dsc.sliceSize};
-  uint32_t mask = 0;
-  for (unsigned i = 0; i < kWords; ++i)
-    if (want[i] != have[i]) mask |= 1u << i;
-  return mask;
-}
-
 }  // namespace cold
 }  // namespace sm8750dpu

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# A board for the host tests: two speakers on an I2S link whose protection runs in the audio DSP.
+[audio]
+tlmm = 0x0f100000
+smmu = 0x15000000
+smmu_size = 0x100000
+pcm_stream_groups = [[0x1001, 0x80]]
+i2c_pins = [[72, 73]]
+amp_channels = [[0, 1]]
+amp_reset_pins = [[2, 164]]
+amp_attenuation = [80, 60]
+link_pins = [121, 124, 123, 122]
+i2s_line = 2
+link_slots = 2
+slot_width = 32
+sample_rate = 48000
+speaker_mix = [0x00000001, 0x00040002, 0x00020001, 0x00020001, 0x00050004, 0x20002000, 0x00000000, 0x00000000, 0x20002000]
+speaker_route = [[0, 1, 0, 1], [1, 1, 0, 0], [1, 0, 1, 0], [0, 0, 1, 1]]
+
+[audio.protection]
+feedback_line = 1
+resistance = [5000, 8000]
+hold_db = 6

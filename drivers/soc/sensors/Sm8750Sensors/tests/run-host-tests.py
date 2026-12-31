@@ -13,9 +13,9 @@
            SensorsArena.c and every access there checked for natural alignment
   board    SensorsGuard, SensorsPolicy, SensorsClient against a simulated hub, SensorsHealth (Sm8750Power's report), the arena check, a
            declined DSP call, and the independent cross-checks against libqmi, libssc, Linux fastrpc.c and qualcomm/fastrpc
-  streams  level 4: SensorsStream over Sm8750Rotate's AutoStream (compiled from their package) against a simulated hub
+  streams  SensorsStream over Sm8750Rotate's AutoStream (compiled from their package) against a simulated hub
            with the service's message shapes: the requests byte for byte, the light and the accelerometer, off/on cycles, the
-           guard, a sleep, generations, the level-3 list feeding the streams
+           guard, a sleep, generations, the sensor list feeding the streams
   load     SensorsLoad + FatVolume on a FAT32 image made by mtools as build-esp.py makes the ESP
 
 Synthetic inputs only: no vendor file, no registry, no calibration of any unit is read or written. Host tests do not establish that the
@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 REPO = PKG.parents[3]
 POWER = REPO / 'drivers/soc/power/Sm8750Power'
-AUTO = PKG.parent / 'Sm8750Rotate'   # AutoStream.c: the streams' off/on lifecycle (level 4)
+AUTO = PKG.parent / 'Sm8750Rotate'   # AutoStream.c: the streams' off/on lifecycle
 INCLUDE = REPO / 'drivers/common/include'
 FAT = REPO / 'drivers/common/fat'
 CFLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']

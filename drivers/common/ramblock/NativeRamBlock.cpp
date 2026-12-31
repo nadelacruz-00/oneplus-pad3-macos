@@ -63,7 +63,6 @@ int native_ufs_store_read_async(uint64_t, uint32_t, void *, void (*)(void *, int
 int native_ufs_store_write_async(uint64_t, uint32_t, const void *, int, void (*)(void *, int, bool), void *);
 int native_ufs_store_submit_pages_batch_async(int, int, uint64_t, uint32_t, void *, uint64_t,
                                               void (*)(void *, int, bool), void *);
-void native_ufs_perf_snapshot(uint64_t out[6]);
 int native_ufs_store_sync(void);
 unsigned native_ufs_store_gpt_check(void);
 // Unmap of the direct disk's freed pages (DirectUnmap.h): the UFS side's probe and command (NativeUfs, RootUnmap.h).
@@ -146,12 +145,6 @@ class NativeRamBlock : public IOBlockStorageDevice {
   thread_call_t directFinishCall = nullptr;
   DirectAsyncReq *directDeferredHead = nullptr;
   bool directDeferredScheduled = false;
-  // Low-overhead per-layer timing counters reported as deltas on the existing Data unmap status line.
-  uint64_t perfFastCount = 0, perfFbCount = 0, perfSubTicks = 0, perfCbCount = 0, perfCbTicks = 0;
-  uint64_t perfSz[4] = {};   // <=4K, <=128K, <=1M, >1M
-  uint64_t lastPerfFast = 0, lastPerfFb = 0, lastPerfSubTicks = 0, lastPerfCbCount = 0, lastPerfCbTicks = 0;
-  uint64_t lastPerfSz[4] = {};
-  uint64_t lastUfsPerf[6] = {};
   uint8_t *memory = nullptr;
   uint64_t capacity = 0;
   bool online = false;
@@ -348,7 +341,6 @@ class NativeRamBlock : public IOBlockStorageDevice {
   }
 
   void finishDirectAsync(DirectAsyncReq *req) {
-    const uint64_t cbStart = mach_absolute_time();
     const bool write = req->write;
     const bool live = req->batch.isLive();
     bool failed = req->batch.isFailed();
@@ -415,8 +407,6 @@ class NativeRamBlock : public IOBlockStorageDevice {
 
     IOStorage::complete(&completion, status, actual);
     buffer->release();
-    __atomic_fetch_add(&perfCbTicks, mach_absolute_time() - cbStart, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&perfCbCount, 1ULL, __ATOMIC_RELAXED);
     this->release();
   }
 
@@ -440,7 +430,6 @@ class NativeRamBlock : public IOBlockStorageDevice {
     if (!overlay.active || (write && overlay.readOnly)) return kDirectTryFallback;
     if (!write && !overlay.hasRange(firstPage, totalPages)) return kDirectTryFallback;
 
-    const uint64_t subStart = mach_absolute_time();
     // Wire/prepare client pages before entering gate/directActive: paging in a swappable buffer
     // from this same disk would deadlock if a barrier were waiting on directActive == 0.
     const IODirection dir = write ? kIODirectionOut : kIODirectionIn;
@@ -510,8 +499,6 @@ class NativeRamBlock : public IOBlockStorageDevice {
     if (expectedCmds > 1U && req->batch.finishMultiSubmit(static_cast<uint32_t>(rc))) {
       directDeferredPush(req);
     }
-    __atomic_fetch_add(&perfSubTicks, mach_absolute_time() - subStart, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&perfFastCount, 1ULL, __ATOMIC_RELAXED);
     return kDirectTrySubmitted;
   }
 
@@ -1037,15 +1024,11 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   if (!buffer || !completion || !completion->action || !count || block >= capacity ||
       count > capacity - block || buffer->getLength() < count * 512 ||
       (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) return kIOReturnBadArgument;
-  const uint64_t bytes = count * 512;
-  const unsigned szIdx = bytes <= 4096 ? 0 : bytes <= 131072 ? 1 : bytes <= 1048576 ? 2 : 3;
-  __atomic_fetch_add(&perfSz[szIdx], 1ULL, __ATOMIC_RELAXED);
 
   const int fast = trySubmitDirectAsync(buffer, block, count, *completion);
   if (fast == kDirectTrySubmitted) return kIOReturnSuccess;
   if (fast == kDirectTryError) return kIOReturnIOError;
 
-  __atomic_fetch_add(&perfFbCount, 1ULL, __ATOMIC_RELAXED);
   uint64_t fallbackFlag = 0;
   if (direct && directConcurrent && gate) {
     IOLockLock(gate);
@@ -1372,45 +1355,11 @@ void NativeRamBlock::storeUnmapStatus()
   uint64_t ms = 0;
   absolutetime_to_nanoseconds(__atomic_load_n(&unmapTicks, __ATOMIC_RELAXED), &ms);
   const uint64_t pages = native_data_persist_unmap_pages;
-  uint64_t ufsNow[6] = {};
-  native_ufs_perf_snapshot(ufsNow);
-  const uint64_t fastNow = __atomic_load_n(&perfFastCount, __ATOMIC_RELAXED);
-  const uint64_t fbNow = __atomic_load_n(&perfFbCount, __ATOMIC_RELAXED);
-  const uint64_t subNow = __atomic_load_n(&perfSubTicks, __ATOMIC_RELAXED);
-  const uint64_t cbCntNow = __atomic_load_n(&perfCbCount, __ATOMIC_RELAXED);
-  const uint64_t cbTicksNow = __atomic_load_n(&perfCbTicks, __ATOMIC_RELAXED);
-  uint64_t szD[4];
-  for (unsigned i = 0; i < 4; ++i) {
-    const uint64_t v = __atomic_load_n(&perfSz[i], __ATOMIC_RELAXED);
-    szD[i] = v - lastPerfSz[i];
-    lastPerfSz[i] = v;
-  }
-  const uint64_t fastD = fastNow - lastPerfFast; lastPerfFast = fastNow;
-  const uint64_t fbD = fbNow - lastPerfFb; lastPerfFb = fbNow;
-  const uint64_t subD = subNow - lastPerfSubTicks; lastPerfSubTicks = subNow;
-  const uint64_t cbCntD = cbCntNow - lastPerfCbCount; lastPerfCbCount = cbCntNow;
-  const uint64_t cbTicksD = cbTicksNow - lastPerfCbTicks; lastPerfCbTicks = cbTicksNow;
-  uint64_t ufsD[6];
-  for (unsigned i = 0; i < 6; ++i) {
-    ufsD[i] = ufsNow[i] >= lastUfsPerf[i] ? (ufsNow[i] - lastUfsPerf[i]) : 0;
-    lastUfsPerf[i] = ufsNow[i];
-  }
-  auto ticksToUs = [](uint64_t t) -> uint64_t {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(t, &ns);
-    return ns / 1000;
-  };
-  const uint64_t subUs = fastD ? ticksToUs(subD) / fastD : 0;
-  const uint64_t devUs = ufsD[0] ? ticksToUs(ufsD[1]) / ufsD[0] : 0;
-  const uint64_t irq2cbUs = ufsD[2] ? ticksToUs(ufsD[3]) / ufsD[2] : 0;
-  const uint64_t cbUs = cbCntD ? ticksToUs(cbTicksD) / cbCntD : 0;
-  const uint64_t qosMs = ticksToUs(ufsD[5]) / 1000;
   erhai_log::logf("NativeRamBlock: ",
                   "Data unmap: %llu calls, %llu pages (%llu MiB) unmapped on UFS in %llu ms, %llu extents with no whole page "
-                  "(or skipped), %llu failed; io fast %llu fb %llu sz %llu/%llu/%llu/%llu sub %llu dev %llu irq2cb %llu cb %llu us qos %llu/%llums",
+                  "(or skipped), %llu failed",
                   native_data_persist_unmap_calls, pages, pages / 256, ms / 1000000,
-                  native_data_persist_unmap_skipped, native_data_persist_unmap_failures,
-                  fastD, fbD, szD[0], szD[1], szD[2], szD[3], subUs, devUs, irq2cbUs, cbUs, ufsD[4], qosMs);
+                  native_data_persist_unmap_skipped, native_data_persist_unmap_failures);
 }
 
 // Unmap (TRIM) of the volatile disk: the pages APFS freed go back to the pool. Never allocates.

@@ -42,6 +42,18 @@ int main() {
     // General report 3b 03 0c 01 state, and the unrelated battery report 0x0e.
     uint8_t status[]={0x0c,1,1}, battery[]={0x0e,2,80,0};
     assert(erhaiwire::touchpadStatus(status,3)==1 && erhaiwire::touchpadStatus(battery,4)==-1);
+    erhaiwire::CoverBattery level;
+    assert(level.percent==-1 && !erhaiwire::batteryStatus(status,3,level) && !erhaiwire::batteryStatus(battery,3,level));
+    assert(erhaiwire::batteryStatus(battery,4,level) && level.percent==80 && !level.charging);
+    uint8_t charging[]={0x0e,2,87,0x3f}, full[]={0x0e,2,100,0x20}, empty[]={0x0e,2,0,0x30}, absurd[]={0x0e,2,101,0};
+    assert(erhaiwire::batteryStatus(charging,4,level) && level.percent==87 && level.charging);
+    assert(erhaiwire::batteryStatus(empty,4,level) && level.percent==0 && level.charging);
+    for(uint8_t state : {0x00,0x10,0x20}) {       // a cover without a battery
+        uint8_t none[]={0x0e,2,0,state};
+        assert(erhaiwire::batteryStatus(none,4,level) && !(level!=erhaiwire::CoverBattery{}));
+    }
+    assert(erhaiwire::batteryStatus(full,4,level) && level.percent==100 && !level.charging);
+    assert(!erhaiwire::batteryStatus(absurd,4,level) && level.percent==100);
     // The host command is the vendor's 3a 03 11 01 00 in the standard frame.
     uint8_t tx[32];uint16_t crc;
     const unsigned size=erhaiwire::emit(tx,0x3a,erhaiwire::touchpadOn,sizeof(erhaiwire::touchpadOn),crc);
@@ -106,6 +118,15 @@ int main() {
     assert(erhaiwire::silentAt(1000, 1000) == 3000);
     assert(erhaiwire::silentAt(1000, 2499) == 3000 && erhaiwire::silentAt(1000, 2501) == 3001);
     assert(erhaiwire::silentAt(1000, 60000) == 60500);
+
+    // The keys of a starting cover: from its first heartbeat or the end of the handshake, or after 2 s without either.
+    erhaiwire::KeyGate gate;
+    gate.starting(1000);
+    assert(!gate.open(1000) && !gate.open(2999) && gate.open(3000));
+    gate.ready();
+    assert(gate.open(1100));
+    gate.starting(9000);   // it restarted
+    assert(!gate.open(9100));
 
     // Idle / detect / recheck state machine matching oneplus-pogo-keyboard.c:
     // - Detached idle stays armed on the detect falling-edge IRQ without polling.

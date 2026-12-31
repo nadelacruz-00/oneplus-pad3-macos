@@ -94,8 +94,6 @@ public:
     IOReturn runPending();
     /* Synchronous recovery of `cause` (takes the power mutex). */
     IOReturn recover(uint8_t cause,uint64_t detail);
-    /* Final loss without a recovery attempt. Takes the power mutex. */
-    void declareLost(uint8_t cause,uint64_t detail,IOReturn result);
     /* Service thread, every watchdogPeriodMs while work is in flight (A830Dcvs calls it); returns true on a new hang. */
     bool watchdogTick(uint64_t now);
     static uint16_t reasonOf(uint8_t cause);
@@ -142,9 +140,6 @@ private:
 };
 
 extern "C" {
-/* Fault entry for the other modules (A830Irq fault_call, A830Gmu gmuWork/aoIrq, NativeAdrenoRing fenced write, the S8
- * self-test): forwards to the recovery of the running device; a no-op before S10. Interrupt-safe. */
-void adreno830_recovery_report(uint8_t cause,uint64_t detail);
 /* The running device's recovery counters (false before init): machdep.sm8750_gpu_recovery. */
 bool adreno830_recovery_stats(A830RecoveryStats *out);
 /* The hang verdict's snapshot on the console (the board's; a weak no-op without it), once the CP pipe and SMMU registers are in. Thread

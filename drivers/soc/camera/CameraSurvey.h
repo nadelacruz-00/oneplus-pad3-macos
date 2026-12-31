@@ -172,7 +172,7 @@ struct Survey {
   BlockState blocks[kBlockCount];
   CciState cci;
   Se1State se1;
-  PinState pins[kPinCount];
+  PinState reset[kSensorCount];   // the sensors' reset pins (0 where the PMIC has it)
   RailState rails[kRailCount];
   SmmuState smmu;
   unsigned loads = 0, pmicReads = 0, pmicFailures = 0;
@@ -347,10 +347,8 @@ class Surveyor {
 
   void pins(Survey &s)
   {
-    for (unsigned i = 0; i < kPinCount; ++i) {
-      s.pins[i].cfg = ld(tlmmCfg(kPins[i].gpio));
-      s.pins[i].io = ld(tlmmIo(kPins[i].gpio));
-    }
+    for (unsigned i = 0; i < kSensorCount; ++i)
+      if (const unsigned gpio = kSensors[i].resetPin; gpio != kNoPin) s.reset[i] = PinState{ld(tlmmCfg(gpio)), ld(tlmmIo(gpio))};
   }
 
   void rails(Survey &s)
@@ -393,7 +391,7 @@ class Surveyor {
       r.read = true;
     }
     if (p_.cmdDb)
-      for (unsigned i = 0; i < kRailCount; ++i) s.rails[i].cmdDbRc = p_.cmdDb(p_.ctx, kRails[i].cmdDb, &s.rails[i].address);
+      for (unsigned i = 0; i < kRailCount; ++i) s.rails[i].cmdDbRc = p_.cmdDb(p_.ctx, kRails[i].name, &s.rails[i].address);
   }
 
   // ARM SMMUv2 (MMU-500): SCR0 +0, IDR0 +0x20, IDR1 +0x24 (31 PAGESIZE 64K, 30:28 NUMPAGENDXB, 7:0 NUMCB), IDR0 7:0 NUMSMRG; SMR n
@@ -453,10 +451,6 @@ inline Survey survey(const Loader &l, const Pmic &p, const SurveyOptions &o)   /
 
 // ------------------------------------------------------------------------------------------------------- level 2's checks
 // Whether level 2 may power a sensor, from the survey alone. nullptr = yes; else why not (nothing is written for that sensor).
-struct BusChoice {
-  bool rearCci = true;   // the rear sensor through CCI0 (else software I2C on gpio115/116)
-  bool blind = false;    // vote a rail whose PMIC state could not be read
-};
 inline const char *railRefusal(const Survey &s, unsigned i, bool blind)
 {
   const RailState &r = s.rails[i];
@@ -466,19 +460,17 @@ inline const char *railRefusal(const Survey &s, unsigned i, bool blind)
   if (r.enabled() && (r.mv + 8 < kRails[i].mv || r.mv > kRails[i].mv + 8)) return "found enabled at another voltage";
   return nullptr;
 }
-inline const char *sensorRefusal(const Survey &s, Sensor which, const BusChoice &bus)
+// blind: vote a rail whose PMIC state could not be read.
+inline const char *sensorRefusal(const Survey &s, const Sensor &f, bool blind)
 {
-  const bool rear = which == Sensor::rear;
-  const SensorFacts &f = kSensors[rear ? 0 : 1];
   if (!s.mclk.read) return s.mclk.why && !strcmp(s.mclk.why, "not surveyed") ? "the MCLK controller was not surveyed"
                                                                                        : "the MCLK controller was not read (its GCC AHB is off)";
   if (branchEnabled(s.mclk.branch[f.mclk]) || branchRunning(s.mclk.branch[f.mclk])) return "its MCLK branch is already on";
-  if (!rear && pinDrivenHigh(s.pins[kPinFrontReset].cfg, s.pins[kPinFrontReset].io)) return "sensor reset already released";
-  const unsigned first = rear ? kRailRearVddd : kRailFrontVddio, count = 3;
-  for (unsigned i = first; i < first + count; ++i)
-    if (const char *why = railRefusal(s, i, bus.blind)) return why;
-  if (rear && bus.rearCci) {
-    if (!s.cc.read) return "CAMCC was not read: the rear's CCI0 cannot be checked";
+  if (const PinState &reset = s.reset[sensorAt(f.position) - kSensors]; pinDrivenHigh(reset.cfg, reset.io)) return "sensor reset already released";
+  for (unsigned rail : f.supply)
+    if (const char *why = railRefusal(s, rail, blind)) return why;
+  if (f.cci) {
+    if (!s.cc.read) return "CAMCC was not read: CCI0 cannot be checked";
     if (branchEnabled(s.cc.branchAt(kCcCci0)) && s.cci.read && (s.cci.curCount[0] || s.cci.curCount[1]))
       return "CCI0 is running with queued words (someone else drives it)";
   }

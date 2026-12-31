@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:35:58 +0800
+Subject: [PATCH] vm: contiguous pages for a memory entry
+
+A hypervisor maps a guest's memory with one entry for each contiguous
+run, so a driver that hands it gigabytes wants large runs, and pages that
+nothing frees while the hypervisor or a process still uses them.
+cpm_allocate() gives the first, but its pages belong to no object: a
+driver can only map them as device memory, page by page, and a process
+that duplicated the mapping would keep it after they are freed.
+
+mach_memory_entry_populate_contiguous() puts such a run into the object
+of a memory entry instead. Whoever maps the entry holds the pages, and they
+are freed with the last reference. It waits for pageout, as a fault does:
+cpm_allocate() by itself fails on a system whose memory is in use.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/vm/vm_memory_entry.c b/osfmk/vm/vm_memory_entry.c
+index a92c3c0..4233f3e 100644
+--- a/osfmk/vm/vm_memory_entry.c
++++ b/osfmk/vm/vm_memory_entry.c
+@@ -41,6 +41,8 @@
+ #include <vm/vm_object_internal.h>
+ #include <vm/vm_iokit.h>
+ #include <vm/vm_map_lock_internal.h>
++#include <vm/cpm_internal.h>
++#include <vm/vm_page_internal.h>
+ 
+ static void mach_memory_entry_no_senders(ipc_port_t, mach_port_mscount_t);
+ 
+@@ -2384,6 +2386,58 @@ vm_convert_port_to_copy_object(
+ 	return vm_named_entry_to_vm_object(named_entry);
+ }
+ 
++/*
++ *	Routine:	mach_memory_entry_populate_contiguous
++ *	Purpose:
++ *		Give a range of a new memory entry (MAP_MEM_NAMED_CREATE) its
++ *		pages: zeroed, wired, physically contiguous and aligned to the
++ *		range's size, a power of two.  They are ordinary pages of the
++ *		entry's object, freed with it, so a driver that hands them to
++ *		a hypervisor only has to keep its reference on the entry.
++ *		KERN_NO_SPACE: there are no such pages; smaller ranges may do.
++ *	Conditions:
++ *		The range has no pages and the entry is not mapped yet.
++ */
++kern_return_t
++mach_memory_entry_populate_contiguous(
++	ipc_port_t              port,
++	memory_object_offset_t  offset,
++	vm_size_t               size,
++	ppnum_t                *first)
++{
++	vm_object_t     object = vm_convert_port_to_copy_object(port);
++	vm_page_t       page, next;
++	kern_return_t   kr;
++
++	if (object == VM_OBJECT_NULL || !object->internal ||
++	    size < PAGE_SIZE || (size & (size - 1)) || page_aligned(offset) == FALSE ||
++	    offset > object->vo_size || size > object->vo_size - offset) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	/* cpm_allocate() fails for want of free pages where others wait for them. */
++	while (vm_page_free_count < vm_page_free_target) {
++		if (!vm_page_wait(THREAD_ABORTSAFE)) {
++			return KERN_ABORTED;
++		}
++	}
++	kr = cpm_allocate(size, &page, 0, (ppnum_t)(atop(size) - 1), TRUE, KMA_ZERO);
++	if (kr != KERN_SUCCESS) {
++		return kr;
++	}
++	*first = VM_PAGE_GET_PHYS_PAGE(page);
++
++	vm_object_lock(object);
++	for (; page != VM_PAGE_NULL; page = next, offset += PAGE_SIZE) {
++		next = NEXT_PAGE(page);
++		*NEXT_PAGE_PTR(page) = VM_PAGE_NULL;
++		vm_page_insert_wired(page, object, offset, VM_KERN_MEMORY_HV);
++		page->vmp_busy = FALSE;
++	}
++	vm_object_unlock(object);
++	return KERN_SUCCESS;
++}
++
+ #pragma mark - tests
+ #if DEBUG || DEVELOPMENT
+ 
+diff --git a/osfmk/vm/vm_memory_entry_xnu.h b/osfmk/vm/vm_memory_entry_xnu.h
+index 04f7cb5..d38ec3c 100644
+--- a/osfmk/vm/vm_memory_entry_xnu.h
++++ b/osfmk/vm/vm_memory_entry_xnu.h
+@@ -37,6 +37,11 @@
+ __BEGIN_DECLS
+ 
+ extern void mach_memory_entry_port_release(ipc_port_t port);
++extern kern_return_t mach_memory_entry_populate_contiguous(
++	ipc_port_t              port,
++	memory_object_offset_t  offset,
++	vm_size_t               size,
++	ppnum_t                *first);
+ extern vm_named_entry_t mach_memory_entry_from_port(ipc_port_t port);
+ extern struct vm_named_entry *mach_memory_entry_allocate(ipc_port_t *user_handle_p);
+ 

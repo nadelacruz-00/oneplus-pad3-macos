@@ -19,7 +19,6 @@ static inline void touch_spi_pace(struct touch_spi *spi);
 static inline void touch_spi_pace_queued(struct touch_spi *spi);
 static inline void touch_spi_pace_loaded(struct touch_spi *spi, uint32_t sample);
 static inline void touch_delay_us(unsigned us);
-static inline void touch_sleep_ms(unsigned ms);
 
 /* Input levels seen on the bus, one bit per pin in touch_spi_pin's order. */
 struct touch_spi_levels {

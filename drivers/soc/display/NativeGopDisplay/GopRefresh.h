@@ -67,17 +67,13 @@ struct VblDecision {
 // Decide whether VBL ticks come from Sm8750Dpu's INTF1 vsync interrupt or fall back to the software timer.
 // When hwIrqLive is true, the software timer never runs; otherwise
 // the existing idle/dark software timer rules apply while preserving active VSync clients or held timed swaps.
-constexpr VblDecision chooseVblSource(bool hwIrqLive, bool panelOff, bool idleStop, bool darkStop, unsigned refreshLeft, bool unfinished,
-                                      bool waiting, bool queued, bool recentActivity,
-                                      bool vsyncClients = false, bool timedHeld = false)
+constexpr VblDecision chooseVblSource(bool hwIrqLive, bool panelOff, unsigned refreshLeft, bool unfinished, bool waiting,
+                                      bool queued, bool recentActivity, bool vsyncClients = false, bool timedHeld = false)
 {
     VblDecision d;
-    if (panelOff) {
-        if (darkStop && !refreshLeft && !unfinished && !waiting && !queued) {
-            d.source = VblSource::Stopped;
-            d.darkStopped = true;
-            return d;
-        }
+    if (panelOff && !refreshLeft && !unfinished && !waiting && !queued) {
+        d.darkStopped = true;
+        return d;
     }
     if (hwIrqLive && !panelOff) {
         d.keepHwVsync = queued || waiting || refreshLeft != 0 || unfinished || recentActivity || vsyncClients || timedHeld;
@@ -85,14 +81,9 @@ constexpr VblDecision chooseVblSource(bool hwIrqLive, bool panelOff, bool idleSt
         d.idleStopped = !d.keepHwVsync;
         return d;
     }
-    if (idleStop && !refreshLeft && !unfinished && !vsyncClients && !timedHeld && (waiting || !queued)) {
+    if (!refreshLeft && !unfinished && !vsyncClients && !timedHeld && (waiting || !queued)) {
         d.source = VblSource::Stopped;
         d.idleStopped = true;
-        return d;
-    }
-    if (darkStop && panelOff && !refreshLeft && !unfinished && !waiting && !queued) {
-        d.source = VblSource::Stopped;
-        d.darkStopped = true;
         return d;
     }
     d.source = VblSource::SoftwareTimer;

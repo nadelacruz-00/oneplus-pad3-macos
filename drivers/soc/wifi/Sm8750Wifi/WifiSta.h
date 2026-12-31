@@ -5,10 +5,10 @@
 // repository; the messages are WifiAssoc.h's, the frames WifiDot11.h's.
 //
 // The steps, each with its own deadline:
-//   701 the join profile          <- machdep.sm8750_wifi_join (the owner hands it in: staSetProfile)
+//   701 the join profile          <- the system's SET20 (the owner hands it in: staSetProfile)
 //   702 the network               -- the profile's network out of the scan list: the strongest of its access points, a 5 GHz
 //                                    one first (the profile's access point when it names one)
-//   703 a scan of our own         -> only when the list does not have it (at most sm8750-wifi-l7scans of them)
+//   703 a scan of our own         -> only when the list does not have it (at most StaOptions::rescans of them)
 //   704 the station's parameters  -> 802.3 out and in, the stream count, the power-save parameters, power save off
 //   705 the peer                  -> WMI_PEER_CREATE for the access point
 //   706 its peer map              <- the data interface names the peer (HTT peer map)
@@ -19,7 +19,7 @@
 //   711 the peer's association    -> WMI_PEER_ASSOC with its rates and (WPA2) the four-way-handshake flag; its confirmation
 //   712 the station up            -> WMI_VDEV_UP with the network's address and the association identifier
 //   713 authorised                -> an open network's peer is authorised at once; a WPA2 network's waits for the keys
-//   714 associated                -- watched: a deauthentication, a disassociation, a kickout or a beacon miss ends it
+//   714 associated                -- watched: a deauthentication, a disassociation or a beacon miss ends it
 //   715 the teardown              -> (a deauthentication of ours), the station down, the peer deleted, the device stopped
 // Every command is written into the outbox (`out`), and the owner sends it and calls staSent: one command outstanding at a
 // time, as on level 6. The log gets step names, status codes, counts and lengths: never the network's name, an address or a key.
@@ -47,26 +47,10 @@ enum StaError : int {
   kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12,
 };
 
-// sm8750-wifi-l7 (a bitmask; a decimal value is always safe to write)
-constexpr uint32_t kStaFlagParams = 1u << 0;      // the station's parameters after the virtual device (704)
-constexpr uint32_t kStaFlagPeerData = 1u << 1;    // the peer's default routing and reorder queues (707)
-constexpr uint32_t kStaFlagPeerMap = 1u << 2;     // wait for the data interface's peer map (706)
-constexpr uint32_t kStaFlagPrefer5 = 1u << 3;     // a 5 GHz access point before a 2.4 GHz one
-constexpr uint32_t kStaFlagRadarOk = 1u << 4;     // a radar channel may be chosen (joined passively: the device listens first)
-constexpr uint32_t kStaFlagDeauth = 1u << 5;      // the teardown says goodbye with a deauthentication of ours
-constexpr uint32_t kStaFlagNativeWifi = 1u << 6;  // native Wi-Fi frames out and in instead of 802.3 (the A/B of 704's format)
-constexpr uint32_t kStaFlagNoJoin = 1u << 7;      // choose and log the network, then stop: nothing is created (a dry run)
-// Boot 10a (2026-11-13): these three came with its lessons.
-constexpr uint32_t kStaFlagTxPower = 1u << 8;     // the radio's transmit power limits (both bands) with the parameters of 704
-constexpr uint32_t kStaFlagDirected = 1u << 9;    // level 7's own scans begin with directed probes (a network that hides its name)
-constexpr uint32_t kStaFlagNextAp = 1u << 10;     // an access point that does not answer or refuses: the next candidate is tried
-constexpr uint32_t kStaFlagsDefault = kStaFlagParams | kStaFlagPeerData | kStaFlagPeerMap | kStaFlagPrefer5 |
-                                      kStaFlagRadarOk | kStaFlagDeauth | kStaFlagTxPower | kStaFlagDirected | kStaFlagNextAp;
-
 // Keep radar distinct for diagnostics and passive operation. A permitted radar channel competes
 // on signal with other 5 GHz channels. Below minRssi5 both yield to 2.4 GHz.
 enum StaClass : uint32_t { kStaClass5 = 0, kStaClassRadar = 1, kStaClass24 = 2, kStaClassWeak5 = 3 };
-constexpr unsigned kStaCandidatesMax = 6;
+constexpr unsigned kStaCandidatesMax = 4;   // how many access points of the name are tried, one after another
 
 inline const char *staClassName(uint32_t c)
 {
@@ -113,12 +97,21 @@ enum StaReport : uint32_t {
   kStaRepCandidateEnd,     // a: the candidate's number, b: what ended it (the StaError, as a positive number)
   kStaRepFrameCheck,       // a: the frame's descriptor, b: the check's bits (StaFrameCheck)
   kStaRepScanPlan,         // a: the scan's number, b: its kind (1 directed 5 GHz, 2 directed 2.4 GHz, 3 passive) | channels << 8
-  kStaRepKickoutKept,      // a: the firmware's reason, b: how many in this association (options.kickoutEnds off)
+  kStaRepKickoutKept,      // a: the firmware's reason, b: how many in this association
   kStaRepSaeArmed,         // a: 1 if SAE H2E, 0 if H&P; b: 0
   kStaRepSaeFrame,         // a: SAE transaction (1 commit, 2 confirm), b: payload bytes
+  kStaRepPmfRefused,       // a: why (StaPmfRefusal), b: the reason the frame gives, or its receive status
+  kStaRepGroupMissed,      // a: the key index a group frame names that does not decrypt (the first one under this key)
+  kStaRepGroupLost,        // a: the frames that did not decrypt, b: over how many milliseconds
+  kStaRepSaQuery,          // a: the event (StaSaQueryEvent), b: the reason, the request's number, or sent | acknowledged << 8
 };
 
-enum StaDisconnect : uint32_t { kStaDiscNone = 0, kStaDiscDeauth, kStaDiscDisassoc, kStaDiscKickout, kStaDiscBeaconMiss };
+enum StaDisconnect : uint32_t {
+  kStaDiscNone = 0, kStaDiscDeauth, kStaDiscDisassoc, kStaDiscBeaconMiss, kStaDiscSaQuery, kStaDiscGroupKey
+};
+// A deauthentication or disassociation that management frame protection does not let end the association.
+enum StaPmfRefusal : uint32_t { kStaRefusedNotKnown = 0, kStaRefusedOpen, kStaRefusedReplay, kStaRefusedGroup, kStaRefusedUnread };
+enum StaSaQueryEvent : uint32_t { kStaSaQueryAsked = 0, kStaSaQueryAnswered, kStaSaQueryUnanswered, kStaSaQueryOurAnswer };
 enum StaTeardownPiece : uint32_t { kStaTdDeauth = 1, kStaTdDown, kStaTdPeerDelete, kStaTdStop };
 
 inline const char *staStepName(int step)
@@ -169,29 +162,36 @@ inline const char *staDisconnectName(uint32_t kind)
   switch (kind) {
   case kStaDiscDeauth: return "a deauthentication";
   case kStaDiscDisassoc: return "a disassociation";
-  case kStaDiscKickout: return "the firmware's kickout";
   case kStaDiscBeaconMiss: return "a beacon miss";
+  case kStaDiscSaQuery: return "no answer to our SA Query";
+  case kStaDiscGroupKey: return "a group key we were not given";
   default: return "nothing";
   }
 }
 
+inline const char *staPmfRefusalName(uint32_t why)
+{
+  switch (why) {
+  case kStaRefusedNotKnown: return "unprotected, it says the access point does not know us: the SA Query asks";
+  case kStaRefusedOpen: return "unprotected";
+  case kStaRefusedReplay: return "protected with an old packet number";
+  case kStaRefusedGroup: return "group addressed without a valid integrity code";
+  default: return "it did not decrypt";
+  }
+}
+
 struct StaOptions {
-  uint32_t flags = kStaFlagsDefault;
   uint32_t vdevId = 0;
   uint32_t chains = 2;                 // the radio's chains: the device's stream count (704)
   uint32_t profileWaitMs = kAssocProfileWaitMs;
   uint32_t stepMs = 3000;              // a command's answer (the start response, the peer map, the confirmation)
   uint32_t frameWaitMs = kAssocFrameWaitMs, frameTries = kAssocFrameTries;
-  uint32_t holdMs = kAssocHoldMs;      // associated: how long the watch runs; 0: until the owner stops it
   uint32_t rescans = 3, scanWaitMs = kScanWaitMsDefault;
-  uint32_t maxCandidates = 4;          // how many access points of the name are tried, one after another (bit 10)
   uint32_t paceMs = 20;                // between the many small commands of 704 and 707
   int32_t minRssi5 = -82;              // a 5 GHz access point weaker than this loses to a stronger 2.4 GHz one
   uint32_t phy = 0;                    // boot 10r: the most wanted (WifiHtVht.h kPhyLegacy, kPhyHt, kPhyVht)
-  // 2026-11-20 (WIFI-DEAF-REJOIN.md): scanFirst: one scan of our own before the choice (a rejoin after an end that was not
-  // ours: a supplicant scans after such a disconnect); kickoutEnds: the firmware's kickout ends the association (the old
-  // behaviour; by default it is reported and the association kept, as ath12k's low-ack report is)
-  bool scanFirst = false, kickoutEnds = false;
+  // One scan of our own before the choice (a rejoin after an end that was not ours: a supplicant scans after such a disconnect).
+  bool scanFirst = false;
 };
 
 struct StaDma {
@@ -217,7 +217,7 @@ struct StaEnv {
 
 struct StaChoice {
   bool found = false;
-  uint32_t index = 0, candidates = 0, excludedRadar = 0, excludedDomain = 0;
+  uint32_t index = 0, candidates = 0, excludedDomain = 0;
   uint32_t freq = 0, channel = 0;
   int32_t rssi = 0;
   bool band5 = false, passive = false, radar = false;
@@ -238,6 +238,33 @@ struct StaPmf {
   uint8_t lastIpn[kBipIpnBytes] = {};
   uint64_t rxMgmtPn = 0;
   uint64_t txMgmtPn = 0;
+};
+
+// wpa_supplicant's sme.c: a request every 201 TU until 1000 TU have passed, and no other query within 10 s.
+constexpr uint32_t kSaQueryRetryMs = 206, kSaQueryTries = 5, kSaQueryQuietMs = 10000;
+constexpr uint32_t kSaQueryLogged = 4;                                          // queries logged in one association
+constexpr uint32_t kSaQueryDescBase = 0x5a000000, kSaQueryDescAnswer = 1u << 16;   // completion ids: the identifier in 15:0
+
+struct StaSaQuery {
+  bool active = false, answer = false;   // ours is under way; the access point's request waits for our answer
+  uint16_t answerId = 0, firstId = 0;    // our requests carry firstId, firstId + 1, ...
+  uint16_t reason = 0;
+  uint32_t sent = 0, acked = 0, begun = 0, answers = 0;
+  uint64_t begunAt = 0, nextAt = 0;
+};
+
+// The access point's group frames under the group key installed. When it changes the key and we miss the handshake, none
+// decrypts any more: the association ends after kGroupMissedFrames over kGroupMissedMs with not one read between them. An
+// access point that keeps a group key for each VLAN sends us frames we never could read, between ones we do: `others` counts
+// those, and as many of them mean that missed frames say nothing here. As that takes time to see, one end by this rule holds
+// the next one off for kGroupHoldOffMs, so that such a network is not left again and again. The three numbers are ours, not
+// measured ones.
+constexpr uint32_t kGroupMissedFrames = 16, kGroupMissedMs = 5000, kGroupHoldOffMs = 600000;
+
+struct StaGroupWatch {
+  bool keyed = false, read = false, said = false;   // a key is installed; it has read a frame
+  uint32_t missed = 0, others = 0;                  // since the last one read; followed by one read
+  uint64_t since = 0;
 };
 
 struct Sta {
@@ -290,7 +317,11 @@ struct Sta {
   uint64_t teardownWait = 0;
   // PMF (802.11w) per-association state
   StaPmf pmf;
-  uint32_t pmfDropped = 0;
+  uint32_t pmfDropped = 0, pmfRefusalsSaid = 0;
+  StaSaQuery saQuery;
+  StaGroupWatch group;
+  uint64_t groupLostAt = 0;             // the last end by a stale group key; kept from join to join
+  bool scanning = false;                // the owner's: a scan holds the radio off the channel
   // counters
   uint32_t events = 0, mgmtSeen = 0, mgmtOurs = 0, mgmtOthers = 0;
   void (*note)(void *ctx, int step, const char *what) = nullptr;
@@ -329,6 +360,19 @@ inline uint16_t staOwnRsnCaps(const Sta &s)
   return caps;
 }
 
+// The firmware installed a key of this association.
+inline void staKeyInstalled(Sta &s, bool group)
+{
+  if (!group) {
+    if (staPmfActive(s)) s.pmf.txProtected = true;
+    return;
+  }
+  const uint32_t others = s.group.others;
+  s.group = StaGroupWatch{};
+  s.group.keyed = true;
+  if (others >= kGroupMissedFrames) s.group.others = others;
+}
+
 inline bool staPmfArm(Sta &s, uint8_t keyId, const uint8_t key[16], uint64_t rsc)
 {
   if (!staPmfActive(s) || !key || (keyId != 4 && keyId != 5)) return false;
@@ -339,16 +383,21 @@ inline bool staPmfArm(Sta &s, uint8_t keyId, const uint8_t key[16], uint64_t rsc
   return true;
 }
 
+// The replay rule of the protected management frames: the packet number is newer than every accepted one.
+inline bool staMgmtPnTake(StaPmf &p, uint64_t pn)
+{
+  if (pn == 0 || (p.rxMgmtPnSet && pn <= p.rxMgmtPn)) return false;
+  p.rxMgmtPn = pn;
+  p.rxMgmtPnSet = true;
+  return true;
+}
+
 inline bool staPmfEndAllowed(Sta &s, const uint8_t *f, uint32_t length, const Dot11Answer &a)
 {
   if (!staPmfActive(s)) return !a.protectedFrame;
   if (a.toUs) {
     if (!s.pmf.txProtected) return !a.protectedFrame;
-    if (!a.protectedFrame) return false;
-    if (a.pn == 0 || (s.pmf.rxMgmtPnSet && a.pn <= s.pmf.rxMgmtPn)) return false;
-    s.pmf.rxMgmtPn = a.pn;
-    s.pmf.rxMgmtPnSet = true;
-    return true;
+    return a.protectedFrame && staMgmtPnTake(s.pmf, a.pn);
   }
   if (a.broadcast) {
     if (!s.assocAnswered || s.assocStatus != kDot11StatusSuccess) return !a.protectedFrame;
@@ -390,9 +439,20 @@ inline void say(Sta &s, uint32_t what, uint32_t a, uint32_t b)
 inline void beginTeardown(Sta &s, uint64_t nowMs)
 {
   s.outLength = 0;
+  s.saQuery.active = s.saQuery.answer = false;
   enter(s, kStaTeardown, nowMs, s.options.stepMs * 4);
   s.teardownWait = 0;
   s.tdPhase = 0;
+}
+
+// An established association that is over, by something else than our own wish.
+inline void loseAssociation(Sta &s, uint32_t kind, uint32_t reason, uint64_t nowMs)
+{
+  s.disconnect = kind;
+  s.disconnectReason = reason;
+  s.disconnectMs = s.associatedAt ? uint32_t(nowMs - s.associatedAt) : 0;
+  say(s, kStaRepDisconnect, kind, reason);
+  beginTeardown(s, nowMs);
 }
 
 inline int fail(Sta &s, int error, uint64_t nowMs)
@@ -478,15 +538,14 @@ struct CandidateRank {
 
 // Rank before limiting the list. Incompatible entries cannot crowd out a usable BSS, but remain
 // available to report a security error when no candidate matches the profile.
-inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint32_t &total, uint32_t &radar, uint32_t &hidden)
+inline uint32_t chooseAll(const Sta &s, StaChoice (&out)[kStaCandidatesMax], uint32_t &total, uint32_t &hidden)
 {
-  total = radar = hidden = 0;
+  total = hidden = 0;
   uint32_t outside = 0;
-  if (!s.env.scan || !out || !capacity) return 0;
+  if (!s.env.scan) return 0;
   const ScanList &list = *s.env.scan;
   uint32_t kept = 0;
   CandidateRank keys[kStaCandidatesMax] = {};
-  if (capacity > kStaCandidatesMax) capacity = kStaCandidatesMax;
   for (uint32_t i = 0; i < list.count; ++i) {
     const ScanEntry &e = list.entries[i];
     if (e.hidden) {
@@ -508,46 +567,28 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
       ++outside;
       continue;
     }
-    if (c.radar && !(s.options.flags & kStaFlagRadarOk)) {
-      ++radar;
-      continue;
-    }
     c.cls = classOf(s, c);
     SecurityChoice selection;
-    const bool prefer5 = s.options.flags & kStaFlagPrefer5;
-    const uint32_t band = !prefer5 || c.cls == kStaClassRadar ? kStaClass5 : c.cls;
+    const uint32_t band = c.cls == kStaClassRadar ? kStaClass5 : c.cls;
     const CandidateRank key{selectSecurity(s.security, e, selection), s.bssidGiven && sameMac(e.bssid, s.bssidPref),
-                            band, c.rssi, prefer5 && c.radar};
+                            band, c.rssi, c.radar};
     uint32_t at = kept;
     while (at > 0 && key.before(keys[at - 1])) --at;
-    if (at >= capacity) continue;
-    const uint32_t last = kept < capacity ? kept : capacity - 1;
+    if (at >= kStaCandidatesMax) continue;
+    const uint32_t last = kept < kStaCandidatesMax ? kept : kStaCandidatesMax - 1;
     for (uint32_t k = last; k > at; --k) {
       out[k] = out[k - 1];
       keys[k] = keys[k - 1];
     }
     out[at] = c;
     keys[at] = key;
-    if (kept < capacity) ++kept;
+    if (kept < kStaCandidatesMax) ++kept;
   }
   for (uint32_t i = 0; i < kept; ++i) {
     out[i].candidates = total;
-    out[i].excludedRadar = radar;
     out[i].excludedDomain = outside;
   }
   return kept;
-}
-
-// The first candidate (the tests' and the dry run's view).
-inline StaChoice choose(const Sta &s)
-{
-  StaChoice list[kStaCandidatesMax];
-  uint32_t total = 0, radar = 0, hidden = 0;
-  const uint32_t n = chooseAll(s, list, kStaCandidatesMax, total, radar, hidden);
-  StaChoice none;
-  none.candidates = total;
-  none.excludedRadar = radar;
-  return n ? list[0] : none;
 }
 
 // The security the profile wants against the network's: open needs an open network; WPA2-PSK prefers
@@ -640,20 +681,18 @@ inline bool securityFits(Sta &s)
 }
 
 // The station's parameters, in the order this chip's own host sends them after a virtual device: the transmit
-// encapsulation, the receive decapsulation, the stream count, the three power-save parameters, power save off — and (bit 8)
-// the radio's transmit power limits for both bands, which that host sends right after them (its value for this chip: 30
-// half-dB with the SAR reason). Level 6 sent none of them before boot 10a.
-inline uint32_t paramCount(const Sta &s) { return (s.options.flags & kStaFlagTxPower) ? 9u : 7u; }
+// encapsulation, the receive decapsulation, the stream count, the three power-save parameters, power save off, and the radio's
+// transmit power limits for both bands (its value for this chip: 30 half-dB with the SAR reason).
+constexpr uint32_t kStaParamCount = 9;
 
 inline bool postParam(Sta &s, uint32_t index)
 {
   const uint32_t vdev = s.options.vdevId;
-  const uint32_t format = (s.options.flags & kStaFlagNativeWifi) ? kWmiTxRxNativeWifi : kWmiTxRxEthernet;
   const uint32_t nss = s.options.chains ? s.options.chains : 1;
   return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) -> uint32_t {
     switch (index) {
-    case 0: return assocBuildVdevSetParam(w, b, c, vdev, kWmiVdevParamTxEncapType, format);
-    case 1: return assocBuildVdevSetParam(w, b, c, vdev, kWmiVdevParamRxDecapType, format);
+    case 0: return assocBuildVdevSetParam(w, b, c, vdev, kWmiVdevParamTxEncapType, kWmiTxRxEthernet);
+    case 1: return assocBuildVdevSetParam(w, b, c, vdev, kWmiVdevParamRxDecapType, kWmiTxRxEthernet);
     case 2: return assocBuildVdevSetParam(w, b, c, vdev, kWmiVdevParamNss, nss);
     case 3: return assocBuildStaPsParam(w, b, c, vdev, kWmiStaPsParamRxWakePolicy, kWmiStaPsRxWakePolicyWake);
     case 4: return assocBuildStaPsParam(w, b, c, vdev, kWmiStaPsParamTxWakeThreshold, kWmiStaPsTxWakeThresholdAlways);
@@ -723,6 +762,111 @@ inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype, 
   return true;
 }
 
+// The association request's buffer, unused once associated, holds eight of these: the firmware may still read the last one.
+inline bool postSaQuery(Sta &s, uint8_t action, uint16_t id)
+{
+  constexpr uint32_t slot = kAssocFrameBytes / 8;
+  static_assert(slot >= kSaQueryBytes);
+  const StaDma &all = s.env.frame[kStaFrameAssoc];
+  const uint32_t at = ((id & 3u) | (action == kSaQueryResponse ? 4u : 0u)) * slot;
+  if (!all.va || all.bytes < at + slot) return false;
+  const StaDma d{all.va + at, all.bus + at, slot};
+  uint64_t pn = s.pmf.txMgmtPn;
+  MgmtTx tx;
+  tx.vdevId = s.options.vdevId;
+  tx.descId = kSaQueryDescBase | (action == kSaQueryResponse ? kSaQueryDescAnswer : 0u) | id;
+  tx.freq = 0;   // the device's own channel
+  tx.bus = d.bus;
+  tx.frame = d.va;
+  tx.bytes = dot11BuildSaQuery(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, action, id, pn);
+  if (!tx.bytes || !post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildMgmtTx(w, b, c, tx); })) return false;
+  s.pmf.txMgmtPn = pn;
+  s.lastFrameCheck = frameCheck(s, d, tx.bytes, kDot11Action, true);
+  return true;
+}
+
+// Once for each kind in an association: anybody can send the unprotected ones as often as they like.
+inline void sayRefused(Sta &s, uint32_t why, uint32_t detail)
+{
+  if (s.pmfRefusalsSaid & (1u << why)) return;
+  s.pmfRefusalsSaid |= 1u << why;
+  say(s, kStaRepPmfRefused, why, detail);
+}
+
+inline void sayQuery(Sta &s, uint32_t event, uint32_t detail)
+{
+  if (s.saQuery.begun <= kSaQueryLogged) say(s, kStaRepSaQuery, event, detail);
+}
+
+// A deauthentication or disassociation was refused. An unprotected one of reason 6 or 7 is what an access point that lost our
+// association sends, and what anybody else can send: the access point is asked (802.11-2020 11.13).
+inline void endRefused(Sta &s, const Dot11Answer &a, uint64_t nowMs)
+{
+  ++s.pmfDropped;
+  const bool open = a.toUs && !a.protectedFrame;
+  const bool notKnown = open && (a.reason == kDot11ReasonClass2 || a.reason == kDot11ReasonClass3);
+  sayRefused(s, notKnown ? kStaRefusedNotKnown : open ? kStaRefusedOpen : a.broadcast ? kStaRefusedGroup : kStaRefusedReplay,
+             a.reason);
+  StaSaQuery &q = s.saQuery;
+  if (!notKnown || s.step != kStaAssociated || q.active || (q.begun && nowMs - q.begunAt < kSaQueryQuietMs)) return;
+  q.active = true;
+  q.reason = a.reason;
+  q.firstId = uint16_t(q.firstId + q.sent);
+  q.sent = q.acked = 0;
+  ++q.begun;
+  q.begunAt = q.nextAt = nowMs;
+  sayQuery(s, kStaSaQueryAsked, a.reason);
+}
+
+// A protected SA Query frame of the access point's: true, whether it counts or not.
+inline bool saQueryHeard(Sta &s, const uint8_t *f, uint32_t length)
+{
+  uint8_t action = 0;
+  uint16_t id = 0;
+  uint64_t pn = 0;
+  if (!staPmfActive(s) || !s.pmf.txProtected || !dot11ParseSaQuery(f, length, s.env.ownMac, s.bssid, action, id, pn)) return false;
+  StaSaQuery &q = s.saQuery;
+  if (!staMgmtPnTake(s.pmf, pn)) {
+    ++s.pmfDropped;
+    return true;
+  }
+  if (action == kSaQueryRequest) {
+    q.answer = true;
+    q.answerId = id;
+  } else if (q.active && uint16_t(id - q.firstId) < q.sent) {
+    q.active = false;
+    sayQuery(s, kStaSaQueryAnswered, uint16_t(id - q.firstId) + 1u);
+  }
+  return true;
+}
+
+// While associated: our answer first, then our own request. A scan stops the clock, since the answers may pass while the radio
+// is on another channel; and the end counts requests, not time, so that a turn that came late asks again instead.
+inline void saQueryTurn(Sta &s, uint64_t nowMs)
+{
+  StaSaQuery &q = s.saQuery;
+  if (q.answer) {
+    q.answer = false;
+    if (postSaQuery(s, kSaQueryResponse, q.answerId) && ++q.answers <= kSaQueryLogged)
+      say(s, kStaRepSaQuery, kStaSaQueryOurAnswer, q.answers);
+    return;
+  }
+  if (!q.active) return;
+  if (s.scanning) {
+    q.nextAt = nowMs + kSaQueryRetryMs;
+    return;
+  }
+  if (nowMs < q.nextAt) return;
+  if (q.sent == kSaQueryTries) {
+    say(s, kStaRepSaQuery, kStaSaQueryUnanswered, q.sent | q.acked << 8);
+    loseAssociation(s, kStaDiscSaQuery, q.reason, nowMs);
+    return;
+  }
+  postSaQuery(s, kSaQueryRequest, uint16_t(q.firstId + q.sent));
+  ++q.sent;
+  q.nextAt = nowMs + kSaQueryRetryMs;
+}
+
 inline bool postAuth(Sta &s)
 {
   const StaDma &d = s.env.frame[kStaFrameAuth];
@@ -767,7 +911,7 @@ inline bool postAssoc(Sta &s)
   r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
   r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
   r.ht = s.phy.kind != kPhyLegacy;
-  r.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+  r.vht = (s.phy.peerFlags & kWmiPeerFlagVht) != 0;
   r.vhtCap = s.phy.ownVhtCap;
   r.he = s.phy.kind == kPhyHe ? &s.phy.ownHe : nullptr;
   r.wmm = s.phy.qos;
@@ -814,7 +958,7 @@ inline bool postPeerAssoc(Sta &s)
     a.vhtCaps = s.phy.vhtCaps;
     for (uint32_t i = 0; i < s.phy.htRateCount && i < sizeof a.htRates; ++i) a.htRates[i] = s.phy.htRates[i];
     a.htRateCount = s.phy.htRateCount;
-    a.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+    a.vht = (s.phy.peerFlags & kWmiPeerFlagVht) != 0;
     a.vhtRxMaxRate = s.phy.vhtRxMaxRate;
     a.vhtRxMcs = s.phy.vhtRxMcs;
     a.vhtTxMaxRate = s.phy.vhtTxMaxRate;
@@ -857,8 +1001,7 @@ inline bool postVdevStart(Sta &s)
 {
   // boot 10r: the candidate's HT/VHT choice, made here (its first use) and kept for the association and the peer's
   s.phy = phyChoose(s.choice.net, s.options.phy, s.options.chains, s.choice.band5, s.choice.freq,
-                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0,
-                    s.env.fwVhtCaps);
+                    s.env.heRadio, s.env.svc11ax, s.env.reg, s.env.fwVhtCaps);
   VdevStart v;
   v.vdevId = s.options.vdevId;
   v.freq = s.choice.freq;
@@ -867,7 +1010,7 @@ inline bool postVdevStart(Sta &s)
   v.centerFreq2 = s.phy.centerFreq2;
   v.heOps = s.phy.heOpParams;
   v.allowHt = s.phy.kind != kPhyLegacy;
-  v.allowVht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+  v.allowVht = (s.phy.peerFlags & kWmiPeerFlagVht) != 0;
   v.allowHe = s.phy.kind == kPhyHe;
   v.ht40Above = s.phy.ht40Above;
   v.beaconIntervalTu = s.choice.net.beaconInterval ? s.choice.net.beaconInterval : 100;
@@ -918,7 +1061,9 @@ inline void resetJoin(Sta &s)
   s.teardownWait = 0;
   staPmfReset(s);
   saeRelayReset(s.sae);
-  s.pmfDropped = 0;
+  s.pmfDropped = s.pmfRefusalsSaid = 0;
+  s.saQuery = StaSaQuery{};
+  s.group = StaGroupWatch{};
 }
 
 // The next candidate after one that failed (its teardown done): the join again from its peer.
@@ -938,13 +1083,13 @@ inline void advanceCandidate(Sta &s, uint64_t nowMs)
   enter(s, kStaPeerCreate, nowMs, s.options.stepMs);
 }
 
-// A failure of this candidate (no answer, a refusal): with bit 10 and another candidate left, its pieces are taken down and the
-// next one is tried; else the join fails as before.
+// A failure of this candidate (no answer, a refusal): with another candidate left, its pieces are taken down and the next one
+// is tried; else the join fails.
 inline int failCandidate(Sta &s, int error, uint64_t nowMs)
 {
   if (s.candAt < kStaCandidatesMax) s.candResult[s.candAt] = error;
   say(s, kStaRepCandidateEnd, s.candAt + 1, uint32_t(-error));
-  if ((s.options.flags & kStaFlagNextAp) && s.candAt + 1 < s.candCount) {
+  if (s.candAt + 1 < s.candCount) {
     s.failedStep = s.step;
     s.error = error;
     s.nextCandidate = true;
@@ -1006,7 +1151,7 @@ inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint
         req.channels[req.channelCount++] = e.freq;
       }
     } else {
-      wmiScanChannels(req, true);
+      wmiScanChannels(req);
       if (kind != 3) {
         uint32_t keep = 0;
         for (uint32_t i = 0; i < req.channelCount; ++i) {
@@ -1029,8 +1174,8 @@ inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint
   return kind;
 }
 
-// Level 7's own scan number `n` (0, 1, ...): with bit 9 the first is kind 1 (directed, 5 GHz), the second kind 2 (directed,
-// 2.4 GHz), the rest kind 3 (passive); without bit 9 all are passive. `probe` holds the profile's name for the request while
+// Level 7's own scan number `n` (0, 1, ...): the first is kind 1 (directed, 5 GHz), the second kind 2 (directed, 2.4 GHz), the
+// rest kind 3 (passive). `probe` holds the profile's name for the request while
 // its command is built. Returns the kind (1, 2, 3).
 inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req, WmiScanName &probe)
 {
@@ -1041,8 +1186,7 @@ inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req, WmiScanN
   probe = WmiScanName();
   probe.length = s.ssidLength <= kSsidMax ? s.ssidLength : kSsidMax;
   for (uint32_t i = 0; i < probe.length; ++i) probe.bytes[i] = s.ssid[i];
-  const uint32_t kind = (s.options.flags & kStaFlagDirected) ? (n == 0 ? 1u : n == 1 ? 2u : 3u) : 3u;
-  return planDirected(req, s.env.chanList, kind, &probe, 1);
+  return planDirected(req, s.env.chanList, n < 2 ? n + 1 : 3u, &probe, 1);
 }
 
 }  // namespace stadetail
@@ -1057,6 +1201,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   const bool hadProfile = s.profileSet;
   uint8_t ssid[kSsidMax] = {}, bssid[6] = {};
   const uint8_t ssidLength = s.ssidLength, security = s.security;
+  const uint64_t groupLostAt = s.groupLostAt;
   const bool bssidGiven = s.bssidGiven;
   for (unsigned i = 0; i < kSsidMax; ++i) ssid[i] = s.ssid[i];
   for (unsigned i = 0; i < 6; ++i) bssid[i] = s.bssidPref[i];
@@ -1066,6 +1211,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   s.note = note;
   s.report = report;
   s.ctx = ctx;
+  s.groupLostAt = groupLostAt;
   if (hadProfile) {
     s.profileSet = true;
     s.ssidLength = ssidLength;
@@ -1169,6 +1315,10 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   case kWmiEvtMgmtTxCompletion: {
     MgmtTxComplete c;
     if (!assocParseMgmtTxComplete(c, payload, length)) return false;
+    if ((c.descId & 0xfff00000u) == kSaQueryDescBase) {
+      if (!(c.descId & kSaQueryDescAnswer) && c.status == kWmiMgmtTxStatusOk) ++s.saQuery.acked;
+      return true;
+    }
     if (!c.descId || c.descId > s.descId) return false;   // not one of ours
     ++s.txCompletions;
     if (c.status == kWmiMgmtTxStatusOk) ++s.txAcked;
@@ -1178,10 +1328,20 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   }
   case kWmiEvtMgmtRx: {
     WmiMgmtRx rx;
-    if (!wmiParseMgmtRx(rx, payload, length) || (rx.status & kWmiRxStatusBad)) return false;
+    if (!wmiParseMgmtRx(rx, payload, length)) return false;
+    const Dot11Answer a = s.choice.found ? dot11Classify(rx.frame, rx.bytes, s.env.ownMac, s.bssid) : Dot11Answer{};
+    if (rx.status & kWmiRxStatusBad) {
+      if (!(rx.status & kWmiRxStatusErrCrc) && s.step == kStaAssociated && a.fromBssid && a.toUs &&
+          (a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc))
+        sayRefused(s, kStaRefusedUnread, rx.status);
+      return false;
+    }
     ++s.mgmtSeen;
     if (!s.choice.found) return false;
-    const Dot11Answer a = dot11Classify(rx.frame, rx.bytes, s.env.ownMac, s.bssid);
+    if (saQueryHeard(s, rx.frame, rx.bytes)) {
+      ++s.mgmtOurs;
+      return true;
+    }
     if (!a.fromBssid || a.kind == kDot11AnsNone || a.kind == kDot11AnsOther) {
       ++s.mgmtOthers;
       return false;   // a beacon or someone else's: the scan list's
@@ -1269,7 +1429,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
     }
     if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
       if (!staPmfEndAllowed(s, rx.frame, rx.bytes, a)) {
-        ++s.pmfDropped;
+        endRefused(s, a, nowMs);
         return true;
       }
       ++s.mgmtOurs;
@@ -1305,30 +1465,18 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
     PeerKickout k;
     if (!assocParseKickout(k, payload, length) || !s.choice.found || !sameMac(k.peer, s.bssid)) return false;
     if (!s.disconnect && (s.step == kStaAssociated || s.step == kStaAuthorize || s.step == kStaVdevUp)) {
-      if (!s.options.kickoutEnds) {   // reported, the association kept: a dead link ends by the beacon miss or a deauthentication
-        ++s.kickouts;
-        s.lastKickoutReason = k.reason;
-        say(s, kStaRepKickoutKept, k.reason, s.kickouts);
-        return true;
-      }
-      s.disconnect = kStaDiscKickout;
-      s.disconnectReason = k.reason;
-      s.disconnectMs = s.associatedAt ? uint32_t(nowMs - s.associatedAt) : 0;
-      say(s, kStaRepDisconnect, s.disconnect, k.reason);
-      beginTeardown(s, nowMs);
+      // reported, the association kept, as ath12k's low-ack report is: a dead link ends by the beacon miss or a deauthentication
+      ++s.kickouts;
+      s.lastKickoutReason = k.reason;
+      say(s, kStaRepKickoutKept, k.reason, s.kickouts);
     }
     return true;
   }
   case kWmiEvtRoam: {
     RoamEvent r;
     if (!assocParseRoam(r, payload, length) || r.vdevId != s.options.vdevId) return false;
-    if (r.reason == kWmiRoamReasonBeaconMiss && !s.disconnect && s.step == kStaAssociated) {
-      s.disconnect = kStaDiscBeaconMiss;
-      s.disconnectReason = r.reason;
-      s.disconnectMs = uint32_t(nowMs - s.associatedAt);
-      say(s, kStaRepDisconnect, s.disconnect, r.reason);
-      beginTeardown(s, nowMs);
-    }
+    if (r.reason == kWmiRoamReasonBeaconMiss && !s.disconnect && s.step == kStaAssociated)
+      loseAssociation(s, kStaDiscBeaconMiss, r.reason, nowMs);
     return true;
   }
   case kWmiEvtVdevStopped: {
@@ -1355,6 +1503,33 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   }
 }
 
+// What a turn of the data path saw of the access point's group frames: how many decrypted, how many did not and the key index
+// the last of those names.
+inline void staGroupFrames(Sta &s, uint32_t read, uint32_t missed, uint32_t keyIndex, uint64_t nowMs)
+{
+  StaGroupWatch &g = s.group;
+  if (s.step != kStaAssociated || !g.keyed) return;
+  if (read) {
+    if (g.read) g.others += g.missed + missed;
+    g.missed = 0;
+    g.read = true;
+    return;
+  }
+  if (!g.read || !missed) return;
+  if (!g.missed) g.since = nowMs;
+  g.missed += missed;
+  if (!g.said) {
+    g.said = true;
+    stadetail::say(s, kStaRepGroupMissed, keyIndex, 0);
+  }
+  if (g.others >= kGroupMissedFrames || g.missed < kGroupMissedFrames || nowMs - g.since < kGroupMissedMs ||
+      (s.groupLostAt && nowMs - s.groupLostAt < kGroupHoldOffMs))
+    return;
+  s.groupLostAt = nowMs;
+  stadetail::say(s, kStaRepGroupLost, g.missed, uint32_t(nowMs - g.since));
+  stadetail::loseAssociation(s, kStaDiscGroupKey, kDot11ReasonGroupKeyTimeout, nowMs);
+}
+
 // One turn: the step's own progress, its deadline, the next command into the outbox. Returns the step.
 inline int staRun(Sta &s, uint64_t nowMs)
 {
@@ -1362,7 +1537,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
   if (s.step == kStaIdle || staFinished(s)) return s.step;
   if (s.outLength) {
     // a command is still waiting for the transport; only a step's deadline moves the machine meanwhile
-    if (nowMs > s.deadline + s.options.stepMs && s.step != kStaTeardown) fail(s, kStaErrTimeout, nowMs);
+    if (s.step == kStaAssociated) s.saQuery.nextAt = nowMs + kSaQueryRetryMs;
+    else if (nowMs > s.deadline + s.options.stepMs && s.step != kStaTeardown) fail(s, kStaErrTimeout, nowMs);
     return s.step;
   }
   const bool paced = nowMs >= s.pace;
@@ -1375,9 +1551,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
     if (nowMs > s.deadline) fail(s, kStaErrNoProfile, nowMs);
     break;
   case kStaChoose: {
-    uint32_t total = 0, radar = 0, hidden = 0;
-    const uint32_t cap = s.options.maxCandidates && s.options.maxCandidates < kStaCandidatesMax ? s.options.maxCandidates
-                                                                                                  : kStaCandidatesMax;
+    uint32_t total = 0, hidden = 0;
     if (s.options.scanFirst && !s.scanFirstDone) {   // a rejoin after an end that was not ours: the list is refreshed first
       s.scanFirstDone = true;
       WmiScanRequest req;
@@ -1392,13 +1566,12 @@ inline int staRun(Sta &s, uint64_t nowMs)
         fail(s, kStaErrBuild, nowMs);
       break;
     }
-    s.candCount = chooseAll(s, s.cand, cap, total, radar, hidden);
+    s.candCount = chooseAll(s, s.cand, total, hidden);
     s.hiddenSeen = hidden;
     s.candAt = 0;
     if (!s.candCount) {
       renew(s.choice);
       s.choice.candidates = total;
-      s.choice.excludedRadar = radar;
       if (s.rescansDone < s.options.rescans) {
         WmiScanRequest req;
         WmiScanName probe;
@@ -1422,23 +1595,13 @@ inline int staRun(Sta &s, uint64_t nowMs)
     }
     say(s, kStaRepChosen, s.choice.index, s.choice.candidates);
     say(s, kStaRepCandidate, s.candAt + 1, s.choice.cls);
-    if (s.options.flags & kStaFlagNoJoin) {
-      s.step = kStaDone;
-      if (s.note) s.note(s.ctx, kStaDone, "done (sm8750-wifi-l7 bit 7: the network was chosen, nothing joined)");
-      break;
-    }
     if (!s.env.ownMac || !s.env.frame[kStaFrameAuth].va || !s.env.frame[kStaFrameAssoc].va ||
-        s.env.frame[kStaFrameAssoc].bytes < 256 ||
-        ((s.options.flags & kStaFlagPeerData) && (!s.env.reoq.va || s.env.reoq.bytes < kStaReoqBytes))) {
+        s.env.frame[kStaFrameAssoc].bytes < 256 || !s.env.reoq.va || s.env.reoq.bytes < kStaReoqBytes) {
       fail(s, kStaErrMemory, nowMs);
       break;
     }
-    if (s.options.flags & kStaFlagParams) {
-      s.paramsSent = 0;
-      enter(s, kStaParams, nowMs, s.options.stepMs * 2);
-    } else {
-      enter(s, kStaPeerCreate, nowMs, s.options.stepMs);
-    }
+    s.paramsSent = 0;
+    enter(s, kStaParams, nowMs, s.options.stepMs * 2);
     break;
   }
   case kStaRescan:
@@ -1450,7 +1613,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
     break;
   case kStaParams:
     if (!paced) break;
-    if (s.paramsSent < paramCount(s)) {
+    if (s.paramsSent < kStaParamCount) {
       if (!postParam(s, s.paramsSent)) fail(s, kStaErrBuild, nowMs);
       else ++s.paramsSent;
       break;
@@ -1469,9 +1632,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
       s.peerCreated = true;   // from here the teardown deletes it
       break;
     }
-    if ((s.options.flags & kStaFlagPeerMap) && s.env.htt) enter(s, kStaPeerMap, nowMs, s.options.stepMs);
-    else if (s.options.flags & kStaFlagPeerData) enter(s, kStaPeerData, nowMs, s.options.stepMs * 3);
-    else enter(s, kStaVdevStart, nowMs, s.options.stepMs);
+    if (s.env.htt) enter(s, kStaPeerMap, nowMs, s.options.stepMs);
+    else enter(s, kStaPeerData, nowMs, s.options.stepMs * 3);
     break;
   case kStaPeerMap: {
     const HttPeerMap *p = s.env.htt ? httPeerMapOf(*s.env.htt, s.options.vdevId, s.bssid) : nullptr;
@@ -1484,8 +1646,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
       } else {
         say(s, kStaRepPeerMap, 0xffffffffu, 0xffffffffu);   // not named in time: the join goes on (the log says so)
       }
-      if (s.options.flags & kStaFlagPeerData) enter(s, kStaPeerData, nowMs, s.options.stepMs * 3);
-      else enter(s, kStaVdevStart, nowMs, s.options.stepMs);
+      enter(s, kStaPeerData, nowMs, s.options.stepMs * 3);
     }
     break;
   }
@@ -1594,17 +1755,18 @@ inline int staRun(Sta &s, uint64_t nowMs)
         fail(s, kStaErrBuild, nowMs);
       break;
     }
-    enter(s, kStaAssociated, nowMs, s.options.holdMs);
+    enter(s, kStaAssociated, nowMs, 0);
     break;
   case kStaAuthorize:
     s.authorized = true;
-    enter(s, kStaAssociated, nowMs, s.options.holdMs);
+    enter(s, kStaAssociated, nowMs, 0);
     break;
   case kStaAssociated:
-    if (s.options.holdMs && nowMs > s.deadline) beginTeardown(s, nowMs);
+    saQueryTurn(s, nowMs);
     break;
   case kStaTeardown: {
-    // In order, each piece only when what it undoes was done: our deauthentication (and a moment for it to leave), the station
+    // In order, each piece only when what it undoes was done: our deauthentication (unless the access point ended the
+    // association; one that did not answer or changed its key may still hold it) and a moment for it to leave, the station
     // down, the peer deleted (its answer waited for, bounded), the device stopped (the same). A piece the firmware does not
     // answer is reported and the teardown goes on.
     const uint32_t vdev = s.options.vdevId;
@@ -1615,7 +1777,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
     switch (s.tdPhase) {
     case 0:
       s.tdPhase = 1;
-      if (s.vdevUp && !s.disconnect && (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
+      if (s.vdevUp && (!s.disconnect || s.disconnect == kStaDiscSaQuery || s.disconnect == kStaDiscGroupKey) &&
+          s.env.frame[kStaFrameDeauth].va) {
         const StaDma &d = s.env.frame[kStaFrameDeauth];
         const bool protect = staPmfActive(s) && s.pmf.txProtected;
         uint64_t nextPn = s.pmf.txMgmtPn;

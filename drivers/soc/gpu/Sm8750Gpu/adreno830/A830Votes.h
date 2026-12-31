@@ -46,7 +46,7 @@ enum A830VotesOption : uint32_t {
 /* Where a build failed (A830VoteTables::error_step); error_value says which entry. */
 enum A830VotesStep : uint32_t {
     A830VotesStepNone,
-    A830VotesStepCmdDb,       /* error_value = Sm8750Rpmh status, error_resource = Sm8750RpmhRes* */
+    A830VotesStepCmdDb,       /* error_value = Sm8750RpmhResourcesParse's, error_resource = Sm8750RpmhRes* */
     A830VotesStepBins,        /* the board's bins: error_value = bin index (0xff: none usable) */
     A830VotesStepLevels,      /* level selection: error_value = Sm8750SocInfo status, or the table size */
     A830VotesStepCommon,      /* the common prefix disagrees with board.common_level_count: error_value = computed count */
@@ -117,9 +117,9 @@ class A830Votes {
 public:
     /* Design entry point (IMPLEMENTATION_PLAN M3): parse cmd-db, select the levels without fuse data (the common table;
      * a pagani-gpu-speedbin=1 needs the fuse, see the next form), options from the board knobs (pagani-gpu-hfi bit0). */
-    static IOReturn build(const Sm8750CmdDb &db,const Adreno830Board &board,A830VoteTables *out);
+    static IOReturn build(const uint8_t *db,const Adreno830Board &board,A830VoteTables *out);
     /* S0: with the fuse and the SoC code it read. */
-    static IOReturn build(const Sm8750CmdDb &db,const Adreno830Board &board,const A830VoteInputs &inputs,
+    static IOReturn build(const uint8_t *db,const Adreno830Board &board,const A830VoteInputs &inputs,
                           A830VoteTables *out);
     /* S0, from what the orchestrator already parsed and selected (one cmd-db parse, one level table for the whole boot).
      * Every build goes through here. */
@@ -129,19 +129,16 @@ public:
     /* M1 level-table selection (4.1.3/4.1.4): the board's six bins through Sm8750GpuLevelsSelect (KGSL bin match), checked
      * against board.common_level_count. Fills level/levels/initial/bin/fused of out only. */
     static IOReturn selectLevels(const Adreno830Board &board,const A830VoteInputs &inputs,A830VoteTables *out);
-    /* The inputs the board's knobs and S0's reads give: pagani-gpu-speedbin, pagani-gpu-hfi bit0; speedBin is A830VotesNoFuse
-     * when the qfprom read failed. */
-    static A830VoteInputs inputsFor(const Adreno830Board &board,uint32_t speedBin,uint32_t socCode);
     /* The board's bins in Sm8750SocInfo form (a bin with sku codes matches by SKU, a bin without by speed bin). Returns the
      * number of usable bins copied (bins with no level table are left out and end the list). */
     static unsigned boardBins(const Adreno830Board &board,Sm8750GpuBin bins[Adreno830BinCount]);
 
     /* KGSL adreno_rpmh_setup_volt_dependency_tbl for one vlvl: kIOReturnBadArgument when no primary level reaches it. */
-    static IOReturn arcVote(const Sm8750RpmhArc &primary,const Sm8750RpmhArc &secondary,uint32_t vlvl,uint32_t *vote);
+    static IOReturn arcVote(const Sm8750CmdDbArc &primary,const Sm8750CmdDbArc &secondary,uint32_t vlvl,uint32_t *vote);
     /* KGSL GEN8_DEP_VOTE_SET (or the Linux form): mx index of the first mx level >= vlvl, the last one when none is. */
-    static uint32_t dependencyVote(const Sm8750RpmhArc &mx,uint32_t vlvl,bool linuxForm);
+    static uint32_t dependencyVote(const Sm8750CmdDbArc &mx,uint32_t vlvl,bool linuxForm);
     /* The GX secondary rail: gmxc.lvl when present and not a dummy, else mx.lvl. */
-    static const Sm8750RpmhArc &gxSecondary(const Sm8750RpmhResources &res);
+    static const Sm8750CmdDbArc &gxSecondary(const Sm8750RpmhResources &res);
     /* One GMU bandwidth row {SH0, MC0, ACV} through Sm8750RpmhGmuBwRequest; *wait = the commit bits. */
     static IOReturn bwRow(const Sm8750RpmhResources &res,uint32_t kbps,uint32_t data[3],uint32_t *wait);
 
@@ -155,8 +152,6 @@ public:
     static uint32_t ddrKbps(const A830VoteTables &tables,unsigned level);
     /* GMU level of a frequency: the slowest level at or above mhz (DCVS bounds, pagani-gpu-dcvs-min/max), 0 if none. */
     static uint8_t levelAtOrAbove(const A830VoteTables &tables,uint32_t mhz);
-    /* GMU level of a frequency: the fastest level at or below mhz, 0 if none. */
-    static uint8_t levelAtOrBelow(const A830VoteTables &tables,uint32_t mhz);
 
     /* S0 diagnostic page words of Adreno830Status.h (aux[1]: ARC level counts gfx|mx<<8|cx<<16|gmxc<<24, 0xff = absent;
      * aux[2]/aux[3]: SH0/MC0 unit | width << 32; aux[4]: ACV vcd | CN0 vcd << 8). Returns the aux[0] valid bits to OR in

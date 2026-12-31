@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <utility>
 
@@ -37,8 +38,54 @@ static std::pair<int64_t, int64_t> sampleSpanFromRegs(Hw &h, unsigned long long 
     return {first, last};
 }
 
+constexpr Box kWhole{0, 0, 3392, 2400};
+
+// A frame in a part of the panel: together the pipes draw that part and nothing else, each from where the one before it stopped.
+static void testBox(const Box &to, uint32_t sw, uint32_t sh)
+{
+    Hw h;
+    uint32_t edge = to.x;
+    int64_t next = 0;
+    for (unsigned p = 0; p < 4; ++p) {
+        const unsigned long long b = 0x1000ull + p * 0x2000ull;
+        for (auto r : kRegs)
+            h.r[b + r] = 0;
+        h.r[b + 0xa00] = kQseed4Version;
+        h.r[b + 0x000] = h.r[b + 0x00c] = 2400u << 16 | 848u;
+        h.r[b + 0x008] = p * 848u;
+        h.r[b + 0x010] = p % 2 * 848u;   // two pipes on a pair of mixers
+        const auto boot = h.r;
+        Saved s;
+        assert(capture(h, b, s, 3392, 2400) && supported(s, sw, sh, to));
+        h.writes = 0;
+        const bool draws = program(h, b, s, sw, sh, to, 0, 0, false) != kSepLuts;
+        assert(draws == (to.x < (p + 1) * 848 && to.x + to.w > p * 848));
+        if (!draws) {
+            assert(!h.writes);
+            continue;
+        }
+        const uint32_t size = h.rd(b + 0x00c), at = h.rd(b + 0x010), width = size & 0xffff;
+        assert(h.rd(b + 0xa48) == size && size >> 16 == to.h && at >> 16 == to.y);
+        assert(p / 2 * 1696 + (at & 0xffff) == edge && (at & 0xffff) + width <= (p % 2 + 1) * 848);
+        const auto span = sampleSpanFromRegs(h, b, width, kHalfSupportH, false);
+        assert(edge == to.x || span.first == next);
+        const int64_t step = h.rd(b + 0xa10);
+        assert(edge != to.x || std::llabs(span.first - (step - int64_t(kUnitStep)) / 2) <= kInitPhaseRound + 1);   // pixel centres
+        next = span.second + step;
+        edge += width;
+        restore(h, b, s);
+        for (auto r : kRegs)
+            assert(r == 0xa04 || h.r.at(b + r) == boot.at(b + r));
+    }
+    assert(edge == to.x + to.w);
+}
+
 int main()
 {
+    for (const Box &to : {kWhole, Box{0, 246, 3392, 1908}, Box{96, 0, 3200, 2400}, Box{1021, 0, 1350, 2400}, Box{848, 0, 1696, 2400}, Box{736, 660, 1920, 1080}})
+        for (const auto &size : {std::pair<uint32_t, uint32_t>{1920, 1080}, {1280, 720}, {4096, 2304}})
+            testBox(to, size.first, size.second);
+
     struct ModeExpect {
         uint32_t sw, sh;
         uint32_t stepX, stepY;
@@ -73,11 +120,12 @@ int main()
                         h.r[b + r] = 0;
             }
             const auto original = h.r;
+            const bool tenBit = sx != 0;
             for (unsigned p = 0; p < 4; ++p) {
                 const unsigned long long b = 0x1000ull + p * 0x2000ull;
                 assert(capture(h, b, s[p], 3392, 2400));
-                assert(supported(s[p], m.sw, m.sh, 3392, 2400));
-                assert(program(h, b, s[p], m.sw, m.sh, 3392, 2400, sx, sy) == m.lut);
+                assert(supported(s[p], m.sw, m.sh, kWhole));
+                assert(program(h, b, s[p], m.sw, m.sh, kWhole, sx, sy, tenBit) == m.lut);
             }
 
             std::pair<int64_t, int64_t> spanX[4];
@@ -111,7 +159,7 @@ int main()
                 assert(h.rd(b + 0xa94) == m.phaseY && h.rd(b + 0xa9c) == m.phaseY);
                 const uint32_t wantPreload = (m.preloadY << 24) | (m.preloadX[p] << 16) | (m.preloadY << 8) | m.preloadX[p];
                 assert(h.rd(b + 0xa20) == wantPreload);
-                assert(h.rd(b + 0xa04) == kOpModeSeparableOpaque && h.rd(b + 0xa4c) == kLutSwap);
+                assert(h.rd(b + 0xa04) == (tenBit ? 0x80020001u : 0x80024001u) && h.rd(b + 0xa4c) == kLutSwap);
                 for (unsigned i = 0; i < kSepLutWords; ++i)
                     assert(h.rd(b + 0xb00 + 4 * i) == kSepLut[m.lut][i]);
 
@@ -178,8 +226,8 @@ int main()
                 if (!h.r.count(b + r))
                     h.r[b + r] = 0;
             assert(capture(h, b, s[p], 3392, 2400));
-            assert(supported(s[p], 3392, 2400, 3392, 2400));
-            assert(program(h, b, s[p], 3392, 2400, 3392, 2400, 32, 16) == 0);
+            assert(supported(s[p], 3392, 2400, kWhole));
+            assert(program(h, b, s[p], 3392, 2400, kWhole, 32, 16, false) == 0);
             assert(h.rd(b + 0xa10) == kUnitStep && h.rd(b + 0xa14) == kUnitStep);
             assert(h.rd(b + 0xa90) == uint32_t(kInitPhaseRound) && h.rd(b + 0xa94) == uint32_t(kInitPhaseRound));
             const uint32_t xy = h.rd(b + 0x008), sz = h.rd(b + 0x000), lr = h.rd(b + 0x100), tb = h.rd(b + 0x104);
@@ -222,8 +270,8 @@ int main()
         assert(capture(h, b, s, 3392, 2400));
         h.writes = 0;
         for (auto bad : {std::pair<uint32_t, uint32_t>{0, 2400}, {3, 2400}, {8193, 2400}, {4522, 0}}) {
-            assert(!supported(s, bad.first, bad.second, 3392, 2400));
-            assert(program(h, b, s, bad.first, bad.second, 3392, 2400, 0, 0) == kSepLuts);
+            assert(!supported(s, bad.first, bad.second, kWhole));
+            assert(program(h, b, s, bad.first, bad.second, kWhole, 0, 0, false) == kSepLuts);
         }
         assert(h.writes == 0);
 

@@ -82,12 +82,6 @@ def _require_volume_path(path: str, field: str) -> str:
     return path
 
 
-def _board_title(board_config: Path | None) -> str:
-    path = board_config or runpy.run_path(str(REPO / "tools/board.py"))["TOML"]
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    return data["adt"]["product"]["string"]["product-name"]
-
-
 def _normalize_systems(systems: Sequence[str]) -> tuple[str, ...]:
     seen = set()
     ordered = []
@@ -107,11 +101,10 @@ def _normalize_systems(systems: Sequence[str]) -> tuple[str, ...]:
 def generate_unixnu_toml(
     systems: Sequence[str],
     *,
+    title: str,
     default: str | None = None,
     timeout: int | None = None,
     fallback_timeout: int | None = None,
-    title: str | None = None,
-    board_config: Path | None = None,
     macos: MacosEntry | None = None,
     linux: LinuxEntry | None = None,
 ) -> str:
@@ -135,7 +128,6 @@ def generate_unixnu_toml(
             raise ValueError("fallback_timeout must be an integer >= 1")
         chosen_fallback_timeout = fallback_timeout
 
-    ui_title = title if title is not None else _board_title(board_config)
     macos_spec = macos or MacosEntry()
     linux_spec = linux or LinuxEntry()
 
@@ -150,7 +142,7 @@ def generate_unixnu_toml(
         "connect_all = true",
         "",
         "[ui]",
-        f"title = {_toml_quote(ui_title, 'ui.title')}",
+        f"title = {_toml_quote(title, 'ui.title')}",
         'console = "graphics"',
         'layout = "auto"',
     ]
@@ -347,10 +339,14 @@ def set_installer(text: str, directory: str) -> str:
 def _write_atomic(path: Path, content: str) -> None:
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = Path(tmp.name)
-    tmp_path.replace(path)
+    tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(content)
+        Path(tmp.name).replace(path)
+    except OSError:
+        Path(tmp.name).unlink()
+        raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -363,8 +359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     group.add_argument("--systems", help="comma-separated list of installed OS IDs (macos,linux,android)")
     gen.add_argument("--default", help="default OS ID")
     gen.add_argument("--timeout", type=int, help="menu timeout in seconds (0 = boot immediately)")
-    gen.add_argument("--title", help="override UI header title")
-    gen.add_argument("--board-config", type=Path)
+    gen.add_argument("--title", required=True, help="the tablet's name, the menu's header")
     gen.add_argument("--macos-path", default="/EFI/DARWIN/BOOT.BIN")
     gen.add_argument("--macos-args")
     gen.add_argument("--linux-title", default="Ubuntu")
@@ -394,7 +389,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             default=args.default,
             timeout=args.timeout,
             title=args.title,
-            board_config=args.board_config,
             macos=MacosEntry(path=args.macos_path, args=args.macos_args),
             linux=LinuxEntry(
                 title=args.linux_title,

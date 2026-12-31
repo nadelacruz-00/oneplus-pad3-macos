@@ -24,8 +24,8 @@ public:
     IOReturn start(const Sm8750RpmhIo *,const Sm8750RpmhResources *);
     void need(unsigned user,Sm8750BandwidthRate);
     int settle();
-    /* A system sleep. Only what the display scans stays, and with nothing scanned the keepalive votes alone. */
-    int park(bool scanning);
+    /* A system sleep: the keepalive votes alone. Sm8750RpmhBusy while a display still scans, in a sleep that is being cancelled. */
+    int park();
     int unpark();
     Sm8750BandwidthRate needOf(unsigned user) const;
     struct Report {Sm8750BandwidthRate sent;uint32_t raised,lowered,failed;bool parked;};
@@ -40,13 +40,13 @@ private:
     GpuSpin lock_;                                     /* of what follows */
     Sm8750BandwidthRate heard_[SM8750_BANDWIDTH_USERS],counted_[SM8750_BANDWIDTH_USERS];
     uint64_t rose_[SM8750_BANDWIDTH_USERS]={};         /* since when heard_ is more than counted_; 0: it is not */
-    Sm8750BandwidthRate vote_,parked_,high_;           /* high_: the most needed since low_since_ */
+    Sm8750BandwidthRate vote_,high_;                   /* high_: the most needed since low_since_ */
     bool low_=false,sent_valid_=false;                 /* low_: less than vote_ is needed */
     uint64_t low_since_=0,window_=0,hold_=0;
     uint64_t retry_=UINT64_MAX,armed_=UINT64_MAX;      /* when a vote that failed is tried again; when later_ comes */
     Report report_{};
     Sm8750RpmhHost host_{};
-    A830Call *now_=nullptr,*later_=nullptr;            /* two: a delayed entry takes the place of an immediate one still pending */
+    GpuCall *now_=nullptr,*later_=nullptr;            /* two: a delayed entry takes the place of an immediate one still pending */
 
     Sm8750BandwidthRate wanted(const Sm8750BandwidthRate (&of)[SM8750_BANDWIDTH_USERS]) const;
     static Sm8750BandwidthRate most(Sm8750BandwidthRate a,Sm8750BandwidthRate b)

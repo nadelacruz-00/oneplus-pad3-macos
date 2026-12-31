@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The piano audio DSP (ADSP) client contract: what Sm8750Power offers the other native kexts that talk to the running DSP (Sm8750Audio's
- * adsp_apps, Sm8750Sensors' fastrpcglink-apps-dsp and its sensor QMI client, Sm8750UsbHost's USB-C port events), and the rules they keep. Include it as
- * <Sm8750AdspContract.h> (tooling/k27/build-native-kext.py puts package/include on every kext's include path); name
- * "org.erhai.driver.Sm8750Power" among the libraries of the client's descriptor and list the client after Sm8750Power in
- * configs/k27-native-kexts.txt, so the KC links these functions by name to Sm8750Power's single copy. docs/drivers/charging.md §9.
+ * adsp_apps, Sm8750Sensors' fastrpcglink-apps-dsp and its sensor QMI client, Sm8750UsbHost's USB-C port events), and the rules they keep. Name
+ * "org.erhai.driver.Sm8750Power" among the libraries of the client's descriptor, so the KC links these functions by name to
+ * Sm8750Power's single copy. docs/drivers/charging.md §9.
  *
  * The rules (the DSP also runs the charger firmware, and natively nothing restarts it: a DSP crash ends charging until the reboot):
  *   1. Only Sm8750Power starts the DSP (sm8750-power>=2). A client never starts, stops or restarts it, never votes its rails and never

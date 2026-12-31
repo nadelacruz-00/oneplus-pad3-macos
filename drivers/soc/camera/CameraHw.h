@@ -3,8 +3,9 @@
 // SM8750 registers; board values come from ErhaiCameraBoard.h.
 #pragma once
 #include <stdint.h>
+#include "SensorChip.h"
+#include "Sm8750CameraABI.h"
 #include "ErhaiCameraBoard.h"
-#include "SmartSens.h"
 
 namespace sm8750camera {
 
@@ -18,9 +19,6 @@ constexpr uint64_t kQup2Se1 = 0x00884000;                           // DT i2c@88
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;       // apps SMMU (MMU-500), read only here
 constexpr uint16_t kCamStream = 0x1c00;                             // DT camss iommus = <&apps_smmu 0x1c00 0x0>
 constexpr uint16_t kCamStreamScanLast = 0x1c1f;                     // the survey lists every group covering 0x1c00..0x1c1f
-constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;      // as Sm8750Wifi/Sm8750Bluetooth (reserved memory, read only)
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;  // apps RSC DRV-2 (the TCS block at +0xd00)
-constexpr uint32_t kRscTcsBlock = 0xd00;
 
 // The CAMSS register blocks (DT camss reg, reg-names). HW_VERSION at +0 for CSID and TFE (CAMSS: generation 31:28, revision 27:16,
 // step 15:0). A block is read only when TITAN_TOP is on, the camera AHB branch runs, and (when not 0) its GDSC is on and its own
@@ -42,7 +40,7 @@ constexpr Block kBlocks[] = {
   {"tfe-lite0", 0x0ad6e000, BlockKind::tfeLite, 0, 0x11168},   {"tfe-lite1", 0x0ad73000, BlockKind::tfeLite, 0, 0x11168},
 };
 constexpr unsigned kBlockCount = sizeof kBlocks / sizeof kBlocks[0];
-// CSIPHY n at 0x0ada9000 + 0x2000 n (DT csiphy0..5); the rear's is 1, the front's 4 (KDTS ports 1 and 4). Not read before level 3.
+// CSIPHY n at 0x0ada9000 + 0x2000 n (DT csiphy0..5). Not read before level 3.
 constexpr uint64_t csiphyBase(unsigned n) { return 0x0ada9000ull + 0x2000ull * n; }
 
 // --------------------------------------------------------------------------------------------------------------- GCC
@@ -78,20 +76,23 @@ constexpr unsigned kGdscPollUs = 2000;
 constexpr uint32_t kCcDrvAhb = 0x113c4, kCcDrvXo = 0x113c0, kCcGdscClk = 0x1137c, kCcSleepClk = 0x11398;
 // Branches (CBCR offsets; all BRANCH_HALT: CLK_OFF follows the enable within Linux's bound).
 constexpr uint32_t kCcCamTopAhb = 0x113ac, kCcCamTopFastAhb = 0x1139c, kCcCoreAhb = 0x11360, kCcCci0 = 0x11284, kCcCci1 = 0x112a0,
-                   kCcCsid = 0x112d8, kCcCsidCsiphyRx = 0x10020, kCcRearPhy = erhaicamera::phyBranch(ERHAI_CAMERA_REAR_PHY), kCcRearTimer = erhaicamera::phyTimerBranch(ERHAI_CAMERA_REAR_PHY),
-                   kCcFrontPhy = erhaicamera::phyBranch(ERHAI_CAMERA_FRONT_PHY), kCcFrontTimer = erhaicamera::phyTimerBranch(ERHAI_CAMERA_FRONT_PHY), kCcCamnocRtAxi = 0x11300, kCcIfeLite = 0x11168,
+                   kCcCsid = 0x112d8, kCcCsidCsiphyRx = 0x10020, kCcCamnocRtAxi = 0x11300, kCcIfeLite = 0x11168,
                    kCcIfeLiteAhb = 0x111a8, kCcIfeLiteCsid = 0x11194, kCcIfeLiteCphyRx = 0x111a4, kCcTfe0Main = 0x11030;
 constexpr unsigned kBranchPollUs = 500;
 // RCGs (CMD at +0: bit 31 ROOT_OFF, bit 1 ROOT_EN, bit 0 UPDATE; CFG at +4: 4:0 half divider (2 d - 1; 0 and 1 divide by 1), 10:8
 // source, 13:12 M/N mode; M +8, N +0xc, D +0x10). Source 0 is the XO (19.2 MHz) in every camcc parent map and in cambistmclkcc's;
 // the reset value of CFG is 0: XO, undivided.
 constexpr uint32_t kCcSlowAhbRcg = 0x10100, kCcFastAhbRcg = 0x100dc, kCcCci0Rcg = 0x1126c, kCcCphyRxRcg = 0x11068, kCcCsidRcg = 0x112c0,
-                   kCcRearTimerRcg = erhaicamera::phyTimerRcg(ERHAI_CAMERA_REAR_PHY), kCcFrontTimerRcg = erhaicamera::phyTimerRcg(ERHAI_CAMERA_FRONT_PHY), kCcCamnocRtAxiRcg = 0x112e8, kCcIfeLiteRcg = 0x11150,
+                   kCcCamnocRtAxiRcg = 0x112e8, kCcIfeLiteRcg = 0x11150,
                    kCcIfeLiteCsidRcg = 0x1117c, kCcXoRcg = 0x11364;
 constexpr uint32_t kRcgRootOff = 1u << 31, kRcgRootEn = 1u << 1, kRcgUpdate = 1u << 0;
 constexpr uint32_t kRcgCfg = 4, kRcgM = 8, kRcgN = 0xc, kRcgD = 0x10;
 constexpr uint32_t kRcgCfgMask = 0x1fu | 7u << 8 | 3u << 12, kRcgCfgXo = 0;
 constexpr unsigned kRcgUpdatePolls = 500;   // 1 us each
+// Per CSIPHY: its timer's RCG and branch, and its own branch.
+constexpr uint32_t csiTimerRcg(unsigned phy) { return 0x10004 + 0x20 * phy; }
+constexpr uint32_t csiTimerBranch(unsigned phy) { return csiTimerRcg(phy) + 0x18; }
+constexpr uint32_t csiphyBranch(unsigned phy) { return csiTimerRcg(phy) + 0x1c; }
 inline uint32_t rcgSource(uint32_t cfg) { return (cfg >> 8) & 7u; }
 inline uint32_t rcgHalfDiv(uint32_t cfg) { return cfg & 0x1fu; }
 inline uint32_t rcgMode(uint32_t cfg) { return (cfg >> 12) & 3u; }
@@ -108,14 +109,13 @@ struct Reg {
 constexpr Reg kCcBranches[] = {
   {"drv-ahb", kCcDrvAhb},     {"drv-xo", kCcDrvXo},          {"gdsc-clk", kCcGdscClk},       {"sleep", kCcSleepClk},
   {"top-ahb", kCcCamTopAhb},  {"top-fast-ahb", kCcCamTopFastAhb}, {"core-ahb", kCcCoreAhb},  {"cci0", kCcCci0},
-  {"cci1", kCcCci1},          {"csid", kCcCsid},             {"csid-rx", kCcCsidCsiphyRx},   {"rear-phy", kCcRearPhy},
-  {"rear-timer", kCcRearTimer}, {"front-phy", kCcFrontPhy},     {"front-timer", kCcFrontTimer},   {"camnoc-rt-axi", kCcCamnocRtAxi},
+  {"cci1", kCcCci1},          {"csid", kCcCsid},             {"csid-rx", kCcCsidCsiphyRx},   {"camnoc-rt-axi", kCcCamnocRtAxi},
   {"ife-lite", kCcIfeLite},   {"ife-lite-ahb", kCcIfeLiteAhb}, {"ife-lite-csid", kCcIfeLiteCsid}, {"ife-lite-rx", kCcIfeLiteCphyRx},
   {"tfe0", kCcTfe0Main},
 };
 constexpr Reg kCcRcgs[] = {
   {"slow-ahb", kCcSlowAhbRcg}, {"fast-ahb", kCcFastAhbRcg}, {"cci0", kCcCci0Rcg},        {"cphy-rx", kCcCphyRxRcg},
-  {"csid", kCcCsidRcg},        {"rear-timer", kCcRearTimerRcg}, {"front-timer", kCcFrontTimerRcg}, {"camnoc-rt-axi", kCcCamnocRtAxiRcg},
+  {"csid", kCcCsidRcg},        {"camnoc-rt-axi", kCcCamnocRtAxiRcg},
   {"ife-lite", kCcIfeLiteRcg}, {"ife-lite-csid", kCcIfeLiteCsidRcg}, {"xo", kCcXoRcg},
 };
 constexpr Reg kCcGdscs[] = {{"titan-top", kGdscTitanTop}, {"tfe0", kGdscTfe0}, {"tfe1", kGdscTfe1}, {"tfe2", kGdscTfe2},
@@ -129,7 +129,7 @@ constexpr unsigned kCcBranchCount = sizeof kCcBranches / sizeof kCcBranches[0], 
 // MHz; CONFIG_CTL 0x12000000, _U 0x00890263, _U1 0x1af04237, _U2 0). MCLK n: RCG at 0x4000 + 0x1c n (8-bit M/N, 5-bit half
 // divider; parent map: 0 XO, 3 PLL0 "even", 5 PLL0 "main", both the 960 MHz output), branch at 0x4018 + 0x1c n; the sleep clock
 // branch 0x40f8 is the one Linux keeps on. Its table: 12 MHz (PLL0 / 10 x 1/8), 19.2 MHz (XO / 1), 24 MHz (PLL0 / 10 x 1/4),
-// 68.571 MHz (PLL0 / 14). KDTS: the rear sensor's MCLK1 at 24 MHz, the front's MCLK4 at 19.2 MHz.
+// 68.571 MHz (PLL0 / 14).
 constexpr uint32_t kMclkPll = 0x0, kPllRivianL = 0x10, kPllRivianUserCtl = 0x14;
 constexpr uint32_t mclkRcg(unsigned n) { return 0x4000u + 0x1cu * n; }
 constexpr uint32_t mclkBranch(unsigned n) { return 0x4018u + 0x1cu * n; }
@@ -147,49 +147,60 @@ constexpr uint32_t kTlmmPullMask = 3u, kTlmmFuncShift = 2, kTlmmFuncMask = 0xfu 
 constexpr uint32_t kTlmmIn = 1u << 0, kTlmmOut = 1u << 1;
 constexpr uint64_t tlmmCfg(unsigned gpio) { return kTlmm + uint64_t(gpio) * kTlmmStride; }
 constexpr uint64_t tlmmIo(unsigned gpio) { return tlmmCfg(gpio) + 4; }
-enum class PinRole : uint8_t { i2cSda, i2cScl, mclk, reset, supplyEnable };
-struct Pin {
-  const char *name;
-  unsigned gpio;
-  PinRole role;
-  uint8_t function;   // its function when in use (PINS: index 1 of each list; 0 = GPIO)
-  uint8_t driveMa;    // KDTS default state
-  uint8_t pull;       // KDTS default state (SM8750 TLMM: 0 bias-disable, 3 bias-pull-up)
-};
-// Sensor bus and clock pads from the generated board header (sm8750.dtsi cci0_1_default, qup_i2c9_data_clk, cam1/4_default).
-constexpr Pin kPins[] = {
- {"cci-sda", ERHAI_CAMERA_REAR_SDA, PinRole::i2cSda, 1, 2, 3},
- {"cci-scl", ERHAI_CAMERA_REAR_SCL, PinRole::i2cScl, 1, 2, 3},
- {"rear-mclk", ERHAI_CAMERA_REAR_MCLK_GPIO, PinRole::mclk, 1, 2, 0},
- {"front-sda", ERHAI_CAMERA_FRONT_SDA, PinRole::i2cSda, 1, 2, 3},
- {"front-scl", ERHAI_CAMERA_FRONT_SCL, PinRole::i2cScl, 1, 2, 3},
- {"front-mclk", ERHAI_CAMERA_FRONT_MCLK_GPIO, PinRole::mclk, 1, 2, 0},
- {"front-reset", ERHAI_CAMERA_FRONT_RESET_GPIO, PinRole::reset, 0, 2, 0},
-};
-constexpr unsigned kPinCount = sizeof kPins / sizeof kPins[0];
-enum : unsigned { kPinCciSda, kPinCciScl, kPinRearMclk, kPinFrontSda, kPinFrontScl, kPinFrontMclk, kPinFrontReset };
 constexpr uint32_t drvField(unsigned ma) { return uint32_t(ma / 2 - 1) << kTlmmDrvShift; }
 constexpr unsigned drvMa(uint32_t cfg) { return (((cfg & kTlmmDrvMask) >> kTlmmDrvShift) + 1) * 2; }
 constexpr unsigned pinFunction(uint32_t cfg) { return (cfg & kTlmmFuncMask) >> kTlmmFuncShift; }
 
-// ------------------------------------------------------------------------------------------------------------------ rails
+// ------------------------------------------------------------------------------------------------------------------ the board
 // RPMh VRM resources: voltage +0 (mV), enable +4, mode +8.
-// SPMI LDO register pages follow the PMIC's peripheral type. PHY rails are shared.
+// SPMI LDO register pages follow the PMIC's peripheral type. A CSIPHY's rails also feed other PHYs: they are raised, never taken away.
 struct Rail {
-  const char *supply, *regulator, *cmdDb;
+  const char *name;   // in cmd-db
   uint8_t sid, ldo;
   uint16_t mv;
-  bool voted;   // false: read only
+  bool phy;
 };
-constexpr Rail kRails[] = {
- ERHAI_CAMERA_RAIL_0, ERHAI_CAMERA_RAIL_1, ERHAI_CAMERA_RAIL_2,
- ERHAI_CAMERA_RAIL_3, ERHAI_CAMERA_RAIL_4, ERHAI_CAMERA_RAIL_5,
- ERHAI_CAMERA_RAIL_6, ERHAI_CAMERA_RAIL_7, ERHAI_CAMERA_RAIL_8, ERHAI_CAMERA_RAIL_9,
-};
+constexpr Rail kRails[] = {ERHAI_CAMERA_RAILS};
 constexpr unsigned kRailCount = sizeof kRails / sizeof kRails[0];
-enum : unsigned { kRailRearVddd, kRailRearVddio, kRailRearAfvdd, kRailFrontVddio, kRailFrontDvdd, kRailFrontAvdd,
- kRailRearLens, kRailCsiphy1p2, kRailL1f, kRailL3i };
-constexpr bool sharedRail(unsigned i) { return i >= kRailCsiphy1p2; }
+constexpr bool sharedRail(unsigned i) { return kRails[i].phy; }
+
+constexpr uint16_t kNoPin = 0xffff;
+struct Lens {
+  uint8_t address, eeprom, rail;   // address 0: a fixed lens
+};
+struct Sensor {
+  uint32_t position;               // Sm8750CameraABI.h
+  const erhaicamera::SensorChip *chip;
+  uint8_t address;
+  bool cci;                        // CCI0 master 1; else software I2C on the same two pins
+  uint16_t sda, scl, mclkPin;
+  uint16_t resetPin;               // kNoPin: the PMIC GPIO resetPpid
+  uint16_t resetPpid;
+  uint8_t mclk, phy;
+  uint8_t mount;                   // quarter turns clockwise that set the picture upright while the top edge of the device is up
+  uint8_t supply[erhaicamera::kSupplies], phyRails[2];   // rails: by Supply, and the PHY's analogue and PLL supplies
+  Lens lens;
+};
+constexpr Sensor kSensors[] = {ERHAI_CAMERA_SENSORS};
+constexpr unsigned kSensorCount = sizeof kSensors / sizeof kSensors[0];
+constexpr const Sensor *sensorAt(uint32_t position)
+{
+  for (const Sensor &s : kSensors)
+    if (s.position == position) return &s;
+  return nullptr;
+}
+// The turn that sets the raw frame upright. edge: which one of the device is up, 0 the top, 1 the left (the device turned a quarter
+// clockwise as its user sees it), 2 the bottom, 3 the right. The front sensor looks the other way.
+constexpr unsigned uprightTurn(const Sensor &s, unsigned edge)
+{
+  return (s.mount + (s.position == kSm8750CameraFront ? 4 - edge : edge)) % 4;
+}
+
+// The pins of a sensor, and what they are set to while it runs: 2 mA, function 1 of each pin's list (GPIO for a reset).
+enum PinRole : unsigned { pinSda, pinScl, pinMclk, pinReset, kPinRoles };
+constexpr unsigned kPinDriveMa = 2;
+constexpr uint16_t pinOf(const Sensor &s, unsigned role) { return role == pinSda ? s.sda : role == pinScl ? s.scl : role == pinMclk ? s.mclkPin : s.resetPin; }
+constexpr uint8_t pinPull(unsigned role) { return role <= pinScl ? 3 : 0; }   // SM8750 TLMM: 0 bias-disable, 3 bias-pull-up
 constexpr uint8_t ldoPage(unsigned n) { return uint8_t(0xc0 + n); }
 constexpr uint8_t ldoPageAlt(unsigned n) { return uint8_t(0x40 + n - 1); }
 constexpr uint8_t kPmicType = 0x04, kPmicSubtype = 0x05, kPmicStatus1 = 0x08, kPmicVset = 0x40, kPmicMode = 0x45, kPmicEnCtl = 0x46;
@@ -235,31 +246,6 @@ struct CciTiming {
 constexpr CciTiming kCciXo100k = {78, 114, 28, 28, 10, 77, 118, 0, 6, 1};   // 19.2 MHz CCI clock, 100 kHz
 constexpr CciTiming kCciXo400k = {20, 28, 21, 21, 13, 18, 32, 0, 6, 3};     // 19.2 MHz CCI clock, 400 kHz
 constexpr unsigned kCciMaster = 1;
-
-// ------------------------------------------------------------------------------------------------------------------ sensors
-// SmartSens identities; board routing is generated.
-enum class Sensor : uint8_t { rear, front };
-struct SensorFacts {
-  const char *name, *part;
-  uint8_t address;
-  uint16_t idReg, idValue;
-  unsigned idTries, idRetryMs;
-  unsigned mclk;                 // MCLK index in cambistmclkcc
-  uint32_t mclkHz;               // what the sensor's driver programs
-  unsigned csiphy, lanes;
-  uint32_t linkHz;
-};
-constexpr SensorFacts kSensors[2] = {
- {"rear", "SC1300CS", ERHAI_CAMERA_REAR_ADDRESS, 0x3107, 0xc658, 1, 0, ERHAI_CAMERA_REAR_MCLK, ERHAI_CAMERA_MCLK_HZ, ERHAI_CAMERA_REAR_PHY, ERHAI_CAMERA_LANES, ERHAI_CAMERA_REAR_LINK_HZ},
- {"front", "SC820CS", ERHAI_CAMERA_FRONT_ADDRESS, 0x3107, 0xd154, 1, 0, ERHAI_CAMERA_FRONT_MCLK, ERHAI_CAMERA_MCLK_HZ, ERHAI_CAMERA_FRONT_PHY, ERHAI_CAMERA_LANES, ERHAI_CAMERA_FRONT_LINK_HZ},
-};
-constexpr erhaicamera::BoardSensor kSensorBoards[] = {
- {ERHAI_CAMERA_REAR_ADDRESS,ERHAI_CAMERA_REAR_MCLK,ERHAI_CAMERA_MCLK_HZ,ERHAI_CAMERA_REAR_PHY,ERHAI_CAMERA_REAR_LINK_HZ,ERHAI_CAMERA_LANES,ERHAI_CAMERA_REAR_SDA,ERHAI_CAMERA_REAR_SCL,0,ERHAI_CAMERA_REAR_RESET_PPID},
- {ERHAI_CAMERA_FRONT_ADDRESS,ERHAI_CAMERA_FRONT_MCLK,ERHAI_CAMERA_MCLK_HZ,ERHAI_CAMERA_FRONT_PHY,ERHAI_CAMERA_FRONT_LINK_HZ,ERHAI_CAMERA_LANES,ERHAI_CAMERA_FRONT_SDA,ERHAI_CAMERA_FRONT_SCL,ERHAI_CAMERA_FRONT_RESET_GPIO,0},
-};
-// Legacy diagnostic timing constants; sensor timing is in SmartSens.h.
-constexpr unsigned kRearVdddToVddaUs = 2000, kRearResetToIdUs = 15000, kRearOffVdddUs = 2000;
-constexpr unsigned kFrontSupplyToMclkUs = 6000, kFrontMclkToResetUs = 12000, kFrontResetToIdUs = 25000;
 
 // ================================================================================================================= level 3
 // Sources besides the above: CSIPHY = drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c (the common block's writes; the lane
@@ -317,9 +303,6 @@ constexpr L3Branch kL3Branches[] = {
   {"ife-lite-cphy-rx", kCcIfeLiteCphyRx, true}, {"qdss-debug-xo", kCcQdssDebugXo, true},
 };
 constexpr unsigned kL3BranchCount = sizeof kL3Branches / sizeof kL3Branches[0], kL3BranchPhy = 1, kL3BranchTimer = 2;
-inline uint32_t csiphyBranch(unsigned n) { return erhaicamera::phyBranch(n); }
-inline uint32_t csiTimerBranch(unsigned n) { return erhaicamera::phyTimerBranch(n); }
-inline uint32_t csiTimerRcg(unsigned n) { return erhaicamera::phyTimerRcg(n); }
 
 // --- the votes (package/include/Sm8750MmVotes.h): CAMCC's power domains MMCX and MXC at low_svs (DT camcc required-opps; its PLLs
 // run on MXC). MXC is voted (nothing else natively holds it). MMCX is not: the boot display's vote (DRV-2, NOM_L1, which the lit
@@ -384,6 +367,7 @@ constexpr unsigned kCsidResetMs = 500;
 constexpr uint32_t kMipiRaw10 = 0x2b, kDecodePayloadOnly = 0xf;
 constexpr uint32_t kRdiCfg0Base = 1u << 5 | 1u << 6 | 1u << 8 | kDecodePayloadOnly << 12 | kMipiRaw10 << 16;   // VC 0, DT_ID 0
 constexpr uint32_t kRdiCfg0Enable = 1u << 31, kRdiCfg1Mipi = 1u << 15;
+constexpr unsigned kLanes = 4;   // every sensor so far
 inline uint32_t csidRxCfg0(unsigned lanes, unsigned phy) { return (lanes - 1) | 0x3210u << 4 | (phy + 1) << 20; }
 
 // --- TFE-lite (VFE4; the lite bus at +0x200 on the 980 generation): CGC override +0x208 (0x7ffffff: no clock gating at the bus
@@ -399,22 +383,9 @@ constexpr uint32_t kWmLastConsumed = 0x90, kWmLastFrame = 0x94, kWmFifoCount = 0
 constexpr uint32_t kWmEnable = 1u << 0, kWmFrameMode = 1u << 16, kWmCgcAll = 0x7ffffff;
 constexpr uint64_t kWmAddressLimit = 1ull << 40;   // address >> 8 in 32 bits
 
-// Sensor preview dimensions and RAW10 packing.
-constexpr unsigned kRearL3Width = 2104, kRearL3Height = 1560, kFrontL3Width = 1632, kFrontL3Height = 1224;
 inline uint32_t raw10Bytes(unsigned width) { return width / 4 * 5; }
 
-// SmartSens exposure in lines and gain in units of 1/1024.
-struct ExposureFacts {
-  uint16_t eReg;
-  uint8_t eBytes;
-  uint32_t eMin, eMargin, eDefault;
-  uint16_t gReg;
-  uint8_t gBytes;
-  uint32_t gMin, gMax, gDefault, gUnit;   // gUnit: the code of 1x
-};
-constexpr ExposureFacts kRearExposure = {0x3e00, 3, 4, 5, 1000, 0x3e09, 1, 1024, 16384, 1024, 1024};
-constexpr ExposureFacts kFrontExposure = {0x3e00, 3, 2, 4, 1000, 0x3e08, 1, 1024, 16384, 1024, 1024};
-constexpr unsigned kRawBlack = 64;      // SmartSens RAW10 fixed black level
+constexpr unsigned kRawBlack = 64;      // the fixed black level of every sensor so far, RAW10
 constexpr unsigned kRawSaturated = 1000;
 
 }  // namespace sm8750camera

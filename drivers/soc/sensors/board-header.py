@@ -34,7 +34,7 @@ def main(board, output):
     output.write_text("\n".join([
         "// SPDX-License-Identifier: BSD-2-Clause-Patent", "#pragma once",
         f'#define PS_ACCEL_AXES {json.dumps(axis_map(sensors["mount_matrix"]))}',
-        f'#define PS_TYPE_LIGHT {json.dumps(light)}', f'#define PS_LIGHT_RGB {int(light == "rgb")}',
+        f'#define PS_TYPE_LIGHT {json.dumps(light)}', f'#define PS_LIGHT_RGB {int(light in ("rgb", "wise_rgb"))}',
         f'#define SL_PARTITION {json.dumps(sensors["esp_label"])}',
         f'#define SL_PATH {json.dumps(sensors["esp_path"])}',
         f'#define PS_CONTEXT_BANK {bank}u',

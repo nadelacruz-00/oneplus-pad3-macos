@@ -59,6 +59,7 @@ struct Model {
   std::map<uint16_t, Regulator> regs;
   std::map<std::string, uint16_t> byName;
   std::vector<Tx> txs;
+  unsigned clockVotes = 0;       // the reference clock's enables, kept out of txs
   std::string failOn;            // a VRM transaction for this resource is refused
   std::atomic<int> inside{0};
   std::atomic<int> overlaps{0};
@@ -94,6 +95,12 @@ struct Model {
     int rc = 0;
     {
       std::lock_guard<std::mutex> g(m);
+      if (!strcmp(resource, SM8750_WCN_REF_CLOCK)) {
+        inside--;
+        if (failOn == resource || count != 1 || cmds[0].reg != Sm8750WcnVrmEnable || cmds[0].value != 1) return -5;
+        clockVotes++;
+        return 0;
+      }
       txs.push_back({tag, resource, std::vector<Sm8750WcnVrmCmd>(cmds, cmds + count)});
       auto it = byName.find(resource);
       if (it == byName.end() || failOn == resource || !count || count > 3) {
@@ -213,7 +220,7 @@ static void testReferenceCount()
   // Bluetooth first: the four off rails are voted in DT order (mode + enable; voltage already >= min_mv),
   // while smpd4 and smpf5 are already enabled at >= min_mv and >= min_mode so no VRM write is needed.
   CHECK(sm8750_wcn_rails_get(&bt.rails, SM8750_WCN_BT) == Sm8750WcnOk);
-  CHECK(m.count(Sm8750WcnTagBt) == 4 && m.txs.size() == 4);
+  CHECK(m.count(Sm8750WcnTagBt) == 4 && m.txs.size() == 4 && m.clockVotes == 1);
   static const char *const kOrder[6] = {"ldof3", "ldof2", "smpd4", "smpf5", "smpi7", "smpg3"};
   static const char *const kVoted[4] = {"ldof3", "ldof2", "smpi7", "smpg3"};
   for (unsigned i = 0; i < 4 && i < m.txs.size(); ++i) {
@@ -261,6 +268,7 @@ static void testReferenceCount()
   volatile uint32_t s2 = 0, l2 = 0;
   Radio a(&on, &s2, &l2, Sm8750WcnTagBt, false);
   CHECK(sm8750_wcn_rails_get(&a.rails, SM8750_WCN_BT) == Sm8750WcnOk && s2 == (SM8750_WCN_BT | SM8750_WCN_UP));
+  CHECK(on.clockVotes == 1);   // the rails being on already says nothing about the clock
   CHECK(sm8750_wcn_rails_put(&a.rails, SM8750_WCN_BT | SM8750_WCN_RELEASE) == 0 && s2 == SM8750_WCN_UP && on.txs.size() == 0);
   // A put of a client that is not an owner: counted, the owners unchanged.
   CHECK(sm8750_wcn_rails_put(&a.rails, SM8750_WCN_WLAN) == 0 && a.rails.put_unbalanced == 1 && a.saw(Sm8750WcnRailsPutUnbalanced));
@@ -286,15 +294,13 @@ static void testVoltageRules()
 
 static void testFaults()
 {
-  {   // a voted rail that cannot be read: refused, nothing sent; blind votes it
+  {   // a voted rail that cannot be read: refused, nothing sent
     Model m;
     m.reg("smpd4").unreadable = true;
     volatile uint32_t state = 0, lock = 0;
     Radio bt(&m, &state, &lock, Sm8750WcnTagBt, false);
     CHECK(sm8750_wcn_rails_get(&bt.rails, SM8750_WCN_BT) == Sm8750WcnRailRead && bt.rails.step == -Sm8750WcnStepRead);
     CHECK(m.txs.empty() && state == 0 && lock == 0 && bt.saw(Sm8750WcnRailsFailed));
-    bt.rails.blind = 1;
-    CHECK(sm8750_wcn_rails_get(&bt.rails, SM8750_WCN_BT) == Sm8750WcnOk && m.txs.size() == 5 && (state & SM8750_WCN_BT));
   }
   {   // a missing PHY LDO is only read: no refusal
     Model m;
@@ -312,6 +318,14 @@ static void testFaults()
     CHECK(state == 0 && lock == 0);
     CHECK(!m.reg("ldof3").enabled() && !m.reg("ldof2").enabled() && m.reg("smpf5").enabled() && m.reg("smpd4").enabled());
     CHECK(m.txs.size() == 3 + 2);   // two votes (ldof3, ldof2), the refused smpi7, two withdrawals (ldof3, ldof2)
+  }
+  {   // no reference clock: no radio can answer, so no owner, and the attempt's enables are withdrawn
+    Model m;
+    m.failOn = SM8750_WCN_REF_CLOCK;
+    volatile uint32_t state = 0, lock = 0;
+    Radio bt(&m, &state, &lock, Sm8750WcnTagBt, false);
+    CHECK(sm8750_wcn_rails_get(&bt.rails, SM8750_WCN_BT) == Sm8750WcnRailVote && bt.rails.step == -Sm8750WcnStepClock);
+    CHECK(state == 0 && lock == 0 && !m.reg("ldof3").enabled());
   }
   {   // the read-back is below minimum: dropped
     Model m;

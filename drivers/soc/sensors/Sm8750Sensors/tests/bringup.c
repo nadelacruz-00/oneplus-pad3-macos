@@ -11,9 +11,8 @@
 // The DSP's init2 is scripted by what the message carries, which is how the three framings are told apart; the tablet decides which.
 //
 // Covered: the default framing byte for byte (register and init2 with a page of 384 zero bytes over junk in the arena, ctx id << 8,
-// the tid the client id), the tablet's failure reproduced with PaganiSensors' framing and the session released, the ladder (pag ->
-// meta, meta -> meta+ctx4 -> meta+ctx4+tid, the framing kept for next2), the ladder exhausted (released, no next2), the release withheld
-// from a DSP the glue says may not be told, the deadline (an open never answered: released well inside the PD's minute), an abort by
+// the tid the client id), the ladder (meta -> meta+ctx4 -> meta+ctx4+tid, the framing kept for next2), the ladder exhausted (released at
+// once, no next2), the release withheld from a DSP the glue says may not be told, the deadline (an open never answered: released well inside the PD's minute), an abort by
 // the glue, no release after a link loss.
 #include <signal.h>
 #include <sys/mman.h>
@@ -348,7 +347,7 @@ static void op_wait(void *c, uint32_t ms)
 static const SsrOps ops = {NULL, op_now, op_send, op_wait, op_trace, op_publish, op_prepare, op_pack_size, op_pack_read, op_alloc,
                            op_admit, op_tellable};
 
-static void start(uint32_t frame, uint32_t no_ladder, int rule)
+static void start(int rule)
 {
     memset(&dsp, 0, sizeof dsp);
     dsp.init_rule = rule;
@@ -363,7 +362,7 @@ static void start(uint32_t frame, uint32_t no_ladder, int rule)
     logused = 0;
     logbuf[0] = 0;
     clock_ms = 1000;
-    const SsrConfig cfg = {arena, ARENA_PA, SSR_ARENA_BYTES, bounce, CLIENT, BANK, 2, frame, no_ladder, 0, shadow};
+    const SsrConfig cfg = {arena, ARENA_PA, SSR_ARENA_BYTES, bounce, CLIENT, BANK, 2, 0, shadow};
     ssr_core_init(&core, &ops, &cfg);
     ssr_core_channel(&core, 1);
 }
@@ -380,7 +379,7 @@ static int run(unsigned budget)
 
 static void default_framing(void)
 {
-    start(0, 0, INIT_NEEDS_PAGE);
+    start(INIT_NEEDS_PAGE);
     CHECK(run(100) && dsp.next2s == 1);
     CHECK(dsp.attaches == 1 && dsp.opens == 1 && dsp.registers == 1 && dsp.closes == 1 && dsp.inits == 1 && dsp.releases == 0);
     CHECK(dsp.order[0] == (1u << 8 | 0) && dsp.order[1] == 0 && dsp.order[2] == (0x77u << 8) && dsp.order[3] == 1 && dsp.order[4] == (3u << 8 | 3));
@@ -388,37 +387,14 @@ static void default_framing(void)
     CHECK(core.status.frame == SSR_FRAME_META && core.status.inits == 1 && core.status.stage == SsrStListen);
     CHECK((dsp.next2_ctx & 0xff) == SSR_PD_SENSORS && dsp.next2_ctx >> 8 && dsp.next2_tid == CLIENT);
     CHECK(logged("attached to the sensors PD") && logged("frame=meta deadline=15000") && logged("listening frame=meta inits=1"));
-    CHECK(!strcmp(ssr_frame_name(SSR_FRAME_DEFAULT), "meta") && !strcmp(ssr_frame_name(0), "pag") &&
-          !strcmp(ssr_frame_name(7), "meta+ctx4+tid"));
     printf("PASS default framing: register and init2 carry Linux's metadata page (384 zero bytes over junk, bank 3), ctx id << 8, tid "
            "the client id; init2 answered at once, next2 follows\n");
-}
-
-static void tablet_failure(void)
-{
-    /* PaganiSensors' framing, no ladder: the tablet's run, and now the session is released at once */
-    start(SSR_FRAME_PAG, 1, INIT_NEEDS_PAGE);
-    CHECK(!run(100));
-    CHECK(dsp.inits == 1 && !dsp.init_page[0] && dsp.next2s == 0);
-    CHECK(logged("FAIL st=-6 err=-2147482610 adsp_listener init2 failed"));             /* the tablet's line, byte for byte */
-    CHECK(dsp.releases == 1 && dsp.release_at - dsp.attach_at < 1000 && core.status.release == SSR_RELEASE_DONE);
-    CHECK(logged("released the sensors PD's session rc=0 value=0") && core.status.stage == -SsrStListen);
-    CHECK(dsp.order[dsp.messages - 1] == (1u << 8 | 1));                                 /* the release is the last message */
-    CHECK(!ssr_core_step(&core) && dsp.messages == 6);                                   /* stopped: nothing more */
-
-    /* PaganiSensors' framing with the ladder (sm8750-sensors-rpc-frame=0): the control, then Linux's page in the same session */
-    start(SSR_FRAME_PAG, 0, INIT_NEEDS_PAGE);
-    CHECK(run(100) && dsp.next2s == 1 && dsp.inits == 2 && !dsp.init_page[0] && dsp.init_page[1] && dsp.releases == 0);
-    CHECK(logged("init2 frame=pag answered rc=0 value=-2147482610: next frame=meta") && logged("listening frame=meta inits=2"));
-    CHECK(core.status.frame == SSR_FRAME_META);
-    printf("PASS the tablet's failure: PaganiSensors' page-less init2 answered EBADPARM, the session released at once (the last "
-           "message); with the ladder the same session listens with Linux's page\n");
 }
 
 static void ladder(void)
 {
     /* a DSP that also wants a thread id of its own: meta, meta+ctx4, meta+ctx4+tid; the framing stays for next2 */
-    start(0, 0, INIT_NEEDS_TID);
+    start(INIT_NEEDS_TID);
     CHECK(run(100) && dsp.next2s == 1 && dsp.inits == 3 && dsp.releases == 0);
     CHECK(dsp.init_page[0] && dsp.init_page[1] && dsp.init_page[2]);
     CHECK(dsp.init_tid[0] == CLIENT && dsp.init_tid[1] == CLIENT && dsp.init_tid[2] == CLIENT + SSR_TID_OFFSET);
@@ -429,13 +405,13 @@ static void ladder(void)
     CHECK(logged("next frame=meta+ctx4") && logged("next frame=meta+ctx4+tid") && logged("listening frame=meta+ctx4+tid inits=3"));
 
     /* the ladder exhausted: released, no next2, stopped */
-    start(0, 0, INIT_NEVER);
+    start(INIT_NEVER);
     CHECK(!run(100) && dsp.inits == 3 && dsp.next2s == 0 && dsp.releases == 1 && core.status.release == SSR_RELEASE_DONE);
     CHECK(dsp.release_at - dsp.attach_at < 1000 && logged("FAIL st=-6 err=-2147482610 adsp_listener init2 failed"));
-
-    /* no ladder: one init2 only */
-    start(0, 1, INIT_NEVER);
-    CHECK(!run(100) && dsp.inits == 1 && dsp.releases == 1);
+    CHECK(logged("released the sensors PD's session rc=0 value=0") && core.status.stage == -SsrStListen);
+    CHECK(dsp.order[dsp.messages - 1] == (1u << 8 | 1));                                 /* the release is the last message */
+    const unsigned messages = dsp.messages;
+    CHECK(!ssr_core_step(&core) && dsp.messages == messages);                            /* stopped: nothing more */
     printf("PASS ladder: an init2 answered with an error goes again with + ctx4, then + tid; the framing that is answered 0 serves "
            "next2; exhausted: released at once, nothing more\n");
 }
@@ -443,12 +419,12 @@ static void ladder(void)
 static void withheld_and_deadline(void)
 {
     /* the glue says the DSP may not be told (a fatal sign): no release, said */
-    start(0, 0, INIT_NEVER);
+    start(INIT_NEVER);
     dsp.tell = 0;
     CHECK(!run(100) && dsp.releases == 0 && core.status.release == SSR_RELEASE_WITHHELD && logged("release withheld"));
 
     /* an open never answered: 5 s per try, 1 s apart; the deadline (15 s after the attach) releases the session */
-    start(0, 0, INIT_ALWAYS);
+    start(INIT_ALWAYS);
     dsp.silent_open = 1;
     CHECK(!run(1000));
     CHECK(dsp.opens == 3 && dsp.releases == 1 && dsp.inits == 0 && core.status.release == SSR_RELEASE_DONE);
@@ -456,7 +432,7 @@ static void withheld_and_deadline(void)
     CHECK(logged("the listener was not up within the deadline") && core.status.stage == -SsrStRegister);
 
     /* the glue's abort while the bring-up is held (the guard struck, or the deadline passed) */
-    start(0, 0, INIT_ALWAYS);
+    start(INIT_ALWAYS);
     dsp.silent_open = 1;
     for (unsigned i = 0; i < 50 && !dsp.opens; ++i) CHECK(ssr_core_step(&core));
     CHECK(ssr_core_bringing_up(&core) && !ssr_core_overdue(&core));
@@ -468,10 +444,10 @@ static void withheld_and_deadline(void)
     CHECK(dsp.releases == 1 && logged("the guard is off before the listening"));
 
     /* before the attach nothing is released; after a link loss the DSP's side is gone: nothing either */
-    start(0, 0, INIT_ALWAYS);
+    start(INIT_ALWAYS);
     ssr_core_abort(&core, "before the attach");
     CHECK(dsp.messages == 0 && core.status.release == SSR_RELEASE_NONE);
-    start(0, 0, INIT_ALWAYS);
+    start(INIT_ALWAYS);
     dsp.silent_open = 1;
     for (unsigned i = 0; i < 50 && !dsp.opens; ++i) CHECK(ssr_core_step(&core));
     ssr_core_channel(&core, 0);
@@ -519,7 +495,7 @@ static void odd_offsets(void)
         {1, 31, 2, 1, {p_stat, (const uint8_t *)persist}, {8, sizeof persist}, {96}, SSR_EFAILED, NULL},
         {0, 1, 1, 2, {p_close}, {8}, {4, 0}, 0, NULL},
     };
-    start(0, 0, INIT_ALWAYS);
+    start(INIT_ALWAYS);
     script = calls;
     script_count = sizeof calls / sizeof calls[0];
     const unsigned long before = arena_accesses;
@@ -535,7 +511,7 @@ static void odd_offsets(void)
     (void)lengths;
 
     /* fuzzed calls of odd shapes: every one answered, every answer exactly as asked when it succeeds, no access outside the accessors */
-    start(0, 0, INIT_ALWAYS);
+    start(INIT_ALWAYS);
     fuzz_left = 400;
     CHECK(run(2000) && answered == 400 && dsp.next2s == 401);
     printf("PASS odd offsets: s1b's first call (remotectl open \"apps_std\", out lengths at 0x21) and eight more of odd lengths, then "
@@ -578,7 +554,6 @@ int main(void)
     CHECK(shadow);
     controls();
     default_framing();
-    tablet_failure();
     ladder();
     withheld_and_deadline();
     odd_offsets();

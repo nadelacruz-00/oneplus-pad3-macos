@@ -395,6 +395,88 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *t, UINTN *tlen, UINTN cap,
     return darwin_adt_set_node_property(t, tlen, cap, 0U, key, val, vlen);
 }
 
+static UINT32 boot_scale(UINT32 scale)
+{
+    if (scale < 1U) return 1U;
+    if (scale > DARWIN_VIDEO_SCALE_MAX) return DARWIN_VIDEO_SCALE_MAX;
+    return scale;
+}
+
+// Packs framebuffer color depth and UI scale for XNU PE_init_platform() (pexpert/pexpert/arm64/boot.h).
+UINT64 darwin_boot_video_depth(UINT32 depth_bits, UINT32 display_scale)
+{
+    display_scale = boot_scale(display_scale);
+    return ((UINT64)(depth_bits & DARWIN_VIDEO_DEPTH_MASK)) |
+           ((UINT64)(display_scale - 1U) << DARWIN_VIDEO_SCALE_SHIFT);
+}
+
+BOOLEAN darwin_progress_compute_layout(UINT32 screen_w, UINT32 screen_h, UINT32 scale,
+                                       DARWIN_PROGRESS_LAYOUT *out)
+{
+    if (!out) return FALSE;
+    ZeroMem(out, sizeof(*out));
+    scale = boot_scale(scale);
+    UINT32 bar_w = DARWIN_PBAR_WIDTH_1X * scale;
+    UINT32 bar_h = DARWIN_PBAR_HEIGHT_1X * scale;
+    UINT32 track_top = DARWIN_PBAR_TRACK_TOP_1X * scale;
+    UINT32 track_h = DARWIN_PBAR_TRACK_H_1X * scale;
+    if (screen_w < bar_w || screen_h < bar_h) return FALSE;
+    UINT32 pct_y = (UINT32)(((UINT64)DARWIN_PBAR_Y_PCT * (UINT64)screen_h) / 100ULL);
+    UINT32 y_sub = DARWIN_PBAR_Y_OFFSET_1X * scale + bar_h / 2U;
+    if (pct_y < y_sub) return FALSE;
+    UINT32 bar_y = pct_y - y_sub;
+    if (bar_y > screen_h - bar_h) return FALSE;
+    out->BarX = (screen_w - bar_w) / 2U;
+    out->BarY = bar_y;
+    out->BarW = bar_w;
+    out->BarH = bar_h;
+    out->TrackY = out->BarY + track_top;
+    out->TrackH = track_h;
+    out->Scale = scale;
+    return TRUE;
+}
+
+UINT32 darwin_progress_fill_px(UINT32 bar_w, UINT32 value_1024)
+{
+    if (value_1024 >= DARWIN_PROGRESS_MAX) return bar_w;
+    return (UINT32)(((UINT64)bar_w * (UINT64)value_1024) / (UINT64)DARWIN_PROGRESS_MAX);
+}
+
+UINT32 darwin_progress_scale_read(UINT64 done, UINT64 total, UINT32 max_val)
+{
+    if (total == 0ULL || max_val == 0U) return 0U;
+    if (done >= total) return max_val;
+    return (UINT32)((done * (UINT64)max_val) / total);
+}
+
+BOOLEAN darwin_progress_render_bar_bgra(const DARWIN_PROGRESS_LAYOUT *layout,
+                                        UINT32 value_1024, UINT32 *bgra_out, UINTN pixel_cap)
+{
+    // What XNU draws for the same bar: 255 minus the bytes of osfmk/console/progress_meter_data.c progressmeter_middle*.
+    static const UINT32 kBlack = 0x00000000U;
+    static const UINT32 kEdge  = 0x003D3D3DU;
+    static const UINT32 kTrack = 0x00262626U;
+    static const UINT32 kFill  = 0x00CCCCCCU;
+    if (!layout || !bgra_out || layout->BarW == 0U || layout->TrackH <= 2U * layout->Scale) return FALSE;
+    if (layout->BarW < layout->TrackH || layout->BarW > pixel_cap / layout->TrackH) return FALSE;
+    UINT32 fill_px = darwin_progress_fill_px(layout->BarW, value_1024);
+    // Distances are doubled so that pixel centres are whole numbers; the edge is one point wide.
+    UINT64 r = layout->TrackH, inner = r - 2ULL * layout->Scale;
+    UINT64 left = r, right = 2ULL * layout->BarW - r;
+    for (UINT32 y = 0U; y < layout->TrackH; ++y) {
+        UINT64 cy = 2ULL * y + 1ULL;
+        UINT64 dy = (cy > r) ? cy - r : r - cy;
+        UINT32 *row = bgra_out + (UINTN)y * (UINTN)layout->BarW;
+        for (UINT32 x = 0U; x < layout->BarW; ++x) {
+            UINT64 cx = 2ULL * x + 1ULL;
+            UINT64 dx = (cx < left) ? left - cx : (cx > right) ? cx - right : 0ULL;
+            UINT64 d2 = dx * dx + dy * dy;
+            row[x] = (d2 > r * r) ? kBlack : (x < fill_px) ? kFill : (d2 > inner * inner) ? kEdge : kTrack;
+        }
+    }
+    return TRUE;
+}
+
 // Inserts or replaces a property on ADT /chosen (direct child of root whose name is "chosen").
 BOOLEAN darwin_adt_set_chosen_property(UINT8 *t, UINTN *tlen, UINTN cap,
                                        const CHAR8 *key, const UINT8 *val, UINTN vlen)
@@ -488,7 +570,8 @@ VOID DarwinReadIdentity(struct mailbox *box, EFI_HANDLE volumeHandle, DEVICE_IDE
     FreePool(handles);
 }
 
-static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const struct boot_bundle **out, UINTN *outPages)
+static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const struct boot_bundle **out,
+                             UINTN *outPages, DARWIN_PROGRESS_FN progressFn, VOID *progressCtx)
 {
     UINT64 fileSize;
     EFI_STATUS status = file->SetPosition(file, MAX_UINT64);
@@ -527,6 +610,7 @@ static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const
         if (!EFI_ERROR(status) && read != count) status = EFI_END_OF_FILE;
         if (EFI_ERROR(status)) break;
         pos += read;
+        if (progressFn) progressFn(progressCtx, pos, fileSize);
         if (pos >= nextMark || pos == fileSize) {
             FileMark(box, "read", pos);
             nextMark = ((pos / SIZE_32MB) + 1) * SIZE_32MB;
@@ -552,7 +636,9 @@ EFI_STATUS DarwinReadBundle(
     CONST CHAR16 *bundlePath,
     const struct boot_bundle **out,
     UINTN *outPages,
-    DEVICE_IDENTITY *identity)
+    DEVICE_IDENTITY *identity,
+    DARWIN_PROGRESS_FN progressFn,
+    VOID *progressCtx)
 {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
@@ -574,7 +660,7 @@ EFI_STATUS DarwinReadBundle(
         checkpoint(box, "ESP file open\n");
         status = DarwinPingWatchdog();
         FileMark(box, "first ping", status);
-        if (!EFI_ERROR(status)) status = ReadBundle(box, file, out, outPages);
+        if (!EFI_ERROR(status)) status = ReadBundle(box, file, out, outPages, progressFn, progressCtx);
         FileMark(box, "reader returned", status);
         EFI_STATUS closed = file->Close(file);
         FileMark(box, "file closed", closed);

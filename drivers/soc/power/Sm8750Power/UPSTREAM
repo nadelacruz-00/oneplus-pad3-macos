@@ -4,11 +4,10 @@ client of Adreno830. What it takes from other work, and from where:
 UniXNU-sheng (unixnu-research/UniXNU-sheng, main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af), BSD-2-Clause-Patent (LICENSE
 sha256 5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b; SM8550, the ADSP path hardware-verified there per its
 porting.toml), package/:
-  Taken unchanged (sha256 of the copies here = of the originals):
+  Taken unchanged (sha256 of the originals; QcomSmp2p is since cut to what is called):
     QcomSmem.c   4e9eb0ee22458dad30e1fcb7edb74a9d762222aff0623a6d5b85fb4a6e08bd03   QcomSmem.h   f2a25e807bfa0556f2ec19258d8b2f47782acdc5fe1d9bdab23ecbb9f948ae37
     QcomSmp2p.c  f91c38e60fe86c5a55cbf9e822e0486997f7104d564ea90d6afe6ab40ac9d60b   QcomSmp2p.h  894f36fd14be184252ce64c4c8c908d161d31433185b190041f4bd18d47d68c6
     QcomQmp.c    6d5dd2e0ebf1f425f7fc929555edb275b8d499cfaa1f9c887bfcb68f09785249   QcomQmp.h    dd6722ade248435930c5f242ef78728f58f7e3bc6a9765fe229b32c87f342503
-    QcomRpmh.c   679a55467e6ed4c7e75a8191f1d6da48637377088ef5e27879b1c99bc4a62314   QcomRpmh.h   47e299744ff83989449d262f74f5dfd2ba1cdbf921b2886643735f2febb6ee21
     QcomMdt.c    706f4a86624d119282683287bf408ae679275368f9bcc28d6f4ba652d3ad377a   QcomMdt.h    22d8e567b285e254becf1af41f8ba0c9c1cfcc5295f6246b4b9d09e5fef88477
     FatVolume.c  6e00c31149c4d52733bce0eea360e2db3647c32f01f14ae7c4550ac641f62779   FatVolume.h  a438bcc5519bacfbfa6b6c55646fe4a3f7787f37a50c52103d8094c6871b67e7
   Taken and extended (sha256 of the originals; the additions are marked "UniXNU-piano" in the files):
@@ -30,29 +29,21 @@ porting.toml), package/:
       every step (survey, SMP2P item, doorbells, AOSS load_state, cmd-db + lcx/lmx votes through RSC TCS 1, DTB then DSP image
       with init_image/mem_setup/segments/auth_and_reset, ready/fatal/handover on SMP2P, GLINK descriptor and FIFOs, the client queue).
       Changed: SM8750 addresses (IPCC 0x406000, RSC drv-2 0x16520000, carveouts 0xb8200000 + 0x5780000 and 0x9ed80000 + 0x80000);
-      no interrupts (the IPCC doorbells and the RSC completion are polled from the DSP thread: the native KC has no
-      armcpu_spi_attach); the secure calls through Sm8750Scm instead of its own SMC loop; one firmware source (modem_a, or
-      piano-power-fw=DIR); numbered steps with a console line before and after each, every secure call and RSC/IPCC register write
-      traced, piano-power-delay/stop/qmp/rpmh/trace; a status struct instead of the native_adsp_stats arrays; the survey exported for
-      piano-power=1. The lcx/lmx vote is written fresh (vote() in PianoAdsp.cpp) after Linux rpmh-rsc's request sequence (idle TCS
-      by DRV_STATUS, trigger and mode cleared in that order, CMD_STATUS checked, a TCS in flight left alone); sheng's
-      qcom_rpmh_active_request/qcom_rpmh_finish are no longer called (QcomRpmh.c still provides the cmd-db lookup and the layout).
-      The segments are stored with aligned 8-byte stores (no memcpy/bzero) into a mapping limited to the image's span, after a
-      read/write-back probe of the carveout; piano-power-map and piano-power-load-first choose the mapping type and the order. The
-      rail votes hold PianoA830's DRV-2 owner word (sm8750_rpmh_drv2_owner, its documented protocol: compare-exchange 0 for our
-      tag, 10 us between tries, at most 2 s), imported by name because PianoA830 links before PianoPower. Every secure call and
-      each image's PAS sequence also hold PianoA830's secure-call lock word (sm8750_scm_owner, package/include/PianoScmLock.h,
-      docs/scm-lock.md), imported the same way.
+      the secure calls through Sm8750Scm instead of its own SMC loop; one firmware source (modem_a, else modem_b); numbered steps
+      with a console line before and after each and around every secure call. The lcx/lmx votes go through the kernel's RPMh
+      transport. The segments are stored with aligned 8-byte stores (no memcpy/bzero) into a
+      mapping limited to the image's span. Every secure call and each image's PAS sequence hold PianoA830's secure-call lock word
+      (sm8750_scm_owner, package/include/PianoScmLock.h, docs/scm-lock.md), imported by name because PianoA830 links first.
     AdspFirmware.c (ced26abf9e7ae3033dceaa1d39ccbf85e73abc636aac41aa7e3d3b2741e67a7c) -> PianoAdspFirmware.c: the headers from
       NAME.mdt when there is no NAME.b00 (piano's modem_a), piece 0 read from that file; names piano_fw_*; strong imports of
       NativeUfs's native_ufs_part_find/native_ufs_part_read (package/NativeUfs exports them).
     ShengQrtr.c (d3cac365aa20c5a6dc02ab3f2635ccec2c332cfd1862ec805512935124d440cc) -> PianoQrtr.c: the same domain table and
-      locator; on PianoAdsp.h; counters and a console line per locator request instead of native_qrtr_stats; plus (new code) the
+      locator; on PianoAdsp.h; a console line per locator request instead of native_qrtr_stats; plus (new code) the
       servreg listener, the router lock and the client ports of package/include/PianoAdspContract.h (QrtrPorts.c, written fresh;
       the interface's shape is PaganiAdsp's as docs/drivers/sensors.md §10.1 describes it, no PaganiAdsp code is here).
     ShengAdsp.h (d877fc12d123ab99c08f00a6e043daf46270da01a0b093673af1910ba08e0b7f) -> PianoAdsp.h and
       package/include/PianoAdspContract.h: the client interface renamed (now in the contract header with the QRTR ports, the health
-      and the quiet calls), plus the survey and status interface.
+      and the quiet calls).
     QcomScm.h (ab03ab1291f043cb281f4d64b82b0d497d0e4f61a5b888512f0ec852ae1a3244): its IPCC register offsets and doorbell ids, as
       constants in PianoAdsp.cpp.
 

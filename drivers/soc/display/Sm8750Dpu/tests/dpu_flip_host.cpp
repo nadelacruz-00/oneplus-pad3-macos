@@ -9,10 +9,8 @@
 //     and last pixel through the SMMU (a fault is an underrun);
 //   - time: a simulated clock with a frame every 8333 us; the vsync interrupt (when live) runs the SPI handler at a frame start.
 // The tests: the table layout and its descriptors (stage 1 and 2), the window mapping and its guard, the bank plan for every route
-// and bank kind, the in-place enable and its undo (readback refusals, a stuck TLB sync, a fault during the watch), the take-over of
-// a bank the boot loader translates, the four ladder steps, the flip service (windows, LRU, TLB invalidation, refusals, the clean
-// policy, the alpha bit, multirect), the safety reverts (missed latch, fault, underrun, the watch), the interrupt (service, misses),
-// the rate-limited summary.
+// and bank kind, the in-place enable and its undo (readback refusals, a stuck TLB sync, a fault during the watch), the four
+// ladder steps, the flip service (windows, LRU, TLB invalidation, refusals, the clean policy, the alpha bit, multirect), the safety reverts (missed latch, fault, underrun, the watch), the interrupt (service, misses).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_flip_host.cpp -o /tmp/dpu_flip_host && /tmp/dpu_flip_host
 #include "flip_rig.h"
 
@@ -108,61 +106,55 @@ static void testPlan()
 {
   {   // the expected case: bank off, stage 1, VA64
     SmmuModel smmu(0xe0);
-    const SmmuSurvey m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-    const sm::BankPlan p = sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), false);
+    const SmmuSurvey m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+    const sm::BankPlan p = sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28));
     CHECK(p.ok && p.route == Route::bankOff && p.stage == sm::Stage::s1 && p.bank == 2 && p.group == 5 && p.cb == (128 + 2) * 4096u);
     CHECK(p.pasize == 5);
-    CHECK(!sm::planBank(m, smmu.rd(0x20), 0x00001005, false).ok);            // OAS 32 bits
-    CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001015, false).pasize == 1);    // OAS 36 bits: XNU's RAM ends at 48 GiB
-    CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001025, false).pasize == 2);    // OAS 40 bits
-    CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001075, false).pasize == 5);    // above 48: 48
-    CHECK(!sm::planBank(m, smmu.rd(0x20), 0x00000055, false).ok);            // no 4 KiB AArch64 tables
-    CHECK(!sm::planBank(m, 0x2000007f, smmu.rd(0x28), false).ok);            // no stage 1
+    CHECK(!sm::planBank(m, smmu.rd(0x20), 0x00001005).ok);            // OAS 32 bits
+    CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001015).pasize == 1);    // OAS 36 bits: XNU's RAM ends at 48 GiB
+    CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001025).pasize == 2);    // OAS 40 bits
+    CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001075).pasize == 5);    // above 48: 48
+    CHECK(!sm::planBank(m, smmu.rd(0x20), 0x00000055).ok);            // no 4 KiB AArch64 tables
+    CHECK(!sm::planBank(m, 0x2000007f, smmu.rd(0x28)).ok);            // no stage 1
     const sm::BankRegs found{0xe0, 0, 0x12345000, 0x00030000, 0x80000000, 0xff44, 0};
     const sm::BankRegs w = sm::wantRegs(p, found, 0x8c1000000ull);
     CHECK(w.ttbr0lo == 0xc1000000u && w.ttbr0hi == 0x00030008u && w.tcr == 0x00800020u && w.tcr2 == 0x00038005u && w.mair0 == 0x44);
     CHECK(w.sctlr == 0x161);   // 0xe0 without CFCFG, with M, CFRE, CFIE, HUPCF
   }
-  {   // translation on: only with the boot loader's tables verified
+  {   // translation on: not ours
     SmmuModel smmu(0x1e5);
-    const SmmuSurvey m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), false).ok);
-    const sm::BankPlan p = sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), true);
-    CHECK(p.ok && p.route == Route::bankOn);
-    CHECK(sm::wantRegs(p, sm::BankRegs{0x1e5, 0, 0, 0, 0, 0, 0}, 0x8c1000000ull).sctlr == 0x165);   // CFCFG off, M CFRE CFIE on
+    const SmmuSurvey m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+    CHECK(route(m) == Route::bankOn && !sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28)).ok);
   }
-  {   // bypass, none, fault, level 1: refused
+  {   // bypass, none: refused
     SmmuModel smmu(0);
     smmu.regs[0xc00 + 4 * 5] = 0x00010000;
-    SmmuSurvey m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), true).ok);
+    SmmuSurvey m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28)).ok);
     smmu.regs[0x800 + 4 * 5] = 0;
-    m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), true).ok);
-    SmmuModel s1(0xe0);
-    m = surveySmmu(1, [&](uint32_t off) { return s1.rd(off); });
-    CHECK(!sm::planBank(m, s1.rd(0x20), s1.rd(0x28), true).ok);
+    m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28)).ok);
   }
   {   // stage 2 alone, off: ours, the stage 2 format; stage 2 on, nested, stage-2-fault and AArch32 banks: refused
     SmmuModel smmu(0);
     smmu.regs[0x1000 + 4 * 2] = 0x00000005;   // type 0, VMID 5
-    SmmuSurvey m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-    sm::BankPlan p = sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), false);
+    SmmuSurvey m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+    sm::BankPlan p = sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28));
     CHECK(p.ok && p.stage == sm::Stage::s2 && route(m) == Route::other);
     CHECK(sm::wantRegs(p, sm::BankRegs{}, 0x8c1000000ull).tcr == 0x00050060u);
     smmu.regs[smmu.cb()] = 1;
-    m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), true).ok);
+    m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28)).ok);
     smmu.regs[smmu.cb()] = 0;
     for (uint32_t type : {2u, 3u}) {
       smmu.regs[0x1000 + 4 * 2] = type << 16;
-      m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-      CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), true).ok);
+      m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+      CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28)).ok);
     }
     smmu.regs[0x1000 + 4 * 2] = 0x0001f000;
     smmu.regs[0x1800 + 4 * 2] = 0;
-    m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
-    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), false).ok);
+    m = surveySmmu([&](uint32_t off) { return smmu.rd(off); });
+    CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28)).ok);
   }
 }
 
@@ -182,7 +174,7 @@ static void testEnable()
   {   // the expected case, with the display fetching the splash through the new table every frame of the watch
     Rig r;
     Io io{r.smmu, &r.hw};
-    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28), false);
+    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28));
     uint64_t *cpu = nullptr, pa = 0;
     r.hw.allocTables(&cpu, &pa);
     sm::Tables t{cpu, pa, p.stage};
@@ -216,7 +208,7 @@ static void testEnable()
     Rig r;
     r.smmu.ignoreTtbr = true;
     Io io{r.smmu, &r.hw};
-    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28), false);
+    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28));
     const sm::BankRegs found = sm::readBank(io, p.cb);
     const sm::EnableResult e = sm::enableBank(p, found, 0x8c1000000ull, 50000, io);
     CHECK(!e.ok && std::strstr(e.why, "ignores") && e.restored);
@@ -226,7 +218,7 @@ static void testEnable()
     Rig r;
     r.smmu.syncStuck = true;
     Io io{r.smmu, nullptr};
-    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28), false);
+    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28));
     const sm::BankRegs found = sm::readBank(io, p.cb);
     const sm::EnableResult e = sm::enableBank(p, found, 0x8c1000000ull, 50000, io);
     CHECK(!e.ok && std::strstr(e.why, "TLB") && !(r.smmu.rd(p.cb) & 1u));
@@ -235,7 +227,7 @@ static void testEnable()
     Rig r;
     r.smmu.ignoreSctlrM = true;
     Io io{r.smmu, &r.hw};
-    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28), false);
+    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28));
     const sm::BankRegs found = sm::readBank(io, p.cb);
     const sm::EnableResult e = sm::enableBank(p, found, 0x8c1000000ull, 50000, io);
     CHECK(!e.ok && e.restored && r.smmu.rd(p.cb) == 0xe0);
@@ -244,7 +236,7 @@ static void testEnable()
     Rig r;
     r.smmu.walkFromLevel0 = true;
     Io io{r.smmu, &r.hw};
-    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28), false);
+    const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28));
     uint64_t *cpu = nullptr, pa = 0;
     r.hw.allocTables(&cpu, &pa);
     sm::Tables t{cpu, pa, p.stage};
@@ -259,49 +251,12 @@ static void testEnable()
   }
 }
 
-static void testBankOn()
-{
-  // The boot loader's table at 0x9e000000: 1 GiB identity blocks for 2-4 GiB (SunUEFI's "translation on?" case).
-  BootTables boot;
-  boot.mem[0x9e000000 + 8 * 2] = 0x80000000ull | 0x401;
-  boot.mem[0x9e000000 + 8 * 3] = 0xc0000000ull | 0x401;
-  Rig r(0, 0x1e5);
-  r.smmu.boot = &boot;
-  r.smmu.regs[r.smmu.cb() + sm::kTcr] = 32;
-  r.smmu.regs[r.smmu.cb() + sm::kTcr2] = 0x38005;
-  r.smmu.regs[r.smmu.cb() + sm::kTtbr0Lo] = 0x9e000000;
-  r.smmu.regs[r.smmu.cb() + sm::kTtbr0Hi] = 0x00050000;
-  r.m = surveySmmu(2, [&](uint32_t off) { return r.smmu.rd(off); });
-  r.hw.advance(9000);
-  CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[0] == kSplash);
-  unsigned walks = 0;
-  uint64_t bad = 0;
-  CHECK(splashIdentity(r.m.found[0].bank, [&](uint64_t a) { return boot.load64(a); }, &walks, &bad) && walks == 23);
-  BootTables shifted = boot;
-  shifted.mem[0x9e000000 + 8 * 3] = 0x880000000ull | 0x401;   // the splash elsewhere: not identity
-  CHECK(!splashIdentity(r.m.found[0].bank, [&](uint64_t a) { return shifted.load64(a); }, &walks, &bad) && bad == kSplash);
-  CHECK(!r.ready(false) && r.hw.said("walk them first"));
-  Rig q(0, 0x1e5);
-  q.smmu.boot = &boot;
-  q.smmu.regs[q.smmu.cb() + sm::kTcr] = 32;
-  q.smmu.regs[q.smmu.cb() + sm::kTcr2] = 0x38005;
-  q.smmu.regs[q.smmu.cb() + sm::kTtbr0Lo] = 0x9e000000;
-  q.smmu.regs[q.smmu.cb() + sm::kTtbr0Hi] = 0x00050000;
-  q.m = surveySmmu(2, [&](uint32_t off) { return q.smmu.rd(off); });
-  CHECK(q.ready(true));
-  CHECK(q.smmu.writes.size() > 3 && q.smmu.writes[0].first == q.smmu.cb() && q.smmu.writes[0].second == (0x1e5u & ~1u));   // off first
-  CHECK(q.smmu.rd(q.smmu.cb() + sm::kTtbr0Lo) == uint32_t(q.ram.pa) && (q.smmu.rd(q.smmu.cb() + sm::kTtbr0Hi) >> 16) == 5);   // ASID kept
-  CHECK(q.f.smmuStop("test") && q.smmu.rd(q.smmu.cb()) == 0x1e5 && q.smmu.rd(q.smmu.cb() + sm::kTtbr0Lo) == 0x9e000000);
-  q.hw.advance(9000);
-  CHECK(q.dpu.lastFetch[0] == kSplash && q.smmu.onlyBankWrites());
-}
-
 static void testLadder()
 {
   {   // step 1: three reflushes, interrupt
     Rig r;
     r.f.cfg.level = 1;
-    CHECK(r.f.ladder(r.s, r.m, false));
+    CHECK(r.f.ladder(r.s, r.m));
     CHECK(r.hw.said("flip 1: reflush 3/3") && r.hw.said("B1b step 1 passed") && r.hw.handled >= 3 && r.hw.strays == 0);
     CHECK(r.f.state == State::off && r.dpu.flushWrites == 3 && r.smmu.writes.empty());
     // Only the pipes' address/stride/format, the CTL flush and the interrupt enable/clear were written, all pipe values as found.
@@ -324,30 +279,30 @@ static void testLadder()
     r.f.cfg.level = 1;
     r.f.cfg.irq = false;
     r.hw.irq = false;
-    CHECK(r.f.ladder(r.s, r.m, false) && r.hw.handled == 0);
+    CHECK(r.f.ladder(r.s, r.m) && r.hw.handled == 0);
   }
   {   // a flush that never latches: failed, nothing more
     Rig r;
     r.f.cfg.level = 4;
     r.dpu.latchNever = true;
-    CHECK(!r.f.ladder(r.s, r.m, false) && r.f.state == State::failed && r.hw.said("did NOT latch") && r.smmu.writes.empty());
+    CHECK(!r.f.ladder(r.s, r.m) && r.f.state == State::failed && r.hw.said("did NOT latch") && r.smmu.writes.empty());
   }
   {   // an underrun before any flip: stopped
     Rig r;
     r.f.cfg.level = 1;
     r.dpu.underrunNext = true;
-    CHECK(!r.f.ladder(r.s, r.m, false) && r.hw.said("an underrun before any flip"));
+    CHECK(!r.f.ladder(r.s, r.m) && r.hw.said("an underrun before any flip"));
     Rig q;
     q.f.cfg.level = 1;
     q.f.cfg.underrun = false;
     q.dpu.underrunNext = true;
-    CHECK(q.f.ladder(q.s, q.m, false));
+    CHECK(q.f.ladder(q.s, q.m));
   }
   {   // another block holds the MDSS line: no interrupt wanted
     Rig r;
     r.dpu.mdssOther = 1u << 4;
     r.f.cfg.level = 1;
-    CHECK(r.f.ladder(r.s, r.m, false) && !r.f.interruptWanted() && !r.hw.attached && r.hw.handled == 0);
+    CHECK(r.f.ladder(r.s, r.m) && !r.f.interruptWanted() && !r.hw.attached && r.hw.handled == 0);
     CHECK(r.hw.said("another block holds the line"));
   }
   {   // the status does not latch with its enable off: underruns enabled to latch
@@ -362,7 +317,7 @@ static void testLadder()
     Rig r;
     r.f.cfg.level = 2;
     r.f.cfg.holdMs = 100;
-    CHECK(r.f.ladder(r.s, r.m, false) && r.hw.said("B1b step 2 passed"));
+    CHECK(r.f.ladder(r.s, r.m) && r.hw.said("B1b step 2 passed"));
     CHECK(r.hw.said("address fc8d4000"));   // 0xfc800000 + 64 * 13568
     CHECK(r.dpu.act(0, kSrc0Addr) == uint32_t(kSplash) && r.dpu.act(1, kSrc0Addr) == uint32_t(kSplash) && r.smmu.writes.empty());
   }
@@ -372,7 +327,7 @@ static void testLadder()
     r.f.cfg.holdMs = 100;
     r.f.cfg.minuteMs = 2000;
     std::vector<uint64_t> shown;
-    CHECK(r.f.ladder(r.s, r.m, false) && r.hw.said("B1b step 3 passed"));
+    CHECK(r.f.ladder(r.s, r.m) && r.hw.said("B1b step 3 passed"));
     CHECK(r.hw.testBuf.refs == 0 && r.hw.liveCookies == 0);
     CHECK(r.smmu.rd(r.smmu.cb()) == 0xe0 && r.smmu.rd(r.smmu.cb() + sm::kTtbr0Lo) == 0x12345000 && r.smmu.onlyBankWrites());
     CHECK(r.dpu.act(0, kSrc0Addr) == uint32_t(kSplash) && r.dpu.lastFetch[0] == kSplash);
@@ -380,7 +335,7 @@ static void testLadder()
   {   // step 3, the pattern on the panel: what the DPU fetched is the buffer's pages
     Rig r;
     r.f.cfg.level = 3;
-    CHECK(r.f.setup(r.s) && r.f.smmuStart(r.m, false));
+    CHECK(r.f.setup(r.s) && r.f.smmuStart(r.m));
     unsigned count = 0;
     void *cookie = nullptr;
     CHECK(r.hw.testBuffer(r.f.pages, sm::kSurfaces.slotPages(), &count, &cookie));
@@ -498,10 +453,6 @@ static void testService()
   q = req(&a);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown);
   CHECK(r.f.slots.victim() >= 0 && r.f.slots.victim() != r.f.slots.shown);
-  // The summary after a minute.
-  r.hw.advance(61000000);
-  q = req(&c);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.hw.said("flips: ") && r.hw.said("copies avoided"));
   CHECK(r.smmu.onlyBankWrites() && r.hw.irqLive() && r.hw.strays == 0);
 }
 
@@ -560,7 +511,6 @@ static void testConditionalClean()
     }
   }
   CHECK(r.f.st.maps == 3 && r.f.st.cleanInits == 3 && r.f.st.cleans == 3 && r.f.st.cleanSkips == 12);
-  CHECK(r.f.st.cleanUs == 300 && r.f.st.cleanCheckUs == 60);
   CHECK(r.ram.cleans >= 3 && r.smmu.onlyBankWrites());
 
   r.hw.cleanEvents.clear();
@@ -594,42 +544,35 @@ static void testConditionalClean()
   CHECK(show(c, false) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::handoff)] == 1);
   CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanInits == 5);
 
-  r.f.cfg.forceFullClean = true;
-  r.hw.cleanEvents.clear();
-  CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::forced)] == 1);
-  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == 1);
-  CHECK(r.f.st.cleanSkips == 15 && !r.f.cleanEpochs[r.f.slots.shown].initialized);
-  r.f.cfg.forceFullClean = false;
-  CHECK(show(c) == kSm8750DpuFlipShown && r.f.st.cleanInits == 6);
   r.hw.failCleanBytes = allocation;   // the required initial clean fails; the scanout-only fallback works
   CHECK(show(d) == kSm8750DpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::initialClean)] == 1);
-  CHECK(r.f.st.cleanFailures == 1 && r.f.st.cleanInits == 6 && r.f.st.cleanFull == 5);
+  CHECK(r.f.st.cleanFailures == 1 && r.f.st.cleanInits == 5 && r.f.st.cleanFull == 4);
   r.hw.failCleanBytes = UINT64_MAX;
-  CHECK(show(e) == kSm8750DpuFlipClean && r.f.st.cleanFailures == 3 && r.f.st.cleanInits == 6);
+  CHECK(show(e) == kSm8750DpuFlipClean && r.f.st.cleanFailures == 3 && r.f.st.cleanInits == 5);
   CHECK(r.f.slots.slot[r.f.slots.shown].key == &d && r.f.st.cleanSkips == 15);
   CHECK(a.refs == 0 && r.f.st.evictions == 1);
   r.hw.failCleanBytes = 0;
-  CHECK(show(e) == kSm8750DpuFlipShown && r.f.st.cleanInits == 7);
+  CHECK(show(e) == kSm8750DpuFlipShown && r.f.st.cleanInits == 6);
   r.hw.cleanEvents.clear();
-  CHECK(show(a) == kSm8750DpuFlipShown && r.f.st.cleanInits == 8 && a.refs == 1);
+  CHECK(show(a) == kSm8750DpuFlipShown && r.f.st.cleanInits == 7 && a.refs == 1);
   CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 2);
   q = req(&a);
   q.memory = &q;   // new descriptor for the same surface identity -> rebind triggers re-verification
   r.hw.cleanEvents.clear();
-  CHECK(r.f.request(q, true) == kSm8750DpuFlipShown && r.f.st.cleanInits == 9 && a.refs == 2);
+  CHECK(r.f.request(q, true) == kSm8750DpuFlipShown && r.f.st.cleanInits == 8 && a.refs == 2);
   CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "check") == 2);
-  CHECK(show(a) == kSm8750DpuFlipShown && r.f.st.cleanInits == 10);
+  CHECK(show(a) == kSm8750DpuFlipShown && r.f.st.cleanInits == 9);
 
   e.mapFails = true;
   q = req(&e);
   q.memory = &q;
-  CHECK(r.f.request(q, true) == kSm8750DpuFlipMemory && r.f.st.cleanInits == 10);
+  CHECK(r.f.request(q, true) == kSm8750DpuFlipMemory && r.f.st.cleanInits == 9);
   // The failed replacement invalidated e's old epoch. Initialize it again before testing a failed skip.
-  CHECK(show(e) == kSm8750DpuFlipShown && r.f.st.cleanInits == 11);
+  CHECK(show(e) == kSm8750DpuFlipShown && r.f.st.cleanInits == 10);
   r.dpu.latchNever = true;
   // A successful acquisition clean preceding a failed latch is a pass, but never a shown initialization.
   c.cacheMode = kSurfaceWriteCombined;
-  CHECK(show(c) == kSm8750DpuFlipLatch && r.f.st.cleanInits == 11 && r.f.st.cleanSkips == 15 && r.f.st.cleanFull == 5);
+  CHECK(show(c) == kSm8750DpuFlipLatch && r.f.st.cleanInits == 10 && r.f.st.cleanSkips == 15 && r.f.st.cleanFull == 4);
   CHECK(r.f.st.flips + r.f.st.reshows == r.f.st.cleanInits + r.f.st.cleanSkips + r.f.st.cleanFull);
 }
 
@@ -658,26 +601,20 @@ static void testVariants()
     q = req(nullptr);
     CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.dpu.act(4, kSrc1Addr) == uint32_t(kSplash) + 6784);
   }
-  {   // the flush override
-    Rig r;
-    r.f.cfg.flush = 0x20003;
-    r.f.cfg.level = 1;
-    CHECK(r.f.ladder(r.s, r.m, false) && r.f.path.flushMask == 0x20003);
-  }
   {   // not flippable: command mode, no splash pipe, an RGBA format
     Rig r;
     r.dpu.regs[kMdp + kCtlBase + kCtlTop] |= 1u << 17;
     survey(r.s, [&](uint64_t pa) { return r.dpu.rd(pa); });
-    CHECK(!flipPath(r.s, 0).ok);
+    CHECK(!flipPath(r.s).ok);
     Rig q;
     q.dpu.regs[kMdp + kPipes[0].base + kUnpack] = 0x03010002;
     survey(q.s, [&](uint64_t pa) { return q.dpu.rd(pa); });
-    CHECK(!flipPath(q.s, 0).ok);
+    CHECK(!flipPath(q.s).ok);
     Rig z;
     z.dpu.regs[kMdp + kPipes[0].base + kSrc0Addr] = 0x10000000;
     z.dpu.regs[kMdp + kPipes[1].base + kSrc0Addr] = 0x10000000;
     survey(z.s, [&](uint64_t pa) { return z.dpu.rd(pa); });
-    CHECK(!flipPath(z.s, 0).ok);
+    CHECK(!flipPath(z.s).ok);
   }
   CHECK(rectAddress(6784, Target{0x10000000, 13696, true}) == 0x10000000 + 6784);
   CHECK(rectAddress(10 * 13568 + 6784, Target{0x10000000, 13696, true}) == 0x10000000 + 10 * 13696 + 6784);
@@ -790,7 +727,7 @@ static void testSafety()
     CHECK(r.f.request(q) == kSm8750DpuFlipShown);
     r.hw.sticky |= 1u << 28;
     r.f.watch();
-    CHECK(r.f.state == State::ready && r.f.watching() && r.f.st.underruns == 1 && r.f.st.cleanUnderruns == 1);
+    CHECK(r.f.state == State::ready && r.f.watching() && r.f.st.underruns == 1);
   }
 }
 
@@ -826,6 +763,26 @@ static void testIrq()
   t.hw.nextFrame = t.hw.now + 60000;
   q = req(&a);
   CHECK(t.f.request(q) == kSm8750DpuFlipShown && q.latchUs > 50000 && t.hw.misses == 0 && t.hw.irqLive());
+  // Right after a frame start, in every mode and in a still picture's long frame: one wait lasts to the next one.
+  for (const Mode &m : kModes)
+    for (const bool still : {false, true}) {
+      Rig w;
+      CHECK(w.ready());
+      w.f.mode = unsigned(&m - kModes);
+      w.f.stretches = w.f.stretched = still;
+      w.hw.frameUs = 1000000 / (still ? kStillHz : m.hz) + 1;
+      w.hw.nextFrame = w.hw.now + w.hw.frameUs;
+      const Latch l = w.f.flushTo(Target{});
+      CHECK(l.ok && l.slices == 1 && l.irqs == 1 && w.hw.misses == 0);
+    }
+  // Interrupts lost in a still picture's long frames are still found, and the frames get the mode's length back.
+  Rig lost;
+  CHECK(lost.ready());
+  lost.hw.deliver = false;
+  lost.hw.frameUs = 33334;
+  lost.f.stretches = lost.f.stretched = true;
+  for (unsigned i = 0; i < 3; ++i) CHECK(lost.f.flushTo(Target{}).ok);
+  CHECK(!lost.hw.irqLive() && !lost.f.stretches && !lost.f.stretched);
 }
 
 // 2026-11-15 (zcflip1, zcflip-nc1): WindowServer's three frames got windows 0/1/2 at the first flips and kept them (a window is kept
@@ -912,11 +869,16 @@ static void testCheckSurface()
   q = req(nullptr);
   q.size = 8;
   CHECK(checkSurface(q).result == kSm8750DpuFlipVersionMismatch);
+  // Offered again: only what passes by itself; a frame of the wrong size stays one.
+  for (uint32_t result = 0; result < kSm8750DpuFlipResults; ++result) {
+    const bool passes = result == kSm8750DpuFlipSlots || result == kSm8750DpuFlipLatch;
+    CHECK(sm8750DpuFlipPasses(kSm8750DpuExternal, result) == passes);
+    CHECK(sm8750DpuFlipPasses(kSm8750DpuPanel, result) == (passes || result == kSm8750DpuFlipPaused));
+  }
   CHECK(std::strcmp(sm8750DpuFlipResultName(kSm8750DpuFlipPaused), "paused") == 0 && std::strcmp(sm8750DpuFlipResultName(99), "?") == 0);
 }
 
 
-// sm8750-dpu-cadence and sm8750-dpu-clean-threads' portable parts (DpuCadence.h), then the flipper's cadence on the 120 Hz model.
 // A frame of the panel's size as SurfacePixels.h lays it out: the pipes decode it, take a plain one again after it with the boot's
 // words, scale it, and get everything back after a sleep.
 static void testCompressed()
@@ -942,7 +904,7 @@ static void testCompressed()
     const uint64_t b = kMdp + kPipes[i].base;
     const auto is = [&](uint32_t off, uint32_t v) { return r.dpu.rd(b + off) == v; };
     CHECK(is(kSrc0Addr, slot + 0x26000) && is(kSrc2Addr, slot) && is(kYStride0, 13568) && is(kYStride1, 256));
-    CHECK(is(kSrcFormat, 0x800236ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0xc0000000u));
+    CHECK(is(kSrcFormat, 0x800276ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0xc0000000u));
     CHECK(is(kFetchConfig, 0x000c0087) && is(kCdpCntl, 0xf) && is(kCreqLut0, 0x44556677) && is(kCreqLut1, 0x00112233));
     CHECK(is(kSrcXy, i * (kPanelWidth / 4)));
   }
@@ -997,87 +959,115 @@ static void testCompressed()
   CHECK(split.f.request(q) == kSm8750DpuFlipFormat);
 }
 
-static void testCadence()
+// Ten bits a colour, plain and compressed, in the usual range and the extended one, each after another kind.
+static void testTenBits()
 {
-  Hist h;
-  CHECK(h.pct(500) == 0 && h.n == 0);
-  for (int i = 0; i < 90; ++i) h.add(8333);
-  for (int i = 0; i < 9; ++i) h.add(16666);
-  h.add(70000);   // overflow bucket
-  CHECK(h.n == 100 && h.maxUs == 70000);
-  CHECK(h.pct(500) == 8500 && h.pct(900) == 8500 && h.pct(950) == 16750 && h.pct(990) == 16750 && h.pct(1000) == 70000);
-  uint64_t band[6];
-  h.bands(band);
-  CHECK(band[0] == 90 && band[1] == 0 && band[2] == 9 && band[3] == 0 && band[4] == 0 && band[5] == 1);
-  CHECK(h.atMost(9500) == 90 && h.atMost(8250) == 0 && h.atMost(8333) == 90);
-  Hist edges;
-  for (uint64_t us : {0, 250, 251, 9500, 9501, 50000, 50001}) edges.add(us);
-  edges.bands(band);
-  CHECK(edges.atMost(250) == 2 && edges.atMost(50000) == 6 && edges.atMost(50001) == 7);
-  CHECK(edges.pct(1000) == 50001 && band[0] == 4 && band[1] == 1 && band[5] == 2);
-  Hist full;
-  full.b[0] = UINT32_MAX;
-  full.n = UINT32_MAX;
-  full.add(1);
-  full.add(UINT64_MAX);
-  full.add(251);
-  CHECK(full.atMost(250) == UINT32_MAX && full.n == uint64_t(UINT32_MAX) + 2 && full.sumUs == UINT64_MAX);
-  CHECK(full.pct(1000) == UINT64_MAX);
-  Hist one;
-  one.add(12);
-  CHECK(one.pct(500) == 250 && one.pct(999) == 250);
-  // cleanBand: n bands of whole lines cover [0, bytes) exactly once, in order
-  for (uint64_t bytes : {uint64_t(2400) * 13568, uint64_t(64), uint64_t(65), uint64_t(1) << 20, uint64_t(1000003)})
-    for (unsigned n = 1; n <= 8; ++n) {
-      uint64_t at = 0;
-      bool ok = true;
-      for (unsigned i = 0; i < n; ++i) {
-        const Band b = cleanBand(bytes, i, n, 64);
-        ok = ok && b.begin == at && b.end >= b.begin && (b.begin % 64) == 0 && (i + 1 == n || b.end % 64 == 0);
-        at = b.end;
-      }
-      CHECK(ok && at == bytes);
-    }
-  CHECK(cleanBand(100, 3, 2, 64).end == 0 && cleanBand(100, 0, 0, 64).end == 0);
-  const Band large = cleanBand(UINT64_MAX, UINT32_MAX - 1, UINT32_MAX, 1);
-  CHECK(large.begin == UINT64_MAX - (uint64_t(UINT32_MAX) + 2) && large.end == UINT64_MAX);
-  const Band partial = cleanBand(UINT64_MAX, 7, 8, 64);
-  CHECK(partial.begin == (UINT64_MAX / 8 + 1) * 7 && partial.end == UINT64_MAX);
-  // the flipper: two surfaces in turn, one flip per frame (8333 us), then one flip every 10 ms (each lands a frame later)
-  Rig r;
+  Rig r(3);
   CHECK(r.ready());
-  r.f.cfg.cadenceS = 1;
-  FakeSurface a(0x8d0000000ull, 2400ull * 13568), b(0x8e0000000ull, 2400ull * 13568);
-  for (int i = 0; i < 120; ++i) {
-    Sm8750DpuFlipRequest q = req(i & 1 ? &b : &a);
-    CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+  const std::map<uint64_t, uint32_t> boot = r.dpu.regs;
+  FakeSurface rows(0x900000000ull, 2400ull * 13568), tiles(0x910000000ull, 33128448);
+  const auto show = [&](uint32_t format, bool compressed) {
+    Sm8750DpuFlipRequest q = req(compressed ? &tiles : &rows);
+    q.format = format;
+    if (compressed) q.flagsBytes = 0x26000, q.flagsRowBytes = 256;
+    return r.f.request(q);
+  };
+  const auto pipes = [&](uint32_t format, uint32_t unpack, bool extended) {
+    bool same = true;
+    for (unsigned i = 0; i < 4; ++i) {
+      const uint64_t b = kMdp + kPipes[i].base;
+      same &= r.dpu.rd(b + kSrcFormat) == format && r.dpu.rd(b + kUnpack) == unpack;
+    }
+    return same && shades(r.dpu, {0, 1, 2, 3}, extended);
+  };
+  constexpr uint32_t kPlain = 0x03020001, kTiles = 0x03010002;
+  for (unsigned round = 0; round < 2; ++round) {
+    CHECK(show(code("l10r"), false) == kSm8750DpuFlipShown && pipes(0x000276ff, kPlain, false));
+    CHECK(show(code("w30r"), false) == kSm8750DpuFlipShown && pipes(0x000276ff, kPlain, true));
+    CHECK(show(code("BGRA"), true) == kSm8750DpuFlipShown && pipes(0x800276ff, kTiles, false));
+    CHECK(show(code("w30r"), true) == kSm8750DpuFlipShown && pipes(0x800276ff, kTiles, true));
+    CHECK(show(code("BGRA"), false) == kSm8750DpuFlipShown && pipes(0x000236ff, kPlain, false));
+    CHECK(show(code("w30r"), false) == kSm8750DpuFlipShown);
+    Sm8750DpuFlipRequest q = req(nullptr);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && pipes(0x000237ff, kPlain, false));
+    // A sleep that lost every word, with the extended range on.
+    CHECK(show(code("w30r"), false) == kSm8750DpuFlipShown);
+    r.dpu.regs = boot;
+    r.f.invalidateCleanEpochs();
+    CHECK(show(code("w30r"), false) == kSm8750DpuFlipShown && pipes(0x000276ff, kPlain, true));
   }
-  CHECK(r.f.cad.flips + r.f.cad.lines > 0);
-  r.f.cadenceReport(true);
-  CHECK(r.hw.said("cadence 1:") || r.hw.said("cadence 2:"));
-  CHECK(r.hw.said("p50 8500 "));
-  CHECK(r.hw.said(" cpu: clean p50 ") && r.hw.said("; arrive p50 "));
-  // each line well under the console's 256-byte line ("Sm8750Dpu: " + the note), the run of gpu-hz120-1 lost the tail of a longer one
-  for (const std::string &n : r.hw.notes)
-    if (n.find("cadence ") != std::string::npos) CHECK(n.size() + 10 < 240);
-  for (int i = 0; i < 60; ++i) {
-    r.hw.advance(10000);
-    Sm8750DpuFlipRequest q = req(i & 1 ? &b : &a);
-    CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+  // The scaler is told the depth, also where only that changes.
+  FakeSurface small(0x920000000ull, 1600ull * 9088);
+  for (const uint32_t format : {code("BGRA"), code("l10r"), code("BGRA"), code("w30r")}) {
+    Sm8750DpuFlipRequest q = req(&small, 9088);
+    q.width = q.sourceWidth = 2262;
+    q.height = q.sourceHeight = 1600;
+    q.format = format;
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.dpu.rd(kMdp + kPipes[3].base + 0xa04) == (format == code("BGRA") ? 0x80024001u : 0x80020001u));
   }
-  r.f.cadenceReport(true);
-  CHECK(r.hw.said("p50 16750 "));
-  // the same surface again is not a new frame: counted as shown again
-  const uint64_t flips = r.f.cad.flips;
-  Sm8750DpuFlipRequest q = req(r.f.slots.shown == 0 ? &a : &b);
-  r.f.request(q);
-  CHECK(r.f.cad.flips == flips);
-  // off: nothing counted, no line
-  Rig off;
-  CHECK(off.ready());
-  Sm8750DpuFlipRequest q2 = req(&a);
-  off.f.request(q2);
-  CHECK(off.f.cad.flips == 0 && !off.hw.said("cadence "));
+  CHECK(show(code("RGhA"), false) == kSm8750DpuFlipFormat && show(code("w40a"), false) == kSm8750DpuFlipFormat);
+  // A DMA pipe has no CSC.
+  Rig dma(2);
+  CHECK(dma.ready());
+  Sm8750DpuFlipRequest q = req(&rows);
+  q.format = code("w30r");
+  CHECK(dma.f.request(q) == kSm8750DpuFlipFormat);
+  q.format = code("l10r");
+  CHECK(dma.f.request(q) == kSm8750DpuFlipShown);
+  CHECK(dma.dpu.rd(kMdp + kPipes[4].base + kSrcFormat) == 0x000276ff && dma.dpu.rd(kMdp + kPipes[4].base + kSrcFormatRec1) == 0x000276ff);
+}
+
+// A frame in a part of the panel: the pipes it reaches draw it there, the others are black, and the next frame has the whole panel again.
+static void testBoxed()
+{
+  Rig r(3);
+  for (unsigned i = 0; i < 4; ++i) r.dpu.regs[kMdp + kPipes[i].base + kOutXy] = i % 2 * (kPanelWidth / 4);   // two on a pair of mixers
+  CHECK(r.ready() && r.f.scaleReady && r.f.ubwcReady);
+  const std::map<uint64_t, uint32_t> boot = r.dpu.regs;
+  FakeSurface rows(0x900000000ull, 1080ull * 7680), tiles(0x910000000ull, 33000000), native(0x920000000ull, 2400ull * 13568);
+  const auto boxed = [&](const scale::Box &to, bool compressed) {
+    Sm8750DpuFlipRequest q = req(compressed ? &tiles : &rows, 7680);
+    q.width = 1920;
+    q.height = 1080;
+    q.sourceWidth = 1920;
+    q.sourceHeight = 1080;
+    if (compressed) q.flagsBytes = 0x9000, q.flagsRowBytes = 128;
+    q.panelX = to.x;
+    q.panelY = to.y;
+    q.panelWidth = to.w;
+    q.panelHeight = to.h;
+    return r.f.request(q);
+  };
+  const auto fits = [&](const scale::Box &to, bool compressed) {
+    uint32_t drawn = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      const uint64_t b = kMdp + kPipes[i].base;
+      const uint32_t at = r.dpu.rd(b + kOutXy), size = r.dpu.rd(b + kOutSize), format = r.dpu.rd(b + kSrcFormat), mode = r.dpu.rd(b + kOpMode);
+      const uint32_t left = i / 2 * (kPanelWidth / 2) + (at & 0xffffu), right = left + (size & 0xffffu);
+      if (format & output::kSolidFill) {
+        if ((right > to.x && left < to.x + to.w) || r.dpu.rd(b + kConstColor) || (mode & (scale::kPixelExtension | ubwc::kOpModeDecompress))) return false;
+        continue;
+      }
+      if (left < to.x || right > to.x + to.w || at >> 16 != to.y || size >> 16 != to.h || !(r.dpu.rd(b + 0xa04) & 1u) ||
+          !(mode & scale::kPixelExtension) || (mode & ubwc::kOpModeDecompress) != compressed) return false;
+      drawn += right - left;
+    }
+    return drawn == to.w && r.f.fsr() == 0 && !r.f.underruns();
+  };
+  for (const scale::Box &to : {scale::Box{0, 246, 3392, 1908}, {96, 0, 3200, 2400}, {1021, 0, 1350, 2400}, {736, 660, 1920, 1080}})
+    for (const bool compressed : {false, true}) {
+      CHECK(boxed(to, compressed) == kSm8750DpuFlipShown && fits(to, compressed));
+      Sm8750DpuFlipRequest q = req(&native);
+      CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+      for (unsigned i = 0; i < 4; ++i)
+        for (const uint32_t off : {kOutXy, kOutSize, kSrcXy, kSrcSize, kOpMode}) {
+          const auto was = boot.find(kMdp + kPipes[i].base + off);
+          CHECK(r.dpu.rd(kMdp + kPipes[i].base + off) == (was == boot.end() ? 0 : was->second));
+        }
+      // From one box to the next.
+      CHECK(boxed({1021, 0, 1350, 2400}, compressed) == kSm8750DpuFlipShown && boxed(to, !compressed) == kSm8750DpuFlipShown && fits(to, !compressed));
+    }
+  CHECK(boxed({0, 600, 3392, 1908}, false) == kSm8750DpuFlipSize && boxed({1, 0, 3392, 2400}, false) == kSm8750DpuFlipSize);
 }
 
 static void testHiDPIValidation()
@@ -1200,6 +1190,17 @@ static void testVblankOffDelay()
     if (r.dpu.writes[i].first == avr1) ended = i;
   }
   CHECK(flushed && flushed < ended);
+
+  // Input ends the still picture before any flip, at the next frame's start and not before.
+  r.hw.advance(6 * 8333);
+  CHECK(!r.f.vblank.enabled && r.dpu.regs[avr1] == 1);
+  CHECK(r.f.expect() && r.f.vblank.enabled);     // the caller turns the interrupt on
+  CHECK(r.dpu.regs[avr1] == 1 && r.f.leaving);   // the long frame is not cut short
+  CHECK(!r.f.frameStarted() && !r.dpu.regs[avr1] && !r.dpu.regs[avr2]);
+  CHECK(!r.f.expect());                          // on already, and the frames count anew
+  uint32_t frames = 1;
+  while (!r.f.frameStarted() && frames < 1000) ++frames;
+  CHECK(frames == kSm8750DpuVsyncOffFrames && r.dpu.regs[avr1] == 1 && r.dpu.regs[avr2] == 1);
 }
 
 // No CPU can copy a compressed frame: it is shown without a cursor the pipe does not take. A plain one is refused and copied.
@@ -1418,8 +1419,49 @@ static void testCursorOnlyMoves()
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.dpu.frameCount == frames + 1);
   CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed) && r.f.st.cursorOnlyFlips == 3);
 
+  // A second hide matches the programmed cursor, but the old slot is still on screen.
+  const int shown = r.f.cursorSlots.shown;
+  r.dpu.latchNever = true;
+  q = curOnly(nullptr, 0, 0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched);
+  const unsigned writes = r.dpu.flushWrites;
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched);
+  q = req(&d1);
+  q.cursor = curReq(nullptr, 0, 0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched);
+  CHECK(r.dpu.flushWrites == writes && r.f.cursorSlots.shown == shown && r.f.cursorCurrent.visible());
+  r.dpu.latchNever = false;
+  r.hw.tick();
+  q = curOnly(nullptr, 0, 0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && !q.latched && r.f.st.lateLatches == 1);
+  CHECK(!r.f.cursorCurrent.visible() && r.f.cursorSlots.shown < 0);
+
+  // A cursor-only move cannot take over a pending base flip.
+  r.dpu.latchNever = true;
+  q = req(&d0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch);
+  const int pending = r.f.slots.pending;
+  CHECK(pending >= 0);
+  r.dpu.latchNever = false;
+  q = curOnly(&c0, 200, 300);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched && r.f.slots.pending == pending);
+  r.hw.tick();
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched && r.f.slots.shown == pending);
+
+  // A copied frame goes back to boot. Simulate only its base bits clearing before the hide.
+  r.dpu.latchNever = true;
+  q = curOnly(nullptr, 0, 0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch);
+  const uint32_t hide = r.dpu.pendingFlush;
+  r.hw.onVsyncIrq = [&] { r.dpu.pendingFlush &= hide; return false; };
+  q = req(nullptr);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched && r.dpu.pendingFlush == hide);
+  CHECK(r.f.cursorSlots.shown >= 0 && r.f.cursorCurrent.visible());
+  r.hw.onVsyncIrq = {};
+  r.dpu.latchNever = false;
   q = req(nullptr);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
+  CHECK(!r.f.cursorCurrent.visible() && !r.f.unlatched && !r.dpu.pendingFlush);
   r.letGo();
   CHECK(r.dpu.refusedStores == 0);
   CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);
@@ -1434,7 +1476,7 @@ int main(int argc, char **argv)
     r.f.cfg.level = unsigned(argv[1][0] - '0');
     r.f.cfg.holdMs = 2000;
     r.f.cfg.minuteMs = 60000;
-    r.f.ladder(r.s, r.m, false);
+    r.f.ladder(r.s, r.m);
     if (r.f.cfg.level == 4) {
       FakeSurface a(0x8d0000000ull, 2400ull * 13568);
       Sm8750DpuFlipRequest q = req(&a);
@@ -1451,7 +1493,6 @@ int main(int argc, char **argv)
   testSlotClockWrap();
   testPlan();
   testEnable();
-  testBankOn();
   testLadder();
   testService();
   testClean();
@@ -1463,8 +1504,9 @@ int main(int argc, char **argv)
   testCheckSurface();
   testHiDPIValidation();
   testCompressed();
+  testTenBits();
+  testBoxed();
   testCompressedOddCursor();
-  testCadence();
   testVblankOffDelay();
   testCursorPlane();
   testCursorOnlyMoves();

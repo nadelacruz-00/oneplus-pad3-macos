@@ -12,17 +12,16 @@
 #include <vector>
 
 #include "Erhai.h"
-#include "RootDiagnostics.h"
 
 namespace {
 // The kernel types and services RootLayout.h uses (RootCommands.h and NativeUfs.cpp provide them in the driver).
 using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnIOError = 1;
 struct PartitionRange { uint64_t first, last; };
-UfsRootDiagnostics gRootDiagnostic;
+const char *gRootStage = "";
 unsigned gLogLines;
 void IOLog (const char *, ...) { ++gLogLines; }
-void rootStage (const char *stage) { gRootDiagnostic.stage = stage; }
+void rootStage (const char *stage) { gRootStage = stage; }
 
 struct Read { uint8_t lun; uint64_t lba; uint32_t blocks; };
 std::map<uint64_t, std::vector<uint8_t>> gBlocks;
@@ -132,7 +131,6 @@ struct Found { bool ok; const char *why; StoreLayout layout; };
 Found find (const Gpt &gpt)
 {
   gpt.write ();
-  gRootDiagnostic = {};
   Found found {false, "", {}};
   found.ok = findStoreLayout (&found.layout, &found.why);
   return found;
@@ -141,7 +139,7 @@ Found find (const Gpt &gpt)
 bool refused (const Gpt &gpt, const char *why)
 {
   Found found = find (gpt);
-  return !found.ok && !strcmp (found.why, why) && !gRootDiagnostic.first;
+  return !found.ok && !strcmp (found.why, why);
 }
 
 void testTabletLayout ()
@@ -153,7 +151,6 @@ void testTabletLayout ()
   assert (gLogLines - lines == gpt.parts.size ());  // one console line per used entry
   assert (found.layout.macos.first == 98254848 && found.layout.macos.last == 124196858);
   assert (found.layout.nvram.first == 98252800 && found.layout.nvram.last == 98254847);
-  assert (gRootDiagnostic.first == 98254848 && gRootDiagnostic.last == 124196858);
   // The persistent store compares these GPT facts before and after it writes.
   assert (found.layout.gptEntriesLba == 2 && found.layout.gptEntryCount == 128);
   assert (found.layout.gptHeaderCrc == le32 (gBlocks[1].data () + 16));
@@ -162,7 +159,7 @@ void testTabletLayout ()
   assert (gReads.size () == 2);
   assert (gReads[0].lun == 0 && gReads[0].lba == 1 && gReads[0].blocks == 1);
   assert (gReads[1].lun == 0 && gReads[1].lba == 2 && gReads[1].blocks == 4);
-  assert (!strcmp (gRootDiagnostic.stage, "GPT entries"));
+  assert (!strcmp (gRootStage, "GPT entries"));
   // An Android and macOS layout: the partition may start anywhere in the usable range.
   gpt.parts = {{kLinux, 6, 3617585, "android"}, {kApfs, 66269184, 124196858, "macos"}};
   found = find (gpt);
@@ -242,7 +239,6 @@ void testDuplicate ()
   gpt.parts.push_back ({kApfs, 110835712, 124196858, "macos"});
   Found found = find (gpt);
   assert (!found.ok && !strcmp (found.why, "duplicate macos partition"));
-  assert (!gRootDiagnostic.first);
 }
 
 void testPartitionChecks ()
@@ -282,7 +278,6 @@ void testHeaderChecks ()
   gpt.write ();
   gBlocks[1][0] = 'X';
   Found found {false, "", {}};
-  gRootDiagnostic = {};
   found.ok = findStoreLayout (&found.layout, &found.why);
   assert (!found.ok && !strcmp (found.why, "GPT header") && gReads.size () == 1);
   gpt = {};

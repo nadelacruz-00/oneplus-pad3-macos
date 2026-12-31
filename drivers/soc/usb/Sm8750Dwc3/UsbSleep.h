@@ -7,7 +7,7 @@
 //
 //   off, the takeover done: a soft disconnect (RUN_STOP off: the Mac sees a detach; a cable plugged in while suspended is not
 //     enumerated half-way), the endpoints and the address forgotten, the interrupt off; the thread stops touching the core.
-//   off before the takeover finished (sm8750-usb-delay): nothing to do; the takeover waits for the wake.
+//   off before the takeover finished: nothing to do; the takeover waits for the wake.
 //   on: the glue's clocks are read first (GCC: the GDSC on, the master and AXI branches running). Off: the core is not touched
 //     again this boot (stuck; logged). On: the events drained, the device side set up again, RUN_STOP on (the Mac enumerates
 //     afresh), and the QSCRATCH writes recorded while asleep applied, the last value per register, in the order first asked.

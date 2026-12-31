@@ -1,288 +1,35 @@
 /* SPDX-License-Identifier: MIT */
 #include "Sm8750Rpmh.h"
 #include "Sm8750RpmhVote.h"
-#include <stddef.h>
 
-/* --- cmd-db ------------------------------------------------------------------------------ */
-
-static uint32_t le16(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8;
-}
-
-static uint32_t le32(const uint8_t *p)
-{
-    return le16(p) | le16(p + 2) << 16;
-}
-
-int Sm8750CmdDbCopy(const Sm8750RpmhIo *db, Sm8750CmdDb *out)
-{
-    if (!db || !db->read || !out)
-        return Sm8750RpmhArgument;
-    out->bytes = 0;
-    if (db->read(db->context, 4) != (uint32_t)Sm8750CmdDbMagic)
-        return Sm8750RpmhNotFound;
-    for (uint32_t at = 0; at < Sm8750CmdDbBytes; at += 4) {
-        uint32_t word = db->read(db->context, at);
-        out->snapshot[at] = (uint8_t)word;
-        out->snapshot[at + 1] = (uint8_t)(word >> 8);
-        out->snapshot[at + 2] = (uint8_t)(word >> 16);
-        out->snapshot[at + 3] = (uint8_t)(word >> 24);
-    }
-    if (le32(out->snapshot + 4) != (uint32_t)Sm8750CmdDbMagic)
-        return Sm8750RpmhCorrupt;
-    out->bytes = Sm8750CmdDbBytes;
-    return Sm8750RpmhOk;
-}
-
-static int same_id(const uint8_t *id, const uint8_t key[8])
-{
-    for (unsigned i = 0; i < 8; i++)
-        if (id[i] != key[i])
-            return 0;
-    return 1;
-}
-
-int Sm8750CmdDbFind(const Sm8750CmdDb *db, const char *name, unsigned slave, Sm8750CmdDbEntry *entry)
-{
-    uint8_t key[8] = {0};
-    unsigned length = 0, matches = 0;
-    Sm8750CmdDbEntry found = {0, 0, 0, 0};
-    if (!db || !name || !entry || !slave || slave > 7 || db->bytes != Sm8750CmdDbBytes)
-        return Sm8750RpmhArgument;
-    while (length < 8 && name[length]) {
-        key[length] = (uint8_t)name[length];
-        length++;
-    }
-    if (!length || name[length])
-        return Sm8750RpmhArgument;
-    if (le32(db->snapshot + 4) != (uint32_t)Sm8750CmdDbMagic)
-        return Sm8750RpmhNotFound;
-    for (unsigned i = 0; i < Sm8750CmdDbSlaves; i++) {
-        const uint8_t *h = db->snapshot + 8 + 16 * i;
-        uint32_t id = le16(h), table = Sm8750CmdDbDataOffset + le16(h + 2);
-        uint32_t data = Sm8750CmdDbDataOffset + le16(h + 4), count = le16(h + 6);
-        if (!id)
-            break;
-        if (table > db->bytes || count > (db->bytes - table) / Sm8750CmdDbEntryBytes || data > db->bytes)
-            return Sm8750RpmhCorrupt;
-        for (uint32_t n = 0; n < count; n++) {
-            const uint8_t *e = db->snapshot + table + Sm8750CmdDbEntryBytes * n;
-            if (!same_id(e, key))
-                continue;
-            matches++;
-            found.slave = id;
-            found.addr = le32(e + 16);
-            found.aux_len = le16(e + 20);
-            found.aux_offset = data + le16(e + 22);
-        }
-    }
-    if (!matches)
-        return Sm8750RpmhNotFound;
-    if (matches != 1 || found.slave != slave || (found.addr >> 16) != slave || (found.addr & 3) ||
-        found.aux_offset > db->bytes || found.aux_len > db->bytes - found.aux_offset)
-        return Sm8750RpmhCorrupt;
-    *entry = found;
-    return Sm8750RpmhOk;
-}
-
-int Sm8750CmdDbArc(const Sm8750CmdDb *db, const char *name, uint32_t *addr,
-    uint16_t vlvl[Sm8750RpmhArcMaxLevels], unsigned *count)
-{
-    Sm8750CmdDbEntry e;
-    if (!addr || !vlvl || !count)
-        return Sm8750RpmhArgument;
-    int rc = Sm8750CmdDbFind(db, name, Sm8750CmdDbSlaveArc, &e);
-    if (rc)
-        return rc;
-    const uint8_t *aux = db->snapshot + e.aux_offset;
-    uint32_t entries = e.aux_len / 2, num;
-    int dummy = 1;
-    /* KGSL adreno_rpmh_arc_cmds: count up to the zero padding; dummy if nothing after entry 0. */
-    for (num = 1; num < entries; num++) {
-        uint32_t level = le16(aux + 2 * num);
-        if (level)
-            dummy = 0;
-        if (le16(aux + 2 * (num - 1)) && !level)
-            break;
-    }
-    if (!dummy && num > Sm8750RpmhArcMaxLevels)
-        return Sm8750RpmhCorrupt;
-    for (uint32_t i = 0; i < Sm8750RpmhArcMaxLevels; i++)
-        vlvl[i] = (uint16_t)(i < entries ? le16(aux + 2 * i) : 0);
-    *addr = e.addr;
-    *count = dummy ? 0 : num;
-    return dummy ? Sm8750RpmhNoData : Sm8750RpmhOk;
-}
-
-/* BCM aux {le32 unit, le16 width, u8 vcd, u8 reserved} of an entry Sm8750CmdDbFind returned. */
-static int bcm_aux(const Sm8750CmdDb *db, const Sm8750CmdDbEntry *e, uint32_t *unit, uint16_t *width, uint8_t *vcd)
-{
-    if (e->aux_len < 8)
-        return Sm8750RpmhCorrupt;
-    const uint8_t *aux = db->snapshot + e->aux_offset;
-    *unit = le32(aux);
-    *width = (uint16_t)le16(aux + 4);
-    *vcd = aux[6];
-    return Sm8750RpmhOk;
-}
-
-int Sm8750CmdDbBcm(const Sm8750CmdDb *db, const char *name, uint32_t *addr, uint32_t *unit,
-    uint16_t *width, uint8_t *vcd)
-{
-    Sm8750CmdDbEntry e;
-    if (!addr || !unit || !width || !vcd)
-        return Sm8750RpmhArgument;
-    int rc = Sm8750CmdDbFind(db, name, Sm8750CmdDbSlaveBcm, &e);
-    if (rc)
-        return rc;
-    if ((rc = bcm_aux(db, &e, unit, width, vcd)))
-        return rc;
-    *addr = e.addr;
-    return Sm8750RpmhOk;
-}
-
-int Sm8750CmdDbVrm(const Sm8750CmdDb *db, const char *name, uint32_t *addr)
-{
-    Sm8750CmdDbEntry e;
-    if (!addr)
-        return Sm8750RpmhArgument;
-    int rc = Sm8750CmdDbFind(db, name, Sm8750CmdDbSlaveVrm, &e);
-    if (rc)
-        return rc;
-    if (e.addr & 15)
-        return Sm8750RpmhCorrupt;
-    *addr = e.addr;
-    return Sm8750RpmhOk;
-}
-
-static void write_cstr(char *out, size_t cap, const char *s)
-{
-    size_t i = 0;
-    if (!out || !cap)
-        return;
-    while (s && s[i] && i + 1 < cap) {
-        out[i] = s[i];
-        i++;
-    }
-    out[i] = '\0';
-}
-
-int Sm8750CmdDbDecodeAddr(const Sm8750CmdDb *db, uint32_t addr, char *out, size_t out_len)
-{
-    if (!out || !out_len)
-        return Sm8750RpmhArgument;
-    write_cstr(out, out_len, "?");
-    if (!db || db->bytes != Sm8750CmdDbBytes || le32(db->snapshot + 4) != (uint32_t)Sm8750CmdDbMagic)
-        return Sm8750RpmhNotFound;
-
-    const uint8_t *vrm_match = NULL;
-    uint32_t vrm_off = 0;
-    for (unsigned i = 0; i < Sm8750CmdDbSlaves; i++) {
-        const uint8_t *h = db->snapshot + 8 + 16 * i;
-        uint32_t id = le16(h), table = Sm8750CmdDbDataOffset + le16(h + 2);
-        uint32_t count = le16(h + 6);
-        if (!id)
-            break;
-        if (table > db->bytes || count > (db->bytes - table) / Sm8750CmdDbEntryBytes)
-            return Sm8750RpmhCorrupt;
-        for (uint32_t n = 0; n < count; n++) {
-            const uint8_t *e = db->snapshot + table + Sm8750CmdDbEntryBytes * n;
-            uint32_t e_addr = le32(e + 16);
-            if (e_addr == addr) {
-                char name[9];
-                unsigned k = 0;
-                while (k < 8 && e[k]) {
-                    name[k] = (char)e[k];
-                    k++;
-                }
-                name[k] = '\0';
-                write_cstr(out, out_len, name);
-                return Sm8750RpmhOk;
-            }
-            if (id == Sm8750CmdDbSlaveVrm && !vrm_match && addr >= e_addr && (addr - e_addr) < 0x10u) {
-                vrm_match = e;
-                vrm_off = addr - e_addr;
-            }
-        }
-    }
-    if (vrm_match) {
-        static const char hex[] = "0123456789abcdef";
-        char buf[16];
-        unsigned k = 0;
-        while (k < 8 && vrm_match[k]) {
-            buf[k] = (char)vrm_match[k];
-            k++;
-        }
-        buf[k++] = '+';
-        buf[k++] = '0';
-        buf[k++] = 'x';
-        buf[k++] = hex[vrm_off & 0xfu];
-        buf[k] = '\0';
-        write_cstr(out, out_len, buf);
-        return Sm8750RpmhOk;
-    }
-    return Sm8750RpmhNotFound;
-}
-
-static int parse_arc(const Sm8750CmdDb *db, const char *name, Sm8750RpmhArc *arc)
-{
-    unsigned count = 0;
-    int rc = Sm8750CmdDbArc(db, name, &arc->addr, arc->vlvl, &count);
-    arc->count = (uint8_t)count;
-    arc->present = rc == Sm8750RpmhOk;
-    if (rc == Sm8750RpmhOk || rc == Sm8750RpmhNoData) {
-        Sm8750CmdDbEntry e;
-        if (!Sm8750CmdDbFind(db, name, Sm8750CmdDbSlaveArc, &e))
-            arc->aux_len = (uint16_t)e.aux_len;
-    }
-    return rc;
-}
-
-/* A BCM of Sm8750RpmhResources. Without `need_aux` (CN0) a short aux leaves unit/width/vcd 0. */
-static int parse_bcm(const Sm8750CmdDb *db, const char *name, int need_aux, Sm8750RpmhBcm *bcm)
-{
-    Sm8750CmdDbEntry e;
-    int rc = Sm8750CmdDbFind(db, name, Sm8750CmdDbSlaveBcm, &e);
-    if (rc)
-        return rc;
-    bcm->addr = e.addr;
-    bcm->aux_len = (uint16_t)e.aux_len;
-    if ((rc = bcm_aux(db, &e, &bcm->unit, &bcm->width, &bcm->vcd)) && need_aux)
-        return rc;
-    bcm->present = 1;
-    return Sm8750RpmhOk;
-}
-
-int Sm8750RpmhResourcesParse(const Sm8750CmdDb *db, Sm8750RpmhResources *out)
+int Sm8750RpmhResourcesParse(const uint8_t *db, Sm8750RpmhResources *out)
 {
     static const char *const arcs[] = {"gfx.lvl", "mx.lvl", "cx.lvl", "gmxc.lvl", "gbx.lvl"};
     static const char *const bcms[] = {"SH0", "MC0", "ACV", "CN0"};
-    if (!db || !out || db->bytes != Sm8750CmdDbBytes)
+    if (!out)
         return Sm8750RpmhArgument;
     *out = (Sm8750RpmhResources){0};
-    out->version = le32(db->snapshot);
-    Sm8750RpmhArc *arc[] = {&out->gfx, &out->mx, &out->cx, &out->gmxc, &out->gbx};
-    Sm8750RpmhBcm *bcm[] = {&out->sh0, &out->mc0, &out->acv, &out->cn0};
+    Sm8750CmdDbArc *arc[] = {&out->gfx, &out->mx, &out->cx, &out->gmxc, &out->gbx};
+    Sm8750CmdDbBcm *bcm[] = {&out->sh0, &out->mc0, &out->acv, &out->cn0};
     for (unsigned i = 0; i < 5; i++) {
-        int rc = parse_arc(db, arcs[i], arc[i]);
-        int optional = i >= 3 && (rc == Sm8750RpmhNotFound || rc == Sm8750RpmhNoData);
+        int rc = sm8750_cmd_db_arc(db, arcs[i], arc[i]);
+        int optional = i >= 3 && (rc == Sm8750CmdDbNotFound || rc == Sm8750CmdDbNoLevel);
         /* One ARC under two names is malformed (the author's PKX110 build refused mx == cx). */
         for (unsigned j = 0; !rc && j < i; j++)
-            if (arc[j]->present && arc[j]->addr == arc[i]->addr)
-                rc = Sm8750RpmhCorrupt;
+            if (arc[j]->addr == arc[i]->addr)
+                rc = Sm8750CmdDbCorrupt;
         if (rc && !optional) {
             out->failed = Sm8750RpmhResGfx + i;
             return rc;
         }
     }
     for (unsigned i = 0; i < 4; i++) {
-        int rc = parse_bcm(db, bcms[i], i != 3, bcm[i]);
-        if (!rc && i < 2 && (!bcm[i]->unit || !bcm[i]->width))    /* SH0, MC0: kBps * width / buswidth * 1000 / unit */
-            rc = Sm8750RpmhCorrupt;
+        int rc = sm8750_cmd_db_bcm(db, bcms[i], bcm[i]);
+        if (!rc && ((i < 3 && !bcm[i]->unit) || (i < 2 && !bcm[i]->width)))
+            rc = Sm8750CmdDbCorrupt;
         for (unsigned j = 0; !rc && j < i; j++)
             if (bcm[j]->addr == bcm[i]->addr)
-                rc = Sm8750RpmhCorrupt;
+                rc = Sm8750CmdDbCorrupt;
         if (rc) {
             out->failed = Sm8750RpmhResSh0 + i;
             return rc;
@@ -293,25 +40,12 @@ int Sm8750RpmhResourcesParse(const Sm8750CmdDb *db, Sm8750RpmhResources *out)
 
 /* --- levels and encoding ------------------------------------------------------------------ */
 
-static int arc_usable(const Sm8750RpmhArc *arc)
+static int arc_usable(const Sm8750CmdDbArc *arc)
 {
-    return arc && arc->present && arc->count && arc->count <= Sm8750RpmhArcMaxLevels;
+    return arc && arc->count && arc->count <= Sm8750CmdDbMaxLevels;
 }
 
-int Sm8750RpmhArcLevel(const Sm8750RpmhArc *arc, uint32_t vlvl, uint32_t *hlvl)
-{
-    if (!arc_usable(arc) || !hlvl)
-        return Sm8750RpmhArgument;
-    for (uint32_t h = 0; h < arc->count; h++) {
-        if (arc->vlvl[h] >= vlvl) {
-            *hlvl = h;
-            return Sm8750RpmhOk;
-        }
-    }
-    return Sm8750RpmhRange;
-}
-
-int Sm8750RpmhArcEnableLevel(const Sm8750RpmhArc *arc, uint32_t *hlvl)
+int Sm8750RpmhArcEnableLevel(const Sm8750CmdDbArc *arc, uint32_t *hlvl)
 {
     if (!arc_usable(arc) || !hlvl)
         return Sm8750RpmhArgument;
@@ -321,10 +55,10 @@ int Sm8750RpmhArcEnableLevel(const Sm8750RpmhArc *arc, uint32_t *hlvl)
             return Sm8750RpmhOk;
         }
     }
-    return Sm8750RpmhRange;
+    return Sm8750CmdDbNoLevel;
 }
 
-int Sm8750RpmhArcTop(const Sm8750RpmhArc *arc, uint32_t *hlvl)
+int Sm8750RpmhArcTop(const Sm8750CmdDbArc *arc, uint32_t *hlvl)
 {
     uint32_t top = 0;
     if (!arc_usable(arc) || !hlvl)
@@ -333,7 +67,7 @@ int Sm8750RpmhArcTop(const Sm8750RpmhArc *arc, uint32_t *hlvl)
         if (arc->vlvl[h] > arc->vlvl[top])
             top = h;
     if (!arc->vlvl[top])
-        return Sm8750RpmhRange;
+        return Sm8750CmdDbNoLevel;
     *hlvl = top;
     return Sm8750RpmhOk;
 }
@@ -362,7 +96,7 @@ int Sm8750RpmhRailRequest(const Sm8750RpmhResources *res, uint32_t mx_hlvl, uint
 typedef enum { GmuTable, HostVote } BcmUse;
 
 /* bcm-voter.c bcm_aggregate: a rate through a node of `bytes` width, in the BCM's units. */
-static uint32_t bcm_vote(const Sm8750RpmhBcm *bcm, uint64_t kbps, uint32_t bytes)
+static uint32_t bcm_vote(const Sm8750CmdDbBcm *bcm, uint64_t kbps, uint32_t bytes)
 {
     uint64_t vote = kbps * bcm->width / bytes;
     if (kbps && !vote)                      /* qcom_bw_div: what is needed never rounds to nothing */
@@ -380,10 +114,10 @@ static int ddr_request(const Sm8750RpmhResources *res, uint64_t average, uint32_
 {
     if (!res || !out)
         return Sm8750RpmhArgument;
-    const Sm8750RpmhBcm *bcm[3] = {&res->sh0, &res->mc0, &res->acv};
+    const Sm8750CmdDbBcm *bcm[3] = {&res->sh0, &res->mc0, &res->acv};
     static const uint32_t buswidth[2] = {Sm8750RpmhSh0BusWidth, Sm8750RpmhMc0BusWidth};
     for (unsigned i = 0; i < 3; i++)
-        if (!bcm[i]->present || (i < 2 && !bcm[i]->unit))
+        if (!bcm[i]->addr || (i < 2 && !bcm[i]->unit))
             return Sm8750RpmhArgument;
     *out = (Sm8750RpmhRequest){0};
     for (unsigned i = 0; i < 3; i++) {
@@ -420,7 +154,7 @@ int Sm8750RpmhHostDdrRequest(const Sm8750RpmhResources *res, uint32_t average_kb
 
 int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *out)
 {
-    if (!res || !out || !res->cn0.present)
+    if (!res || !out || !res->cn0.addr)
         return Sm8750RpmhArgument;
     *out = (Sm8750RpmhRequest){0};
     out->cmd[0].addr = res->cn0.addr;
@@ -543,9 +277,9 @@ int Sm8750RpmhHostRails(Sm8750RpmhHost *host, int highest)
     if (!host || !host->res)
         return Sm8750RpmhArgument;
     const Sm8750RpmhResources *res = host->res;
-    int rc = highest ? Sm8750RpmhArcTop(&res->mx, &mx) : Sm8750RpmhArcLevel(&res->mx, Sm8750RpmhLowSvs, &mx);
+    int rc = highest ? Sm8750RpmhArcTop(&res->mx, &mx) : sm8750_cmd_db_level(&res->mx, Sm8750RpmhLowSvs, &mx);
     if (!rc)
-        rc = highest ? Sm8750RpmhArcTop(&res->cx, &cx) : Sm8750RpmhArcLevel(&res->cx, Sm8750RpmhLowSvs, &cx);
+        rc = highest ? Sm8750RpmhArcTop(&res->cx, &cx) : sm8750_cmd_db_level(&res->cx, Sm8750RpmhLowSvs, &cx);
     if (rc)
         return rc;
     int held = (host->held & Sm8750RpmhHeldRails) != 0;
@@ -590,10 +324,10 @@ int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t average_kbps, uint32_t peak
     return Sm8750RpmhOk;
 }
 
-static uint32_t idle_level(const Sm8750RpmhArc *arc, uint32_t held, uint32_t vlvl)
+static uint32_t idle_level(const Sm8750CmdDbArc *arc, uint32_t held, uint32_t vlvl)
 {
     uint32_t h = 0;
-    if (Sm8750RpmhArcLevel(arc, vlvl, &h) != Sm8750RpmhOk)
+    if (sm8750_cmd_db_level(arc, vlvl, &h) != Sm8750RpmhOk)
         return held;
     return h < held ? h : held;
 }

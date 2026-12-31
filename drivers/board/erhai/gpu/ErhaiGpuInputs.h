@@ -15,7 +15,6 @@
 #define SM8750_GPU_WINDOW_GPUCC {0x3d90000ULL, 0x9800ULL}  // boot DT gpucc reg
 #define SM8750_GPU_WINDOW_GCC {0x100000ULL, 0x1f4200ULL}  // boot DT gcc reg
 #define SM8750_GPU_WINDOW_SMMU {0x3da0000ULL, 0x40000ULL}  // boot DT adreno smmu reg
-#define SM8750_GPU_WINDOW_CMD_DB {0x81c60000ULL, 0x20000ULL}  // boot DT /reserved-memory/aop-cmd-db@81c60000 reg, no-map
 #define SM8750_GPU_WINDOW_SMEM {0x81d00000ULL, 0x200000ULL}  // boot DT /reserved-memory/smem@81d00000 reg, no-map
 #define SM8750_GPU_WINDOW_ZAP {0x9b09a000ULL, 0x2000ULL}  // boot DT gpu zap-shader memory-region /reserved-memory/gpu-micro-code@9b09a000, no-map
 #define SM8750_GPU_WINDOW_QFPROM {0x221c8000ULL, 0x1000ULL}  // boot DT qfprom reg

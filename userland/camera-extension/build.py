@@ -10,10 +10,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from project_identity import bundle as stamp_bundle
+from board import CONFIG, DRIVERS
 
 BUNDLE_ID = 'org.erhai.camera.extension'
 BUNDLE_NAME = 'ErhaiCameraExtension.systemextension'
 EXEC_NAME = 'ErhaiCameraExtension'
+PRODUCT = CONFIG['adt']['product']['string']['product-name']
 
 
 def build(work):
@@ -25,7 +27,8 @@ def build(work):
     obj = work / 'ErhaiCameraExtension.o'
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O3',
              '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-fblocks',
-             '-I', str(source), '-I', str(driver)]
+             f'-DERHAI_PRODUCT="{PRODUCT}"',
+             '-I', str(source.parent / 'camera'), '-I', str(driver), '-I', str(DRIVERS / 'camera')]
     subprocess.run([cc, *flags, '-c', str(source / 'ErhaiCameraExtension.m'), '-o', str(obj)], check=True)
 
     root = work / 'install'
@@ -54,7 +57,7 @@ def build(work):
         'CFBundlePackageType': 'SYSX',
         'CFBundleSupportedPlatforms': ['MacOSX'],
         'LSMinimumSystemVersion': '14.0',
-        'NSSystemExtensionUsageDescription': 'Provides the built-in front and back cameras on OnePlus Pad 2 Pro.',
+        'NSSystemExtensionUsageDescription': f'Provides the built-in cameras of the {PRODUCT}.',
         'CMIOExtension': {
             'CMIOExtensionMachServiceName': BUNDLE_ID,
         },

@@ -406,7 +406,7 @@ struct NetQueue {
   uint32_t slots = 0;
   uint32_t head = 0, tail = 0;   // head: the next slot written; tail: the next one sent
   bool stalled = false;          // a family-owned mbuf awaits space
-  uint32_t highWater = 0, dataCount = 0;
+  uint32_t dataCount = 0;
   uint32_t queued = 0, full = 0, sent = 0, dropped = 0;
 };
 
@@ -440,17 +440,8 @@ inline NetOffer netOffer(NetQueue &q, bool open, NetTraffic traffic, bool canRet
   f.traffic = traffic;
   f.length = uint16_t(length);
   q.head = (q.head + 1) % q.slots;
-  const uint32_t used = netQueueCount(q);
-  if (used > q.highWater) q.highWater = used;
   ++q.queued;
   return NetOffer::queued;
-}
-
-template <class Copy>
-inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy,
-                         uint32_t csumFlags = 0)
-{
-  return netOffer(q, open, control ? NetTraffic::handshake : NetTraffic::data, canRetry, length, copy, csumFlags);
 }
 
 inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool eapol)
@@ -496,15 +487,9 @@ inline void netQueueClear(NetQueue &q)
 // The owner returns to RX, completions and station control between slices. A blocked head
 // waits for the next hardware poll even when producers continue to fill the tail.
 enum class TxStep { empty, advanced, blocked };
-enum class TxSlice { empty, budget, blocked };
-template <class Step> inline TxSlice netDrain(unsigned budget, Step step)
+template <class Step> inline void netDrain(unsigned budget, Step step)
 {
-  for (unsigned i = 0; i < budget; ++i) {
-    const TxStep result = step();
-    if (result == TxStep::empty) return TxSlice::empty;
-    if (result == TxStep::blocked) return TxSlice::blocked;
-  }
-  return TxSlice::budget;
+  for (unsigned i = 0; i < budget && step() == TxStep::advanced; ++i) {}
 }
 
 // Batch consecutive data-frame deliveries under a single hold and flush before control/EAPOL handoff or poll end.

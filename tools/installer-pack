@@ -133,7 +133,7 @@ def main():
     desktop = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
     add('scan_region', desktop['region_recipe'](args.disk.parent.parent / 'desktop.toml', out / 'recipe.toml'))
     if not args.update_only:
-        toml_text = menu_config.generate_unixnu_toml(LAYOUT_SYSTEMS[args.layout])
+        toml_text = menu_config.generate_unixnu_toml(LAYOUT_SYSTEMS[args.layout], title=VARIANTS[args.model]['product'])
         (out / 'unixnu.toml').write_text(toml_text, encoding='utf-8')
         add('unixnu_toml', out / 'unixnu.toml')
         # The store of the system disk, written as the whole macos partition: the partition this layout gives the tablet.

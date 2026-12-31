@@ -64,7 +64,6 @@ struct HttRx {
   uint32_t returnFirst = 0, returnCount = 0;
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
-  uint32_t rbm = kRxBufRbmFw;
   // what the firmware said, and the counters for the log
   bool versionSeen = false;
   uint32_t versionMajor = 0, versionMinor = 0;
@@ -98,11 +97,12 @@ inline void store(volatile uint32_t *p, uint32_t v)
   if (p) *p = v;
 }
 
-// A buffer's entry: its address and the manager it returns to, and a cookie that names it.
-inline void putBuffer(uint8_t *entry, uint64_t bus, uint32_t rbm, uint32_t cookie)
+// A buffer's entry: its address and the manager it returns to (software ring 1: with its own the firmware asserts as the first
+// data frames come), and a cookie that names it.
+inline void putBuffer(uint8_t *entry, uint64_t bus, uint32_t cookie)
 {
   put32(entry, uint32_t(bus & 0xffffffffu));
-  put32(entry + 4, uint32_t((bus >> 32) & kRxBufAddrHiMask) | (rbm & 0xfu) << kRxBufRbmShift |
+  put32(entry + 4, uint32_t((bus >> 32) & kRxBufAddrHiMask) | kRxBufRbmSw1 << kRxBufRbmShift |
                        (cookie & kRxBufCookieMask) << kRxBufCookieShift);
 }
 
@@ -137,11 +137,10 @@ inline uint32_t slotOf(const HttRing &r, uint32_t words) { return r.entryWords ?
 }  // namespace httdetail
 
 // The rings and their buffers out of the window. False when it has no room (nothing the chip knows of has been changed then).
-inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
+inline bool httPlan(HttRx &rx, Arena &arena)
 {
   using namespace httdetail;
   renew(rx);
-  rx.rbm = rbmSw1 ? kRxBufRbmSw1 : kRxBufRbmFw;
   uint64_t pointersBus = 0;
   uint8_t *pointers = arenaAlloc(arena, 4 * 2 * kHttRings, &pointersBus);
   if (!pointers) return false;
@@ -178,7 +177,7 @@ inline void httFill(HttRx &rx)
   using namespace httdetail;
   HttRing &refill = rx.ring[kHttRefill];
   for (uint32_t i = 0; i + 1 < refill.entries; ++i) {
-    putBuffer(refill.va + i * refill.entryWords * 4, rx.refillBus[i], rx.rbm, i);
+    putBuffer(refill.va + i * refill.entryWords * 4, rx.refillBus[i], i);
     ++rx.refillPosted;
   }
   refill.ours = refill.entries - 1;
@@ -188,7 +187,7 @@ inline void httFill(HttRx &rx)
     HttRing &status = rx.ring[kHttStatus0 + radio];
     for (uint32_t i = 0; i + 1 < status.entries; ++i) {
       // the cookie names the radio and the buffer: nothing reads it back at this level, but a dump would
-      putBuffer(status.va + i * status.entryWords * 4, rx.statusBus[radio][i], rx.rbm, 0x80000u | radio << 12 | i);
+      putBuffer(status.va + i * status.entryWords * 4, rx.statusBus[radio][i], 0x80000u | radio << 12 | i);
       rx.statusSlotBuffer[radio][i] = i;
     }
     status.ours = status.entries - 1;
@@ -324,7 +323,7 @@ inline uint32_t httRefillFlush(HttRx &rx, bool *deferred = nullptr)
       put32(rx.refillVa[cookie] + kRxDescInfo14, 0u);
       put32(rx.refillVa[cookie] + kRxDescMpduInfo4, 0u);
     }
-    putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[cookie], rx.rbm, cookie);
+    putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[cookie], cookie);
     r.ours = (r.ours + 1) % r.entries;
   }
   if (count) {
@@ -373,7 +372,7 @@ inline void httTurn(HttRx &rx)
       const uint32_t takenSlot = (status.ours + 1) % status.entries;
       const uint32_t buffer = rx.statusSlotBuffer[radio][takenSlot];
       putBuffer(status.va + status.ours * status.entryWords * 4, rx.statusBus[radio][buffer % (kRxMonStatusEntries - 1)],
-                rx.rbm, 0x80000u | radio << 12 | buffer);
+                0x80000u | radio << 12 | buffer);
       rx.statusSlotBuffer[radio][status.ours] = buffer;
       status.ours = (status.ours + 1) % status.entries;
       ++moved;

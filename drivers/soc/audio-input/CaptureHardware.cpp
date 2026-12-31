@@ -232,23 +232,20 @@ int captureHardwareOn(void *owner) {
 int captureHardwareOff(void *owner) {
     auto *s=static_cast<IOService *>(owner);
     if (!clocksOn) return 0;
+    // What the bus refuses is reported; the rest still goes down, so that the next start finds nothing half on.
+    int rc=0;
     if (decimatorsOn) disableDecimators();
-    if (portTouched) {
-        if (!txBus.stream(false)) return fail(s,"SoundWire port disable failed");
-        portTouched=false;
-    }
-    if (controlsTouched) {
-        if (!setWcdCapture(txBus,false)) return fail(s,"WCD analog disable failed");
-        controlsTouched=false;
-    }
+    if (portTouched && !txBus.stream(false)) rc=fail(s,"SoundWire port disable failed");
+    if (controlsTouched && !setWcdCapture(txBus,false)) rc=fail(s,"WCD analog disable failed");
+    portTouched=controlsTouched=false;
     if ((txBus.version>>24)==2) txBus.master.write(0x5004,0);
     if ((rxBus.version>>24)==2) rxBus.master.write(0x5004,0);
     restoreClocks();
     if (online) {
         online=false;
         s->setProperty("CaptureHardwareStops",++stops,32);
-        s->setProperty("CaptureHardwarePhase","idle");
+        if (!rc) s->setProperty("CaptureHardwarePhase","idle");
     }
-    return 0;
+    return rc;
 }
 }

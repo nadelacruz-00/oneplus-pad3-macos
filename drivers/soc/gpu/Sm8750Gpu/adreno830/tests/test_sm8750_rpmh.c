@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-/* Host models of the SM8750 AOP command DB and of the kernel's RPMh transport for Sm8750Rpmh: cmd-db layout as in Linux
- * cmd-db.c (magic 0x0c0330db, 8 slave headers from +8, 24-byte entries and aux data relative to +144), and the host vote policy
- * of ARCHITECTURE 4.3.3. */
+/* Host models of the SM8750 AOP command DB and of the kernel's RPMh transport for Sm8750Rpmh: the resources of the GPU and the
+ * host vote policy of ARCHITECTURE 4.3.3. */
 #include "../platform/sm8750/Sm8750Rpmh.h"
 #include "Sm8750RpmhVote.h"
+#include "tests/CmdDbImage.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,104 +19,13 @@
 /* ---- command DB image -------------------------------------------------------------------- */
 
 typedef struct {
-    const char *id;
-    uint32_t addr;
-    const uint8_t *aux;
-    uint16_t aux_len;
-} Entry;
-
-typedef struct {
-    uint8_t bytes[Sm8750CmdDbBytes];
-    unsigned slaves;
-    uint32_t cursor;                        /* next free byte after +144 */
-    struct {
-        char id[9];
-        uint32_t at;                        /* byte offset of the 24-byte entry */
-    } where[64];
-    unsigned nwhere;
-    unsigned reads;
-    uint32_t magic_after_first_read;        /* nonzero: the magic word changes once it has been read */
-} Image;
-
-typedef struct {
     int gfx;                                /* 0 drops gfx.lvl */
     int gmxc;                               /* 0 absent, 1 table, 2 all zero, 3 only the first level */
     int gbx;                                /* 0 absent, 1 table */
-    int duplicate_cx;                       /* a second "cx.lvl" in another slave */
     uint8_t vcd[3];                         /* SH0, MC0, ACV */
     uint32_t sh0_unit;
     int k90_bcm;                            /* SH0/MC0 aux as REDMI K90 (SM8750) logged it: unit 4800000, width 64/16 */
 } Spec;
-
-static void put16(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-}
-
-static void put32(uint8_t *p, uint32_t v)
-{
-    put16(p, v);
-    put16(p + 2, v >> 16);
-}
-
-static uint32_t get32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
-/* One slave as the AOP lays it out: its entry table at the cursor, its aux area behind it. */
-static void image_slave(Image *m, uint16_t slv_id, const Entry *e, unsigned count)
-{
-    uint8_t *h = m->bytes + 8 + 16 * m->slaves++;
-    uint32_t table = m->cursor, data = table + 24 * count, aux = 0;
-    put16(h, slv_id);
-    put16(h + 2, table);
-    put16(h + 4, data);
-    put16(h + 6, count);
-    put16(h + 8, 0x0100);                   /* version 1.0 */
-    for (unsigned n = 0; n < count; n++) {
-        uint8_t *p = m->bytes + Sm8750CmdDbDataOffset + table + 24 * n;
-        size_t len = strlen(e[n].id);
-        CHECK(len >= 1 && len <= 8);
-        memcpy(p, e[n].id, len);            /* zero padded, no terminator at 8 bytes */
-        put32(p + 8, 0);
-        put32(p + 12, 0);
-        put32(p + 16, e[n].addr);
-        put16(p + 20, e[n].aux_len);
-        put16(p + 22, aux);
-        if (e[n].aux_len)
-            memcpy(m->bytes + Sm8750CmdDbDataOffset + data + aux, e[n].aux, e[n].aux_len);
-        aux += (e[n].aux_len + 3u) & ~3u;
-        CHECK(m->nwhere < 64);
-        memcpy(m->where[m->nwhere].id, e[n].id, len + 1);
-        m->where[m->nwhere++].at = (uint32_t)(p - m->bytes);
-    }
-    m->cursor = (data + aux + 7u) & ~7u;
-}
-
-static uint32_t entry_at(const Image *m, const char *id)
-{
-    for (unsigned i = 0; i < m->nwhere; i++)
-        if (!strcmp(m->where[i].id, id))
-            return m->where[i].at;
-    CHECK(0);
-    return 0;
-}
-
-static void arc_aux(uint8_t *out, const uint16_t *levels, unsigned n)
-{
-    for (unsigned i = 0; i < n; i++)
-        put16(out + 2 * i, levels[i]);
-}
-
-static void bcm_aux(uint8_t out[8], uint32_t unit, uint16_t width, uint8_t vcd)
-{
-    put32(out, unit);
-    put16(out + 4, width);
-    out[6] = vcd;
-    out[7] = 0;
-}
 
 static const uint16_t CxLevels[16] = {0x0, 0x10, 0x30, 0x38, 0x40, 0x50, 0x60, 0x80, 0x90, 0xc0, 0xe0, 0x100,
     0x120, 0x140, 0x180, 0x1a0};
@@ -127,116 +36,44 @@ static const uint16_t GmxcLevels[16] = {0x0, 0x10, 0x30, 0x40, 0x80, 0xc0, 0x100
 static const uint16_t GbxLevels[16] = {0x0, 0x10, 0x30, 0x40, 0x80};
 static const uint16_t OnlyFirst[16] = {0x10};
 static const uint16_t Zeros[16] = {0};
-static const uint16_t BigLevels[17] = {0x10, 0x30, 0x38, 0x40, 0x50, 0x60, 0x80, 0x90, 0xc0, 0xe0, 0x100, 0x120,
-    0x140, 0x180, 0x1a0, 0x1c0, 0x1d0};
-static const uint16_t PaddedLevels[20] = {0x0, 0x10, 0x30, 0x40, 0x80, 0xc0, 0x100, 0x140, 0x180, 0x1a0, 0x1c0, 0x1d0};
-/* KGSL stops only at a zero that follows a nonzero level: leading zeros are counted. */
-static const uint16_t GapLevels[16] = {0x0, 0x0, 0x30, 0x40, 0x0, 0x80};
-
-static void build(Image *m, const Spec *s)
-{
-    static uint8_t cx[32], mx[32], gfx[32], gmxc[32], gbx[32], big[34], padded[40], lcx[32], gap[32];
-    static uint8_t acv[8], mc0[8], sh0[8], cn0[8], mm0[8], late[8];
-    memset(m, 0, sizeof(*m));
-    put32(m->bytes, 0x00030001);            /* version word, not checked */
-    put32(m->bytes + 4, Sm8750CmdDbMagic);
-    arc_aux(cx, CxLevels, 16);
-    arc_aux(mx, MxLevels, 16);
-    arc_aux(gfx, GfxLevels, 16);
-    arc_aux(gmxc, s->gmxc == 1 ? GmxcLevels : s->gmxc == 3 ? OnlyFirst : Zeros, 16);
-    arc_aux(gbx, GbxLevels, 16);
-    arc_aux(big, BigLevels, 17);
-    arc_aux(padded, PaddedLevels, 20);
-    arc_aux(lcx, GbxLevels, 16);
-    arc_aux(gap, GapLevels, 16);
-    bcm_aux(acv, 1, 1, s->vcd[2]);
-    bcm_aux(mc0, s->k90_bcm ? 4800000 : 1000000, s->k90_bcm ? 16 : 4, s->vcd[1]);
-    bcm_aux(sh0, s->k90_bcm ? 4800000 : s->sh0_unit, s->k90_bcm ? 64 : 32, s->vcd[0]);
-    bcm_aux(cn0, 1000, 4, 2);
-    bcm_aux(mm0, 1000, 32, 3);
-
-    /* Slave order on purpose: BCM, ARC, an unknown type, VRM, then the terminator. A duplicate
-     * "cx.lvl" sits in the BCM slave, ahead of the real one, so a last-match parser would pass. */
-    const Entry bcm[] = {{"ACV", 0x50000, acv, 8}, {"MC0", 0x50004, mc0, 8}, {"SH0", 0x50008, sh0, 8},
-        {"CN0", 0x5000c, cn0, 8}, {"MM0", 0x50010, mm0, 8}, {"cx.lvl", 0x50014, mm0, 8}};
-    image_slave(m, Sm8750CmdDbSlaveBcm, bcm, s->duplicate_cx ? 6 : 5);
-
-    Entry arc[12];
-    unsigned n = 0;
-    arc[n++] = (Entry){"cx.lvl", 0x30000, cx, 32};
-    arc[n++] = (Entry){"mx.lvl", 0x30010, mx, 32};
-    if (s->gfx)
-        arc[n++] = (Entry){"gfx.lvl", 0x30020, gfx, 32};
-    if (s->gmxc)
-        arc[n++] = (Entry){"gmxc.lvl", 0x30030, gmxc, 32};
-    if (s->gbx)
-        arc[n++] = (Entry){"gbx.lvl", 0x30080, gbx, 32};
-    arc[n++] = (Entry){"lcx.lvl", 0x30040, lcx, 32};
-    arc[n++] = (Entry){"lmx.lvl", 0x30050, lcx, 32};
-    arc[n++] = (Entry){"big.lvl", 0x30060, big, 34};
-    arc[n++] = (Entry){"pad.lvl", 0x30070, padded, 40};
-    arc[n++] = (Entry){"gap.lvl", 0x300a0, gap, 32};
-    image_slave(m, Sm8750CmdDbSlaveArc, arc, n);
-
-    const Entry other[] = {{"pdc.seq", 0x60010, NULL, 0}};
-    image_slave(m, 6, other, 1);
-
-    const Entry vrm[] = {{"ldob4", 0x40800, NULL, 0}, {"ldob16", 0x41900, NULL, 0}, {"smpb1", 0x40100, NULL, 0}};
-    image_slave(m, Sm8750CmdDbSlaveVrm, vrm, 3);
-
-    /* A slave behind the terminating slv_id 0 is never searched (cmd_db_get_header). */
-    m->slaves++;
-    const Entry after[] = {{"late.lvl", 0x30090, late, 8}};
-    image_slave(m, Sm8750CmdDbSlaveArc, after, 1);
-}
-
-static uint32_t image_read(void *context, uint32_t offset)
-{
-    Image *m = context;
-    CHECK(!(offset & 3) && offset < Sm8750CmdDbBytes);
-    m->reads++;
-    uint32_t value = get32(m->bytes + offset);
-    if (offset == 4 && m->magic_after_first_read) {
-        put32(m->bytes + 4, m->magic_after_first_read);
-        m->magic_after_first_read = 0;
-    }
-    return value;
-}
-
-static void image_write(void *context, uint32_t offset, uint32_t value)
-{
-    (void)context;
-    (void)offset;
-    (void)value;
-    CHECK(0);                               /* cmd-db is never written */
-}
-
-static void image_delay(void *context, unsigned microseconds)
-{
-    (void)context;
-    (void)microseconds;
-}
-
-static Image image;
-static Sm8750CmdDb db;
+static uint8_t db[Sm8750CmdDbBytes];
 
 static void load(const Spec *s)
 {
-    build(&image, s);
-    Sm8750RpmhIo io = {&image, image_read, image_write, image_delay};
-    CHECK(Sm8750CmdDbCopy(&io, &db) == Sm8750RpmhOk);
+    const CmdDbImageBcm acv = {1, 1, s->vcd[2], 0}, cn0 = {1000, 4, 2, 0};
+    const CmdDbImageBcm mc0 = {s->k90_bcm ? 4800000 : 1000000, s->k90_bcm ? 16 : 4, s->vcd[1], 0};
+    const CmdDbImageBcm sh0 = {s->k90_bcm ? 4800000 : s->sh0_unit, s->k90_bcm ? 64 : 32, s->vcd[0], 0};
+    const CmdDbImageEntry bcm[] = {{"ACV", 0x50000, &acv, 8}, {"MC0", 0x50004, &mc0, 8}, {"SH0", 0x50008, &sh0, 8},
+        {"CN0", 0x5000c, &cn0, 8}};
+    CmdDbImageEntry arc[5] = {{"cx.lvl", 0x30000, CxLevels, 32}, {"mx.lvl", 0x30010, MxLevels, 32}};
+    unsigned n = 2;
+    if (s->gfx)
+        arc[n++] = (CmdDbImageEntry){"gfx.lvl", 0x30020, GfxLevels, 32};
+    if (s->gmxc)
+        arc[n++] = (CmdDbImageEntry){"gmxc.lvl", 0x30030, s->gmxc == 1 ? GmxcLevels : s->gmxc == 3 ? OnlyFirst : Zeros, 32};
+    if (s->gbx)
+        arc[n++] = (CmdDbImageEntry){"gbx.lvl", 0x30080, GbxLevels, 32};
+    memset(db, 0, sizeof(db));
+    cmd_db_image_slave(db, Sm8750CmdDbSlaveBcm, bcm, 4);
+    cmd_db_image_slave(db, Sm8750CmdDbSlaveArc, arc, n);
 }
 
-static const Spec Default = {1, 1, 0, 0, {1, 0, 0}, 1000000, 0};
+/* An entry of the image: its name, +16 the address, +20 the aux length. */
+static uint8_t *entry(const char *name)
+{
+    Sm8750CmdDbCursor at = {0};
+    Sm8750CmdDbEntry e;
+    while (sm8750_cmd_db_next(db, &at, &e) > 0)
+        if (!strncmp((const char *)e.name, name, 8))
+            return db + (e.name - db);
+    abort();
+}
+
+static const Spec Default = {1, 1, 0, {1, 0, 0}, 1000000, 0};
 
 /* The DT DDR table (qcom,bus-table-ddr, kBps), ARCHITECTURE 4.1.4. */
 static const uint32_t DdrKbps[12] = {0, 781250, 2136718, 5285156, 6074218, 6671875, 8171875, 10687500,
     12449218, 14398437, 16500000, 18597656};
-
-/* 128 KiB snapshot: static storage here as in the driver (ARCHITECTURE 4.1.1). The header refuses
- * to compile if the type ever shrinks to something a 16 KiB kernel stack could hold. */
-_Static_assert(sizeof(Sm8750CmdDb) >= Sm8750CmdDbBytes && Sm8750CmdDbBytes > 4 * Sm8750RpmhKernelStackBytes,
-    "the cmd-db snapshot is never a stack object");
 
 /* ---- the kernel's RPMh transport --------------------------------------------------------- */
 
@@ -306,157 +143,36 @@ static Sm8750RpmhIo rsc_io(Rsc *m)
 
 /* ---- tests ------------------------------------------------------------------------------- */
 
-static void test_cmd_db_copy(void)
+static void test_malformed(void)
 {
-    build(&image, &Default);
-    Sm8750RpmhIo io = {&image, image_read, image_write, image_delay};
-    CHECK(Sm8750CmdDbCopy(&io, &db) == Sm8750RpmhOk);
-    CHECK(db.bytes == Sm8750CmdDbBytes && image.reads == 1 + Sm8750CmdDbBytes / 4);
-    CHECK(!memcmp(db.snapshot, image.bytes, Sm8750CmdDbBytes));
-
-    image.reads = 0;
-    put32(image.bytes + 4, 0x0c0330dc);
-    CHECK(Sm8750CmdDbCopy(&io, &db) == Sm8750RpmhNotFound && image.reads == 1 && db.bytes == 0);
-    CHECK(Sm8750CmdDbCopy(NULL, &db) == Sm8750RpmhArgument && Sm8750CmdDbCopy(&io, NULL) == Sm8750RpmhArgument);
-
-    /* The magic checked first is not the one copied: the snapshot is refused and stays unusable. */
-    build(&image, &Default);
-    image.magic_after_first_read = 0x0c0330dc;
-    CHECK(Sm8750CmdDbCopy(&io, &db) == Sm8750RpmhCorrupt && db.bytes == 0);
-    Sm8750RpmhResources res;
-    CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhArgument);
-}
-
-static void test_cmd_db_lookup(void)
-{
-    uint32_t addr, unit;
-    uint16_t vlvl[16], width;
-    unsigned count;
-    uint8_t vcd;
-    load(&Default);
-
-    CHECK(Sm8750CmdDbArc(&db, "cx.lvl", &addr, vlvl, &count) == Sm8750RpmhOk);
-    CHECK(addr == 0x30000 && count == 16 && !memcmp(vlvl, CxLevels, sizeof(vlvl)));
-    CHECK(Sm8750CmdDbArc(&db, "mx.lvl", &addr, vlvl, &count) == Sm8750RpmhOk);
-    CHECK(addr == 0x30010 && count == 10 && vlvl[9] == 0x1a0 && vlvl[10] == 0);
-    CHECK(Sm8750CmdDbArc(&db, "gfx.lvl", &addr, vlvl, &count) == Sm8750RpmhOk && addr == 0x30020 && count == 14);
-    CHECK(Sm8750CmdDbArc(&db, "gmxc.lvl", &addr, vlvl, &count) == Sm8750RpmhOk && addr == 0x30030 && count == 9);
-    CHECK(Sm8750CmdDbArc(&db, "gbx.lvl", &addr, vlvl, &count) == Sm8750RpmhNotFound);
-    CHECK(Sm8750CmdDbArc(&db, "pad.lvl", &addr, vlvl, &count) == Sm8750RpmhOk && count == 12);   /* 20 entries */
-    CHECK(Sm8750CmdDbArc(&db, "gap.lvl", &addr, vlvl, &count) == Sm8750RpmhOk && count == 4 && vlvl[5] == 0x80);
-    CHECK(Sm8750CmdDbArc(&db, "big.lvl", &addr, vlvl, &count) == Sm8750RpmhCorrupt);             /* 17 levels */
-    CHECK(Sm8750CmdDbArc(&db, "late.lvl", &addr, vlvl, &count) == Sm8750RpmhNotFound);
-
-    CHECK(Sm8750CmdDbBcm(&db, "SH0", &addr, &unit, &width, &vcd) == Sm8750RpmhOk);
-    CHECK(addr == 0x50008 && unit == 1000000 && width == 32 && vcd == 1);
-    CHECK(Sm8750CmdDbBcm(&db, "MC0", &addr, &unit, &width, &vcd) == Sm8750RpmhOk);
-    CHECK(addr == 0x50004 && unit == 1000000 && width == 4 && vcd == 0);
-    CHECK(Sm8750CmdDbBcm(&db, "ACV", &addr, &unit, &width, &vcd) == Sm8750RpmhOk && addr == 0x50000);
-    CHECK(Sm8750CmdDbBcm(&db, "CN0", &addr, &unit, &width, &vcd) == Sm8750RpmhOk && addr == 0x5000c && vcd == 2);
-
-    CHECK(Sm8750CmdDbVrm(&db, "ldob4", &addr) == Sm8750RpmhOk && addr == 0x40800);
-    CHECK(Sm8750CmdDbVrm(&db, "ldob16", &addr) == Sm8750RpmhOk && addr == 0x41900);
-
-    /* Type is checked against the slave and the address; names are 1..8 bytes. */
-    CHECK(Sm8750CmdDbArc(&db, "SH0", &addr, vlvl, &count) == Sm8750RpmhCorrupt);
-    CHECK(Sm8750CmdDbBcm(&db, "cx.lvl", &addr, &unit, &width, &vcd) == Sm8750RpmhCorrupt);
-    CHECK(Sm8750CmdDbVrm(&db, "MC0", &addr) == Sm8750RpmhCorrupt);
-    CHECK(Sm8750CmdDbArc(&db, "cx.lv", &addr, vlvl, &count) == Sm8750RpmhNotFound);
-    CHECK(Sm8750CmdDbArc(&db, "cx.lvl.x9", &addr, vlvl, &count) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbArc(&db, "", &addr, vlvl, &count) == Sm8750RpmhArgument);
-
-    Sm8750CmdDbEntry e;
-    CHECK(Sm8750CmdDbFind(&db, "pdc.seq", 6, &e) == Sm8750RpmhOk && e.addr == 0x60010 && e.slave == 6);
-    CHECK(Sm8750CmdDbFind(&db, "cx.lvl", 0, &e) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbFind(&db, "cx.lvl", 8, &e) == Sm8750RpmhArgument);
-    uint32_t arc_data = (uint32_t)image.bytes[8 + 16 + 4] | (uint32_t)image.bytes[8 + 16 + 5] << 8;
-    CHECK(Sm8750CmdDbFind(&db, "cx.lvl", 3, &e) == Sm8750RpmhOk && e.aux_len == 32 && e.slave == 3);
-    CHECK(e.aux_offset == Sm8750CmdDbDataOffset + arc_data);    /* first aux of the ARC slave */
-    CHECK(db.snapshot[e.aux_offset + 2 * 15] == 0xa0 && db.snapshot[e.aux_offset + 2 * 15 + 1] == 0x01);
-
-    /* Dummy gmxc: all zero, or nothing after the first level (KGSL treats both as no gMxC). */
-    for (int kind = 2; kind <= 3; kind++) {
-        Spec s = Default;
-        s.gmxc = kind;
-        load(&s);
-        CHECK(Sm8750CmdDbArc(&db, "gmxc.lvl", &addr, vlvl, &count) == Sm8750RpmhNoData && count == 0);
-        CHECK(addr == 0x30030 && vlvl[0] == (kind == 3 ? 0x10 : 0));
-    }
-}
-
-static void test_cmd_db_corrupt(void)
-{
-    uint32_t addr;
-    uint16_t vlvl[16];
-    unsigned count;
-    Sm8750CmdDbEntry e;
-
-    Spec dup = Default;
-    dup.duplicate_cx = 1;
-    load(&dup);
-    CHECK(Sm8750CmdDbArc(&db, "cx.lvl", &addr, vlvl, &count) == Sm8750RpmhCorrupt);
-    CHECK(Sm8750CmdDbArc(&db, "mx.lvl", &addr, vlvl, &count) == Sm8750RpmhOk);
-
-    load(&Default);
-    uint32_t mx = entry_at(&image, "mx.lvl");
-    put32(db.snapshot + mx + 16, 0x50010);                  /* slave bits disagree with the ARC slave */
-    CHECK(Sm8750CmdDbArc(&db, "mx.lvl", &addr, vlvl, &count) == Sm8750RpmhCorrupt);
-    put32(db.snapshot + mx + 16, 0x30012);                  /* not 4-byte aligned */
-    CHECK(Sm8750CmdDbArc(&db, "mx.lvl", &addr, vlvl, &count) == Sm8750RpmhCorrupt);
-    put32(db.snapshot + mx + 16, 0x130010);                 /* bits above the slave field */
-    CHECK(Sm8750CmdDbArc(&db, "mx.lvl", &addr, vlvl, &count) == Sm8750RpmhCorrupt);
-
-    load(&Default);
-    put32(db.snapshot + entry_at(&image, "ldob4") + 16, 0x40804);
-    CHECK(Sm8750CmdDbVrm(&db, "ldob4", &addr) == Sm8750RpmhCorrupt);
-
-    load(&Default);                                         /* aux beyond the region */
-    put16(db.snapshot + 8 + 16 * 1 + 4, 0xffff);            /* ARC slave data_offset */
-    put16(db.snapshot + entry_at(&image, "cx.lvl") + 22, 0xffff);
-    CHECK(Sm8750CmdDbArc(&db, "cx.lvl", &addr, vlvl, &count) == Sm8750RpmhCorrupt);
-
-    load(&Default);                                         /* entry table beyond the region */
-    put16(db.snapshot + 8 + 16 * 2 + 6, 0xffff);
-    CHECK(Sm8750CmdDbVrm(&db, "ldob4", &addr) == Sm8750RpmhCorrupt);
-
-    /* BCM aux shorter than 8 bytes: Corrupt for the lookup and for SH0/MC0/ACV, whose unit, width and
-     * vcd the votes use. CN0 needs only its address (constant votes); the author's PKX110-qualified
-     * parser accepted a CN0 without aux, so its aux is optional. */
-    uint32_t unit;
-    uint16_t width;
-    uint8_t vcd;
-    Sm8750RpmhResources res;
-    for (uint16_t len = 0; len < 8; len += 4) {
-        load(&Default);
-        put16(db.snapshot + entry_at(&image, "CN0") + 20, len);
-        CHECK(Sm8750CmdDbBcm(&db, "CN0", &addr, &unit, &width, &vcd) == Sm8750RpmhCorrupt);
-        CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhOk && res.failed == Sm8750RpmhResNone);
-        CHECK(res.cn0.present && res.cn0.addr == 0x5000c && res.cn0.aux_len == len);
-        CHECK(!res.cn0.unit && !res.cn0.width && !res.cn0.vcd && res.acv.aux_len == 8);
-        Sm8750RpmhRequest r;
-        CHECK(Sm8750RpmhHostCn0Request(&res, &r) == Sm8750RpmhOk);
-        CHECK(r.cmd[0].addr == 0x5000c && r.cmd[0].data == 0x60000001);
-    }
     static const struct {
         const char *name;
         uint32_t failed;
     } short_aux[] = {{"SH0", Sm8750RpmhResSh0}, {"MC0", Sm8750RpmhResMc0}, {"ACV", Sm8750RpmhResAcv}};
+    Sm8750RpmhResources res;
+    Sm8750CmdDbEntry e;
+
+    /* SH0/MC0/ACV need their aux data, whose unit, width and vcd the votes use; CN0 only its address. */
+    load(&Default);
+    entry("CN0")[20] = 4;
+    CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750RpmhOk && res.failed == Sm8750RpmhResNone);
+    CHECK(res.cn0.addr == 0x5000c && !res.cn0.unit && !res.cn0.width && !res.cn0.vcd);
+    Sm8750RpmhRequest r;
+    CHECK(Sm8750RpmhHostCn0Request(&res, &r) == Sm8750RpmhOk);
+    CHECK(r.cmd[0].addr == 0x5000c && r.cmd[0].data == 0x60000001);
     for (unsigned i = 0; i < 3; i++) {
         load(&Default);
-        put16(db.snapshot + entry_at(&image, short_aux[i].name) + 20, 7);
-        CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhCorrupt && res.failed == short_aux[i].failed);
+        entry(short_aux[i].name)[20] = 7;
+        CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750CmdDbCorrupt && res.failed == short_aux[i].failed);
     }
 
     /* SH0/MC0 scale by the width and divide by the unit: neither may be 0. */
     for (unsigned field = 0; field < 2; field++) {
         load(&Default);
-        CHECK(Sm8750CmdDbFind(&db, "MC0", Sm8750CmdDbSlaveBcm, &e) == Sm8750RpmhOk);
-        if (field)
-            put16(db.snapshot + e.aux_offset + 4, 0);
-        else
-            put32(db.snapshot + e.aux_offset, 0);
-        CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhCorrupt && res.failed == Sm8750RpmhResMc0);
-        CHECK(res.sh0.present && res.mc0.addr == 0x50004);  /* what was parsed is kept for the status page */
+        CHECK(sm8750_cmd_db_find(db, "MC0", Sm8750CmdDbSlaveBcm, &e) == Sm8750CmdDbOk);
+        memset(db + (e.aux - db) + (field ? 4 : 0), 0, field ? 2 : 4);
+        CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750CmdDbCorrupt && res.failed == Sm8750RpmhResMc0);
+        CHECK(res.sh0.addr && res.mc0.addr == 0x50004);     /* what was found is kept for the status page */
     }
 
     /* Two names, one address: malformed. The later name is reported. */
@@ -467,59 +183,53 @@ static void test_cmd_db_corrupt(void)
         {"MC0", "SH0", Sm8750RpmhResMc0}, {"CN0", "ACV", Sm8750RpmhResCn0}};
     for (unsigned i = 0; i < 4; i++) {
         load(&Default);
-        uint32_t other = get32(db.snapshot + entry_at(&image, same[i].other) + 16);
-        put32(db.snapshot + entry_at(&image, same[i].name) + 16, other);
-        CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhCorrupt && res.failed == same[i].failed);
+        memcpy(entry(same[i].name) + 16, entry(same[i].other) + 16, 4);
+        CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750CmdDbCorrupt && res.failed == same[i].failed);
     }
     Spec dummy = Default;                                   /* a dummy gmxc is absent: its address does not count */
     dummy.gmxc = 2;
     dummy.gbx = 1;
     load(&dummy);
-    put32(db.snapshot + entry_at(&image, "gmxc.lvl") + 16, 0x30080);   /* = gbx.lvl */
-    CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhOk && !res.gmxc.present && res.gbx.present);
+    memcpy(entry("gmxc.lvl") + 16, entry("gbx.lvl") + 16, 4);
+    CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750RpmhOk && !res.gmxc.count && res.gbx.count);
 
-    load(&Default);
-    put32(db.snapshot + 4, 0);
-    CHECK(Sm8750CmdDbFind(&db, "cx.lvl", 3, &e) == Sm8750RpmhNotFound);
-    db.bytes = 0;                                           /* never copied */
-    CHECK(Sm8750CmdDbFind(&db, "cx.lvl", 3, &e) == Sm8750RpmhArgument);
+    CHECK(Sm8750RpmhResourcesParse(NULL, &res) == Sm8750CmdDbUnreadable && res.failed == Sm8750RpmhResGfx);
+    CHECK(Sm8750RpmhResourcesParse(db, NULL) == Sm8750RpmhArgument);
 }
 
 static void test_resources(void)
 {
     Sm8750RpmhResources res;
     load(&Default);
-    CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhOk && res.failed == Sm8750RpmhResNone);
-    CHECK(res.version == 0x00030001);
-    CHECK(res.gfx.present && res.gfx.count == 14 && res.gfx.addr == 0x30020 && res.gfx.aux_len == 32);
-    CHECK(res.mx.present && res.mx.count == 10 && res.cx.present && res.cx.count == 16);
-    CHECK(res.gmxc.present && res.gmxc.count == 9 && !res.gbx.present && !res.gbx.count);
-    CHECK(res.sh0.present && res.sh0.unit == 1000000 && res.sh0.width == 32 && res.sh0.vcd == 1);
-    CHECK(res.mc0.present && res.acv.present && res.cn0.present && res.cn0.addr == 0x5000c);
+    CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750RpmhOk && res.failed == Sm8750RpmhResNone);
+    CHECK(res.gfx.count == 14 && res.gfx.addr == 0x30020);
+    CHECK(res.mx.count == 10 && res.cx.count == 16);
+    CHECK(res.gmxc.count == 9 && !res.gbx.count);
+    CHECK(res.sh0.addr && res.sh0.unit == 1000000 && res.sh0.width == 32 && res.sh0.vcd == 1);
+    CHECK(res.mc0.addr && res.acv.addr && res.cn0.addr == 0x5000c);
 
     Spec s = Default;
-    s.gmxc = 2;
     s.gbx = 1;
-    load(&s);
-    CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhOk);
-    CHECK(!res.gmxc.present && !res.gmxc.count && res.gmxc.addr == 0x30030 && res.gmxc.aux_len == 32);
-    CHECK(res.gbx.present && res.gbx.count == 5);
+    for (s.gmxc = 2; s.gmxc <= 3; s.gmxc++) {               /* all zero, or nothing after the first level: no gMxC (KGSL) */
+        load(&s);
+        CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750RpmhOk && !res.gmxc.count && res.gbx.count == 5);
+    }
 
     s = Default;
     s.gmxc = 0;
     load(&s);
-    CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhOk && !res.gmxc.present && !res.gmxc.addr);
+    CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750RpmhOk && !res.gmxc.count && !res.gmxc.addr);
 
     s = Default;
     s.gfx = 0;
     load(&s);
-    CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhNotFound && res.failed == Sm8750RpmhResGfx);
+    CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750CmdDbNotFound && res.failed == Sm8750RpmhResGfx);
 
     s = Default;
     s.sh0_unit = 0;
     load(&s);
-    CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhCorrupt && res.failed == Sm8750RpmhResSh0);
-    CHECK(res.cx.present && res.mx.present);                /* what was parsed is kept for the status page */
+    CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750CmdDbCorrupt && res.failed == Sm8750RpmhResSh0);
+    CHECK(res.cx.count && res.mx.count);                    /* what was parsed is kept for the status page */
 
     static const struct {
         const char *name;
@@ -528,8 +238,8 @@ static void test_resources(void)
         {"MC0", Sm8750RpmhResMc0}, {"ACV", Sm8750RpmhResAcv}, {"CN0", Sm8750RpmhResCn0}};
     for (unsigned i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         load(&Default);
-        db.snapshot[entry_at(&image, required[i].name)] ^= 0x20;    /* renamed: the resource is missing */
-        CHECK(Sm8750RpmhResourcesParse(&db, &res) == Sm8750RpmhNotFound && res.failed == required[i].failed);
+        entry(required[i].name)[0] ^= 0x20; /* renamed: the resource is missing */
+        CHECK(Sm8750RpmhResourcesParse(db, &res) == Sm8750CmdDbNotFound && res.failed == required[i].failed);
     }
 }
 
@@ -538,44 +248,18 @@ static void test_levels(void)
     Sm8750RpmhResources res;
     uint32_t h;
     load(&Default);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
-    CHECK(Sm8750RpmhArcLevel(&res.cx, Sm8750RpmhLowSvs, &h) == Sm8750RpmhOk && h == 4);
-    CHECK(Sm8750RpmhArcLevel(&res.mx, Sm8750RpmhLowSvs, &h) == Sm8750RpmhOk && h == 3);
-    CHECK(Sm8750RpmhArcLevel(&res.cx, 0x41, &h) == Sm8750RpmhOk && h == 5);    /* first vlvl >= request */
-    CHECK(Sm8750RpmhArcLevel(&res.cx, 1, &h) == Sm8750RpmhOk && h == 1);       /* lowest nonzero */
-    CHECK(Sm8750RpmhArcLevel(&res.cx, 0, &h) == Sm8750RpmhOk && h == 0);
-    CHECK(Sm8750RpmhArcLevel(&res.mx, 0x1a1, &h) == Sm8750RpmhRange);
-    CHECK(Sm8750RpmhArcLevel(&res.gfx, 0x100, &h) == Sm8750RpmhOk && h == 13);
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     CHECK(Sm8750RpmhArcTop(&res.cx, &h) == Sm8750RpmhOk && h == 15);
     CHECK(Sm8750RpmhArcTop(&res.mx, &h) == Sm8750RpmhOk && h == 9);
-    CHECK(Sm8750RpmhArcLevel(&res.gbx, 0x40, &h) == Sm8750RpmhArgument);      /* absent */
 
-    Sm8750RpmhArc dummy = res.mx;
-    dummy.present = 0;
-    CHECK(Sm8750RpmhArcTop(&dummy, &h) == Sm8750RpmhArgument);
-    Sm8750RpmhArc zero = res.mx;                            /* usable count but no nonzero level: nothing to vote */
+    CHECK(Sm8750RpmhArcTop(&res.gbx, &h) == Sm8750RpmhArgument);              /* absent */
+    Sm8750CmdDbArc zero = res.mx;                            /* usable count but no nonzero level: nothing to vote */
     memset(zero.vlvl, 0, sizeof(zero.vlvl));
-    CHECK(Sm8750RpmhArcTop(&zero, &h) == Sm8750RpmhRange && Sm8750RpmhArcLevel(&zero, 1, &h) == Sm8750RpmhRange);
-    zero.count = Sm8750RpmhArcMaxLevels + 1;
-    CHECK(Sm8750RpmhArcLevel(&zero, 0, &h) == Sm8750RpmhArgument && Sm8750RpmhArcTop(NULL, &h) == Sm8750RpmhArgument);
-    CHECK(Sm8750RpmhArcLevel(&res.cx, 0x40, NULL) == Sm8750RpmhArgument);
+    CHECK(Sm8750RpmhArcTop(&zero, &h) == Sm8750CmdDbNoLevel);
+    zero.count = Sm8750CmdDbMaxLevels + 1;
+    CHECK(Sm8750RpmhArcTop(&zero, &h) == Sm8750RpmhArgument && Sm8750RpmhArcTop(NULL, &h) == Sm8750RpmhArgument);
     CHECK(Sm8750RpmhArcTop(&res.cx, NULL) == Sm8750RpmhArgument);
 
-    /* Lookups refuse missing outputs before reading anything. */
-    uint32_t addr, unit;
-    uint16_t vlvl[16], width;
-    unsigned count;
-    uint8_t vcd;
-    CHECK(Sm8750CmdDbArc(&db, "cx.lvl", NULL, vlvl, &count) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbArc(&db, "cx.lvl", &addr, NULL, &count) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbArc(&db, "cx.lvl", &addr, vlvl, NULL) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbArc(NULL, "cx.lvl", &addr, vlvl, &count) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbArc(&db, NULL, &addr, vlvl, &count) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbBcm(&db, "SH0", NULL, &unit, &width, &vcd) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbBcm(&db, "SH0", &addr, &unit, &width, NULL) == Sm8750RpmhArgument);
-    CHECK(Sm8750CmdDbVrm(&db, "ldob4", NULL) == Sm8750RpmhArgument);
-    CHECK(Sm8750RpmhResourcesParse(NULL, &res) == Sm8750RpmhArgument);
-    CHECK(Sm8750RpmhResourcesParse(&db, NULL) == Sm8750RpmhArgument);
 }
 
 static void test_encoding(void)
@@ -588,7 +272,7 @@ static void test_encoding(void)
     CHECK(Sm8750BcmCommand(5, 7, 2, 3) == (0x60000000u | 2u << 14 | 3));
 
     load(&Default);                                         /* vcd SH0 1, MC0 0, ACV 0 */
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     /* GMU bandwidth table rows (Linux a8xx): valid 0 at 0 kBps, ACV BIT(2) from 10687500 kBps. */
     static const struct {
         uint32_t kbps, sh0, mc0, acv;
@@ -643,7 +327,7 @@ static void test_encoding(void)
     Spec k90 = Default;
     k90.k90_bcm = 1;
     load(&k90);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res) && res.sh0.unit == 4800000 && res.mc0.width == 16);
+    CHECK(!Sm8750RpmhResourcesParse(db, &res) && res.sh0.unit == 4800000 && res.mc0.width == 16);
     static const uint32_t k90_rows[12][2] = {
         {0, 0}, {0x60a2c28b, 0x20a2c28b}, {0x61bd06f4, 0x21bd06f4}, {0x644d1134, 0x244d1134},
         {0x64f153c5, 0x24f153c5}, {0x656dd5b7, 0x256dd5b7}, {0x66a65a99, 0x26a65a99}, {0x68b2a2ca, 0x28b2a2ca},
@@ -671,18 +355,18 @@ static void test_encoding(void)
     Spec s = Default;                                       /* one VCD: only the last BCM commits */
     s.vcd[0] = 0;
     load(&s);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     CHECK(!Sm8750RpmhGmuBwRequest(&res, 2136718, &r) && r.wait_mask == 4 && r.cmd[0].data == 0x242c50b1);
     CHECK(!Sm8750RpmhHostDdrRequest(&res, 0, 0, &r) && r.wait_mask == 4 && r.cmd[0].data == 0x20004001);
     s.vcd[1] = 1;                                           /* all different: everything commits */
     s.vcd[2] = 2;
     load(&s);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     CHECK(!Sm8750RpmhGmuBwRequest(&res, 2136718, &r) && r.wait_mask == 7 && r.cmd[1].data == 0x62160858);
     CHECK(!Sm8750RpmhHostDdrRequest(&res, 4 * 2136718, 2136718, &r) && r.wait_mask == 7 && r.cmd[1].data == 0x62160858);
 
     load(&Default);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     CHECK(Sm8750RpmhRailRequest(&res, 3, 4, 1, &r) == Sm8750RpmhOk && r.count == 2 && r.wait_mask == 3);
     CHECK(r.cmd[0].addr == 0x30010 && r.cmd[0].data == 3 && r.cmd[1].addr == 0x30000 && r.cmd[1].data == 4);
     CHECK(Sm8750RpmhRailRequest(&res, 3, 4, 0, &r) == Sm8750RpmhOk);
@@ -695,13 +379,13 @@ static void test_encoding(void)
     CHECK(Sm8750RpmhGmuBwRequest(&broken, 2136718, &r) == Sm8750RpmhArgument);
     CHECK(Sm8750RpmhHostDdrRequest(&broken, 4 * 2136718, 2136718, &r) == Sm8750RpmhArgument);
     broken = res;
-    broken.cn0.present = 0;
+    broken.cn0.addr = 0;
     CHECK(Sm8750RpmhHostCn0Request(&broken, &r) == Sm8750RpmhArgument);
     broken = res;
-    broken.acv.present = 0;
+    broken.acv.addr = 0;
     CHECK(Sm8750RpmhGmuBwRequest(&broken, 2136718, &r) == Sm8750RpmhArgument);
     broken = res;
-    broken.cx.present = 0;
+    broken.cx.count = 0;
     CHECK(Sm8750RpmhRailRequest(&broken, 3, 4, 1, &r) == Sm8750RpmhArgument);
     CHECK(Sm8750RpmhRailRequest(&res, 3, 16, 1, &r) == Sm8750RpmhArgument);    /* cx has 16 levels: 0..15 */
     CHECK(Sm8750RpmhRailRequest(NULL, 3, 4, 1, &r) == Sm8750RpmhArgument);
@@ -753,7 +437,7 @@ static void check_host_rules(const Rsc *m, const Sm8750RpmhResources *res)
                 CHECK(d == 0x60000001);
             else if (a == res->acv.addr)
                 CHECK((d & 0x9fffffffu) == 1 || (d & 0x9fffffffu) == 0);
-            else if (a == res->gfx.addr || (res->gmxc.present && a == res->gmxc.addr)) {
+            else if (a == res->gfx.addr || (res->gmxc.count && a == res->gmxc.addr)) {
                 uint32_t on = 0;   /* the CX GDSC's other supplies: their enable level or off */
                 CHECK(!Sm8750RpmhArcEnableLevel(a == res->gfx.addr ? &res->gfx : &res->gmxc, &on) && (d == on || d == 0));
             } else
@@ -766,7 +450,7 @@ static void test_host_policy(void)
 {
     Sm8750RpmhResources res;
     load(&Default);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     Rsc *m = rsc_new();
     Sm8750RpmhIo io = rsc_io(m);
     Sm8750RpmhHost host;
@@ -849,7 +533,7 @@ static void test_host_policy(void)
     memcpy(low.cx.vlvl, lowcx, sizeof(lowcx));
     low.cx.count = 4;
     Sm8750RpmhHostInit(&host, &io, &low);
-    CHECK(Sm8750RpmhHostRails(&host, 0) == Sm8750RpmhRange && host.held == 0 && host.sent == 0);
+    CHECK(Sm8750RpmhHostRails(&host, 0) == Sm8750CmdDbNoLevel && host.held == 0 && host.sent == 0);
     CHECK(Sm8750RpmhHostRails(&host, 1) == Sm8750RpmhOk);
     check_sent(&m->sent[0], 2, 3, rails_up, (const uint32_t[]){9, 3});
     CHECK(Sm8750RpmhHostRails(NULL, 1) == Sm8750RpmhArgument && Sm8750RpmhHostCn0(NULL) == Sm8750RpmhArgument);
@@ -862,8 +546,8 @@ static void test_host_policy(void)
 
     /* A cmd-db whose CN0 has no aux still gives the host CN0 vote, to CN0's address. */
     load(&Default);
-    put16(db.snapshot + entry_at(&image, "CN0") + 20, 0);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res) && res.cn0.present && !res.cn0.aux_len);
+    entry("CN0")[20] = 0;
+    CHECK(!Sm8750RpmhResourcesParse(db, &res) && res.cn0.addr && !res.cn0.unit);
     m = rsc_new();
     io = rsc_io(m);
     Sm8750RpmhHostInit(&host, &io, &res);
@@ -880,7 +564,7 @@ static void test_host_idle(void)
 {
     Sm8750RpmhResources res;
     load(&Default);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     Rsc *m = rsc_new();
     Sm8750RpmhIo io = rsc_io(m);
     Sm8750RpmhHost host;
@@ -923,7 +607,7 @@ static void test_host_suspend(void)
 {
     Sm8750RpmhResources res;
     load(&Default);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     Rsc *m = rsc_new();
     Sm8750RpmhIo io = rsc_io(m);
     Sm8750RpmhHost host;
@@ -961,14 +645,14 @@ static void test_host_gx(void)
 {
     Sm8750RpmhResources res;
     load(&Default);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    CHECK(!Sm8750RpmhResourcesParse(db, &res));
     uint32_t h = 99;
     CHECK(Sm8750RpmhArcEnableLevel(&res.gfx, &h) == Sm8750RpmhOk && h == 2);          /* 0, 0x10 (RETENTION) skipped */
-    Sm8750RpmhArc ret_only = res.gfx;
+    Sm8750CmdDbArc ret_only = res.gfx;
     ret_only.vlvl[0] = 0x10;
     ret_only.count = 1;
-    CHECK(Sm8750RpmhArcEnableLevel(&ret_only, &h) == Sm8750RpmhRange);
-    const Sm8750RpmhArc device_gfx = {0x30050, {0x0, 0x30, 0x40}, 3, 1, 32};         /* the tablet: gfx.lvl 1 as Linux sends */
+    CHECK(Sm8750RpmhArcEnableLevel(&ret_only, &h) == Sm8750CmdDbNoLevel);
+    const Sm8750CmdDbArc device_gfx = {0x30050, {0x0, 0x30, 0x40}, 3};                /* the tablet: gfx.lvl 1 as Linux sends */
     CHECK(Sm8750RpmhArcEnableLevel(&device_gfx, &h) == Sm8750RpmhOk && h == 1);
 
     Rsc *m = rsc_new();
@@ -988,7 +672,7 @@ static void test_host_gx(void)
     Spec no_gmxc = Default;
     no_gmxc.gmxc = 0;
     load(&no_gmxc);
-    CHECK(!Sm8750RpmhResourcesParse(&db, &res) && !res.gmxc.present);
+    CHECK(!Sm8750RpmhResourcesParse(db, &res) && !res.gmxc.count);
     Rsc *m2 = rsc_new();
     Sm8750RpmhIo io2 = rsc_io(m2);
     Sm8750RpmhHostInit(&host, &io2, &res);
@@ -1001,9 +685,7 @@ static void test_host_gx(void)
 
 int main(void)
 {
-    test_cmd_db_copy();
-    test_cmd_db_lookup();
-    test_cmd_db_corrupt();
+    test_malformed();
     test_resources();
     test_levels();
     test_encoding();
@@ -1012,6 +694,6 @@ int main(void)
     test_host_gx();
     test_host_idle();   /* UniXNU-piano */
     test_host_suspend();
-    puts("PASS: SM8750 RPMh cmd-db lookups and host vote policy");
+    puts("PASS: SM8750 RPMh GPU resources and host vote policy");
     return 0;
 }

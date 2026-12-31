@@ -88,7 +88,7 @@ static int read_frame(GopShotHeader **out_frame, GopShotLayout override_layout, 
     }
     memset(frame, 0, size);   // its pages now, not while the kernel holds the frame on the panel for the copy
     int error = sysctlbyname(GOP_SHOT_SYSCTL, frame, &size, NULL, 0) != 0 ? errno : 0;
-    if (!error && size > sizeof *frame && frame->format == GOP_SHOT_UBWC) {
+    if (!error && size > sizeof *frame && (frame->format == GOP_SHOT_UBWC || frame->format == GOP_SHOT_UBWC_XR)) {
         GopShotHeader *plain = NULL;
         error = gop_shot_decompress(frame, size, &plain, &size);
         free(frame);
@@ -160,6 +160,6 @@ int main(int argc, char **argv)
     fprintf(to_stdout ? stderr : stdout, "source=%s size=%ux%u format=%c%c%c%c layout=%s flipped=%d\n",
             source == GOP_SHOT_FLIP ? "flip" : "boot", width, height, (uint8_t)(format >> 24),
             (uint8_t)(format >> 16), (uint8_t)(format >> 8), (uint8_t)format,
-            layout == GOP_SHOT_LAYOUT_PACKED10 ? "10-bit" : "8-bit", flipped);
+            layout == GOP_SHOT_LAYOUT_BGRA8 ? "8-bit" : layout == GOP_SHOT_LAYOUT_PACKED10 ? "10-bit" : "10-bit XR", flipped);
     return 0;
 }

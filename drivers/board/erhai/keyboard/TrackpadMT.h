@@ -82,36 +82,37 @@ struct InputReport {
     }
 };
 
-// Keeps consecutive MT2 report timestamps strictly monotonic even when Contacts::update
-// splits a same-slot transition into two frames within the same millisecond.
+// When the pad took a frame: macOS takes a finger's speed from these times. Strictly rising, as
+// Contacts::update can split one packet into two frames.
 struct FrameClock {
     bool started = false;
-    uint64_t lastMs = 0;
+    uint64_t lastMs = 0, readMs = 0;
+    int64_t ahead = 0;   // of the time of reading, in 100 us
 
-    void reset() {
-        started = false;
-        lastMs = 0;
+    void reset() { *this = {}; }
+
+    // Bluetooth hands over several frames at once, each with the pad's own scan time, in 100 us.
+    // `passed` is that time since the touch's last frame, 0 for its first. Linux
+    // hid-multitouch.c mt_compute_timestamp adds it up the same way, and starts anew after 1 s.
+    void sampled(uint64_t nowMs, uint16_t passed) {
+        const uint64_t gap = nowMs - readMs;
+        if (passed && gap < 1000) ahead += passed - int64_t(10 * gap);
+        else ahead = lastMs > nowMs ? int64_t(10 * (lastMs - nowMs)) : 0;
+        readMs = nowMs;
     }
 
-    uint64_t next(uint64_t elapsedMs) {
-        if (!started) {
-            started = true;
-            lastMs = elapsedMs;
-            return lastMs;
-        }
-        lastMs = elapsedMs > lastMs ? elapsedMs : lastMs + 1;
+    // The pogo link gives no scan time. The pad scans every 7 to 9 ms, so frames read together, after a pause, are 7 ms apart
+    // or more. The shortest interval lets the clock fall back to the time of reading.
+    void paced(uint64_t nowMs) {
+        const uint64_t earliest = lastMs + 7;
+        ahead = started && earliest > nowMs ? int64_t(10 * (earliest - nowMs)) : 0;
+    }
+
+    uint64_t next(uint64_t nowMs) {
+        const uint64_t ms = uint64_t(int64_t(10 * nowMs) + ahead) / 10;
+        lastMs = started && ms <= lastMs ? lastMs + 1 : ms;
+        started = true;
         return lastMs;
     }
 };
-
-// Linux drivers/input/keyboard/oneplus-pogo-keyboard.c (pogo_kb_rx_sync):
-// release stuck contacts on a 1 s heartbeat only after a malformed UART frame (tp_rx_err)
-// once touchpad packets have stopped arriving for at least 250 ms.
-constexpr uint64_t kHeartbeatReleaseIdleMs = 250;
-
-inline bool shouldReleaseOnHeartbeat(const erhaiwire::Contacts &delivered,
-                                     bool tpRxErr, uint64_t lastTouchMs, uint64_t nowMs) {
-    if (!delivered.occupied() || !tpRxErr) return false;
-    return nowMs >= lastTouchMs && nowMs - lastTouchMs >= kHeartbeatReleaseIdleMs;
-}
 }

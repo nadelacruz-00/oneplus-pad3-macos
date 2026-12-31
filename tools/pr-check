@@ -122,7 +122,7 @@ tests_run = 0
 def git(*args, check=True):
     result = subprocess.run(['git', '-C', ROOT, *args], capture_output=True, text=True, errors='replace')
     if check and result.returncode:
-        sys.exit(f'pr-check: git {" ".join(args)}: {result.stderr.strip()}')
+        sys.exit(f'pr-check: git {" ".join(map(str, args))}: {result.stderr.strip()}')
     return result.stdout if result.returncode == 0 else None
 
 
@@ -628,9 +628,9 @@ def check_lines(rev, short, files, pins, imported=False):
                     and (not inner_target or not is_test(inner_target))
                     and Path(inner_target or path).suffix in C_FAMILY
                     and UNTIMED_ASSERT_W.search(body)):
-                report('FAIL', 'arch', where,
-                       'untimed assert_wait() in driver code; '
-                       'use assert_wait_deadline() or assert_wait_timeout() with a cited hardware timeout')
+                report('CHECK', 'arch', where,
+                       'untimed assert_wait() in driver code: right only for a thread that waits for work; '
+                       'a wait on hardware takes assert_wait_deadline() or assert_wait_timeout() with a cited timeout')
             if not body.strip() and CODE_COMMENT.match(comment.rstrip('*/ ')):
                 report('CHECK', 'dead', where, f'comment "{comment}" reads like commented-out code')
             hits = [m[0].rstrip('( ') for m in SLEEP_CALL.finditer(body) if nonzero(arguments(body, m.end()))]
@@ -693,6 +693,8 @@ HTML_ATTR = re.compile(r'<(img|a)\b[^>]*?\b(src|href)\s*=\s*"([^"]*)"', re.I)
 HTML_ID = re.compile(r'<a\b[^>]*?\b(?:id|name)\s*=\s*"([^"]*)"', re.I)
 REVIEW_MARKER = re.compile(r'^\s*(?:核对|Check:)|^\s*/?[A-Za-z]+-?\d+\s*$')
 TABLE_RULE = re.compile(r'^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$')
+# A path in NOTICE; its first three names tell this tree's drivers from the upstream ones NOTICE also cites.
+NOTICE_PATH = re.compile(r'(?<![\w/.-])([\w.-]+/[\w.-]+/[\w.-]+)(?:/[\w.+-]*\w)*')
 PINNED_RELEASE = re.compile(r'(?<![A-Za-z0-9])v0\.\d+\.\d+(?![0-9])')
 NUMBERED_RULES = {'CONTRIBUTING.en.md': ('Purpose and method', 'Before writing code', 'Design rules',
                                          'Regression and performance', 'Self-review before opening a pull request',
@@ -781,13 +783,16 @@ def numbered(text, title):
 def doc_findings(head):
     """(errors, pending) of the Markdown at head, each a (where, what): every relative link and anchor resolves; each
     X.md and X.en.md have the same heading levels, link targets, images and table rows; CONTRIBUTING's numbered rules
-    agree in both languages. Markdown in a tree imported from upstream (ORIGIN.toml at its root) stays as upstream
+    agree in both languages; what NOTICE names in this tree exists. Markdown in a tree imported from upstream (ORIGIN.toml at its root) stays as upstream
     wrote it. Pending are review markers, missing images and pinned release tags, which only a release cannot have."""
     paths = set(git('ls-tree', '-r', '-t', '-z', '--name-only', head).split('\0')) - {''} | {'.'}
     origins = {posixpath.dirname(p) for p in paths if posixpath.basename(p) == 'ORIGIN.toml'}
     docs = {p: Doc(p, git('show', f'{head}:{p}')) for p in sorted(paths)
             if p.endswith('.md') and not any(p.startswith(o + '/') for o in origins)}
     errors, pending = [], []
+    for number, line in enumerate(show(head, 'NOTICE'), 1):
+        errors += [(f'NOTICE:{number}', f'names {m[0]}, which is not in the tree')
+                   for m in NOTICE_PATH.finditer(line) if m[1] in paths and m[0] not in paths]
     for doc in docs.values():
         for line, image, target in doc.links:
             place = resolve(doc.rel, target)
@@ -818,8 +823,8 @@ def doc_findings(head):
                                + ' vs ' + (f'{english.rel}:{b[0]} "{b[2]}"' if b else 'the end')))
                 break
         for image in (False, True):
-            ours = Counter(re.sub(r'\.en\.md$', '.md', (resolve(rel, t) or (t,))[0]) for _, i, t in doc.links if i == image)
-            theirs = Counter(re.sub(r'\.en\.md$', '.md', (resolve(english.rel, t) or (t,))[0])
+            ours = Counter(re.sub(r'\.(en|zh-CN)\.(md|jpg|png)$', r'.\2', (resolve(rel, t) or (t,))[0]) for _, i, t in doc.links if i == image)
+            theirs = Counter(re.sub(r'\.(en|zh-CN)\.(md|jpg|png)$', r'.\2', (resolve(english.rel, t) or (t,))[0])
                              for _, i, t in english.links if i == image)
             if ours != theirs:
                 errors.append((where, f'{"images" if image else "link targets"} differ; only Chinese: '
@@ -920,11 +925,6 @@ def check_patch_series(head):
             by_version[version].add(rel)
     for version in sorted(versions):
         _check_series_dir(head, f'kernel/patches/{version}', by_version[version])
-    prefix = 'userland/metal/mesa'
-    items = (git('ls-tree', '-r', '--name-only', head, prefix, check=False) or '').splitlines()
-    files = {p[len(prefix) + 1:] for p in items if p.startswith(prefix + '/') and p.endswith('.patch')}
-    if files or git('cat-file', '-e', f'{head}:{prefix}/series', check=False) is not None:
-        _check_series_dir(head, prefix, files)
 
 
 def design_issue_value(text):
@@ -1019,11 +1019,8 @@ HEREDOC = re.compile(r'<<-?\s*([\'"]?)(\w+)\1')
 # release does.
 INPUTS = {
     'APFSPROGS': {'pin': ('pins/image-tools.lock.toml', 'apfsprogs'), 'about': 'a git store of the apfsprogs commit'},
-    'METAL_MESA_SOURCE': {'pin': ('pins/mesa.lock.toml', 'source'), 'about': "a git store of TurnipMetal's Mesa commit"},
-    'MACOS_SHARED_CACHE': {'about': 'the directory of dyld_shared_cache_arm64e in the macOS this project installs'},
-    'METAL_DRIVER': {'about': 'TurnipMetal as tools/build-support/metal_driver.py links it from the tested commit'},
+    'TURNIPMETAL': {'pin': ('pins/turnipmetal.lock.toml', 'source'), 'about': "a git store of the TurnipMetal commit"},
     'KERNEL_COLLECTION': {'about': 'the kernel collection tools/build links from the tested commit, with its .natives.json beside it'},
-    'METAL_COMPILER_LAB': {'about': 'what tests/metal/compiler/build.py builds from the tested commit'},
 }
 
 

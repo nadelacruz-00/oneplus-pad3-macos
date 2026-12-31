@@ -15,7 +15,9 @@ extern "C" {
 #endif
 
 typedef struct ArSeq ArSeq;
-/* A DSP command: writes the packet (token given) and returns its size, 0 when it cannot be built. */
+/* A DSP command: writes the packet (token given) and returns its size, 0 when it cannot be built (an undo: nothing to undo), or
+ * AR_BUILD_SKIP for a step this plan does without. */
+#define AR_BUILD_SKIP 0xffffffffu
 typedef uint32_t (*ArBuild)(const ArSeq *s, uint8_t *out, uint32_t capacity, uint32_t token);
 /* A local action: 0 done, else an error. */
 typedef int (*ArLocal)(const ArSeq *s);
@@ -51,6 +53,7 @@ struct ArSeq {
     unsigned done;           /* steps completed, forward */
     unsigned undo_next;      /* while unwinding: steps [0, undo_next) are still to undo */
     int dsp_down;            /* unwinding without the DSP: only local undos run */
+    int cleanup;             /* undoing what an earlier plan may have left */
     int timed_out_step;      /* the forward step that may have half run (no answer, a failed local action): undone too, or -1 */
     uint32_t pending_token, pending_opcode, pending_port;
     int pending_answer, pending_undo, local_pending;
@@ -61,7 +64,8 @@ struct ArSeq {
 
 void ar_seq_init(ArSeq *s, const ArStep *steps, unsigned count, uint32_t port, uint32_t prm_port, uint32_t token_base, void *context);
 /* Runs local steps inline and returns the next packet to send (the sequence then waits for its answer), or 0: waiting, up, down or
- * failed. Call again after every receive/timeout/abort/stop. */
+ * failed. Call again after every receive/timeout/abort/stop. Without a buffer, while the DSP still owes another sequence an answer,
+ * it stops before the next packet: the hardware never waits for the DSP. */
 uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity);
 /* A packet from the channel: ArSeqIgnored (not the awaited answer), ArSeqAdvanced, or ArSeqError (the sequence now unwinds). */
 int ar_seq_receive(ArSeq *s, const uint8_t *in, uint32_t length);
@@ -79,17 +83,19 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
 const char *ar_seq_step_name(const ArSeq *s, int step);
 
 /* ---- a playback's plan: the device graph (LOG, MFC, sink) and the stream graph (WR_SH, DEC, CNV, LOG) opened and configured, the period
- * buffer mapped, both prepared and started; undone in reverse. The speaker's has the TDM bit clock (PRM) before all of it and the
+ * buffer mapped, both prepared and started; undone in reverse. The speaker's has the link's bit clock (PRM) before all of it and the
  * amplifiers powered up last, with the bit clock running. The external display's link carries sound before its graphs start, as Linux
  * prepares the codec before it triggers the stream. */
 typedef struct {
     const ArPlayback *graph;
-    ArTdm tdm;               /* the speaker's */
+    ArLink link;             /* the speaker's */
     ArFormat stream;         /* what the kernel writes: 48000, and 16, 4 (FL FR LS RS) for the speaker or 24, 2 for the display */
-    ArFormat device;         /* the TDM slots: 48000, 32, 4; the display as the stream */
+    ArFormat device;         /* the link's slots: 48000, 32 and the board's count; the display as the stream */
     uint64_t buffer_phys;    /* the period buffer: physical address (below 4 GiB, 4 KiB aligned) and size; mapped for the DSP as */
     uint32_t buffer_bytes;   /* ar_dsp_address(buffer_phys, stream_id) */
     uint32_t stream_id;      /* the DSP's SMMU stream for PCM buffers: 0x1001 */
+    const ArSpeakerUnit *protection;   /* the speaker's graph carries the protection, told these; null: without it */
+    uint32_t parameters_at, parameters_bytes;   /* its parameter blocks in the period buffer's mapping */
     void *owner;
     int (*sink_on)(void *owner);    /* the amplifiers or the link's sound; 0, an error or ArLocalPending */
     int (*sink_off)(void *owner);   /* must not fail silently: its error is counted, never stops the unwinding */

@@ -10,8 +10,7 @@ struct Adreno830Status;
 /* The Gen8 (A830) command processor (ARCHITECTURE 4.8-4.11, 4.13.4, 4.15; PLAN M4, M5, M10, M11, M13): hardware init (S6
  * steps 1-17 with 9a), the SQE/AQE bases, the ring registers, the SQE start and CP_ME_INIT, the idle criterion, the stall dump,
  * and after the ZAP authentication (S7) the secure exit, the GMEM protect rewrite, the power-up list and the clock gating.
- * The recovery (A830Recovery, M10) reuses every step: haltSqe/haltGbif before the GMU is forced off, then hwInit, startRing,
- * startCp and finishSecure again (the ZAP stays resident, so only CP_SET_SECURE_MODE is sent).
+ * The recovery (A830Recovery, M10) runs hwInit, startRing, startCp and finishSecure again (the ZAP stays resident, so only CP_SET_SECURE_MODE is sent).
  *
  * Preconditions are the stage machine's (ARCHITECTURE 3.4): OOB_GPU set and GX confirmed on (S5) before any call that touches
  * a GX register; CB0 and the LPAC route enabled (S3) before startCp. Register values are the generated tables (A830HwInit.h)
@@ -68,7 +67,6 @@ enum : uint16_t {
     A830CpStepGmemSaveRestore=0x14,A830CpStepPipeMasks=0x15,A830CpStepIrqMasks=0x16,
     A830CpStepMicrocode=0x30,A830CpStepRing=0x31,A830CpStepLpacRoute=0x32,A830CpStepSqeStart=0x40,A830CpStepMeInit=0x41,A830CpStepSwitching=0x42,
     A830CpStepSecureMode=0x08,A830CpStepGmemProtect=0x09,A830CpStepPwrup=0x10,A830CpStepHwcg=0x11,
-    A830CpStepHaltSqe=0x50,A830CpStepHaltGbif=0x51,A830CpStepHaltGbifGx=0x52,
 };
 /* What a failed call reports for adreno830_status_fail (reg is the physical address of the last register touched). */
 struct A830CpFailure {
@@ -87,20 +85,6 @@ struct A830CpStall {
     A830CpStallPipe pipe[2];                                         /* BR, BV */
     bool valid;
 };
-/* The software watchdog's progress sample (ARCHITECTURE 4.13.4): any change of any field is progress. */
-struct A830CpProgress {
-    uint32_t fence;          /* memptrs completed fence */
-    uint32_t rptr,bv_rptr;   /* CP_RB_RPTR, CP_RB_RPTR_BV */
-    uint64_t ib1_base;       /* BR CP_IB1_BASE (aperture BR) */
-    uint32_t ib1_rem;        /* BR CP_IB1_REM_SIZE */
-};
-/* CP_HW_ERROR detail (Linux a8xx_cp_hw_err_irq), read in the interrupt bottom half under the MMIO lock. */
-struct A830CpFault {
-    uint32_t global;                  /* CP_INTERRUPT_STATUS_GLOBAL */
-    uint8_t pipes;                    /* bit p: pipe p reported a hardware or software fault */
-    uint32_t hw[8],sw[8];             /* CP_HW_FAULT_STATUS_PIPE, CP_INTERRUPT_STATUS_PIPE of each reported pipe */
-    uint32_t opcode[8],protect[8];    /* CP_SQE_STAT[1] when sw bit 8 (opcode error), CP_PROTECT_STATUS_PIPE when sw bit 10 */
-};
 /* Per-boot counters and records (never gates). */
 struct A830CpRecord {
     uint32_t rptr_at_start,wptr_at_start;   /* CP_RB_RPTR/WPTR read in startRing */
@@ -110,7 +94,6 @@ struct A830CpRecord {
     uint32_t cx_busy_idle;                  /* GMUAO GPU_CX_BUSY_STATUS at the last idle */
     uint32_t p2s_status,hwcg_timeouts;      /* RBBM_CGC_P2S_STATUS, P2S polls that timed out */
     uint32_t idle_us;                       /* the last waitIdle's duration */
-    uint32_t gbif_ack[3];                   /* recovery halt acknowledges: RBBM GX, client, arbiter */
     uint32_t hw_inits,cp_starts,secure_exits;
 };
 
@@ -192,22 +175,9 @@ public:
      * RBBM_CLOCK_CNTL_GLOBAL = 0. A P2S timeout is only counted (record().hwcg_timeouts) and, as in Linux and KGSL, leaves the
      * global clock override on (kIOReturnSuccess). Access errors are returned and kept in failure(). */
     IOReturn enableHwcg();
-    /* Clock gating off (a8xx_set_hwcg off): AO HWCG 0, RBBM_CLOCK_CNTL_GLOBAL = 1, RBBM_CGC_GLOBAL_LOAD_CMD = 0, and the GBIF
-     * CX clock gating bit (GBIF_CX_CONFIG bit 0) cleared; for the recovery's diagnostics and the M13 experiments. */
-    IOReturn disableHwcg();
     /* S7 steps 8-11 in order: exitSecure, programGmemProtect, patchPwrup (first time only; pwrup_page may be null to skip it),
      * enableHwcg, then NativeAdrenoRing::begin (a8xx_hw_init's last step). The OOB_GPU clear (step 12) is the GMU's. */
     IOReturn finishSecure(void *pwrup_page,uint32_t timeout_us);
-    /* Recovery (ARCHITECTURE 4.13.4): CP_SQE_CNTL = 3 halts the SQE (Linux a8xx_recover when GX is on). */
-    IOReturn haltSqe();
-    /* Recovery: a8xx_bus_clear_pending_transactions with the GX side: RBBM_GBIF_HALT = 1 until RBBM_GBIF_HALT_ACK bit 0,
-     * GBIF_HALT = 1 until GBIF_HALT_ACK bit 0, GBIF_HALT = 2 until bit 1, then GBIF_HALT = 0; each wait timeout_us at most
-     * (100 ms, A830_T_GBIF_HALT_US). The acknowledges are recorded; a timeout is returned (the caller forces the GMU off anyway). */
-    IOReturn haltGbif(uint32_t timeout_us);
-    /* The watchdog sample (MMIO lock for the BR aperture). */
-    IOReturn readProgress(A830CpProgress *);
-    /* The CP_HW_ERROR detail (MMIO lock, apertures of the reported pipes, back to 0). */
-    IOReturn readFault(A830CpFault *);
     bool attached() const {return attached_;}
     bool secure() const {return secure_;}                 /* true until exitSecure succeeded once */
     bool pwrupPatched() const {return pwrup_patched_;}

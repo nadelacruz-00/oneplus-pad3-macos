@@ -12,7 +12,7 @@ namespace erhaipower {
 enum Lever : uint8_t {
     ChgEn, Fv, Fcc, FullPara, SetFull, Icl, Pdo, Aicl,
     PpsEn, PpsMv, PpsMa, FastAllow, CpInit, Mos, Qc, QcDetect,
-    OtgAp, OtgSwitch, OtgMa, OtgVbus,
+    MatchTemp, SvoocEn,
     LeverCount
 };
 
@@ -36,10 +36,8 @@ constexpr LeverAddress leverAddress[LeverCount] = {
     {0x33, 39},  // USB_PPS_MOS_CTRL, the PPS bypass switch, 0 or 1
     {0x31, 26},  // BATT_SET_QC, QC voltage, mV
     {0x31, 26},  // BATT_SET_QC, value 0: the firmware detects HVDCP
-    {0x33, 17},  // USB_OTG_AP_ENABLE, 1: the firmware may use the port as a USB source
-    {0x33, 18},  // USB_OTG_SWITCH, 1
-    {0x33, 64},  // USB_OTG_BOOST_CURRENT, mA
-    {0x33, 24},  // USB_OTG_VBUS_ENABLE, 0 or 1: the 5 V boost on the connector
+    {0x31, 29},  // BATT_SET_MATCH_TEMP, 0.1 C: the temperature the firmware's fast charge goes by
+    {0x33, 16},  // USB_VOOCPHY_ENABLE, 0 or 1
 };
 
 struct Write { bool valid = false; Lever lever = ChgEn; uint32_t value = 0; };
@@ -89,9 +87,10 @@ struct Levers {
     Write pending;
     Script script;
     bool scripted = false;            // the write in flight is the script's
+    bool pumped = false;              // ... the pump session's
 
     bool same(Lever l, uint32_t v) const { return applied[l].known && applied[l].value == v; }
-    void forget() { for (Applied &a : applied) a = {}; inFlight = false; }
+    void forget() { for (Applied &a : applied) a = {}; inFlight = pumped = false; }
 
     // The final enable only once FV and FCC hold what this plan wants.
     bool enable(const Plan &p) const {

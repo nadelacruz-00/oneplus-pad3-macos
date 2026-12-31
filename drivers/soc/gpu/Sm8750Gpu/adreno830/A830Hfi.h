@@ -43,7 +43,7 @@ enum A830HfiLayout : uint32_t {A830HfiLayoutLinux,A830HfiLayoutKgsl};
  * debug queue priority is 40 (the Linux layout uses 10 for all three queues), the header size field is 8 bits (255 dwords
  * with the header), and the gmu window byte offset of a GPU dword offset is 4 * dword - 0x37000 (ARCHITECTURE 0.3). */
 enum : uint32_t {A830HfiKgslQueueHeaders=A830_HFI_KGSL_QTBL_HEADERS,A830HfiKgslDbgPriority=A830_HFI_KGSL_DBG_PRIORITY,
-                 A830HfiMaxPayload=A830_HFI_MAX_PAYLOAD,A830HfiGmuWindowBias=A830_GMU_WIN_DELTA};
+                 A830HfiMaxPayload=A830_HFI_MAX_PAYLOAD};
 
 /* start() options (ARCHITECTURE 4.7.6, 4.17). */
 enum A830HfiStartFlag : uint32_t {
@@ -112,10 +112,6 @@ struct A830HfiStats {
 
 class A830Hfi {
 public:
-    /* The start options the board's knobs ask for (ARCHITECTURE 3.6): pagani-gpu-acd=1 adds M3 (the caller has sent the
-     * QMP val 1 message), pagani-gpu-hfi bit1 moves M8 behind the OOB; M7 is always asked; IFPC stays off (P0). */
-    static A830HfiStartOptions startOptions(const Adreno830Board &board,uint8_t level,uint8_t bus,uint32_t hfiVersion);
-
     /* Builds the queue table in `shared` (16 KiB at GMU VA `iova`) and clears every index. Only while the GMU is held in
      * reset (before B1), never while it runs. io must be set first (it supplies the lock). */
     IOReturn init(volatile uint32_t *shared,uint64_t iova);                               /* Linux layout */
@@ -129,7 +125,7 @@ public:
 
     /* One command: payload excludes the header (dwords <= 254); waits for the matching ACK. ack may be null. On an ACK
      * whose status is non-zero the answer is still returned and the result is kIOReturnIOError (reason 15). An acknowledged
-     * PREPARE_SLUMBER sent this way stops the HFI as prepareSlumber() does (A830PowerState sends it through here). */
+     * PREPARE_SLUMBER stops the HFI. */
     IOReturn send(uint8_t id,const uint32_t *payload,uint8_t dwords,A830HfiAck *ack);
 
     /* The start messages after B8 (ARCHITECTURE 4.7.6). P0 order: M1, M2, M5 {IFPC,0,0}, M6, M7, M8, M9; M3 between M2 and
@@ -144,20 +140,6 @@ public:
      * is bus | 0xFFFF0000. */
     IOReturn perfVote(uint8_t level,uint8_t bus);
     IOReturn perfVote(uint8_t level,uint8_t bus,uint32_t ab_kbps);   /* ab_kbps: A830HfiNoAb = no AB vote */
-    /* The same with the bw word built by the caller (A830Dcvs: A830Votes::bwWord): bits [7:0] the bus level (out of range =
-     * unchanged), [15:8] the AB enable, [31:16] the quantized AB or 0xFFFF; AB bits are dropped unless the GMU takes AB. */
-    IOReturn perfVoteBw(uint8_t level,uint32_t bw);
-    /* PREPARE_SLUMBER {bw = bus | 0xFFFF0000, freq = level} (4.17 P1 step S5): level 1..levels, bus 1..ddr_levels-1; the HFI
-     * counts as stopped once the GMU acknowledged it. */
-    IOReturn prepareSlumber(uint8_t level,uint8_t bus);
-    /* FEATURE_CTRL{feature, enable, data}, v5 answer. */
-    IOReturn featureCtrl(uint32_t feature,uint32_t enable,uint32_t data,A830HfiAck *ack);
-    /* M3: FEATURE_CTRL{ACD,1,0} then the ACD table (ARCHITECTURE 4.17 P3). */
-    IOReturn sendAcd(const A830VoteTables &tables);
-    /* GET_VALUE / SET_VALUE (v5). */
-    IOReturn getValue(uint32_t type,uint32_t subtype,uint32_t *value);
-    IOReturn setValue(uint32_t type,uint32_t subtype,uint32_t data);
-
     /* The 336 bottom half (A830Gmu::gmuWork): takes the HFI mutex and drains the dbg queue. An F2H_MSG_ERR or a host
      * resource request found there returns an error (the caller starts the recovery). */
     IOReturn drainDebug();
@@ -185,7 +167,7 @@ private:
     IOReturn startLocked(const A830VoteTables &tables,const A830HfiStartOptions &options);
     IOReturn acdLocked(const A830VoteTables &tables);
     IOReturn perfVoteLocked(uint8_t level,uint32_t bw,uint16_t step,unsigned message);
-    IOReturn voteLocked(uint8_t level,uint32_t bw);   /* perfVote/perfVoteBw: pending while stopped, checks, unchanged */
+    IOReturn voteLocked(uint8_t level,uint32_t bw);   /* perfVote: pending while stopped, checks, unchanged */
     IOReturn push(uint32_t header,const uint32_t *payload,uint32_t dwords);
     int pop(unsigned queue,Message *message);          /* 1 message, 0 empty, -1 corrupt */
     Outcome handle(const Message &message,uint32_t sent,A830HfiAck *ack,uint16_t step);
@@ -216,13 +198,4 @@ private:
     A830HfiStats stats_{};
 };
 
-/* read/write of io through the board's mapped gmu window (Device-nGnRE; every write followed by dsb sy). */
-void A830HfiBindGmuWindow(A830HfiIo *io,volatile uint8_t *gmuWindow);
-
-#ifndef ADRENO830_HOST_TEST
-/* The kernel thread services for A830HfiIo (sleep: IODelay, which blocks above the spin threshold; now:
- * mach_absolute_time; lock/unlock: one IOLock allocated on first use, never freed). read/write/faulted stay the caller's.
- * Returns kIOReturnNoMemory when the IOLock cannot be allocated. */
-IOReturn A830HfiKernelServices(A830HfiIo *io);
-#endif
 #endif

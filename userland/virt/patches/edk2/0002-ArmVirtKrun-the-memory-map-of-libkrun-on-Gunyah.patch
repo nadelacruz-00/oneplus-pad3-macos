@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:47:39 +0700
+Subject: [PATCH] ArmVirtKrun: the memory map of libkrun on Gunyah
+
+The hypervisor has only MMIO below 1 GiB, and its resource manager maps a
+page of its own at 1 GiB. libkrun's gunyah feature puts the firmware at
+0x40200000 and RAM, which begins with the device tree and the SMBIOS tables,
+at 2 GiB.
+
+ArmPlatformLibQemu starts with a page table for the usual map. Without it the
+first code runs with the MMU off, as on other platforms.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ArmVirtPkg/ArmVirtKrun.dsc             | 12 ++++--------
+ ArmVirtPkg/ArmVirtKrun.fdf             |  2 +-
+ OvmfPkg/SmbiosPlatformDxe/EntryPoint.c |  2 +-
+ 3 files changed, 6 insertions(+), 10 deletions(-)
+
+diff --git a/ArmVirtPkg/ArmVirtKrun.dsc b/ArmVirtPkg/ArmVirtKrun.dsc
+index 215f736..e4d737d 100644
+--- a/ArmVirtPkg/ArmVirtKrun.dsc
++++ b/ArmVirtPkg/ArmVirtKrun.dsc
+@@ -72,10 +72,6 @@
+   TpmMeasurementLib|MdeModulePkg/Library/TpmMeasurementLibNull/TpmMeasurementLibNull.inf
+   TpmPlatformHierarchyLib|SecurityPkg/Library/PeiDxeTpmPlatformHierarchyLibNull/PeiDxeTpmPlatformHierarchyLib.inf
+ 
+-[LibraryClasses.AARCH64]
+-  ArmPlatformLib|ArmVirtPkg/Library/ArmPlatformLibQemu/ArmPlatformLibQemu.inf
+-
+-[LibraryClasses.ARM]
+   ArmPlatformLib|ArmPlatformPkg/Library/ArmPlatformLibNull/ArmPlatformLibNull.inf
+ 
+ [LibraryClasses.common.PEIM]
+@@ -116,7 +112,7 @@
+   gArmTokenSpaceGuid.PcdVFPEnabled|1
+ !endif
+ 
+-  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase|0x4007c000
++  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase|0x8007c000
+   gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize|0x4000
+   gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x2000
+   gEfiMdeModulePkgTokenSpaceGuid.PcdMaxAuthVariableSize|0x2800
+@@ -142,11 +138,11 @@
+   #
+   gArmTokenSpaceGuid.PcdArmArchTimerFreqInHz|0
+ 
+-  # System Memory Base -- fixed at 0x4000_0000
+-  gArmTokenSpaceGuid.PcdSystemMemoryBase|0x40000000
++  # System Memory Base -- fixed at 0x8000_0000
++  gArmTokenSpaceGuid.PcdSystemMemoryBase|0x80000000
+ 
+   # initial location of the device tree blob passed by QEMU -- base of DRAM
+-  gArmVirtTokenSpaceGuid.PcdDeviceTreeInitialBaseAddress|0x40000000
++  gArmVirtTokenSpaceGuid.PcdDeviceTreeInitialBaseAddress|0x80000000
+ 
+   gEfiMdeModulePkgTokenSpaceGuid.PcdResetOnMemoryTypeInformationChange|FALSE
+   gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile|{ 0x21, 0xaa, 0x2c, 0x46, 0x14, 0x76, 0x03, 0x45, 0x83, 0x6e, 0x8a, 0xb6, 0xf4, 0x66, 0x23, 0x31 }
+diff --git a/ArmVirtPkg/ArmVirtKrun.fdf b/ArmVirtPkg/ArmVirtKrun.fdf
+index 1d48a75..b5a0dcc 100644
+--- a/ArmVirtPkg/ArmVirtKrun.fdf
++++ b/ArmVirtPkg/ArmVirtKrun.fdf
+@@ -29,7 +29,7 @@
+ !endif
+ 
+ [FD.KRUN_EFI]
+-BaseAddress   = 0x00000000|gArmTokenSpaceGuid.PcdFdBaseAddress  # QEMU assigns 0 - 0x8000000 for a BootROM
++BaseAddress   = 0x40200000|gArmTokenSpaceGuid.PcdFdBaseAddress  # QEMU assigns 0 - 0x8000000 for a BootROM
+ Size          = $(FD_SIZE)|gArmTokenSpaceGuid.PcdFdSize         # The size in bytes of the FLASH Device
+ ErasePolarity = 1
+ 
+diff --git a/OvmfPkg/SmbiosPlatformDxe/EntryPoint.c b/OvmfPkg/SmbiosPlatformDxe/EntryPoint.c
+index a490ef4..b9dcbc2 100644
+--- a/OvmfPkg/SmbiosPlatformDxe/EntryPoint.c
++++ b/OvmfPkg/SmbiosPlatformDxe/EntryPoint.c
+@@ -33,7 +33,7 @@ SmbiosTablePublishEntry (
+ 
+   Status = EFI_NOT_FOUND;
+ 
+-  #define KRUN_SMBIOS_ADDRESS  0x4000F000
++  #define KRUN_SMBIOS_ADDRESS  0x8000F000
+ 
+   //
+   // Add SMBIOS data if found
+-- 
+2.47.3
+

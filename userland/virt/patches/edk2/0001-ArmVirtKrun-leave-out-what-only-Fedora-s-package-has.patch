@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:47:39 +0700
+Subject: [PATCH] ArmVirtKrun: leave out what only Fedora's package has
+
+TerminalPcdProducerLib and PcdResizeXterm come from patches of the package
+that this tree does not have, so it did not build on its own.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ArmVirtPkg/ArmVirtKrun.dsc | 7 +------
+ 1 file changed, 1 insertion(+), 6 deletions(-)
+
+diff --git a/ArmVirtPkg/ArmVirtKrun.dsc b/ArmVirtPkg/ArmVirtKrun.dsc
+index a90f556..215f736 100644
+--- a/ArmVirtPkg/ArmVirtKrun.dsc
++++ b/ArmVirtPkg/ArmVirtKrun.dsc
+@@ -234,8 +234,6 @@
+   # this permits setting the PCD in unreachable code without pulling in dynamic PCD support
+   gEfiSecurityPkgTokenSpaceGuid.PcdTpmBaseAddress|0x0
+ 
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdResizeXterm|FALSE
+-
+ [PcdsDynamicHii]
+   gUefiOvmfPkgTokenSpaceGuid.PcdForceNoAcpi|L"ForceNoAcpi"|gOvmfVariableGuid|0x0|FALSE|NV,BS
+ 
+@@ -303,10 +301,7 @@
+   MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+   MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+   MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+-  MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf {
+-    <LibraryClasses>
+-      NULL|ArmVirtPkg/Library/TerminalPcdProducerLib/TerminalPcdProducerLib.inf
+-  }
++  MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
+   MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
+ 
+   MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+-- 
+2.47.3
+

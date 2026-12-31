@@ -35,13 +35,14 @@ struct Facts {
     struct {
         bool known = false;          // UCSI connector status is fresh
         bool connected = false, sink = false, pd = false;
+        bool provider = false;       // the tablet supplies VBUS, as last read: stands while the status is read again
         bool peripheral = false;     // the partner's data role: a device, a hub or a dock
         unsigned pdos = 0;
         uint32_t pdo[7] = {};
     } port;
     unsigned limit = 0;              // user end threshold in %, 0 or 55..100
     bool stop = false;               // the driver is stopping
-    bool inputSuspend = false;       // runtime test hold: keep buck input suspended
+    bool inputSuspend = false;       // a test holds the charger input off (ChargeControls.h)
     PumpStatus pump;                 // the charge pump session's last report
     struct { uint32_t seen = 0, mv = 0, ma = 0; } pumpInput; // reported less often than status
 };
@@ -72,8 +73,8 @@ inline bool fixedPdo(uint32_t pdo, uint32_t mv) {
 
 inline Source classify(const Facts &f, uint32_t fixedMv) {
     Source s;
-    // The tablet must be the sink: as a USB host it charges nothing.
-    s.online = f.usb.known && f.usb.online && !(f.port.known && !(f.port.connected && f.port.sink));
+    // The tablet must be the sink: on VBUS of its own it charges nothing.
+    s.online = f.usb.known && f.usb.online && !f.port.provider && !(f.port.known && !(f.port.connected && f.port.sink));
     // POWER_SUPPLY_USB_TYPE_SDP (1) and _CDP (3). PD_SDP (17) is a PD source.
     s.computerPort = s.online && (f.usb.adapterType == 1 || f.usb.adapterType == 3);
     s.pd = f.port.connected && f.port.sink && f.port.pd;

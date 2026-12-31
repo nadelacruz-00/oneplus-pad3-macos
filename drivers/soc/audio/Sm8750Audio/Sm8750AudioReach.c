@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* UniXNU-sheng package/ShengAudioReach.c (UPSTREAM): the writer, graph_open, the graph, memory, buffer and PRM commands and ar_parse
- * as there; piano's graphs, the logger, MFC and TDM parameters, the channel maps and the DSP address are this file's. */
+ * as there; piano's graphs, the logger, MFC, TDM and I2S parameters, the channel maps and the DSP address are this file's. */
 #include "Sm8750AudioReach.h"
 #include "Sm8750Gpr.h"
 
@@ -22,11 +22,15 @@
 #define PROP_PORT_INFO 0x08001015u
 #define PARAM_HW_EP_MF 0x08001017u
 #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
+#define PARAM_I2S_INTF 0x08001019u
 #define PARAM_TDM_INTF 0x0800101Bu
 #define PARAM_PCM_OUTPUT 0x08001008u
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
 #define PARAM_MFC_OUTPUT 0x08001024u
 #define PARAM_LOGGING 0x08001031u
+#define PARAM_CONTROL_LINK 0x08001061u
+#define PROP_CONTROL_INTENTS 0x08001062u
+#define PROP_CONTROL_HEAP 0x0800136Fu
 #define PARAM_CODEC_DMA_INTF 0x08001063u
 #define PARAM_DP_INTF 0x08001154u
 #define PARAM_HW_EP_POWER_MODE 0x08001176u
@@ -49,6 +53,14 @@
 #define CODEC_TX3 4u
 #define INTERLEAVED 1u
 #define DEINTERLEAVED_UNPACKED 3u
+/* The protection's parameters: the stock service's libar-pal.so and calibration library, and the DSP's handlers. */
+#define PARAM_AW_STATE 0x10013d21u              /* and the next one for channel 1 */
+#define PARAM_AW_MESSAGE 0x10013d37u
+#define PARAM_AW_UNIT 0x10013d4du
+#define AW_CONTROL_PORT 0x80000000u
+#define AW_CONTROL_INTENT 0x08001231u
+#define AW_MESSAGE_VERSION 0x10000000u
+#define AW_MESSAGE_VOLTAGE_OFFSET 0x1fu
 
 typedef struct {uint8_t *p; uint32_t n, cap; int bad;} W;
 
@@ -92,9 +104,10 @@ typedef struct {uint32_t id, position;} Container;
 typedef struct {uint32_t module, iid, inputs, outputs;} Module;
 typedef struct {uint32_t from, to;} Link;
 
-/* One subgraph with one container (all the board topology uses). Every link goes from output port 1 to input port 2. */
+/* One subgraph with one container (all the board topology uses). Every link goes from output port 1 to input port 2. control: a link
+ * that carries the protection's feedback, or null. */
 static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const Sg *sg, const Container *c,
-                           const Module *m, unsigned modules, const Link *l, unsigned links)
+                           const Module *m, unsigned modules, const Link *l, unsigned links, const Link *control)
 {
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_GRAPH_OPEN);
@@ -131,14 +144,23 @@ static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint3
         put32(&w, l[i].from); put32(&w, OUT_PORT); put32(&w, l[i].to); put32(&w, IN_PORT);
     }
     param_end(&w, at);
+    if (control) {
+        at = param_begin(&w, AR_APM_IID, PARAM_CONTROL_LINK);
+        put32(&w, 1);
+        put32(&w, control->from); put32(&w, AW_CONTROL_PORT); put32(&w, control->to); put32(&w, AW_CONTROL_PORT); put32(&w, 2);
+        put32(&w, PROP_CONTROL_INTENTS); put32(&w, 8); put32(&w, 1); put32(&w, AW_CONTROL_INTENT);
+        put32(&w, PROP_CONTROL_HEAP); put32(&w, 4); put32(&w, 1);
+        param_end(&w, at);
+    }
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
 
-void ar_sm8750_tdm(ArTdm *t)
+void ar_sm8750_link(ArLink *t)
 {
-    t->lpaif_type = LPAIF; t->intf_idx = 1; t->sync_src = 1; t->data_out_enable = 1; t->slot_mask = (1u << ERHAI_AUDIO_TDM_SLOTS) - 1;
-    t->slots = ERHAI_AUDIO_TDM_SLOTS; t->slot_width = ERHAI_AUDIO_SLOT_WIDTH; t->sync_mode = 0; t->invert_sync = 0; t->data_delay = 0;
+    t->i2s_line = ERHAI_AUDIO_I2S_LINE; t->feedback_line = ERHAI_AUDIO_FEEDBACK_LINE;
+    t->lpaif_type = LPAIF; t->intf_idx = 1; t->sync_src = 1; t->data_out_enable = 1; t->slot_mask = (1u << ERHAI_AUDIO_LINK_SLOTS) - 1;
+    t->slots = ERHAI_AUDIO_LINK_SLOTS; t->slot_width = ERHAI_AUDIO_SLOT_WIDTH; t->sync_mode = 0; t->invert_sync = 0; t->data_delay = 0;
 }
 
 unsigned ar_channel_map(unsigned channels, uint8_t map[8])
@@ -159,16 +181,35 @@ static uint32_t container_bits(const ArFormat *f) {return f->bits == 24 ? 32 : f
 static int format_ok(const ArFormat *f) {return f && f->rate && (f->bits == 16 || f->bits == 24 || f->bits == 32) && (f->channels == 1 || f->channels == 2 || f->channels == 4 || f->channels == 8);}
 
 const ArPlayback ar_speaker = {AR_SG_PLAY, AR_IID_PLAY_SHMEM, AR_IID_PLAY_DEC, AR_IID_PLAY_CNV, AR_IID_PLAY_LOG,
-                               AR_SG_SPEAKER, AR_IID_SPK_LOG, AR_IID_SPK_MFC, AR_IID_SPK_TDM, AR_MOD_TDM_SINK};
+                               AR_SG_SPEAKER, AR_IID_SPK_LOG, AR_IID_SPK_MFC, AR_IID_SPK_LINK,
+                               ERHAI_AUDIO_I2S_LINE ? AR_MOD_I2S_SINK : AR_MOD_TDM_SINK};
 const ArPlayback ar_display = {0x4002, 0x6030, 0x6031, 0x6032, 0x6035, 0x4011, 0x6120, 0x6122, 0x6121, AR_MOD_DP_SINK};
 
-uint32_t ar_open_playback_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g)
+uint32_t ar_open_playback_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, int protection)
 {
     const Sg sg = {g->device, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
     const Container c = {g->device, POS_STREAM};
+    if (protection) {
+        const Module m[] = {{AR_MOD_LOG, g->device_log, 1, 1}, {AR_MOD_MFC, g->mfc, 1, 1}, {AR_MOD_AW_TUNING, AR_IID_SPK_TUNING, 1, 1},
+                            {AR_MOD_AW_PROTECTION, AR_IID_SPK_PROTECTION, 1, 1}, {g->sink_module, g->sink, 1, 0}};
+        const Link l[] = {{g->device_log, g->mfc}, {g->mfc, AR_IID_SPK_TUNING}, {AR_IID_SPK_TUNING, AR_IID_SPK_PROTECTION},
+                          {AR_IID_SPK_PROTECTION, g->sink}};
+        return graph_open(out, capacity, port, token, &sg, &c, m, 5, l, 4, 0);
+    }
     const Module m[] = {{AR_MOD_LOG, g->device_log, 1, 1}, {AR_MOD_MFC, g->mfc, 1, 1}, {g->sink_module, g->sink, 1, 0}};
     const Link l[] = {{g->device_log, g->mfc}, {g->mfc, g->sink}};
-    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2);
+    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2, 0);
+}
+
+/* The stock graph has a logger, a power meter for the battery statistics and a splitter in between; none changes the samples. */
+uint32_t ar_open_speaker_feedback(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = {AR_SG_FEEDBACK, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD};
+    static const Container c = {AR_SG_FEEDBACK, POS_GLOBAL_DEV};
+    static const Module m[] = {{AR_MOD_I2S_SOURCE, AR_IID_SPK_FEEDBACK_LINK, 0, 1}, {AR_MOD_AW_FEEDBACK, AR_IID_SPK_FEEDBACK, 1, 0}};
+    static const Link l[] = {{AR_IID_SPK_FEEDBACK_LINK, AR_IID_SPK_FEEDBACK}};
+    static const Link control = {AR_IID_SPK_PROTECTION, AR_IID_SPK_FEEDBACK};
+    return graph_open(out, capacity, port, token, &sg, &c, m, 2, l, 1, &control);
 }
 
 uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g)
@@ -178,7 +219,7 @@ uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port,
     const Module m[] = {{AR_MOD_WR_SHMEM, g->shmem, 0, 1}, {AR_MOD_PCM_DEC, g->dec, 1, 1}, {AR_MOD_PCM_CNV, g->cnv, 1, 1}, {AR_MOD_LOG, g->stream_log, 1, 1}};
     /* WR_SH's output port is 1: Ubuntu's piano fix (with 0 the kernel dropped this link and the DSP refused GRAPH_OPEN). */
     const Link l[] = {{g->shmem, g->dec}, {g->dec, g->cnv}, {g->cnv, g->stream_log}, {g->stream_log, g->device_log}};
-    return graph_open(out, capacity, port, token, &sg, &c, m, 4, l, 4);
+    return graph_open(out, capacity, port, token, &sg, &c, m, 4, l, 4, 0);
 }
 
 uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
@@ -187,7 +228,7 @@ uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint
     static const Container c = {AR_SG_MIC, POS_GLOBAL_DEV};
     static const Module m[] = {{AR_MOD_CODEC_DMA_SOURCE, AR_IID_MIC_DMA, 0, 1}, {AR_MOD_LOG, AR_IID_MIC_LOG, 1, 1}};
     static const Link l[] = {{AR_IID_MIC_DMA, AR_IID_MIC_LOG}};
-    return graph_open(out, capacity, port, token, &sg, &c, m, 2, l, 1);
+    return graph_open(out, capacity, port, token, &sg, &c, m, 2, l, 1, 0);
 }
 
 uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
@@ -198,7 +239,7 @@ uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, 
                                {AR_MOD_PCM_ENC, AR_IID_CAP_ENC, 1, 1}, {AR_MOD_RD_SHMEM, AR_IID_CAP_SHMEM, 1, 0}};
     static const Link l[] = {{AR_IID_MIC_LOG, AR_IID_CAP_LOG}, {AR_IID_CAP_LOG, AR_IID_CAP_MFC}, {AR_IID_CAP_MFC, AR_IID_CAP_CNV},
                              {AR_IID_CAP_CNV, AR_IID_CAP_ENC}, {AR_IID_CAP_ENC, AR_IID_CAP_SHMEM}};
-    return graph_open(out, capacity, port, token, &sg, &c, m, 5, l, 5);
+    return graph_open(out, capacity, port, token, &sg, &c, m, 5, l, 5, 0);
 }
 
 static void hw_ep_mf(W *w, uint32_t iid, const ArFormat *f)
@@ -257,27 +298,109 @@ uint32_t ar_config_playback_mfc(uint8_t *out, uint32_t capacity, uint32_t port, 
     return finish(&w);
 }
 
-uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArTdm *t, const ArFormat *f)
+static uint32_t i2s_endpoint(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t iid, const ArLink *t, uint32_t line, const ArFormat *f)
 {
-    if (!t || !format_ok(f) || f->channels != t->slots || f->bits != t->slot_width) return 0;
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    const uint32_t at = param_begin(&w, AR_IID_SPK_TDM, PARAM_TDM_INTF);
+    const uint32_t i2s = param_begin(&w, iid, PARAM_I2S_INTF);
+    put32(&w, t->lpaif_type); put32(&w, t->intf_idx); put16(&w, line); put16(&w, t->sync_src);
+    param_end(&w, i2s);
+    hw_ep_mf(&w, iid, f);
+    frame_size_factor(&w, iid);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_config_feedback_link(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArLink *t)
+{
+    const ArFormat f = {ERHAI_AUDIO_SAMPLE_RATE, t->slot_width, t->slots};
+    return t->feedback_line && format_ok(&f) ? i2s_endpoint(out, capacity, port, token, AR_IID_SPK_FEEDBACK_LINK, t, t->feedback_line, &f) : 0;
+}
+
+uint32_t ar_config_speaker_link(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArLink *t, const ArFormat *f)
+{
+    if (!t || !format_ok(f) || f->channels != t->slots || container_bits(f) != t->slot_width) return 0;
+    if (t->i2s_line) return i2s_endpoint(out, capacity, port, token, AR_IID_SPK_LINK, t, t->i2s_line, f);
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, AR_IID_SPK_LINK, PARAM_TDM_INTF);
     put32(&w, t->lpaif_type); put32(&w, t->intf_idx); put16(&w, t->sync_src); put16(&w, t->data_out_enable);
     put32(&w, t->slot_mask); put16(&w, t->slots); put16(&w, t->slot_width); put16(&w, t->sync_mode); put16(&w, t->invert_sync);
     put16(&w, t->data_delay); put16(&w, 0);
     param_end(&w, at);
-    hw_ep_mf(&w, AR_IID_SPK_TDM, f);
-    frame_size_factor(&w, AR_IID_SPK_TDM);
-    const uint32_t clock = param_begin(&w, AR_IID_SPK_TDM, 0x0800113cu);
+    hw_ep_mf(&w, AR_IID_SPK_LINK, f);
+    frame_size_factor(&w, AR_IID_SPK_LINK);
+    const uint32_t clock = param_begin(&w, AR_IID_SPK_LINK, 0x0800113cu);
     for (unsigned i = 0; i < 4; ++i) put32(&w, 0);
     param_end(&w, clock);
-    const uint32_t lane = param_begin(&w, AR_IID_SPK_TDM, 0x0800106au);
+    const uint32_t lane = param_begin(&w, AR_IID_SPK_LINK, 0x0800106au);
     put32(&w, 2);
     param_end_aligned(&w, lane, 4);
     cmd_payload_end(&w, cmd);
     return finish(&w);
+}
+
+uint32_t ar_config_shared(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32)); put32(&w, handle); put32(&w, bytes);
+    return finish(&w);
+}
+
+uint32_t ar_config_speaker_unit(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArSpeakerUnit *u)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    uint32_t at = param_begin(&w, AR_IID_SPK_PROTECTION, PARAM_AW_UNIT);
+    for (unsigned i = 0; i < AR_SPEAKERS; ++i) {
+        put32(&w, i); put32(&w, u->resistance[i] * 4096u / 1000u); put32(&w, u->resonance[i] << 12);
+        put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    }
+    param_end(&w, at);
+    at = param_begin(&w, AR_IID_SPK_PROTECTION, PARAM_AW_MESSAGE);
+    const uint32_t sum_at = w.n;
+    put32(&w, 0); put32(&w, AW_MESSAGE_VERSION); put32(&w, 1); put32(&w, AW_MESSAGE_VOLTAGE_OFFSET); put32(&w, 0);
+    put32(&w, AR_SPEAKERS); put32(&w, 4); put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    for (unsigned i = 0; i < AR_SPEAKERS; ++i) put32(&w, (uint32_t)u->voltage_offset[i]);
+    uint32_t sum = 0;
+    for (uint32_t i = sum_at + 4; !w.bad && i < w.n; ++i) sum += w.p[i];
+    set32(&w, sum_at, sum);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_get_speaker_state(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_GET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    for (unsigned i = 0; i < AR_SPEAKERS; ++i) {
+        const uint32_t at = param_begin(&w, AR_IID_SPK_PROTECTION, PARAM_AW_STATE + i);
+        pad_to(&w, w.n + 4 * AR_SPEAKER_STATE_WORDS);
+        param_end(&w, at);
+    }
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+int ar_speaker_state(const uint8_t *in, uint32_t length, int32_t state[AR_SPEAKERS][AR_SPEAKER_STATE_WORDS])
+{
+    const uint32_t block = PARAM_HEADER + 4 * AR_SPEAKER_STATE_WORDS;
+    GprPacket p;
+    if (gpr_decode(in, length, &p) != GprOk || p.opcode != AR_OP_RSP_GET_CFG || p.payload_bytes < 4 + AR_SPEAKERS * block || le32(p.payload))
+        return -1;
+    for (unsigned i = 0; i < AR_SPEAKERS; ++i) {
+        const uint8_t *d = p.payload + 4 + i * block;
+        if (le32(d) != AR_IID_SPK_PROTECTION || le32(d + 4) != PARAM_AW_STATE + i || le32(d + 8) != 4 * AR_SPEAKER_STATE_WORDS || le32(d + 12))
+            return -1;
+        for (unsigned k = 0; k < AR_SPEAKER_STATE_WORDS; ++k) state[i][k] = (int32_t)le32(d + PARAM_HEADER + 4 * k);
+    }
+    return 0;
 }
 
 uint32_t ar_config_display_sink(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)

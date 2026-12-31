@@ -14,7 +14,6 @@
 #include <map>
 #include <vector>
 
-#include "RootDiagnostics.h"
 #include "RootUnmap.h"
 #include "SmmuTakeover.h"
 #include "TransferPoll.h"
@@ -47,7 +46,7 @@ struct FakeHost {
   IOLock *lock = nullptr;
 } gHost;
 
-UfsRootDiagnostics gRootDiagnostic;
+uint32_t gSense = 0;
 uint32_t gHcIs = 0;
 uint32_t gHcDb = 0;
 bool gIrqMode = false;
@@ -80,12 +79,6 @@ void hostWrite (unsigned off, uint32_t v)
 {
   if (off == 0x20) gHcIs &= ~v;
   if (off == 0x58) { gHcDb |= v; gEvents.push_back (Event::Doorbell); }
-}
-IOReturn recordTransport (IOReturn r, uint32_t ocs)
-{
-  gRootDiagnostic.result = static_cast<uint32_t> (r);
-  gRootDiagnostic.ocs = ocs;
-  return r;
 }
 uint64_t mach_absolute_time () { return gNowTick; }
 uint64_t hostMicros (uint64_t ticks) { return ticks; }
@@ -201,7 +194,6 @@ void testPrepareIssueAndCompleteBarriers ()
   assert (ocs == 0);
   // completedOcs() issues ufsDmaRmb(), then hostCompleteTransfer() issues ufsDmaRmb() before reading response UPIU.
   assert (gEvents.size () == 2 && gEvents[0] == Event::Rmb && gEvents[1] == Event::Rmb);
-  assert (gRootDiagnostic.response == 0x21000000U);
 
   // hostPrepareRequeue resets OCS to 0x0f, clears response UPIU, and issues ufsDmaWmb().
   gEvents.clear ();
@@ -326,6 +318,40 @@ void testCoherentCbarUpgrade ()
   (void) &attachUfsStream<decltype (rd), decltype (wr)>;
 }
 
+void testPollFallbackPropagatesLiveDma ()
+{
+  alignas (4096) static uint8_t alignedBuf[4096];
+  std::memset (alignedBuf, 0, sizeof (alignedBuf));
+  std::vector<uint8_t> mem (64 * 1024, 0);
+  gHost.virt = mem.data ();
+  gHost.ready = true;
+  gHost.down = false;
+  gIrqMode = false;
+  gRecoverOwner = false;
+  gHcIs = 0;
+  gHcDb = 0;
+  gNowTick = 1000;
+  gEvents.clear ();
+
+  struct Outcome {
+    bool called = false;
+    int ok = -1;
+    bool live = false;
+  } outcome;
+  auto cb = [] (void *ctx, int ok, bool live) {
+    auto *o = static_cast<Outcome *> (ctx);
+    o->called = true;
+    o->ok = ok;
+    o->live = live;
+  };
+  const IOReturn rc = hostStoreSubmitAsync (false, false, 1, 1, alignedBuf, cb, &outcome);
+  assert (rc == kIOReturnSuccess);
+  assert (outcome.called && outcome.ok == 0 && outcome.live);
+  gHost.ready = true;
+  gHost.down = false;
+  gHcDb = 0;
+}
+
 }  // namespace
 
 int main ()
@@ -333,6 +359,7 @@ int main ()
   testPrepareIssueAndCompleteBarriers ();
   testPhysPagesBatchCoherentPath ();
   testCoherentCbarUpgrade ();
+  testPollFallbackPropagatesLiveDma ();
   std::printf ("ufs-coherent-dma: all tests passed\n");
   return 0;
 }

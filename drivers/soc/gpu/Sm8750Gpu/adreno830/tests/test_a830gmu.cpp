@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830Gmu.cpp A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp core/GpuMemory.cpp platform/sm8750/Sm8750Rpmh.c
+/* host-test: A830Gmu.cpp A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp kernel/GpuMemory.cpp platform/sm8750/Sm8750Rpmh.c
  * A830Gmu over a GMU register model keyed by physical addresses written out here (an oracle independent of A830Regs.h): B1-B8
  * with a synthetic gen80000_gmu.bin (A830_GMU_FW names a real one), the fatal conditions and the residues that are only
  * recorded, OOB reference counting, the GX confirmation that never touches GX, the counters, force-off in KGSL order, RSCC
- * sleep/wake with GENERAL_9, slumber S2-S9, the IFPC helpers, the CX timer seed, the 336/337 top halves, bottom half and storm
+ * sleep/wake with GENERAL_9, slumber S2-S9, the CX timer seed, the 336/337 top halves, bottom half and storm
  * guard, attach/re-enable, the poll mode, the MMIO adapter and the temporary DRV-2 GX vote. */
 #include "GpuHost.h"
 #include "Sm8750RpmhVote.h"
@@ -50,7 +50,7 @@ enum : uint64_t {
 };
 static const uint64_t base[A830GmuWindows]={0x3D37000,0x3D40000,0x3D50000,0x3D00000,0x3D9E000};
 static const uint32_t limit[A830GmuWindows]={0x68000,0x10000,0x10000,0x40000,0x2000};
-enum Boot {BootOk,BootNever,BootNmi,BootCm3,BootWdog,BootLegacy};
+enum Boot {BootOk,BootNever,BootNmi,BootCm3,BootWdog};
 struct Access {char op;uint64_t phys;uint32_t value;uint64_t time;};
 struct Model {
     std::map<uint64_t,uint32_t> reg;
@@ -89,13 +89,12 @@ static void advance()
         m.release_at=~0ull;
         switch(m.boot) {
         case BootOk: R(INIT)=0x100;break;
-        case BootLegacy: R(INIT)=0xBABEFACE;break;
         case BootNmi: R(INIT)=0x200;break;
         case BootCm3: R(INFO)|=1u<<15;break;
         case BootWdog: R(AO_STATUS)|=1u;break;
         case BootNever: break;
         }
-        if(m.boot==BootOk || m.boot==BootLegacy) {R(RPMH)=m.idle_state;R(GENERAL9)=m.general9;}
+        if(m.boot==BootOk) {R(RPMH)=m.idle_state;R(GENERAL9)=m.general9;}
     }
     if(m.noise_at<=m.now) {m.noise_at=~0ull;R(INFO)|=m.noise_info;R(AO_STATUS)|=m.noise_ao;}
     if(m.hfi_at<=m.now) {m.hfi_at=~0ull;R(HFI_STATUS)=1;}
@@ -138,7 +137,7 @@ static int write32(void *cookie,unsigned window,uint32_t offset,uint32_t value)
     switch(phys) {
     case SYSRESET:
         m.cm3_reset=value!=0;
-        m.release_at=value?~0ull:m.now+(m.boot==BootOk || m.boot==BootLegacy?m.boot_us:m.boot_us/3);
+        m.release_at=value?~0ull:m.now+(m.boot==BootOk?m.boot_us:m.boot_us/3);
         m.noise_at=value || !(m.noise_info|m.noise_ao)?~0ull:m.now+m.noise_us;
         break;
     case HFI_INIT: if(value==1 && m.hfi_ok && !m.cm3_reset)m.hfi_at=m.now+m.hfi_us;break;
@@ -291,7 +290,7 @@ int main()
         initial();
         A830Gmu gmu;
         A830GmuConfig config;A830GmuDefaultConfig(&config);
-        CHECK(config.chip_id==0x08000100 && config.ahb_fence_range==0x80C808A0 && config.idle_level==0 && config.hfi_irq==336 &&
+        CHECK(config.chip_id==0x08000100 && config.ahb_fence_range==0x80C808C0 && config.idle_level==0 && config.hfi_irq==336 &&
               config.gmu_irq==337 && config.log_bytes==0x4000);
         uint32_t result=7;
         CHECK(gmu.coldBoot(&result)==kIOReturnNotReady && result==0);
@@ -332,7 +331,7 @@ int main()
         CHECK(m.resets==1 && hook>b2);
         /* B6, exactly this sequence of writes (physical addresses from ARCHITECTURE 4.7.3), with no read among them. */
         const struct {uint64_t phys;uint32_t value;} b6[]={
-            {RPMH,0xF},{FALNEXT,1},{FAL,1},{INIT,0},{BOOT_CONFIG,2},{QTBL_ADDR,0x60008000},{QTBL_INFO,1},{FENCE_RANGE,0x80C808A0},
+            {RPMH,0xF},{FALNEXT,1},{FAL,1},{INIT,0},{BOOT_CONFIG,2},{QTBL_ADDR,0x60008000},{QTBL_INFO,1},{FENCE_RANGE,0x80C808C0},
             {CM3_CFG,0x4052},{0x3D0F00C,0x00071E20},{0x3D0F010,0x00071E20},{0x3D0F014,0x00071E20},{0x3D0F018,0x00071E20},
             {GBIF_CX_CONFIG,0x20023000},{MRC_QOS,0x33},{GBIF_HALT,1u<<3},{GENERAL9,0},{GENERAL10,0x08000100},{GENERAL8,0x60004003},
             {SYSBUS,1},{ICACHE,1},{DCACHE,1}};
@@ -383,26 +382,13 @@ int main()
         CHECK(adreno830_status.sticky[3]==((1u<<3)|(1u<<5)) && gmu.report().info_last==(1u<<23));
         checks+=2;
     }
-    /* The legacy criterion (core <= 0x20010004): 0xBABEFACE; and the criterion itself. */
     {
-        CHECK(A830GmuInitDone(0x50010019,0x100) && A830GmuInitDone(0x50010019,0x300) && !A830GmuInitDone(0x50010019,0x101));
-        CHECK(!A830GmuInitDone(0x20010004,0x100) && A830GmuInitDone(0x20010004,0xBABEFACE) && A830GmuInitDone(0,0xBABEFACE));
-        static A830GmuBlocks legacy_blocks;
-        const std::vector<uint8_t> legacy=synthetic(0x20010004);
-        CHECK(A830GmuFirmware::parse(legacy.data(),legacy.size(),&legacy_blocks)==kIOReturnSuccess);
-        initial();m.boot=BootLegacy;
-        A830Gmu gmu;
-        A830GmuConfig config;A830GmuDefaultConfig(&config);
-        CHECK(gmu.bind(gio,gos,config,&legacy_blocks,&memory,&hooks)==kIOReturnSuccess);
-        uint32_t result=0;
-        CHECK(gmu.coldBoot(&result)==kIOReturnSuccess && result==0xBABEFACE);
-        /* A DTCM read-back that differs from the image (here: the version word reads 0) is recorded, and the image's own core
-         * version still picks the criterion: the 0x100 result of the PKX110 image is taken. */
+        /* A DTCM read-back that differs from the image (here: the version word reads 0) is recorded. */
         initial();m.cfg_ignore=CORE_VER;
         A830Gmu reread;bindGmu(reread);
         boot(reread);
         CHECK(reread.report().core==0 && (reread.report().warnings&A830GmuWarnVersion));
-        checks+=5;
+        checks+=1;
     }
     /* B8 timeout; hook and access failures; missing firmware. */
     {
@@ -651,26 +637,6 @@ int main()
         checks+=16;
     }
 
-    /* IFPC helpers: keepalive, the fence allow poll, the fenced write (KGSL gen8_fenced_write). */
-    {
-        initial();
-        A830Gmu gmu;bindGmu(gmu);boot(gmu);
-        CHECK(gmu.keepalive(true)==kIOReturnSuccess && R(KEEPALIVE)==1 && gmu.keepalive(false)==kIOReturnSuccess && R(KEEPALIVE)==0);
-        R(FENCE_CTRL)=0;
-        CHECK(gmu.waitFenceAllow()==kIOReturnSuccess);
-        R(FENCE_CTRL)=1;
-        const uint64_t start=m.now;
-        CHECK(gmu.waitFenceAllow()==kIOReturnTimeout && m.now-start==100);
-        m.fence_drops=3;
-        uint32_t retries=9;
-        CHECK(gmu.fencedWrite(A830GmuWindowGpu,4*0x807,0x40,&retries)==kIOReturnSuccess && retries==3);
-        CHECK(countOf('w',0x3D00000+4*0x807,0x40)==4 && m.gx_accesses==4);
-        m.fence_drops=1000;
-        CHECK(gmu.fencedWrite(A830GmuWindowGpu,4*0x807,0x41,&retries)==kIOReturnTimeout && retries==200);
-        CHECK(countOf('w',0x3D00000+4*0x807,0x41)==200 && gmu.report().fenced_retries==203);
-        checks+=7;
-    }
-
     /* CX timer (4.4.2): interrupts off, skew measured over 16 samples, seeded once per boot. */
     {
         initial();
@@ -834,16 +800,7 @@ int main()
         CHECK(A830GmuBindMmio(&mmio,&io)==kIOReturnBadArgument);
         mmio.bytes[A830GmuWindowGpu]=sizeof gpu_window;
         CHECK(A830GmuBindMmio(&mmio,&io)==kIOReturnSuccess);
-        unsigned window=9;uint32_t offset=0;
-        CHECK(A830GmuDwordWindow(0x1F840,&window,&offset) && window==A830GmuWindowGmu && offset==0x47100);
-        CHECK(A830GmuDwordWindow(0x27880,&window,&offset) && window==A830GmuWindowCxMisc && offset==0x200);
-        CHECK(A830GmuDwordWindow(0x3C45,&window,&offset) && window==A830GmuWindowGpu && offset==0xF114);
-        CHECK(A830GmuDwordWindow(0x23B13,&window,&offset) && window==A830GmuWindowGmu && offset==0x57C4C);
-        CHECK(!A830GmuDwordWindow(0x28000,&window,&offset) && !A830GmuDwordWindow(0x1F840,nullptr,&offset));
-        CHECK(!A830GmuWriteDword(io,0x1F994,0x40000000) && gmu_window[(4*0x1F994-0x37000)/4]==0x40000000);
-        CHECK(!A830GmuReadDword(io,0x1F994,&value) && value==0x40000000 && A830GmuReadDword(io,0x30000,&value) && value==0);
-        CHECK(!A830GmuWriteDword(io,0x27880,0x55) && cx_window[0x200/4]==0x55);
-        checks+=16;
+        checks+=11;
     }
 
     /* The temporary GX vote (force-off step 6). */
@@ -852,22 +809,22 @@ int main()
         const Sm8750RpmhIo io{nullptr,[](void *,uint32_t)->uint32_t {return 0;},[](void *,uint32_t,uint32_t) {},[](void *,unsigned) {}};
         static Sm8750RpmhResources res;
         res=Sm8750RpmhResources{};
-        res.gfx.addr=0x30000;res.gfx.present=1;res.gfx.count=4;res.gfx.vlvl[0]=0;res.gfx.vlvl[1]=0x30;res.gfx.vlvl[2]=0x40;
+        res.gfx.addr=0x30000;res.gfx.count=4;res.gfx.vlvl[0]=0;res.gfx.vlvl[1]=0x30;res.gfx.vlvl[2]=0x40;
         res.gfx.vlvl[3]=0x80;
-        res.gmxc.addr=0x30010;res.gmxc.present=1;res.gmxc.count=3;res.gmxc.vlvl[0]=0;res.gmxc.vlvl[1]=0x40;res.gmxc.vlvl[2]=0x80;
+        res.gmxc.addr=0x30010;res.gmxc.count=3;res.gmxc.vlvl[0]=0;res.gmxc.vlvl[1]=0x40;res.gmxc.vlvl[2]=0x80;
         A830GmuGxVoter voter{&io,&res,{},0,0,0,0};
         CHECK(A830GmuGxVote(&voter,1)==0 && voter.held==1 && voter.gfx_hlvl==1 && voter.gmxc_hlvl==1);
         CHECK(sent.size()==2 && sent[0].first==0x30010 && sent[0].second==1 && sent[1].first==0x30000 && sent[1].second==1);
         sent.clear();
         CHECK(A830GmuGxVote(&voter,0)==0 && voter.held==0);
         CHECK(sent.size()==2 && sent[0].first==0x30000 && sent[0].second==0 && sent[1].first==0x30010 && sent[1].second==0);
-        res.gmxc.present=0;sent.clear();
+        res.gmxc.count=0;sent.clear();
         CHECK(A830GmuGxVote(&voter,1)==0 && sent.size()==1 && sent[0].first==0x30000);
-        res.gfx.present=0;
+        res.gfx.count=0;
         CHECK(A830GmuGxVote(&voter,1)==Sm8750RpmhArgument && A830GmuGxVote(nullptr,1)==Sm8750RpmhArgument);
         checks+=6;
     }
     std::printf("PASS: A830 GMU over a register model with %s gen80000_gmu.bin: B1-B8 and its fatal/recorded conditions, OOB and "
-                "GX confirmation, force-off in KGSL order, RSCC/GENERAL_9, slumber S2-S9, IFPC helpers, CX timer seed, 336/337 "
+                "GX confirmation, force-off in KGSL order, RSCC/GENERAL_9, slumber S2-S9, CX timer seed, 336/337 "
                 "top/bottom halves and storm guard, DRV-2 GX vote (%u groups of checks)\n",have_real?"the given":"a synthetic",checks);
 }

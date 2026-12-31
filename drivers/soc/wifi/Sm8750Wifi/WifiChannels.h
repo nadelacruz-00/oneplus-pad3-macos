@@ -488,7 +488,6 @@ inline unsigned ipcrPoll(Ipcr &p, MhiContexts &contexts, const MhiIo &io, Delive
   return seen;
 }
 
-inline bool ipcrRunning(const Ipcr &p) { return p.started[0] && p.started[1]; }
 
 // The channel states as the contexts hold them, for the log.
 inline uint32_t ipcrChanState(const ChanRing &r)

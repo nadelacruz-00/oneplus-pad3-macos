@@ -61,15 +61,20 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
                 s->done++;
                 continue;
             }
+            if (!out) return 0;
             const uint32_t token = s->token_base + s->done;
             const uint32_t n = st->build(s, out, capacity, token);
             if (!n) {fail(s, ArSeqErrBuild); continue;}
+            if (n == AR_BUILD_SKIP) {s->done++; continue;}
             return send(s, n, token, st->opcode, st->answer, st->prm, 0);
         }
         if (s->state == ArSeqUnwinding) {
             if (!s->undo_next) {s->state = s->error ? ArSeqFailed : ArSeqDown; return 0;}
-            const unsigned i = --s->undo_next;
+            const unsigned i = s->undo_next - 1;
             const ArStep *st = &s->steps[i];
+            const int command = !st->undo_local && st->undo && !s->dsp_down;
+            if (command && !out) return 0;
+            s->undo_next = i;
             if (st->undo_local) {
                 int result = st->undo_local(s);
                 if (result == ArLocalPending) {s->undo_next++; return 0;}
@@ -77,7 +82,7 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
                 if (result) s->undo_errors++;
                 continue;
             }
-            if (!st->undo || s->dsp_down) continue;
+            if (!command) continue;
             const uint32_t token = s->token_base + UNDO_TOKEN + i;
             const uint32_t n = st->undo(s, out, capacity, token);
             if (!n) continue;   /* nothing to undo (e.g. no handle was ever returned) */
@@ -176,18 +181,20 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
     s->handle = handle;
     s->done = s->undo_next = count;
     s->state = ArSeqUnwinding;
+    s->cleanup = 1;
 }
 
 /* -------------------------------------------------------------------------------------------------- the playbacks' plans */
 static const ArPlaybackPlan *plan(const ArSeq *s) {return (const ArPlaybackPlan *)s->context;}
 static const ArPlayback *graph(const ArSeq *s) {return plan(s)->graph;}
-static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK);}
-static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, 0);}
-static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_device(o, c, s->port, t, graph(s));}
+enum {kLinkClock = ERHAI_AUDIO_I2S_LINE ? AR_CLK_SEC_MI2S_IBIT : AR_CLK_SEC_TDM_IBIT};
+static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, kLinkClock, AR_LINK_BIT_CLOCK);}
+static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, kLinkClock, 0);}
+static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_device(o, c, s->port, t, graph(s), plan(s)->protection != 0);}
 static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, graph(s)->device);}
 static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_device_logger(o, c, s->port, t, graph(s));}
 static uint32_t dev_mfc(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_mfc(o, c, s->port, t, graph(s), &plan(s)->device);}
-static uint32_t dev_tdm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_tdm(o, c, s->port, t, &plan(s)->tdm, &plan(s)->device);}
+static uint32_t dev_link(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_link(o, c, s->port, t, &plan(s)->link, &plan(s)->device);}
 static uint32_t dev_dp(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_display_sink(o, c, s->port, t, &plan(s)->device);}
 static uint32_t open_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_stream(o, c, s->port, t, graph(s));}
 static uint32_t close_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, graph(s)->stream);}
@@ -214,44 +221,90 @@ static int sink_off(const ArSeq *s) {const ArPlaybackPlan *p = plan(s); return p
 #define CMD(name, b, op, ans) name, b, op, ans, 0
 #define UNDO(b, op, ans) b, op, ans, 0
 #define NOUNDO 0, 0, 0, 0
-#define GRAPH_STEPS(open_name, mfc_name, sink_name, sink_config) \
+#define DEVICE_STEPS(open_name, mfc_name, sink_name, sink_config) \
     {CMD(open_name, open_dev, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
     {CMD("device logger", dev_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD(mfc_name, dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
-    {CMD(sink_name, sink_config, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD(sink_name, sink_config, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}
+#define STREAM_STEPS \
     {CMD("open playback stream graph", open_str, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_str, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
     {CMD("stream shared memory format", str_shmem, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("stream decoder and converter", str_pcm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("stream logger", str_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
-    {CMD("map the period buffer", map, AR_OP_MEM_MAP, ArMapped), UNDO(unmap, AR_OP_MEM_UNMAP, ArBasicResult), 0}, \
+    {CMD("map the period buffer", map, AR_OP_MEM_MAP, ArMapped), UNDO(unmap, AR_OP_MEM_UNMAP, ArBasicResult), 0}
+#define PREPARE_STEPS \
     {CMD("prepare device", prep_dev, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}, \
     {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}
 #define START_STEPS(device_name) \
     {CMD(device_name, start_dev, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
     {CMD("start stream", start_str, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_str, AR_OP_GRAPH_STOP, ArBasicResult), 0}
 #define SINK_STEP(name) {name, 0, 0, 0, sink_on, 0, 0, 0, sink_off, 0}
+#if ERHAI_AUDIO_FEEDBACK_LINE
+/* The protection in the DSP, skipped in a plan without it. */
+static uint32_t open_feedback(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return plan(s)->protection ? ar_open_speaker_feedback(o, c, s->port, t) : AR_BUILD_SKIP;}
+static uint32_t feedback_link(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return plan(s)->protection ? ar_config_feedback_link(o, c, s->port, t, &plan(s)->link) : AR_BUILD_SKIP;}
+static uint32_t parameters(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
+{
+    const ArPlaybackPlan *p = plan(s);
+    uint64_t address;
+    if (!p->protection) return AR_BUILD_SKIP;
+    if (p->parameters_at % 8u || p->parameters_at + p->parameters_bytes > p->buffer_bytes ||
+        ar_dsp_address(p->buffer_phys + p->parameters_at, p->stream_id, &address)) return 0;
+    return ar_config_shared(o, c, s->port, t, address, s->handle, p->parameters_bytes);
+}
+static uint32_t unit(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return plan(s)->protection ? ar_config_speaker_unit(o, c, s->port, t, plan(s)->protection) : AR_BUILD_SKIP;}
+static uint32_t feedback_command(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t, uint32_t opcode, uint32_t without)
+{
+    return plan(s)->protection || s->cleanup ? ar_graph_command(o, c, s->port, t, opcode, AR_SG_FEEDBACK) : without;
+}
+static uint32_t prep_feedback(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return feedback_command(s, o, c, t, AR_OP_GRAPH_PREPARE, AR_BUILD_SKIP);}
+static uint32_t start_feedback(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return feedback_command(s, o, c, t, AR_OP_GRAPH_START, AR_BUILD_SKIP);}
+static uint32_t stop_feedback(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return feedback_command(s, o, c, t, AR_OP_GRAPH_STOP, 0);}
+static uint32_t close_feedback(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return feedback_command(s, o, c, t, AR_OP_GRAPH_CLOSE, 0);}
+#define OPEN_FEEDBACK \
+    {CMD("open speaker feedback graph", open_feedback, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_feedback, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
+    {CMD("feedback link interface", feedback_link, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0},
+#define PREPARE_FEEDBACK \
+    {CMD("speaker protection parameters", parameters, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("this unit's speakers", unit, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("prepare feedback", prep_feedback, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0},
+#define START_FEEDBACK \
+    {CMD("start feedback", start_feedback, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_feedback, AR_OP_GRAPH_STOP, ArBasicResult), 0},
+#else
+#define OPEN_FEEDBACK
+#define PREPARE_FEEDBACK
+#define START_FEEDBACK
+#endif
 #define SPEAKER_GRAPH_STEPS \
-    GRAPH_STEPS("open speaker device graph", "device MFC 4 x 32-bit FL FR LS RS", "device TDM interface", dev_tdm), \
-    START_STEPS("start device (bit clock runs)"), SINK_STEP("amplifiers on")
+    DEVICE_STEPS("open speaker device graph", "device MFC with the board's mix", "device link interface", dev_link), \
+    OPEN_FEEDBACK \
+    STREAM_STEPS, \
+    PREPARE_FEEDBACK \
+    PREPARE_STEPS, \
+    START_STEPS("start device (bit clock runs)"), \
+    START_FEEDBACK \
+    SINK_STEP("amplifiers on")
 
 static const ArStep kSpeaker[] = {
-    {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+    {CMD("link bit clock", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
     SPEAKER_GRAPH_STEPS,
 };
 
 static const ArStep kSpeakerHoldClock[] = {
-    {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), NOUNDO, 1},
+    {CMD("link bit clock", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), NOUNDO, 1},
     SPEAKER_GRAPH_STEPS,
 };
 
 /* The bit clock an earlier session held, released at this close. */
 static const ArStep kSpeakerReleaseHeld[] = {
-    {"tdm bit clock 6.144 MHz (held)", 0, 0, 0, 0, UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+    {"link bit clock (held)", 0, 0, 0, 0, UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
     SPEAKER_GRAPH_STEPS,
 };
 
 static const ArStep kDisplay[] = {
-    GRAPH_STEPS("open display device graph", "device MFC 2 x 24-bit", "device DisplayPort interface", dev_dp),
+    DEVICE_STEPS("open display device graph", "device MFC 2 x 24-bit", "device DisplayPort interface", dev_dp),
+    STREAM_STEPS,
+    PREPARE_STEPS,
     SINK_STEP("DisplayPort sound on"),
     START_STEPS("start device"),
 };
@@ -289,9 +342,9 @@ void ar_speaker_defaults(ArPlaybackPlan *p)
 {
     for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
     p->graph = &ar_speaker;
-    ar_sm8750_tdm(&p->tdm);
+    ar_sm8750_link(&p->link);
     p->stream.rate = 48000; p->stream.bits = 16; p->stream.channels = 4;
-    p->device.rate = 48000; p->device.bits = 32; p->device.channels = ERHAI_AUDIO_TDM_SLOTS;
+    p->device.rate = 48000; p->device.bits = 32; p->device.channels = ERHAI_AUDIO_LINK_SLOTS;
     p->stream_id = 0x1001;
 }
 

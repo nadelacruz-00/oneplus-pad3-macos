@@ -6,10 +6,9 @@ from pathlib import Path
 import sys
 import tomllib
 
-ROLES = ('connector', 'connector2')
 connectors = tomllib.loads(Path(sys.argv[1]).read_text())['thermal']['connectors']
-rows = [f'    {{{json.dumps(c["name"])}, {json.dumps(c["label"])}, "", {c["reg"]:#x}, Gen::gen{c["gen"]}, '
-        f'{c["decimation"]}, {c["settle_us"]}, Role::{role}}},' for c, role in zip(connectors, ROLES, strict=True)]
+rows = [f'    {{{json.dumps(c["name"])}, {json.dumps(c["label"])}, {c["reg"]:#x}, Gen::gen{c["gen"]}, '
+        f'{c["decimation"]}, {c["settle_us"]}}},' for c in connectors]
 Path(sys.argv[2]).write_text('\n'.join([
     '// SPDX-License-Identifier: BSD-2-Clause-Patent',
     '// Generated from board.toml [thermal].',

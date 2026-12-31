@@ -14,12 +14,15 @@
 #include "CapturePipeline.h"
 #include "Playback.h"
 #include "OutputVolume.h"
+#include "SpeakerProtection.h"
+#include "SpeakerParameters.h"
 #include "SpeakerRoute.h"
 #include "TouchRotation.h"
 #include "../../common/privilege/CallerPrivilege.h"
 #include "AudioSequence.h"
 #include "Sm8750Gpr.h"
 #include "Sm8750AdspContract.h"
+#include "Sm8750SensorsContract.h"
 #include "Sm8750DpClient.h"
 #include "Sm8750PowerContract.h"
 extern "C" void erhai_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64_t *fallbacks);
@@ -117,7 +120,10 @@ struct Speaker {
     static constexpr uint32_t kTokens=0, kPort=AR_PORT_DATA;
     static constexpr unsigned kOffset=0;
     Amplifiers amps;
-    bool clockHeld=false, acquiring=false, releasing=false;   // the TDM's clock at PRM
+    bool clockHeld=false, acquiring=false, releasing=false;   // the link's clock at PRM
+    SpeakerProtection protection;
+    static constexpr unsigned kParameters=slots*periodBytes;   // of the window
+    static_assert(kParameters+sizeof erhai_speaker_parameters<=pcmDirectionBytes,"the parameters go behind the periods");
 
     bool usable() const { return true; }
     bool probe() {
@@ -136,9 +142,50 @@ struct Speaker {
         return probe();
     }
     void release() { releasePlaybackHardware(); }
+    void calibrate() {
+        const uint8_t *resistance, *resonance;
+        uint32_t resistanceBytes, resonanceBytes;
+        if(!ERHAI_AUDIO_FEEDBACK_LINE || protection.state!=SpeakerProtection::None ||
+           !sm8750_sensors_file("/mnt/vendor/persist/media/aw_cali.bin",&resistance,&resistanceBytes) ||
+           !sm8750_sensors_file("/mnt/vendor/persist/media/aw_cali_f0.bin",&resonance,&resonanceBytes)) return;
+        for(unsigned i=0;i<AR_SPEAKERS;++i) protection.unit.voltage_offset[i]=ampVoltageOffset(i);
+        protection.calibrate(resistance,resistanceBytes,resonance,resonanceBytes);
+    }
+    void publish() const {
+        static const char *const text[]={"no calibration of this unit","not shown yet","on","failed, off until the next boot"};
+        if(ERHAI_AUDIO_FEEDBACK_LINE) service->setProperty("SpeakerProtection",text[protection.state]);
+    }
     void plan(ArPlaybackPlan &p) {
         ar_speaker_defaults(&p);
         p.sink_on=ampsOnJob; p.sink_off=ampsOffJob;
+        calibrate();
+        publish();
+        p.protection=protection.use();
+        if(!p.protection) return;
+        p.device.bits=24;   // what the tuning is made for
+        p.parameters_at=kParameters;
+        p.parameters_bytes=sizeof erhai_speaker_parameters;
+        memcpy(pcmAt(kOffset+kParameters),erhai_speaker_parameters,sizeof erhai_speaker_parameters);
+        dmaClean(pcmAt(kOffset+kParameters),sizeof erhai_speaker_parameters);
+    }
+    unsigned ask(uint8_t *out,unsigned capacity,uint32_t token) const {
+        return protection.use()?ar_get_speaker_state(out,capacity,AR_PORT_APM,token):0;
+    }
+    bool answered(const uint8_t *bytes,unsigned size) {
+        int32_t state[AR_SPEAKERS][AR_SPEAKER_STATE_WORDS];
+        const auto was=protection.state;
+        const bool read=!ar_speaker_state(bytes,size,state), goOn=protection.answered(read?state:nullptr);
+        if(read) {
+            char text[160];
+            unsigned n=0;
+            for(const auto &channel:state) for(int32_t word:channel) n+=unsigned(snprintf(text+n,sizeof text-n,"%d ",word));
+            service->setProperty("SpeakerState",text);
+        }
+        if(protection.state!=was) {
+            publish();
+            IOLog("ErhaiAudio: speaker protection %s\n",protection.state==SpeakerProtection::On?"follows both speakers":"lost sight of the speakers");
+        }
+        return goOn;
     }
     const ArStep *steps(bool cleanup,unsigned *count) {
         if(cleanup) return ar_speaker_steps(count);
@@ -151,7 +198,7 @@ struct Speaker {
         if(acquiring && seq.done>=1 && !seq.dsp_down) {
             clockHeld=true;
             service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
-            IOLog("ErhaiAudio: holding TDM PRM clock across closes (LLCC ISLAND1 not reserved)\n");
+            IOLog("ErhaiAudio: holding the link's PRM clock across closes (LLCC ISLAND1 not reserved)\n");
         }
         if(releasing && !seq.undo_errors && !seq.dsp_down) {
             clockHeld=false;
@@ -159,20 +206,22 @@ struct Speaker {
         }
         acquiring=releasing=false;
         amps.closed(seq);
+        protection.closed(seq);
+        publish();
         if(uncertain) clockHeld=false;   // the cleanup at the next open releases it
         if(!clockHeld) releasePlaybackHardware();
     }
     void cleaned() { clockHeld=false; }
     void lost() { clockHeld=acquiring=releasing=false; }
     unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
-        int16_t stereo[periodFrames*2];
+        // The device's stereo goes into the slot's second half and is spread from the front: each frame is read before it is overwritten.
+        auto *dst=static_cast<int16_t *>(slot), *stereo=dst+2*periodFrames;
         const unsigned pulled=sink.pull(sink.context,stereo,periodFrames,hostTime);
         const unsigned n=pulled<periodFrames?pulled:periodFrames;
         IOLockLock(lock);
-        const int32_t gain=mute?0:erhai_output_volume_q15(int(volume));
+        const int32_t gain=protection.gain(mute?0:erhai_output_volume_q15(int(volume)));
         IOLockUnlock(lock);
         const unsigned *route=erhai_speaker_route_for(__atomic_load_n(&speakerDegrees,__ATOMIC_ACQUIRE));
-        auto *dst=static_cast<int16_t *>(slot);
         for(unsigned j=0;j<n;++j,dst+=4)
             erhai_speaker_frame(dst,erhai_output_scale_sample(stereo[2*j],gain),erhai_output_scale_sample(stereo[2*j+1],gain),route);
         return n;
@@ -202,6 +251,8 @@ struct Display {
     void closed(const ArSeq &,bool) {}
     void cleaned() {}
     void lost() {}
+    unsigned ask(uint8_t *,unsigned,uint32_t) const { return 0; }
+    bool answered(const uint8_t *,unsigned) { return true; }
     // The DSP takes 24 bits at the bottom of 32, the HAL's are at the top.
     unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
         const unsigned n=sink.pull(sink.context,slot,periodFrames,hostTime);

@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano's audio DSP (ADSP, LPASS), which runs the charger firmware. UniXNU-sheng's AdspProbe.cpp (SM8550, hardware-verified there;
-// UPSTREAM) with SM8750's addresses and three changes for the native k27 kernel collection: no interrupts (it has no SPI attach, so
-// the IPCC doorbells and the RSC done bit are polled from the DSP thread), the secure calls through Sm8750Scm (Adreno830, MIT: the
-// SM8750 wait-queue protocol, verified there for the GPU's PAS), and a console line at every stage.
+// UPSTREAM) with SM8750's addresses and two changes: the secure calls go through Sm8750Scm (Adreno830, MIT: the SM8750 wait-queue
+// protocol, verified there for the GPU's PAS), and there is a console line at every stage.
 //
-// sm8750-power=1 runs only sm8750_adsp_survey: it reads what the boot stages left (the SMEM partition and items, the DSP's SMP2P state,
-// the AOSS mailbox, the RSC id) and writes nothing. sm8750-power=2 runs sm8750_adsp_start: the DSP's images from modem_a, then the
-// bring-up order of sheng: our SMP2P item, the doorbells, the AOSS load_state "adsp", the lcx/lmx proxy votes, the DTB image (PAS 36)
-// and the DSP image (PAS 1), "ready" on SMP2P, then GLINK and the IPC router.
+// The bring-up is sheng's: our SMP2P item, the doorbells, the AOSS load_state "adsp", the lcx/lmx proxy votes, the DTB image (PAS 36)
+// and the DSP image (PAS 1), "ready" on SMP2P, then GLINK and the IPC router. A DSP that is running already is left alone.
 //
 // Devicetree facts (piano's live DT, out/inputs/sm8750-boot.dtb): remoteproc@6800000 (qcom,sm8750-adsp-pas), firmware
 // qcom/sm8750/piano/adsp.mdt and adsp_dtb.mdt (from modem_a image/, split into .bNN), carveouts adspslpi 0xb8200000 + 0x5780000 and
@@ -15,23 +12,17 @@
 // load_state "adsp"; SMEM 0x81d00000 + 0x200000 with TCSR mutex 3 (hwlock@1f40000, stride 0x1000); smp2p-adsp items 443 (in) and 429
 // (out), remote pid 2, entries "master-kernel" (bit 0 stop) and "slave-kernel" (fatal 0, ready 1, handover 2, stop ack 3); IPCC
 // mailbox@406000: LPASS client 3 with signal 0 GLINK and 2 SMP2P, AOP client 0 signal 0; GLINK items 478 (descriptor), 479 (our FIFO),
-// 480 (the DSP's FIFO); AOSS message RAM 0xc300000 + 0x400; apps RSC drv-2 at 0x16520000, tcs-offset 0xd00, active TCSs 0-2
-// (tcs-config); cmd-db 0x81c60000 + 0x20000. PAS ids 1 and 36 (0x24) as Linux's SM8750 ADSP resource and sheng.
+// 480 (the DSP's FIFO); AOSS message RAM 0xc300000 + 0x400. PAS ids 1 and
+// 36 (0x24) as Linux's SM8750 ADSP resource and sheng.
 //
 // Design (sheng's): one kernel thread owns every step and all protocol state. The thread waits on an event with a deadline for each
-// step (QMP 1 s per phase, RPMh 100 ms, DSP ready 5 s) and polls the doorbells every few milliseconds while it waits; afterwards it
-// sleeps between doorbells (20 ms idle, 1 ms for a bounded command reply wait) and client sends. No lock is held across a wait. Clients (Sm8750Adsp.h) register
-// channels and queue sends from any thread; their callbacks run on this thread. SMEM is read only inside the APPS partitions and the
-// global one (other partitions may be closed to the HLOS: a whole-SMEM read on the 13T faulted).
+// step (QMP 1 s per phase, RPMh 100 ms, DSP ready 5 s); afterwards it sleeps until a doorbell's interrupt, a client's send or a
+// reply's deadline. No lock is held across a wait. Clients (Sm8750Adsp.h) register channels and queue sends from any thread; their
+// callbacks run on this thread. SMEM is read only inside the APPS partitions and the global one (other partitions may be closed to
+// the HLOS: a whole-SMEM read on the 13T faulted).
 //
 // Bring-up steps (Sm8750AdspStage 3..18) are announced with "step N (...): begin" before they touch anything and "step N done" after,
-// with a short sleep after the announcement so the console has the line before the access; every secure call and (with
-// sm8750-power-trace, default on) every RSC/IPCC register write has a line before and after it, so a hang names its access.
-// Boot arguments (read by sm8750_adsp_start): sm8750-power-delay=S (seconds before the bring-up, default 30: the root mount and the
-// other drivers' bring-up are done by then), sm8750-power-stop=N (stop before step N; what the earlier steps did stays),
-// sm8750-power-qmp=0 (no AOSS load_state), sm8750-power-rpmh=0 (no lcx/lmx proxy votes), sm8750-power-trace=0, sm8750-power-map=N
-// (the carveout mapping: 0 write-combined = Normal non-cacheable as Linux's ioremap_wc, 1 Device-nGnRE, 2 Device-nGnRnE),
-// sm8750-power-load-first=1 (an image's segments are written before its init_image and mem_setup).
+// and every secure call has a line before and after it, so a hang names its access.
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -40,12 +31,9 @@
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
+#include <libkern/crc.h>
 #include <sys/errno.h>
-#include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <Sm8750ObserveSysctl.h>
-#include "AdspObserve.h"
-#include "AdspTrace.h"
 #define SM8750_SCM_LOCK_KERNEL 1
 #include <Sm8750ScmLock.h>
 #include <Sm8750RpmhVote.h>
@@ -59,11 +47,13 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 void sm8750_rpmh_adsp_handover(void);
 uint32_t sm8750_soccp_dstate(void);
-kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
+int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
+int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
+kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
+#include "CmdDbCopy.h"
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomQmp.h"
-#include "QcomRpmh.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
@@ -84,8 +74,7 @@ constexpr uint32_t kClientAop = 0, kClientLpass = 3, kSignalGlinkQmp = 0, kSigna
 constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
 
 constexpr uint64_t kSmem = ERHAI_ADSP_SMEM, kSmemSize = ERHAI_ADSP_SMEM_SIZE, kMutex = ERHAI_ADSP_MUTEX;
-constexpr uint64_t kIpcc = ERHAI_ADSP_IPCC, kAoss = ERHAI_ADSP_AOSS, kRscDrv = ERHAI_ADSP_RSC_DRV;
-constexpr uint64_t kCmdDb = ERHAI_ADSP_CMD_DB, kCmdDbSize = ERHAI_ADSP_CMD_DB_SIZE;
+constexpr uint64_t kIpcc = ERHAI_ADSP_IPCC, kAoss = ERHAI_ADSP_AOSS;
 constexpr uint64_t kAdspBase = ERHAI_ADSP_IMAGE_BASE, kAdspSize = ERHAI_ADSP_IMAGE_SIZE;
 constexpr uint64_t kDtbBase = ERHAI_ADSP_DTB_BASE, kDtbSize = ERHAI_ADSP_DTB_SIZE;
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423, kItemGaugeAuth = 418;
@@ -98,8 +87,6 @@ static_assert(kClients <= QCOM_GLINK_MAX_CHANNELS, "a GLINK channel per client s
 constexpr uint32_t kSlowCallbackMs = 20;
 constexpr uint32_t kReplyTrackMs = 2000;
 
-struct Knobs {uint32_t delay, stop, qmp, rpmh, trace, map, loadFirst;};
-Knobs gKnobs = {0, 0, 1, 1, 0, 0, 0};
 int gCurrent;   // the step begun last
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -115,12 +102,10 @@ void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
 uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uint32_t *>(w.va + at);}
 void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(w.va + at) = value; __asm__ volatile("dsb sy" ::: "memory");}
 
-// ---- status for the owner's report ----
-volatile int32_t gStage, gError, gSlaveBits = -1;
-volatile uint32_t gDoorbells, gReadyMs, gAdspKib, gRestarts;
-int64_t gScmX0;
-uint64_t gScmX1;
-char gText[96];
+// ---- status and log ----
+volatile int32_t gStage, gSlaveBits = -1;
+volatile uint32_t gRestarts;
+char gText[96];   // the firmware that failed, the crash reason or the channels nobody serves
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...) {
@@ -131,21 +116,13 @@ void say(const char *fmt, ...) {
 }
 void stage(int value) {gStage = value; say("step %d done: %s", value, sm8750_adsp_stage_name(value));}
 void fail(int step, int error) {
-    gError = error;
     gStage = -step;
     say("FAILED at step %d (%s): error %d%s%s", step, sm8750_adsp_stage_name(step), error, gText[0] ? ", " : "", gText);
 }
-// A step that touches hardware is announced before it starts; the sleep lets the console take the line first. false: sm8750-power-stop
-// asks to stop before this step (what the earlier steps did stays: votes, doorbells, SMP2P item).
-bool begin(int step, const char *detail) {
-    if (gKnobs.stop && step >= (int)gKnobs.stop) {
-        say("step %d (%s) not started: sm8750-power-stop=%u; the earlier steps stay as they are", step, sm8750_adsp_stage_name(step),
-            gKnobs.stop);
-        return false;
-    }
+// A step that touches hardware is announced before it starts.
+void begin(int step, const char *detail) {
     gCurrent = step;
     say("step %d (%s): begin%s%s", step, sm8750_adsp_stage_name(step), detail[0] ? ": " : "", detail);
-    return true;
 }
 void note(const char *prefix, const char *text) {
     size_t at = 0;
@@ -154,29 +131,19 @@ void note(const char *prefix, const char *text) {
     gText[at] = 0;
 }
 
-Window gSmemW, gMutex, gIpcc, gAoss, gRsc;
+Window gSmemW, gMutex, gIpcc, gAoss;
 QcomSmem gSmem;
 QcomSmemPartition gPart;
 bool gHavePart;
 QcomSmp2p gP2p;
-int gStopEntry = -1;
 QcomQmp gQmp;
 QcomGlink gGlink;
 bool gGlinkStarted;
-QcomRscLayout gLayout;
 volatile uint32_t gPending;
 bool gDoorbellsOn;
 volatile uint64_t gIrqCount, gIrqWakeups, gIrqFallbackTimeouts;
-// Observation bookkeeping only: no reader takes the owner lock, wakes it or changes a protocol decision.
-uint32_t gObserveEpoch, gObservePolls, gObserveReads, gObserveRecv, gObserveLastRecv = kIpccNone;
-uint32_t gObserveClears, gObserveLastClear = kIpccNone, gObserveSends, gObserveLastSend, gObserveEnabled;
-uint64_t gObserveRecvMs, gObserveSendMs;
-struct ObserveWrite {
-    ObserveWrite() {__atomic_add_fetch(&gObserveEpoch,1u,__ATOMIC_ACQ_REL);}
-    ~ObserveWrite() {__atomic_add_fetch(&gObserveEpoch,1u,__ATOMIC_RELEASE);}
-};
 
-struct Message {uint32_t length, trace_id; uint8_t data[SM8750_ADSP_MAX_MESSAGE];};
+struct Message {uint32_t length; uint8_t data[SM8750_ADSP_MAX_MESSAGE];};
 }  // namespace
 
 struct Sm8750AdspChannel {
@@ -224,7 +191,6 @@ uint64_t nowMs() {
 // These records observe successful publishes and matching receives; they never change a packet or a client's timeout/decision.
 struct ReplyWait {Sm8750AdspChannel *channel; uint32_t token, port, opcode, answer; uint64_t sent;};
 ReplyWait gReplyWait[kQueue];
-uint32_t gReplyExpired, gReplyOverflow;
 uint32_t replyWord(const uint8_t *p) {
     return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
 }
@@ -250,11 +216,11 @@ void replySent(Sm8750AdspChannel *c, const uint8_t *data, uint32_t length) {
     ReplyWait *free = nullptr;
     const uint64_t now = nowMs();
     for (auto &r : gReplyWait) {
-        if (r.channel && now - r.sent >= kReplyTrackMs) {r.channel = nullptr; ++gReplyExpired;}
+        if (r.channel && now - r.sent >= kReplyTrackMs) r.channel = nullptr;
         if (r.channel == c && r.token == token && r.port == port) return; // a retry cannot renew a lost reply's fast budget
         if (!r.channel && !free) free = &r;
     }
-    if (!free) {++gReplyOverflow; return;}
+    if (!free) return;
     uint32_t answer = 0x02001005u; // BASIC_RESULT includes the original opcode
     switch (opcode) {
     case 0x0100100cu: answer = 0x02001001u; break; // MEM_MAP
@@ -274,9 +240,7 @@ void replyReceived(Sm8750AdspChannel *c, const uint8_t *data, uint32_t length) {
         if (opcode == 0x02001005u) {
             if (size - header < 8 || replyWord(data + header) != r.opcode) continue;
         } else if (opcode != r.answer || size - header < 4) continue;
-        const uint64_t elapsed = nowMs() - r.sent;
         r.channel = nullptr;
-        if (elapsed >= kReplyTrackMs) ++gReplyExpired;
         return;
     }
 }
@@ -287,7 +251,7 @@ uint32_t expireAndNextReplyMs(uint64_t now) {
         const uint64_t elapsed = now - r.sent;
         if (elapsed >= kReplyTrackMs) {
             const uint32_t op = r.opcode, tok = r.token, pt = r.port;
-            r.channel = nullptr; ++gReplyExpired;
+            r.channel = nullptr;
             logReplyExpiredDiag(op, tok, pt);
             continue;
         }
@@ -298,12 +262,7 @@ uint32_t expireAndNextReplyMs(uint64_t now) {
 }
 void linkChanged() {__atomic_store_n(&gLinkGeneration, gLinkTrack.generation, __ATOMIC_RELEASE);}
 
-// Observation only, enabled by the existing level-4 sensor mode. Start at its first 514, not at an assumed local port number.
-// Each boundary has 64 records per port; edge doorbells have 64 records per direction. No payload/calibration values are printed.
-bool gTraceEnabled;
-uint32_t gIntentGrant = 1;
 uint32_t gLastRxHead;
-uint64_t gIntentSummaryMs;
 uint8_t *allocIntent(uint32_t size) {return static_cast<uint8_t *>(IOMallocData(size));}
 void freeIntent(uint8_t *data, uint32_t size) {IOFreeData(data, size);}
 void intentEvent(void *, const QcomGlinkChannel *c, uint16_t cmd, uint16_t rcid,
@@ -314,73 +273,6 @@ void intentEvent(void *, const QcomGlinkChannel *c, uint16_t cmd, uint16_t rcid,
     say("[glink-intent] ev=%s ms=%llu ch=%s lcid=%u rcid=%u asked=%u intent_size=%u granted=%u reason=%s",
         cmd == QCOM_GLINK_RX_INTENT_REQ ? "intent-req" : "intent-ack", (unsigned long long)nowMs(),
         c ? c->name : "unknown", c ? c->lcid : 0, rcid, size, c ? c->intent_size : 0, granted, reason);
-}
-void intentSummary(bool force = false) {
-    if (!gTraceEnabled) return;
-    const uint64_t ms = nowMs();
-    if (!force && ms - gIntentSummaryMs < 30000) return;
-    gIntentSummaryMs = ms;
-    const auto &s = gGlink.intents;
-    say("[sens-trace3] ev=summary ms=%llu grant=%u req=%u granted=%u refused=%u ack=%u yes=%u no=%u dyn=%u th=%u tt=%u rh=%u rt=%u",
-        (unsigned long long)ms, gGlink.dynamic_intents, s.requests, s.granted, s.refused,
-        s.acks, s.ack_granted, s.ack_refused, gGlink.dynamic_bytes, *gGlink.tx.head, *gGlink.tx.tail, *gGlink.rx.head, *gGlink.rx.tail);
-    for (const auto &c : gGlink.channel) {
-        if (!c.used) continue;
-        const auto &i = c.intents;
-        say("[sens-trace3] ev=channel ms=%llu ch=%s lcid=%u req=%u granted=%u refused=%u last=%u min=%u max=%u sum=%llu fixed=%u",
-            (unsigned long long)ms, c.name, c.lcid, i.requests, i.granted, i.refused, i.last_size, i.min_size, i.max_size,
-            (unsigned long long)i.size_sum, c.intent_size);
-        say("[sens-trace3] ev=acks ms=%llu ch=%s lcid=%u sent=%u asked=%u ack=%u granted=%u refused=%u",
-            (unsigned long long)ms, c.name, c.lcid, i.requests_tx, i.last_tx_size, i.acks, i.ack_granted, i.ack_refused);
-    }
-}
-volatile uint32_t gTracePort;
-uint32_t gTraceSerial, gTraceCounts[2][5], gTraceBells[2];
-enum {kTraceEnqueue, kTracePublish, kTraceConsume, kTraceRx, kTraceBlocked, kTraceCap = 64};
-struct TraceFlight {uint32_t id, port; uint64_t end; AdspTraceHeader header;};
-TraceFlight gTraceFlight[2 * kTraceCap];
-bool gTraceTailValid;
-uint32_t gTraceTail;
-uint64_t gTraceRead;
-
-int tracePort(const Sm8750AdspChannel *c, const AdspTraceHeader &h, bool rx) {
-    const uint32_t port = __atomic_load_n(&gTracePort, __ATOMIC_ACQUIRE);
-    if (!port) return -1;
-    if (!strcmp(c->name, "PMIC_RTR_ADSP_APPS")) return 1;
-    return !strcmp(c->name, "IPCRTR") && (rx ? h.dst_port : h.src_port) == port ? 0 : -1;
-}
-void tracePacket(unsigned port, unsigned event, const char *name, uint32_t id, const AdspTraceHeader &h, uint32_t bytes,
-                 uint32_t before, uint64_t end, int rc = 0) {
-    uint32_t &n = gTraceCounts[port][event];
-    if (n >= kTraceCap) return;
-    ++n;
-    say("[sens-trace1] ev=%s port=%s id=%u ms=%llu n=%u/64 v=%u type=%u src=%u:%u dst=%u:%u size=%u bytes=%u "
-        "txn=%d qmi=%d msg=%d sns=%d owner=%u op=%u confirm=%u wh=%u th=%u tt=%u rh=%u rt=%u len=%u end=%llu read=%llu rc=%d",
-        name, port ? "pmic" : "light", id, (unsigned long long)nowMs(), n, h.version, h.type, h.src_node, h.src_port,
-        h.dst_node, h.dst_port, h.size, bytes, h.txn, h.qmi_type, h.msg, h.sns, h.owner, h.op, h.confirm, before,
-        gGlink.tx.head ? *gGlink.tx.head : 0, gGlink.tx.tail ? *gGlink.tx.tail : 0,
-        gGlink.rx.head ? *gGlink.rx.head : 0, gGlink.rx.tail ? *gGlink.rx.tail : 0, gGlink.tx.length,
-        (unsigned long long)end, (unsigned long long)__atomic_load_n(&gTraceRead, __ATOMIC_RELAXED), rc);
-}
-// Runs on the existing DSP thread's hardware polls and around sends. The remote owns tx.tail; never write an index here.
-void traceConsume() {
-    if (!__atomic_load_n(&gTracePort, __ATOMIC_ACQUIRE) || !gGlinkStarted || !gGlink.tx.tail) return;
-    const uint32_t tail = *gGlink.tx.tail;
-    if (tail >= gGlink.tx.length) return;
-    if (gTraceTailValid) __atomic_add_fetch(&gTraceRead, (uint64_t)atrDistance(gTraceTail, tail, gGlink.tx.length), __ATOMIC_RELAXED);
-    gTraceTail = tail; gTraceTailValid = true;
-    for (auto &f : gTraceFlight) {
-        if (!f.id || gTraceRead < f.end) continue;
-        tracePacket(f.port, kTraceConsume, "consume", f.id, f.header, 0, tail, f.end);
-        f.id = 0;
-    }
-}
-void traceBell(bool rx, uint32_t id) {
-    if (!__atomic_load_n(&gTracePort, __ATOMIC_ACQUIRE) || gTraceBells[rx] >= kTraceCap) return;
-    say("[sens-trace1] ev=doorbell dir=%s port=edge light-port=%u ms=%llu n=%u/64 bell=%u th=%u tt=%u rh=%u rt=%u",
-        rx ? "rx" : "tx", gTracePort, (unsigned long long)nowMs(), ++gTraceBells[rx], id,
-        gGlink.tx.head ? *gGlink.tx.head : 0, gGlink.tx.tail ? *gGlink.tx.tail : 0,
-        gGlink.rx.head ? *gGlink.rx.head : 0, gGlink.rx.tail ? *gGlink.rx.tail : 0);
 }
 
 void wake(uint32_t bits) {
@@ -404,10 +296,7 @@ void ipccPrimaryIrq(void *) {
         else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
         wr(gIpcc, kIpccRecvClear, id);
     }
-    if (bits) {
-        __atomic_fetch_add(&gDoorbells, 1u, __ATOMIC_RELAXED);
-        wake(bits);
-    }
+    if (bits) wake(bits);
 }
 
 bool glinkRxPending() {
@@ -417,23 +306,16 @@ bool glinkRxPending() {
 
 // Fallback hardware check used only when a bounded deadline expires without an interrupt.
 uint32_t pollHardware() {
-    ++gObservePolls;
-    traceConsume();
     uint32_t bits = 0;
     if (gDoorbellsOn) {
         for (unsigned n = 0; n < 32; ++n) {
             const uint32_t id = rd(gIpcc, kIpccRecvId);
-            ++gObserveReads;
             if (id == kIpccNone) break;
             wr(gIpcc, kIpccRecvClear, id);
-            ++gObserveRecv; gObserveLastRecv = id; gObserveRecvMs = nowMs();
-            ++gObserveClears; gObserveLastClear = id;
-            if (id == ipccId(kClientLpass, kSignalGlinkQmp)) traceBell(true, id);
             if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
             else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
             else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
         }
-        if (bits) __atomic_fetch_add(&gDoorbells, 1u, __ATOMIC_RELAXED);
         if (glinkRxPending()) bits |= kEvGlink;
     }
     return bits;
@@ -442,7 +324,6 @@ uint32_t pollHardware() {
 // Blocks until IPCC SPI 229 or a client send wakes this thread; ms == 0 waits without a timer
 // unless a tracked control command has a pending reply deadline.
 uint32_t waitEvents(uint32_t ms) {
-    if (gGlinkStarted) intentSummary();
     const uint32_t replyLeft = expireAndNextReplyMs(nowMs());
     uint32_t waitMs = ms;
     if (replyLeft != UINT32_MAX && (!waitMs || replyLeft < waitMs)) waitMs = replyLeft;
@@ -484,17 +365,9 @@ uint32_t waitEvents(uint32_t ms) {
     return bits ? bits : (kEvAop | kEvSmp2p | kEvGlink);
 }
 
-void ipccWrite(uint32_t at, uint32_t value, const char *what) {
-    if (gKnobs.trace) say("ipcc: write %s (+%#x) = %#x", what, at, value);
-    wr(gIpcc, at, value);
-    if (gKnobs.trace) say("ipcc: written %s", what);
-}
-void ring(uint32_t client, uint32_t signal) {
-    wr(gIpcc, kIpccSend, ipccId(client, signal));
-    ++gObserveSends; gObserveLastSend = ipccId(client, signal); gObserveSendMs = nowMs();
-}
+void ring(uint32_t client, uint32_t signal) {wr(gIpcc, kIpccSend, ipccId(client, signal));}
 void kickAop(void *) {ring(kClientAop, kSignalGlinkQmp);}
-void kickGlink(void *) {ring(kClientLpass, kSignalGlinkQmp); traceBell(false, ipccId(kClientLpass, kSignalGlinkQmp));}
+void kickGlink(void *) {ring(kClientLpass, kSignalGlinkQmp);}
 void kickSmp2p() {ring(kClientLpass, kSignalSmp2p);}
 
 // ---- SMEM helpers (allocation under the TCSR hardware mutex) ----
@@ -545,58 +418,40 @@ void noteCrash() {
     }
 }
 
-bool mapAll() {
-    int which = 0;
-    if (!mapWindow(gSmemW, kSmem, kSmemSize)) which = 1;
-    else if (!mapWindow(gMutex, kMutex, 0x1000)) which = 2;
-    else if (!mapWindow(gIpcc, kIpcc, 0x1000)) which = 3;
-    else if (!mapWindow(gAoss, kAoss, 0x1000)) which = 4;
-    else if (!mapWindow(gRsc, kRscDrv, 0x10000)) which = 5;
-    if (which) {gError = which; return false;}
+// 0, or the window that did not map.
+int mapAll() {
+    if (!mapWindow(gSmemW, kSmem, kSmemSize)) return 1;
+    if (!mapWindow(gMutex, kMutex, 0x1000)) return 2;
+    if (!mapWindow(gIpcc, kIpcc, 0x1000)) return 3;
+    if (!mapWindow(gAoss, kAoss, 0x1000)) return 4;
     gSmem = {gSmemW.va, (uint32_t)kSmemSize};
-    gLayout = qcom_rsc_layout(rd(gRsc, 0));
-    return true;
+    return 0;
 }
 
-// ---- the survey: reads only ----
-void survey(Sm8750AdspSurvey *s) {
-    *s = {};
-    s->slave = -1;
-    s->partition = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kRemotePid, &gPart);
-    gHavePart = s->partition == 0;
-    if (gHavePart) {
-        const uint16_t ids[5] = {kItemIn, kItemOut, kItemGlinkDesc, kItemGlinkTx, kItemGlinkRx};
-        for (unsigned i = 0; i < 5; ++i) if (item(ids[i], nullptr)) s->items |= 1u << i;
-    }
-    QcomSmemPartition global;
-    if (!qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global)) s->items |= 1u << 9;
-    if (volatile uint8_t *in = item(kItemIn, nullptr)) {
-        QcomSmp2p view = {};
-        view.in = reinterpret_cast<volatile uint32_t *>(in);
-        view.local_pid = 0; view.remote_pid = kRemotePid;
-        const int index = qcom_smp2p_check_in(view.in, 0, kRemotePid) ? -1 : qcom_smp2p_find_in(&view, "slave-kernel");
-        if (index >= 0) s->slave = (int32_t)qcom_smp2p_in_value(&view, index);
-    }
-    gSlaveBits = s->slave;
-    const uint32_t up = 0xffff;
-    s->aoss = (rd(gAoss, 0) == 0x4d41494cu ? 1u : 0u) << 12 | (uint32_t)(rd(gAoss, 0xc) == up) << 8 | (uint32_t)(rd(gAoss, 0x24) == up) << 9 |
-              (uint32_t)(rd(gAoss, 0x14) == up) << 10 | (uint32_t)(rd(gAoss, 0x2c) == up) << 11;
-    s->rsc_id = rd(gRsc, 0);
-    readCrashReason(s->crash, sizeof s->crash);
+// What the boot stages left, reads only: the partition we share with the DSP, and whether the DSP runs already.
+void findDsp() {
+    gHavePart = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kRemotePid, &gPart) == 0;
+    volatile uint8_t *in = item(kItemIn, nullptr);
+    if (!in) return;
+    QcomSmp2p view = {};
+    view.in = reinterpret_cast<volatile uint32_t *>(in);
+    view.local_pid = 0; view.remote_pid = kRemotePid;
+    const int index = qcom_smp2p_check_in(view.in, 0, kRemotePid) ? -1 : qcom_smp2p_find_in(&view, "slave-kernel");
+    if (index >= 0) gSlaveBits = (int32_t)qcom_smp2p_in_value(&view, index);
 }
 
 void service(uint32_t bits);
 void watchSoccp();
 
 // ---- RPMh proxy votes ----
-bool readCmdDb(uint8_t *copy) {
-    Window db = {};
-    if (!mapWindow(db, kCmdDb, kCmdDbSize)) return false;
-    for (uint64_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd(db, i); memcpy(copy + i, &w, 4);}
-    unmap(db);
-    return true;
+// Two rails, false when cmd-db lacks either.
+bool rails(const char *first, Sm8750CmdDbArc &a, const char *second, Sm8750CmdDbArc &b) {
+    uint8_t *db = sm8750CmdDbCopy();
+    const bool found = !sm8750_cmd_db_arc(db, first, &a) && !sm8750_cmd_db_arc(db, second, &b);
+    sm8750CmdDbFree(db);
+    return found;
 }
-QcomRpmhResource gLcx, gLmx;
+Sm8750CmdDbArc gLcx, gLmx;
 bool gVoted;
 
 // Apps RSC DRV-2 writes go through XNU's unified RPMh transport (sm8750_rpmh_write_batch).
@@ -612,7 +467,7 @@ int writeBatch(const uint32_t *addresses, const uint32_t *values, unsigned count
 }
 
 int vote(uint32_t lcx, uint32_t lmx, const char *why) {
-    const uint32_t addresses[] = {gLcx.address, gLmx.address};
+    const uint32_t addresses[] = {gLcx.addr, gLmx.addr};
     const uint32_t values[] = {lcx, lmx};
     return writeBatch(addresses, values, 2, why);
 }
@@ -638,8 +493,6 @@ template <typename F> bool secure(const char *what, F call) {
     const uint64_t t0 = nowUs(nullptr);
     const Sm8750ScmStatus status = call(&r);
     const uint64_t us = nowUs(nullptr) - t0;
-    gScmX0 = r.x0;
-    gScmX1 = r.x1;
     say("smc: %s: %s (status %d, x0 %lld, x1 %#llx, %u SMCs: %u interrupted, %u wait-queue, %u busy; %llu us)", what,
         status == Sm8750ScmOk ? "ok" : "FAILED", (int)status, (long long)r.x0, (unsigned long long)r.x1, r.calls, r.interrupted, r.waitq,
         r.busy, (unsigned long long)us);
@@ -677,8 +530,8 @@ void release(Image &image) {
     if (image.meta) image.meta->release();
     image.file = nullptr; image.meta = nullptr;
 }
-int openImage(Image &image, const char *path) {
-    int rc = sm8750_fw_open(path, &image.file, &image.size);
+int openImage(Image &image, const char *name) {
+    int rc = sm8750_fw_open(name, &image.file, &image.size);
     if (rc) {image.file = nullptr; return rc;}
     rc = qcom_mdt_parse(&image.mdt, image.size, fileRead, image.file);
     return rc ? 1000 - rc : 0;
@@ -696,12 +549,6 @@ int prepareMetadata(Image &image, uint64_t *phys) {
     say("metadata: %llu bytes at %#llx (%s image, cleaned)", (unsigned long long)bytes, (unsigned long long)*phys,
         image.mdt.relocatable ? "a relocatable" : "a fixed");
     return *phys && !(*phys & 0xfff) ? 0 : -14;
-}
-IOOptionBits carveoutCache() {
-    return gKnobs.map == 1 ? kIOMapPostedWrite : gKnobs.map == 2 ? kIOMapInhibitCache : kIOMapWriteCombineCache;
-}
-const char *carveoutCacheName() {
-    return gKnobs.map == 1 ? "Device-nGnRE" : gKnobs.map == 2 ? "Device-nGnRnE" : "write-combined (Normal non-cacheable)";
 }
 // Stores of 8 aligned bytes (bytes at the ends), no memcpy/bzero: the copy works on every mapping type and uses no DC ZVA.
 void copyOut(volatile uint8_t *to, const uint8_t *from, uint64_t n) {
@@ -723,8 +570,8 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
     // A relocatable image is mapped only as far as mem_setup declared it (its span), a fixed one as the whole carveout.
     const uint64_t span = image.mdt.relocatable ? qcom_mdt_span(&image.mdt) : size;
     if (span < size) size = span;
-    say("carveout %#llx + %#llx: mapping %s", (unsigned long long)base, (unsigned long long)size, carveoutCacheName());
-    if (!mapWindow(region, base, size, carveoutCache())) return -12;
+    say("carveout %#llx + %#llx: mapping write-combined", (unsigned long long)base, (unsigned long long)size);
+    if (!mapWindow(region, base, size, kIOMapWriteCombineCache)) return -12;
     constexpr size_t kChunk = 256 * 1024;
     uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(kChunk));
     int rc = bounce ? 0 : -12;
@@ -734,17 +581,11 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
         uint64_t at = 0;
         if (!s.load) continue;
         if (qcom_mdt_place(&image.mdt, i, base, size, &at)) {rc = -7; break;}
-        if (gKnobs.trace && (written < 3 || i + 1 == image.mdt.count))
-            say("segment %u: %llu bytes from the file, %llu zero, at +%#llx", i, (unsigned long long)s.file_size,
-                (unsigned long long)(s.memory_size > s.file_size ? s.memory_size - s.file_size : 0), (unsigned long long)at);
-        const bool verbose = gKnobs.trace && (written < 3 || i + 1 == image.mdt.count);
         volatile uint8_t *to = region.va + at;
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
             if (sm8750_fw_read(image.file, s.file_offset + done, bounce, n)) {rc = -5; break;}
-            if (verbose && !done) say("segment %u: %zu bytes read from the file; storing them", i, n);
             copyOut(to + done, bounce, n);
-            if (verbose && !done) say("segment %u: first %zu bytes stored", i, n);
             done += n;
         }
         if (!rc && s.memory_size > s.file_size) zeroOut(to + s.file_size, s.memory_size - s.file_size);
@@ -758,9 +599,9 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 }
 
 // One image: metadata, init_image, mem_setup (relocatable images), segments, auth_and_reset, each its own step (firstStep .. +4).
-// Returns 0 when started, 1 when sm8750-power-stop ended it, negative on a failure. startImage holds the secure-call lock across it.
+// Returns 0 when started, negative on a failure. startImage holds the secure-call lock across it.
 // A negative firstStep is an image outside the DSP's steps (the SoCCP): the same calls, without the step bookkeeping.
-bool beginOf(int first, int offset, const char *name) {return first < 0 || begin(first + offset, name);}
+void beginOf(int first, int offset, const char *name) {if (first >= 0) begin(first + offset, name);}
 void stageOf(int first, int offset) {if (first >= 0) stage(first + offset);}
 int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base, uint64_t size, int firstStep) {
     char what[64];
@@ -772,21 +613,16 @@ int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base, 
         say("refusing firmware write to XNU-managed page %#llx", (unsigned long long)(base + off));
         return -22;
     }
-    if (!beginOf(firstStep, 0, name)) return 1;
+    beginOf(firstStep, 0, name);
     if ((rc = prepareMetadata(image, &phys))) return rc;
 
     stageOf(firstStep, 0);
-    if (gKnobs.loadFirst) {   // sm8750-power-load-first: the segments before init_image and mem_setup
-        if (!beginOf(firstStep, 3, name)) return 1;
-        if ((rc = loadSegments(image, base, size))) return rc;
-        stageOf(firstStep, 3);
-    }
-    if (!beginOf(firstStep, 1, name)) return 1;
+    beginOf(firstStep, 1, name);
     snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasInitImage(&gScm, pas, phys, r);})) return -1;
     stageOf(firstStep, 1);
     if (image.mdt.relocatable) {
-        if (!beginOf(firstStep, 2, name)) return 1;
+        beginOf(firstStep, 2, name);
         const uint64_t span = qcom_mdt_span(&image.mdt);
         snprintf(what, sizeof what, "PAS mem_setup (%s, %#llx + %#llx)", name, (unsigned long long)base, (unsigned long long)span);
         if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasMemSetup(&gScm, pas, base, span, r);})) return -2;
@@ -794,13 +630,10 @@ int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base, 
     } else {
         if (firstStep >= 0) say("step %d (%s): not needed, a fixed image", firstStep + 2, sm8750_adsp_stage_name(firstStep + 2));
     }
-    if (!gKnobs.loadFirst) {
-        if (!beginOf(firstStep, 3, name)) return 1;
-
-        if ((rc = loadSegments(image, base, size))) return rc;
-        stageOf(firstStep, 3);
-    }
-    if (!beginOf(firstStep, 4, name)) return 1;
+    beginOf(firstStep, 3, name);
+    if ((rc = loadSegments(image, base, size))) return rc;
+    stageOf(firstStep, 3);
+    beginOf(firstStep, 4, name);
     snprintf(what, sizeof what, "PAS auth_and_reset (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasAuthAndReset(&gScm, pas, r);})) return -3;
     stageOf(firstStep, 4);
@@ -876,10 +709,8 @@ void serviceGlink() {
         }
     }
     const bool agreed = gGlink.version_agreed;
-    traceConsume();
     qcom_glink_poll(&gGlink);
     if (gGlink.rx.head) gLastRxHead = *gGlink.rx.head;
-    traceConsume();
     if ((gGlink.broken != 0) != (gLinkTrack.broken != 0)) {
         adsp_link_broken(&gLinkTrack, gGlink.broken != 0);
         linkChanged();
@@ -911,7 +742,6 @@ void serviceGlink() {
     if (up && gStage >= Sm8750AdspGlink && gStage < Sm8750AdspChannelUp) stage(Sm8750AdspChannelUp);
 }
 void service(uint32_t bits) {
-    ObserveWrite observing;
     if ((bits & kEvAop) && gQmp.ram) qcom_qmp_step(&gQmp);
     if (bits & (kEvSmp2p | kEvGlink | kEvSend)) {serviceSmp2p(); watchSoccp();}
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
@@ -952,11 +782,6 @@ void clientState(void *context, QcomGlinkChannel *, int up) {
 void clientReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     Sm8750AdspChannel *c = static_cast<Sm8750AdspChannel *>(context);
     replyReceived(c, data, length);
-    if (__atomic_load_n(&gTracePort, __ATOMIC_ACQUIRE)) {
-        const AdspTraceHeader h = atrHeader(data, length, !strcmp(c->name, "IPCRTR"), true);
-        const int port = tracePort(c, h, true);
-        if (port >= 0) tracePacket(port, kTraceRx, "rx", 0, h, length, 0, 0);
-    }
     if (c->client.receive) {
         const uint64_t t = nowMs();
         c->client.receive(c->context, data, length);
@@ -986,9 +811,6 @@ void pumpSends() {
             IOLockUnlock(gClientLock);
             if (!m) continue;
             // Only this thread takes messages off the queue, so m stays valid while the lock is dropped for the send.
-            traceConsume();
-            const uint32_t head = m->trace_id ? *gGlink.tx.head : 0, tail = gTraceTail;
-            const uint64_t read = gTraceRead;
             const int rc = qcom_glink_send(&gGlink, c.glink, m->data, m->length);
             if (!firstSpfPublished && isSpfQuery(&c, m->data, m->length)) {
                 unsigned valid = 0, fit = 0;
@@ -1006,25 +828,6 @@ void pumpSends() {
                 }
                 firstSpfPublished = rc == QcomGlinkOk;
             }
-            if (m->trace_id) {
-                const AdspTraceHeader h = atrHeader(m->data, m->length, !strcmp(c.name, "IPCRTR"), false);
-                const int port = tracePort(&c, h, false);
-                if (port >= 0 && rc == QcomGlinkOk && gTraceCounts[port][kTracePublish] < kTraceCap) {
-                    const uint64_t end = read + atrDistance(tail, head, gGlink.tx.length) + ((16 + m->length + 7) & ~7u);
-                    tracePacket(port, kTracePublish, "publish", m->trace_id, h, m->length, head, end);
-                    for (auto &f : gTraceFlight) if (!f.id) {f = {m->trace_id, (uint32_t)port, end, h}; break;}
-                } else if (port >= 0 && rc != QcomGlinkOk) {
-                    tracePacket(port, kTraceBlocked, "blocked", m->trace_id, h, m->length, head, 0, rc);
-                    if (gTraceCounts[port][kTraceBlocked] < kTraceCap) {
-                        unsigned valid = 0, busy = 0, fit = 0;
-                        for (const auto &r : c.glink->remote) {valid += r.valid; busy += r.valid && r.busy;
-                            fit += r.valid && !r.busy && r.size >= m->length;}
-                        say("[sens-trace1] ev=intents port=%s id=%u valid=%u busy=%u fit=%u asked=%u up=%u broken=%u",
-                            port ? "pmic" : "light", m->trace_id, valid, busy, fit, c.glink->intent_asked, c.glink->up, gGlink.broken);
-                    }
-                }
-            }
-            traceConsume();
             if (rc != QcomGlinkOk) {blocked |= 1u << i; continue;}
             replySent(&c, m->data, m->length);
             IOLockLock(gClientLock);
@@ -1039,7 +842,6 @@ void pumpSends() {
 // ---- the bring-up ----
 bool enableDoorbells() {
     const uint32_t enable[3] = {ipccId(kClientLpass, kSignalSmp2p), ipccId(kClientLpass, kSignalGlinkQmp), ipccId(kClientAop, kSignalGlinkQmp)};
-    static const char *const kNames[3] = {"RECV_ENABLE LPASS SMP2P", "RECV_ENABLE LPASS GLINK", "RECV_ENABLE AOP QMP"};
     // Mirror Linux qcom_ipcc_probe(): disable clear-on-read so clears are explicit via RECV_SIGNAL_CLEAR.
     const uint32_t cfg = rd(gIpcc, kIpccConfig);
     if (cfg & kIpccClearOnRecvRd) wr(gIpcc, kIpccConfig, cfg & ~kIpccClearOnRecvRd);
@@ -1061,31 +863,27 @@ bool enableDoorbells() {
         erhai_adsp_publish_irq(false, kIpccSpi);
         return false;
     }
-    for (unsigned i = 0; i < 3; ++i) ipccWrite(kIpccRecvEnable, enable[i], kNames[i]);
-    gObserveEnabled = 7; // only records the existing three enable strobes, never a mask readback
+    for (unsigned i = 0; i < 3; ++i) wr(gIpcc, kIpccRecvEnable, enable[i]);
     gDoorbellsOn = true;
     erhai_adsp_publish_irq(true, kIpccSpi);
     return true;
 }
 
-int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t size) {
-    const bool modem = !strcmp(source, "modem:");
-    snprintf(path, size, modem ? "%sadsp_dtb" : "%s/adsp_dtb.mbn", source);
-    int rc = openImage(dtb, path);
+// name: the image that did not open.
+int openPair(Image &dtb, Image &adsp, const char *&name) {
+    int rc = openImage(dtb, name = "adsp_dtb");
     if (rc) return rc;
-    snprintf(path, size, modem ? "%sadsp" : "%s/adsp.mbn", source);
-    if ((rc = openImage(adsp, path))) release(dtb);
+    if ((rc = openImage(adsp, name = "adsp"))) release(dtb);
     return rc;
 }
-int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen) {
+int openFirmware(Image &dtb, Image &adsp, const char *&name) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
-    const char *source = chosen ? chosen : "modem:";
     for (unsigned i = 0;; ++i) {
-        const int rc = openPair(dtb, adsp, source, path, size);
+        const int rc = openPair(dtb, adsp, name);
         if (!rc) return 0;
         if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;  // found but unusable
         if (i == sizeof pauses / sizeof pauses[0]) return rc;
-        if (!i) say("firmware not readable yet (%s: %d); trying again for about two minutes", path, rc);
+        if (!i) say("firmware not readable yet (%s: %d); trying again for about two minutes", name, rc);
         IOSleep(pauses[i] * 1000);
     }
 }
@@ -1100,15 +898,12 @@ void dropVotes() {
 }
 
 bool start() {
-    char dir[80] = "";
-    const bool chosen = PE_parse_boot_argn("sm8750-power-fw", dir, sizeof dir) && dir[0];
-    char path[112];
+    const char *name = "";
     Image &dtb = gDtbImage, &adsp = gAdspImage;
-    if (!begin(Sm8750AdspFirmware, chosen ? dir : "modem_a (else modem_b) image/ through NativeUfs, read only")) return false;
-    int rc = openFirmware(dtb, adsp, path, sizeof path, chosen ? dir : nullptr);
-    if (rc) {note("fw: ", path); fail(Sm8750AdspFirmware, rc); return false;}
-    gAdspKib = (uint32_t)(adsp.size >> 10);
-    say("firmware: %s (%u KiB, %u segments; DTB image %u segments)", path, gAdspKib, adsp.mdt.count, dtb.mdt.count);
+    begin(Sm8750AdspFirmware, "modem_a (else modem_b) image/ through NativeUfs, read only");
+    int rc = openFirmware(dtb, adsp, name);
+    if (rc) {note("fw: ", name); fail(Sm8750AdspFirmware, rc); return false;}
+    say("firmware: %llu KiB, %u segments; DTB image %u segments", (unsigned long long)(adsp.size >> 10), adsp.mdt.count, dtb.mdt.count);
     stage(Sm8750AdspFirmware);
     if (gSlaveBits > 0) {  // running already: left alone
         note("", "the DSP is running already");
@@ -1116,90 +911,64 @@ bool start() {
     }
 
     // Our SMP2P item, before the DSP starts (it looks for it at boot).
-    if (!begin(Sm8750AdspSmp2p, "SMEM item 429 under TCSR mutex 3 (0x1f43000)")) {release(dtb); release(adsp); return false;}
+    begin(Sm8750AdspSmp2p, "SMEM item 429 under TCSR mutex 3 (0x1f43000)");
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) {fail(Sm8750AdspSmp2p, rc); release(dtb); release(adsp); return false;}
     qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(item(kItemOut, nullptr)), 0, kRemotePid);
-    gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
+    (void)qcom_smp2p_add_entry(&gP2p, "master-kernel");
     stage(Sm8750AdspSmp2p);
-    if (!begin(Sm8750AdspDoorbells, "IPCC 0x406000: receive LPASS SMP2P/GLINK and AOP, ring LPASS SMP2P")) {
-        release(dtb); release(adsp); return false;
-    }
+    begin(Sm8750AdspDoorbells, "IPCC 0x406000: receive LPASS SMP2P/GLINK and AOP, ring LPASS SMP2P");
     if (!enableDoorbells()) {fail(Sm8750AdspDoorbells, -5); release(dtb); release(adsp); return false;}
-    ipccWrite(kIpccSend, ipccId(kClientLpass, kSignalSmp2p), "SEND LPASS SMP2P");
+    kickSmp2p();
     stage(Sm8750AdspDoorbells);
 
-    if (gKnobs.qmp) {
-        if (!begin(Sm8750AdspLoadState, "AOSS QMP 0xc300000: open, then {class: image, res: load_state, name: adsp, val: on}")) {
-            release(dtb); release(adsp); return false;
-        }
-        qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
-        for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase) {
-            waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
-            say("qmp: state %d after phase %d", gQmp.state, phase);
-        }
-        if (gQmp.state != QcomQmpOpen) {fail(Sm8750AdspLoadState, gQmp.state); release(dtb); release(adsp); return false;}
-        say("qmp: open; sending load_state");
-        qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
-        if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
-            qcom_qmp_abandon(&gQmp);
-            fail(Sm8750AdspLoadState, -60); release(dtb); release(adsp); return false;
-        }
-        say("qmp: the AOP took the message");
-        stage(Sm8750AdspLoadState);
-    } else {
-        say("step %d (%s) skipped: sm8750-power-qmp=0", Sm8750AdspLoadState, sm8750_adsp_stage_name(Sm8750AdspLoadState));
+    begin(Sm8750AdspLoadState, "AOSS QMP 0xc300000: open, then {class: image, res: load_state, name: adsp, val: on}");
+    qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
+    for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase) {
+        waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
+        say("qmp: state %d after phase %d", gQmp.state, phase);
     }
+    if (gQmp.state != QcomQmpOpen) {fail(Sm8750AdspLoadState, gQmp.state); release(dtb); release(adsp); return false;}
+    say("qmp: open; sending load_state");
+    qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
+    if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
+        qcom_qmp_abandon(&gQmp);
+        fail(Sm8750AdspLoadState, -60); release(dtb); release(adsp); return false;
+    }
+    say("qmp: the AOP took the message");
+    stage(Sm8750AdspLoadState);
 
-    if (gKnobs.rpmh) {
-        if (!begin(Sm8750AdspRails, "cmd-db lcx.lvl/lmx.lvl, highest level, apps RSC drv-2 active TCS")) {release(dtb); release(adsp); return false;}
-        // A copy of the command database, held only while the levels are looked up.
-        struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
-        uint8_t *const db = copy.bytes;
-        uint32_t lcx = 0, lmx = 0;
-        if (!db || !readCmdDb(db) || qcom_cmd_db_find(db, kCmdDbSize, "lcx.lvl", &gLcx) || qcom_cmd_db_find(db, kCmdDbSize, "lmx.lvl", &gLmx) ||
-            qcom_rpmh_level_index(&gLcx, 0xffffffffu, &lcx) || qcom_rpmh_level_index(&gLmx, 0xffffffffu, &lmx)) {
-            fail(Sm8750AdspRails, -2); release(dtb); release(adsp); return false;
-        }
-        say("cmd-db: lcx.lvl at %#x (%u levels, top %u), lmx.lvl at %#x (%u levels, top %u)", gLcx.address, gLcx.level_count,
-            gLcx.level_count ? gLcx.levels[gLcx.level_count - 1] : 0, gLmx.address, gLmx.level_count,
-            gLmx.level_count ? gLmx.levels[gLmx.level_count - 1] : 0);
-        gVoted = true;   // a vote that did not complete may still take effect: it is taken back at handover or on a failure
-        if ((rc = vote(lcx, lmx, "proxy votes for the DSP start"))) {
-            fail(Sm8750AdspRails, rc); dropVotes(); release(dtb); release(adsp); return false;
-        }
-        stage(Sm8750AdspRails);
-    } else {
-        say("step %d (%s) skipped: sm8750-power-rpmh=0 (the rails stay where the boot stages and the AOP left them)", Sm8750AdspRails,
-            sm8750_adsp_stage_name(Sm8750AdspRails));
+    begin(Sm8750AdspRails, "cmd-db lcx.lvl/lmx.lvl, highest level, the kernel's RPMh transport");
+    if (!rails("lcx.lvl", gLcx, "lmx.lvl", gLmx)) {
+        fail(Sm8750AdspRails, -2); release(dtb); release(adsp); return false;
     }
+    const uint32_t lcx = gLcx.count - 1, lmx = gLmx.count - 1;
+    say("cmd-db: lcx.lvl at %#x (%u levels, top %u), lmx.lvl at %#x (%u levels, top %u)", gLcx.addr, gLcx.count, gLcx.vlvl[lcx],
+        gLmx.addr, gLmx.count, gLmx.vlvl[lmx]);
+    gVoted = true;   // a vote that did not complete may still take effect: it is taken back at handover or on a failure
+    if ((rc = vote(lcx, lmx, "proxy votes for the DSP start"))) {
+        fail(Sm8750AdspRails, rc); dropVotes(); release(dtb); release(adsp); return false;
+    }
+    stage(Sm8750AdspRails);
 
     // The DSP's devicetree image first, as its own authenticated image, then the DSP image.
     rc = startImage(dtb, "DTB", kPasDtb, kDtbBase, kDtbSize, Sm8750AdspDtbMeta);
     if (rc) {
-        if (rc < 0) {
-            const int step = gCurrent;
-            fail(step, rc);
-            if (step > Sm8750AdspDtbInit) shutdownDsp(true, false);
-            dropVotes();
-        }
-        release(dtb); release(adsp); return false;
+        const int step = gCurrent;
+        fail(step, rc);
+        if (step > Sm8750AdspDtbInit) shutdownDsp(true, false);
+        dropVotes(); release(dtb); release(adsp); return false;
     }
     rc = startImage(adsp, "DSP", kPasAdsp, kAdspBase, kAdspSize, Sm8750AdspMeta);
     if (rc) {
-        if (rc < 0) {
-            const int step = gCurrent;
-            fail(step, rc);
-            shutdownDsp(true, step > Sm8750AdspInit);
-            dropVotes();
-        }
-        release(dtb); release(adsp); return false;
+        const int step = gCurrent;
+        fail(step, rc);
+        shutdownDsp(true, step > Sm8750AdspInit);
+        dropVotes(); release(dtb); release(adsp); return false;
     }
-    if (!begin(Sm8750AdspReady, "SMP2P slave-kernel ready (bit 1) or fatal (bit 0), at most 5 s")) {release(dtb); release(adsp); return false;}
-    const uint64_t began = mach_absolute_time();
+    begin(Sm8750AdspReady, "SMP2P slave-kernel ready (bit 1) or fatal (bit 0), at most 5 s");
+    const uint64_t began = nowMs();
     const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-    gReadyMs = (uint32_t)(ns / 1000000);
+    const uint64_t took = nowMs() - began;
     release(dtb);
     release(adsp);  // the metadata may go once the images are authenticated
     if (!ready || (gSlave & kFatal)) {
@@ -1209,13 +978,12 @@ bool start() {
         if (!gHandedOver) dropVotes();
         return false;
     }
-    say("ready after %u ms", gReadyMs);
+    say("ready after %llu ms", (unsigned long long)took);
     stage(Sm8750AdspReady);
     return true;
 }
 
 bool startGlink() {
-    ObserveWrite observing;
     say("GLINK: SMEM items 478 (descriptor) and 479 (our FIFO, %u bytes); the DSP's FIFO is item 480", kGlinkFifo);
     int rc = allocItem(kItemGlinkDesc, 32);
     if (!rc) rc = allocItem(kItemGlinkTx, kGlinkFifo);
@@ -1226,12 +994,11 @@ bool startGlink() {
     // Descriptor words: our FIFO's tail and head, then the DSP's FIFO's tail and head.
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
-    gGlink.dynamic_intents = gIntentGrant == 1;
     gGlink.intent_alloc = allocIntent;
     gGlink.intent_free = freeIntent;
     gGlink.intent_event = intentEvent;
     gGlinkStarted = true;
-    say("GLINK: our FIFO %u bytes, version sent (dynamic_intents=%u)", size, gGlink.dynamic_intents);
+    say("GLINK: our FIFO %u bytes, version sent", size);
     applyClients();
     serviceGlink();
     return true;
@@ -1249,39 +1016,36 @@ bool startGlink() {
 constexpr uint32_t kPasSoccp = 51, kSoccpPid = 19, kSoccpItemIn = 617, kSoccpItemOut = 616, kClientSoccp = 46;
 constexpr uint32_t kSoccpD3 = 1u << 3, kSoccpStartMs = 5000, kSoccpPollMs = 10;
 constexpr uint64_t kSoccpBase = ERHAI_ADSP_SOCCP_BASE, kSoccpSize = ERHAI_ADSP_SOCCP_SIZE;
+constexpr uint16_t kSdamPpid = ERHAI_ADSP_SDAM_PPID;
+constexpr uint8_t kSoccpMark = ERHAI_ADSP_SOCCP_SDAM_OFFSET;   // 0: the board names no byte
 Image gSoccpImage;
 QcomSmp2p gSoccpP2p;
 QcomSmemPartition gSoccpPart;
 bool gSoccpWatch;
 uint32_t gSoccpBits;
-QcomRpmhResource gCx, gMx;
+Sm8750CmdDbArc gCx, gMx;
 const char *soccpDstateName(uint32_t v) {
     return v == 0xffffffffu ? "not read" : v & kSoccpD3 ? "D3" : v & 4u ? "D1" : v & 2u ? "D0" : "unknown";
 }
 
-// CX and MX at their highest level while the image starts (Linux's proxy power domains). sm8750_rpmh_proxy_arc sends the maximum
-// of the level and the HLOS's own vote and keeps the proxy out of the cache, so taking it back leaves the GPU's or the boot chain's
-// vote on DRV-2 as it was.
+// CX and MX at their highest level while the image starts (Linux's proxy power domains), beside the other votes on DRV-2.
 bool soccpProxy(bool on) {
     if (!on) {
-        if (!gCx.address) return true;
-        const kern_return_t cx = sm8750_rpmh_proxy_arc(gCx.address, 0xffffffffu), mx = sm8750_rpmh_proxy_arc(gMx.address, 0xffffffffu);
+        if (!gCx.count) return true;
+        const kern_return_t cx = sm8750_rpmh_proxy_arc(kPasSoccp, gCx.addr, 0), mx = sm8750_rpmh_proxy_arc(kPasSoccp, gMx.addr, 0);
         say("soccp: CX/MX proxy votes taken back (kr %d, %d)", cx, mx);
         gCx = {}; gMx = {};
         return !cx && !mx;
     }
-    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
-    uint32_t cx = 0, mx = 0;
-    if (!copy.bytes || !readCmdDb(copy.bytes) || qcom_cmd_db_find(copy.bytes, kCmdDbSize, "cx.lvl", &gCx) ||
-        qcom_cmd_db_find(copy.bytes, kCmdDbSize, "mx.lvl", &gMx) || qcom_rpmh_level_index(&gCx, 0xffffffffu, &cx) ||
-        qcom_rpmh_level_index(&gMx, 0xffffffffu, &mx)) {
+    if (!rails("cx.lvl", gCx, "mx.lvl", gMx)) {
         gCx = {}; gMx = {};
         say("soccp: cx.lvl/mx.lvl not found in cmd-db: no proxy votes, the start goes on at the rails' current levels");
         return false;
     }
-    const kern_return_t krc = sm8750_rpmh_proxy_arc(gCx.address, cx), krm = sm8750_rpmh_proxy_arc(gMx.address, mx);
-    say("soccp: CX/MX proxy votes for the start: cx.lvl %#x level %u (kr %d), mx.lvl %#x level %u (kr %d)", gCx.address, cx, krc,
-        gMx.address, mx, krm);
+    const uint32_t cx = gCx.count - 1, mx = gMx.count - 1;
+    const kern_return_t krc = sm8750_rpmh_proxy_arc(kPasSoccp, gCx.addr, cx), krm = sm8750_rpmh_proxy_arc(kPasSoccp, gMx.addr, mx);
+    say("soccp: CX/MX proxy votes for the start: cx.lvl %#x level %u (kr %d), mx.lvl %#x level %u (kr %d)", gCx.addr, cx, krc,
+        gMx.addr, mx, krm);
     return !krc && !krm;
 }
 
@@ -1310,7 +1074,21 @@ void watchSoccp() {
     gSoccpBits = bits;
 }
 
-// Every outcome ends in one line that starts "soccp: result:", with the load's result and how long D3 took.
+// Names the image in the one byte that lives across a reset while it starts: its metadata carries every segment's hash. 0: none.
+uint8_t soccpDigest(const Image &image) {
+    if (!kSoccpMark) return 0;
+    const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
+    uint8_t *meta = static_cast<uint8_t *>(IOMallocData(bytes));
+    if (!meta) return 0;
+    uint32_t crc = 0;
+    if (!qcom_mdt_metadata(&image.mdt, fileRead, image.file, meta, bytes)) crc = crc32(0, meta, bytes);
+    IOFreeData(meta, bytes);
+    return uint8_t(crc ^ crc >> 8 ^ crc >> 16 ^ crc >> 24);
+}
+void soccpMark(uint8_t digest) {if (kSoccpMark) (void)sm8750_sdam_write8(kSdamPpid, kSoccpMark, digest);}
+
+// Every outcome ends in one line that starts "soccp: result:", with the load's result and how long D3 took. The start only saves power
+// asleep, and some firmware versions stop the whole tablet in it: the boot after one that never got past it leaves that image alone.
 void startSoccp(bool serviceDsp) {
     const uint32_t before = sm8750_soccp_dstate();
     if (before != 0xffffffffu && (before & kSoccpD3)) {
@@ -1318,7 +1096,7 @@ void startSoccp(bool serviceDsp) {
         return;
     }
     Image &image = gSoccpImage;
-    int rc = openImage(image, "modem:soccp");
+    int rc = openImage(image, "soccp");
     if (rc) {
         release(image);
         say("soccp: result: image/soccp.mbn not readable (%d), nothing loaded; the early image stays in %s (D-state %#x) and the "
@@ -1327,6 +1105,13 @@ void startSoccp(bool serviceDsp) {
     }
     say("soccp: image/soccp.mbn, %llu bytes, %u segments (%s); the early image is in %s (D-state %#x)", (unsigned long long)image.size,
         image.mdt.count, image.mdt.relocatable ? "relocatable" : "fixed", soccpDstateName(before), before);
+    const uint8_t digest = soccpDigest(image);
+    uint8_t mark = 0;
+    if (digest && !sm8750_sdam_read8(kSdamPpid, kSoccpMark, &mark) && mark == digest) {
+        release(image);
+        say("soccp: result: an earlier boot stopped while this image (%#x) started, nothing loaded; the kernel keeps its votes asleep", mark);
+        return;
+    }
     QcomSmemPartition &part = gSoccpPart;
     const bool smp2p = !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSoccpPid, &part) &&
         !allocItemIn(part, kSoccpItemOut, QCOM_SMP2P_ITEM_BYTES);
@@ -1339,9 +1124,11 @@ void startSoccp(bool serviceDsp) {
         say("soccp: no SMEM partition or item for SMP2P with pid %u: the image starts without it", kSoccpPid);
     }
     (void)soccpProxy(true);
+    soccpMark(digest);
     rc = startImage(image, "SoCCP", kPasSoccp, kSoccpBase, kSoccpSize, -1);
     release(image);
     if (rc) {
+        soccpMark(0);
         (void)soccpProxy(false);
         const uint32_t now = sm8750_soccp_dstate();
         say("soccp: result: PAS %u start FAILED (%d); the SoCCP is in %s (D-state %#x) and the kernel keeps its votes asleep",
@@ -1360,6 +1147,7 @@ void startSoccp(bool serviceDsp) {
     const uint64_t took = nowMs() - started;
     gSoccpBits = bits;   // watchSoccp from here on
     gSoccpWatch = true;
+    soccpMark(0);
     (void)soccpProxy(false);
     if (now & kSoccpD3)
         say("soccp: result: started through PAS %u, in D3 %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x); the "
@@ -1373,17 +1161,10 @@ void startSoccp(bool serviceDsp) {
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "erhai-adsp");
     __atomic_store_n(&gThread, current_thread(), __ATOMIC_RELEASE);
-    if (!gStage) {
-        if (!mapAll()) {fail(Sm8750AdspMapped, gError); return;}
-        stage(Sm8750AdspMapped);
-        Sm8750AdspSurvey s;
-        survey(&s);
-    }
+    if (const int window = mapAll()) {fail(Sm8750AdspMapped, window); return;}
+    stage(Sm8750AdspMapped);
+    findDsp();
     stage(Sm8750AdspSurveyed);
-    if (gKnobs.delay) {
-        say("waiting %u s before the bring-up (sm8750-power-delay)", gKnobs.delay);
-        IOSleep(gKnobs.delay * 1000);
-    }
     const bool dsp = start() && startGlink();
     startSoccp(dsp);   // whether or not the DSP came up: the SoCCP's image is its own
     if (!dsp) return;
@@ -1396,8 +1177,6 @@ void adspThread(void *, wait_result_t) {
     }
 }
 
-
-
 bool gStarted;
 }  // namespace
 
@@ -1409,26 +1188,18 @@ extern "C" void erhai_adsp_irq_counters(uint64_t *irqs, uint64_t *wakeups, uint6
 
 extern "C" int erhai_adsp_vrm_enable(const char *resource, uint32_t millivolts) {
     if (!resource) return -22;
-    auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
-    if (!db) return -12;
-    QcomRpmhResource target = {};
-    int rc = readCmdDb(db) ? qcom_cmd_db_find(db, kCmdDbSize, resource, &target) : -5;
-    IOFreeData(db, kCmdDbSize);
+    uint8_t *db = sm8750CmdDbCopy();
+    Sm8750CmdDbEntry vrm;
+    int rc = sm8750_cmd_db_find(db, resource, Sm8750CmdDbSlaveVrm, &vrm);
+    sm8750CmdDbFree(db);
     if (rc) return rc;
-    const uint32_t base = target.address;
+    const uint32_t base = vrm.addr;
     const uint32_t address[] = {base, base + 8, base + 4};
     const uint32_t data[] = {millivolts, 7, 1};
     // Preserve programmable system regulators when millivolts is zero.
     const unsigned first = millivolts ? 0 : 1;
     rc = writeBatch(address + first, data + first, 3 - first, resource);
     return rc;
-}
-
-extern "C" int sm8750_adsp_survey(Sm8750AdspSurvey *out) {
-    if (!mapAll()) {*out = {}; out->mapped = gError; out->slave = -1; return -1;}
-    if (!gStage) gStage = Sm8750AdspMapped;
-    survey(out);
-    return 0;
 }
 
 extern "C" int32_t sm8750_smem_gauge_auth_info(void *out, uint32_t capacity) {
@@ -1492,21 +1263,6 @@ extern "C" int sm8750_adsp_send_keep(Sm8750AdspChannel *c, const void *data, uin
     Message &m = c->queue[(c->head + c->count) % kQueue];
     memcpy(m.data, data, length);
     m.length = length;
-    m.trace_id = 0;
-    if (__atomic_load_n(&gTraceEnabled, __ATOMIC_ACQUIRE)) {
-        const bool qrtr = !strcmp(c->name, "IPCRTR");
-        const AdspTraceHeader h = atrHeader(m.data, length, qrtr, false);
-        if (qrtr && h.sns == 514 && !__atomic_load_n(&gTracePort, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&gTracePort, h.src_port, __ATOMIC_RELEASE);
-            say("[sens-trace1] ev=window port=light local=%u txn=%d ms=%llu cap=64-per-boundary pmic-window=first-514",
-                h.src_port, h.txn, (unsigned long long)nowMs());
-        }
-        const int port = tracePort(c, h, false);
-        if (port >= 0 && gTraceCounts[port][kTraceEnqueue] < kTraceCap) {
-            m.trace_id = ++gTraceSerial;
-            tracePacket(port, kTraceEnqueue, "enqueue", m.trace_id, h, length, 0, 0);
-        }
-    }
     c->count++;
     const bool firstSpf = !firstSpfQueued && isSpfQuery(c, m.data, m.length);
     if (firstSpf) firstSpfQueued = true;
@@ -1564,35 +1320,12 @@ extern "C" void sm8750_adsp_start(void) {
     gStarted = true;
     gScmLock = IOLockAlloc();
     if (!clientLock() || !gScmLock) {fail(Sm8750AdspMapped, -12); return;}
-    gTraceEnabled = false;
-    PE_parse_boot_argn("sm8750-glink-intent-grant", &gIntentGrant, sizeof gIntentGrant);
     Sm8750ScmInit(&gScm, &gScmOps);
     gScm.budget_us = 30u * 1000u * 1000u;  // a large image's authentication takes longer than the default second
     sm8750_qrtr_start();                    // the router link registers before the DSP can open it
     thread_t thread = nullptr;
     if (kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(Sm8750AdspMapped, -7); return;}
     thread_deallocate(thread);
-}
-
-extern "C" void sm8750_adsp_status(Sm8750AdspStatus *out) {
-    *out = {};
-    out->stage = gStage;
-    out->error = gError;
-    out->slave = gSlaveBits;
-    out->doorbells = gDoorbells;
-    out->glink_in = gGlink.rx_messages;
-    out->glink_out = gGlink.tx_messages;
-    for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) out->channels_up |= 1u << i;
-    out->version_agreed = gGlink.version_agreed;
-    out->broken = gGlink.broken;
-    out->unknown_opens = gGlink.unknown_opens;
-    out->ready_ms = gReadyMs;
-    out->fatal = gRestarts;
-    out->adsp_kib = gAdspKib;
-    out->scm_x0 = gScmX0;
-    out->scm_x1 = gScmX1;
-    sm8750_qrtr_counters(&out->qrtr_stage, &out->qrtr_requests, &out->qrtr_answers, &out->qrtr_services);
-    strlcpy(out->text, gText, sizeof out->text);
 }
 
 extern "C" const char *sm8750_adsp_stage_name(int stage) {

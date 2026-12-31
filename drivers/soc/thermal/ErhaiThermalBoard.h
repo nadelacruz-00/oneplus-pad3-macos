@@ -31,8 +31,6 @@ namespace sm8750thermal::adc {
 constexpr uint64_t kSpmiCore=0xc400000, kSpmiCnfg=0xc42d000, kSpmiObsv=0xc440000, kSpmiChnls=0xc500000;
 constexpr uint32_t kCoreBytes=0x3000, kCnfgBytes=0x1000, kObsvBytes=0x8000, kChnlBytes=0x1000;
 enum class Gen : uint8_t { gen3, gen4 };
-// What a channel is for. The first four are the charging-safety ones (package/include/Sm8750BoardTemps.h).
-enum class Role : uint8_t { battery, charger, connector, connector2, board };
 
 constexpr uint32_t kPullUpOhms = 100000;
 constexpr uint32_t kFullScaleGen3 = 1u << 14, kFullScaleGen4 = 0xffff;
@@ -41,22 +39,20 @@ constexpr uint16_t kInvalidCodeGen3 = 0x8000;   // Gen3's "no data" marker (a va
 struct ChannelDesc {
   const char *name;        // short name: the console and the IORegistry
   const char *label;       // DT label
-  const char *zone;        // DT thermal zone (minus "-thermal")
   uint16_t reg;            // DT reg: bus << 13 | SID << 8 | ADC channel
   Gen gen;
   uint16_t decimation;     // DT qcom,decimation
   uint16_t settleUs;       // DT qcom,hw-settle-time
-  Role role;
   constexpr uint8_t bus() const { return uint8_t((reg >> 13) & 3); }
   constexpr uint8_t sid() const { return uint8_t((reg >> 8) & 0x1f); }
   constexpr uint8_t channel() const { return uint8_t(reg & 0xff); }
   constexpr uint32_t fullScale() const { return gen == Gen::gen4 ? kFullScaleGen4 : kFullScaleGen3; }
 };
 
-constexpr ChannelDesc xo={"xo","xo-therm","xo",0x44,Gen::gen3,1360,200,Role::board};
+constexpr ChannelDesc xo={"xo","xo-therm",0x44,Gen::gen3,1360,200};
 // sm8750-erhai.dts pmk8550_vadc channel@144: PM8550 (SID 1) skin NTC, set up as xo-therm. Telemetry only: the stock
 // zone on it (sys-therm-2, 60 C) skips GPU snapshots and cools nothing.
-constexpr ChannelDesc skin={"skin","skin-therm","skin",0x144,Gen::gen3,1360,200,Role::board};
+constexpr ChannelDesc skin={"skin","skin-therm",0x144,Gen::gen3,1360,200};
 constexpr uint16_t kDecimations[3] = {85, 340, 1360};
 constexpr uint32_t kSettleUs[16] = {15, 100, 200, 300, 400, 500, 600, 700, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000};
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host unit tests for tools/boot-switch (config.py delegation, lsblk ESP gate, request write/readback and clear-attempts)."""
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -182,6 +183,19 @@ class BootSwitchTests(unittest.TestCase):
         for args in (("debug", "maybe", "--config", str(cfg)), ("debug",)):
             self.assertEqual(self.run_switch(*args, check=False).returncode, 2)
         self.assertEqual(cfg.read_text(encoding="utf-8"), plain)
+
+    def test_without_a_password_only_a_restart_into_another_system(self):
+        as_user = dict(PKEXEC_UID="1000")
+        for args in ("debug on", "debug status", "default linux", "clear-attempts", "dump", "boot-stage", "list", "next menu",
+                     "next fastboot", "next macos --no-reboot"):
+            run = subprocess.run([str(self.bin), *args.split()], env=dict(os.environ, **as_user), text=True, capture_output=True)
+            self.assertEqual((run.returncode, "use sudo" in run.stderr), (2, True), args)
+        if Path("/proc/device-tree").exists():
+            return   # on the tablet the desktop entries restart it
+        for entry in sorted((REPO / "tools/boot-switch/linux").glob("*.desktop")):
+            command = re.search(r"^Exec=/usr/bin/pkexec /usr/bin/boot-switch (.*)$", entry.read_text(), re.M)[1]
+            run = subprocess.run([str(self.bin), *command.split()], env=dict(os.environ, **as_user), text=True, capture_output=True)
+            self.assertEqual((run.returncode, "use sudo" in run.stderr), (1, False), command)
 
     @staticmethod
     def _make_sdam_blob(periph_type=SDAM_HEADER_VALUE):

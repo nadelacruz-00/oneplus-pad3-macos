@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The input port's command protocol (Sm8750Dwc3 port 2, sm8750-usb-hid=1): the Mac (tooling/native/erhai-buttons.py) sends one ASCII
+// The input port's command protocol (Sm8750Dwc3 port 2, sm8750-usb-hid=1): the Mac sends one ASCII
 // command per line; each is answered with one line that never repeats what was sent. The commands are HID reports in the layouts of
-// package/ErhaiKeyboard/HidDescriptors.h, which the two Sm8750UsbHID devices (keyboard, pointer) declare:
+// drivers/common/hid/UsbHidDescriptors.h, which the two Sm8750UsbHID devices (keyboard, pointer) declare:
 //   K <mods> [<usage> ...]          keyboard report 5: modifier bits (hex, bit 0 left control .. bit 7 right GUI) and up to six
 //                                   key usages (hex, page 7); "K 0" releases every key
 //   C <usage>                       consumer report 6: one usage (hex, page 0x0C, <= 0x3ff); "C 0" releases it

@@ -15,7 +15,7 @@
 #define SM8750_DSP_MEMORY_BASE 0x9d200000ull      /* the CDSP carveout */
 #define SM8750_DSP_MEMORY_BYTES 0x1900000ull      /* 25 MiB */
 
-#define SM8750_DSP_MEMORY_SENSORS 0x9d200000ull   /* Sm8750Sensors: the FastRPC arena (SSR_ARENA_BYTES), the sm8750-sensors-rpc-pa default */
+#define SM8750_DSP_MEMORY_SENSORS 0x9d200000ull   /* Sm8750Sensors: the FastRPC arena (SSR_ARENA_BYTES) */
 #define SM8750_DSP_MEMORY_SENSORS_BYTES 0x800000ull
 #define SM8750_DSP_MEMORY_AUDIO 0x9da00000ull     /* the audio slice */
 #define SM8750_DSP_MEMORY_AUDIO_BYTES 0x1000000ull

@@ -1,0 +1,911 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:51:07 +0800
+Subject: [PATCH] arm64: idle in the PSCI states of SM8750
+
+Under Gunyah a WFI only blocks the virtual CPU. A CPU that calls CPU_SUSPEND
+votes for a state of its core, its cluster or the CPU subsystem instead.
+
+With sm8750-cpuidle=N the idle loop takes the deepest state up to N whose
+residency fits before the next timer and whose exit latency fits every hold
+(sm8750_cpuidle_latency_hold). The states and their times are those of the
+device tree: the cores' ret, the clusters' cl5 and the subsystem's ss3. The
+state of a cluster or the subsystem is asked for by its last CPU only, as
+Linux's cpuidle-psci-domain does, and ss3 needs the island slice of the system
+cache. They keep the CPU's context, so CPU_SUSPEND gets no entry point (Linux
+psci_cpu_suspend_enter).
+
+Only INVALID_PARAMETERS turns a state off, as the firmware gives the same answer
+every time (PSCI DEN0022 5.4.2). DENIED and a quick return, which is a wakeup
+that was due already, do not.
+
+The states are allowed just before launchd starts. About one boot in fifty lost
+a CPU that entered one within a millisecond or so of another CPU's first
+power-on: no interrupt, not even its own timer, woke it again. Linux leaves at
+least 30 ms between the two, with no loss in 1442 boots of this tablet. The CPUs
+are also started one at a time.
+
+machdep.sm8750_cpuidle gives the counters of each CPU and state, and
+machdep.sm8750_cpuidle_level is N. sm8750_pm_policy.h has the choice and is
+tested on the host.
+
+Co-Authored-By: leozhang <zwj8727@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Origin: https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/2438556c77c90c22c7b76e57eb8b40c44b35f1af/patches/k27/0061-k27-piano-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 877e347..2265876 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -112,6 +112,49 @@ SYSCTL_PROC(_machdep, OID_AUTO, wake_conttime,
+     0, 0, sysctl_wake_conttime, "I",
+     "Continuous Time at the last wakeup");
+ 
++#if defined(XNU_VM_GUEST)
++/* the PSCI CPU idle counters (UniXNU-piano docs/power.md) */
++extern size_t sm8750_cpuidle_format(char *buf, size_t len);
++extern int sm8750_cpuidle_level(void);
++extern int sm8750_cpuidle_set_level(int level);
++
++static int
++sysctl_sm8750_cpuidle SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t len = 4096;
++	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t n = sm8750_cpuidle_format(buf, len);
++	int error = SYSCTL_OUT(req, buf, n + 1);
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, sm8750_cpuidle,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_sm8750_cpuidle, "A",
++    "sm8750-cpuidle: entries and residency per CPU and state");
++
++static int
++sysctl_sm8750_cpuidle_level SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, sm8750_cpuidle_level(), sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		error = sm8750_cpuidle_set_level(new_value);
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, sm8750_cpuidle_level,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sm8750_cpuidle_level, "I",
++    "sm8750-cpuidle: the deepest level in force (0 WFI .. the boot argument's level)");
++
+ /* the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
+ extern size_t erhai_boot_guard_format(char *buf, size_t len);
+ 
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5362b32..6afd6e0 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1293,6 +1293,11 @@ bsdinit_task(void)
+ 
+ 	vm_init_before_launchd();
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	extern void sm8750_cpuidle_start(void);
++	sm8750_cpuidle_start();
++#endif
++
+ #if CONFIG_XNUPOST
+ 	int result = bsd_list_tests();
+ 	result = bsd_do_post();
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 04ecbbc..820fb8d 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -49,6 +49,9 @@
+ #include <arm/machine_cpu.h>
+ #include <arm/rtclock.h>
+ #include <arm64/proc_reg.h>
++#if defined(XNU_VM_GUEST)
++#include <arm64/sm8750_pm.h>
++#endif
+ #include <mach/processor_info.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+@@ -648,6 +651,12 @@ cpu_idle(void)
+ #if HAS_RETENTION_STATE
+ 			arm64_retention_wfi();
+ #else
++#if defined(XNU_VM_GUEST)
++			/* sm8750-cpuidle=N, a PSCI CPU_SUSPEND state when the next timer is far enough off */
++			if (sm8750_cpuidle_on) {
++				sm8750_cpuidle_enter(cpu_data_ptr);
++			} else
++#endif
+ 			__builtin_arm_wfi();
+ #endif
+ 			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 7a1b3e6..a134df3 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -1 +1,571 @@
++/*
++ * Copyright (c) 2026 the UniXNU-piano authors. Modifications to XNU under the Apple Public Source License 2.0.
++ *
++ * sm8750-cpuidle=N, the idle loop through PSCI CPU_SUSPEND.
++ *
++ * Why: under Gunyah (the hypervisor the HLOS runs under at EL1 on SM8750), the HLOS's WFI is trapped (HCR_EL2.TWI) and blocks
++ * the vCPU; the physical CPU then idles in Gunyah's idle thread, which executes a plain WFI (clock gating) and calls the
++ * firmware's CPU_SUSPEND only when no vCPU of that CPU is active, and a vCPU blocked in WFI counts as active. So XNU's WFI never
++ * reaches a retention or power-collapse state. A vCPU that calls PSCI CPU_SUSPEND votes for a state instead, and Gunyah takes
++ * the votes to the firmware. (gunyah-hypervisor, BSD-3-Clause, read as the specification: hyp/vm/vcpu/aarch64/src/wfi.c,
++ * hyp/core/idle, hyp/vm/psci*.)
++ *
++ * The states are piano's (its Linux DT, cpus/idle-states and domain-idle-states, read as data), extended StateID format,
++ * StateType (bit 30) clear in all of them: retention states, CPU_SUSPEND returns to the caller with the context intact
++ * (Gunyah returns SUCCESS; Linux calls them without saving anything); no local-timer-stop, so the arch timer wakes them.
++ *
++ *   level  name  power_state  cores 0-5 (E) entry/exit/min-residency us    cores 6-7 (P)
++ *   1      ret   0x00000004   93 / 129 / 560                                 172 / 130 / 686
++ *   2      cl5   0x01000054   2150 / 1983 / 9144 (a cluster's domain)
++ *   3      ss3   0x0200c354   2800 / 4400 / 10150 (the CPU subsystem; with no APPS vote left and the LLCC island
++ *                                                   reserved, the SoC goes on to CX collapse and DDR self-refresh)
++ *
++ * The domain states go to PSCI as Linux sends them (cpuidle-psci-domain, read as the specification): a cluster's state only
++ * from the last CPU of the cluster to idle, the system's only from the last CPU of all, the domain's param in place of the
++ * CPU's (not ORed), in OS-initiated mode, which Linux switches to at boot when PSCI_FEATURES(CPU_SUSPEND) has bit 0 (Gunyah's
++ * HLOS gets 3). This CPU's next timer deadline and its cluster's (or every CPU's) must leave the state's min-residency; a DENIED
++ * (another CPU woke) falls back to the CPU state at once. Level 3 needs the LLCC island slice reserved (sm8750_llcc_island).
++ * A state PSCI rejects as INVALID_PARAMETERS is disabled for that CPU (sm8750_pm_level_off).
++ *
++ * Choice: the deepest enabled level up to sm8750-cpuidle=N whose min-residency fits before the CPU's next timer deadline
++ * (cpu_data rtcPop, what XNU programmed the decrementer with) and whose exit latency fits every latency hold
++ * (sm8750_cpuidle_latency_hold), else WFI.
++ *
++ * Counters per CPU and state (entries, time in the state, in counter ticks) in machdep.sm8750_cpuidle, with the AOP's RPMh sleep
++ * counters (aosd, cxsd, ddr: the proof of CX collapse and DDR self-refresh). machdep.sm8750_cpuidle_level changes the level at
++ * run time, up to N.
++ */
++#include <kern/startup.h>
++#include <kern/thread_call.h>
++#include <kern/clock.h>
++#include <kern/cpu_number.h>
++#include <kern/simple_lock.h>
++#include <kern/misc_protos.h>
++#include <arm/cpu_data_internal.h>
++#include <arm/cpu_topology.h>
++#include <arm/machine_routines.h>
++#include <arm/rtclock.h>
++#include <arm64/proc_reg.h>
++#include <pexpert/pexpert.h>
++#include <vm/pmap.h>
++#include <machine/atomic.h>
++#include <sys/errno.h>
++#include <string.h>
++#include <arm64/sm8750_pm.h>
++#include <arm64/sm8750_pm_policy.h>
++#include <arm64/sm8750_s2idle_policy.h>
++#include <arm64/sm8750_pm_blockers.h>
++#include <console/serial_protos.h>
++#include <arm64/sm8750_rpmh.h>
++#include <arm64/sm8750_pdc.h>
++#include <IOKit/IOReturn.h>
++#include <arm64/sm8750_ipcc.h>
++#include <arm64/erhai_reset_cause.h>   /* the wake-reason byte's high half */
++
++#if defined(XNU_VM_GUEST)
++
++extern uint32_t ml_psci_conduit;          /* k27 0053: 1 HVC, 2 SMC (the ADT's /psci method) */
++#define SM8750_CONDUIT_SMC       2
++
++#define PSCI_VERSION            0x84000000ULL
++#define PSCI_CPU_SUSPEND64      0xC4000001ULL
++#define PSCI_CPU_OFF            0x84000002ULL
++#define PSCI_FEATURES           0x8400000AULL
++#define PSCI_SYSTEM_SUSPEND64   0xC400000EULL
++#define PSCI_SET_SUSPEND_MODE   0x8400000FULL
++#define PSCI_STAT_COUNT64       0xC4000011ULL
++#define PSCI_E_DENIED           (-3)
++
++/* A PSCI or vendor-hypervisor call through the conduit; SMCCC lets the callee clobber x0-x17. */
++static uint64_t
++sm8750_pm_call(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	if (ml_psci_conduit == SM8750_CONDUIT_SMC) {
++		__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
++		    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	} else {
++		__asm__ volatile ("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
++		    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	}
++	return x0;
++}
++
++/* The architected counter (19.2 MHz): what the idle statistics count in, unaffected by the timebase scaling and by the
++ * move of mach_absolute_time() across a suspend. */
++static inline uint64_t
++sm8750_counter(void)
++{
++	__builtin_arm_isb(ISB_SY);
++	return __builtin_arm_rsr64("CNTVCT_EL0");
++}
++
++#define SM8750_IDLE_LEVELS       SM8750_PM_LEVELS
++#define sm8750_idle_e            sm8750_pm_states_e
++
++struct sm8750_idle_cpu {
++	const struct sm8750_pm_state *table;
++	uint32_t cluster_mask;                  /* the CPUs of this CPU's cluster */
++	uint64_t residency_abs[SM8750_IDLE_LEVELS];
++	uint64_t entries[SM8750_IDLE_LEVELS];
++	uint64_t ticks[SM8750_IDLE_LEVELS];      /* time in the state, counter ticks */
++	uint64_t rejected[SM8750_IDLE_LEVELS];
++	uint64_t denied[SM8750_IDLE_LEVELS];
++	uint8_t  disabled[SM8750_IDLE_LEVELS];
++	int64_t  last_error;
++	bool     ready;
++	/* the last idle entry and exit (counter ticks) and the PSCI answer, for sm8750_stuck_dump on another CPU */
++	volatile uint64_t crumb_in, crumb_out;
++	volatile uint32_t crumb_param;
++	volatile int32_t crumb_level, crumb_ret;
++} __attribute__((aligned(128)));
++
++static struct sm8750_idle_cpu sm8750_idle[MAX_CPUS];
++
++bool sm8750_cpuidle_on;                     /* the idle loop calls sm8750_cpuidle_enter() */
++static int sm8750_cpuidle_max;              /* sm8750-cpuidle=N: the deepest level allowed */
++static _Atomic int sm8750_cpuidle_cur;      /* the level in force (machdep.sm8750_cpuidle_level) */
++static bool sm8750_sleep_on;                /* sm8750-sleep=1: system sleep is suspend-to-idle */
++
++/* The domains: the CPUs in a PSCI state (or about to enter one), their next deadlines, and the CPUs of each cluster. */
++static _Atomic uint32_t sm8750_idle_mask;
++static uint64_t sm8750_idle_until[MAX_CPUS];
++static uint32_t sm8750_all_mask;
++static bool sm8750_osi_wanted;              /* a domain state is allowed and the firmware has the mode */
++static bool sm8750_osi;                     /* OS-initiated mode in force */
++
++/* Exit-latency holds (sm8750_cpuidle_latency_hold): the tightest one, in us. */
++#define SM8750_LATENCY_SLOTS     8
++static uint32_t sm8750_latency_slot[SM8750_LATENCY_SLOTS];
++static _Atomic uint32_t sm8750_latency_us = UINT32_MAX;
++static SIMPLE_LOCK_DECLARE(sm8750_latency_lock, 0);
++
++/* What PSCI and Gunyah said at boot. */
++static int64_t sm8750_psci_version = -1, sm8750_psci_suspend_features = -1, sm8750_psci_system_suspend = -1,
++    sm8750_psci_set_mode = -1, sm8750_psci_cpu_off = -1, sm8750_psci_stat = -1;
++
++/* ---- the hardware this reads (read only): the AOP's RPMh sleep counters, the APPS RSC, the LLCC island slice ---- */
++
++/*
++ * The RPMh sleep statistics in AOP message RAM (piano's Linux DT sram@c3f0000, qcom,rpmh-stats; the record layout of Linux's
++ * qcom_stats, read as data): three 32-byte records from 0x48, {u32 name ("aosd", "cxsd", "ddr"), u32 count, u64 last entered,
++ * u64 last exited, u64 accumulated}, the times in 19.2 MHz ticks. cxsd and ddr accumulating as fast as the time asleep is
++ * what CX collapse and DDR self-refresh look like (Ubuntu's pass criterion).
++ */
++#define SM8750_RPMH_STATS        0x0C3F0000ULL
++#define SM8750_RPMH_RECORDS      0x48
++#define SM8750_APPS_RSC_DRV2     0x16520000ULL
++
++static volatile uint32_t *sm8750_rpmh_stats;
++static const volatile uint32_t *sm8750_smem;
++
++static inline void
++sm8750_append_fmt(size_t *pos, size_t len, int rc)
++{
++	if (rc <= 0 || len == 0) {
++		return;
++	}
++	const size_t add = (size_t)rc;
++	if (*pos + add < len) {
++		*pos += add;
++	} else {
++		*pos = len - 1;
++	}
++}
++
++static uint64_t
++sm8750_rd64(volatile uint32_t *p)
++{
++	uint32_t hi, lo;
++	do {
++		hi = p[1];
++		lo = p[0];
++	} while (p[1] != hi);
++	return ((uint64_t)hi << 32) | lo;
++}
++
++static size_t
++sm8750_rpmh_line(char *buf, size_t len)
++{
++	if (sm8750_rpmh_stats == NULL) {
++		return (size_t)snprintf(buf, len, "not mapped");
++	}
++	size_t n = 0;
++	for (int r = 0; r < 3; r++) {
++		volatile uint32_t *rec = sm8750_rpmh_stats + (SM8750_RPMH_RECORDS + 32 * r) / 4;
++		uint32_t name = rec[0], count = rec[1];
++		uint64_t acc = sm8750_rd64(rec + 6);
++		uint64_t ms = acc / 19200;
++		char tag[5];
++		for (int c = 0; c < 4; c++) {
++			char ch = (char)((name >> (8 * c)) & 0xff);
++			tag[c] = ch >= 0x20 && ch < 0x7f ? ch : '.';
++		}
++		tag[4] = 0;
++		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "%s%s %u entries %llu.%03llu s", r ? ", " : "", tag, count,
++		    ms / 1000, ms % 1000);
++	}
++	return n;
++}
++
++static void
++sm8750_pm_probe(void)
++{
++	if (sm8750_psci_version >= 0) {
++		return;
++	}
++	sm8750_psci_version = (int64_t)(int32_t)sm8750_pm_call(PSCI_VERSION, 0, 0, 0);   /* SMC32 calls: an int32 in w0 */
++	sm8750_psci_suspend_features = (int64_t)(int32_t)sm8750_pm_call(PSCI_FEATURES, PSCI_CPU_SUSPEND64, 0, 0);
++	sm8750_psci_system_suspend = (int64_t)(int32_t)sm8750_pm_call(PSCI_FEATURES, PSCI_SYSTEM_SUSPEND64, 0, 0);
++	sm8750_psci_set_mode = (int64_t)(int32_t)sm8750_pm_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
++	sm8750_psci_cpu_off = (int64_t)(int32_t)sm8750_pm_call(PSCI_FEATURES, PSCI_CPU_OFF, 0, 0);
++	sm8750_psci_stat = (int64_t)(int32_t)sm8750_pm_call(PSCI_FEATURES, PSCI_STAT_COUNT64, 0, 0);
++	printf("sm8750-pm: PSCI version %#llx; FEATURES: CPU_SUSPEND %lld (%s StateID%s), SYSTEM_SUSPEND %lld, SET_SUSPEND_MODE %lld, "
++	    "CPU_OFF %lld, STAT_COUNT %lld\n", sm8750_psci_version, sm8750_psci_suspend_features,
++	    sm8750_psci_suspend_features >= 0 && (sm8750_psci_suspend_features & 2) ? "extended" : "original",
++	    sm8750_psci_suspend_features >= 0 && (sm8750_psci_suspend_features & 1) ? ", OS-initiated mode supported" : "",
++	    sm8750_psci_system_suspend, sm8750_psci_set_mode, sm8750_psci_cpu_off, sm8750_psci_stat);
++	sm8750_rpmh_ensure_init();
++	const volatile uint32_t *rsc = (const volatile uint32_t *)(const volatile void *)sm8750_rsc_drv2;
++	sm8750_rpmh_stats = (volatile uint32_t *)ml_io_map(SM8750_RPMH_STATS, 0x1000);
++	sm8750_smem = (const volatile uint32_t *)ml_io_map_with_prot(SM8750_SMEM_PA, SM8750_SMEM_SIZE, VM_PROT_READ);
++	char line[160], smem_line[384];
++	sm8750_rpmh_line(line, sizeof(line));
++	printf("sm8750-pm: APPS RSC DRV2 id %#x, solver config %#x (hardware solver %s); RPMh sleep: %s\n", rsc ? rsc[0] : 0,
++	    rsc ? rsc[1] : 0, rsc && (rsc[1] & (1u << 24)) ? "on" : "off", line);
++	sm8750_smem_sleep_line(smem_line, sizeof(smem_line));
++	printf("sm8750-pm: sleep blockers at boot: smem %s\n", smem_line);
++	sm8750_llcc_init();
++}
++
++/* ---- the choice ---- */
++
++/*
++ * bsdinit_task, before launchd: allow the PSCI states. Every CPU runs by then (processor_boot): the firmware can lose the wakeup
++ * of a CPU that is suspended while another one is powered on.
++ */
++void
++sm8750_cpuidle_start(void)
++{
++	if (!sm8750_cpuidle_on) {
++		return;
++	}
++	sm8750_osi = sm8750_osi_wanted && (int32_t)sm8750_pm_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0) == 0;
++	os_atomic_store(&sm8750_cpuidle_cur, sm8750_cpuidle_max, release);
++	printf("sm8750-cpuidle: level %d allowed, %s\n", sm8750_cpuidle_max, sm8750_osi ? "OS-initiated" : "platform-coordinated");
++}
++
++static void
++sm8750_idle_cpu_setup(cpu_data_t *cdp, struct sm8750_idle_cpu *pc)
++{
++	pc->table = cdp->cpu_cluster_type == CLUSTER_TYPE_P ? sm8750_pm_states_p : sm8750_pm_states_e;
++	for (int l = 0; l < SM8750_IDLE_LEVELS; l++) {
++		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
++	}
++	const ml_topology_info_t *t = ml_get_topology_info();
++	pc->cluster_mask = 0;
++	for (unsigned i = 0; i < t->num_cpus; i++) {
++		if (t->cpus[i].cluster_id == cdp->cpu_cluster_id && t->cpus[i].cpu_id < MAX_CPUS) {
++			pc->cluster_mask |= 1u << t->cpus[i].cpu_id;
++		}
++	}
++	pc->ready = true;
++}
++
++/* The earliest deadline of the CPUs in MASK (all in the idle mask); acquire after reading the mask. */
++static uint64_t
++sm8750_domain_until(uint32_t mask)
++{
++	uint64_t until = UINT64_MAX;
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		if ((mask & (1u << cpu)) && os_atomic_load(&sm8750_idle_until[cpu], relaxed) < until) {
++			until = os_atomic_load(&sm8750_idle_until[cpu], relaxed);
++		}
++	}
++	return until;
++}
++
++/*
++ * The level for CPU, idle until UNTIL (abs), at most MAX; 0 is WFI (sm8750_pm_policy.h decides). With a level >= 1 the CPU's bit
++ * is set in the idle mask (sm8750_idle_do clears it after CPU_SUSPEND) and *param is the power_state.
++ */
++static int
++sm8750_idle_pick(struct sm8750_idle_cpu *pc, int cpu, int max, uint64_t now, uint64_t until, uint32_t *param)
++{
++	struct sm8750_pm_pick p = {
++		.table = pc->table, .residency = pc->residency_abs, .disabled = pc->disabled, .max = max, .now = now, .until = until,
++		.latency_us = os_atomic_load(&sm8750_latency_us, relaxed), .cluster_mask = pc->cluster_mask, .all_mask = sm8750_all_mask,
++	};
++	if (sm8750_pm_pick_cpu(&p) == 0) {
++		return 0;
++	}
++	os_atomic_store(&sm8750_idle_until[cpu], until, relaxed);
++	p.idle = os_atomic_or_orig(&sm8750_idle_mask, 1u << cpu, acq_rel) | (1u << cpu);
++	if (max >= 2 && (p.idle & p.cluster_mask) == p.cluster_mask) {
++		p.cluster_until = sm8750_domain_until(p.cluster_mask);
++		if (max >= 3 && (p.idle & p.all_mask) == p.all_mask) {
++			p.all_until = sm8750_domain_until(p.all_mask);
++		}
++	}
++	return sm8750_pm_pick_domain(&p, param);
++}
++
++/*
++ * Enter LEVEL (0: WFI) with interrupts masked, PARAM its power_state; T0 the counter when the idle period started. Every state
++ * keeps the CPU's context, so there is no entry point to come back through (as Linux's psci_cpu_suspend_enter).
++ */
++static void
++sm8750_idle_do(cpu_data_t *cdp, struct sm8750_idle_cpu *pc, int level, uint32_t param, uint64_t t0)
++{
++	const int cpu = cdp->cpu_number;
++	if (level > 0) {
++		sm8750_idle_crumb(pc, level, param);
++		int64_t r = (int64_t)sm8750_pm_call(PSCI_CPU_SUSPEND64, param, 0, 0);
++		if (r == PSCI_E_DENIED && level >= 2) {
++			/* OSI: a CPU of the domain was not suspended after all; this CPU's own state instead */
++			pc->denied[level]++;
++			level = 1;
++			sm8750_idle_crumb(pc, level, pc->table[1].param);
++			r = (int64_t)sm8750_pm_call(PSCI_CPU_SUSPEND64, pc->table[1].param, 0, 0);
++		}
++		pc->crumb_ret = (int32_t)r;
++		os_atomic_andnot(&sm8750_idle_mask, 1u << cpu, release);
++		if (r != 0) {
++			pc->rejected[level]++;
++			pc->last_error = r;
++			if (sm8750_pm_level_off(r)) {
++				pc->disabled[level] = 1;
++			}
++			__builtin_arm_dsb(DSB_SY);
++			__builtin_arm_wfi();
++			level = 0;
++		}
++	} else {
++		sm8750_idle_crumb(pc, 0, 0);
++		__builtin_arm_dsb(DSB_SY);
++		__builtin_arm_wfi();
++	}
++	const uint64_t now = sm8750_counter();
++	pc->crumb_out = now;
++	pc->entries[level]++;
++	pc->ticks[level] += now - t0;
++}
++
++void
++sm8750_cpuidle_enter(cpu_data_t *cdp)
++{
++	struct sm8750_idle_cpu *pc = &sm8750_idle[cdp->cpu_number];
++	if (__improbable(!pc->ready)) {
++		sm8750_idle_cpu_setup(cdp, pc);
++	}
++	const uint64_t t0 = sm8750_counter();
++	uint32_t param = 0;
++	int level = sm8750_idle_pick(pc, cdp->cpu_number, os_atomic_load(&sm8750_cpuidle_cur, relaxed), mach_absolute_time(),
++	    cdp->rtcPop, &param);
++	sm8750_idle_do(cdp, pc, level, param, t0);
++}
++
++/* ---- latency holds ---- */
++
++int
++sm8750_cpuidle_latency_hold(uint32_t max_exit_us)
++{
++	int handle = -1;
++	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
++	uint32_t tightest = UINT32_MAX;
++	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
++		if (handle < 0 && sm8750_latency_slot[i] == 0) {
++			sm8750_latency_slot[i] = max_exit_us ? max_exit_us : 1;
++			handle = i;
++		}
++		if (sm8750_latency_slot[i] != 0 && sm8750_latency_slot[i] < tightest) {
++			tightest = sm8750_latency_slot[i];
++		}
++	}
++	os_atomic_store(&sm8750_latency_us, tightest, release);
++	simple_unlock(&sm8750_latency_lock);
++	return handle;
++}
++
++void
++sm8750_cpuidle_latency_release(int handle)
++{
++	if (handle < 0 || handle >= SM8750_LATENCY_SLOTS) {
++		return;
++	}
++	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
++	sm8750_latency_slot[handle] = 0;
++	uint32_t tightest = UINT32_MAX;
++	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
++		if (sm8750_latency_slot[i] != 0 && sm8750_latency_slot[i] < tightest) {
++			tightest = sm8750_latency_slot[i];
++		}
++	}
++	os_atomic_store(&sm8750_latency_us, tightest, release);
++	simple_unlock(&sm8750_latency_lock);
++}
++
++/* ---- the report ---- */
++
++static size_t
++sm8750_cpuidle_line(char *buf, size_t len, unsigned cpu)
++{
++	struct sm8750_idle_cpu *pc = &sm8750_idle[cpu];
++	const uint64_t span = sm8750_counter();
++	size_t n = 0;
++	if (!pc->ready) {
++		return (size_t)snprintf(buf, len, "cpu%u not idle yet", cpu);
++	}
++	n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "cpu%u", cpu);
++	const int top = sm8750_sleep_on ? SM8750_IDLE_LEVELS - 1 : sm8750_cpuidle_max;     /* a suspend goes down to ss3 */
++	for (int l = 0; l <= top; l++) {
++		uint64_t t = pc->ticks[l], e = pc->entries[l];
++		uint64_t permille = t * 1000 / span;
++		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "%s state %s entries %llu residency %llu.%llu%%",
++		    l ? "," : "", pc->table[l].name, e, permille / 10, permille % 10);
++	}
++	uint64_t rejected = 0, denied = 0;
++	for (int l = 1; l < SM8750_IDLE_LEVELS; l++) {
++		rejected += pc->rejected[l];
++		denied += pc->denied[l];
++	}
++	n += (size_t)snprintf(buf + n, len > n ? len - n : 0, " (denied %llu, rejected %llu, last error %lld%s%s%s)", denied, rejected,
++	    pc->last_error, pc->disabled[1] ? ", ret off" : "", pc->disabled[2] ? ", cl5 off" : "", pc->disabled[3] ? ", ss3 off" : "");
++	return n;
++}
++
++size_t
++sm8750_cpuidle_format(char *buf, size_t len)
++{
++	size_t n = (size_t)snprintf(buf, len, "level %d of %d, %s mode, latency limit %u us; psci version %#llx, CPU_SUSPEND "
++	    "features %lld\n", os_atomic_load(&sm8750_cpuidle_cur, relaxed), sm8750_cpuidle_max, sm8750_osi ? "OS-initiated" :
++	    "platform-coordinated", os_atomic_load(&sm8750_latency_us, relaxed),
++	    sm8750_psci_version, sm8750_psci_suspend_features);
++	unsigned max = (unsigned)ml_get_max_cpu_number();
++	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
++		n += sm8750_cpuidle_line(buf + n, len - n, cpu);
++		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "\n");
++	}
++	if (n + 1 < len) {
++		n += (size_t)snprintf(buf + n, len - n, "rpmh ");
++		n += sm8750_rpmh_line(buf + n, len > n ? len - n : 0);
++		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "\n");
++	}
++	if (n + 1 < len) {
++		n += sm8750_llcc_line(buf + n, len - n);
++		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "\n");
++	}
++	return n < len ? n : len - 1;
++}
++
++int
++sm8750_cpuidle_level(void)
++{
++	return os_atomic_load(&sm8750_cpuidle_cur, relaxed);
++}
++
++int
++sm8750_cpuidle_set_level(int level)
++{
++	if (!sm8750_cpuidle_on || level < 0 || level > sm8750_cpuidle_max) {
++		return EINVAL;
++	}
++	os_atomic_store(&sm8750_cpuidle_cur, level, relaxed);
++	printf("sm8750-cpuidle: level %d (machdep.sm8750_cpuidle_level)\n", level);
++	return 0;
++}
++
++/* ---- boot ---- */
++
++/* The domain bookkeeping: from the boot CPU, before any other CPU runs (EARLY_BOOT). */
++static void
++sm8750_pm_domains_setup(int deepest)
++{
++	const ml_topology_info_t *t = ml_get_topology_info();
++	sm8750_all_mask = 0;
++	for (unsigned i = 0; i < t->num_cpus; i++) {
++		if (t->cpus[i].cpu_id < MAX_CPUS) {
++			sm8750_all_mask |= 1u << t->cpus[i].cpu_id;
++		}
++	}
++	if (deepest < 2) {
++		return;
++	}
++	if (!sm8750_pm_osi_supported(sm8750_psci_suspend_features) || sm8750_psci_set_mode < 0) {
++		printf("sm8750-pm: no OS-initiated mode (FEATURES %lld, SET_SUSPEND_MODE %lld): domain states as platform-coordinated votes\n",
++		    sm8750_psci_suspend_features, sm8750_psci_set_mode);
++		return;
++	}
++	sm8750_osi_wanted = true;
++}
++
++static void
++sm8750_cpuidle_init(void)
++{
++	uint32_t level = 0;
++	PE_parse_boot_argn("sm8750-cpuidle", &level, sizeof(level));
++	if (level == 0) {
++		return;
++	}
++	if (ml_psci_conduit != SM8750_CONDUIT_SMC) {
++		printf("sm8750-pm: PSCI is not through SMC (ADT /psci): native only, sm8750-cpuidle stays off\n");
++		return;
++	}
++	sm8750_pm_probe();
++	if (sm8750_psci_suspend_features < 0) {
++		printf("sm8750-cpuidle: PSCI_FEATURES(CPU_SUSPEND) = %lld: no CPU_SUSPEND, WFI as before\n", sm8750_psci_suspend_features);
++		return;
++	}
++	if (level > SM8750_IDLE_LEVELS - 1) {
++		level = SM8750_IDLE_LEVELS - 1;
++	}
++	uint32_t reserved_ways, bonus_ways;
++	if (level == 3 && !sm8750_llcc_island(&reserved_ways, &bonus_ways)) {
++		level = 2;
++	}
++	sm8750_pm_domains_setup((int)level);
++	sm8750_cpuidle_max = (int)level;
++	printf("sm8750-cpuidle: level %u (%s%s%s) from launchd on, the deepest state that fits before the next timer, else WFI\n",
++	    level, "ret", level >= 2 ? ", cl5" : "", level >= 3 ? ", ss3" : "");
++	__builtin_arm_dmb(DMB_ISH);
++	sm8750_cpuidle_on = true;
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, sm8750_cpuidle_init);
++
+ /* ---- the Gunyah watchdog across the suspend: a holder of it (machine_routines.c sm8750_watchdog_*) ---- */
++
++#else /* !defined(XNU_VM_GUEST) */
++
++size_t
++sm8750_cpuidle_format(char *buf, size_t len)
++{
++	return (size_t)snprintf(buf, len, "not built\n");
++}
++
++int
++sm8750_cpuidle_level(void)
++{
++	return 0;
++}
++
++int
++sm8750_cpuidle_set_level(int level __unused)
++{
++	return EINVAL;
++}
++
++int
++sm8750_cpuidle_latency_hold(uint32_t max_exit_us __unused)
++{
++	return -1;
++}
++
++void
++sm8750_cpuidle_latency_release(int handle __unused)
++{
++}
++
++#endif /* defined(XNU_VM_GUEST) */
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index c1805b9..f763f78 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -1,3 +1,36 @@
++/*
++ * CPU idle through PSCI CPU_SUSPEND (sm8750-cpuidle), and system sleep as suspend-to-idle (sm8750-sleep), native on
++ * SM8750 (EL1 under Gunyah). The watchdog's owner and the boot guard are in
++ * machine_routines.c.
++ */
++#ifndef _ARM64_SM8750_PM_H_
++#define _ARM64_SM8750_PM_H_
++
++#include <sys/cdefs.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <stdarg.h>
++
++#ifdef MACH_KERNEL_PRIVATE
++#include <arm/cpu_data_internal.h>
++
++/* The idle loop's hook (cpu_idle, interrupts masked) in place of its WFI, when sm8750_cpuidle_on. */
++extern bool sm8750_cpuidle_on;
++void sm8750_cpuidle_enter(cpu_data_t *cdp);
++
++__BEGIN_DECLS
++/* machdep.sm8750_cpuidle (string) and machdep.sm8750_cpuidle_level (int, read-write up to the boot argument's level) */
++size_t sm8750_cpuidle_format(char *buf, size_t len);
++int sm8750_cpuidle_level(void);
++int sm8750_cpuidle_set_level(int level);
++/*
++ * An exit-latency hold: while held, no idle state slower than MAX_EXIT_US to leave is entered. Returns a handle for the release, -1 when the 8 slots are
++ * taken. Thread or interrupt context; cheap. Native kexts link it by name (the KC builder resolves kernel symbols).
++ */
++int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
++void sm8750_cpuidle_latency_release(int handle);
++
+ /*
+  * The Gunyah watchdog's one owner (machine_routines.c). WHO is a SM8750_WDT_* of sm8750_guard_policy.h; the first holder
+  * enables it (bite 32 s after the last ping), the last one out disables it. hold returns whether it is enabled; ping is a
+@@ -35,3 +68,6 @@ void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
+ size_t erhai_panic_record_format(char *buf, size_t len);
+ size_t erhai_panic_area_format(char *buf, size_t len);
+ const char *erhai_panic_console(uint32_t *len);
++__END_DECLS
++
++#endif /* _ARM64_SM8750_PM_H_ */
+diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+new file mode 100644
+index 0000000..d1fcf77
+--- /dev/null
++++ b/osfmk/arm64/sm8750_pm_policy.h
+@@ -0,0 +1,106 @@
++/*
++ * The decisions of osfmk/arm64/sm8750_pm.c that touch no hardware, as plain inline C so that they are host-tested.
++ * No kernel headers.
++ */
++#ifndef SM8750_PM_POLICY_H
++#define SM8750_PM_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define SM8750_PM_LEVELS         4   /* 0 WFI, 1 ret (CPU), 2 cl5 (cluster), 3 ss3 (CPU subsystem) */
++
++struct sm8750_pm_state {
++	const char *name;
++	uint32_t    param;              /* PSCI power_state, extended StateID format */
++	uint32_t    entry_us, exit_us, residency_us;
++};
++
++/* The SoC's states (Linux sm8750.dtsi, idle-states and domain-idle-states): cores 0-5 (E) and cores 6-7 (P). */
++static const struct sm8750_pm_state sm8750_pm_states_e[SM8750_PM_LEVELS] = {
++	{ "wfi", 0, 0, 0, 0 },
++	{ "ret", 0x00000004, 93, 129, 560 },
++	{ "cl5", 0x01000054, 2150, 1983, 9144 },
++	{ "ss3", 0x0200c354, 2800, 4400, 10150 },
++};
++static const struct sm8750_pm_state sm8750_pm_states_p[SM8750_PM_LEVELS] = {
++	{ "wfi", 0, 0, 0, 0 },
++	{ "ret", 0x00000004, 172, 130, 686 },
++	{ "cl5", 0x01000054, 2150, 1983, 9144 },
++	{ "ss3", 0x0200c354, 2800, 4400, 10150 },
++};
++
++/* The inputs of one idle choice; times in one unit (the caller's), RESIDENCY per level in it. */
++struct sm8750_pm_pick {
++	const struct sm8750_pm_state *table;
++	const uint64_t *residency;
++	const uint8_t *disabled;
++	int      max;                   /* the deepest level allowed: 3 only with the LLCC island reserved */
++	uint64_t now, until;            /* now, and this CPU's next deadline */
++	uint32_t latency_us;            /* the tightest exit-latency hold (UINT32_MAX: none) */
++	uint32_t idle;                  /* the CPUs in a PSCI state, this one included */
++	uint32_t cluster_mask, all_mask;
++	uint64_t cluster_until, all_until;   /* the earliest deadline of the cluster's CPUs, of all CPUs (when they are all idle) */
++};
++
++/*
++ * After CPU_SUSPEND returned R for a level: whether the level goes off for this CPU. Only INVALID_PARAMETERS (PSCI DEN0022 5.4.2):
++ * the firmware refuses the level's power_state, a constant of the DT, so every later call gets the same answer. DENIED (OS-initiated
++ * coordination) and a return at once (a pending wakeup: a retention state returns on any wakeup event) keep it, as in Linux, whose
++ * cpuidle core only counts a rejected entry.
++ */
++#define SM8750_PSCI_INVALID_PARAMETERS   (-2)
++static inline bool
++sm8750_pm_level_off(int64_t r)
++{
++	return r == SM8750_PSCI_INVALID_PARAMETERS;
++}
++
++static inline bool
++sm8750_pm_fits(uint64_t now, uint64_t until, uint64_t residency)
++{
++	return until > now && until - now >= residency;
++}
++
++/* Whether the CPU state (level 1) is worth entering: 1, else 0 (WFI). */
++static inline int
++sm8750_pm_pick_cpu(const struct sm8750_pm_pick *p)
++{
++	return p->max >= 1 && !p->disabled[1] && sm8750_pm_fits(p->now, p->until, p->residency[1]) &&
++	       p->table[1].exit_us <= p->latency_us ? 1 : 0;
++}
++
++/* With the CPU state chosen: the deepest domain level (1..3) and its param, as Linux's OSI domain idle sends it (the domain's
++ * param in place of the CPU's): a cluster's only when this CPU completes it, the system's only when all CPUs are idle. */
++static inline int
++sm8750_pm_pick_domain(const struct sm8750_pm_pick *p, uint32_t *param)
++{
++	*param = p->table[1].param;
++	if (p->max < 2 || (p->idle & p->cluster_mask) != p->cluster_mask || p->disabled[2] || p->table[2].exit_us > p->latency_us ||
++	    !sm8750_pm_fits(p->now, p->cluster_until, p->residency[2])) {
++		return 1;
++	}
++	*param = p->table[2].param;
++	if (p->max < 3 || (p->idle & p->all_mask) != p->all_mask || p->disabled[3] ||
++	    p->table[3].exit_us > p->latency_us || !sm8750_pm_fits(p->now, p->all_until, p->residency[3])) {
++		return 2;
++	}
++	*param = p->table[3].param;
++	return 3;
++}
++
++/* PSCI_FEATURES(CPU_SUSPEND): bit 1 extended StateID format, bit 0 OS-initiated mode. */
++static inline bool
++sm8750_pm_osi_supported(int64_t features)
++{
++	return features >= 0 && (features & 1) != 0;
++}
++
++/* The LLCC ISLAND1 slice (SCID 12) as CX collapse needs it: reserved ways 0x7fffffff, no bonus ways. */
++static inline bool
++sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
++{
++	return reserved_ways == 0x7fffffffu && bonus_ways == 0;
++}
++
++#endif /* SM8750_PM_POLICY_H */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index d24eea1..f2137e8 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -69,6 +69,7 @@ osfmk/arm/machine_cpuid.c	standard
+ osfmk/arm/machine_routines_common.c		standard
+ osfmk/arm64/lock_ticket_pv.c		optional config_pv_ticket
+ osfmk/arm64/machine_routines.c		standard
++osfmk/arm64/sm8750_pm.c		standard
+ osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
+ osfmk/arm64/machine_task.c		standard
+ osfmk/arm/machine_routines_apple.c	optional nos_arm_asm
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..7396c4c 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1346,10 +1346,6 @@ processor_boot(
+ 	} else {
+ 		processor->last_startup_reason = REASON_SYSTEM;
+ 
+-		/*
+-		 * We don't wait for startup to finish, so all CPUs can start
+-		 * in parallel.
+-		 */
+ 		processor_dostartup(processor, true);
+ 	}
+ 
+@@ -1357,6 +1353,14 @@ processor_boot(
+ 
+ 	lck_mtx_unlock(&processor_updown_lock);
+ 	lck_mtx_unlock(&cluster_powerdown_lock);
++
++	/*
++	 * SM8750: one CPU at a time, as Linux starts them. A CPU powered on while the firmware
++	 * still powers on another one may never wake from its first CPU_SUSPEND.
++	 */
++	if (processor != master_processor) {
++		processor_wait_for_start(processor, PROCESSOR_FIRST_BOOT);
++	}
+ }
+ 
+ /*

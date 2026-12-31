@@ -14,7 +14,7 @@ namespace sm8750camera {
 constexpr uint32_t kIovaWindowBase = 0x20000000;   // 512 MiB: inside the first 1 GiB of a 32-bit input space (WifiHw.h's value)
 constexpr uint32_t kIovaBlockBytes = 2u << 20;
 constexpr uint32_t kIovaPageBytes = 4096u;
-// The largest arena of a mode, the rear sensor's 4160x3120 RAW10 frame and its guard (CameraStream.h checks every mode against it).
+// The largest arena: a 4160x3120 RAW10 frame and its guard. CameraStream.h checks every sensor's mode against it.
 constexpr uint32_t kMaxCameraArenaBytes = 16u << 20;
 namespace iova {
 

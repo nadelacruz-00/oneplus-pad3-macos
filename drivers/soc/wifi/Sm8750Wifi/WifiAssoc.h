@@ -165,8 +165,7 @@ inline bool regChannel(const RegDomain &reg, uint32_t freq, RegChannel &out)
 
 // Firmware 5 GHz regulatory rules may split one contiguous band at a DFS boundary
 // (ath12k/reg.c): validate every 20 MHz subchannel and enforce bandwidth/radiation flags.
-inline bool regBondedBand(const RegDomain &reg, unsigned center, unsigned width, bool allowRadar,
-                          RegChannel &limits, bool ofdm = true)
+inline bool regBondedBand(const RegDomain &reg, unsigned center, unsigned width, RegChannel &limits)
 {
   const uint32_t maximum = center >= 4900 ? reg.maxBw5 : reg.maxBw24;
   if (!center || !reg.seen || reg.rulesDropped || (maximum < width && (maximum || width > 20))) return false;
@@ -174,7 +173,7 @@ inline bool regBondedBand(const RegDomain &reg, unsigned center, unsigned width,
   result.freq = center;
   result.powerDbm = 127;
   const unsigned low = center - width / 2, high = center + width / 2;
-  const unsigned forbidden = kRegRuleFlagDisabled | (ofdm ? kRegRuleFlagNoOfdm : 0u) |
+  const unsigned forbidden = kRegRuleFlagDisabled | kRegRuleFlagNoOfdm |
                              (width >= 40 ? kRegRuleFlagNoHt40 : 0u) |
                              (width >= 80 ? kRegRuleFlagNo80Mhz : 0u) |
                              kRegRuleFlagNo20Mhz |
@@ -187,7 +186,7 @@ inline bool regBondedBand(const RegDomain &reg, unsigned center, unsigned width,
       const unsigned start = r.startKhz > low ? r.startKhz : low;
       const unsigned end = r.endKhz < high ? r.endKhz : high;
       if (r.maxBwMhz < end - start) return false;
-      if ((r.flags & forbidden) || (!allowRadar && (r.flags & kRegRuleFlagRadar))) return false;
+      if (r.flags & forbidden) return false;
       result.passive = result.passive || (r.flags & (kRegRuleFlagRadar | kRegRuleFlagNoIr)) != 0;
       result.radar = result.radar || (r.flags & kRegRuleFlagRadar) != 0;
       if (r.powerDbm < result.powerDbm) result.powerDbm = r.powerDbm;
@@ -213,14 +212,14 @@ inline uint32_t regChannelMaxBw(const RegDomain &reg, uint32_t freq)
   if (freq >= 4900) {
     constexpr uint32_t kCenters80[] = {5210, 5290, 5530, 5610, 5690, 5775};
     for (uint32_t c : kCenters80)
-      if (freq + 30 >= c && freq <= c + 30 && regBondedBand(reg, c, 80, true, limits)) return 80;
+      if (freq + 30 >= c && freq <= c + 30 && regBondedBand(reg, c, 80, limits)) return 80;
     constexpr uint32_t kCenters40[] = {5190, 5230, 5270, 5310, 5510, 5550, 5590, 5630, 5670, 5710, 5755, 5795};
     for (uint32_t c : kCenters40)
-      if ((freq + 10 == c || freq == c + 10) && regBondedBand(reg, c, 40, true, limits)) return 40;
+      if ((freq + 10 == c || freq == c + 10) && regBondedBand(reg, c, 40, limits)) return 40;
   } else {
     // Valid 2.4 GHz HT40 center frequencies span 2422..2462 MHz (ch 1+5 through ch 9+13).
-    if ((freq + 10 <= 2462 && regBondedBand(reg, freq + 10, 40, true, limits)) ||
-        (freq >= 2432 && regBondedBand(reg, freq - 10, 40, true, limits)))
+    if ((freq + 10 <= 2462 && regBondedBand(reg, freq + 10, 40, limits)) ||
+        (freq >= 2432 && regBondedBand(reg, freq - 10, 40, limits)))
       return 40;
   }
   return 20;
@@ -274,11 +273,10 @@ inline uint32_t chanInfoWord(const RegChannel &channel, uint32_t mode)
 
 // The regulatory event turned into the channel list: every channel of WifiHw.h its rules allow. The powers go in in half dBm,
 // which is the unit of this command (a started device's own are whole dBm).
-inline void chanListBuild(ChanList &list, const RegDomain &reg, bool with5GHz)
+inline void chanListBuild(ChanList &list, const RegDomain &reg)
 {
   renew(list);
   for (unsigned band = 0; band < 2; ++band) {
-    if (band == 1 && !with5GHz) break;
     const uint32_t *channels = band ? kAssocChannels5 : kAssocChannels24;
     const unsigned count = band ? unsigned(sizeof kAssocChannels5 / sizeof kAssocChannels5[0])
                                 : unsigned(sizeof kAssocChannels24 / sizeof kAssocChannels24[0]);
@@ -391,11 +389,10 @@ constexpr uint32_t kPdevParamCount = 6;
 // The channel list a chip with no usable regulatory event still takes: every channel of WifiHw.h, the 5 GHz band's radar
 // channels marked passive, which is what a host's own regulatory database would have said about them. Used only when the
 // firmware's event did not arrive (the event is always preferred: it is the chip's own domain).
-inline void chanListFallback(ChanList &list, bool with5GHz)
+inline void chanListFallback(ChanList &list)
 {
   renew(list);
   for (unsigned band = 0; band < 2; ++band) {
-    if (band == 1 && !with5GHz) break;
     const uint32_t *channels = band ? kAssocChannels5 : kAssocChannels24;
     const unsigned count = band ? unsigned(sizeof kAssocChannels5 / sizeof kAssocChannels5[0])
                                 : unsigned(sizeof kAssocChannels24 / sizeof kAssocChannels24[0]);
@@ -432,9 +429,9 @@ struct VdevStart {
   bool passive = false, radar = false, pmf = false;
 };
 
-inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start, bool restart)
+inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start)
 {
-  wmiBegin(w, buffer, capacity, restart ? kWmiCmdVdevRestart : kWmiCmdVdevStart);
+  wmiBegin(w, buffer, capacity, kWmiCmdVdevStart);
   uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, kWmiVdevStartWords);
   if (cmd) {
     wmiPut(cmd, 0, start.vdevId);
@@ -470,11 +467,6 @@ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t ca
   }
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no notice-of-absence descriptors
   return wmiEnd(w);
-}
-
-inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start)
-{
-  return assocBuildVdevStartEx(w, buffer, capacity, start, false);
 }
 
 struct VdevStartResp {
@@ -539,7 +531,7 @@ inline uint32_t assocBuildVdevSetParam(WmiWriter &w, uint8_t *buffer, uint32_t c
 }
 
 // The station's power save: the device, the mode (level 7 sends it off: nothing of the join may let the radio sleep between the
-// handshake's frames; level 8 may turn it on once the port is open, sm8750-wifi-ps).
+// handshake's frames; level 8 turns it on once the port is open).
 inline uint32_t assocBuildPowersaveMode(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, uint32_t mode)
 {
   wmiBegin(w, buffer, capacity, kWmiCmdStaPowersaveMode);

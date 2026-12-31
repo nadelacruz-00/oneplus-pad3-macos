@@ -391,7 +391,7 @@ static void testTtyCloseReopenAndControllerReset()
   tx.push({0x01u, 0x05u, 0x20u, 0x06u, 0xc0u, 0x11u, 0x22u, 0x33u, 0x44u, 0xc5u});  // LE_Set_Random_Address
   assert(shim.pullFrame([&](uint8_t *d, uint32_t m) { return tx.take(d, m); }) == 1);
   shim.consumeForwarded();
-  assert(shim.hasRandomAddress);
+  assert(shim.hasRandomAddress());
 
   // Controller starts a 12 B ATT MTU Response (first 5 B delivered before close), then host queues a VSC + partial ACL TX.
   const auto rsp185 = makeAttMtuAcl(0x0040u, 0x2u, 0x03u, 185u);
@@ -414,7 +414,7 @@ static void testTtyCloseReopenAndControllerReset()
   // TTY close -> resetSession(): discards partial TX + queued synthetic RX, preserves rxFramer & controller state.
   shim.resetSession();
   assert(!shim.txPending() && shim.rxAvailable() == 0u);
-  assert(shim.rxFramer.pos == 5u && shim.hasRandomAddress);
+  assert(shim.rxFramer.pos == 5u && shim.hasRandomAddress());
 
   // Finish the remaining 7 bytes of that in-flight RX packet; rxFramer returns cleanly to 0.
   assert(shim.forwardRealRx(rsp185.data() + 5u, 7u, [&](const uint8_t *p, size_t n) {
@@ -441,7 +441,7 @@ static void testTtyCloseReopenAndControllerReset()
   assert(shim.forwardRealRx(rsp185.data(), 4u, [&](const uint8_t *, size_t n) { return n; }) == 4u);
   assert(shim.rxFramer.pos == 4u);
   shim.resetController();
-  assert(shim.rxFramer.pos == 0u && !shim.hasRandomAddress && shim.advSetRandomMask == 0u && shim.scoMtu == 0u);
+  assert(shim.rxFramer.pos == 0u && !shim.hasRandomAddress() && shim.advSetRandomMask == 0u && shim.scoMtu == 0u);
 }
 
 // 4. H4 oversized TX (> kTxBufBytes) and RX recovery (#74).

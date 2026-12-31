@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../EnterpriseState.h"
+#include "../HandshakeTimeout.h"
 #include "../SaeCrypto.h"
 
 static int gFails;
@@ -278,6 +279,13 @@ int main(void)
   CHECK(!ent.pmk_ready && ent.pmk_generation == 0 && ent.early_m1_len == 0);
   for (size_t i = 0; i < sizeof ent.pmk; i++) CHECK(ent.pmk[i] == 0);
   ent_state_wipe(&ent);
+
+  // 6. The port is waited for without a timeout, except for message 1 of the four-way handshake.
+  CHECK(supplicant_m1_wait_ms(0, 0, 50000) == -1);        // not associated, or the port is open
+  CHECK(supplicant_m1_wait_ms(1, 1000, 50000) == -1);     // message 1 came
+  CHECK(supplicant_m1_wait_ms(0, 1000, 1000) == 10000 && supplicant_m1_wait_ms(0, 1000, 4500) == 6500);
+  CHECK(supplicant_m1_wait_ms(0, 1000, 10999) == 1 && supplicant_m1_wait_ms(0, 1000, 11000) == 0);
+  CHECK(supplicant_m1_wait_ms(0, 1000, 99999) == 0);
 
   printf(gFails ? "sae_host: %d failure(s)\n" : "sae_host: all checks passed\n", gFails);
   return gFails ? 1 : 0;

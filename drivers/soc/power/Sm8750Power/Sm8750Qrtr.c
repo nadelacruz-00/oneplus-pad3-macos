@@ -28,7 +28,7 @@ static const QcomPdDomain kDomains[] = {
 
 static QcomQrtr gQrtr;
 static Sm8750AdspChannel *gChannel;
-static uint32_t gStage, gRequests, gAnswers;
+static uint32_t gStage;
 
 /* The charger domain's state from the DSP's service registry notifier (Servreg.h): registered once the notifier (0x42, instance 74)
  * is announced, then every indication is acknowledged. gPdState: 0 unknown, else a SERVREG_STATE_* value; gPdUps counts the times it
@@ -205,7 +205,6 @@ static void deliverAndUnlock(IOLock *lock)
     void *context = NULL;
     IOLockLock(lock);
     const int ok = claim(slot, number, &c, &context);
-    if (ok) gPorts.delivered++;
     IOLockUnlock(lock);
     if (!ok) return;
     if (c.receive) {
@@ -225,7 +224,6 @@ static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
     QcomQmiMessage m;
     uint32_t size = 0;
     char name[48] = "?";
-    gRequests++;
     if (!qcom_qmi_parse(data, length, &m)) {
         const uint8_t *text = qcom_qmi_tlv(&m, 0x01, &size);
         for (uint32_t i = 0; text && i < size && i < sizeof name - 1; ++i) name[i] = text[i] >= 32 && text[i] < 127 ? (char)text[i] : '.';
@@ -233,7 +231,6 @@ static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
     }
     const uint32_t n = qcom_servloc_answer(kDomains, sizeof kDomains / sizeof kDomains[0], data, length, answer, sizeof answer);
     const int sent = n && !qcom_qrtr_send_data(q, port, node, from, answer, n);
-    if (sent) gAnswers++;
     IOLog("Sm8750Power: qrtr: the DSP asks the locator for \"%s\": %s\n", name, sent ? "answered" : n ? "answer not sent" : "not answered");
 }
 
@@ -376,7 +373,6 @@ int sm8750_qrtr_send(int port, uint32_t node, uint32_t to_port, const void *data
         gSendKeep = kClientKeep;
         rc = qcom_qrtr_send_data(&gQrtr, (uint32_t)port, node, to_port, (const uint8_t *)data, length) ? -1 : 0;
         gSendKeep = 0;
-        if (rc) gPorts.refused++;
     }
     IOLockUnlock(lock);
     return rc;
@@ -405,26 +401,9 @@ void sm8750_qrtr_close(int port)
     IOLog("Sm8750Power: qrtr: port %d closed\n", port);
 }
 
-void sm8750_qrtr_port_counters(uint32_t *open, uint32_t *delivered, uint32_t *refused)
-{
-    uint32_t n = 0;
-    for (unsigned i = 0; i < SM8750_QRTR_MAX_PORTS; ++i) n += gPorts.port[i].used;
-    *open = n;
-    *delivered = gPorts.delivered;
-    *refused = gPorts.refused;
-}
-
 int sm8750_qrtr_link_up(void)
 {
     return gStage >= 3 && gQrtr.hello_received;
-}
-
-void sm8750_qrtr_counters(uint32_t *stage, uint32_t *requests, uint32_t *answers, uint32_t *services)
-{
-    *stage = gStage;
-    *requests = gRequests;
-    *answers = gAnswers;
-    *services = gQrtr.remote_count;
 }
 
 uint32_t sm8750_qrtr_charger_pd(uint32_t *ups)

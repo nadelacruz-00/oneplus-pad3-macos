@@ -65,6 +65,8 @@ samples = {
     'Other': record('other', 502, shadow(b'other', bytes(range(64, 96)), 1000)),
     'Root': plistlib.dumps(dict(name=['root'], uid=['0'], passwd=['*'], home=['/var/root']), fmt=plistlib.FMT_BINARY),
     'NoShadow': record('erhai', UID),
+    # An account without a password: the hash of the empty one.
+    'Empty': record('erhai', UID, shadow(b'', bytes(range(96, 128)), 1000)),
 }
 good = samples['User']
 offset_size, ref_size, count, top, table = trailer(good)

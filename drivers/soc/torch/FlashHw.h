@@ -57,27 +57,31 @@ constexpr uint8_t kSts2Thermal = kSts2Otst1 | kSts2Otst2 | kSts2BobThermOverload
 constexpr uint8_t kSts2Current = kSts2BclIbat | kSts2BobIlimS1 | kSts2BobIlimS2;
 constexpr uint8_t kSts2Voltage = kSts2VphLow;
 
-// --------------------------------------------------------------------------------------------------------- erhai's wiring
-constexpr uint8_t kSm8750ChannelMask = 0x0f;          // led-sources <1 4> and <2 3>
-constexpr unsigned kSm8750Channels = 4;
+// ------------------------------------------------------------------------------------------------------- the board's wiring
+#ifndef SM8750_TORCH_CHANNEL_MASK
+#define SM8750_TORCH_CHANNEL_MASK 0x0f                 // the host tests': led-sources <1 4> and <2 3>
+#endif
+constexpr uint8_t kSm8750ChannelMask = SM8750_TORCH_CHANNEL_MASK;   // board.toml [adt.chosen.erhai-torch.u64] channel-mask
+constexpr unsigned kSm8750Channels = __builtin_popcount(kSm8750ChannelMask);
+static_assert(kSm8750ChannelMask && kSm8750ChannelMask <= 0x0f, "one bit for each of the module's four channels");
 constexpr unsigned kTorchStepUa = 5000;              // with the IRESOLUTION bit set
 constexpr unsigned kFlashStepUa = 12500;             // with the IRESOLUTION bit clear
 constexpr unsigned kUbuntuTorchMaxMa = 1000;          // led-max-microamp 100000 for the lamp (both channels)
-constexpr unsigned kFactoryTorchMaxMa = 1000;         // Two LED pairs, each rated 500 mA in torch mode.
+constexpr unsigned kFactoryTorchMaxMa = 1000;         // Two lamps, each rated 500 mA in torch mode.
 constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 20: one step on each channel
 
 // The two other channels' bits of a register that holds one bit per channel.
 constexpr uint8_t kPair0Mask = 0x09, kPair1Mask = 0x06;
 constexpr uint8_t kOtherChannelMask = 0x0f & uint8_t(~kSm8750ChannelMask);
 
-// ITARGET for a total lamp current split over erhai's two channels (Linux's rounding: the per-channel current + 1 uA, divided
+// ITARGET for a total lamp current split over the lamp's channels (Linux's rounding: the per-channel current + 1 uA, divided
 // by the step, minus one; at least 0). 50 mA -> 4 (25 mA a channel), 100 mA -> 9 (50 mA).
 constexpr uint8_t itargetForMa(unsigned totalMa)
 {
   const unsigned perUa = totalMa * 1000 / kSm8750Channels + 1;
   return perUa > kTorchStepUa ? uint8_t(perUa / kTorchStepUa - 1) : uint8_t(0);
 }
-// The lamp current an ITARGET gives with both channels on (torch steps).
+// The lamp current an ITARGET gives with its channels on (torch steps).
 constexpr unsigned maForItarget(uint8_t itarget) { return (unsigned(itarget & kItargetMask) + 1) * kTorchStepUa / 1000 * kSm8750Channels; }
 // Linux's clamp for a lamp limit: the per-channel limit in torch steps, minus one (9 for 100 mA).
 constexpr uint8_t clampForMa(unsigned totalMa)
@@ -137,6 +141,3 @@ inline Faults decodeFaults(uint8_t status1, uint8_t status2, uint8_t status3, ui
 
 }  // namespace sm8750torch
 #endif
-
-static_assert(sm8750torch::itargetForMa(400) == 19, "four 100 mA channels");
-static_assert(sm8750torch::clampForMa(1000) == 49, "four 250 mA channels");

@@ -79,7 +79,6 @@ const char *ioFault;
 // Linux geni-se.h: command overrun/illegal/failure, UART GP0..3, FIFO read/write errors.
 constexpr unsigned rxFifoWriteError=1u<<25;
 constexpr unsigned rxErrorMask=0x0eu|(0x0fu<<9)|(1u<<24)|rxFifoWriteError;
-constexpr unsigned geniClkCtrlRo=0x60;
 constexpr unsigned voteMask=0xfu|(1u<<erhaiboard::engine_vote_bit);
 uint64_t micros() {uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
 bool votes(bool on) {
@@ -179,6 +178,12 @@ void wait(unsigned observed,unsigned timeoutMs) {
 }
 void armDetect(){detectPin.clear();detectPin.arm();}
 void disarmDetect(){detectPin.mask();detectPin.clear();}
+// For a system sleep: the kernel wakes on the line only if it finds it latching edges (Sm8750PowerContract.h).
+void parkDetect(bool wakes){
+    using namespace sm8750irq::tlmm;
+    sm8750irq::wr32(detectPin.page+kIntrCfg,wakes?detectPin.masked:detectPin.masked&~kCfgRawStatus);
+    detectPin.clear();
+}
 bool consumeDetectIrq() {
     if(!detectPin.latched())return false;
     detectPin.mask();
@@ -229,7 +234,7 @@ bool setupPins(IOService *owner) {
         return fail();
     }
     wakeWord=&detectPin.s->gen[detectPin.slot];
-    waits=sm8750irq::wakeStats(sm8750irq::wakeLogMs());
+    waits=sm8750irq::wakeStats(sm8750irq::kWakeLogMs);
     if(owner){
         owner->setProperty("DetectIrqAttached",kOSBooleanTrue);
         owner->setProperty("HallIrqAttached",kOSBooleanTrue);
@@ -440,58 +445,18 @@ unsigned read(uint8_t *out,unsigned capacity) {
     if(n){memcpy(out,received+rxAt,n);rxAt+=n;rxAvailable-=n;}
     return n;
 }
-bool send(const uint8_t *bytes,unsigned size,void (*drainRx)(),TxObservation *obs) {
+bool send(const uint8_t *bytes,unsigned size,void (*drainRx)()) {
     if(!receiver || halted || txSubmitted || !size || size>erhaikbdma::txSize || (se.get(kGeniStatus)&kMCmdActive))return false;
-    if(obs) {
-        obs->txCtl=txPin.region.get(0);obs->rxCtl=rxPin.region.get(0);
-        obs->directionCtl=direction.region.get(0);obs->supplyCtl=supply.region.get(0);
-        obs->directionBefore=direction.region.get(4);obs->ioMacro=se.get(kUartIoMacro);
-        obs->outputControl=se.get(kOutputCtrl);obs->txCfg=se.get(kUartTxTransCfg);
-        obs->wordLength=se.get(kUartTxWordLen);obs->pack0=se.get(kTxPack0);obs->pack1=se.get(kTxPack1);
-        obs->forceDefault=se.get(kForceDefault);obs->clkCtrlRo=se.get(geniClkCtrlRo);
-        obs->cgc=se.get(kCgcCtrl);
-        obs->loopback=se.get(kUartLoopback);obs->manualRfr=se.get(kUartManualRfr);
-        obs->sIrqEnable=se.get(kSIrqEn);
-    }
     direction.level(true);
-    const uint64_t highAt=obs?micros():0;
     IODelay(450);
-    if(obs)obs->directionHigh=direction.region.get(4);
     transmitting=true;txDmaBits=txMainBits=0;
     se.set(kMIrqClear,se.get(kMIrqStatus));se.set(kDmaTxIrqClr,se.get(kDmaTxIrqStat));
-    if(obs)obs->irqAfterClear=se.get(kMIrqStatus);
     se.set(kSeIrqEn,kIrqAll);
     erhaikbdma::putTx(bytes,size);
     se.set(kUartTxTransLen,size);
-    if(obs)obs->highToCmdUs=unsigned(micros()-highAt);
     se.set(kMCmd0,kUartStartTx<<kOpcodeShift);
     submitDma(se,true,erhaikbdma::txBus,size);txSubmitted=true;
-    const uint64_t startUs=micros(),end=startUs+20000;
-    if(obs)obs->highToDmaUs=unsigned(startUs-highAt);
-    uint64_t doneAt=0;
-    auto samplePads=[&](uint64_t now){
-        unsigned at=unsigned(now-startUs);
-        const bool first=!obs->txPad.low && !obs->txPad.high;
-        if(!first){
-            unsigned gap=at-obs->padLastUs;
-            if(gap>obs->padMaxGapUs)obs->padMaxGapUs=gap;
-        } else obs->padFirstUs=at;
-        obs->padLastUs=at;
-        obs->txPad.add(txPin.region.get(4)&1u);
-        obs->rxPad.add(rxPin.region.get(4)&1u);
-        const unsigned dir=direction.region.get(4);
-        obs->directionPad.add(dir&1u);
-        if(!(dir&2u))++obs->directionLatchLow;
-        const unsigned rail=supply.region.get(4);
-        obs->supplyPad.add(rail&1u);
-        if(!(rail&2u))++obs->supplyLatchLow;
-        obs->dirConfigs.add(direction.region.get(0),first);
-        obs->supplyConfigs.add(supply.region.get(0),first);
-    };
-    if(obs){
-        uint64_t now=micros();
-        if(now-startUs<300)samplePads(now);
-    }
+    const uint64_t end=micros()+20000;
     bool done=false;
     for(;;) {
         unsigned seen=generation();
@@ -501,26 +466,10 @@ bool send(const uint8_t *bytes,unsigned size,void (*drainRx)(),TxObservation *ob
         // to retire as well, even if DMA finished while bytes were still on the wire.
         if((txDmaBits&kDmaDone) && !(se.get(kGeniStatus)&kMCmdActive) &&
            !(se.get(kTxFifoStatus)&kTxWordsMask)){
-            done=true;if(obs)doneAt=micros();break;
+            done=true;break;
         }
         uint64_t now=micros();if(now>=end)break;
-        // Observe the first control transfer while the worker would otherwise sleep.
-        // An IRQ ends this sampling burst so RX and line completion are serviced.
-        if(obs && now-startUs<300){
-            do {
-                samplePads(now);
-                now=micros();
-            } while(now-startUs<300 && generation()==seen);
-            continue;
-        }
         wait(seen,unsigned((end-now+999)/1000));
-    }
-    if(obs) {
-        obs->bytes=size;obs->done=done;obs->elapsedUs=unsigned(micros()-startUs);
-        obs->irqAtEnd=txMainBits;obs->geniStatus=se.get(kGeniStatus);
-        obs->command=se.get(kMCmd0);obs->gpLength=se.get(kMGpLength);
-        obs->fifo=se.get(kTxFifoStatus);obs->ios=se.get(kGeniIos);
-        obs->dmaStatus=txDmaBits;obs->dmaDone=(txDmaBits&kDmaDone)!=0;obs->dmaLenIn=se.get(kDmaTxLenIn);
     }
     transmitting=false;
     if(done)txSubmitted=false;
@@ -528,10 +477,6 @@ bool send(const uint8_t *bytes,unsigned size,void (*drainRx)(),TxObservation *ob
     else {halted=true;ioFault="TX DMA stop unconfirmed";}
     se.set(kSeIrqEn,halted?0:kIrqRx);
     IODelay(300);direction.level(false);
-    if(obs){
-        if(done)obs->doneToLowUs=unsigned(micros()-doneAt);
-        obs->directionLow=direction.region.get(4);
-    }
     return done;
 }
 }

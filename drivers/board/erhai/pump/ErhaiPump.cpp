@@ -52,10 +52,11 @@ using Bus = sm8750tlmm::I2cBus;
 
 constexpr uint8_t kRxDataDone = 0x02;     // the RX status byte (0x2f) of the primary
 constexpr uint64_t kConnectorMaxAgeMs = 3000;     // Sm8750Thermal reads the thermistors about once a second
-constexpr uint32_t kSleepAckUs = 5000000;         // the answer to a sleep notification comes within this
-constexpr uint64_t kSleepRetryMs = 1100;          // a failed stop is over once the pumps' 1 s watchdog ran out
+constexpr uint64_t kSleepWait5VMs = 10000;        // a PPS session closes and reverts: closeMs (7 s), ppsRevertRuns x ppsRecheckMs
+constexpr uint32_t kSleepAckUs = 16000000;        // the answer to a sleep notification comes within this: a retried stop, the wait
+constexpr uint64_t kStopWaitMs = 6000;            // a failed stop is retried after the pumps' watchdog, 5 s in a PPS session
 constexpr uint32_t kTelemetryMs = 1000;
-// Bounded idle wait when no pump or telemetry deadline is active (Sm8750Irq.h wakeLogMs 60 s window).
+// Bounded idle wait when no pump or telemetry deadline is active (Sm8750Irq.h kWakeLogMs 60 s window).
 constexpr uint32_t kIdleWaitMs = 60000;
 // The highest fixed priority a kernel thread gets: the kernel task's base (BASEPRI_KERNEL 81) plus this importance
 // reaches its maximum, MAXPRI_KERNEL 95 (thread_policy.c thread_recompute_priority clamps there).
@@ -177,6 +178,7 @@ class ErhaiPump : public IOService {
     bool powerJoined = false;
     bool powerSeenOn = false;      // first setPowerState(kOn) arrived (pre-kOn kOff is not a sleep)
     bool sleepPending = false;     // setPowerState(kOff) waiting for acknowledgeSetPowerState()
+    IOOptionBits downPending = 0;  // systemWillShutdown(this) waiting for its answer
     bool resumed = false;          // setPowerState(kOn) woke the driver from s2idle
 
     static void entry(void *self, wait_result_t) { static_cast<ErhaiPump *>(self)->run(); }
@@ -187,7 +189,8 @@ class ErhaiPump : public IOService {
     void tearDown();
     void probeBus(Bus &b, const unsigned pins[2], const I2cTiming &t, Props &p);
     bool frame(uint64_t wokeAt);
-    void sleepRequest(uint64_t now, uint64_t &retryAt, PumpFeed &feed);
+    void answerPending();
+    void sleepRequest(uint64_t now, uint64_t &retryAt, uint64_t &wait5VSince, PumpFeed &feed);
     void telemetry(uint64_t now);
     void publishTelemetry(const Telemetry &t);
     void sleepUntil(uint32_t seen, uint64_t deadline);
@@ -201,6 +204,7 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     IOReturn setPowerState(unsigned long state, IOService *device) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
 };
 OSDefineMetaClassAndStructors(ErhaiPump, IOService)
 
@@ -369,47 +373,75 @@ bool ErhaiPump::frame(uint64_t wokeAt)
     return stepNow;
 }
 
-// Power-tree sleep (setPowerState(kOff), only on real s2idle — never on Full->DarkWake where
-// ErhaiPower holds kPMCPUAssertion so charging keeps running with the display off): suspend any open
-// pump session, publish the stopped status back to ErhaiPower so the PMIC buck is never left suspended,
-// park the worker, and acknowledge.
-void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt, PumpFeed &feed)
+void ErhaiPump::answerPending()
 {
     IOLockLock(lock);
-    const bool pending = sleepPending;
+    const bool sleep = sleepPending;
+    const IOOptionBits down = downPending;
+    sleepPending = false;
+    downPending = 0;
+    IOLockUnlock(lock);
+    if (sleep) acknowledgeSetPowerState();
+    if (down) IOService::systemWillShutdown(down);
+}
+
+// Before a shutdown or restart (systemWillShutdown), and before a power-tree sleep (setPowerState(kOff), only on
+// real s2idle — never on Full->DarkWake where ErhaiPower holds kPMCPUAssertion so charging keeps running with the
+// display off): stop any open pump session, let ErhaiPower release the buck input and see VBUS back at 5 V, so that
+// the tablet does not sleep on a suspended input, then park the worker and acknowledge.
+void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt, uint64_t &wait5VSince, PumpFeed &feed)
+{
+    IOLockLock(lock);
+    const bool pending = sleepPending || downPending;
     IOLockUnlock(lock);
     if (!pending) {
         retryAt = 0;
+        wait5VSince = 0;
         return;
     }
-    if (retryAt && now < retryAt) return;
-    const bool wasRunning = usable && status.end == PumpStatus::Running;
-    const int ret = wasRunning ? session->suspend() : 0;
-    if (ret && !retryAt) {
-        retryAt = now + kSleepRetryMs;
-        return;
-    }
-    retryAt = 0;
-    if (wasRunning && session) {
-        status = session->currentStatus();
-        if (ret) {
-            status.delivering = false;
-            status.needsBuckOff = false;
-            if (status.end == PumpStatus::Running) status.end = PumpStatus::Failed;
+    if (!wait5VSince) {
+        if (retryAt && now < retryAt) return;
+        const bool wasRunning = usable && status.end == PumpStatus::Running;
+        uint64_t again = 0;
+        const int ret = wasRunning ? session->suspend(&again) : 0;
+        if (ret && !retryAt) {
+            retryAt = again;
+            return;
         }
-        lastFrameMs = 0;
+        retryAt = 0;
+        if (wasRunning && session) {
+            status = session->currentStatus();
+            if (ret) {
+                status.delivering = false;
+                status.needsBuckOff = false;
+                if (status.end == PumpStatus::Running) status.end = PumpStatus::Failed;
+            }
+            lastFrameMs = 0;
+            const PumpPower none = {0, 0, 0};
+            erhai_power_pump_power(&none);
+        }
+        status.suspended = true;
         erhai_power_pump_sync(&status, true, &feed);
-        const PumpPower none = {0, 0, 0};
-        erhai_power_pump_power(&none);
+        if ((wasRunning || feed.want.online) && !feed.inputAt5V) {
+            wait5VSince = now;
+            return;
+        }
+    } else {
+        erhai_power_pump_sync(&status, false, &feed);
+        if (!feed.inputAt5V) {
+            if (now < wait5VSince + kSleepWait5VMs) return;
+            IOLog("ErhaiPump: the input is not back at 5 V before the sleep or shutdown\n");
+        }
+        wait5VSince = 0;
     }
+    IOLockLock(lock);
+    const bool answer = sleepPending || downPending;
+    if (answer) held = true;
+    IOLockUnlock(lock);
+    if (!answer) return;
     cpuHold.release(cpuPort);
     if (irqAttached) irqPin.mask();
-    IOLockLock(lock);
-    held = true;
-    const bool ack = sleepPending;
-    sleepPending = false;
-    IOLockUnlock(lock);
-    if (ack) acknowledgeSetPowerState();
+    answerPending();
 }
 
 IOReturn ErhaiPump::setPowerState(unsigned long state, IOService *)
@@ -418,6 +450,7 @@ IOReturn ErhaiPump::setPowerState(unsigned long state, IOService *)
     if (state != sm8750power::kOff) {
         IOLockLock(lock);
         powerSeenOn = true;
+        sleepPending = false;   // IOKit went on without an answer that came too late
         resumed = true;
         IOLockUnlock(lock);
         kick();
@@ -432,6 +465,22 @@ IOReturn ErhaiPump::setPowerState(unsigned long state, IOService *)
     IOLockUnlock(lock);
     kick();
     return kSleepAckUs;
+}
+
+// The adapter outlives the reset: left in a SUPERVOOC session or at a raised voltage it is found as a plain USB port
+// after it. The stock driver ends both here too (oplus_vooc_shutdown, oplus_wired_shutdown).
+void ErhaiPump::systemWillShutdown(IOOptionBits specifier)
+{
+    erhai_power_stop();
+    bool live = false;
+    if (lock) {
+        IOLockLock(lock);
+        live = threadStarted && !quit && !finished;
+        if (live) downPending = specifier;
+        IOLockUnlock(lock);
+    }
+    if (live) kick();
+    else IOService::systemWillShutdown(specifier);
 }
 
 // ErhaiPower's worker, when the model's want changed.
@@ -579,6 +628,7 @@ void ErhaiPump::run()
     bool stepDue = true;
     uint64_t nextAt = 0;         // absolute time of the next step(), 0 none
     uint64_t sleepRetryAt = 0;   // uptime ms
+    uint64_t sleepWait5VSince = 0;   // uptime ms, 0 none
     for (;;) {
         const uint32_t seen = sm8750irq::generation(word);
         const uint64_t wokeAt = mach_absolute_time();
@@ -601,9 +651,14 @@ void ErhaiPump::run()
             irqPin.arm();
             if (frame(wokeAt)) stepDue = true;
         }
-        sleepRequest(uptimeMs(), sleepRetryAt, feed);
+        sleepRequest(uptimeMs(), sleepRetryAt, sleepWait5VSince, feed);
         erhai_power_pump_sync(&status, false, &feed);
-        if (usable && !held && (stepDue || (nextAt && mach_absolute_time() >= nextAt))) {
+        if (!held && status.suspended && !sleepWait5VSince && !feed.want.session) {
+            status.suspended = false;
+            erhai_power_pump_sync(&status, true, &feed);
+            stepDue = true;
+        }
+        if (usable && !held && !status.suspended && (stepDue || (nextAt && mach_absolute_time() >= nextAt))) {
             const bool openingSvooc = feed.want.session &&
                                       feed.want.kind == erhaipower::PumpWant::Svooc &&
                                       status.seen != feed.want.sequence;
@@ -627,8 +682,8 @@ void ErhaiPump::run()
                      CpuLatencyHold::shouldHold(usable, held, status,
                                                 session ? session->kind() : erhaipower::PumpWant::Svooc));
         telemetry(uptimeMs());
-        if (usable && !held && stepDue) continue;
-        uint64_t deadline = held ? 0 : nextAt;
+        if (usable && !held && !status.suspended && stepDue) continue;
+        uint64_t deadline = (held || status.suspended) ? 0 : nextAt;
         const uint64_t nowAbs = mach_absolute_time(), nowMs = uptimeMs();
         auto sooner = [&](uint64_t atMs) {
             const uint64_t at = nowAbs + ticks((atMs > nowMs ? atMs - nowMs : 0) * 1000000);
@@ -636,6 +691,7 @@ void ErhaiPump::run()
         };
         if (publishPending) sooner(publishedAt + kTelemetryMs);
         if (sleepRetryAt) sooner(sleepRetryAt);
+        if (sleepWait5VSince) sooner(sleepWait5VSince + kSleepWait5VMs);
         sleepUntil(seen, deadline);
     }
     tearDown();
@@ -654,10 +710,10 @@ void ErhaiPump::tearDown()
     if (usable) {
         Input in;
         in.want.attachment = attachment + 1;
-        for (unsigned i = 0; i < 4; ++i) {
+        for (const uint64_t until = uptimeMs() + kStopWaitMs; uptimeMs() < until;) {
             const Output out = session->step(in);
             if (out.status.end != PumpStatus::Running) break;
-            IOSleep(out.nextMs < kSleepRetryMs ? (out.nextMs ? out.nextMs : 1) : uint32_t(kSleepRetryMs));
+            IOSleep(out.nextMs ? out.nextMs : 1);
         }
     }
     status = {};
@@ -717,10 +773,8 @@ void ErhaiPump::stop(IOService *provider)
         kick();
         IOLockLock(lock);
         while (!finished) IOLockSleep(lock, &finished, THREAD_UNINT);
-        const bool ack = sleepPending;
-        sleepPending = false;
         IOLockUnlock(lock);
-        if (ack) acknowledgeSetPowerState();
+        answerPending();
         threadStarted = false;
     }
     if (powerJoined) {

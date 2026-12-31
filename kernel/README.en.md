@@ -44,4 +44,5 @@ an `Origin:` line naming the original file.
 
 Use `--reference <git-dir>` to fetch the pinned Apple revision from an
 existing checkout. Imported patches stay fixed during export; add subsequent
-changes as local commits.
+changes as local commits. Imported patches that this project rewrote and merged
+are in `local/`, with an `Origin:` line for each source.

@@ -65,6 +65,7 @@ SCAN = 'EFI/DARWIN/scan'   # on the ESP: what an update needs of the installed s
 MARKER = 'scratch.json'   # in the scratch filesystem: the geometry and macOS build it was made for
 READ = 256 << 10
 CONNECTIONS, PIECE = 8, 4 * MIB   # of a release's file: in some networks each connection to GitHub is slow, and only that (#681)
+PREBUILT_BYTES = 18 * MIB   # v1.1.0's four archives and krunkit: 18.6 MB. The environment has their digests, not their sizes
 BLKZEROOUT = 0x127f
 PUNCH_HOLE = 0x01 | 0x02   # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
 
@@ -85,7 +86,7 @@ def preflight():
 
 
 class Progress:
-    """Bytes done of a step's total, reported through CALLBACK(step, done, total)."""
+    """Bytes done of a step's total, reported through CALLBACK(step, done, total). Where that returns False, a download ends."""
 
     def __init__(self, callback, step, total):
         self.callback, self.step, self.total, self.done = callback or (lambda *a: None), step, total, 0
@@ -93,7 +94,7 @@ class Progress:
 
     def add(self, count):
         self.done += count
-        self.callback(self.step, min(self.done, self.total), self.total)
+        return self.callback(self.step, min(self.done, self.total), self.total)
 
 
 def zero(path, start, length):
@@ -187,11 +188,14 @@ class Piece(threading.Thread):
     def __init__(self, url, start, persistent):
         super().__init__(daemon=True)
         self.url, self.first, self.persistent = str(url), start, persistent
+        self.stopped = False
         self.data, self.error = bytearray(), None
         self.end = self.size = None   # of this piece and of the file, once the server has answered
         self.start()
 
     def take(self):
+        if self.stopped:
+            return
         at = self.first + len(self.data)
         request = urllib.request.Request(self.url, headers={'Range': f'bytes={at}-{self.first + PIECE - 1}'})
         try:
@@ -210,6 +214,8 @@ class Piece(threading.Thread):
                 self.end = self.size = stream.length
                 skip = at
             while block := stream.read1(min(skip, READ) or READ):
+                if self.stopped:
+                    return
                 if skip:
                     skip -= len(block)
                 else:
@@ -250,7 +256,13 @@ def download(url, destination, progress, check):
                 raise RuntimeError(f'{destination.name}: {error}') from error   # asking again would not help
             done += len(data)
             arrived = done + sum(len(piece.data) for piece in pieces[1:])
-            progress.add(arrived - told)   # also without news: the session ends after a while without a sign
+            try:
+                if progress.add(arrived - told) is False:   # called also without news: the session ends after a while without a sign
+                    raise InterruptedError('download interrupted')
+            except BaseException:
+                for piece in pieces:
+                    piece.stopped = True   # memory only; the caller owns the file
+                raise
             told = arrived
             while (last := pieces[-1]).end is not None and last.end < last.size and len(pieces) < CONNECTIONS:
                 pieces.append(Piece(url, last.end, persistent))
@@ -327,25 +339,33 @@ def download_member(source, member, directory, progress, mirror=None):
         return final
     fetch = _fetch_inputs()
     part = directory / (member['file'] + '.part.json')
-    done = threading.Event()
+    done, stop = threading.Event(), threading.Event()
     result = {}
+    received = 0
+
+    def arrived(count):
+        nonlocal received
+        received = count
 
     def run():
         try:
-            result['part'] = fetch['download'](source, member, directory, 4)
+            result['part'] = fetch['download'](source, member, directory, 4, arrived, stop)
         except BaseException as error:   # noqa: BLE001 - carried to the caller
             result['error'] = error
         done.set()
     threading.Thread(target=run, daemon=True).start()
     reported = 0
     while not done.wait(1):
+        got = received   # reported also when it stands still: the rate falls to zero
         try:
-            got = len(json.loads(part.read_text()).get('done', [])) * fetch['CHUNK']
-        except (OSError, ValueError):
-            continue
-        if got > reported:
-            progress.add(min(got, member['compressed']) - reported)
-            reported = min(got, member['compressed'])
+            if progress.add(got - reported) is False:
+                raise InterruptedError('download interrupted')
+        except BaseException:
+            # The scratch filesystem is unmounted next: no thread may still hold the part.
+            stop.set()
+            done.wait()
+            raise
+        reported = got
     if 'error' in result:
         raise result['error']
     progress.add(member['compressed'] - reported)
@@ -420,7 +440,7 @@ def base_collection(kernelcache, output):
                    check=True, stdout=subprocess.DEVNULL)
 
 
-def boot_files(build, output, anchor, inventory, seed, trust, project, layout, destination):
+def boot_files(build, output, anchor, inventory, seed, trust, project, layout, destination, product):
     """BOOT.BIN and the boot_a image of the ESP route (tools/build pack_boot --esp, the parts from the prebuilt archives)."""
     names = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
     abl = output / 'boot-inputs/erhai-abl.dtb'
@@ -434,6 +454,7 @@ def boot_files(build, output, anchor, inventory, seed, trust, project, layout, d
                     '--root-image', anchor, '--trust-inventory', inventory, '--root-volume-uuid', system['uuid'],
                     '--data-seed', seed, '--trust-cache', trust, '--project-image', project,
                     '--boot-args', build['boot_arguments'](output, True, reset_after=0),
+                    '--product', product,
                     '--output', destination / 'boot.img', '--esp-bundle', destination / 'BOOT.BIN'],
                    check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'), stdout=subprocess.DEVNULL)
     return destination / 'BOOT.BIN', destination / 'boot.img'
@@ -464,7 +485,7 @@ def boot_a(output, boot, out):
     return {'uefi_esp': out / 'uefi-esp.img', 'stage0': out / 'stage0.bin'}
 
 
-def esp_tree(esp, layout_name, output, payload, version, scan):
+def esp_tree(esp, layout_name, output, payload, version, scan, product):
     """The files the ESP holds (tools/installer-pack esp.fat), and SCAN {name: path} under EFI/DARWIN/scan."""
     menu = runpy.run_path(str(REPO / 'boot/menu/config.py'))
     systems = menu['LAYOUTS'][layout_name]
@@ -472,7 +493,7 @@ def esp_tree(esp, layout_name, output, payload, version, scan):
         (esp / directory).mkdir(parents=True, exist_ok=True)
     shutil.copyfile(payload, esp / 'EFI/DARWIN/BOOT.BIN')
     (esp / 'EFI/DARWIN/VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')
-    (esp / 'EFI/UniXNU/unixnu.toml').write_text(menu['generate_unixnu_toml'](systems), encoding='utf-8')
+    (esp / 'EFI/UniXNU/unixnu.toml').write_text(menu['generate_unixnu_toml'](systems, title=product), encoding='utf-8')
     for name in ('UniXNU.efi', *(('Ext4Dxe.efi',) if 'linux' in systems else ())):
         shutil.copyfile(output / name, esp / 'EFI/UniXNU' / name)
     for name, path in scan.items():
@@ -489,10 +510,8 @@ def store_commit(partition, pages, present_pages):
     present = sum(bin(b).count('1') for b in bitmap)   # int.bit_count needs 3.10; this is fine for a ~3 MiB bitmap
     fd = os.open(partition, os.O_RDWR | os.O_CLOEXEC)
     try:
-        os.pwrite(fd, bytes(bitmap), PAGE)
-        os.fsync(fd)
-        os.pwrite(fd, system_disk.store_header(pages, present), 0)
-        os.fsync(fd)
+        system_disk.write_metadata(fd, {1: bitmap})
+        system_disk.write_metadata(fd, {0: system_disk.store_header(pages, present)})
     finally:
         os.close(fd)
     return present
@@ -517,7 +536,7 @@ def scratch_filesystem(partition, offset, size, directory, key):
         detach(device)
 
 
-def make_system(disk, size, grown, logical, layout, recipe, downloads, progress, out, stats, *, model=None,
+def make_system(disk, size, grown, logical, layout, recipe, downloads, progress, out, stats, *, product, model=None,
                 prebuilt_source=None, sums=SUMS, apple_mirror=None, module=MODULE, programs=PROGRAMS):
     """Download into DOWNLOADS (the scratch filesystem) and make the system disk of SIZE bytes on the block device DISK (GROWN:
     build_volumes.system's), then the files that go with it on the ESP and in boot_a for a tablet whose system disk has LOGICAL
@@ -536,7 +555,7 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     source = prebuilt_source or f'{runpy.run_path(str(SUPPORT / "prebuilt.py"))["DEFAULT_RELEASE_BASE"]}/v{version}'
     ipsw, members = apple_members(build['PIN']['desktop_collection']['build'])
     prebuilt_bytes = sum((Path(source) / n).stat().st_size for n in runpy.run_path(str(SUPPORT / 'prebuilt.py'))
-                         ['ARCHIVE_NAMES'].values()) if Path(str(source)).is_dir() else 50 * MIB
+                         ['ARCHIVE_NAMES'].values()) if Path(str(source)).is_dir() else PREBUILT_BYTES
     fetched = Progress(progress, 'download', prebuilt_bytes + sum(m['compressed'] for m in members.values()))
     prebuilt(source, sums, downloads / 'prebuilt', output, fetched)
     runpy.run_path(str(SUPPORT / 'wifi.py'))['place_firmware'](output / 'wifi/install', model)
@@ -595,13 +614,13 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     # The kernel collection and BOOT.BIN.
     base_collection(images['KernelCache'], output)
     collection(output)
-    payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work)
+    payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product)
     steps.add(stage)
     roots = json.loads((work / 'root-inventory.json').read_text())['records']
-    record = macos_release.version_record(version, roots, logical, project.read_bytes())
+    record = macos_release.version_record(version, roots, logical, project.read_bytes(), product)
     scan = {'root-inventory.json': work / 'root-inventory.json', 'apple.trustcache': work / 'apple.trustcache',
             'disk.json': anchor, 'recipe.toml': desktop['region_recipe'](profile, work / 'region.toml')}
-    esp_tree(out / 'esp', layout, output, payload, record, scan)
+    esp_tree(out / 'esp', layout, output, payload, record, scan, product)
     files = boot_a(output, boot, out)
     stats['assemble_s'] = round(time.monotonic() - assembling)
     return layout_record, out / 'esp', files, record, steps
@@ -629,9 +648,10 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
     account. DOWNLOADS: an empty directory where the scratch filesystem is mounted. PROGRESS(step, done, total): 'download' in
     bytes, then 'assemble' in its steps. MODULE: apfs.ko for this kernel; PROGRAMS: the directory of mkapfs, apfsck and
     macho-inventory. OUT (a new directory in memory by default) receives esp/, every file the ESP holds, and the boot_a parts.
-    SOURCES: MODEL, the tablet's (its Wi-Fi firmware; None: the board's); PREBUILT_SOURCE, the release's download URL by
-    default, and SUMS its digests; APPLE_MIRROR, a directory of the IPSW members, for a test. Returns {'esp': that tree,
-    'files': {'stage0', 'uefi_esp'}, 'version': EFI/DARWIN/VERSION's record, 'stats': what it measured}."""
+    SOURCES: PRODUCT, the tablet's name in the boot menu and macOS; MODEL, the tablet's (its Wi-Fi firmware; None: the board's);
+    PREBUILT_SOURCE, the release's download URL by default, and SUMS its digests; APPLE_MIRROR, a directory of the IPSW members,
+    for a test. Returns {'esp': that tree, 'files': {'stage0', 'uefi_esp'}, 'version': EFI/DARWIN/VERSION's record, 'stats':
+    what it measured}."""
     began = time.monotonic()
     partition, out, downloads = device, _out(out), Path(downloads)
     partition_bytes = system_disk.size_of(partition)
@@ -646,8 +666,7 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
     subprocess.run(['blockdev', '--setrw', partition], check=True)   # the installation environment starts disks read-only
     fd = os.open(partition, os.O_RDWR | os.O_CLOEXEC)
     try:
-        os.pwrite(fd, bytes(PAGE), 0)
-        os.fsync(fd)
+        system_disk.write_metadata(fd, {0: bytes(PAGE)})
     finally:
         os.close(fd)
     stats['zeroed'] = zero(partition, first * PAGE, workspace * PAGE)
@@ -706,7 +725,13 @@ def assemble_beside(device, place, layout, recipe, downloads, progress=None, *, 
     return dict(esp=esp, files=files, version=record, stats=stats, layout=made)
 
 
-def update(esp, layout, downloads, progress=None, *, out=None, model=None, prebuilt_source=None, sums=SUMS,
+def update_bytes():
+    """What update() downloads."""
+    _, members = apple_members(_build()['PIN']['desktop_collection']['build'])
+    return PREBUILT_BYTES + members['KernelCache']['compressed']
+
+
+def update(esp, layout, downloads, progress=None, *, product, out=None, model=None, prebuilt_source=None, sums=SUMS,
            apple_mirror=None, module=MODULE, programs=PROGRAMS):
     """An update that keeps macOS: only the kernel collection member and the prebuilt archives are downloaded, into DOWNLOADS
     (memory); the trust cache is the installed system's scan (ESP's EFI/DARWIN/scan, with the installation's recipe) with the
@@ -717,45 +742,49 @@ def update(esp, layout, downloads, progress=None, *, out=None, model=None, prebu
     esp, out, downloads = Path(esp), _out(out), Path(downloads)
     work, output = downloads / 'work', downloads / 'build'
     _fresh(work, output)
-    tools = apfs_vm.Local(work, module, programs)
-    installed = json.loads((esp / 'EFI/DARWIN/VERSION').read_text())
-    version = (REPO / 'VERSION').read_text().strip()
-    source = prebuilt_source or f'{runpy.run_path(str(SUPPORT / "prebuilt.py"))["DEFAULT_RELEASE_BASE"]}/v{version}'
-    ipsw, members = apple_members(build['PIN']['desktop_collection']['build'])
-    kernelcache = members['KernelCache']
-    fetched = Progress(progress, 'download', 50 * MIB + kernelcache['compressed'])
-    prebuilt(source, sums, downloads / 'prebuilt', output, fetched)
-    runpy.run_path(str(SUPPORT / 'wifi.py'))['place_firmware'](output / 'wifi/install', model)
-    archive = download_member(ipsw, kernelcache, downloads, fetched, apple_mirror)
-    anchor = work / 'disk.json'
-    shutil.copyfile(esp / SCAN / 'disk.json', anchor)
-    layout_record = json.loads(anchor.read_text())
-    for name in ('root-inventory.json', 'apple.trustcache'):
-        shutil.copyfile(esp / SCAN / name, work / name)
-    bind(work / 'root-inventory.json', anchor)
-    seed = work / 'scratch-disk.img'
-    system_disk.empty_seed(seed, installed['disk_bytes'])
-    recipe = esp / SCAN / 'recipe.toml'
-    profile = runpy.run_path(str(SUPPORT / 'desktop.py'))['desktop_recipe'](output, recipe if recipe.is_file() else None,
-                                                                            desktop_dir(output))
-    project = project_image(tools, profile, work)
-    scanner = Path(programs) / 'macho-inventory'
-    inventory = trust_gate.scan(anchor, seed, work, scanner, root_inventory=work / 'root-inventory.json', project_image=project,
-                                tools=tools)
-    trust = work / 'graphics.trustcache'
-    trust.write_bytes(trust_gate.make_trust(inventory['records'], (work / 'apple.trustcache').read_bytes()))
-    base_collection(archive, output)
-    archive.unlink()
-    collection(output)
-    payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work)
-    roots = json.loads((work / 'root-inventory.json').read_text())['records']
-    record = macos_release.version_record(version, roots, installed['disk_bytes'], project.read_bytes())
-    files = boot_a(output, boot, out)
-    shutil.copyfile(payload, out / 'BOOT.BIN')
-    (out / 'VERSION').write_text(json.dumps(record, sort_keys=True) + '\n')
-    files.update(payload=out / 'BOOT.BIN', version=out / 'VERSION')
-    names = dict(uni_xnu_efi='UniXNU.efi', **({'ext4_dxe': 'Ext4Dxe.efi'} if 'linux' in _layouts()[layout] else {}))
-    for role, name in names.items():
-        shutil.copyfile(output / name, out / name)
-        files[role] = out / name
-    return dict(files=files, version=record)
+    try:
+        tools = apfs_vm.Local(work, module, programs)
+        installed = json.loads((esp / 'EFI/DARWIN/VERSION').read_text())
+        version = (REPO / 'VERSION').read_text().strip()
+        source = prebuilt_source or f'{runpy.run_path(str(SUPPORT / "prebuilt.py"))["DEFAULT_RELEASE_BASE"]}/v{version}'
+        ipsw, members = apple_members(build['PIN']['desktop_collection']['build'])
+        kernelcache = members['KernelCache']
+        fetched = Progress(progress, 'download', update_bytes())
+        prebuilt(source, sums, downloads / 'prebuilt', output, fetched)
+        runpy.run_path(str(SUPPORT / 'wifi.py'))['place_firmware'](output / 'wifi/install', model)
+        archive = download_member(ipsw, kernelcache, downloads, fetched, apple_mirror)
+        anchor = work / 'disk.json'
+        shutil.copyfile(esp / SCAN / 'disk.json', anchor)
+        layout_record = json.loads(anchor.read_text())
+        for name in ('root-inventory.json', 'apple.trustcache'):
+            shutil.copyfile(esp / SCAN / name, work / name)
+        bind(work / 'root-inventory.json', anchor)
+        seed = work / 'scratch-disk.img'
+        system_disk.empty_seed(seed, installed['disk_bytes'])
+        recipe = esp / SCAN / 'recipe.toml'
+        profile = runpy.run_path(str(SUPPORT / 'desktop.py'))['desktop_recipe'](output, recipe if recipe.is_file() else None,
+                                                                                desktop_dir(output))
+        project = project_image(tools, profile, work)
+        scanner = Path(programs) / 'macho-inventory'
+        inventory = trust_gate.scan(anchor, seed, work, scanner, root_inventory=work / 'root-inventory.json', project_image=project,
+                                    tools=tools)
+        trust = work / 'graphics.trustcache'
+        trust.write_bytes(trust_gate.make_trust(inventory['records'], (work / 'apple.trustcache').read_bytes()))
+        base_collection(archive, output)
+        archive.unlink()
+        collection(output)
+        payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work, product)
+        roots = json.loads((work / 'root-inventory.json').read_text())['records']
+        record = macos_release.version_record(version, roots, installed['disk_bytes'], project.read_bytes(), product)
+        files = boot_a(output, boot, out)
+        shutil.copyfile(payload, out / 'BOOT.BIN')
+        (out / 'VERSION').write_text(json.dumps(record, sort_keys=True) + '\n')
+        files.update(payload=out / 'BOOT.BIN', version=out / 'VERSION')
+        names = dict(uni_xnu_efi='UniXNU.efi', **({'ext4_dxe': 'Ext4Dxe.efi'} if 'linux' in _layouts()[layout] else {}))
+        for role, name in names.items():
+            shutil.copyfile(output / name, out / name)
+            files[role] = out / name
+        return dict(files=files, version=record)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(output, ignore_errors=True)

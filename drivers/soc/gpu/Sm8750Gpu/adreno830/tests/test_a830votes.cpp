@@ -9,6 +9,7 @@
 #include "A830Votes.h"
 #include "Adreno830Status.h"
 #include "Sm8750GpuLevels.h"
+#include "tests/CmdDbImage.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,47 +20,14 @@
 static unsigned checks;
 extern "C" int sm8750_rpmh_write_batch(uint32_t,const sm8750_rpmh_cmd *,unsigned) {std::abort();}
 
-/* ---- synthetic command DB (Linux cmd-db.c layout) ------------------------------------------------------------------ */
+/* ---- synthetic command DB ------------------------------------------------------------------------------------------ */
 
-struct Image {uint8_t bytes[Sm8750CmdDbBytes];unsigned slaves;uint32_t cursor;};
-static Image image;
-static Sm8750CmdDb db;
+static uint8_t db[Sm8750CmdDbBytes];
 
-static void put16(uint8_t *p,uint32_t v) {p[0]=uint8_t(v);p[1]=uint8_t(v>>8);}
-static void put32(uint8_t *p,uint32_t v) {put16(p,v);put16(p+2,v>>16);}
-static uint32_t get32(const uint8_t *p) {return p[0]|p[1]<<8|p[2]<<16|uint32_t(p[3])<<24;}
-
-struct Entry {const char *id;uint32_t addr;std::vector<uint8_t> aux;};
-
-static void slave(uint16_t id,const std::vector<Entry> &entries)
+static CmdDbImageEntry arc(const char *name,uint32_t addr,std::vector<uint16_t> &levels)
 {
-    uint8_t *h=image.bytes+8+16*image.slaves++;
-    const uint32_t table=image.cursor,data=table+24*uint32_t(entries.size());
-    uint32_t aux=0;
-    put16(h,id);put16(h+2,table);put16(h+4,data);put16(h+6,uint32_t(entries.size()));put16(h+8,0x0100);
-    for(size_t n=0;n<entries.size();++n) {
-        uint8_t *p=image.bytes+Sm8750CmdDbDataOffset+table+24*n;
-        std::memcpy(p,entries[n].id,std::strlen(entries[n].id));
-        put32(p+16,entries[n].addr);put16(p+20,uint32_t(entries[n].aux.size()));put16(p+22,aux);
-        if(!entries[n].aux.empty())
-            std::memcpy(image.bytes+Sm8750CmdDbDataOffset+data+aux,entries[n].aux.data(),entries[n].aux.size());
-        aux+=(uint32_t(entries[n].aux.size())+3u)&~3u;
-    }
-    image.cursor=(data+aux+7u)&~7u;
-}
-
-static std::vector<uint8_t> arcAux(const std::vector<uint16_t> &levels)
-{
-    std::vector<uint8_t> out(2*16,0);
-    for(size_t i=0;i<levels.size();++i)put16(&out[2*i],levels[i]);
-    return out;
-}
-
-static std::vector<uint8_t> bcmAux(uint32_t unit,uint16_t width,uint8_t vcd)
-{
-    std::vector<uint8_t> out(8,0);
-    put32(&out[0],unit);put16(&out[4],width);out[6]=vcd;
-    return out;
+    levels.resize(Sm8750CmdDbMaxLevels);
+    return {name,addr,levels.data(),32};
 }
 
 /* 16 corners at most (RPMh): 1100/1150 MHz (0x1c0) vote the 0x1c4 corner, 1200 MHz exactly. */
@@ -84,27 +52,21 @@ static const std::vector<uint16_t> TallGfx={0x0,0x32,0x34,0x38,0x3c,0x40,0x50,0x
 static const std::vector<uint16_t> TallMx={0x0,0x10,0x40,0x80,0xc0,0x100,0x140,0x180,0x1a0,0x1c0};
 static const std::vector<uint16_t> TallGmxc={0x0,0x10,0x32,0x34,0x38,0x3c,0x40,0x50,0x80,0x90,0xc0,0xe0,0x100,0x140,0x1a0,0x1c4};
 
-static uint32_t imageRead(void *,uint32_t offset) {return get32(image.bytes+offset);}
-static void imageWrite(void *,uint32_t,uint32_t) {std::abort();}
-static void imageDelay(void *,unsigned) {}
-
 static void load(const Spec &s)
 {
-    std::memset(&image,0,sizeof image);
-    put32(image.bytes,0x00030001);put32(image.bytes+4,Sm8750CmdDbMagic);
-    std::vector<Entry> bcm={{"ACV",0x50000,bcmAux(1,1,s.vcd[2])},
-                            {"MC0",0x50004,bcmAux(s.k90?4800000:1000000,s.k90?16:4,s.vcd[1])},
-                            {"CN0",0x5000c,bcmAux(1000,4,2)}};
-    if(!s.noSh0)bcm.push_back({"SH0",0x50008,bcmAux(s.k90?4800000:1000000,s.k90?64:32,s.vcd[0])});
-    slave(Sm8750CmdDbSlaveBcm,bcm);
-    std::vector<Entry> arc={{"cx.lvl",0x30000,arcAux(CxLevels)},{"mx.lvl",0x30010,arcAux(s.tall?TallMx:MxLevels)},
-                            {"gfx.lvl",0x30020,arcAux(s.tall?TallGfx:s.shortGfx?ShortGfx:GfxLevels)}};
-    if(s.gmxc==1)arc.push_back({"gmxc.lvl",0x30030,arcAux(s.tall?TallGmxc:GmxcLevels)});
-    if(s.gmxc==2)arc.push_back({"gmxc.lvl",0x30030,arcAux({})});
-    if(s.bx)arc.push_back({"gbx.lvl",0x30040,arcAux(s.bx==1?std::vector<uint16_t>{0,0x30,0x40,0x80}:std::vector<uint16_t>{})});
-    slave(Sm8750CmdDbSlaveArc,arc);
-    const Sm8750RpmhIo io={nullptr,imageRead,imageWrite,imageDelay};
-    CHECK(Sm8750CmdDbCopy(&io,&db)==Sm8750RpmhOk);
+    const CmdDbImageBcm acv={1,1,s.vcd[2],0},cn0={1000,4,2,0};
+    const CmdDbImageBcm mc0={s.k90?4800000u:1000000u,uint16_t(s.k90?16:4),s.vcd[1],0};
+    const CmdDbImageBcm sh0={s.k90?4800000u:1000000u,uint16_t(s.k90?64:32),s.vcd[0],0};
+    const CmdDbImageEntry bcm[]={{"ACV",0x50000,&acv,8},{"MC0",0x50004,&mc0,8},{"CN0",0x5000c,&cn0,8},{"SH0",0x50008,&sh0,8}};
+    std::vector<uint16_t> cx=CxLevels,mx=s.tall?TallMx:MxLevels,gfx=s.tall?TallGfx:s.shortGfx?ShortGfx:GfxLevels,
+        gmxc=s.gmxc==2?std::vector<uint16_t>{}:s.tall?TallGmxc:GmxcLevels,
+        gbx=s.bx==1?std::vector<uint16_t>{0,0x30,0x40,0x80}:std::vector<uint16_t>{};
+    std::vector<CmdDbImageEntry> arcs={arc("cx.lvl",0x30000,cx),arc("mx.lvl",0x30010,mx),arc("gfx.lvl",0x30020,gfx)};
+    if(s.gmxc)arcs.push_back(arc("gmxc.lvl",0x30030,gmxc));
+    if(s.bx)arcs.push_back(arc("gbx.lvl",0x30040,gbx));
+    std::memset(db,0,sizeof db);
+    cmd_db_image_slave(db,Sm8750CmdDbSlaveBcm,bcm,s.noSh0?3:4);
+    cmd_db_image_slave(db,Sm8750CmdDbSlaveArc,arcs.data(),unsigned(arcs.size()));
 }
 
 /* ---- the PKX110 board inputs (generated from the running DT) ---------------------------------------------------- */
@@ -282,7 +244,7 @@ static void testDefaultBuild()
         const A830VoteInputs inputs={A830VotesNoFuse,0,0,0};
         CHECK(A830Votes::build(db,board,inputs,&u)==kIOReturnSuccess && !std::memcmp(&t,&u,sizeof t));
         Sm8750RpmhResources res;
-        CHECK(Sm8750RpmhResourcesParse(&db,&res)==Sm8750RpmhOk);
+        CHECK(Sm8750RpmhResourcesParse(db,&res)==Sm8750RpmhOk);
         Sm8750GpuLevelTable levels;
         CHECK(Sm8750GpuLevelsSelect(Sm8750DtGpuBins,6,A830VotesNoFuse,0,0,&levels)==Sm8750SocInfoOk);
         CHECK(A830Votes::build(res,board,levels,0,&u)==kIOReturnSuccess && !std::memcmp(&t,&u,sizeof t));
@@ -388,7 +350,7 @@ static void testFailures()
     CHECK(A830Votes::build(db,bad,&t)==kIOReturnBadArgument && t.error_step==A830VotesStepCnoc);
     /* A level table straight from the caller must be ascending and in range. */
     Sm8750RpmhResources res;
-    CHECK(Sm8750RpmhResourcesParse(&db,&res)==Sm8750RpmhOk);
+    CHECK(Sm8750RpmhResourcesParse(db,&res)==Sm8750RpmhOk);
     Sm8750GpuLevelTable levels={};
     CHECK(A830Votes::build(res,board,levels,0,&t)==kIOReturnBadArgument && t.error_step==A830VotesStepLevels);
     CHECK(Sm8750GpuLevelsSelect(Sm8750DtGpuBins,6,A830VotesNoFuse,0,0,&levels)==Sm8750SocInfoOk);
@@ -402,18 +364,10 @@ static void testHelpers()
     const Spec s={1,true,{1,0,0},false,false};
     load(s);
     static A830VoteTables t;
-    /* Knobs to inputs: pagani-gpu-speedbin and pagani-gpu-hfi bit0 (bit1 belongs to A830Hfi). */
-    A830VoteInputs in=A830Votes::inputsFor(board,0xDD,7);
-    CHECK(in.speed_bin==0xDD && in.soc_code==7 && in.fused==0 && in.options==0);
-    board.knobs.speedbin=1;board.knobs.hfi=3;
-    in=A830Votes::inputsFor(board,A830VotesNoFuse,0);
-    CHECK(in.fused==1 && in.options==A830VotesLinuxDependency && in.speed_bin==A830VotesNoFuse);
-    board.knobs.speedbin=0;board.knobs.hfi=0;
     CHECK(A830Votes::build(db,board,&t)==kIOReturnSuccess);
     CHECK(A830Votes::ddrKbps(t,11)==18597656 && A830Votes::ddrKbps(t,2)==2136718 && A830Votes::ddrKbps(t,12)==0);
     CHECK(A830Votes::levelAtOrAbove(t,160)==1 && A830Votes::levelAtOrAbove(t,734)==9 && A830Votes::levelAtOrAbove(t,735)==10);
-    CHECK(A830Votes::levelAtOrAbove(t,2000)==0 && A830Votes::levelAtOrBelow(t,607)==7 && A830Votes::levelAtOrBelow(t,100)==0);
-    CHECK(A830Votes::levelAtOrBelow(t,5000)==11);
+    CHECK(A830Votes::levelAtOrAbove(t,2000)==0);
     /* 4.16: no AB -> 0xFFFF0000 | bus; AB -> quantized << 16 | 1 << 8 | bus (KGSL adreno_gmu_bus_ab_quantize). */
     const uint32_t top=18597656;
     CHECK(A830Votes::bwWord(6,false,1000000,top)==0xFFFF0006u && A830Votes::bwWord(0xFF,false,0,top)==0xFFFF00FFu);
@@ -423,10 +377,10 @@ static void testHelpers()
     CHECK(A830Votes::bwWord(4,true,top,top)==(0x4000u<<16|1u<<8|4u) && A830Votes::bwWord(4,true,0,top)==0x00000104u);
     CHECK(A830Votes::abQuantize(5,0)==0xFFFE);
     /* The pieces on bad rails. */
-    Sm8750RpmhArc none={};
+    Sm8750CmdDbArc none={};
     uint32_t vote=0;
     Sm8750RpmhResources res;
-    CHECK(Sm8750RpmhResourcesParse(&db,&res)==Sm8750RpmhOk);
+    CHECK(Sm8750RpmhResourcesParse(db,&res)==Sm8750RpmhOk);
     CHECK(A830Votes::arcVote(none,res.mx,0x40,&vote)==kIOReturnBadArgument);
     CHECK(A830Votes::arcVote(res.gfx,res.mx,0x40,nullptr)==kIOReturnBadArgument);
     CHECK(A830Votes::arcVote(res.gfx,res.mx,0x1c5,&vote)==kIOReturnBadArgument);
@@ -447,7 +401,7 @@ static void testFusedBin()
     Spec s={1,true,{1,0,0},false,false};s.tall=true;
     load(s);
     Sm8750RpmhResources res;
-    CHECK(Sm8750RpmhResourcesParse(&db,&res)==Sm8750RpmhOk);
+    CHECK(Sm8750RpmhResourcesParse(db,&res)==Sm8750RpmhOk);
     Sm8750GpuLevelTable levels;
     CHECK(Sm8750GpuLevelsSelect(Sm8750DtGpuBins,6,0xE8,0,1,&levels)==Sm8750SocInfoOk && levels.count==14 && levels.bin==2);
     static A830VoteTables t;
@@ -467,7 +421,6 @@ static void testFusedBin()
     /* the 15 GX entries are in the M1 message as KGSL lays them out: hdr, version, type, entry {count, stride}, then {vote, dep, khz} */
     for(unsigned g=0;g<15;++g)CHECK(t.perf[5+3*g]==gx[g] && t.perf[6+3*g]==dep[g] && t.perf[7+3*g]==mhz[g]*1000);
     CHECK(t.acd_levels==11 && t.acd_mask==0x7FF0);
-    CHECK(A830Votes::levelAtOrBelow(t,1100)==14 && A830Votes::levelAtOrBelow(t,1050)==13 && A830Votes::levelAtOrBelow(t,734)==9);
 }
 
 int main()
@@ -481,7 +434,7 @@ int main()
     testFusedBin();
     for(int bx=0;bx<3;++bx) {
         Spec s={1,true,{1,0,0},false,false,bx};load(s);
-        Sm8750RpmhResources res;CHECK(Sm8750RpmhResourcesParse(&db,&res)==0);
+        Sm8750RpmhResources res;CHECK(Sm8750RpmhResourcesParse(db,&res)==0);
         Sm8750GpuLevelTable levels;CHECK(Sm8750GpuLevelsSelect(Sm8750DtGpuBins,6,A830VotesNoFuse,0,0,&levels)==0);
         static A830VoteTables t;
         CHECK(A830Votes::build(res,board,levels,0,&t)==0 && t.perf_dwords==49);

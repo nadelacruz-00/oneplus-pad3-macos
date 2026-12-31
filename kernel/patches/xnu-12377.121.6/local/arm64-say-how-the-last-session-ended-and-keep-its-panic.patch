@@ -1,0 +1,1051 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:24:01 +0800
+Subject: [PATCH] arm64: say how the last session ended, and keep its panic
+
+A reset left this kernel no trace.
+
+The high half of one byte of the PMIC's SDAM2 (erhai-reset-cause-sdam=<offset>)
+keeps how a session ended: a panic, reboot(2), PE_halt_restart, the timed reset
+and the boot guard's resets write it just before they reset, with bit 7 set once
+an orderly restart had begun. The boot reads it into machdep.sm8750_last_reset
+and clears it. For a reset that this kernel did not make, that sysctl and the
+boot log add the last three resets of the PMIC's own log, with the records that
+say who made them and what started the tablet when it had been off, and where that
+log begins, as it is taken to do after the PMIC had no supply at all.
+
+erhai-panic-record=<physical address> names 126 KiB of memory that nothing else
+writes. First in the panic flow, before the panic log, the panic string goes
+there with the CPU, the caller, the kernel's slide and the calls above it, as a
+256-byte record 64 times over; a nested panic leaves the first one. Behind it a
+ring keeps the last 6.7 KiB of the console 16 times over. These are plain stores
+into memory mapped at boot, so nothing can wait.
+
+That memory is not refreshed well through the reset: the ring came back with
+about a third of its 1 bits read as 0 and few 0 bits read as 1. Every odd copy
+is therefore complemented, and the next boot takes each bit's majority, checks
+the record's CRC and offers machdep.sm8750_last_panic and
+machdep.sm8750_last_console. machdep.erhai_panic_area says how many bits of a
+known pattern the reset kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index ac280ca..2e2d936 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -4,6 +4,7 @@
+ #include <sys/param.h>
+ #include <sys/kernel.h>
+ #include <sys/sysctl.h>
++#include <sys/kauth.h>
+ 
+ #include <machine/machine_routines.h>
+ 
+@@ -127,6 +128,77 @@ SYSCTL_PROC(_machdep, OID_AUTO, erhai_boot_guard,
+     0, 0, sysctl_erhai_boot_guard, "A",
+     "erhai-boot-guard: armed/healthy, the restart reason, the watchdog and its pings");
+ 
++/* piano: how the last macOS session ended, from the high half of the PMIC SDAM byte erhai-reset-cause-sdam names */
++extern size_t erhai_reset_cause_format(char *buf, size_t len);
++
++static int
++sysctl_erhai_last_reset SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[768];
++	size_t n = erhai_reset_cause_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, sm8750_last_reset,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_erhai_last_reset, "A",
++    "piano: how the last macOS session ended (erhai-reset-cause-sdam)");
++
++/* piano: the previous boot's panic string, kept across the reset (erhai-panic-record) */
++extern size_t erhai_panic_record_format(char *buf, size_t len);
++
++static int
++sysctl_erhai_last_panic SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[384];
++	size_t n = erhai_panic_record_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, sm8750_last_panic,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_erhai_last_panic, "A",
++    "piano: the previous boot's panic string, kept across the reset (erhai-panic-record)");
++
++/* piano: what the reset kept of the panic record's area: the canary and the cleared copies the previous boot left */
++extern size_t erhai_panic_area_format(char *buf, size_t len);
++
++static int
++sysctl_erhai_panic_area SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[320];
++	size_t n = erhai_panic_area_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, erhai_panic_area,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_erhai_panic_area, "A",
++    "piano: what the last reset kept of the panic record's area (erhai-panic-record)");
++
++/* piano: the console output from just before the previous boot's panic to its reset, kept across the reset with the record */
++extern const char *erhai_panic_console(uint32_t *len);
++
++static int
++sysctl_erhai_last_console SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	uint32_t len = 0;
++	const char *text = erhai_panic_console(&len);
++	return SYSCTL_OUT(req, text, len + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, sm8750_last_console,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_erhai_last_console, "A",
++    "piano: the last console output of the previous session, '?' for bytes that are not text (root)");
++
+ /* a restart has begun (the boot guard no longer writes the restart reason); PE_halt_restart through PSCI */
+ extern void sm8750_restart_begin(const char *who, int wait);
+ extern int sm8750_restart_started(void);
+diff --git a/osfmk/arm64/erhai_panic_record.h b/osfmk/arm64/erhai_panic_record.h
+new file mode 100644
+index 0000000..13d4278
+--- /dev/null
++++ b/osfmk/arm64/erhai_panic_record.h
+@@ -0,0 +1,262 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * The panic string kept across the reset (osfmk/arm64/machine_routines.c, erhai-panic-record=<physical address>): written in the
++ * panic flow before anything else may hang. Beside it the console's last output, written along with every line, so that a reset no
++ * kernel path made leaves it too. The next macOS boot reads and clears both.
++ *
++ * DRAM does not keep its bits well through this board's reset: across one, the console ring in the same ramoops region came back
++ * with about a third of its 1 bits read as 0 and few 0 bits read as 1. So every odd copy is complemented: a cell decays toward its
++ * own level whatever was written, so where a plain copy lost a bit the complemented ones still say what was written, whichever
++ * way the cells decay: a bit is lost only when nearly every copy that held it at the decaying level lost it. The next boot decodes
++ * each copy (complementing back the odd ones) and takes the majority of each bit; a bit split evenly is undecided. The record's
++ * CRC says whether the vote restored it. A canary between the records and the console (half 1 bits, half 0 bits, written at
++ * every boot) measures what the reset kept. Plain inline C, so host tests compile the same bytes.
++ */
++#ifndef ERHAI_PANIC_RECORD_H
++#define ERHAI_PANIC_RECORD_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define ERHAI_PANIC_MAGIC       0x434e4150u     /* "PANC" */
++#define ERHAI_PANIC_COPIES      64u
++#define ERHAI_PANIC_TEXT        224u
++
++struct erhai_panic_record {
++	uint32_t magic;
++	uint32_t crc;                   /* CRC-32 (zlib's) of the bytes from cpu on */
++	uint32_t cpu;
++	uint32_t len;                   /* bytes of text, at most ERHAI_PANIC_TEXT - 1 */
++	uint64_t caller;                /* the panic's caller, as the panic log prints it */
++	uint64_t slide;                 /* the kernel's slide: caller - slide is the address in the kernel file */
++	char text[ERHAI_PANIC_TEXT];    /* the panic string itself, and erhai_panic_trace's addresses */
++};
++_Static_assert(sizeof(struct erhai_panic_record) == 256, "one record is 256 bytes");
++
++/* Half 0xff, half 0x00 */
++#define ERHAI_PANIC_CANARY_AT      (ERHAI_PANIC_COPIES * 256u)
++#define ERHAI_PANIC_CANARY_BYTES   2048u
++
++/* The console's last output, after the canary: ERHAI_PANIC_CONSOLE_COPIES copies of this ring. */
++#define ERHAI_PANIC_CONSOLE_MAGIC  0x534e4f43u  /* "CONS" */
++#define ERHAI_PANIC_CONSOLE_AT     (ERHAI_PANIC_CANARY_AT + ERHAI_PANIC_CANARY_BYTES)
++#define ERHAI_PANIC_CONSOLE_COPIES 16u
++#define ERHAI_PANIC_CONSOLE_BYTES  6912u
++#define ERHAI_PANIC_CONSOLE_RING   (ERHAI_PANIC_CONSOLE_BYTES - 8)
++#define ERHAI_PANIC_CONSOLE_BEFORE 1024u        /* bytes of the ring a panic's own output leaves alone */
++struct erhai_panic_console {
++	uint32_t magic;
++	uint32_t total;                 /* bytes written; past a full ring, the ring's size and the next byte's place in it */
++	uint8_t data[ERHAI_PANIC_CONSOLE_RING];
++};
++_Static_assert(sizeof(struct erhai_panic_console) == ERHAI_PANIC_CONSOLE_BYTES, "one console copy");
++#define ERHAI_PANIC_AREA        (ERHAI_PANIC_CONSOLE_AT + ERHAI_PANIC_CONSOLE_COPIES * ERHAI_PANIC_CONSOLE_BYTES)
++/* Linux's ramoops dmesg zone 1 past the first 0x100 bytes, where its header is (board.toml [reset] panic_record_offset). */
++_Static_assert(ERHAI_PANIC_AREA <= 0x20000u - 0x100u, "the area fits the zone");
++
++/* What copy C holds of byte B: odd copies are complemented. */
++static inline uint8_t
++erhai_panic_encode(unsigned c, uint8_t b)
++{
++	return (uint8_t)((c & 1u) ? ~b : b);
++}
++
++/* OUT as N bytes voted bit by bit from NCOPIES copies STRIDE bytes apart, each decoded first (the majority; a bit split evenly
++ * reads 0). Returns the bits split evenly. */
++static inline uint32_t
++erhai_panic_vote(const volatile uint8_t *copies, size_t stride, unsigned ncopies, size_t n, uint8_t *out)
++{
++	uint32_t undecided = 0;
++	for (size_t i = 0; i < n; i++) {
++		unsigned ones[8] = {0};
++		for (unsigned c = 0; c < ncopies; c++) {
++			const uint8_t byte = erhai_panic_encode(c, copies[c * stride + i]);
++			for (int b = 0; b < 8; b++) {
++				ones[b] += (byte >> b) & 1u;
++			}
++		}
++		uint8_t byte = 0;
++		for (int b = 0; b < 8; b++) {
++			byte |= (uint8_t)((ones[b] * 2 > ncopies) << b);
++			undecided += ones[b] * 2 == ncopies;
++		}
++		out[i] = byte;
++	}
++	return undecided;
++}
++
++/* N bytes of TEXT into the console ring of every copy in AREA, TOTAL as the last call returned it (0 at first). */
++static inline uint32_t
++erhai_panic_console_put(volatile uint8_t *area, uint32_t total, const uint8_t *text, uint32_t n)
++{
++	const uint32_t skip = n > ERHAI_PANIC_CONSOLE_RING ? n - ERHAI_PANIC_CONSOLE_RING : 0;
++	const uint32_t at = total % ERHAI_PANIC_CONSOLE_RING;
++	total += n - skip;
++	total = total < 2 * ERHAI_PANIC_CONSOLE_RING ? total : total - ERHAI_PANIC_CONSOLE_RING;
++	const uint32_t head[2] = {ERHAI_PANIC_CONSOLE_MAGIC, total};
++	for (unsigned c = 0; c < ERHAI_PANIC_CONSOLE_COPIES; c++) {
++		volatile uint8_t *copy = area + ERHAI_PANIC_CONSOLE_AT + c * ERHAI_PANIC_CONSOLE_BYTES;
++		for (uint32_t i = skip, to = at; i < n; i++) {
++			copy[8 + to] = erhai_panic_encode(c, text[i]);
++			to = to + 1 < ERHAI_PANIC_CONSOLE_RING ? to + 1 : 0;
++		}
++		for (size_t i = 0; i < sizeof(head); i++) {
++			copy[i] = erhai_panic_encode(c, ((const uint8_t *)head)[i]);
++		}
++	}
++	return total;
++}
++
++/* The console as the copies in AREA vote it, oldest first, into TEXT (ERHAI_PANIC_CONSOLE_RING bytes). Returns its length. */
++static inline uint32_t
++erhai_panic_console_vote(const volatile uint8_t *area, uint8_t *text, uint32_t *undecided)
++{
++	const volatile uint8_t *copies = area + ERHAI_PANIC_CONSOLE_AT;
++	uint32_t head[2];
++	*undecided = 0;
++	(void)erhai_panic_vote(copies, ERHAI_PANIC_CONSOLE_BYTES, ERHAI_PANIC_CONSOLE_COPIES, sizeof(head), (uint8_t *)head);
++	if (head[0] != ERHAI_PANIC_CONSOLE_MAGIC) {
++		return 0;
++	}
++	const uint32_t full = head[1] >= ERHAI_PANIC_CONSOLE_RING, next = head[1] % ERHAI_PANIC_CONSOLE_RING;
++	const uint32_t older = full ? ERHAI_PANIC_CONSOLE_RING - next : 0;
++	*undecided = erhai_panic_vote(copies + 8 + next, ERHAI_PANIC_CONSOLE_BYTES, ERHAI_PANIC_CONSOLE_COPIES, older, text) +
++	    erhai_panic_vote(copies + 8, ERHAI_PANIC_CONSOLE_BYTES, ERHAI_PANIC_CONSOLE_COPIES, next, text + older);
++	return older + next;
++}
++
++/* The 1 bits in N bytes. */
++static inline uint32_t
++erhai_panic_ones(const volatile uint8_t *p, size_t n)
++{
++	uint32_t ones = 0;
++	for (size_t i = 0; i < n; i++) {
++		ones += (uint32_t)__builtin_popcount(p[i]);
++	}
++	return ones;
++}
++
++/* What the reset kept, from the canary and the cleared copies the previous boot left: the 1 bits still 1 and the 0 bits that read
++ * 1 now, each of their count; and the 1 bits the plain and the complemented record copies hold. */
++struct erhai_panic_retention {
++	uint32_t ones_kept, ones;
++	uint32_t zeros_set, zeros;
++	uint32_t plain_ones, complement_ones, copy_bits;
++};
++
++static inline void
++erhai_panic_retention(const volatile uint8_t *area, struct erhai_panic_retention *r)
++{
++	const volatile uint8_t *canary = area + ERHAI_PANIC_CANARY_AT;
++	r->ones = r->zeros = ERHAI_PANIC_CANARY_BYTES / 2 * 8;
++	r->ones_kept = erhai_panic_ones(canary, ERHAI_PANIC_CANARY_BYTES / 2);
++	r->zeros_set = erhai_panic_ones(canary + ERHAI_PANIC_CANARY_BYTES / 2, ERHAI_PANIC_CANARY_BYTES / 2);
++	r->plain_ones = r->complement_ones = 0;
++	for (unsigned c = 0; c < ERHAI_PANIC_COPIES; c++) {
++		const uint32_t ones = erhai_panic_ones(area + c * 256u, 256u);
++		if (c & 1u) {
++			r->complement_ones += ones;
++		} else {
++			r->plain_ones += ones;
++		}
++	}
++	r->copy_bits = ERHAI_PANIC_COPIES / 2 * 256u * 8;
++}
++
++static inline uint32_t
++erhai_panic_crc32(const uint8_t *p, size_t n)
++{
++	uint32_t crc = 0xffffffffu;
++	for (size_t i = 0; i < n; i++) {
++		crc ^= p[i];
++		for (int b = 0; b < 8; b++) {
++			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
++		}
++	}
++	return ~crc;
++}
++
++/* REC ready to write: TEXT (LEN bytes, cut to fit and NUL-terminated), the fields and the CRC. */
++static inline void
++erhai_panic_record_fill(struct erhai_panic_record *rec, uint32_t cpu, uint64_t caller, uint64_t slide, const char *text, size_t len)
++{
++	uint8_t *raw = (uint8_t *)rec;
++	for (size_t i = 0; i < sizeof(*rec); i++) {
++		raw[i] = 0;
++	}
++	len = len < ERHAI_PANIC_TEXT - 1 ? len : ERHAI_PANIC_TEXT - 1;
++	for (size_t i = 0; i < len; i++) {
++		rec->text[i] = text[i];
++	}
++	rec->magic = ERHAI_PANIC_MAGIC;
++	rec->cpu = cpu;
++	rec->len = (uint32_t)len;
++	rec->caller = caller;
++	rec->slide = slide;
++	rec->crc = erhai_panic_crc32(raw + 8, sizeof(*rec) - 8);
++}
++
++/*
++ * TEXT (LEN bytes, in ERHAI_PANIC_TEXT) with the calls that led to the panic behind it: " <- 0c347ffc 0ae5f598 ...", each return
++ * address's low 32 bits in the kernel file, where the others are 0xffffffe0. PCS: N of them, the newest first; up to CALLER they are
++ * the panic's own and left out. A long text is cut for ERHAI_PANIC_TRACE of them. Returns the new length.
++ */
++#define ERHAI_PANIC_TRACE       8u
++static inline size_t
++erhai_panic_trace(char *text, size_t len, const uintptr_t *pcs, unsigned n, uint64_t caller, uint64_t slide)
++{
++	unsigned first = 0;
++	while (first < n && pcs[first] != caller) {
++		first++;
++	}
++	first = first < n ? first + 1 : 0;
++	const size_t arrow = 3, one = 9, count = n - first < ERHAI_PANIC_TRACE ? n - first : ERHAI_PANIC_TRACE;
++	const size_t cut = ERHAI_PANIC_TEXT - 1 - arrow - count * one;
++	if (count == 0) {
++		return len;
++	}
++	len = len < cut ? len : cut;
++	for (size_t i = 0; i < arrow; i++) {
++		text[len++] = " <-"[i];
++	}
++	for (; first < n && len + one < ERHAI_PANIC_TEXT; first++) {
++		const uint32_t pc = (uint32_t)(pcs[first] - slide);
++		text[len++] = ' ';
++		for (int shift = 28; shift >= 0; shift -= 4) {
++			text[len++] = "0123456789abcdef"[pc >> shift & 15];
++		}
++	}
++	return len;
++}
++
++/* REC's copies into AREA: an all-zero REC is what the boot leaves, which reads as no record. */
++static inline void
++erhai_panic_record_store(volatile uint8_t *area, const struct erhai_panic_record *rec)
++{
++	const uint8_t *raw = (const uint8_t *)rec;
++	for (unsigned c = 0; c < ERHAI_PANIC_COPIES; c++) {
++		for (size_t i = 0; i < sizeof(*rec); i++) {
++			area[c * sizeof(*rec) + i] = erhai_panic_encode(c, raw[i]);
++		}
++	}
++}
++
++/*
++ * The record as the copies in AREA vote it; *UNDECIDED counts the bits split evenly. Returns whether it is a record (the magic)
++ * the vote restored (the CRC).
++ */
++static inline bool
++erhai_panic_record_vote(const volatile uint8_t *area, struct erhai_panic_record *rec, uint32_t *undecided)
++{
++	uint8_t *raw = (uint8_t *)rec;
++	*undecided = erhai_panic_vote(area, sizeof(*rec), ERHAI_PANIC_COPIES, sizeof(*rec), raw);
++	const bool intact = rec->magic == ERHAI_PANIC_MAGIC && rec->crc == erhai_panic_crc32(raw + 8, sizeof(*rec) - 8);
++	rec->text[ERHAI_PANIC_TEXT - 1] = 0;   /* a damaged record still reads as a string */
++	if (rec->len >= ERHAI_PANIC_TEXT) {
++		rec->len = ERHAI_PANIC_TEXT - 1;
++	}
++	return intact;
++}
++
++#endif /* ERHAI_PANIC_RECORD_H */
+diff --git a/osfmk/arm64/erhai_pmic_log.h b/osfmk/arm64/erhai_pmic_log.h
+new file mode 100644
+index 0000000..917ab3b
+--- /dev/null
++++ b/osfmk/arm64/erhai_pmic_log.h
+@@ -0,0 +1,195 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * What the PMIC's sequencer logged about the tablet's resets: a ring of 4-byte records (state, event, data high, data low) over
++ * bytes 0x4b..0xbf of PMK8550's SDAM5 and SDAM6, with its push position in SDAM5 0x45..0x47. Every start ends with a "power-on
++ * complete" record, so the records between two of those are one reset and the start after it. Records not yet used are 0, so a
++ * ring that has not come round shows where the log begins. That it begins anew once the PMIC had no supply is inferred from that,
++ * not recorded. Layout and codes: the OnePlus kernel's drivers/soc/qcom/pmic-pon-log.c. Plain inline C, so host tests compile the
++ * same bytes.
++ */
++#ifndef ERHAI_PMIC_LOG_H
++#define ERHAI_PMIC_LOG_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define ERHAI_PMIC_LOG_BLOCKS   2u
++#define ERHAI_PMIC_LOG_FIRST    0x45u   /* the first register read of each block */
++#define ERHAI_PMIC_LOG_BYTES    123u    /* 0x45..0xbf */
++#define ERHAI_PMIC_LOG_HEAD     6u      /* 0x45..0x4a, before the ring's bytes */
++#define ERHAI_PMIC_LOG_RING     (ERHAI_PMIC_LOG_BYTES - ERHAI_PMIC_LOG_HEAD)
++#define ERHAI_PMIC_LOG_RESETS   3u      /* listed; the ring holds about five */
++
++struct erhai_pmic_log {
++	uint8_t bytes[ERHAI_PMIC_LOG_BLOCKS][ERHAI_PMIC_LOG_BYTES];
++};
++
++struct erhai_pmic_record {
++	uint8_t event;
++	uint16_t data;
++};
++
++#define ERHAI_PMIC_PON_TRIGGER          0x01u
++#define ERHAI_PMIC_RESET_TRIGGER        0x06u
++#define ERHAI_PMIC_RESET_TYPE           0x07u
++#define ERHAI_PMIC_FAULT                0x09u   /* the main PMIC's fault reasons 1 (low byte) and 2 */
++#define ERHAI_PMIC_FAULT3               0x0au
++#define ERHAI_PMIC_FUNDAMENTAL          0x0cu   /* the stage 3 reset's reason */
++#define ERHAI_PMIC_ON                   0x0eu
++#define ERHAI_PMIC_FAULT_SID1           0x10u   /* 0x10..0x1c: PMIC 1..13's fault reasons 1 and 2 */
++#define ERHAI_PMIC_FAULT_SID13          0x1cu
++
++/* The ring's size and push position; false when the header is not a valid one. */
++static inline bool
++erhai_pmic_log_ring(const struct erhai_pmic_log *log, unsigned *size, unsigned *end)
++{
++	const unsigned blocks = log->bytes[0][0] + 1u, push = log->bytes[0][1], block = log->bytes[0][2];
++	const unsigned first = ERHAI_PMIC_LOG_FIRST + ERHAI_PMIC_LOG_HEAD;
++	if (blocks > ERHAI_PMIC_LOG_BLOCKS || block >= blocks || push < first || push >= first + ERHAI_PMIC_LOG_RING) {
++		return false;
++	}
++	*size = blocks * ERHAI_PMIC_LOG_RING;
++	*end = block * ERHAI_PMIC_LOG_RING + push - first;
++	return true;
++}
++
++/* The record AGE places before the newest; false past the oldest. */
++static inline bool
++erhai_pmic_log_record(const struct erhai_pmic_log *log, unsigned size, unsigned end, unsigned age, struct erhai_pmic_record *r)
++{
++	uint8_t b[4];
++	if ((age + 1) * 4 > size) {
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		const unsigned at = (end + size - (age + 1) * 4 + i) % size;
++		b[i] = log->bytes[at / ERHAI_PMIC_LOG_RING][ERHAI_PMIC_LOG_HEAD + at % ERHAI_PMIC_LOG_RING];
++	}
++	r->event = b[1];
++	r->data = (uint16_t)(b[2] << 8 | b[3]);
++	return (b[0] | b[1] | b[2] | b[3]) != 0;
++}
++
++/* Who reset the tablet, the strongest record of a reset first. */
++enum {
++	ERHAI_PMIC_BY_VOLTAGE,
++	ERHAI_PMIC_BY_CURRENT,
++	ERHAI_PMIC_BY_HEAT,
++	ERHAI_PMIC_BY_FAULT,
++	ERHAI_PMIC_BY_KEYS,
++	ERHAI_PMIC_BY_SOFTWARE,
++	ERHAI_PMIC_BY_NOBODY,
++	ERHAI_PMIC_LOG_BEGINS,   /* no reset: the oldest start of a ring that has not come round */
++};
++
++static inline unsigned
++erhai_pmic_record_by(struct erhai_pmic_record r)
++{
++	if (r.event == ERHAI_PMIC_FAULT || (r.event >= ERHAI_PMIC_FAULT_SID1 && r.event <= ERHAI_PMIC_FAULT_SID13)) {
++		/* FAULT_N (bit 11) and RESTART_PON (bit 14) are set by ordinary sequences too, as the vendor driver skips them. */
++		return r.data & 0x0040u ? ERHAI_PMIC_BY_VOLTAGE : r.data & 0x8000u ? ERHAI_PMIC_BY_HEAT :
++		       r.data & (uint16_t)~0x4800u ? ERHAI_PMIC_BY_FAULT : ERHAI_PMIC_BY_NOBODY;
++	}
++	switch (r.event) {
++	case ERHAI_PMIC_FAULT3:
++		return r.data ? ERHAI_PMIC_BY_FAULT : ERHAI_PMIC_BY_NOBODY;
++	case ERHAI_PMIC_FUNDAMENTAL:
++		/* the stage 3 reset's reason; the PMIC's own supplies (XVDD, DVDD) go down in one too */
++		return r.data & 0x0080u ? ERHAI_PMIC_BY_KEYS : r.data & 0x0060u ? ERHAI_PMIC_BY_FAULT :
++		       r.data & 0xc000u ? ERHAI_PMIC_BY_VOLTAGE : ERHAI_PMIC_BY_NOBODY;
++	case ERHAI_PMIC_PON_TRIGGER:
++		return r.data == 0x0640u ? ERHAI_PMIC_BY_VOLTAGE : ERHAI_PMIC_BY_NOBODY;   /* SMPL: a short loss of power */
++	case ERHAI_PMIC_RESET_TRIGGER:
++		switch (r.data) {
++		case 0x0080u: case 0x0081u: case 0x0082u: case 0x0086u: case 0x0087u:
++			return ERHAI_PMIC_BY_KEYS;
++		case 0x0083u: case 0x0084u: case 0x0085u:
++			return ERHAI_PMIC_BY_SOFTWARE;
++		case 0x21e3u: case 0x31f5u:   /* the battery current limiter's alarm */
++			return ERHAI_PMIC_BY_VOLTAGE;
++		default:   /* 0x?1d0: the over-current of the PMIC that the top digit names */
++			return (r.data & 0x0fffu) == 0x01d0u ? ERHAI_PMIC_BY_CURRENT : ERHAI_PMIC_BY_FAULT;
++		}
++	default:
++		return ERHAI_PMIC_BY_NOBODY;
++	}
++}
++
++/* What started a tablet that was off, from the data of a PON_TRIGGER record; NULL for the reset's own. */
++static inline const char *
++erhai_pmic_started_by(uint16_t trigger)
++{
++	switch (trigger) {
++	case 0x0084u: case 0x0085u: case 0x0640u:
++		return NULL;
++	case 0x0086u:
++		return "a volume key";
++	case 0x0087u:
++		return "the power key";
++	case 0x0621u:
++		return "the clock's alarm";
++	case 0x71c2u:   /* USB power, seen by the charger's PMIC (SID 7) */
++		return "a charger";
++	default:
++		return "another source";
++	}
++}
++
++/*
++ * The last resets, newest first, each as who made it, the records that say so ("06:0084 07:0007") and what started a tablet that
++ * was off after it. Another system started since macOS last ran adds its own, so the reset that ended macOS can be the second or
++ * the third.
++ */
++static inline size_t
++erhai_pmic_log_format(const struct erhai_pmic_log *log, char *buf, size_t len)
++{
++	static const char *const who[] = {"a drop of the supply voltage", "an over-current", "overheating", "a PMIC fault",
++		                          "the keys held down", "software or a watchdog", "no reset logged",
++		                          "the log begins here, as after a battery cut off or empty"};
++	unsigned size, end, on = 0, listed = 0;
++	struct erhai_pmic_record r;
++	size_t n = 0;
++	if (!erhai_pmic_log_ring(log, &size, &end)) {
++		return (size_t)scnprintf(buf, len, "the PMIC's log does not read");
++	}
++	n += (size_t)scnprintf(buf, len, "the PMIC's resets, newest first:");
++	while (erhai_pmic_log_record(log, size, end, on, &r) && r.event != ERHAI_PMIC_ON) {
++		on++;
++	}
++	while (listed < ERHAI_PMIC_LOG_RESETS) {
++		unsigned by = ERHAI_PMIC_BY_NOBODY, before = on + 1;
++		uint16_t trigger = 0;   /* the first, or the reset's own: a connected cable is logged beside that one */
++		while (erhai_pmic_log_record(log, size, end, before, &r) && r.event != ERHAI_PMIC_ON) {
++			const unsigned one = erhai_pmic_record_by(r);
++			by = one < by ? one : by;
++			if (r.event == ERHAI_PMIC_PON_TRIGGER && erhai_pmic_started_by(trigger)) {
++				trigger = r.data;
++			}
++			before++;
++		}
++		if (!erhai_pmic_log_record(log, size, end, before, &r)) {
++			if (before == on + 1 || (before + 1) * 4 > size) {
++				break;   /* nothing older, or a full ring begins inside this one */
++			}
++			by = by == ERHAI_PMIC_BY_NOBODY ? ERHAI_PMIC_LOG_BEGINS : by;
++		}
++		n += (size_t)scnprintf(buf + n, len - n, "%s %s", listed++ ? ";" : "", who[by]);
++		for (unsigned age = before - 1, shown = 0; age > on; age--) {
++			(void)erhai_pmic_log_record(log, size, end, age, &r);
++			if (r.event == ERHAI_PMIC_RESET_TYPE || erhai_pmic_record_by(r) != ERHAI_PMIC_BY_NOBODY) {
++				n += (size_t)scnprintf(buf + n, len - n, "%s%02x:%04x", shown++ ? " " : " (", r.event, r.data);
++			}
++			if (age == on + 1 && shown) {
++				n += (size_t)scnprintf(buf + n, len - n, ")");
++			}
++		}
++		if (trigger && erhai_pmic_started_by(trigger)) {
++			n += (size_t)scnprintf(buf + n, len - n, ", started by %s (01:%04x)", erhai_pmic_started_by(trigger), trigger);
++		}
++		on = before;
++	}
++	return listed ? n : n + (size_t)scnprintf(buf + n, len - n, " none");
++}
++
++#endif /* ERHAI_PMIC_LOG_H */
+diff --git a/osfmk/arm64/erhai_reset_cause.h b/osfmk/arm64/erhai_reset_cause.h
+new file mode 100644
+index 0000000..317cba5
+--- /dev/null
++++ b/osfmk/arm64/erhai_reset_cause.h
+@@ -0,0 +1,113 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * How the last macOS session ended, kept across the reset in the high half of one PMIC SDAM byte (osfmk/arm64/machine_routines.c,
++ * erhai-reset-cause-sdam). The byte is the sleep forensics' wake-reason byte (SDAM2 0x68 + 6, sm8750_pm.c): its low half is the
++ * wake reason (0..9), and each writer changes only its own half. The boot reads the cause and writes NONE; each path of this
++ * kernel that resets the tablet writes its cause just before it does. NONE at the next boot is a reset none of them made: a
++ * watchdog bite, a firmware, hypervisor or PMIC reset, or a power loss. Plain inline C, so host tests compile the same bytes.
++ */
++#ifndef ERHAI_RESET_CAUSE_H
++#define ERHAI_RESET_CAUSE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* The cause's bits in the byte; the other four are the wake reason's. Values as the byte reads them, the wake reason masked off. */
++#define ERHAI_RESET_MASK        0xf0u
++#define ERHAI_RESET_NONE        0x00u   /* the session is up, or no kernel path recorded how it ended */
++#define ERHAI_RESET_RESTART     0x10u   /* an orderly restart */
++#define ERHAI_RESET_POWER_OFF   0x20u   /* an orderly power-off */
++#define ERHAI_RESET_TIMED       0x30u   /* erhai-reset-after's timed reset */
++#define ERHAI_RESET_GUARD       0x40u   /* the boot guard: not healthy in time */
++#define ERHAI_RESET_GUARD_CPU   0x50u   /* the boot guard: a CPU stopped taking interrupts */
++#define ERHAI_RESET_GUARD_HALT  0x60u   /* the boot guard: reboot(2) did not finish */
++#define ERHAI_RESET_PANIC       0x70u   /* a kernel panic */
++/* Bit 7 on a cause past a shutdown (timed, guard, panic): an orderly restart or power-off had begun when it was written (0xf0 a
++ * panic during the shutdown), so a clean restart (0x10) and a restart that went wrong read apart. */
++#define ERHAI_RESET_ORDERLY     0x80u
++
++/* The rank of a cause: a later cause replaces an earlier one of the same rank or below, so a panic during a restart, or the guard
++ * ending a restart that hung, is what the next boot reads; -1 for bit 7 on a cause it never rides. */
++static inline int
++erhai_reset_cause_rank(uint8_t cause)
++{
++	int rank;
++	switch (cause & ERHAI_RESET_MASK & ~ERHAI_RESET_ORDERLY) {
++	case ERHAI_RESET_NONE:
++		rank = 0;
++		break;
++	case ERHAI_RESET_RESTART:
++	case ERHAI_RESET_POWER_OFF:
++		rank = 1;
++		break;
++	case ERHAI_RESET_TIMED:
++	case ERHAI_RESET_GUARD:
++	case ERHAI_RESET_GUARD_CPU:
++	case ERHAI_RESET_GUARD_HALT:
++		rank = 2;
++		break;
++	default:
++		rank = 3;   /* ERHAI_RESET_PANIC */
++		break;
++	}
++	return (cause & ERHAI_RESET_ORDERLY) && rank < 2 ? -1 : rank;
++}
++
++/* Whether CAUSE is written over NOW, the cause as this boot last wrote it. */
++static inline bool
++erhai_reset_cause_replaces(uint8_t cause, uint8_t now)
++{
++	const int rank = erhai_reset_cause_rank(cause);
++	return rank > 0 && cause != now && rank >= erhai_reset_cause_rank(now);
++}
++
++/* The cause a reset path writes: bit 7 once an orderly restart or power-off has begun (ORDERLY), except on those two. */
++static inline uint8_t
++erhai_reset_cause_value(uint8_t cause, bool orderly)
++{
++	const bool shutdown = cause == ERHAI_RESET_RESTART || cause == ERHAI_RESET_POWER_OFF;
++	return (uint8_t)(cause | (orderly && !shutdown ? ERHAI_RESET_ORDERLY : 0));
++}
++
++/* The byte with CAUSE in its high half and the wake reason of OLD in its low half. */
++static inline uint8_t
++erhai_reset_cause_merge(uint8_t old, uint8_t cause)
++{
++	return (uint8_t)((old & ~ERHAI_RESET_MASK) | (cause & ERHAI_RESET_MASK));
++}
++
++/* The cause without bit 7; erhai_reset_cause_during names bit 7. */
++static inline const char *
++erhai_reset_cause_text(uint8_t cause)
++{
++	if (erhai_reset_cause_rank(cause) < 0) {
++		return "an unknown value";
++	}
++	switch (cause & ERHAI_RESET_MASK & ~ERHAI_RESET_ORDERLY) {
++	case ERHAI_RESET_NONE:
++		return "no recorded cause: a reset that no kernel path made (a watchdog bite, a firmware, hypervisor or PMIC reset, or a "
++		       "power loss)";
++	case ERHAI_RESET_RESTART:
++		return "an orderly restart";
++	case ERHAI_RESET_POWER_OFF:
++		return "an orderly power-off";
++	case ERHAI_RESET_TIMED:
++		return "the timed reset (erhai-reset-after)";
++	case ERHAI_RESET_GUARD:
++		return "the boot guard's reset: not healthy in time";
++	case ERHAI_RESET_GUARD_CPU:
++		return "the boot guard's reset: a CPU stopped taking interrupts";
++	case ERHAI_RESET_GUARD_HALT:
++		return "the boot guard's reset: reboot(2) did not finish";
++	default:
++		return "a kernel panic";
++	}
++}
++
++static inline const char *
++erhai_reset_cause_during(uint8_t cause)
++{
++	return erhai_reset_cause_rank(cause) > 1 && (cause & ERHAI_RESET_ORDERLY) ? " during an orderly restart or power-off" : "";
++}
++
++#endif /* ERHAI_RESET_CAUSE_H */
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 2abd564..46416d7 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1418,6 +1418,269 @@ sm8750_sdam_update8_now(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val)
+ 	return err;
+ }
+ 
++__attribute__((used)) int
++sm8750_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val)
++{
++	return sm8750_sdam_update8_now(ppid, reg, 0xffu, val);
++}
++
++/*
++ * How the last macOS session ended (erhai_reset_cause.h), in the high half of the SDAM2 byte erhai-reset-cause-sdam=<offset> names
++ * (board.toml [reset]; absent or 0: off), the sleep forensics' wake-reason byte. The boot reads it into machdep.sm8750_last_reset and
++ * writes NONE; erhai_reset_cause_set writes a cause just before a reset. The SDAM keeps its bytes across every reset, and DRAM
++ * does not keep them well enough.
++ */
++static uint8_t erhai_reset_cause_reg;           /* 0: off */
++static uint8_t erhai_reset_cause_now;           /* the cause as this boot last wrote it */
++static uint8_t erhai_reset_cause_last;          /* the previous session's byte, read at boot */
++static bool erhai_reset_cause_orderly;          /* an orderly restart or power-off has begun */
++static struct erhai_pmic_log erhai_pmic_log;    /* the PMIC's own record of the resets, read at boot; all 0 when it did not read */
++
++static void
++erhai_pmic_log_read(void)
++{
++	static struct erhai_pmic_log log;
++	for (uint16_t block = 0; block < ERHAI_PMIC_LOG_BLOCKS; block++) {
++		uint32_t apid = 0;
++		volatile uint32_t *obsv = sm8750_spmi_channel((uint16_t)(PMIC_LOG_PPID + block), true, &apid) == 0 ? sm8750_spmi_observer(apid) : NULL;
++		if (obsv == NULL) {
++			return;
++		}
++		for (uint32_t at = 0; at < ERHAI_PMIC_LOG_BYTES; at += 8) {   /* a command reads up to 8 bytes */
++			const uint32_t n = MIN(8, ERHAI_PMIC_LOG_BYTES - at);
++			const boolean_t were = sm8750_spmi_take();
++			obsv[0] = (1u << 27) | ((ERHAI_PMIC_LOG_FIRST + at) << 4) | (n - 1);
++			const bool ok = sm8750_spmi_wait(&obsv[2]);
++			const uint32_t data[2] = {obsv[6], obsv[7]};
++			sm8750_spmi_give(were);
++			if (!ok) {
++				return;
++			}
++			memcpy(&log.bytes[block][at], data, n);
++		}
++	}
++	erhai_pmic_log = log;
++}
++
++void
++erhai_reset_cause_set(uint8_t cause)
++{
++	if (cause == ERHAI_RESET_RESTART || cause == ERHAI_RESET_POWER_OFF) {
++		os_atomic_store(&erhai_reset_cause_orderly, true, relaxed);
++	}
++	const uint8_t value = erhai_reset_cause_value(cause, os_atomic_load(&erhai_reset_cause_orderly, relaxed));
++	const uint8_t now = os_atomic_load(&erhai_reset_cause_now, relaxed);
++	if (erhai_reset_cause_reg == 0 || !erhai_reset_cause_replaces(value, now)) {
++		return;
++	}
++	if (sm8750_sdam_update8_now(SDAM_PPID, erhai_reset_cause_reg, ERHAI_RESET_MASK, value) == 0) {
++		os_atomic_store(&erhai_reset_cause_now, value, relaxed);
++	}
++}
++
++size_t
++erhai_reset_cause_format(char *buf, size_t len)
++{
++	const uint8_t last = erhai_reset_cause_last & ERHAI_RESET_MASK;
++	int n = erhai_reset_cause_reg == 0 ? snprintf(buf, len, "off (erhai-reset-cause-sdam)") :
++	    snprintf(buf, len, "%s%s (SDAM2 %#x bits 4..7 were 0x%02x; now 0x%02x)", erhai_reset_cause_text(last),
++	    erhai_reset_cause_during(last), erhai_reset_cause_reg, last, os_atomic_load(&erhai_reset_cause_now, relaxed));
++	const size_t used = n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++	if (erhai_reset_cause_reg == 0) {
++		return used;
++	}
++	const size_t gap = (size_t)scnprintf(buf + used, len - used, "; ");
++	return used + gap + erhai_pmic_log_format(&erhai_pmic_log, buf + used + gap, len - used - gap);
++}
++
++static void
++erhai_reset_cause_init(void)
++{
++	uint32_t reg = 0;
++	if (!PE_parse_boot_argn("erhai-reset-cause-sdam", &reg, sizeof(reg)) || reg == 0 || ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
++		return;
++	}
++	uint8_t last = 0;
++	int err = reg < 0x40 || reg > 0xbf ? -1 : sm8750_sdam_read8(SDAM_PPID, (uint8_t)reg, &last);   /* maps the channel too */
++	if (err != 0) {
++		printf("erhai-reset-cause: SDAM2 %#x does not read (%d): off\n", reg, err);
++		return;
++	}
++	erhai_reset_cause_last = last;
++	erhai_reset_cause_reg = (uint8_t)reg;
++	if ((last & ERHAI_RESET_MASK) != ERHAI_RESET_NONE) {
++		err = sm8750_sdam_update8(SDAM_PPID, (uint8_t)reg, ERHAI_RESET_MASK, ERHAI_RESET_NONE);
++	}
++	if (err != 0) {
++		os_atomic_store(&erhai_reset_cause_now, (uint8_t)(last & ERHAI_RESET_MASK), relaxed);
++	}
++	last &= ERHAI_RESET_MASK;
++	printf("erhai-reset-cause: the last session ended with %s%s (SDAM2 %#x bits 4..7 = 0x%02x)%s\n", erhai_reset_cause_text(last),
++	    erhai_reset_cause_during(last), reg, last, err == 0 ? "" : ": the cause did not clear");
++	erhai_pmic_log_read();
++	char line[480];
++	erhai_pmic_log_format(&erhai_pmic_log, line, sizeof(line));
++	printf("erhai-reset-cause: %s\n", line);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, erhai_reset_cause_init);
++
++/*
++ * The panic string kept across the reset (erhai_panic_record.h) at erhai-panic-record=<physical address> (board.toml [reset]:
++ * in Linux's ramoops dmesg zone 1, past the header Linux rewrites; absent or 0: off). The boot votes the copies into
++ * machdep.sm8750_last_panic, measures what the reset kept into machdep.erhai_panic_area, and clears them; the panic flow writes
++ * them first thing (kern/debug.c, erhai_panic_record_write), plain stores into memory mapped at boot, so nothing there can wait on
++ * a lock or a mapping. Beside them the console is written twice: here for the next boot, since the boot chain rewrites the ring.
++ */
++extern int vsnprintf(char *, size_t, const char *, va_list);   /* osfmk/kern/printf.c, as kern/debug.c declares it */
++static volatile uint8_t *erhai_panic_area;
++static struct erhai_panic_record erhai_panic_last;
++static uint32_t erhai_panic_last_undecided;
++static int erhai_panic_last_state;              /* 0 no record, 1 intact, 2 the vote left the CRC wrong */
++static struct erhai_panic_retention erhai_panic_kept;
++static bool erhai_panic_written;
++static uint32_t erhai_panic_console_total, erhai_panic_console_room = ERHAI_PANIC_CONSOLE_RING - ERHAI_PANIC_CONSOLE_BEFORE;
++/* The previous session's console as voted */
++static char erhai_panic_console_text[ERHAI_PANIC_CONSOLE_RING + 1];
++static uint32_t erhai_panic_console_len, erhai_panic_console_odd, erhai_panic_console_undecided;
++
++void
++erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *args)
++{
++	volatile uint8_t *area = erhai_panic_area;
++	if (area == NULL || fmt == NULL || os_atomic_xchg(&erhai_panic_written, true, relaxed)) {
++		return;   /* off, or a nested panic: the first one's record stays */
++	}
++	char text[ERHAI_PANIC_TEXT];
++	int n;
++	if (args != NULL) {
++		va_list ap;
++		va_copy(ap, *args);
++		n = vsnprintf(text, sizeof(text), fmt, ap);
++		va_end(ap);
++	} else {
++		n = snprintf(text, sizeof(text), "%s", fmt);
++	}
++	const size_t len = n < 0 ? 0 : (size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1;
++	struct erhai_panic_record rec;
++	erhai_panic_record_fill(&rec, (uint32_t)cpu_number(), caller, vm_kernel_slide, text, len);
++	erhai_panic_record_store(area, &rec);
++	__builtin_arm_dsb(0xf);
++	/*
++	 * The calls that led here, now that the string is safe: a damaged stack can fault. backtrace() does not walk the interrupt stack.
++	 */
++	uintptr_t pcs[40];
++	unsigned int calls = 0;
++	for (uintptr_t *fp = __builtin_frame_address(0); calls < sizeof(pcs) / sizeof(pcs[0]) && VM_KERNEL_ADDRESS(fp) &&
++	    ml_validate_nofault((vm_offset_t)fp, 2 * sizeof(*fp)); fp = (uintptr_t *)VM_KERNEL_STRIP_PTR(fp[0])) {
++		pcs[calls++] = VM_KERNEL_STRIP_PTR(fp[1]);
++	}
++	const size_t whole = erhai_panic_trace(text, len, pcs, calls, caller, vm_kernel_slide);
++	erhai_panic_record_fill(&rec, (uint32_t)cpu_number(), caller, vm_kernel_slide, text, whole);
++	erhai_panic_record_store(area, &rec);
++	__builtin_arm_dsb(0xf);
++}
++
++/* The console ring's writer (console_pstore_put) under its lock. A panic's output stops where it would reach what led to it. */
++void
++erhai_console_mirror(const char *str, uint32_t len)
++{
++	if (erhai_panic_area == NULL) {
++		return;
++	}
++	if (os_atomic_load(&erhai_panic_written, relaxed)) {
++		len = MIN(len, erhai_panic_console_room);
++		erhai_panic_console_room -= len;
++	}
++	erhai_panic_console_total = erhai_panic_console_put(erhai_panic_area, erhai_panic_console_total, (const uint8_t *)str, len);
++	__builtin_arm_dsb(0xf);
++}
++
++const char *
++erhai_panic_console(uint32_t *len)
++{
++	*len = erhai_panic_console_len;
++	return erhai_panic_console_text;
++}
++
++size_t
++erhai_panic_record_format(char *buf, size_t len)
++{
++	const struct erhai_panic_record *r = &erhai_panic_last;
++	int n;
++	if (erhai_panic_area == NULL) {
++		n = snprintf(buf, len, "off (erhai-panic-record)");
++	} else if (erhai_panic_last_state == 0) {
++		n = snprintf(buf, len, "none: the previous boot left no panic record");
++	} else {
++		n = snprintf(buf, len, "%s, %u bits undecided: cpu %u caller %#llx (%#llx in the kernel file): %s",
++		    erhai_panic_last_state == 1 ? "intact" : "damaged (the CRC does not match after the vote)", erhai_panic_last_undecided,
++		    r->cpu, r->caller, r->caller - r->slide, r->text);
++	}
++	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++}
++
++/* What the reset kept of the area: the canary, and the 1 bits in the plain and the complemented record copies, whose cleared state
++ * is all 0 and all 1 (a written record leaves thousands of 1 bits in the plain copies), and the console copy's vote. */
++size_t
++erhai_panic_area_format(char *buf, size_t len)
++{
++	const struct erhai_panic_retention *k = &erhai_panic_kept;
++	int n = erhai_panic_area == NULL ? snprintf(buf, len, "off (erhai-panic-record)") :
++	    snprintf(buf, len, "canary: %u of %u 1 bits kept, %u of %u 0 bits read 1; record copies: %u of %u bits read 1 in the plain "
++	    "ones, %u of %u in the complemented ones; console: %u bytes, %u bits undecided", k->ones_kept, k->ones, k->zeros_set, k->zeros,
++	    k->plain_ones, k->copy_bits, k->complement_ones, k->copy_bits, erhai_panic_console_len, erhai_panic_console_undecided);
++	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
++}
++
++static void
++erhai_panic_record_init(void)
++{
++	uint64_t base = 0;
++	if (!PE_parse_boot_argn("erhai-panic-record", &base, sizeof(base)) || base == 0 || ml_psci_conduit != ML_PSCI_CONDUIT_SMC) {
++		return;
++	}
++	const vm_offset_t offset = base & PAGE_MASK;
++	const vm_offset_t va = ml_io_map_wcomb(base - offset, round_page(ERHAI_PANIC_AREA + offset));   /* as Linux maps ramoops */
++	if (va == 0) {
++		printf("erhai-panic-record: %#llx does not map: off\n", base);
++		return;
++	}
++	volatile uint8_t *area = (volatile uint8_t *)(va + offset);
++	erhai_panic_retention(area, &erhai_panic_kept);
++	const bool intact = erhai_panic_record_vote(area, &erhai_panic_last, &erhai_panic_last_undecided);
++	erhai_panic_last_state = intact ? 1 : erhai_panic_last.magic == ERHAI_PANIC_MAGIC ? 2 : 0;
++	erhai_panic_console_len = erhai_panic_console_vote(area, (uint8_t *)erhai_panic_console_text, &erhai_panic_console_undecided);
++	for (uint32_t i = 0; i < erhai_panic_console_len; i++) {
++		const char ch = erhai_panic_console_text[i];
++		if (!((ch >= 0x20 && ch <= 0x7e) || ch == '\n' || ch == '\t' || ch == '\r')) {
++			erhai_panic_console_text[i] = '?';
++			erhai_panic_console_odd++;
++		}
++	}
++	erhai_panic_console_text[erhai_panic_console_len] = 0;
++	/* Cleared: a record of zeros, the canary, and console copies of zeros (each in its copy's encoding) */
++	const struct erhai_panic_record zero = {0};
++	erhai_panic_record_store(area, &zero);
++	for (uint32_t i = 0; i < ERHAI_PANIC_CANARY_BYTES; i++) {
++		area[ERHAI_PANIC_CANARY_AT + i] = i < ERHAI_PANIC_CANARY_BYTES / 2 ? 0xff : 0x00;
++	}
++	for (unsigned c = 0; c < ERHAI_PANIC_CONSOLE_COPIES; c++) {
++		for (uint32_t i = 0; i < ERHAI_PANIC_CONSOLE_BYTES; i++) {
++			area[ERHAI_PANIC_CONSOLE_AT + c * ERHAI_PANIC_CONSOLE_BYTES + i] = erhai_panic_encode(c, 0);
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	erhai_panic_area = area;
++	char line[400];
++	erhai_panic_record_format(line, sizeof(line));
++	printf("erhai-panic-record: the previous boot's panic: %s\n", line);
++	erhai_panic_area_format(line, sizeof(line));
++	printf("erhai-panic-record: what the reset kept: %s\n", line);
++	printf("erhai-panic-record: the console before its reset: %u bytes, %u of them not text (machdep.sm8750_last_console)\n",
++	    erhai_panic_console_len, erhai_panic_console_odd);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, erhai_panic_record_init);
++
+ static int
+ sm8750_set_restart_reason(uint8_t reason, const char *who)
+ {
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index 946b024..c1805b9 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -22,3 +22,16 @@ void sm8750_reboot_begin(int halt, int panic);
+ /* erhai-psci-halt, PE_halt_restart through PSCI; machdep.erhai_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
+ int erhai_psci_halt_get(void);
+ int erhai_psci_halt_set(int on);
++/* The bits of MASK only, the others kept, for a byte two users share. */
++int sm8750_sdam_update8(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val);
++/* The same for a path that resets the tablet next: a bounded wait for the SPMI lock, no mapping; -8 when it gave up. */
++int sm8750_sdam_update8_now(uint16_t ppid, uint8_t reg, uint8_t mask, uint8_t val);
++int sm8750_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val);
++/* How the last session ended (erhai_reset_cause.h): a reset path's cause just before its reset; machdep.sm8750_last_reset. */
++void erhai_reset_cause_set(uint8_t cause);
++size_t erhai_reset_cause_format(char *buf, size_t len);
++/* The panic string kept across the reset (erhai-panic-record): written from the panic flow, read into a line for the sysctl. */
++void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *args);
++size_t erhai_panic_record_format(char *buf, size_t len);
++size_t erhai_panic_area_format(char *buf, size_t len);
++const char *erhai_panic_console(uint32_t *len);
+diff --git a/osfmk/console/serial_protos.h b/osfmk/console/serial_protos.h
+index 8cabfe4..b0674b2 100644
+--- a/osfmk/console/serial_protos.h
++++ b/osfmk/console/serial_protos.h
+@@ -88,6 +88,7 @@ extern bool enable_dklog_serial_output;
+ 
+ void console_init(void);
+ void console_pstore_init(void);
++void erhai_console_mirror(const char *str, uint32_t len);       /* arm64/machine_routines.c: kept for the next boot */
+ 
+ int _serial_getc(bool wait);
+ int _vcgetc(bool wait);
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 0eae1f6..45c54c3 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -263,6 +263,11 @@ MACRO_END
+ debugger_op debugger_current_op = DBOP_NONE;
+ const char *debugger_panic_str = NULL;
+ va_list *debugger_panic_args = NULL;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++#include <arm64/erhai_reset_cause.h>
++extern void erhai_reset_cause_set(uint8_t cause);
++extern void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *args);
++#endif
+ void *debugger_panic_data = NULL;
+ uint64_t debugger_panic_options = 0;
+ const char *debugger_message = NULL;
+@@ -1475,6 +1480,16 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 		 * Debugger() calls like panic().
+ 		 */
+ 		uint32_t panic_details = 0;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		/* First, before the panic actions and the panic log, either of which may hang: the next boot learns it was a panic. */
++		erhai_reset_cause_set(ERHAI_RESET_PANIC);
++		/* And the panic string, kept across the reset (osfmk/arm64/machine_routines.c), before _doprnt consumes its arguments */
++		if (debugger_current_op == DBOP_PANIC) {
++			erhai_panic_record_write(debugger_panic_caller, debugger_panic_str, debugger_panic_args);
++		} else {
++			erhai_panic_record_write(0, debugger_message, NULL);
++		}
++#endif
+ 		/* if this is a force-reset panic then capture a log and reboot immediately. */
+ 		if (debugger_panic_options & DEBUGGER_OPTION_PANICLOGANDREBOOT) {
+ 			panic_details |= kPanicDetailsForcePowerOff;

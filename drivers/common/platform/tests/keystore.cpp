@@ -222,6 +222,7 @@ const std::map<std::string, std::string> kSamplePins = {
     {"IterationsHigh", "71fbec42efaa4f93cb86a9f8ee3683385da94f3b8f3d9ba242423efd92577253"},
     {"IterationsWide", "09ed179661e1e3fe0f8516933025914de1c053a77975ade7d77b80fd896415da"},
     {"IterationsString", "3875c0eb427d67ed008dd547d66e3d516e6a80386a624fd75f5da664816b5097"},
+    {"Empty", "7adc87a1f871950635f3041897850ad40e3c23fd4b6f64fb7cebf388d80f3bfa"},
     {"UidArray", "57e7a41a1f16f75f528ad05f7a83a90a295885c6aaa596440120f079f0f400d7"},
 };
 
@@ -618,6 +619,7 @@ int main()
             gLog.clear();
             assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
             assert(gLog.size() == 1 && gLog[0].find("no usable password record") != std::string::npos);
+            assert(unlockDevice(lw, -3, "") == kIOReturnNotPermitted);
         }
         installUsers(sample("NoShadow"));
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
@@ -1055,6 +1057,45 @@ int main()
         assert(unlockDevice(lw2, -3, "secret") == kIOReturnSuccess && lockState(reader, -3) == kUnlocked);
         reader->release();
         lw2->release();
+    }
+    {
+        // An account without a password, from the start of the system: loginwindow sends an empty one at login and
+        // tries none on a wake. Either opens the device and announces the first unlock.
+        for (const char *none : {"", static_cast<const char *>(nullptr)}) {
+            auto *booted = new AppleKeyStore;
+            assert(booted->init() && booted->start(nullptr));
+            IOUserClient *login = openAs(booted, loginwindow, 501);
+            IOUserClient *widgets = openAs(booted, chronod, 501);
+            gLog.clear();
+            // An account with a password, before anyone has typed it.
+            installUsers(sample("User"));
+            assert(unlockDevice(login, -3, none) == kIOReturnNotPermitted && lockState(widgets, -3) == kNeverUnlocked);
+            assert(takeMessages(booted).empty() && gLog.empty());
+
+            installUsers(sample("Empty"));
+            assert(unlockDevice(login, -3, "secret") == kIOReturnNotPermitted);
+            assert(unlockDevice(login, -502, none) == kIOReturnNotPermitted);
+            assert(lockState(widgets, -3) == kNeverUnlocked);
+            assert(unlockDevice(login, -3, none) == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+            assert((takeMessages(booted) == Messages{kChanged, kFirstUnlock}));
+            assert(lockDevice(login, -3, true) == kIOReturnSuccess && lockState(widgets, -3) == kLocked);
+            assert(unlockDevice(login, -3, none) == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+
+            // The account is given a password, and loses it again. Once typed, the password spares a wake the hash.
+            installUsers(sample("User"));
+            assert(lockDevice(login, -3, true) == kIOReturnSuccess);
+            assert(unlockDevice(login, -3, none) == kIOReturnNotPermitted && lockState(widgets, -3) == kLocked);
+            assert(unlockDevice(login, -3, "secret") == kIOReturnSuccess);
+            assert(lockDevice(login, -3, true) == kIOReturnSuccess);
+            gSha512Starts = 0;
+            assert(unlockDevice(login, -3, none) == kIOReturnNotPermitted && gSha512Starts == 0);
+            installUsers(sample("Empty"));
+            assert(unlockDevice(login, -3, none) == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+            login->release();
+            widgets->release();
+            destroyService(booted);
+        }
+        installUsers(sample("User"));
     }
     {
         // Reject tampered user.kb blob and wrong-device user.kb blob.
@@ -2036,9 +2077,17 @@ int main()
             assert(aksd2->externalMethod(13, &lk) == kIOReturnSuccess);
             assert(unlockDevice(login, -3, "wrong") == kIOReturnNotPermitted);
             assert(callSel43(ctkd501, -3, signReq, out) == kAksError);
+            assert(unlockDevice(login, -3, "") == kIOReturnSuccess);  // The device is open; the bag stays locked.
+            assert(callSel43(ctkd501, -3, signReq, out) == kAksError);
             assert(unlockDevice(login, -3, "secret") == kIOReturnSuccess);
             assert(callSel43(ctkd501, -3, signReq, out) == kIOReturnSuccess);
             assert(callSel43(ctkd501, -501, signReq, out) == kIOReturnSuccess);
+
+            assert(aksd2->externalMethod(13, &lk) == kIOReturnSuccess);
+            gFiles[kUsers + "/erhai.plist"].bytes = sample("Empty");
+            assert(unlockDevice(login, -3, "") == kIOReturnSuccess);
+            assert(callSel43(ctkd501, -3, signReq, out) == kIOReturnSuccess);
+            gFiles[kUsers + "/erhai.plist"].bytes = sample("User");
             login->release();
         }
 

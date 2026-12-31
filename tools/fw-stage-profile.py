@@ -20,7 +20,7 @@ def trim(path, marker, end=""):
     start, rest = text.split(marker, 1)
     path.write_text(start + end)
 
-# Use an explicit component list in the diagnostic DSC and FV.
+# Use an explicit component list in the diagnostic DSC and FV; tools/boot-stage-darwin.py fills in the @markers@.
 for path in [sil / "SiliciumPkg.dsc.inc", qcom / "QcomPkg/QcomPkg.dsc.inc",
              qcom / "PakalaPkg/PakalaPkg.dsc.inc"]:
     trim(path, "[Components]")
@@ -31,17 +31,17 @@ trim(dsc, "  UniXNULib|", """[Components]
       NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
   }
   MdeModulePkg/Core/Dxe/DxeMain.inf
-  erhaiPkg/Diagnostic/Banner.inf
+  @DXE_COMPONENTS@
 """)
 edit(dsc, "  gUniXNUPkgTokenSpaceGuid.PcdUniXNURamDiskHandoff|0xA8000000", "  gQcomPkgTokenSpaceGuid.PcdBuildXblHobs|FALSE")
 edit(dsc, "PcdDebugPrintErrorLevel|0x00000000", "PcdDebugPrintErrorLevel|0x80000003")
 fdf = board / "erhai.fdf"
 text = fdf.read_text()
 fdf.write_text(text.split("  !include Include/APRIORI.inc")[0] + """  APRIORI DXE {
-    INF erhaiPkg/Diagnostic/Banner.inf
+@DXE_APRIORI@
   }
   INF MdeModulePkg/Core/Dxe/DxeMain.inf
-  INF erhaiPkg/Diagnostic/Banner.inf
+@DXE_MODULES@
   !include Include/RAW.inc
 
 [FV.FVMAIN_COMPACT]""" + text.split("[FV.FVMAIN_COMPACT]")[1])
@@ -91,4 +91,3 @@ shutil.copyfile(REPO / "boot/darwin/Handoff.h", sec.with_name("Handoff.h"))
 target = root / "Binaries/erhai/RawFiles/SecParti.cfg"
 target.parent.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(secpart, target)
-shutil.copytree(diag, board / "Diagnostic")

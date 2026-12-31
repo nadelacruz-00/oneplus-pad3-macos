@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests for the jobs image/project-links.sh keeps disabled in launchd's overrides, for the entries of Apple's Data
-template it adds to the Data volume, and for the account an old installer kept out of SecureToken."""
+template it adds to the Data volume, and for the preferences of image/system-settings."""
+from fnmatch import fnmatch
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,8 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'image/project-links.sh'
+SETTINGS = SCRIPT.with_name('system-settings')
+DESKTOP = SCRIPT.parents[1] / 'tools/build-support/desktop.py'
 
 # launchd's domains: system, and gui/<uid> for each uid listed in $STATE/sessions (an account logged in).
 LAUNCHCTL = r'''#!/bin/sh
@@ -20,7 +24,8 @@ case $1 in
 print-disabled)
     case $2 in gui/*) session "$2" || exit 112 ;; esac
     printf 'disabled services = {\n'; sed 's/.*/\t"&" => disabled/' "$STATE/overrides"; printf '}\n' ;;
-print) case $2 in gui/*/*) exit 113 ;; gui/*) session "$2" || exit 112 ;; *) exit 113 ;; esac ;;
+print) case $2 in gui/*/*) exit 113 ;; gui/*) session "$2" || exit 112 ;;
+    *) grep -qx "${2#system/}" "$STATE/running" || exit 113; printf '\tstate = running\n' ;; esac ;;
 esac
 '''
 
@@ -42,12 +47,40 @@ else:
 '''
 
 
-def run(listed, applied=None, overrides=(), uids=(), sessions=(), files=None):
-    """launchctl calls, the record and the accounts' override files after one boot with the image listing LISTED."""
+# defaults on property lists in $STATE: a dictionary is printed as NSDictionary describes itself, a boolean as a digit.
+DEFAULTS = r'''import os, plistlib, sys
+from pathlib import Path
+verb, domain, key, *value = sys.argv[1:]
+state = Path(os.environ['STATE'])
+path = state / (Path(domain).name + '.plist')
+data = plistlib.loads(path.read_bytes()) if path.exists() else {}
+show = lambda value: str(int(value) if isinstance(value, bool) else value)
+if verb == 'read':
+    if key not in data:
+        sys.exit(1)
+    now = data[key]
+    print('{\n' + ''.join(f'    {k} = {show(v)};\n' for k, v in now.items()) + '}' if isinstance(now, dict) else show(now))
+else:
+    (state / 'writes').open('a').write(f'{Path(domain).name} {key}\n')
+    entry = value[1:2] if value[0] == '-dict-add' else []
+    kind, text = value[-2:]
+    text = dict(int=int, string=str, bool=lambda text: {'true': True, 'false': False}[text])[kind.lstrip('-')](text)
+    if entry:
+        data.setdefault(key, {})[entry[0]] = text
+    else:
+        data[key] = text
+    path.write_bytes(plistlib.dumps(data))
+'''
+
+
+def run(listed, applied=None, overrides=(), uids=(), sessions=(), files=None, running=(), pages=None):
+    """launchctl calls, the record and the accounts' override files after one boot with the image listing LISTED, PAGES being
+    what the locked file for Setup Assistant holds."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / 'state').mkdir()
         (tmp / 'state/overrides').write_text(''.join(f'{job}\n' for job in overrides))
+        (tmp / 'state/running').write_text(''.join(f'{job}\n' for job in running))
         (tmp / 'state/sessions').write_text(''.join(f'{uid}\n' for uid in sessions))
         (tmp / 'db').mkdir()
         for uid, values in (files or {}).items():
@@ -55,29 +88,33 @@ def run(listed, applied=None, overrides=(), uids=(), sessions=(), files=None):
         (tmp / 'launchctl').write_text(LAUNCHCTL)
         (tmp / 'plistbuddy.py').write_text(PLISTBUDDY)
         (tmp / 'plistbuddy').write_text(f'#!/bin/sh\nexec {sys.executable} {tmp / "plistbuddy.py"} "$@"\n')
-        (tmp / 'defaults').write_text('#!/bin/sh\nprintf \'defaults %s\\n\' "$*" >> "$STATE/calls"\nexit 1\n')
-        for tool in ('launchctl', 'plistbuddy', 'defaults'):
+        for tool in ('launchctl', 'plistbuddy'):
             (tmp / tool).chmod(0o755)
         (tmp / 'relocated').write_text('')
+        if pages is not None:
+            (tmp / 'managed').mkdir()
+            (tmp / 'managed/com.apple.SetupAssistant.managed.plist').write_text(pages)
+            (tmp / 'managed/com.apple.SetupAssistant.managed.plist').chmod(0o444)
         for uid in uids:
             (tmp / 'Users' / str(uid)).mkdir(parents=True)
         (tmp / 'disabled-jobs').write_text(''.join(f'{job}\n' for job in listed))
         if applied is not None:
             (tmp / 'applied').write_text(''.join(f'{job}\n' for job in applied))
         text = SCRIPT.read_text()
-        for old, new in [('/bin/launchctl', tmp / 'launchctl'), ('/usr/bin/defaults', tmp / 'defaults'),
+        for old, new in [('/bin/launchctl', tmp / 'launchctl'), ('/opt/erhai/share/system-settings', '/dev/null'),
                          ('/usr/libexec/PlistBuddy', tmp / 'plistbuddy'),
                          ('/private/var/db/com.apple.xpc.launchd', tmp / 'db'),
                          ('/opt/erhai/share/disabled-jobs', tmp / 'disabled-jobs'),
                          ('/private/etc/bluetool', tmp / 'bluetool'),
                          ('/private/var/db/.AppleSetupDone', tmp / 'relocated'),
                          ('/Library/Managed Preferences', tmp / 'managed'), ('/usr/bin/chflags uchg', 'chmod a-w'),
+                         ('/usr/bin/chflags nouchg', 'chmod u+w'),
                          ('/private/var/db/erhai-disabled-jobs', tmp / 'applied'),
-                         ('"$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*', ''),
+                         ('"$root"/usr/local/bin/* "$root"/usr/local/lib/* "$root"/usr/local/share/*/* "$root"/Applications/*', ''),
                          ('/Users/*', f'{tmp}/Users/*'), ('/usr/bin/stat -f %u', 'basename')]:
             assert str(old) in text, old
             text = text.replace(str(old), str(new))
-        for tool in ('/usr/bin/grep', '/usr/bin/sed', '/usr/bin/tr', '/bin/cat', '/bin/mv'):
+        for tool in ('/usr/bin/grep', '/usr/bin/sed', '/usr/bin/tr', '/usr/bin/printf', '/bin/cat', '/bin/mv'):
             text = text.replace(tool, shutil.which(Path(tool).name))
         subprocess.run(['sh', '-c', text, 'project-links', str(tmp / 'relocated')],
                        env={'PATH': '/usr/bin:/bin', 'STATE': str(tmp / 'state')}, capture_output=True)
@@ -90,15 +127,6 @@ def run(listed, applied=None, overrides=(), uids=(), sessions=(), files=None):
 
 
 class DisabledJobs(unittest.TestCase):
-    def test_screen_sharing_offers_no_high_performance_mode(self):
-        calls, _, _ = run([])
-        self.assertIn('defaults write /Library/Preferences/com.apple.ScreenSharingServer hostSettings -dict-add '
-                      'preventHighPerformanceConnections -bool true', calls)
-
-    def test_airplay_mirrors_without_444(self):
-        calls, _, _ = run([])
-        self.assertIn('defaults write /Library/Preferences/com.apple.airplay senderSupports4k60444 -int 0', calls)
-
     def test_a_job_the_list_no_longer_has_is_enabled(self):
         calls, record, _ = run(['a.job'], applied=['a.job', 'dropped.job'], overrides=['a.job', 'dropped.job'])
         self.assertIn('enable system/dropped.job', calls)
@@ -134,6 +162,11 @@ class DisabledJobs(unittest.TestCase):
         calls, _, written = run(['gui/a.agent'], applied=['gui/a.agent'], uids=[501], files={501: {'a.agent': True}})
         self.assertEqual(written, {501: {'a.agent': True}})
 
+    def test_a_listed_job_that_runs_is_removed(self):
+        jobs = ['com.apple.mobileactivationd', 'com.apple.watchdogd']
+        calls, _, _ = run(jobs, overrides=jobs, running=jobs)
+        self.assertEqual([c for c in calls if c.startswith('bootout ')], ['bootout system/com.apple.mobileactivationd'])
+
     def test_first_boot_records_the_list(self):
         calls, record, _ = run(['a.job', 'b.job'], overrides=['a.job'])
         self.assertFalse([c for c in calls if c.startswith('enable ')])
@@ -141,6 +174,8 @@ class DisabledJobs(unittest.TestCase):
         self.assertNotIn('disable system/a.job', calls)
         self.assertEqual(record, ['a.job', 'b.job'])
 
+    def test_a_setup_assistant_file_with_something_else_in_it_is_written_again(self):
+        run(['a.job'], pages='project-links: disabled system/a.job\n<plist version="1.0"></plist>\n')
 
 
 def boot(tmp, build):
@@ -152,16 +187,16 @@ def boot(tmp, build):
     (tmp / 'ditto').write_text('#!/bin/sh\nif [ -d "$1" ]; then mkdir -p "$2" && cp -a "$1/." "$2"; else cp -a "$1" "$2"; fi\n')
     for tool in ('sw_vers', 'ditto'):
         (tmp / tool).chmod(0o755)
-    for old, new in [('/bin/launchctl', 'true'), ('/usr/bin/defaults', 'true'), ('/usr/bin/sw_vers', tmp / 'sw_vers'),
+    for old, new in [('/bin/launchctl', 'true'), ('/opt/erhai/share/system-settings', '/dev/null'), ('/usr/bin/sw_vers', tmp / 'sw_vers'),
                      ('/usr/bin/ditto', tmp / 'ditto'), ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
                      ('/System/Library/Templates/Data', tmp / 'template'), ('/System/Volumes/Data', tmp / 'data'),
                      ('/private/var/db/erhai-data-template', tmp / 'stamp'), ('/usr/share/firmlinks', tmp / 'firmlinks'),
                      ('/opt/erhai/share/disabled-jobs', tmp / 'jobs'), ('/private/var/db/erhai-disabled-jobs', tmp / 'applied'),
-                     ('"$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*', '')]:
+                     ('"$root"/usr/local/bin/* "$root"/usr/local/lib/* "$root"/usr/local/share/*/* "$root"/Applications/*', '')]:
         assert str(old) in text, old
         text = text.replace(str(old), str(new))
-    for tool in ('/usr/bin/grep', '/usr/bin/find', '/usr/bin/sort', '/usr/bin/readlink', '/usr/bin/sed', '/usr/bin/tr', '/bin/cat',
-                 '/bin/cp', '/bin/mv', '/bin/mkdir', '/bin/ls', '/bin/rm', '/bin/ln'):
+    for tool in ('/usr/bin/grep', '/usr/bin/find', '/usr/bin/sort', '/usr/bin/readlink', '/usr/bin/sed', '/usr/bin/tr',
+                 '/usr/bin/printf', '/bin/cat', '/bin/cp', '/bin/mv', '/bin/mkdir', '/bin/ls', '/bin/rm', '/bin/ln'):
         text = text.replace(tool, shutil.which(Path(tool).name))
     (tmp / 'jobs').write_text('')
     (tmp / 'relocated').write_text('')
@@ -179,56 +214,61 @@ def tree(root, files):
             path.write_text(text)
 
 
-# dscl on a directory with one file per account: its UID on the first line, an authentication authority on each other line.
-DSCL = r'''#!/bin/sh
-shift
-case $1 in
--search) grep -lx "$4" "$ACCOUNTS"/* | while read -r f; do printf '%s\t\tUniqueID = (\n    %s\n)\n' "${f##*/}" "$4"; done ;;
--read) printf 'AuthenticationAuthority:'; sed '1d;s/^/ /' "$ACCOUNTS/${2##*/}" | tr -d '\n'; echo ;;
--delete) grep -vxF -e "$4" "$ACCOUNTS/${2##*/}" > "$ACCOUNTS.new"; mv "$ACCOUNTS.new" "$ACCOUNTS/${2##*/}" ;;
-esac
-'''
-HASH, MARK = ';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', ';DisabledTags;SecureToken'
-
-
-def accounts_after_boot(accounts):
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        tree(tmp / 'accounts', {name: ''.join(f'{line}\n' for line in lines) for name, lines in accounts.items()})
-        (tmp / 'dscl').write_text(DSCL)
-        (tmp / 'dscl').chmod(0o755)
+class SystemSettings(unittest.TestCase):
+    def start(self, state, table):
+        """The preferences one start writes, with the ones there and TABLE."""
+        (state / 'writes').write_text('')
+        (state / 'table').write_text(table)
+        (state / 'defaults.py').write_text(DEFAULTS)
+        (state / 'defaults').write_text(f'#!/bin/sh\nexec {sys.executable} {state / "defaults.py"} "$@"\n')
+        (state / 'defaults').chmod(0o755)
         text = SCRIPT.read_text()
-        text = text[text.index("mark='"):text.index('bt=/Library')].replace('/usr/bin/dscl', str(tmp / 'dscl'))
-        for tool in ('/usr/bin/sed', '/usr/bin/grep'):
-            text = text.replace(tool, shutil.which(Path(tool).name))
-        subprocess.run(['sh', '-uc', text], env={'PATH': '/usr/bin:/bin', 'ACCOUNTS': str(tmp / 'accounts')}, capture_output=True)
-        return {f.name: f.read_text().splitlines() for f in (tmp / 'accounts').iterdir()}
+        text = text[text.index('while read -r domain key'):text.index('# BlueTool')]
+        text = text.replace('/usr/bin/defaults', str(state / 'defaults')).replace('/usr/bin/sed', shutil.which('sed'))
+        subprocess.run(['sh', '-uc', f'say() {{ :; }}\nsettings={state}/table\n{text}'], env={'PATH': '/usr/bin:/bin', 'STATE': str(state)},
+                       check=True, capture_output=True)
+        return (state / 'writes').read_text().splitlines()
 
+    def test_every_setting_is_written_until_it_holds_and_the_users_choices_stay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            read = lambda name: plistlib.loads((state / (name + '.plist')).read_bytes())   # noqa: E731
+            (state / 'a.plist').write_bytes(plistlib.dumps({'d': {'own': 3, 'x': 1}, 'often': False}))
+            (state / 'b.plist').write_bytes(plistlib.dumps({'chosen': False}))
+            table = '# why\n\na d/x int 0 always\na often bool true always  # why\nb chosen bool true once\nb open string avc1 once\n'
+            self.assertEqual(self.start(state, table), ['a d', 'a often', 'b open'])
+            self.assertEqual(read('a'), {'d': {'own': 3, 'x': 0}, 'often': True})
+            self.assertEqual(read('b'), {'chosen': False, 'open': 'avc1'})
+            self.assertEqual(self.start(state, table), [])
 
-class InstalledAccount(unittest.TestCase):
-    def test_the_account_from_an_old_installation_loses_the_mark_and_keeps_its_password(self):
-        after = accounts_after_boot({'owner': ['501', HASH, MARK], 'other': ['502', HASH, MARK]})
-        self.assertEqual(after, {'owner': ['501', HASH], 'other': ['502', HASH, MARK]})
-
-    def test_an_account_without_the_mark_is_left_alone(self):
-        accounts = {'owner': ['501', HASH, ';SecureToken;'], 'other': ['502', HASH]}
-        self.assertEqual(accounts_after_boot(accounts), accounts)
+    def test_the_tablets_settings_hold_after_one_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            table = SETTINGS.read_text()
+            lines = [line.split() for line in table.splitlines() if line and not line.startswith('#')]
+            self.assertEqual({len(line) for line in lines}, {5})
+            self.assertLessEqual({line[4] for line in lines}, {'always', 'once'})
+            self.assertEqual(self.start(Path(tmp), table), [f'{domain} {key.split("/")[0]}' for domain, key, *_ in lines])
+            self.assertEqual(self.start(Path(tmp), table), [])
 
 
 class Links(unittest.TestCase):
     def test_links_follow_the_list_and_a_program_that_is_gone_loses_its_own(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'root'
-            keyboard, gone, mine = (root / 'Library/Input Methods' / name for name in ('Ours.app', 'Gone.app', 'Mine.app'))
-            tree(root, {'opt/erhai/Applications/Ours.app/x': '', 'Library/Input Methods/Mine.app/x': 'the user\'s'})
-            gone.symlink_to('/opt/erhai/Applications/Gone.app')
-            (Path(tmp) / 'list').write_text('Library/Input Methods/Ours.app\topt/erhai/Applications/Ours.app\n')
+            keyboard, mine = (root / 'Library/Input Methods' / name for name in ('Ours.app', 'Mine.app'))
+            gone = [root / old / ('gone/file' if old == 'usr/local/share/' else 'gone')
+                    for old, _, link in runpy.run_path(str(DESKTOP))['RELOCATED'] if link and old != 'Library/Displays/']
+            tree(root, {'System/Library/TextInput/Ours.app/x': '', 'Library/Input Methods/Mine.app/x': 'the user\'s'})
+            for link in gone:
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to('/opt/erhai/gone')
+            (Path(tmp) / 'list').write_text('Library/Input Methods/Ours.app\tSystem/Library/TextInput/Ours.app\n')
             text = SCRIPT.read_text()
-            for tool in ('/usr/bin/readlink', '/usr/bin/dirname', '/bin/mkdir', '/bin/ln', '/bin/rm'):
+            for tool in ('/usr/bin/readlink', '/usr/bin/dirname', '/usr/bin/printf', '/bin/mkdir', '/bin/ln', '/bin/rm'):
                 text = text.replace(tool, shutil.which(Path(tool).name))
             subprocess.run(['sh', '-c', text, 'project-links', f'{tmp}/list', str(root)], check=True, capture_output=True)
-            self.assertEqual(str(keyboard.readlink()), '/opt/erhai/Applications/Ours.app')
-            self.assertFalse(gone.is_symlink())
+            self.assertEqual(str(keyboard.readlink()), '/System/Library/TextInput/Ours.app')
+            self.assertEqual([link for link in gone if link.is_symlink()], [])
             self.assertTrue((mine / 'x').is_file())
 
 
@@ -304,6 +344,28 @@ class DataTemplate(unittest.TestCase):
             printed = boot(tmp, '26D1')
             self.assertEqual(text('Library/Apple/XProtect/changed'), 'new')
             self.assertIn('added /Library/New/a.plist', printed)
+
+
+class LaunchdLogging(unittest.TestCase):
+    def test_launch_daemon_does_not_bind_stdio_to_dev_console(self):
+        # loginwindow calls revoke("/dev/console") at user login, breaking fd 1/2 for boot-started daemons.
+        plist = plistlib.loads(SCRIPT.with_name('org.erhai.project-links.plist').read_bytes())
+        self.assertNotEqual(plist.get('StandardOutPath'), '/dev/console')
+        self.assertNotEqual(plist.get('StandardErrorPath'), '/dev/console')
+
+    def test_newsyslog_limits_the_size_of_every_log(self):
+        # newsyslog.conf(5): name, mode, count, size in KB, when, flags; G makes the name a pattern, N signals no process.
+        entries = [line.split() for line in SCRIPT.with_name('newsyslog.conf').read_text().splitlines()
+                   if line and not line.startswith('#')]
+        logs = {plistlib.loads(job.read_bytes()).get(key) for job in SCRIPT.parent.glob('*.plist')
+                for key in ('StandardOutPath', 'StandardErrorPath')} - {None}
+        self.assertTrue(logs)
+        for log in logs:
+            with self.subTest(log):
+                sizes = [int(size) for name, _, _, size, _, flags in entries
+                         if fnmatch(log.removeprefix('/private'), name) and set('GN') <= set(flags)]
+                self.assertEqual(len(sizes), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

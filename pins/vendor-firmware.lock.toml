@@ -118,3 +118,11 @@ member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
 size = 4984
 sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
 license = "LicenseRef-OnePlus-C34-Stock"
+
+[[file]]
+path = "audio/aw88261_acf.bin"
+image = "odm.img"
+member = "/firmware/aw882xx_acf.bin"
+size = 4976
+sha256 = "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7"
+license = "LicenseRef-OnePlus-C34-Stock"

@@ -3,6 +3,217 @@
 
 [中文](CHANGELOG.md)
 
+## 1.2.0
+
+2026-12-31
+
+This release runs Docker and Linux virtual machines on the tablet itself. External displays offer more desktop sizes, HiDPI ones included, one program can use more memory, and sleep, charging and the on-screen keyboard are more reliable.
+
+**Docker and Linux virtual machines**
+
+- **Virtual machines** use the chip's own virtualization hardware. `krunkit` comes with the system and runs Docker and Linux virtual machines; see [how to use it](userland/virt/README.en.md). In part by @luckyyyyy (#500).
+
+**Display and graphics**
+
+- **External displays** offer desktops of other sizes than their own resolution: a 2K display has 2560x1440 in HiDPI, and a 4K display six HiDPI sizes, up to 3200x1800. In part by @Jack4A.
+- **A change of the display mode** keeps the picture intact, in part by @stmtc233; full-screen programs are shown in every color format.
+- **The panel's colors** follow its measured gamut, and video in Safari is no longer oversaturated, by @jaychoutzj.
+- **Matrix products and large pictures** are faster. The graphics driver is TurnipMetal 1.2.0; see its [changelog](https://github.com/yzddmr6/TurnipMetal/blob/main/CHANGELOG.en.md).
+
+**Sleep and power**
+
+- **With nothing plugged in**, the tablet no longer wakes by itself after it went to sleep (#1117); a keyboard cover that charges during sleep no longer wakes the tablet with each report of its level.
+- **A tablet that is off with a charger connected** shows a charging screen instead of starting. This is for tablets without Android.
+- **On a weak source** such as a computer or a dock, a charge is no longer taken for an interrupted one and started again and again.
+- **Waking** has one way less to hang.
+
+**On-screen keyboard and keyboard cover**
+
+- **The lock screen and the login window** always bring up the on-screen keyboard for a finger, also with another keyboard connected nearby (#1138). Programs that remap keys no longer keep it away, by @a1140314368.
+- **The on-screen keyboard** comes only when a text field is tapped (#1129), and also in sandboxed programs such as Notes and Safari, by @jaychoutzj.
+- **The keyboard cover** shows that it charges and no longer reads 0% (#1132); physical buttons are debounced one by one, by @cyq1017.
+
+**Memory and system**
+
+- **Large programs**: the limit of compressed memory is about twice what it was, and a program of 14 GB runs.
+- **Accounts without a password**: Music, desktop widgets and Siri work.
+- **"Hey Siri"**: the system can load its plug-in now.
+
+**Wireless**
+
+- **AirDrop** makes its link anew after a change of channel (#1136) and receives packets that come joined together whole. Wi-Fi scans and joins are more accurate, in part by @cyq1017, @jaychoutzj and @Diagebulandu.
+- **Bluetooth** uses a random address once the controller has taken it, in part by @cyq1017.
+
+**Camera and video**
+
+- Automatic exposure of the rear camera is more accurate, by @cyq1017; noise reduction is faster, by @stmtc233; video encoding honors shorter key frame intervals, by @cyq1017.
+
+**Installation and updates**
+
+- **A reinstallation** keeps the backup of Android's boot images and the boot menu, and the tablet starts again even after a power cut in the middle. The exception is a tablet with Ubuntu whose partitions move: do not cut its power during the installation.
+- **The boot menu** takes keys as soon as it appears, by @shaklow, and keeps the tablet's product name, by @cyq1017.
+- The installer takes a tap only on the page it was made on, in part by @matytan.
+
+## 1.1.0
+
+2026-12-30
+
+This release improves reliability and everyday use. The desktop, the lock screen and the login window share one on-screen keyboard, which splits in two in landscape; the power key with a volume key takes a screenshot; the touch screen no longer reacts to a closed keyboard cover while an external display is in use. XProtect runs again, and text recognition in Photos and Live Text works again. "Hey Siri" is a new option.
+
+**On-screen keyboard, keyboard cover and pen**
+
+- **The lock screen and the login window** use the desktop's on-screen keyboard, which is accurate in portrait (#1054, #1037). In landscape, holding the hide key splits it into two halves for two thumbs; holding it again joins them (#754).
+- **Screenshots**: press the power key and the volume key beside it together (#816).
+- **Keyboard cover**: attaching it or waking no longer dims the screen by a step (#941); the pointer no longer jumps ahead around a key press (#840); the menu bar shows the cover's battery (#1057); a key of the cover wakes the tablet, by @wuyi-levard.
+- **With the cover closed and an external display in use**, touch and pen are off, so the cover no longer touches the screen (#969).
+- **A first generation pen** is found when it is laid on the charger (#424).
+- **The volume keys** follow the orientation of the screen, by @SimonD0711.
+
+**Display and graphics**
+
+- **True Tone and Night Shift** are computed in linear light, so saturated colours keep their hue; translucent gradients have no bands; a touch ends the low refresh rate of a still picture at once. By @stmtc233.
+- **The GPU clock during video** is no longer raised by an interface that redraws now and then (#929); Low Power Mode lets the GPU go to 607 MHz, so the desktop no longer drops frames (#925).
+- **The progress bar at start-up** is drawn in full (#902). Thanks to @stmtc233 for the scale of the start-up screen.
+- **The graphics driver** is TurnipMetal 1.1.0; see its [changelog](https://github.com/yzddmr6/TurnipMetal/blob/main/CHANGELOG.en.md).
+
+**External displays and USB**
+
+- Unplugging a display, changing its mode and changing pictures in quick succession are more stable. Thanks to @Jack4A and @chinghoi.
+- **The USB-C port** detects a device again after it was empty or held an unpowered drive or dock (#986, #886).
+- Apple's USB keyboards, mice and other input devices are handled by the system's own driver.
+
+**Power**
+
+- **A charger connected after the battery ran out** turns the screen on; no forced restart is needed.
+- **Fast charging ends before a restart or shutdown**, so a tablet restarted with its charger connected is no longer left at 5 W (#979).
+
+**System**
+
+- **All eight CPU cores**: sometimes one core stopped working after a start, until the next restart. This no longer happens.
+- **XProtect and endpoint security** run again.
+- **Text recognition**: search in Photos and Live Text work again.
+- **"Hey Siri"** is in System Settings → Siri and is off by default. While it is on, the microphone listens all the time and the menu bar shows no recording indicator. By @wuyi-levard. Correction: 1.1.0 packs the plug-in in the wrong directory and the system does not load it, so it does not work in this version yet (#671).
+- **A program whose signed pointer fails its check** is ended by itself; the system no longer restarts.
+- Each tablet shows its own model name. After an abnormal restart, the cause recorded by the power chip can be read.
+
+**Wireless**
+
+- **With AirDrop open to everyone**, Wi-Fi on 5 GHz no longer stops periodically (#906); a connected tablet no longer scans every two minutes.
+- **802.1X enterprise networks** leave enough time to confirm the certificate (#607).
+- **Bluetooth**: its thread sleeps while it waits for an answer during a search or a transfer, and no data is lost under heavy traffic; fixes by @John962-65, @percyHu1997 and @lester2pastm.
+- **The microphone gain** follows the system's setting, by @percyHu1997.
+
+**Installation and updates**
+
+- **Installations that keep Android**: when Android is in slot B, or a system update has not finished, the installer says so and stops before it writes anything (#970, #977).
+- When the check for a new version fails, another network can be chosen, and the Wi-Fi step can be reached again before the installation starts; an interrupted reinstall resumes with its own settings; a reinstall of the same macOS reuses the files already downloaded. By @bisucrose, @percyHu1997, @matyle and @John962-65.
+
+## 1.0.1
+
+2026-12-29
+
+This version repairs installation, updates and stability in 1.0.0. A tablet with 8 GB of memory can start the installer from a computer, and tablets whose update stopped at "Check the tablet" can go on. The tablet no longer restarts now and then with an Apple device nearby, and devices on the local network find each other. In the graphics driver, app crashes, wrong pictures and the compilation of large shaders are fixed.
+
+**Installation and updates**
+
+- **Tablets with 8 GB of memory** reach the installer with `fastboot boot installer.img` and no longer restart on the way there. Thanks to @tushi-c for the report and @tzy66666 for finding the cause (#975, #1003).
+- **Stopping at "Check the tablet"**: when the installer is started from the boot menu, the bootloader of some tablets gives no board ID, and the installer said `Wrong board project ID`. It now checks the serial number and takes the model from the partition table. Fixed by @shaklow (#994, #1027).
+- **Earlier checks**: when the stock `boot_a` does not match its own verification data, the installer stops before it changes the partitions; a Wi‑Fi password may contain double quotes and backslashes. Fixed by @percyHu1997 (#926, #934).
+- **Restoring Android**: when Android took a system update after the backup was made, the installer says why this backup cannot restore it, and writes nothing (#970).
+
+**Stability and network**
+
+- **No more restarts because of Apple devices nearby**: some broadcasts that reached AirDrop's network interface made the system crash and restart. Fixed by @tangyang666 (#1001).
+- **Devices on the local network find each other**: AirDrop's internal interface is no longer taken for a second Wi‑Fi, and apps that find devices through Bonjour, such as KDE Connect, work again. Thanks to @sendevia for finding the cause (#1044). A tablet updated from an earlier version may need the old network service removed once, see "Upgrading" below.
+- **Wi‑Fi**: the few frames that cannot be read just as the router changes its group key no longer turn off the automatic reconnection later. Fixed by @cyq1017 (#946).
+
+**Graphics**
+
+- **Texture buffers in heaps** can be used, and Xcode's device window with an iPhone simulator no longer crashes because of them. Fixed by @wuyi-levard (#991).
+- **Vertex attributes with an offset** over 4095 bytes are drawn correctly, for example in models that keep several submeshes in one buffer; a large shader with many branches no longer runs out of memory while it compiles. By @wuyi-levard.
+- Thanks to @John962-65 and @cyq1017 for repairs to the driver's tests and build checks.
+
+**Screen, keyboard and pen**
+
+- **On-screen keyboard**: without a keyboard attached, the system's on-screen keyboard on the lock screen and the login page is opened again when it did not start, by @matyle (#988). The system's keyboard misplaces touches in portrait: hold the tablet in landscape to type the password on the lock screen (#1054).
+- **Keyboard cover**: a rare transmission error no longer leaves a key stuck or lets go of a key that is held; when the cover is attached again soon after it was taken off, the new search is no longer cut short by the timer of the one before. Fixed by @percyHu1997 (#924, #933, #943).
+- **After the pen disconnects**, the screen goes back to adapting its refresh rate to the content; the pointer has no stray pixels at its edge at scaled sizes; changing the backlight and going to sleep no longer get in each other's way. Fixed by @percyHu1997 (#927, #931, #935).
+
+**External displays, video and power**
+
+- **4K at 120 Hz**: a display that supports DSC and lists this mode as a standard video format can use it too. By @percyHu1997 (#939, #995).
+- **Videos of sizes such as 852×480** are written by the hardware decoder straight into the picture that is shown and no longer copied frame by frame, fixed by @owmhbry5 (#1032); the hardware video encoder has one more check of its parameters, by @cyq1017 (#1013).
+- **At 2% of battery or below**, a tablet that went to sleep on a source too weak for it and was then given another charger checks again on waking whether the charger can carry it, and no longer goes straight back to sleep. Fixed by @cyq1017 (#1014).
+
+**Upgrading**: no reinstallation is needed; data, accounts, apps and settings are kept. From `1.0.0` and `0.17.0` the tablet is enough: choose "Install and update" in the boot menu, tap "Check for update" and update the installer; after the restart choose "Install and update" again, then "Update to 1.0.1". About 140 MiB are downloaded in all. On a tablet with macOS only, hold a volume key while powering on to open the boot menu.
+
+For earlier versions, for tablets whose boot menu has no "Install and update", and for tablets that say `Wrong board project ID` at "Check the tablet", run `fastboot boot installer.img` on a computer once to start this version's installer, and choose "Update to 1.0.1" on the welcome screen. Before `0.16.0` macOS is replaced too, which downloads about 13 GiB and needs free space, see [Changing the macOS version](docs/INSTALL.en.md#changing-the-macos-version).
+
+If devices on the local network still do not find each other after the update, run `networksetup -listnetworkserviceorder` in Terminal. When an entry says `Device: awdl0`, note the name on the line above it (for example "Wi‑Fi 2"), open System Settings → Network, Control-click that service and choose "Delete Service". The one with `Device: en0` is the real Wi‑Fi; keep it.
+
+## 1.0.0
+
+2026-12-28
+
+This is the first full release. Metal's main features are now in place: ray tracing, mesh shaders and tile shaders run on the GPU, and 99.87% of the shaders that come with the system compile. The graphics driver is now a project of its own, [TurnipMetal](https://github.com/yzddmr6/TurnipMetal), for porting to other Snapdragon devices. An empty USB-C port no longer wakes the sleeping tablet, and a night of standby takes about 2% of the battery. External displays run at up to 5K 60 Hz and 4K 120 Hz, every app can use the built-in cameras, remote desktops and video meetings have low-latency encoding, and tablets with 8 GB of memory can be installed. Upgrading needs no reinstallation; see "Upgrading" at the end.
+
+**Graphics**
+
+- **Ray tracing**: the ray tracing units of the Adreno 830 find the intersections. Intersection functions, nested instances and refitting are supported. A mesh of 520,000 triangles is built in 25 milliseconds.
+- **Mesh shaders, tile shaders, imageblocks, variable rasterization rate and vertex amplification**: the features game engines and graphics samples rely on are available, and their results match reference values computed from the specification.
+- **Sparse textures, function tables, dynamic libraries and commands made by the GPU**: a large scene can keep only the visible textures in memory, and the GPU can decide what to draw and how much to dispatch.
+- **More apps draw correctly**: a texture buffer can be read in another format, so 3D scenes of Unreal Engine 5 no longer have a colour cast (#887); apps that let Core Image draw straight into their window are no longer black, thanks to @percyHu1997 (#742); the playback background of MeloX is no longer black (#913).
+- **Faster compilation in less memory**: six cores compile at once, and 64 new pipelines take 28.1 ms instead of 107.7 ms; compiling one large ray tracing function takes 490 MB instead of 2.4 GB. Of the shaders that come with the system 99.87% compile, up from 96.2%.
+- **Faster drawing**: the handles of textures and samplers are read only once, and a draw that blends no longer turns off depth culling for its whole pass, so what is hidden is not shaded. MotionMark 1.3.1 in Safari went up by about 14%.
+- **TurnipMetal is a project of its own**: the compiler, the driver, the part of the kernel driver that does not depend on the tablet and their tests are in [TurnipMetal](https://github.com/yzddmr6/TurnipMetal). This project uses a pinned version of it, and installing works as before.
+
+**External displays**
+
+- **Higher resolutions and refresh rates**: with a display that supports compression (DSC), modes the link could not carry are available, such as 4K at 120 Hz, or 4K at a high refresh rate through a dock that uses USB 3 at the same time. By @chentairan (#716). A 5K display runs at its own resolution, by @Jack4A.
+- **Steadier**: the link runs at the lowest rate that carries the picture, so weak cables and docks flicker less (#730); a change of resolution no longer reads the display's description again, and a screen on a dock is no longer lost, thanks to @percyHu1997 (#769).
+- **Pointer**: at scaled sizes the pointer matches where a click lands and reaches the right edge (#777); it keeps following the hand while the GPU is busy, thanks to @stmtc233.
+
+**Screen, keyboard and pen**
+
+- **The five sizes of the built-in screen** are now exact eighths and have precisely the shape of the panel, by @Jack4A.
+- **True Tone and Night Shift** show the right colours, and dragging black text no longer leaves a red trail, thanks to @wuyi-levard (#797). The display controller is fully reset after a power-off that timed out, and no longer leaves a corrupted picture, thanks to @Diagebulandu (#900).
+- **Keyboard cover**: a light swipe on the detached cover's touchpad no longer scrolls to the end (#851); the login window no longer brings up the on-screen keyboard while the cover is attached (#727).
+- **On-screen keyboard**: it can be opened from the menu bar while a keyboard is connected, thanks to @Kkverse404 (#704, #778); a mouse with programmable buttons is no longer taken for a keyboard (#831).
+
+**Video, camera and sound**
+
+- **Videos in Chrome no longer get stuck**: closing one that is still playing no longer stops the others (#820).
+- **Low-latency encoding**: remote desktops and meeting apps that ask for this mode can encode in hardware, in H.264 and HEVC; the median HEVC encoding latency at 720p and 60 frames a second is 3.9 ms (#509, #827). The encoder goes up to 8K, and 4K in portrait is encoded in hardware too.
+- **AirPlay to a Mac shows a picture**, thanks to @stmtc233 (#591).
+- **The cameras count as built in**: apps that only look for a built-in camera, such as Magnifier, can use them (#828).
+- **Sound**: a Bluetooth headset's wide-band microphone records speech and no longer noise, thanks to @wuyi-levard (#776); the speakers no longer drop very quiet sounds at low and middle volume, thanks to @cyq1017 (#793).
+
+**Power, connections and system**
+
+- **Less power in standby**: an empty USB-C port no longer keeps waking the tablet, which spends about 99% of its sleep in deep sleep (#787).
+- **Faster start**: six cores check the system's signatures at once and the disk is read in larger pieces, about 5 seconds less; a tablet installed with an older version and updated from a computer no longer waits 30 seconds for a missing system volume. Thanks to @stmtc233 (#889, #890, #891).
+- **Rare hangs**: in 0.17.0, about one start in forty still had a CPU core that went to sleep and never woke, and an app that was on it stopped responding. Cores no longer enter the deeper sleep state while the firmware runs a secure call (#899).
+- **A SUPERVOOC charger powers the tablet directly at the charge limit**, so the battery no longer cycles, by @SilverCoastR (#539). Power from a display that restarts it over and over no longer drops every 1.8 seconds (#785).
+- **Programs run with the 16 KiB memory pages of a Mac**: Bun 1.5 no longer crashes (#862), and memory is counted as on a Mac.
+- **Bluetooth mouse**: after waking and connecting again it keeps its report rate of 133 Hz, thanks to @SilverCoastR (#901).
+- **Sensors**: apps such as 3DMark can read temperature, voltage and current and no longer quit when a test begins, by @minjeg (#541).
+- **Wi‑Fi**: the tablet connects again by itself when the router changes the group key or has forgotten it, thanks to @chentairan for the logs (#823); 5 GHz networks with 160 MHz use the right channel, thanks to @cyq1017; AirDrop recovers after its service restarts, thanks to @stmtc233 (#772).
+- **Stuck at the progress bar after an update**: Apple's account updater is ended when it hangs for five minutes, and the login goes on (#775).
+- **Video calls**: the kernel no longer occasionally crashes when a call starts or when the video hardware restarts after an error (#911).
+
+**Installing and updating**
+
+- **The OPPO Pad 4 Pro and OnePlus Pad 3 are officially supported**: they use the same `installer.img` as the OnePlus Pad 2 Pro, and the installer recognises the model by itself. Thanks to @cescqh-cloud, @nadelacruz-00 and @Zarloc for the ports, and to everyone who tested and reported on these two models.
+- **Tablets with 8 GB of memory can be installed**, with the same package for 8, 12 and 16 GB, thanks to @tzy66666 (#782).
+- **The system that starts by default** can be chosen on the installer's maintenance page; the network or proxy can be changed during a download; progress counts bytes, and the battery level and power source are shown. By @percyHu1997 (#884, #829, #803).
+- **An update says how much it really downloads** before it begins; an EFI partition damaged by a power cut is repaired by itself and is no longer reported as read-only (#795).
+- **While a computer installs**, the tablet shows a screen of its own that cannot be touched by mistake, by @Kkverse404 (#720).
+- **Building from source** works on Ubuntu 22.04, and only the damaged parts of a bad download are fetched again, thanks to @John962-65.
+
+**Code quality**: thanks to @cyq1017, @percyHu1997, @John962-65, @stmtc233 and @Kkverse404, who fixed weak spots in memory safety, power, USB, video and the build one by one, and to the authors of #784, #794, #818, #830 and #810.
+
+**Upgrading**: no reinstallation is needed; data, accounts, apps and settings are kept. From `0.17.0` the tablet alone is enough: choose "Install and update" in the boot menu, then "Check for update"; it downloads about 140 MiB. From `0.16.0`, start this version's `installer.img` with `fastboot boot` and choose "Update" on the welcome screen. Earlier versions take the same steps, but macOS is replaced with 27.3.1 as well, a download of about 13 GiB; see [Changing the macOS version](docs/INSTALL.en.md#changing-the-macos-version).
+
 ## 0.17.0
 
 2026-12-26

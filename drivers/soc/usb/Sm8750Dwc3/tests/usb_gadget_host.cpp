@@ -6,6 +6,7 @@
 // sums); with it (sm8750-usb-net=1) the configuration is parsed as a host would, then the NCM requests, the alternate setting, the
 // notifications, NTBs both ways (decoded by this file's own reading of NCM 1.0), the zero-length packet rule and the TX FIFO plan.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. usb_gadget_host.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
+#include "UsbTestBoard.h"
 #include "Dwc3Gadget.h"
 #include <cassert>
 #include <cstdarg>
@@ -53,7 +54,7 @@ struct FakeHal {
         evWrite = 0;
       }
       v &= ~DCTL_CSFTRST;
-      if (v & DCTL_RUN_STOP) regs[DSTS] &= ~DSTS_DEVCTRLHLT; else regs[DSTS] |= DSTS_DEVCTRLHLT;
+      if (!holdHalt && (v & DCTL_RUN_STOP)) regs[DSTS] &= ~DSTS_DEVCTRLHLT; else regs[DSTS] |= DSTS_DEVCTRLHLT;
     }
     regs[off] = v;
   }
@@ -69,6 +70,14 @@ struct FakeHal {
       return;
     }
     uint32_t result = v & ~DEPCMD_CMDACT;
+    if (failCmd && c.command == failCmd && (failCmdPhys == 99 || phys == failCmdPhys)) {
+      const uint32_t st = failCmdStatus ? failCmdStatus : 2u;
+      failCmd = 0;
+      failCmdPhys = 99;
+      failCmdStatus = 0;
+      regs[b + 12] = (result & 0xffff0fffu) | (st << 12);   // non-timeout DEPCMD error status
+      return;
+    }
     switch (c.command) {
     case CMD_STARTTRANSFER:
       assert(!eps[phys].active);
@@ -94,6 +103,9 @@ struct FakeHal {
   // and once a command is stuck every later one is (inferred: energy-e4 after the replug); a bus reset drops a held SETUP but not a
   // stuck command; DCTL.CSFTRST clears it all.
   bool fsm = false, owes = false, stuck = false;
+  uint32_t failCmd = 0, failCmdStatus = 0;
+  unsigned failCmdPhys = 99;
+  bool holdHalt = false;
   std::string held;
   unsigned softResets = 0, stuckCmds = 0;
   void deliverHeld()
@@ -160,10 +172,10 @@ struct FakeHal {
   void netRxDone() { ++netDone; }
   void netLink(bool up, uint32_t bps) { linkUp = up; linkBps = bps; ++linkEvents; }
   // The USB-C port as ErhaiPower publishes it (nothing known by default, as without UCSI) and the glue's VBUS/session override.
-  uint32_t detaches = 0;
-  bool portEmpty = false, overrideOn = true, awake = true;
+  uint32_t word = 0;
+  bool overrideOn = true, awake = true;
   unsigned overrideWrites = 0;
-  bool usbcEmpty(uint32_t *d) { *d = detaches; return portEmpty; }
+  uint32_t usbcPort() { return word; }
   bool sessionOverride(bool on)
   {
     if (!awake) return false;
@@ -1010,17 +1022,34 @@ static void sleepCycle(bool quiet)
   std::printf("sleep cycle: disconnected, connected again, enumerated afresh\n");
 }
 
-// The USB-C port across a detach (followPort, Linux's dwc3-qcom role switch): a host that addressed the device and went quiet has
-// spent the reconnect budget; UCSI's detach clears the override with RUN_STOP left on and no soft reset, and gives the budget back;
-// the next attach, or nothing known, sets the override again; a detach and an attach between two passes still end the session.
+// The VBUS/session override against the USB-C port: written by the takeover and at each change only, with RUN_STOP left on and no soft
+// reset; a new partner has the whole reconnect budget; a sleep's change waits for the wake.
+using erhaipower::UsbcPresence;
 static void portScenario(bool quiet)
 {
   FakeHal h;
   h.quiet = quiet;
   G g{};
+  const auto pass = [&] {
+    g.followPort();
+    step(g);
+  };
+  h.word = UsbcPresence::kEmpty;
   g.bind(&h, 2, kProduct, 0, false);
   h.regs[DSTS] = DSTS_DEVCTRLHLT;
-  CHECK(g.init() && g.run(10));
+  CHECK(g.init());
+  g.followPort();
+  CHECK(g.run(10));
+  CHECK(!h.overrideOn && h.overrideWrites == 1 && !g.session());   // UCSI read the port empty before the takeover
+  h.now += 20000000;
+  pass();
+  CHECK(!h.overrideOn && h.overrideWrites == 1 && !g.tickDueUs());
+  h.word = UsbcPresence::kPeripheral;
+  pass();
+  CHECK(!h.overrideOn && h.overrideWrites == 1);
+  h.word = UsbcPresence::kHost;
+  pass();
+  CHECK(h.overrideOn && h.overrideWrites == 2 && g.session());
   auto quietHost = [&](uint16_t address) {
     h.devEvent(DEVT_RESET);
     h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
@@ -1031,54 +1060,64 @@ static void portScenario(bool quiet)
   quietHost(5);
   for (unsigned i = 0; i < 4; ++i) {
     h.now += 11000000;
-    step(g);
+    pass();
   }
-  CHECK(g.stats.reconnects == 3 && h.overrideWrites == 0);
+  CHECK(g.stats.reconnects == 3);
+  h.word = UsbcPresence::kUnknown;   // a status being read again, or UCSI gone: the session goes on
+  h.now += 20000000;
+  pass();
+  CHECK(h.overrideOn && h.overrideWrites == 2);
   const unsigned startcfg = h.count(CMD_DEPSTARTCFG, 0);
-  h.detaches = 1;
-  h.portEmpty = true;
-  step(g);
-  CHECK(!h.overrideOn && h.overrideWrites == 1);
+  h.word = UsbcPresence::kEmpty;
+  pass();
+  CHECK(!h.overrideOn && h.overrideWrites == 3);
   CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && h.softResets == 0 && h.count(CMD_DEPSTARTCFG, 0) == startcfg);
   h.devEvent(DEVT_DISCONNECT);   // the core sees the session end
-  step(g);
-  step(g);   // a refresh: the same word
-  CHECK(!g.configured() && h.overrideWrites == 1);
-  h.portEmpty = false;   // the Mac
-  step(g);
-  CHECK(h.overrideOn && h.overrideWrites == 2);
+  pass();
+  CHECK(!g.configured() && h.overrideWrites == 3);
+  h.word = UsbcPresence::kHost;
+  pass();
+  CHECK(h.overrideOn && h.overrideWrites == 4);
   quietHost(6);
   h.now += 11000000;
-  step(g);
+  pass();
   CHECK(g.stats.reconnects == 1);   // the budget back: the watchdog reconnects again
-  h.devEvent(DEVT_RESET);
-  h.devEvent(DEVT_CONNECT_DONE);
-  step(g);
-  controlNoData(h, g, setupBytes(0x00, 5, 7, 0, 0));
-  controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
-  CHECK(g.configured());
-  h.detaches = 2;   // a detach and an attach between two passes
-  step(g);
+  h.awake = false;
+  h.word = UsbcPresence::kEmpty;
+  pass();
   CHECK(h.overrideOn && h.overrideWrites == 4);
-  h.detaches = 3;
-  h.portEmpty = true;
-  step(g);
-  h.portEmpty = false;   // then UCSI gone: nothing known
-  step(g);
-  CHECK(h.overrideOn && h.overrideWrites == 6);
-  h.awake = false;   // a sleep's kept state: the detach waits for the wake
-  h.detaches = 4;
-  h.portEmpty = true;
-  step(g);
-  CHECK(h.overrideOn && h.overrideWrites == 6);
   h.awake = true;
-  step(g);
-  CHECK(!h.overrideOn && h.overrideWrites == 7);
-  g.bind(&h, 2, kProduct, 0, false);   // a takeover sets the override; the detach it follows is not acted on again
-  h.overrideOn = true;
-  step(g);
-  CHECK(h.overrideOn && h.overrideWrites == 7);
-  std::printf("USB-C port: a detach ends the session with RUN_STOP left on, the next attach starts one with the reconnect budget back\n");
+  g.bind(&h, 2, kProduct, 0, false);   // the wake's takeover
+  g.followPort();
+  CHECK(!h.overrideOn && h.overrideWrites == 5);
+
+  FakeHal none;   // no UCSI status: off at first, on after the wait, and a status that comes later stands
+  none.quiet = quiet;
+  G alone{};
+  alone.bind(&none, 2, kProduct, 0, false);
+  none.regs[DSTS] = DSTS_DEVCTRLHLT;
+  CHECK(alone.init());
+  alone.followPort();
+  CHECK(!none.overrideOn && alone.tickDueUs() == none.now + erhaipower::UsbcSession::kWaitUs);
+  none.now = alone.tickDueUs();
+  alone.followPort();
+  CHECK(none.overrideOn && !alone.tickDueUs());
+  none.word = UsbcPresence::kEmpty;
+  alone.followPort();
+  CHECK(!none.overrideOn && !alone.tickDueUs());
+  none.word = UsbcPresence::kUnknown;   // UCSI goes away on the empty port: a computer plugged in now still gets its session
+  alone.followPort();
+  CHECK(!none.overrideOn && alone.tickDueUs() == none.now + erhaipower::UsbcSession::kWaitUs);
+  none.now = alone.tickDueUs();
+  alone.followPort();
+  CHECK(none.overrideOn);
+  none.word = UsbcPresence::kPeripheral;
+  alone.followPort();
+  none.word = UsbcPresence::kUnknown;   // but not where a peripheral was
+  none.now += 2 * erhaipower::UsbcSession::kWaitUs;
+  alone.followPort();
+  CHECK(!none.overrideOn && !alone.tickDueUs());
+  std::printf("USB-C port: the session is on for a computer only, and without UCSI; a new partner has the reconnect budget back\n");
 }
 
 // The controller recovery's budget across a detach: run out on one partner (Sm8750Dwc3's wedgeRecover leaves the core alone), a USB-C
@@ -1105,11 +1144,10 @@ static void recoveryAcrossDetach(bool quiet)
     CHECK(wedgeRecover() == (i < G::kRecoveryTries));
   }
   CHECK(g.wedged() && g.recoveryGaveUp && h.softResets == G::kRecoveryTries);
-  h.detaches = 1;
-  h.portEmpty = true;
-  step(g);
-  h.portEmpty = false;
-  step(g);
+  h.word = UsbcPresence::kEmpty;
+  g.followPort();
+  h.word = UsbcPresence::kHost;
+  g.followPort();
   CHECK(wedgeRecover() && !g.wedged() && !g.recoveryGaveUp && h.softResets == G::kRecoveryTries + 1);
   std::printf("controller recovery: given up on one partner, tried again after a detach\n");
 }
@@ -1306,7 +1344,8 @@ static void wedgeScenarios(bool quiet)
     h.now += 1500000;
     step(g);
     step(g);
-    CHECK(h.cmds.size() == wedgedAt && g.stats.cmdSkipped >= 1);   // nothing on top of the stuck command
+    CHECK(h.cmds.size() == wedgedAt);   // nothing on top of the stuck command
+    CHECK(g.inBusy(0) && h.tx[0] == "more");
     const unsigned resets = g.stats.resets, setups = g.stats.setups, links = h.linkEvents;
     uint32_t waited = 0;
     CHECK(g.recover(true, &waited));
@@ -1316,6 +1355,96 @@ static void wedgeScenarios(bool quiet)
     CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP);
     enumerate(h, g, 7);
     CHECK(g.stats.resets == resets + 1);
+    // Queued "more" survived recovery; complete it so in0 is idle before the second wedge test.
+    const unsigned in0 = physOf(bulkEp(0), true);
+    CHECK(h.eps[in0].active && h.complete(in0) == "more");
+    step(g);
+    CHECK(!g.inBusy(0));
+    // A failed init() or run() after softReset() must keep wedged_ set and not count a recovery.
+    {
+      h.stuck = true;
+      h.tx[0] = "wedge2";
+      step(g);
+      CHECK(g.wedged());
+      const unsigned prevRec = g.stats.recoveries;
+      // Case A: non-timeout DEPCMD error during init().
+      h.failCmd = CMD_DEPSTARTCFG;
+      CHECK(!g.recover(true, &waited));
+      CHECK(g.wedged() && g.stats.recoveries == prevRec);
+      // Case B: init() succeeds, but DSTS_DEVCTRLHLT stays set during run(50).
+      FakeHal sh;
+      sh.fsm = true;
+      G sg{};
+      boot(sh, sg, false);
+      enumerate(sh, sg, 11);
+      sh.stuck = true;
+      sh.tx[0] = "wedge3";
+      step(sg);
+      CHECK(sg.wedged());
+      sh.holdHalt = true;
+      CHECK(!sg.recover(true, &waited));
+      CHECK(sg.wedged() && sg.stats.recoveries == 0);
+      sh.holdHalt = false;
+      CHECK(sg.recover(true, &waited));
+      CHECK(!sg.wedged() && sg.stats.recoveries == 1);
+    }
+  }
+  // Confirmed CMD_STARTTRANSFER rejection (status 1 = NO_RESOURCE) releases busy without issuing a stale ENDTRANSFER,
+  // while a CMDACT timeout leaves ownership retained until reset and marks the gadget wedged.
+  {
+    FakeHal h;
+    G g{};
+    boot(h, g, false);
+    enumerate(h, g, 9);
+    const unsigned in0 = physOf(bulkEp(0), true);
+    h.tx[0] = "ok";
+    step(g);
+    CHECK(h.eps[in0].active && h.complete(in0) == "ok");
+    step(g);
+    CHECK(!g.inBusy(0));
+    const size_t cmdMark = h.cmds.size();
+    const unsigned prevCmdErrors = g.stats.cmdErrors;
+    h.failCmd = CMD_STARTTRANSFER;
+    h.failCmdPhys = in0;
+    h.failCmdStatus = 1;
+    h.tx[0] = "failstart";
+    step(g);
+    bool sawStaleEnd = false;
+    for (size_t i = cmdMark; i < h.cmds.size(); ++i)
+      if (h.cmds[i].phys == in0 && h.cmds[i].command == CMD_ENDTRANSFER) sawStaleEnd = true;
+    CHECK(!sawStaleEnd && !g.wedged());
+    CHECK(g.stats.startErrors == 1 && g.stats.cmdErrors == prevCmdErrors + 1);
+    CHECK(((g.stats.lastCmdFailure >> 16) & 0xf) == CMD_STARTTRANSFER && (g.stats.lastCmdFailure & 0xffff) == 1);
+    CHECK(!g.inBusy(0) && g.takeInUnconfirmed(0) == 9);
+    h.tx[0] = "after";
+    step(g);
+    CHECK(h.eps[in0].active && h.complete(in0) == "after");
+    step(g);
+    CHECK(!g.inBusy(0));
+    // Timeout case: CMDACT stays set, gadget wedges, no stale ENDTRANSFER, and busy stays set until reset.
+    const size_t tMark = h.cmds.size();
+    h.fsm = true;
+    h.stuck = true;
+    h.tx[0] = "timedout";
+    step(g);
+    bool sawTimeoutEnd = false;
+    for (size_t i = tMark; i < h.cmds.size(); ++i)
+      if (h.cmds[i].phys == in0 && h.cmds[i].command == CMD_ENDTRANSFER) sawTimeoutEnd = true;
+    CHECK(!sawTimeoutEnd && g.wedged() && g.inBusy(0));
+    // EP0 OUT DATA START timeout: restartControl() must not clear busy or overwrite EP0's TRB before reset.
+    FakeHal eh;
+    eh.fsm = true;
+    G eg{};
+    boot(eh, eg, false);
+    enumerate(eh, eg, 15);
+    // SET_LINE_CODING (host -> device, 7-byte OUT data stage) triggers startXfer(0, kEp0, 7, TRBCTL_CONTROL_DATA, false).
+    eh.stuck = true;
+    const size_t eMark = eh.cmds.size();
+    sendSetup(eh, eg, setupBytes(0x21, 0x20, 0, 0, 7));
+    CHECK(eg.wedged());
+    const uint32_t trb3 = eh.trb(0)[3];
+    CHECK((trb3 & TRB_HWO) && eh.trbType(0) == TRBCTL_CONTROL_DATA);
+    CHECK(eh.cmds.size() == eMark + 1);
   }
   // A silent wedge: four EP0 recoveries with no control transfer completed in between mark the gadget wedged.
   {

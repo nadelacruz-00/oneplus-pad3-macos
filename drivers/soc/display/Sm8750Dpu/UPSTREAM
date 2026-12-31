@@ -1,7 +1,7 @@
 PianoDpu is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Level 1: a read-only survey; level 2 (B1b): the zero-copy
 flips (DpuSmmu.h, DpuFlip.h, DpuFlip.cpp, PianoDpuFlipClient.h, tests/dpu_flip_host.cpp; provenance in the B1b paragraph at the end);
-the opt-in writing slices B1d (Night Light), B1e (panel sleep) (DpuSlices.h/.cpp, DpuPcc.h, DpuPanel.h,
-tests/dpu_model.h and dpu_{pcc,panel}_host.cpp; their facts below). What it takes from other work, and from where:
+the writers: Night Light, DCS to the panel (DpuSlices.h/.cpp, DpuPcc.h, DpuPanel.h,
+tests/dpu_model.h and dpu_pcc_host.cpp; their facts below). What it takes from other work, and from where:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoAudio/PianoAudio.cpp (sha256 cb0499f7fa02dec2919101843c70a1d3d7b9eed389c77625ac032782321f6a8a): the kext's shape
@@ -30,8 +30,8 @@ UniXNU community code (facts only, no code copied; read for what other SM8x50 po
 UniXNU-sm8750-common (BSD-2-Clause-Patent) kits/Sm8750Platform/PeripheralIO.h (sha256
   d014288207411510edaf12d5b2a16a45413d7183d81b80f7bac56d7facc5c8ce): the DSI command FIFO route on SM8750 (dsi_panel_packet_mode:
   the busy check, the FIFO words and the short-packet header, TEST_PATTERN_GEN_CTRL 0x30006, CMD_DMA_CTRL bits 31/30/28/26, the
-  +0x390 word, the length, the trigger, the done bit, the restore with the +0x1ec pulse), re-written for both links of a video-mode
-  panel in DpuPanel.h (no code copied).
+  +0x390 word, the length, the trigger, the done bit, the restore with the +0x1ec pulse), re-written for one or two links in
+  DpuPanel.h (no code copied).
 
 The writing slices' facts (specifications only, nothing copied):
   Project-SunUEFI patches/linux/7.3/0002-display.patch (GPL-2.0; sha256
@@ -52,9 +52,11 @@ The writing slices' facts (specifications only, nothing copied):
   Asahi Linux (github.com/AsahiLinux/linux, branch asahi, GPL-2.0-only OR MIT) drivers/gpu/drm/apple/iomfb.h (iomfb_set_matrix_req:
     a location word and nine 64-bit words) and iomfb_template.c (the identity as 1 << 32 on the diagonal, DRM's S31.32 CTM passed
     through): the layout taken for IOMFBColorFixedMatrix (DpuPcc.h), to be confirmed by B1d-0's log.
-  The iOS gamma table layout (3 x 257 32-bit words, 0xc0c bytes, channels at words 0x001/0x102/0x203) as public open-source iOS
-    night-light tools (GammaThingy) wrote it, from memory of their published code, not re-read: the hypothesis behind
-    piano-dpu-pcc=2 only, to be confirmed by B1d-0's log.
+  Qualcomm's display driver (github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750,
+    cc463675855afb8702a263f415330a240f5cd919, GPL-2.0-only) vendor/qcom/opensource/display-drivers/msm/sde/sde_hw_color_proc_v4.c, include/uapi/display/drm/
+    msm_drm_pp.h and display-devicetree/display/sun-sde-common.dtsi: the UCSC's offsets, control bits and coefficient order.
+  Qualcomm's display HAL (github.com/LineageOS/android_vendor_qcom_opensource_display-core, 2a8af58154f27c65cb349d816c2131535fc9a2cc)
+    sde-drm/drm_plane.cpp: the matrices of the same coefficient type, which are half floats (DpuUcsc.h, tests/dpu_pcc_host.cpp).
 
 Specifications only (no code, comment or table copied; GPL-2.0): the Ubuntu piano kernel (unixnu-research/ubuntu-ref/kernel, branch
 piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01): drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h (sha256
@@ -86,8 +88,7 @@ B1b (2026-11-11), new code; what it re-expresses (no code copied) and the facts 
     TCR2 SEP 7 (SEP 0 faulted every IOVA with bit 31 set: sheng i564), MAIR0 attribute 0 = 0x44, SCTLR M|CFRE|CFIE so a fault
     terminates, TLBIALL + TLBSYNC + TLBSTATUS on the bank page, a 50 ms FSR watch of the display's own fetches and the undo), measured
     on SM8550 under the same hypervisor family. DpuSmmu.h is written anew: the stage decided from the bank, IDR2's output size, the
-    found SCTLR bits kept, a guard page per window, read-only windows, no self-referencing table, the bank-on take-over through the
-    walk, and every step host-tested.
+    found SCTLR bits kept, a guard page per window, read-only windows, no self-referencing table, and every step host-tested.
   GopFramebuffer NativeLegacyDisplay.cpp (sha256 e30354b7255fda259a25f3f7f22ecaff8c1c584196f8e54e6c402c03022d5770, listed above):
     the address-only flip (SRC0 + YSTRIDE0 of the scanning pipes, CTL_FLUSH with their bits, no START in video mode), the latch seen
     as CTL_FLUSH reading back 0 (5.4 ms on sheng), the fence before the flip, the LRU windows never evicting the shown or pending

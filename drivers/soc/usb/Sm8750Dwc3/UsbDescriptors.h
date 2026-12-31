@@ -13,18 +13,18 @@ namespace sm8750usb {
 // At most three ports: 0 kernel console, 1 user pipe, 2 input (only with sm8750-usb-hid=1; without it the device has two, exactly
 // as before the input port existed).
 constexpr unsigned kPorts = 3, kPortConsole = 0, kPortPipe = 1, kPortInput = 2;
-// pid.codes test VID/PID (1209:0001, "for private testing"); sm8750-usb-pid=<n> overrides the PID.
+// pid.codes test VID/PID (1209:0001, "for private testing").
 constexpr uint16_t kVendor = 0x1209, kProduct = 0x0001, kRelease = 0x0100;
-// Fixed strings only: no unit serial (docs/drivers/README.md privacy rule). Port p's functions are named by string 4 + p. Strings 7
+// The board's names (ERHAI_USB_*: board.toml [usb.gadget], tools/build-support/drivers.py), so that a host tells two boards
+// apart; no unit serial (docs/drivers/README.md privacy rule). Port p's functions are named by string 4 + p. Strings 7
 // and 8 exist only with the network function (the ACM-only device has exactly the strings it always had): its name and the MAC
 // address of the Mac's end of the link (iMACAddress: 12 hex digits, the first the high nibble of the first byte).
-constexpr const char *kStrings[] = {nullptr, "UniXNU", "erhai macOS debug", "ERHAIDBG", "erhai kernel console", "erhai user pipe",
-                                    "erhai input", "erhai network", "025049414E03"};
-constexpr unsigned kStringCount = sizeof kStrings / sizeof kStrings[0], kStringCountAcm = 7;
+constexpr const char *kStrings[] = {nullptr, "UniXNU", ERHAI_USB_NAME " macOS debug", ERHAI_USB_SERIAL, ERHAI_USB_NAME " kernel console",
+                                    ERHAI_USB_NAME " user pipe", ERHAI_USB_NAME " input", ERHAI_USB_NAME " network"};
 constexpr uint8_t kStrNet = 7, kStrNetMac = 8;
-// Locally administered, fixed per build, derived from nothing on the tablet ("PIAN" as the Wi-Fi placeholder 02:50:49:41:4e:01):
-// the tablet's interface (Sm8750UsbNet) and the Mac's end (the NCM function's iMACAddress, also GET_NET_ADDRESS).
-constexpr uint8_t kNetDeviceMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x02}, kNetHostMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x03};
+constexpr unsigned kStringCount = kStrNetMac + 1, kStringCountAcm = 7;
+// The device's interface (Sm8750UsbNet) and the Mac's end (the NCM function's iMACAddress, also GET_NET_ADDRESS).
+constexpr uint8_t kNetDeviceMac[6] = {ERHAI_USB_MAC, 0x02}, kNetHostMac[6] = {ERHAI_USB_MAC, 0x03};
 
 // Logical endpoints of port p: notification IN (1 + 2p), bulk IN/OUT (2 + 2p).
 constexpr uint8_t notifyEp(unsigned p) { return uint8_t(1 + 2 * p); }
@@ -115,6 +115,11 @@ inline unsigned stringDescriptor(uint8_t *out, unsigned cap, unsigned index, uns
   DescWriter d{out, cap, 0};
   if (index == 0) { d.b(4); d.b(3); d.w(0x0409); return d.len; }
   if (index >= count || index >= kStringCount) return 0;
+  if (index == kStrNetMac) {
+    d.b(2 + 2 * 12); d.b(3);
+    for (uint8_t byte : kNetHostMac) { d.w(uint8_t("0123456789ABCDEF"[byte >> 4])); d.w(uint8_t("0123456789ABCDEF"[byte & 15])); }
+    return d.len;
+  }
   const char *s = kStrings[index];
   unsigned n = 0;
   while (s[n]) ++n;

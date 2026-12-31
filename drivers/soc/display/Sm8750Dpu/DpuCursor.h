@@ -22,7 +22,6 @@ constexpr uint32_t kConstAlphaValue = 0x03ff0000u; // DPU v12 combined 10-bit al
 // FG_ALPHA=FG_PIXEL(2<<0), BG_ALPHA=FG_PIXEL(2<<8), BG_INV_ALPHA(1<<10), COLOR_OUT3(1<<30).
 constexpr uint32_t kBlendOpValue = 0x40000602u;
 constexpr uint32_t kNoSource = 0xc0c0u;
-constexpr uint32_t kCtlFlushBit = 1u << 17;
 constexpr uint32_t kPixExt[3] = {0x100, 0x110, 0x120};  // SSPP_SW_PIX_EXT C0, C1/C2, C3
 
 // One pipe of an output's cursor plane and what it draws on: the mixers it is staged in, whose shared coordinates start at column x of
@@ -35,7 +34,7 @@ struct Side {
   constexpr uint32_t flushBit() const { return 1u << kPipes[pipe].flushBit; }
   constexpr uint32_t stageFlush() const
   {
-    uint32_t mask = flushBit() | kCtlFlushBit;
+    uint32_t mask = flushBit() | kFlushCtl;
     for (unsigned m = 0; m < mixers; ++m) mask |= 1u << kLmFlushBit[firstMixer + m];
     return mask;
   }

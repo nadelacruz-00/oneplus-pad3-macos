@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of UsbCold.h, Sm8750Dwc3's cold start (sm8750-usb-cold), against a model of piano's USB hardware: GCC (the USB30 GDSC, the
+// Host test of UsbCold.h, Sm8750Dwc3's cold start, against a model of piano's USB hardware: GCC (the USB30 GDSC, the
 // branch clocks, the RCGs, GPLL0's vote word, the two BCRs), the TCSR reference clock, the DWC3 core (device controller and xHCI run
 // bits), QSCRATCH, the M31 PHY, the eUSB2 repeater and the three rails behind SPMI and RPMh. The model records every access the
 // kernel must never make (the core, QSCRATCH or the M31 with the glue unclocked, the M31 with its vdd off, a block reset with the
 // GDSC off or a controller running, a repeater write on an APID not EE 0's, the GCC vote word written without the lock).
 //   inspect: the fastboot path's registers (logs/native-runs, 2026-11-11) are a running device controller; each leftover the normal
 //            path may have is named; unknown reads are never a reason; the M31 is not read where it would not answer.
-//   simulate + coldStart: every sm8750-usb-cold-sim mask (and all of them) is undone by the default cold start, with no forbidden access;
-//            the end state is the fastboot path's (rails on, repeater ready in device mode, the M31 at kM31Init's end state, 200 MHz).
+//   simulate + coldStart: every state the normal path may leave (kSim*, and all of them) is undone by the cold start, with no
+//            forbidden access; the end state is the fastboot path's (rails on, repeater ready in device mode, the M31 at kM31Init's end state, 200 MHz).
 //   failures: a GDSC or a branch that never comes on stops the start at c1 within its bound (no core access after); a repeater APID
 //            of another EE, failed votes, a held vote lock are soft (logged, the start goes on, nothing forbidden).
 //   the role (C6, docs/forensics-2026-11-11.md section 7.6): the model knows piano's reset values (C7), what a collapse with
@@ -17,9 +17,10 @@
 //            31 and host boot paths (xHCI halted, running, never halting, not answering), against each unknown FIFO behaviour, end
 //            in the device role; then the gadget (Dwc3Gadget.h) replays the takeover to RUN_STOP on the same model. C6's own order
 //            is flagged (the check would have caught it).
-//   the arguments' parsing, the voted set point, the link watch's schedule, the reasons' text.
+//   the voted set point, the link watch's schedule, the reasons' text.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. usb_cold_host.cpp -o /tmp/usb_cold_host && /tmp/usb_cold_host [v]
 #include "UsbCold.h"
+#include "UsbTestBoard.h"
 #include "Dwc3Gadget.h"
 #include <cstdarg>
 #include <cstdio>
@@ -56,9 +57,7 @@ struct Model {
   struct RailModel { uint16_t ppid; bool on; uint16_t mv; } rail[kRails] = {{0x3c2, true, 880}, {0x14e, true, 1800}, {0x144, true, 3100}};
   bool voteFails = false;
   unsigned votes = 0;
-  // Gpio61, Type-C
   uint32_t gpioCfg = 0x00000001, gpioIo = 0;
-  TypeC typecValue;
   // Time, breadcrumbs, the log, what must never happen
   uint64_t us = 0;
   int crumb = 0;
@@ -380,17 +379,16 @@ struct Model {
   }
   int spmiOwner(uint16_t ppid)
   {
-    if (spmiOff) return -2;
-    return owner.count(ppid) ? owner[ppid] : -1;
+    return !spmiOff && owner.count(ppid) ? owner[ppid] : -1;
   }
-  int railVote(unsigned i, uint16_t mv, bool enable)
+  int railVote(unsigned i, uint16_t mv)
   {
     if (i >= kRails) return -22;
     if (voteFails) return -60;
     ++votes;
-    if (enable && (mv < kRailTable[i].minMv || mv > kRailTable[i].maxMv)) violation("a rail voted outside its DT range");
-    rail[i].on = enable;
-    if (enable) rail[i].mv = mv;
+    if (mv < kRailTable[i].minMv || mv > kRailTable[i].maxMv) violation("a rail voted outside its DT range");
+    rail[i].on = true;
+    rail[i].mv = mv;
     syncRail(i);
     syncRepeater();
     return 0;
@@ -408,7 +406,6 @@ struct Model {
     *io = gpioIo;
     return true;
   }
-  TypeC typec() { return typecValue; }
   void udelay(unsigned n) { us += n; }
   void cold(int step) { crumb = step; }
   __attribute__((format(printf, 2, 3))) void note(const char *fmt, ...)
@@ -428,6 +425,54 @@ struct Model {
     return false;
   }
 };
+
+// What the normal boot path may leave instead of the fastboot path's state; several bits combine.
+enum : uint32_t {
+  kSimRepeater = 1u << 0,   // the repeater disabled and its host-mode clock forced
+  kSimPhy = 1u << 1,        // the M31 PHY reset and left uninitialised, its reference clock off
+  kSimHost = 1u << 2,       // the core left in the host role, the VBUS/session override cleared
+  kSimClocks = 1u << 3,     // the RCGs parked on TCXO, the branch clocks off, the USB30 GDSC collapsed
+  kSimRails = 1u << 4,      // the three rails off
+  kSimAll = 0x1fu,
+};
+static void simulate(Model &m, uint32_t mask)
+{
+  using namespace dwc3;
+  m.coreWrite(GEVNTSIZ, m.core(GEVNTSIZ) | GEVNTSIZ_INTMASK);
+  m.coreWrite(DCTL, m.core(DCTL) & ~DCTL_RUN_STOP);
+  if (mask & kSimHost) {
+    m.coreWrite(GCTL, (m.core(GCTL) & ~GCTL_PRTCAPDIR_MASK) | 1u << 12);
+    m.qsWrite(kQsHsPhyCtrl, m.qs(kQsHsPhyCtrl) & ~(kQsUtmiOtgVbusValid | kQsSwSessvldSel));
+    m.qsWrite(kQsSsPhyCtrl, m.qs(kQsSsPhyCtrl) & ~kQsLane0PwrPresent);
+  }
+  if (mask & kSimPhy) {
+    m.gccWrite(kGccQusb2PhyBcr, 1);
+    m.gccWrite(kGccQusb2PhyBcr, 0);
+    m.tcsrWrite(m.tcsr() & ~1u);
+  }
+  if (mask & kSimRepeater) {
+    m.spmiWrite(kRepeaterPpid, kRepeaterEnable, 0);
+    m.spmiWrite(kRepeaterPpid, kRptForceEn5, kRptClk19p2);
+    m.spmiWrite(kRepeaterPpid, kRptForceVal5, kRptClk19p2);
+  }
+  if (mask & kSimClocks) {
+    for (uint32_t cmd : {kGccUsb30MasterRcg, kGccUsb30MockUtmiRcg}) {   // parked on TCXO / 1, as a disabled shared RCG is
+      m.gccWrite(cmd, kRcgRootEn);
+      m.gccWrite(cmd + 4, (m.gcc(cmd + 4) & ~kRcgCfgMask) | 0x001u);
+      m.gccWrite(cmd, kRcgRootEn | kRcgUpdate);
+      m.gccWrite(cmd, 0);
+    }
+    for (uint32_t b : kBranches) m.gccWrite(b, m.gcc(b) & ~kCbcrClkEnable);
+    m.gccWrite(kGccUsb30Gdsc, m.gcc(kGccUsb30Gdsc) | kGdscSwCollapse);
+  }
+  if (mask & kSimRails) {
+    for (unsigned i = 0; i < kRails; ++i) {
+      m.rail[i].on = false;
+      m.syncRail(i);
+    }
+    m.syncRepeater();
+  }
+}
 
 // The end state the takeover needs: the fastboot path's, as far as the cold start owns it.
 static void checkReady(Model &m, const char *what)
@@ -513,18 +558,14 @@ static void hostBootPath(Model &m)
 static void testFastbootPath()
 {
   Model m;
-  const Inherited s = inspect(m, true);
+  const Inherited s = inspect(m);
   CHECK(s.clocked && s.coreRead && s.phyRead && s.rptRead && m31Ready(s.phy));
   CHECK(reasons(s) == 0);
-  CHECK(report(m, s, Mode::automatic, true) == 0);
-  CHECK(m.logged("taken as it is (the takeover of before)"));
+  CHECK(report(m, s) == 0);
+  CHECK(m.logged("taken as it is"));
   CHECK(m.logged("orientation normal (CC1)"));
   CHECK(s.rails[kRailL2d].found && s.rails[kRailL2d].ppid == 0x3c2 && s.rails[kRailL5b].ppid == 0x144 && s.rails[kRailL15b].ppid == 0x14e);
   CHECK(m.violations.empty());
-  // sm8750-usb-cold=1 runs it anyway; sm8750-usb-cold=0 says what it would have found
-  Model a;
-  report(a, inspect(a, true), Mode::always, true);
-  CHECK(a.logged("the cold start runs"));
 }
 
 static void testReasons()
@@ -546,7 +587,7 @@ static void testReasons()
   for (const Case &c : cases) {
     Model m;
     c.spoil(m);
-    const uint32_t r = reasons(inspect(m, true));
+    const uint32_t r = reasons(inspect(m));
     if (r != c.want) {
       std::printf("FAIL reasons: %s: %#x, want %#x\n", c.what, r, c.want);
       ++failures;
@@ -559,41 +600,32 @@ static void testReasons()
   {   // unknowns are never a reason: no SPMI at all, the repeater missing from the map
     Model m;
     m.spmiOff = true;
-    CHECK(reasons(inspect(m, false)) == 0);
-    CHECK(reasons(inspect(m, true)) == 0);
+    CHECK(reasons(inspect(m)) == 0);
     Model n;
     n.owner.erase(kRepeaterPpid);
-    const Inherited s = inspect(n, true);
+    const Inherited s = inspect(n);
     CHECK(!s.rptRead && reasons(s) == 0);
   }
   {   // the M31 is not read with its vdd off or its reference clock off (no access that would not answer)
     Model m;
     m.rail[kRailL2d].on = false;
     m.syncRail(kRailL2d);
-    const Inherited s = inspect(m, true);
+    const Inherited s = inspect(m);
     CHECK(!s.phyRead && (reasons(s) & kWhyRails) && m.violations.empty());
     Model c;
     c.clkref = 0;
-    CHECK(!inspect(c, true).phyRead);
-    Model w;   // after the rails test hook: the vdd unreadable counts as off
-    w.owner.erase(0x3c2);
-    w.rail[kRailL2d].on = false;
-    CHECK(!inspect(w, true, true).phyRead && w.violations.empty());
+    CHECK(!inspect(c).phyRead);
   }
 }
 
 static void testColdFromFastboot()
 {
   Model m;
-  const Result r = coldStart(m, kStepsDefault);
+  const Result r = coldStart(m);
   CHECK(r.ok() && r.soft == 0 && r.votes == 3 && r.rptInit && !r.tuned && r.phyInit && !r.reset && m.crumb == 6);
   CHECK(m.pmic[kRepeaterPpid][0x51] == 0x0a);   // the firmware's tuning is kept for a repeater that was on
   checkReady(m, "from the fastboot path");
   CHECK(m.voteWordWrites == 0);                  // GPLL0 was voted already
-  Model t;
-  const Result rt = coldStart(t, kStepsDefault | kStepTuneAlways);
-  CHECK(rt.ok() && rt.tuned && t.pmic[kRepeaterPpid][0x51] == 0x0b && t.pmic[kRepeaterPpid][0x57] == 0x03);
-  checkReady(t, "with the tuning always");
 }
 
 static void testSimThenCold()
@@ -606,11 +638,11 @@ static void testSimThenCold()
     char what[64];
     std::snprintf(what, sizeof what, "sim %#x", mask);
     if (!m.violations.empty()) {
-      std::printf("FAIL %s: the test hook made a forbidden access: %s\n", what, m.violations[0].c_str());
+      std::printf("FAIL %s: the simulation made a forbidden access: %s\n", what, m.violations[0].c_str());
       ++failures;
       continue;
     }
-    const Inherited s = inspect(m, true, (mask & kSimRails) != 0);
+    const Inherited s = inspect(m);
     const uint32_t r = reasons(s);
     uint32_t want = 0;
     if (mask & kSimRepeater) want |= kWhyRepeater | kWhyRepeaterHost;
@@ -622,9 +654,9 @@ static void testSimThenCold()
       std::printf("FAIL %s: reasons %#x, want at least %#x\n", what, r, want);
       ++failures;
     }
-    report(m, s, Mode::automatic, true);
+    report(m, s);
     CHECK(m.logged("the cold start runs"));
-    const Result c = coldStart(m, kStepsDefault);
+    const Result c = coldStart(m);
     if (!c.ok()) {
       std::printf("FAIL %s: the cold start failed at c%d (%s)\n", what, c.failed, c.why ? c.why : "?");
       ++failures;
@@ -633,7 +665,7 @@ static void testSimThenCold()
     if (mask & kSimRepeater) CHECK(c.tuned && m.pmic[kRepeaterPpid][0x53] == 0x07 && m.pmic[kRepeaterPpid][0x54] == 0x04);
     // after the cold start only "the firmware never ran it" may stay (the takeover's own init sets the event buffer): never the role
     // (c2 leaves the device role), a power, clock, rail, repeater or PHY reason
-    const uint32_t after = reasons(inspect(m, true));
+    const uint32_t after = reasons(inspect(m));
     if (after & ~kWhyNeverRan) {
       std::printf("FAIL %s: reasons after the cold start %#x\n", what, after);
       ++failures;
@@ -687,11 +719,11 @@ static void testHostRole()
       st.make(m);
       char what[160];
       std::snprintf(what, sizeof what, "%s (role write loads %u, CSFTRST loads %u)", st.what, flags & 1, flags >> 1);
-      const Inherited s = inspect(m, true, st.collapse);
+      const Inherited s = inspect(m);
       CHECK(!s.devRead);
       if (!st.collapse) CHECK(s.xhciRead && (reasons(s) & kWhyRole) && (s.usbcmd & 1u) == (st.running ? 1u : 0u));
-      report(m, s, Mode::automatic, true);
-      const Result r = coldStart(m, kStepsDefault);
+      report(m, s);
+      const Result r = coldStart(m);
       const bool hostSizesStay = st.hostSizes && !(flags & 1) && !(flags & 2);
       const bool wantBcr = st.collapse || hostSizesStay;
       if (!r.ok() || r.reset != wantBcr || r.role.found != dwc3::ROLE_HOST || r.role.soft == st.collapse ||
@@ -723,7 +755,7 @@ static void testHostRoleEdges()
     hostBootPath(m);
     m.coreWord[Model::kCap] = 1;
     m.xhciStuck = true;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(!r.ok() && r.failed == 2 && m.crumb == -2 && r.role.xhci == -2 && !r.reset && m.blockResets == 0);
     CHECK(m.role() == ROLE_HOST && m.violations.empty() && m.logged("the xHCI does not halt within 100 ms"));
     CHECK(!replayTakeover(m) && m.runStops == 0 && m.violations.empty());   // the gate stops it: no device register touched
@@ -733,21 +765,21 @@ static void testHostRoleEdges()
     Model m;
     hostBootPath(m);
     m.xhciStuck = true;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(!r.ok() && r.failed == 2 && r.role.xhci == -2 && !r.reset && m.blockResets == 0 && m.role() == ROLE_HOST && m.violations.empty());
   }
   {
     Model m;
     hostBootPath(m);
     m.coreWord[0] = 0xffffffffu;   // CAPLENGTH 0xff
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && r.role.xhci == -1 && r.reset && !r.role.soft && m.violations.empty());
     checkReady(m, "the xHCI's registers do not answer");
   }
   for (uint32_t gctl : {0x00103005u, 0x00100005u}) {   // OTG, none
     Model m;
     m.coreWord[GCTL] = gctl;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && r.reset && r.role.xhci == 0 && !r.role.soft && m.violations.empty());
     checkReady(m, gctl == 0x00103005u ? "the OTG role" : "no role");
   }
@@ -758,13 +790,13 @@ static void testHostRoleEdges()
     hostBootPath(m);
     m.coreWord[GUSB3PIPECTL] |= GUSB3PIPECTL_SUSPHY;
     m.csftrstLoadsFifos = true;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && r.role.gctlReset && r.role.proven && !r.reset && m.gctlResets == 1 && m.violations.empty());
     checkReady(m, "DWC_usb31 1.80a");
   }
 }
 
-// The takeover's gate without a cold start (sm8750-usb-cold=0, a hand-off's reclaim): sim 4, then the takeover. With the gate the
+// The takeover's gate without a cold start (a hand-off's reclaim): sim 4, then the takeover. With the gate the
 // role is switched first and RUN_STOP comes with a device layout; without it the gadget refuses everything and touches nothing.
 static void testTakeoverGate()
 {
@@ -795,7 +827,7 @@ static void testC6OrderCaught()
   Model m;
   simulate(m, kSimAll);
   Result res;
-  CHECK(stepPower(m, kStepsDefault, res) && m.role() == ROLE_HOST && !m.deviceLayout());
+  CHECK(stepPower(m, res) && m.role() == ROLE_HOST && !m.deviceLayout());
   m.violations.clear();
   m.coreWrite(DCTL, (m.core(DCTL) & ~DCTL_RUN_STOP) | DCTL_CSFTRST);
   m.coreWrite(GCTL, (m.core(GCTL) & ~GCTL_PRTCAPDIR_MASK) | GCTL_PRTCAP_DEVICE | GCTL_DSBLCLKGTNG);
@@ -812,20 +844,20 @@ static void testHardFailures()
     Model m;
     m.gdscOn = false;
     m.gdscStuck = true;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(!r.ok() && r.failed == 1 && m.crumb == -1 && m.violations.empty() && m.us <= 20000 && m.logged("cold c1 FAILED"));
   }
   {   // a branch that never comes on
     Model m;
     m.branchStuck[kGccAggreUsb3Axi] = true;
     m.gccWord[kGccAggreUsb3Axi] &= ~kCbcrClkEnable;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(!r.ok() && r.failed == 1 && m.violations.empty());
   }
   {   // a core that does not answer as a DWC3 (c2)
     Model m;
     m.coreWord[dwc3::GSNPSID] = 0;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(!r.ok() && r.failed == 2 && m.crumb == -2);
   }
 }
@@ -836,14 +868,14 @@ static void testSoftFailures()
     Model m;
     m.owner[kRepeaterPpid] = 2;
     simulate(m, kSimPhy);
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && (r.soft & 1u << 4) && m.repeaterWrites == 0 && m.violations.empty() && r.phyInit);
   }
   {   // every vote fails and the M31's vdd reads off: the M31 is not touched
     Model m;
     simulate(m, kSimRails);
     m.voteFails = true;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && (r.soft & 1u << 3) && (r.soft & 1u << 5) && !r.phyInit && m.violations.empty());
   }
   {   // the vote lock held elsewhere for good: GPLL0's vote bit is set anyway (only ever set), and that is logged
@@ -851,20 +883,20 @@ static void testSoftFailures()
     m.gccWord[kGccGpllVote] = 0;
     m.otherGpllVote = false;
     m.voteLockBusy = true;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && (m.gccWord[kGccGpllVote] & 1u) && m.voteWordWrites == 1 && m.violations.empty() && m.logged("the lock was held"));
   }
   {   // the vote lock free: taken around the write and given back
     Model m;
     m.gccWord[kGccGpllVote] = 0x10;
     m.otherGpllVote = false;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && m.gccWord[kGccGpllVote] == 0x11 && !m.voteLockHeld && m.violations.empty());
   }
-  {   // sm8750-usb-spmi=0: no rail readback, no repeater; votes still go out
+  {   // SPMI does not answer: no rail readback, no repeater; votes still go out
     Model m;
     m.spmiOff = true;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && r.votes == 3 && (r.soft & 1u << 4) && r.phyInit && m.violations.empty());
   }
 }
@@ -875,41 +907,24 @@ static void testStopAndReset()
     Model m;
     m.coreWord[dwc3::GCTL] = 0x00101005;
     m.coreWord[0x20] = 1;
-    const Result r = coldStart(m, kStepsDefault | kStepBcr);
+    const Result r = coldStart(m, true);
     CHECK(r.ok() && r.reset && !(m.coreWord[0x20] & 1u) && m.violations.empty() && m.logged("the xHCI the firmware ran is halted"));
   }
   {   // a device controller left running: halted
     Model m;
     m.coreWord[dwc3::DCTL] |= dwc3::DCTL_RUN_STOP;
-    const Result r = coldStart(m, kStepsDefault | kStepBcr);
+    const Result r = coldStart(m, true);
     CHECK(r.ok() && !m.coreRunning() && m.violations.empty() && m.logged("the device controller the firmware ran is halted"));
   }
-  {   // no block reset unless asked for
+  {   // no block reset without a collapse
     Model m;
-    const Result r = coldStart(m, kStepsDefault);
+    const Result r = coldStart(m);
     CHECK(r.ok() && !r.reset && m.coreWord[dwc3::GEVNTADRLO] == 0xd359f000);
-  }
-  {   // the steps mask: nothing optional
-    Model m;
-    simulate(m, kSimRepeater);
-    const Result r = coldStart(m, 0);
-    CHECK(r.ok() && r.votes == 0 && !r.rptInit && !r.phyInit && m.logged("left as it is (sm8750-usb-cold-steps)"));
   }
 }
 
-static void testArguments()
+static void testVoteAndTuning()
 {
-  bool known = false;
-  CHECK(parseMode(nullptr, false, &known) == Mode::automatic && known);
-  CHECK(parseMode("0", true, &known) == Mode::inherited && known);
-  CHECK(parseMode("1", true, &known) == Mode::always && known);
-  CHECK(parseMode("auto", true, &known) == Mode::automatic && known);
-  CHECK(parseMode("2", true, &known) == Mode::automatic && !known);
-  CHECK(parseMode("", true, &known) == Mode::automatic && !known);
-  CHECK(parseMode("autox", true, &known) == Mode::automatic && !known);
-  CHECK(parseMode("10", true, &known) == Mode::automatic && !known);
-  CHECK(std::strcmp(modeName(Mode::inherited), "0") == 0 && std::strcmp(modeName(Mode::automatic), "auto") == 0);
-  CHECK(kStepsDefault == 0x17 && !(kStepsDefault & kStepBcr) && !(kStepsDefault & kStepTuneAlways));
   // the set point voted
   RailRead s;
   CHECK(voteMv(kRailTable[kRailL2d], s) == 880);
@@ -927,23 +942,21 @@ static void testArguments()
 static void testSharedIdentityBoot()
 {
   Model warm;
-  CHECK(glueClocked(warm) && !prepareIdentityAtBoot(true, 2, Mode::automatic));
-  CHECK(!prepareIdentityAtBoot(false, 1, Mode::automatic) &&
-        !prepareIdentityAtBoot(false, 2, Mode::inherited));
+  CHECK(glueClocked(warm) && !prepareIdentityAtBoot(true, 2) && !prepareIdentityAtBoot(false, 1));
 
   Model cold;
   simulate(cold, kSimClocks | kSimRepeater | kSimPhy);
-  CHECK(!glueClocked(cold) && prepareIdentityAtBoot(false, 2, Mode::automatic));
+  CHECK(!glueClocked(cold) && prepareIdentityAtBoot(false, 2));
   const unsigned rptWrites = cold.repeaterWrites;
   Result prepared;
-  CHECK(prepareColdStart(cold, kStepsDefault, prepared));
+  CHECK(prepareColdStart(cold, prepared));
   CHECK(glueClocked(cold) && cold.role() == dwc3::ROLE_DEVICE);
   CHECK(!(cold.core(dwc3::DCTL) & dwc3::DCTL_RUN_STOP));
   CHECK(cold.core(dwc3::DSTS) & dwc3::DSTS_DEVCTRLHLT);
   CHECK(cold.repeaterWrites == rptWrites && !prepared.rptInit && !prepared.phyInit);
   // The identity transaction is allowed only at this stopped-device boundary.
   const unsigned resets = cold.blockResets, stops = cold.runStops;
-  finishColdStart(cold, kStepsDefault, prepared);
+  finishColdStart(cold, prepared);
   CHECK(prepared.ok() && prepared.rptInit && prepared.phyInit);
   CHECK(cold.blockResets == resets && cold.runStops == stops && cold.violations.empty());
 
@@ -951,7 +964,7 @@ static void testSharedIdentityBoot()
   simulate(stuck, kSimClocks);
   stuck.gdscStuck = true;
   Result refused;
-  CHECK(!prepareColdStart(stuck, kStepsDefault, refused));
+  CHECK(!prepareColdStart(stuck, refused));
   CHECK(refused.failed == 1 && !glueClocked(stuck) && stuck.violations.empty());
 }
 
@@ -959,26 +972,28 @@ static void testWatch()
 {
   Watch w;
   w.arm(15000, 1000);
-  CHECK(w.armed && w.step(15999, false) == WatchDo::nothing);
-  CHECK(w.step(16000, false) == WatchDo::coldStart && w.waitMs == 30000);
+  CHECK(w.armed && w.step(15999, false, true) == WatchDo::nothing);
+  CHECK(w.step(16000, false, true) == WatchDo::coldStart && w.waitMs == 30000);
   w.colds = 1;
   w.restarted(17000);
-  CHECK(w.step(46999, false) == WatchDo::nothing && w.step(47000, false) == WatchDo::coldStart && w.waitMs == 60000);
+  CHECK(w.step(46999, false, true) == WatchDo::nothing && w.step(47000, false, true) == WatchDo::coldStart && w.waitMs == 60000);
   w.colds = 2;
-  CHECK(w.step(107000, false) == WatchDo::coldStart);
+  CHECK(w.step(107000, false, true) == WatchDo::coldStart);
   w.colds = 3;
-  CHECK(w.step(10000000, false) == WatchDo::giveUp && !w.armed && w.step(20000000, false) == WatchDo::nothing);
+  CHECK(w.step(10000000, false, true) == WatchDo::giveUp && !w.armed && w.step(20000000, false, true) == WatchDo::nothing);
   Watch h;   // a host seen ends it for good, even if later the link goes quiet
   h.arm(15000, 0);
-  CHECK(h.step(100, true) == WatchDo::nothing && !h.armed && h.hostSeen);
+  CHECK(h.step(100, true, true) == WatchDo::nothing && !h.armed && h.hostSeen);
   h.arm(15000, 200);
-  CHECK(!h.armed && h.step(1000000, false) == WatchDo::nothing);
-  Watch off;   // sm8750-usb-cold-wait=0
-  off.arm(0, 0);
-  CHECK(!off.armed && off.step(1000000, false) == WatchDo::nothing);
+  CHECK(!h.armed && h.step(1000000, false, true) == WatchDo::nothing);
   Watch cap;
-  cap.arm(200000, 0);
-  CHECK(cap.step(200000, false) == WatchDo::coldStart && cap.waitMs == kWatchMaxMs);
+  cap.arm(200000, 1000);
+  CHECK(cap.step(201000, false, true) == WatchDo::coldStart && cap.waitMs == kWatchMaxMs);
+  Watch empty;   // an empty port or a peripheral: nobody to wait for, no timer; the wait starts with the computer
+  empty.arm(15000, 1000);
+  CHECK(empty.step(10000000, false, false) == WatchDo::nothing && empty.armed && !empty.dueMs() && empty.waitMs == 15000);
+  CHECK(empty.step(10000100, false, true) == WatchDo::nothing && empty.dueMs() == 10015100);
+  CHECK(empty.step(10015100, false, true) == WatchDo::coldStart);
 }
 
 static void testWhyText()
@@ -1010,7 +1025,7 @@ int main(int argc, char **argv)
   testHardFailures();
   testSoftFailures();
   testStopAndReset();
-  testArguments();
+  testVoteAndTuning();
   testSharedIdentityBoot();
   testWatch();
   testWhyText();
@@ -1018,9 +1033,9 @@ int main(int argc, char **argv)
     std::printf("usb_cold_host: %d FAILED\n", failures);
     return 1;
   }
-  std::printf("usb_cold_host: inspect (the fastboot path, 11 leftovers, unknowns), 8 test-hook masks undone by the cold start and the "
+  std::printf("usb_cold_host: inspect (the fastboot path, 11 leftovers, unknowns), 8 simulated masks undone by the cold start and the "
               "takeover replayed to RUN_STOP, the host role (sim 4, host boot paths, sim 31 x 4 FIFO behaviours; no device register in "
               "the host role), its edges, the takeover's gate, C6's order flagged, hard and soft failures, stop and block reset, "
-              "arguments, the link watch: all passed\n");
+              "the voted set point, the link watch: all passed\n");
   return 0;
 }

@@ -226,10 +226,11 @@ struct Cell {
     // timers: the ADSP battery manager's ChargeTimeoutTimer (7.8 h in the
     // signed adsp_dtb) and the PMIC fast-charge safety timer it programs. AP
     // reboots do not restart them; a charge-enable cycle restarts charging.
-    // Re-apply the AP decision once the cell has taken no current for two
-    // firmware charging heartbeats (30 s each) while charging is wanted below
-    // the full threshold and inside the firmware JEITA window (0..55 C,
-    // regions 2..7). Repeated cycles in one stall back off up to 16 minutes.
+    // Re-apply the AP decision once no current has gone into or out of the
+    // cell for two firmware charging heartbeats (30 s each) while charging is
+    // wanted below the full threshold and inside the firmware JEITA window
+    // (0..55 C, regions 2..7). Repeated cycles in one stall back off up to 16
+    // minutes. A cell that gives current has a source weaker than the load.
     static constexpr int stallMa = 50;
     static constexpr uint64_t stallMs = 60000;
     static constexpr unsigned stallMaxShift = 4;
@@ -240,6 +241,10 @@ struct Cell {
             tempRegion < 2 || tempRegion > 7 || s.mv >= cutoffMv || s.ma > stallMa) {
             stallTiming = false;
             stallRetries = 0;
+            return false;
+        }
+        if (s.ma < -stallMa) {
+            stallTiming = false;
             return false;
         }
         if (!stallTiming) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#define ADRENO830_HOST_TEST 1
+#define GPU_HOST_TEST 1
 #include "A830PowerFakes.h"
 
 /* The kernel's side of Sm8750Rpmh.c, which nothing here votes through. */
@@ -7,95 +7,38 @@ extern "C" {
 int sm8750_rpmh_write_batch(uint32_t,const struct sm8750_rpmh_cmd *,unsigned) {return 1;}
 }
 #include "A830RsccSnap.h"
-#include "Sm8750Rpmh.h"
+#include "tests/CmdDbImage.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
-struct SyntheticCmdDb {
-    uint8_t raw[Sm8750CmdDbBytes];
-};
-
-static void wrLe16(uint8_t *p, uint16_t v)
+static std::vector<uint8_t> makeCmdDb()
 {
-    p[0] = uint8_t(v);
-    p[1] = uint8_t(v >> 8);
-}
-
-static void wrLe32(uint8_t *p, uint32_t v)
-{
-    wrLe16(p, uint16_t(v));
-    wrLe16(p + 2, uint16_t(v >> 16));
-}
-
-static void setId8(uint8_t *dst, const char *s)
-{
-    std::memset(dst, 0, 8);
-    for (size_t i = 0; i < 8 && s[i]; ++i) dst[i] = uint8_t(s[i]);
-}
-
-static Sm8750CmdDb makeCmdDb()
-{
-    Sm8750CmdDb db{};
-    wrLe32(db.snapshot, 1u);
-    wrLe32(db.snapshot + 4, Sm8750CmdDbMagic);
-    db.bytes = Sm8750CmdDbBytes;
-
-    // Slave 3 (ARC) at table offset 0, 2 entries
-    wrLe16(db.snapshot + 8 + 0 * 16 + 0, Sm8750CmdDbSlaveArc);
-    wrLe16(db.snapshot + 8 + 0 * 16 + 2, 0);
-    wrLe16(db.snapshot + 8 + 0 * 16 + 4, 512);
-    wrLe16(db.snapshot + 8 + 0 * 16 + 6, 2);
-
-    // Slave 4 (VRM) at table offset 48, 2 entries
-    wrLe16(db.snapshot + 8 + 1 * 16 + 0, Sm8750CmdDbSlaveVrm);
-    wrLe16(db.snapshot + 8 + 1 * 16 + 2, 48);
-    wrLe16(db.snapshot + 8 + 1 * 16 + 4, 512);
-    wrLe16(db.snapshot + 8 + 1 * 16 + 6, 2);
-
-    // Slave 5 (BCM) at table offset 96, 3 entries
-    wrLe16(db.snapshot + 8 + 2 * 16 + 0, Sm8750CmdDbSlaveBcm);
-    wrLe16(db.snapshot + 8 + 2 * 16 + 2, 96);
-    wrLe16(db.snapshot + 8 + 2 * 16 + 4, 512);
-    wrLe16(db.snapshot + 8 + 2 * 16 + 6, 3);
-
-    const uint32_t base = Sm8750CmdDbDataOffset;
-    // ARC entries
-    setId8(db.snapshot + base + 0, "cx.lvl");
-    wrLe32(db.snapshot + base + 16, 0x30000u);
-    setId8(db.snapshot + base + 24, "gmxc.lvl");
-    wrLe32(db.snapshot + base + 24 + 16, 0x300d0u);
-
-    // VRM entries (16-byte aligned bases)
-    setId8(db.snapshot + base + 48, "ldod2");
-    wrLe32(db.snapshot + base + 48 + 16, 0x42e00u);
-    setId8(db.snapshot + base + 48 + 24, "smpd4");
-    wrLe32(db.snapshot + base + 48 + 24 + 16, 0x40400u);
-
-    // BCM entries
-    setId8(db.snapshot + base + 96, "MC0");
-    wrLe32(db.snapshot + base + 96 + 16, 0x50000u);
-    setId8(db.snapshot + base + 96 + 24, "SH0");
-    wrLe32(db.snapshot + base + 96 + 24 + 16, 0x50004u);
-    setId8(db.snapshot + base + 96 + 48, "ACV");
-    wrLe32(db.snapshot + base + 96 + 48 + 16, 0x50068u);
-
+    static const CmdDbImageEntry arc[] = {{"cx.lvl", 0x30000u, nullptr, 0}, {"gmxc.lvl", 0x300d0u, nullptr, 0}};
+    static const CmdDbImageEntry vrm[] = {{"ldod2", 0x42e00u, nullptr, 0}, {"smpd4", 0x40400u, nullptr, 0}};
+    static const CmdDbImageEntry bcm[] = {{"MC0", 0x50000u, nullptr, 0}, {"SH0", 0x50004u, nullptr, 0}, {"ACV", 0x50068u, nullptr, 0}};
+    std::vector<uint8_t> db(Sm8750CmdDbBytes);
+    cmd_db_image_slave(db.data(), Sm8750CmdDbSlaveArc, arc, 2);
+    cmd_db_image_slave(db.data(), Sm8750CmdDbSlaveVrm, vrm, 2);
+    cmd_db_image_slave(db.data(), Sm8750CmdDbSlaveBcm, bcm, 3);
     return db;
 }
 
 static void testDecode()
 {
-    const Sm8750CmdDb db = makeCmdDb();
-    char name[24] = {};
-    CHECK(Sm8750CmdDbDecodeAddr(&db, 0x30000u, name, sizeof(name)) == Sm8750RpmhOk && std::strcmp(name, "cx.lvl") == 0);
-    CHECK(Sm8750CmdDbDecodeAddr(&db, 0x300d0u, name, sizeof(name)) == Sm8750RpmhOk && std::strcmp(name, "gmxc.lvl") == 0);
-    CHECK(Sm8750CmdDbDecodeAddr(&db, 0x50000u, name, sizeof(name)) == Sm8750RpmhOk && std::strcmp(name, "MC0") == 0);
-    CHECK(Sm8750CmdDbDecodeAddr(&db, 0x42e00u, name, sizeof(name)) == Sm8750RpmhOk && std::strcmp(name, "ldod2") == 0);
-    CHECK(Sm8750CmdDbDecodeAddr(&db, 0x42e04u, name, sizeof(name)) == Sm8750RpmhOk && std::strcmp(name, "ldod2+0x4") == 0);
-    CHECK(Sm8750CmdDbDecodeAddr(&db, 0x42e08u, name, sizeof(name)) == Sm8750RpmhOk && std::strcmp(name, "ldod2+0x8") == 0);
-    CHECK(Sm8750CmdDbDecodeAddr(&db, 0x59999u, name, sizeof(name)) == Sm8750RpmhNotFound && std::strcmp(name, "?") == 0);
-    CHECK(Sm8750CmdDbDecodeAddr(nullptr, 0x30000u, name, sizeof(name)) == Sm8750RpmhNotFound && std::strcmp(name, "?") == 0);
+    const std::vector<uint8_t> db = makeCmdDb();
+    const auto named = [](const uint8_t *from, uint32_t addr, const char *expected) {
+        char name[13];
+        a830_rscc_fmt::resourceName(from, addr, name);
+        return std::strcmp(name, expected) == 0;
+    };
+    CHECK(named(db.data(), 0x30000u, "cx.lvl") && named(db.data(), 0x30004u, "?"));
+    CHECK(named(db.data(), 0x300d0u, "gmxc.lvl"));
+    CHECK(named(db.data(), 0x50000u, "MC0"));
+    CHECK(named(db.data(), 0x42e00u, "ldod2") && named(db.data(), 0x42e04u, "ldod2+0x4"));
+    CHECK(named(db.data(), 0x42e08u, "ldod2+0x8") && named(db.data(), 0x42e10u, "?"));
+    CHECK(named(db.data(), 0x59999u, "?") && named(nullptr, 0x30000u, "?"));
 }
 
 static void testSlumberCaptureOrderingAndFormatting()
@@ -185,9 +128,9 @@ static void testSlumberCaptureOrderingAndFormatting()
     CHECK(snap.disabled_slots[0].tcs == 5u && snap.disabled_slots[0].cmd == 1u);
     CHECK(snap.disabled_slots[0].addr == 0x30000u && snap.disabled_slots[0].data == 0x0u);
 
-    const Sm8750CmdDb db = makeCmdDb();
+    const std::vector<uint8_t> db = makeCmdDb();
     std::vector<std::string> lines;
-    a830FormatRsccSnap(&snap, &db, 1, A830RsccMaxNoteBody,
+    a830FormatRsccSnap(&snap, db.data(), 1, A830RsccMaxNoteBody,
                        [](void *ctx, const char *line) {
                            static_cast<std::vector<std::string> *>(ctx)->emplace_back(line);
                        },

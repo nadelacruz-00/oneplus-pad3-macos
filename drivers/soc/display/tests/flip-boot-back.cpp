@@ -30,7 +30,6 @@ static void testUnfinishedBootBackDecision()
     CHECK(!fb.plan.damage);
     CHECK(!fb.plan.tryFlip);
     CHECK(fb.plan.bootBack);
-    CHECK(!fb.plan.cursorForced);
     CHECK(fb.job.kind == Job::kFull);
     CHECK(!fb.job.refresh);
     CHECK(fb.job.base == &surfaceA);
@@ -210,17 +209,17 @@ static void testFlipSurfaceLifecycleAndMultiTimeout()
     CHECK(preserveCopies == 1 && dpuBootBacks == 1);
     CHECK(bootFramebufferPixel == s2.color);
 
-    // Recovery flip to S4, then cursor forces boot-back -> releases S4.
+    // Recovery flip to S4, then a refused frame puts the boot framebuffer back -> releases S4.
     flipTo(&s4, nativeGeom);
     CHECK(panel.flipped && s4.refs == 2);
     {
-        Job cursorFrame;
-        cursorFrame.kind = Job::kFull;
-        cursorFrame.flip = true;
-        cursorFrame.base = &s4;
+        Job refused;
+        refused.kind = Job::kFull;
+        refused.flip = true;
+        refused.base = &s4;
         const Rect cursorRect{100, 100, 64, 64};
-        const Plan plan = planJob(panel, cursorFrame, cursorRect, whole, false);
-        CHECK(!plan.tryFlip && plan.bootBack && plan.full);
+        const Plan plan = planJob(panel, refused, cursorRect, whole, false);
+        CHECK(plan.tryFlip && plan.bootBack && plan.full);
         setFlipped(nullptr, {});
         commitJob(panel, plan, false, cursorRect);
         CHECK(!panel.flipped && panel.current && flippedSurface == nullptr && s4.refs == 1);

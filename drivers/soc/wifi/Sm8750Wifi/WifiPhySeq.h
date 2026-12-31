@@ -16,8 +16,7 @@
 //
 // These are the 13T's values for the same SoC and the same PHY block; piano's DT names the same compatible string
 // (`qcom,sm8750-qmp-gen3x2-pcie-phy`) and the same 8 KiB window, and carries no sequence of its own (mainline drives this PHY from
-// its tables). `sm8750-wifi-physeq=0` applies only the three frame writes, so that a boot can tell "the table is wrong for piano"
-// from "the PHY does not come up at all".
+// its tables).
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
@@ -46,7 +45,7 @@ constexpr PhyWrite kPhySequence[] = {
 };
 constexpr unsigned kPhySequenceCount = sizeof kPhySequence / sizeof kPhySequence[0];
 
-// The sequence's frame, which also is the whole of it with sm8750-wifi-physeq=0: powered, out of reset, started.
+// The sequence's frame: powered, out of reset, started.
 constexpr unsigned kPhyFrameTail = 2;   // the last two writes (SW_RESET, START_CONTROL) go after the pipe clock is switched over
 static_assert(kPhySequenceCount == 128, "the donor's sequence has 128 writes");
 static_assert(kPhySequence[0].offset == kPcs + kPcsPowerDown && kPhySequence[0].value == 3, "it opens with POWER_DOWN_CONTROL = 3");
@@ -58,7 +57,7 @@ static_assert(kPhySequence[kPhySequenceCount - 1].offset == kPcs + kPcsStart && 
 constexpr bool phySequenceInRange()
 {
   for (unsigned i = 0; i < kPhySequenceCount; ++i)
-    if ((kPhySequence[i].offset & 3) || kPhySequence[i].offset + 4 > kPhyBytes) return false;
+    if ((kPhySequence[i].offset & 3) || kPhySequence[i].offset + 4u > kPhyBytes) return false;
   return true;
 }
 static_assert(phySequenceInRange(), "a PHY sequence offset is outside the window or misaligned");

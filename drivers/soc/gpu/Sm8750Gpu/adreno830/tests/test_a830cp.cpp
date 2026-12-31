@@ -2,7 +2,7 @@
 /* A830Cp over a register-level CP model: the S6 write sequence and values against a list written out here and the generated
  * tables, the aperture discipline, the ring start, the SQE start and CP_ME_INIT, the idle criterion and
  * its timeout dump, the secure exit with the GMEM protect rewrite after it, the power-up list, the clock gating (P2S timeout not
- * fatal), the recovery halts and the fault reads.
+ * fatal) and the pipe registers.
  * host-test: A830Cp.cpp NativeAdrenoRing.cpp NativeAdrenoPwrup.cpp */
 #include "XnuMemoryFixture.h"
 #include "A830Clock.h"
@@ -355,7 +355,7 @@ int main()
         CHECK(cp.waitIdle(500)==kIOReturnTimeout && cp.failure().reg==A830_GPU_REG_PHYS(0x12));
         ++cases;
     }
-    /* Clock gating: a P2S timeout is recorded, never fatal, and leaves the override on (Linux, KGSL); off disables it. */
+    /* Clock gating: a P2S timeout is recorded, never fatal, and leaves the override on (Linux, KGSL). */
     {
         reset();NativeAdrenoRing r;A830Cp cp;
         CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,&smmuCheck)==kIOReturnSuccess);
@@ -364,41 +364,13 @@ int main()
         CHECK(cp.record().hwcg_timeouts==1 && m.regs[0x9a]==1 && m.delays==10);
         size_t offWrites=0;for(auto &w:m.writes)offWrites+=w.reg==0x9a && w.value==0;
         CHECK(offWrites==0);
-        m.regs[A8XX_GBIF_CX_CONFIG]=0x20023001;
-        CHECK(cp.disableHwcg()==kIOReturnSuccess && m.regs[0x23b09]==0 && m.regs[0x9b]==0 && m.regs[A8XX_GBIF_CX_CONFIG]==0x20023000);
         ++cases;
     }
-    /* Recovery halts: SQE halt, then GX GBIF, client and arbiter halts each acknowledged, the halt cleared; a missing GX
-     * acknowledge is a timeout but the CX side still halts and the halt is still cleared. */
+    /* Pipe registers through their apertures under the lock, aperture back at 0. */
     {
         reset();NativeAdrenoRing r;A830Cp cp;
         CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,nullptr)==kIOReturnSuccess);
-        CHECK(cp.haltSqe()==kIOReturnSuccess && m.regs[0x815]==3);
-        m.writes.clear();
-        CHECK(cp.haltGbif(A830_T_GBIF_HALT_US)==kIOReturnSuccess);
-        const Expect halt[]={{0x0a,1,0},{0x3c45,1,0},{0x3c45,2,0},{0x3c45,0,0}};
-        CHECK(m.writes.size()==4);
-        for(size_t i=0;i<4;++i)CHECK(m.writes[i].reg==halt[i].reg && m.writes[i].value==halt[i].value);
-        CHECK(cp.record().gbif_ack[0]==1 && cp.record().gbif_ack[1]==1 && cp.record().gbif_ack[2]==2);
-        m.gxAck=false;m.writes.clear();m.clock=0;
-        CHECK(cp.haltGbif(1000)==kIOReturnTimeout && cp.failure().step==A830CpStepHaltGbifGx && m.writes.size()==4 &&
-              m.writes.back().reg==0x3c45 && m.writes.back().value==0 && m.clock>=1000);
-        ++cases;
-    }
-    /* Watchdog progress and CP fault detail: pipe registers through their apertures under the lock, aperture back at 0. */
-    {
-        reset();NativeAdrenoRing r;A830Cp cp;
-        CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,nullptr)==kIOReturnSuccess);
-        m.rptr=0x40;m.regs[0x80a]=0x30;memptrs[1]=7;
-        m.piped[{1u,0x900u}]=0x20001000u;m.piped[{1u,0x901u}]=0x1;m.piped[{1u,0x902u}]=0x55;
-        A830CpProgress progress{};
-        CHECK(cp.readProgress(&progress)==kIOReturnSuccess && progress.fence==7 && progress.rptr==0x40 && progress.bv_rptr==0x30 &&
-              progress.ib1_base==0x120001000ull && progress.ib1_rem==0x55 && m.aperture==0);
-        m.regs[0x8b5]=A8XX_CP_GLOBAL_INT_HWFAULT(1)|A8XX_CP_GLOBAL_INT_SWFAULT(2);
-        m.piped[{1u,0x8b3u}]=0x400;m.piped[{2u,0x8b7u}]=(1u<<8)|(1u<<10);m.piped[{2u,0x84fu}]=0x8e09;
-        A830CpFault fault{};
-        CHECK(cp.readFault(&fault)==kIOReturnSuccess && fault.pipes==((1u<<1)|(1u<<2)) && fault.hw[1]==0x400);
-        CHECK(fault.sw[2]==((1u<<8)|(1u<<10)) && fault.opcode[2]==0x5000u+0x200u+1 && fault.protect[2]==0x8e09 && m.aperture==0);
+        m.piped[{2u,0x84fu}]=0x8e09;
         uint32_t value=0;
         CHECK(cp.readPipe(2,0x84f,&value)==kIOReturnSuccess && value==0x8e09 && m.aperture==0);
         cp.writePipe(1,0x8e09,0x0c000000);
@@ -448,19 +420,18 @@ int main()
         CHECK(cp.startRing(0x204000,0x8000,0x300000)==kIOReturnBadArgument && m.writes.empty());
         uint32_t fence=0;
         CHECK(cp.startCp(0x301002,&fence)==kIOReturnBadArgument && cp.startCp(0x301000,nullptr)==kIOReturnBadArgument);
-        CHECK(cp.patchPwrup(nullptr)==kIOReturnBadArgument && cp.readProgress(nullptr)==kIOReturnBadArgument);
+        CHECK(cp.patchPwrup(nullptr)==kIOReturnBadArgument);
         m.failWrite=15;   /* step 5: the eighth trap-base write */
         CHECK(cp.hwInit(A830HwInitDefaults())==kIOReturnIOError && cp.failure().reason==A830ReasonUnexpectedState &&
               cp.failure().step==A830CpStepTrapBase && m.locks==m.unlocks);
         m.failWrite=0;
-        /* recovery: SQE halt, bus halt, then the whole S6/S7 sequence again on the recovered ring */
+        /* recovery: the whole S6/S7 sequence again on the recovered ring */
         CHECK(cp.hwInit(A830HwInitDefaults())==kIOReturnSuccess && cp.loadMicrocode(0x100000,0x180000)==kIOReturnSuccess);
         CHECK(cp.startRing(0x200000,0x8000,0x300000)==kIOReturnSuccess && cp.startCp(0x301000,&fence)==kIOReturnSuccess);
         static uint8_t page[4096];
         CHECK(cp.finishSecure(page,A830_T_CP_IDLE_US)==kIOReturnSuccess);
         const uint32_t one[1]={0x70100000u};uint32_t issued=0;
         CHECK(r.submit(one,1,&issued)==kIOReturnSuccess && issued==1);
-        CHECK(cp.haltSqe()==kIOReturnSuccess && cp.haltGbif(A830_T_GBIF_HALT_US)==kIOReturnSuccess);
         CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==1 && memptrs[1]==1);
         m.secure=true;m.rptr=m.wptr=0;
         CHECK(cp.hwInit(A830HwInitDefaults())==kIOReturnSuccess && cp.secure() && cp.record().hw_inits==2);
@@ -473,5 +444,5 @@ int main()
     }
 
     std::printf("PASS: %u cases: S6 write sequence and values, aperture discipline, ring and SQE start, CP_ME_INIT, idle and stall "
-                "dump, secure exit, power-up list, clock gating, recovery halts, progress and fault reads, refusals\n",cases);
+                "dump, secure exit, power-up list, clock gating, pipe registers, refusals\n",cases);
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The numbers of a board's battery and charger. compile.py fills them from board.toml [power.cell] and [power.wired],
-// which name their origin. Voltages are one cell's, temperatures 0.1 C. A row of nine is by temperature region: below,
+// The numbers of a board's battery and charger. compile.py fills them from board.toml [power.cell], [power.wired] and
+// [power.adsp_pump], which name their origin. Voltages are one cell's, temperatures 0.1 C. A row of nine is by temperature region: below,
 // between and above tempBounds; the first and the last do not charge.
 #pragma once
 
@@ -17,6 +17,13 @@ struct CellData {
     int ffcTempBounds[4];                   // FFC runs in the three regions between them
     int ffcSkipMv;                          // at 100 % and this voltage there is no FFC
     int ffcFvMv, ffcMa[2], ffcFullMv[2][3], ffcFullMa[2];   // by FFC step, then by region
+};
+
+// When a fast charge the charger firmware runs may start (AdspPump.h).
+struct AdspPumpData {
+    int tempMin, tempMax;
+    int warmTemp, warmSoc, warmMv;          // above warmTemp only up to this charge and voltage
+    int maxSoc;
 };
 
 struct WiredData {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Dwc3's cold start (sm8750-usb-cold, docs/drivers/usb-device-debug.md section 17): the USB controller, its eUSB2 PHY, the eUSB2
+// Sm8750Dwc3's cold start (docs/drivers/usb-device-debug.md section 17): the USB controller, its eUSB2 PHY, the eUSB2
 // repeater and their rails brought up from this driver's own tables, whatever the boot path left, instead of relying on the state
 // ABL fastboot leaves behind.
 //
@@ -12,18 +12,18 @@
 // negative where a hard step failed):
 //   inspect   read only: GCC (the USB30 GDSC, the five branch clocks, the master and mock_utmi RCGs, GPLL0), the TCSR USB2 reference
 //             clock, the core (its role, whether the firmware ran it as a device), the M31 PHY, the repeater and its rails over SPMI,
-//             the Type-C orientation (TLMM GPIO61; the PMIC's Type-C block only where no other kext reads it). reasons() names what
-//             is not a running device controller; sm8750-usb-cold=auto runs the cold start when there is any.
+//             the Type-C orientation (TLMM GPIO61). reasons() names what is not a running device controller; the cold start runs
+//             when there is any.
 //   c1 power  the GDSC on, GPLL0's enable vote (GCC 0x52020, under Sm8750Gpu's GCC vote lock, bits only ever set), the branches,
 //             the RCGs at 200 MHz / 19.2 MHz (the DT's assigned rates), the TCSR USB2 reference clock (the M31's ref).
 //   c2 stop   whatever runs stopped, the event interrupt masked, and the core left in the device role (toDevice()): a running
 //             device controller halted; in the host role the xHCI halted (USBCMD.RS 0, HCHalted awaited, bounded), then the
 //             programming model's switch (PRTCAPDIR device, then the device side's soft reset in the device role), taken as done only
 //             when shown; otherwise the controller's block reset (USB30_PRIM_BCR), as Linux's glue does at its probe. The block
-//             reset is also taken when c1 found the GDSC collapsed (the core then holds only its retention flops) and with the BCR
-//             step (opt-in). An xHCI that does not halt fails c2: no block reset under a running DMA master.
+//             reset is also taken after a GDSC collapse (the core then holds only its retention flops). An xHCI that does not halt
+//             fails c2: no block reset under a running DMA master.
 //   c3 rails  vreg_l2d_0p88 (the M31's vdd), vreg_l15b_1p8 and vreg_l5b_3p1 (the repeater's vdd18 and vdd3) voted on through
-//             RPMh (apps DRV-2 under Sm8750Gpu's DRV-2 lock word; mode, set point, enable), read back over SPMI. vreg_l3g_1p2 (the
+//             RPMh (mode, set point, enable), read back over SPMI. vreg_l3g_1p2 (the
 //             M31's vdda12) is never voted: it is also the UFS PHY's PLL rail (on whenever UFS runs).
 //   c4 repeater  enabled, the board's tuning (piano's DT) when it was found off, device mode (no forced 19.2 MHz host clock),
 //             status OK awaited (only when its APID belongs to EE 0, else nothing is written).
@@ -31,8 +31,8 @@
 //             sequence; its end state is what the fastboot path reads), read back.
 // The takeover then goes on as before: halt, DMA, the UTMI clock as PIPE clock, core soft reset, device mode (high speed; the role
 // is already the device one), the QSCRATCH VBUS/session override, RUN_STOP. Its gate, ensureDevice(), runs before its first device
-// register in every mode (sm8750-usb-cold=0 and the hand-off's reclaim too): a core that does not read the device role gets
-// toDevice() there, and the takeover stops when it still does not.
+// register every time (the hand-off's reclaim too): a core that does not read the device role gets toDevice() there, and the
+// takeover stops when it still does not.
 //
 // The role rule (C6, docs/forensics-2026-11-11.md section 7.6): no device register (DCFG..the endpoint commands, dwc3::isDeviceReg)
 // is read or written while GCTL reads another role, and no xHCI register outside the host role. The Gadget (Dwc3Gadget.h) refuses
@@ -43,22 +43,18 @@
 // another kext's). Every poll is bounded; a hard step that fails returns at once (the USB thread retries: at most kColdTries cold
 // starts per boot). No core, QSCRATCH or M31 access happens with the glue unclocked, none to the M31 with its vdd known off.
 //
-// The test hook sm8750-usb-cold-sim=MASK (simulate()) first leaves the hardware the way the normal path may leave it, so the cold
-// start can be proven from a RAM boot (ABL fastboot) without writing the ESP.
-//
 // Portable and header-only: Sm8750Dwc3.cpp instantiates it with its kernel Hal, tests/usb_cold_host.cpp with a model of the hardware.
 // The Hal:
 //   uint32_t gcc(uint32_t off); void gccWrite(uint32_t off, uint32_t v);        GCC words (always readable)
 //   uint32_t tcsr(); void tcsrWrite(uint32_t v);                                the TCSR USB2 reference clock word
 //   uint32_t core(uint32_t off); void coreWrite(uint32_t off, uint32_t v);      DWC3 (xHCI and global/device registers)
 //   uint32_t m31(uint32_t off); void m31Write(uint32_t off, uint32_t v);        the M31 eUSB2 PHY
-//   uint32_t qs(uint32_t off); bool qsWrite(uint32_t off, uint32_t v);          QSCRATCH (the write through Sm8750Dwc3's sleep guard)
 //   int spmiRead(uint16_t ppid, uint8_t reg, uint8_t *v);                       one byte over the observer channel: 0, or negative
 //   int spmiWrite(uint16_t ppid, uint8_t reg, uint8_t v);                       one byte (the APID owned by EE 0): 0, or negative
-//   int spmiOwner(uint16_t ppid);                                               the APID's owner EE; negative: not mapped / SPMI off
-//   int railVote(unsigned rail, uint16_t mv, bool enable);                      one VRM transaction under the DRV-2 lock: 0, or <0
+//   int spmiOwner(uint16_t ppid);                                               the APID's owner EE; negative: not mapped
+//   int railVote(unsigned rail, uint16_t mv);                                   one RPMh batch: 0, or <0
 //   bool voteLock(bool take);                                                   the GCC vote lock word: true when taken
-//   bool gpio61(uint32_t *cfg, uint32_t *io);  TypeC typec();                   the orientation input; the PMIC's Type-C block
+//   bool gpio61(uint32_t *cfg, uint32_t *io);                                   the orientation input
 //   void udelay(unsigned us); void cold(int step); void note(const char *fmt, ...);
 #pragma once
 #include <stddef.h>
@@ -70,46 +66,8 @@
 namespace sm8750usb {
 namespace cold {
 
-// --------------------------------------------------------------------------------------------------------- the boot arguments
-// sm8750-usb-cold: 0 the inherited state only (the takeover of before, no cold start, no link watch), 1 always the cold start, auto
-// (the default) the cold start when inspect() finds the inherited state is not a running device controller, plus the link watch.
-enum class Mode : uint8_t { inherited = 0, always = 1, automatic = 2 };
-inline const char *modeName(Mode m) { return m == Mode::inherited ? "0" : m == Mode::always ? "1" : "auto"; }
-// The argument's text ("0", "1", "auto"); absent, empty or anything else: auto, and *known false for anything else.
-inline Mode parseMode(const char *text, bool given, bool *known = nullptr)
-{
-  if (known) *known = true;
-  if (!given) return Mode::automatic;
-  if (text && text[0] == '0' && !text[1]) return Mode::inherited;
-  if (text && text[0] == '1' && !text[1]) return Mode::always;
-  if (text && text[0] == 'a' && text[1] == 'u' && text[2] == 't' && text[3] == 'o' && !text[4]) return Mode::automatic;
-  if (known) *known = false;
-  return Mode::automatic;
-}
-
-// sm8750-usb-cold-steps: which optional parts the cold start runs (c1 power and c2 stop always run).
-enum : uint32_t {
-  kStepRails = 1u << 0,        // c3: vote the three rails
-  kStepRepeater = 1u << 1,     // c4: the repeater (enable, device mode; the DT tuning when it was found off)
-  kStepPhy = 1u << 2,          // c5: the M31 PHY reset and init
-  kStepBcr = 1u << 3,          // c2: the controller's block reset always (opt-in: it also drops what the firmware set in the globals;
-                               // without it c2 still takes it for a host role it cannot prove switched, or a collapsed GDSC)
-  kStepRcg = 1u << 4,          // c1: program the RCGs that are not at their rates
-  kStepTuneAlways = 1u << 5,   // c4: the DT tuning even when the repeater was found on (opt-in)
-  kStepsDefault = kStepRails | kStepRepeater | kStepPhy | kStepRcg,
-  kStepsAll = 0x3fu,
-};
-// sm8750-usb-cold-sim: what simulate() leaves off before the decision (a test from ABL fastboot); several bits combine.
-enum : uint32_t {
-  kSimRepeater = 1u << 0,   // the repeater disabled and its host-mode clock forced
-  kSimPhy = 1u << 1,        // the M31 PHY reset and left uninitialised, its reference clock off
-  kSimHost = 1u << 2,       // the core left in the host role, the VBUS/session override cleared
-  kSimClocks = 1u << 3,     // the RCGs parked on TCXO, the branch clocks off, the USB30 GDSC collapsed
-  kSimRails = 1u << 4,      // the three rails' DRV-2 votes withdrawn (enable 0)
-  kSimAll = 0x1fu,
-};
 constexpr unsigned kColdTries = 3;           // cold starts per boot at most (the first, retries and the link watch's together)
-constexpr uint32_t kWatchDefaultS = 15;      // sm8750-usb-cold-wait: no bus reset this long after RUN_STOP: a cold start (0: off)
+constexpr uint32_t kWatchDefaultS = 15;      // no bus reset this long after RUN_STOP: a cold start
 constexpr uint32_t kWatchMaxMs = 300000;     // the wait doubles after each cold start, up to this
 constexpr uint32_t kRetryMs = 2000;          // a cold start that failed: the next one this much later
 
@@ -163,10 +121,6 @@ inline bool m31Ready(const M31Read &m)
   return (m.common0 & 0x07) == 0x03 && ((m.common0 >> 4) & 7) == 6 && !(m.por & 0x02) && (m.hsCtrl2 & 0x04) && !(m.override & 0x02);
 }
 
-// The PMIC's Type-C block (package/Sm8750Power/ChargerPmic.h): misc +0x0b (b0 attached, b1 CC2, b5 VBUS, b6 we source), sink status
-// +0x06 (a source's Rp), source status +0x08, mode +0x44.
-struct TypeC { bool read = false; uint8_t misc = 0, snk = 0, src = 0, mode = 0; };
-
 inline bool isDwc3(uint32_t snpsId)
 {
   const uint32_t ip = snpsId >> 16;
@@ -194,7 +148,6 @@ struct Inherited {
   RailRead rails[kRails];
   bool gpioRead = false;
   uint32_t gpioCfg = 0, gpioIo = 0;
-  TypeC typec;
   uint32_t role() const { return (gctl >> 12) & 3u; }   // GCTL.PRTCAPDIR: 1 host, 2 device, 3 OTG
 };
 
@@ -308,9 +261,8 @@ template <class H> M31Read readM31(H &h)
 inline const char *railState(const RailRead &s) { return !s.found ? "no LDO found" : !s.read ? "not readable" : s.on() ? "on" : "OFF"; }
 
 // ------------------------------------------------------------------------------------------------------------------ inspect
-// Read only. spmi: the rails and the repeater over SPMI (sm8750-usb-spmi). The M31 is read only with the glue clocked, its reference
-// clock on and its vdd not known off; when a test withdrew the rails' votes (railsWithdrawn) only with its vdd read back on.
-template <class H> Inherited inspect(H &h, bool spmi, bool railsWithdrawn = false)
+// Read only. The M31 is read only with the glue clocked, its reference clock on and its vdd not known off.
+template <class H> Inherited inspect(H &h)
 {
   using namespace sm8750hw;
   using namespace dwc3;
@@ -327,13 +279,11 @@ template <class H> Inherited inspect(H &h, bool spmi, bool railsWithdrawn = fals
   s.gpllVote = h.gcc(kGccGpllVote);
   s.clkref = h.tcsr();
   s.clocked = glueClocked(h);
-  if (spmi) {
-    for (unsigned i = 0; i < kRails; ++i) readRail(h, i, s.rails[i]);
-    const uint16_t p = kRepeaterPpid;
-    s.rptOwner = h.spmiOwner(p);
-    s.rptRead = s.rptOwner >= 0 && h.spmiRead(p, kRepeaterStatus, &s.rptStatus) == 0 && h.spmiRead(p, kRepeaterEnable, &s.rptEnable) == 0 &&
-                h.spmiRead(p, kRptForceEn5, &s.rptForceEn) == 0 && h.spmiRead(p, kRptForceVal5, &s.rptForceVal) == 0;
-  }
+  for (unsigned i = 0; i < kRails; ++i) readRail(h, i, s.rails[i]);
+  const uint16_t p = kRepeaterPpid;
+  s.rptOwner = h.spmiOwner(p);
+  s.rptRead = s.rptOwner >= 0 && h.spmiRead(p, kRepeaterStatus, &s.rptStatus) == 0 && h.spmiRead(p, kRepeaterEnable, &s.rptEnable) == 0 &&
+              h.spmiRead(p, kRptForceEn5, &s.rptForceEn) == 0 && h.spmiRead(p, kRptForceVal5, &s.rptForceVal) == 0;
   if (s.clocked) {
     s.snpsId = h.core(GSNPSID);
     s.coreRead = isDwc3(s.snpsId);
@@ -357,19 +307,17 @@ template <class H> Inherited inspect(H &h, bool spmi, bool railsWithdrawn = fals
         }
       }
     }
-    const RailRead &vdd = s.rails[kRailL2d];
-    if ((s.clkref & 1u) && !vdd.off() && (!railsWithdrawn || vdd.on())) {
+    if ((s.clkref & 1u) && !s.rails[kRailL2d].off()) {
       s.phy = readM31(h);
       s.phyRead = true;
     }
   }
   s.gpioRead = h.gpio61(&s.gpioCfg, &s.gpioIo);
-  s.typec = h.typec();
   return s;
 }
 
 // The inspect lines and the verdict. Returns the reasons.
-template <class H> uint32_t report(H &h, const Inherited &s, Mode mode, bool spmi)
+template <class H> uint32_t report(H &h, const Inherited &s)
 {
   using namespace sm8750hw;
   const uint32_t r = reasons(s);
@@ -391,31 +339,21 @@ template <class H> uint32_t report(H &h, const Inherited &s, Mode mode, bool spm
            s.phy.common0, s.phy.hsCtrl2, s.phy.override);
   else
     h.note("cold: inherited: the glue is NOT clocked: the core, QSCRATCH and the M31 are not read");
-  if (spmi) {
-    h.note("cold: inherited repeater (SID 7 0xfd00): %s status %02x enable %02x force_en_5 %02x force_val_5 %02x (APID owner EE %d)",
-           !s.rptRead ? "NOT read:" : (s.rptStatus & kRptOk) && (s.rptEnable & kRptEnable) ? "ready and enabled," : "NOT ready/enabled,",
-           s.rptStatus, s.rptEnable, s.rptForceEn, s.rptForceVal, s.rptOwner);
-    for (unsigned i = 0; i < kRails; ++i) {
-      const RailRead &v = s.rails[i];
-      h.note("cold: inherited rail %s (%s, %s): PPID %#x status %02x enable %02x mode %02x %u mV: %s", kRailTable[i].name,
-             kRailTable[i].cmdDb, kRailTable[i].what, v.ppid, v.status, v.enable, v.mode, v.mv, railState(v));
-    }
-  } else {
-    h.note("cold: inherited: the repeater and the rails are not read (sm8750-usb-spmi=0)");
+  h.note("cold: inherited repeater (SID 7 0xfd00): %s status %02x enable %02x force_en_5 %02x force_val_5 %02x (APID owner EE %d)",
+         !s.rptRead ? "NOT read:" : (s.rptStatus & kRptOk) && (s.rptEnable & kRptEnable) ? "ready and enabled," : "NOT ready/enabled,",
+         s.rptStatus, s.rptEnable, s.rptForceEn, s.rptForceVal, s.rptOwner);
+  for (unsigned i = 0; i < kRails; ++i) {
+    const RailRead &v = s.rails[i];
+    h.note("cold: inherited rail %s (%s, %s): PPID %#x status %02x enable %02x mode %02x %u mV: %s", kRailTable[i].name,
+           kRailTable[i].cmdDb, kRailTable[i].what, v.ppid, v.status, v.enable, v.mode, v.mv, railState(v));
   }
   if (s.gpioRead)
-    h.note("cold: Type-C orientation %s (GPIO61 level %u, cfg %08x): high speed needs no lane mux; %s", (s.gpioIo & 1u) ? "reverse (CC2)" :
-           "normal (CC1)", s.gpioIo & 1u, s.gpioCfg, s.typec.read ? "PMIC Type-C below" : "the PMIC's Type-C block is Sm8750Power's to read");
-  if (s.typec.read)
-    h.note("cold: PMIC Type-C misc %02x (attached %u, CC%u, VBUS %u, we source %u) sink %02x source %02x mode %02x%s", s.typec.misc,
-           s.typec.misc & 1u, (s.typec.misc >> 1 & 1u) + 1, s.typec.misc >> 5 & 1u, s.typec.misc >> 6 & 1u, s.typec.snk, s.typec.src,
-           s.typec.mode, (s.typec.misc & 0x40) ? ": a device (not a host) is attached: device mode cannot enumerate" : "");
+    h.note("cold: Type-C orientation %s (GPIO61 level %u, cfg %08x): high speed needs no lane mux", (s.gpioIo & 1u) ? "reverse (CC2)" :
+           "normal (CC1)", s.gpioIo & 1u, s.gpioCfg);
   char why[480];
   whyText(r, why, sizeof why);
-  const bool cold = mode == Mode::always || (mode == Mode::automatic && r);
-  h.note("cold: verdict (sm8750-usb-cold=%s): the inherited state is %s (%s): %s", modeName(mode),
-         r ? "NOT a running device controller" : "a running device controller", why,
-         cold ? "the cold start runs" : r ? "taken as it is anyway (sm8750-usb-cold=0)" : "taken as it is (the takeover of before)");
+  h.note("cold: verdict: the inherited state is %s (%s): %s", r ? "NOT a running device controller" : "a running device controller", why,
+         r ? "the cold start runs" : "taken as it is");
   return r;
 }
 
@@ -425,7 +363,7 @@ template <class H> uint32_t report(H &h, const Inherited &s, Mode mode, bool spm
 // (USBCMD.RS 0, USBSTS.HCHalted), GCTL.CORESOFTRESET where the core needs it (DWC_usb3, DWC_usb31 before 1.90a; piano's DWC_usb31
 // 2.00a does not), PRTCAPDIR = device, then the device side's soft reset (DCTL.CSFTRST) in the device role, then the device init.
 //
-// C6 (2026-11-12, sim 31) did it the other way round: the takeover's soft reset with GCTL still in the host role, PRTCAPDIR written
+// C6 (2026-11-12) did it the other way round: the takeover's soft reset with GCTL still in the host role, PRTCAPDIR written
 // afterwards by the gadget's init. Every step reported done; the TX FIFOs kept the host role's sizes (FIFOs 6 and 7 without depth,
 // TXFRAMNUM set) and the whole system stopped within the bounded stage 19 (STARTTRANSFER, RUN_STOP).
 //
@@ -656,7 +594,7 @@ struct Result {
   unsigned votes = 0;     // rails voted
   bool voted[kRails] = {false, false, false};
   bool reset = false, rptInit = false, tuned = false, phyInit = false;
-  bool collapsed = false; // c1 found the USB30 GDSC collapsed (c2 then takes the block reset)
+  bool collapsed = false; // the USB30 GDSC had collapsed (c2 then takes the block reset)
   RoleSwitch role;        // c2's role switch
   uint32_t snpsId = 0;
   const char *why = nullptr;
@@ -689,13 +627,13 @@ template <class H> void stepRcg(H &h, uint32_t cmd, uint32_t want, const char *n
 }
 
 // c1: power and clocks. Hard: the GDSC and every branch must come on (else nothing of the core may be touched).
-template <class H> bool stepPower(H &h, uint32_t steps, Result &res)
+template <class H> bool stepPower(H &h, Result &res)
 {
   using namespace sm8750hw;
   h.cold(1);
   const uint32_t g = h.gcc(kGccUsb30Gdsc);
-  res.collapsed = !(g & kGdscPwrOn);
-  if (res.collapsed) {
+  if (!(g & kGdscPwrOn)) {
+    res.collapsed = true;
     h.note("cold c1: the USB30 GDSC is collapsed (%08x): SW_COLLAPSE off, RETAIN_FF on, the waits 2/2/15", g);
     h.gccWrite(kGccUsb30Gdsc, (g & ~(kGdscSwCollapse | kGdscWaitMask)) | kGdscWaits | kGdscRetainFf);
     if (!waitGcc(h, kGccUsb30Gdsc, kGdscPwrOn, kGdscPwrOn, 10000)) return fail(h, res, 1, "the USB30 GDSC does not power on in 10 ms");
@@ -721,10 +659,8 @@ template <class H> bool stepPower(H &h, uint32_t steps, Result &res)
       return fail(h, res, 1, "a USB branch clock does not come on");
     }
   }
-  if (steps & kStepRcg) {
-    stepRcg(h, kGccUsb30MasterRcg, kRcgMasterCfg, "usb30_master (200 MHz)", res);
-    stepRcg(h, kGccUsb30MockUtmiRcg, kRcgMockUtmiCfg, "mock_utmi (19.2 MHz)", res);
-  }
+  stepRcg(h, kGccUsb30MasterRcg, kRcgMasterCfg, "usb30_master (200 MHz)", res);
+  stepRcg(h, kGccUsb30MockUtmiRcg, kRcgMockUtmiCfg, "mock_utmi (19.2 MHz)", res);
   const uint32_t c = h.tcsr();
   if (!(c & 1u)) h.tcsrWrite(c | 1u);
   h.note("cold c1 power: GDSC %08x; GPLL0 mode %08x vote %08x (%s); branches cfg_noc %08x aggre %08x master %08x sleep %08x mock_utmi %08x "
@@ -735,10 +671,10 @@ template <class H> bool stepPower(H &h, uint32_t steps, Result &res)
 }
 
 // c2: stop what runs and leave the core in the device role (toDevice()). Hard: the core must answer (before and after a block
-// reset), an xHCI that runs must halt, and GCTL must read the device role at the end. The block reset: with kStepBcr, when c1 found
-// the GDSC collapsed (the core powered up with only its retention flops: C6 read GCTL, GUCTL1, DCFG and DEVTEN kept, GEVNTADR and
-// the FIFO sizes not), or when the role switch needs it.
-template <class H> bool stepStop(H &h, uint32_t steps, Result &res)
+// reset), an xHCI that runs must halt, and GCTL must read the device role at the end. The block reset: after a GDSC collapse (the
+// core powered up with only its retention flops: C6 read GCTL, GUCTL1, DCFG and DEVTEN kept, GEVNTADR and the FIFO sizes not), or
+// when the role switch needs it.
+template <class H> bool stepStop(H &h, Result &res)
 {
   using namespace sm8750hw;
   using namespace dwc3;
@@ -756,8 +692,7 @@ template <class H> bool stepStop(H &h, uint32_t steps, Result &res)
     stopped = waitCore(h, DSTS, DSTS_DEVCTRLHLT, DSTS_DEVCTRLHLT, 100000) ? "the device controller the firmware ran is halted"
                                                                           : "the device controller did NOT halt within 100 ms";
   }
-  const char *force = (steps & kStepBcr) ? "asked for (sm8750-usb-cold-steps bit 3)" : res.collapsed ?
-                      "c1 found the GDSC collapsed (the core kept only its retention flops)" : nullptr;
+  const char *force = res.collapsed ? "the GDSC had collapsed (the core kept only its retention flops)" : nullptr;
   RoleSwitch &rs = res.role;
   const bool ok = toDevice(h, rs, force);
   if (role == ROLE_HOST)
@@ -775,51 +710,38 @@ template <class H> bool stepStop(H &h, uint32_t steps, Result &res)
 }
 
 // c3: the rails. Soft: a vote that fails or a rail that does not read back on is logged; the start goes on.
-template <class H> void stepRails(H &h, uint32_t steps, Result &res, RailRead after[kRails])
+template <class H> void stepRails(H &h, Result &res, RailRead after[kRails])
 {
   h.cold(3);
   RailRead before[kRails];
-  int rc[kRails] = {1, 1, 1};   // 1: not sent
   uint16_t mv[kRails] = {};
   for (unsigned i = 0; i < kRails; ++i) {
     readRail(h, i, before[i]);
-    if (!(steps & kStepRails)) continue;
     mv[i] = voteMv(kRailTable[i], before[i]);
-    rc[i] = h.railVote(i, mv[i], true);
-    res.voted[i] = rc[i] == 0;
-    if (rc[i] == 0) ++res.votes;
+    res.voted[i] = h.railVote(i, mv[i]) == 0;
+    if (res.voted[i]) ++res.votes;
   }
-  if (steps & kStepRails) h.udelay(5000);
+  h.udelay(5000);
   for (unsigned i = 0; i < kRails; ++i) {
     readRail(h, i, after[i]);
     const RailRead &b = before[i], &a = after[i];
-    if (!(steps & kStepRails)) {
-      h.note("cold c3 rail %s (%s): not voted (sm8750-usb-cold-steps): status %02x enable %02x %u mV: %s", kRailTable[i].name,
-             kRailTable[i].what, a.status, a.enable, a.mv, railState(a));
-      if (a.off()) res.soft |= 1u << 3;
-      continue;
-    }
     h.note("cold c3 rail %s (%s, %s): PPID %#x before status %02x enable %02x %u mV (%s); voted %u mV, mode 7, enable: %s; after status "
            "%02x enable %02x mode %02x %u mV: %s", kRailTable[i].name, kRailTable[i].cmdDb, kRailTable[i].what, a.ppid, b.status, b.enable,
-           b.mv, railState(b), mv[i], rc[i] == 0 ? "done" : "NOT done", a.status, a.enable, a.mode, a.mv, railState(a));
-    if (rc[i] != 0 || a.off()) res.soft |= 1u << 3;
+           b.mv, railState(b), mv[i], res.voted[i] ? "done" : "NOT done", a.status, a.enable, a.mode, a.mv, railState(a));
+    if (!res.voted[i] || a.off()) res.soft |= 1u << 3;
   }
 }
 
 // c4: the repeater. Soft: an APID not ours, a failed write or a status that never reads OK.
-template <class H> void stepRepeater(H &h, uint32_t steps, Result &res)
+template <class H> void stepRepeater(H &h, Result &res)
 {
   using namespace sm8750hw;
   h.cold(4);
-  if (!(steps & kStepRepeater)) {
-    h.note("cold c4 repeater: left as it is (sm8750-usb-cold-steps)");
-    return;
-  }
   const uint16_t p = kRepeaterPpid;
   const int owner = h.spmiOwner(p);
   if (owner != 0) {
-    h.note("cold c4 repeater: %s: nothing written", owner == -2 ? "SPMI is off (sm8750-usb-spmi=0)" : owner < 0 ? "PPID 0x7fd is not in the "
-           "SPMI map" : "its APID belongs to another execution environment");
+    h.note("cold c4 repeater: %s: nothing written", owner < 0 ? "PPID 0x7fd is not in the SPMI map" :
+           "its APID belongs to another execution environment");
     res.soft |= 1u << 4;
     return;
   }
@@ -829,8 +751,7 @@ template <class H> void stepRepeater(H &h, uint32_t steps, Result &res)
   for (unsigned i = 0; i < sizeof tune && read; ++i) read = h.spmiRead(p, uint8_t(kRptTuneFirst + i), &tune[i]) == 0;
   const bool wasOn = read && (st & kRptOk) && (en & kRptEnable);
   bool ok = h.spmiWrite(p, kRepeaterEnable, kRptEnable) == 0;
-  const bool tuneNow = !wasOn || (steps & kStepTuneAlways);
-  for (unsigned i = 0; i < kRptTuneCount && tuneNow && ok; ++i) ok = h.spmiWrite(p, kRptTune[i].reg, kRptTune[i].value) == 0;
+  for (unsigned i = 0; i < kRptTuneCount && !wasOn && ok; ++i) ok = h.spmiWrite(p, kRptTune[i].reg, kRptTune[i].value) == 0;
   ok = ok && h.spmiWrite(p, kRptForceEn5, 0) == 0 && h.spmiWrite(p, kRptForceVal5, 0) == 0;   // device mode
   bool ready = false;
   uint8_t v = 0;
@@ -844,24 +765,20 @@ template <class H> void stepRepeater(H &h, uint32_t steps, Result &res)
          h.spmiRead(p, kRptForceVal5, &fv2));
   for (unsigned i = 0; i < sizeof reportRegs; ++i) (void)h.spmiRead(p, reportRegs[i], &t[i]);
   res.rptInit = ok && ready;
-  res.tuned = tuneNow && ok;
+  res.tuned = !wasOn && ok;
   h.note("cold c4 repeater: before%s status %02x enable %02x force %02x/%02x tune [51] %02x [52] %02x [53] %02x [54] %02x [57] %02x; "
          "enable, %s, device mode: %s; after status %02x enable %02x force %02x/%02x tune %02x %02x %02x %02x %02x: %s",
          read ? "" : " (NOT all read)", st, en, fe, fv, tune[1], tune[2], tune[3], tune[4], tune[7],
-         tuneNow ? "the board's tuning (DT)" : "the tuning kept (it was on)", ok ? "written" : "a write FAILED", st2, en2, fe2, fv2, t[0],
+         wasOn ? "the tuning kept (it was on)" : "the board's tuning (DT)", ok ? "written" : "a write FAILED", st2, en2, fe2, fv2, t[0],
          t[1], t[2], t[3], t[4], res.rptInit ? "ready" : "NOT ready within 10 ms");
   if (!res.rptInit) res.soft |= 1u << 4;
 }
 
 // c5: the M31 PHY. Soft: skipped while its vdd reads off (its registers would not answer), or not ready after the init.
-template <class H> void stepPhy(H &h, uint32_t steps, const RailRead &vdd, bool voted, Result &res)
+template <class H> void stepPhy(H &h, const RailRead &vdd, bool voted, Result &res)
 {
   using namespace sm8750hw;
   h.cold(5);
-  if (!(steps & kStepPhy)) {
-    h.note("cold c5 PHY: left as it is (sm8750-usb-cold-steps)");
-    return;
-  }
   if (vdd.off() || (!vdd.read && !voted)) {
     h.note("cold c5 PHY: vreg_l2d_0p88 (its vdd) %s: the M31 is not touched", vdd.off() ? "reads off" : "is neither read nor voted");
     res.soft |= 1u << 5;
@@ -889,125 +806,60 @@ template <class H> void stepPhy(H &h, uint32_t steps, const RailRead &vdd, bool 
 }
 
 // The shared identity domain needs the clocked core stopped before SMMU setup.
-inline bool prepareIdentityAtBoot(bool clocked, unsigned smmu, Mode mode)
-{
-  return !clocked && smmu == 2 && mode != Mode::inherited;
-}
+inline bool prepareIdentityAtBoot(bool clocked, unsigned smmu) { return !clocked && smmu == 2; }
 
-template <class H> bool prepareColdStart(H &h, uint32_t steps, Result &res)
-{
-  h.note("cold: start (steps %#x: rails %u, repeater %u, M31 PHY %u, block reset %u, RCGs %u, tuning always %u)", steps, steps & kStepRails ? 1 : 0,
-         steps & kStepRepeater ? 1 : 0, steps & kStepPhy ? 1 : 0, steps & kStepBcr ? 1 : 0, steps & kStepRcg ? 1 : 0,
-         steps & kStepTuneAlways ? 1 : 0);
-  return stepPower(h, steps, res) && stepStop(h, steps, res);
-}
+template <class H> bool prepareColdStart(H &h, Result &res) { return stepPower(h, res) && stepStop(h, res); }
 
-template <class H> void finishColdStart(H &h, uint32_t steps, Result &res)
+template <class H> void finishColdStart(H &h, Result &res)
 {
   RailRead after[kRails];
-  stepRails(h, steps, res, after);
-  stepRepeater(h, steps, res);
-  stepPhy(h, steps, after[kRailL2d], res.voted[kRailL2d], res);
+  stepRails(h, res, after);
+  stepRepeater(h, res);
+  stepPhy(h, after[kRailL2d], res.voted[kRailL2d], res);
   h.cold(6);
   h.note("cold: done: %u rail votes, repeater %s, M31 %s%s; soft failures %#x (bit n: step cn)", res.votes, res.rptInit ? "ready" : "NOT ready",
          res.phyInit ? "ready" : "NOT ready", res.reset ? ", block reset" : "", res.soft);
 }
 
-// The whole cold start (c1..c5). The caller goes on with takeover only when ok().
-template <class H> Result coldStart(H &h, uint32_t steps)
+// The whole cold start (c1..c5). collapsed: the GDSC had collapsed and the caller powered it up again. The caller goes on with
+// takeover only when ok().
+template <class H> Result coldStart(H &h, bool collapsed = false)
 {
   Result res;
-  if (prepareColdStart(h, steps, res)) finishColdStart(h, steps, res);
+  res.collapsed = collapsed;
+  if (prepareColdStart(h, res)) finishColdStart(h, res);
   return res;
 }
 
-// ------------------------------------------------------------------------------------------------------- the test hook
-// sm8750-usb-cold-sim: the hardware left as the normal boot path may leave it, before the decision. Each part only where it is safe:
-// the core only while clocked (halted first), the repeater only on an APID of EE 0.
-template <class H> void simulate(H &h, uint32_t mask)
-{
-  using namespace sm8750hw;
-  using namespace dwc3;
-  const bool clocked = glueClocked(h);
-  h.note("cold sim %#x (sm8750-usb-cold-sim, a test of the cold start from ABL fastboot):%s%s%s%s%s", mask,
-         mask & kSimRepeater ? " [1] the repeater disabled, its host clock forced" : "", mask & kSimPhy ? " [2] the M31 reset and left "
-         "uninitialised, its reference clock off" : "", mask & kSimHost ? " [4] the core in the host role, no VBUS/session override" : "",
-         mask & kSimClocks ? " [8] the RCGs on TCXO, the branches off, the GDSC collapsed" : "", mask & kSimRails ? " [16] the rails' "
-         "DRV-2 votes withdrawn" : "");
-  if (clocked && isDwc3(h.core(GSNPSID))) {
-    h.coreWrite(GEVNTSIZ, h.core(GEVNTSIZ) | GEVNTSIZ_INTMASK);
-    if (roleOf(h.core(GCTL)) == ROLE_DEVICE && (h.core(DCTL) & DCTL_RUN_STOP)) {   // the role rule
-      h.coreWrite(DCTL, h.core(DCTL) & ~DCTL_RUN_STOP);
-      waitCore(h, DSTS, DSTS_DEVCTRLHLT, DSTS_DEVCTRLHLT, 100000);
-    }
-    if (mask & kSimHost) {
-      h.coreWrite(GCTL, (h.core(GCTL) & ~GCTL_PRTCAPDIR_MASK) | 1u << 12);
-      h.qsWrite(kQsHsPhyCtrl, h.qs(kQsHsPhyCtrl) & ~(kQsUtmiOtgVbusValid | kQsSwSessvldSel));
-      h.qsWrite(kQsSsPhyCtrl, h.qs(kQsSsPhyCtrl) & ~kQsLane0PwrPresent);
-    }
-  } else if (mask & kSimHost) {
-    h.note("cold sim: the glue is not clocked: the host role is not set");
-  }
-  if (mask & kSimPhy) {
-    h.gccWrite(kGccQusb2PhyBcr, h.gcc(kGccQusb2PhyBcr) | 1u);
-    h.udelay(10);
-    h.gccWrite(kGccQusb2PhyBcr, h.gcc(kGccQusb2PhyBcr) & ~1u);
-    h.tcsrWrite(h.tcsr() & ~1u);
-  }
-  if (mask & kSimRepeater) {
-    const uint16_t p = kRepeaterPpid;
-    if (h.spmiOwner(p) == 0) {
-      (void)(h.spmiWrite(p, kRepeaterEnable, 0) || h.spmiWrite(p, kRptForceEn5, kRptClk19p2) || h.spmiWrite(p, kRptForceVal5, kRptClk19p2));
-    } else {
-      h.note("cold sim: the repeater's APID is not EE 0's (or SPMI is off): left as it is");
-    }
-  }
-  if (mask & kSimClocks) {
-    const uint32_t rcgs[2] = {kGccUsb30MasterRcg, kGccUsb30MockUtmiRcg};
-    for (uint32_t cmd : rcgs) {   // parked on TCXO / 1, as a disabled shared RCG is
-      h.gccWrite(cmd, h.gcc(cmd) | kRcgRootEn);
-      h.gccWrite(cmd + 4, (h.gcc(cmd + 4) & ~kRcgCfgMask) | 0x001u);
-      h.gccWrite(cmd, h.gcc(cmd) | kRcgUpdate);
-      waitGcc(h, cmd, kRcgUpdate, 0, 1000);
-      h.gccWrite(cmd, h.gcc(cmd) & ~(kRcgRootEn | kRcgUpdate));
-    }
-    for (unsigned i = sizeof kBranches / sizeof kBranches[0]; i-- > 0;) h.gccWrite(kBranches[i], h.gcc(kBranches[i]) & ~kCbcrClkEnable);
-    h.gccWrite(kGccUsb30Gdsc, h.gcc(kGccUsb30Gdsc) | kGdscSwCollapse);
-    waitGcc(h, kGccUsb30Gdsc, kGdscPwrOn, 0, 10000);
-  }
-  if (mask & kSimRails)
-    for (unsigned i = kRails; i-- > 0;) (void)h.railVote(i, 0, false);
-  h.note("cold sim: done: GDSC %08x master %08x RCG cfg master %08x; usb2 clkref %08x", h.gcc(kGccUsb30Gdsc), h.gcc(kGccUsb30Master),
-         h.gcc(kGccUsb30MasterRcg + 4), h.tcsr());
-}
-
 // ------------------------------------------------------------------------------------------------------------- the link watch
-// After RUN_STOP: no bus reset from a host for waitMs: a cold start (the inherited state looked right but was not, or the last cold
-// start left something off). The wait doubles after each one; at most kColdTries cold starts per boot (counted by the caller in
-// colds). A host seen once ends the watch for the boot.
+// After RUN_STOP: no bus reset for waitMs from a partner that may be a host (session): a cold start (the inherited state looked right
+// but was not, or the last cold start left something off). The wait doubles after each one; at most kColdTries cold starts per boot
+// (counted by the caller in colds). A host seen once ends the watch for the boot.
 enum class WatchDo : uint8_t { nothing, coldStart, giveUp };
 struct Watch {
-  uint32_t waitMs = 0;   // 0: no watch
+  uint32_t waitMs = 0;
   unsigned colds = 0;
   bool armed = false, hostSeen = false;
-  uint64_t sinceMs = 0;
+  uint64_t sinceMs = 0;   // 0: nobody to wait for
   void arm(uint32_t ms, uint64_t nowMs)
   {
     waitMs = ms;
-    armed = ms != 0 && !hostSeen;
+    armed = !hostSeen;
     sinceMs = nowMs;
   }
-  uint64_t dueMs() const { return armed ? sinceMs + waitMs : 0; }
+  uint64_t dueMs() const { return armed && sinceMs ? sinceMs + waitMs : 0; }
   void restarted(uint64_t nowMs) { sinceMs = nowMs; }
   void disarm() { armed = false; }
-  WatchDo step(uint64_t nowMs, bool host)
+  WatchDo step(uint64_t nowMs, bool host, bool session)
   {
     if (host) {
       hostSeen = true;
       armed = false;
       return WatchDo::nothing;
     }
-    if (!armed || nowMs - sinceMs < waitMs) return WatchDo::nothing;
+    if (!session) sinceMs = 0;
+    else if (!sinceMs) sinceMs = nowMs;
+    if (!armed || !session || nowMs - sinceMs < waitMs) return WatchDo::nothing;
     if (colds >= kColdTries) {
       armed = false;
       return WatchDo::giveUp;
