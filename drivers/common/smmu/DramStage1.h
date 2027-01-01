@@ -7,13 +7,13 @@
 // (arm_vm_excluded_range), plus the pages XNU adopted outside it (arm_vm_outside_range, each page checked with pmap_valid_page).
 // The tables: VMSAv8-64, 4 KiB granule, 36-bit input (TCR.T0SZ 28: the walk starts at level 1), a block wherever a whole 1 GiB or
 // 2 MiB is memory and pages elsewhere, with the attributes of Linux's io-pgtable-arm (drivers/iommu/io-pgtable-arm.c,
-// ARM_LPAE_PTE_*): normal write-back memory (MAIR index 0), inner shareable, read/write, access flag set.
+// ARM_LPAE_PTE_*): normal write-back memory (MAIR index 0), inner shareable, read/write, access flag set, of this ASID only (nG).
 #pragma once
 #include <stdint.h>
 
 namespace smmudram {
 constexpr uint64_t kPage = 1ull << 12, kL2Block = 1ull << 21, kL1Block = 1ull << 30, kInputLimit = 1ull << 36;
-constexpr uint64_t kTableDesc = 0x3, kBlockDesc = 0x741, kPageDesc = 0x743;   // AF | SH inner | AP[1] | AttrIndx 0 | type
+constexpr uint64_t kTableDesc = 0x3, kBlockDesc = 0xf41, kPageDesc = 0xf43;   // nG | AF | SH inner | AP[1] | AttrIndx 0 | type
 
 // Sorted, disjoint, page-aligned runs [base, end) below kInputLimit.
 struct Map {

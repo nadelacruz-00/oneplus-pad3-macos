@@ -55,5 +55,38 @@ int main() {
     uint8_t shortPayload[]={2,0};
     assert(!contacts.update(shortPayload,2,[](const auto &) {assert(false);}));
     assert(!contacts.buttons && contacts.slots[0].down() && contacts.slots[0].x==500);
+    // Hardware 100 us scan time is present only on 5*records+4 payloads right before (records, buttons).
+    uint16_t scan=0;
+    const uint8_t scan0[]={0x34,0x12,0,0};
+    const uint8_t scan1[]={0x03,1,0,2,0,0xcd,0xab,1,0};
+    const uint8_t scan5[]={
+        0x03,1,0,2,0, 0x13,3,0,4,0, 0x23,5,0,6,0, 0x33,7,0,8,0, 0x43,9,0,10,0,
+        0xfe,0xff,5,1
+    };
+    assert(erhaiwire::touchScanTime(scan0,sizeof(scan0),scan) && scan==0x1234);
+    assert(erhaiwire::touchScanTime(scan1,sizeof(scan1),scan) && scan==0xabcd);
+    assert(erhaiwire::touchScanTime(scan5,sizeof(scan5),scan) && scan==0xfffe);
+    const uint8_t noScan0[]={0,2}, noScan1[]={0x02,0xf4,1,0xf4,1,1,0};
+    const uint8_t badLen3[]={0,0,0}, badLen5[]={0,0,0,0,0}, badCount[]={0,0,6,0};
+    assert(!erhaiwire::touchScanTime(noScan0,sizeof(noScan0),scan));
+    assert(!erhaiwire::touchScanTime(noScan1,sizeof(noScan1),scan));
+    assert(!erhaiwire::touchScanTime(badLen3,sizeof(badLen3),scan));
+    assert(!erhaiwire::touchScanTime(badLen5,sizeof(badLen5),scan));
+    assert(!erhaiwire::touchScanTime(badCount,sizeof(badCount),scan));
+    // Damaged start byte increments junk without touching crcErrors or badTail.
+    {
+        erhaiwire::Parser damaged{};
+        auto badStart=first;badStart[8]=0x71;
+        for(auto b:badStart)assert(!damaged.push(b));
+        assert(damaged.junk>0 && damaged.crcErrors==0 && damaged.badTail==0);
+        // After a truncated frame with an inflated length byte (simulating a dropped DMA completion),
+        // reset() resynchronizes cleanly on the next valid touchpad frame.
+        const uint8_t truncated[]={0x55,0x55,0x55,0x55,0xf1,0xa1,0xa2,3,40,0,0};
+        for(auto b:truncated)assert(!damaged.push(b));
+        damaged.reset();
+        unsigned parsed=0;
+        for(auto b:moved)if(damaged.push(b))++parsed;
+        assert(parsed==1 && damaged.frame[3]==3);
+    }
     puts("touchpad wire, absolute slots, button and CRC/trailer diagnostics PASS");
 }

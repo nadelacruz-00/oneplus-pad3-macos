@@ -13,7 +13,7 @@
 //   605 the host's initialisation   -> the resource configuration
 //   606 the firmware is ready       <- the ready event, with the chip's own MAC address
 //   607 a station virtual device    -> created, never started (a scan needs no started device on this chip)
-//   608 a passive scan              -> the channel list of WifiHw.h
+//   608 a passive scan              -> the channel list of WifiHw.h; left out when the owner looks for a network itself
 //   609 the scan's results          <- started, one management frame per beacon or probe answer, completed
 //   610 the teardown                -> the scan stopped if it still runs, the virtual device deleted, the rings disabled
 // Level 6 ends there: no association, no keys and no data path (levels 7 and 8).
@@ -38,12 +38,12 @@ enum LinkStep : int {
   // The radio's set-up between the firmware's ready event and the virtual device, in this order; their numbers are above the
   // ladder's so that 601-612 keep their meaning.
   kLinkHwMode = 620, kLinkPdevParams = 621, kLinkRegWait = 622, kLinkChanList = 623,
-  // The receive buffers and the scan's diagnostics (P23, docs §10.28): the data interface connected before the message
-  // interface, the radio's statistics after a scan, the data interface's version, the receive rings announced, and then the
-  // second scan.
-  kLinkConnectHtt = 625, kLinkStats = 626, kLinkHttVersion = 627, kLinkRxRings = 628,
-  // Level 7 (WifiSta.h): the scan is done and the virtual device is kept; the transport keeps running and every event goes to
-  // the owner's hook first. The level's teardown is then the owner's, after its join.
+  // The receive buffers: the data interface connected before the message interface; its version and the receive rings between
+  // the hardware mode and the parameters, as ath12k_core_start and ath12k_core_pdev_create have them. The radio keeps no frame
+  // without them.
+  kLinkConnectHtt = 625, kLinkHttVersion = 627, kLinkRxRings = 628,
+  // Level 7 (WifiSta.h): the scan is done or left out and the virtual device is kept; the transport keeps running and every
+  // event goes to the owner's hook first. The level's teardown is then the owner's, after its join.
   kLinkHandOff = 629,
   // The country of sm8750-wifi-country: after the regulatory wait and before the channel list, which is then built from the
   // domain the firmware confirmed (its number is above the ladder's; afterPre places it).
@@ -58,8 +58,8 @@ enum LinkError : int {
 // What the machine still has to send. One at a time: the firmware answers each before the next is due.
 enum LinkPending : uint32_t {
   kLinkSendNothing = 0, kLinkSendMacConfig, kLinkSendConnect, kLinkSendSetup, kLinkSendInit, kLinkSendVdev, kLinkSendScan, kLinkSendStopScan,
-  kLinkSendDeleteVdev, kLinkSendHwMode, kLinkSendPdevParam, kLinkSendChanList, kLinkSendConnectHtt, kLinkSendStats,
-  kLinkSendHttVersion, kLinkSendSrng, kLinkSendCountry,
+  kLinkSendDeleteVdev, kLinkSendHwMode, kLinkSendPdevParam, kLinkSendChanList, kLinkSendConnectHtt, kLinkSendHttVersion,
+  kLinkSendSrng, kLinkSendCountry,
 };
 
 // The country: where a change stands, and how it ended. A change is done only when the firmware's regulatory event says
@@ -101,7 +101,6 @@ inline const char *linkStepName(int step)
   case kLinkRegWait: return "waiting for the regulatory event";
   case kLinkChanList: return "the channel list";
   case kLinkConnectHtt: return "connecting the firmware's data interface";
-  case kLinkStats: return "the radio's statistics";
   case kLinkHttVersion: return "the data interface's version";
   case kLinkRxRings: return "the receive rings";
   case kLinkHandOff: return "the scan is done: the virtual device stays for level 7";
@@ -134,11 +133,11 @@ struct LinkOptions {
   uint32_t settleMs = 100;        // between the virtual device and the scan, as this firmware's own host leaves it
   uint32_t extWaitMs = 500;       // after the chip's capability, for the extended ones that follow it (step 604)
   uint32_t regWaitMs = 2000;      // for the firmware's regulatory event, which it sends after the initialisation; our choice
-  uint32_t paceMs = 50;           // our choice: between the pieces of the set-up, so that a log names the last command before a death
-  // The receive rings the owner planned and filled (null: no room for them, one scan without them), how long the statistics
-  // and the data interface's version are waited for, and how long the rings settle before the second scan.
+  // The receive rings the owner planned and filled (null: no room for them), and how long the data interface's version is
+  // waited for.
   HttRx *htt = nullptr;
-  uint32_t statsWaitMs = 1000, httVersionWaitMs = 2000, ringSettleMs = 300;
+  uint32_t httVersionWaitMs = 2000;
+  bool scan = true;               // false: the owner joins a network it knows, and scans for it itself (WifiSta.h planScan)
   // The station's own address (set before the virtual device is created): it wins over every other source.
   bool ownMacSet = false;
   uint8_t ownMac[6] = {};
@@ -147,30 +146,6 @@ struct LinkOptions {
   // and how long the firmware's answer is waited for (here and for level 7's changes).
   char country[3] = {};
   uint32_t countryWaitMs = kCountryWaitMsDefault;
-};
-
-// One channel visit as the firmware's channel-information event ends it.
-struct ChanVisit {
-  uint32_t freq = 0, busy = 0, cycles = 0, rxFrames = 0, txFrames = 0, clockMhz = 0;
-  int32_t noiseFloor = 0;
-};
-constexpr unsigned kChanVisitsMax = 32;
-
-// The radio's statistics, as one record of the stats event carries them (the counters this level logs).
-struct PdevStats {
-  bool seen = false;
-  int32_t noiseFloor = 0;
-  uint32_t txCycles = 0, rxCycles = 0, busyCycles = 0, cycles = 0, phyErrCount = 0;
-  uint32_t statusRcvd = 0, httMsdus = 0, httMpdus = 0, locMsdus = 0, locMpdus = 0, phyErrs = 0, phyErrDrop = 0, mpduErrs = 0;
-};
-
-// What one scan round saw (the first without the receive buffers, the second with them).
-struct ScanRound {
-  bool ran = false, started = false, completed = false;
-  uint32_t reason = 0, scanEvents = 0, channels = 0, mgmtFrames = 0, frames = 0, networks = 0;
-  ChanVisit visit[kChanVisitsMax];
-  uint32_t visits = 0, visitStarts = 0;
-  PdevStats stats;
 };
 
 struct EventCount {
@@ -207,7 +182,7 @@ struct Link {
   ChanList chanList;
   uint32_t paramsSent = 0, hwModeStatus = 0, chanListChannels = 0;
   bool hwModeSent = false, hwModeAnswered = false, chanListSent = false, chanListFromEvent = false;
-  uint64_t pace = 0, regDeadline = 0;
+  uint64_t regDeadline = 0;
   uint8_t vdevMac[6] = {};
   const char *vdevMacFrom = "the firmware's ready event";
   // counters for the log
@@ -218,14 +193,11 @@ struct Link {
   uint32_t unknownEvent[8] = {};
   uint32_t unknownEvents = 0;
   int lastCommandStep = 0;        // the step whose command went out last: what a firmware death comes after
-  // P23: the data interface's endpoint, the two scan rounds, every event identifier with its count
+  // The data interface's endpoint, every event identifier with its count
   int httEndpoint = -1;
   bool httRefused = false, httVersionSent = false;
   uint32_t srngSent = 0, httMessages = 0;
-  uint32_t round = 0;             // the scan round running (0 the first, 1 the second)
-  ScanRound rounds[2];
-  uint64_t statsDeadline = 0, httDeadline = 0, ringSettle = 0;
-  bool statsSilent = false;       // the firmware did not answer the first round's statistics: not asked again
+  uint64_t httDeadline = 0;
   EventCount eventCount[24];
   uint32_t eventKinds = 0, eventKindsDropped = 0;
   void (*note)(void *ctx, int step, const char *what) = nullptr;
@@ -470,19 +442,6 @@ inline bool sendPending(Link &link, uint64_t nowMs)
       return htcBuildConnect(at, capacity, uint16_t(kSvcHttData), 0, false);
     });
     break;
-  case kLinkSendStats:
-    rc = send(link, uint8_t(link.endpoint), [](uint8_t *at, uint32_t capacity) {
-      WmiWriter w;
-      wmiBegin(w, at, capacity, kWmiCmdRequestStats);
-      uint8_t *cmd = wmiStruct(w, kWmiTagRequestStatsCmd, 5);
-      if (cmd) {
-        wmiPut(cmd, 0, kWmiStatsPdev);
-        wmiPut(cmd, 1, 0);          // the device: none (the radio's own counters)
-        wmiPut(cmd, 4, kWmiPdevIdSoc);
-      }
-      return wmiEnd(w);
-    });
-    break;
   case kLinkSendHttVersion:
     rc = send(link, uint8_t(link.httEndpoint), [](uint8_t *at, uint32_t capacity) { return httBuildVersionReq(at, capacity); });
     if (rc == 1) {
@@ -510,7 +469,6 @@ inline bool sendPending(Link &link, uint64_t nowMs)
         link.lastCommandStep = link.step;
         return true;
       }
-      link.ringSettle = nowMs + link.options.ringSettleMs;
     }
     break;
   }
@@ -519,10 +477,7 @@ inline bool sendPending(Link &link, uint64_t nowMs)
       WmiWriter w;
       return assocBuildSetHwMode(w, at, capacity, kWmiHwModeDbs);
     });
-    if (rc == 1) {
-      link.hwModeSent = true;
-      link.pace = nowMs + link.options.paceMs;
-    }
+    if (rc == 1) link.hwModeSent = true;
     break;
   case kLinkSendPdevParam: {
     PdevParam plan[kPdevParamCount];
@@ -538,7 +493,6 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     });
     if (rc == 1) {
       ++link.paramsSent;
-      link.pace = nowMs + link.options.paceMs;
       if (link.paramsSent < count) {
         link.pending = kLinkSendPdevParam;   // the next one on a later turn
         link.lastCommandStep = link.step;
@@ -556,7 +510,6 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     if (rc == 1) {
       link.chanListSent = true;
       ++link.chanListsSent;
-      link.pace = nowMs + link.options.paceMs;
     }
     break;
   }
@@ -594,11 +547,10 @@ inline bool sendPending(Link &link, uint64_t nowMs)
   return rc == 1;
 }
 
-// The order of the radio's set-up: the hardware mode, the parameters, the regulatory event, the channel list, and then the
-// virtual device.
+// The order of the radio's set-up: the hardware mode, the receive rings, the parameters, the regulatory event, the channel
+// list, and then the virtual device.
 inline void afterPre(Link &link, int from, uint64_t nowMs)
 {
-  link.pace = 0;
   // The country (630) runs between the regulatory wait (622) and the channel list (623): after it the ladder goes on as after
   // the wait, the country left out.
   const bool pastCountry = from == kLinkCountry;
@@ -608,6 +560,13 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
     link.pending = kLinkSendMacConfig;
     return;
   }
+  if (from == kLinkHwMode && link.httEndpoint > 0) {
+    enter(link, kLinkHttVersion, nowMs);
+    link.httDeadline = nowMs + link.options.httVersionWaitMs;
+    link.pending = kLinkSendHttVersion;
+    return;
+  }
+  if (from == kLinkRxRings) from = kLinkHwMode;
   if (from < kLinkPdevParams) {
     enter(link, kLinkPdevParams, nowMs);
     link.pending = kLinkSendPdevParam;
@@ -661,65 +620,6 @@ inline void countEvent(Link &link, uint32_t id)
     return;
   }
   ++link.eventKindsDropped;
-}
-
-// The round's own counts, taken when it ends (the scan list and the frame counters run on across both rounds).
-inline void closeRound(Link &link)
-{
-  ScanRound &r = link.rounds[link.round < 2 ? link.round : 1];
-  if (!r.ran) return;
-  uint32_t framesBefore = 0, mgmtBefore = 0, eventsBefore = 0, channelsBefore = 0, networksBefore = 0;
-  if (link.round == 1) {
-    framesBefore = link.rounds[0].frames;
-    mgmtBefore = link.rounds[0].mgmtFrames;
-    eventsBefore = link.rounds[0].scanEvents;
-    channelsBefore = link.rounds[0].channels;
-    networksBefore = link.rounds[0].networks;
-  }
-  r.frames = link.scan.frames - framesBefore;
-  r.mgmtFrames = link.mgmtFrames - mgmtBefore;
-  r.scanEvents = link.scanEventsSeen - eventsBefore;
-  r.channels = link.scanChannels - channelsBefore;
-  r.networks = link.scan.count - networksBefore;
-  r.started = link.scanStarted;
-  r.completed = link.scanCompleted;
-  r.reason = link.scanReason;
-}
-
-// After a scan round: the radio's statistics, then — after the first round, with the data interface connected — its version, the
-// receive rings and the second round; then the hand-off to the station (WifiSta.h), which joins on the same virtual device.
-inline void afterScan(Link &link, uint64_t nowMs)
-{
-  ScanRound &r = link.rounds[link.round < 2 ? link.round : 1];
-  if (!link.statsSilent && !r.stats.seen && link.step != kLinkStats) {
-    enter(link, kLinkStats, nowMs);
-    link.statsDeadline = nowMs + link.options.statsWaitMs;
-    link.pending = kLinkSendStats;
-    return;
-  }
-  closeRound(link);
-  if (link.round == 0 && link.httEndpoint > 0) {
-    enter(link, kLinkHttVersion, nowMs);
-    link.httDeadline = nowMs + link.options.httVersionWaitMs;
-    link.pending = kLinkSendHttVersion;
-    return;
-  }
-  enter(link, kLinkHandOff, nowMs);   // the teardown is the owner's from here on
-  link.pending = kLinkSendNothing;
-}
-
-// The second round: a fresh scan identifier (so that a late event of the first is not taken for one of the second), and
-// the flags of a scan that has not run yet.
-inline void startRound2(Link &link, uint64_t nowMs)
-{
-  link.round = 1;
-  link.rounds[1].ran = true;
-  link.request.scanId = kWmiScanId + 2;
-  link.scanStarted = false;
-  link.scanCompleted = false;
-  link.scanReason = 0;
-  enter(link, kLinkScanStart, nowMs);
-  link.pending = kLinkSendScan;
 }
 
 inline void onControl(Link &link, const HtcRx &rx, uint64_t nowMs)
@@ -854,59 +754,8 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
     if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued)) {
       link.scanCompleted = true;
       link.scanReason = ev.reason;
-      if (link.step != kLinkTeardown) afterScan(link, nowMs);   // the teardown may already be running (it asked it to stop)
+      if (link.step == kLinkScanning) enter(link, kLinkHandOff, nowMs);   // the teardown may be running (it asked for the stop)
     }
-    return;
-  }
-  case kWmiEvtChanInfo: {
-    // The channel visit's counters (P23): one event at its start and one at its end; the end's are kept for the round.
-    uint32_t size = 0;
-    const uint8_t *ev = wmiFind(payload, payloadLength, kWmiTagChanInfoEvent, &size);
-    if (!ev || size < 13 * 4) return;
-    ScanRound &r = link.rounds[link.round < 2 ? link.round : 1];
-    if (wmiGet(ev, 2) == 0) {
-      ++r.visitStarts;
-      return;
-    }
-    if (r.visits == kChanVisitsMax) return;
-    ChanVisit &v = r.visit[r.visits++];
-    v.freq = wmiGet(ev, 1);
-    v.noiseFloor = int32_t(wmiGet(ev, 3));
-    v.busy = wmiGet(ev, 4);
-    v.cycles = wmiGet(ev, 5);
-    v.rxFrames = wmiGet(ev, 8);
-    v.txFrames = wmiGet(ev, 11);
-    v.clockMhz = wmiGet(ev, 12);
-    return;
-  }
-  case kWmiEvtUpdateStats: {
-    // The radio's statistics (P23): the fixed structure says how many records of each kind the byte array carries; the
-    // radio's come after the device and beacon records, as the chip's own host reads them.
-    uint32_t size = 0;
-    const uint8_t *fixed = wmiFind(payload, payloadLength, kWmiTagStatsEvent, &size);
-    uint32_t dataSize = 0;
-    const uint8_t *data = wmiFind(payload, payloadLength, kWmiTagArrayByte, &dataSize);
-    if (!fixed || size < 9 * 4 || !data) return;
-    const uint32_t pdevs = wmiGet(fixed, 1), vdevs = wmiGet(fixed, 2), bcns = wmiGet(fixed, 8);
-    if (!pdevs || vdevs || bcns) return;   // only the radio's record was asked for
-    if (dataSize < kWmiPdevStatsWords * 4) return;
-    PdevStats &st = link.rounds[link.round < 2 ? link.round : 1].stats;
-    st.seen = true;
-    st.noiseFloor = int32_t(wmiGet(data, 0));
-    st.txCycles = wmiGet(data, 1);
-    st.rxCycles = wmiGet(data, 2);
-    st.busyCycles = wmiGet(data, 3);
-    st.cycles = wmiGet(data, 4);
-    st.phyErrCount = wmiGet(data, 5);
-    const uint8_t *rxs = data + kWmiPdevStatsRxAt * 4;
-    st.statusRcvd = wmiGet(rxs, 1);
-    st.httMsdus = wmiGet(rxs, 6);
-    st.httMpdus = wmiGet(rxs, 7);
-    st.locMsdus = wmiGet(rxs, 8);
-    st.locMpdus = wmiGet(rxs, 9);
-    st.phyErrs = wmiGet(rxs, 11);
-    st.phyErrDrop = wmiGet(rxs, 12);
-    st.mpduErrs = wmiGet(rxs, 13);
     return;
   }
   case kWmiEvtMgmtRx: {
@@ -964,6 +813,8 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
   case kWmiEvtVdevDeleteResp:
   case kWmiEvtDebugMessage:
   case kWmiEvtDiag:
+  case kWmiEvtChanInfo:
+  case kWmiEvtUpdateStats:
     return;                     // read and counted, acted on by no step of this level
   default:
     ++link.unexpected;
@@ -1152,26 +1003,11 @@ inline int linkRun(Link &link, uint64_t nowMs)
     sendPending(link, nowMs);
     if (link.step == kLinkStopped) return link.step;
   }
-  // P23: the radio's statistics arrived, or their wait ran out.
-  if (link.step == kLinkStats && link.pending == kLinkSendNothing &&
-      (link.rounds[link.round < 2 ? link.round : 1].stats.seen || nowMs >= link.statsDeadline)) {
-    link.statsSilent = !link.rounds[link.round < 2 ? link.round : 1].stats.seen;
-    afterScan(link, nowMs);
-    sendPending(link, nowMs);
-    return link.step;
-  }
-  // P23: the data interface's version answered (or not), then the rings announced one per turn, then the second round.
+  // The data interface's version answered (or not): the rings follow, one per turn.
   if (link.step == kLinkHttVersion && link.pending == kLinkSendNothing &&
       (link.options.htt->versionSeen || nowMs >= link.httDeadline)) {
     enter(link, kLinkRxRings, nowMs);
     link.pending = kLinkSendSrng;
-    sendPending(link, nowMs);
-    return link.step;
-  }
-  if (link.step == kLinkRxRings && link.pending == kLinkSendNothing && link.srngSent == kHttRings && link.ringSettle &&
-      nowMs >= link.ringSettle) {
-    link.ringSettle = 0;
-    startRound2(link, nowMs);
     sendPending(link, nowMs);
     return link.step;
   }
@@ -1184,9 +1020,9 @@ inline int linkRun(Link &link, uint64_t nowMs)
     sendPending(link, nowMs);
     return link.step;
   }
-  // The radio's set-up: each piece moves on once its command is out and the pace time has passed.
-  if (link.pending == kLinkSendNothing && nowMs >= link.pace &&
-      (link.step == kLinkHwMode || link.step == kLinkPdevParams || link.step == kLinkChanList)) {
+  // The radio's set-up: each piece moves on once its commands are out.
+  if (link.pending == kLinkSendNothing && (link.step == kLinkHwMode || link.step == kLinkRxRings ||
+                                           link.step == kLinkPdevParams || link.step == kLinkChanList)) {
     afterPre(link, link.step, nowMs);
     sendPending(link, nowMs);
     return link.step;
@@ -1212,8 +1048,11 @@ inline int linkRun(Link &link, uint64_t nowMs)
   // The scan follows the virtual device once the settle time has passed.
   if (link.step == kLinkVdev && link.pending == kLinkSendNothing && link.settle && nowMs >= link.settle) {
     link.settle = 0;
+    if (!link.options.scan) {
+      enter(link, kLinkHandOff, nowMs);
+      return link.step;
+    }
     enter(link, kLinkScanStart, nowMs);
-    link.rounds[0].ran = true;
     link.pending = kLinkSendScan;
     sendPending(link, nowMs);
     return link.step;
@@ -1238,17 +1077,7 @@ inline int linkRun(Link &link, uint64_t nowMs)
     // runs. Anything else at a deadline is.
     if (link.step == kLinkScanning && link.scanStarted) {
       link.scanTimedOut = true;
-      closeRound(link);
       enter(link, kLinkTeardown, nowMs);
-      return link.step;
-    }
-    // The statistics, the data interface's version and the rings have their own waits above; a deadline there is not the
-    // level's failure either: the teardown runs with what the first round found.
-    if (link.step == kLinkStats || link.step == kLinkHttVersion || link.step == kLinkRxRings) {
-      closeRound(link);
-      enter(link, kLinkTeardown, nowMs);
-      link.stopped = true;
-      link.pending = kLinkSendDeleteVdev;
       return link.step;
     }
     return fail(link, kLinkErrTimeout);

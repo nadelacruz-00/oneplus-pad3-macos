@@ -210,6 +210,24 @@ static void touch_scan(lv_timer_t *timer)
     }
 }
 
+static void write_number(const char *path, long value)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        dprintf(fd, "%ld\n", value);
+        close(fd);
+    }
+}
+
+static void light(int on)
+{
+    glob_t found;
+    if (glob("/sys/class/backlight/*/bl_power", 0, NULL, &found) == 0)
+        for (size_t i = 0; i < found.gl_pathc; i++)
+            write_number(found.gl_pathv[i], on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
+    globfree(&found);
+}
+
 static void device_init(void)
 {
     /* Keep fbcon's cursor and messages off the installer. */
@@ -222,6 +240,8 @@ static void device_init(void)
         fprintf(stderr, "no framebuffer\n");
         exit(1);
     }
+    /* The kernel's panel driver looks up its backlight after it attached: a display that starts within that call stays dark. */
+    light(1);
     /* The panel scans 3392x2400 landscape; rotate a portrait framebuffer to it. */
     int32_t w = lv_display_get_horizontal_resolution(disp), h = lv_display_get_vertical_resolution(disp);
     lv_display_rotation_t rot = (w < h) ? LV_DISPLAY_ROTATION_90 : LV_DISPLAY_ROTATION_0;
@@ -246,24 +266,6 @@ static int open_power_key(void)
             close(fd);
     }
     return -1;
-}
-
-static void write_number(const char *path, long value)
-{
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        dprintf(fd, "%ld\n", value);
-        close(fd);
-    }
-}
-
-static void light(int on)
-{
-    glob_t found;
-    if (glob("/sys/class/backlight/*/bl_power", 0, NULL, &found) == 0)
-        for (size_t i = 0; i < found.gl_pathc; i++)
-            write_number(found.gl_pathv[i], on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
-    globfree(&found);
 }
 
 static int charge(void)

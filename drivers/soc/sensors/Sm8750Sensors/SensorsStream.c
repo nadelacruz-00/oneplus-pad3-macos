@@ -36,8 +36,7 @@ int ss_accel_wanted(const SsConditions *c)
 
 const char *ss_accel_blocker(const SsConditions *c)
 {
-    return c && c->accel_always ? 0 : !c || !c->accel_consumer ? "no consumer" : c->display == 0 ? "display off"
-           : c->attached == 1 ? "cover attached" : 0;
+    return c && c->accel_always ? 0 : !c || !c->accel_consumer ? "no consumer" : c->display == 0 ? "display off" : 0;
 }
 
 void ss_defaults(SsConfig *c)
@@ -183,7 +182,7 @@ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config)
     pas_init(&e->light.stream, &e->cfg.stream);
     pas_init(&e->accel, &e->cfg.stream);
     sno_init(&e->orient);
-    e->cond.display = e->cond.lid = e->cond.attached = -1;
+    e->cond.display = e->cond.lid = -1;
     e->out.edge = PS_EDGE_NONE;
     const uint64_t t = now(e);
     for (int i = 0; i < SS_STREAMS; ++i) {

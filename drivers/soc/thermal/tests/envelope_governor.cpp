@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <future>
 #include <mutex>
+#include <map>
+#include <string>
 
 #define CHECK(cond)                                                                                    \
     do {                                                                                               \
@@ -65,6 +67,60 @@ Zones boardZones()
 void sampleCluster(Zones &z, unsigned cluster, int milliC, uint64_t ms)
 {
     for (unsigned s = 1; s <= erhai::tsens[cluster].passiveLast; ++s) z.sample(z.tsens[cluster][s], milliC, ms);
+}
+
+void testTemperatureReadings()
+{
+    struct Registry {
+        std::map<std::string, uint64_t> values;
+        void setProperty(const char *key, uint64_t value, unsigned bits)
+        {
+            CHECK(bits == 32);
+            values[key] = value;
+        }
+        void removeProperty(const char *key) { values.erase(key); }
+    } registry;
+    const auto publish = [&](const TemperatureReadings &r) {
+        r.publishDomains(registry);
+        TemperatureReadings::publish(registry, "hottest-cpu-deci-c", r.cpuPeak());
+    };
+    const auto absent = [&](const char *key) { CHECK(registry.values.count(key) == 0); };
+    const auto value = [&](const char *key, int expected) {
+        CHECK(registry.values.count(key) == 1 && registry.values.at(key) == uint32_t(expected));
+    };
+
+    TemperatureReadings first{{1040, 610, 600}};
+    publish(first);
+    value("hottest-cpu-deci-c", 1040);
+    value("cpu0-temp-deci-c", 1040);
+
+    TemperatureReadings partial;
+    partial.domain[kCpu1] = 650;
+    partial.domain[kGpu] = 602;
+    publish(partial);
+    absent("cpu0-temp-deci-c");
+    absent("hottest-cpu-deci-c");
+    value("cpu1-temp-deci-c", 650);
+    value("gpu-temp-deci-c", 602);
+
+    publish(TemperatureReadings{});
+    CHECK(registry.values.empty());
+
+    TemperatureReadings recovered{{0, -2048, 520}};
+    publish(recovered);
+    value("cpu0-temp-deci-c", 0);
+    value("cpu1-temp-deci-c", -2048);
+    value("hottest-cpu-deci-c", 0);
+    value("gpu-temp-deci-c", 520);
+
+    // Missing Prime must not make the Perf reading the reported CPU peak.
+    TemperatureReadings missingPrime;
+    missingPrime.domain[kCpu0] = 630;
+    publish(missingPrime);
+    value("cpu0-temp-deci-c", 630);
+    absent("cpu1-temp-deci-c");
+    absent("hottest-cpu-deci-c");
+    absent("gpu-temp-deci-c");
 }
 
 void testCpuFullSpeedBelowPassiveTrip()
@@ -643,6 +699,7 @@ extern "C" void sm8750_bandwidth(unsigned user, uint32_t average, uint32_t peak)
 
 int main()
 {
+    testTemperatureReadings();
     testCpuFullSpeedBelowPassiveTrip();
     testCpuStepsAtPassiveTrip();
     testCpuZonesShareTheCluster();

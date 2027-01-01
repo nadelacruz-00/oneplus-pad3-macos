@@ -2,10 +2,9 @@
 // Sm8750Wifi: the Qualcomm WCN7860 Wi-Fi on PCIe0 of the SM8750, native at EL1. Facts and their sources: WifiHw.h.
 // The radio comes up in levels, each ending the pass where it fails with WLAN_EN low and PERST# asserted:
 //   2 power, 3 the PCIe link (WifiBringup.h), 4 the firmware over MHI (WifiMhi.h), 5 its QMI service (WifiWlfw.h),
-//   6 the copy engine, the transport and the first scans (WifiLink.h), 7 the joins (WifiSta.h), 8 the data path (WifiDp.h).
+//   6 the copy engine, the transport and the first scan (WifiLink.h), 7 the joins (WifiSta.h), 8 the data path (WifiDp.h).
 // After a failure or a system sleep the pass starts again from level 2. Kernel arguments:
 //   sm8750-wifi=N            0, the default: the chip is never touched; anything else runs the radio
-//   sm8750-wifi-iova=1       the endpoint's stream translates a 32-bit window; 0: it bypasses, with physical addresses
 //   sm8750-wifi-country=XX   the radio's country; without it the firmware keeps its own domain
 //   sm8750-wifi-phy=N        the most wanted PHY of a join (WifiHtVht.h PhyKind)
 //   sm8750-wifi-sleepoff=N   at a system sleep: 2, the default, powers the radio down until the wake; 1 until the next boot; 0
@@ -36,10 +35,6 @@
 #include "CmdDbCopy.h"
 #include "Sm8750WifiNet.h"
 #include "Sm8750WifiRadio.h"
-#include "Sm8750SmmuStream.h"
-using sm8750smmu::SmmuPlan;
-using sm8750smmu::applySmmuStream;
-using sm8750smmu::planSmmuStream;
 #include "WifiAwdlBridge.h"
 #include "WifiBa.h"
 #include "WifiBringup.h"
@@ -83,7 +78,7 @@ vm_offset_t ml_stack_remaining(void);
 namespace {
 
 struct Args {
-  uint32_t level, iova, l8status, sleepOff, phy, apple80211;
+  uint32_t level, l8status, sleepOff, phy, apple80211;
   bool nativeBoot;
   char country[3];   // empty keeps the firmware's own domain
 };
@@ -95,7 +90,6 @@ char gCountryWanted[3];
 void readArgs()
 {
   gArgs.level = bootArg("sm8750-wifi", 0);
-  gArgs.iova = bootArg("sm8750-wifi-iova", 0);
   gArgs.l8status = bootArg("sm8750-wifi-l8status", 5000);
   if (gArgs.l8status && gArgs.l8status < 500) gArgs.l8status = 500;
   gArgs.sleepOff = bootArg("sm8750-wifi-sleepoff", 2);
@@ -817,17 +811,12 @@ void reportLink(const LinkState &l)
   note("level 3: step %d (%s)", l.step, l.error ? errorName(l.error) : "done");
 }
 
-// =========================================================================================== level 3's tail: the SMMU stream
-// The endpoint's stream (0x1401) through a bypass context bank, exactly as Sm8750Dwc3 gives stream 0x40 and NativeUfs the UFS one
-// (SmmuStream.h): a free group and a free bank, nothing of an existing UFS / GPU / USB entry touched, and an entry the firmware
-// already left that bypasses is kept as it is.
+// ================================================================================================== level 4: DMA, BAR0, MHI
 IOMemoryMap *gSmmuMap;
 uintptr_t gSmmuVa;
-unsigned gEndpointBank = ~0u, gSmmuPages = 0;   // stream 0x1401's bypass bank (level 3's tail), for the fault report
 
 uint32_t smmuRead(uint32_t off) { return rd32(gSmmuVa + off); }
 
-// Mapped on demand, by level 3's tail and by the 32-bit window.
 bool mapSmmu()
 {
   if (gSmmuVa) return true;
@@ -843,45 +832,12 @@ bool mapSmmu()
   return true;
 }
 
-bool smmuStream(uint16_t stream)
-{
-  if (!mapSmmu()) return false;
-  const SmmuPlan p = planSmmuStream(stream, kSmmuBytes, smmuRead);
-  note("SMMU stream %#x: groups %u banks %u pages %u; %s slot %u (smr %08x s2cr %08x sctlr %08x cbar %08x cba2r %08x) -> %s bank %u%s%s",
-       stream, p.groups, p.banks, p.pages, p.reuse ? "existing entry" : "free", p.slot, p.smr, p.s2cr, p.sctlr, p.cbar, p.cba2r,
-       p.keep ? "keep" : "bypass", p.bank, p.error ? ": " : "", p.error ? p.error : "");
-  if (p.error) return false;
-  const uint64_t deadline = nowMs() + 100;
-  const char *failure = applySmmuStream(p, stream, smmuRead, [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
-                                        [deadline] { return nowMs() >= deadline; });
-  note("SMMU stream %#x: %s (slot %u: smr %08x s2cr %08x)", stream, failure ? failure : p.keep ? "left as it was" : "bypass set",
-       p.slot, smmuRead(0x800 + 4 * p.slot), smmuRead(0xc00 + 4 * p.slot));
-  if (!failure && stream == kStreamEndpoint) {
-    gEndpointBank = p.bank;
-    gSmmuPages = p.pages;
-  }
-  return failure == nullptr;
-}
-
-// ================================================================================================== level 4: DMA, BAR0, MHI
-// The DMA window: one physically contiguous range below 2^36 (what ath12k and the 13T's cnss2 both allow this chip).
-// With sm8750-wifi-iova=1 (what tools/build sets), SM8750 PCIe0 and apps_smmu are hardware cache-coherent (sm8750.dtsi pcie0/apps_smmu
-// dma-coherent), so the CPU uses XNU's normal WB-RWA cached mapping directly and matches it in the SMMU stage-1 PTEs.
-// Only the bypass debug path (sm8750-wifi-iova=0) falls back to a write-combined alias.
+// The DMA window: one physically contiguous range below 2^36 (what ath12k and the 13T's cnss2 both allow this chip), given to
+// the chip at 32-bit addresses (iovaWindow() below). PCIe0 and the SMMU are cache-coherent (sm8750.dtsi, dma-coherent), so
+// the CPU uses XNU's cached mapping.
 IOBufferMemoryDescriptor *gDmaBuffer;
-IOMemoryMap *gDmaMap;
 Arena gArena;
 uint64_t gDmaPa;
-
-void cleanToPoc(const void *start, size_t length)
-{
-  uint64_t ctr = 0;
-  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-  const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15);
-  for (uintptr_t a = uintptr_t(start) & ~(line - 1); a < uintptr_t(start) + length; a += line)
-    __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
-  dsb();
-}
 
 bool dmaWindow()
 {
@@ -901,41 +857,24 @@ bool dmaWindow()
   }
   IOByteCount contiguous = 0;
   const uint64_t pa = buffer->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
-  uint8_t *cached = static_cast<uint8_t *>(buffer->getBytesNoCopy());
-  if (!pa || !cached || contiguous < bytes || pa + bytes > (1ull << 36)) {
+  uint8_t *va = static_cast<uint8_t *>(buffer->getBytesNoCopy());
+  if (!pa || !va || contiguous < bytes || pa + bytes > (1ull << 36)) {
     buffer->complete();
     buffer->release();
     note("dma: the window is not usable (pa %#llx contiguous %llu)", (unsigned long long)pa, (unsigned long long)contiguous);
     return false;
   }
-  bzero(cached, size_t(bytes));
-  uint8_t *va = nullptr;
-  if (gArgs.iova) {
-    dsb();
-    va = cached;
-  } else {
-    cleanToPoc(cached, size_t(bytes));
-    gDmaMap = buffer->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-    va = gDmaMap ? reinterpret_cast<uint8_t *>(gDmaMap->getVirtualAddress()) : nullptr;
-    if (!va) {
-      buffer->complete();
-      buffer->release();
-      note("dma: no write-combined mapping of the window");
-      return false;
-    }
-  }
+  bzero(va, size_t(bytes));
+  dsb();
   gDmaBuffer = buffer;
   gDmaPa = pa;
-  // sm8750-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to this range (iovaWindow()
-  // below, called once stream 0x1401 has its bank); otherwise they are physical, which only works while the stream bypasses.
-  arenaInit(gArena, va, gArgs.iova ? uint64_t(kIovaWindowBase) : pa, uint32_t(bytes));
-  note("dma: %llu MiB at %#llx (%s mapping %p), the endpoint's addresses are %s",
-       (unsigned long long)(bytes >> 20), (unsigned long long)pa, gArgs.iova ? "cached dma-coherent" : "write-combined", va,
-       gArgs.iova ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
+  arenaInit(gArena, va, kIovaWindowBase, uint32_t(bytes));
+  note("dma: %llu MiB at %#llx (mapping %p), at %#x for the endpoint", (unsigned long long)(bytes >> 20), (unsigned long long)pa,
+       va, kIovaWindowBase);
   return true;
 }
 
-// ---- the 32-bit window for the endpoint's stream (WifiSmmuWindow.h), with sm8750-wifi-iova=1 ----
+// ---- the 32-bit window for the endpoint's stream (WifiSmmuWindow.h) ----
 // The page table is a buffer of its own, not part of the window: the chip can reach every byte of the window, and its own
 // translation tables must not be among them. The context bank uses coherent WBWA/ISH walks (sm8750.dtsi apps_smmu dma-coherent).
 IOBufferMemoryDescriptor *gIovaTable;
@@ -1346,8 +1285,8 @@ void rasReport()
          reads, data, bare, bare ? "errors: a read the SMMU or the NoC refused" : data ? "the reads were served" : "no answer");
 }
 
-// The image as the chip reads it: the boot loader's buffer and the file's parts in the window, read through its write-combined
-// mapping (DRAM), against the stock file's identity.
+// The image as the chip reads it: the boot loader's buffer and the file's parts in the window, against the
+// stock file's identity.
 struct ImageParts {
   Span spans[1 + kMhiMaxSegments];
   unsigned count = 0, fileFrom = 0;   // the file is spans[fileFrom .. count)
@@ -1415,11 +1354,9 @@ void dmaReport(const LinkState &link)
   note("dma: SMMU sCR0 %08x, global fault sGFSR %08x sGFSYNR0 %08x sGFSYNR1 %08x (stream %#x) sGFSYNR2 %08x sGFAR %08x:%08x",
        smmuRead(0x000), smmuRead(0x048), smmuRead(0x050), smmuRead(0x054), smmuRead(0x054) & 0xffffu, smmuRead(0x058),
        smmuRead(0x044), smmuRead(0x040));
-  const bool window = gArgs.iova && !gIovaPlan.error && gIovaPlan.cb;
-  const unsigned bank = window ? gIovaPlan.bank : gEndpointBank;
-  if (bank == ~0u) return;
-  const uint32_t cb = window ? gIovaPlan.cb : (gSmmuPages + bank) * 4096u;
-  note("dma: SMMU bank %u (%s): sctlr %08x fsr %08x far %08x:%08x fsynr0 %08x", bank, window ? "the 32-bit window" : "bypass",
+  const uint32_t cb = gIovaPlan.cb;
+  if (gIovaPlan.error || !cb) return;
+  note("dma: SMMU bank %u: sctlr %08x fsr %08x far %08x:%08x fsynr0 %08x", gIovaPlan.bank,
        smmuRead(cb + iova::kCbSctlr), smmuRead(cb + iova::kCbFsr), smmuRead(cb + 0x064), smmuRead(cb + 0x060), smmuRead(cb + 0x068));
 }
 
@@ -1708,11 +1645,9 @@ int level4(const LinkState &link)
        "given to the device at READY, as the MHI host does",
        (unsigned long long)contextBus, kMhiChannels, kMhiEventRings, (unsigned long long)contexts.eventBus[0],
        (unsigned long long)contexts.eventBus[1], (unsigned long long)contexts.commandBus);
-  // The image reaches the chip through the write-combined mapping only: everything written so far is pushed out before the doorbell
-  // (the dsb above; barWr ends every register write with another).
-  note("level 4: the image: %u bytes at bus %#llx (%s), aligned to %llu KiB; the vector table at %#llx", plan.layout.sblBytes,
-       (unsigned long long)plan.sblBus, gArgs.iova ? "the 32-bit window, translated by the SMMU" : "physical, the stream bypasses",
-       (unsigned long long)(arenaAlign(kMhiSblBytes) >> 10), (unsigned long long)plan.tableBus);
+  // Everything written so far is ordered before the doorbell by the dsb above; barWr ends every register write with another.
+  note("level 4: the image: %u bytes at bus %#llx, aligned to %llu KiB; the vector table at %#llx", plan.layout.sblBytes,
+       (unsigned long long)plan.sblBus, (unsigned long long)(arenaAlign(kMhiSblBytes) >> 10), (unsigned long long)plan.tableBus);
   dumpMhi("before the doorbell", boot);
   rasArm();
   deferStart();   // from the doorbell on, the console must not hold this thread
@@ -2528,9 +2463,9 @@ BoardMac boardMac(uint8_t *mac)
   return board;
 }
 
-// The level as a whole: twelve message steps, the regulatory wait, two scans, the data interface's version and rings, and two
-// waits for the radio's statistics (LinkOptions).
-constexpr uint32_t kLevel6Ms = kWmiTimeoutMs * 12 + 2000 + kScanWaitMsDefault * 2 + 4000 + 2000;
+// The level as a whole: thirteen message steps, the regulatory wait, the data interface's version and the scan (LinkOptions).
+constexpr uint32_t kLevel6Ms = kWmiTimeoutMs * 13 + 2000 + 2000 + kScanWaitMsDefault;
+WifiJoinRequest joinRequest();
 int level6(IOService *owner)
 {
   stage(600, "level 6: the copy engine, the host transport and the firmware's messages");
@@ -2544,7 +2479,7 @@ int level6(IOService *owner)
   if (gHttPlanned) httFill(gHtt);
   note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
        "%u, an error ring of %u, %u status rings of %u buffers; the buffers return to software ring 1)",
-       gHttPlanned ? "planned and filled, announced after the first scan" : "not planned: the window has no room for them",
+       gHttPlanned ? "planned and filled, announced before the radio's parameters" : "not planned: the window has no room for them",
        kRxRefillEntries - 1, kRxBufferBytes, kRxRadios, kRxMacBufEntries, kRxErrDstEntries, kRxRadios, kRxMonStatusEntries - 1);
   // The data path's rings too, so that a buffer released during the scan finds its ring.
   gDpPlanned = false;
@@ -2556,6 +2491,8 @@ int level6(IOService *owner)
        kCeHostPipes[0].pipe, kCeHostPipes[1].pipe, kCeHostPipes[2].pipe, kCeHostPipes[3].pipe, posted, gCe.writes);
   LinkOptions options;
   options.htt = gHttPlanned ? &gHtt : nullptr;
+  // A join already asked for (a wake's, rearmJoin) looks for its network itself; the system's list follows it (bgScanTurn).
+  options.scan = !(joinRequest().canStart(nowMs()) && gUserControl.allowed(gUserControl.read()));
   // The station takes en0's address (Sm8750WifiEthernet's), the tablet's Wi-Fi address.
   const BoardMac board = boardMac(options.ownMac);
   options.ownMacSet = true;
@@ -2674,8 +2611,7 @@ int level6(IOService *owner)
       at += uint32_t(snprintf(ids + at, sizeof ids - at, "%s%#x", i ? ", " : "", gLink.unknownEvent[i]));
     note("level 6: %u event(s) this level knows nothing about: %s", gLink.unknownEvents, ids);
   }
-  // What each scan round saw (the first without the receive buffers, the second with them), the radio's own counters,
-  // the data interface and the rings, and every event identifier with its count.
+  // The data interface and the rings, and every event identifier with its count.
   note("level 6: the data interface: %s, version %s%u.%u, %u message(s) out, %u in (types %#x %#x %#x %#x), %u peer map(s); "
        "rings announced %u of %u; refill: %u buffer(s) given, the firmware's tail at %u; status buffers given back %u; error "
        "entries %u; radio buffer rings filled to %u and %u",
@@ -2683,38 +2619,6 @@ int level6(IOService *owner)
        gHtt.versionSeen ? "" : "not answered, ", gHtt.versionMajor, gHtt.versionMinor, gLink.httMessages, gHtt.t2hMessages,
        gHtt.t2hTypes[0], gHtt.t2hTypes[1], gHtt.t2hTypes[2], gHtt.t2hTypes[3], gHtt.peerMaps, gHtt.announced, kHttRings,
        gHtt.refillPosted, gHtt.refillTaken, gHtt.statusRecycled, gHtt.errorsSeen, gHtt.macBufFilled[0], gHtt.macBufFilled[1]);
-  for (uint32_t r = 0; r < 2; ++r) {
-    const ScanRound &round = gLink.rounds[r];
-    if (!round.ran) continue;
-    note("level 6: scan round %u (%s): %s, %u scan event(s), %u channel visit(s), %u management frame(s), %u network(s) new "
-         "in this round",
-         r + 1, r ? "with the receive buffers" : "before the receive buffers",
-         round.completed ? wmiScanReasonName(round.reason) : round.started ? "it did not report an end" : "it did not start",
-         round.scanEvents, round.channels, round.mgmtFrames, round.networks);
-    // The channel visits: frequency, noise floor, and the busy and receiving shares of the visit's cycles (a radio that hears
-    // the air has busy and receiving cycles even when it keeps no frame).
-    for (uint32_t i = 0; i < round.visits; i += 6) {
-      char line[260] = {};
-      uint32_t at = 0;
-      for (uint32_t k = i; k < round.visits && k < i + 6 && at + 40 < sizeof line; ++k) {
-        const ChanVisit &v = round.visit[k];
-        const uint32_t busy = v.cycles ? uint32_t(uint64_t(v.busy) * 100 / v.cycles) : 0;
-        const uint32_t rx = v.cycles ? uint32_t(uint64_t(v.rxFrames) * 100 / v.cycles) : 0;
-        at += uint32_t(snprintf(line + at, sizeof line - at, "%s%u: nf %d busy %u%% rx %u%%", k > i ? "; " : "", v.freq,
-                                int(v.noiseFloor), busy, rx));
-      }
-      note("level 6: round %u visits: %s", r + 1, line);
-    }
-    if (round.stats.seen)
-      note("level 6: round %u radio: nf %d, cycles %u (busy %u, receiving %u, transmitting %u), PHY errors %u; received: "
-           "statuses %u, MPDUs to the host %u and to the firmware %u (MSDUs %u and %u), MPDU errors %u, PHY errors %u (%u "
-           "dropped)",
-           r + 1, int(round.stats.noiseFloor), round.stats.cycles, round.stats.busyCycles, round.stats.rxCycles,
-           round.stats.txCycles, round.stats.phyErrCount, round.stats.statusRcvd, round.stats.httMpdus, round.stats.locMpdus,
-           round.stats.httMsdus, round.stats.locMsdus, round.stats.mpduErrs, round.stats.phyErrs, round.stats.phyErrDrop);
-    else
-      note("level 6: round %u radio: the statistics were not answered", r + 1);
-  }
   for (uint32_t i = 0; i < gLink.eventKinds; i += 8) {
     char line[200] = {};
     uint32_t at = 0;
@@ -2723,11 +2627,15 @@ int level6(IOService *owner)
                               gLink.eventCount[k].count));
     note("level 6: events by identifier: %s%s", line, gLink.eventKindsDropped && i + 8 >= gLink.eventKinds ? " (and more)" : "");
   }
-  note("level 6: the scan: %u channel(s) asked for, started %u, %u scan event(s), %u channel visit(s), %s%s",
-       gLink.request.channelCount, gLink.scanStarted ? 1u : 0u, gLink.scanEventsSeen, gLink.scanChannels,
-       gLink.scanCompleted ? wmiScanReasonName(gLink.scanReason) : "it did not report an end",
-       gLink.scanTimedOut ? " (after this driver stopped waiting for it)" : "");
-  publishScan(owner, gLink.scan);
+  if (options.scan) {
+    note("level 6: the scan: %u channel(s) asked for, started %u, %u scan event(s), %u channel visit(s), %s%s",
+         gLink.request.channelCount, gLink.scanStarted ? 1u : 0u, gLink.scanEventsSeen, gLink.scanChannels,
+         gLink.scanCompleted ? wmiScanReasonName(gLink.scanReason) : "it did not report an end",
+         gLink.scanTimedOut ? " (after this driver stopped waiting for it)" : "");
+    publishScan(owner, gLink.scan);
+  } else {
+    note("level 6: no scan: the join asked for looks for its network itself; the list published before stays");
+  }
   note("WMI MAC config: advertised=%u submitted=%u scan=%#x default-fw=%#x",
        gLink.macConfigSeen, gLink.macConfigSent, gLink.concurrentScanConfig, gLink.firmwareModeConfig);
   note("level 6: %u commands, %u events (%u extended capability), %u management frames (%u refused by the firmware's own "
@@ -2738,7 +2646,7 @@ int level6(IOService *owner)
        gCe.completions, gCe.refused, gCe.dropped);
   const bool handOff = gLink.step == kLinkHandOff;
   const bool done = gLink.step == kLinkDone || handOff;
-  note("level 6: %s after %llu ms (step %d: %s%s%s)", done ? "the scan is done" : "stopped",
+  note("level 6: %s after %llu ms (step %d: %s%s%s)", done ? "done" : "stopped",
        (unsigned long long)(nowMs() - started), done ? gLink.step : gLink.failedStep,
        linkStepName(done ? gLink.step : gLink.failedStep), done ? "" : ", ", done ? "" : linkErrorName(gLink.error));
   // Level 7 keeps the device and the rings: its own teardown comes after the join (level7()).
@@ -3308,10 +3216,7 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
     return;
   case kStaRepScanPlan:
     note("level 7: our scan %u: %s on %u channel(s)", a,
-         (b & 0xff) == 1 ? "active, a probe naming the profile's network, 5 GHz (not radar)"
-         : (b & 0xff) == 2 ? "active, a probe naming the profile's network, 2.4 GHz"
-                           : "passive",
-         b >> 8);
+         (b & 0xff) == 3 ? "passive" : "active, a probe naming the profile's network", b >> 8);
     return;
   case kStaRepTeardown:
     note("level 7: the teardown: %s%s",
@@ -4266,11 +4171,18 @@ bool awdlNeedsFastWake()
   if (gAwdlInbox && gAwdlTxLock) {
     IOLockLock(gAwdlTxLock);
     const bool pending = gAwdlInbox->configPending || gAwdlInbox->tmplPending || gAwdlInbox->mifPending ||
-                         gAwdlInbox->peerCount > 0 || gAwdlInbox->actionCount > 0 || gAwdlInbox->dataCount > 0;
+                         (gAwdlInbox->peerCount > 0 && gAwdlBridge->peerCmdCount < kAwdlPeerCmdQueueCap) ||
+                         (gAwdlInbox->actionCount > 0 && gAwdlBridge->actionCount < kAwdlActionQueueCap) ||
+                         (gAwdlInbox->dataCount > 0 && gAwdlBridge->dataCount < kAwdlDataQueueCap);
     IOLockUnlock(gAwdlTxLock);
     if (pending) return true;
   }
   return false;
+}
+
+uint64_t awdlNextWakeMs(uint64_t now)
+{
+  return gAwdlBridge ? gAwdlBridge->nextWakeMs(now) : 0;
 }
 
 }  // namespace
@@ -5345,6 +5257,12 @@ void level8Requests(uint64_t now)
   }
   // the next firmware key
   IOLockLock(gPortLock);
+  uint32_t sameSeq = 0;
+  if (netKeysConsumeSamePairwise(gKeys, sameSeq)) {
+    IOLockUnlock(gPortLock);
+    if (sameSeq) portResult(sameSeq, SM8750_WIFI_8021X_KEY, 0, 0, generation);
+    IOLockLock(gPortLock);
+  }
   uint32_t seq = 0;
   const sm8750_wifi_8021x_key *next = netKeysNext(gKeys, &seq);
   if (next) {
@@ -5492,13 +5410,13 @@ uint64_t turnMark()
 }
 
 // A machine between two steps of its own: the join and its teardown, a country on its way through the firmware, a key for the
-// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens. And AWDL while it is on: its
-// frames come over a ring ath12k gives no interrupt (WifiHtt.h kHttErrDst), and its windows follow the clock.
+// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens, and AWDL while it is stepping,
+// draining work, or polling kHttErrDst after hearing a peer (scheduled sync/retry deadlines sleep until awdlNextWakeMs).
 bool turnMoves()
 {
   const bool joining = gSta.step != kStaIdle && gSta.step != kStaProfileWait && gSta.step != kStaAssociated && !staFinished(gSta);
   return joining || gSta.outLength || gSta.saQuery.active || gLink.countryState != kCountryIdle || __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) ||
-         gL8.earlyEap.length || dpWaitsForRoom(gDp) || awdlNeedsFastWake();
+         gL8.earlyEap.length || dpWaitsForRoom(gDp) || (gL8.on && awdlNeedsFastWake());
 }
 
 // The end of a turn of level 7's loops; `seen` and `mark` are from its beginning, `until` is the caller's own deadline.
@@ -5507,10 +5425,13 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
   if (turnMark() != mark) return;
   uint32_t ms = turnMoves() ? kStepMs : kSleepMaxMs;
   const uint64_t now = nowMs();
-  const uint64_t dues[] = {until, gL8.disconnectGraceUntil};
+  const uint64_t awdlDue = gL8.on ? awdlNextWakeMs(now) : 0;
+  if (awdlDue && awdlDue <= now && kStepMs < ms) ms = kStepMs;
+  const uint64_t dues[] = {until, gL8.disconnectGraceUntil, awdlDue};
   for (const uint64_t due : dues)
     if (due > now && due - now < ms) ms = uint32_t(due - now);
-  workSleep(seen, ms, [] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp)); });
+  const bool pollErrDst = gAwdlBridge && gAwdlBridge->rxFilterDirty();
+  workSleep(seen, ms, [pollErrDst] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp, pollErrDst)); });
 }
 
 // One turn of level 8 on the ladder's thread.
@@ -6505,6 +6426,8 @@ int level7(IOService *owner)
   }
   // the next pass may be a rejoin whose own scans need the radio, or the loop's end
   nameScanStop(ECANCELED, "the station's join ended");
+  // The join's own scans, over every channel, did not hear its network: the system chooses from what they heard.
+  if (gSta.error == kStaErrNotFound) publishScan(owner, gLink.scan);
   const uint64_t finishedAt = nowMs();
   recordAppleJoin(generation, 2, finishedAt);
   // an end that was not ours (the firmware's beacon miss, the access point's deauthentication or disassociation) makes the next
@@ -6679,8 +6602,8 @@ bool Sm8750Wifi::start(IOService *provider)
   if (gArgs.level) allocateLists();
   note("start: sm8750-wifi=%u (WCN7860 %04x:%04x on PCIe0 %#llx)", gArgs.level, kEndpointVendor, kEndpointDevice,
        (unsigned long long)kParf);
-  note("options: iova %u, sleepoff %u, phy %u, apple80211 %u, native-boot %u, l8status %u ms", gArgs.iova, gArgs.sleepOff,
-       gArgs.phy, gArgs.apple80211, gArgs.nativeBoot ? 1u : 0u, gArgs.l8status);
+  note("options: sleepoff %u, phy %u, apple80211 %u, native-boot %u, l8status %u ms", gArgs.sleepOff, gArgs.phy,
+       gArgs.apple80211, gArgs.nativeBoot ? 1u : 0u, gArgs.l8status);
   setProperty("sm8750-wifi", gArgs.level, 32);
   if (gArgs.level) gProfileLock = IOLockAlloc();
   // en0's way in (Sm8750WifiNet.h) and Sm8750AirLink's AWDL bridge exist before Sm8750Wifi registers.
@@ -6971,20 +6894,6 @@ void Sm8750Wifi::runPass(uint32_t pass)
   }
   note("level 3: done (L0 at Gen%u x%u, the endpoint answers 17cb:110e, BAR0 %llu KiB at %#llx)", (link.linkStatus >> 16) & 0xfu,
        (link.linkStatus >> 20) & 0x3fu, (unsigned long long)(link.barBytes / 1024), (unsigned long long)link.barAddress);
-  // The endpoint's SMMU stream is set up once: the controller's reset in a restart's level 3 leaves the SMMU as it was (and its
-  // translation, iovaWindow below, in place).
-  if (pass > 1) {
-    note("level 3: the SMMU's stream for the endpoint is kept from pass 1");
-  } else {
-    stage(kStepBar + 1, "the SMMU: the endpoint's stream through a bypass context bank");
-    if (!smmuStream(kStreamEndpoint)) {
-      stage(-(kStepBar + 1), "level 3: the endpoint's SMMU stream was not set up; no DMA is started");
-      safeOff(gHw);
-      chipPut();
-      e.failed = true;
-      return;
-    }
-  }
   if (stopAsked()) return;
 
   // ---- level 4 ---------------------------------------------------------------------------------------------------------
@@ -6998,8 +6907,8 @@ void Sm8750Wifi::runPass(uint32_t pass)
     e.failed = true;
     return;
   }
-  static bool iovaReady;   // the window's translation, once (a restart keeps it)
-  if (gArgs.iova && !iovaReady) {
+  static bool iovaReady;   // once: the PCIe controller's reset in a restart leaves the SMMU as it was
+  if (!iovaReady) {
     if (!iovaWindow()) {
       stage(-400, "level 4: the window's 32-bit addresses were not set up; nothing was given to the endpoint");
       safeOff(gHw);
@@ -7047,8 +6956,8 @@ void Sm8750Wifi::runPass(uint32_t pass)
   if (rc) chipPut();   // level 6's failures end in safeOff as well
   writeSummary("level 6");
   e.level = 6;
-  stage(rc ? -613 : 613, rc ? "level 6 stopped before the scan was done" : "level 6: the scan is done");
-  note("level 6: %s; %s", rc ? "the scan did not finish" : "the scan is done",
+  stage(rc ? -613 : 613, rc ? "level 6 stopped before its end" : "level 6: done");
+  note("level 6: %s; %s", rc ? "it did not finish" : "done",
        rc ? "the pass ends here"
           : gLink.step == kLinkHandOff ? "level 7 joins on its virtual device" : "this driver stopped the scan, so level 7 has no virtual device");
   if (rc) {

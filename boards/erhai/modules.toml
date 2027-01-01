@@ -21,12 +21,12 @@ modules = ["ErhaiBacklight"]
 
 [group.touch]
 modules = ["ErhaiTouch"]
-uses = ["drivers/common/touch"]
+uses = ["drivers/common/touch", "drivers/soc/qup", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
 firmware = ["novatek/nt36536-xn242.bin"]
 
 [group.keyboard]
 modules = ["ErhaiKeyboard"]
-uses = ["pins/keyboard.lock.toml", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+uses = ["pins/keyboard.lock.toml", "drivers/soc/qup", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
 
 [group.pump]
 modules = ["ErhaiPump"]

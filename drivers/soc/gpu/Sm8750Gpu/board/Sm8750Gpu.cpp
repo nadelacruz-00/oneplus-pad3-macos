@@ -472,6 +472,7 @@ int sysctlGpuMemory(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   GpuDevice *device=GpuStarted();
   if(!device)return SYSCTL_OUT(req,"none\n",6);
   constexpr size_t kBytes=8192;
+  if(!req->oldptr)return SYSCTL_OUT(req,nullptr,kBytes);
   char *text=static_cast<char *>(IOMallocData(kBytes));
   if(!text)return ENOMEM;
   const int error=SYSCTL_OUT(req,text,device->describe(text,kBytes)+1);
@@ -1023,6 +1024,19 @@ uint64_t surfaceBytes(const OSObject *) __asm("__ZNK9IOSurface12getAllocSizeEv")
 namespace {
 Adreno830Scaler gScaler;   // the copy thread's of the external display (Sm8750GpuScale.h)
 
+static IOReturn startScaler(GpuDevice *device, Adreno830Scaler &scaler, const char *name)
+{
+  auto *page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, GpuPageBytes, GpuPageSize);
+  if (!page) return kIOReturnNoMemory;
+  memset(page->getBytesNoCopy(), 0, GpuPageBytes);
+  GpuConnection *connection = device->open(static_cast<GpuPage *>(page->getBytesNoCopy()), page, 0, name, true);
+  if (!connection) {
+    page->release();
+    return kIOReturnNoMemory;
+  }
+  return scaler.start(device, connection);
+}
+
 IOReturn scaleFrame(const GpuScale *request)
 {
   if (!request) {
@@ -1032,15 +1046,7 @@ IOReturn scaleFrame(const GpuScale *request)
   GpuDevice *device = GpuStarted();
   if (!device) return kIOReturnNotReady;
   if (!gScaler.ready()) {
-    auto *page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, GpuPageBytes, GpuPageSize);
-    if (!page) return kIOReturnNoMemory;
-    memset(page->getBytesNoCopy(), 0, GpuPageBytes);
-    GpuConnection *connection = device->open(static_cast<GpuPage *>(page->getBytesNoCopy()), page, 0, "external display", true);
-    if (!connection) {
-      page->release();
-      return kIOReturnNoMemory;
-    }
-    if (const IOReturn status = gScaler.start(device, connection)) return status;
+    if (const IOReturn status = startScaler(device, gScaler, "external display")) return status;
   }
   auto *surface = static_cast<OSObject *>(const_cast<void *>(request->surface));
   surface->retain();
@@ -1112,3 +1118,5 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 {
   return GpuNewUserClient(this, owningTask, securityID, type, properties, handler);
 }
+
+#include "Sm8750Mirror.h"

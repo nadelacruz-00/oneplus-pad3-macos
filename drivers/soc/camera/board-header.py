@@ -35,10 +35,12 @@ def generate(source, target):
     if len({s['position'] for s in sensors}) != len(sensors):
         raise ValueError('two sensors at one position')
     phy = {name for s in sensors for name in s['phy_supplies']}
+    if any(len(rail) != (3 if name in phy else 4) for name, rail in rails.items()):
+        raise ValueError('a rail of the cameras alone has a highest voltage, a PHY\'s has none')
     lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '// Generated from board.toml; do not edit.', '#pragma once',
              *(f'#include "{header}"' for header in camera['chips'])]
     for macro, rows in (
-            ('RAILS', ['{"%s", %d, %d, %d, %s}' % (name, *rail, 'true' if name in phy else 'false') for name, rail in rails.items()]),
+            ('RAILS', ['{"%s", %s}' % (name, ', '.join(map(str, rail))) for name, rail in rails.items()]),
             ('SENSORS', [sensor(s, rails) for s in sensors])):
         lines.append(' \\\n  '.join([f'#define ERHAI_CAMERA_{macro}', *(row + ',' for row in rows)]))
     Path(target).parent.mkdir(parents=True, exist_ok=True)

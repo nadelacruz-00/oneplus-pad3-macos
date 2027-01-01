@@ -48,10 +48,11 @@ static inline bool penIsCandidate(const char *name) {
     return false;
 }
 
-// The stock system's choice by firmware prefix (#567); 0 for text that is no firmware version.
+// The stock system's choice by firmware prefix (#567), but for the OPPO Pencil 2 (Type-C), which reports under type 5 only (#1158);
+// 0 for text that is no firmware version.
 static inline int penTypeForFirmware(const char *v) {
     static const struct { const char *prefix; int type; } types[] = {
-        {"4857", 1}, {"4D45.03", 3}, {"5357.01", 4}, {"4D45.04", 5}, {"4D45.05", 6}, {"4D45", 2},
+        {"4857", 1}, {"4D45.03", 3}, {"5357.01", 4}, {"4D45.04", 5}, {"4D45.05.00.1C", 5}, {"4D45.05", 6}, {"4D45", 2},
     };
     for (unsigned i = 0; i < 4; ++i)
         if (!v || !isxdigit((unsigned char)v[i])) return 0;

@@ -166,9 +166,14 @@ static void testModes()
         checkStillPeriod(p, kModes[b]);
         CHECK(!p.regs[dsiReg(0, kDsiTimingDb)] && !p.regs[dsiReg(1, kDsiTimingDb)]);
         CHECK(kModes[b].hz != 120 || p.live[intfReg(2, kIntfProgFetch)] == 0x1c9b09);
-        // The DRAM serves the faster mode before the first store of it and until the last of the change to a slower one.
-        const bool faster = kModes[b].hz > kModes[a].hz;
-        CHECK(p.votes.size() == 1 && p.votes[0].first == scanoutKbps(kModes[b]) && p.votes[0].second == (faster ? 0 : p.stores));
+        // As long before the sync at every rate.
+        const uint32_t line = p.live.at(intfReg(1, kIntfHsyncCtl)) >> 16;
+        CHECK(p.live.at(intfReg(1, kIntfVsyncPeriod)) - p.live[intfReg(1, kIntfProgFetch)] == 25 * line - 1);
+        // The DRAM serves the mode that reads more before the first store of it and until the last of the change to another. 60 Hz
+        // has the lines of 120 at the same pace, and a longer pause.
+        const uint32_t from = scanoutKbps(kModes[a]), to = scanoutKbps(kModes[b]);
+        if (from == to) CHECK(p.votes.empty());
+        else CHECK(p.votes.size() == 1 && p.votes[0].first == to && p.votes[0].second == (to > from ? 0 : p.stores));
       }
 
   Lit refused(0);

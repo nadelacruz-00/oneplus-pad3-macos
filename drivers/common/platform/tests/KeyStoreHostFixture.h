@@ -153,7 +153,16 @@ inline void runDueThreadCalls()
 inline void *IOMallocZero(size_t n) { return std::calloc(1, n); }
 inline void IOFree(void *p, size_t) { std::free(p); }
 inline void *IOMallocData(size_t n) { return std::malloc(n); }
-inline void IOFreeData(void *p, size_t) { std::free(p); }
+// A test that names a secret counts the buffers that still hold it when they are freed.
+inline std::string gSecret;
+inline size_t gSecretsFreed = 0;
+inline void IOFreeData(void *p, size_t n)
+{
+    const auto *bytes = static_cast<const char *>(p);
+    if (!gSecret.empty() && std::search(bytes, bytes + n, gSecret.begin(), gSecret.end()) != bytes + n)
+        ++gSecretsFreed;
+    std::free(p);
+}
 // Log lines, kept so a test can check that none carries a password.
 inline std::vector<std::string> gLog;
 inline std::mutex gLogMutex;
@@ -259,13 +268,14 @@ public:
 };
 
 using IODirection = uint32_t;
-constexpr IODirection kIODirectionOut = 2;
+constexpr IODirection kIODirectionIn = 1, kIODirectionOut = 2;
 
 class IOMemoryDescriptor : public OSObject {
 public:
     uint8_t bytes[16384]{};
     size_t length = sizeof(bytes);
     IODirection direction = 0;
+    uint8_t *target = nullptr;  // the memory withAddress describes, when the device writes it
     unsigned prepared = 0, completed = 0;
     IOReturn prepareResult = kIOReturnSuccess;
     static IOMemoryDescriptor *withAddress(void *address, IOByteCount withLength, IODirection withDirection)
@@ -276,6 +286,8 @@ public:
         std::memcpy(d->bytes, address, withLength);
         d->length = withLength;
         d->direction = withDirection;
+        if (withDirection == kIODirectionIn)
+            d->target = static_cast<uint8_t *>(address);
         return d;
     }
     size_t getLength() const { return length; }
@@ -289,6 +301,8 @@ public:
     IOByteCount writeBytes(size_t offset, const void *src, size_t n)
     {
         std::memcpy(bytes + offset, src, n);
+        if (target)
+            std::memcpy(target + offset, src, n);
         return n;
     }
 };
@@ -353,6 +367,7 @@ inline std::vector<MockAcmCall> gAcmCalls;
 inline IOReturn gAcmReturn = kIOReturnSuccess;
 inline size_t gAcmFailOnCall = 0;  // 0 = apply gAcmReturn to every call; N = fail only on Nth recorded call
 inline bool gAcmPresent = true;
+inline std::map<uint32_t, std::string> gAcmData;  // what the context holds, by data type
 
 class IOService : public OSObject {
 public:
@@ -414,7 +429,20 @@ public:
             const auto *raw = static_cast<const uint8_t *>(p4);
             call.ctxBytes.assign(raw, raw + 32);
         }
+        const std::vector<uint8_t> in = call.inBytes;
         gAcmCalls.push_back(std::move(call));
+        // _ACMContextGetData: header, handle, type, "size only", number of parameters.
+        if (in.size() == 33 && in[4] == 0x29) {
+            uint32_t type = 0;
+            std::memcpy(&type, in.data() + 24, sizeof(type));
+            auto *out = static_cast<IOMemoryDescriptor *>(p2);
+            auto *outLen = static_cast<uint32_t *>(p3);
+            if (in[28] || in[29] || !out || out->direction != kIODirectionIn || *outLen < gAcmData[type].size())
+                return kIOReturnError;
+            *outLen = static_cast<uint32_t>(gAcmData[type].size());
+            out->writeBytes(0, gAcmData[type].data(), *outLen);
+            return kIOReturnSuccess;
+        }
         if (gAcmFailOnCall != 0)
             return gAcmCalls.size() == gAcmFailOnCall ? gAcmReturn : kIOReturnSuccess;
         return gAcmReturn;

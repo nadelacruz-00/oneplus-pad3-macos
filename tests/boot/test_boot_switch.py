@@ -213,24 +213,24 @@ class BootSwitchTests(unittest.TestCase):
             "req=0:0 guard=1/1/2/3",
         )
 
-        for name, expected_id in (("android", 1), ("ubuntu", 3), ("macos", 2), ("menu", 4), ("fastboot", 5)):
+        for name, expected_id in (("android", 1), ("ubuntu", 3), ("macos", 2), ("menu", 4), ("update", 6), ("fastboot", 5)):
             self.run_switch("next", name, "--no-reboot", "--mailbox-file", str(mb))
             self.assertEqual(
                 subprocess.check_output([str(self.helper), "read", str(mb), str(self.nv)], text=True).strip(),
-                f"req=1:{expected_id} guard=0/0/0/0",
+                f"req=1:{expected_id} guard=0/1/0/0",
             )
 
         dumped = self.run_switch("dump", "--mailbox-file", str(mb)).stdout
         self.assertIn(f"offset=0x{SDAM_OFFSET:02x}\n", dumped)
         self.assertIn("mailbox=05fa\n", dumped)
-        self.assertIn("guard=launcher:0 boot_bin:0 macos:0 linux:0 slot:1 sequence:2\n", dumped)
+        self.assertIn("guard=launcher:0 boot_bin:1 macos:0 linux:0 slot:1 sequence:2\n", dumped)
         self.assertRegex(dumped, r"(?m)^sdam=[0-9a-f]{128}$")
 
         subprocess.run([str(self.helper), "seed-guard", str(self.nv)], check=True)
         self.run_switch("clear-attempts", "--mailbox-file", str(mb))
         self.assertEqual(
             subprocess.check_output([str(self.helper), "read", str(mb), str(self.nv)], text=True).strip(),
-            "req=1:5 guard=0/0/0/0",
+            "req=1:5 guard=0/1/0/0",
         )
 
         bad_type = self.work / "not-sdam.bin"
@@ -273,7 +273,7 @@ class BootSwitchTests(unittest.TestCase):
         self.run_switch("next", "linux", "--no-reboot", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)})
         self.assertEqual(
             subprocess.check_output([str(self.helper), "read", str(good_sdam), str(self.nv)], text=True).strip(),
-            "req=1:3 guard=0/0/0/0",
+            "req=1:3 guard=0/1/0/0",
         )
         dumped = self.run_switch("dump", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)}).stdout
         self.assertIn("mailbox=03fc\n", dumped)
@@ -282,7 +282,7 @@ class BootSwitchTests(unittest.TestCase):
         self.run_switch("clear-attempts", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)})
         self.assertEqual(
             subprocess.check_output([str(self.helper), "read", str(good_sdam), str(self.nv)], text=True).strip(),
-            "req=1:3 guard=0/0/0/0",
+            "req=1:3 guard=0/1/0/0",
         )
         self.assertEqual(wrong_pmic.read_bytes(), self._make_sdam_blob())
         self.assertEqual(wrong_sdam.read_bytes(), self._make_sdam_blob())

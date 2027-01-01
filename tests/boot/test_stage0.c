@@ -174,7 +174,7 @@ static void test_request_record(void)
 	CHECK(stage0_sdam_request_write(&bad_low, STAGE0_ID_ANDROID) == -1, "base 0x3F rejected");
 	CHECK(stage0_sdam_request_write(&bad_high, STAGE0_ID_ANDROID) == -1, "base 0x7F rejected");
 	CHECK(stage0_sdam_request_write(&io, STAGE0_ID_NONE) == -1, "target 0 rejected");
-	CHECK(stage0_sdam_request_write(&io, 6u) == -1, "target 6 rejected");
+	CHECK(stage0_sdam_request_write(&io, STAGE0_ID_LAST + 1u) == -1, "target 7 rejected");
 	CHECK(stage0_sdam_request_write(&io, 0xC1u) == -1, "invalid target 0xC1 rejected");
 	CHECK(s.bytes[0x50] == 0u && s.bytes[0x51] == 0u && s.write_calls == 0u, "rejected writes leave SDAM clean");
 	CHECK(stage0_sdam_request_read(NULL, &got) == 0 && got == STAGE0_ID_NONE, "NULL read safe");
@@ -185,7 +185,7 @@ static void test_request_record(void)
 	s.bytes[0x52] = 0x5Au;
 	s.bytes[0x55] = 0xA5u;
 
-	for (unsigned id = STAGE0_ID_ANDROID; id <= STAGE0_ID_FASTBOOT; ++id) {
+	for (unsigned id = STAGE0_ID_ANDROID; id <= STAGE0_ID_LAST; ++id) {
 		s.log_len = 0u;
 		CHECK(stage0_sdam_request_write(&io, id) == 0, "write target %u", id);
 		CHECK(s.log_len == 2u && s.log_reg[0] == 0x51u && s.log_reg[1] == 0x50u,
@@ -224,11 +224,11 @@ static void test_request_record(void)
 	CHECK(stage0_sdam_request_clear(&io) == 0, "torn clear fails");
 	CHECK(stage0_sdam_request_read(&io, &got) == 0 && got == STAGE0_ID_NONE, "torn clear unreadable");
 
-	/* Semantically invalid paired targets (0, 6, 0xFF) rejected cleanly. */
+	/* Semantically invalid paired targets (0, 7, 0xFF) rejected cleanly. */
 	stage0_pair_encode(STAGE0_ID_NONE, pair);
 	assert_invalid_sdam_request_untouched(pair[0], pair[1], "paired target 0");
-	stage0_pair_encode(6u, pair);
-	assert_invalid_sdam_request_untouched(pair[0], pair[1], "paired target 6");
+	stage0_pair_encode(STAGE0_ID_LAST + 1u, pair);
+	assert_invalid_sdam_request_untouched(pair[0], pair[1], "paired target 7");
 	assert_invalid_sdam_request_untouched(0x00u, 0x00u, "all-zero pair");
 	assert_invalid_sdam_request_untouched(0xFFu, 0xFFu, "all-ones pair");
 }
@@ -366,6 +366,18 @@ static void test_named_decisions_and_mailbox_flows(void)
 		{
 			"one-shot Fastboot clear fails -> UEFI default (no fastboot loop)",
 			{ 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_FASTBOOT, 0u },
+			0, STAGE0_DEST_UEFI, STAGE0_ID_NONE, 1,
+			STAGE0_HF_HAVE_ANDROID | STAGE0_HF_REQ_CLEAR_ERR
+		},
+		{
+			"one-shot update cleared -> UEFI target update, also without Android",
+			{ 1, 0, 1, STAGE0_MODE_NORMAL, STAGE0_ID_UPDATE, 0u },
+			1, STAGE0_DEST_UEFI, STAGE0_ID_UPDATE, 1,
+			STAGE0_HF_REQ_CLEARED
+		},
+		{
+			"one-shot update clear fails -> UEFI default (no update loop)",
+			{ 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_UPDATE, 0u },
 			0, STAGE0_DEST_UEFI, STAGE0_ID_NONE, 1,
 			STAGE0_HF_HAVE_ANDROID | STAGE0_HF_REQ_CLEAR_ERR
 		},

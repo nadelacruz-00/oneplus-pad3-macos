@@ -3,13 +3,13 @@
 #include <IOKit/IOService.h>
 #include "HardwareJobs.h"
 #include "CapturePipeline.h"
-#include "OutputVolume.h"
 #include "Sm8750Audio/AudioCapture.h"
 #include "Sm8750Gpr.h"
 #include "Sm8750PowerContract.h"
 #include "Hardware.h"
 #include "AudioRecovery.h"
 #include "../audio-input/CaptureHardware.h"
+#include "ErhaiMicBoard.h"
 
 namespace erhaicapture {
 using namespace erhai;
@@ -214,19 +214,17 @@ void requestLocked(bool input) {
     if(want==input) return;
     want=input; ++epoch; frames=wr=rd=0;
 }
-unsigned popLocked(int16_t *dst,unsigned count) {
+unsigned popLocked(int16_t *plain,int16_t *recorded,unsigned count) {
     if(!want) return 0;
     unsigned n=count<frames?count:frames;
     if(!n) return 0;
     unsigned first=n<fifoFrames-rd?n:fifoFrames-rd;
-    if(first) memcpy(dst,fifo[rd],first*sizeof(fifo[0]));
-    if(n>first) memcpy(dst+first*channels,fifo,(n-first)*sizeof(fifo[0]));
+    if(first) memcpy(plain,fifo[rd],first*sizeof(fifo[0]));
+    if(n>first) memcpy(plain+first*channels,fifo,(n-first)*sizeof(fifo[0]));
     rd=(rd+n)%fifoFrames; frames-=n;
-    if(mute) bzero(dst,n*sizeof(fifo[0]));
-    else if(level!=100) {
-        const int32_t gain=sm8750_audio_input_q15(level);
-        for(unsigned i=0;i<n*channels;++i) dst[i]=erhai_output_scale_sample(dst[i],gain);
-    }
+    if(mute) bzero(plain,n*sizeof(fifo[0]));
+    const int32_t gain=sm8750_audio_input_q15(level);
+    for(unsigned i=0;i<n*channels;++i) recorded[i]=sm8750_audio_recorded_sample(plain[i],gain,micboard::recording_makeup_q12);
     return n;
 }
 void controlLocked(int gain,int muted) {

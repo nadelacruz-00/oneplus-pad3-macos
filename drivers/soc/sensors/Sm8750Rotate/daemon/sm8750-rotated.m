@@ -406,7 +406,7 @@ static void readInputs(void)
         note("keyboard cover %s", coverName(cover));
         gLastCover = cover;
     }
-    par_cover(&gAgent, cover, now);
+    par_cover(&gAgent, cover);
     par_edge(&gAgent, edge, now);
 }
 
@@ -597,10 +597,10 @@ int main(int argc, char **argv)
         }
         const CGDirectDisplayID d = panelDisplay();
         id display = mpDisplay(d);
-        note("start: level %d (%s), map %u/%u/%u/%u, settle %u ms, interval %u ms, detach hold %u ms; display %#x (vendor %#x "
+        note("start: level %d (%s), map %u/%u/%u/%u, settle %u ms, interval %u ms; display %#x (vendor %#x "
              "model %#x) at %d degrees; backend %s (canChangeOrientation %d, hasRotationSensor %d)",
              gLevel, gLevel == 1 ? "observe" : gLevel == 2 ? "rotate" : "rotate + touch + speakers + buttons", (unsigned)config.rot.degrees[0],
-             (unsigned)config.rot.degrees[1], (unsigned)config.rot.degrees[2], (unsigned)config.rot.degrees[3], config.rot.settle_ms, config.rot.min_interval_ms, config.detach_hold_ms,
+             (unsigned)config.rot.degrees[1], (unsigned)config.rot.degrees[2], (unsigned)config.rot.degrees[3], config.rot.settle_ms, config.rot.min_interval_ms,
              d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), degreesShown(d), gMp.why, mpBool(display, gMp.can, -1),
              mpBool(display, gMp.sensor, -1));
         gTimer = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, ^(CFRunLoopTimerRef t) {

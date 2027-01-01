@@ -10,6 +10,7 @@
 #include <IOKit/IOUserClient.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -1044,7 +1045,8 @@ class Sm8750CameraUserClient : public IOUserClient {
 
 OSDefineMetaClassAndStructors(Sm8750CameraUserClient, IOUserClient)
 
-// An administrator or a client with the camera entitlement opens it.
+// An administrator opens it, or platform code with the camera entitlement: any program can sign that entitlement into
+// itself, and the camera's clients are all in the boot trust cache.
 bool Sm8750CameraUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties)
 {
   admin_ = clientHasPrivilege(securityToken, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
@@ -1054,7 +1056,7 @@ bool Sm8750CameraUserClient::initWithTask(task_t owningTask, void *securityToken
   }
   if (!admin_) {
     OSObject *e = IOUserClient::copyClientEntitlement(owningTask, "org.erhai.camera.client");
-    const bool allowed = e == kOSBooleanTrue;
+    const bool allowed = e == kOSBooleanTrue && task_get_platform_binary(owningTask);
     if (e) e->release();
     if (!allowed) {
       note("camera open failed step=client-entitlement");

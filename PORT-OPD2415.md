@@ -3,7 +3,7 @@
 
 This repository started as an independent port of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (native macOS on the OnePlus Pad 2 Pro, OPD2413) to the **OnePlus Pad 3 (OPD2415)**.
 
-> **Status (2026-12-31): the port is part of upstream.** Upstream includes the OPD2415 as a community port since 0.14.0. The lab tablet runs the upstream release 1.2.0 with one local Bluetooth addition, which is not in this branch. The code in this branch is the upstream 1.2.0 code. Only the OPD2415 documents and [tools/opd2415/](tools/opd2415/) are different.
+> **Status (2027-01-02): the port is part of upstream.** Upstream includes the OPD2415 as a community port since 0.14.0. The lab tablet runs the upstream release 1.3.0 with one local Bluetooth addition, which is not in this branch. The code in this branch is the upstream 1.3.0 code. Only the OPD2415 documents and [tools/opd2415/](tools/opd2415/) are different.
 
 ## Board differences
 
@@ -60,6 +60,7 @@ The lab tablet operates with the upstream code. On 2026-12-27, PPS charging star
 | 2026-12-18 | 0.12.3 | Last version with code of this fork |
 | 2026-12-27 | 0.17.0 | Unmodified upstream release |
 | 2026-12-31 | 1.2.0 | Upstream release, with a local Bluetooth addition on the tablet |
+| 2027-01-02 | 1.3.0 | Upstream release, with the same local addition |
 
 ## Credits
 

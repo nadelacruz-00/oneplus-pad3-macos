@@ -3,7 +3,7 @@
 # app, which the utilities build re-signs with the Accessibility entitlement.
 
 [erhaistatus]
-version = "1.2.1"
-url = "https://github.com/yzddmr6/ErhaiStatus/releases/download/v1.2.1/ErhaiStatus-1.2.1.zip"
-filename = "ErhaiStatus-1.2.1.zip"
-sha256 = "d9466183ce35e2cf977045416e1ee762643ea244d44a60c126628ecbcfe68207"
+version = "1.3.0"
+url = "https://github.com/yzddmr6/ErhaiStatus/releases/download/v1.3.0/ErhaiStatus-1.3.0.zip"
+filename = "ErhaiStatus-1.3.0.zip"
+sha256 = "f881d22ec2a9482c72fd027e1537adbba1bd10b3f98391ec2a22a51cd1d3904d"

@@ -44,7 +44,7 @@ enum StaStep : int {
 enum StaError : int {
   kStaErrNone = 0, kStaErrNoProfile = -1, kStaErrNotFound = -2, kStaErrSecurity = -3, kStaErrTimeout = -4,
   kStaErrStartRefused = -5, kStaErrAuthRefused = -6, kStaErrAssocRefused = -7, kStaErrNoAnswer = -8, kStaErrBuild = -9,
-  kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12,
+  kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12, kStaErrPeerAssocRefused = -13,
 };
 
 // Keep radar distinct for diagnostics and passive operation. A permitted radar channel competes
@@ -149,6 +149,7 @@ inline const char *staErrorName(int error)
   case kStaErrStartRefused: return "the firmware refused to start the device";
   case kStaErrAuthRefused: return "the access point refused the authentication";
   case kStaErrAssocRefused: return "the access point refused the association";
+  case kStaErrPeerAssocRefused: return "the firmware refused the peer's association";
   case kStaErrNoAnswer: return "the access point did not answer";
   case kStaErrBuild: return "a message could not be built";
   case kStaErrDisconnected: return "the access point ended the association";
@@ -186,8 +187,7 @@ struct StaOptions {
   uint32_t profileWaitMs = kAssocProfileWaitMs;
   uint32_t stepMs = 3000;              // a command's answer (the start response, the peer map, the confirmation)
   uint32_t frameWaitMs = kAssocFrameWaitMs, frameTries = kAssocFrameTries;
-  uint32_t rescans = 3, scanWaitMs = kScanWaitMsDefault;
-  uint32_t paceMs = 20;                // between the many small commands of 704 and 707
+  uint32_t rescans = 2, scanWaitMs = kScanWaitMsDefault;
   int32_t minRssi5 = -82;              // a 5 GHz access point weaker than this loses to a stronger 2.4 GHz one
   uint32_t phy = 0;                    // boot 10r: the most wanted (WifiHtVht.h kPhyLegacy, kPhyHt, kPhyVht)
   // One scan of our own before the choice (a rejoin after an end that was not ours: a supplicant scans after such a disconnect).
@@ -272,7 +272,7 @@ struct Sta {
   PhyChoice phy;                       // boot 10r: this candidate's HT/VHT (postVdevStart)
   StaEnv env;
   int step = kStaIdle, error = kStaErrNone, failedStep = 0;
-  uint64_t began = 0, deadline = 0, pace = 0, sentAt = 0, stepAt = 0;
+  uint64_t began = 0, deadline = 0, retryAt = 0, sentAt = 0, stepAt = 0;
   // the profile (the name's bytes are kept only to compare them with the scan list's)
   bool profileSet = false, bssidGiven = false;
   uint8_t ssid[kSsidMax] = {}, ssidLength = 0, security = 0, bssidPref[6] = {};
@@ -364,7 +364,13 @@ inline uint16_t staOwnRsnCaps(const Sta &s)
 inline void staKeyInstalled(Sta &s, bool group)
 {
   if (!group) {
-    if (staPmfActive(s)) s.pmf.txProtected = true;
+    if (staPmfActive(s)) {
+      s.pmf.txProtected = true;
+      // IEEE 802.11-2020 section 12.5.3.4.4 a); Linux net/mac80211/wpa.c:561:
+      // a fresh pairwise TK resets receiver replay state (identical TKs are skipped in NetKeys).
+      s.pmf.rxMgmtPnSet = false;
+      s.pmf.rxMgmtPn = 0;
+    }
     return;
   }
   const uint32_t others = s.group.others;
@@ -1126,15 +1132,18 @@ inline uint32_t staSaePortAuth(Sta &s, uint32_t transaction, uint16_t status, co
   return uint32_t(d);
 }
 
-// The probe requests' rates (a probe request must carry them): the 5 GHz band's eight OFDM rates; the 2.4 GHz band's four
-// CCK rates and four OFDM ones, and the other four OFDM rates as extended rates (500 kb/s units, bit 7 basic).
-inline constexpr uint8_t kProbeIes5[] = {kDot11ElementRates, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
-inline constexpr uint8_t kProbeIes24[] = {kDot11ElementRates, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
-                                          kDot11ElementExtRates, 4, 0x30, 0x48, 0x60, 0x6c};
+// The probe requests' rates (a probe request must carry them): the 2.4 GHz band's four CCK rates and four OFDM ones, and the
+// other four OFDM rates as extended rates; then the 5 GHz band's eight OFDM rates (500 kb/s units, bit 7 basic). A scan of both
+// bands carries both, in this order, as mac80211's does (ieee80211_put_preq_ies).
+inline constexpr uint32_t kProbeIes24Bytes = 16;
+inline constexpr uint8_t kProbeIes[] = {kDot11ElementRates, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
+                                        kDot11ElementExtRates, 4, 0x30, 0x48, 0x60, 0x6c,
+                                        kDot11ElementRates, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
 
 // A scan's channels and probes by kind: 1, an active scan whose probes name each of `names` (`count` of them, the caller's:
 // the request points at them) on the 5 GHz channels the station may transmit on; 2, the same on 2.4 GHz (a network that hides
-// its name answers only a probe that names it); 3, passive over every channel. A kind with no channel of its own becomes 3.
+// its name answers only a probe that names it); 3, passive over every channel; 4, active over every channel, where the
+// firmware only listens on those the channel list marks passive. A kind with no channel of its own becomes 3.
 // Returns the kind planned; the identifiers are the caller's. Level 7's own scans and the menu's scans for names
 // (WifiNameScan.h) plan with it.
 inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint32_t kind, const WmiScanName *names,
@@ -1156,7 +1165,7 @@ inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint
         uint32_t keep = 0;
         for (uint32_t i = 0; i < req.channelCount; ++i) {
           const bool five = req.channels[i] >= 4900;
-          if ((kind == 1) == five) req.channels[keep++] = req.channels[i];
+          if (kind == 4 || (kind == 1) == five) req.channels[keep++] = req.channels[i];
         }
         req.channelCount = keep;
       }
@@ -1168,15 +1177,17 @@ inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint
   if (kind != 3) {
     req.ssids = names;
     req.ssidCount = count;
-    req.extraIe = kind == 1 ? kProbeIes5 : kProbeIes24;
-    req.extraIeLength = kind == 1 ? uint32_t(sizeof kProbeIes5) : uint32_t(sizeof kProbeIes24);
+    req.extraIe = kind == 1 ? kProbeIes + kProbeIes24Bytes : kProbeIes;
+    req.extraIeLength = kind == 1   ? uint32_t(sizeof kProbeIes) - kProbeIes24Bytes
+                        : kind == 2 ? kProbeIes24Bytes
+                                    : uint32_t(sizeof kProbeIes);
   }
   return kind;
 }
 
-// Level 7's own scan number `n` (0, 1, ...): the first is kind 1 (directed, 5 GHz), the second kind 2 (directed, 2.4 GHz), the
-// rest kind 3 (passive). `probe` holds the profile's name for the request while
-// its command is built. Returns the kind (1, 2, 3).
+// Level 7's own scan number `n` (0, 1, ...): the first is kind 4 (directed), the rest kind 3 (passive). Each covers every
+// channel: the choice and the candidates after it need all the network's access points. `probe` holds the profile's name for
+// the request while its command is built. Returns the kind.
 inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req, WmiScanName &probe)
 {
   renew(req);
@@ -1186,7 +1197,7 @@ inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req, WmiScanN
   probe = WmiScanName();
   probe.length = s.ssidLength <= kSsidMax ? s.ssidLength : kSsidMax;
   for (uint32_t i = 0; i < probe.length; ++i) probe.bytes[i] = s.ssid[i];
-  return planDirected(req, s.env.chanList, n < 2 ? n + 1 : 3u, &probe, 1);
+  return planDirected(req, s.env.chanList, n ? 3u : 4u, &probe, 1);
 }
 
 }  // namespace stadetail
@@ -1246,7 +1257,6 @@ inline void staSent(Sta &s, uint64_t nowMs)
 {
   s.outLength = 0;
   s.sentAt = nowMs;
-  s.pace = nowMs + s.options.paceMs;
   s.lastCommandStep = uint32_t(s.outStep);
   ++s.commands;
 }
@@ -1436,7 +1446,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       if (!s.saeActive && (s.step == kStaAuth || s.step == kStaAssoc) && s.tries < s.options.frameTries) {
         s.frameOut = false;
         s.authAnswered = false;
-        s.pace = nowMs + 120;
+        s.retryAt = nowMs + 120;
         if (s.step == kStaAssoc) enter(s, kStaAuth, nowMs, s.options.frameWaitMs);
         return true;
       }
@@ -1455,7 +1465,11 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   case kWmiEvtPeerAssocConf: {
     PeerAssocConf c;
     if (!assocParsePeerAssocConf(c, payload, length) || c.vdevId != s.options.vdevId) return false;
-    if (s.step == kStaPeerAssoc && !s.peerAssocConf) {
+    if (s.step == kStaPeerAssoc && !s.peerAssocConf && s.peerAssocSent && !s.outLength && sameMac(c.peer, s.bssid)) {
+      if (c.status != 0) {
+        failCandidate(s, kStaErrPeerAssocRefused, nowMs);
+        return true;
+      }
       s.peerAssocConf = true;
       say(s, kStaRepPeerAssocConf, 1, uint32_t(nowMs - s.sentAt));
     }
@@ -1541,7 +1555,6 @@ inline int staRun(Sta &s, uint64_t nowMs)
     else if (nowMs > s.deadline + s.options.stepMs && s.step != kStaTeardown) fail(s, kStaErrTimeout, nowMs);
     return s.step;
   }
-  const bool paced = nowMs >= s.pace;
   switch (s.step) {
   case kStaProfileWait:
     if (s.profileSet) {
@@ -1612,7 +1625,6 @@ inline int staRun(Sta &s, uint64_t nowMs)
     }
     break;
   case kStaParams:
-    if (!paced) break;
     if (s.paramsSent < kStaParamCount) {
       if (!postParam(s, s.paramsSent)) fail(s, kStaErrBuild, nowMs);
       else ++s.paramsSent;
@@ -1621,7 +1633,6 @@ inline int staRun(Sta &s, uint64_t nowMs)
     enter(s, kStaPeerCreate, nowMs, s.options.stepMs);
     break;
   case kStaPeerCreate:
-    if (!paced) break;
     if (!s.peerCreated) {
       const uint32_t vdev = s.options.vdevId;
       const uint8_t *peer = s.bssid;
@@ -1651,7 +1662,6 @@ inline int staRun(Sta &s, uint64_t nowMs)
     break;
   }
   case kStaPeerData: {
-    if (!paced) break;
     const uint32_t vdev = s.options.vdevId;
     const uint8_t *peer = s.bssid;
     if (!s.routingSent) {
@@ -1680,7 +1690,6 @@ inline int staRun(Sta &s, uint64_t nowMs)
   }
   case kStaVdevStart:
     if (!s.vdevStartSent) {
-      if (!paced) break;
       if (!postVdevStart(s)) {
         fail(s, kStaErrBuild, nowMs);
         break;
@@ -1693,7 +1702,6 @@ inline int staRun(Sta &s, uint64_t nowMs)
     break;
   case kStaAuth:
     if (s.saeActive) {
-      if (!paced) break;
       const SaeTick tick = saeRelayTick(s.sae, nowMs, s.options.frameTries, s.options.frameWaitMs * 2);
       if (tick == kSaeTickRetry) {
         if (!postAuthSae(s, s.sae.lastTransaction, s.sae.lastPayload, s.sae.lastPayloadBytes))
@@ -1707,7 +1715,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
   case kStaAssoc: {
     const bool auth = s.step == kStaAuth;
     if (!s.frameOut) {
-      if (!paced) break;
+      if (nowMs < s.retryAt) break;
       if (s.tries >= s.options.frameTries) {
         failCandidate(s, kStaErrNoAnswer, nowMs);
         break;
@@ -1727,7 +1735,6 @@ inline int staRun(Sta &s, uint64_t nowMs)
   }
   case kStaPeerAssoc:
     if (!s.peerAssocSent) {
-      if (!paced) break;
       s.peerAssocSent = true;
       if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
       break;
@@ -1771,8 +1778,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
     // answer is reported and the teardown goes on.
     const uint32_t vdev = s.options.vdevId;
     const uint8_t *peer = s.bssid;
-    if (!paced || (s.teardownWait && nowMs < s.teardownWait && !(s.tdPhase == 4 && s.peerDeleted) &&
-                   !(s.tdPhase == 6 && s.vdevStopped)))
+    if (s.teardownWait && nowMs < s.teardownWait && !(s.tdPhase == 4 && s.peerDeleted) && !(s.tdPhase == 6 && s.vdevStopped))
       break;
     switch (s.tdPhase) {
     case 0:

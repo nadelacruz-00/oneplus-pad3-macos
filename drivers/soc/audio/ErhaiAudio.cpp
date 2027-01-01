@@ -73,9 +73,9 @@ void control(void *,int level,int muted) {
     IOLockUnlock(lock);
     if(service) service->setProperty("PlaybackGainQ15",gainQ15,32);
 }
-unsigned capture(void *,int16_t *stereo,unsigned count) {
+unsigned capture(void *,int16_t *plain,int16_t *recorded,unsigned count) {
     IOLockLock(lock);
-    unsigned n=inputAvailable ? erhaicapture::popLocked(stereo,count) : 0;
+    unsigned n=inputAvailable ? erhaicapture::popLocked(plain,recorded,count) : 0;
     IOLockUnlock(lock);
     return n;
 }

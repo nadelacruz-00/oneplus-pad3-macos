@@ -686,7 +686,7 @@ constexpr uint32_t kWmiPdevParamTxChainMask = 0x01, kWmiPdevParamRxChainMask = 0
 // two ends of Sm8750Dwc3's USB network.
 constexpr uint8_t kLocalMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x04};
 
-// ---- the receive buffers and the scan's diagnostics (P23, docs §10.28) ----
+// ---- the receive buffers (P23, docs §10.28) ----
 // On this chip family the receive DMA has no buffers of its own: the host fills a ring of empty buffers for the firmware
 // (host to firmware, "software to software"), and the firmware hands them on to one buffer ring per radio, which the host
 // also provides (empty). No frame — not even a beacon the firmware would forward as a management-frame event — can be received
@@ -720,29 +720,21 @@ constexpr uint32_t kRxBufAddrHiMask = 0xffu, kRxBufRbmShift = 8, kRxBufCookieShi
 // rx_refill_buf_ring uses rxdma_buf_ring_size=8192 (core.c:57; DP_RXDMA_REFILL_RING_SIZE=2048 in dp.h:215 is rx_buf_size
 // passed to ath12k_dp_tx_htt_rx_filter_setup at dp_htt.c:1245,982-985), rx_mac_buf_ring uses DP_RX_MAC_BUF_RING_SIZE=4096
 // (dp.h:214, dp_rx.c:1713), rxdma_err_dst_ring uses DP_RXDMA_ERR_DST_RING_SIZE=1024 (dp.h:216, dp_rx.c:1725). Monitor-status
-// rings stay at 64 (scan diagnostics only).
+// rings stay at 64 (nothing reads their buffers).
 constexpr uint32_t kRxRefillEntries = 8192, kRxMacBufEntries = 4096, kRxErrDstEntries = 1024, kRxMonStatusEntries = 64;
 constexpr uint32_t kRxBufferBytes = 2048, kRxRadios = 2;
-// The scan's diagnostics: the firmware's channel-information event (one at the start and one at the end of every channel visit:
-// its counters of busy and receiving cycles and its noise floor say whether the radio hears anything at all), and its radio
-// statistics (WMI_REQUEST_STATS for the radio, answered by WMI_UPDATE_STATS: the receive counters say whether frames reached
-// the firmware). Channel information: error (0), frequency (1), start 0 / end 1 (2), noise floor (3), busy cycles (4), all
-// cycles (5), two power words (6, 7), receiving cycles (8), our network's (9), 11b data time (10), transmitting cycles (11),
-// the counters' clock in MHz (12), the device (13).
+// The firmware's statistics (WMI_REQUEST_STATS, answered by WMI_UPDATE_STATS).
 constexpr uint32_t kWmiEvtUpdateStats = 0x1d004;
 constexpr uint32_t kWmiCmdRequestStats = 0x16001;
-constexpr uint32_t kWmiTagChanInfoEvent = 0x026, kWmiTagRequestStatsCmd = 0x08f, kWmiTagStatsEvent = 0x046;
-constexpr uint32_t kWmiStatsPdev = 1u << 2, kWmiStatsVdev = 1u << 3;
+constexpr uint32_t kWmiTagRequestStatsCmd = 0x08f, kWmiTagStatsEvent = 0x046;
+constexpr uint32_t kWmiStatsVdev = 1u << 3;
 // A device record (level 8, boot 10q), 41 words: the device, the beacons' and the data's SNR, frames sent per access category
 // (4), frames received, retries per category (4), failures per category (4), RTS failures and successes, receive errors,
 // receive discards, frames not acknowledged, the last ten transmit rates and the last ten beacon RSSIs.
 constexpr uint32_t kWmiVdevStatsWords = 41;
 // The stats event: its fixed structure (stats kind, then how many radio, device, peer, beacon-filter, channel, MIB records,
-// the radio, beacon and two extended peer counts) and a byte array of records. A radio record is 44 words: 7 of its own (noise
-// floor, transmitting, receiving, busy and all cycles, PHY errors, power), 23 of transmission, 14 of reception (mid-PPDU route
-// changes, statuses received, four fragment counters, MSDUs and MPDUs through the data interface, MSDUs and MPDUs delivered
-// to the firmware itself, oversize A-MSDUs, PHY errors, PHY errors dropped, MPDU errors).
-constexpr uint32_t kWmiStatsEventWords = 11, kWmiPdevStatsWords = 44, kWmiPdevStatsRxAt = 30;
+// the radio, beacon and two extended peer counts) and a byte array of records. A radio record is 44 words.
+constexpr uint32_t kWmiPdevStatsWords = 44;
 
 // ---- level 7: the regulatory event, the channel list, a started station, a peer, the association (WifiSta.h, WifiAssoc.h) ----
 // Wire facts of the same Ubuntu tree (docs/drivers/wifi.md section 3): the identifiers count up from their group's first
@@ -916,7 +908,7 @@ constexpr uint8_t kCcmpExtIv = 0x20;
 constexpr uint32_t kAssocProfileWaitMs = 600000;  // for the join profile; our choice
 constexpr uint32_t kAssocFrameWaitMs = 500, kAssocFrameTries = 3;   // an authentication or association answer, and retries
 constexpr uint32_t kBgScanId = 0xa020;             // level 7's background scan (published)
-constexpr uint32_t kAssocScanId = 0xa010;          // level 7's own scans: clear of level 6's 0xa000 and 0xa002
+constexpr uint32_t kAssocScanId = 0xa010;          // level 7's own scans: clear of level 6's 0xa000
 constexpr uint32_t kNameScanId = 0xa030;           // the menu's scans for a name (WifiNameScan.h), this and the next in turn
 constexpr uint32_t kAssocFrameBuffers = 4, kAssocFrameBytes = 1024;
 

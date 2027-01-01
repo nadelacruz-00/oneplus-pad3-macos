@@ -6,9 +6,10 @@
 //
 // The bundle comes from the SEC handoff when the boot image embeds one, or
 // else from the entry's volume: EFI/DARWIN/BOOT.BIN by default, falling back
-// to EFI/DARWIN/BOOT.PREV.BIN when BOOT.BIN failed twice in a row (the boot
-// guard counters in macos_nvram) or cannot be read/validated. The firmware's
-// UFS driver stops the controller at ExitBootServices.
+// to EFI/DARWIN/BOOT.PREV.BIN when BOOT.BIN failed (`boot_bin` in
+// boot/guard/boot_guard.h) or cannot be read/validated; without a BOOT.PREV.BIN
+// that loads, BOOT.BIN is tried again. The firmware's UFS driver stops the
+// controller at ExitBootServices.
 #include <PiDxe.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -194,7 +195,7 @@ DarwinLoaderBoot(
     // A boot image that embeds a bundle boots it for every macOS entry: a development RAM image started from the
     // installed menu reads only the tablet's identity from the entry's volume.
     BOOLEAN embedded = mHandoff->bundle != NULL;
-    BOOLEAN usedPrev = FALSE;
+    int usedPrev = 0, triedOther = 0;
     struct boot_ui ui = {0};
     prepare_boot_screen(&ui, embedded);
     struct stage0_sdam_io sdam;
@@ -489,7 +490,7 @@ TryBundle:
         if (embedded) {
             (VOID)boot_guard_clear_launcher(&guardIo);
         } else {
-            (VOID)boot_darwin_record_attempt(&guardIo, usedPrev ? 1 : 0);
+            (VOID)boot_darwin_record_attempt(&guardIo, usedPrev);
         }
     }
 
@@ -518,9 +519,9 @@ FailBeforeExit:
         FreePages((VOID *)allocated, allocatedPages);
         allocated = NULL;
     }
-    if (!embedded && !usedPrev) {
-        checkpoint(box, "DarwinBoot primary bundle failed; trying BOOT.PREV.BIN\n");
-        usedPrev = TRUE;
+    if (!embedded && boot_darwin_try_other(&usedPrev, &triedOther)) {
+        checkpoint(box, usedPrev ? "DarwinBoot BOOT.BIN did not load; trying BOOT.PREV.BIN\n"
+                                 : "DarwinBoot BOOT.PREV.BIN did not load; trying BOOT.BIN\n");
         goto TryBundle;
     }
     if (ui.BarBuf) FreePool(ui.BarBuf);

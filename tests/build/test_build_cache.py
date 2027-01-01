@@ -21,6 +21,9 @@ import unittest
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'tests'))
+import reuse
+reuse.scripts_and_toml()
 sys.path.insert(0, str(REPO / 'tools/installer'))
 sys.path.insert(0, str(REPO / 'tools/build-support'))
 sys.path.insert(0, str(REPO / 'image'))
@@ -203,6 +206,38 @@ class ProductCacheTest(unittest.TestCase):
         (entry / '.complete').unlink()
         self.assertTrue(product_cache.store_tree(cache, 'sample', key, items, metadata={'tag': 4}, private=True))
         self.assertEqual(product_cache.restore_tree(cache, 'sample', key, [('big.img', dst / 'b4')], private=True), {'tag': 4})
+
+    def test_store_rejects_unreadable_subdirectory(self):
+        cache = self.root / 'cache'
+        src = self.root / 'src'
+        sub = src / 'bin'
+        sub.mkdir(parents=True)
+        (sub / 'tool').write_bytes(b'binary')
+        sub.chmod(0o100)
+        self.addCleanup(sub.chmod, 0o700)
+        key = 'a' * 64
+        self.assertFalse(product_cache.store_tree(cache, 'sample', key, [('install', src)]))
+        self.assertFalse((cache / 'sample' / key).exists())
+        self.assertFalse(list((cache / 'sample').glob('.tmp-*')))
+
+    def test_restore_preserves_destination_on_directory_read_error(self):
+        cache = self.root / 'cache'
+        src = self.root / 'src'
+        (src / 'bin').mkdir(parents=True)
+        (src / 'bin/tool').write_bytes(b'binary')
+        key = 'a' * 64
+        self.assertTrue(product_cache.store_tree(cache, 'sample', key, [('install', src)]))
+        sub = cache / 'sample' / key / 'install/bin'
+        # Search permission lets manifest checks stat the named tool, but listing the directory fails.
+        sub.chmod(0o100)
+        self.addCleanup(sub.chmod, 0o700)
+        dst = self.root / 'out'
+        dst.mkdir()
+        (dst / 'old').write_bytes(b'keep')
+        with self.assertRaises(PermissionError):
+            product_cache.restore_tree(cache, 'sample', key, [('install', dst)])
+        self.assertEqual((dst / 'old').read_bytes(), b'keep')
+        self.assertEqual((sub / 'tool').read_bytes(), b'binary')
 
     def test_store_tree_is_best_effort_on_oserror(self):
         cache = self.root / 'ro-cache'
@@ -736,8 +771,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         def keys():
             build = runpy.run_path(str(repo / 'tools/build'))
             prebuilt = runpy.run_path(str(repo / 'tools/build-support/prebuilt.py'))
-            return {**prebuilt['expected_components'](build),
-                    'collection': build['collection_link_version'](False, '0' * 64, build['driver_versions']())}
+            components = prebuilt['expected_components'](build)
+            return components | {'collection': build['collection_link_version'](False, '0' * 64, components['drivers'])}
 
         before = keys()
         # What git tracks for people and for the host tests is in no build.

@@ -147,6 +147,14 @@ class PrebuiltTests(unittest.TestCase):
             src_out, inputs, dist = self._pack_fresh(root)
             manifest = self.prebuilt['verify_clean_prebuilt'](dist)
             self.assertEqual(manifest['version'], (REPO / 'VERSION').read_text().strip())
+            # What erhai-update on macOS goes by: Apple's local header, name, longest extra field and stored bytes.
+            self.assertRegex(manifest['macos'], r'^\d+(\.\d+)+ \(\w+\)$')
+            kernel = manifest['kernelcache']
+            members = tomllib.loads((REPO / 'pins/apple.lock.toml').read_text())['member']
+            member = next(m for m in members if m['sha256'] == kernel['sha256'])
+            self.assertEqual((kernel['file'], kernel['start'], kernel['length'] - member['compressed'] - len(member['path'])),
+                             (member['file'], member['header'], 30 + 65535))
+            self.assertIn(manifest['macos'].split('(')[1][:-1], kernel['url'])
 
             # Hydrate into a brand-new output directory (zero Xcode, zero sources).
             hydrated = root / 'hydrated-out'

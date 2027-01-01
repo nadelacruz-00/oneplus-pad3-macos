@@ -47,6 +47,20 @@ typedef int           boot_guard_s32;
 #define BOOT_GUARD_MAX_ATTEMPTS   2u
 #define BOOT_GUARD_CAP            255u
 
+/*
+ * `boot_bin` says which file macOS starts next. Nothing tells a hang from a start that the user or an empty battery cut short,
+ * so BOOT.BIN gets one more start after BOOT.PREV.BIN ran, and BOOT.PREV.BIN stays only when that one fails too.
+ *   0, 1  BOOT.BIN: nothing is against it, or one start that did not reach the desktop
+ *   2     BOOT.PREV.BIN: two such starts
+ *   3     BOOT.BIN: BOOT.PREV.BIN was started
+ *   4     BOOT.PREV.BIN: BOOT.BIN was started after that and did not reach the desktop
+ *   5     BOOT.BIN: BOOT.PREV.BIN was started again and did not reach the desktop
+ *   6     BOOT.PREV.BIN: it did, and is the one until an update replaces BOOT.BIN
+ */
+#define BOOT_GUARD_ON_PREV        3u
+#define BOOT_GUARD_ON_PREV_AGAIN  5u
+#define BOOT_GUARD_STAY_ON_PREV   6u
+
 struct boot_guard {
 	boot_guard_u8 launcher;
 	boot_guard_u8 boot_bin;
@@ -147,6 +161,14 @@ static inline int boot_guard_decode(
 	return 1;
 }
 
+/* `boot_bin` once the file that was started reached the desktop. */
+static inline boot_guard_u8 boot_guard_settled(boot_guard_u8 boot_bin)
+{
+	if (boot_bin >= BOOT_GUARD_ON_PREV_AGAIN)
+		return BOOT_GUARD_STAY_ON_PREV;
+	return boot_bin == BOOT_GUARD_ON_PREV ? BOOT_GUARD_ON_PREV : 0u;
+}
+
 /* Fills `st` with the newest valid record; an unreadable slot counts as invalid. */
 static inline void boot_guard_load(const struct boot_guard_io *io, struct boot_guard_state *st)
 {
@@ -241,12 +263,29 @@ static inline boot_guard_u8 boot_guard_note_linux(const struct boot_guard_io *io
 	return boot_guard_store(io, &st, &g) == 0 ? g.linux_os : 0u;
 }
 
-static inline int boot_guard_clear(const struct boot_guard_io *io)
+/* Linux reached its login, or the next start was asked for: no loop is left for the menu to pause. Neither says anything about
+ * BOOT.BIN, and `boot_bin` stays. */
+static inline int boot_guard_unpause(const struct boot_guard_io *io)
 {
+	struct boot_guard_state st;
 	struct boot_guard g;
 
+	boot_guard_load(io, &st);
 	boot_guard_zero(&g);
-	return boot_guard_write(io, &g);
+	g.boot_bin = st.g.boot_bin;
+	return boot_guard_store(io, &st, &g);
+}
+
+/* macOS reached its login, at the login window and again on the desktop: every counter is zero but what is left of `boot_bin`. */
+static inline int boot_guard_clear(const struct boot_guard_io *io)
+{
+	struct boot_guard_state st;
+	struct boot_guard g;
+
+	boot_guard_load(io, &st);
+	boot_guard_zero(&g);
+	g.boot_bin = boot_guard_settled(st.g.boot_bin);
+	return boot_guard_store(io, &st, &g);
 }
 
 #ifdef __cplusplus

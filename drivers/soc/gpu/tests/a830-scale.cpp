@@ -2,7 +2,7 @@
 /* The external display's frames drawn at the size of its mode (Adreno830Scale.h): what the 2D engine is told, behind whose jobs it runs, how
  * a job that goes wrong ends, and what stays wired. */
 #include "GpuRig.h"
-#include "Adreno830Scale.h"
+#include "Adreno830Mirror.h"
 #include <thread>
 
 struct Blit {std::map<uint32_t,uint32_t> regs;};
@@ -199,10 +199,208 @@ static void endings()
     CHECK(s.draw()!=kIOReturnSuccess);
 }
 
+/* WindowServer's requests (26C91): every copy has option bits 12, 13 and 53, the border of a picture of another shape 13, 49 and 53. */
+constexpr uint64_t bits(auto... at) {return ((UINT64_C(1)<<at)|...);}
+constexpr uint64_t Copy=bits(12,13,53),Fill=bits(13,49,53);
+
+static MirrorJob mirrorJob(uint64_t options=Copy)
+{
+    unsigned char raw[0x1b0]={};
+    auto put=[&](unsigned at,auto value) {std::memcpy(raw+at,&value,sizeof value);};
+    put(0,1);put(4,2);put(8,13ull);put(16,17ull);put(24,19ull);put(32,options);
+    put(0x28,4ull<<16);put(0x38,600ull<<16);put(0x40,360ull<<16);put(0x48,640);put(0x4c,360);
+    put(0x60,12);put(0x64,8);put(0x68,280);put(0x6c,160);put(0x70,320);put(0x74,180);
+    if(options&MirrorWriteOnly)put(0xcc,uint16_t(0xff));
+    MirrorJob j{};
+    std::memcpy(&j.q,raw,sizeof raw);
+    return j;
+}
+
+static void mirrorRequests()
+{
+    for(const uint64_t options:{Copy,Copy|bits(8),Copy|bits(52),Copy|bits(7),Fill,Fill|bits(52)}) {
+        MirrorJob j=mirrorJob(options);
+        CHECK(!mirrorGeometry(j) && j.output.fill==!!(options&MirrorWriteOnly) && j.output.nearest==!!(options&MirrorNearest));
+        CHECK(j.r.source.x==4 && !j.r.source.y && j.r.source.w==600 && j.r.source.h==360);
+        CHECK(j.r.destination.x==12 && j.r.destination.y==8 && j.r.destination.w==280 && j.r.destination.h==160);
+    }
+    /* A rotation, a custom filter, a rectangle of zeros, a colour conversion and the scaler's other work. */
+    for(const unsigned bit:{0,6,28,30,36,40,54}) {MirrorJob j=mirrorJob(Copy|bits(bit));CHECK(mirrorGeometry(j));}
+    const auto refused=[](auto change,uint64_t options=Copy) {MirrorJob j=mirrorJob(options);change(j.q);CHECK(mirrorGeometry(j));};
+    refused([](MirrorRequest &q) {q.swap[1]=1;});
+    for(int i=0;i<4;++i) {
+        refused([i](MirrorRequest &q) {q.colors[i].type=1;});
+        refused([i](MirrorRequest &q) {q.colors[i].second=1;});
+    }
+    refused([](MirrorRequest &q) {q.green=1;},Fill);
+    refused([](MirrorRequest &q) {q.from[0]=41<<16;});
+    refused([](MirrorRequest &q) {q.from[3]=UINT64_MAX;});
+    refused([](MirrorRequest &q) {q.to[0]=41;},Fill);
+    refused([](MirrorRequest &q) {q.targetWidth=0;});
+    refused([](MirrorRequest &q) {q.height=16385;});
+    {
+        MirrorJob j=mirrorJob();   /* no rectangles: all of both */
+        for(auto &v:j.q.from)v=0;
+        for(auto &v:j.q.to)v=0;
+        CHECK(!mirrorGeometry(j) && j.r.source.w==640 && j.r.source.h==360 && j.r.destination.w==320 && j.r.destination.h==180);
+    }
+    {
+        MirrorJob j=mirrorJob();   /* from half a pixel on to the last one: whole pixels, none past the end */
+        j.q.from[0]=0x8000;j.q.from[2]=(640ull<<16)-0x8000;
+        CHECK(!mirrorGeometry(j) && j.r.source.x==1 && j.r.source.w==639);
+    }
+}
+
+static void mirrorWords()
+{
+    Scale s;
+    const SurfacePixels compressed=gpuScalePixels(640,360),plain{64,2560,4,0,0};
+    constexpr uint32_t Bgra=0x42475241,L10r=0x6c313072,W30r=0x77333072,Half=0x52476841;
+    /* The destination's word, the engine's control and output words, and black: eight bits a colour as such, the others through half floats. */
+    const struct {uint32_t from;bool packed;uint32_t to;bool flags;uint32_t format,control,made,black,opaque;} kinds[]={
+        {Bgra,true,Bgra,false,0x430,0x0f03000,0xf180,0,0xff},{Bgra,false,Bgra,true,0x1337,0x3f03700,0xf310,0,0x3c00},
+        {L10r,true,L10r,false,0x437,0x3f03700,0xf310,0,0x3c00},{W30r,true,W30r,false,0x437,0x3f03700,0xf310,0x3602,0x3c00},
+        {Bgra,true,Half,false,0x62,0x3f06200,0xf310,0,0x3c00}};
+    const auto surface=[&](MirrorSurface &m,uint32_t format,const SurfacePixels &p) {
+        m={static_cast<OSObject *>(s.frame),s.frame->memory,0,s.frame->bytes,p,format};
+    };
+    for(const auto &kind:kinds)for(const uint64_t options:{Copy,Copy|bits(7),Fill}) {
+        MirrorJob j=mirrorJob(options);
+        const bool fill=options==Fill;
+        const SurfacePixels out=kind.flags?gpuScalePixels(320,180):SurfacePixels{64,kind.to==Half?2560u:1344u,kind.to==Half?8u:4u,0,0};
+        CHECK(!mirrorGeometry(j));
+        IOSurface *target=Rig::surface(2,1<<20,{&s.app.task});
+        if(!fill)surface(j.from,kind.from,kind.packed?compressed:plain);
+        j.to={static_cast<OSObject *>(target),target->memory,0,target->bytes,out,kind.to};
+        j.from.bytes=j.from.bytes?gpuScaleBytes(j.from.pixels,360):0;
+        CHECK(j.from.bytes<=s.frame->bytes);
+        const char *why=mirrorFormats(j);
+        CHECK(!why);
+        uint32_t words[Adreno830ScaleWords];
+        const auto blits=decode(words,adreno830ScaleWords(j.r,0x10000,0x20000,words,&j.output));
+        CHECK(blits.size()==1);
+        const auto &r=blits[0].regs;
+        CHECK(r.at(0x8c17)==kind.format && r.at(0x8c00)==(kind.control|(fill?0x80:0)) && r.at(0xa9bf)==kind.made);
+        CHECK(pair(blits[0],0x8c18)==0x20000+out.offset && r.at(0x8c1a)==out.bytesPerRow/64 && !!pair(blits[0],0x8c20)==kind.flags);
+        CHECK(r.at(0x8505)==A8XX_REG_XY(12,8) && r.at(0x8506)==A8XX_REG_XY(291,167));
+        if(fill) {
+            for(int i=0;i<3;++i)CHECK(r.at(0x8c2c+i)==kind.black);
+            CHECK(r.at(0x8c2f)==kind.opaque && !r.count(0xb2c0));
+        }else {
+            CHECK(r.at(0x8501)==4<<8 && r.at(0x8502)==603<<8 && !r.count(0x8c2c));
+            CHECK((r.at(0xb2c0)>>16&3)==(options&MirrorNearest?0:1));
+        }
+    }
+    const auto refused=[&](auto change) {
+        MirrorJob j=mirrorJob();
+        CHECK(!mirrorGeometry(j));
+        IOSurface *target=Rig::surface(2,1344*180+64,{&s.app.task});
+        surface(j.from,Bgra,compressed);
+        j.to={static_cast<OSObject *>(target),target->memory,0,target->bytes,{64,1344,4,0,0},Bgra};
+        CHECK(!mirrorFormats(j));
+        change(j);
+        CHECK(mirrorFormats(j));
+    };
+    refused([&](MirrorJob &j) {j.from.format=W30r;});
+    refused([&](MirrorJob &j) {j.to.format=W30r;});
+    refused([&](MirrorJob &j) {j.to.format=0;});
+    refused([&](MirrorJob &j) {j.to.object=j.from.object;});
+    refused([&](MirrorJob &j) {--j.to.bytes;});
+    refused([&](MirrorJob &j) {j.to.pixels.offset=UINT64_MAX;});
+    refused([&](MirrorJob &j) {++j.to.pixels.bytesPerRow;});
+    refused([&](MirrorJob &j) {++j.to.offset;});
+    refused([&](MirrorJob &j) {j.from.bytes=4096;});
+}
+
+/* A request of Scale's frame and a target of 320 x 180, looked up as the service does. */
+static MirrorJob mirrorLooked(Scale &s,IOSurface *target,uint64_t options)
+{
+    MirrorJob j=mirrorJob(options);
+    CHECK(!mirrorGeometry(j));
+    if(!j.output.fill) {s.frame->retain();j.from={static_cast<OSObject *>(s.frame),s.frame->memory,0,s.frame->bytes,s.request.pixels,0x42475241};}
+    target->retain();
+    j.to={static_cast<OSObject *>(target),target->memory,0,target->bytes,{0,1344,4,0,0},0x42475241};
+    CHECK(!mirrorFormats(j));
+    return j;
+}
+
+/* Sent, it is behind the job that draws the source and before one that reads the destination, both on other rings. */
+static void mirrorOrder()
+{
+    for(const uint64_t options:{Copy,Fill}) {
+        Scale s;
+        IOSurface *target=Rig::surface(2,1344*180,{&s.app.task});
+        MirrorJob j=mirrorLooked(s,target,options);
+        const auto w=s.app.queue(),reader=s.app.queue();
+        s.app.submit(w.handle,{{s.app.ib(7)},{{s.app.import(j.output.fill?2:1).handle,GpuSurfaceWrite,0}}});
+        CHECK(!mirrorSend(s.scaler,s.rig.device,j) && !j.from.object && !j.to.object && target->current);
+        s.app.submit(reader.handle,{{s.app.ib(9)},{{s.app.import(2).handle,GpuSurfaceRead,0}}});
+        s.rig.run();
+        CHECK(!s.scaler.finish(j.job));
+        CHECK((s.rig.ran==std::vector<uint32_t>{7,s.begins,9}) && s.rig.faults.empty());
+    }
+}
+
+/* Each job in line keeps its words until the GPU is done with it, and one the GPU hung in takes those behind it along. */
+static void mirrorLine()
+{
+    Scale s;
+    IOSurface *target=Rig::surface(2,1344*180,{&s.app.task});
+    std::vector<uint64_t> jobs;
+    const auto send=[&] {
+        MirrorJob j=mirrorLooked(s,target,Fill);
+        CHECK(!mirrorSend(s.scaler,s.rig.device,j));
+        jobs.push_back(j.job);
+    };
+    while(s.scaler.room() && jobs.size()<100)send();
+    CHECK(jobs.size()==32);
+    s.rig.run();
+    for(const uint64_t job:jobs)CHECK(!s.scaler.finish(job));
+    CHECK(s.scaler.room() && s.rig.ran.size()==32);
+
+    jobs.clear();
+    send();send();
+    s.rig.hang_at=s.begins;
+    s.rig.run();
+    s.rig.hang_at=0;
+    s.rig.recover(true);
+    s.rig.run();
+    for(const uint64_t job:jobs)CHECK(s.scaler.finish(job)==kIOReturnIOError);
+    jobs.clear();
+    send();
+    s.rig.run();
+    CHECK(!s.scaler.finish(jobs[0]));
+}
+
+/* What was not sent with the request is once its events came. Whoever waits for the two surfaces goes on, also after a picture that failed. */
+static void mirrorEvents()
+{
+    for(const IOReturn result:{kIOReturnSuccess,kIOReturnIOError})for(const bool sent:{false,true})for(const int has:{0,1,2,3}) {
+        if(sent && has)continue;
+        IOSurface *const event[2]={Rig::surface(1,4096,{}),Rig::surface(2,4096,{})};
+        MirrorJob j=mirrorJob();
+        j.sent=sent;j.job=5;
+        std::vector<uint64_t> seen,due;
+        for(int i=0;i<2;++i)if(has>>i&1) {
+            j.events[i]=static_cast<OSObject *>(event[i]);
+            j.q.events[i]={1,0,10u+i,20u+i};
+            due.push_back(10+i);
+        }
+        if(!sent)due.push_back(1);
+        due.push_back(5);
+        for(int i=0;i<2;++i)if(has>>i&1)due.push_back(20+i);
+        const auto note=[&](OSObject *,uint64_t value) {seen.push_back(value);};
+        CHECK(mirrorRun(j,note,[&](MirrorJob &) {seen.push_back(1);},[&](uint64_t job) {seen.push_back(job);return result;},note)==result && seen==due);
+        j.sent=true;j.status=kIOReturnNoMemory;seen.clear();
+        CHECK(mirrorRun(j,note,[&](MirrorJob &) {seen.push_back(1);},[&](uint64_t job) {seen.push_back(job);return result;},note)==kIOReturnNoMemory);
+        CHECK(seen.size()==size_t(has&1)+(has>>1));
+    }
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    instructions();order();targets();endings();
+    instructions();mirrorRequests();mirrorWords();mirrorOrder();mirrorLine();mirrorEvents();order();targets();endings();
     HostShutdown();
     if(!failures)std::puts("a830 scale: ok");
     return failures!=0;

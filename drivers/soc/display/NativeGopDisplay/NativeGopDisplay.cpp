@@ -72,7 +72,6 @@ using gopcompose::Rect;
 extern "C" task_t kernel_task;
 
 SYSCTL_DECL(_machdep);
-static constexpr unsigned kCopyThreads = 6;   // the bands a composition's rows are divided into
 
 static bool gFrameTimed;     // a frame is under way whose deadline the GPU's clock follows: one at a time, also as the other display takes over
 
@@ -698,7 +697,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
     GOPLOG("composition: layer 0 the frame, layer 1 the cursor blended over it; a swap completes once its frame or cursor is on the "
            "panel; a frame is copied only once the GPU retired its fence, in %u bands, a fence-covered one only where its dirty region "
            "says it changed: %u panel pixels outside that are checked after each, one that differs turns damage off for the boot; the "
-           "whole panel again every %u s while frames come\n", kCopyThreads, gopcompose::kAuditPoints, kWholeSeconds);
+           "whole panel again every %u s while frames come\n", gopcopy::kCopyThreads, gopcompose::kAuditPoints, kWholeSeconds);
     if (!readFramebuffer())
         return false;
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fVideoPhys, fVideo.v_rowBytes * fVideo.v_height,
@@ -2142,13 +2141,18 @@ void NativeGopDisplay::noteLayers(const gopcompose::SwapLayers &swap, uint32_t s
     }
 }
 
+// The pen's tip is on the panel: it covers the place it writes at, and the pointer beside it would only trail the ink.
+static bool gPenTouches;
+
+extern "C" void sm8750_display_pen(bool touches) { __atomic_store_n(&gPenTouches, touches, __ATOMIC_RELAXED); }
+
 // Layer 1 for a job (the copy thread): its glyph rectangle (IOSurface's origin and extents; the whole surface when the words
-// are not consistent) where WindowServer puts it, at the size it gives it. Nothing on the panel: no cursor, not 'BGRA'.
+// are not consistent) where WindowServer puts it, at the size it gives it. Nothing on the panel: no cursor, not 'BGRA', the pen writes.
 NativeGopDisplay::Pointer NativeGopDisplay::pointerOf(const Job &job)
 {
     Pointer p;
     IOSurface *surface = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
-    if (!surface)
+    if (!surface || __atomic_load_n(&gPenTouches, __ATOMIC_RELAXED))
         return p;
     const uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface);
     if (ioSurfacePixelFormat(surface) != gopcompose::kFormatBGRA || !width || !height || width > 16384 || height > 16384)
@@ -2464,7 +2468,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
     const uint64_t start = mach_absolute_time();
     uint64_t marginAbs = 0, flushAbs = 0;
     nanoseconds_to_absolutetime(500000ULL, &marginAbs);
-    nanoseconds_to_absolutetime(1000000ULL, &flushAbs);   // a pending update is flushed 1 ms before the vblank: linux-sm8750 msm_atomic.c:270
+    nanoseconds_to_absolutetime(goprefresh::kCursorFlushMarginNs, &flushAbs);   // a pending update is flushed 1 ms before the vblank: linux-sm8750 e87020348141 msm_atomic.c:270
     const uint64_t period = effectivePeriodAbs();
     uint32_t lit[2] = {};
     for (unsigned i = 0; i < 2; ++i)
@@ -2542,10 +2546,14 @@ void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)
 // for the GPU, draws it, and when a swap waits for it tells the work loop.
 void NativeGopDisplay::copyLoop()
 {
+    uint64_t flushAbs = 0;
+    nanoseconds_to_absolutetime(goprefresh::kCursorFlushMarginNs, &flushAbs);
+    uint64_t cursorDue = 0;
     IOLockLock(fCopyLock);
     while (!fCopyStop) {
         bool on;
         if (fPanelPower.begin(on)) {
+            cursorDue = 0;
             const uint32_t system = fPanelSystem, api = fPanelAPI;
             IOLockUnlock(fCopyLock);
             setPanelPower(on, system, api);
@@ -2558,9 +2566,32 @@ void NativeGopDisplay::copyLoop()
             }
             continue;
         }
-        Job job;
-        if (!fPanelPower.canPresent() || !gopcompose::takeJob(fSlot, fBusy, &job)) {
+        if (!fPanelPower.canPresent()) {
+            cursorDue = 0;
             IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
+            continue;
+        }
+        Job job;
+        uint64_t waitDue = 0;
+        if (!gopcompose::takeJobOrDefer(fSlot, fBusy, isExternal(), fPanel.flipped, flushAbs, &cursorDue,
+                                        [this](uint64_t *now, uint64_t *lastVsync, uint64_t *period) {
+                                            // Read VSync anchor before nowAbs so both stay ordered without relying on argument order.
+                                            *lastVsync = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
+                                            *now = mach_absolute_time();
+                                            *period = effectivePeriodAbs();
+                                        },
+                                        &job, &waitDue)) {
+            if (waitDue) {
+                // Match linux-sm8750 e87020348141 msm_atomic.c:270 and #571 (d3420119): zero timer leeway so the 1 ms pre-vblank
+                // wakeup is not coalesced past the hardware VSync edge.
+                assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&fSlot), THREAD_UNINT,
+                                                 TIMEOUT_URGENCY_SYS_CRITICAL, waitDue, 0);
+                IOLockUnlock(fCopyLock);
+                thread_block(THREAD_CONTINUE_NULL);
+                IOLockLock(fCopyLock);
+            } else {
+                IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
+            }
             continue;
         }
         IOLockUnlock(fCopyLock);
@@ -3015,17 +3046,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     if (base && !haveBase) return true;
     bool aborted = false;
     BandJob shared = {this, &baseRows, &cursorRows, haveBase, haveCursor, &o, &onPanel, &job, nullptr, 0};
-    Band bands[16] = {};
-    unsigned bandCount = 0;
-    for (unsigned i = 0; i < plan.count && bandCount < 16; i++) {
-        const Rect &r = plan.rect[i];
-        const unsigned count = gopcopy::sliceCount(r.y, static_cast<int32_t>(r.bottom()), kCopyThreads);
-        for (unsigned j = 0; j < count && bandCount < 16; j++) {
-            const gopcopy::RowSlice slice = gopcopy::sliceAt(r.y, static_cast<int32_t>(r.bottom()), kCopyThreads, j);
-            bands[bandCount].shared = &shared;
-            bands[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
-            ++bandCount;
-        }
+    Rect rects[gopcopy::kMaxBands];
+    const unsigned bandCount = gopcopy::buildBands(plan, rects);
+    Band bands[gopcopy::kMaxBands] = {};
+    for (unsigned i = 0; i < bandCount; i++) {
+        bands[i].shared = &shared;
+        bands[i].rect = rects[i];
     }
     IOLock *bandLock = shared.doneLock = bandCount > 1 ? IOLockAlloc() : nullptr;
     for (unsigned i = 1; i < bandCount; i++) {

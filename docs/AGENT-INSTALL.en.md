@@ -3,7 +3,7 @@
 
 [中文](AGENT-INSTALL.md)
 
-This page is for an AI assistant that builds, installs, upgrades or recovers macOS on a OnePlus Pad 2 Pro (OPD2413), OPPO Pad 4 Pro (OPD2409) or OnePlus Pad 3 (OPD2415) for its user, and covers the computer route. Without a need for preset files, nothing has to be built: have the user follow [Installation](INSTALL.en.md#installation) on the tablet, where the computer only runs `fastboot boot installer.img` once and the language, region, administrator account and the size of each system are set on the tablet. A system installed with the tablet installer has no `--work` directory: the backup of stock Android is on the tablet's ESP, and updating, reinstalling macOS and restoring Android are done on the tablet too. This page gives only the order of decisions: what to check at each step, which command to run and what output means success. Facts, options and error handling are in [Installation, upgrades and recovery](INSTALL.en.md), linked section by section below; on an error, follow [Messages](BUILD.en.md#messages-on-the-computer-route) instead of guessing.
+This page is for an AI assistant that builds, installs, upgrades or recovers macOS on a OnePlus Pad 2 Pro (OPD2413), OPPO Pad 4 Pro (OPD2409) or OnePlus Pad 3 (OPD2415) for its user, and covers the computer route. Without a need for preset files, nothing has to be built: have the user follow [Installation](INSTALL.en.md#installation) on the tablet, where the computer only runs `fastboot boot installer.img` once and the language, region, administrator account and the size of each system are set on the tablet. A system installed with the tablet installer has no `--work` directory: the backup of stock Android is on the tablet's ESP, and updating, reinstalling macOS, giving macOS more space and restoring Android are done on the tablet too; from 1.3.0 or later, an update runs on the macOS desktop, see [Upgrade](INSTALL.en.md#upgrade). This page gives only the order of decisions: what to check at each step, which command to run and what output means success. Facts, options and error handling are in [Installation, upgrades and recovery](INSTALL.en.md), linked section by section below; on an error, follow [Messages](BUILD.en.md#messages-on-the-computer-route) instead of guessing.
 
 ## Practices
 
@@ -138,7 +138,7 @@ python3 -u tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bun
   --work ~/erhai-macos/update --execute 2>&1 | tee ~/erhai-macos/update.log
 ```
 
-Success is a summary line ending in `The Data volume was not written.` or `boot_a and the Data volume were not written.`, such as `ESP boot components updated. boot_a and the Data volume were not written.`. Details are in [Upgrading with update](BUILD.en.md#upgrading-with-update).
+Success is a summary line ending in `The Data volume was not written.` or `boot_a and the Data volume were not written.`, such as `ESP boot components updated. boot_a and the Data volume were not written.`. Details are in [Upgrading with update](BUILD.en.md#upgrading-with-update). With Ubuntu installed, and coming from 1.2.0 or earlier, have the user update `boot-switch` in Ubuntu after the upgrade, as described in [Upgrading from a computer](BUILD.en.md#upgrading-from-a-computer); otherwise the previous version may not take over when the new one does not start.
 
 ### Reinstalling macOS only
 
@@ -164,7 +164,7 @@ Success is a summary line starting with `Installation written`. Details are in [
 | --- | --- |
 | The tablet's state is unknown | Read-only `inspect`; see [The tablet does not boot](BUILD.en.md#the-tablet-does-not-boot) |
 | An installation stopped midway | Match the last output against the table in [Installation stopped midway](BUILD.en.md#installation-stopped-midway); the `resume` command the installer prints can be used as is, previewed first without the execute option |
-| The system does not start after an upgrade | The boot firmware falls back to the previous version by itself; otherwise see [The tablet does not boot](BUILD.en.md#the-tablet-does-not-boot) |
+| The system does not start after an upgrade | The boot firmware falls back to the previous version by itself (there is none after an upgrade that changed the macOS version); otherwise see [The tablet does not boot](BUILD.en.md#the-tablet-does-not-boot) |
 | It stops in fastboot and `fastboot boot` fails with `Load Error`, or it starts Android without the boot menu | `inspect` and `resume` cannot start the installation environment in this state. First make the bootloader start slot A again as the [FAQ](FAQ.en.md#the-tablet-stops-in-fastboot-or-starts-android-without-the-boot-menu) describes, then run `update` once with this version, which marks slot A as started successfully |
 | The user wants stock Android back | `restore-android`: preview first, add `--erase-android` after consent to erase; see [Restoring Android](BUILD.en.md#restoring-android-from-a-computer) |
 

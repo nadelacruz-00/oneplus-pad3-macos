@@ -16,7 +16,7 @@
 enum {
   // GPU ring (Sm8750Gpu)
   kErhaiTraceGpuSubmit = 1,   // a: fence handed out, b: the program's number, c: ring
-  kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: previous one, c: 1 when the pass came from a poll
+  kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: the ring's previous one, c: ring
   kErhaiTraceGpuFreq = 3,     // a: MHz, b: busy permille (0 on a vote), c: GMU level | bus level << 8 | (1 << 16 on a vote)
   kErhaiTraceGpuIrq = 4,          // a: RBBM_INT_0_STATUS, b: memptrs fence, c: bit0 IFPC, bit1 GX on, [31:16] keep-alive us (all 0: GX off)
   kErhaiTraceGpuRetireWork = 5,   // a: completed fence, b: interrupt-to-work us, c: work us

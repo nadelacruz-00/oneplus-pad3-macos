@@ -15,6 +15,9 @@ if touch := board.get('touch'):
     miso, mosi, clk, cs = touch['spi_pins']
     pins = [f'constexpr unsigned miso = {miso}, mosi = {mosi}, clk = {clk}, cs = {cs}, irq = {touch["irq"]};',
             f'constexpr unsigned spiMaxHz = {touch["spi_max_hz"]};']
+    for key, value in touch.get('engine', {}).items():
+        pins.append(f'constexpr unsigned {key} = {value:#x};' if isinstance(value, int) else
+                    f'constexpr unsigned {key}[] = {{{", ".join(map(hex, value))}}};')
 lines = [
     '// SPDX-License-Identifier: BSD-2-Clause-Patent',
     '#pragma once',

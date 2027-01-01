@@ -21,5 +21,6 @@ for key, value in mic.items():
         lines.append(f'constexpr {kind} {key}[] = {{' + ', '.join(map(json.dumps, value)) + '};')
     else:
         lines.append(f'constexpr unsigned {key} = {value:#x};')
+lines.append(f"constexpr int recording_makeup_q12 = {round(4096 * 10 ** ((mic['recording_gain_db'] - mic['decimator_gain_db']) / 20))};")
 lines.append('}')
 Path(sys.argv[2]).write_text('\n'.join(lines) + '\n')

@@ -12,6 +12,7 @@
     directory: "/Library/Application Support/onepluspad-2pro-macos",
     // In the repository.
     upgrade: { en: "docs/INSTALL.en.md#upgrade", "zh-Hans": "docs/INSTALL.md#升级", "zh-Hant": "docs/INSTALL.md#升级" },
+    links: [{ label: { en: "Xiaohongshu", "zh-Hans": "小红书", "zh-Hant": "小紅書" }, text: "@yzddmr6", url: "https://xhslink.cn/o/7ioJZ8wAado" }],
     // The image's LaunchAgent starts the app and upgrades replace it.
     manages_app: true,
   },
@@ -30,7 +31,7 @@
     gpu_irq: { sysctl: "machdep.sm8750_gpu_irq_active" },
     gpu_temp: { iokit: "Sm8750Thermal", key: "gpu-temp-deci-c", scale: 0.1 },
     skin_temp: { iokit: "Sm8750Thermal", key: "skin-mC", scale: 0.001 },
-    refresh_rate: { iokit: "Sm8750Dpu", key: "sm8750-dpu-refresh-hz" },
+    refresh_rate: { iokit: "Sm8750Dpu", key: "sm8750-dpu-refresh-mhz", scale: 0.001 },
     brightness: { iokit: "ErhaiBacklight", key: "IODisplayParameters/brightness" },
     // The Wi-Fi driver is an Ethernet controller to macOS; the USB network is the device-mode NCM function.
     network_classes: { Sm8750WifiEthernet: "wifi", Sm8750Wifi80211: "wifi", Sm8750UsbNet: "usb" },
@@ -49,6 +50,16 @@
       notify: "org.erhai.sm8750-rotated.prefs",
     },
     {
+      id: "keyboard-on-tap",
+      kind: "preference-toggle",
+      label: { en: "Auto Keyboard", "zh-Hans": "自动弹键盘", "zh-Hant": "自動彈鍵盤" },
+      symbol: "keyboard",
+      // The on-screen keyboard (userland/osk) reads it at every touch.
+      domain: "org.erhai.inputmethod.touchkeyboard",
+      key: "IconOnly",
+      invert: true,
+    },
+    {
       id: "torch",
       kind: "iokit-level",
       label: { en: "Flashlight", "zh-Hans": "手电筒", "zh-Hant": "手電筒" },
@@ -59,24 +70,51 @@
       // mA in all, in the driver's 20 mA steps up to the LEDs' rating.
       levels: [100, 300, 600, 1000],
     },
+    {
+      id: "charge-hold",
+      kind: "iokit-level",
+      label: { en: "Bypass Power", "zh-Hans": "直供电", "zh-Hant": "直供電" },
+      symbol: "powerplug",
+      // Holds the charge where it is, so that the charger powers the tablet and not the battery. Unplugging ends it.
+      iokit: "ErhaiPower",
+      set: "erhai-charge-hold",
+      level: "ChargeHold",
+      levels: [1],
+    },
   ],
   boot_switch: {
     iokit: "ErhaiBootMailbox",
     request: "request-next",
     pending: "pending-next",
     cancel_value: "none",
+    fallback: "on-previous",
     targets: [
       { id: "linux", label: "Ubuntu", present: "have-linux", symbol: "arrow.clockwise.circle" },
       { id: "android", label: "Android", present: "have-android", symbol: "power.circle" },
       { id: "fastboot", label: "Fastboot", symbol: "wrench.and.screwdriver" },
+      { id: "menu", label: { en: "Boot Menu", "zh-Hans": "启动菜单", "zh-Hant": "啟動選單" }, symbol: "list.bullet.rectangle" },
       // Requests boot-switch can make; named when pending.
       { id: "macos", label: "macOS", button: false },
-      { id: "menu", label: { en: "Boot Menu", "zh-Hans": "启动菜单", "zh-Hant": "啟動選單" }, button: false,
-        // The new version is downloaded and installed by the installer the boot menu starts.
-        update: { en: "The tablet restarts into the boot menu. Choose “Install and update” there, then “Check for update”.",
-                  "zh-Hans": "平板会重启到启动菜单。请在菜单里选“安装与更新”，再点“检查新版本”。",
-                  "zh-Hant": "平板會重新啟動到啟動選單。請在選單裡選「安裝與更新」，再點「檢查新版本」。" } },
+      { id: "update", label: { en: "Finish Update", "zh-Hans": "完成更新", "zh-Hant": "完成更新" }, button: false,
+        update: {
+          command: "/usr/local/bin/erhai-update", package: "/private/var/db/erhai-update", mirrors: "--relays",
+          text: { en: "The download is about 150 MB, and the installation takes a few minutes before macOS starts again. A version that brings another macOS also downloads that one, about 14 GB, after the restart: connect to Wi-Fi once on the tablet. The version before it cannot start the new macOS.",
+                  "zh-Hans": "约 150 MB；安装要几分钟，完成后自动回到 macOS。新版本带来另一个 macOS 时，重启后还要在平板上连一次 Wi‑Fi，下载约 14 GB，换过以后不能自动退回现在的版本。",
+                  "zh-Hant": "約 150 MB；安裝要幾分鐘，完成後自動回到 macOS。新版本帶來另一個 macOS 時，重新啟動後還要在平板上連一次 Wi‑Fi，下載約 14 GB，換過以後不能自動退回現在的版本。" },
+        } },
     ],
+  },
+  // What Collect Problem Report takes: messages of our own drivers, and crashes of our programs and of others in our graphics driver.
+  report: {
+    drivers: ["ARMPlatformStandIn", "Erhai", "Native", "Sm8750", "SoftwareAES"],
+    programs: ["Erhai", "Sm8750", "TurnipMetal", "WindowServer", "adreno-firmware", "erhai-", "libAdrenoCompiler", "sm8750-"],
+    // How the session before ended, its panic, and whether the boot guard counts this start as good.
+    sysctls: ["machdep.sm8750_last_reset", "machdep.sm8750_last_panic", "machdep.erhai_boot_guard"],
+    properties: {
+      ErhaiPower: ["TelemetryValid", "LastCharge", "ChargeModel", "ChargeHold", "OTGLog"],
+      Sm8750Thermal: ["thermal-state", "hottest-cpu-deci-c", "gpu-temp-deci-c", "skin-mC", "cpu-speed-limit", "cpu0-ceiling-khz",
+                      "cpu1-ceiling-khz", "gpu-ceiling-khz", "low-power-mode"],
+    },
   },
   default_prefs: {},
 }

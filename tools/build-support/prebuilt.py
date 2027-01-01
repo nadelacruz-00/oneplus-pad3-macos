@@ -358,6 +358,20 @@ def _ensure_source_products(output, inputs, build):
     build_host_tools(output, inputs, build)
 
 
+def macos_fetch(build):
+    """What erhai-update goes by on macOS, where neither these pins nor Python are: the release's macOS, and its kernel collection
+    as a range of Apple's file that begins at the member's local header, for funzip."""
+    pin = build['PIN']['desktop_collection']
+    lock = tomllib.loads((REPO / 'pins/apple.lock.toml').read_text())
+    member = next(m for m in lock['member'] if m['source'] == pin['build'] and m['file'] == pin['member'])
+    return dict(
+        macos=runpy.run_path(str(REPO / 'image/macos_release.py'))['release']()['macos'],
+        kernelcache=dict(
+            file=member['file'], url=lock['source'][pin['build']]['url'], start=member['header'],
+            # The extra field of a local header has a length of its own, up to 64 KiB.
+            length=30 + len(member['path']) + 0xffff + member['compressed'], sha256=member['sha256']))
+
+
 def pack(output, inputs, dist, build, *, build_missing=True):
     """Pack all four prebuilt release archives + manifest + SHA256SUMS into dist, then the installation environment with
     their digests in it (installer.img, listed in SHA256SUMS after them), then run the compliance gate."""
@@ -446,6 +460,7 @@ def pack(output, inputs, dist, build, *, build_missing=True):
         'guest_release': components['host_tools']['guest_release'],
         'components': components,
         'archives': archives_meta,
+        **macos_fetch(build),
     }
     manifest_path = dist / MANIFEST_NAME
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')

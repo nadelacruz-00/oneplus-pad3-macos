@@ -385,8 +385,7 @@ class Session {
     rec.on = now;
     if (rc || !now.read) return opt.blind ? Failure::none : Failure::rail;
     if (!now.enabled() || !now.ready()) return Failure::rail;
-    if (now.mv + 8 < kRails[i].mv || (!sharedRail(i) && now.mv > kRails[i].mv + 8)) return Failure::railVoltage;
-    return Failure::none;
+    return railAccepts(i, now.mv) ? Failure::none : Failure::railVoltage;
   }
   void railOff(unsigned i)
   {
@@ -394,9 +393,10 @@ class Session {
     const VrmCmd off = {kVrmEnable, 0};
     if (ops.vrm(i, &off, 1)) ++r_.offWarnings;
     u_.rail[i] = false;
+    // For the record only: the regulator follows a moment later, or another voter keeps it on. Linux does not look either
+    // (qcom-rpmh-regulator.c rpmh_regulator_disable).
     RailState now;
     if (!ops.pmic(i, now)) r_.rails[i].off = now;
-    if (now.read && now.enabled()) ++r_.offWarnings;   // another voter keeps it on
   }
 
   // ------------------------------------------------------------------------------------------------------------- MCLK

@@ -7,11 +7,17 @@
 
 #define PIX(r, g, b)  { (b), (g), (r), 0 }
 
-enum { C_BG, C_IDLE, C_SEL, C_BDR, C_BDR_SEL, C_WELL, C_FG, C_MUTED, C_AMBER };
+enum { C_BG, C_IDLE, C_SEL, C_BDR, C_BDR_SEL, C_FG, C_MUTED, C_AMBER, C_OS_SEL, C_OS_BDR };
 STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mPal[] = {
   PIX (0x0A, 0x0B, 0x0E), PIX (0x14, 0x16, 0x1B), PIX (0x20, 0x24, 0x2D),
-  PIX (0x26, 0x2A, 0x33), PIX (0xE8, 0xEC, 0xF4), PIX (0x1B, 0x1E, 0x26),
+  PIX (0x26, 0x2A, 0x33), PIX (0xE8, 0xEC, 0xF4),
   PIX (0xF2, 0xF4, 0xF8), PIX (0x8E, 0x94, 0xA0), PIX (0xF5, 0xB9, 0x71),
+  PIX (0x1B, 0x28, 0x3D), PIX (0x9C, 0xBE, 0xFF),
+};
+
+/* Indexed by PICKER_OS_ICON. */
+STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mOsColor[] = {
+  PIX (0xA5, 0xD1, 0xFF), PIX (0xFF, 0x78, 0x46), PIX (0x82, 0xDA, 0xA4), PIX (0x8E, 0x94, 0xA0),
 };
 
 STATIC struct picker_layout           mLay;
@@ -59,15 +65,13 @@ STATIC VOID BlitRle (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN 
 
 STATIC VOID DrawRoundBox (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN W, UINTN H,
                           EFI_GRAPHICS_OUTPUT_BLT_PIXEL Fill, EFI_GRAPHICS_OUTPUT_BLT_PIXEL Bdr,
-                          EFI_GRAPHICS_OUTPUT_BLT_PIXEL Bg, BOOLEAN Border)
+                          EFI_GRAPHICS_OUTPUT_BLT_PIXEL Bg)
 {
   CONST UINTN  R = PICKER_CORNER_R;
-  FillRect (Gop, X + R, Y, W - 2 * R, H, Border ? Bdr : Fill);
-  FillRect (Gop, X, Y + R, W, H - 2 * R, Border ? Bdr : Fill);
-  if (Border) {
-    FillRect (Gop, X + R, Y + 2, W - 2 * R, H - 4, Fill);
-    FillRect (Gop, X + 2, Y + R, W - 4, H - 2 * R, Fill);
-  }
+  FillRect (Gop, X + R, Y, W - 2 * R, H, Bdr);
+  FillRect (Gop, X, Y + R, W, H - 2 * R, Bdr);
+  FillRect (Gop, X + R, Y + 2, W - 2 * R, H - 4, Fill);
+  FillRect (Gop, X + 2, Y + R, W - 4, H - 2 * R, Fill);
   for (UINTN q = 0; q < 4; ++q) {
     UINTN  Cx = (q & 1) ? (X + W - R) : X;
     UINTN  Cy = (q & 2) ? (Y + H - R) : Y;
@@ -76,7 +80,7 @@ STATIC VOID DrawRoundBox (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, U
       for (UINTN dx = 0; dx < R; ++dx) {
         UINTN    mx   = (q & 1) ? (R - 1 - dx) : dx;
         UINT8    a    = gPickerCornerMask[my][mx];
-        BOOLEAN  Edge = Border && a > 0 && (mx < 2 || my < 2 ||
+        BOOLEAN  Edge = a > 0 && (mx < 2 || my < 2 ||
                         gPickerCornerMask[my - 2][mx] == 0 || gPickerCornerMask[my][mx - 2] == 0);
         mBuf[dy * R + dx] = Blend2 (Edge ? Bdr : Fill, Bg, a);
       }
@@ -216,14 +220,17 @@ VOID UniXNUUiPickerDrawEntry (IN UNIXNU_UI *Ui, IN UNIXNU_CONFIG *Config, IN UIN
   for (CONST CHAR16 *p = Lbl; p != NULL && *p != 0; ++p)
     Tw += FindGlyph (*p)->Adv;
 
-  DrawRoundBox (Ui->Gop, S->x, S->y, S->w, S->h, Fill, Bdr, mPal[C_BG], TRUE);
+  if (S->kind == PICKER_SLOT_OS && Selected) {
+    Fill = mPal[C_OS_SEL];
+    Bdr  = mPal[C_OS_BDR];
+  }
+  DrawRoundBox (Ui->Gop, S->x, S->y, S->w, S->h, Fill, Bdr, mPal[C_BG]);
   if (S->kind == PICKER_SLOT_OS) {
     UINTN  Wsz = (S->h >= 400U) ? 220U : 176U;
     UINTN  Wx = S->x + (S->w - Wsz) / 2, Wy = S->y + (S->h - Wsz) / 4;
     UINTN  Ty = Wy + Wsz + ((S->h > Wsz + PICKER_FONT_HEIGHT) ? (S->h - Wsz - PICKER_FONT_HEIGHT) / 3 : 8);
-    DrawRoundBox (Ui->Gop, Wx, Wy, Wsz, Wsz, mPal[C_WELL], mPal[C_WELL], Fill, FALSE);
     BlitRle (Ui->Gop, Wx + (Wsz - PICKER_OS_ICON_PX) / 2, Wy + (Wsz - PICKER_OS_ICON_PX) / 2,
-             PICKER_OS_ICON_PX, PICKER_OS_ICON_PX, &gPickerIconRle[gPickerOsIconOff[Icon]], Fg, mPal[C_WELL]);
+             PICKER_OS_ICON_PX, PICKER_OS_ICON_PX, &gPickerIconRle[gPickerOsIconOff[Icon]], mOsColor[Icon], Fill);
     DrawText (Ui->Gop, S->x + ((Tw < S->w) ? (S->w - Tw) / 2 : 0), Ty, S->x + S->w, Lbl, Fg, Fill);
   } else {
     UINTN  Tot = PICKER_UT_ICON_PX + 16 + Tw, Sx = S->x + ((Tot < S->w) ? (S->w - Tot) / 2 : 12);

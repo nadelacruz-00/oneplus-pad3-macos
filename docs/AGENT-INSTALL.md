@@ -3,7 +3,7 @@
 
 [English](AGENT-INSTALL.en.md)
 
-本页写给帮用户在一加平板 2 Pro（OPD2413）、OPPO Pad 4 Pro（OPD2409）或 OnePlus Pad 3（OPD2415）上构建、安装、升级或恢复 macOS 的 AI 助手，讲的是电脑路线。不需要预置文件的，不用构建：让用户按[安装](INSTALL.md#安装)在平板上操作，电脑只运行一次 `fastboot boot installer.img`，语言地区、管理员账户和各系统的大小都在平板上设。用平板安装器装的系统没有 `--work`，原厂 Android 的备份在平板的 ESP 上，更新、重装 macOS 和恢复 Android 也在平板上做。本页只给决策顺序：每一步先判断什么、运行哪条命令、看到什么算成功。事实、参数和出错处理都在[安装、升级与恢复](INSTALL.md)，下文链接到对应小节；出错时按[出错信息](BUILD.md#电脑路线的出错信息)处理，不要猜。
+本页写给帮用户在一加平板 2 Pro（OPD2413）、OPPO Pad 4 Pro（OPD2409）或 OnePlus Pad 3（OPD2415）上构建、安装、升级或恢复 macOS 的 AI 助手，讲的是电脑路线。不需要预置文件的，不用构建：让用户按[安装](INSTALL.md#安装)在平板上操作，电脑只运行一次 `fastboot boot installer.img`，语言地区、管理员账户和各系统的大小都在平板上设。用平板安装器装的系统没有 `--work`，原厂 Android 的备份在平板的 ESP 上，更新、重装 macOS、给 macOS 更多空间和恢复 Android 也在平板上做；从 1.3.0 或更新的版本更新，在 macOS 桌面上就能完成，见[升级](INSTALL.md#升级)。本页只给决策顺序：每一步先判断什么、运行哪条命令、看到什么算成功。事实、参数和出错处理都在[安装、升级与恢复](INSTALL.md)，下文链接到对应小节；出错时按[出错信息](BUILD.md#电脑路线的出错信息)处理，不要猜。
 
 ## 做法
 
@@ -138,7 +138,7 @@ python3 -u tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bun
   --work ~/erhai-macos/update --execute 2>&1 | tee ~/erhai-macos/update.log
 ```
 
-成功的标志是一行以 `The Data volume was not written.` 或 `boot_a and the Data volume were not written.` 结尾的总结，例如 `ESP boot components updated. boot_a and the Data volume were not written.`。说明见[用 update 升级](BUILD.md#用-update-升级)。
+成功的标志是一行以 `The Data volume was not written.` 或 `boot_a and the Data volume were not written.` 结尾的总结，例如 `ESP boot components updated. boot_a and the Data volume were not written.`。说明见[用 update 升级](BUILD.md#用-update-升级)。装了 Ubuntu、又是从 1.2.0 或更早的版本升级的，让用户升级后在 Ubuntu 里更新 `boot-switch`，否则新版本起不来时可能不会自动改用上一版，做法见[从电脑升级](BUILD.md#从电脑升级)。
 
 ### 只重装 macOS
 
@@ -164,7 +164,7 @@ python3 -u tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-and
 | --- | --- |
 | 不知道平板现在是什么状态 | 只读的 `inspect`，见[平板开不了机](BUILD.md#平板开不了机) |
 | 安装中途停下 | 按最后的输出对照[安装中途停下](BUILD.md#安装中途停下)的表；安装器打印的 `resume` 命令可以直接用，先去掉执行参数预览 |
-| 升级后进不了系统 | 启动固件会自动改用上一版；仍不行见[平板开不了机](BUILD.md#平板开不了机) |
+| 升级后进不了系统 | 启动固件会自动改用上一版（这次升级换了 macOS 版本时没有上一版）；仍不行见[平板开不了机](BUILD.md#平板开不了机) |
 | 停在 fastboot 且 `fastboot boot` 报 `Load Error`，或者没有启动菜单、直接进了 Android | `inspect` 和 `resume` 这时都启动不了安装环境。先按[常见问题](FAQ.md#开机停在-fastboot或者没有启动菜单直接进了-android)让引导程序重新启动 A 槽，再用本版运行一次 `update`，它会把 A 槽标记为“启动成功” |
 | 用户要回到原厂 Android | `restore-android`，先预览，得到清盘同意后加 `--erase-android`，见[恢复 Android](BUILD.md#从电脑恢复-android) |
 

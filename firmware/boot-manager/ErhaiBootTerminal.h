@@ -45,7 +45,7 @@ ErhaiWriteFastbootRebootReason(struct mailbox *Box, CONST CHAR8 *Tag)
     }
     struct boot_guard_io Guard;
     if (!EFI_ERROR(ErhaiGuardInit(&Guard))) {
-        (VOID)boot_guard_clear(&Guard);
+        (VOID)boot_guard_unpause(&Guard);
     }
     ErhaiTerminalCheckpoint(Box, Tag, "fastboot reason written");
     return EFI_SUCCESS;

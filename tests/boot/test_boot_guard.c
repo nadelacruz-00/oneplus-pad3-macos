@@ -70,6 +70,9 @@ static void test_record_layout(void)
     assert(boot_guard_decode(r, &out, &seq) && seq == 0x01020304u && same(&out, 1, 2, 3, 4));
 }
 
+/* What the desktop leaves of each `boot_bin`. */
+static const unsigned settled[] = { 0, 0, 0, BOOT_GUARD_ON_PREV, 0, BOOT_GUARD_STAY_ON_PREV, BOOT_GUARD_STAY_ON_PREV };
+
 static void test_alternating_writes(void)
 {
     struct sim s;
@@ -132,6 +135,18 @@ static void test_alternating_writes(void)
     assert(boot_guard_clear(&io) == 0);
     boot_guard_read(&io, &g);
     assert(same(&g, 0, 0, 0, 0));
+    /* What is left of `boot_bin` stays, however often it is cleared. */
+    for (unsigned boot_bin = 0; boot_bin <= BOOT_GUARD_STAY_ON_PREV; ++boot_bin) {
+        g = (struct boot_guard){ 1, (boot_guard_u8)boot_bin, 2, 1 };
+        assert(boot_guard_write(&io, &g) == 0 && boot_guard_clear(&io) == 0 && boot_guard_clear(&io) == 0);
+        boot_guard_read(&io, &g);
+        assert(same(&g, 0, settled[boot_bin], 0, 0));
+        /* Neither Linux at its login nor a request for a start says anything about BOOT.BIN. */
+        g = (struct boot_guard){ 1, (boot_guard_u8)boot_bin, 2, 1 };
+        assert(boot_guard_write(&io, &g) == 0 && boot_guard_unpause(&io) == 0);
+        boot_guard_read(&io, &g);
+        assert(same(&g, 0, boot_bin, 0, 0));
+    }
     g = (struct boot_guard){ BOOT_GUARD_CAP, 0, 0, BOOT_GUARD_CAP };
     assert(boot_guard_write(&io, &g) == 0);
     assert(boot_guard_note_launcher(&io) == BOOT_GUARD_CAP && boot_guard_note_linux(&io) == BOOT_GUARD_CAP);

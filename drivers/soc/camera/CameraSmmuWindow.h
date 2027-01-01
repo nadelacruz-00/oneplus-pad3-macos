@@ -53,9 +53,9 @@ constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
 // ---- the descriptors ----
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescTable = 3, kDescPage = 3;
-constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
-// Stage 1, attribute index 0, read-write at any privilege level, accessed, never executable.
-constexpr uint64_t kLeafRw = kAf | 1ull << 6 | kXn | kPxn;
+constexpr uint64_t kNg = 1ull << 11, kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
+// Stage 1, attribute index 0, read-write at any privilege level, accessed, never executable, the ASID's own (nG).
+constexpr uint64_t kLeafRw = kNg | kAf | 1ull << 6 | kXn | kPxn;
 constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescPage; }
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 

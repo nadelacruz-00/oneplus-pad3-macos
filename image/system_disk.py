@@ -16,6 +16,7 @@ writes only the header. An installation stopped before the second leaves no vali
 """
 import bisect
 from contextlib import contextmanager
+import errno
 import hashlib
 import importlib.util
 import os
@@ -107,7 +108,12 @@ def copy_into(source, disk, offset):
             done = start
             while done < end:
                 if copy_range:
-                    done += copy_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                    try:
+                        done += copy_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                    except OSError as error:
+                        if error.errno != errno.EXDEV:
+                            raise
+                        copy_range = None
                 else:
                     done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
 
@@ -255,6 +261,11 @@ def store_header(pages, present):
     struct.pack_into('<8sIIQ', block, 64, b'SHNGEXT1', SELF_CONTAINED | SYSTEM, 0, present)
     struct.pack_into('<I', block, 124, _crc(block[:60] + block[64:124]))
     return bytes(block)
+
+
+def present_pages(header):
+    """The pages the store with this HEADER holds."""
+    return struct.unpack_from('<Q', header, 80)[0]
 
 
 def empty_seed(path, logical):

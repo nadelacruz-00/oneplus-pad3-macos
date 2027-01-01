@@ -160,6 +160,17 @@ class XnuTreeTests(unittest.TestCase):
         self.assertIn(b'+amended probe', updated[new])
         self.assertEqual(updated, {**after, new: updated[new]})
 
+    def test_export_refuses_a_series_changed_since_the_tree_was_made(self):
+        proj, patches, work = self.custom_tree()
+        make_commit(work, 'new.txt', 'new\n', 'arm64: add probe')
+        changed = patches / self.topic
+        changed.write_text(changed.read_text().replace('+local 2', '+somebody else'))
+        before = snapshot_dir(patches)
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('is not the one', res.stderr)
+        self.assertEqual(snapshot_dir(patches), before)
+
     def test_move_then_drop_custom_topic(self):
         proj, patches, work = self.custom_tree()
         before = snapshot_dir(patches)

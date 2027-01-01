@@ -2,7 +2,7 @@
 /*
  * Stage 0 pre-OS boot selector, PMIC SDAM2 cross-reset request, and DRAM handoff:
  *   - PMIC SDAM2 (`[boot.stage0] sdam_ppid`, `sdam_offset`, 2 bytes in 0x40..0x7f):
- *       one-shot request [target, ~target] (target 1..5; 0,0 = none; cleared by
+ *       one-shot request [target, ~target] (target 1..6; 0,0 = none; cleared by
  *       Stage 0 before entering Android or UEFI). An unpaired value is no request,
  *       so a lost or damaged pair only boots the default entry. The boot guard
  *       counters live in the macos_nvram partition (boot/guard/boot_guard.h).
@@ -39,12 +39,14 @@ enum stage0_id {
 	STAGE0_ID_MACOS    = 2u, /* boot macOS via UEFI */
 	STAGE0_ID_LINUX    = 3u, /* boot Linux via UEFI */
 	STAGE0_ID_MENU     = 4u, /* show the UEFI boot menu */
-	STAGE0_ID_FASTBOOT = 5u  /* enter ABL fastboot via UEFI */
+	STAGE0_ID_FASTBOOT = 5u, /* enter ABL fastboot via UEFI */
+	STAGE0_ID_UPDATE   = 6u, /* start the installation environment to finish an update the user confirmed */
+	STAGE0_ID_LAST     = STAGE0_ID_UPDATE
 };
 
 static inline int stage0_id_is_request_target(unsigned id)
 {
-	return id >= STAGE0_ID_ANDROID && id <= STAGE0_ID_FASTBOOT;
+	return id >= STAGE0_ID_ANDROID && id <= STAGE0_ID_LAST;
 }
 
 /* ---- Installed-OS bitmap (bit STAGE0_ID_*, u32 LE in ADT, u32 BE in FDT) ---- */
@@ -155,8 +157,8 @@ struct stage0_record {
 	stage0_u64 magic;          /*  0: STAGE0_HANDOFF_MAGIC (written last) */
 	stage0_u32 version;        /*  8: STAGE0_RECORD_VERSION */
 	stage0_u32 flags;          /* 12: STAGE0_HF_* */
-	stage0_u32 request_target; /* 16: request target read by Stage 0 (0 or 1..5) */
-	stage0_u32 target;         /* 20: enum stage0_id (0..5) */
+	stage0_u32 request_target; /* 16: request target read by Stage 0 (0 or 1..6) */
+	stage0_u32 target;         /* 20: enum stage0_id (0..6) */
 	stage0_u32 keys;           /* 24: debounced STAGE0_KEY_* bitmask */
 	stage0_u32 boot_mode;      /* 28: STAGE0_MODE_* */
 	stage0_u32 reserved[7];    /* 32: must be 0 */
@@ -410,7 +412,7 @@ static inline int stage0_record_valid(const struct stage0_record *r, stage0_u64 
 			return 0;
 	if ((r->flags & ~STAGE0_HF_ALL_MASK) != 0u)
 		return 0;
-	if (r->request_target > STAGE0_ID_FASTBOOT || r->target > STAGE0_ID_FASTBOOT)
+	if (r->request_target > STAGE0_ID_LAST || r->target > STAGE0_ID_LAST)
 		return 0;
 	if (r->boot_mode > STAGE0_MODE_INVALID)
 		return 0;
@@ -492,7 +494,7 @@ struct stage0_in {
 	int      have_android;   /* 1 when boot_a carries an Android kernel */
 	int      have_uefi;      /* 1 when boot_a carries BootShim + UEFI */
 	unsigned boot_mode;      /* STAGE0_MODE_* from /chosen/bootargs */
-	unsigned request_target; /* validated target from SDAM2 (1..5), or STAGE0_ID_NONE */
+	unsigned request_target; /* validated target from SDAM2 (1..6), or STAGE0_ID_NONE */
 	unsigned keys;           /* debounced STAGE0_KEY_* bitmask */
 };
 
@@ -508,7 +510,7 @@ struct stage0_out {
  * Decision order:
  *   1. Off-mode charging or recovery (or unreadable FDT): hand off to Android
  *      when Android is present; without Android, proceed normally to UEFI.
- *   2. Valid one-shot request in SDAM2 (target in 1..5): clear request and read
+ *   2. Valid one-shot request in SDAM2 (target in 1..6): clear request and read
  *      back before jumping to target; if clear/read-back fails, go to default
  *      (UEFI). Invalid records are ignored and never cleared.
  *   3. Volume key held: enter UEFI and tell it to force-display the menu.

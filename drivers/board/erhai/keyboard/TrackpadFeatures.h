@@ -145,15 +145,23 @@ struct Trackpad {
     Features features{0, true};
     erhaiwire::Contacts raw, delivered;
     bool resync;
-    bool palmBlocked;
+    bool rxErr;
 
     // A palm can outlive its HID contacts, and a failed lift can leave only the HID contacts down.
     bool occupied() const { return raw.occupied() || delivered.occupied(); }
 
-    // Linux oneplus-pogo-keyboard.c, pogo_kb_rx_sync: only after a malformed frame and a quiet touchpad.
-    bool shouldReleaseOnHeartbeat(bool tpRxErr, uint64_t lastTouchMs, uint64_t nowMs) const {
+    // Record receive corruption while a contact or button is still held.
+    void onRxError() { if (occupied()) rxErr = true; }
+
+    // Clear recovery state once both raw and delivered are completely idle.
+    void onTouchPacket() { if (!occupied()) rxErr = false; }
+
+    // Linux oneplus-pogo-keyboard.c, pogo_kb_rx_sync: after receive corruption and a
+    // quiet touchpad, or when a final lift already emptied raw but HID delivery failed.
+    bool shouldReleaseOnHeartbeat(uint64_t lastTouchMs, uint64_t nowMs) const {
+        if (resync && !raw.occupied() && delivered.occupied()) return true;
         constexpr uint64_t kHeartbeatReleaseIdleMs = 250;
-        return tpRxErr && occupied() && nowMs >= lastTouchMs && nowMs - lastTouchMs >= kHeartbeatReleaseIdleMs;
+        return rxErr && occupied() && nowMs >= lastTouchMs && nowMs - lastTouchMs >= kHeartbeatReleaseIdleMs;
     }
 
     template<class Send>
@@ -166,31 +174,21 @@ struct Trackpad {
     template<class Send>
     void release(Send send) {
         raw = {};
-        palmBlocked = false;
         if (delivered.occupied()) deliver(delivered.released(), send);
         else resync = false;
+        if (!occupied()) rxErr = false;
     }
 
     template<class Send>
     void publish(const erhaiwire::Contacts &next, Send send) {
         if (resync && delivered.occupied() && !deliver(delivered.released(), send)) return;
-        if (palmBlocked) {
-            if (!next.occupied()) palmBlocked = false;
-            return;
-        }
-        // Mirror TouchNative.h: a followed finger that turns palm cancels every active touch
-        // until all contacts lift; a resting palm that was never followed is ignored.
-        for (unsigned i = 0; i < erhaiwire::Contacts::slotCount; ++i) {
-            if (next.slots[i].palm() && delivered.slots[i].down()) {
-                deliver(delivered.released(), send);
-                palmBlocked = next.occupied();
-                return;
-            }
-        }
+        // A palm that was never a finger is left out. A finger that turns palm keeps its slot, and
+        // encode() marks it, so macOS drops that one and takes it back when the cover does.
         erhaiwire::Contacts filtered = next;
-        for (auto &s : filtered.slots)
-            if (s.palm()) s.flags = 0;
+        for (unsigned i = 0; i < erhaiwire::Contacts::slotCount; ++i)
+            if (filtered.slots[i].palm() && !delivered.slots[i].down()) filtered.slots[i].flags = 0;
         if (!filtered.occupied() && !delivered.occupied()) return;
+        filtered.findThumb(delivered, thumbApart);
         deliver(filtered, send);
     }
 };

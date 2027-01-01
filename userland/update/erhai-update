@@ -1,0 +1,87 @@
+#!/usr/bin/env -i /bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# erhai-update VERSION [--relays]: as root on macOS, download the update to VERSION into the package the installation environment
+# takes up at the next start that `boot-switch next update` requests. --relays also asks mirrors of GitHub that others run.
+# env -i: root takes nothing from the environment of the user who asked, neither a certificate file for curl nor a function.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+PACKAGE=/private/var/db/erhai-update
+RELEASES=https://github.com/yzddmr6/onepluspad-2pro-macos/releases/download
+RELAYS='@RELAYS@'   # tools/build-support/utilities.py writes the installer's list here
+
+fail() { echo "erhai-update: $*" >&2; exit 1; }
+digest() { openssl dgst -sha256 -r "$1" 2>/dev/null | cut -c 1-64; }
+field() { jq -r "$1" prebuilt-manifest.json; }
+# -q comes first: without it curl reads the ~/.curlrc of the user, who could then have root write any file. The limits end the
+# wait for a server that accepts and then says nothing, before the connection stands or after; 15 s is RELEASE_TIMEOUT of tools/installer/tablet.py.
+get() { curl -q -fsSL --retry 3 --connect-timeout 15 --speed-limit 1000 --speed-time 30 "$@"; }
+
+version=${1:-}
+case $version in '' | *[!0-9.]*) fail 'usage: erhai-update VERSION [--relays]' ;; esac
+case ${2:-} in '') RELAYS= ;; --relays) ;; *) fail "unknown option $2" ;; esac
+[ "$(id -u)" = 0 ] || fail 'run it as root'
+release=$RELEASES/v$version
+
+power=$(pmset -g batt)
+charge=$(echo "$power" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)%.*/\1/p' | head -n 1)
+# The installation environment asks for 30 % (tools/installer/tablet.py MIN_BATTERY), after this download and a restart.
+case $power in *"'AC Power'"*) ;; *) [ "${charge:-100}" -ge 35 ] || fail "battery at $charge%: connect a charger" ;; esac
+caffeinate -i -w $$ >/dev/null 2>&1 &
+# curl does not read the proxy of System Settings.
+proxy=$(scutil --proxy | awk '$1 == "HTTPSEnable" { on = $3 } $1 == "HTTPSProxy" { host = $3 } $1 == "HTTPSPort" { port = $3 }
+                              END { if (on) print "http://" host ":" port }')
+[ -z "$proxy" ] || export https_proxy="$proxy"
+
+# The digests come from GitHub itself. What another release, or this one made anew, left goes; the rest is taken up.
+sums=$(get "$release/PREBUILT-SHA256SUMS") || fail "GitHub does not bring version $version"
+[ "$sums" = "$(cat "$PACKAGE/PREBUILT-SHA256SUMS" 2>/dev/null)" ] || rm -rf "$PACKAGE"
+mkdir -p "$PACKAGE"
+cd "$PACKAGE"
+echo "$sums" >PREBUILT-SHA256SUMS
+if [ -n "$RELAYS" ]; then : >relays; else rm -f relays; fi   # for what the installation environment downloads
+
+# GitHub and the mirrors, by how much of installer.img they bring in 6 s.
+sources=$(for relay in github $RELAYS; do
+    {
+        answer=$(curl -q -sL -r 0-1048575 -m 6 -o /dev/null -w '%{http_code} %{speed_download}' "${relay#github}$release/installer.img") || :
+        case $answer in (206*) echo "${answer#206 } $relay" ;; esac   # bash 3.2 needs the first parenthesis in $()
+    } &
+done | sort -rn | cut -d ' ' -f 2)
+
+fetch() {   # FILE of the release, on from where an earlier attempt stopped
+    want=$(echo "$sums" | sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p")
+    [ -n "$want" ] || fail "version $version has no $1"
+    [ "$(digest "$1")" != "$want" ] || return 0
+    for pause in 0 1 2 4 8 8 8 8 8 8; do
+        for relay in ${sources:-github}; do
+            # 416: the part is as long as the file already.
+            code=$(curl -q -fsSL -C - --connect-timeout 15 --speed-limit 1 --speed-time 30 -o "$1.part" -w '%{http_code}' "${relay#github}$release/$1") ||
+                [ "$code" = 416 ] || continue
+            [ "$(digest "$1.part")" != "$want" ] || { mv "$1.part" "$1"; return 0; }
+            rm -f "$1.part"
+        done
+        sleep $pause
+    done
+    fail "cannot download $1"
+}
+
+fetch prebuilt-manifest.json
+# An update to another macOS downloads its 14 GB in the installation environment: here they would take the room the new system needs.
+archives='' kernel=''
+if [ "$(field .macos)" = "$(sw_vers -productVersion) ($(sw_vers -buildVersion))" ]; then
+    archives=$(field '.archives[].filename') kernel=$(field .kernelcache.file)
+fi
+# All there is to download, for the one who shows the progress. installer.img has the size of boot_a.
+field "96 * 1048576 + if \"$kernel\" == \"\" then 0 else .kernelcache.length + ([.archives[].bytes] | add) end" >bytes
+for file in installer.img $archives; do fetch "$file"; done
+
+if [ -n "$kernel" ] && [ "$(digest "$kernel")" != "$(field .kernelcache.sha256)" ]; then
+    start=$(field .kernelcache.start)
+    get -r "$start-$((start + $(field .kernelcache.length) - 1))" -o "$kernel.part" "$(field .kernelcache.url)" ||
+        fail "cannot download $kernel"
+    funzip "$kernel.part" >"$kernel" 2>/dev/null || :
+    rm "$kernel.part"
+    [ "$(digest "$kernel")" = "$(field .kernelcache.sha256)" ] || fail "$kernel is damaged"
+fi
+echo "Version $version is ready: sudo boot-switch next update"

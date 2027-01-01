@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for where the touch keyboard's keys are and what fingers on them send.
-#include "../TouchKeys.h"
+// Host tests for where the touch keyboard's keys and the parts of its trackpad are, and what fingers on them send.
+#include "../TouchPad.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -87,19 +87,25 @@ static void testHalves() {
     assert(touch_hit(left - 1, h * 0.3f, kTouchLeftHalf, left, h) == kTouchKeyCount);
 }
 
-// The input bits the descriptor declares, and a usage in them at the place the report has it.
-static void testDescriptor() {
+// The bits a descriptor declares.
+template <size_t N> static void checkBits(const uint8_t (&descriptor)[N], unsigned inputs, unsigned outputs) {
     unsigned size = 0, count = 0, input = 0, output = 0;
-    for (unsigned i = 0; i < sizeof(kTouchDescriptor);) {
-        const uint8_t item = kTouchDescriptor[i], length = item & 3;
-        const uint8_t value = length ? kTouchDescriptor[i + 1] : 0;
+    for (unsigned i = 0; i < N;) {
+        const uint8_t item = descriptor[i], length = item & 3;
+        const uint8_t value = length ? descriptor[i + 1] : 0;
         if ((item & 0xfc) == 0x74) size = value;
         if ((item & 0xfc) == 0x94) count = value;
         if ((item & 0xfc) == 0x80) input += size * count;
         if ((item & 0xfc) == 0x90) output += size * count;
         i += 1 + length;
     }
-    assert(input == 8 * sizeof(TouchReport) && sizeof(TouchReport) == 13 && output == 8);
+    assert(input == inputs && output == outputs);
+}
+
+static void testDescriptor() {
+    checkBits(kTouchDescriptor, 8 * 13, 8);
+    checkBits(kPadDescriptor, 8 * 5, 0);
+    assert(sizeof(TouchReport) == 13 && sizeof(PadReport) == 5);
     for (const TouchKey &key : kTouchKeys)
         assert(key.usage < 8 * sizeof(TouchReport::keys) || (key.usage >= kTouchModifiers && key.usage < kTouchModifiers + 8) ||
                key.usage >= kTouchGlobe);
@@ -221,7 +227,10 @@ static void testHeldModifiers() {
 
 static void testRelease() {
     Hands h;
-    h.down(kShift), h.down(kA);
+    h.down(kShift);
+    assert(!touch_holds(&h.state));  // it does not repeat
+    h.down(kA);
+    assert(touch_holds(&h.state));
     const TouchReport none = {};
     TouchReports out = touch_release(&h.state);
     assert(out.count == 1 && !memcmp(&out.report[0], &none, sizeof(none)) && h.idle());
@@ -243,6 +252,89 @@ static void testShortcut() {
     assert(h.idle());
 }
 
+static void testPadParts() {
+    const float w = 1696, h = 480;
+    double area = 0;
+    for (unsigned part = 0; part < kPadParts; ++part) {
+        const TouchRect r = pad_rect(PadPart(part), w, h);
+        area += double(r.w) * r.h;
+        assert(pad_hit(r.x, r.y, w, h) == part && pad_hit(r.x + r.w - 0.1f, r.y + r.h - 0.1f, w, h) == part);
+    }
+    assert(std::fabs(area / (double(w) * h) - 1) < 1e-4 && pad_hit(w, h / 2, w, h) == kPadParts);
+    // The hide key is the keyboard's.
+    const TouchRect hide = pad_rect(kPadHide, w, h), key = touch_rect(keyOf(kTouchHide), kTouchWhole, w, h);
+    assert(hide.x == key.x && hide.y == key.y && hide.w == key.w);
+}
+
+// Fingers on the trackpad.
+struct Pad {
+    PadState state = {};
+    double now = 10;
+    float x = 0, y = 0, scrolled = 0;  // the steps taken
+
+    void move(unsigned fingers, float dx, float dy, double seconds = 0.01) {
+        now += seconds;
+        for (unsigned i = 0; i < fingers; ++i) pad_move(&state, dx, dy, now);
+        const PadSteps one = pad_take(&state, 1, kPadCounts), two = pad_take(&state, 2, 1);
+        x += one.x, y += one.y, scrolled += two.y;
+    }
+    void down(unsigned fingers = 1) {
+        while (fingers--) pad_down(&state, kPadSurface, now);
+    }
+    unsigned up(unsigned fingers = 1) {
+        unsigned tapped = 0;
+        while (fingers--) tapped = pad_up(&state, kPadSurface, now);
+        return tapped;
+    }
+};
+
+static void testPad() {
+    Pad p;
+    for (unsigned fingers = 1; fingers <= 3; ++fingers) {
+        p.down(fingers);
+        p.move(fingers, 3, 3);  // a finger is not still
+        assert(p.up(fingers) == (fingers < 3 ? fingers : 0) && !p.x && !p.y && !p.scrolled);
+    }
+    p.down();
+    p.now += 2 * kPadTapTime;
+    assert(!p.up());
+
+    // Past a tap the pointer follows, without a leap for the way there and without losing the fractions.
+    p.down();
+    p.move(1, kPadTap, 0);
+    assert(!p.x);
+    for (unsigned i = 0; i < 100; ++i) p.move(1, 0.25f, -0.5f);
+    assert(std::fabs(p.x - 25 * kPadCounts) <= 1 && std::fabs(p.y + 50 * kPadCounts) <= 1 && !p.up());
+
+    // A finger that has rested moves it by less than that.
+    p = {};
+    p.down();
+    p.move(1, 0, 0, 2 * kPadTapTime);
+    p.move(1, 1, 0);
+    assert(p.x == 2 && !p.up());
+
+    // Two fingers scroll as far as they go. The one that is left moves nothing.
+    p = {};
+    p.down(2);
+    p.move(2, 0, kPadTap);
+    for (unsigned i = 0; i < 10; ++i) p.move(2, 0, 3);
+    assert(std::fabs(p.scrolled - 30) <= 1);
+    assert(!p.up());
+    for (unsigned i = 0; i < 10; ++i) p.move(1, 5, 5);
+    assert(!p.up() && std::fabs(p.scrolled - 30) <= 1 && !p.x && !p.y);
+
+    // A finger on a button, and another on the surface: it drags, and the button stays down until its finger lifts.
+    p = {};
+    pad_down(&p.state, kPadLeft, p.now);
+    assert(p.state.held == 1);
+    p.down();
+    p.move(1, 20, 0), p.move(1, 20, 0);
+    assert(p.x == 20 * kPadCounts && p.state.held == 1 && !p.up());
+    assert(!pad_up(&p.state, kPadLeft, p.now) && !p.state.held);
+    pad_down(&p.state, kPadRight, p.now);
+    assert(p.state.held == 2);
+}
+
 int main() {
     testLayout();
     testHalves();
@@ -252,6 +344,8 @@ int main() {
     testHeldModifiers();
     testRelease();
     testShortcut();
+    testPadParts();
+    testPad();
     std::puts("touch keys PASS");
     return 0;
 }

@@ -71,12 +71,12 @@ static void test_pipeline_decomposition(void) {
     memset(gpu, 0, sizeof(gpu));
     size_t gi = 0;
     gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(2.5), kErhaiTraceGpuSubmit, 100, 42, 0};
-    gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(5.0), kErhaiTraceGpuRetire, 100, 99, 0}; /* IRQ */
+    gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(5.0), kErhaiTraceGpuRetire, 100, 99, 0};
     gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(6.0), kErhaiTraceGpuFreq, 900, 600, 5};
     gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(11.0), kErhaiTraceGpuSubmit, 101, 42, 0};
     gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(13.0), kErhaiTraceGpuRetire, 101, 100, 0};
     gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(21.0), kErhaiTraceGpuSubmit, 102, 42, 0};
-    gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(33.0), kErhaiTraceGpuRetire, 102, 101, 1}; /* polled */
+    gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(33.0), kErhaiTraceGpuRetire, 102, 101, 0};
     gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(35.0), kErhaiTraceGpuFreq, 1100, 800, 7};
     gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(39.0), kErhaiTraceGpuSubmit, 103, 42, 0};
     gpu[gi++] = (ErhaiTraceEntry){ms_to_ticks(41.5), kErhaiTraceGpuRetire, 103, 102, 0};
@@ -143,7 +143,7 @@ static void test_pipeline_decomposition(void) {
     assert(approx(s.flip_latch_ms.min_v, 3.8, 0.05));
     assert(s.dpu_latch_us.n == 3);
     assert(approx(s.dpu_latch_us.min_v, 3800.0, 1.0));
-    assert(s.gpu_retire_irq == 3 && s.gpu_retire_polled == 1);
+    assert(s.gpu_retires == 4);
     assert(s.gpu_freq_samples == 2);
     assert(approx(s.gpu_avg_busy_permille, 700.0, 0.1));
     assert(approx(s.gpu_freq_mhz.min_v, 900.0, 0.1) && approx(s.gpu_freq_mhz.max_v, 1100.0, 0.1));
@@ -272,6 +272,20 @@ static void test_display_fence_intervals(void) {
     gpu[3].b = UINT32_MAX;
     assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, retry, 4, 0, kNumer, kDenom, 120, &s) == 0);
     assert(s.shown_frames == 1 && !s.gpu_render_ms.n);
+
+    /* The rings count apart: another ring's retirement in between, here even with the same numbers, changes nothing. */
+    const ErhaiTraceEntry rings[] = {
+        {ms_to_ticks(1), kErhaiTraceGpuSubmit, 101, 42, 0},
+        {ms_to_ticks(6), kErhaiTraceGpuRetire, 100, 99, 0},
+        {ms_to_ticks(7), kErhaiTraceGpuRetire, 101, 100, 1},
+        {ms_to_ticks(9), kErhaiTraceGpuRetire, 101, 100, 0},
+    };
+    disp[0].b = 0;
+    disp[1].b = 101;
+    assert(erhaiTraceAnalyzeEntries(rings, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.gpu_render_ms.n == 1 && approx(s.gpu_render_ms.mean, 8, 0.001));
+    assert(s.gpu_prior_overlap_ms.n == 1 && approx(s.gpu_prior_overlap_ms.mean, 5, 0.001));
+    assert(s.gpu_final_tail_ms.n == 1 && approx(s.gpu_final_tail_ms.mean, 3, 0.001));
 }
 
 /* The pointer moves at every refresh, over frames at every second one. */

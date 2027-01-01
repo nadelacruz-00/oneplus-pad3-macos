@@ -61,15 +61,16 @@ class AppleRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def persistent(get):
+def persistent(get, tries=None):
     """GET(), called again while the network fails it: a reset or lost connection, a server error. The last failure is
     raised, as an OSError; a refusal at once."""
-    for attempt in range(1, RETRIES + 1):
+    tries = tries or RETRIES
+    for attempt in range(1, tries + 1):
         try:
             return get()
         except (OSError, http.client.HTTPException) as error:
             refused = isinstance(error, urllib.error.HTTPError) and error.code < 500
-            if attempt < RETRIES and not refused:
+            if attempt < tries and not refused:
                 time.sleep(min(30, 1 + 2 ** attempt))
             elif isinstance(error, OSError):
                 raise

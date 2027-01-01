@@ -398,12 +398,15 @@ void testStaHeJoinSequence()
       std::memcpy(rxBuf + 4 + 12 * 4 + 4, ans.data(), ans.size());
       staOnEvent(sta, kWmiEvtMgmtRx, rxBuf, 4 + 12 * 4 + 4 + paddedAns, t);
     } else if (id == kWmiCmdPeerAssoc) {
-      uint8_t conf[4 + 3 * 4] = {};
+      uint8_t conf[4 + 4 * 4] = {};
       auto put32 = [](uint8_t *p, uint32_t v) {
         for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));
       };
-      put32(conf, (12u & kWmiTlvLenMask) | (kWmiTagPeerAssocConfEvent << kWmiTlvTagShift));
-      staOnEvent(sta, kWmiEvtPeerAssocConf, conf, sizeof conf, t);
+      put32(conf, (16u & kWmiTlvLenMask) | (kWmiTagPeerAssocConfEvent << kWmiTlvTagShift));
+      put32(conf + 4, sta.options.vdevId);
+      std::memcpy(conf + 8, sta.bssid, 6);
+      assert(staOnEvent(sta, kWmiEvtPeerAssocConf, conf, sizeof conf, t));
+      assert(sta.peerAssocConf);
     }
   };
 
@@ -417,7 +420,7 @@ void testStaHeJoinSequence()
     }
   }
   assert(sta.step == kStaAssociated);
-  assert(sta.heMuSent && sta.peerAssocSent);
+  assert(sta.heMuSent && sta.peerAssocSent && sta.peerAssocConf);
   const uint32_t expectedVht = ownVhtCapFromFw(0x339b79f2u);
   assert(sta.phy.ownVhtCap == expectedVht);
   // Inspect serialized wire Assoc Request in assocBuf to verify VHT Capabilities Info carries heRadio->vht5.

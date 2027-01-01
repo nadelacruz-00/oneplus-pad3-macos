@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // erhai-osk decides which on-screen keyboard there is, by the rules of OskPolicy.h: ErhaiTouchKeyboard, and the system's
-// Accessibility Keyboard when that is not there or does not show. Beside the magnetic cover or an external keyboard it only comes
-// when it is asked for: on a desktop by its icon, at the login window and on the lock screen by a finger.
+// Accessibility Keyboard when that is not there or does not show. For who types on the magnetic cover or an external keyboard it only
+// comes when it is asked for: on a desktop by its icon, at the login window and on the lock screen by a finger.
 //
 // Runs in both LoginWindow and Aqua sessions via org.erhai.osk.plist, beside ErhaiTouchKeyboard. Event-driven, with zero polling:
 //   - ErhaiKeyboard's "erhai-keyboard-in-use" property (kIOMessageServicePropertyChange)
@@ -302,6 +302,7 @@ static void refreshCoverInUse(void) {
 static ErhaiOskFacts facts(void) {
     return (ErhaiOskFacts){
         .switchControl = gUa.switchControlEnabled && gUa.switchControlEnabled(),
+        .cover = gCoverInUse,
         .keyboard = gCoverInUse || gExternalCount > 0,
         .coverUnknown = !gCoverKnown,
         .loginOrLocked = atLoginWindow() || screenLocked(),
@@ -317,7 +318,7 @@ static const char *stateName(enum ErhaiOskState state) {
 }
 
 static const char *modeName(enum ErhaiOskMode mode) {
-    static const char *const names[] = {"away", "manual", "auto", "finger", "always"};
+    static const char *const names[] = {"away", "covered", "beside", "auto", "finger", "always"};
     return names[mode];
 }
 
@@ -456,6 +457,8 @@ static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
                  (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
                  info.primaryUsagePage, info.primaryUsage,
                  info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", gExternalCount);
+            // One that connects by itself does not take away what a password is being typed on.
+            if ((gMode & ERHAI_OSK_MODE_BITS) == ERHAI_OSK_ALWAYS) gAsked = ERHAI_OSK_UP;
             changed = true;
         }
     }

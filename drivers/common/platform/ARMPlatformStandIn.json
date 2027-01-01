@@ -15,7 +15,8 @@
     "com.apple.driver.AppleEmbeddedTempSensor",
     "com.apple.driver.AppleOnboardSerial",
     "com.apple.iokit.IOSlowAdaptiveClockingFamily",
-    "com.apple.driver.AppleSEPManager"
+    "com.apple.driver.AppleSEPManager",
+    "com.apple.driver.AppleM2ScalerCSCDriver"
   ],
   "libraries": {
     "com.apple.kpi.iokit": "18.0.0",

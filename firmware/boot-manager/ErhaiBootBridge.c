@@ -468,9 +468,11 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
 
     Config->DefaultIndex = Decision.default_index;
     Config->Timeout      = (INTN)Decision.menu_countdown_sec;
-    if (Decision.charging) {
-        MenuCheckpoint("Menu started by the charger: charging screen\n");
-        AppendArg(&Config->Entries[Decision.default_index], BOOT_CHARGING_ARG);
+    if (Decision.arg != NULL) {
+        CHAR8 Line[64];
+        AsciiSPrint(Line, sizeof(Line), "Menu starts the installer with %a\n", Decision.arg);
+        MenuCheckpoint(Line);
+        AppendArg(&Config->Entries[Decision.default_index], Decision.arg);
     }
     if (Decision.notice != NULL) {
         AsciiStrCpyS(Config->Notice, sizeof(Config->Notice), Decision.notice);

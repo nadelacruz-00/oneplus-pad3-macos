@@ -11,6 +11,9 @@
 // Every task may open the service: macOS's AppleSEPKeyStore refuses no task at open and checks entitlements
 // per selector. What needs no entitlement there needs none here: the lock-state queries (selectors 7, 17, 35,
 // allowed for every client in AppleSEPKeyStore's handle check).
+// Selector 42 checks the password that LocalAuthentication's dialogs collect, for clients with
+// com.apple.keystore.device and com.apple.keystore.device.verify. PasswordGate counts the wrong passwords that any
+// selector brings for an account.
 // The device keybag locks with the screen (DeviceLock): loginwindow skips the password on wake when an
 // empty one unlocks it, within the grace period or because the account has none. The configuration (30, 31)
 // holds only the screen-lock grace period.
@@ -25,7 +28,7 @@
 // attestation ops remain rejected.
 // Key wrapping, the keybag lifecycle and the system bag's handle, UUID and generation stay behind the
 // capability whitelist (kClientPolicy). Unauthorized -uid device-state queries return kIOReturnNotFound
-// (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
+// (matching upstream AppleKeyStoreState).
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -119,6 +122,7 @@ constexpr uint32_t kSelInternalState = 142;
 constexpr uint32_t kSelSystemCapability = 150;
 constexpr uint32_t kSelRefKey = 43;
 constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelChangeSecret = 15, kSelLockDeviceNow = 32;
+constexpr uint32_t kSelVerifyPassword = 42;
 constexpr uint32_t kSelFvNewVek = 74, kSelFvVerify = 75, kSelFvNewKek = 76;
 constexpr uint32_t kSelFvRewrap = 77, kSelFvGetSize = 78, kSelFvSetProtection = 84, kSelFvGetBlobState = 85;
 
@@ -145,6 +149,7 @@ constexpr uint32_t kCapFileVault = 1u << 5;     // software FileVault / SecureTo
 constexpr uint32_t kCapDomainSelect = 1u << 6;  // console-domain selection in aks_fv_verify_user_opts (opts & 2)
 constexpr uint32_t kCapInfo = 1u << 8;          // keystore.info internal-state query (selector 142)
 constexpr uint32_t kCapBagUuid = 1u << 9;       // device keybag UUID query (selector 23)
+constexpr uint32_t kCapVerify = 1u << 10;       // check an account's password (selector 42)
 constexpr uint32_t kCapRefKey = 1u << 7;        // software EC/KEM reference keys (selector 43: oc/osgn/ock/okd/oke/odel/ovk/oskc)
 
 struct ClientRule {
@@ -162,6 +167,8 @@ struct ClientRule {
 //     (excludes keybagd which lacks domain.select, and opendirectoryd/loginwindow/storagekitd which lack config.set.user_uuid)
 //   - BluetoothServices (root): bluetoothd
 //   - device: the tasks AppleSEPKeyStore lets lock and unlock the device keybag (client flag 0x10)
+//   - device.verify + device: coreautha, coreauthd, keybagd, userauthd, authorizationhost and others; AppleSEPKeyStore
+//     asks for both before it checks the password of an account, the caller's own included
 //   - config.set: loginwindow
 //   - filevault: opendirectoryd, storagekitd, authd, coreauthd, keybagd, applekeystored, syspolicyd, and coreautha, which
 //     draws the password dialogs as the user; handle_filevault asks for the entitlement alone
@@ -174,6 +181,7 @@ constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
     {"com.apple.BluetoothServices", nullptr, true, kCapState},
     {"com.apple.keystore.device", nullptr, false, kCapDevice},
+    {"com.apple.keystore.device.verify", "com.apple.keystore.device", false, kCapVerify},
     {"com.apple.keystore.config.set", nullptr, false, kCapConfig},
     {"com.apple.keystore.filevault", nullptr, false, kCapFileVault},
     {"com.apple.keystore.domain.select", nullptr, true, kCapDomainSelect},
@@ -1081,6 +1089,131 @@ void hmacSha256(const uint8_t *key, size_t keyLen, const ByteSpan *chunks, size_
     wipe(&ctx, sizeof(ctx));
 }
 
+// From the fifteenth wrong password on, none is checked for five seconds after each: what 26C91's
+// LocalAuthenticationCore allows a Mac's dialogs (LACPasscodeRateLimitingMacOS).
+constexpr uint32_t kWrongPasswordsBeforeWait = 15;
+constexpr uint64_t kWrongPasswordWaitSeconds = 5;
+
+// Every check of an account's password against its shadow hash, whichever selector brings it, with a count of the
+// wrong ones for each account. The right password or a restart ends the count. Programs without an entitlement, which
+// may bring a password with selector 30, have a count of their own: any of them could otherwise keep the account's
+// owner out of the dialogs and the keybag shut at login.
+class PasswordGate {
+    struct Account {
+        uint32_t uid, wrong;
+        bool entitled;
+        uint64_t waitUntil;  // continuous time
+        Account *next;
+    };
+    IOLock *fLock = nullptr;
+    Account *fAccounts = nullptr;
+    uint8_t fSalt[kSaltBytes] = {};  // of the shadow hash that a nonempty password last matched
+
+    // With fLock held.
+    Account *find(uint32_t uid, bool entitled) const
+    {
+        Account *account = fAccounts;
+        while (account && (account->uid != uid || account->entitled != entitled))
+            account = account->next;
+        return account;
+    }
+
+    // Counts the password as wrong before it is checked: requests in parallel get no more guesses than in sequence.
+    IOReturn admit(uint32_t uid, bool entitled)
+    {
+        uint64_t wait = 0;
+        nanoseconds_to_absolutetime(kWrongPasswordWaitSeconds * NSEC_PER_SEC, &wait);
+        IOReturn rc = kIOReturnSuccess;
+        IOLockLock(fLock);
+        const uint64_t now = mach_continuous_time();
+        Account *account = find(uid, entitled);
+        if (!account && (account = static_cast<Account *>(IOMallocZero(sizeof(Account))))) {
+            account->uid = uid;
+            account->entitled = entitled;
+            account->next = fAccounts;
+            fAccounts = account;
+        }
+        if (!account) {
+            rc = kIOReturnNoMemory;
+        } else if (now < account->waitUntil) {
+            rc = kIOReturnNotReady;
+        } else {
+            if (account->wrong < kWrongPasswordsBeforeWait)
+                ++account->wrong;
+            if (account->wrong == kWrongPasswordsBeforeWait)
+                account->waitUntil = now + wait;
+        }
+        IOLockUnlock(fLock);
+        return rc;
+    }
+
+    void matched(uint32_t uid, bool entitled, const ShadowHash &hash)
+    {
+        IOLockLock(fLock);
+        memcpy(fSalt, hash.salt, kSaltBytes);
+        if (Account *account = find(uid, entitled)) {
+            account->wrong = 0;
+            account->waitUntil = 0;
+        }
+        IOLockUnlock(fLock);
+    }
+
+public:
+    bool init()
+    {
+        fLock = IOLockAlloc();
+        return fLock != nullptr;
+    }
+
+    void destroy()
+    {
+        while (Account *account = fAccounts) {
+            fAccounts = account->next;
+            IOFree(account, sizeof(Account));
+        }
+        if (fLock) {
+            IOLockFree(fLock);
+            fLock = nullptr;
+        }
+    }
+
+    // Whether one of PASSWORDS is the account's: kIOReturnSuccess, kAksAuthError, kIOReturnNotReady while the account
+    // has to wait, or kAksNotFound without a usable record. An empty password is no guess: loginwindow tries one on
+    // every wake before it shows the lock screen. A new password gets a new salt, so while the salt stands an account
+    // keeps its password and that wake is spared the PBKDF2.
+    IOReturn check(uint32_t uid, bool entitled, const ByteSpan *passwords, size_t count, const char *what)
+    {
+        bool guess = false;
+        for (size_t i = 0; i < count; ++i)
+            guess = guess || passwords[i].len;
+        ShadowHash hash;
+        IOReturn rc = uid >= kMinUserUid && readShadowHash(uid, hash) ? kIOReturnSuccess : kAksNotFound;
+        if (rc == kIOReturnSuccess && guess)
+            rc = admit(uid, entitled);
+        if (rc == kIOReturnSuccess) {
+            IOLockLock(fLock);
+            const bool nonempty = memcmp(fSalt, hash.salt, kSaltBytes) == 0;
+            IOLockUnlock(fLock);
+            rc = kAksAuthError;
+            for (size_t i = 0; i < count && rc != kIOReturnSuccess; ++i) {
+                const ByteSpan &password = passwords[i];
+                if ((!password.len && nonempty) || !passwordMatches(password.data, password.len, hash))
+                    continue;
+                rc = kIOReturnSuccess;
+                if (password.len)
+                    matched(uid, entitled, hash);
+            }
+        }
+        wipe(&hash, sizeof(hash));
+        if (guess && rc != kIOReturnSuccess)
+            IOLog("AppleKeyStore: %s for uid %u refused: %s\n", what, uid,
+                  rc == kAksAuthError       ? "the password does not match"
+                  : rc == kIOReturnNotReady ? "too many wrong passwords, wait"
+                                            : "no usable password record");
+        return rc;
+    }
+};
+
 // The grace period runs on the continuous clock, which counts sleep; its expiry timer runs on the absolute clock,
 // which does not, so a query or unlock also settles it. Changes are announced as AppleSEPKeyStore's are.
 constexpr uint32_t kLockStateChangedMessage = 0xe3ffd00d;  // "Sending lock state change"
@@ -1092,7 +1225,6 @@ class DeviceLock {
     thread_call_t fExpiry = nullptr;
     bool fLocked = true, fBeenUnlocked = false;
     uint64_t fDeadline = 0;  // continuous time at which a requested lock takes effect; 0 when none is pending
-    uint8_t fPasswordSalt[kSaltBytes] = {};  // of the shadow hash that a nonempty password last matched
 
     // With fLock held: a lock whose grace period has run out takes effect; true when that happens now.
     bool settle(uint64_t now)
@@ -1176,24 +1308,6 @@ public:
             thread_call_enter1_delayed(fExpiry, nullptr, mach_absolute_time() + interval);
         if (changed)
             announce(kLockStateChangedMessage);
-    }
-
-    // The password checked against the shadow hash. loginwindow tries an empty one on every wake before it shows the
-    // lock screen; a new password gets a new salt, so while the salt stands an account keeps its password and that
-    // wake is spared the PBKDF2.
-    bool opens(const uint8_t *password, size_t len, const ShadowHash &hash)
-    {
-        IOLockLock(fLock);
-        const bool nonempty = memcmp(fPasswordSalt, hash.salt, kSaltBytes) == 0;
-        IOLockUnlock(fLock);
-        if ((!len && nonempty) || !passwordMatches(password, len, hash))
-            return false;
-        if (len) {
-            IOLockLock(fLock);
-            memcpy(fPasswordSalt, hash.salt, kSaltBytes);
-            IOLockUnlock(fLock);
-        }
-        return true;
     }
 
     // checked: the password opens the shadow hash. Without that, it succeeds only while unlocked.
@@ -1568,8 +1682,7 @@ bool derKeyIs(const uint8_t *key, size_t len, const char *name)
 struct ConfigChange {
     bool hasGracePeriod = false, hasCredential = false, hasOther = false;
     int64_t gracePeriod = 0;
-    const uint8_t *passcode = nullptr;  // "p", inside the parsed DER
-    size_t passcodeLen = 0;
+    ByteSpan passcode{nullptr, 0};  // "p", inside the parsed DER
 };
 
 bool parseConfigChange(const uint8_t *p, size_t n, ConfigChange &change)
@@ -1604,10 +1717,9 @@ bool parseConfigChange(const uint8_t *p, size_t n, ConfigChange &change)
             if (valueTag == 0x04 && valueLen != 0)
                 change.hasCredential = true;
             if (derKeyIs(key, keyLen, "p") && valueLen != 0) {
-                if (change.passcode)
+                if (change.passcode.len)
                     return false;
-                change.passcode = value;
-                change.passcodeLen = valueLen;
+                change.passcode = ByteSpan{value, valueLen};
             }
         } else {
             change.hasOther = true;
@@ -1644,6 +1756,7 @@ constexpr int64_t kFvPbkdf2Iterations = 100000;  // no stock value: the shadow h
 constexpr size_t kAcmHandleBytes = 16;   // sizeof(ACMHandle)
 constexpr uint32_t kAcmMagicDrcs = 0x53435244u;  // "DRCS" LE (AppleCredentialManager _LibCall_BuildCommand)
 constexpr uint8_t kAcmCmdAddCredential = 5;      // kACMCommandAddCredential
+constexpr uint8_t kAcmCmdContextGetData = 0x29;  // _LibCall_ACMContextGetData
 constexpr uint8_t kAcmProtoVersion = 2;          // _LibCall_BuildCommand header byte 7
 constexpr uint32_t kAcmCredTypePassphrase = 1;           // kACMCredentialTypePassphrase
 constexpr uint32_t kAcmCredTypeFileVault = 10;           // SecureToken/FileVault credential (BootPolicy / policy 1014)
@@ -1651,7 +1764,7 @@ constexpr uint32_t kAcmCredVersion = 1;                  // _Util_AllocCredentia
 constexpr uint32_t kAcmCredDefaultTag = 0xffffffffu;     // _Util_AllocCredential (+0x0c)
 constexpr uint32_t kAcmPasscodeDataBytes = 28;           // sizeof(ACMCredentialDataPasscodeValidated) in 26C91 ACM
 constexpr uint32_t kAcmPasscodeFlagValidated = 1u << 1;  // bit 1 required by _findValidCredential; bits 0 and 5 clear
-constexpr size_t kAcmPasscodeUuidOff = 12;               // keybagUuid; this call names no keybag, so the user's UUID
+constexpr size_t kAcmPasscodeUuidOff = 12;               // keybagUuid; selector 75 names no keybag: the user's UUID
 constexpr uint32_t kAcmFvDataBytes = 52;                 // 0x34 payload size for credType 10 (_DeserializeCredential)
 // _findValidCredential compares the first two; _Exec_ACMContextCredentialGetProperty_Impl names the first and the third.
 constexpr size_t kAcmFvUserUuidOff = 4, kAcmFvTokenUuidOff = 20, kAcmFvKekGroupUuidOff = 36;
@@ -1684,57 +1797,101 @@ uint8_t *acmCredentialFrame(uint8_t *cmd, const uint8_t handle[kAcmHandleBytes],
     return cmd + 56;
 }
 
-IOReturn acmSendAddCredential(IOService *acm, uint8_t *cmd, size_t cmdLen)
+// OUT, when given, receives up to OUTLEN bytes; OUTLEN becomes what the command returned.
+IOReturn acmSend(IOService *acm, uint8_t *cmd, size_t cmdLen, uint8_t *out = nullptr, uint32_t *outLen = nullptr)
 {
+    uint32_t none = 0;
     IOMemoryDescriptor *inDesc = IOMemoryDescriptor::withAddress(cmd, cmdLen, kIODirectionOut);
-    if (!inDesc)
-        return kIOReturnNoMemory;
-    uint32_t outLen = 0;
-    AcmCommandContextV3 ctx{};
-    ctx.callerPid = kAcmPrivilegedKernelPid;
-    ctx.task = 0;
-    ctx.cmdId = kAcmCmdAddCredential;
-    const IOReturn rc = acm->callPlatformFunction("performCommandV3", true, inDesc, nullptr, &outLen, &ctx);
-    inDesc->release();
-    return rc == kIOReturnSuccess ? kIOReturnSuccess : kAksError;
+    IOMemoryDescriptor *outDesc = out ? IOMemoryDescriptor::withAddress(out, *outLen, kIODirectionIn) : nullptr;
+    IOReturn rc = kIOReturnNoMemory;
+    if (inDesc && (outDesc || !out)) {
+        AcmCommandContextV3 ctx{};
+        ctx.callerPid = kAcmPrivilegedKernelPid;
+        ctx.task = 0;
+        ctx.cmdId = cmd[4];
+        rc = acm->callPlatformFunction("performCommandV3", true, inDesc, outDesc, outLen ? outLen : &none, &ctx);
+        rc = rc == kIOReturnSuccess ? kIOReturnSuccess : kAksError;
+    }
+    if (outDesc)
+        outDesc->release();
+    if (inDesc)
+        inDesc->release();
+    return rc;
+}
+
+// Retained. Found by name, because linking against AppleCredentialManager would close a cycle of kexts.
+IOService *acmCopyService()
+{
+    OSDictionary *matching = IOService::serviceMatching("AppleCredentialManager");
+    OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
+    if (matching)
+        matching->release();
+    IOService *acm = it ? OSDynamicCast(IOService, it->getNextObject()) : nullptr;
+    if (acm)
+        acm->retain();
+    if (it)
+        it->release();
+    return acm;
+}
+
+// Adds the credential for a password found right (type 1) to a context.
+IOReturn acmAddPasscode(IOService *acm, const uint8_t handle[kAcmHandleBytes], const uint8_t uuid[kFvUuidBytes])
+{
+    uint8_t cmd[kAcmCredFrameBytes + kAcmPasscodeDataBytes]{};
+    uint8_t *data = acmCredentialFrame(cmd, handle, kAcmCredTypePassphrase, kAcmPasscodeDataBytes);
+    putLe32(data, kAcmPasscodeFlagValidated);
+    memcpy(data + kAcmPasscodeUuidOff, uuid, kFvUuidBytes);
+    const IOReturn rc = acmSend(acm, cmd, sizeof(cmd));
+    wipe(cmd, sizeof(cmd));
+    return rc;
+}
+
+// The password a dialog left in a context. LACSUnmanagedContext (LocalAuthenticationCredentialServices) stores it as
+// data 7, or as data 5, which the kernel alone may read; AppleCredentialManager's __storageSlots allows 256 bytes.
+// The request is what _LibSer_StorageGetData_Serialize writes: handle, type, "size only", number of parameters.
+constexpr uint32_t kAcmPasswordBytes = 256;
+IOReturn acmReadPassword(IOService *acm, const uint8_t handle[kAcmHandleBytes], uint8_t out[kAcmPasswordBytes],
+                         size_t &len)
+{
+    static constexpr uint32_t kTypes[] = {7, 5};
+    IOReturn result = kAksError;
+    len = 0;
+    for (const uint32_t type : kTypes) {
+        uint8_t cmd[8 + kAcmHandleBytes + 4 + 1 + 4]{};
+        putLe32(cmd, kAcmMagicDrcs);
+        cmd[4] = kAcmCmdContextGetData;
+        cmd[7] = kAcmProtoVersion;
+        memcpy(cmd + 8, handle, kAcmHandleBytes);
+        putLe32(cmd + 8 + kAcmHandleBytes, type);
+        uint32_t got = kAcmPasswordBytes;
+        if (acmSend(acm, cmd, sizeof(cmd), out, &got) == kIOReturnSuccess && got <= kAcmPasswordBytes) {
+            result = kIOReturnSuccess;
+            if ((len = got))   // AppleCredentialManager answers for data that is not there with none
+                break;
+        }
+    }
+    return result;
 }
 
 // Inject verified passphrase (type 1) and FileVault/SecureToken (type 10, required by BootPolicy /
-// LocalAuthentication policy 1014 for Find My Mac) credentials into AppleCredentialManager (acm_fastsim=1)
-// via its untyped callPlatformFunction("performCommandV3") transport (avoiding a kext link cycle).
+// LocalAuthentication policy 1014 for Find My Mac) credentials into AppleCredentialManager (acm_fastsim=1).
 IOReturn acmAddVerifiedCredentials(const uint8_t handle[kAcmHandleBytes], const uint8_t userUuid[kFvUuidBytes],
                                    const uint8_t tokenUuid[kFvUuidBytes], const uint8_t *volumeUuid,
                                    size_t volumeUuidLen)
 {
-    OSDictionary *matching = IOService::serviceMatching("AppleCredentialManager");
-    if (!matching)
-        return kIOReturnNoMemory;
-    OSIterator *it = IOService::getMatchingServices(matching);
-    matching->release();
-    if (!it)
-        return kAksError;
-    IOService *acm = OSDynamicCast(IOService, it->getNextObject());
-    if (acm)
-        acm->retain();
-    it->release();
+    IOService *acm = acmCopyService();
     if (!acm)
         return kAksError;
-
+    IOReturn rc = acmAddPasscode(acm, handle, userUuid);
     uint8_t cmd[kAcmCredFrameBytes + kAcmFvDataBytes]{};
-    uint8_t *data = acmCredentialFrame(cmd, handle, kAcmCredTypePassphrase, kAcmPasscodeDataBytes);
-    putLe32(data, kAcmPasscodeFlagValidated);
-    memcpy(data + kAcmPasscodeUuidOff, userUuid, kFvUuidBytes);
-    IOReturn rc = acmSendAddCredential(acm, cmd, kAcmCredFrameBytes + kAcmPasscodeDataBytes);
-
     if (rc == kIOReturnSuccess) {
-        wipe(cmd, sizeof(cmd));
-        data = acmCredentialFrame(cmd, handle, kAcmCredTypeFileVault, kAcmFvDataBytes);
+        uint8_t *data = acmCredentialFrame(cmd, handle, kAcmCredTypeFileVault, kAcmFvDataBytes);
         putLe32(data, kAcmFvFlags);
         memcpy(data + kAcmFvUserUuidOff, userUuid, kFvUuidBytes);
         memcpy(data + kAcmFvTokenUuidOff, tokenUuid, kFvUuidBytes);
         if (volumeUuid && volumeUuidLen)
             memcpy(data + kAcmFvKekGroupUuidOff, volumeUuid, volumeUuidLen < kFvUuidBytes ? volumeUuidLen : kFvUuidBytes);
-        rc = acmSendAddCredential(acm, cmd, kAcmCredFrameBytes + kAcmFvDataBytes);
+        rc = acmSend(acm, cmd, sizeof(cmd));
     }
 
     acm->release();
@@ -1760,6 +1917,26 @@ bool parseDerOctetSeq(const uint8_t *p, size_t n, DerSlice *items, size_t count)
             return false;
         items[i] = DerSlice{p + at, len};
         at += len;
+    }
+    return at == n;
+}
+
+// What _aks_verify_password's callers pack in AppleKeyStore.framework, and AppleSEPKeyStore's getVerifiedItemCount and
+// copyPackedItem read: the number of items, then each as its length and its bytes, padded to 4.
+bool parsePackedItems(const uint8_t *p, size_t n, ByteSpan *items, size_t count)
+{
+    if (n < 4 || getLe32(p) != count)
+        return false;
+    size_t at = 4;
+    for (size_t i = 0; i < count; ++i) {
+        if (n - at < 4)
+            return false;
+        const size_t len = getLe32(p + at), padded = (len + 3) & ~static_cast<size_t>(3);
+        at += 4;
+        if (padded > n - at)
+            return false;
+        items[i] = ByteSpan{p + at, len};
+        at += padded;
     }
     return at == n;
 }
@@ -2521,6 +2698,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
     UserBagStore *fStore = nullptr;
     DeviceLock *fDevice = nullptr;
+    PasswordGate *fPasswords = nullptr;
     GracePeriodStore *fGrace = nullptr;
     InstallationSecret *fSecret = nullptr;
     uint32_t fCaps = 0;
@@ -2569,18 +2747,19 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         return uid >= kMinUserUid && uid <= 0x7fffffff;
     }
 
-    // The calling session user's password, checked against the shadow hash with no lock held.
-    static IOReturn checkSessionPassword(const uint8_t *password, size_t len, const char *what)
+    // For an account's bag, or the session's.
+    IOReturn checkPassword(uint64_t bag, const ByteSpan *passwords, size_t count, const char *what) const
     {
         uint32_t uid = 0;
-        ShadowHash hash;
-        const bool found = sessionUser(uid) && readShadowHash(uid, hash);
-        const bool matched = found && passwordMatches(password, len, hash);
-        wipe(&hash, sizeof(hash));
-        if (!matched)
-            IOLog("AppleKeyStore: %s for uid %u refused: %s\n", what, uid,
-                  found ? "the password does not match" : "no usable password record");
-        return matched ? kIOReturnSuccess : kIOReturnNotPermitted;
+        if (!deviceBagUser(bag, uid))
+            uid = 0;  // PasswordGate finds no record for it
+        return fPasswords->check(uid, fCaps & (kCapDevice | kCapVerify | kCapConfig), passwords, count, what);
+    }
+
+    // What selectors 9, 15 and 30 answer to a password PasswordGate turns down.
+    static IOReturn refusal(IOReturn rc)
+    {
+        return rc == kIOReturnSuccess || rc == kIOReturnNotReady ? rc : kIOReturnNotPermitted;
     }
 
     // No kernel caller shows which AppleCredentialManager policy proves a passcode, so an ACM context cannot be
@@ -2614,7 +2793,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kIOReturnBadArgument;
         if (!isDeviceBag(args->scalarInput[0]))
             return kAksError;
-        // Only the Secure Enclave can ask AppleCredentialManager whether an ACM context holds the password.
+        // An ACM context: MKBUnlockDeviceWithACM, which LocalAuthentication calls only with LACPolicyOptionMatchForUnlock.
         if (args->scalarInputCount == 4 && args->scalarInput[3])
             return kIOReturnNotPermitted;
         const uint64_t len = args->scalarInput[2];
@@ -2623,21 +2802,57 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         uint8_t secret[kMaxSecretBytes];
         if (len && copyin(static_cast<user_addr_t>(args->scalarInput[1]), secret, static_cast<size_t>(len)) != 0)
             return kIOReturnBadArgument;
-        uint32_t uid = 0;
-        ShadowHash hash;
-        const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
-        const bool matched = found && fDevice->opens(secret, static_cast<size_t>(len), hash);
-        wipe(&hash, sizeof(hash));
+        const ByteSpan password{secret, static_cast<size_t>(len)};
+        const IOReturn rc = checkPassword(args->scalarInput[0], &password, 1, "device keybag unlock");
         wipe(secret, static_cast<size_t>(len));
-        if (len && !matched) {
-            IOLog("AppleKeyStore: device keybag unlock for uid %u refused: %s\n", uid,
-                  found ? "the password does not match" : "no usable password record");
-            return kIOReturnNotPermitted;
-        }
+        if (len && rc != kIOReturnSuccess)
+            return refusal(rc);
+        const bool matched = rc == kIOReturnSuccess;
+        uint32_t uid = 0;
         // applekeystored loads the account's keybag locked, and at login this request alone carries the password.
-        if (matched && fStore)
+        if (matched && fStore && deviceBagUser(args->scalarInput[0], uid))
             fStore->setUnlocked(static_cast<uint64_t>(-static_cast<int64_t>(uid)), true);
         return fDevice->unlock(matched);
+    }
+
+    // aks_verify_password: scalars (bag, whether it is the password before the last change, address and length of two
+    // packed items, whether the first is an ACM context). The items are the password, or the context that holds it, and
+    // the context that gets the credential.
+    IOReturn verifyPassword(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapVerify))
+            return kIOReturnNotPrivileged;
+        uint32_t uid = 0;
+        if (args->scalarInputCount != 5 || !args->scalarInput || args->scalarOutputCount != 0 ||
+            !deviceBagUser(args->scalarInput[0], uid))
+            return kIOReturnBadArgument;
+        if (args->scalarInput[1])
+            return kAksUnsupported;
+        FvDerBuf packed, held;
+        IOReturn rc = packed.copyinFrom(args->scalarInput[2], args->scalarInput[3]);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        ByteSpan items[2];
+        if (!parsePackedItems(packed.data, packed.len, items, 2) || items[0].len > kMaxSecretBytes ||
+            (args->scalarInput[4] && items[0].len != kAcmHandleBytes) ||
+            (items[1].len && items[1].len != kAcmHandleBytes))
+            return kIOReturnBadArgument;
+        ByteSpan password = items[0];
+        IOService *acm = args->scalarInput[4] || items[1].len ? acmCopyService() : nullptr;
+        if (args->scalarInput[4]) {
+            rc = acm ? held.alloc(kAcmPasswordBytes) : kAksError;
+            if (rc == kIOReturnSuccess)
+                rc = acmReadPassword(acm, items[0].data, held.data, password.len);
+            password.data = held.data;
+        }
+        if (rc == kIOReturnSuccess)
+            rc = fPasswords->check(uid, true, &password, 1, "password check");
+        uint8_t uuid[16];
+        if (rc == kIOReturnSuccess && items[1].len)
+            rc = acm && userBagUuid(uid, uuid) ? acmAddPasscode(acm, items[1].data, uuid) : kAksError;
+        if (acm)
+            acm->release();
+        return rc;
     }
 
     // aks_change_secret: bag, generation, flags byte, old and new password, KEK, further secret, [option flags];
@@ -2663,17 +2878,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         IOReturn rc = kIOReturnBadArgument;
         if (copyin(static_cast<user_addr_t>(args->scalarInput[3]), oldSecret, static_cast<size_t>(oldLen)) == 0 &&
             copyin(static_cast<user_addr_t>(args->scalarInput[5]), newSecret, static_cast<size_t>(newLen)) == 0) {
-            uint32_t uid = 0;
-            ShadowHash hash;
-            const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
-            rc = found && (passwordMatches(newSecret, static_cast<size_t>(newLen), hash) ||
-                           passwordMatches(oldSecret, static_cast<size_t>(oldLen), hash))
-                     ? kIOReturnSuccess
-                     : kIOReturnNotPermitted;
-            wipe(&hash, sizeof(hash));
-            if (rc != kIOReturnSuccess)
-                IOLog("AppleKeyStore: device keybag password change for uid %u refused: %s\n", uid,
-                      found ? "neither password matches" : "no usable password record");
+            const ByteSpan either[] = {{newSecret, static_cast<size_t>(newLen)}, {oldSecret, static_cast<size_t>(oldLen)}};
+            rc = refusal(checkPassword(args->scalarInput[0], either, 2, "device keybag password change"));
         }
         wipe(oldSecret, secretBytes);
         IOFreeData(oldSecret, secretBytes);
@@ -2738,6 +2944,21 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kAksNotFound;
         }
         return kAksError;
+    }
+
+    // LocalAuthentication brings a dialog's password to selector 42 only when the account's keybag has a state. Without
+    // one it asks OpenDirectory for a volume owner and PAM for anyone else, and PAM adds no credential to the dialog's
+    // context, so the dialog asks again (LACPasscodeVerifierStrategyMacOS).
+    IOReturn verifiableUser(uint64_t raw, uint32_t &uid, int32_t &canon, bool &unlocked) const
+    {
+        ShadowHash hash;
+        const bool ok = hasCap(kCapVerify) && normHandle(raw, canon) && canon != kDeviceHandle &&
+                        deviceBagUser(raw, uid) && readShadowHash(uid, hash);
+        wipe(&hash, sizeof(hash));
+        if (!ok)
+            return kAksNotFound;
+        unlocked = fStore->queryUser(uid, true, unlocked) && unlocked;
+        return kIOReturnSuccess;
     }
 
     bool resolveCryptoKey(uint64_t handle, uint64_t keyclass, uint8_t key[SHA256_DIGEST_LENGTH]) const
@@ -2875,8 +3096,9 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             rc = kIOReturnBadArgument;
         else if (change.hasOther || (!change.hasCredential && !hasCap(kCapConfig)))
             rc = kIOReturnNotPermitted;
-        else if (change.passcode)
-            rc = checkSessionPassword(change.passcode, change.passcodeLen, "grace period change");
+        else if (change.passcode.len)
+            rc = refusal(checkPassword(static_cast<uint64_t>(static_cast<int64_t>(kDeviceHandle)), &change.passcode, 1,
+                                       "grace period change"));
         else if (change.hasCredential && !hasCap(kCapConfig) && !callerIsPlatformBinary())
             rc = kIOReturnNotPermitted;
         wipe(der, sizeof(der));
@@ -3548,11 +3770,12 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     }
 
 public:
-    void configure(UserBagStore *store, DeviceLock *device, GracePeriodStore *grace, InstallationSecret *secret,
-                   uint32_t caps, uint32_t uid)
+    void configure(UserBagStore *store, DeviceLock *device, PasswordGate *passwords, GracePeriodStore *grace,
+                   InstallationSecret *secret, uint32_t caps, uint32_t uid)
     {
         fStore = store;
         fDevice = device;
+        fPasswords = passwords;
         fGrace = grace;
         fSecret = secret;
         fCaps = caps;
@@ -3585,6 +3808,8 @@ public:
             return unlockDevice(args);
         case kSelChangeSecret:
             return changeDeviceSecret(args);
+        case kSelVerifyPassword:
+            return verifyPassword(args);
         case kSelCreateBag: {
             if (!hasCap(kCapBags))
                 return kIOReturnNotPermitted;
@@ -3750,6 +3975,8 @@ public:
                     int32_t canon = 0;
                     bool unlocked = false;
                     IOReturn rc = resolveUser(args->scalarInput[0], false, uid, canon, unlocked);
+                    if (rc == kAksNotFound && selector != kSelInternalState)
+                        rc = verifiableUser(args->scalarInput[0], uid, canon, unlocked);
                     if (rc != kIOReturnSuccess)
                         return rc;
                     sls = unlocked ? kUnlockedState : kLockedState;
@@ -3812,6 +4039,7 @@ class AppleKeyStore final : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore)
     UserBagStore fStore;
     DeviceLock fDevice;
+    PasswordGate fPasswords;
     GracePeriodStore fGrace;
     InstallationSecret fSecret;
 
@@ -3819,6 +4047,7 @@ class AppleKeyStore final : public IOService {
     {
         fStore.destroy();
         fDevice.destroy();
+        fPasswords.destroy();
         fGrace.destroy();
         fSecret.destroy();
     }
@@ -3844,7 +4073,7 @@ class AppleKeyStore final : public IOService {
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
         if (!client)
             return kIOReturnNoMemory;
-        client->configure(&fStore, &fDevice, &fGrace, &fSecret, caps, static_cast<uint32_t>(kauth_getuid()));
+        client->configure(&fStore, &fDevice, &fPasswords, &fGrace, &fSecret, caps, static_cast<uint32_t>(kauth_getuid()));
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release();
             return kIOReturnError;
@@ -3864,7 +4093,7 @@ public:
     {
         if (!IOService::init(dictionary))
             return false;
-        if (!fStore.init() || !fDevice.init(this) || !fGrace.init() || !fSecret.init()) {
+        if (!fStore.init() || !fDevice.init(this) || !fPasswords.init() || !fGrace.init() || !fSecret.init()) {
             destroy();
             return false;
         }

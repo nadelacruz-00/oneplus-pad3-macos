@@ -1,11 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 /* The FastRPC reverse file service of the sensor PD: see SensorsRpc.h. Single threaded (the service's own thread), except the two
- * entry points the DSP thread calls, which only record. The arena is uncached memory the DSP reads and writes: every access goes through
- * the byte helpers below, nothing assumes alignment. Sm8750Sensors (UPSTREAM): on the tablet an unaligned access to the arena faults
- * (s1b, 2026-11-14), and the compiler merges byte helpers into wide loads; so the arena is touched only through SensorsArena.h, and a
- * DSP call is copied into normal memory (SsrConfig.shadow), served there and its answer copied back before the next next2. The byte
- * helpers below are for normal memory only (the messages, the shadow, the bounce buffer). */
+ * entry points the DSP thread calls, which only record. The DSP reads and writes the arena at the same time, so it is touched only
+ * through SensorsArena.h, and a DSP call is copied into normal memory (SsrConfig.shadow), served there and its answer copied back
+ * before the next next2. The byte helpers below are for normal memory only (the messages, the shadow, the bounce buffer). */
 #include "SensorsRpc.h"
 #include "SensorsArena.h"
 #include "SensorsText.h"

@@ -140,30 +140,24 @@ static void policy(void)
         if (poses[i].edge == PS_EDGE_NONE) CHECK(state == SNO_FACE_UP);
     }
     CHECK(!strcmp(ps_edge_name(PS_EDGE_LEFT), "left") && !strcmp(ps_edge_name(PS_EDGE_NONE), "none"));
-    // rotation: the cover forces the normal landscape at once; detached, an edge must settle; the lock keeps; flat keeps
+    // rotation: an edge must settle; the lock keeps; flat keeps
     PsRotationConfig rc;
     PsRotation r;
     ps_rotation_defaults(&rc);
     ps_rotation_init(&r);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_LEFT, 1, 0, 0) == 0);          // attached: normal, whatever the sensor says
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_LEFT, 1, 0, 5000) == -1);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_LEFT, 0, 0, 6000) == -1);      // detached: the edge settles first
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_LEFT, 0, 0, 6599) == -1);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_LEFT, 0, 0, 6600) == 90);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_NONE, 0, 0, 7000) == -1);      // laid flat: keep 90
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_BOTTOM, 0, 0, 7100) == -1);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_BOTTOM, 0, 0, 7700) == 180);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 0, 7710) == -1);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 0, 8310) == -1);     // settled, but within a second of the last rotation
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 0, 8700) == 270);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_TOP, 0, 1, 9000) == -1);       // locked
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_TOP, 0, 1, 20000) == -1);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_TOP, 0, 0, 20001) == 0);       // unlocked: the settled edge applies
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 0, 30000) == -1);
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 1, 0, 30700) == -1);    // attached while already normal: nothing to do
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 0, 30800) == -1);    // detached again: settles afresh
-    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 0, 31400) == 270);
-    printf("PASS policy: SSC axes to the panel's edges, rotation with the cover and the lock\n");
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_LEFT, 0, 6000) == -1);
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_LEFT, 0, 6599) == -1);
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_LEFT, 0, 6600) == 90);
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_NONE, 0, 7000) == -1);      // laid flat: keep 90
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_BOTTOM, 0, 7100) == -1);
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_BOTTOM, 0, 7700) == 180);
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 7710) == -1);
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 8310) == -1);     // settled, but within a second of the last rotation
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 8700) == 270);
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_TOP, 1, 9000) == -1);       // locked
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_TOP, 1, 20000) == -1);
+    CHECK(ps_rotation_step(&r, &rc, PS_EDGE_TOP, 0, 20001) == 0);       // unlocked: the settled edge applies
+    printf("PASS policy: SSC axes to the panel's edges, rotation with the lock\n");
 }
 
 // ---------------------------------------------------------------- QMI and SNS against libqmi / libssc
@@ -730,8 +724,8 @@ static void client(void)
            "error events, junk\n");
 }
 
-// ---------------------------------------------------------------- health -> guard, the arena
-static void health_arena(void)
+// ---------------------------------------------------------------- health -> guard
+static void health(void)
 {
     Sm8750AdspHealth h;
     memset(&h, 0, sizeof h);
@@ -752,41 +746,7 @@ static void health_arena(void)
     h.version = SM8750_ADSP_HEALTH_VERSION + 1;   // another contract: a fatal sign, never up
     d = sensors_dsp_of(&h);
     CHECK(d.fatal && !d.dsp_up);
-    const char *why = NULL;
-    // the default: the sensors' slice of the CDSP carveout, exactly the arena's size, the whole of it
-    CHECK(PS_ARENA_DEFAULT == 0x9d200000ull && SM8750_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
-    CHECK(ps_arena_check(PS_ARENA_DEFAULT, SSR_ARENA_BYTES, &why) == 0 && !why);
-    CHECK(SM8750_DSP_MEMORY_SENSORS + SM8750_DSP_MEMORY_SENSORS_BYTES == SM8750_DSP_MEMORY_AUDIO);
-    CHECK(SM8750_DSP_MEMORY_AUDIO + SM8750_DSP_MEMORY_AUDIO_BYTES == SM8750_DSP_MEMORY_SPARE);
-    CHECK(SM8750_DSP_MEMORY_SPARE + SM8750_DSP_MEMORY_SPARE_BYTES == SM8750_DSP_MEMORY_BASE + SM8750_DSP_MEMORY_BYTES);
-    CHECK(ps_arena_check(PS_ARENA_DEFAULT + 0x1000, SSR_ARENA_BYTES, &why) && strstr(why, "audio slice"));
-    CHECK(ps_arena_check(SM8750_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare slice"));
-    // the users named in the task: the console mailbox, the GPU's ZAP, Sm8750Video, the ADSP's carveouts
-    CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "cvp"));
-    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "cvp"));   // the page below the default
-    CHECK(ps_arena_check(0x9b09a000ull, 0x1000, &why) && strstr(why, "gpu-micro-code"));
-    CHECK(ps_arena_check(0x9c300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "video"));
-    CHECK(ps_arena_check(0x9ee00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
-    CHECK(ps_arena_check(0x9ed80000ull, 0x1000, &why) && strstr(why, "q6-adsp-dtb"));
-    CHECK(ps_arena_check(0x82380000ull, 0x1000, &why) && strstr(why, "adsp-mhi"));
-    // and the rest of the table
-    CHECK(ps_arena_check(0xa0000800ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "not whole 4 KiB pages"));
-    CHECK(ps_arena_check(0x40000000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "below DRAM"));
-    CHECK(ps_arena_check(0xfff00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
-    CHECK(ps_arena_check(0x8c0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
-    CHECK(ps_arena_check(0x80800000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "gunyah-hyp"));
-    CHECK(ps_arena_check(0xfc000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "vm"));
-    CHECK(ps_arena_check(0xf3900000ull, SSR_ARENA_BYTES, &why) && strstr(why, "trust-ui-vm"));
-    CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
-    CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
-    CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "camera"));
-    CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
-    CHECK(ps_arena_check(0xa0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
-    for (unsigned i = 0; i < ps_reserved_count; ++i) {          // each entry refuses its own first page, and none touches the default
-        CHECK(ps_arena_check(ps_reserved[i].base & ~0xfffull, 0x1000, &why) && why);
-        CHECK(ps_reserved[i].base + ps_reserved[i].bytes <= PS_ARENA_DEFAULT || ps_reserved[i].base >= PS_ARENA_DEFAULT + SSR_ARENA_BYTES);
-    }
-    printf("PASS health and arena: Sm8750Power's report as the guard reads it, the arena's refusals\n");
+    printf("PASS health: Sm8750Power's report as the guard reads it\n");
 }
 
 int main(void)
@@ -796,7 +756,7 @@ int main(void)
     qmi_sns();
     fastrpc();
     client();
-    health_arena();
+    health();
     printf("PASS Sm8750Sensors board tests: %u checks\n", checks);
     return 0;
 }

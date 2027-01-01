@@ -129,6 +129,13 @@ int main() {
             r.frame(int32_t(i % 2 * 1000), 0, 0);
         }
     }
+    // Even at both sensor limits, a diagonal stays below NX full scale on each axis.
+    {
+        assert(tabletTilt(0) == 0);
+        assert(tabletTilt(45) == 16383 && tabletTilt(-45) == -16384);
+        const PenAxes axes = mapPen({{}, {kTip, 1, -60, 60}}, 0).axes;
+        assert(tabletTilt(axes.tiltX) == 21844 && tabletTilt(-axes.tiltY) == -21845);
+    }
     assert(unitFloat(0, kXMax) == 0 && asFloat(unitFloat(kXMax, kXMax)) == 1.0f);
     for (uint32_t v = 1; v < uint32_t(kXMax); ++v) {
         const double error = asFloat(unitFloat(v, kXMax)) - double(v) / kXMax;

@@ -12,6 +12,7 @@ disposable working copy. `sync` refuses to touch a checkout that has
 uncommitted changes or commits that are not in the series.
 """
 import argparse
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -51,6 +52,15 @@ def series(patches):
     return [line for line in lines if line and not line.startswith('#')]
 
 
+def digest(patches):
+    names = series(patches)
+    return hashlib.sha256(b''.join(name.encode() + (patches / name).read_bytes() for name in names)).hexdigest()
+
+
+def remember(tree, patches):
+    git(tree, 'config', '--local', 'xnu-tree.series', digest(patches))
+
+
 def patch_name(tree, sha):
     note = subprocess.run(['git', '-C', str(tree), 'notes', f'--ref={NOTES}', 'show', sha],
                           capture_output=True, text=True)
@@ -88,6 +98,7 @@ def sync(tree, reference=None):
         if patch_name(tree, 'HEAD') != name:
             record_name(tree, 'HEAD', name)
     git(tree, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
+    remember(tree, patches)
     print(f'{tree}: {commit[:12]} + {len(names)} patches')
 
 
@@ -112,6 +123,9 @@ def export(tree):
     _, commit, patches = pin()
     if git(tree, 'status', '--porcelain', capture=True):
         sys.exit(f'{tree}: uncommitted changes; commit them first')
+    # A series that somebody else has changed since would be written back to what this tree knows of it.
+    if git(tree, 'config', '--local', '--default', '', 'xnu-tree.series', capture=True) != digest(patches):
+        sys.exit(f'{patches}: the series is not the one {tree} was made from; sync a new directory and move your commits there')
     old = series(patches)
     imports = [name for name in old if imported(name)]
     next_import = 0
@@ -161,6 +175,7 @@ def export(tree):
     for sha, name in new_notes.items():
         record_name(tree, sha, name)
     git(tree, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
+    remember(tree, patches)
     print(f'{patches}: {len(names)} patches')
 
 

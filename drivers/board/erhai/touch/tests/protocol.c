@@ -10,6 +10,7 @@ static inline void touch_delay_us(unsigned us) { waiting->select_held = waiting-
 
 static const char *load(struct touch_spi *s, struct nt36536_start *start)
 {
+    const int pins = !s->engine;
     memset(start, 0, sizeof(*start));
     waiting = s;
     while (start->step != NT36536_STARTED) {
@@ -19,11 +20,11 @@ static const char *load(struct touch_spi *s, struct nt36536_start *start)
         assert(s->edges - before <= 16 * (3 + 1 + 1024));
     }
     assert(s->trim_cleared && !memcmp(start->trim.id, s->trim, sizeof(s->trim)));
-    assert(!start->levels.mismatched && (start->levels.high & 0xe) == 0xe && (start->levels.low & 0xe) == 0xe);
+    assert(!pins || (!start->levels.mismatched && (start->levels.high & 0xe) == 0xe && (start->levels.low & 0xe) == 0xe));
     return start->failed;
 }
 
-static void test_download(void)
+static void test_download(unsigned engine)
 {
     /* Start, last offset and CRC of the two images, little endian. */
     static const uint8_t crc[2][12] = {
@@ -33,6 +34,7 @@ static void test_download(void)
     struct nt36536_start start;
     const struct nt36536_reply *reply = &start.reply;
     struct touch_spi s = chip();
+    s.engine = engine;
     for (unsigned n = 0; n < IMAGE_BYTES; ++n) image[n] = (uint8_t)(n * 2654435761u >> 13);
     assert(!load(&s, &start));
     assert(s.boot_ready && s.uploaded == 0x1fe44 + 0x159f8 + 0x200);
@@ -130,7 +132,9 @@ static void test_report(void)
 
 int main(void)
 {
-    test_download();
+    test_download(0);
+    test_download(~0u);
+    test_download(100);     /* fails in the middle of the upload */
     test_failures();
     test_running();
     test_report();

@@ -549,9 +549,8 @@ def list_socs(dtb):
         pos = end
 
 
-def place_ramoops(dtb, base):
-    """The Linux release's device tree with its ramoops region at BASE. The boot menu moves it for the Linux it starts
-    (LinuxFdtTransplant.h, linux_fdt_set_ramoops); `fastboot boot installer.img` does not pass the menu."""
+def properties(dtb):
+    """Each property of a device tree: the names of its node and that node's parents, its name, and where its value starts and ends."""
     off_struct, off_strings = struct.unpack_from('>2I', dtb, 8)
     pos, end, path = off_struct, off_struct + struct.unpack_from('>I', dtb, 36)[0], []
     while pos < end:
@@ -565,12 +564,29 @@ def place_ramoops(dtb, base):
             path.pop()
         elif tag == 3:
             length, name = struct.unpack_from('>2I', dtb, pos)
-            if path[:2] == ['', 'reserved-memory'] and len(path) == 3 and path[2].startswith('ramoops@') and \
-                    dtb.startswith(b'reg\0', off_strings + name):
-                need(length == 16, 'the ramoops region has no 64-bit address and size')
-                return dtb[:pos + 8] + struct.pack('>Q', base) + dtb[pos + 16:]
+            name += off_strings
+            yield path, dtb[name:dtb.index(b'\0', name)].decode(), pos + 8, pos + 8 + length
             pos = align(pos + 8 + length, 4)
+
+
+def place_ramoops(dtb, base):
+    """The Linux release's device tree with its ramoops region at BASE. The boot menu moves it for the Linux it starts
+    (LinuxFdtTransplant.h, linux_fdt_set_ramoops); `fastboot boot installer.img` does not pass the menu."""
+    for path, name, start, end in properties(dtb):
+        if path[:2] == ['', 'reserved-memory'] and len(path) == 3 and path[2].startswith('ramoops@') and name == 'reg':
+            need(end - start == 16, 'the ramoops region has no 64-bit address and size')
+            return dtb[:start] + struct.pack('>Q', base) + dtb[start + 8:]
     fail('the device tree reserves no ramoops region')
+
+
+def without_displayport(dtb):
+    """The Linux release's device tree without its DisplayPort output. The display driver waits for every output, and this one for
+    the switches behind the USB-C port: where one of them does not answer, the panel stays dark (#1282)."""
+    for path, name, start, end in properties(dtb):
+        if path[-1].startswith('displayport-controller@') and name == 'status':
+            need(dtb[start:end] == b'okay\0', 'the DisplayPort output is not on')
+            return dtb[:start] + b'fail\0' + dtb[end:]   # as long as "okay"
+    fail('the device tree has no DisplayPort output')
 
 
 def disable_reservations(dtb, names):

@@ -9,7 +9,7 @@ USERLAND = Path(__file__).resolve().parents[2] / 'userland'
 GFX = Path('/build/graphics')
 SDK = Path(os.environ['MACOS_SDK'])
 CC = Path('/usr/lib/llvm-21/bin/clang')
-LD = Path('/opt/apple-toolchain/bin/aarch64-apple-darwin-ld')
+LD = Path('/opt/apple-toolchain/bin/aarch64-apple-macos-ld')
 
 
 def run(*args):

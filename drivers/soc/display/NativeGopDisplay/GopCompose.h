@@ -23,6 +23,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "GopRefresh.h"
 
 namespace gopcompose {
 
@@ -610,6 +611,32 @@ inline bool takeJob(Slot &slot, Busy &busy, Job *job)
   busy.refresh = job->refresh;
   busy.cursor = job->serial;
   return true;
+}
+// Copy-thread dequeue decision under fCopyLock: takes the waiting job, or defers a standalone panel cursor job until
+// `marginAbs` before the next hardware VSync edge so a desktop swap arriving meanwhile folds into one flip
+// (linux-sm8750 e87020348141 drivers/gpu/drm/msm/msm_atomic.c:262-296). Only calls readClock when the job is deferrable.
+template <typename ReadClock>
+inline bool takeJobOrDefer(Slot &slot, Busy &busy, bool external, bool flipped, uint64_t marginAbs,
+                           uint64_t *cursorDue, ReadClock &&readClock, Job *job, uint64_t *waitDue)
+{
+  *waitDue = 0;
+  if (!slot.busy) {
+    *cursorDue = 0;
+    return false;
+  }
+  if (goprefresh::cursorJobDeferrable(slot.job.kind == Job::kCursor, slot.job.refresh,
+                                      slot.job.ordered, external, flipped)) {
+    uint64_t now = 0, lastVsync = 0, period = 0;
+    readClock(&now, &lastVsync, &period);
+    const uint64_t due = goprefresh::cursorDeferDeadline(now, lastVsync, period, marginAbs, cursorDue);
+    if (due) {
+      *waitDue = due;
+      return false;
+    }
+  } else {
+    *cursorDue = 0;
+  }
+  return takeJob(slot, busy, job);
 }
 // While the GPU draws the job's frame (under the lock): layer 1 of the waiting job goes into it, and the caller may show it over the
 // frame on the panel. The rule is Linux's (drm_atomic_helper_async_check, drm_atomic_helper.c:2114 of linux-sm8750 e87020348141): an

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The 4K stage-1 geometry and bank programmer come from Sm8750Wifi/WifiSmmuWindow.h.
 #pragma once
-#include "../../../soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"
-namespace erhaikbdma {
+#include "../wifi/Sm8750Wifi/WifiSmmuWindow.h"
+namespace qupdma {
 using namespace sm8750wifi::iova;
 struct Owner {
     Plan plan;
@@ -42,15 +42,14 @@ Owner survey(unsigned sid,unsigned length,Read rd) {
     o.oldSmr=rd(smrOffset(p.slot));o.oldS2cr=rd(s2crOffset(p.slot));
     const unsigned first=(rd(kIdr1)>>16)&255;
     // Stage-2-only banks start at zero. Audio allocates upwards, USB/Wi-Fi downwards.
-    // Prefer the middle of the available stage-1 range and leave populated banks alone.
+    // Prefer the middle of the available stage-1 range. What a bank that is off holds from its reset tells nothing.
     if(first<p.banks)for(unsigned i=0;i<p.banks-first;++i){
         unsigned b=first+((p.banks-first)/2+i)%(p.banks-first);
         unsigned cb=(p.pages+b)*4096;
-        if(used[b] || (rd(cb+kCbSctlr)&kSctlrM) || rd(cb+kCbTtbr0Lo) || rd(cb+kCbTtbr0Hi) ||
-           rd(cb+kCbTtbr1Lo) || rd(cb+kCbTtbr1Lo+4))continue;
+        if(used[b] || (rd(cb+kCbSctlr)&kSctlrM))continue;
         p.bank=b;p.cb=cb;return o;
     }
-    p.error="no unreferenced empty stage-1 bank";
+    p.error="no unreferenced stage-1 bank";
     return o;
 }
 }

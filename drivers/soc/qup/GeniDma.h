@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// GENI UART SE-DMA programming, Linux qcom_geni_serial.c and qcom-geni-se.c
+// GENI SE-DMA programming, Linux qcom_geni_serial.c and qcom-geni-se.c
 // at 658c139dd9f3f51acd019545febb65f7a7956be2.
 #pragma once
 #include <stdint.h>
-namespace erhaiuart {
+namespace geni {
 constexpr unsigned kDmaTxPtr=0xc30,kDmaTxIrqSet=0xc4c,kDmaTxLenIn=0xc54,kDmaTxReset=0xc58;
 constexpr unsigned kDmaRxPtr=0xd30,kDmaRxIrqSet=0xd4c,kDmaRxReset=0xd58,kDmaDebug=0xe40;
 constexpr unsigned kDmaDone=1,kDmaEot=2,kDmaBusError=4,kDmaResetDone=8;

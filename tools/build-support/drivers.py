@@ -299,6 +299,7 @@ def platform_standin():
                    plat / 'UsbHostStandIn.cpp',
                    DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
                    plat / 'SepManagerStandIn.cpp',
+                   plat / 'ScalerStandIn.cpp',
                    plat / 'KeyStoreStandIn.cpp',
                    plat / 'DiagnosticDataReadOnly.cpp',
                    plat / 'WifiModuleVendor.cpp'],

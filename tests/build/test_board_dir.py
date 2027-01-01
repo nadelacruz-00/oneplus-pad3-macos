@@ -15,7 +15,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 ERHAI = REPO / 'boards/erhai'
-ABSENT = {'touch', 'keyboard', 'keyboard.layout', 'stylus.charger', 'power.pump', 'rtc', 'reset', 'sleep'}
+ABSENT = {'touch', 'touch.engine', 'keyboard', 'keyboard.layout', 'stylus.charger', 'power.pump', 'rtc', 'reset', 'sleep'}
 # How the tablet's no-Android image gets its device tree: this board says nothing.
 DEVICE_TREE = re.compile(r'(?m)^device_tree = .*\n')
 SDAM = re.compile(r'(?m)^(?:trace_sdam_offset|sdam_(?:offset|stage_offset|header_offset|header_value)) *=.*\n')

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// Shared C ABI: the live stream, open to an administrator or a client with the org.erhai.camera.client entitlement.
+// Shared C ABI: the live stream, open to an administrator or platform code with the org.erhai.camera.client entitlement.
 #pragma once
 #include <stdint.h>
 

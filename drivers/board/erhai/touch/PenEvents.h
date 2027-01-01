@@ -77,6 +77,13 @@ public:
     }
 };
 
+// IOHIDFamily@777ccd969884 IOHIDEventService.cpp:2006-2007 scales 16.16 degrees over +/-90.
+// Keep the final arithmetic shift so negative fractions round down.
+constexpr int16_t tabletTilt(int32_t degrees) {
+    const int64_t fixed = int64_t(degrees) * (1 << 16);
+    return int16_t((fixed * INT16_MAX / 90) >> 16);
+}
+
 // The bits of the float value/max, 0..1: the kernel is built without floating point.
 constexpr uint32_t unitFloat(uint32_t value, uint32_t max) {
     if (!value) return 0;

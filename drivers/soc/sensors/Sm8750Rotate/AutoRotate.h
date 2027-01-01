@@ -4,9 +4,8 @@
  * the one ErhaiTouch is told, from the panel edge Sm8750Sensors reports up, the keyboard cover (ErhaiKeyboard's erhai-keyboard-attached),
  * the user's rotation lock and what WindowServer really shows (CGDisplayRotation, read back). SensorsPolicy's ps_rotation_step keeps the
  * settle time, the minimum interval and the lock; this adds what a real display needs around it:
- *   - the cover: attached forces 0 degrees at once (Ubuntu's rule: docked is the normal landscape) and keeps it there (a
- *     rotation made while attached is turned back); detached, the sensor counts again only after detach_hold_ms (a
- *     cover being put on or taken off makes and breaks its contacts) and an edge that settled afresh;
+ *   - the cover: attached to a tablet that lies flat it turns the display to 0 degrees once. Otherwise the sensor decides as without
+ *     a cover: standing on the keyboard has the top edge up, and a keyboard folded behind stays attached;
  *   - what is shown: every rotation asked for must be read back within verify_ms; a refused or unconfirmed one backs off (2 s, doubling
  *     to 60 s), and turning the tablet to another edge asks at once; a rotation made by someone else (System Settings)
  *     is adopted, and automatic rotation then waits until the tablet is turned to another edge;
@@ -24,19 +23,16 @@ extern "C" {
 enum {PAR_COVER_UNKNOWN = -1, PAR_COVER_DETACHED = 0, PAR_COVER_ATTACHED = 1};
 typedef struct {
     PsRotationConfig rot;          /* degrees per edge, settle_ms (600), min_interval_ms (1000): ps_rotation_defaults */
-    uint32_t detach_hold_ms;       /* 1500 */
     uint32_t verify_ms;            /* 2000: a rotation not read back by then has failed */
     uint32_t retry_first_ms, retry_max_ms;   /* 2000, 60000 */
     uint32_t touch_retry_ms;       /* 5000: ErhaiTouch not there or refusing */
-    int unknown_cover_attached;    /* 0: no ErhaiKeyboard (or no answer) counts as detached */
 } ParConfig;
 
 typedef struct {
     ParConfig cfg;
     PsRotation rot;                /* SensorsPolicy's state; rot.rotation follows what is shown */
     int cover;                     /* PAR_COVER_* as last reported */
-    uint64_t hold_until;           /* detached: the sensor counts again from then (0: no hold) */
-    int force;                     /* attached: 0 is wanted */
+    int force;                     /* the cover was attached: 0 is wanted, until it shows */
     int edge;                      /* PS_EDGE_* as last reported */
     int locked;                    /* the user's rotation lock */
     int blocked;                   /* last par_step wanted to apply but was blocked by !can_apply */
@@ -61,7 +57,7 @@ typedef struct {
 void par_defaults(ParConfig *c);
 void par_init(ParAgent *a, const ParConfig *c);
 /* Inputs, each when it changes (repeating a value is harmless). */
-void par_cover(ParAgent *a, int cover, uint64_t now_ms);
+void par_cover(ParAgent *a, int cover);
 void par_edge(ParAgent *a, int edge, uint64_t now_ms);
 void par_lock(ParAgent *a, int locked);
 /* What WindowServer shows (after a reconfiguration, and while a rotation is awaited). */

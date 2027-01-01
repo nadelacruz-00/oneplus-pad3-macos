@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Another system in place of the installed one, from a disk in the installed container's own free blocks: real containers of
-the pinned mkapfs on a sparse partition file, checked with the pinned apfsck after each step."""
+"""Another system in place of the installed one, from a disk in the installed container's own free blocks, and the installed one
+in a larger partition: real containers of the pinned mkapfs on a sparse partition file, checked with the pinned apfsck."""
 import hashlib
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ import uuid
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'image'))
+import store_move  # noqa: E402
 import system_disk  # noqa: E402
 sys.path.insert(0, str(REPO / 'tools/installer'))
 import isc_volumes  # noqa: E402
@@ -129,7 +130,9 @@ def meets(runs, others):
     return any(a < d + n and d < a + m for a, m in runs for d, n in others)
 
 
-class Replace(unittest.TestCase):
+class Installed(unittest.TestCase):
+    """An installed system disk, made once, and a copy of it for each test."""
+
     @classmethod
     def setUpClass(cls):
         cls.folder = tempfile.TemporaryDirectory()
@@ -149,7 +152,6 @@ class Replace(unittest.TestCase):
         # Installed by a version before 0.17.0.
         with mock.patch.multiple(system_disk, ISC_VOLUMES={'xART': 'X', 'Hardware': 'H'}, ISC_SLOTS=2):
             cls.record = cls.disk('installed.img', system_disk.store_pages(PARTITION) * PAGE, OLD)
-        cls.new = cls.disk('new.img', BESIDE, NEW)
         Partition(cls.root / 'installed', cls.root / 'installed.img')
 
     @classmethod
@@ -194,11 +196,18 @@ class Replace(unittest.TestCase):
         with open(target, 'wb') as out, open(self.partition.path, 'rb') as store:
             out.truncate(size)
             base = store_of.block(offset // PAGE)
-            for start, end in data_ranges(store, PARTITION):
+            for start, end in data_ranges(store, os.fstat(store.fileno()).st_size):
                 for block in range(max(start // PAGE, base), min(-(-end // PAGE), base + size // PAGE)):
                     if store_of.has(offset // PAGE + block - base):
                         os.pwrite(out.fileno(), os.pread(store.fileno(), PAGE, block * PAGE), (block - base) * PAGE)
         subprocess.run([self.apfsck, target], check=True)
+
+
+class Replace(Installed):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.new = cls.disk('new.img', BESIDE, NEW)
 
     def fill(self, keep):
         """Take every free block but the runs KEEP {bytes from the first free block: bytes}."""
@@ -317,6 +326,92 @@ class Replace(unittest.TestCase):
                     self.partition.system().set_aside([BESIDE])
                 self.partition.write(block, before)
         self.assertTrue(self.partition.system().set_aside([BESIDE]))
+
+
+
+class Move(Installed):
+    """The installed partition behind 40 GiB of another system's data, on a disk of its own."""
+    BEFORE = 40 * GIB // PAGE
+
+    def setUp(self):
+        super().setUp()
+        self.disk_path, self.old = self.root / 'disk.img', (self.BEFORE, PARTITION // PAGE)
+        self.addCleanup(lambda: self.disk_path.unlink(missing_ok=True))
+        with open(self.disk_path, 'wb') as disk, open(self.partition.path, 'rb') as store:
+            disk.truncate((self.BEFORE + self.old[1]) * PAGE)
+            for start, end in data_ranges(store, PARTITION):
+                os.pwrite(disk.fileno(), os.pread(store.fileno(), end - start, start), self.BEFORE * PAGE + start)
+            for at in range(0, 40 * GIB, 64 << 20):
+                os.pwrite(disk.fileno(), os.urandom(3 * PAGE), at)
+
+    def move(self, start):
+        return open(self.disk_path, 'r+b', buffering=0), (start, self.BEFORE + self.old[1] - start)
+
+    def used(self, move):
+        return hashlib.sha256(b''.join(move.installed(*piece) for piece in move.pieces())).digest()
+
+    def test_the_new_partition_holds_the_system_grown_and_the_old_one_is_as_it_was(self):
+        disk, new = self.move(256)
+        tools = system_disk.volume_tools()
+        tools.grow.unused_chunk = lambda cibs, per_chunk: 130   # of the second chunk-info block, older than the first: a used system's
+        with disk, mock.patch.object(system_disk, 'volume_tools', return_value=tools):
+            contents, pages = self.partition.data(), self.partition.pages
+            move = store_move.StoreMove(disk, self.old, new, [(self.BEFORE - 256, 256)])
+            before = self.used(move)
+            move.copy()
+            move.finish()
+            again = store_move.StoreMove(disk, self.old, new)
+            self.assertEqual(self.used(again), before)
+            grown = move.tools.Transaction(move.store_at(new[0], move.pages).window(move.main))
+            chunk = next(c for c in range(len(grown.chunks)) if 0 < grown.chunk(c)[3] < grown.per_chunk)
+            free, _ = next(move.tools.zero_runs(move.before.bitmaps[chunk], grown.per_chunk))
+            move.tools.set_bits(move.before.bitmaps[chunk], free, 1, 1)   # a block the installed container uses, free in the new
+            with self.assertRaisesRegex(ValueError, 'does not use the blocks'):
+                move.check()
+            at = (move.base + move.main + grown.chunk(chunk)[4]) * PAGE
+            bitmap = os.pread(disk.fileno(), PAGE, at)
+            os.pwrite(disk.fileno(), bytes(PAGE), at)
+            with self.assertRaisesRegex(ValueError, 'free blocks'):
+                move.check()
+            os.pwrite(disk.fileno(), bitmap, at)
+            self.partition.path.unlink()
+            with open(self.partition.path, 'wb') as out:   # the new partition by itself
+                out.truncate(new[1] * PAGE)
+                for start, end in data_ranges(disk, (new[0] + new[1]) * PAGE):
+                    start = max(start, new[0] * PAGE)
+                    while start < end:
+                        data = os.pread(disk.fileno(), min(end - start, 4 << 20), start)
+                        os.pwrite(out.fileno(), data, start - new[0] * PAGE)
+                        start += len(data)
+        self.partition.pages = move.pages
+        self.assertGreater(move.pages, pages)
+        for container in (0, 1):
+            self.check(container)
+        self.assertEqual(self.partition.data(), contents)
+        for page, data in system_disk.gpt_pages(move.pages * PAGE, 0).items():
+            self.assertEqual(self.partition.system().store.window(page).read([0])[0], data)
+
+    def test_too_little_space_before_it_writes_nothing(self):
+        disk, new = self.move(self.BEFORE - 256)
+        with disk, mock.patch.object(os, 'pwrite', side_effect=AssertionError('wrote')):
+            with self.assertRaisesRegex(ValueError, 'too little to be written there whole'):
+                store_move.StoreMove(disk, self.old, new)
+        disk, new = self.move(256)
+        with disk, self.assertRaisesRegex(ValueError, 'too little'):
+            store_move.StoreMove(disk, self.old, new, [(300, 1)])   # something else is still in use there
+
+    def test_the_boot_bundle_gets_the_size_once(self):
+        seed = self.root / 'seed'
+        system_disk.empty_seed(seed, 64 * GIB)
+        bundle = self.root / 'BOOT.BIN'
+        data = struct.pack('<4I1024s', 5, 3, 32 + 7, 2, b'args') + b'KKKKKTTT' + seed.read_bytes() + b'project' + b'CC'
+        bundle.write_bytes(data)
+        with bundle.open('r+b') as handle:
+            store_move.set_disk_bytes(handle, 64 * GIB, 96 * GIB)
+        system_disk.empty_seed(seed, 96 * GIB)
+        self.assertEqual(bundle.read_bytes(), data[:1048] + seed.read_bytes() + data[1080:])
+        with bundle.open('r+b') as handle, self.assertRaisesRegex(ValueError, 'not the boot bundle'):
+            store_move.set_disk_bytes(handle, 64 * GIB, 96 * GIB)
 
 
 if __name__ == '__main__':

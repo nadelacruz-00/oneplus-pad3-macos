@@ -175,10 +175,10 @@ constexpr unsigned kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4
 constexpr unsigned kMaxSessionTablePages = tablePagesForRange(kZeroCopyBase, kIovaLimit);
 static_assert(kWindowPages == 2 * 512, "two level-3 tables");
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
-constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShInner = 3ull << 8, kApRw = 1ull << 6, kAttrCache = 1ull << 2;
+constexpr uint64_t kDescTable = 3, kDescPage = 3, kNg = 1ull << 11, kAf = 1ull << 10, kShInner = 3ull << 8, kApRw = 1ull << 6, kAttrCache = 1ull << 2;
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
-// Linux arm_lpae_prot_to_pte for IOMMU_CACHE: AttrIndx 1 (MAIR0 0xff WB-RWA), SH_IS (3).
-constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kAf | kShInner | kApRw | kAttrCache | kDescPage; }
+// Linux arm_lpae_prot_to_pte for IOMMU_CACHE: AttrIndx 1 (MAIR0 0xff WB-RWA), SH_IS (3), nG.
+constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kNg | kAf | kShInner | kApRw | kAttrCache | kDescPage; }
 struct Tables {
   uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, ordered with dsb before coherent SMMU walks
   uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous

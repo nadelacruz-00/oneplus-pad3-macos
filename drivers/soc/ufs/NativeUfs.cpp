@@ -194,8 +194,8 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
   // (FSR TF, FSYNR0.PLVL=0): the walk really starts at level 0. Page 0 therefore works as
   // either: entry 0 is a table pointing at page 1 (level 0 reading: 0..512 GiB), entries
   // 1.. are 1 GiB blocks (level 1 reading; DMA never sits in the first GiB). Page 1 holds
-  // the 512 level-1 blocks. Block: AttrIndx 0 (write-back), AP=01, inner shareable, AF.
-  constexpr uint64_t block = 0x741;
+  // the 512 level-1 blocks. Block: AttrIndx 0 (write-back), AP=01, inner shareable, AF, nG.
+  constexpr uint64_t block = 0xf41;
   for (unsigned index = 0; index < 512; index++) {
     entry[index] = index ? ((uint64_t (index) << 30) | block) : ((tablePhys + 4096) | 3);
     entry[512 + index] = (uint64_t (index) << 30) | block;

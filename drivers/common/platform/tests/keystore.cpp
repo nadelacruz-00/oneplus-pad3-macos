@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <atomic>
 #include <cassert>
 #include <initializer_list>
 #include <map>
@@ -179,6 +180,37 @@ IOReturn changeSecret(IOUserClient *client, int64_t bag, const char *oldPassword
     const IOReturn rc = client->externalMethod(15, &args);
     assert(rc != kIOReturnSuccess || out == 0);
     return rc;
+}
+
+using Bytes = std::vector<uint8_t>;
+Bytes bytesOf(const std::string &s) { return Bytes(s.begin(), s.end()); }
+
+// As AppleKeyStore.framework packs them: the number of items, then each as its length and its bytes, padded to 4.
+Bytes packItems(std::initializer_list<Bytes> items)
+{
+    Bytes out(4);
+    putLe32(out.data(), static_cast<uint32_t>(items.size()));
+    for (const Bytes &item : items) {
+        const size_t at = out.size();
+        out.resize(at + 4 + (item.size() + 3) / 4 * 4);
+        putLe32(out.data() + at, static_cast<uint32_t>(item.size()));
+        std::copy(item.begin(), item.end(), out.begin() + static_cast<std::ptrdiff_t>(at) + 4);
+    }
+    return out;
+}
+
+// aks_verify_password (42): bag, memento flag, address and length of the packed items, whether the first is a context.
+IOReturn verifyItems(IOUserClient *client, int64_t bag, const Bytes &items, uint64_t context = 0, uint64_t memento = 0)
+{
+    uint64_t in[5] = {static_cast<uint64_t>(bag), memento, reinterpret_cast<uintptr_t>(items.data()), items.size(),
+                      context};
+    IOExternalMethodArguments args{in, 5};
+    return client->externalMethod(42, &args);
+}
+
+IOReturn verifyPassword(IOUserClient *client, int64_t bag, const std::string &password)
+{
+    return verifyItems(client, bag, packItems({bytesOf(password), {}}));
 }
 
 using Messages = std::vector<std::pair<UInt32, int32_t>>;
@@ -649,6 +681,241 @@ int main()
         agent->release();
     }
 
+    const Bytes heldBy{0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
+    const Bytes goesTo(16, 0x5a);
+    auto unusedAcm = [] { return gAcmCalls.empty() && gMockAcmService.refs == 1; };
+
+    // Selector 42, the request: 26C91's packing, byte for byte, and nothing else.
+    {
+        IOUserClient *la = openAs(service, laRemote, 501);
+        gAcmCalls.clear();
+        const Bytes packed{2, 0, 0, 0, 6, 0, 0, 0, 's', 'e', 'c', 'r', 'e', 't', 0, 0, 0, 0, 0, 0};
+        assert(packed == packItems({bytesOf("secret"), {}}));
+        assert(verifyItems(la, -3, packed) == kIOReturnSuccess);
+        assert(verifyItems(la, -3, packed, 0, 1) == kIOReturnUnsupportedMode);
+
+        for (size_t n = 0; n < packed.size(); ++n)
+            assert(verifyItems(la, -3, Bytes(packed.begin(), packed.begin() + static_cast<std::ptrdiff_t>(n))) ==
+                   kIOReturnBadArgument);
+        for (const Bytes &bad : {packItems({bytesOf("secret")}), packItems({bytesOf("secret"), {}, {}}),
+                                 packItems({bytesOf("secret"), Bytes(15)}), packItems({bytesOf("secret"), Bytes(17)}),
+                                 packItems({Bytes(kMaxSecretBytes + 1, 'x'), {}}), packItems({Bytes(4096, 'x'), {}})})
+            assert(verifyItems(la, -3, bad) == kIOReturnBadArgument);
+        Bytes trailing = packed;
+        trailing.resize(trailing.size() + 4);
+        assert(verifyItems(la, -3, trailing) == kIOReturnBadArgument);
+        for (uint32_t length : {13u, 16u, 0x7fffffffu, 0xfffffffdu, 0xffffffffu}) {
+            Bytes past = packed;
+            putLe32(past.data() + 4, length);
+            assert(verifyItems(la, -3, past) == kIOReturnBadArgument);
+        }
+        for (const Bytes &context : {Bytes(), Bytes(15), Bytes(17)})
+            assert(verifyItems(la, -3, packItems({context, {}}), 1) == kIOReturnBadArgument);
+
+        uint64_t in[5] = {static_cast<uint64_t>(-3), 0, reinterpret_cast<uintptr_t>(packed.data()), packed.size(), 0};
+        for (uint32_t count : {0u, 1u, 4u}) {
+            IOExternalMethodArguments args{in, count};
+            assert(la->externalMethod(42, &args) == kIOReturnBadArgument);
+        }
+        uint64_t out = 0;
+        IOExternalMethodArguments withOutput{in, 5, &out, 1};
+        assert(la->externalMethod(42, &withOutput) == kIOReturnBadArgument);
+        in[2] = 0;
+        IOExternalMethodArguments nowhere{in, 5};
+        assert(la->externalMethod(42, &nowhere) == kIOReturnBadArgument && unusedAcm());
+        la->release();
+    }
+
+    // Selector 42, whose password: nobody's without both entitlements, the caller's own account included; -3 is the
+    // session's account, and only -uid names another.
+    {
+        MockTask verifyOnly{false, {"com.apple.keystore.device.verify"}};
+        for (MockTask *caller : {&loginwindow, &applekeystored, &systemSecd, &opendirectoryd, &securityAgent, &chronod,
+                                 &plainNonRoot, &verifyOnly}) {
+            IOUserClient *client = openAs(service, *caller, caller->admin ? 0 : 501);
+            for (int64_t bag : {-3, -501, -502})
+                assert(verifyPassword(client, bag, "secret") == kIOReturnNotPrivileged);
+            client->release();
+        }
+        for (MockTask *caller : {&laRemote, &coreauthd, &userauthd, &keybagd}) {
+            IOUserClient *client = openAs(service, *caller, caller->admin ? 0 : 501);
+            assert(verifyPassword(client, -3, "secret") == kIOReturnSuccess);
+            assert(verifyPassword(client, -501, "secret") == kIOReturnSuccess);
+            assert(verifyPassword(client, -3, "other") == kAksAuthError);
+            assert(verifyPassword(client, -502, "other") == kIOReturnSuccess);
+            assert(verifyPassword(client, -502, "secret") == kAksAuthError);
+            assert(verifyPassword(client, -503, "secret") == kAksNotFound);
+            for (int64_t bag : {int64_t(0), int64_t(1), int64_t(-2), int64_t(-6), int64_t(-499), int64_t(501)})
+                assert(verifyPassword(client, bag, "secret") == kIOReturnBadArgument);
+            gSessionUid = 502;
+            assert(verifyPassword(client, -3, "secret") == kAksAuthError);
+            assert(verifyPassword(client, -3, "other") == kIOReturnSuccess);
+            gSessionUid = 0;
+            assert(verifyPassword(client, -3, "secret") == kIOReturnBadArgument);
+            gSessionUid = 501;
+            client->release();
+        }
+    }
+
+    // Selector 42 with a dialog's contexts: the password comes out of the first, and the second gets the credential for
+    // the account's keybag, only when the password is right, and never a SecureToken's.
+    {
+        IOUserClient *la = openAs(service, laRemote, 501);
+        const Bytes items = packItems({heldBy, goesTo});
+        uint8_t uuid[16];
+        assert(userBagUuid(501, uuid));
+        for (uint32_t type : {7u, 5u}) {
+            gAcmData = {{type, "secret"}};
+            gAcmCalls.clear();
+            assert(verifyItems(la, -501, items, 1) == kIOReturnSuccess && gMockAcmService.refs == 1);
+            assert(gAcmCalls.size() == (type == 7 ? 2 : 3));
+            for (const MockAcmCall &call : gAcmCalls) {
+                int32_t pid = 0;
+                std::memcpy(&pid, call.ctxBytes.data(), sizeof(pid));
+                assert(call.functionName == "performCommandV3" && call.wait && pid == -2);
+                assert(call.ctxBytes[12] == call.inBytes[4]);
+            }
+            const MockAcmCall &read = gAcmCalls[gAcmCalls.size() - 2], &add = gAcmCalls.back();
+            Bytes request{'D', 'R', 'C', 'S', 0x29, 0, 0, 2};
+            request.insert(request.end(), heldBy.begin(), heldBy.end());
+            request.insert(request.end(), {static_cast<uint8_t>(type), 0, 0, 0, 0, 0, 0, 0, 0});
+            assert(read.inBytes == request && read.outLen == 256 && !read.outDescNull);
+            assert(add.inBytes.size() == 88 && add.inBytes[4] == 5 && add.outDescNull);
+            assert(std::memcmp(add.inBytes.data() + 8, goesTo.data(), 16) == 0);
+            assert(getLe32(add.inBytes.data() + 24) == 1 && getLe32(add.inBytes.data() + 56) == 2);
+            assert(std::memcmp(add.inBytes.data() + 68, uuid, sizeof(uuid)) == 0);
+        }
+
+        // No credential for a wrong password, nor when the request names no context for one.
+        gAcmData = {{7, "wrong"}};
+        gAcmCalls.clear();
+        assert(verifyItems(la, -501, items, 1) == kAksAuthError && gAcmCalls.size() == 1);
+        gAcmData = {{7, "secret"}};
+        gAcmCalls.clear();
+        assert(verifyItems(la, -501, packItems({heldBy, {}}), 1) == kIOReturnSuccess && gAcmCalls.size() == 1);
+        // A plain password with a context for the credential.
+        gAcmCalls.clear();
+        assert(verifyItems(la, -501, packItems({bytesOf("secret"), goesTo})) == kIOReturnSuccess);
+        assert(gAcmCalls.size() == 1 && gAcmCalls[0].inBytes[4] == 5);
+        assert(verifyItems(la, -501, packItems({bytesOf("wrong"), goesTo})) == kAksAuthError && gAcmCalls.size() == 1);
+
+        // The credential cannot be added, the context holds no password, or there is no AppleCredentialManager.
+        gAcmCalls.clear();
+        gAcmReturn = kIOReturnError;
+        assert(verifyItems(la, -501, packItems({bytesOf("secret"), goesTo})) == kAksError);
+        gAcmReturn = kIOReturnSuccess;
+        gAcmData.clear();
+        assert(verifyItems(la, -501, items, 1) == kAksAuthError && gMockAcmService.refs == 1);
+        gAcmPresent = false;
+        assert(verifyItems(la, -501, items, 1) == kAksError);
+        assert(verifyItems(la, -501, packItems({bytesOf("secret"), goesTo})) == kAksError);
+        gAcmPresent = true;
+        gAcmCalls.clear();
+        la->release();
+    }
+
+    // Selector 42 leaves the password in no buffer it frees and in no log line.
+    {
+        IOUserClient *la = openAs(service, laRemote, 501);
+        for (const char *password : {"secret", "a wrong password"}) {
+            gSecret = password;
+            gSecretsFreed = 0;
+            gLog.clear();
+            gAcmData = {{7, password}};
+            const IOReturn expected = gSecret == "secret" ? kIOReturnSuccess : kAksAuthError;
+            assert(verifyPassword(la, -3, password) == expected);
+            assert(verifyItems(la, -3, packItems({heldBy, goesTo}), 1) == expected);
+            assert(verifyItems(la, -3, packItems({bytesOf(password), Bytes(3)})) == kIOReturnBadArgument);
+            assert(verifyPassword(la, -503, password) == kAksNotFound);
+            assert(gSecretsFreed == 0 && !gLog.empty());
+            for (const std::string &line : gLog)
+                assert(line.find(password) == std::string::npos);
+        }
+        gSecret.clear();
+        gAcmData.clear();
+        gAcmCalls.clear();
+        assert(verifyPassword(la, -3, "secret") == kIOReturnSuccess);
+        la->release();
+    }
+
+    // One count of wrong passwords for every selector that takes one from the system: whatever brings the fifteenth,
+    // each selector then waits five seconds, and turns the right password down as well.
+    {
+        IOUserClient *la = openAs(service, laRemote, 501);
+        const Bytes config = configDer({{"gp", 0x02, {0x01, 0x2c}}, kPasscode});
+        const Bytes wrongConfig = configDer({{"gp", 0x02, {0x01, 0x2c}}, {"p", 0x04, {'x'}}});
+        auto wrong = [&](size_t i) {
+            switch (i % 4) {
+            case 0: return verifyPassword(la, -3, "wrong") == kAksAuthError;
+            case 1: return unlockDevice(lw, -3, "wrong") == kIOReturnNotPermitted;
+            case 2: return changeSecret(lw, -3, "wrong", "wronger") == kIOReturnNotPermitted;
+            default: return setConfig(lw, -3, wrongConfig) == kIOReturnNotPermitted;
+            }
+        };
+        auto waits = [&] {
+            return verifyPassword(la, -3, "secret") == kIOReturnNotReady &&
+                   verifyPassword(la, -501, "secret") == kIOReturnNotReady &&
+                   unlockDevice(lw, -3, "secret") == kIOReturnNotReady &&
+                   changeSecret(lw, -3, "secret", "changed") == kIOReturnNotReady &&
+                   setConfig(lw, -3, config) == kIOReturnNotReady;
+        };
+        // Fourteen cost nothing, and the right one forgets them.
+        for (size_t i = 0; i < 14; ++i)
+            assert(wrong(i));
+        assert(verifyPassword(la, -3, "secret") == kIOReturnSuccess);
+        for (size_t i = 0; i < 14; ++i)
+            assert(wrong(i));
+        // From the fifteenth on each wrong one costs five seconds, whichever selector brings it.
+        for (size_t last = 0; last < 4; ++last) {
+            assert(wrong(last));
+            gSha512Starts = 0;
+            assert(waits() && gSha512Starts == 0);
+            gContinuousTime += 5 * NSEC_PER_SEC - 1;
+            assert(waits());
+            ++gContinuousTime;
+        }
+        // An empty password is no guess, and another account has its own count.
+        assert(wrong(0) && waits());
+        assert(unlockDevice(lw, -3, "") == kIOReturnSuccess);
+        assert(verifyPassword(la, -502, "other") == kIOReturnSuccess);
+        gContinuousTime += 5 * NSEC_PER_SEC;
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+        assert(wrong(0) && unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+
+        // An empty password never counts.
+        for (int i = 0; i < 20; ++i)
+            assert(verifyPassword(la, -3, "") == kAksAuthError);
+        assert(verifyPassword(la, -3, "secret") == kIOReturnSuccess);
+
+        // Requests in parallel get no more guesses than one after the other.
+        std::atomic<int> checked{0}, waited{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 20; ++i)
+            threads.emplace_back([&] {
+                const IOReturn rc = verifyPassword(la, -3, "wrong");
+                checked += rc == kAksAuthError;
+                waited += rc == kIOReturnNotReady;
+            });
+        for (std::thread &thread : threads)
+            thread.join();
+        assert(checked == 15 && waited == 5);
+        gContinuousTime += 5 * NSEC_PER_SEC;
+        assert(verifyPassword(la, -3, "secret") == kIOReturnSuccess);
+
+        // A program without an entitlement waits as well, and keeps nobody else waiting.
+        IOUserClient *anyone = openAs(service, sysadminctl, 501);
+        for (int i = 0; i < 15; ++i)
+            assert(setConfig(anyone, -3, wrongConfig) == kIOReturnNotPermitted);
+        assert(setConfig(anyone, -3, config) == kIOReturnNotReady);
+        assert(verifyPassword(la, -3, "secret") == kIOReturnSuccess);
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
+        assert(setConfig(anyone, -3, config) == kIOReturnNotReady);
+        gContinuousTime += 5 * NSEC_PER_SEC;
+        assert(setConfig(anyone, -3, config) == kIOReturnSuccess);
+        anyone->release();
+        la->release();
+    }
+
     // 1. bluetoothd (root + BluetoothServices -> kCapState): system state only; -501 state returns NotFound;
     //    key wrap/unwrap and keybag management return NotPermitted.
     IOUserClient *btClient = openAs(service, bluetoothd, 0);
@@ -684,15 +951,34 @@ int main()
     assert(btClient->clientClose() == kIOReturnSuccess && btClient->terminated);
     btClient->release();
 
-    // 2. coreauthd (root UID 0 + access-keychain-keys -> kCapState | kCapKeys):
-    //    querying -501 device state returns kIOReturnNotFound (keeping LocalAuthentication on OpenDirectory/acm_fastsim).
+    // 2. coreauthd (root UID 0 + access-keychain-keys + device.verify): an account whose password selector 42 can check
+    //    has a state, so that LocalAuthentication brings the password there; any other, and any other client, gets
+    //    kIOReturnNotFound.
     {
         IOUserClient *ca = openAs(service, coreauthd, 0);
         uint64_t uid501Bag = static_cast<uint64_t>(static_cast<int64_t>(-501));
         uint8_t stateBuf[256]{};
         for (uint32_t sel : {17u, 35u}) {
             IOExternalMethodArguments s{&uid501Bag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
-            assert(ca->externalMethod(sel, &s) == kIOReturnNotFound);
+            assert(ca->externalMethod(sel, &s) == kIOReturnSuccess);
+            std::map<std::string, int64_t> decoded;
+            assert(decodeDerState(stateBuf, s.structureOutputSize, decoded));
+            assert(decoded["bh"] == -501 && decoded["ss"] == 4 && decoded["sls"] == 1);
+
+            uint64_t noAccount = static_cast<uint64_t>(static_cast<int64_t>(-503));
+            IOExternalMethodArguments none{&noAccount, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(ca->externalMethod(sel, &none) == kIOReturnNotFound);
+            installUsers(sample("NoShadow"));
+            IOExternalMethodArguments noRecord{&uid501Bag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(ca->externalMethod(sel, &noRecord) == kIOReturnNotFound);
+            installUsers(sample("User"));
+
+            for (MockTask *caller : {&loginwindow, &systemSecd, &opendirectoryd, &chronod}) {
+                IOUserClient *client = openAs(service, *caller, caller->admin ? 0 : 502);
+                IOExternalMethodArguments q{&uid501Bag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+                assert(client->externalMethod(sel, &q) == kIOReturnNotFound);
+                client->release();
+            }
         }
         uint64_t uid501 = 501, sysOut = 0;
         IOExternalMethodArguments gs{&uid501, 1, &sysOut, 1};

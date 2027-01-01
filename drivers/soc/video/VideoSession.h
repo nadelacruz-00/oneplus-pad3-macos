@@ -682,7 +682,9 @@ public:
       if (!rawStarted || v[6] || b->readonly) {
         fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
       }
-      if (isVp9OrAv1 && rec && (rec->flags & stream::kFlagNoShow)) {
+      // An empty RAW completes its frame, as Linux's does with V4L2_BUF_FLAG_ERROR (iris_hfi_gen2_response.c:393-396): an AVC or
+      // HEVC access unit has no other picture to come. A VP9 or AV1 unit may still show one, unless it only has hidden frames.
+      if (rec && rec->phase == stream::Phase::Submitted && (!isVp9OrAv1 || (rec->flags & stream::kFlagNoShow))) {
         if (outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
           fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
         }
@@ -691,7 +693,7 @@ public:
         deadline = o.hw.nowUs() + 5000000;
         return;
       }
-      // An empty RAW without NOSHOW (iris_hfi_gen2_response.c:393-396): recycle the buffer.
+      // No frame of ours: the firmware gives the buffer back.
       if (buffer(*b)) return;
       deadline = o.hw.nowUs() + 5000000;
       return;

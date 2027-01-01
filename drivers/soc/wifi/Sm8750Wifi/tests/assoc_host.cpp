@@ -441,11 +441,16 @@ static void testPeer()
   }
   {   // the association's confirmation, and a peer the firmware throws out
     uint8_t event[64] = {};
-    put32(event, (3 * 4) | uint32_t(kWmiTagPeerAssocConfEvent) << kWmiTlvTagShift);
+    put32(event, (4 * 4) | uint32_t(kWmiTagPeerAssocConfEvent) << kWmiTlvTagShift);
     std::memcpy(event + 4 + 4, ap, 6);
     PeerAssocConf conf;
-    CHECK(assocParsePeerAssocConf(conf, event, 4 + 3 * 4));
-    CHECK(conf.seen && conf.vdevId == 0 && std::memcmp(conf.peer, ap, 6) == 0);
+    CHECK(assocParsePeerAssocConf(conf, event, 4 + 4 * 4));
+    CHECK(conf.seen && conf.vdevId == 0 && std::memcmp(conf.peer, ap, 6) == 0 && conf.status == 0);
+    put32(event + 4 + 3 * 4, 1);
+    CHECK(assocParsePeerAssocConf(conf, event, 4 + 4 * 4) && conf.status == 1);
+    CHECK(!assocParsePeerAssocConf(conf, event, 4 + 3 * 4)); // truncated TLV
+    put32(event, (3 * 4) | uint32_t(kWmiTagPeerAssocConfEvent) << kWmiTlvTagShift);
+    CHECK(!assocParsePeerAssocConf(conf, event, 4 + 3 * 4)); // no status word
     uint8_t kick[64] = {};
     put32(kick, (4 * 4) | uint32_t(kWmiTagPeerStaKickoutEvent) << kWmiTlvTagShift);
     std::memcpy(kick + 4, ap, 6);

@@ -457,7 +457,7 @@ inline const char *railRefusal(const Survey &s, unsigned i, bool blind)
   if (!r.address) return "no RPMh address in cmd-db";
   if (!r.read && !blind) return "its PMIC state could not be read";
   // Found enabled at another voltage: something else set it; not ours to change.
-  if (r.enabled() && (r.mv + 8 < kRails[i].mv || r.mv > kRails[i].mv + 8)) return "found enabled at another voltage";
+  if (r.enabled() && !railAccepts(i, r.mv)) return "found enabled at another voltage";
   return nullptr;
 }
 // blind: vote a rail whose PMIC state could not be read.

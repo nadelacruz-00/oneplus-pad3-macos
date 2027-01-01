@@ -17,6 +17,7 @@ struct touch_spi {
     uint32_t page;
     int paced;                  /* since the last clock edge: 1 queued, 2 behind a barrier */
     int needs_barrier;          /* the transfer returns data */
+    unsigned engine;            /* the frames a serial engine takes before it fails */
     int select_out, select_held;        /* the last chip select edge: behind a barrier, then held for 2 us */
     unsigned slept_ms, resets, copy_reads, state_reads;
     int selected;               /* ever, and what had been slept by then */
@@ -151,6 +152,21 @@ static inline void touch_spi_pace_loaded(struct touch_spi *s, uint32_t sample)
 {
     assert(sample == touch_spi_get(s, TOUCH_SPI_MISO));
     s->paced = 2;
+}
+
+static inline int touch_spi_engine(struct touch_spi *s, uint8_t first, const uint8_t *tx, uint8_t *rx, unsigned size)
+{
+    assert(!tx != !rx && s->level[TOUCH_SPI_CS] && 1 + size <= sizeof(s->rx));
+    if (!s->engine) return 0;
+    --s->engine;
+    if (!s->selected) s->settled_ms = s->slept_ms;
+    s->selected = 1;
+    s->rx[0] = first;
+    if (tx) memcpy(s->rx + 1, tx, size);
+    for (unsigned n = 0; rx && n < size; ++n) rx[n] = chip_read(s, s->page + first + n);
+    s->bytes = 1 + size;
+    chip_deselect(s);
+    return 1;
 }
 
 static struct touch_spi chip(void)

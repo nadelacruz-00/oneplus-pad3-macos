@@ -59,7 +59,7 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     suspended_=serviceWoken_=false;
     upSince_=0;
     targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
-    submitLevel_=submitBus_=touchLevel_=touchBus_=0;
+    submitLevel_=submitBus_=0;
     initialized_=true;
     return kIOReturnSuccess;
 }
@@ -300,9 +300,9 @@ void A830PowerState::setTarget(uint8_t level,uint8_t bus)
     __atomic_store_n(&targetBus_,bus,__ATOMIC_RELAXED);
 }
 
-void A830PowerState::setWakeTargets(uint8_t submitLevel,uint8_t submitBus,uint8_t touchLevel,uint8_t touchBus)
+void A830PowerState::setWakeTarget(uint8_t level,uint8_t bus)
 {
-    submitLevel_=submitLevel;submitBus_=submitBus;touchLevel_=touchLevel;touchBus_=touchBus;
+    submitLevel_=level;submitBus_=bus;
 }
 
 void A830PowerState::noteVoted(uint8_t level,uint8_t bus)
@@ -524,8 +524,6 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     const uint64_t begin=env_.nowNs(env_.context);
     uint8_t level=targetLevel(),bus=targetBus();
     if(reason==A830WakeSubmit && submitLevel_>level) {level=submitLevel_;bus=submitBus_;}
-    /* A touch, or the display coming back (its first frames follow), starts the GMU at the touch boost level. */
-    if((reason==A830WakeTouch || reason==A830WakeScreen) && touchLevel_>level) {level=touchLevel_;bus=touchBus_;}
     uint16_t step=0,sub=0;
     const IOReturn result=bringUp(level,bus,slumberMode_==A830SlumberFull,&step,&sub,nullptr,nullptr);
     if(result!=kIOReturnSuccess) {

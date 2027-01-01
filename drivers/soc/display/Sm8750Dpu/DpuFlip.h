@@ -10,6 +10,7 @@
 //   uint32_t smmuRd(uint32_t off); void smmuWr(uint32_t off, uint32_t v)        the apps SMMU (offsets from kSmmu)
 //   uint64_t nowUs(); void delayUs(uint32_t); void sleepMs(uint32_t)
 //   void withIntrLock(fn), withTlbLock(fn)         TOP's enables with the interrupt handler, the bank's TLB with the other output
+//   void vsyncDue(bool)                             under withIntrLock: whether an output's vsync interrupt is on
 //   void vsyncArm(); bool waitVsync(uint32_t us)   the vsync wake-up (true: the interrupt woke it; polled: false after ~1 ms)
 //   void attachIrq()                                the MDSS SPI's handler (serviceIrq), once, after setup() found the line low
 //   bool irqLive(); void irqMiss(); void irqDelivered(); uint32_t takeIrqBits()   the SPI's state, the status bits its handler cleared
@@ -122,6 +123,16 @@ struct Shared {
   uint32_t enabled[2] = {0, 0};
   uint64_t smmuFaults[2] = {0, 0};   // seen in each output's windows (the frame stayed)
 };
+
+// An output's part of TOP's enables, under withIntrLock.
+template <class Hw, class Wr>
+void enableIrqs(Hw &hw, Shared &shared, unsigned index, uint32_t bits, Wr wr)
+{
+  shared.enabled[index] = bits;
+  const uint32_t all = shared.enabled[0] | shared.enabled[1];
+  hw.vsyncDue(all & (PanelOutput::kVsync | ExternalOutput::kVsync));
+  intrEnable(wr, all);
+}
 
 // The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a
 // stray (the caller's storm guard counts it).
@@ -433,8 +444,7 @@ class Flipper {
   uint32_t irqStatus() { return intrStatus([this](uint64_t pa) { return hw.rd(pa); }); }
   void irqEnable(uint32_t v)
   {
-    shared.enabled[Out::kIndex] = v;
-    intrEnable([this](uint64_t pa, uint32_t w) { hw.wr(pa, w); }, shared.enabled[0] | shared.enabled[1]);
+    enableIrqs(hw, shared, Out::kIndex, v, [this](uint64_t pa, uint32_t w) { hw.wr(pa, w); });
   }
   void irqClear(uint32_t v) { intrClear([this](uint64_t pa, uint32_t w) { hw.wr(pa, w); }, v); }
   void writeEn(uint32_t v)
@@ -457,6 +467,7 @@ class Flipper {
         irqEnable(intrEn);
         hw.barrier();
       }
+      still(false);
     });
   }
   void vsyncOff()
@@ -481,9 +492,9 @@ class Flipper {
   }
   // Something is about to change the picture, input for one: the long frame under way is the last. Under the interrupt's lock. True: the
   // interrupt is to go on.
-  bool expect()
+  bool expect(uint32_t frames = kSm8750DpuVsyncOffFrames)
   {
-    const bool turnOn = vblank.activity(kSm8750DpuVsyncOffFrames);
+    const bool turnOn = vblank.activity(frames);
     still(false);
     return turnOn;
   }
@@ -500,7 +511,6 @@ class Flipper {
   {
     if constexpr (Out::kPanel && !Out::kCommand) {
       vsyncOn();
-      hw.withIntrLock([&] { still(false); });
       for (uint32_t ms = 0; __atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && ms < cfg.latchMs; ++ms) hw.sleepMs(1);
     }
   }
@@ -546,7 +556,6 @@ class Flipper {
   void afterFlush()
   {
     if constexpr (Out::kCommand) link.commit(!programmed.surface);
-    hw.withIntrLock([&] { still(false); });
   }
   // The latch of mask; a frame that never started is sent the automatic way.
   Latch waitFlushed(uint64_t beforeSeq, uint32_t mask)
@@ -639,8 +648,12 @@ class Flipper {
       l.us = uint32_t(dt);
       if (!(l.flush & mask)) {
         l.ok = true;
-        const uint64_t seqNow = hw.lastVsyncSeq();
-        const uint64_t tsNow = hw.lastVsyncAbs();
+        uint64_t seqNow = 0, tsNow = 0;
+        // Sample (seq, timeAbs) under gIntrLock so both fields belong to the same vsync IRQ.
+        hw.withIntrLock([&] {
+          seqNow = hw.lastVsyncSeq();
+          tsNow = hw.lastVsyncAbs();
+        });
         if (tsNow && ((!Out::kCommand && l.irqs > 0) || seqNow != beforeSeq)) {
           l.latchTimeAbs = tsNow;
           l.latchSeq = seqNow;

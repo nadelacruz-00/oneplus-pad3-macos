@@ -5,39 +5,19 @@
 // 658c139dd9f3f51acd019545febb65f7a7956be2. The serial engine belongs to the cover.
 #include "KeyboardUart.h"
 #include "KeyboardBoard.h"
-#include "../../../common/geni/GeniSerial.h"
-#include "GeniDma.h"
-#include "QupDma.h"
+#include "../../../soc/qup/QupDma.h"
+#include "../../../soc/qup/QupEngine.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
-#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <Sm8750Irq.h>
-extern "C" volatile uint32_t sm8750_gcc_vote_owner;
 namespace erhaiuart {
 using namespace geni;
 namespace {
-struct Region {
-    IOMemoryMap *map; uintptr_t va;
-    bool open(uint64_t addr,unsigned bytes) {
-        if(va) return true;
-        IODeviceMemory *mem=IODeviceMemory::withRange(addr,bytes);
-        map=mem?mem->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
-        if(mem) mem->release();
-        va=map?map->getVirtualAddress():0;
-        return va!=0;
-    }
-    uint32_t get(unsigned offset) const {
-        uint32_t v; asm volatile("ldr %w0, [%1]":"=r"(v):"r"(va+offset):"memory");return v;
-    }
-    void set(unsigned offset,uint32_t v) {
-        asm volatile("str %w0, [%1]\n dsb sy"::"r"(v),"r"(va+offset):"memory");
-    }
-};
 Region se,wrapper,gcc;
 struct Pin {
     Region region; uint32_t before;
@@ -63,15 +43,18 @@ struct Pin {
 };
 Pin txPin,rxPin,direction,supply,detect,hall;
 sm8750irq::tlmm::Pin detectPin{},hallPin{};
-unsigned savedClkSel,savedMClk,savedSClk,rcg[4],rxDepth,votesAdded,serialInterrupts,detectInterrupts,hallInterrupts;
+// Any other bit of the register may be another engine's vote.
+Votes votes{erhaiboard::vote_register,0xfu,1u<<erhaiboard::engine_vote_bit,~0xfu,0};
+qupdma::Domain dma;
+unsigned savedClkSel,savedMClk,savedSClk,rcg[4],rxDepth,serialInterrupts,detectInterrupts,hallInterrupts;
 volatile uint32_t *wakeWord;
 sm8750irq::WakeStats waits;
 bool clocked,originalClockSaved,programmedRcg,irqAttached,receiver,transmitting;
 IOSimpleLock *irqLock;
 RxIrqObservation observedRxIrqs;
 IOService *transportOwner;
-uint8_t received[erhaikbdma::rxSize];
-unsigned rxAvailable,rxAt,lastRxLength,rxCompletions,rxBadLength,rxParity,rxBreak,rxAhb,txAhb;
+uint8_t received[qupdma::rxSize];
+unsigned rxAvailable,rxAt,lastRxLength,rxCompletions,rxBadLength,rxDropped,rxParity,rxBreak,rxAhb,txAhb;
 unsigned firstRxLength,rxDmaBits,txDmaBits,txMainBits;
 bool rxSubmitted,txSubmitted,halted;
 const char *ioFault;
@@ -79,29 +62,6 @@ const char *ioFault;
 // Linux geni-se.h: command overrun/illegal/failure, UART GP0..3, FIFO read/write errors.
 constexpr unsigned rxFifoWriteError=1u<<25;
 constexpr unsigned rxErrorMask=0x0eu|(0x0fu<<9)|(1u<<24)|rxFifoWriteError;
-constexpr unsigned voteMask=0xfu|(1u<<erhaiboard::engine_vote_bit);
-uint64_t micros() {uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
-bool votes(bool on) {
-    const uint64_t end=micros()+50000;
-    for(;;) {
-        uint32_t old=0;
-        if(__atomic_compare_exchange_n(&sm8750_gcc_vote_owner,&old,0x454b4244,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))break;
-        if(micros()>=end)return false;
-        IODelay(10);
-    }
-    uint32_t value=gcc.get(erhaiboard::vote_register), next=value;
-    if(on) {
-        votesAdded=voteMask&~value; next|=voteMask;
-    } else {
-        // The wrapper clock votes are shared; retain them if another QUP client still has a vote.
-        next &= ~(votesAdded&(1u<<erhaiboard::engine_vote_bit));
-        if(!(next&~0xfu))next &= ~(votesAdded&0xfu);
-    }
-    gcc.set(erhaiboard::vote_register,next);
-    bool ok=(gcc.get(erhaiboard::vote_register)&voteMask)==(next&voteMask);
-    __atomic_store_n(&sm8750_gcc_vote_owner,0,__ATOMIC_RELEASE);
-    return ok;
-}
 bool updateClock() {
     const unsigned r=erhaiboard::engine_rcg;
     gcc.set(r,gcc.get(r)|1);
@@ -109,37 +69,23 @@ bool updateClock() {
     while(gcc.get(r)&1)if(micros()>=end)return false;
     return true;
 }
-unsigned rate(unsigned cfg,unsigned m,unsigned negN) {
-    const unsigned parent=(cfg>>8)&7, div=cfg&31;
-    uint64_t hz=parent==0?19200000:parent==1?600000000:parent==6?300000000:0;
-    if(div) hz=hz*2/(1+div);
-    if((cfg>>12)&3) {
-        const unsigned num=m&0xffff,den=(~negN&0xffff)+num;
-        hz=den?hz*num/den:0;
-    }
-    return hz;
-}
 bool uartClock(unsigned version,unsigned (&rates)[8],unsigned &levels) {
     unsigned r=erhaiboard::engine_rcg;
     savedClkSel=se.get(kClkSel);savedMClk=se.get(kSerMClkCfg);savedSClk=se.get(kSerSClkCfg);
     for(unsigned i=0;i<4;++i)rcg[i]=gcc.get(r+4+4*i);
     originalClockSaved=true;
-    if(gcc.get(r+0x14)&1) {
-        levels=8;
-        for(unsigned i=0;i<levels;++i)rates[i]=rate(gcc.get(r+0x1c+4*i),gcc.get(r+0x5c+4*i),gcc.get(r+0x9c+4*i));
-        return true;
-    }
+    if(sourceRates(gcc,r,rates)){levels=8;return true;}
     // gcc_qupv3_wrap2_s0_clk_src uses the wrap1_s0 frequency table. Both exact
     // source rates use GPLL0_EVEN (300 MHz), /1 and fractional mode.
     const unsigned m=sampling(version)==16?768:1536,n=15625;
     rates[0]=erhaiboard::baud*sampling(version);levels=1;
-    if(rate(rcg[0],rcg[1],rcg[2])==rates[0])return true;
+    if(sourceRate(rcg[0],rcg[1],rcg[2])==rates[0])return true;
     programmedRcg=true;
     gcc.set(r+8,(rcg[1]&~0xffffu)|m);
     gcc.set(r+12,(rcg[2]&~0xffffu)|(~(n-m)&0xffff));
     gcc.set(r+16,(rcg[3]&~0xffffu)|(~n&0xffff));
     gcc.set(r+4,(rcg[0]&~0x371fu)|(2u<<12)|(6u<<8)|1);
-    return updateClock() && rate(gcc.get(r+4),gcc.get(r+8),gcc.get(r+12))==rates[0];
+    return updateClock() && sourceRate(gcc.get(r+4),gcc.get(r+8),gcc.get(r+12))==rates[0];
 }
 void primary(void*) {
     // The SPI is level-high. Mask the peripheral output before ArmCpu EOIs it.
@@ -149,18 +95,6 @@ void primary(void*) {
     __atomic_add_fetch(&serialInterrupts,1,__ATOMIC_RELAXED);
     notify();
 }
-bool cancel(unsigned active,unsigned ctl,unsigned status,unsigned clear) {
-    if(!(se.get(kGeniStatus)&active))return true;
-    se.set(ctl,kCmdCancel);
-    uint64_t end=micros()+1000;
-    while(!(se.get(status)&kIrqCmdCancel) && micros()<end){}
-    if(se.get(kGeniStatus)&active) {
-        se.set(ctl,kCmdAbort);end=micros()+1000;
-        while((se.get(kGeniStatus)&active) && micros()<end){}
-    }
-    se.set(clear,se.get(status));
-    return !(se.get(kGeniStatus)&active);
-}
 }
 uint64_t milliseconds(){return micros()/1000;}
 unsigned generation(){return sm8750irq::generation(wakeWord);}
@@ -169,6 +103,7 @@ unsigned irqCount(){return __atomic_load_n(&serialInterrupts,__ATOMIC_RELAXED);}
 unsigned detectIrqCount(){return __atomic_load_n(&detectInterrupts,__ATOMIC_RELAXED);}
 unsigned hallIrqCount(){return __atomic_load_n(&hallInterrupts,__ATOMIC_RELAXED);}
 RxIrqObservation rxIrqs(){return observedRxIrqs;}
+unsigned rxDrops(){return rxDropped;}
 void wait(unsigned observed,unsigned timeoutMs) {
     waits.count(sm8750irq::waitFor(wakeWord,observed,timeoutMs)?sm8750irq::Woke::kick:sm8750irq::Woke::timeout);
     sm8750irq::WakeStats::Window w;
@@ -253,22 +188,14 @@ namespace { bool quiesce(); }
 bool start(IOService *owner) {
     if(!se.open(erhaiboard::uart,0x4000)||!wrapper.open(erhaiboard::wrapper,0x2000)||!gcc.open(erhaiboard::gcc,0x60000))return false;
     if(!clocked){
-        if(!votes(true)){IOLog("ErhaiKeyboard: QUP2 clock vote unavailable\n");return false;}
+        if(!votes.set(gcc,true)){IOLog("ErhaiKeyboard: QUP2 clock vote unavailable\n");return false;}
         clocked=true;
     }
     // SE0, both AHB ports, core and core2x must be accessible before MMIO on the wrapper/engine.
-    const unsigned branches[]={0x232a0,0x2329c,0x23298,0x232b4,erhaiboard::engine_cbcr};
-    const uint64_t end=micros()+2000;
-    for(unsigned i=0;i<5;++i) {
-        unsigned cbcr;
-        do {
-            cbcr=gcc.get(branches[i]);
-            if(!(cbcr>>31) || ((i==1 || i==2) && (cbcr&2)))break;
-            if(micros()>=end) {
-                IOLog("ErhaiKeyboard: QUP2 branch %#x off, CBCR %#x\n",branches[i],cbcr);
-                return false;
-            }
-        } while(true);
+    unsigned off;
+    if(!branchesOn(gcc,{0x23298,0x2329c,0x232a0,0x232b4,erhaiboard::engine_cbcr},off)) {
+        IOLog("ErhaiKeyboard: QUP2 branch %#x off\n",off);
+        return false;
     }
     unsigned version=wrapper.get(4), fw=se.get(kFwRevision), iface=se.get(kIfDisable);
     auto tx=decodeFifo(se.get(kHwParam0),version),rx=decodeFifo(se.get(kHwParam1),version);
@@ -283,7 +210,7 @@ bool start(IOService *owner) {
     if(se.get(kDmaDebug)&(kDmaTxActive|kDmaRxActive)){txSubmitted=rxSubmitted=true;halted=true;}
     if(halted && !quiesce()){owner->setProperty("QupDmaPhase","SE0 DMA did not quiesce");return false;}
     se.set(kSeIrqEn,0);
-    if(!cancel(kMCmdActive,kMCmdCtrl,kMIrqStatus,kMIrqClear)||!cancel(kSCmdActive,kSCmdCtrl,kSIrqStatus,kSIrqClear))return false;
+    if(!cancel(se,kMCmdActive,kMCmdCtrl,kMIrqStatus,kMIrqClear)||!cancel(se,kSCmdActive,kSCmdCtrl,kSIrqStatus,kSIrqClear))return false;
     unsigned rates[8]={},levels=0;
     if(!uartClock(version,rates,levels)){IOLog("ErhaiKeyboard: SE0 source clock unavailable\n");return false;}
     UartOptions options;options.baud=erhaiboard::baud;options.hwFlow=false;options.interrupts=false;
@@ -298,7 +225,7 @@ bool start(IOService *owner) {
     const auto master=decodeSerClk(se.get(kSerMClkCfg)), slave=decodeSerClk(se.get(kSerSClkCfg));
     const unsigned r=erhaiboard::engine_rcg;
     const unsigned actualSource=(gcc.get(r+0x14)&1) ? rates[selected] :
-        rate(gcc.get(r+4),gcc.get(r+8),gcc.get(r+12));
+        sourceRate(gcc.get(r+4),gcc.get(r+8),gcc.get(r+12));
     const unsigned actualBaud=master.divider ? actualSource/master.divider/sampling(version) : 0;
     owner->setProperty("UARTClockSourceHz",actualSource,32);
     owner->setProperty("UARTClockDivider",master.divider,32);owner->setProperty("UARTBaud",actualBaud,32);
@@ -317,12 +244,12 @@ bool start(IOService *owner) {
         if(rc){IOLog("ErhaiKeyboard: UART IRQ attach %#x\n",rc);return false;}
         irqAttached=true;
     }
-    if(!erhaikbdma::prepare(owner))return false;
+    if(!dma.prepare(owner,{erhaiboard::smmu,erhaiboard::smmu_size,erhaiboard::wrapper_sid}))return false;
     rxAvailable=rxAt=0;ioFault=nullptr;
     se.set(kSIrqClear,~0u);se.set(kDmaRxIrqClr,~0u);se.set(kDmaTxIrqClr,~0u);
     se.set(kSCmd0,(kUartStartRead<<kOpcodeShift)|kRfrOpen);
-    erhaikbdma::armRx();
-    submitDma(se,false,erhaikbdma::rxBus,erhaikbdma::rxSize);rxSubmitted=true;
+    dma.armRx();
+    submitDma(se,false,qupdma::rxBus,qupdma::rxSize);rxSubmitted=true;
     auto interruptState=IOSimpleLockLockDisableInterrupt(irqLock);
     receiver=true;se.set(kSeIrqEn,kIrqRx);
     IOSimpleLockUnlockEnableInterrupt(irqLock,interruptState);
@@ -334,25 +261,12 @@ bool start(IOService *owner) {
     return true;
 }
 namespace {
-bool waitBit(unsigned reg,unsigned mask,unsigned us){
-    uint64_t end=micros()+us;
-    do {if(se.get(reg)&mask)return true;} while(micros()<end);
-    return false;
-}
-bool resetDma(bool tx){
-    unsigned status=tx?kDmaTxIrqStat:kDmaRxIrqStat, clear=tx?kDmaTxIrqClr:kDmaRxIrqClr;
-    se.set(clear,kDmaResetDone);
-    se.set(tx?kDmaTxReset:kDmaRxReset,1);
-    if(!waitBit(status,kDmaResetDone,20000))return false;
-    se.set(clear,se.get(status));
-    return !(se.get(kDmaDebug)&(tx?kDmaTxActive:kDmaRxActive));
-}
 bool stopRxDma(){
     bool eot=false;
     if(se.get(kGeniStatus)&kSCmdActive){
         se.set(kDmaRxIrqClr,se.get(kDmaRxIrqStat));
         se.set(kSCmdCtrl,kCmdCancel);
-        eot=waitBit(kDmaRxIrqStat,kDmaEot,20000);
+        eot=waitBit(se,kDmaRxIrqStat,kDmaEot,20000);
         if(se.get(kGeniStatus)&kSCmdActive){
             se.set(kSCmdCtrl,kCmdAbort);
             uint64_t end=micros()+20000;
@@ -360,13 +274,13 @@ bool stopRxDma(){
             if(se.get(kGeniStatus)&kSCmdActive)return false;
         }
     }
-    if(rxSubmitted && (!eot || (se.get(kDmaDebug)&kDmaRxActive)) && !resetDma(false))return false;
+    if(rxSubmitted && (!eot || (se.get(kDmaDebug)&kDmaRxActive)) && !resetDma(se,false))return false;
     se.set(kDmaRxIrqClr,se.get(kDmaRxIrqStat));rxSubmitted=false;
     return !(se.get(kDmaDebug)&kDmaRxActive);
 }
 // The DMA may still write the backing while it runs: until it is idle the backing and the clocks stay.
 bool quiesce() {
-    bool txIdle=!txSubmitted || (cancel(kMCmdActive,kMCmdCtrl,kMIrqStatus,kMIrqClear) && resetDma(true));
+    bool txIdle=!txSubmitted || (cancel(se,kMCmdActive,kMCmdCtrl,kMIrqStatus,kMIrqClear) && resetDma(se,true));
     bool rxIdle=stopRxDma();
     if(!txIdle || !rxIdle) {
         halted=true;ioFault="DMA did not quiesce; backing and clocks held";publishDma(transportOwner);return false;
@@ -392,17 +306,18 @@ bool stop() {
         }
         originalClockSaved=false;
     }
-    if(clocked){votes(false);clocked=false;}
+    if(clocked){votes.set(gcc,false);clocked=false;}
     return true;
 }
 void publishDma(IOService *owner){
     owner->setProperty("DmaRXCompletions",rxCompletions,32);
     owner->setProperty("DmaRXFirstLength",firstRxLength,32);owner->setProperty("DmaRXLastLength",lastRxLength,32);
     owner->setProperty("DmaRXStatusBits",rxDmaBits,32);owner->setProperty("DmaRXBadLengths",rxBadLength,32);
+    owner->setProperty("DmaRXDrops",rxDropped,32);
     owner->setProperty("DmaRXParity",rxParity,32);owner->setProperty("DmaRXBreak",rxBreak,32);
     owner->setProperty("DmaRXBusErrors",rxAhb,32);owner->setProperty("DmaTXBusErrors",txAhb,32);
     if(ioFault)owner->setProperty("QupDmaPhase",ioFault);
-    if(ioFault || rxAhb || txAhb || (receiver && !rxCompletions))erhaikbdma::publishFault(owner);
+    if(ioFault || rxAhb || txAhb || (receiver && !rxCompletions))dma.publishFault(owner);
 }
 namespace {
 void receiveCompletion(){
@@ -428,11 +343,17 @@ void receiveCompletion(){
         lastRxLength=se.get(kDmaRxLenIn);
         if(!rxCompletions)firstRxLength=lastRxLength;
         ++rxCompletions;rxSubmitted=false;
-        if(!lastRxLength || lastRxLength>erhaikbdma::rxSize)++rxBadLength;
-        else if(!bad){erhaikbdma::fetchRx(received,lastRxLength);rxAt=0;rxAvailable=lastRxLength;}
+        if(!lastRxLength || lastRxLength>qupdma::rxSize){
+            ++rxBadLength;
+            if(lastRxLength>qupdma::rxSize)++rxDropped;
+        } else if(!bad){
+            dma.fetchRx(received,0,lastRxLength);rxAt=0;rxAvailable=lastRxLength;
+        } else {
+            ++rxDropped;
+        }
         if(se.get(kGeniStatus)&kSCmdActive){
-            erhaikbdma::armRx();
-            submitDma(se,false,erhaikbdma::rxBus,erhaikbdma::rxSize);rxSubmitted=true;
+            dma.armRx();
+            submitDma(se,false,qupdma::rxBus,qupdma::rxSize);rxSubmitted=true;
         } else {ioFault="RX secondary command stopped";halted=true;}
     }
     se.set(kSeIrqEn,halted?0:(transmitting?kIrqAll:kIrqRx));
@@ -446,16 +367,16 @@ unsigned read(uint8_t *out,unsigned capacity) {
     return n;
 }
 bool send(const uint8_t *bytes,unsigned size,void (*drainRx)()) {
-    if(!receiver || halted || txSubmitted || !size || size>erhaikbdma::txSize || (se.get(kGeniStatus)&kMCmdActive))return false;
+    if(!receiver || halted || txSubmitted || !size || size>qupdma::txSize || (se.get(kGeniStatus)&kMCmdActive))return false;
     direction.level(true);
     IODelay(450);
     transmitting=true;txDmaBits=txMainBits=0;
     se.set(kMIrqClear,se.get(kMIrqStatus));se.set(kDmaTxIrqClr,se.get(kDmaTxIrqStat));
     se.set(kSeIrqEn,kIrqAll);
-    erhaikbdma::putTx(bytes,size);
+    memcpy(dma.tx(),bytes,size);dma.sendTx(size);
     se.set(kUartTxTransLen,size);
     se.set(kMCmd0,kUartStartTx<<kOpcodeShift);
-    submitDma(se,true,erhaikbdma::txBus,size);txSubmitted=true;
+    submitDma(se,true,qupdma::txBus,size);txSubmitted=true;
     const uint64_t end=micros()+20000;
     bool done=false;
     for(;;) {
@@ -473,7 +394,7 @@ bool send(const uint8_t *bytes,unsigned size,void (*drainRx)()) {
     }
     transmitting=false;
     if(done)txSubmitted=false;
-    else if(cancel(kMCmdActive,kMCmdCtrl,kMIrqStatus,kMIrqClear) && resetDma(true))txSubmitted=false;
+    else if(cancel(se,kMCmdActive,kMCmdCtrl,kMIrqStatus,kMIrqClear) && resetDma(se,true))txSubmitted=false;
     else {halted=true;ioFault="TX DMA stop unconfirmed";}
     se.set(kSeIrqEn,halted?0:kIrqRx);
     IODelay(300);direction.level(false);

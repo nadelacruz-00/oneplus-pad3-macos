@@ -34,14 +34,16 @@ def build(output):
     (app / 'Info.plist').write_bytes(plistlib.dumps(info))
     entitlement = output / 'camera-entitlements.plist'
     entitlement.write_bytes(plistlib.dumps({'org.erhai.camera.client': True}))
-    for entry, binary, identifier in [('main', cli, 'org.unixnu.erhai-camera'),
-                                      ('App', app / 'MacOS/ErhaiCamera', 'org.unixnu.ErhaiCamera')]:
+    # The command writes a picture for whichever program starts it, without the system's camera question: only root may.
+    for entry, binary, identifier, rights in [
+            ('main', cli, 'org.unixnu.erhai-camera', ()),
+            ('App', app / 'MacOS/ErhaiCamera', 'org.unixnu.ErhaiCamera', ('--entitlements-xml-file', str(entitlement)))]:
         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk,
                         '-o', str(binary), str(output / 'CameraClient.o'), str(output / (entry + '.o')),
                         '-framework', 'AppKit', '-framework', 'Foundation', '-framework', 'CoreFoundation',
                         '-framework', 'CoreGraphics', '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
-        subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', identifier,
-                        '--entitlements-xml-file', str(entitlement), str(binary)], check=True)
+        subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', identifier, *rights, str(binary)],
+                       check=True)
     print(output / 'install')
 
 

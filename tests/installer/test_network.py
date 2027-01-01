@@ -152,7 +152,7 @@ class Asset(http.server.BaseHTTPRequestHandler):
         if len(server.asked) > server.answers:
             self.send_error(503)
             return
-        if server.refuse or at >= len(server.content):
+        if server.refuse or server.ranges and at >= len(server.content):
             self.send_error(server.refuse or 416)
             return
         self.send_response(206 if server.ranges else 200)
@@ -242,6 +242,67 @@ class ReleaseAssets(unittest.TestCase):
         self.server.ranges = self.server.sized = False
         self.fetched([0])
         self.assertEqual(errors, [])
+
+    def test_an_empty_answer_is_a_failure_of_the_network(self):
+        self.server.ranges = False
+        for sized in (True, False):
+            self.server.asked, self.server.sized, whole, self.server.content = [], sized, self.server.content, b''
+            with self.subTest(sized=sized), self.assertRaisesRegex(OSError, 'an empty answer .HTTP 200'):
+                self.get()
+            self.assertEqual(len(self.server.asked), self.aea.RETRIES)
+            self.server.content = whole
+        self.server.ranges, self.server.content = True, b''   # 416 for a file nothing is known of
+        with self.assertRaisesRegex(OSError, 'Requested Range Not Satisfiable'):
+            self.get()
+
+    def test_the_next_source_goes_on_where_one_failed(self):
+        other = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Asset)
+        vars(other).update(content=self.server.content, each=300 << 10, ranges=True, sized=True, refuse=None, asked=[], silent=0, answers=2)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        first, self.url = f'http://127.0.0.1:{other.server_port}/asset', [f'http://127.0.0.1:{other.server_port}/asset', self.url]
+        self.fetched([600 << 10])
+        self.assertEqual(len(other.asked), 3)   # and no more: there is another source
+        (self.dir / 'asset').unlink()
+        self.server.asked, other.asked, other.answers, other.each = [], [], 1 << 30, 1 << 30
+        other.content = bytes(len(self.server.content))   # what a source changed is not taken
+        self.fetched([0])
+        self.url = [first, self.url[1]]
+        with self.assertRaises(InterruptedError):   # the user, not the source: the next one is not asked
+            ASSEMBLY['_get'](self.url, self.dir / 'other', ASSEMBLY['Progress'](lambda *a: False, 'download', 1 << 30))
+        self.assertEqual(self.server.asked, [0])
+
+    def test_the_sources_are_ordered_by_what_they_bring(self):
+        rates, page = {'': 1, 'https://a/': 3, 'https://b/': 2}, ['https://page/', 'https://gone/']
+        now = threading.local()
+
+        class Stream(io.BytesIO):
+            read1 = io.BytesIO.read
+
+            def __init__(self, prefix):
+                super().__init__(bytes(1000 * rates.get(prefix, 9)))
+                self.status = 200 if prefix in page else 206
+
+        def ask(request, timeout):
+            prefix = request.full_url.removesuffix(url)
+            if prefix == 'https://gone/':
+                raise OSError('no such host')
+            now.calls = 0
+            return Stream(prefix)
+
+        def clock():
+            now.calls = getattr(now, 'calls', 0) + 1
+            return now.calls
+        url = 'https://github.com/o/r/releases/download/v1/installer.img'
+        with mock.patch.object(ASSEMBLY['urllib'].request, 'urlopen', ask), \
+                mock.patch.dict(ASSEMBLY['routes'].__globals__, time=mock.Mock(monotonic=clock)):
+            relays = ['https://b/', *page, 'https://a/']
+            self.assertEqual(ASSEMBLY['routes'](url, relays), ['https://a/', 'https://b/', ''])
+            self.assertEqual(ASSEMBLY['routes'](url, relays, 'https://b/'), ['https://b/', 'https://a/', ''])
+            self.assertEqual(ASSEMBLY['routes'](url, relays, 'https://gone/'), ['https://a/', 'https://b/', ''])
+            self.assertEqual(ASSEMBLY['routes'](url, ()), [''])
+            self.assertEqual(ASSEMBLY['routes']('http://192.168.1.2/installer.img', relays), [''])
 
     def test_a_part_of_another_file_is_fetched_whole(self):
         (self.dir / 'asset.part').write_bytes(bytes(4096))

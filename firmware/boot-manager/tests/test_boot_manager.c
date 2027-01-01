@@ -164,22 +164,38 @@ static void test_handoff_menu_policy(void)
         memset(&h, 0, sizeof(h));
         h.boot_mode = STAGE0_MODE_CHARGER;
         d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, &failed, 0);
-        assert(d.charging && d.default_index == 2 && d.menu_countdown_sec == 0 && d.notice == NULL);
+        assert(d.arg && !strcmp(d.arg, BOOT_CHARGING_ARG) && d.default_index == 2 && d.menu_countdown_sec == 0 && d.notice == NULL);
         d = boot_apply_handoff_policy(ids, 2, 0, 5, &h);
-        assert(!d.charging && d.default_index == 0 && d.menu_countdown_sec == 5);
+        assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == 5);
         h.keys = STAGE0_KEY_VOL_UP;
         d = boot_apply_handoff_policy(ids, 4, 0, 5, &h);
-        assert(!d.charging && d.default_index == 0 && d.menu_countdown_sec == -1);
+        assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == -1);
         h.keys = 0;
         h.target = STAGE0_ID_LINUX;
         d = boot_apply_handoff_policy(ids, 4, 0, 5, &h);
-        assert(!d.charging && d.default_index == 1 && d.menu_countdown_sec == 0);
+        assert(!d.arg && d.default_index == 1 && d.menu_countdown_sec == 0);
         h.target = STAGE0_ID_NONE;
         h.flags = STAGE0_HF_HAVE_ANDROID;
-        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, &h).charging);
+        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, &h).arg);
         h.flags = 0;
         h.boot_mode = STAGE0_MODE_NORMAL;
-        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, &h).charging && !boot_apply_handoff_policy(ids, 4, 0, 5, NULL).charging);
+        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, &h).arg && !boot_apply_handoff_policy(ids, 4, 0, 5, NULL).arg);
+
+        /* An update the user confirmed: the installer at once, told so, whatever failed before. With a volume key held,
+         * or without the installer, the menu waits, and a start from there is not told so. */
+        memset(&h, 0, sizeof(h));
+        h.target = STAGE0_ID_UPDATE;
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, &failed, 0);
+        assert(d.arg && !strcmp(d.arg, BOOT_UPDATE_ARG) && d.default_index == 2 && d.menu_countdown_sec == 0 && !d.notice);
+        d = boot_apply_handoff_policy(ids, 2, 0, 5, &h);
+        assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == -1 && d.notice);
+        h.keys = STAGE0_KEY_VOL_UP;
+        d = boot_apply_handoff_policy(ids, 4, 0, 5, &h);
+        assert(!d.arg && d.default_index == 2 && d.menu_countdown_sec == -1);
+        h.keys = 0;
+        h.flags = STAGE0_HF_REQ_CLEAR_ERR;
+        d = boot_apply_handoff_policy(ids, 4, 0, 5, &h);
+        assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == -1);
     }
 
     /* A request that stage 0 could not clear pauses at the menu with an explanation
@@ -350,26 +366,187 @@ static void test_launcher_and_darwin_fallback_guard(void)
     assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV);
     assert(boot_darwin_record_attempt(&io, 1) == 0);
 
-    /* Boot 4: BOOT.PREV.BIN hangs too (macos=3 -> 4). */
+    /* Boot 4: BOOT.PREV.BIN hangs too, and BOOT.BIN is started once more (macos=3 -> 4). */
     boot_guard_read(&io, &g);
     d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
-    assert(d.menu_countdown_sec == 0);
-    assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV);
-    assert(boot_darwin_record_attempt(&io, 1) == 0);
+    assert(d.menu_countdown_sec == 0 && d.notice == NULL);
+    assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_TRY_PRIMARY);
+    assert(boot_darwin_record_attempt(&io, 0) == 0);
 
-    /* Boot 5: both BOOT.BIN and BOOT.PREV.BIN failed twice: the menu pauses automatic boot. */
+    /* Boot 5: both files failed: the menu pauses automatic boot. */
     boot_guard_read(&io, &g);
     assert(g.macos == 4U);
     d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
     assert(d.menu_countdown_sec == -1 && d.notice != NULL && strstr(d.notice, "macOS failed twice") != NULL);
 
-    /* A confirmed boot clears everything. */
+    /* BOOT.PREV.BIN, chosen in the menu, reaches the desktop: it stays the one that starts, however often it is confirmed. */
     assert(boot_guard_note_linux(&io) == 1U);
+    assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV && boot_darwin_record_attempt(&io, 1) == 0);
+    for (int i = 0; i < 3; ++i) {
+        assert(boot_guard_clear(&io) == 0);
+        boot_guard_read(&io, &g);
+        assert(g.launcher == 0U && g.boot_bin == BOOT_GUARD_STAY_ON_PREV && g.macos == 0U && g.linux_os == 0U);
+        d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
+        assert(d.default_index == 0 && d.menu_countdown_sec == 0);
+        assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV);
+        assert(boot_darwin_record_attempt(&io, 1) == 0);
+    }
+
+    /* A BOOT.BIN that reaches the desktop only on its second start is not taken for a failing one. */
+    io = sim_nvram_io(&nv);
+    assert(boot_darwin_record_attempt(&io, 0) == 0 && boot_darwin_record_attempt(&io, 0) == 0);
     assert(boot_guard_clear(&io) == 0);
     boot_guard_read(&io, &g);
-    assert(g.launcher == 0U && g.boot_bin == 0U && g.macos == 0U && g.linux_os == 0U);
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
-    assert(d.menu_countdown_sec == 0 && d.notice == NULL);
+    assert(g.boot_bin == 0U && boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_TRY_PRIMARY);
+
+    /* Nor do failures before either file starts say anything about one. */
+    for (int i = 0; i < 4; ++i) assert(boot_record_entry_failure(&io, "macos", 0) == 0);
+    boot_guard_read(&io, &g);
+    assert(g.boot_bin == 0U && g.macos == 4U);
+    assert(boot_guard_clear(&io) == 0);
+    assert(boot_darwin_record_attempt(&io, 0) == 0 && boot_darwin_record_attempt(&io, 0) == 0);
+
+    /* Power lost while the mark is written leaves the counts before it, which select BOOT.PREV.BIN again. */
+    nv.tear_write = nv.writes + 1U;
+    assert(boot_darwin_record_attempt(&io, 1) == -1);
+    boot_guard_read(&io, &g);
+    assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV);
+    assert(boot_darwin_record_attempt(&io, 1) == 0 && boot_guard_clear(&io) == 0);
+    boot_guard_read(&io, &g);
+    assert(g.boot_bin == BOOT_GUARD_ON_PREV);
+}
+
+static const int both_load[2] = { 1, 1 };
+
+/* One start of DarwinLoader: the menu lets it go by itself, and the file that starts is recorded. LOADS: whether BOOT.BIN and
+ * BOOT.PREV.BIN load. Returns the file started, or -1. */
+static int darwin_start(const struct boot_guard_io *io, const int loads[2])
+{
+    const char *ids[] = { "macos", "installer" };
+    struct boot_guard g;
+    int tried_other = 0;
+
+    boot_guard_read(io, &g);
+    assert(boot_apply_handoff_policy_ex(ids, 2, 0, 0, NULL, &g, loads[1]).menu_countdown_sec == 0);
+    int used_prev = boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV;
+    while (!loads[used_prev]) {
+        if (!boot_darwin_try_other(&used_prev, &tried_other)) {
+            assert(boot_record_entry_failure(io, "macos", 0) == 0);
+            return -1;
+        }
+    }
+    assert(boot_darwin_record_attempt(io, used_prev) == 0);
+    return used_prev;
+}
+
+/* With no BOOT.PREV.BIN that loads, BOOT.BIN is tried again whatever its count, as if for the first time. */
+static void test_a_missing_previous_file_does_not_stop_boot_bin(void)
+{
+    const int only_boot_bin[2] = { 1, 0 }, only_prev[2] = { 0, 1 }, none[2] = { 0, 0 };
+    struct sim_nvram nv;
+    struct boot_guard g;
+
+    for (unsigned count = BOOT_GUARD_PAUSE_ATTEMPTS; count <= BOOT_GUARD_STAY_ON_PREV; count += 2U) {
+        const struct boot_guard before = { 0U, (boot_guard_u8)count, 0U, 0U };
+        struct boot_guard_io io = sim_nvram_io(&nv);
+
+        /* A good BOOT.BIN reaches the desktop and is no longer taken for a failing one. */
+        assert(boot_guard_write(&io, &before) == 0);
+        assert(darwin_start(&io, only_boot_bin) == 0);
+        boot_guard_read(&io, &g);
+        assert(g.boot_bin == 1U && g.macos == 1U);
+        assert(boot_guard_clear(&io) == 0);
+        boot_guard_read(&io, &g);
+        assert(g.boot_bin == 0U);
+        assert(darwin_start(&io, both_load) == 0);
+
+        /* A start of neither file leaves what is known about BOOT.BIN. */
+        assert(boot_guard_write(&io, &before) == 0);
+        assert(darwin_start(&io, none) == -1);
+        boot_guard_read(&io, &g);
+        assert(g.boot_bin == count && g.macos == 1U);
+        assert(darwin_start(&io, both_load) == 1);
+    }
+    struct boot_guard_io io = sim_nvram_io(&nv);
+    for (unsigned start = 0U; start < 3U; ++start) {
+        assert(darwin_start(&io, only_prev) == 1 && boot_guard_clear(&io) == 0);
+        boot_guard_read(&io, &g);
+        assert(g.boot_bin == (start ? BOOT_GUARD_STAY_ON_PREV : BOOT_GUARD_ON_PREV));
+    }
+}
+
+/* With Linux the default, each start of macOS is asked for and each one that fails ends at the login of Linux. */
+static void test_linux_between_the_starts_still_leads_to_the_previous_file(void)
+{
+    struct sim_nvram nv;
+    struct boot_guard_io io = sim_nvram_io(&nv);
+
+    for (int start = 0; start < 7; ++start) {
+        assert(darwin_start(&io, both_load) == (start >= 2 && start % 2 == 0));
+        assert(boot_guard_note_linux(&io) == 1U && boot_guard_unpause(&io) == 0);
+    }
+}
+
+/* Starts in a row, from what is known in BOOT_BIN, with files that reach the desktop or hang. HANGS: how many did before the
+ * desktop came up every time. Returns the file it came up with then, or -1. */
+static int settles_on(unsigned boot_bin, const int reaches_desktop[2], unsigned *hangs)
+{
+    struct sim_nvram nv;
+    struct boot_guard_io io = sim_nvram_io(&nv);
+    const struct boot_guard before = { 0U, (boot_guard_u8)boot_bin, 0U, 0U };
+    int file = -1;
+
+    *hangs = 0U;
+    assert(boot_guard_write(&io, &before) == 0);
+    for (unsigned start = 0U; start < 12U; ++start) {
+        assert(boot_guard_note_launcher(&io) == 1U);
+        file = darwin_start(&io, both_load);
+        if (!reaches_desktop[file]) {
+            assert(start < 4U);
+            ++*hangs;
+            continue;
+        }
+        /* At the login window, and again on the desktop. */
+        assert(boot_guard_clear(&io) == 0 && boot_guard_clear(&io) == 0);
+    }
+    return file;
+}
+
+static void test_the_file_that_starts_is_found_from_any_count(void)
+{
+    const int good[2] = { 1, 1 }, only_boot_bin[2] = { 1, 0 }, only_prev[2] = { 0, 1 };
+    unsigned hangs;
+
+    for (unsigned boot_bin = 0U; boot_bin <= BOOT_GUARD_STAY_ON_PREV; ++boot_bin) {
+        /* A BOOT.PREV.BIN that hangs does not keep a BOOT.BIN that starts from being tried. */
+        assert(settles_on(boot_bin, only_boot_bin, &hangs) == 0 && hangs <= 1U);
+        /* A BOOT.BIN that hangs does so at most three times: two starts, and one after BOOT.PREV.BIN ran. */
+        assert(settles_on(boot_bin, only_prev, &hangs) == 1 && hangs <= 3U);
+        /* With both good, only a third failure of BOOT.BIN, after BOOT.PREV.BIN ran, leaves it out. */
+        const int left_out = boot_bin == BOOT_GUARD_ON_PREV + 1U || boot_bin == BOOT_GUARD_STAY_ON_PREV;
+        assert(settles_on(boot_bin, good, &hangs) == left_out && hangs == 0U);
+    }
+}
+
+/* Two starts of a good BOOT.BIN are cut short on different days, with Linux used in between. */
+static void test_starts_cut_short_do_not_leave_boot_bin_out(void)
+{
+    struct sim_nvram nv;
+    struct boot_guard_io io = sim_nvram_io(&nv);
+    struct boot_guard g;
+
+    for (int has_prev = 0; has_prev < 2; ++has_prev) {
+        const int loads[2] = { 1, has_prev };
+        io = sim_nvram_io(&nv);
+        for (int day = 0; day < 2; ++day) {
+            assert(darwin_start(&io, loads) == 0);
+            assert(boot_guard_note_linux(&io) == 1U && boot_guard_unpause(&io) == 0);
+        }
+        assert(darwin_start(&io, loads) == has_prev && boot_guard_clear(&io) == 0);
+        assert(darwin_start(&io, loads) == 0 && boot_guard_clear(&io) == 0);
+        boot_guard_read(&io, &g);
+        assert(g.boot_bin == 0U && g.macos == 0U);
+    }
 }
 
 static void test_incident_replay_and_failure_fallback(void)
@@ -439,7 +616,7 @@ static void test_incident_replay_and_failure_fallback(void)
     assert(boot_decide_after_failure("macos", 0U, d.default_index, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
     assert(boot_record_entry_failure(&io, "macos", 0) == 0);
     boot_guard_read(&io, &g);
-    assert(g.macos == 1U && g.boot_bin == 1U);
+    assert(g.macos == 1U && g.boot_bin == 0U);
     at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 0) | (1ULL << 1), &g, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 2U);
 
@@ -732,7 +909,7 @@ static void test_installed_os_inventory_and_filtering(void)
     assert(strcmp(filtered_ids[at.entry_index], "macos") == 0);
 }
 
-static unsigned decode_rle_count(const UINT8 *rle, size_t max_bytes, unsigned expected_pixels)
+static size_t check_rle(const UINT8 *rle, size_t max_bytes, unsigned expected_pixels)
 {
     unsigned pixels = 0U;
     size_t pos = 0U;
@@ -741,7 +918,8 @@ static unsigned decode_rle_count(const UINT8 *rle, size_t max_bytes, unsigned ex
         UINT8 b = rle[pos++];
         pixels += (unsigned)(b >> 2) + 1U;
     }
-    return pixels;
+    assert(pixels == expected_pixels);
+    return pos;
 }
 
 static void test_picker_layout_touch_and_assets(void)
@@ -817,25 +995,25 @@ static void test_picker_layout_touch_and_assets(void)
     assert(picker_confirm_zone(0U, 2U, 1) == PICKER_CFM_CANCEL);
 
     /* 4. Generated PickerAssets.h integrity: sorted glyphs, RLE counts, full glyph & BootHandoff coverage. */
+    size_t next = 0;
     for (unsigned i = 0U; i < 4U; ++i) {
-        size_t off = gPickerOsIconOff[i];
-        assert(off < sizeof(gPickerIconRle));
-        assert(decode_rle_count(&gPickerIconRle[off], sizeof(gPickerIconRle) - off,
-               PICKER_OS_ICON_PX * PICKER_OS_ICON_PX) == PICKER_OS_ICON_PX * PICKER_OS_ICON_PX);
+        assert(gPickerOsIconOff[i] == next);
+        assert(next < sizeof(gPickerIconRle));
+        next += check_rle(&gPickerIconRle[next], sizeof(gPickerIconRle) - next, PICKER_OS_ICON_PX * PICKER_OS_ICON_PX);
     }
     for (unsigned i = 0U; i < 4U; ++i) {
-        size_t off = gPickerUtilIconOff[i];
-        assert(off < sizeof(gPickerIconRle));
-        assert(decode_rle_count(&gPickerIconRle[off], sizeof(gPickerIconRle) - off,
-               PICKER_UT_ICON_PX * PICKER_UT_ICON_PX) == PICKER_UT_ICON_PX * PICKER_UT_ICON_PX);
+        assert(gPickerUtilIconOff[i] == next);
+        assert(next < sizeof(gPickerIconRle));
+        next += check_rle(&gPickerIconRle[next], sizeof(gPickerIconRle) - next, PICKER_UT_ICON_PX * PICKER_UT_ICON_PX);
     }
+    assert(next == sizeof(gPickerIconRle));
     for (unsigned i = 0U; i < PICKER_GLYPH_COUNT; ++i) {
         if (i > 0U) assert(gPickerGlyphs[i - 1U].Cp < gPickerGlyphs[i].Cp);
         unsigned expect = (unsigned)gPickerGlyphs[i].W * (unsigned)gPickerGlyphs[i].H;
         if (expect > 0U) {
             size_t off = gPickerGlyphs[i].Off;
             assert(off < sizeof(gPickerGlyphRle));
-            assert(decode_rle_count(&gPickerGlyphRle[off], sizeof(gPickerGlyphRle) - off, expect) == expect);
+            check_rle(&gPickerGlyphRle[off], sizeof(gPickerGlyphRle) - off, expect);
         }
     }
     /* Verify every codepoint in gPickerStr and gPickerNotices exists in gPickerGlyphs. */
@@ -950,6 +1128,10 @@ int main(int argc, char **argv)
     test_paused_macos_selects_installer();
     test_incident_replay_and_failure_fallback();
     test_launcher_and_darwin_fallback_guard();
+    test_a_missing_previous_file_does_not_stop_boot_bin();
+    test_the_file_that_starts_is_found_from_any_count();
+    test_starts_cut_short_do_not_leave_boot_bin_out();
+    test_linux_between_the_starts_still_leads_to_the_previous_file();
     test_macos_loop_reaches_threshold();
     test_terminal_and_launcher_outcomes();
     test_erhai_buttons_logic();

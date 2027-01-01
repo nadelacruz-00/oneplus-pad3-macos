@@ -2,7 +2,8 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 <plist version="1.0"><dict>
     <key>Label</key><string>org.erhai.boot-healthy</string>
-    <key>ProgramArguments</key><array><string>/opt/erhai/bin/boot-switch</string><string>clear-attempts</string></array>
+    <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string>
+        <string>sleep 30; exec /opt/erhai/bin/boot-switch clear-attempts</string></array> <!-- a version that fails on the desktop has failed too -->
     <key>LimitLoadToSessionType</key><array><string>LoginWindow</string><string>Aqua</string></array>
     <key>RunAtLoad</key><true/>
 </dict></plist>
