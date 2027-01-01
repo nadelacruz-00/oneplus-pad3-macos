@@ -14,15 +14,15 @@ Original port by [@nadelacruz-00](https://github.com/nadelacruz-00). This reposi
 > [!CAUTION]
 > **The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. The OPD2415 is a community port in upstream. The upstream maintainer did not verify it on a device. Do not start if you cannot recover the tablet with EDL (Qualcomm emergency download).
 
-macOS 27.3.1 runs natively on a OnePlus Pad 3. The lab tablet runs the **unmodified upstream release 0.17.0** (commit `8ba1bacd308c`). Ubuntu is on the same tablet.
+macOS 27.3.1 runs natively on a OnePlus Pad 3. The lab tablet runs the **upstream release 1.2.0** with one local Bluetooth addition, which is not in this branch. Ubuntu is on the same tablet.
 
-**A special build for the Pad 3 is not necessary now.** Upstream includes the OPD2415 since 0.14.0, and its installer finds the model automatically. The source code in this repository is the upstream 0.17.0 code with no changes. This repository adds only the OPD2415 documents, the lab results and the tools in [tools/opd2415/](tools/opd2415/).
+**A special build for the Pad 3 is not necessary now.** Upstream includes the OPD2415 since 0.14.0, and its installer finds the model automatically. The source code in this repository is the upstream 1.2.0 code with no changes. This repository adds only the OPD2415 documents, the lab results and the tools in [tools/opd2415/](tools/opd2415/).
 
 The [upstream README](UPSTREAM-README.md) has the feature list, the FAQ and the design description.
 
 ## Status
 
-These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, upstream 0.17.0, macOS 27.3.1 (26C91), 2026-12-27.
+These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, upstream 0.17.0, macOS 27.3.1 (26C91), 2026-12-27. Nobody measured them again on 1.2.0.
 
 The "Evidence" column tells how each result was found:
 
