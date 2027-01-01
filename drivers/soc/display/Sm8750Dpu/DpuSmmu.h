@@ -61,12 +61,12 @@ constexpr uint32_t kMair0Nc = 0x44;                              // attribute 0:
 enum class Stage : uint8_t { s1, s2 };
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescValid = 1, kDescTable = 3, kDescBlock = 1, kDescPage = 3;
-constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
-// Stage 1: AttrIndx 0 (MAIR0 attribute 0), AP[2:1] 01 read-write at any privilege / 11 read-only at any privilege, AF, never
+constexpr uint64_t kNg = 1ull << 11, kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
+// Stage 1: AttrIndx 0 (MAIR0 attribute 0), AP[2:1] 01 read-write at any privilege / 11 read-only at any privilege, AF, nG, never
 // executable. Stage 2: MemAttr 0101 (Normal outer and inner non-cacheable), S2AP 11 read-write / 01 read-only, AF, XN.
 constexpr uint64_t leafAttrs(Stage stage, bool writable)
 {
-  return stage == Stage::s1 ? (kAf | (writable ? 1ull << 6 : 3ull << 6) | kXn | kPxn)
+  return stage == Stage::s1 ? (kNg | kAf | (writable ? 1ull << 6 : 3ull << 6) | kXn | kPxn)
                             : (kAf | 5ull << 2 | (writable ? 3ull << 6 : 1ull << 6) | kXn);
 }
 constexpr uint64_t blockDesc(Stage stage, uint64_t pa, bool writable) { return (pa & kOutMask) | leafAttrs(stage, writable) | kDescBlock; }

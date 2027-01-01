@@ -106,6 +106,35 @@ constexpr uint64_t fenceDeadlineAbs(uint64_t nowAbs, uint64_t lastVsyncAbs, uint
     return targetVsync > marginAbs ? targetVsync - marginAbs : 0;
 }
 
+inline constexpr uint64_t kCursorFlushMarginNs = 1000000ULL;   // linux-sm8750 e87020348141 drivers/gpu/drm/msm/msm_atomic.c:270
+
+// Whether a waiting swap job should defer until kCursorFlushMarginNs before the next hardware VSync edge.
+constexpr bool cursorJobDeferrable(bool isCursor, bool refresh, bool ordered, bool external, bool flipped)
+{
+    return isCursor && !refresh && !ordered && !external && flipped;
+}
+
+// Deadline (mach absolute time) to defer a standalone cursor commit until `marginAbs` before the next hardware VSync edge,
+// so any desktop frame arriving meanwhile folds into one flip (linux-sm8750 e87020348141 drivers/gpu/drm/msm/msm_atomic.c:262-296).
+// Returns 0 to take the job immediately. Once armed, *dueInOut is never extended by subsequent cursor updates.
+constexpr uint64_t cursorDeferDeadline(uint64_t nowAbs, uint64_t lastVsyncAbs, uint64_t periodAbs,
+                                       uint64_t marginAbs, uint64_t *dueInOut)
+{
+    if (*dueInOut) {
+        if (nowAbs < *dueInOut)
+            return *dueInOut;
+        *dueInOut = 0;
+        return 0;
+    }
+    if (!periodAbs || !lastVsyncAbs || marginAbs >= periodAbs || nowAbs < lastVsyncAbs)
+        return 0;
+    const uint64_t window = periodAbs - marginAbs;
+    if (nowAbs - lastVsyncAbs >= window)
+        return 0;
+    *dueInOut = lastVsyncAbs + window;
+    return *dueInOut;
+}
+
 // Whether the GPU's clock follows this display's frames: of the lit ones (hz: their refresh rates, 0 for a dark one) the fastest, as
 // WindowServer keeps time with that one; the first of two equals.
 template <unsigned N> constexpr bool setsGpuClock(const uint32_t (&hz)[N], unsigned display)

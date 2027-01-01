@@ -247,9 +247,9 @@ inline unsigned errorScore(const char *s)
 inline bool sfrName(const char *name) { return contains(name, "sfr"); }
 }  // namespace rddmdetail
 
-// The decode. `scratch` is a buffer of kRddmScratchBytes; copy(to, from, bytes) reads the segments (the window is write-combined:
-// one copy per chunk, never a byte loop over it). `serial` is masked in every string kept. `out` is about 2 KiB: the kext keeps it
-// on the heap, and it is cleared here in place (no temporary on a kernel stack).
+// The decode. `scratch` is a buffer of kRddmScratchBytes; copy(to, from, bytes) reads the segments, one copy per
+// chunk. `serial` is masked in every string kept. `out` is about 2 KiB: the kext keeps it on the heap, and it is cleared here
+// in place (no temporary on a kernel stack).
 template <class Copy>
 inline void rddmDecode(const Rddm &r, uint8_t *scratch, Copy copy, uint32_t serial, RddmReport &out)
 {

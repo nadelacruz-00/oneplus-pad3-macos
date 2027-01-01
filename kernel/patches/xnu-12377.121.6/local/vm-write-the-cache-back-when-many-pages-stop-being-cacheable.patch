@@ -10,17 +10,21 @@ their caches coherent with such accesses. Here a line left dirty from the page's
 earlier use could be evicted over what the CPU or a device had written since,
 and a clean one be read again once the page was cacheable.
 
-Both forms now ask one function whether a page needs it. Preemption stays
-enabled during the pass, which does not touch the Apple registers that asked
-for the opposite.
+Both forms now ask one function whether a page needs it. 64 pages are cleaned
+between one pair of barriers, which for each page took longer than its lines.
+Preemption is off for such a group only, as a barrier waits for the maintenance
+of its own CPU. Lists of pages, of an object that is freed or changes its
+attributes, take the batch form as well, 128 pages at a time.
+
+Idea and measurements for the groups and lists by @stmtc233, #1198.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index edee2ce..fd1b5e3 100644
+index 508be2a..0750e77 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -989,7 +989,7 @@ typedef struct {
+@@ -976,7 +976,7 @@ typedef struct {
  	uint64_t page_index : 32,           /* The page index to be operated on */
  	    state : 8,                      /* The current state of the update machine */
  	    tlb_flush_pass_needed : 1,      /* Tracking whether the tlb flush pass is necessary */
@@ -29,7 +33,7 @@ index edee2ce..fd1b5e3 100644
  	:0;
  } batch_set_cache_attr_state_t;
  
-@@ -10841,15 +10841,22 @@ pmap_cache_attributes(
+@@ -10784,15 +10784,22 @@ pmap_cache_attributes(
  	return result;
  }
  
@@ -58,16 +62,127 @@ index edee2ce..fd1b5e3 100644
  		pmap_sync_page_attributes_phys(pn);
  	}
  
-@@ -10965,7 +10972,7 @@ pmap_batch_set_cache_attributes(
- 	states.page_index = 0;
- 	states.state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_UPDATE_PASS;
- 	states.tlb_flush_pass_needed = false;
--	states.rt_cache_flush_pass_needed = false;
-+	states.cache_flush_pass_needed = false;
+@@ -10857,6 +10864,35 @@ pmap_unmap_compressor_page(ppnum_t pn __unused, void *kva __unused)
+ #endif
+ }
  
- 	/* Verify we are being called from a preemptible context. */
- 	pmap_verify_preemptible();
-@@ -11097,7 +11104,7 @@ pmap_batch_set_cache_attributes_internal(
++/* Runs the passes of pmap_batch_set_cache_attributes_internal() on an array of pages. */
++static void
++pmap_batch_set_cache_attributes_array(
++	upl_page_info_array_t pages,
++	unsigned int page_cnt,
++	unsigned int cacheattr)
++{
++	batch_set_cache_attr_state_t states;
++	states.page_index = 0;
++	states.state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_UPDATE_PASS;
++	states.tlb_flush_pass_needed = false;
++	states.cache_flush_pass_needed = false;
++
++	/* Verify we are being called from a preemptible context. */
++	pmap_verify_preemptible();
++
++	while (states.state != PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE) {
++#if XNU_MONITOR
++		states = pmap_batch_set_cache_attributes_ppl((volatile upl_page_info_t *) pages,
++		    states, page_cnt, cacheattr);
++#else /* !XNU_MONITOR */
++		states = pmap_batch_set_cache_attributes_internal(pages, states, page_cnt, cacheattr);
++#endif /* XNU_MONITOR */
++	}
++}
++
++/* As many as vm_object_reap_pages() frees at a time. */
++#define PMAP_BATCH_LIST_PAGES 128
++
+ /**
+  * Batch updates the cache attributes of a list of pages. This is a wrapper for
+  * the ppl call on PPL-enabled platforms or the _internal helper on other platforms.
+@@ -10872,55 +10908,33 @@ pmap_batch_set_cache_attributes(
+ 	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_START, page_list, cacheattr, 0xCECC0DE0);
+ 
+ 	if (page_list->type != UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY) {
+-		/**
+-		 * For the UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY case, we process the UPL in batch below.
+-		 * In an ideal world we would just use these iterator functions within
+-		 * pmap_batch_set_cache_attributes_internal() for all cases, but since this is the PPL
+-		 * that means we'll need to take special care to handle pending preemption and
+-		 * if necessary return the iterator position out to this function and then re-enter
+-		 * pmap_batch_set_cache_attributes_internal() at the same iterator position in a
+-		 * secure manner.  Not impossible, but also not trivial, so unless someone asks for
+-		 * this perf improvement on the PPL I'm going to take the lazy approach here.
+-		 */
++		upl_page_info_t pages[PMAP_BATCH_LIST_PAGES];
++		unsigned int page_cnt = 0;
+ 		unified_page_list_iterator_t iter;
+ 
++		if (cacheattr & VM_WIMG_USE_DEFAULT) {
++			cacheattr = VM_WIMG_DEFAULT;
++		}
++
+ 		for (unified_page_list_iterator_init(page_list, &iter);
+ 		    !unified_page_list_iterator_end(&iter);
+ 		    unified_page_list_iterator_next(&iter)) {
+ 			bool is_fictitious = false;
+ 			const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
+-			if (__probable(!is_fictitious)) {
+-#if XNU_MONITOR
+-				pmap_set_cache_attributes_ppl(pn, cacheattr);
+-#else /* !XNU_MONITOR */
+-				pmap_set_cache_attributes_internal(pn, cacheattr);
+-#endif /* XNU_MONITOR */
++			if (__improbable(is_fictitious || !pa_valid(ptoa(pn)))) {
++				continue;
++			}
++			pages[page_cnt++] = (upl_page_info_t){ .phys_addr = pn };
++			if (page_cnt == PMAP_BATCH_LIST_PAGES) {
++				pmap_batch_set_cache_attributes_array(pages, page_cnt, cacheattr);
++				page_cnt = 0;
+ 			}
+ 		}
+-		return;
+-	}
+-
+-	if (page_list->upl.upl_size == 0) {
+-		return;
+-	}
+-
+-	batch_set_cache_attr_state_t states;
+-	states.page_index = 0;
+-	states.state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_UPDATE_PASS;
+-	states.tlb_flush_pass_needed = false;
+-	states.rt_cache_flush_pass_needed = false;
+-
+-	/* Verify we are being called from a preemptible context. */
+-	pmap_verify_preemptible();
+-
+-	while (states.state != PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE) {
+-#if XNU_MONITOR
+-		states = pmap_batch_set_cache_attributes_ppl((volatile upl_page_info_t *) page_list->upl.upl_info,
+-		    states, page_list->upl.upl_size, cacheattr);
+-#else /* !XNU_MONITOR */
+-		states = pmap_batch_set_cache_attributes_internal(page_list->upl.upl_info,
+-		    states, page_list->upl.upl_size, cacheattr);
+-#endif /* XNU_MONITOR */
++		if (page_cnt != 0) {
++			pmap_batch_set_cache_attributes_array(pages, page_cnt, cacheattr);
++		}
++	} else if (page_list->upl.upl_size != 0) {
++		pmap_batch_set_cache_attributes_array(page_list->upl.upl_info, page_list->upl.upl_size, cacheattr);
+ 	}
+ 
+ 	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_END, page_list, cacheattr, 0xCECC0DEF);
+@@ -11009,6 +11023,9 @@ pmap_update_pp_attr_wimg_bits_locked(unsigned int pai, unsigned int cacheattr)
+ 	} while (!OSCompareAndSwap16(pp_attr_current, pp_attr_template, &pp_attr_table[pai]));
+ }
+ 
++/* 64 pages are cleaned in tens of microseconds, for which preemption stays off. */
++#define PMAP_BATCH_SYNC_PAGES 64
++
+ /**
+  * Batch updates the cache attributes of a list of pages in three passes.
+  *
+@@ -11040,7 +11057,7 @@ pmap_batch_set_cache_attributes_internal(
  	uint64_t page_index = states.page_index;
  	uint64_t state = states.state;
  	bool tlb_flush_pass_needed = !!(states.tlb_flush_pass_needed);
@@ -76,7 +191,7 @@ index edee2ce..fd1b5e3 100644
  
  	/* For verifying progress. */
  	__assert_only const uint64_t page_index_old = page_index;
-@@ -11149,8 +11156,9 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11092,8 +11109,9 @@ pmap_batch_set_cache_attributes_internal(
  				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
  			}
  
@@ -88,7 +203,7 @@ index edee2ce..fd1b5e3 100644
  			}
  
  			pvh_unlock(pai);
-@@ -11171,7 +11179,7 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11114,7 +11132,7 @@ pmap_batch_set_cache_attributes_internal(
  		/* page_index == page_cnt && !pmap_pending_preemption() */
  		if (tlb_flush_pass_needed) {
  			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_TLBFLUSH_PASS;
@@ -97,7 +212,7 @@ index edee2ce..fd1b5e3 100644
  			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_CACHEFLUSH_PASS;
  		} else {
  			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
-@@ -11234,7 +11242,7 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11177,7 +11195,7 @@ pmap_batch_set_cache_attributes_internal(
  		arm64_sync_tlb((cacheattr & VM_WIMG_MASK) == VM_WIMG_RT);
  #endif
  
@@ -106,7 +221,7 @@ index edee2ce..fd1b5e3 100644
  			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_CACHEFLUSH_PASS;
  		} else {
  			state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
-@@ -11249,8 +11257,9 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11192,8 +11210,9 @@ pmap_batch_set_cache_attributes_internal(
  	}
  
  	if (state == PMAP_BATCH_SET_CACHE_ATTRIBUTES_CACHEFLUSH_PASS) {
@@ -117,7 +232,7 @@ index edee2ce..fd1b5e3 100644
  #if !XNU_MONITOR
  		/**
  		 * On non-PPL platforms, we disable preemption to ensure we are not preempted
-@@ -11261,7 +11270,6 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11204,7 +11223,6 @@ pmap_batch_set_cache_attributes_internal(
  
  		assert(get_preemption_level() > 0);
  
@@ -125,7 +240,14 @@ index edee2ce..fd1b5e3 100644
  		/**
  		 * On APPLEVIRTUALPLATFORM, HID register accesses cause a synchronous exception
  		 * and the host will handle cache maintenance for it. So we don't need to
-@@ -11277,7 +11285,10 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11214,15 +11232,40 @@ pmap_batch_set_cache_attributes_internal(
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
+ 
+ 		while (page_index < page_cnt) {
++#if defined(APPLE_ARM64_ARCH_FAMILY)
+ 			const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
+ 
+ 			if (!pa_valid(paddr)) {
  				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
  			}
  
@@ -136,8 +258,31 @@ index edee2ce..fd1b5e3 100644
 +			}
  
  			page_index++;
++#else /* !defined(APPLE_ARM64_ARCH_FAMILY) */
++			/* The barriers cost more than the lines of a page. A dsb waits only for what its own CPU has cleaned. */
++			const uint64_t group_end = MIN(page_index + PMAP_BATCH_SYNC_PAGES, page_cnt);
++
++			disable_preemption();
++			__builtin_arm_dmb(DMB_SY);
++			for (; page_index < group_end; page_index++) {
++				const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
++
++				if (!pa_valid(paddr)) {
++					panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
++				}
++
++				const vm_offset_t va = phystokv(paddr);
++				for (vm_offset_t line = va; line < va + PAGE_SIZE; line += 1UL << MMU_CLINE) {
++					__asm__ volatile ("dc civac, %0" :: "r"(line) : "memory");
++				}
++			}
++			__builtin_arm_dsb(DSB_SY);
++			enable_preemption();
++#endif /* defined(APPLE_ARM64_ARCH_FAMILY) */
  
-@@ -11293,11 +11304,10 @@ pmap_batch_set_cache_attributes_internal(
+ #if XNU_MONITOR
+ 			if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
+@@ -11236,11 +11279,10 @@ pmap_batch_set_cache_attributes_internal(
  
  #if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
  		disable_dc_mva_ops();
@@ -150,7 +295,7 @@ index edee2ce..fd1b5e3 100644
  
  		state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
  		page_index = 0;
-@@ -11316,7 +11326,7 @@ pbscai_exit:
+@@ -11259,7 +11301,7 @@ pbscai_exit:
  	states_new.page_index = page_index;
  	states_new.state = state;
  	states_new.tlb_flush_pass_needed = tlb_flush_pass_needed ? 1 : 0;

@@ -59,7 +59,7 @@ fastboot -s SERIAL getvar unlocked 2>&1
 
 If `fastboot devices` prints nothing, or the tablet is in fastboot but the computer cannot reach it, try a USB 2.0 cable, another port or another computer.
 
-**Stop if the fastboot screen flashes briefly and the tablet returns to Android.** An `OKAY` response only confirms that the tablet accepted the reboot request. Continue only after all three checks pass in bootloader fastboot. Never flash `installer.img` to any partition from fastbootd.
+**Stop if the fastboot screen flashes briefly and the tablet returns to Android**; what to do is in the [FAQ](FAQ.en.md#fastboot-does-not-open-or-flashes-up-and-returns-to-android). An `OKAY` response only confirms that the tablet accepted the reboot request. Continue only after all three checks pass in bootloader fastboot. Never flash `installer.img` to a partition; if it is already in `boot`, see the [FAQ](FAQ.en.md#i-flashed-installerimg-to-boot-and-the-tablet-keeps-returning-to-the-installer).
 
 ## Installation
 
@@ -83,8 +83,8 @@ The interface is touch-driven; the "English" or "中文" button on the welcome s
 2. **Choose a layout**: a card for each of the four layouts, its bar drawn to the systems' sizes; see [Layouts](#layouts) below. The row underneath is "Language and region": 简体中文 · 中国大陆, 繁體中文 · 台灣, English · US, English · UK, 日本語 · 日本 and 한국어 · 대한민국. It sets the installed system's language, region and time zone, and the country whose rules Wi‑Fi follows. Then tap "Continue", or first "Adjust sizes" to give the systems other sizes.
 3. **macOS administrator**: enter your own username and password (the password twice), or tap "Use default account" for the public `erhai` / `yzddmr6`. A username starts with a lowercase letter and has up to 31 lowercase letters, digits and underscores.
 4. **Connect to Wi‑Fi**: choose a network from the list on the left, type the password on the on-screen keyboard and tap "Connect". When it fails the screen says "The password is not correct.", "Joined, but no network address was assigned." or "The connection timed out.".
-5. **Confirm installation**: "Will be erased", in amber, lists what is erased, "Kept" what stays, and below them the size each system gets and "About N min"; layouts with Linux add a line saying that Ubuntu only gets its partitions reserved and is installed later with the OnePlus Linux project. Read it, then **hold "Hold 2 s to start" for two seconds** to begin; "Back" goes back to change something.
-6. **Installing**: on the left the percentage, the time left, a progress bar, and the battery level and whether power is connected; on the right the steps: Check the tablet, Partition storage, Download (with the amount downloaded, the total and the rate), Assemble the system disk and Install the boot files. Keep the charger connected and do not power off. When the download is too slow, tap "Change network or proxy": the download stops and the Wi‑Fi screen comes back; confirm again after the change and the installation goes on with what it has already downloaded.
+5. **Confirm installation**: "Will be erased", in amber, lists what is erased, "Kept" what stays, and below them the size each system gets and "About N min"; layouts with Linux add a line saying that Ubuntu only gets its partitions reserved and is installed later with the OnePlus Linux project. When GitHub is slow, leave "Get GitHub's files from" at "Automatic" and tick "Allow third-party mirrors": the installer measures the sources and uses the fastest. Read it, then **hold "Hold 2 s to start" for two seconds** to begin; "Back" goes back to change something.
+6. **Installing**: on the left the percentage, the time left, a progress bar, and the battery level and whether power is connected; on the right the steps: Check the tablet, Partition storage, Download (with the amount downloaded, the total and the rate), Assemble the system disk and Install the boot files. Keep the charger connected and do not power off. When the download is too slow, tap "Change network or source": the download stops and the Wi‑Fi screen comes back; choose the source on the confirmation screen, confirm again and the installation goes on with what it has already downloaded.
 7. **Installation complete**: tap "Restart into macOS", or wait 10 seconds for the automatic restart. Layouts with Linux repeat here that Ubuntu is installed later with the OnePlus Linux project.
 
 The installed system logs in to the account of step 3 automatically, in the language of the region chosen in step 2. Automatic login makes the system keep the password in a recoverable form, so do not use one you use elsewhere. Nothing is written before "Confirm installation"; left on any screen for 15 minutes without a touch, the tablet restarts normally into the system it had.
@@ -102,7 +102,7 @@ By default the installer shrinks Android's `userdata` to 16 GiB; layouts with Li
 
 The macOS column is the size of the system disk; there is also a 1 GiB `macos_esp` and an 8 MiB `macos_nvram`. The layouts with Ubuntu only reserve its partitions, see [Layouts with Linux: Ubuntu](#layouts-with-linux-ubuntu).
 
-These are the defaults, and a clean installation can change them. On the tablet, tap "Adjust sizes" and drag the dividers of the bar, or choose a system and enter its number; macOS takes the rest. Android gets at least 16 GiB, Ubuntu at least 61 GiB and macOS at least 64 GiB; 100 GiB or more is advised if the tablet is to [change the macOS version](#changing-the-macos-version) later. Installing the same layout again starts from the sizes the tablet has. Updating and "Reinstall macOS" leave the partitions alone. The computer route has `--android-gib` and `--linux-gib`, see [Building](BUILD.en.md#capacity-and-partitions).
+These are the defaults, and a clean installation can change them. On the tablet, tap "Adjust sizes" and drag the dividers of the bar, or choose a system and enter its number; macOS takes the rest. Android gets at least 16 GiB, Ubuntu at least 61 GiB and macOS at least 64 GiB; 100 GiB or more is advised if the tablet is to [change the macOS version](#changing-the-macos-version) later. Installing the same layout again starts from the sizes the tablet has. Updating and "Reinstall macOS" leave the partitions alone; to give space to macOS later, see [More space for macOS](#more-space-for-macos). On a tablet with partitions of your own, updating and "Reinstall macOS" work and leave those partitions alone. A clean install, more space for macOS and restoring Android write the partition table anew: the installer lists those partitions and stops without writing anything; back them up, delete them and try again. The computer route has `--android-gib` and `--linux-gib`, see [Building](BUILD.en.md#capacity-and-partitions).
 
 ### Partitions written
 
@@ -114,8 +114,8 @@ These are the defaults, and a clean installation can change them. On the tablet,
 | `macos_nvram` | Zeroed |
 | `macos` | The system disk is assembled directly on the partition |
 | `linux_rootfs`, `linux_data` | Layouts with Linux: created again and erased, so an existing Ubuntu is lost; no system is written into them |
-| `boot_a` | When a later installation moves `macos_esp`, the stock `boot_a` in the backup is written back before the partition table changes. The new one is written last, then the whole partition is read back and compared; then marked as started successfully in the partition table of the disk that holds it: only the A/B attribute bits of the `boot_a` entry and the checksums change, and the sectors before the change are kept on the ESP |
-| `init_boot_a`, `vendor_boot_a` | Not written. Layouts with Android require them to be stock, or the installation is refused |
+| `boot_a` | When the tablet's `boot_a` is no longer stock and the partition table is about to change the partition that holds the only backup, the stock one in the backup is written back first. The new one is written last, then the whole partition is read back and compared; then marked as started successfully in the partition table of the disk that holds it: only the A/B attribute bits of the `boot_a` entry and the checksums change, and the sectors before the change are kept on the ESP |
+| `init_boot_a`, `vendor_boot_a` | Not written, except where Ubuntu has replaced them and the partition table is about to change the partition that holds the only backup: then the stock ones in the backup are written back first, before `boot_a`. Layouts with Android require them to be stock, or the installation is refused |
 | Stock bootloaders and firmware (xbl, abl, tz, hyp, aop, devcfg, uefi), Android system partitions, slot B, vbmeta, persist and calibration partitions, dtbo, recovery, misc | Not written |
 
 Before writing, the installer backs up the partition table and slot A's `boot_a`, `init_boot_a` and `vendor_boot_a` to `EFI/erhai-installer/backup/` on the ESP; "Restore Android" uses it. The `bootloader/` directory there also keeps this tablet's own `abl_a`, `abl_b`, `engineering_cdt_a` and `engineering_cdt_b`: backed up only, since the installer writes neither these partitions nor any way to write them back. Later installations keep the first backup, unless Android was installed again in between: then they back up the Android there now.
@@ -143,12 +143,13 @@ If the welcome screen does not offer the stopped operation (it stopped right aft
 | --- | --- |
 | Update to N | Keeps all data; replaces the boot files and kernel. See [Upgrade](#upgrade) |
 | Reinstall macOS | Erases macOS; Android and Ubuntu stay. See [Reinstalling macOS only](#reinstalling-macos-only) |
+| More space for macOS | Keeps macOS and its data; the space comes from Ubuntu or Android. See [More space for macOS](#more-space-for-macos) |
 | Clean install | Choose a layout again; erases all data of Android, Ubuntu and macOS |
 | Restore Android | Removes macOS and returns to the stock Android layout. See [Restoring Android](#restoring-android) |
 
 The environment `fastboot boot installer.img` starts offers the same options.
 
-The "Check for update" button below them looks for a newer version, see [Upgrade](#upgrade). It is not shown while the last installation is unfinished: finish that one first with the first option.
+The "Check for update" button below them looks for a newer version, see [Upgrade](#upgrade). It is not shown while the last installation is unfinished: finish that one first with the first option. If macOS works all the same, do not choose it, and see the [FAQ](FAQ.en.md#an-update-on-the-tablet-fails-or-there-is-no-check-for-update).
 
 ## Upgrade
 
@@ -159,29 +160,44 @@ The files and settings on macOS stay. How to update depends on the version the t
 | Case | What to do |
 | --- | --- |
 | From 0.16.0 or earlier | A computer once more: run `fastboot boot` on the new version's `installer.img`, choose "Update to N", join Wi‑Fi and hold to start |
-| From 0.17.0 or later | The tablet alone, in the three steps below |
+| From 0.17.0 to 1.2.0 | The tablet alone, from the boot menu, in the three steps below |
+| From 1.3.0 or later | Click Update once on the macOS desktop; from the boot menu when macOS does not start |
 | The new version changes the macOS version | The same, but it downloads about 13 GiB and needs free space, see [Changing the macOS version](#changing-the-macos-version) |
 
-A tablet whose boot menu has no "Install and update" (installed from a computer and not yet updated on the tablet) also needs the computer once; after that the tablet is enough.
+These cases also need the computer once: run `fastboot boot` on the new version's `installer.img` and choose "Update to N", not a reinstallation; after that the tablet is enough. The boot menu has no "Install and update" (installed from a computer and not yet updated on the tablet); macOS works, but the welcome screen says "Not finished last time"; the installer's screen stays dark when started from the boot menu; the tablet has partitions of your own and runs 1.2.0 or earlier. If an update stops at "Check the tablet", see the [FAQ](FAQ.en.md#an-update-on-the-tablet-fails-or-there-is-no-check-for-update).
 
-On the tablet:
+On the macOS desktop:
+
+1. Click the status icon on the right of the menu bar to open the panel, then the version in its title row to open the release notes; with a new version, "Update…" is at the bottom right. The battery must be at 35% or more, or a charger connected.
+2. Read the note, confirm and enter an administrator's password. The window shows the progress of the download, about 150 MB; if the network goes, clicking again takes the download up where it stopped. When GitHub is slow, tick "Allow third-party mirrors of GitHub" in the confirmation.
+3. After the download the tablet restarts, installs the update by itself and returns to the macOS desktop. When the new version changes the macOS version, it asks for Wi‑Fi once after the restart. After a failure or a power cut the tablet starts its default system as usual; click "Update…" again. If the tablet returned to the desktop at once after "Update" was pressed, start the update from the boot menu once.
+
+The same in Terminal: `sudo erhai-update N && sudo boot-switch next update`, where `N` is the version, such as `1.4.0`; add `--relays` after the version to allow third-party mirrors.
+
+From the boot menu:
 
 1. Choose "Install and update" in the boot menu and tap "Check for update"; join Wi‑Fi first when the tablet is offline. On the macOS-only layout, hold a volume key while powering on to open the menu, or run `sudo boot-switch next menu` in macOS.
-2. When there is a new version, "Update installer to N" is shown; hold to start. The tablet downloads the new version's `installer.img` (96 MiB), checks it and writes it to the ESP in the place of the installation environment there. This step does not touch macOS, Android, Ubuntu or `boot_a`; if the network or the power goes, the environment there still works, and doing it again takes the download up where it stopped. When it does not fit on the ESP, nothing is written and the screen says how much it takes and how much is free.
-3. Tap "Restart". The tablet stops at the boot menu; choose "Install and update" again, which now starts the new version's environment, then "Update to N", and hold to start. Without a choice the tablet starts the default system after a while as usual, and this step can be done from the boot menu at any later time.
+2. When there is a new version, "Update to N" is shown; hold to start. The tablet first downloads the new version's `installer.img` (96 MiB), checks it and writes it to the ESP in the place of the installation environment there. This step does not touch macOS, Android, Ubuntu or `boot_a`; if the network or the power goes, the environment there still works, and doing it again takes the download up where it stopped. When it does not fit on the ESP, nothing is written and the screen says how much it takes and how much is free.
+3. The tablet restarts by itself into the new version's environment and goes on with the update without another confirmation; it asks for Wi‑Fi once more. Then it restarts into macOS. After a failure or a power cut the tablet starts its default system as usual. Open "Install and update" in the boot menu again: with the environment already replaced, choose "Update to N"; otherwise start again from step 1.
 
-With the same macOS version, "Update to N" downloads only the one Apple file the kernel collection needs and this version's prebuilt archives, about 45 MiB together, and `installer.img` (96 MiB) when the ESP does not hold this version's environment yet, and builds the new boot payload in memory:
+When updating from 1.2.0 or earlier, the update does not go on by itself in step 3: the tablet stops at the boot menu or starts its default system. Choose "Install and update" in the boot menu again, then "Update to N", and hold to start.
+
+An update does not touch Ubuntu. With Ubuntu installed, and coming from 1.2.0 or earlier, start Ubuntu once after the update and [update `boot-switch` there](BUILD.en.md#upgrading-from-a-computer). The old one clears the count of macOS's failed starts whenever Ubuntu starts, so a new version that does not start is not replaced by the previous one when Ubuntu is used in between.
+
+After the first update from 1.2.0 or earlier, the previous version does not stay when the new one does not start: that older version clears the count as well, so every start tries the new one twice first. Later updates behave as described below.
+
+With the same macOS version, "Update to N" downloads only the one Apple file the kernel collection needs and this version's prebuilt archives, about 48 MiB together, and `installer.img` (96 MiB) when the ESP does not hold this version's environment yet, and builds the new boot payload in memory:
 
 | Item | On update |
 | --- | --- |
-| `BOOT.BIN`, `UniXNU.efi` on the ESP | The old ones are kept as `BOOT.PREV.BIN` and `UniXNU.prev.efi`, then the new ones are written |
+| `BOOT.BIN`, `UniXNU.efi` on the ESP | The old ones are kept as `BOOT.PREV.BIN` and `UniXNU.prev.efi`, then the new ones are written; a `BOOT.BIN` whose last start did not reach the desktop is not kept when there is a `BOOT.PREV.BIN`, which then stays |
 | `VERSION`, `Ext4Dxe.efi` and the installation environment on the ESP | Replaced |
-| `boot_a` | Unchanged when it equals the new version's; otherwise the new one is written and read back, and on failure the original `boot_a` and ESP files are restored. Either way it is marked as started successfully, as on a fresh installation |
+| `boot_a` | Unchanged when it equals the new version's; otherwise the new one is written and read back before the files on the ESP change, and on failure the original `boot_a` is restored. Either way it is marked as started successfully, as on a fresh installation |
 | Menu configuration, device identity, sensor calibration pack | Kept |
 | The macOS system with your files and settings, Android, Ubuntu, the partition layout | Not touched |
 | The iBoot system container (on the `macos` partition, with none of your files) | Given the iSCPreboot volume when it lacks it |
 
-The project's own components (graphics driver, Wi‑Fi and Bluetooth services, camera app, command line tools, peripheral firmware) are all in `BOOT.BIN`, so an update replaces them too; see [Architecture](ARCHITECTURE.en.md#project-image). When the new version fails to boot repeatedly, the boot firmware falls back to the previous `BOOT.PREV.BIN` by itself.
+The project's own components (graphics driver, Wi‑Fi and Bluetooth services, camera app, command line tools, peripheral firmware) are all in `BOOT.BIN`, so an update replaces them too; see [Architecture](ARCHITECTURE.en.md#project-image). When the new version fails to start twice in a row, the boot firmware falls back to the previous `BOOT.PREV.BIN` by itself. The next start tries the new version once more; if that fails too, the previous one stays until the next update; the status panel then shows its version as "Previous". When the new version also changes the macOS version, there is no previous version to fall back to.
 
 The macOS system and its data stay as they are, and so do the accounts, passwords and files on it. On a system updated from 0.14.x or earlier where another administrator was created in Users & Groups, the account created during installation still cannot pass the password checks of Find My Mac and Open Anyway; that administrator can enable it in Terminal: `sysadminctl -secureTokenOn INSTALLED_ACCOUNT -password - -adminUser ADMINISTRATOR -adminPassword -`.
 
@@ -191,6 +207,16 @@ The new boot payload is made from the scan of the system on the ESP (`EFI/DARWIN
 
 "Reinstall macOS" keeps Android and Ubuntu with their data and rewrites, for the installed layout, the macOS system disk, the boot files on the ESP and the NVRAM: **the files and settings on macOS are erased**. The partition table is not changed; the device identity, the menu configuration and `EFI/erhai-installer/` on the ESP are kept. The layout screen offers only the installed layout; the language and region can be chosen again.
 
+### More space for macOS
+
+When Ubuntu or Android in the installed layout has space to give, the welcome screen offers "More space for macOS". It moves macOS with its data to the front of the space given and extends it to the end of the disk, without reinstalling and without Wi‑Fi. Drag the divider or enter a number, then hold to start. Everything macOS uses is copied and read back, which takes about 10 minutes for 80 GiB.
+
+- **From Ubuntu**: Ubuntu's data is kept. The installer first shrinks the file system of `/home` to the size that is left; when the files there do not fit, it says how much they need and stops before it writes anything. Shrinking must not lose power, so back up important files first.
+- **From Android**: only in the Android + macOS layout. **The apps and data on Android are erased**; the Android system stays.
+- **How much**: the new copy is first written whole into the space given, so that space has to hold the part of the disk macOS uses now. When it does not, the installer says how large both are and writes nothing. Delete files in macOS, or do a clean install.
+- **Stopped midway**: once the new copy is written, read back and checked, one change of the partition table switches to it. If the power goes before that, the tablet starts macOS as it was, and you can choose the entry again; after it, the new one starts.
+- Space can only be added to macOS. To add some to Ubuntu or Android, do a clean install.
+
 ### Changing the macOS version
 
 For a new version that brings another macOS version, "Update to N" also replaces macOS and keeps your files, accounts, applications and settings. The welcome screen shows both versions, for example `macOS 27.3 (26C62) → 27.3.1 (26C91); needs two free pieces of 24 GiB`.
@@ -198,7 +224,7 @@ For a new version that brings another macOS version, "Update to N" also replaces
 - **Space**: the new system is assembled in the free space of the macOS partition, which takes two pieces of 24 GiB, each unbroken. Without them the installer stops before it writes anything and says how much is free and how large the two largest pieces are. With too little free in all, free some space in macOS or upgrade with `tools/install update` on a computer; with enough, but not in such pieces, upgrade on a computer. That takes about 20 GiB, not in one piece (see [Building: upgrading from a computer](BUILD.en.md#upgrading-from-a-computer)).
 - **Download**: about 13 GiB, the same system files as for an installation.
 - **Stopped midway**: the new system is written completely, its metadata and the store's bitmap are read back and compared, and the last write switches from one to the other; until then the installed macOS stays as it is. Stopped before that, the tablet starts the old macOS; choose "Update to N" again. If it stopped while downloading or assembling, choose "Install and update" in the boot menu before macOS starts: what has been downloaded is still used. Once macOS has run, or the new system has begun to be written to its place, it is downloaded again. Stopped after it, choose "Install and update" and "Update to N": only the boot files are left to do.
-- **Going back**: run `fastboot boot` on the earlier version's `installer.img` and choose "Update to N", which puts the earlier macOS back in the same way. Versions before 0.16.0 cannot do this on the tablet; run `update` from a computer with their installation bundle and the `tools/install` of the same version. Your files stay, but what applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one, so back up first.
+- **Going back**: after a change of the macOS version the tablet does not fall back by itself and offers no way back of its own, which is what "There is no way back to the present version afterwards" on the confirmation means. A computer can do it: run `fastboot boot` on the earlier version's `installer.img` and choose "Update to N", which puts the earlier macOS back in the same way. Versions before 0.16.0 cannot do this on the tablet; run `update` from a computer with their installation bundle and the `tools/install` of the same version. Your files stay, but what applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one, so back up first.
 
 ## Multi-boot
 
@@ -218,7 +244,7 @@ In macOS or Ubuntu, run:
 sudo boot-switch next linux
 ```
 
-Replace `linux` with `macos`, `android` or `menu` (stop at the menu). The command records a one-time boot request in the PMIC and restarts at once; with `--no-reboot` it waits for you to restart. It does not write `boot_a`. The macOS menu bar panel also has buttons to restart into Ubuntu or Android.
+Replace `linux` with `macos`, `android` or `menu` (stop at the menu). The command records a one-time boot request in the PMIC and restarts at once; with `--no-reboot` it waits for you to restart. It does not write `boot_a`. The macOS menu bar panel also has buttons to restart into Ubuntu, Android or the boot menu.
 
 ### Layouts with Linux: Ubuntu
 
@@ -274,4 +300,4 @@ cp /mnt/EFI/erhai-installer/install.log ~/
 sudo umount /mnt
 ```
 
-When the error screen names no log file, the log was not saved: the ESP does not exist yet or could not be written, and a log file there does not hold this error. Put the reason on the screen into the issue. More ways to collect logs are in [How to collect logs](FAQ.en.md#how-to-collect-logs).
+When the error screen names no log file, the log was not saved: the ESP does not exist yet or could not be written, and a log file there does not hold this error. Put the reason on the screen into the issue. For a problem in use, when macOS reaches the desktop, "Collect Problem Report…" in the More menu of the status panel exports a diagnostic report; the installation log is not in it. More ways to collect logs are in [How to collect logs](FAQ.en.md#how-to-collect-logs).

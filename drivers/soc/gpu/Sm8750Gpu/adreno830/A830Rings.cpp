@@ -106,7 +106,7 @@ void A830Rings::look()
 {
     GpuHeld held(lock_);
     for(unsigned r=0;r<Count;++r)if(const uint32_t fence=completed(r);fence!=traced_[r]) {
-        RING_TRACE(kErhaiTraceGpuRetire,fence,traced_[r],0);
+        RING_TRACE(kErhaiTraceGpuRetire,fence,traced_[r],r);
         traced_[r]=fence;
     }
     if(stopped_ || (switching_ && !arrived()))return;

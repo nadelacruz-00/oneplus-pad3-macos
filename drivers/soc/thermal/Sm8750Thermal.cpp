@@ -198,7 +198,6 @@ class Sm8750Thermal : public IOService {
     int appliedClassPolicy = -1;
     void applyClassPolicy();
     envelope::Zones zones{};
-    int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
     envelope::GpuVote gpuVote{};
     int publishedThermalState = -1;
     uint32_t publishedWarningLevel = UINT32_MAX;
@@ -392,8 +391,7 @@ void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speed
     setProperty("thermal-state", uint64_t(uint32_t(stateVal)), 32);
     setProperty("thermal-warning-level", warnLevel, 32);
     setProperty("cpu-speed-limit", speedLimitPct, 32);
-    if (peakCpuDeciC > -2049)
-        setProperty("hottest-cpu-deci-c", uint64_t(uint32_t(peakCpuDeciC)), 32);
+    envelope::TemperatureReadings::publish(*this, "hottest-cpu-deci-c", peakCpuDeciC);
 
     IOPMrootDomain *root = getPMRootDomain();
     if (root && symThermalWarning && warnLevel != publishedWarningLevel) {
@@ -500,18 +498,21 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
 
     int current = -1;
     int readStatus = 0;
+    unsigned publishedTarget = ceiling;
+    const bool fastTarget = schedState.fcSet[d].ready() && dom.canSet;
     if (fcGet[d].ready()) {
+        // The scheduler changes the level between two reads: the target and the level belong to one moment.
+        FcGuard guard(schedState.fcLock[d]);
         if (!scmi::fastLevelGet(fcGet[d], dom, current)) readStatus = -2;
+        if (fastTarget) publishedTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     } else {
         readStatus = scmi::levelGet(channel, dom, d, current);
         if (!readStatus && current < 0) readStatus = -2;
+        if (fastTarget) publishedTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     }
     if (!status) status = readStatus;
     residencyLevel[d] = (!status && current >= 0) ? current : -1;
 
-    const unsigned publishedTarget = (schedState.fcSet[d].ready() && dom.canSet)
-        ? __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)
-        : ceiling;
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
@@ -520,10 +521,6 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
     setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
-    if (hottestDeciC[d] > -2049) {
-        snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
-        setProperty(name, uint64_t(uint32_t(hottestDeciC[d])), 32);
-    }
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
@@ -550,9 +547,10 @@ void Sm8750Thermal::poll() {
     if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
     zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
     bool critical = false;
+    envelope::TemperatureReadings readings;
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].base) continue;
-        int peak = -2049, passivePeak = -2049;
+        int peak = envelope::kNoTemperature, passivePeak = envelope::kNoTemperature;
         unsigned hottest = 0, valid = 0;
         for (unsigned s = 0; s < erhai::tsens[c].count && s < envelope::Zones::kTsensSensors; ++s) {
             // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
@@ -576,7 +574,7 @@ void Sm8750Thermal::poll() {
             zones.sample(zones.tsens[c][s], temp * 100, nowMs);
             if (c < 3 && s >= 1 && s <= erhai::tsens[c].passiveLast && temp > passivePeak) passivePeak = temp;
         }
-        if (c < 3 && passivePeak > -2049) hottestDeciC[c] = passivePeak;
+        if (c < envelope::kCdevs) readings.domain[c] = passivePeak;
         if (doLog || critical) {
             if (valid) IOLog("Sm8750Thermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
             else IOLog("Sm8750Thermal: TSENS%u no valid sensors\n", c);
@@ -600,9 +598,11 @@ void Sm8750Thermal::poll() {
             IOLog("Sm8750Thermal: critical trip, requesting halt\n");
             thread_call_enter(shutdownCall);
         }
+        readings.publishDomains(*this);
         timer->setTimeoutMS(1000);
         return;
     }
+    readings.publishDomains(*this);
     if (doXo) {
         adc::Reading reading;
         auto err = adc.convert(adc::xo, reading);
@@ -641,14 +641,13 @@ void Sm8750Thermal::poll() {
     gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
     setProperty("gpu-cooling-state", gpuState, 32);
     setProperty("gpu-ceiling-khz", gpuCap, 32);
-    if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
-    const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
+    const int peakCpu = readings.cpuPeak();
     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
     publishThermalPressure(zones.stage(), speedPct, peakCpu);
     if (doLog)
         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
-              sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
-              hottestDeciC[2], gpuState, gpuCap);
+              sm8750_thermal_state, readings.domain[envelope::kCpu0], readings.domain[envelope::kCpu1],
+              zones.cdev[0].state, zones.cdev[1].state, readings.domain[envelope::kGpu], gpuState, gpuCap);
     timer->setTimeoutMS(kThermalPeriodMs);
 }
 

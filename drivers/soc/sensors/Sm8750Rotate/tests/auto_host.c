@@ -2,8 +2,8 @@
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host tests of Sm8750Rotate's portable C (docs/drivers/sensors.md section 5a), synthetic inputs only, ASan/UBSan:
 //   touch    TouchRotation.h: which rotations are taken
-//   rotate   AutoRotate.c over SensorsPolicy's ps_rotation_step: settle and interval, the cover (forced 0, held,
-//            unknown), the detach hold and contact bounce, confirmation by reading back, refusal and backoff, giving up,
+//   rotate   AutoRotate.c over SensorsPolicy's ps_rotation_step: settle and interval, the cover (0 once when it is attached),
+//            contact bounce, confirmation by reading back, refusal and backoff, giving up,
 //            rotations made by hand, the user's lock, observing only, touch retries, deadlines
 //   stream   (stream_tests.h) AutoStream.c, the sensor streams' off/on lifecycle
 #include "check.h"
@@ -33,7 +33,7 @@ static void start(const ParConfig *c)
     par_init(&a, c);
     CHECK(at(0).apply == -1);                        // nothing shown yet: nothing is decided
     par_observed(&a, 0, 0);
-    par_cover(&a, PAR_COVER_DETACHED, 0);
+    par_cover(&a, PAR_COVER_DETACHED);
     par_edge(&a, PS_EDGE_TOP, 0);
     const ParDecision d = at(10);
     CHECK(d.apply == -1 && d.touch == 0);
@@ -93,58 +93,73 @@ static void test_rotate(void)
     CHECK(at(2650).touch == 180);
     par_touch_done(&a, 180, 1, 2650);
 
-    // the cover attached: 0 at once (the interval since the last rotation has passed); edges ignored while attached
-    par_cover(&a, PAR_COVER_ATTACHED, 5000);
+    // the cover attached to a tablet that lies flat: 0 at once (the interval since the last rotation has passed)
+    par_edge(&a, PS_EDGE_NONE, 5000);
+    par_cover(&a, PAR_COVER_ATTACHED);
     d = at(5000);
     CHECK(d.apply == 0);
     par_applied(&a, 0, 1, 5000);
     par_observed(&a, 0, 5100);
     CHECK(at(5100).touch == 0);
     par_touch_done(&a, 0, 1, 5100);
+    // 0 once: with the keyboard folded behind the tablet it stays attached, and the picture turns with the tablet
     par_edge(&a, PS_EDGE_RIGHT, 6000);
-    CHECK(at(6000).apply == -1 && at(7000).apply == -1 && par_deadline(&a, 7000) == 0);
-    // held (the default): a rotation made by hand while attached is turned back after the minimum interval
-    par_observed(&a, 180, 8000);
-    CHECK(a.manual == 1 && a.manual_changes == 1 && at(8000).touch == 180);
-    par_touch_done(&a, 180, 1, 8000);
-    CHECK(at(8500).apply == -1 && par_deadline(&a, 8500) == 9000);
-    CHECK(at(9000).apply == 0);
-    par_applied(&a, 0, 1, 9000);
-    par_observed(&a, 0, 9100);
-    CHECK(a.manual == 0 && at(9100).touch == 0);
-    par_touch_done(&a, 0, 1, 9100);
-    // detached: the hold, then an edge that settles afresh
-    par_cover(&a, PAR_COVER_DETACHED, 10000);
-    par_edge(&a, PS_EDGE_LEFT, 10000);
-    CHECK(at(10500).apply == -1 && par_deadline(&a, 10500) == 11500);
-    CHECK(at(11499).apply == -1);
-    CHECK(at(11500).apply == -1 && par_deadline(&a, 11500) == 12100);
-    CHECK(at(12099).apply == -1 && at(12100).apply == 90);
-    par_applied(&a, 90, 1, 12100);
-    par_observed(&a, 90, 12200);
-    par_touch_done(&a, 90, 1, 12200);
+    CHECK(at(6000).apply == -1 && par_deadline(&a, 6000) == 6600 && at(6600).apply == 270);
+    par_applied(&a, 270, 1, 6600);
+    par_observed(&a, 270, 6700);
+    par_touch_done(&a, 270, 1, 6700);
+    CHECK(at(20000).apply == -1 && par_deadline(&a, 20000) == 0);
+    // stood on the keyboard, the top edge is up
+    par_edge(&a, PS_EDGE_TOP, 21000);
+    CHECK(at(21000).apply == -1 && at(21600).apply == 0);
+    par_applied(&a, 0, 1, 21600);
+    par_observed(&a, 0, 21700);
+    par_touch_done(&a, 0, 1, 21700);
+    // taken off, and turned: nothing holds the sensor back
+    par_cover(&a, PAR_COVER_DETACHED);
+    par_edge(&a, PS_EDGE_LEFT, 30000);
+    CHECK(at(30000).apply == -1 && at(30600).apply == 90);
 
-    // contact bounce while the cover is put on and taken off: no rotation until it has been off for the hold and an edge settled
-    start(&c);
-    par_edge(&a, PS_EDGE_LEFT, 0);
-    for (uint64_t t = 1000; t < 3000; t += 300) {
-        par_cover(&a, (t / 300) % 2 ? PAR_COVER_ATTACHED : PAR_COVER_DETACHED, t);
-        CHECK(at(t).apply == -1 && at(t + 100).apply == -1);
+    // held in portrait with the keyboard folded behind, whose contacts bounce: nothing turns, locked or not
+    for (int locked = 0; locked < 2; ++locked) {
+        start(&c);
+        turn(PS_EDGE_LEFT, 1000, 90);
+        if (locked) {
+            par_edge(&a, PS_EDGE_NONE, 1800);
+            par_lock(&a, 1);
+        }
+        for (int cover = PAR_COVER_ATTACHED; cover >= PAR_COVER_UNKNOWN; --cover) {
+            par_cover(&a, cover);
+            CHECK(at(3000).apply == -1);
+        }
+        par_cover(&a, PAR_COVER_ATTACHED);
+        CHECK(at(9000).apply == -1);
     }
-    par_cover(&a, PAR_COVER_DETACHED, 3000);
-    CHECK(at(4499).apply == -1 && at(4500).apply == -1 && at(5099).apply == -1);
-    CHECK(at(5100).apply == 90);
 
-    // no ErhaiKeyboard: detached by default; or attached when configured so (then 0 is forced from the start)
-    par_init(&a, &c);
-    par_observed(&a, 0, 0);
-    par_edge(&a, PS_EDGE_RIGHT, 0);
-    CHECK(at(0).apply == -1 && at(1000).apply == 270);
-    ParConfig cautious = c;
-    cautious.unknown_cover_attached = 1;
-    par_init(&a, &cautious);
-    par_observed(&a, 90, 0);
-    CHECK(at(1500).apply == 0);
+    // laid flat in portrait while it is put on: 0 once, after the minimum interval, unless an edge comes up before
+    start(&c);
+    turn(PS_EDGE_LEFT, 1000, 90);
+    par_edge(&a, PS_EDGE_NONE, 1700);
+    par_cover(&a, PAR_COVER_ATTACHED);
+    CHECK(par_deadline(&a, 1700) == 2600 && at(2599).apply == -1);
+    par_edge(&a, PS_EDGE_LEFT, 2599);
+    CHECK(at(2600).apply == -1);
+    par_edge(&a, PS_EDGE_NONE, 2600);
+    par_cover(&a, PAR_COVER_DETACHED);
+    par_cover(&a, PAR_COVER_ATTACHED);
+    par_cover(&a, PAR_COVER_DETACHED);           // gone before it was applied
+    CHECK(at(2600).apply == -1);
+    par_cover(&a, PAR_COVER_ATTACHED);
+    CHECK(at(2700).apply == 0);
+    par_applied(&a, 0, 1, 2700);
+    par_observed(&a, 0, 2800);
+    par_touch_done(&a, 0, 1, 2800);
+    for (int cover = PAR_COVER_ATTACHED; cover >= PAR_COVER_UNKNOWN; --cover) {
+        par_cover(&a, cover);
+        CHECK(at(2900).apply == -1);
+    }
+    par_edge(&a, PS_EDGE_LEFT, 3000);
+    CHECK(at(3000).apply == -1 && at(3700).apply == 90);
 
     // refused: backoff 2, 4, 8, 16, 32, 60 s while it keeps failing; turning to another edge asks at once
     start(&c);
@@ -208,7 +223,8 @@ static void test_rotate(void)
     // cover attached while display is asleep: once min_interval passes under can_apply=0, deadline drops to 0 and applies on wake
     start(&c);
     turn(PS_EDGE_LEFT, 1000, 90);
-    par_cover(&a, PAR_COVER_ATTACHED, 3000);
+    par_edge(&a, PS_EDGE_NONE, 1700);
+    par_cover(&a, PAR_COVER_ATTACHED);
     d = par_step(&a, 3000, 0);
     CHECK(d.apply == -1 && d.want == 0 && par_deadline(&a, 3000) == 0);
     CHECK(par_step(&a, 4000, 1).apply == 0);
@@ -228,7 +244,7 @@ static void test_rotate(void)
     CHECK(at(3000).touch == 180);
     par_touch_done(&a, 180, 0, 3000);
     CHECK(at(4000).touch == -1 && par_deadline(&a, 4000) == 8000 && at(8000).touch == 180);
-    printf("PASS rotate: settle and interval, the cover (held, at attach, ignored, unknown), detach hold and bounce, reading back, "
+    printf("PASS rotate: settle and interval, the cover (0 once at attach, bounce), reading back, "
            "backoff and giving up, rotations by hand, the lock, observing only, touch retries, deadlines\n");
 }
 

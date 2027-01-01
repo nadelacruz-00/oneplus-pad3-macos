@@ -44,16 +44,10 @@ enum {
 enum {
     kBytesPerFrame = sizeof(Float32) * ERHAI_AOP_CHANNELS,
     kRingFramesHAL = ERHAI_AOP_SAMPLE_RATE,
-    // AppleAOPAudioPlugin.driver's 'dmpd', the longest past it plays back: 48000 frames, 3 s.
-    kMaxPastDataFrames = ERHAI_AOP_SAMPLE_RATE * 3,
-    // A client that starts later than that after a hit gets the live sound.
-    kPastDataValidityNs = (uint64_t)kMaxPastDataFrames * 1000000000ULL / ERHAI_AOP_SAMPLE_RATE,
     // The end of the same phrase is not a second hit.
     kTriggerCooldownNs = 1500000000ULL,
     // Before the phrase's start, for its onset.
     kPreRollFrames = ERHAI_AOP_SAMPLE_RATE / 4,
-    // Outside a hit (voice training), so that the first read finds sound.
-    kLiveLookbackFrames = ERHAI_AOP_SAMPLE_RATE / 50,
     // The driver's period: AudioTiming.h SM8750_AUDIO_LEGACY_PERIOD_FRAMES, 240 at 48 kHz.
     kTapPollNs = 5000000L,
 };
@@ -895,13 +889,8 @@ static OSStatus Erhai_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID
         const uint64_t wp = atomic_load_explicit(&gRing16WritePos, memory_order_acquire);
         const uint64_t nowNs = gIOStartHost * gTimebase.numer / gTimebase.denom;
         const uint64_t trigNs = gLastTriggerHost * gTimebase.numer / gTimebase.denom;
-        uint64_t anchor;
-        if (gDPEL && gLastTriggerHost && (nowNs > trigNs) && (nowNs - trigNs < kPastDataValidityNs) &&
-            gLastTriggerRingStart > 0 && wp > gLastTriggerRingStart) {
-            anchor = gLastTriggerRingStart;
-        } else {
-            anchor = (wp > kLiveLookbackFrames) ? (wp - kLiveLookbackFrames) : 0;
-        }
+        const uint64_t anchor = erhai_aop_read_anchor(wp, gDPEL, gLastTriggerHost, gLastTriggerRingStart,
+                                                      nowNs, trigNs);
         erhai_aop_read_cursor_init(&gReadCursor, anchor);
     }
     gIOClients++;

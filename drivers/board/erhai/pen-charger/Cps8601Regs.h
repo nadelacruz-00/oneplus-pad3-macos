@@ -62,6 +62,10 @@ constexpr uint32_t kWakeWaitMs = 2500u;
 constexpr uint32_t kHwResetPulseMs = 50u;
 // Linux cps8601_ready_work: scan goes low for that long, this much after the MCU restarted.
 constexpr uint32_t kScanDipDelayMs = 1250u;
+// #1104, tried with a first-generation pen: how long sleep goes high, how often, and the voltage under which no pen takes power.
+constexpr uint32_t kPulseMs = 300u;
+constexpr uint32_t kPulseEveryMs = 3000u;
+constexpr uint16_t kNoPowerMv = 1000u;
 // cps8601.c:130,980-985: stock cps_wls_chipid_check() 5 attempts, 100 ms apart.
 constexpr unsigned kIdRetries = 5u;
 constexpr uint32_t kIdRetryMs = 100u;

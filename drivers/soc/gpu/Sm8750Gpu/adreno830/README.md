@@ -36,7 +36,7 @@ The default power policy is P0 (no slumber, no IFPC); `pagani-gpu-slumber=1|2` (
 `pagani-gpu-ifpc=1` (P2) and `pagani-gpu-ahbto=1` (CX_AHB timeout detection) switch the M13 single-variable cases on.
 The board-wide `pagani-screenoff` (default 0) adds the screen rule with its bit 1: while the system keeps the display off
 (PaganiPanel's `pagani_screen_state`) and the GPU has been quiet for 1 s, the GPU slumbers (CX kept; bit 3: the full
-collapse); submissions wake it as always, the display coming back wakes it at once at the touch level, touches on the dark
+collapse); submissions wake it as always, the display coming back wakes it at once, touches on the dark
 display are ignored, and a failed entry or wake ends the rule for the boot (ARCHITECTURE 4.17). Its bits 0 and 2 belong to
 the CPU governor and the panel.
 Submissions hold the GPU awake through `A830PowerState::acquire/release`. The clock is `A830Governor.h`'s: what the work and the

@@ -7,8 +7,8 @@
  *          say it is a streaming sensor), wanted while a native HID consumer has the ALS service open, the display is on and any cover
  *          lid is open. Each sample (event 1025) carries calibrated lux as a float, rounded to integer lux via sfx_lux(bits, 1000):
  *          "ambient_light" in data[0]; "rgb" and "wise_rgb" in data[9], with the colour temperature the hub computed in data[0].
- *   accel  the default "accel" sensor streaming at 10 Hz (request 513 {sample_rate}), wanted while the rotation agent reads the edge,
- *          the display is on and the keyboard cover is detached, or while a camera streams. Each sample (event 1025, data[0..2] = m/s^2) goes through
+ *   accel  the default "accel" sensor streaming at 10 Hz (request 513 {sample_rate}), wanted while the rotation agent reads the edge
+ *          and the display is on, or while a camera streams. Each sample (event 1025, data[0..2] = m/s^2) goes through
  *          ps_accel_sample (SensorsFixed's axis map, SensorsOrient's state machine) into the output edge (ps_edge_of).
  *   Both are switched off with message 10 (disable, no payload). The stream's request goes to its sensor's SUID (the sensor list,
  *   SensorsClient.h, found it); every request goes out only with the guard's token (SensorsGuard.h's sg_may_request) and every
@@ -20,7 +20,7 @@
  * Stream on/off and its failures are logged through a limiter per stream (a burst of 8 lines, then one per 30 s, the lines left out
  * counted in the next one); the counters in ss_status are always complete.
  *
- * Teardown: a condition that goes away (display, lid, cover, consumer) disables the stream; a system sleep (ss_sleep) disables both
+ * Teardown: a condition that goes away (display, lid, consumer) disables the stream; a system sleep (ss_sleep) disables both
  * and, for a stream that is not off within the glue's wait, ss_force_off closes its port (the hub forgets a client whose port is gone:
  * QRTR DEL_CLIENT). Portable C, single threaded (the driver's own thread), integer only, no allocation, no C
  * library; host-tested against a simulated hub (tests/streams.c). */
@@ -88,8 +88,7 @@ typedef struct {
     int accel_consumer;                  /* the edge is read (sm8750-rotated) */
     int display;                         /* NativeGopDisplay's sm8750-display-power: 1 on, 0 off, -1 unknown (counts as on) */
     int lid;                             /* ErhaiKeyboard's erhai-keyboard-hall: 1 open, 0 closed, -1 unknown (counts as open) */
-    int attached;                        /* ErhaiKeyboard's erhai-keyboard-attached: 1 attached, anything else detached */
-    int accel_always;                    /* a consumer of the edge whatever the display and the cover do: a streaming camera */
+    int accel_always;                    /* a consumer of the edge whatever the display does: a streaming camera */
 } SsConditions;
 
 typedef struct {
@@ -161,7 +160,7 @@ int ss_lux_valid(uint32_t bits);
 /* The ambient light gate: consumer, display on, and lid not closed. */
 int ss_light_wanted(const SsConditions *c);
 const char *ss_light_blocker(const SsConditions *c);
-/* The accelerometer's gate: the rotation agent while the display is on and the cover detached, or accel_always. */
+/* The accelerometer's gate: the rotation agent while the display is on, or accel_always. */
 int ss_accel_wanted(const SsConditions *c);
 /* The actual condition holding acquisition, or null when wanted. Sleep/guard are applied separately. */
 const char *ss_accel_blocker(const SsConditions *c);

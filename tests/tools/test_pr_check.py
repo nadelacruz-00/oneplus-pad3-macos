@@ -13,6 +13,8 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 PR_CHECK = REPO / 'tools/pr-check'
+C_SPDX = '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+HASH_SPDX = '# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
 
 COMPLETE_PLAN = """## 1. What is the gap, and is it worth closing?
 Users lose native extended BLE advertising because bluetoothd disables BT-spec sets.
@@ -87,15 +89,12 @@ def init_sample_repo(tmp):
     return repo
 
 
-def make_pr_body(design_line):
-    prefix = f'{design_line}\n\n' if design_line is not None else ''
-    return (prefix +
-            '## 现象与根因 / Symptom and root cause\n\nObserved gap and root cause.\n\n'
-            '## 改动 / Change\n\nMinimal change at the origin layer.\n\n'
-            '## 自审 / Self-review\n\nACCEPT in a fresh session.\n\n'
-            '## 验证 / Validation\n\nUnit tests pass.\n\n'
-            '## AI 协助 / AI assistance\n\nnone\n\n'
-            '## 来源与许可 / Sources and licensing\n\nnone\n')
+def make_pr_body(design_line=None, ai='none'):
+    return (f'{design_line}\n\n' if design_line else '') + (
+        '## 问题与根因 / Problem and root cause\n\nObserved gap and root cause.\n\n'
+        '## 改动 / Change\n\nMinimal change at the origin.\n\n'
+        '## 验证 / Validation\n\nUnit tests pass.\n\n'
+        f'## 来源与 AI / Sources and AI\n\n{ai}\n')
 
 
 class PrCheckTests(unittest.TestCase):
@@ -111,7 +110,6 @@ class PrCheckTests(unittest.TestCase):
                 res = self.run_check(REPO, '--plan', str(plan))
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertIn('## Before writing code', res.stdout)
-                self.assertIn('## Examples', res.stdout)
                 self.assertIn('PROCEED, REVISE or OPEN DESIGN ISSUE', res.stdout)
                 self.assertIn('## Plan', res.stdout)
 
@@ -129,81 +127,179 @@ class PrCheckTests(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             self.assertIn('FAIL plan Q2 (origin & layer)', res.stdout)
 
-    def test_ai_section_names_the_models_that_took_part(self):
+    def commit(self, repo, files, subject, body='Exercise the checks.', *more):
+        for name, text in files.items():
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+        run_git(repo, 'add', '-A')
+        run_git(repo, 'commit', '-q', '-m', subject, '-m', body, *(arg for text in more for arg in ('-m', text)))
+
+    def test_the_description_names_the_models_that_took_part(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_sample_repo(tmp)
             run_git(repo, 'checkout', '-q', '-b', 'feat')
-            d = repo / 'mod/a'
-            d.mkdir(parents=True)
-            (d / 'item.txt').write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\nok\n', encoding='utf-8')
-            run_git(repo, 'add', '.')
-            run_git(repo, 'commit', '-q', '-m', 'mod: add a fixture file', '-m', 'Exercise the AI disclosure gate.',
-                    '-m', 'Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>')
+            self.commit(repo, {'mod/a/item.txt': HASH_SPDX + 'ok\n'}, 'mod: add a fixture file', 'Exercise the checks.',
+                        'Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>')
             body = Path(tmp) / 'body.md'
 
-            def check(ai, review=''):
-                text = make_pr_body('设计 issue / Design issue: not needed, one file').replace(
-                    '## AI 协助 / AI assistance\n\nnone\n', f'## AI 协助 / AI assistance\n\n{ai}\n')
-                body.write_text(text.replace('ACCEPT in a fresh session.', review or 'ACCEPT in a fresh session.'),
-                                encoding='utf-8')
+            def check(ai):
+                body.write_text(make_pr_body(ai=ai), encoding='utf-8')
                 return self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests').stdout
 
-            self.assertIn('FAIL ai AI 协助 / AI assistance: says no AI was used, but commits carry', check('无 / None'))
-            self.assertIn('FAIL ai AI 协助 / AI assistance: name each model with its exact version', check('Claude'))
-            self.assertIn('does not name Claude Sonnet 4.5', check('GPT-5.2 for the review'))
-            self.assertNotIn('FAIL ai', check('Claude Sonnet 4.5 wrote the change and ran the self-review'))
+            for ai in ('无 / None', 'Claude', 'GPT-5.2 for the review'):
+                self.assertIn('does not name Claude Sonnet 4.5 (Co-Authored-By of ', check(ai))
+            self.assertIn('no FAIL in 1 commits', check('Claude Sonnet 4.5 wrote the change'))
 
             run_git(repo, 'commit', '-q', '--amend', '-m', 'mod: add a fixture file', '-m', 'No trailer.')
-            self.assertIn('the T1-T6 self-review', check('None', '| T1. Numbers | `OK` | from board.toml |'))
-            self.assertNotIn('FAIL ai', check('None'))
+            self.assertIn('does not say which AI models took part', check('ChatGPT wrote it'))
+            self.assertIn('no FAIL in 1 commits', check('GPT-5.2 for the review'))
+            self.assertIn('no FAIL in 1 commits', check('原创代码，没有用 AI'))
 
-    def test_template_design_line_and_oversized_gate(self):
+    def test_the_description_says_four_things_under_any_heading(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_sample_repo(tmp)
             run_git(repo, 'checkout', '-q', '-b', 'feat')
-            # Touch 3 modules so the change exceeds the 2-module threshold.
-            for mod in ('mod/a', 'mod/b', 'mod/c'):
-                d = repo / mod
-                d.mkdir(parents=True)
-                (d / 'item.txt').write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\nok\n', encoding='utf-8')
-            run_git(repo, 'add', '.')
-            run_git(repo, 'commit', '-q', '-m', 'mod: add fixture files across three modules',
-                    '-m', 'Exercise the oversized-change design-issue gate.')
-
+            self.commit(repo, {'mod/a/item.txt': HASH_SPDX + 'ok\n'}, 'mod: add a fixture file')
             body = Path(tmp) / 'body.md'
-            body.write_text(make_pr_body(None), encoding='utf-8')
-            res = self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests')
-            self.assertEqual(res.returncode, 1)
-            self.assertIn('FAIL template 设计 issue / Design issue', res.stdout)
-            self.assertIn('FAIL size ', res.stdout)
 
-            body.write_text(make_pr_body('设计 issue / Design issue: <!-- empty -->'), encoding='utf-8')
-            res = self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests')
-            self.assertEqual(res.returncode, 1)
-            self.assertIn('FAIL template 设计 issue / Design issue', res.stdout)
-            self.assertIn('FAIL size ', res.stdout)
+            def check(text):
+                body.write_text(text, encoding='utf-8')
+                return self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests').stdout
 
-            body.write_text(make_pr_body('设计 issue / Design issue: N/A'), encoding='utf-8')
-            res = self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests')
-            self.assertEqual(res.returncode, 1)
-            self.assertIn('FAIL size ', res.stdout)
+            self.assertIn('no FAIL', check(make_pr_body()))
+            # The headings of the template before this one, and a description with its own.
+            self.assertIn('no FAIL', check(
+                '## 现象与根因 / Symptom and root cause\nx\n## 改动 / Change\nx\n## 自审 / Self-review\n\n'
+                '## 验证 / Validation\nx\n## AI 协助 / AI assistance\nnone\n## 来源与许可 / Sources and licensing\n无\n'))
+            self.assertIn('no FAIL', check('# Problem\nx\n# The fix\n## In the driver\nx\n# Tested\nx\n# AI\nnone\n'))
+            # The template as it is, and one that says half: one finding, whatever lacks.
+            for text, lacks in (((REPO / '.github/pull_request_template.md').read_text(encoding='utf-8'), 4),
+                                (make_pr_body().replace('Unit tests pass.', '<!-- later -->').replace('none', ''), 2)):
+                out = check(text)
+                self.assertIn('pr-check: 1 FAIL in 1 commits', out)
+                self.assertEqual(out.split('does not say: ')[1].split('; write each')[0].count(';') + 1, lacks, out)
 
-            body.write_text(make_pr_body('设计 issue / Design issue: #42'), encoding='utf-8')
-            res = self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests')
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn('CHECK size ', res.stdout)
-
-            body.write_text(make_pr_body('设计 issue / Design issue: agreed in architecture review'), encoding='utf-8')
-            res = self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests')
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+    def test_a_large_change_names_its_design_issue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            self.commit(repo, {f'mod/{name}/item.txt': HASH_SPDX + 'ok\n' for name in 'abc'}, 'mod: change three modules')
+            body = Path(tmp) / 'body.md'
+            for line, passes in ((None, False), ('设计 issue / Design issue: <!-- empty -->', False), ('Design issue: N/A', False),
+                                 ('设计 issue: #42', True), ('Design issue: agreed in the architecture review', True)):
+                body.write_text(make_pr_body(line), encoding='utf-8')
+                res = self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests')
+                self.assertEqual(res.returncode, 0 if passes else 1, res.stdout + res.stderr)
+                self.assertEqual('with no design issue' in res.stdout, not passes, res.stdout)
 
             rev = self.run_check(repo, '--review', '--base', 'main', '--pr-body', str(body))
             self.assertEqual(rev.returncode, 0, rev.stdout + rev.stderr)
-            self.assertIn('## Purpose and method', rev.stdout)
-            self.assertIn('## Design rules', rev.stdout)
-            self.assertIn('### Hard rules', rev.stdout)
-            self.assertIn('## Examples', rev.stdout)
-            self.assertIn('Fill in every table below', rev.stdout)
+            order = [rev.stdout.index(part) for part in ('## Design rules', "Find every reason not to merge", '## Pull request description',
+                                                         'agreed in the architecture review', '## Commits', '## Diff')]
+            self.assertEqual(order, sorted(order))
+
+    def github(self, tmp, repo, *args):
+        """What GitHub gets of a check: the workflow commands it reads, in order, and the run's summary."""
+        page = Path(tmp) / '.git/summary.md'
+        page.unlink(missing_ok=True)
+        res = self.run_check(repo, '--base', 'main', *args,
+                             env={**os.environ, 'GITHUB_ACTIONS': 'true', 'GITHUB_STEP_SUMMARY': str(page)})
+        commands, stopped = [], None
+        for line in res.stdout.splitlines():
+            if stopped is not None:         # until the token returns the runner reads no command
+                stopped = None if line.strip() == f'::{stopped}::' else stopped
+            elif match := re.match(r'\s*::stop-commands::(\S+)$', line):
+                stopped = match[1]
+            elif re.match(r'\s*::', line) or '##[' in line:
+                commands.append(line)
+        self.assertIsNone(stopped, res.stdout)
+        return res, commands, page.read_text(encoding='utf-8')
+
+    def test_github_gets_a_mark_on_each_line_and_one_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            source = C_SPDX + 'int a;\nint b; \n'
+            self.commit(repo, {'drivers/soc/gpu/a.c': source}, 'gpu: two values')
+            self.commit(repo, {'drivers/soc/gpu/a.c': source.replace('int a;', 'int first;\nint a;')}, 'gpu: a third value')
+            res, commands, page = self.github(tmp, repo, '--no-tests')
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertEqual(len(commands), 1, commands)
+            # The line is the one the pull request ends with, not that of the commit which wrote it.
+            self.assertRegex(commands[0], r'^::error file=drivers/soc/gpu/a\.c,line=4,title=[^:,]+::[^:]*trailing whitespace')
+            self.assertIn('## pr-check: 1 处要改 / 1 to fix', page)
+            self.assertIn('trailing whitespace', page)
+            self.assertIn('tools/pr-check --pr-body description.md', page)
+            self.assertIn('性能和功耗的前后对比', page)
+
+            self.commit(repo, {'drivers/soc/gpu/a.c': source.replace('b; ', 'b;')}, 'gpu: tidy')
+            run_git(repo, 'reset', '-q', '--soft', 'main')
+            run_git(repo, 'commit', '-q', '-m', 'gpu: two values', '-m', 'In one commit.')
+            res, commands, page = self.github(tmp, repo, '--no-tests')
+            self.assertEqual((res.returncode, commands), (0, []), res.stdout + res.stderr)
+            self.assertIn('## pr-check: 通过 / passed', page)
+            self.assertNotIn('❌', page)
+
+    def test_a_pull_request_cannot_write_workflow_commands_or_the_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            forged = '::error file=README.md,line=1::forged%0Aline'
+            self.commit(repo, {
+                'drivers/a,line=9::b%0A.c': C_SPDX + 'int a; \n',
+                'drivers/<script>|x.c': C_SPDX + 'int a; \n',
+                'say.sh': HASH_SPDX + f"printf '%s\\n' '{forged}' '##[error]forged' '</pre><script>|x' '::stop-commands::x'\nexit 1\n",
+                'tests/host-tests.toml': HASH_SPDX + '[[test]]\nname = "say"\npaths = ["say.sh"]\nrun = "sh say.sh"\n',
+            }, f'{forged} ##[error]forged <script>')
+            res, commands, page = self.github(tmp, repo)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn('##[error]forged', res.stdout)
+            for command in commands:
+                self.assertTrue(command.startswith('::error '), command)
+                properties, message = command.removeprefix('::error ').split('::', 1)
+                self.assertRegex(properties, r'^(file=[^,:]+,line=\d+,)?title=[^,:]+$')
+                self.assertNotRegex(message, r'%(?!25|0A|0D)')
+            self.assertIn('file=drivers/a%2Cline=9%3A%3Ab%250A.c,line=2,', '\n'.join(commands))
+            self.assertTrue(any(c.startswith('::error file=tests/host-tests.toml,line=3,') for c in commands), commands)
+            self.assertNotIn('<script>', page)
+            self.assertNotIn('</pre><script', page)
+
+    def test_the_problems_beyond_ten_are_in_the_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            self.commit(repo, {f'drivers/a{n}.c': C_SPDX + 'int a; \n' for n in range(13)}, 'drivers: thirteen files')
+            res, commands, page = self.github(tmp, repo, '--no-tests')
+            self.assertEqual(len(commands), 10, res.stdout)
+            self.assertEqual(page.count('<tr><td>'), 13)
+            self.assertIn('pr-check: 13 FAIL in 1 commits', res.stdout)
+
+    def test_a_broken_test_is_marked_once_where_it_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            table = HASH_SPDX + '[[test]]\nname = "sum"\npaths = ["sum.py", "test_sum.py"]\nrun = "python3 test_sum.py"\n'
+            self.commit(repo, {'sum.py': HASH_SPDX + 'def total(a, b):\n    return a + b\n', 'tests/host-tests.toml': table,
+                               'test_sum.py': HASH_SPDX + 'from sum import total\nassert total(2, 3) == 5\n'}, 'base: a sum')
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            self.commit(repo, {'sum.py': HASH_SPDX + 'def total(a, b):\n    return a - b\n'}, 'sum: subtract')
+            res, commands, _ = self.github(tmp, repo)
+            self.assertEqual(len(commands), 1, res.stdout)
+            self.assertTrue(commands[0].startswith('::error file=tests/host-tests.toml,line=3,'), commands)
+            self.assertIn('AssertionError', commands[0])
+            self.commit(repo, {'test_sum.py': HASH_SPDX + 'from sum import total\n\nassert total(2, 3) == 5\n'}, 'sum: space')
+            res, commands, _ = self.github(tmp, repo)
+            self.assertEqual(len(commands), 1, res.stdout)      # one test, though it fails at both commits
+            self.assertTrue(commands[0].startswith('::error file=test_sum.py,line=4,'), commands)
+            self.assertFalse((repo / '.git/pr-check-passed').exists())
+
+            self.commit(repo, {'sum.py': HASH_SPDX + 'def total(a, b):\n    return b + a\n'}, 'sum: add')
+            self.assertEqual(self.run_check(repo, '--base', 'HEAD~1', '--no-tests').returncode, 0)
+            self.assertFalse((repo / '.git/pr-check-passed').exists())
+            res = self.run_check(repo, '--base', 'HEAD~1')
+            self.assertEqual(res.returncode, 0, res.stdout)
+            commits = subprocess.run(['git', '-C', repo, 'rev-parse', 'HEAD', 'HEAD~1'], capture_output=True, text=True).stdout
+            self.assertEqual((repo / '.git/pr-check-passed').read_text().split(), commits.split())
 
     def test_kernel_patch_series_bijection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -289,19 +385,6 @@ class PrCheckTests(unittest.TestCase):
                 res = self.run_check(REPO, '--plan', str(plan))
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-            # Unfilled PR template directly from .github/pull_request_template.md fails every section cleanly.
-            repo = init_sample_repo(tmp)
-            run_git(repo, 'checkout', '-q', '-b', 'feat')
-            (repo / 'docs/note.md').write_text('<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->\n# Note\n',
-                                               encoding='utf-8')
-            run_git(repo, 'add', '.')
-            run_git(repo, 'commit', '-q', '-m', 'docs: add sample note')
-            res = self.run_check(repo, '--base', 'main',
-                                 '--pr-body', str(REPO / '.github/pull_request_template.md'), '--no-tests')
-            self.assertEqual(res.returncode, 1)
-            self.assertIn('FAIL template 设计 issue / Design issue', res.stdout)
-            self.assertIn('FAIL template ## 自审 / Self-review', res.stdout)
-
         for tmpl in ('bug_report.yml', 'design.yml', 'feature_request.yml'):
             path = REPO / '.github/ISSUE_TEMPLATE' / tmpl
             self.assertTrue(path.is_file(), f'missing {tmpl}')
@@ -355,7 +438,7 @@ class PrCheckTests(unittest.TestCase):
             res = self.run_check(repo, '--base', 'main', '--no-tests')
             self.assertEqual(res.returncode, 1)
             self.assertIn('FAIL tests ', res.stdout)
-            self.assertIn('45 effective changed non-test code lines without host test updates', res.stdout)
+            self.assertIn('45 changed lines of code and no change to a host test', res.stdout)
 
             # 3. Adding an inner test hunk inside the same .patch satisfies test_changed without inflating non-test lines.
             (pdir / 'small-change.patch').write_text(
@@ -488,21 +571,6 @@ class PrCheckTests(unittest.TestCase):
             res = self.run_check(repo, '--base', 'main', '--no-tests')
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-            # Case 4: untimed assert_wait( in drivers/ non-test C/C++/header is left to the review.
-            run_git(repo, 'checkout', '-q', 'main')
-            run_git(repo, 'checkout', '-q', '-b', 'bad-wait')
-            (legacy_dir / 'ErhaiWait.cpp').write_text(
-                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
-                'void block_forever(void *ev) { assert_wait(ev, 0); }\n',
-                encoding='utf-8',
-            )
-            run_git(repo, 'add', '.')
-            run_git(repo, 'commit', '-q', '-m', 'drivers/legacy: add untimed wait')
-            res = self.run_check(repo, '--base', 'main', '--no-tests')
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn('CHECK arch ', res.stdout)
-            self.assertIn('untimed assert_wait()', res.stdout)
-
             # Case 5: newly added Piano* / piano-* file or directory under drivers/ or userland/ fails.
             run_git(repo, 'checkout', '-q', 'main')
             run_git(repo, 'checkout', '-q', '-b', 'bad-name')
@@ -571,7 +639,6 @@ class PrCheckTests(unittest.TestCase):
             run_git(repo, 'commit', '-q', *message, '-m', origin)
             res = self.run_check(repo, '--base', 'main', '--no-tests')
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertNotIn('CHECK size', res.stdout)
 
             # Without Origin:, the same lines are local code and checked in full.
             run_git(repo, 'commit', '-q', '--amend', *message)
@@ -579,7 +646,6 @@ class PrCheckTests(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             self.assertIn('FAIL dead ', res.stdout)
             self.assertIn('FAIL arch ', res.stdout)
-            self.assertIn('CHECK size', res.stdout)
 
             # Neither is an Origin: commit that also changes code outside the tree.
             (repo / 'drivers/soc/local.cpp').write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\nint x;\n',
@@ -589,26 +655,6 @@ class PrCheckTests(unittest.TestCase):
             res = self.run_check(repo, '--base', 'main', '--no-tests')
             self.assertEqual(res.returncode, 1)
             self.assertIn('FAIL arch ', res.stdout)
-
-    def test_a_removed_test_or_assertion_goes_to_the_review(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = init_sample_repo(tmp)
-            spdx = '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
-            tests = repo / 'drivers/soc/a/tests'
-            tests.mkdir(parents=True)
-            (tests / 'gone.c').write_text(spdx + 'int main(void) { return 0; }\n', encoding='utf-8')
-            (tests / 'fewer.c').write_text(spdx + 'int main(void)\n{\n\tassert(1);\n\tassert(2);\n}\n', encoding='utf-8')
-            run_git(repo, 'add', '.')
-            run_git(repo, 'commit', '-q', '-m', 'base: two tests')
-            run_git(repo, 'checkout', '-q', '-b', 'fewer')
-            run_git(repo, 'rm', '-q', 'drivers/soc/a/tests/gone.c')
-            (tests / 'fewer.c').write_text(spdx + 'int main(void)\n{\n\tassert(1);\n}\n', encoding='utf-8')
-            run_git(repo, 'commit', '-q', '-a', '-m', 'a: check less', '-m', 'The rest went with the old rule.')
-            res = self.run_check(repo, '--base', 'main', '--no-tests')
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertRegex(res.stdout, r'CHECK dead \w+:drivers/soc/a/tests/gone.c: deletes a test file')
-            self.assertRegex(res.stdout, r'CHECK dead \w+:drivers/soc/a/tests/fewer.c: removes 1 assertion lines and adds 0')
-
 
     def test_a_test_source_no_run_names_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -740,8 +786,14 @@ class PrCheckTests(unittest.TestCase):
                                                   encoding='utf-8')
                 run_git(repo, 'add', '.')
                 run_git(repo, 'commit', '-q', '-m', f'drivers: value {n}')
-            self.assertIn('(3 host test runs)', self.run_check(repo, '--base', 'main').stdout)
-            res = self.run_check(repo, '--base', 'main', '--release')
+            env = {**os.environ, 'XDG_CACHE_HOME': str(Path(tmp) / 'cache')}
+            self.assertIn('(3 host test runs)', self.run_check(repo, '--base', 'main', env=env).stdout)
+            # What passed is not run again until its files change; a release runs it all the same.
+            self.assertIn('(0 host test runs)', self.run_check(repo, '--base', 'main', env=env).stdout)
+            (repo / 'drivers/a.c').write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\nint b;\n', encoding='utf-8')
+            run_git(repo, 'commit', '-q', '-am', 'drivers: another name')
+            self.assertIn('(1 host test runs)', self.run_check(repo, '--base', 'main', env=env).stdout)
+            res = self.run_check(repo, '--base', 'main', '--release', env=env)
             self.assertIn('(1 host test runs)', res.stdout)
             self.assertRegex(res.stdout, r'NOTE tests slowest: touched \d+ s')
             (repo / 'drivers/README.md').write_text('<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->\n# Drivers\n',

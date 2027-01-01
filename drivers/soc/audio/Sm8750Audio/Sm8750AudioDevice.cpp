@@ -8,7 +8,7 @@
 //              Type 1 is ours, for the same hosts: the Mic's read-only input tap (AudioInputTap.h)
 //   memory     type 0: the IOAudio2EngineStatus (>= 0x28 bytes: +0 zero sample time, +8 its host time, +0x10 seed; read twice until
 //              equal; +0x20 the HAL's write end), then ours: +0x28 the frames written to the Mic's ring since the engine started.
-//              type 0x10000000 + stream ID: the stream's ring buffer
+//              type 0x10000000 + stream ID: the stream's ring buffer; a tap's has the sound before the input volume
 //   selectors  0 StartIO, 1 StopIO, 2 SetControlValue, 3 PerformConfigChange, 4 SetNominalSampleRate(Fixed64), 5 SetStreamCurrentFormat
 //              (id + 40-byte ASBD), 6 SetStreamActive, 10 StartIOWithFlags, 11 StopIOWithFlags, 12 SetClientDescription
 //   I/O        no trap: the HAL reads/writes the ring at the zero-timestamp position
@@ -83,7 +83,7 @@ public:
     const Sm8750PcmTransport *transport;
     bool isInput, isDisplay;
     char uid[24], name[14], maker[8];
-    IOBufferMemoryDescriptor *statusMemory, *ring;
+    IOBufferMemoryDescriptor *statusMemory, *ring, *tapRing;
     IOLock *lock;
     thread_t engine;
     bool running, stopping;
@@ -99,7 +99,8 @@ public:
     int32_t hogOwner = -1;
     uint32_t volumePercent = 100;
     bool masterMute = false;
-    int16_t period[Period * (InputChannels > OutputChannels ? InputChannels : OutputChannels)];   // run()'s
+    // run()'s
+    int16_t period[Period * (InputChannels > OutputChannels ? InputChannels : OutputChannels)], plain[Period * InputChannels];
 
     bool initRole(const Role &role);
     void free() override;
@@ -112,7 +113,7 @@ public:
     uint32_t bits() const { return isDisplay ? 24 : 16; }
     uint32_t frameBytes() const { return channels() * (isDisplay ? 4 : 2); }
     void transportRun(bool on);
-    IOMemoryDescriptor *memory(uint32_t type);
+    IOMemoryDescriptor *memory(uint32_t type, bool tap);
     IOReturn startIO(bool tap);
     IOReturn stopIO(bool tap);
     bool runningForHal() const { return pacedOutput ? running : clients.hal != 0; }
@@ -262,14 +263,16 @@ bool Sm8750AudioDevice::initRole(const Role &role) {
     statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, page_size, page_size);
     /* Both batching modes share this fixed ring and the same HAL contract. */
     ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, SM8750_AUDIO_RING_FRAMES * frameBytes(), page_size);
-    if (!lock || !statusMemory || !ring) return false;
+    if (isInput) tapRing = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, SM8750_AUDIO_RING_FRAMES * frameBytes(), page_size);
+    if (!lock || !statusMemory || !ring || (isInput && !tapRing)) return false;
     bzero(statusMemory->getBytesNoCopy(), page_size);
     bzero(ring->getBytesNoCopy(), ring->getLength());
+    if (tapRing) bzero(tapRing->getBytesNoCopy(), tapRing->getLength());
     return true;
 }
 
 void Sm8750AudioDevice::free() {
-    OSSafeReleaseNULL(statusMemory); OSSafeReleaseNULL(ring);
+    OSSafeReleaseNULL(statusMemory); OSSafeReleaseNULL(ring); OSSafeReleaseNULL(tapRing);
     if (lock) IOLockFree(lock);
     lock = nullptr;
     super::free();
@@ -425,9 +428,9 @@ IOReturn Sm8750AudioDevice::setProperties(OSObject *properties) {
     return apply(properties, nullptr);
 }
 
-IOMemoryDescriptor *Sm8750AudioDevice::memory(uint32_t type) {
+IOMemoryDescriptor *Sm8750AudioDevice::memory(uint32_t type, bool tap) {
     if (type == StatusType) return statusMemory;
-    if (type == StreamMemory + StreamID) return ring;
+    if (type == StreamMemory + StreamID) return tap ? tapRing : ring;
     return nullptr;
 }
 
@@ -467,6 +470,7 @@ IOReturn Sm8750AudioDevice::startIO(bool tap) {
     while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);   // two clients can wait here: the second finds it running
     if (!running) {
         bzero(ring->getBytesNoCopy(), Ring * frameBytes());
+        if (tapRing) bzero(tapRing->getBytesNoCopy(), Ring * frameBytes());
         EngineStatus *s = status();
         startTime = mach_absolute_time();
         s->sampleTime = 0; s->hostTime = startTime; s->seed = ++seed; s->writeEnd = 0; s->inputFrames = 0;
@@ -622,8 +626,10 @@ void Sm8750AudioDevice::run() {
         if (late > maxLate) maxLate = late;
         if (late > absolute(Period)) ++latePeriods;
         if (isInput) {
-            const uint32_t captured = transport->capture(transport->context, period, Period);
-            if (captured < Period) bzero(period + captured * ch, (Period - captured) * 2 * ch);
+            const uint32_t captured = transport->capture(transport->context, plain, period, Period);
+            bzero(plain + captured * ch, (Period - captured) * 2 * ch);
+            bzero(period + captured * ch, (Period - captured) * 2 * ch);
+            sm8750_audio_copy_to_ring(static_cast<int16_t *>(tapRing->getBytesNoCopy()), Ring, uint32_t(done % Ring), plain, Period, ch);
             sm8750_audio_copy_to_ring(buffer, Ring, uint32_t(done % Ring), period, Period, ch);
             inputDelivered += captured;
             if (captured && !firstInput) firstInput = done + 1;
@@ -768,7 +774,7 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
 }
 
 IOReturn Sm8750AudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
-    IOMemoryDescriptor *m = device ? device->memory(type) : nullptr;
+    IOMemoryDescriptor *m = device ? device->memory(type, isTap) : nullptr;
     if (!m) return kIOReturnBadArgument;
     m->retain();
     *memory = m;

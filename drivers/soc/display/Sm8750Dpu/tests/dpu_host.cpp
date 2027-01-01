@@ -480,9 +480,13 @@ static void testTiming()
   CHECK(dt.enabled && dt.video && !dt.command && dt.lanes == 4 && dt.clockLane && dt.compression);
   CHECK(dt.hfp == 50 && dt.hsync == 32 && dt.hbp == 64 && dt.hactive == 566 && dt.htotal == 712);
   CHECK(dt.vfp == 26 && dt.vsync == 2 && dt.vbp == 230 && dt.vactive == 2400 && dt.vtotal == 2658);
-  CHECK(sizeof kModes / sizeof kModes[0] == 3);
+  CHECK(sizeof kModes / sizeof kModes[0] == 4);
   CHECK(matchMode(dt, true) == 0 && kModes[0].hz == 120);
   CHECK(matchMode(dt, false) == -1);   // a single link would be HFP 50, not the pair's 100
+  dt.vfp = 2684;
+  dt.vtotal = 5316;
+  CHECK(matchMode(dt, true) == 3 && kModes[3].hz == 60);
+  dt.vfp = 26;
   dt.hfp = 34;
   dt.hsync = 16;
   dt.hbp = 20;
@@ -502,6 +506,8 @@ static void testTiming()
   CHECK(modeHtotal(kModes[2]) == 4292 && modeVtotal(kModes[2]) == 2480);
   CHECK(uint64_t(modeHtotal(kModes[2])) * modeVtotal(kModes[2]) * 90 / 1000 == 957974);
   CHECK(scanoutKbps(kModes[1]) == 5814484 && scanoutKbps(kModes[2]) == 3634053);
+  // 60 Hz runs on the pixel clock of 120.
+  CHECK(modeHtotal(kModes[3]) == 3684 && modeVtotal(kModes[3]) == 5316 && scanoutKbps(kModes[3]) == scanoutKbps(kModes[0]));
 }
 
 static void testRefresh()

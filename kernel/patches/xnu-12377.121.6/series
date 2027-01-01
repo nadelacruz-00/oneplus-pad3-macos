@@ -97,13 +97,12 @@ local/arm64-ccidx-cache-info.patch
 local/arm64-hotpath-cache-idle.patch
 local/arm64-pmap-remove-batch.patch
 local/host-vm-stats-newer-revision.patch
-local/arm64-user-ssbs-default.patch
 local/arm64-commpage-crypto-from-isar0.patch
 local/arm64-inner-shareable-normal-memory.patch
 local/persona-serve-pidinfo-by-audit-token.patch
 local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c.patch
 local/codesign-pass-exec-and-the-caller-in-launch-constraint-data.patch
-local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch
+local/sysctl-build-test-switches-anybody-can-write-only-for-DEBUG.patch
 local/arm64-el0-timebase-fasttrap.patch
 local/vm-preserve-transient-shared-cache-page-faults.patch
 local/vm-16-KiB-pages-for-programs-on-a-kernel-of-4-KiB-pages.patch
@@ -118,3 +117,6 @@ local/vm-contiguous-pages-for-a-memory-entry.patch
 local/sched-tell-whether-every-runnable-thread-has-a-CPU.patch
 local/console-go-on-from-the-boot-loader-s-progress-bar.patch
 local/vm-link-the-kernel-at-the-bottom-of-its-address-space.patch
+local/pthread-say-how-many-clusters-there-are-on-a-CPU-without-SME.patch
+local/arm64-let-loads-pass-stores-whose-address-is-not-known-yet.patch
+local/vm-wire-a-part-of-an-empty-object-in-one-pass.patch

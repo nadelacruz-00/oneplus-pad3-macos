@@ -383,6 +383,12 @@ struct MockRig {
 };
 
 // Drive a session from WaitReady all the way into Running cleanly.
+// Nothing is due but the next pulse of the sleep line.
+bool onlyPulse(uint32_t delayMs)
+{
+    return delayMs > kHboostTimeoutMs && delayMs <= kPulseEveryMs;
+}
+
 void bringUpToRunning(MockRig &rig, Session &s, PenHboostState &hb, uint64_t &now)
 {
     hb.ready = true;
@@ -437,7 +443,7 @@ void bringUpToRunning(MockRig &rig, Session &s, PenHboostState &hb, uint64_t &no
     now += kScanDipDelayMs;
     assert(s.step(now, hb, false) == kHwResetPulseMs && !rig.scan);
     now += kHwResetPulseMs;
-    assert(s.step(now, hb, false) == Session::kIdle && rig.scan);
+    assert(onlyPulse(s.step(now, hb, false)) && rig.scan);
     assert(rig.order() == "C1 A1 O0 L0 E0 E1 C0 C1 ");
 }
 
@@ -477,6 +483,100 @@ void testScanFollowsTheDisplay()
     assert(rig.scan);
 }
 
+void attachAndCharge(MockRig &rig, Session &s, PenHboostState &hb, uint64_t now)
+{
+    rig.set16(kRegIrqStatus, kIrqRxAttach);
+    (void)s.step(now, hb, true);
+    hb.doneSeq = rig.nextSeq;
+    hb.doneCode = 160u;
+    (void)s.step(now, hb, false);
+    assert(s.status().attached && s.status().charging);
+    rig.set16(kRegIrqStatus, 0);
+}
+
+// One pulse from the end of the last one: sleep is high for kPulseMs and nothing else moves.
+void pulse(MockRig &rig, Session &s, const PenHboostState &hb, uint64_t &now)
+{
+    assert(!rig.sleep);
+    assert(s.step(now += kPulseEveryMs, hb, false) == kPulseMs && rig.sleep);
+    (void)s.step(now += kPulseMs, hb, false);
+    assert(!rig.sleep);
+}
+
+void testPulseWakesTheChip()
+{
+    MockRig rig;
+    Session s(rig.hw(), kBoardConfig);
+    PenHboostState hb = {};
+    uint64_t now = 1000;
+    bringUpToRunning(rig, s, hb, now);
+    rig.events.clear();
+    pulse(rig, s, hb, now);
+    assert(s.step(now, hb, false) == kPulseEveryMs);
+    pulse(rig, s, hb, now);
+    assert(rig.order() == "L1 L0 L1 L0 ");
+
+    // The interrupt of a pen that was found, the screen going dark and a suspend all end a pulse.
+    s.step(now += kPulseEveryMs, hb, false);
+    assert(rig.sleep);
+    attachAndCharge(rig, s, hb, now);
+    assert(!rig.sleep);
+
+    s.step(now += kPulseEveryMs, hb, false);
+    assert(rig.sleep);
+    s.setDisplay(false);
+    assert(s.step(now, hb, false) == Session::kIdle && !rig.sleep);
+    assert(s.step(now += 2 * kPulseEveryMs, hb, false) == Session::kIdle && !rig.sleep);
+    s.setDisplay(true);
+    assert(s.step(now, hb, false) == kPulseMs && rig.sleep);
+    s.beginSuspend(now, hb);
+    assert(!rig.sleep);
+}
+
+void testPulseFindsALiftedPen()
+{
+    MockRig rig;
+    Session s(rig.hw(), kBoardConfig);
+    PenHboostState hb = {};
+    uint64_t now = 1000;
+    bringUpToRunning(rig, s, hb, now);
+
+    // A pen that draws power stays, and one reading without any does not lift it.
+    rig.set16(kRegTxVoltage, 8016u);
+    rig.set16(kRegTxCurrent, 164u);
+    attachAndCharge(rig, s, hb, now);
+    pulse(rig, s, hb, now);
+    assert(s.status().txVoltageMv == 8016u && s.status().txCurrentMa == 164u);
+    rig.set16(kRegTxVoltage, 0);
+    rig.set16(kRegTxCurrent, 0);
+    pulse(rig, s, hb, now);
+    rig.set16(kRegTxCurrent, 164u);
+    pulse(rig, s, hb, now);
+    rig.set16(kRegTxCurrent, 0);
+    pulse(rig, s, hb, now);
+    assert(s.status().attached);
+    pulse(rig, s, hb, now);
+    assert(!s.status().attached && rig.lastHboostCode == 100u);
+
+    // Stopped by a fault the chip gives no power, which is no sign of a lifted pen; the interrupt that got lost is one. It is
+    // acknowledged, and the fault is cleared with it.
+    hb.doneSeq = rig.nextSeq;
+    hb.doneCode = 100u;
+    (void)s.step(now, hb, false);
+    attachAndCharge(rig, s, hb, now);
+    rig.set16(kRegEptCode, 0x0800u);
+    rig.set16(kRegIrqStatus, kIrqChgState);
+    (void)s.step(now, hb, true);
+    rig.set16(kRegIrqStatus, 0);
+    assert(s.status().stopReason == StopReason::EptFault && rig.offState);
+    for (unsigned i = 0; i < 4; ++i) pulse(rig, s, hb, now);
+    assert(s.status().attached && rig.offState);
+    rig.set16(kRegIrqStatus, kIrqRxDetach);
+    pulse(rig, s, hb, now);
+    assert(!s.status().attached && !rig.offState && s.status().stopReason == StopReason::None);
+    assert(rig.lastIrqAck == kIrqRxDetach && (rig.regs[kRegCtrl] & kCtrlClearEpt));
+}
+
 void testNoScanDipUnderAnAttachedPen()
 {
     MockRig rig;
@@ -493,7 +593,7 @@ void testNoScanDipUnderAnAttachedPen()
     s.step(now, hb, true);
     hb.doneSeq = rig.nextSeq;
     rig.events.clear();
-    assert(s.step(now + kScanDipDelayMs, hb, false) == Session::kIdle);
+    assert(onlyPulse(s.step(now + kScanDipDelayMs, hb, false)));
     assert(rig.scan && rig.events.empty());
 }
 
@@ -673,7 +773,7 @@ void testAttachMacSocAndDelayedAckRace()
     hb.doneSeq = attachSeq;
     hb.doneCode = 160u;
     hb.status = PenHboostStatus::Ok;
-    assert(s.step(now, hb, false) == Session::kIdle);
+    assert(onlyPulse(s.step(now, hb, false)));
     assert(!rig.offState);
     assert(s.status().charging && s.status().full && s.status().stopReason == StopReason::None);
     assert(s.status().hboostCode == 160u);
@@ -701,7 +801,7 @@ void testAttachMacSocAndDelayedAckRace()
     now += 5;
     hb.doneSeq = rig.nextSeq;
     hb.doneCode = 100u;
-    assert(s.step(now, hb, false) == Session::kIdle);
+    assert(onlyPulse(s.step(now, hb, false)));
     assert(s.status().hboostCode == 100u);
 
     // Second attach: MacCheck first, then MacAddr, plus TX telemetry and a battery level below 100%.
@@ -778,7 +878,7 @@ void testDetachBeforeAttachAckSerializesHboost()
     now += 5;
     hb.doneSeq = rig.nextSeq;
     hb.doneCode = 100u;
-    assert(s.step(now, hb, false) == Session::kIdle);
+    assert(onlyPulse(s.step(now, hb, false)));
     assert(s.status().hboostCode == 100u);
 }
 
@@ -850,11 +950,11 @@ void testEptLvpSingleRetryAndSecondInhibit()
     const uint32_t d = s.step(now, hb, false);
     assert(!rig.offState && s.status().charging && s.status().stopReason == StopReason::None);
     assert(s.status().txVoltageMv == 9900u && s.status().txCurrentMa == 120u);
-    assert(d == Session::kIdle);
+    assert(onlyPulse(d));
 
     // Second LVP on the same attach MUST NOT retry again; stays safely inhibited.
     rig.set16(kRegIrqStatus, kIrqChgState);
-    assert(s.step(now, hb, true) == Session::kIdle);
+    assert(onlyPulse(s.step(now, hb, true)));
     assert(rig.hboostCodes.size() == reqsBefore + 1);
     assert(rig.offState && !s.status().charging && s.status().stopReason == StopReason::EptLvp);
 }
@@ -885,12 +985,12 @@ void testNoChargeCutoffAndMislocated()
     rig.set16(kRegTxVoltage, 9900u);
     rig.set16(kRegTxCurrent, 120u);
     now += 1;
-    assert(s.step(now, hb, false) == Session::kIdle);
+    assert(onlyPulse(s.step(now, hb, false)));
     assert(s.status().charging && !rig.offState);
 
     // A day after attach: still charging, and an interrupt still samples the TX telemetry.
     now = startMs + 24ULL * 60ULL * 60ULL * 1000ULL;
-    assert(s.step(now, hb, false) == Session::kIdle);
+    assert(s.step(now, hb, false) == kPulseMs);
     assert(s.status().charging && !rig.offState && s.status().stopReason == StopReason::None);
     rig.set16(kRegIrqStatus, kIrqPingOk);
     (void)s.step(now, hb, true);
@@ -1101,7 +1201,7 @@ void testDetachDuringInFlightAttachTimeoutStillDropsTo7V()
     hb.doneSeq = rig.nextSeq;
     hb.doneCode = 100u;
     hb.status = PenHboostStatus::Ok;
-    assert(s.step(now, hb, false) == Session::kIdle);
+    assert(onlyPulse(s.step(now, hb, false)));
 
     // Also verify LVP forced retry survives a round-1 Refused and recovers on round 2.
     rig.set16(kRegIrqStatus, kIrqRxAttach);
@@ -1121,7 +1221,9 @@ void testDetachDuringInFlightAttachTimeoutStillDropsTo7V()
     hb.status = PenHboostStatus::Refused;
     assert(s.step(now, hb, false) == kHboostRetryMs);
     now += kHboostRetryMs;
-    assert(s.step(now, hb, false) == kHboostTimeoutMs);
+    const size_t refused = rig.hboostCodes.size();
+    (void)s.step(now, hb, false);
+    assert(rig.hboostCodes.size() == refused + 1 && rig.lastHboostCode == 160u);
     now += 5;
     hb.doneSeq = rig.nextSeq;
     hb.doneCode = 160u;
@@ -1335,6 +1437,8 @@ int main()
 {
     testScanFollowsTheDisplay();
     testNoScanDipUnderAnAttachedPen();
+    testPulseWakesTheChip();
+    testPulseFindsALiftedPen();
     testBoardConfigAndTimedI2cWire();
     testAskCodecs();
     testColdBootRetriesAndOrder();

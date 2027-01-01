@@ -43,7 +43,7 @@ vm_map_copy_trim(vm_map_copy_t copy, uint16_t shift, uint64_t from, uint64_t to)
 }
 
 // One page of a file's cache.
-struct vnode { uint64_t size, grows_to; bool present, valid, busy; int zeroed, committed, aborted; };
+struct vnode { uint64_t size, grows_to; bool present, valid, busy; int zeroed, committed, aborted; char pages[16]; };
 typedef struct vnode *upl_t;
 typedef struct vnode upl_page_info_t;
 enum { UPL_UBC_PAGEIN = 1, UPL_RET_ONLY_ABSENT = 2, VM_KERN_MEMORY_FILE = 3, PAGER_ABSENT = 7, UPL_ABORT_FREE_ON_EMPTY = 1,
@@ -61,16 +61,31 @@ static void ubc_upl_range_needed(upl_t upl, int page, int count) { assert(upl->b
 static bool upl_page_present(upl_page_info_t *pl, int page) { return pl[page].present; }
 static bool upl_valid_page(upl_page_info_t *pl, int page) { return pl[page].valid; }
 static void cluster_zero(upl_t upl, int offset, int size, void *bp) { assert(upl->busy && !offset && size == PAGE_SIZE && !bp); upl->zeroed++; }
-static void ubc_upl_commit_range(upl_t upl, int offset, int size, int flags) { assert(!offset && size == PAGE_SIZE && flags == 3); upl->busy = false; upl->committed++; }
+static void
+ends(upl_t upl, int offset, int size, char how)
+{
+	assert(!(offset & PAGE_MASK) && size > 0 && !(size & PAGE_MASK));
+	for (int page = offset / PAGE_SIZE; page < (offset + size) / PAGE_SIZE; page++) {
+		assert(!upl->pages[page]);
+		upl->pages[page] = how;
+	}
+	upl->busy = false;
+}
+static void ubc_upl_commit_range(upl_t upl, int offset, int size, int flags) { assert(flags == 3); ends(upl, offset, size, 'c'); upl->committed++; }
 static void
 ubc_upl_abort_range(upl_t upl, int offset, int size, int flags)
 {
-	assert(!offset && size == PAGE_SIZE && flags == UPL_ABORT_FREE_ON_EMPTY);
-	upl->busy = false;
+	assert(flags == UPL_ABORT_FREE_ON_EMPTY);
+	ends(upl, offset, size, 'a');
 	upl->aborted++;
 }
 
-#include "ends.h"		// the kernel's three functions
+typedef int64_t off_t;
+typedef int upl_offset_t;
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+enum { CL_COMMIT = 4, EINVAL = 22 };
+
+#include "ends.h"		// the kernel's four functions
 
 static void
 objects(void)
@@ -108,6 +123,27 @@ files(void)
 	}
 }
 
+// Written back, the pages after the end in the last page of a program are clean; those further out stay as they were.
+static void
+written(void)
+{
+	for (int64_t size = 0; size <= 5 * PAGE_SIZE; size += 1024) {
+		const int64_t first = round_page_64(size) / PAGE_SIZE, last = vm_map_round_page(size, PAGE_MAX_MASK) / PAGE_SIZE;
+		for (int64_t page = first; page < 10; page++) {
+			for (int count = 1; count <= 5; count++) {
+				struct vnode upl = {.busy = true}, kept = {.busy = true};
+				const int error = page + count <= last ? 0 : EINVAL;
+				assert(cluster_pageout_after_end(&upl, PAGE_SIZE, page * PAGE_SIZE, count * PAGE_SIZE, size, CL_COMMIT) == error);
+				for (int i = 0; i < 16; i++) {
+					assert(upl.pages[i] == (i < 1 || i > count ? 0 : page + i - 1 < last ? 'c' : 'a'));
+				}
+				// whoever keeps the pages to himself ends them himself
+				assert(cluster_pageout_after_end(&kept, PAGE_SIZE, page * PAGE_SIZE, count * PAGE_SIZE, size, 0) == error && kept.busy);
+			}
+		}
+	}
+}
+
 static void
 copies(void)
 {
@@ -127,6 +163,7 @@ main(void)
 {
 	objects();
 	files();
+	written();
 	copies();
 	return 0;
 }

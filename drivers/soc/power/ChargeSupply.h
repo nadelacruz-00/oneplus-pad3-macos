@@ -45,6 +45,8 @@ struct RetrySlots {
 struct PumpRoute {
     static constexpr uint64_t retryMs = 30000;        // first retry after a failed session, doubled up to 480 s
     static constexpr unsigned retryMaxShift = 4;
+    // A source that answered before and now stays silent gets as many sessions as RetrySlots gives a working one.
+    static constexpr unsigned silentSessions = 3;
     static constexpr uint64_t reserveMs = 15000;      // a retry from raised power waits this long for 5 V
     static constexpr uint32_t idleMinUV = 4000000, idleMaxUV = 5500000;
     // OnePlus Linux c4a700495bb7 (qcom_battmgr.c SERIAL_RESET_MS / vooc_online_keep):

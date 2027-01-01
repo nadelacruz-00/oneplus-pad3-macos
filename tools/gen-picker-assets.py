@@ -3,8 +3,8 @@
 """Deterministically generate firmware/boot-manager/generated/PickerAssets.h.
 
 Produces a single isolated generated header containing:
-  - 16x16 supersampled rounded-corner 2-bit alpha mask,
-  - Original procedural geometric OS (144x144) and utility (36x36) icons,
+  - supersampled rounded-corner 2-bit alpha mask,
+  - Procedural geometric OS (144x144) and utility (36x36) icons,
   - Bilingual EN/ZH UI and BootHandoff.h safety notice strings,
   - Minimal OFL-1.1 Noto Sans CJK SC bitmap glyph subset (44 px),
 all compressed with single-byte 2-bit RLE: byte = ((run_len - 1) << 2) | alpha2.
@@ -22,7 +22,7 @@ DEFAULT_FONT = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
 CJK_TTC_INDEX = 2  # Simplified Chinese (SC) face in NotoSansCJK-Regular.ttc
 OS_ICON_SIZE = 144
 UTIL_ICON_SIZE = 36
-CORNER_RADIUS = 16
+CORNER_RADIUS = 28
 FONT_PX = 44
 SUPERSAMPLE = 4
 
@@ -110,7 +110,7 @@ def c_u16_str(text: str) -> str:
 
 
 def render_corner_mask() -> list[list[int]]:
-    """16x16 top-left quarter circle coverage (0..3) using 4x4 supersampling."""
+    """Top-left quarter circle coverage (0..3) using 4x4 supersampling."""
     r = CORNER_RADIUS
     mask = []
     for y in range(r):
@@ -139,14 +139,20 @@ def _finish(img: Image.Image, size: int) -> Image.Image:
 
 
 def draw_os_macos() -> Image.Image:
-    """Original geometric desktop display + stand mark (no third-party logo)."""
+    """Split blue face with the centre line forming the nose."""
     img, d, s = _canvas(OS_ICON_SIZE)
     u = s / 100.0
-    d.rounded_rectangle([12 * u, 16 * u, 88 * u, 68 * u], radius=10 * u, fill=255)
-    d.rounded_rectangle([20 * u, 24 * u, 80 * u, 59 * u], radius=5 * u, fill=0)
-    d.rounded_rectangle([28 * u, 31 * u, 72 * u, 52 * u], radius=4 * u, fill=140)
-    d.rectangle([44 * u, 68 * u, 56 * u, 79 * u], fill=255)
-    d.rounded_rectangle([30 * u, 78 * u, 70 * u, 85 * u], radius=3.5 * u, fill=255)
+    bounds = [8 * u, 8 * u, 92 * u, 92 * u]
+    split = [(x * u, y * u) for x, y in ((55, 8), (48, 24), (43, 51), (58, 51), (59, 71), (62, 92))]
+    d.rounded_rectangle(bounds, radius=20 * u, fill=255)
+    mask = img.point(lambda x: 255 - x)
+    d.polygon(split + [(92 * u, 92 * u), (92 * u, 8 * u)], fill=170)
+    d.rounded_rectangle(bounds, radius=20 * u, outline=255)
+    img.paste(0, (0, 0, s, s), mask)
+    for x in (30, 70):
+        d.rounded_rectangle([(x - 2.5) * u, 31 * u, (x + 2.5) * u, 42 * u], radius=2.5 * u, fill=0)
+    d.line(split, fill=0, width=int(2.8 * u))
+    d.arc([23 * u, 40 * u, 77 * u, 75 * u], start=24, end=156, fill=0, width=int(4.4 * u))
     return _finish(img, OS_ICON_SIZE)
 
 
@@ -156,26 +162,32 @@ def draw_os_linux() -> Image.Image:
     cx = cy = s / 2.0
     u = s / 100.0
     d.ellipse([cx - 34 * u, cy - 34 * u, cx + 34 * u, cy + 34 * u], outline=255, width=int(round(9 * u)))
-    for deg in (-90, 30, 150):
+    for deg in (60, 180, 300):
         rad = math.radians(deg)
         px = cx + 32 * u * math.cos(rad)
         py = cy + 32 * u * math.sin(rad)
         d.ellipse([px - 12 * u, py - 12 * u, px + 12 * u, py + 12 * u], fill=0)
         d.ellipse([px - 8.5 * u, py - 8.5 * u, px + 8.5 * u, py + 8.5 * u], fill=255)
-    d.ellipse([cx - 9 * u, cy - 9 * u, cx + 9 * u, cy + 9 * u], fill=160)
     return _finish(img, OS_ICON_SIZE)
 
 
 def draw_os_android() -> Image.Image:
-    """Original geometric dome + twin dots + antennae mark."""
+    """Full robot with a separate dome, torso and rounded limbs."""
     img, d, s = _canvas(OS_ICON_SIZE)
     u = s / 100.0
-    d.line([(33 * u, 33 * u), (24 * u, 18 * u)], fill=255, width=int(round(5.5 * u)))
-    d.line([(67 * u, 33 * u), (76 * u, 18 * u)], fill=255, width=int(round(5.5 * u)))
-    d.pieslice([16 * u, 28 * u, 84 * u, 96 * u], start=180, end=360, fill=255)
-    d.rounded_rectangle([16 * u, 60 * u, 84 * u, 78 * u], radius=6 * u, fill=255)
-    for ex in (36 * u, 64 * u):
-        d.ellipse([ex - 5 * u, 46 * u, ex + 5 * u, 56 * u], fill=0)
+    for sign in (-1, 1):
+        x = (50 + sign * 21) * u
+        d.line([((50 + sign * 13) * u, 20 * u), (x, 7 * u)], fill=255, width=round(3.6 * u))
+        d.ellipse([x - 1.8 * u, 5.2 * u, x + 1.8 * u, 8.8 * u], fill=255)
+        x = (50 + sign * 35) * u
+        d.rounded_rectangle([x - 5.5 * u, 40 * u, x + 5.5 * u, 70 * u], radius=5.5 * u, fill=255)
+        x = (50 + sign * 12) * u
+        d.rounded_rectangle([x - 6 * u, 66 * u, x + 6 * u, 94 * u], radius=6 * u, fill=255)
+    d.pieslice([24 * u, 13 * u, 76 * u, 59 * u], start=180, end=360, fill=255)
+    d.rounded_rectangle([24 * u, 40 * u, 76 * u, 78 * u], radius=7 * u, fill=255)
+    d.rectangle([24 * u, 40 * u, 76 * u, 51 * u], fill=255)
+    for x in (38, 62):
+        d.ellipse([(x - 3) * u, 23 * u, (x + 3) * u, 29 * u], fill=0)
     return _finish(img, OS_ICON_SIZE)
 
 
@@ -281,8 +293,9 @@ def generate_header(font_path: Path) -> str:
     ascent, line_h, glyphs, glyph_blob = rasterize_font(font_path, cps)
 
     out = [
-        "/* SPDX-License-Identifier: BSD-2-Clause-Patent AND OFL-1.1 */",
+        "/* SPDX-License-Identifier: BSD-2-Clause-Patent AND OFL-1.1 AND CC-BY-3.0 */",
         "/* Auto-generated by tools/gen-picker-assets.py -- DO NOT EDIT.",
+        " * Android robot: adapted from work created and shared by Google under CC BY 3.0. See NOTICE.",
         f" * Font: Noto Sans CJK SC Regular (SHA-256 {font_sha}), {FONT_PX} px, {len(glyphs)} glyphs.",
         " * Copyright 2014-2021 Adobe and Google Inc., licensed under SIL Open Font License 1.1.",
         " */",

@@ -15,8 +15,7 @@
 //                     boot with MSI enabled.
 //   rasDes*           the DesignWare TLP counters of either end of the link: how many reads the chip sent and the root port
 //                     received, how many completions with and without data came back, and the error counts.
-//   imageHash         the image as the chip would read it (through the window's write-combined mapping, i.e. from DRAM) against the
-//                     stock file's pinned identity.
+//   imageHash         the image as the chip would read it against the stock file's pinned identity.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -224,8 +223,7 @@ inline BhiIdentity bhiIdentity(Read rd, uint32_t bhiOff)
 }
 
 // ------------------------------------------------------------------------------- the image as the chip would read it
-// The parts in file order (the boot loader's buffer, then each segment), each read through a bounce buffer the owner gives (the
-// window is write-combined: a byte loop over it would be one bus read per byte).
+// The parts in file order (the boot loader's buffer, then each segment), each read through a bounce buffer the owner gives.
 struct Span { const uint8_t *at; uint32_t bytes; };
 template <class Copy>
 inline void hashSpans(const Span *spans, unsigned count, uint8_t *bounce, uint32_t bounceBytes, Copy copy, uint8_t digest[32])

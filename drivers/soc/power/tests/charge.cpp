@@ -628,15 +628,77 @@ int main() {
         assert(o.m.online && o.m.supply.pump.evidence);
         o.f.port.connected = o.f.port.provider = true; o.f.port.sink = false; o.run(200, 200);
         assert(!o.m.online && !o.m.supply.pump.evidence);
-        // The cable's far end moved to a computer within the hold: one silent session, then its evidence is gone.
+        // The cable's far end moved to a computer within the hold: three silent sessions, then its evidence is gone.
         Sim f; f.brick(); f.f.usb.cidKnown = true; f.f.usb.cid = 1; f.tick(1000);
         f.f.pump.responded = true; f.f.pump.end = PumpStatus::Failed; f.f.pump.sourceLost = true;
         f.f.usb.online = false; f.f.usb.vbusUV = 0; f.run(1600, 400);
         f.f.usb.online = true; f.f.usb.vbusUV = 5000000; f.f.usb.adapterType = 1; f.f.pump.sourceLost = false; f.tick(1000);
         assert(f.m.pumpWant.session && f.m.supply.pump.evidence && !f.m.levers.same(Icl, 2000000));
-        f.f.pump.end = PumpStatus::Declined; f.run(4000, 1000);
-        assert(!f.m.supply.pump.evidence && f.m.computerPort(f.f) && !f.m.pumpWant.session);
+        for (unsigned silent = 1; silent <= 3; ++silent) {
+            f.f.pump.end = PumpStatus::Declined; f.run(4000, 1000);
+            assert(f.m.supply.pump.evidence == (silent < 3) && f.m.computerPort(f.f) == (silent == 3) && !f.m.pumpWant.session);
+            for (unsigned s = 0; silent < 3 && !f.m.pumpWant.session; ++s) { assert(s < 120); f.tick(1000); }
+        }
         f.run(600000); assert(!f.m.pumpWant.session && f.m.supply.path == Supply::Base);
+
+        // VBUS returning within 3 s on the same tick r.closing finishes, or while r.closing still waits out its
+        // stop fence (even past the 3 s VBUS-absence deadline), keeps SUPERVOOC evidence across SDP reclassification.
+        for (uint64_t closeAt : {uint64_t(1150), uint64_t(3000)}) {
+            Sim c; c.brick(); c.f.usb.cidKnown = true; c.f.usb.cid = 1; c.tick(1000);
+            c.f.pump.responded = c.f.pump.delivering = c.f.pump.needsBuckOff = true; c.tick(1000);
+            assert(c.m.supply.pump.evidence);
+            c.stuck = true;
+            c.f.usb.online = false; c.f.usb.vbusUV = 400000; c.tick(1150);
+            assert(c.m.online && c.m.supply.pump.closing && c.m.detaching);
+            c.f.usb.online = true; c.f.usb.vbusUV = 5000000; c.f.usb.adapterType = 1;
+            if (closeAt == 1150) {
+                c.f.pump.end = PumpStatus::Idle; c.f.pump.delivering = c.f.pump.needsBuckOff = false;
+                c.f.pump.seen = c.m.pumpWant.sequence; c.stuck = false;
+                c.tick(1000);
+            } else {
+                c.tick(closeAt - 1150);   // VBUS returned at t0 + 1150 ms while r.closing is still active
+                assert(c.m.online && c.m.supply.pump.closing && c.m.detaching);
+                c.tick(1000);             // at t0 + 3000 ms, closeMs(Svooc) expires after voocOnlineKeepUntil
+                assert(c.m.online && c.m.supply.pump.evidence && !c.m.detaching);
+                c.stuck = false; c.run(2000, 1000);   // one tick to refresh pump.seen, next tick reopens
+            }
+            assert(c.m.online && c.m.supply.pump.evidence && !c.m.computerPort(c.f));
+            assert(c.m.pumpWant.session && c.m.pumpWant.kind == PumpWant::Svooc);
+        }
+        // Unplugging while r.closing still waits after a quick VBUS return drops the evidence.
+        {
+            Sim p; p.brick(); p.f.usb.cidKnown = true; p.f.usb.cid = 1; p.tick(1000);
+            p.f.pump.responded = p.f.pump.delivering = p.f.pump.needsBuckOff = true; p.tick(1000);
+            p.stuck = true;
+            p.f.usb.online = false; p.f.usb.vbusUV = 400000; p.tick(1150);
+            p.f.usb.online = true; p.f.usb.vbusUV = 5000000; p.tick(350);
+            p.f.usb.online = false; p.f.usb.vbusUV = 0; p.f.usb.cid = 0;
+            p.f.pump.end = PumpStatus::Idle; p.f.pump.delivering = p.f.pump.needsBuckOff = false;
+            p.f.pump.seen = p.m.pumpWant.sequence; p.stuck = false; p.tick(500);
+            assert(!p.m.online && !p.m.supply.pump.evidence);
+        }
+        // VBUS absent for the full 3 s window while r.closing holds online drops the evidence when VBUS returns at 3 s.
+        {
+            Sim late; late.brick(); late.f.usb.cidKnown = true; late.f.usb.cid = 1; late.tick(1000);
+            late.f.pump.responded = late.f.pump.delivering = late.f.pump.needsBuckOff = true; late.tick(1000);
+            late.stuck = true;
+            late.f.usb.online = false; late.f.usb.vbusUV = 400000; late.tick(3000);
+            late.f.usb.online = true; late.f.usb.vbusUV = 5000000; late.f.usb.adapterType = 1;
+            late.stuck = false; late.run(2000, 1000);
+            assert(late.m.online && !late.m.supply.pump.evidence && !late.m.pumpWant.session);
+        }
+        // A PPS session may take 7 s to close: its report after VBUS came back late says nothing about what came back.
+        {
+            Sim g; g.pps(5000); g.f.usb.cidKnown = true; g.f.usb.cid = 1; g.tick(1000);
+            assert(g.m.pumpWant.session && g.m.pumpWant.kind == PumpWant::Pps);
+            g.f.pump.ready = g.f.pump.responded = g.m.supply.pump.evidence = true; g.m.supply.pump.fail(g.now);
+            g.stuck = true;
+            g.f.usb.online = false; g.f.usb.vbusUV = 0; g.run(4000, 1000);
+            g.f.usb.online = true; g.f.usb.vbusUV = 5000000; g.run(1000, 1000);
+            assert(g.m.supply.pump.closing && !g.m.supply.pump.evidence);
+            g.stuck = false; g.run(2000, 1000);
+            assert(g.m.online && !g.m.supply.pump.closing && !g.m.supply.pump.evidence);
+        }
     }
     { // Unknown or Type-C current without PD: one try once BC1.2 detection is over, none after no answer.
       // A computer port named after a moment of unknown type is never tried.
@@ -1012,6 +1074,65 @@ int main() {
         ea.run(5000, 1000);
         assert(ea.m.supply.pump.open && ea.m.supply.pump.acked && ea.m.pumpOpenTimeouts == 0);
     }
+    {   // The user's hold: the level of that moment is where charging stops while the source is there. An open SUPERVOOC
+        // session goes over to the bypass, and its adapter's own reset is no removal.
+        Sim s; s.brick(); s.f.usb.cidKnown = true; s.f.usb.cid = 1;
+        s.f.limit = 80; s.f.battery.capacity = 6340; s.f.battery.mv = 4050;
+        s.tick(1000);
+        s.f.pump.responded = s.f.pump.delivering = s.f.pump.needsBuckOff = true; s.f.usb.ibusUA = 0; s.tick(1000);
+        s.f.pump.buckReady = true; s.tick(1000);
+        assert(!s.m.held && !s.m.holdLevel && s.m.pumpWant.session && !s.m.pumpWant.bypass);
+        const uint32_t openSeq = s.m.supply.pump.openSeq;
+        s.f.chargeHold = true; s.tick(1000); s.tick(1000);
+        assert(s.m.held && s.m.holdLevel == 6340 && s.m.bypassActive && s.m.supply.pump.openSeq == openSeq);
+        s.f.battery.capacity = 6439; s.tick(1000); assert(s.m.bypassActive);
+        s.f.battery.capacity = 6440; s.tick(1000); assert(s.m.bypassCapped && !s.m.pumpWant.session);
+        s.f.battery.capacity = 6240; s.tick(1000); s.tick(1000);
+        assert(!s.m.bypassCapped && s.m.pumpWant.bypass && s.m.holdLevel == 6340);
+        s.f.usb.online = false; s.f.usb.vbusUV = 400000; s.f.port.connected = false; s.run(1150, 575);
+        assert(s.m.online && s.m.held && s.m.holdLevel == 6340);
+        s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.f.port.connected = true; s.run(3000, 1000);
+        assert(s.m.held && s.m.holdLevel == 6340 && s.m.pumpWant.bypass);
+        // Unplugged it ends, and the next source charges; the driver takes the request back.
+        s.f.usb.cid = 0; s.f.usb.online = false; s.f.usb.vbusUV = 0; s.f.port.connected = false; s.run(3000, 1000);
+        assert(!s.m.online && !s.m.held && !s.m.holdLevel && s.lastEnable() == 1);
+        s.f.chargeHold = false;
+        s.f.usb.cid = 1; s.f.usb.online = true; s.f.usb.vbusUV = 5000000; s.f.port.connected = true; s.run(3000, 1000);
+        assert(!s.m.held && s.m.pumpWant.session && !s.m.pumpWant.bypass && s.lastEnable() == 1);
+
+        // Within the limit's own 5 %: after the hold the charge goes on to the limit.
+        for (const bool unplug : {false, true}) {
+            Sim u; u.dcp(); u.f.limit = 80; u.f.battery.capacity = 7700; u.f.chargeHold = true; u.tick();
+            assert(u.m.held && u.lastEnable() == 0);
+            u.f.battery.capacity = 7200; u.tick(); assert(u.m.held);
+            u.f.battery.capacity = 7199; u.tick(); assert(!u.m.held && u.m.holdLevel == 7700 && u.lastEnable() == 1);
+            u.f.battery.capacity = 7700; u.tick(); assert(u.m.held && u.lastEnable() == 0);
+            if (unplug) { u.f.usb.online = u.f.port.connected = false; u.tick(); u.f.usb.online = u.f.port.connected = true; }
+            u.f.chargeHold = false; u.tick();
+            assert(!u.m.held && u.lastEnable() == 1);
+            u.f.battery.capacity = 8000; u.tick(); assert(u.m.held && u.lastEnable() == 0);
+        }
+        // Below the least limit, and where the limit is the lower one.
+        Sim lo; lo.dcp(); lo.f.battery.capacity = 1234; lo.f.chargeHold = true; lo.tick();
+        assert(lo.m.held && lo.m.holdLevel == 1234 && lo.lastEnable() == 0);
+        Sim hi; hi.dcp(); hi.f.limit = 80; hi.f.battery.capacity = 8500; hi.f.chargeHold = true; hi.tick();
+        hi.f.battery.capacity = 7500; hi.tick(); assert(hi.m.held);
+        hi.f.battery.capacity = 7499; hi.tick(); assert(!hi.m.held && hi.m.holdLevel == 8500 && hi.lastEnable() == 1);
+        // A charge that had ended, full or in a pump session's tail: 1 % below the held level the bypass starts again,
+        // and nothing charges.
+        for (const bool full : {true, false}) {
+            Sim e; e.brick(); e.f.battery.capacity = full ? 10000 : 9000; e.f.battery.mv = full ? 4490 : 4400;
+            e.tail(); e.run(400000); e.f.chargeHold = true; e.run(20000);
+            assert(e.m.held && e.m.supply.pump.tail && (e.m.cell.phase == Cell::Full) == full && !e.m.pumpWant.session);
+            const size_t at = e.mark();
+            e.f.battery.capacity -= 99; e.run(20000); assert(!e.m.pumpWant.session);
+            e.f.battery.capacity -= 1; e.run(20000);
+            assert(e.m.held && e.m.pumpWant.session && e.m.pumpWant.bypass && e.find(ChgEn, 1, at) < 0);
+        }
+        // Without a source there is nothing to hold.
+        Sim off; off.f.usb.online = off.f.port.connected = false; off.f.chargeHold = true; off.tick();
+        assert(!off.m.online && !off.m.holdLevel && !off.m.held);
+    }
     {   // The port's notifications: enabled, and every one acknowledged, also one that comes while a request is out or its answer is lost.
         UsbcPan pan; uint8_t out[UsbcPan::kRequestBytes], note[32] = {}, answer[16] = {};
         for (uint8_t *m : {note, answer}) pbat_put32(m, USBC_PAN_OWNER);
@@ -1031,7 +1152,7 @@ int main() {
         assert(!pan.receive(note, 12) && !pan.receive(note, 11));
         note[0] ^= 1; assert(!pan.receive(note, 32));
     }
-    puts("PASS: source paths, 9 V fallback and backoff, cell supervision, warm full, hold, refused and lost writes, readback, transport and removal, "
+    puts("PASS: source paths, 9 V fallback and backoff, cell supervision, warm full, limit and hold, refused and lost writes, readback, transport and removal, "
          "pump sessions, retries, protections, buck tail, source reset, guessed sources, close and open timeouts, stale reports, "
          "QC detection, rise and failure, PPS entry, requests, buck, 3 A and 5 A sources, revert and hand-over, retry slot, "
          "refusals, exhausted, close timeout, SUPERVOOC first, removal");

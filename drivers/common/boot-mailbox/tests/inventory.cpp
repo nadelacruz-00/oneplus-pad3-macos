@@ -37,7 +37,8 @@ int main(void)
     assert(erhai_boot_request_allowed(mask, STAGE0_ID_MENU));
     assert(erhai_boot_request_allowed(mask, STAGE0_ID_FASTBOOT));
     assert(!erhai_boot_request_allowed(mask, STAGE0_ID_NONE));
-    assert(!erhai_boot_request_allowed(mask, 6u));
+    assert(erhai_boot_request_allowed(mask, STAGE0_ID_UPDATE));
+    assert(!erhai_boot_request_allowed(mask, STAGE0_ID_LAST + 1u));
 
     /* macOS + Linux only (temp boot / no Android): have-android false, have-linux true. */
     const uint8_t mac_lnx[4] = { static_cast<uint8_t>(STAGE0_OS_MACOS | STAGE0_OS_LINUX), 0, 0, 0 };
@@ -66,6 +67,7 @@ int main(void)
     assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_MACOS));
     assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_LINUX));
     assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_MENU));
+    assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_UPDATE));
 
     return 0;
 }

@@ -10,6 +10,7 @@
 #include "WifiNameScan.h"
 #include "WifiSta.h"
 #include "WifiUserControl.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -515,6 +516,12 @@ struct Model {
   uint32_t upAid = 0;
   uint8_t upBssid[6] = {};
   std::vector<uint8_t> authFrame, assocFrame, deauthFrame;
+  struct OnAir {
+    const uint8_t *bssid;
+    uint32_t freq;
+    int32_t rssi;
+  };
+  std::vector<OnAir> onAir;   // access points of the profile's network that a scan of ours finds when it visits their channel
   uint32_t authorizeValue = 0xffffffff, scans = 0, nameScans = 0;
   bool peerCreated = false, peerDeleted = false, down = false, stopped = false;
   // how it behaves
@@ -727,7 +734,7 @@ struct Model {
       const uint8_t *r = wmiFind(tlvs, left, kWmiTagArrayByte, &size);
       if (r) rates.assign(r, r + peerAssocRates);
       if (confirmAssoc) {
-        std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0});
+        std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0, 0});
         macInto(conf, 1, bssid());
         event(4, kWmiEvtPeerAssocConf, conf);
       }
@@ -809,6 +816,9 @@ struct Model {
             probe[0] = kDot11SubtypeProbeResponse;
             addToList(list, probe, f, -42);
           }
+      for (const OnAir &a : onAir)
+        if (std::find(sc.freqs.begin(), sc.freqs.end(), a.freq) != sc.freqs.end())
+          addToList(list, beacon(a.bssid, kName, sizeof kName, true, a.freq > 4900, kDot11CapEss | kDot11CapPrivacy), a.freq, a.rssi);
       if (answerScan)
         event(50, kWmiEvtScan, fixed(kWmiTagScanEvent, {kWmiScanEvCompleted, 0, 0, kWmiScanRequestorId, wmiGet(c, 0), 0}));
       return;
@@ -1013,6 +1023,85 @@ static void testJoinWpa2()
   CHECK(m.steps == steps);
 }
 
+static void testPeerAssocConfirmation()
+{
+  const auto start = [](Model &m) {
+    m.networks();
+    m.list.entries[0] = m.list.entries[1];   // the 5 GHz access point alone: no next candidate
+    m.list.count = 1;
+    m.confirmAssoc = false;
+    m.deauthAfterUpMs = 100;
+    m.begin(fastOptions());
+    const uint64_t end = m.now + 10000;
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && m.sta.step == kStaPeerAssoc && !m.sta.outLength && !m.sta.peerAssocConf);
+  };
+  const auto confirm = [](Model &m, uint32_t vdev, const uint8_t *mac, uint32_t status) {
+    auto ev = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0, status});
+    Model::macInto(ev, 1, mac);
+    return staOnEvent(m.sta, kWmiEvtPeerAssocConf, ev.data(), uint32_t(ev.size()), m.now);
+  };
+
+  {   // Firmware explicitly reports that the peer does not exist.
+    Model m;
+    start(m);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 1));
+    CHECK(!m.sta.peerAssocConf);
+    CHECK(m.run() == kStaStopped && m.sta.error != kStaErrNone);
+    CHECK(std::strcmp(staErrorName(m.sta.error), "the firmware refused the peer's association") == 0);
+    CHECK(m.upAid == 0 && m.peerDeleted && m.stopped && staAppleAssociateResult(m.sta) == 2u);
+  }
+  {   // The existing next-candidate policy still applies to a firmware refusal.
+    Model m;
+    m.networks();
+    m.confirmAssoc = false;
+    m.deauthAfterUpMs = 100;
+    m.begin(fastOptions());
+    const uint64_t end = m.now + 10000;
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && m.sta.candAt == 0 && !m.sta.outLength);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 1));
+    m.confirmAssoc = true;
+    CHECK(m.run() == kStaDone && m.sta.candAt == 1 && m.sta.error == kStaErrNone);
+    CHECK(std::memcmp(m.upBssid, kAp24, 6) == 0 &&
+          std::strcmp(staErrorName(m.sta.candResult[0]), "the firmware refused the peer's association") == 0);
+  }
+  {   // A different peer's event, a different VDEV, or a truncated event is not this confirmation.
+    Model m;
+    start(m);
+    const uint32_t vdev = m.sta.options.vdevId;
+    CHECK(!confirm(m, vdev + 1, m.bssid(), 1));
+    (void)confirm(m, vdev, kOther, 1);
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    (void)confirm(m, vdev, kOther, 0);
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    auto shortEvent = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0});
+    Model::macInto(shortEvent, 1, m.bssid());
+    CHECK(!staOnEvent(m.sta, kWmiEvtPeerAssocConf, shortEvent.data(), uint32_t(shortEvent.size()), m.now));
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    // No usable confirmation retains the existing timeout behaviour.
+    CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 0));
+  }
+  {   // Success cannot be latched before the association command is sent.
+    Model m;
+    m.networks();
+    m.confirmAssoc = false;
+    m.deauthAfterUpMs = 100;
+    m.notSendTurns = 2;
+    m.begin(fastOptions());
+    const uint64_t end = m.now + 10000;
+    while (!(m.sta.step == kStaPeerAssoc && m.sta.outLength && m.sta.peerAssocSent) &&
+           !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.sta.step == kStaPeerAssoc && m.sta.outLength && !m.peerAssocAid);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 0));
+    CHECK(!m.sta.peerAssocConf);
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && !m.sta.outLength && !m.sta.peerAssocConf);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 0) && m.sta.peerAssocConf);
+    CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 1));
+  }
+}
+
 static void testJoinOpen()
 {
   Model m;
@@ -1082,8 +1171,8 @@ static void testFailures()
     m.begin(fastOptions());
     CHECK(m.run() == kStaStopped && m.sta.error == kStaErrStartRefused && m.authFrame.empty() && m.peerDeleted && m.stopped);
   }
-  {   // the network is not in the list: three scans of our own — directed probes on the 5 GHz channels the station may transmit
-      // on, then on 2.4 GHz, then a passive one over every channel — then the end; nothing made
+  {   // the network is not in the list: two scans of our own over every channel, one with directed probes and a passive one,
+      // then the end; nothing made
     Model m;
     m.reg.seen = true;
     m.reg.ruleCount = 3;
@@ -1093,18 +1182,44 @@ static void testFailures()
     chanListBuild(m.chanList, m.reg);
     m.begin(fastOptions());
     CHECK(m.run() == kStaStopped && m.sta.error == kStaErrNotFound);
-    CHECK(m.scans == 3 && m.commands.size() == 3 && !m.peerCreated && m.scanLog.size() == 3);
-    CHECK(m.hasReport(kStaRepScanDone, 1) && m.hasReport(kStaRepScanDone, 3));
+    CHECK(m.scans == 2 && m.commands.size() == 2 && !m.peerCreated && m.scanLog.size() == 2);
+    CHECK(m.hasReport(kStaRepScanDone, 1) && m.hasReport(kStaRepScanDone, 2));
     const std::vector<uint8_t> name(kName, kName + sizeof kName);
-    // 1: active, the profile's name, 5180-5240 only (5260-5320 are radar: passive), the 5 GHz rates
-    CHECK(!m.scanLog[0].passive && m.scanLog[0].ssids == 1 && m.scanLog[0].ssid == name);
-    CHECK(m.scanLog[0].freqs == std::vector<uint32_t>({5180, 5200, 5220, 5240}));
-    CHECK(m.scanLog[0].ies == std::vector<uint8_t>({kDot11ElementRates, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c}));
-    // 2: active on the 13 channels of 2.4 GHz with its rates and extended rates
-    CHECK(!m.scanLog[1].passive && m.scanLog[1].ssid == name && m.scanLog[1].channels == 13 && m.scanLog[1].ieLength == 16);
-    // 3: passive over every channel, no name
-    CHECK(m.scanLog[2].passive && m.scanLog[2].ssids == 0 && m.scanLog[2].ieLength == 0 && m.scanLog[2].channels == 21);
-    CHECK(m.hasReport(kStaRepScanPlan, 1) && m.hasReport(kStaRepScanPlan, 3));
+    // 1: active, the profile's name, the 13 channels of 2.4 GHz and 5180-5320 (5260-5320 are radar: the firmware only
+    // listens there), both bands' rates
+    CHECK(!m.scanLog[0].passive && m.scanLog[0].ssids == 1 && m.scanLog[0].ssid == name && m.scanLog[0].channels == 21);
+    CHECK(m.scanLog[0].ies == std::vector<uint8_t>({kDot11ElementRates, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
+                                                    kDot11ElementExtRates, 4, 0x30, 0x48, 0x60, 0x6c,
+                                                    kDot11ElementRates, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c}));
+    // 2: passive over the same channels, no name
+    CHECK(m.scanLog[1].passive && m.scanLog[1].ssids == 0 && m.scanLog[1].ieLength == 0);
+    CHECK(m.scanLog[1].freqs == m.scanLog[0].freqs);
+    CHECK(m.hasReport(kStaRepScanPlan, 1) && m.hasReport(kStaRepScanPlan, 2));
+  }
+  {   // an empty list (a wake: level 6 left its scan out): one scan finds every access point of the network, those on radar
+      // channels too, so that the best one is joined and the others follow one that does not answer
+    const uint8_t apRadar[6] = {0x3c, 0x52, 0xa1, 0x10, 0x20, 0x40};
+    const struct {
+      std::vector<Model::OnAir> onAir;
+      const uint8_t *silent;
+      std::vector<uint32_t> authFreqs;
+    } cases[] = {{{{kAp5, 5200, -50}, {kAp24, 2437, -45}}, nullptr, {5200}},
+                 {{{kAp5, 5200, -88}, {kAp24, 2437, -50}}, nullptr, {2437}},
+                 {{{kAp5, 5200, -88}}, nullptr, {5200}},
+                 {{{kAp24, 2437, -50}}, nullptr, {2437}},
+                 {{{apRadar, 5260, -45}, {kAp24, 2437, -45}}, nullptr, {5260}},
+                 {{{apRadar, 5260, -45}, {kAp5, 5200, -75}}, nullptr, {5260}},
+                 {{{kAp5, 5200, -50}, {kAp24, 2437, -45}}, kAp5, {5200, 5200, 5200, 2437}}};
+    for (const auto &c : cases) {
+      Model m;
+      m.networks();
+      m.list.count = 0;
+      m.onAir = c.onAir;
+      if (c.silent) m.silentAuth.emplace_back(c.silent, c.silent + 6);
+      m.deauthAfterUpMs = 100;
+      m.begin(fastOptions());
+      CHECK(m.run() == kStaDone && m.sta.aid == 5 && m.scans == 1 && m.authFreqs == c.authFreqs);
+    }
   }
   {   // a network that hides its name: the list has it only as a nameless entry; the directed probe names it, and the join goes on
     Model m;
@@ -1162,7 +1277,7 @@ static void testFailures()
     CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5260 && m.authFreqs[3] == 5200 && m.authFreqs[6] == 2437);
     CHECK(m.hasReport(kStaRepCandidate, 3));
   }
-  {   // a network found by our scan (the beacon arrives while it runs; the first scan is the directed one on 5 GHz)
+  {   // a network found by our scan (the beacon arrives while it runs)
     Model m;
     m.reg.seen = true;
     m.reg.ruleCount = 2;
@@ -1375,7 +1490,8 @@ static void testNameScan()
     CHECK(m.nameScans == 2 && m.scanLog.size() == 2 && n.ran == 2 && n.refused == 0 && n.late == 0);
     CHECK(!m.scanLog[0].passive && m.scanLog[0].ssids == 1 && m.scanLog[0].ssid == name);
     CHECK(m.scanLog[0].freqs == std::vector<uint32_t>({5180, 5200, 5220, 5240}));
-    CHECK(m.scanLog[0].ies == std::vector<uint8_t>(stadetail::kProbeIes5, stadetail::kProbeIes5 + sizeof stadetail::kProbeIes5));
+    CHECK(m.scanLog[0].ies ==
+          std::vector<uint8_t>(stadetail::kProbeIes + stadetail::kProbeIes24Bytes, std::end(stadetail::kProbeIes)));
     CHECK(!m.scanLog[1].passive && m.scanLog[1].ssid == name && m.scanLog[1].channels == 13 && m.scanLog[1].ieLength == 16);
     CHECK(n.count == 2 && n.scanId == kNameScanId + 1);
     // the probe answer named the nameless entry; the visible one is as it was; the name does not stay in the machine
@@ -1646,6 +1762,7 @@ int main()
   testScanAfterRejoin();
   testJoinWpa2();
   testJoinOpen();
+  testPeerAssocConfirmation();
   testFailures();
   testNameScan();
   testLiveScans();

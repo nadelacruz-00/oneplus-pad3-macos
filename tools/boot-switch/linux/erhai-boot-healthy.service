@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 [Unit]
-Description=Clear the boot guard counters in macos_nvram after the display manager starts
+Description=Clear the boot guard's counts that pause the boot menu after the display manager starts
 Requires=display-manager.service
 After=systemd-user-sessions.service display-manager.service
 ConditionPathExists=/dev/disk/by-partlabel/macos_nvram

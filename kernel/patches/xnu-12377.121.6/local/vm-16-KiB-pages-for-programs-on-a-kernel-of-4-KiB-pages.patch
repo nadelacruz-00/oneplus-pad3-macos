@@ -188,7 +188,7 @@ index 0ceac0a..921554f 100644
  		return ENOMEM;
  	}
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index 5fbcc23..98aa688 100644
+index 8b29a6d..4a0575d 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
 @@ -1304,7 +1304,8 @@ ubc_setsize_ex(struct vnode *vp, off_t nsize, ubc_setsize_opts_t opts)
@@ -201,11 +201,82 @@ index 5fbcc23..98aa688 100644
  	control = uip->ui_control;
  	assert(control);
  	lastoff = (nsize & PAGE_MASK_64);
+diff --git a/bsd/vfs/vfs_cluster.c b/bsd/vfs/vfs_cluster.c
+index 7ae2f39..0dca62d 100644
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -2655,6 +2655,35 @@ cluster_pageout(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offset,
+ }
+ 
+ 
++/*
++ * The page of a program that a file ends in can have kernel pages past the end.
++ * What the program wrote there has no place in the file: they become clean
++ * without I/O.  Pages further out are an error.
++ *
++ * filesize is the file system's, under its lock: while a write extends the
++ * file, ubc_getsize() can still be the old size.
++ */
++static int
++cluster_pageout_after_end(
++	upl_t           upl,
++	upl_offset_t    upl_offset,
++	off_t           f_offset,
++	int             size,
++	off_t           filesize,
++	int             local_flags)
++{
++	off_t page_end = (filesize + PAGE_MAX_MASK) & ~(off_t)PAGE_MAX_MASK;
++	int clean = f_offset < page_end ? (int)MIN(page_end - f_offset, size) : 0;
++
++	if ((local_flags & CL_COMMIT) && clean) {
++		ubc_upl_commit_range(upl, upl_offset, clean, UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++	}
++	if ((local_flags & CL_COMMIT) && clean < size) {
++		ubc_upl_abort_range(upl, upl_offset + clean, size - clean, UPL_ABORT_FREE_ON_EMPTY);
++	}
++	return clean < size ? EINVAL : 0;
++}
++
+ int
+ cluster_pageout_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offset,
+     int size, off_t filesize, int flags, int (*callback)(buf_t, void *), void *callback_arg)
+@@ -2704,13 +2733,15 @@ cluster_pageout_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offs
+ 	 * or if the file offset isn't page aligned
+ 	 * or the size requested isn't a multiple of PAGE_SIZE
+ 	 */
+-	if (f_offset < 0 || f_offset >= filesize ||
+-	    (f_offset & PAGE_MASK_64) || (size & PAGE_MASK)) {
++	if (f_offset < 0 || (f_offset & PAGE_MASK_64) || (size & PAGE_MASK)) {
+ 		if (local_flags & CL_COMMIT) {
+ 			ubc_upl_abort_range(upl, upl_offset, size, UPL_ABORT_FREE_ON_EMPTY);
+ 		}
+ 		return EINVAL;
+ 	}
++	if (f_offset >= filesize) {
++		return cluster_pageout_after_end(upl, upl_offset, f_offset, size, filesize, local_flags);
++	}
+ 	max_size = filesize - f_offset;
+ 
+ 	if (size < max_size) {
+@@ -2722,10 +2753,8 @@ cluster_pageout_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offs
+ 	rounded_size = (io_size + (PAGE_SIZE - 1)) & ~PAGE_MASK;
+ 
+ 	if (size > rounded_size) {
+-		if (local_flags & CL_COMMIT) {
+-			ubc_upl_abort_range(upl, upl_offset + rounded_size, size - rounded_size,
+-			    UPL_ABORT_FREE_ON_EMPTY);
+-		}
++		(void)cluster_pageout_after_end(upl, upl_offset + rounded_size, f_offset + rounded_size,
++		    size - rounded_size, filesize, local_flags);
+ 	}
+ 	return cluster_io(vp, upl, upl_offset, f_offset, io_size,
+ 	           local_flags, (buf_t)NULL, (struct clios *)NULL, callback, callback_arg);
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 7688dd9..8724a7f 100644
+index 565f112..9e20022 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -2716,14 +2716,34 @@ SYSCTL_INT(_vm, OID_AUTO, dyld_pager_count_max,
+@@ -2688,14 +2688,34 @@ SYSCTL_INT(_vm, OID_AUTO, dyld_pager_count_max,
  /* sysctl overflow room */
  
  SYSCTL_INT(_vm, OID_AUTO, pagesize, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -243,7 +314,7 @@ index 7688dd9..8724a7f 100644
  
  SYSCTL_INT(_vm, OID_AUTO, memory_pressure, CTLFLAG_RD | CTLFLAG_LOCKED,
      &vm_pageout_state.vm_memory_pressure, 0, "Memory pressure indicator");
-@@ -2734,7 +2754,7 @@ vm_ctl_page_free_wanted SYSCTL_HANDLER_ARGS
+@@ -2706,7 +2726,7 @@ vm_ctl_page_free_wanted SYSCTL_HANDLER_ARGS
  #pragma unused(oidp, arg1, arg2)
  	unsigned int page_free_wanted;
  
@@ -252,7 +323,7 @@ index 7688dd9..8724a7f 100644
  	return SYSCTL_OUT(req, &page_free_wanted, sizeof(page_free_wanted));
  }
  SYSCTL_PROC(_vm, OID_AUTO, page_free_wanted,
-@@ -2742,12 +2762,20 @@ SYSCTL_PROC(_vm, OID_AUTO, page_free_wanted,
+@@ -2714,12 +2734,20 @@ SYSCTL_PROC(_vm, OID_AUTO, page_free_wanted,
      0, 0, vm_ctl_page_free_wanted, "I", "");
  
  SCALABLE_COUNTER_DECLARE(vm_page_purgeable_count);
@@ -277,7 +348,7 @@ index 7688dd9..8724a7f 100644
  
  extern unsigned int vm_page_kern_lpage_count;
  SYSCTL_INT(_vm, OID_AUTO, kern_lpage_count, CTLFLAG_RD | CTLFLAG_LOCKED,
-@@ -2809,8 +2837,7 @@ extern int madvise_free_debug_sometimes;
+@@ -2781,8 +2809,7 @@ extern int madvise_free_debug_sometimes;
  SYSCTL_INT(_vm, OID_AUTO, madvise_free_debug_sometimes, CTLFLAG_RW | CTLFLAG_LOCKED,
      &madvise_free_debug_sometimes, 0, "sometimes zero-fill on madvise(MADV_FREE*)");
  
@@ -287,7 +358,7 @@ index 7688dd9..8724a7f 100644
  SYSCTL_QUAD(_vm, OID_AUTO, reusable_success, CTLFLAG_RD | CTLFLAG_LOCKED,
      &vm_page_stats_reusable.reusable_pages_success, "");
  SYSCTL_QUAD(_vm, OID_AUTO, reusable_failure, CTLFLAG_RD | CTLFLAG_LOCKED,
-@@ -2843,22 +2870,18 @@ SYSCTL_QUAD(_vm, OID_AUTO, free_shared, CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -2815,22 +2842,18 @@ SYSCTL_QUAD(_vm, OID_AUTO, free_shared, CTLFLAG_RD | CTLFLAG_LOCKED,
      &vm_page_stats_reusable.free_shared, "");
  
  
@@ -316,7 +387,7 @@ index 7688dd9..8724a7f 100644
  
  /* pageout counts */
  SYSCTL_UINT(_vm, OID_AUTO, pageout_clean_but_shadowing, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_pageout_state.vm_pageout_clean_but_shadowing, 0, "");
-@@ -2878,13 +2901,12 @@ SYSCTL_ULONG(_vm, OID_AUTO, pageout_forcereclaimed_sharedcache, CTLFLAG_RD | CTL
+@@ -2850,13 +2873,12 @@ SYSCTL_ULONG(_vm, OID_AUTO, pageout_forcereclaimed_sharedcache, CTLFLAG_RD | CTL
  SYSCTL_ULONG(_vm, OID_AUTO, pageout_protected_realtime, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_pageout_vminfo.vm_pageout_protected_realtime, "");
  SYSCTL_ULONG(_vm, OID_AUTO, pageout_forcereclaimed_realtime, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_pageout_vminfo.vm_pageout_forcereclaimed_realtime, "");
  extern unsigned int vm_page_realtime_count;
@@ -332,7 +403,7 @@ index 7688dd9..8724a7f 100644
      "The number of resident pages backed by a shared region");
  
  /* counts of pages prefaulted when entering a memory object */
-@@ -2932,11 +2954,11 @@ extern unsigned int vm_page_secluded_count;
+@@ -2904,11 +2926,11 @@ extern unsigned int vm_page_secluded_count;
  extern unsigned int vm_page_secluded_count_free;
  extern unsigned int vm_page_secluded_count_inuse;
  extern unsigned int vm_page_secluded_count_over_target;
@@ -349,7 +420,7 @@ index 7688dd9..8724a7f 100644
  
  extern struct vm_page_secluded_data vm_page_secluded;
  SYSCTL_UINT(_vm, OID_AUTO, page_secluded_eligible, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_secluded.eligible_for_secluded, 0, "");
-@@ -3230,7 +3252,9 @@ vm_pressure_monitor(
+@@ -3202,7 +3224,9 @@ vm_pressure_monitor(
  		return EINVAL;
  	}
  
@@ -359,7 +430,7 @@ index 7688dd9..8724a7f 100644
  		if (copyout((void *)&pages_reclaimed,
  		    uap->pages_reclaimed,
  		    sizeof(pages_reclaimed)) != 0) {
-@@ -3390,8 +3414,11 @@ SYSCTL_ULONG(_vm, OID_AUTO, vm_max_kernel_address, CTLFLAG_RD, (unsigned long *)
+@@ -3362,8 +3386,11 @@ SYSCTL_ULONG(_vm, OID_AUTO, vm_max_kernel_address, CTLFLAG_RD, (unsigned long *)
  #pragma clang diagnostic pop
  
  extern uint32_t vm_page_pages;
@@ -371,7 +442,7 @@ index 7688dd9..8724a7f 100644
  
  extern uint32_t vm_page_busy_absent_skipped;
  SYSCTL_UINT(_vm, OID_AUTO, page_busy_absent_skipped, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_busy_absent_skipped, 0, "");
-@@ -4389,41 +4416,41 @@ extern int c_report_age_enabled;
+@@ -4361,41 +4388,41 @@ extern int c_report_age_enabled;
  SYSCTL_INT(_vm_compressor, OID_AUTO, report_age, CTLFLAG_RW | CTLFLAG_LOCKED,
      &c_report_age_enabled, 0, "Enable compressor age telemetry reporting");
  
@@ -1122,10 +1193,10 @@ index da261ba..c3c018a 100644
  			panic("vm_object_compressor_pager_create(): "
  			    "no pager for object %p size 0x%llx\n",
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
-index 8457c73..5346f86 100644
+index 5fc146d..1aece64 100644
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
-@@ -801,15 +801,11 @@ vm_shared_region_create(
+@@ -798,15 +798,11 @@ vm_shared_region_create(
  			csm_setup_nested_address_space(nested_pmap, base_address, size);
  #endif /* CODE_SIGNING_MONITOR */
  			int vm_map_pageshift = PAGE_SHIFT;

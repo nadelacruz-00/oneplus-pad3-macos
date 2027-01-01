@@ -25,11 +25,11 @@ LVGL = f'lvgl-v{LOCK["lvgl"]["version"]}-lite'
 FONT = 'NotoSansCJKsc-Regular.otf'
 
 
-def prepare(out, inputs):
-    """Stage every pinned input into inputs and unpack LVGL, cJSON and the sysroot under out."""
+def prepare(out, inputs, debs):
+    """Stage the pinned inputs and unpack LVGL, cJSON and any requested sysroot packages."""
     build = runpy.run_path(str(REPO / 'tools/build'))
     inputs.mkdir(parents=True, exist_ok=True)
-    pins = [LOCK['lvgl'], *LOCK['cjson'], *LOCK['font'], *LOCK['deb']]
+    pins = [LOCK['lvgl'], *LOCK['cjson'], *LOCK['font'], *debs]
     for pin in pins:
         build['stage_file'](pin, inputs, inputs / pin['filename'])
     src = out / 'src'
@@ -44,7 +44,7 @@ def prepare(out, inputs):
         for name in ('cJSON.c', 'cJSON.h'):
             shutil.copyfile(inputs / name, src / 'cjson' / name)
         extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
-        for deb in LOCK['deb']:
+        for deb in debs:
             extract(inputs / deb['filename'], src / 'sysroot')
         stamp.write_text(key)
     return build
@@ -71,7 +71,7 @@ def ninja(obj, src, ui, cc, cflags, ldflags):
 
 
 def device(out, inputs):
-    build = prepare(out, inputs)
+    build = prepare(out, inputs, LOCK['deb'])
     obj = out / 'obj-arm64'
     ninja(obj, '/work/src', '/ui', 'clang --target=aarch64-linux-gnu --sysroot=/work/src/sysroot',
           '-DERHAI_UI_DEVICE -ffile-prefix-map=/work/=  -ffile-prefix-map=/ui/=',
@@ -93,7 +93,7 @@ def device(out, inputs):
 
 
 def host(out, inputs):
-    prepare(out, inputs)
+    prepare(out, inputs, ())
     obj = out / 'obj-host'
     ninja(obj, out / 'src', UI, os.environ.get('CC', 'cc'), '', '-Wl,--gc-sections -lm -lpthread')
     subprocess.run(['ninja', '-C', str(obj)], check=True)

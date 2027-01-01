@@ -35,7 +35,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Origin: https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/2438556c77c90c22c7b76e57eb8b40c44b35f1af/patches/k27/0061-k27-piano-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index 877e347..2265876 100644
+index 8c0b1e7..799c783 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
 @@ -112,6 +112,49 @@ SYSCTL_PROC(_machdep, OID_AUTO, wake_conttime,
@@ -132,10 +132,10 @@ index 04ecbbc..820fb8d 100644
  #endif
  			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
 diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
-index 7a1b3e6..a134df3 100644
+index 7a1b3e6..17dadfb 100644
 --- a/osfmk/arm64/sm8750_pm.c
 +++ b/osfmk/arm64/sm8750_pm.c
-@@ -1 +1,571 @@
+@@ -1 +1,580 @@
 +/*
 + * Copyright (c) 2026 the UniXNU-piano authors. Modifications to XNU under the Apple Public Source License 2.0.
 + *
@@ -161,13 +161,14 @@ index 7a1b3e6..a134df3 100644
 + * The domain states go to PSCI as Linux sends them (cpuidle-psci-domain, read as the specification): a cluster's state only
 + * from the last CPU of the cluster to idle, the system's only from the last CPU of all, the domain's param in place of the
 + * CPU's (not ORed), in OS-initiated mode, which Linux switches to at boot when PSCI_FEATURES(CPU_SUSPEND) has bit 0 (Gunyah's
-+ * HLOS gets 3). This CPU's next timer deadline and its cluster's (or every CPU's) must leave the state's min-residency; a DENIED
-+ * (another CPU woke) falls back to the CPU state at once. Level 3 needs the LLCC island slice reserved (sm8750_llcc_island).
++ * HLOS gets 3). This CPU's next timer deadline and its cluster's (or every CPU's) must leave the state's min-residency and its
++ * entry (Linux cpu_power_down_ok); a DENIED (another CPU woke) falls back to the CPU state at once. Level 3 needs the LLCC island
++ * slice reserved (sm8750_llcc_island).
 + * A state PSCI rejects as INVALID_PARAMETERS is disabled for that CPU (sm8750_pm_level_off).
 + *
 + * Choice: the deepest enabled level up to sm8750-cpuidle=N whose min-residency fits before the CPU's next timer deadline
-+ * (cpu_data rtcPop, what XNU programmed the decrementer with) and whose exit latency fits every latency hold
-+ * (sm8750_cpuidle_latency_hold), else WFI.
++ * (cpu_data rtcPop, what XNU programmed the decrementer with) and whose exit latency, a domain's with its entry, fits every
++ * latency hold (sm8750_cpuidle_latency_hold), else WFI.
 + *
 + * Counters per CPU and state (entries, time in the state, in counter ticks) in machdep.sm8750_cpuidle, with the AOP's RPMh sleep
 + * counters (aosd, cxsd, ddr: the proof of CX collapse and DDR self-refresh). machdep.sm8750_cpuidle_level changes the level at
@@ -275,11 +276,9 @@ index 7a1b3e6..a134df3 100644
 +static bool sm8750_osi_wanted;              /* a domain state is allowed and the firmware has the mode */
 +static bool sm8750_osi;                     /* OS-initiated mode in force */
 +
-+/* Exit-latency holds (sm8750_cpuidle_latency_hold): the tightest one, in us. */
++/* Exit-latency holds (sm8750_cpuidle_latency_hold_on): the CPUs in the high half, the us in the low one, 0 for a free slot. */
 +#define SM8750_LATENCY_SLOTS     8
-+static uint32_t sm8750_latency_slot[SM8750_LATENCY_SLOTS];
-+static _Atomic uint32_t sm8750_latency_us = UINT32_MAX;
-+static SIMPLE_LOCK_DECLARE(sm8750_latency_lock, 0);
++static _Atomic uint64_t sm8750_latency_slot[SM8750_LATENCY_SLOTS];
 +
 +/* What PSCI and Gunyah said at boot. */
 +static int64_t sm8750_psci_version = -1, sm8750_psci_suspend_features = -1, sm8750_psci_system_suspend = -1,
@@ -401,7 +400,7 @@ index 7a1b3e6..a134df3 100644
 +{
 +	pc->table = cdp->cpu_cluster_type == CLUSTER_TYPE_P ? sm8750_pm_states_p : sm8750_pm_states_e;
 +	for (int l = 0; l < SM8750_IDLE_LEVELS; l++) {
-+		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
++		nanoseconds_to_absolutetime((uint64_t)sm8750_pm_residency_us(pc->table, l) * NSEC_PER_USEC, &pc->residency_abs[l]);
 +	}
 +	const ml_topology_info_t *t = ml_get_topology_info();
 +	pc->cluster_mask = 0;
@@ -426,6 +425,20 @@ index 7a1b3e6..a134df3 100644
 +	return until;
 +}
 +
++/* The tightest hold on any of CPUS, UINT32_MAX for none. */
++static uint32_t
++sm8750_latency_of(uint32_t cpus)
++{
++	uint32_t tightest = UINT32_MAX;
++	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
++		const uint64_t hold = os_atomic_load(&sm8750_latency_slot[i], relaxed);
++		if ((hold >> 32) & cpus) {
++			tightest = MIN(tightest, (uint32_t)hold);
++		}
++	}
++	return tightest;
++}
++
 +/*
 + * The level for CPU, idle until UNTIL (abs), at most MAX; 0 is WFI (sm8750_pm_policy.h decides). With a level >= 1 the CPU's bit
 + * is set in the idle mask (sm8750_idle_do clears it after CPU_SUSPEND) and *param is the power_state.
@@ -435,7 +448,7 @@ index 7a1b3e6..a134df3 100644
 +{
 +	struct sm8750_pm_pick p = {
 +		.table = pc->table, .residency = pc->residency_abs, .disabled = pc->disabled, .max = max, .now = now, .until = until,
-+		.latency_us = os_atomic_load(&sm8750_latency_us, relaxed), .cluster_mask = pc->cluster_mask, .all_mask = sm8750_all_mask,
++		.latency_us = sm8750_latency_of(1u << cpu), .cluster_mask = pc->cluster_mask, .all_mask = sm8750_all_mask,
 +	};
 +	if (sm8750_pm_pick_cpu(&p) == 0) {
 +		return 0;
@@ -444,8 +457,10 @@ index 7a1b3e6..a134df3 100644
 +	p.idle = os_atomic_or_orig(&sm8750_idle_mask, 1u << cpu, acq_rel) | (1u << cpu);
 +	if (max >= 2 && (p.idle & p.cluster_mask) == p.cluster_mask) {
 +		p.cluster_until = sm8750_domain_until(p.cluster_mask);
++		p.cluster_latency_us = sm8750_latency_of(p.cluster_mask);
 +		if (max >= 3 && (p.idle & p.all_mask) == p.all_mask) {
 +			p.all_until = sm8750_domain_until(p.all_mask);
++			p.all_latency_us = sm8750_latency_of(p.all_mask);
 +		}
 +	}
 +	return sm8750_pm_pick_domain(&p, param);
@@ -509,41 +524,29 @@ index 7a1b3e6..a134df3 100644
 +/* ---- latency holds ---- */
 +
 +int
-+sm8750_cpuidle_latency_hold(uint32_t max_exit_us)
++sm8750_cpuidle_latency_hold_on(uint32_t cpus, uint32_t max_exit_us)
 +{
-+	int handle = -1;
-+	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
-+	uint32_t tightest = UINT32_MAX;
++	const uint64_t hold = (uint64_t)cpus << 32 | max_exit_us;
 +	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
-+		if (handle < 0 && sm8750_latency_slot[i] == 0) {
-+			sm8750_latency_slot[i] = max_exit_us ? max_exit_us : 1;
-+			handle = i;
-+		}
-+		if (sm8750_latency_slot[i] != 0 && sm8750_latency_slot[i] < tightest) {
-+			tightest = sm8750_latency_slot[i];
++		if (os_atomic_cmpxchg(&sm8750_latency_slot[i], 0, hold, release)) {
++			return i;
 +		}
 +	}
-+	os_atomic_store(&sm8750_latency_us, tightest, release);
-+	simple_unlock(&sm8750_latency_lock);
-+	return handle;
++	return -1;
++}
++
++int
++sm8750_cpuidle_latency_hold(uint32_t max_exit_us)
++{
++	return sm8750_cpuidle_latency_hold_on(UINT32_MAX, max_exit_us);
 +}
 +
 +void
 +sm8750_cpuidle_latency_release(int handle)
 +{
-+	if (handle < 0 || handle >= SM8750_LATENCY_SLOTS) {
-+		return;
++	if (handle >= 0 && handle < SM8750_LATENCY_SLOTS) {
++		os_atomic_store(&sm8750_latency_slot[handle], 0, release);
 +	}
-+	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
-+	sm8750_latency_slot[handle] = 0;
-+	uint32_t tightest = UINT32_MAX;
-+	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
-+		if (sm8750_latency_slot[i] != 0 && sm8750_latency_slot[i] < tightest) {
-+			tightest = sm8750_latency_slot[i];
-+		}
-+	}
-+	os_atomic_store(&sm8750_latency_us, tightest, release);
-+	simple_unlock(&sm8750_latency_lock);
 +}
 +
 +/* ---- the report ---- */
@@ -580,7 +583,7 @@ index 7a1b3e6..a134df3 100644
 +{
 +	size_t n = (size_t)snprintf(buf, len, "level %d of %d, %s mode, latency limit %u us; psci version %#llx, CPU_SUSPEND "
 +	    "features %lld\n", os_atomic_load(&sm8750_cpuidle_cur, relaxed), sm8750_cpuidle_max, sm8750_osi ? "OS-initiated" :
-+	    "platform-coordinated", os_atomic_load(&sm8750_latency_us, relaxed),
++	    "platform-coordinated", sm8750_latency_of(sm8750_all_mask),
 +	    sm8750_psci_version, sm8750_psci_suspend_features);
 +	unsigned max = (unsigned)ml_get_max_cpu_number();
 +	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
@@ -696,6 +699,12 @@ index 7a1b3e6..a134df3 100644
 +}
 +
 +int
++sm8750_cpuidle_latency_hold_on(uint32_t cpus __unused, uint32_t max_exit_us __unused)
++{
++	return -1;
++}
++
++int
 +sm8750_cpuidle_latency_hold(uint32_t max_exit_us __unused)
 +{
 +	return -1;
@@ -708,10 +717,10 @@ index 7a1b3e6..a134df3 100644
 +
 +#endif /* defined(XNU_VM_GUEST) */
 diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
-index c1805b9..f763f78 100644
+index c1805b9..93ec7cd 100644
 --- a/osfmk/arm64/sm8750_pm.h
 +++ b/osfmk/arm64/sm8750_pm.h
-@@ -1,3 +1,36 @@
+@@ -1,3 +1,39 @@
 +/*
 + * CPU idle through PSCI CPU_SUSPEND (sm8750-cpuidle), and system sleep as suspend-to-idle (sm8750-sleep), native on
 + * SM8750 (EL1 under Gunyah). The watchdog's owner and the boot guard are in
@@ -739,16 +748,19 @@ index c1805b9..f763f78 100644
 +int sm8750_cpuidle_level(void);
 +int sm8750_cpuidle_set_level(int level);
 +/*
-+ * An exit-latency hold: while held, no idle state slower than MAX_EXIT_US to leave is entered. Returns a handle for the release, -1 when the 8 slots are
-+ * taken. Thread or interrupt context; cheap. Native kexts link it by name (the KC builder resolves kernel symbols).
++ * An exit-latency hold: while held, CPUS (a mask) enter no idle state slower than MAX_EXIT_US to leave (a domain with one of them:
++ * to enter and leave); sm8750_cpuidle_latency_hold is one on all. For an interrupt that is the boot CPU, which takes every SPI.
++ * Returns a handle for the release, -1 when the 8 slots are taken. Thread or interrupt context; cheap. Native kexts link it by name
++ * (the KC builder resolves kernel symbols).
 + */
++int sm8750_cpuidle_latency_hold_on(uint32_t cpus, uint32_t max_exit_us);
 +int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
 +void sm8750_cpuidle_latency_release(int handle);
 +
  /*
   * The Gunyah watchdog's one owner (machine_routines.c). WHO is a SM8750_WDT_* of sm8750_guard_policy.h; the first holder
   * enables it (bite 32 s after the last ping), the last one out disables it. hold returns whether it is enabled; ping is a
-@@ -35,3 +68,6 @@ void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
+@@ -35,3 +71,6 @@ void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
  size_t erhai_panic_record_format(char *buf, size_t len);
  size_t erhai_panic_area_format(char *buf, size_t len);
  const char *erhai_panic_console(uint32_t *len);
@@ -757,10 +769,10 @@ index c1805b9..f763f78 100644
 +#endif /* _ARM64_SM8750_PM_H_ */
 diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
 new file mode 100644
-index 0000000..d1fcf77
+index 0000000..63d9e2e
 --- /dev/null
 +++ b/osfmk/arm64/sm8750_pm_policy.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,120 @@
 +/*
 + * The decisions of osfmk/arm64/sm8750_pm.c that touch no hardware, as plain inline C so that they are host-tested.
 + * No kernel headers.
@@ -796,14 +808,15 @@ index 0000000..d1fcf77
 +/* The inputs of one idle choice; times in one unit (the caller's), RESIDENCY per level in it. */
 +struct sm8750_pm_pick {
 +	const struct sm8750_pm_state *table;
-+	const uint64_t *residency;
++	const uint64_t *residency;      /* sm8750_pm_residency_us */
 +	const uint8_t *disabled;
 +	int      max;                   /* the deepest level allowed: 3 only with the LLCC island reserved */
 +	uint64_t now, until;            /* now, and this CPU's next deadline */
-+	uint32_t latency_us;            /* the tightest exit-latency hold (UINT32_MAX: none) */
++	uint32_t latency_us;            /* the tightest exit-latency hold on this CPU (UINT32_MAX: none) */
 +	uint32_t idle;                  /* the CPUs in a PSCI state, this one included */
 +	uint32_t cluster_mask, all_mask;
 +	uint64_t cluster_until, all_until;   /* the earliest deadline of the cluster's CPUs, of all CPUs (when they are all idle) */
++	uint32_t cluster_latency_us, all_latency_us;   /* and the tightest hold on one of them */
 +};
 +
 +/*
@@ -817,6 +830,13 @@ index 0000000..d1fcf77
 +sm8750_pm_level_off(int64_t r)
 +{
 +	return r == SM8750_PSCI_INVALID_PARAMETERS;
++}
++
++/* How long an idle period must be for a level: a domain's state counts the way in as well (Linux governor.c cpu_power_down_ok). */
++static inline uint32_t
++sm8750_pm_residency_us(const struct sm8750_pm_state *table, int level)
++{
++	return table[level].residency_us + (level >= 2 ? table[level].entry_us : 0);
 +}
 +
 +static inline bool
@@ -833,19 +853,25 @@ index 0000000..d1fcf77
 +	       p->table[1].exit_us <= p->latency_us ? 1 : 0;
 +}
 +
++/* Whether a domain's state may be entered, its CPUs idle until UNTIL and held to LATENCY_US: an interrupt on the way in waits. */
++static inline bool
++sm8750_pm_domain_ok(const struct sm8750_pm_pick *p, int level, uint64_t until, uint32_t latency_us)
++{
++	return p->max >= level && !p->disabled[level] && p->table[level].entry_us + p->table[level].exit_us <= latency_us &&
++	       sm8750_pm_fits(p->now, until, p->residency[level]);
++}
++
 +/* With the CPU state chosen: the deepest domain level (1..3) and its param, as Linux's OSI domain idle sends it (the domain's
 + * param in place of the CPU's): a cluster's only when this CPU completes it, the system's only when all CPUs are idle. */
 +static inline int
 +sm8750_pm_pick_domain(const struct sm8750_pm_pick *p, uint32_t *param)
 +{
 +	*param = p->table[1].param;
-+	if (p->max < 2 || (p->idle & p->cluster_mask) != p->cluster_mask || p->disabled[2] || p->table[2].exit_us > p->latency_us ||
-+	    !sm8750_pm_fits(p->now, p->cluster_until, p->residency[2])) {
++	if ((p->idle & p->cluster_mask) != p->cluster_mask || !sm8750_pm_domain_ok(p, 2, p->cluster_until, p->cluster_latency_us)) {
 +		return 1;
 +	}
 +	*param = p->table[2].param;
-+	if (p->max < 3 || (p->idle & p->all_mask) != p->all_mask || p->disabled[3] ||
-+	    p->table[3].exit_us > p->latency_us || !sm8750_pm_fits(p->now, p->all_until, p->residency[3])) {
++	if ((p->idle & p->all_mask) != p->all_mask || !sm8750_pm_domain_ok(p, 3, p->all_until, p->all_latency_us)) {
 +		return 2;
 +	}
 +	*param = p->table[3].param;

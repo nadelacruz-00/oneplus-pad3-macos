@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The NT36536 (XN242, two cascaded chips without flash): identification, firmware download and touch report.
- * Header only, C and C++, no C library; TouchSpiTiming.h says what the including file provides.
+ * Header only, C and C++, no C library; TouchSpiTiming.h says what the including file provides, and touch_spi_engine() below.
  * Register sequence references drivers/input/touchscreen/nt36536/nt36536.c (linux-sm8750
  * e87020348141086978e542fcd9661fbf4359e82a) and the XN242 cascade SRAM layout in
  * linux0922/UniXNU-erhai@5d1f305549cb2c5376f583e08a628546efca064b. */
@@ -55,24 +55,31 @@ struct nt36536_contact {
     int32_t x, y;
 };
 
+/* One whole chip select over a serial engine: first and size bytes of tx, or first, one byte of 0 and size bytes into rx.
+ * 0: there is none, or it failed, and the pins have to do it. */
+static inline int touch_spi_engine(struct touch_spi *spi, uint8_t first, const uint8_t *tx, uint8_t *rx, unsigned size);
+
 static inline void nt36536_select_page(struct touch_spi *spi, uint32_t address)
 {
+    const uint8_t page[2] = {(uint8_t)(address >> 15), (uint8_t)(address >> 7)};
     int mosi_high = 1;
+    if (touch_spi_engine(spi, 0xff, page, 0, sizeof(page))) return;
     touch_spi_begin(spi);
     touch_spi_set(spi, TOUCH_SPI_MOSI, 1);
     touch_spi_write_byte(spi, 0xff, &mosi_high, 1);
-    touch_spi_write_byte(spi, (uint8_t)(address >> 15), &mosi_high, 1);
-    touch_spi_write_byte(spi, (uint8_t)(address >> 7), &mosi_high, 1);
+    for (unsigned n = 0; n < sizeof(page); ++n) touch_spi_write_byte(spi, page[n], &mosi_high, 1);
     touch_spi_end(spi);
 }
 
 static inline void nt36536_write(struct touch_spi *spi, uint32_t address, const uint8_t *data, unsigned size)
 {
+    const uint8_t first = (uint8_t)(0x80u | (address & 0x7fu));
     int mosi_high = 1;
     nt36536_select_page(spi, address);
+    if (touch_spi_engine(spi, first, data, 0, size)) return;
     touch_spi_begin(spi);
     touch_spi_set(spi, TOUCH_SPI_MOSI, 1);
-    touch_spi_write_byte(spi, (uint8_t)(0x80u | (address & 0x7fu)), &mosi_high, 1);
+    touch_spi_write_byte(spi, first, &mosi_high, 1);
     for (unsigned n = 0; n < size; ++n) touch_spi_write_byte(spi, data[n], &mosi_high, 1);
     touch_spi_end(spi);
 }
@@ -87,11 +94,13 @@ static inline void nt36536_write_word(struct touch_spi *spi, uint32_t address, u
 
 static inline void nt36536_read(struct touch_spi *spi, uint32_t address, uint8_t *data, unsigned size)
 {
+    const uint8_t first = (uint8_t)(address & 0x7fu);
     int mosi_high = 0;
     nt36536_select_page(spi, address);
+    if (touch_spi_engine(spi, first, 0, data, size)) return;
     touch_spi_begin(spi);
     touch_spi_set(spi, TOUCH_SPI_MOSI, 0);
-    touch_spi_write_byte(spi, (uint8_t)(address & 0x7fu), &mosi_high, 0);
+    touch_spi_write_byte(spi, first, &mosi_high, 0);
     touch_spi_write_byte(spi, 0, &mosi_high, 0);
     touch_spi_pace(spi);
     for (unsigned n = 0; n < size; ++n) data[n] = touch_spi_read_byte(spi);
@@ -105,12 +114,14 @@ static inline int nt36536_read_trim(struct touch_spi *spi, struct nt36536_trim *
     const uint8_t zeros[6] = {0, 0, 0, 0, 0, 0};
     nt36536_write(spi, 0x1fb104, zeros, sizeof(zeros));
     /* Linux leaves the trim page selected between the dummy write and read. */
-    touch_spi_sample(spi, levels, 1u << TOUCH_SPI_CS);
-    touch_spi_begin(spi);
-    trim->address_rx = touch_spi_exchange_byte(spi, 0x04, levels);
-    trim->dummy_rx = touch_spi_exchange_byte(spi, 0, 0);
-    for (unsigned n = 0; n < sizeof(trim->id); ++n) trim->id[n] = touch_spi_exchange_byte(spi, 0, 0);
-    touch_spi_end(spi);
+    if (!touch_spi_engine(spi, 0x04, 0, trim->id, sizeof(trim->id))) {
+        touch_spi_sample(spi, levels, 1u << TOUCH_SPI_CS);
+        touch_spi_begin(spi);
+        trim->address_rx = touch_spi_exchange_byte(spi, 0x04, levels);
+        trim->dummy_rx = touch_spi_exchange_byte(spi, 0, 0);
+        for (unsigned n = 0; n < sizeof(trim->id); ++n) trim->id[n] = touch_spi_exchange_byte(spi, 0, 0);
+        touch_spi_end(spi);
+    }
     /* Byte two is unmasked in the silicon trim table. */
     return trim->id[0] == 0x15 && trim->id[1] == 0x0e && trim->id[3] == 0x23 && trim->id[4] == 0x65 && trim->id[5] == 0x03;
 }

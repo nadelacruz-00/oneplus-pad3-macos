@@ -755,16 +755,19 @@ struct PeerAssocConf {
   bool seen = false;
   uint32_t vdevId = 0;
   uint8_t peer[6] = {};
+  uint32_t status = 0;
 };
 
 inline bool assocParsePeerAssocConf(PeerAssocConf &out, const uint8_t *payload, uint32_t length)
 {
   uint32_t size = 0;
   const uint8_t *ev = wmiFind(payload, length, kWmiTagPeerAssocConfEvent, &size);
-  if (!ev || size < 3 * 4) return false;
+  // qcacld fw-api wmi_unified.h wmi_peer_assoc_conf_event_fixed_param: the status after the address, 0 accepted.
+  if (!ev || size < 4 * 4) return false;
   out.seen = true;
   out.vdevId = wmiGet(ev, 0);
   for (unsigned i = 0; i < 6; ++i) out.peer[i] = ev[4 + i];
+  out.status = wmiGet(ev, 3);
   return true;
 }
 

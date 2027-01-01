@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // The user client VideoToolbox opens (vt/Sm8750VideoVTParavirt.cpp): each message reaches the host with its own client's surfaces, and
-// a queue that could not be mapped leaves nothing behind.
+// a queue that could not be mapped leaves nothing behind, and messages the framework left in the queue are announced again.
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -13,10 +13,17 @@ OSObject *hostMake_AppleVideoToolboxParavirtualizationUserClient();
 namespace {
 constexpr unsigned kSurfaces = 5;   // the most a message carries
 std::atomic<unsigned> gMessages{0};
+bool (*gSend)(void *, const uint8_t *, uint32_t);
+void *gTransport;
 }
 
 extern "C" {
-void *droidvm_vthost_client_open(void *, bool (*)(void *, const uint8_t *, uint32_t), task_t task, int) { return task; }
+void *droidvm_vthost_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int)
+{
+  gTransport = transport;
+  gSend = send;
+  return task;
+}
 bool droidvm_vthost_available(void) { return true; }
 void droidvm_vthost_client_close(void *) {}
 int droidvm_vthost_message(void *host, const uint8_t *, uint32_t, const uint32_t *surfaces, unsigned count)
@@ -96,11 +103,58 @@ void queueMappingFails()
   assert(c->registerNotificationPort(1, 0, 0) == kIOReturnSuccess);
   close(c);
 }
+
+// VideoToolbox's reader (VTParavirtualizationSupport 27.3.1): one notification, then messages until the queue is empty or a handler
+// refuses one, then selector 4.
+void readerStopsAtARefusedMessage()
+{
+  IOUserClient *c = open(0x100);
+  uint64_t out[3] = {};
+  assert(buffers(c, out) == kIOReturnSuccess);
+  auto &queue = *reinterpret_cast<IODataQueueMemory *>(uintptr_t(out[2]));
+  unsigned &posted = IOSharedDataQueue::notifications, taken = 0, placed = 0;
+  posted = 0;
+  const auto read = [&] {
+    for (bool refused = false; !refused && queue.head != queue.tail;) {
+      uint32_t size;
+      std::memcpy(&size, queue.queue + queue.head, sizeof size);
+      refused = queue.queue[queue.head + sizeof size] == 'x';
+      queue.head += sizeof size + size;
+      placed += !refused;
+    }
+    IOExternalMethodArguments none;
+    assert(c->externalMethod(4, &none, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+  };
+  const uint8_t message[] = {'a'}, refused[] = {'x'};
+  for (const uint8_t *m : {refused, refused, message, message}) assert(gSend(gTransport, m, 1));
+  while (taken != posted) { ++taken; read(); }
+  assert(placed == 2 && posted == 3);
+  assert(gSend(gTransport, message, 1));   // empty again: the queue's own notification
+  while (taken != posted) { ++taken; read(); }
+  assert(placed == 3 && posted == 4);
+
+  // A reader without memory for the next message leaves it there: it is told once more, and once for each message sent after that.
+  const auto takeNothing = [&] {
+    IOExternalMethodArguments none;
+    assert(c->externalMethod(4, &none, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+  };
+  assert(gSend(gTransport, message, 1) && posted == 5);
+  while (taken != posted) { assert(++taken < 20); takeNothing(); }
+  assert(posted == 6);
+  assert(gSend(gTransport, message, 1) && posted == 6);
+  takeNothing();
+  takeNothing();
+  assert(posted == 7);
+  while (taken != posted) { ++taken; read(); }
+  assert(placed == 5 && posted == 7);
+  close(c);
+}
 }
 
 int main()
 {
   queueMappingFails();
+  readerStopsAtARefusedMessage();
   twoClientsSendAtOnce();
   std::printf("vt_client_host: PASS\n");
 }

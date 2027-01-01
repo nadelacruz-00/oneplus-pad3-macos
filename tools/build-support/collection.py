@@ -33,6 +33,14 @@ COVER_RULE = 'Erhai cover multitouch'
 SANDBOX = 'com.apple.security.sandbox'
 SANDBOX_SYSCTLBYNAME = '_k27_sandbox_sysctlbyname'
 
+# Sysctls for the kernel's own tests that any program may write: a series patch keeps them in DEBUG kernels.
+TEST_SYSCTLS = (
+    'debug_num_swap_files_configured', 'kern_file_perm_guard_exception', 'kern_sched_task_set_no_smt',
+    'kern_sched_thread_set_no_smt', 'kern_thread_block_hint', 'kern_turnstiles_test_lock', 'kern_turnstiles_test_unlock',
+    'kern_unwedge_thread', 'kern_wedge_thread', 'vm_dbg_range_lock_wakeup', 'vm_dbg_vm_entry_lock_block',
+    'vm_dbg_vm_entry_read_count', 'vm_fbdp_no_panic', 'vm_footprint_suspend', 'vm_footprint_suspend_allowed',
+    'vm_panic_object_not_alive', 'vm_task_no_footprint_for_debug')
+
 CODE = '__TEXT_EXEC'
 # A moved code segment keeps its offset in the collection's 16 KiB page, so the low 12 bits that
 # ADD and LDR add to an ADRP page stay valid.
@@ -76,14 +84,24 @@ def extra_rebinds(path, fileset_kc):
 def cover_personality(entries):
     # Inherit parser and preference defaults from the pinned donor at build time.
     # Only the UART cover has a mechanical switch without force or an actuator.
+    # The pinned 613 donor is the 90 Hz USB Magic Trackpad 2, which carries
+    # HIDPointerReportRate=0 and a 48545/65536 (~0.7407) multiplier that
+    # ReportIntervalServiceFilter only recomputes for Bluetooth transports.
+    # Built-in 120 Hz MacBook trackpads (AppleTopCaseDriverV2 Mac MTP MT
+    # personalities) set HIDPointerReportRate=120 and omit those two keys;
+    # the cover's touchpad also scans at ~120 Hz (~8 ms).
     entry = next(e for e in entries if e['CFBundleIdentifier'] == TOPCASE)
     rules = entry['IOKitPersonalities']
     stock = rules[MT_RULE]
+    defaults = dict(stock['DefaultMultitouchProperties'],
+                    ForceSupported=False, ActuationSupported=False,
+                    HIDPointerReportRate=120)
+    defaults.pop('HIDPointerAccelerationMultiplier', None)
+    defaults.pop('HIDPointerAccelerationTargetRateUs', None)
     rules[COVER_RULE] = dict(stock,
         IOParentMatch={'IOProviderClass': 'ErhaiCoverHID'},
         IOProbeScore=stock.get('IOProbeScore', 0) + 1,
-        DefaultMultitouchProperties=dict(stock['DefaultMultitouchProperties'],
-                                         ForceSupported=False, ActuationSupported=False))
+        DefaultMultitouchProperties=defaults)
 
 
 def check_trackpad(bundles, executables):
@@ -109,9 +127,21 @@ def check_trackpad(bundles, executables):
     defaults = cover['DefaultMultitouchProperties']
     if (cover['IOParentMatch'] != {'IOProviderClass': 'ErhaiCoverHID'}
             or cover['IOProbeScore'] <= rules[MT_RULE].get('IOProbeScore', 0)
-            or defaults['ForceSupported'] is not False or defaults['ActuationSupported'] is not False):
+            or defaults['ForceSupported'] is not False or defaults['ActuationSupported'] is not False
+            or defaults.get('HIDPointerReportRate') != 120
+            or 'HIDPointerAccelerationMultiplier' in defaults
+            or 'HIDPointerAccelerationTargetRateUs' in defaults):
         raise ValueError('Invalid cover-specific trackpad capabilities')
     print(f'{MT_RULE} and {COVER_RULE} backed by {MT_DRIVER} fileset entry')
+
+
+def check_sysctls(symbols):
+    symbols = set(symbols)
+    if '_sysctl__vm_region_footprint' not in symbols:
+        raise ValueError('The kernel has no symbols of its sysctls to check')
+    left = [name for name in TEST_SYSCTLS if f'_sysctl__{name}' in symbols]
+    if left:
+        raise ValueError(f'Test sysctls that any program may write are in the kernel: {", ".join(left)}')
 
 
 def readback(path, expected, codeless):
@@ -123,6 +153,7 @@ def readback(path, expected, codeless):
     plist = plistlib.loads(collection.data[start:start + info['size']].rstrip(b'\0'))
     bundles = plist['_PrelinkInfoDictionary']
     check_trackpad(bundles, collection.entries)
+    check_sysctls(name for name, *_ in collection.symbols(collection.macho('com.apple.kernel')))
     names = {b['CFBundleIdentifier'] for b in bundles}
     for b in bundles:
         missing = set(b.get('OSBundleLibraries', {})) - names

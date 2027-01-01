@@ -6,17 +6,10 @@
 void par_defaults(ParConfig *c)
 {
     ps_rotation_defaults(&c->rot);
-    c->detach_hold_ms = 1500;
     c->verify_ms = 2000;
     c->retry_first_ms = 2000;
     c->retry_max_ms = 60000;
     c->touch_retry_ms = 5000;
-    c->unknown_cover_attached = 0;
-}
-
-static int attached_value(const ParAgent *a, int cover)
-{
-    return cover == PAR_COVER_ATTACHED || (cover == PAR_COVER_UNKNOWN && a->cfg.unknown_cover_attached);
 }
 
 void par_init(ParAgent *a, const ParConfig *c)
@@ -24,8 +17,7 @@ void par_init(ParAgent *a, const ParConfig *c)
     a->cfg = *c;
     ps_rotation_init(&a->rot);
     a->cover = PAR_COVER_UNKNOWN;
-    a->hold_until = 0;
-    a->force = attached_value(a, PAR_COVER_UNKNOWN);
+    a->force = 0;
     a->edge = PS_EDGE_NONE;
     a->locked = 0;
     a->blocked = 0;
@@ -52,28 +44,11 @@ int par_edge_of_degrees(const ParConfig *c, int degrees)
     return PS_EDGE_NONE;
 }
 
-/* The cover now: 1 attached (0 degrees wanted), 2 detached a moment ago (the sensor does not count yet), 0 not in the way. */
-static int cover_now(const ParAgent *a, uint64_t now)
+void par_cover(ParAgent *a, int cover)
 {
-    if (attached_value(a, a->cover)) return 1;
-    if (a->hold_until && now < a->hold_until) return 2;
-    return 0;
-}
-
-void par_cover(ParAgent *a, int cover, uint64_t now_ms)
-{
-    if (cover != PAR_COVER_ATTACHED && cover != PAR_COVER_DETACHED) cover = PAR_COVER_UNKNOWN;
     if (cover == a->cover) return;
-    const int was = attached_value(a, a->cover), is = attached_value(a, cover);
     a->cover = cover;
-    if (is && !was) {
-        a->force = 1;
-        a->hold_until = 0;
-    } else if (was && !is) {
-        a->force = 0;
-        a->hold_until = now_ms + a->cfg.detach_hold_ms;
-    }
-    a->rot.edge = PS_EDGE_NONE;          /* after any change of the cover an edge settles afresh */
+    a->force = cover == PAR_COVER_ATTACHED && a->edge == PS_EDGE_NONE && !a->locked;
 }
 
 void par_edge(ParAgent *a, int edge, uint64_t now_ms)
@@ -84,6 +59,7 @@ void par_edge(ParAgent *a, int edge, uint64_t now_ms)
         a->failures = a->backoff_ms = 0;
         a->retry_at = 0;
     }
+    if (edge != PS_EDGE_NONE) a->force = 0;
     a->edge = edge;
     if (a->manual && edge != PS_EDGE_NONE && edge != a->manual_edge) a->manual = 0;   /* turned to another edge: automatic again */
 }
@@ -167,23 +143,17 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
         d.why = "the rotation shown is not known yet";
         return d;
     }
-    const int cover = cover_now(a, now_ms);
+    if (a->shown == 0) a->force = 0;
     const uint64_t changed = a->rot.changed_ms;   /* a rotation wanted but not applied now does not start the minimum interval */
-    if (cover == 1) {
-        a->rot.edge = PS_EDGE_NONE;
-        d.why = "the keyboard cover is attached";
-        if (!a->force || a->shown == 0) return d;
+    if (a->force) {
         d.want = 0;
+        d.why = "the keyboard cover was attached";
         if (now_ms - a->rot.changed_ms < a->cfg.rot.min_interval_ms) {
-            d.why = "the keyboard cover is attached: 0 after the minimum interval";
+            d.why = "the keyboard cover was attached: 0 after the minimum interval";
             return d;
         }
-    } else if (cover == 2) {
-        a->rot.edge = PS_EDGE_NONE;
-        d.why = "the keyboard cover was just detached";
-        return d;
     } else {
-        const int r = ps_rotation_step(&a->rot, &a->cfg.rot, a->edge, 0, a->locked || a->manual, now_ms);
+        const int r = ps_rotation_step(&a->rot, &a->cfg.rot, a->edge, a->locked || a->manual, now_ms);
         if (r < 0 || r == a->shown) {
             a->rot.rotation = a->shown;
             d.why = a->locked ? "rotation locked" : a->manual ? "a rotation chosen by hand holds until the tablet turns"
@@ -213,12 +183,9 @@ uint64_t par_deadline(const ParAgent *a, uint64_t now_ms)
         const uint64_t verify = a->asked_ms + a->cfg.verify_ms;   /* read it back every 250 ms until then */
         TAKE(now_ms + 250 < verify ? now_ms + 250 : verify);
     } else if (a->shown >= 0) {
-        const int cover = cover_now(a, now_ms);
         uint64_t at = 0;
-        if (cover == 1) {
-            if (a->force && a->shown != 0) at = a->rot.changed_ms + a->cfg.rot.min_interval_ms;
-        } else if (cover == 2) {
-            at = a->hold_until;
+        if (a->force && a->shown != 0) {
+            at = a->rot.changed_ms + a->cfg.rot.min_interval_ms;
         } else if (!a->locked && !a->manual && a->edge != PS_EDGE_NONE && a->cfg.rot.degrees[a->edge] != a->shown) {
             const uint64_t settle = a->rot.edge == a->edge ? a->rot.edge_since + a->cfg.rot.settle_ms : now_ms;
             const uint64_t interval = a->rot.rotation >= 0 ? a->rot.changed_ms + a->cfg.rot.min_interval_ms : 0;

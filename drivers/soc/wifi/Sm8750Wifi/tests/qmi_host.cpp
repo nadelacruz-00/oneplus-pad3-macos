@@ -1690,10 +1690,10 @@ static void testWindow()
   CHECK(iova::translate(w, 0x40000000) == 0);                                  // another gigabyte: nothing is mapped
   // Default non-coherent VMSAv8-64 block descriptor pairs with default apply(coherent=false, MAIR0=0x44):
   // UXN(54)|PXN(53)|AF(10)|AP_RW(6)|AttrIndx0(0)|Block(0).
-  CHECK(iova::blockDesc(arenaPa) == (arenaPa | 0x0060000000000441ull));
+  CHECK(iova::blockDesc(arenaPa) == (arenaPa | 0x0060000000000c41ull));
   for (uint32_t block = 0; block < w.blocks; ++block) {
     const uint64_t pa = arenaPa + uint64_t(block) * kIovaBlockBytes;
-    CHECK(table[512 + (kIovaWindowBase >> 21) + block] == (pa | 0x0060000000000441ull));
+    CHECK(table[512 + (kIovaWindowBase >> 21) + block] == (pa | 0x0060000000000c41ull));
   }
   // Coherent VMSAv8-64 block descriptor pairs with apply(coherent=true, MAIR0=0xf404ff44):
   // UXN(54)|PXN(53)|AF(10)|SH_IS(9:8=3)|AP_RW(6)|AttrIndx1(2)|Block(0).
@@ -1701,10 +1701,10 @@ static void testWindow()
     std::vector<uint64_t> cohTable(2 * 512, 0);
     iova::Window cw;
     CHECK(iova::buildWindow(cw, cohTable.data(), cohTable.data() + 512, tablePa, arenaPa, 24u << 20, kIovaWindowBase, true));
-    CHECK(iova::blockDesc(arenaPa, true) == (arenaPa | 0x0060000000000745ull));
+    CHECK(iova::blockDesc(arenaPa, true) == (arenaPa | 0x0060000000000f45ull));
     for (uint32_t block = 0; block < cw.blocks; ++block) {
       const uint64_t pa = arenaPa + uint64_t(block) * kIovaBlockBytes;
-      CHECK(cohTable[512 + (kIovaWindowBase >> 21) + block] == (pa | 0x0060000000000745ull));
+      CHECK(cohTable[512 + (kIovaWindowBase >> 21) + block] == (pa | 0x0060000000000f45ull));
     }
   }
   // 64-bit MHI context rp/wp load64/store64 round-trips full 36-bit physical addresses at 4-byte-aligned offsets (28, 36).

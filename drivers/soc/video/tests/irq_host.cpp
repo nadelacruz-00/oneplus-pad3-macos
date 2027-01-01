@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for VideoIrq.h: the power-off waits for a handler still running however long it takes; a busy decoder's back-to-back
-// messages never count as a storm; only a stuck line does, and a new enable judges it afresh.
+// messages never count as a storm; only a stuck line does, and a new enable judges it afresh. No clear loses a message's wakeup.
 #include "../VideoIrq.h"
 #include <atomic>
 #include <cassert>
@@ -10,6 +10,12 @@
 
 int main ()
 {
+  for (uint32_t status = 0; status <= 4u; status += 4u) {
+    // The firmware raises a message after the handler read the status: the clear takes its interrupt away.
+    bool line = true, looked = false;
+    const bool handled = video_irq::acknowledge (status, 4u, [&] { line = false; }, [&] { looked = !line; });
+    assert (looked && handled == (status == 4u));
+  }
   {
     volatile uint32_t inFlight = 1;
     std::atomic<bool> left { false };

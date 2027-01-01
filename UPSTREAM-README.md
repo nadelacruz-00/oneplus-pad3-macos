@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-> **This is upstream's README (v1.2.0), for the OnePlus Pad 2 Pro (OPD2413).** For the OnePlus Pad 3 (OPD2415), read [README.md](README.md).
+> **This is upstream's README (v1.3.0), for the OnePlus Pad 2 Pro (OPD2413).** For the OnePlus Pad 3 (OPD2415), read [README.md](README.md).
 
 <div align="center">
 
@@ -13,7 +13,7 @@ Not a virtual machine, a remote desktop or an emulator: the macOS kernel runs di
 
 [![release](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=release&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3.1-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[Highlights](#highlights) · [Screenshots](#screenshots) · [Tech specs](#tech-specs) · [Status](#status) · [Install](#install) · [Articles](#articles) · [FAQ](#faq) · [How it works](#how-it-works) · [Sponsor](#sponsor) · [Changelog](CHANGELOG.en.md) · [中文](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.2.0/README.md)
+[Highlights](#highlights) · [Screenshots](#screenshots) · [Tech specs](#tech-specs) · [Status](#status) · [Install](#install) · [Articles](#articles) · [FAQ](#faq) · [How it works](#how-it-works) · [Sponsor](#sponsor) · [Changelog](CHANGELOG.en.md) · [中文](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.3.0/README.md)
 
 <a href="docs/images/front-page/desktop.en.jpg"><img src="docs/images/front-page/tablet.en.jpg" alt="macOS on the OnePlus Pad 2 Pro, showing About This Mac" width="100%"></a>
 
@@ -30,6 +30,8 @@ Supported models:
 - **OnePlus Pad 3** (OPD2415)
 
 Versions with 8 GB, 12 GB or 16 GB of RAM and 256 GB or 512 GB of storage can be installed. All three models use the same `installer.img`, and the installer recognises the model by itself; see the [installation guide](docs/INSTALL.en.md#tablet).
+
+For the OnePlus 13 phone, see [oneplus13-macos](https://github.com/yzddmr6/oneplus13-macos).
 
 ## Highlights
 
@@ -70,7 +72,7 @@ All captured on the tablet; click one to enlarge it.
 | **Processor** | Snapdragon 8 Elite, all eight cores enabled, up to 4.32 GHz, with performance on par with Linux on the same device |
 | **Graphics and compute** | Adreno 830, up to 1100 MHz; Metal 4, hardware ray tracing and mesh shaders; OpenGL, OpenCL, WebGPU, PyTorch, MLX and llama.cpp are accelerated by the GPU too |
 | **Memory and storage** | 8, 12 or 16 GB of memory, 15.26 GB of it available on the 16 GB model; about 4.35 GB/s sequential reads from the internal storage |
-| **Built-in display** | 13.2 inches, 3392 × 2400, P3 wide colour; 90, 120 and 144 Hz; auto-brightness, True Tone and auto-rotation |
+| **Built-in display** | 13.2 inches, 3392 × 2400, P3 wide colour; 60, 90, 120 and 144 Hz; auto-brightness, True Tone and auto-rotation |
 | **External displays** | Up to 5K at 60 Hz, 4K at 120 Hz and 1440p at 144 Hz, with Display Stream Compression (DSC) |
 | **Video** | Hardware decoding for H.264, HEVC, VP9 and AV1, hardware encoding for H.264 and HEVC; up to 8K (VP9 up to 4K) |
 | **Sound and cameras** | Six speakers, two microphones, front and rear cameras |
@@ -93,7 +95,9 @@ Formats, coverage and measurements for each area are in [Capabilities and figure
 | ✅ | Storage | Installed on the internal storage; data persists across restarts |
 | ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the bilingual EN/ZH touch UniXNU boot picker, the menu bar or `boot-switch` |
 | ✅ | Apple Account and iCloud | Signing in to an Apple Account, the App Store and core iCloud services (push notifications, Calendar, Find My, iCloud Drive) works; Advanced Data Protection requiring Apple's security chip is not supported |
-| ❌ | Online system updates, FileVault | Not yet supported |
+| ✅ | Online upgrade | Upgrades to a new version of this project on the macOS desktop: the download, restart and installation are automatic, with a rollback when it does not start; files, accounts and settings are kept |
+| ✅ | Docker and Linux virtual machines | Runs ARM64 Docker containers and Linux virtual machines; see [Virtual machines and Docker](userland/virt/README.en.md) |
+| ❌ | System updates from Apple, FileVault | Not yet supported |
 | ❌ | x86 apps | Only arm64 apps are supported |
 
 ### Power
@@ -103,14 +107,14 @@ Formats, coverage and measurements for each area are in [Capabilities and figure
 | ✅ | Power use and scheduling | About 2% of the battery overnight in standby, about 2 W for the whole tablet when idle with the display on; 30 Hz on a still picture, CPU and GPU frequencies that follow the load, idle hardware powered off |
 | ✅ | Low Power Mode | When turned on in System Settings, the CPU runs at up to about 2.4 GHz and the GPU at up to 607 MHz |
 | 🟡 | Sleep and wake | Deep sleep with the chip's core power domain off; the power key, opening the cover, plugging in a charger and a scheduled time wake it, and Wi‑Fi reconnects after wake; no background updates during sleep |
-| ✅ | Battery and charging | SUPERVOOC up to 80 W, direct charging with USB PD chargers that support PPS, other USB PD and QC chargers at 9 V; voltage and current follow the cell temperature, and charging stops when full. A computer's USB port supplies too little power, so the battery still drains |
+| ✅ | Battery and charging | SUPERVOOC up to 80 W, direct charging with USB PD chargers that support PPS, other USB PD and QC chargers at 9 V; voltage and current follow the cell temperature, and charging stops when full; bypass power is available with the original SUPERVOOC charger when plugged in for long. A computer's USB port supplies too little power, so the battery still drains |
 | ✅ | Thermal protection | Reads hardware temperatures and throttles automatically when overheating |
 
 ### Display and graphics
 
 | Status | Feature | Notes |
 | :---: | --- | --- |
-| ✅ | Built-in display | 120 Hz by default, 90 Hz or 144 Hz to choose; five HiDPI scales; brightness control, auto-brightness, True Tone and auto-rotation in all four orientations |
+| ✅ | Built-in display | 120 Hz by default, 60, 90 or 144 Hz to choose; five HiDPI scales; brightness control, auto-brightness, True Tone and auto-rotation in all four orientations |
 | ✅ | Graphics | Adreno 830 hardware acceleration with [TurnipMetal](https://github.com/yzddmr6/TurnipMetal): Metal 4, ray tracing and mesh shaders; OpenGL, OpenCL and WebGPU apps are accelerated by the GPU too |
 | ✅ | Machine learning | PyTorch, MLX and llama.cpp [compute on the GPU](docs/FAQ.en.md#can-i-run-pytorch-and-language-models-on-the-gpu), so language models run locally |
 | ✅ | External displays | Over USB-C directly or through a dock, extended or mirrored, up to 5K at 60 Hz, 4K at 120 Hz and 1440p at 144 Hz, with Display Stream Compression (DSC); sound through the display; only the external display is used when the cover is closed on power |
@@ -119,7 +123,7 @@ Formats, coverage and measurements for each area are in [Capabilities and figure
 
 | Status | Feature | Notes |
 | :---: | --- | --- |
-| ✅ | Touchscreen | Native multi-touch: direct manipulation, inertial scrolling, pinch to zoom and multi-finger gestures; without a keyboard attached, tapping a text field raises the on-screen keyboard, in portrait and landscape |
+| ✅ | Touchscreen | Native multi-touch: direct manipulation, inertial scrolling, pinch to zoom and multi-finger gestures; without a keyboard attached, tapping a text field raises the on-screen keyboard, which can also switch to a trackpad, in portrait and landscape |
 | 🟡 | Stylus | Writing, pressure and tilt; [attach it once first](docs/FAQ.en.md#what-if-the-stylus-does-not-write), after which it connects by itself and charges while attached; a pen whose model is not recognised needs its type set in Terminal |
 | ✅ | Keyboard cover | Works when attached and over Bluetooth when detached; Command next to the space bar and Option outside it ([copy and paste](docs/FAQ.en.md#how-do-i-copy-and-paste-on-the-official-keyboard-cover)); media keys and the Caps Lock light work |
 | ✅ | Trackpad | Works as a native trackpad: tap, drag, inertial scrolling, zoom, and three- or four-finger swipes between desktops and to Mission Control; adjustable in System Settings |
@@ -129,7 +133,7 @@ Formats, coverage and measurements for each area are in [Capabilities and figure
 | Status | Feature | Notes |
 | :---: | --- | --- |
 | ✅ | Wi‑Fi | Connects to 5 GHz open, WPA2, WPA3 and enterprise (802.1X) networks from the system Wi‑Fi menu |
-| ✅ | Bluetooth | Classic and LE Bluetooth; pairs with keyboards, mice and headphones, and keeps pairings across restarts |
+| ✅ | Bluetooth | Classic and LE Bluetooth; pairs with keyboards, mice and headphones, supports the microphone of AirPods, and keeps pairings across restarts |
 | 🟡 | AirDrop | Sends and receives files with nearby Macs and iPhones, with both set to Everyone; no need to sign out of the Apple Account |
 | ✅ | USB-C peripherals | USB 3 speed, with docks, keyboards, mice, the Magic Trackpad, flash drives, class-compliant headsets and sound cards, serial devices and wired iPhones; on a powered dock the picture, the peripherals and charging work at once |
 
@@ -175,7 +179,7 @@ The computer runs one command, and everything else happens on the tablet's touch
 | :---: | :---: |
 | <a href="docs/images/front-page/installer-layout.en.jpg"><img src="docs/images/front-page/installer-layout.en.jpg" alt="The installer on the tablet: choosing a layout" width="400"></a><br>macOS alone, or alongside Android and Ubuntu | <a href="docs/images/front-page/installer.en.jpg"><img src="docs/images/front-page/installer.en.jpg" alt="The installer on the tablet: dividing the storage" width="400"></a><br>Drag a divider or enter a number to size each system |
 
-See the [FAQ](docs/FAQ.en.md#what-are-the-default-account-and-password) for the default account and password if you chose them, and change the password after the first login. Layouts with Ubuntu only reserve its partitions; Ubuntu is installed later with the [OnePlus Pad 2 Pro Ubuntu project](https://github.com/yzddmr6/onepluspad-2pro-mainline). "Install and update" in the boot menu upgrades, reinstalls macOS and restores Android; upgrading from 0.16.0 or earlier needs a computer once more, see [Upgrade](docs/INSTALL.en.md#upgrade).
+See the [FAQ](docs/FAQ.en.md#what-are-the-default-account-and-password) for the default account and password if you chose them, and change the password after the first login. Layouts with Ubuntu only reserve its partitions; Ubuntu is installed later with the [OnePlus Pad 2 Pro Ubuntu project](https://github.com/yzddmr6/onepluspad-2pro-mainline). "Install and update" in the boot menu upgrades, reinstalls macOS, gives [more space to macOS](docs/INSTALL.en.md#more-space-for-macos) and restores Android; upgrading from 0.16.0 or earlier needs a computer once more, see [Upgrade](docs/INSTALL.en.md#upgrade).
 
 Multi-boot, upgrades and restoring Android are covered in [Install, upgrade and recovery](docs/INSTALL.en.md); building and installing from a computer in [Building](docs/BUILD.en.md).
 
@@ -202,7 +206,7 @@ Demos and development updates are on Xiaohongshu (RED) as [yzddmr6](https://xhsl
 - [Will it erase my data, and can I go back to Android](docs/FAQ.en.md#will-it-erase-my-data-and-can-i-go-back-to-android) (erases all user data; "Restore Android" in "Install and update" goes back to stock Android)
 - [Why is there no system image to download](docs/FAQ.en.md#why-is-there-no-system-image-to-download) (the tablet downloads Apple's files itself during installation and assembles them on the device; the result contains Apple files and GPL/APSL-linked code and cannot be distributed; the Release provides the installation environment and prebuilt archives without Apple files)
 - [Can I use the App Store and iCloud](docs/FAQ.en.md#can-i-use-the-app-store-and-icloud) (App Store and core iCloud services work; Advanced Data Protection requiring Apple's security chip is unsupported)
-- [How to upgrade](docs/INSTALL.en.md#upgrade) (choose "Check for update" in "Install and update"; user files and settings stay, also when the new version changes macOS; from 0.16.0 or earlier a computer is needed once more)
+- [How to upgrade](docs/INSTALL.en.md#upgrade) (from 1.3.0 on, click "Update…" in the release notes on the macOS desktop; from an earlier version, choose "Check for update" in "Install and update"; user files and settings stay, also when the new version changes macOS; from 0.16.0 or earlier a computer is needed once more)
 - [How do I rescue a broken installation](docs/FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact, so fastboot can always start the installer again, with automatic fallback and resume support)
 
 More answers are in the [FAQ](docs/FAQ.en.md). To report a problem, open an [issue](../../issues); to contribute, read [CONTRIBUTING](CONTRIBUTING.en.md); for security issues, see [SECURITY](SECURITY.en.md).
@@ -269,3 +273,13 @@ Original code is BSD-2-Clause-Patent, XNU patches APSL-2.0, code taken from Linu
 - This project is not affiliated with or endorsed by Apple, Qualcomm or OnePlus. macOS is a trademark of Apple Inc. This repository neither contains nor distributes Apple binaries or macOS system files; you obtain the system files from Apple locally, must comply with Apple's software license agreements when using them, and are responsible for confirming that you do.
 
 </details>
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=yzddmr6%2Fonepluspad-2pro-macos&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=yzddmr6/onepluspad-2pro-macos&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=yzddmr6/onepluspad-2pro-macos&type=date&legend=top-left" />
+    <img alt="The stars of this project over time" src="https://api.star-history.com/chart?repos=yzddmr6/onepluspad-2pro-macos&type=date&legend=top-left" />
+  </picture>
+</a>

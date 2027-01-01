@@ -13,7 +13,12 @@ class TrackpadBinding(unittest.TestCase):
             'IOClass': 'AppleMultitouchTrackpadHIDEventDriver',
             'IOProviderClass': 'IOHIDInterface', 'VendorID': 1452, 'ProductIDArray': [613],
             'DeviceUsagePairs': [{'DeviceUsage': 2, 'DeviceUsagePage': 1}],
-            'DefaultMultitouchProperties': {'ForceSupported': True, 'ActuationSupported': True},
+            'DefaultMultitouchProperties': {
+                'ForceSupported': True, 'ActuationSupported': True,
+                'HIDPointerReportRate': 0,
+                'HIDPointerAccelerationMultiplier': 48545,
+                'HIDPointerAccelerationTargetRateUs': 8000,
+            },
         }
         self.rules = {collection['MT_RULE']: self.stock}
         self.bundles = [{'CFBundleIdentifier': collection['TOPCASE'], 'IOKitPersonalities': self.rules}]
@@ -47,3 +52,29 @@ class TrackpadBinding(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.check()
                 del rule['Transport']
+
+    def test_cover_pointer_rate(self):
+        stock_defaults = self.stock['DefaultMultitouchProperties']
+        self.assertEqual(stock_defaults['HIDPointerReportRate'], 0)
+        self.assertEqual(stock_defaults['HIDPointerAccelerationMultiplier'], 48545)
+        self.assertEqual(stock_defaults['HIDPointerAccelerationTargetRateUs'], 8000)
+
+        cover_defaults = self.rules[collection['COVER_RULE']]['DefaultMultitouchProperties']
+        self.assertEqual(cover_defaults.get('HIDPointerReportRate'), 120)
+        self.assertNotIn('HIDPointerAccelerationMultiplier', cover_defaults)
+        self.assertNotIn('HIDPointerAccelerationTargetRateUs', cover_defaults)
+
+        cover_defaults['HIDPointerReportRate'] = 0
+        with self.assertRaises(ValueError):
+            self.check()
+        cover_defaults['HIDPointerReportRate'] = 120
+
+        for key, value in (
+            ('HIDPointerAccelerationMultiplier', 48545),
+            ('HIDPointerAccelerationTargetRateUs', 8000),
+        ):
+            with self.subTest(key=key):
+                cover_defaults[key] = value
+                with self.assertRaises(ValueError):
+                    self.check()
+                del cover_defaults[key]

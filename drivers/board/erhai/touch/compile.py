@@ -25,5 +25,5 @@ constexpr unsigned imageSize = {image['size']};
 constexpr uint8_t digest[] = {{{', '.join(f'{v:#04x}' for v in bytes.fromhex(image['sha256']))}}};
 }}
 ''')
-drivers['compile_driver']('ErhaiTouch', [here / 'Nt36536.cpp', common / 'TouchScreen.cpp'], [include, common],
+drivers['compile_driver']('ErhaiTouch', [here / 'Nt36536.cpp', here / 'SpiEngine.cpp', drivers['DRIVERS'] / 'soc/qup/QupDma.cpp', common / 'TouchScreen.cpp'], [include, common],
                           ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], here / 'ErhaiTouch.json')

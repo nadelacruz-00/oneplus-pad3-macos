@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -89,13 +88,18 @@ def _place_file(src, dst, *, hardlink=False, sparse=False, mode=None):
         os.replace(staged, dst)
 
 
+def _raise_walk_error(error):
+    # A skipped subtree would make an incomplete cache entry or restore look complete.
+    raise error
+
+
 def _restore_dir(src_dir, dst_dir, *, hardlink=False, sparse=False, private=False):
     dst_dir = Path(dst_dir)
     dst_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst_dir.parent, prefix='.restore-') as temp:
         staged = Path(temp) / dst_dir.name
         staged.mkdir()
-        for root, dirs, files in os.walk(src_dir):
+        for root, dirs, files in os.walk(src_dir, onerror=_raise_walk_error):
             rel = Path(root).relative_to(src_dir)
             target_dir = staged if rel == Path('.') else staged / rel
             target_dir.mkdir(parents=True, exist_ok=True)
@@ -127,7 +131,7 @@ def _restore_dir(src_dir, dst_dir, *, hardlink=False, sparse=False, private=Fals
 
 def _stage_dir(src_dir, dst_dir, manifest_files, rel_prefix, *, hardlink=False, sparse=False, private=False):
     dst_dir.mkdir(parents=True, exist_ok=True)
-    for root, dirs, files in os.walk(src_dir):
+    for root, dirs, files in os.walk(src_dir, onerror=_raise_walk_error):
         rel = Path(root).relative_to(src_dir)
         target_dir = dst_dir if rel == Path('.') else dst_dir / rel
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -413,9 +417,11 @@ def sources(directory, pattern='*', recursive=True):
     prefix = '' if root == directory else directory.relative_to(root).as_posix() + '/'
     found = []
     for name in _sources(root):
+        if not name.startswith(prefix):
+            continue
         rest = name[len(prefix):]
         base = rest.rpartition('/')[2]
-        if (name.startswith(prefix) and (recursive or '/' not in rest) and (built(name) or base == pattern)
+        if ((recursive or '/' not in rest) and (built(name) or base == pattern)
                 and fnmatch.fnmatchcase(base, pattern) and (root / name).is_file()):
             found.append(root / name)
     return found

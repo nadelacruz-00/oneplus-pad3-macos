@@ -255,6 +255,8 @@ struct HostHw {
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
   uint64_t vsyncAbs = 0, vsyncSeq = 0;
+  unsigned intrLockDepth = 0;
+  bool injectVsyncRace = false, deferredVsyncRace = false;
   std::function<bool()> onVsyncIrq;
   std::vector<std::string> notes;
   bool verbose = false, allocFails = false;
@@ -285,10 +287,44 @@ struct HostHw {
     if (stores) stores->push_back({now, kSmmu + off, v});
     smmu.wr(off, v);
   }
-  uint64_t lastVsyncAbs() const { return vsyncAbs; }
-  uint64_t lastVsyncSeq() const { return vsyncSeq; }
+  void afterVsyncFieldRead()
+  {
+    if (!injectVsyncRace) return;
+    if (intrLockDepth == 0) {
+      injectVsyncRace = false;
+      ++vsyncSeq;
+      vsyncAbs += frameUs * 24;
+    } else {
+      deferredVsyncRace = true;
+    }
+  }
+  uint64_t lastVsyncAbs()
+  {
+    const uint64_t ts = vsyncAbs;
+    afterVsyncFieldRead();
+    return ts;
+  }
+  uint64_t lastVsyncSeq()
+  {
+    const uint64_t seq = vsyncSeq;
+    afterVsyncFieldRead();
+    return seq;
+  }
   template <class Fn>
-  void withIntrLock(Fn &&fn) { fn(); }
+  void withIntrLock(Fn &&fn)
+  {
+    ++intrLockDepth;
+    fn();
+    --intrLockDepth;
+    if (intrLockDepth == 0 && deferredVsyncRace) {
+      deferredVsyncRace = false;
+      injectVsyncRace = false;
+      ++vsyncSeq;
+      vsyncAbs += frameUs * 24;
+    }
+  }
+  bool vsyncExpected = false;
+  void vsyncDue(bool on) { vsyncExpected = on; }
   template <class Fn>
   void withTlbLock(Fn &&fn) { fn(); }
   uint64_t nowUs() { return now; }

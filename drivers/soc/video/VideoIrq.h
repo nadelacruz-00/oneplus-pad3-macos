@@ -12,6 +12,15 @@ template <class Relax> void quiesce (volatile uint32_t &inFlight, Relax relax)
   while (__atomic_load_n (&inFlight, __ATOMIC_SEQ_CST)) relax ();
 }
 
+// Clears the interrupt, then wakes the readers of the message queue whatever `status` said: Linux reads the queue after every clear
+// (iris_hfi_common.c iris_hfi_isr_handler), as a message raised since the status read has no other interrupt. True: one was pending.
+template <class Clear, class Wake> bool acknowledge (uint32_t status, uint32_t pending, Clear clear, Wake wake)
+{
+  clear ();
+  wake ();
+  return status & pending;
+}
+
 // A line asserted with nothing to clear (no A2H and no watchdog bit) re-enters the handler at once and would hold the CPU. Linux's
 // rule for a stuck line (kernel/irq/spurious.c note_interrupt): 99,900 of 100,000 interrupts unhandled, the unhandled count
 // restarting after 100 ms without one. A message raised again right after the clear is handled, not stuck. Reset at every enable

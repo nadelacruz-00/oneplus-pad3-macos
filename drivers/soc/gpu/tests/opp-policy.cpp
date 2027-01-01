@@ -412,7 +412,7 @@ static void testWakeDuringTick()
     CHECK(gEnv.now==next);
 }
 
-static void testInputPrewakeAndBoost()
+static void testInputPrewake()
 {
     constexpr uint64_t Ms=1000000ull;
     resetAll();
@@ -433,19 +433,20 @@ static void testInputPrewakeAndBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.level()==1 && power.phase()==A830PowerActive);
 
-    // 1. Active GPU: sm8750_gpu_input_boost wakes thread and jumps to 734 MHz immediately, then drops on time at 300 ms.
+    // 1. Active GPU: input draws nothing by itself, so the clock stays; the first submission after it begins at the resume clock.
     const uint32_t wakesBefore=gEnv.wakes;
+    gEnv.now+=70*Ms;
+    dcvs.serviceTick(gEnv.now);
     sm8750_gpu_input_boost();
     CHECK(gEnv.wakes==wakesBefore+1);
-    const uint64_t boostStart=gEnv.now;
-    uint64_t next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000);
-    gEnv.now=boostStart+299*Ms;
-    next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000 && next==boostStart+300*Ms);
-    gEnv.now=boostStart+300*Ms;
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()==1);
+    CHECK(dcvs.isIdle() && dcvs.level()==1);
+    dcvs.noteSubmit();
+    CHECK(gEnv.wakes==wakesBefore+2);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())==734000);
+    for(unsigned i=0;i<10;++i) {gEnv.now+=16*Ms;dcvs.serviceTick(gEnv.now);}
+    CHECK(dcvs.isIdle() && dcvs.level()==1);
 
     // 2. Quiet past idleMs: enters full slumber; slumber must not schedule 16 ms touch polling.
     const uint64_t activeBefore=dcvs.stats().levelNs[1];
@@ -454,21 +455,24 @@ static void testInputPrewakeAndBoost()
     CHECK(power.phase()==A830PowerSlumber);
     CHECK(dcvs.stats().levelNs[1]==activeBefore+600*Ms && dcvs.stats().levelNs[0]==0);
     gEnv.now+=600*Ms;
-    next=dcvs.serviceTick(gEnv.now);
+    const uint64_t next=dcvs.serviceTick(gEnv.now);
     CHECK(power.phase()==A830PowerSlumber);
     CHECK(next>=gEnv.now+500*Ms);
 
-    // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
+    // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes the GPU before any Metal submit, which finds it up.
     const uint64_t asleepBefore=dcvs.stats().levelNs[0],lowBefore=dcvs.stats().levelNs[1];
     const uint32_t wakesSlumber=gEnv.wakes;
     sm8750_gpu_input_boost();
     CHECK(gEnv.wakes==wakesSlumber+1);
     gEnv.now+=1*Ms;
     dcvs.serviceTick(gEnv.now);
-    CHECK(power.phase()==A830PowerActive && dcvs.khz(dcvs.level())==734000);
+    CHECK(power.phase()==A830PowerActive && dcvs.level()==1);
     CHECK(dcvs.stats().levelNs[0]==asleepBefore+Ms && dcvs.stats().levelNs[1]==lowBefore);
+    dcvs.noteSubmit();
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())==734000);
 
-    // 4. Thermal/external ceiling still dominates touch boost.
+    // 4. The thermal/external ceiling holds for the resume clock too.
     adreno830_dcvs_set_ceiling(525000);
     gEnv.now+=1*Ms;
     dcvs.serviceTick(gEnv.now);
@@ -491,8 +495,8 @@ int main()
     testIdleAndResume();
     testIdleRace();
     testWakeDuringTick();
-    testInputPrewakeAndBoost();
+    testInputPrewake();
     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
-                "input pre-wake and boost\n");
+                "input pre-wake\n");
 }

@@ -20,6 +20,15 @@ enum {
     ERHAI_AOP_SM_STREAM_MEMORY = 0x10000001u,
 };
 
+enum {
+    // AppleAOPAudioPlugin.driver's 'dmpd', the longest past it plays back: 48000 frames, 3 s.
+    kMaxPastDataFrames = ERHAI_AOP_SAMPLE_RATE * 3,
+    // A client that starts later than that after a hit gets the live sound.
+    kPastDataValidityNs = (uint64_t)kMaxPastDataFrames * 1000000000ULL / ERHAI_AOP_SAMPLE_RATE,
+    // Outside a hit (voice training), so that the first read finds sound.
+    kLiveLookbackFrames = ERHAI_AOP_SAMPLE_RATE / 50,
+};
+
 struct ErhaiAopDecimator {
     int32_t accL;
     int32_t accR;
@@ -51,6 +60,14 @@ static inline void erhai_aop_ring_clear(struct ErhaiAopRing *r) {
 // or when Hey Siri listening is enabled AND the NDE analyzer loaded and passed ABI checks.
 static inline bool erhai_aop_should_run_tap(bool avteEnabled, bool ndeReady, uint32_t ioClients) {
     return (ioClients > 0) || (avteEnabled && ndeReady);
+}
+
+// Where a client that starts now begins to read. A hit's start can be frame 0, so only its host time says there was one.
+static inline uint64_t erhai_aop_read_anchor(uint64_t wp, bool pastDataEnabled, uint64_t triggerHost,
+                                             uint64_t triggerStart, uint64_t nowNs, uint64_t trigNs) {
+    if (pastDataEnabled && triggerHost && nowNs > trigNs && nowNs - trigNs < kPastDataValidityNs && wp > triggerStart)
+        return triggerStart;
+    return wp > kLiveLookbackFrames ? wp - kLiveLookbackFrames : 0;
 }
 
 static inline void erhai_aop_read_cursor_init(struct ErhaiAopReadCursor *c, uint64_t anchor) {

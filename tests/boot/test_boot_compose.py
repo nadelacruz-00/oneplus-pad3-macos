@@ -236,6 +236,13 @@ class Compose(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'reserves no ramoops'):
             H['place_ramoops'](fdt(), base)
 
+    def test_the_installer_has_no_displayport(self):
+        """The display driver waits for that output, and with it the panel, where the USB-C port's switch does not answer (#1282)."""
+        tree = lambda status: fdt(('other@1', {'status': b'okay\0'}), ('displayport-controller@af54000', {'status': status}))
+        self.assertEqual(H['without_displayport'](tree(b'okay\0')), tree(b'fail\0'))
+        with self.assertRaisesRegex(ValueError, 'no DisplayPort'):
+            H['without_displayport'](fdt())
+
     def test_unused_reservations(self):
         """The board's list is disabled in the bootloader's tree, which then grants that memory (#642)."""
         tool = runpy.run_path(str(REPO / 'tools/erhai-memory.py'))

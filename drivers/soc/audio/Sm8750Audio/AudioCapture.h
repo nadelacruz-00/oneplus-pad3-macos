@@ -21,4 +21,13 @@ static inline int32_t sm8750_audio_input_q15(int percent)
     return percent < 0 || percent > 100 ? -1 : percent == 0 ? 0 : gain[percent];
 }
 
+/* One sample of a recording: the input volume, and the gain that the decimator left out (Q12). */
+static inline int16_t sm8750_audio_recorded_sample(int16_t sample, int32_t level_q15, int32_t makeup_q12)
+{
+    const int64_t one = 32767LL * 4096;
+    const int64_t product = (int64_t)sample * level_q15 * makeup_q12;
+    const int64_t scaled = (product + (product < 0 ? -one / 2 : one / 2)) / one;
+    return (int16_t)(scaled > INT16_MAX ? INT16_MAX : scaled < INT16_MIN ? INT16_MIN : scaled);
+}
+
 #endif

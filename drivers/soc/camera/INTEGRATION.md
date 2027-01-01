@@ -9,7 +9,7 @@
 
 后摄：CCI0 master 1，地址 0x36，GPIO115/116，MCLK1/GPIO90，复位 PPID 0x88c，PHY4/600 MHz。前摄：GPIO4/5 软件 I²C，地址 0x10，MCLK4/GPIO93，TLMM7 复位，PHY5/368 MHz。两颗均为四条数据通道、24 MHz MCLK。
 
-专用轨：DOVDD ldob4/1800 mV；后摄 DVDD ldoi1/1200 mV、前摄 DVDD ldob11/1200 mV；AVDD ldob16/2800 mV；后摄对焦马达 ldob9/2800 mV。共享轨：后摄 ldoi3/880 mV、前摄 ldof1/880 mV，两颗均用 ldog3/1200 mV。共享轨按需开启，关闭相机绝不发 enable=0。对焦马达（CN3927，地址 0x0c）随后摄传感器一起上电，之后总线引脚才上拉、CCI 控制器才复位，在用的总线上不再有电源接入；停流时先把镜头分几步放回再断电。客户端用 `kSm8750CameraLiveLens` 请求镜头位置，马达出错不影响出图。
+专用轨：DOVDD ldob4/1800 mV；后摄 DVDD ldoi1/1200 mV、前摄 DVDD ldob11/1200 mV；AVDD ldob16/2800 mV；后摄对焦马达 ldob9/2800 mV，有的平板上别处把它保持在 2960 mV，所以最高接受 3008 mV。共享轨：后摄 ldoi3/880 mV、前摄 ldof1/880 mV，两颗均用 ldog3/1200 mV。共享轨按需开启，关闭相机绝不发 enable=0。对焦马达（CN3927，地址 0x0c）随后摄传感器一起上电，之后总线引脚才上拉、CCI 控制器才复位，在用的总线上不再有电源接入；停流时先把镜头分几步放回再断电。客户端用 `kSm8750CameraLiveLens` 请求镜头位置，马达出错不影响出图。
 
 ## 自动构建与打包
 
@@ -41,7 +41,7 @@ DMA 使用受管、物理连续的内存，每页检查 `pmap_valid_address`；�
 
 ## 专用 App、CLI 与 CoreMediaIO 相机扩展
 
-安装文件包含 `Applications/ErhaiCamera.app`、`usr/local/bin/erhai-camera`、`usr/local/libexec/ErhaiCameraExtension.systemextension` 与 `Library/LaunchDaemons/org.erhai.camera.extension.plist`。完整桌面配方将其装入只读项目映像并合入 Static TrustCache：专用 App/CLI 与 `ErhaiCameraExtension.systemextension` 共用 `drivers/soc/camera/ErhaiCameraIsp.h`（复用 `CameraIsp.h` 基础原语及板级的 `CameraOptics.h`）执行同一套实时去马赛克、白平衡、色彩校正与色调映射；专用 App/CLI 携带 `org.erhai.camera.client` entitlement 访问驱动输出 BGRA，扩展作为按需拉起的首方 LaunchDaemon（运行用户 `_cmiodalassistants`）向系统 CoreMediaIO 暴露内置前后摄像头（默认 `Front Camera`，另提供 `Back Camera`）并输出 BT.709 `420v`（带去噪）/`BGRA`，单路内核流已被占用时立即返回设备正忙错误而不打断现有流，启动流时从 `/Library/Preferences/org.erhai.camera.extension.plist` 的 `AntiBandingHz`（`0`/`50`/`60`，缺省时读取系统地区并默认 `50`）向 UserClient 下发抗频闪工频。
+安装文件包含 `Applications/ErhaiCamera.app`、`usr/local/bin/erhai-camera`、`usr/local/libexec/ErhaiCameraExtension.systemextension` 与 `Library/LaunchDaemons/org.erhai.camera.extension.plist`。完整桌面配方将其装入只读项目映像并合入 Static TrustCache：专用 App/CLI 与 `ErhaiCameraExtension.systemextension` 共用 `drivers/soc/camera/ErhaiCameraIsp.h`（复用 `CameraIsp.h` 基础原语及板级的 `CameraOptics.h`）执行同一套实时去马赛克、白平衡、色彩校正与色调映射；专用 App 携带 `org.erhai.camera.client` entitlement、CLI 以 root 身份访问驱动，输出 BGRA，扩展作为按需拉起的首方 LaunchDaemon（运行用户 `_cmiodalassistants`）向系统 CoreMediaIO 暴露内置前后摄像头（默认 `Front Camera`，另提供 `Back Camera`）并输出 BT.709 `420v`（带去噪）/`BGRA`，单路内核流已被占用时立即返回设备正忙错误而不打断现有流，启动流时从 `/Library/Preferences/org.erhai.camera.extension.plist` 的 `AntiBandingHz`（`0`/`50`/`60`，缺省时读取系统地区并默认 `50`）向 UserClient 下发抗频闪工频。
 
 App 提供前后摄选择、连续取帧预览与 PNG 保存。CLI 支持 `--probe`、`--rear PNG`、`--front PNG`、`--frames N` 和 `--lens 0-1023`；`--frames` 取 N 帧后保存最后一帧，不生成视频；后摄取流时自动对焦，并打印每次对焦的起止时刻、镜头位置和清晰度；`--lens` 把后摄镜头固定在给定位置。
 

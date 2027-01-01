@@ -15,7 +15,7 @@ This page lists the supported formats, the specifications and the measured figur
 | GPU | 14 of 14 frequency steps, 160–1100 MHz; Metal 3 and Metal 4, with 99.87% of the system's shaders compiling |
 | Video decoding | 4 of 4 formats: H.264, HEVC, VP9 and AV1 |
 | Video encoding | 2 of 2 formats: H.264 and HEVC |
-| Screen | 3392 × 2400 at 90, 120 and 144 Hz |
+| Screen | 3392 × 2400 at 60, 90, 120 and 144 Hz |
 | Speakers, microphones | 6 of 6 speakers, two microphones |
 | Cameras | 2 of 2 |
 | Sensors | Ambient light, colour temperature, acceleration and cover; the gyroscope and the magnetometer are not offered to macOS |
@@ -67,6 +67,7 @@ About 99% of the time asleep is spent in deep sleep.
 | Storage, sequential read | About 4.35 GB/s (queue depth 8), 99% of Linux on the same tablet |
 | Storage, sequential write | About 2.55 GB/s |
 | Storage, 4 KiB random read | About 107,000 a second (queue depth 32) |
+| Docker and Linux virtual machines | ARM64 only, with up to 8 cores; computing on eight cores reaches 99.7% of running directly; see [Virtual machines and Docker](../userland/virt/README.en.md) |
 
 ## Graphics and compute
 
@@ -74,12 +75,13 @@ The GPU driver is [TurnipMetal](https://github.com/yzddmr6/TurnipMetal); its [ar
 
 | Item | Supported |
 | --- | --- |
-| Metal | Metal 3 and Metal 4; GPU families Apple 1–3, Mac 1–2, Common 1–3 and Metal 4 |
+| Metal | Metal 3 and Metal 4; GPU families Apple 1–7, Mac 1–2, Mac Catalyst 1–2, Common 1–3 and Metal 3–4 |
 | Geometry | Tessellation, object and mesh shaders, vertex amplification, variable rasterization rate |
 | Ray tracing | In hardware: triangles, bounding boxes, instances in several levels, intersection functions and queries |
 | Pixels | Tile shaders, imageblocks, raster order groups, programmable blending, 2, 4 and 8 samples |
 | Resources | Sparse heaps, buffers and textures, argument buffers, indirect command buffers; textures up to 16,384 × 16,384 |
 | Shaders | Function tables, binary functions, dynamic libraries |
+| MetalFX | Spatial and temporal upscaling; frame interpolation is not available yet |
 | Other graphics interfaces | OpenGL and OpenCL; WebGL 2 and WebGPU in Safari |
 | Compute frameworks | Core ML, MPSGraph, Metal Performance Shaders; PyTorch, MLX, llama.cpp |
 | Memory for the GPU | 11.25 GiB in total and 8.25 GiB for one app on 16 GB models |
@@ -118,7 +120,7 @@ Video is 4:2:0 and progressive in both directions. The chip has no VP9 or AV1 en
 
 | Item | Specification or figure |
 | --- | --- |
-| Built-in screen | 13.2 inches, 3392 × 2400, P3 wide colour; 90, 120 and 144 Hz, 120 Hz by default |
+| Built-in screen | 13.2 inches, 3392 × 2400, P3 wide colour; 60, 90, 120 and 144 Hz, 120 Hz by default |
 | Scaling | Five HiDPI sizes: 1908 × 1350, 1696 × 1200, 1484 × 1050, 1272 × 900 and 1060 × 750 |
 | Automatic adjustment | Automatic brightness, True Tone, Night Shift, rotation in four directions |
 | Delay from touch to picture | 6.14 ms |
@@ -143,9 +145,10 @@ Video is 4:2:0 and progressive in both directions. The chip has no VP9 or AV1 en
 | Item | Specification or figure |
 | --- | --- |
 | Touchscreen | Up to 8 fingers; scrolling, zooming and gestures |
+| On-screen keyboard | Rises when a finger taps a text field; can switch to a trackpad with pointer movement, two-finger scrolling, left and right buttons and dragging, in portrait and landscape |
 | Stylus | 16,384 steps of pressure, tilt up to 60°, hover, eraser and side button |
-| Keyboard cover | Attached or over Bluetooth; Mac layout, media keys, Caps Lock light; battery level while attached |
-| Trackpad | Up to 5 fingers; gestures with two, three and four fingers, inertial scrolling and zoom |
+| Keyboard cover | Attached or over Bluetooth; Mac layout, media keys, Caps Lock light; battery level while attached; with the cover folded behind the tablet, the picture rotates with the tablet |
+| Trackpad | Up to 5 fingers; gestures with two, three and four fingers, inertial scrolling and zoom; pinching with the thumb and three fingers opens Apps, and spreading them shows the desktop |
 
 ## Connections
 
@@ -154,7 +157,7 @@ Video is 4:2:0 and progressive in both directions. The chip has no VP9 or AV1 en
 | Wi‑Fi | 802.11ax, ac and n at 5 GHz, 20–160 MHz, two spatial streams |
 | Wi‑Fi speed | Link rate 1201 Mbit/s at 80 MHz; 919 Mbit/s download over one connection |
 | Wi‑Fi security | Open, WPA2, WPA3 and enterprise (802.1X), with protected management frames |
-| Bluetooth | Classic and Low Energy; A2DP for music, CVSD and wide-band mSBC for calls |
+| Bluetooth | Classic and Low Energy; A2DP for music, CVSD and wide-band mSBC for calls, AAC-ELD for the microphone of AirPods |
 | USB-C | USB 3 host; picture, devices and charging together through a dock; supplies 5 V at 1.25 A |
 | AirDrop | Files to and from Macs and iPhones nearby |
 
@@ -168,6 +171,7 @@ Video is 4:2:0 and progressive in both directions. The chip has no VP9 or AV1 en
 | QC | 9 V |
 
 - **Charge limit**: 55%–100%. At the limit an original charger powers the tablet directly and the battery rests.
+- **Bypass Power**: with the original SUPERVOOC charger connected, one click in the panel of the menu bar leaves the battery at its level and the charger powers the tablet. Unplugging turns it off, and the charge limit stays as it was set.
 - **Battery protection**: voltage and current follow the cell's temperature in seven steps, with no charging when it is too cold or too hot, and the final voltage falls with the number of cycles.
 - **What wakes the tablet**: the power key, opening the keyboard cover, pressing a key on it, plugging in a charger, and a scheduled time.
-- **Asleep**: Wi‑Fi is off and reconnects by itself afterwards; Bluetooth pairings and connections are kept.
+- **Asleep**: Wi‑Fi is off and reconnects by itself about 2.7 seconds after the tablet wakes; Bluetooth pairings and connections are kept.

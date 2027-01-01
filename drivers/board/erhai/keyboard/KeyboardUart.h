@@ -21,6 +21,7 @@ void power(bool enabled);
 bool stop();
 void publishDma(IOService *owner);
 unsigned read(uint8_t *out,unsigned capacity);
+unsigned rxDrops();
 struct RxIrqObservation {
     unsigned statusBits, errorBits, errorReads, overrunReads;
 };

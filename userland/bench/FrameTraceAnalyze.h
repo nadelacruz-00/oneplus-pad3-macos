@@ -30,8 +30,7 @@ typedef struct ErhaiTraceSummary {
     uint64_t pointer_updates;
     double long_frame_pct;
     double long_frame_threshold_ms;
-    uint64_t gpu_retire_irq;
-    uint64_t gpu_retire_polled;
+    uint64_t gpu_retires;
     ErhaiDist frame_ms;
     ErhaiDist pointer_ms;
     ErhaiDist submit_to_program_ms;
@@ -205,10 +204,8 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     size_t n_sub = 0, n_ret = 0;
     for (size_t i = 0; i < n_gpu; ++i) {
         if (gpu[i].kind == kErhaiTraceGpuSubmit) ++n_sub;
-        else if (gpu[i].kind == kErhaiTraceGpuRetire) {
-            ++n_ret;
-            if (gpu[i].c) ++out->gpu_retire_polled; else ++out->gpu_retire_irq;
-        } else if (gpu[i].kind == kErhaiTraceGpuFreq) {
+        else if (gpu[i].kind == kErhaiTraceGpuRetire) ++n_ret;
+        else if (gpu[i].kind == kErhaiTraceGpuFreq) {
             erhaiVecPush(&v_gfreq, (double)gpu[i].a);
             if ((gpu[i].c & (1u << 16)) == 0) {
                 out->gpu_avg_busy_permille += (double)gpu[i].b;
@@ -216,11 +213,12 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
             }
         }
     }
+    out->gpu_retires = n_ret;
     if (out->gpu_freq_samples) out->gpu_avg_busy_permille /= (double)out->gpu_freq_samples;
 
     // Build compact tables of GPU submits and retires for fence matching.
-    typedef struct { uint32_t fence; uint64_t t; } GpuSub;
-    typedef struct { uint32_t done, prev; uint64_t t; } GpuRet;
+    typedef struct { uint32_t fence, ring; uint64_t t; } GpuSub;
+    typedef struct { uint32_t done, prev, ring; uint64_t t; } GpuRet;
     GpuSub *subs = n_sub ? (GpuSub *)malloc(n_sub * sizeof(GpuSub)) : NULL;
     GpuRet *rets = n_ret ? (GpuRet *)malloc(n_ret * sizeof(GpuRet)) : NULL;
     if ((n_sub && !subs) || (n_ret && !rets)) {
@@ -230,10 +228,8 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     }
     size_t si = 0, ri = 0;
     for (size_t i = 0; i < n_gpu; ++i) {
-        if (gpu[i].kind == kErhaiTraceGpuSubmit) { subs[si].fence = gpu[i].a; subs[si].t = gpu[i].t; ++si; }
-        else if (gpu[i].kind == kErhaiTraceGpuRetire) {
-            rets[ri].done = gpu[i].a; rets[ri].prev = gpu[i].b; rets[ri].t = gpu[i].t; ++ri;
-        }
+        if (gpu[i].kind == kErhaiTraceGpuSubmit) subs[si++] = (GpuSub){gpu[i].a, gpu[i].c, gpu[i].t};
+        else if (gpu[i].kind == kErhaiTraceGpuRetire) rets[ri++] = (GpuRet){gpu[i].a, gpu[i].b, gpu[i].c, gpu[i].t};
     }
 
     enum { kSwapSlots = 64, kContentSlots = 64 };
@@ -328,29 +324,31 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                         erhaiVecPush(&v_s2s, erhaiTicksToMs(e->t - c->submit_t, numer, denom));
                     if (c->fence != 0 && n_sub && n_ret) {
                         // Match GPU submit for c->fence (latest submit <= shown time) and earliest retire covering it.
-                        uint64_t gsub_t = 0;
-                        int found_sub = 0;
+                        const GpuSub *sub = NULL;
                         for (size_t s = n_sub; s > 0; --s) {
                             if (subs[s - 1].fence == c->fence && subs[s - 1].t <= e->t) {
-                                gsub_t = subs[s - 1].t;
-                                found_sub = 1;
+                                sub = &subs[s - 1];
                                 break;
                             }
                         }
-                        if (found_sub) {
+                        if (sub) {
+                            const uint64_t gsub_t = sub->t;
+                            const GpuRet *before = NULL;
                             for (size_t r = 0; r < n_ret; ++r) {
                                 const GpuRet *ret = &rets[r];
-                                // A830Fence::queuePass reports (prev, done], excluding recovery skips.
+                                if (ret->ring != sub->ring) continue;
+                                // A830Rings::look reports (prev, done] of its ring, excluding recovery skips.
                                 if (ret->t < gsub_t || (int32_t)(c->fence - ret->prev) <= 0 ||
-                                    (int32_t)(ret->done - c->fence) < 0)
+                                    (int32_t)(ret->done - c->fence) < 0) {
+                                    before = ret;
                                     continue;
+                                }
                                 erhaiVecPush(&v_gpu, erhaiTicksToMs(ret->t - gsub_t, numer, denom));
                                 // Only an isolated retirement with an observed predecessor has a split point.
                                 // The ring's numbers skip zero at rollover.
                                 uint32_t next = ret->prev == UINT32_MAX ? 1 : ret->prev + 1;
-                                if (r && rets[r - 1].done == ret->prev && ret->done == next) {
-                                    uint64_t prior = rets[r - 1].t;
-                                    uint64_t split = prior > gsub_t ? prior : gsub_t;
+                                if (before && before->done == ret->prev && ret->done == next) {
+                                    uint64_t split = before->t > gsub_t ? before->t : gsub_t;
                                     erhaiVecPush(&v_prior, erhaiTicksToMs(split - gsub_t, numer, denom));
                                     erhaiVecPush(&v_tail, erhaiTicksToMs(ret->t - split, numer, denom));
                                 }
@@ -408,8 +406,7 @@ static inline void erhaiPrintTraceSummaryJson(FILE *fp, const ErhaiTraceSummary 
     fprintf(fp, "  \"long_frames\": %llu, \"long_frame_pct\": %.3f, \"long_frame_threshold_ms\": %.3f,\n",
             (unsigned long long)s->long_frames, s->long_frame_pct, s->long_frame_threshold_ms);
     fprintf(fp, "  \"pointer_updates\": %llu,\n", (unsigned long long)s->pointer_updates);
-    fprintf(fp, "  \"gpu_retire_irq\": %llu, \"gpu_retire_polled\": %llu,\n",
-            (unsigned long long)s->gpu_retire_irq, (unsigned long long)s->gpu_retire_polled);
+    fprintf(fp, "  \"gpu_retires\": %llu,\n", (unsigned long long)s->gpu_retires);
     fprintf(fp, "  \"gpu_avg_busy_permille\": %.1f, \"gpu_freq_samples\": %llu,\n",
             s->gpu_avg_busy_permille, (unsigned long long)s->gpu_freq_samples);
     erhaiPrintDistJson(fp, "frame_ms", &s->frame_ms, 1);

@@ -41,6 +41,7 @@ struct Facts {
         uint32_t pdo[7] = {};
     } port;
     unsigned limit = 0;              // user end threshold in %, 0 or 55..100
+    bool chargeHold = false;         // the user wants the level left where it is while the source is there
     bool stop = false;               // the driver is stopping
     bool inputSuspend = false;       // a test holds the charger input off (ChargeControls.h)
     PumpStatus pump;                 // the charge pump session's last report

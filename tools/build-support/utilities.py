@@ -24,8 +24,9 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
             'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
             'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService',
             'System/Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/Contents/MacOS/ErhaiAOPAudioPlugin')
+SCRIPTS = ('usr/local/bin/erhai-update',)
 DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
-REQUIRED_RELEASE = (*BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
+REQUIRED_RELEASE = (*BINARIES, *SCRIPTS, 'Applications/ErhaiCamera.app/Contents/Info.plist',
                     'Applications/ErhaiStatus.app/Contents/Info.plist',
                     'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
                     'Applications/ErhaiStatus.app/Contents/Resources/en.lproj/Localizable.strings',
@@ -53,7 +54,7 @@ REQUIRED = (*REQUIRED_RELEASE, *DEV_BINARIES)
 
 
 def install_entries(directory, development=False):
-    executables = set(BINARIES + (DEV_BINARIES if development else ()))
+    executables = set(BINARIES + SCRIPTS + (DEV_BINARIES if development else ()))
     entries = []
     for p in sorted(directory.rglob('*')):
         if not p.is_file():
@@ -84,6 +85,12 @@ def stage_erhaistatus(work, root, signer):
                    check=True)
 
 
+def update_script(relays=None):
+    """erhai-update with the relays of GitHub's files that the installer offers."""
+    relays = relays or runpy.run_path(str(PROJECT / 'tools/build-support/tablet.py'))['RELAYS']
+    return (PROJECT / 'userland/update/erhai-update').read_text().replace('@RELAYS@', ' '.join(relays))
+
+
 def version():
     """Content key covering every source, header, pin and tool that builds the native utilities."""
     pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
@@ -99,6 +106,7 @@ def version():
             'esp_label': board.get('boot', {}).get('menu', {}).get('esp_label') or layout['ESP_NAME'],
         },
         'erhaistatus': erhaistatus_pin(),
+        'erhai-update': update_script(),
         'product': board['adt']['product']['string']['product-name'],
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
@@ -129,7 +137,7 @@ def _container_compile():
     (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
     sdk = os.environ['MACOS_SDK']
     cc = '/usr/lib/ccache/clang'
-    ld = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+    ld = '/opt/apple-toolchain/bin/aarch64-apple-macos-ld'
     signer = '/usr/local/bin/rcodesign'
     for name, folder, src_files, frameworks in [
         ('gop-shot', 'gop-shot', ('gop-shot.c', 'Decompress.m'),
@@ -216,6 +224,8 @@ def artifacts(output, inputs, build, development=False):
     pin = erhaistatus_pin()
     build['stage_file'](pin, inputs, work / pin['filename'])
     build['graphics_compile'](output, inputs, 'utilities.py', build['container_image'](inputs, output))
+    for name in SCRIPTS:
+        (root / name).write_text(update_script())
     tar_tmp = work / 'install.tar.tmp'
     with tarfile.open(tar_tmp, 'w') as tar:
         for path, mode in install_entries(root):

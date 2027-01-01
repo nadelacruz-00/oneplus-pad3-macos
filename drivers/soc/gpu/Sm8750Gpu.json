@@ -24,6 +24,12 @@
       "IOProbeScore": 100,
       "IOMatchCategory": "Sm8750Gpu"
     },
+    "AppleM2ScalerCSCDriver": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Gpu",
+      "IOClass": "AppleM2ScalerCSCDriver",
+      "IOProviderClass": "NativeAdrenoGpuPublished",
+      "IOMatchCategory": "AppleM2ScalerCSCDriver"
+    },
     "AGXAccelerator": {
       "CFBundleIdentifier": "org.erhai.driver.Sm8750Gpu",
       "IOClass": "AGXAccelerator",

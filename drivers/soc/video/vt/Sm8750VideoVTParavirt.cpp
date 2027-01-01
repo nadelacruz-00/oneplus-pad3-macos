@@ -2,7 +2,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // The user client Apple's VideoToolbox paravirtualization support opens (type 0). Selectors: 0 buffers,
-// 1/2 UUID register/deregister, 3 a message with up to 5 IOSurface IDs, 4 queue drained.
+// 1/2 UUID register/deregister, 3 a message with up to 5 IOSurface IDs, 4 ready for messages again.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -52,6 +52,27 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationDriver, IOService)
 
+// The framework takes a message out of the queue, stops when it cannot place it, such as a reply nobody waits for any more, and
+// says it is ready again (selector 4). enqueue() notifies only into an empty queue, so what is left has to be announced.
+class Sm8750VideoVTQueue : public IOSharedDataQueue {
+    OSDeclareDefaultStructors(Sm8750VideoVTQueue)
+    const void *announced;   // the entry announceRest() told of last; null once more was sent
+public:
+    bool add(const uint8_t *bytes, uint32_t size)
+    {
+        announced = nullptr;
+        return enqueue(const_cast<uint8_t *>(bytes), size);
+    }
+    // Once for each entry: a reader that could not take it, having no memory for it, would come back for it without end.
+    void announceRest()
+    {
+        const void *next = peek();
+        if (next && next != announced) sendDataAvailableNotification();
+        announced = next;
+    }
+};
+OSDefineMetaClassAndStructors(Sm8750VideoVTQueue, IOSharedDataQueue)
+
 class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationUserClient)
     typedef IOUserClient super;
@@ -61,7 +82,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOLock *lock;
     IOBufferMemoryDescriptor *send;
     IOMemoryMap *sendMap;
-    IOSharedDataQueue *queue;
+    Sm8750VideoVTQueue *queue;
     IOMemoryMap *queueMap;
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
@@ -136,8 +157,8 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
     if (size > MaxSendBytes + page_size) return kIOReturnNoMemory;
     if (!queue) {
-        IOSharedDataQueue *made = IOSharedDataQueue::withCapacity(QueueBytes);
-        IOMemoryDescriptor *memory = made ? made->getMemoryDescriptor() : nullptr;
+        Sm8750VideoVTQueue *made = OSTypeAlloc(Sm8750VideoVTQueue);
+        IOMemoryDescriptor *memory = made && made->initWithCapacity(QueueBytes) ? made->getMemoryDescriptor() : nullptr;
         IOMemoryMap *map = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
         OSSafeReleaseNULL(memory);
         if (!map) {
@@ -210,7 +231,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
 bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport, const uint8_t *bytes, uint32_t size) {
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
     IOLockLock(self->sendLock);
-    const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+    const bool sent = self->queue && self->queue->add(bytes, size);
     IOLockUnlock(self->sendLock);
     if (!sent) IOLog("Sm8750VideoVT V5a: transport DROP size %u\n", size);
     return sent;
@@ -252,6 +273,9 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
         if (!result) a->scalarOutputCount = 1;
         break;
     case 4:
+        IOLockLock(sendLock);
+        if (queue) queue->announceRest();
+        IOLockUnlock(sendLock);
         result = kIOReturnSuccess;
         break;
     }

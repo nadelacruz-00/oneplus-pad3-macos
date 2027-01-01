@@ -51,9 +51,7 @@ def main() -> int:
 
     sdk = os.environ.get("MACOS_SDK") or os.environ["SDK"]
     cc = os.environ.get("CC", "/usr/lib/llvm-21/bin/clang")
-    ld = os.environ.get("LD") or ("/opt/apple-toolchain/bin/aarch64-apple-darwin-ld"
-                                  if Path("/opt/apple-toolchain/bin/aarch64-apple-darwin-ld").is_file()
-                                  else "/usr/lib/llvm-21/bin/ld64.lld")
+    ld = os.environ.get("LD", "/opt/apple-toolchain/bin/aarch64-apple-macos-ld")
     signer = os.environ.get("SIGNER", "/usr/local/bin/rcodesign")
 
     macos_obj = out / "boot-switch-macos.o"
@@ -68,11 +66,6 @@ def main() -> int:
     subprocess.run([signer, "sign", "--config-file", "/dev/null", "--binary-identifier", "org.erhai.boot-switch", macos_bin], check=True)
     shutil.copyfile(macos_bin, install_bin)
     install_bin.chmod(0o755)
-
-    if Path("/usr/aarch64-linux-gnu/include/bits/wordsize.h").is_file():
-        subprocess.run([cc, "--target=aarch64-linux-gnu", "--gcc-toolchain=/usr", "-std=c11", "-D_GNU_SOURCE",
-                        "-O2", "-Wall", "-Wextra", "-Werror", *defs, ROOT / "boot-switch.c",
-                        "-o", out / "boot-switch-linux"], check=True)
 
     trust = runpy.run_path(str(REPO / "userland/camera/trust.py"))
     (out / "cdhash.txt").write_text(trust["cdhash"](macos_bin).hex() + "\n", encoding="utf-8")

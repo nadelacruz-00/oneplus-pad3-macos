@@ -352,6 +352,7 @@ struct HostHw {
   uint64_t lastVsyncSeq() const { return vsyncSeq; }
   template <class Fn>
   void withIntrLock(Fn &&fn) { fn(); }
+  void vsyncDue(bool) {}
   template <class Fn>
   void withTlbLock(Fn &&fn) { fn(); }
   uint64_t nowUs() { return phone.now; }

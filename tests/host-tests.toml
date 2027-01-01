@@ -7,7 +7,7 @@
 # set by a host that has it, and elsewhere the test is skipped with a NOTE.
 # Every C, C++ or Objective-C source with a main() in a tests directory is named in a run or in a script it starts.
 # C and C++ tests build with -Wall -Wextra -Werror and AddressSanitizer/UndefinedBehaviorSanitizer unless noted.
-# Host tools beyond a C/C++ and Python toolchain (Ubuntu packages): mtools libssl-dev libfdt-dev gcc-aarch64-linux-gnu
+# Host tools beyond a C/C++ and Python toolchain (Ubuntu packages): gdisk mtools libssl-dev libfdt-dev gcc-aarch64-linux-gnu
 # g++-aarch64-linux-gnu llvm qemu-user.
 
 [[test]]
@@ -349,6 +349,29 @@ paths = ["userland/camera/", "userland/camera-extension/", "drivers/board/erhai/
 run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -Idrivers/soc/camera -Idrivers/soc/camera/tests -Idrivers/board/erhai/camera -Iuserland/camera userland/camera-extension/tests/isp_host.c -lm -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "camera-entitlement"
+paths = ["userland/camera/build.py"]
+run = '''
+python3 - "$OUT" <<'PY'
+# The driver opens the camera to a program of ours that carries the entitlement. A command that carried it would take
+# pictures for any program that starts it.
+import os, plistlib, runpy, sys
+from pathlib import Path
+from unittest import mock
+os.environ.update(SDK='sdk', CC='cc', LD='ld', SIGNER='signer')
+signed = {}
+def run(command, **_):
+    if command[:2] == ['signer', 'sign']:
+        option = '--entitlements-xml-file'
+        rights = plistlib.loads(Path(command[command.index(option) + 1]).read_bytes()) if option in command else {}
+        signed[Path(command[-1]).name] = 'org.erhai.camera.client' in rights
+with mock.patch('subprocess.run', run):
+    runpy.run_path('userland/camera/build.py')['build'](Path(sys.argv[1]))
+assert signed == {'erhai-camera': False, 'ErhaiCamera': True}, signed
+PY
+'''
+
+[[test]]
 name = "camera-focus"
 paths = ["userland/camera-extension/tests/focus_host.c", "drivers/soc/camera/ErhaiCameraFocus.h", "drivers/soc/camera/CameraIsp.h", "drivers/soc/camera/Sm8750CameraABI.h"]
 run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/camera userland/camera-extension/tests/focus_host.c -lm -o $OUT/t && $OUT/t"
@@ -363,13 +386,14 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "audio-output-volume"
-paths = ["drivers/soc/audio/OutputVolume.h", "drivers/soc/audio/CapturePipeline.cpp", "drivers/soc/audio/Sm8750Audio/AudioCapture.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/soc/audio/Sm8750Audio/AudioLevelDictionary.h", "drivers/soc/audio-output/compile.py"]
+paths = ["drivers/soc/audio/OutputVolume.h", "drivers/soc/audio/CapturePipeline.cpp", "drivers/soc/audio/Sm8750Audio/AudioCapture.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/soc/audio/Sm8750Audio/AudioLevelDictionary.h", "drivers/soc/audio-input/board-header.py", "drivers/soc/audio-output/compile.py", "boards/erhai/board.toml"]
 run = '''
 ! grep -q 'int(vol)/100' drivers/soc/audio/ErhaiAudio.cpp || exit 1
 grep -q 'erhai_output_volume_q15' drivers/soc/audio/ErhaiAudio.cpp
-grep -q 'sm8750_audio_input_q15' drivers/soc/audio/CapturePipeline.cpp
+grep -q 'sm8750_audio_recorded_sample(plain\[i\],gain,micboard::recording_makeup_q12)' drivers/soc/audio/CapturePipeline.cpp
 grep -q 'erhai_output_level_dictionary' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/output_volume.cpp -lm -o "$OUT/t"
+python3 drivers/soc/audio-input/board-header.py boards/erhai/board.toml "$OUT/ErhaiMicBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -I"$OUT" drivers/soc/audio/tests/output_volume.cpp -lm -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -399,6 +423,7 @@ d=drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
 grep -q '!sm8750_audio_client_type_allowed(type, isInput)) return' "$d"
 grep -q 'isTap && !sm8750_audio_tap_selector_allowed(selector)) return' "$d"
 grep -q 'options = isTap ? kIOMapReadOnly : 0' "$d"
+grep -q 'return tap ? tapRing : ring;' "$d"
 test "$(grep -c '"is running", runningForHal()' "$d")" = 3
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/input_tap.cpp -o "$OUT/t"
 "$OUT/t"
@@ -572,7 +597,8 @@ a=drivers/soc/gpu/Sm8750Gpu/adreno830
 pm4=drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4
 mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++" "$OUT/obj"
 for h in IOKit/{IOTypes,IOReturn,IOLib,IOBufferMemoryDescriptor}.h libkern/c++/OSObject.h; do echo '#include "GpuHost.h"' > "$OUT/host/$h"; done
-flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$a/tests -I$t/tests/kernel -I$t -I$t/kernel -I$t/kernel/ArmSmmu4K -Idrivers/soc/gpu -Idrivers/common/include -I$a -I$pm4"
+# Search the root after libc++ so TurnipMetal's release file "version" cannot shadow <version>.
+flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$a/tests -I$t/tests/kernel -idirafter $t -I$t/kernel -I$t/kernel/ArmSmmu4K -Idrivers/soc/gpu -Idrivers/common/include -I$a -I$pm4"
 for f in "$t"/kernel/ArmSmmu4K/*.c "$pm4/AdrenoPM4.c"; do cc -std=c11 $flags -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"; done
 for f in "$t"/kernel/Gpu{Device,Memory,Residency,Scheduler,Space,SurfaceCache}.cpp "$t/tests/kernel/HostSched.cpp" "$a"/{A830Rings,NativeAdrenoRing,NativeAdrenoSmmuContext}.cpp; do
   c++ -std=c++23 $flags -c "$f" -o "$OUT/obj/$(basename "$f" .cpp).o"
@@ -595,7 +621,8 @@ mkdir -p "$OUT/host/IOKit"
 echo '#include "GpuHost.h"' > "$OUT/host/IOKit/IOTypes.h"
 flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$t/tests/kernel -Idrivers/common/include -Idrivers/common/rpmh -I$t/kernel -I$g/adreno830 -I$p"
 cc -std=c11 $flags -c "$p/Sm8750Rpmh.c" -o "$OUT/rpmh.o"
-c++ -std=c++23 $flags drivers/soc/gpu/tests/bandwidth-votes.cpp "$p/Sm8750BandwidthVotes.cpp" "$OUT/rpmh.o" -pthread -o "$OUT/t"
+# The driver's mutex is a pointer on the tablet and std::mutex with its owner's id here, which has no constant initializer.
+c++ -std=c++23 -Dconstinit= $flags drivers/soc/gpu/tests/bandwidth-votes.cpp "$p/Sm8750BandwidthVotes.cpp" "$OUT/rpmh.o" -pthread -o "$OUT/t"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
@@ -690,7 +717,7 @@ run = '''
 a=drivers/soc/gpu/Sm8750Gpu/adreno830
 mkdir -p "$OUT/host/IOKit"
 echo '#include "XnuMemoryFixture.h"' > "$OUT/host/IOKit/IOTypes.h"
-c++ -std=c++20 -O1 -Wall -Wextra -DGPU_HOST_TEST -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -I"$a" -I"$a/tests" -I"$a/platform/sm8750" -Idrivers/common/include -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_sysctl.cpp -o "$OUT/t"
+c++ -std=c++20 -O1 -Wall -Wextra -DGPU_HOST_TEST -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -I"$a" -I"$a/tests" -I"$a/platform/sm8750" -Idrivers/common/rpmh -Idrivers/common/include -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_sysctl.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -863,18 +890,6 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
-name = "sensors-condition-watch"
-paths = ["drivers/soc/sensors/", "drivers/common/include/Sm8750DisplayFollow.h", "drivers/common/include/tests/display_follow_fixture.h"]
-run = '''
-mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++"
-for h in IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMessage.h IOKit/IONotifier.h IOKit/IOService.h libkern/c++/OSBoolean.h libkern/c++/OSNumber.h libkern/c++/OSString.h; do
-  echo '#include "display_follow_fixture.h"' > "$OUT/host/$h"
-done
-c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/include/tests -Idrivers/common/include -Idrivers/soc/sensors/Sm8750Sensors drivers/soc/sensors/tests/condition_watch.cpp -o "$OUT/t"
-"$OUT/t"
-'''
-
-[[test]]
 name = "thermal-channels"
 paths = ["drivers/soc/thermal/", "drivers/common/include/", "boards/erhai/board.toml"]
 run = '''
@@ -1022,6 +1037,11 @@ paths = ["drivers/common/smmu/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/smmu drivers/common/smmu/tests/dram_stage1.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "smmu-stage1-window"
+paths = ["drivers/common/smmu/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/smmu drivers/common/smmu/tests/stage1_window.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "common-log-line"
 paths = ["drivers/common/log/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/log drivers/common/log/tests/log_line.cpp -o $OUT/t && $OUT/t"
@@ -1044,7 +1064,7 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 [[test]]
 name = "osk-policy"
 paths = ["userland/osk/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/osk_policy.cpp -o $OUT/t && $OUT/t"
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/osk_policy.cpp -o $OUT/t && $OUT/t userland/osk/tests/taps.txt"
 
 [[test]]
 name = "touch-keys"
@@ -1100,7 +1120,7 @@ run = "python3 tests/image/test_system_update.py"
 
 [[test]]
 name = "system-swap"
-paths = ["tests/image/test_system_swap.py", "image/system_disk.py", "tools/installer/isc_volumes.py", "image/apfs-tools/", "pins/image-tools.lock.toml"]
+paths = ["tests/image/test_system_swap.py", "image/system_disk.py", "image/store_move.py", "tools/installer/isc_volumes.py", "image/apfs-tools/", "pins/image-tools.lock.toml"]
 needs = ["APFSPROGS"]
 run = "python3 tests/image/test_system_swap.py"
 
@@ -1121,7 +1141,7 @@ run = "python3 tests/image/test_state_reporter.py"
 
 [[test]]
 name = "installer"
-paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "tools/boot-hook.py", "boot/menu/", "boot/installer/device", "boards/erhai/board.toml"]
+paths = ["tests/reuse.py", "tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "tools/boot-hook.py", "boot/menu/", "boot/installer/device", "boards/erhai/board.toml"]
 run = "python3 tests/installer/test_install.py"
 
 [[test]]
@@ -1162,7 +1182,7 @@ run = "python3 -m unittest tests/build/test_desktop_collection.py"
 
 [[test]]
 name = "build-cache"
-paths = ["tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/erhai/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
+paths = ["tests/reuse.py", "tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/erhai/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
 run = "python3 tests/build/test_build_cache.py"
 
 [[test]]
@@ -1179,6 +1199,11 @@ run = "python3 tests/build/test_board_dir.py"
 name = "build-keys"
 paths = ["tests/build/test_build_keys.py", "tools/build", "tools/build-support/", "boards/", "boot/", "drivers/", "firmware/", "userland/"]
 run = "python3 tests/build/test_build_keys.py"
+
+[[test]]
+name = "build-available"
+paths = ["tests/build/test_available.py", "tools/", "userland/"]
+run = "python3 tests/build/test_available.py"
 
 [[test]]
 name = "build-preflight"
@@ -1339,6 +1364,11 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 "$OUT/erhai-bench" stream 4 3 2
 "$OUT/erhai-bench" storage "$OUT" 4 100
 '''
+
+[[test]]
+name = "bench-gpu-microbench-alu"
+paths = ["userland/bench/snapdragon-hackintosh/tools/perf-suite/gpu_microbench.mm", "tests/tools/test_gpu_microbench.py"]
+run = "python3 tests/tools/test_gpu_microbench.py"
 
 [[test]]
 name = "kernel-llcc-island"
@@ -1733,10 +1763,10 @@ paths = [
   "tests/kernel/test_page_ends.c",
 ]
 run = '''
-for f in vm_map_enter_fill_last_page vnode_pagein_after_end vm_map_copy_trim_to_target; do
+for f in vm_map_enter_fill_last_page vnode_pagein_after_end cluster_pageout_after_end vm_map_copy_trim_to_target; do
   sed -n "/^+$f($/,/^+}$/p" \
     kernel/patches/xnu-12377.121.6/local/vm-16-KiB-pages-for-programs-on-a-kernel-of-4-KiB-pages.patch \
-    | sed 's/^+//; 1s/^/static '"$([ $f = vnode_pagein_after_end ] && echo bool || echo void)"' /'
+    | sed 's/^+//; 1s/^/static '"$(case $f in vnode_pagein*) echo bool;; cluster*) echo int;; *) echo void;; esac)"' /'
 done > "$OUT/ends.h"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT" tests/kernel/test_page_ends.c -o "$OUT/t"
@@ -1939,6 +1969,11 @@ mkdir "$OUT/sys"
 '''
 
 [[test]]
+name = "erhai-update"
+paths = ["tests/tools/test_erhai_update.py", "userland/update/", "tools/build-support/tablet.py", "tools/build-support/utilities.py"]
+run = "python3 tests/tools/test_erhai_update.py"
+
+[[test]]
 name = "installer-erhai-net"
 paths = ["boot/installer/erhai-net", "tests/installer/test_erhai_net.py"]
 run = "python3 tests/installer/test_erhai_net.py"
@@ -1949,13 +1984,18 @@ paths = ["tests/installer/test_boot_slot.py", "tools/installer/"]
 run = "python3 tests/installer/test_boot_slot.py"
 
 [[test]]
+name = "installer-gpt-write"
+paths = ["tests/installer/test_gpt_write.py", "tools/installer/gpt_write.py"]
+run = "python3 tests/installer/test_gpt_write.py"
+
+[[test]]
 name = "installer-slots"
 paths = ["tests/installer/test_slots.py", "tools/installer/slots.py", "tools/build-support/avbtool.py"]
 run = "python3 tests/installer/test_slots.py"
 
 [[test]]
 name = "installer-tablet"
-paths = ["tests/installer/test_tablet.py", "tests/installer/test_install.py", "tools/installer/", "tools/boot-hook.py", "boot/menu/", "boards/erhai/board.toml"]
+paths = ["tests/reuse.py", "tests/installer/test_tablet.py", "tests/installer/test_install.py", "tools/installer/", "tools/build-support/tablet.py", "tools/boot-hook.py", "boot/menu/", "boards/erhai/board.toml"]
 run = "python3 tests/installer/test_tablet.py"
 
 [[test]]

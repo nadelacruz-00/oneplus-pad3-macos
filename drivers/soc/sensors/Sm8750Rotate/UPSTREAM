@@ -23,5 +23,4 @@ IOMobileFramebufferLegacy (the generated IOMobileFramebufferABI.h's names) setRe
 
 Behaviour taken as a specification (no code or text): the Ubuntu project's sensor fixes as docs/drivers/sensors.md section 3
 records them (serialized enable/disable, one request outstanding per client, the v1.1.1 "light stops after off/on" fix, 0 lux is valid
-darkness): AutoStream.h's rules; Ubuntu's rotation rule (GNOME rotates only with the keyboard cover detached;
-iio-sensor-proxy 3.9 as docs/drivers/sensors.md section 3 describes it).
+darkness): AutoStream.h's rules; iio-sensor-proxy 3.9 as docs/drivers/sensors.md section 3 describes it.

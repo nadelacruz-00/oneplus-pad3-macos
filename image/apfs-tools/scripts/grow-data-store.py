@@ -13,7 +13,8 @@ what it held; only its header (page count, seed identity) and the place of each 
 
 The container grows the way Apple's resize leaves a whole-disk container: the superblock's block count and volume limit, the
 space manager's device counts and main free-queue node limit, and new chunks (no bitmap: all free) appended to the chunk-info
-block, and more chunk-info blocks (from the grown internal pool) when the chunks outgrow them; no chunk-address blocks.
+block, and more chunk-info blocks (from the grown internal pool) when the chunks outgrow them; no chunk-address blocks. It is
+changed in place, not by a transaction: grow a container nothing else reads yet.
 """
 import mmap
 import os
@@ -197,7 +198,7 @@ def grow_container(image, blocks):
         raise SystemExit(f'APFS expects {expect}: unsupported')
     struct.pack_into('<H', sm, 200 + 24, expect['ip_fq_node_limit'])         # sm_fq[SFQ_IP].sfq_tree_node_limit
     struct.pack_into('<H', sm, 200 + 40 + 24, expect['main_fq_node_limit'])  # sm_fq[SFQ_MAIN].sfq_tree_node_limit
-    grow_internal_pool(image, sm, cibs, maps, dev_chunks, chunks + new_cib_count)
+    grow_internal_pool(image, sm, cibs, maps, chunks + new_cib_count)
     ip_count, = struct.unpack_from('<Q', sm, 152)
     ip_bm_size, = struct.unpack_from('<I', sm, 160)
     if ip_count != expect['ip_blocks'] or ip_bm_size != expect['ip_bm_blocks']:
@@ -212,7 +213,7 @@ def grow_container(image, blocks):
         image.put(number, data)
     image.put(spaceman_block, sm)
     print(f'container xid {xid}: {old_blocks} -> {blocks} blocks, {dev_chunks} -> {chunks} chunks, +{added} free, '
-          f'max volumes {max_volumes(blocks * PAGE)}, changed blocks {sorted(image.changed)}')
+          f'max volumes {max_volumes(blocks * PAGE)}, {len(image.changed)} blocks changed')
     return image.changed
 
 
@@ -225,13 +226,19 @@ def bit(data, index, value=None):
         data[index // 8] &= ~(1 << (index % 8)) & 0xff
 
 
-def grow_internal_pool(image, sm, cibs, maps, first_new_chunk, entries):
+def unused_chunk(cibs, per_chunk):
+    """The first whole chunk nothing was ever written in, which has no bitmap, or None. CIBS: chunk-info blocks in order."""
+    entries = (struct.unpack_from('<QQIIQ', cib, 40 + 32 * i) for cib in cibs for i in range(struct.unpack_from('<I', cib, 36)[0]))
+    return next((n for n, (_, _, count, free, bitmap) in enumerate(entries) if not bitmap and count == free == per_chunk), None)
+
+
+def grow_internal_pool(image, sm, cibs, maps, entries):
     """The internal pool (chunk bitmaps, chunk-info blocks) is sized 3 blocks per chunk and chunk-info block (apfsprogs mkapfs,
     checked by apfsck), and is contiguous: the one the container was made with is boxed in by data, so it moves to the start of
-    the first new chunk, whole (every block at the same offset: live ones, and those the internal-pool free queue still holds),
+    the first unused chunk, whole (every block at the same offset: live ones, and those the internal-pool free queue still holds),
     and grows there. Its references (the chunk-info blocks' addresses, every chunk's bitmap address, the free queue's keys)
     shift by the same distance; the old place goes back to its chunk. CIBS lists [address, block] of every chunk-info block,
-    None for the new ones, which get pool blocks past the first new chunk's bitmap; the addresses are updated in place."""
+    None for the new ones, which get pool blocks past the unused chunk's bitmap; the addresses are updated in place."""
     per_chunk, per_cib = struct.unpack_from('<II', sm, 36)
     old_count, = struct.unpack_from('<Q', sm, 152)
     bm_size, bm_blocks, bm_base, old_base = struct.unpack_from('<IIQQ', sm, 160)
@@ -246,7 +253,10 @@ def grow_internal_pool(image, sm, cibs, maps, first_new_chunk, entries):
 
     def info(chunk):
         return cibs[chunk // per_cib][1], 40 + 32 * (chunk % per_cib)
-    new_base = first_new_chunk * per_chunk
+    new_chunk = unused_chunk([data for _, data in cibs], per_chunk)
+    if new_chunk is None:
+        raise SystemExit('no unused chunk for the internal pool: unsupported')
+    new_base = new_chunk * per_chunk
     shift = new_base - old_base
     moved = lambda addr: addr + shift if old_base <= addr < old_base + old_count else addr   # noqa: E731
     # the internal-pool free queue: a single fixed-size leaf of (xid, paddr) keys
@@ -275,7 +285,7 @@ def grow_internal_pool(image, sm, cibs, maps, first_new_chunk, entries):
         for i in range(struct.unpack_from('<I', data, 36)[0]):
             at = 40 + 32 * i
             struct.pack_into('<Q', data, at + 24, moved(struct.unpack_from('<Q', data, at + 24)[0]))
-    # the current internal-pool bitmap: the new chunk's bitmap takes the first block past the copied pool, new chunk-info blocks the next
+    # the current internal-pool bitmap: the unused chunk's bitmap takes the first block past the copied pool, new chunk-info blocks the next
     bm_index, = struct.unpack_from('<H', sm, struct.unpack_from('<I', sm, 328)[0])
     pool_bitmap = bytearray(image.map[(bm_base + bm_index) * PAGE:(bm_base + bm_index + 1) * PAGE])
     chunk_bitmap = new_base + old_count
@@ -285,9 +295,9 @@ def grow_internal_pool(image, sm, cibs, maps, first_new_chunk, entries):
         bit(pool_bitmap, old_count + 1 + i, 1)
     image.map[(bm_base + bm_index) * PAGE:(bm_base + bm_index + 1) * PAGE] = bytes(pool_bitmap)
     image.changed.add(bm_base + bm_index)
-    # main bitmaps: the old place is free in its chunk, the new pool used in the first new chunk
-    cib_xid, = struct.unpack_from('<Q', cibs[0][1], 16)
-    old_chunk, new_chunk = old_base // per_chunk, first_new_chunk
+    # main bitmaps: the old place is free in its chunk, the new pool used in the unused one; both of the transaction of their
+    # chunk-info block, which is the newest of its chunks'
+    old_chunk = old_base // per_chunk
     if (old_base + old_count - 1) // per_chunk != old_chunk:
         raise SystemExit('the old internal pool spans chunks: unsupported')
     cib, at = info(old_chunk)
@@ -299,7 +309,7 @@ def grow_internal_pool(image, sm, cibs, maps, first_new_chunk, entries):
         bit(data, b - old_chunk * per_chunk, 0)
     image.map[bitmap_addr * PAGE:(bitmap_addr + 1) * PAGE] = bytes(data)
     image.changed.add(bitmap_addr)
-    struct.pack_into('<Q', cib, at, cib_xid)
+    cib[at:at + 8] = cib[16:24]
     struct.pack_into('<I', cib, at + 20, free + old_count)
     data = bytearray(PAGE)
     for b in range(need):
@@ -308,7 +318,8 @@ def grow_internal_pool(image, sm, cibs, maps, first_new_chunk, entries):
     image.changed.add(chunk_bitmap)
     cib, at = info(new_chunk)
     _, _, count, free, _ = struct.unpack_from('<QQIIQ', cib, at)
-    struct.pack_into('<QQIIQ', cib, at, cib_xid, new_chunk * per_chunk, count, free - need, chunk_bitmap)
+    cib[at:at + 8] = cib[16:24]
+    struct.pack_into('<QIIQ', cib, at + 8, new_chunk * per_chunk, count, free - need, chunk_bitmap)
     dev_free, = struct.unpack_from('<Q', sm, 48 + 24)
     struct.pack_into('<Q', sm, 48 + 24, dev_free + old_count - need)
     struct.pack_into('<Q', sm, 152, need)

@@ -14,15 +14,15 @@ Original port by [@nadelacruz-00](https://github.com/nadelacruz-00). This reposi
 > [!CAUTION]
 > **The install erases the tablet and writes the slot A boot chain.** An error can make the tablet unbootable. The OPD2415 is a community port in upstream. The upstream maintainer did not verify it on a device. Do not start if you cannot recover the tablet with EDL (Qualcomm emergency download).
 
-macOS 27.3.1 runs natively on a OnePlus Pad 3. The lab tablet runs the **upstream release 1.2.0** with one addition, the [AirPods HD Mic](docs/OPD2415-AIRPODS-MIC.md). Ubuntu is on the same tablet.
+macOS 27.3.1 runs natively on a OnePlus Pad 3. The lab tablet runs the **upstream release 1.3.0** with one addition, the [AirPods HD Mic](docs/OPD2415-AIRPODS-MIC.md). Ubuntu is on the same tablet.
 
-**A special build for the Pad 3 is not necessary now.** Upstream includes the OPD2415 since 0.14.0, and its installer finds the model automatically. The source code in this repository is the upstream 1.2.0 code and the AirPods HD Mic. This repository also adds the OPD2415 documents, the lab results and the tools in [tools/opd2415/](tools/opd2415/).
+**A special build for the Pad 3 is not necessary now.** Upstream includes the OPD2415 since 0.14.0, and its installer finds the model automatically. The source code in this repository is the upstream 1.3.0 code and the AirPods HD Mic. This repository also adds the OPD2415 documents, the lab results and the tools in [tools/opd2415/](tools/opd2415/).
 
 The [upstream README](UPSTREAM-README.md) has the feature list, the FAQ and the design description.
 
 ## Status
 
-These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, upstream 0.17.0, macOS 27.3.1 (26C91), 2026-12-27. Only the AirPods line is from 1.2.0. Nobody measured the other lines again on 1.2.0.
+These results are from the lab tablet: OPD2415, 512 GB, 16 GB RAM, upstream 0.17.0, macOS 27.3.1 (26C91), 2026-12-27. Only the AirPods line is from 1.2.0. Nobody measured the other lines again on 1.2.0 or 1.3.0.
 
 The "Evidence" column tells how each result was found:
 
@@ -43,7 +43,7 @@ The "Evidence" column tells how each result was found:
 | ✅ | Stylus charging | The CPS8601 charger is ready. It charged an attached pen on 0.12.x | Earlier test |
 | ✅ | Wi‑Fi | Wi‑Fi 6, 5 GHz, 160 MHz channel, 2402 Mbit/s link rate | Measured |
 | ✅ | Bluetooth | Operates (WCN7860, firmware `BTFW.GANGES`) | Measured |
-| 🟡 | AirPods microphone | Records with the [AirPods HD Mic](docs/OPD2415-AIRPODS-MIC.md) of this repository. The longer tests are not done. Upstream does not have this input | User report on 1.2.0 (2026-12-31) |
+| 🟡 | AirPods microphone | Records with the [AirPods HD Mic](docs/OPD2415-AIRPODS-MIC.md) of this repository. The longer tests are not done. Upstream 1.3.0 supports the usual AirPods input. Nobody recorded a test of it on this tablet with 1.3.0 | User report on 1.2.0 (2026-12-31) |
 | ✅ | Fast charging (PPS) | Operates. A 65 W USB PD charger with PPS gave a peak input of 28.6 W through the charge pumps. Refer to [Charging](#charging) | Measured |
 | 🟡 | Fast charging (SUPERVOOC) | Upstream permits a maximum of 80 W. Nobody recorded a SUPERVOOC session on the Pad 3 | Upstream |
 | ✅ | Cameras | macOS shows the front camera and the rear camera. The front camera operated in Photo Booth on an earlier version | List measured, picture from an earlier test |
@@ -120,7 +120,8 @@ An update keeps your files, accounts, apps and Ubuntu.
 
 | Installed version | Procedure |
 |---|---|
-| 0.17.0 or later | In the boot menu, select "Install and update", then "Check for update". Hold to start. Restart, select "Install and update" again, then "Update to N". A computer is not necessary |
+| 1.3.0 or later | Use the macOS status bar, or the procedure for 0.17.0 |
+| 0.17.0 to 1.2.0 | In the boot menu, select "Install and update", then "Check for update". Hold to start. Restart, select "Install and update" again, then "Update to N". A computer is not necessary |
 | 0.16.0 or earlier | Run `fastboot boot` with the new `installer.img`, then select "Update to N" |
 
 To open the boot menu from macOS, run `sudo boot-switch next menu`.

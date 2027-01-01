@@ -71,10 +71,28 @@ constexpr bool dpCarried(const EdidMode &mode, DpLink link, bool dsc, DpExternal
   return sm8750DpuMixers(dpuTiming(timing), dsc);
 }
 
-// Whether only compression brings a mode within the link.
-constexpr bool dpNeedsDsc(const EdidMode &mode, DpLink link, DpExternalTiming &timing)
+// Whether only compression brings a mode within the link. 4K at 120 Hz with a long blanking is beyond the mixers and the four slices:
+// CTA-861's timing of the same picture is not.
+constexpr bool dpNeedsDsc(EdidMode mode, DpLink link, DpExternalTiming &timing)
 {
-  return !dpStreamFits(mode.timing, link) && dpCarried(mode, link, true, timing);
+  constexpr DpTiming uhd120 = edid_detail::vicTiming(118);
+  DpTiming &t = mode.timing;
+  const uint64_t frame = uint64_t(t.hActive + t.hBlank) * (t.vActive + t.vBlank);
+  if (t.hActive == uhd120.hActive && t.vActive == uhd120.vActive && t.pixelKhz > uhd120.pixelKhz &&
+      (t.pixelKhz * uint64_t(1000) + frame / 2) / frame == 120) t = uhd120;
+  return !dpStreamFits(t, link) && dpCarried(mode, link, true, timing);
+}
+
+// The largest detailed timing is the display's own size. It may take a larger CTA mode, which it scales down.
+constexpr uint32_t dpNativeArea(const EdidInfo &edid)
+{
+  uint32_t native = 0;
+  for (size_t i = 0; i < edid.modeCount; ++i) {
+    const DpTiming &t = edid.modes[i].timing;
+    const uint32_t area = uint32_t(t.hActive) * t.vActive;
+    if (!edid.modes[i].vic && area > native) native = area;
+  }
+  return native;
 }
 
 // Keep detailed timings before VICs, in EDID
@@ -85,14 +103,7 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return table;
 
-  // The largest detailed timing is the display's own size. It may take a larger CTA mode, which it scales down.
-  uint32_t native = 0;
-  for (size_t i = 0; i < edid.modeCount; ++i) {
-    const DpTiming &t = edid.modes[i].timing;
-    const uint32_t area = uint32_t(t.hActive) * t.vActive;
-    if (!edid.modes[i].vic && area > native) native = area;
-  }
-
+  const uint32_t native = dpNativeArea(edid);
   bool marked = false;
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount; ++i) {
@@ -118,19 +129,26 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   return table;
 }
 
-// The modes only compression brings within the link, in the same order after the others, whose places, IDs and default stay.
+// The modes only compression brings within the link, in the same order after the others, whose places and IDs stay. The default is one of
+// them, at no more than 60 Hz, where the display's own size needs it.
 inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpLink link, const DpDscSinkCaps &sink)
 {
+  const uint32_t native = dpNativeArea(edid);
+  const auto hz = [](const DpExternalTiming &t) { return (t.refresh16_16 + 0x8000) >> 16; };
+  const auto own = [&](const DpExternalTiming &t) {
+    return uint32_t(t.horizontal.active) * t.vertical.active == native && hz(t) >= 50 && (!t.dsc || hz(t) <= 60);
+  };
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount && table.count < DpExternalModes::kMaxModes; ++i) {
       const EdidMode &mode = edid.modes[i];
-      const DpTiming &t = mode.timing;
       DpExternalTiming timing;
       if (unsigned(mode.vic != 0) != source || !dpNeedsDsc(mode, link, timing) ||
-          !dpDscConfig(t.hActive, t.vActive, t.pixelKhz, sink).slices) continue;
+          !dpDscConfig(timing.horizontal.active, timing.vertical.active, timing.pixelHz / 1000, sink).slices) continue;
       size_t index = 0;
       while (index < table.count && table.modes[index] != timing) ++index;
       if (index == table.count) table.modes[table.count++] = timing;
+      const DpExternalTiming &now = table.modes[table.preferred];
+      if (own(timing) && (!own(now) || (now.dsc && hz(timing) > hz(now)))) table.preferred = index;
     }
   }
 }

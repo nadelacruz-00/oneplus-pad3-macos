@@ -88,12 +88,12 @@ struct Peer {
     inputPending[index]=false;reply({packet(Buffers,0,1,5,b)});
   }
   unsigned freeRaw() const {for(unsigned i=0;i<n;++i)if(rawPending[i])return i;return 64;}
-  void output(uint64_t token,uint32_t picture=2,uint32_t flags=0,unsigned index=64,bool unknown=false,uint32_t info=0) {
+  void output(uint64_t token,uint32_t picture=2,uint32_t flags=0,unsigned index=64,bool unknown=false,uint32_t info=0,uint32_t bytes=kRawBytes) {
     if(index==64)index=freeRaw();
     CHECK(index<raws.size()&&!raws[index].empty());
     if(index>=raws.size()||raws[index].empty())return;
     CHECK(rawPending[index]||unknown);auto b=raws[index];rawPending[index]=false;
-    b[7]=kRawBytes;b[8]=uint32_t(token);b[9]=uint32_t(token>>32);b[10]=flags;
+    b[7]=bytes;b[8]=uint32_t(token);b[9]=uint32_t(token>>32);b[10]=flags;
     // Distinguish every output's active rows; consumer can prove retained RAW
     // did not change while other slots were pumped and recycled.
     auto *base=arena.data()+b[2]-kArenaBase;
@@ -475,6 +475,21 @@ static void corruptPictureTests() {
   }
   Fixture f;f.start(94);f.peer.output(94,2,0,64,false,0x06000001);CHECK(f.tx.pump()!=0&&f.tx.r.error);f.tx.shutdown();
 }
+// An empty RAW ends the frame it names at once, without a picture; one that names no waiting frame only comes back.
+static void emptyPictureTests() {
+  Fixture f;f.start(91);f.peer.output(91,2);f.pump();f.releaseAll();
+  const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};DecSession<Peer>::OutputFrame out;
+  const auto empty=[&](uint64_t token){f.peer.output(token,0,0,64,false,0,0);f.pump();};
+  CHECK(f.tx.streamSubmit(au,sizeof au,92)==0&&f.tx.streamSubmit(au,sizeof au,93)==0);f.pump();
+  empty(92);
+  CHECK(f.tx.popOutput(out)&&out.token==92&&out.index!=~0u&&!out.bytes);
+  empty(92);empty(0);
+  CHECK(!f.tx.outputCount&&!f.tx.r.error);
+  CHECK(f.tx.releaseOutput(out.index,92)==0);
+  f.peer.output(93,2);f.pump();
+  CHECK(f.tx.popOutput(out)&&out.token==93&&out.bytes&&f.tx.releaseOutput(out.index,out.token)==0);
+  CHECK(!f.tx.r.error&&f.tx.ledger.pending==0);f.close();
+}
 static void capacityTests() {
   Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
   for(unsigned token=2;token<=8;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
@@ -644,7 +659,7 @@ int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTest
   finishDispositionTests();
   admissionPublication();
   profileAbiTests();
-  ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();corruptPictureTests();capacityTests();
+  ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();corruptPictureTests();emptyPictureTests();capacityTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
   staleRetiredTests();timeoutTests();cancelTests();idleTests();
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;

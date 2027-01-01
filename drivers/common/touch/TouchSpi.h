@@ -37,6 +37,7 @@ struct Pin {
 struct SpiBus : touch_spi {
     Pin pin[4];   // in touch_spi_pin's order
 
+    static constexpr unsigned drive(unsigned n) { return n % 2 ? 1 : 2; }   // MOSI and CS 4 mA, MISO and CLK 6 mA
     bool open(unsigned n, unsigned gpio) {
         if (!pin[n].open(gpio)) return false;
         regs[n] = pin[n].regs;

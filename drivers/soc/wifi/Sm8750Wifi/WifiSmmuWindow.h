@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The 32-bit window of sm8750-wifi-iova=1: a translating context bank for the endpoint's stream (0x1401) that maps the DMA window
+// The endpoint's 32-bit window: a translating context bank for the endpoint's stream (0x1401) that maps the DMA window
 // in 2 MiB blocks. XNU's memory on this SoC is all above 4 GiB, so with a bypassing stream, where a bus address is a physical
 // address, no address given to the chip fits 32 bits; the data path's rings take 32-bit ones.
 //
@@ -65,11 +65,14 @@ constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
 // ---- the descriptors ----
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescTable = 3, kDescBlock = 1;
+// nG: the translation is the ASID's own (io-pgtable-arm.c sets it on every stage-1 leaf). Without it an entry serves every bank,
+// and the windows of different drivers start at the same addresses.
+constexpr uint64_t kNg = 1ull << 11;
 constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
 // Stage 1, attribute index 0 (NC), read-write at any privilege level, accessed, never executable (QUP/audio).
-constexpr uint64_t kLeafRw = kAf | 1ull << 6 | kXn | kPxn;
+constexpr uint64_t kLeafRw = kNg | kAf | 1ull << 6 | kXn | kPxn;
 // Stage 1, attribute index 1 (MAIR0 0xff WB-RWA), inner-shareable (SH 11b), read-write, accessed, never executable (PCIe0).
-constexpr uint64_t kLeafRwCoherent = kAf | (3ull << 8) | (1ull << 6) | (1ull << 2) | kXn | kPxn;
+constexpr uint64_t kLeafRwCoherent = kNg | kAf | (3ull << 8) | (1ull << 6) | (1ull << 2) | kXn | kPxn;
 constexpr uint64_t blockDesc(uint64_t pa, bool coherent = false)
 {
   return (pa & kOutMask) | (coherent ? kLeafRwCoherent : kLeafRw) | kDescBlock;
@@ -192,7 +195,7 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
   } else {
     p.slot = freeSlot;
   }
-  // The stream's own bank (a bypass bank level 3 gave it) counts as free; any other bank with translation on belongs to someone.
+  // The stream's own bank counts as free; any other bank with translation on belongs to someone.
   const unsigned own = p.reuse && ((p.s2cr >> 16) & 3u) == 0 ? (p.s2cr & 255u) : ~0u;
   for (unsigned b = p.banks - 1; b-- > 0;) {
     if ((used[b / 64] >> (b % 64)) & 1u) continue;

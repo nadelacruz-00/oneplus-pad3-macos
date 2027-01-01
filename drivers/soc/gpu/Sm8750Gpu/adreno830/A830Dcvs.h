@@ -7,10 +7,9 @@
 #include "Adreno830Board.h"
 #include "Sm8750Tsens.h"
 
-/* The GPU's clock: A830Governor's answer with the boosts input asks for, under the ceilings, voted to the GMU.
+/* The GPU's clock: A830Governor's answer under the ceilings, voted to the GMU.
  *
  * Busy time: the GMU's XO power counter 0 (selected with countable 0x20 and enabled in S5): 19.2 MHz ticks while the GPU is busy.
- * Boost: input holds at least touchBoostKhz until touchHoldMs after the last event.
  * Ceiling: the selected table's top; without ACD the fastest level that needs none (setAcd). Below it the external one
  *   (adreno830_dcvs_set_ceiling: Sm8750Thermal and the power profile). This driver decides nothing from a temperature: it reads the GPU's
  *   sensors for the status rows only.
@@ -42,7 +41,6 @@ struct A830DcvsConfig {
     uint32_t idleWindowMs=0;            /* the window while idle, a submission wakes the thread anyway (0: windowMs) */
     /* A submission this long after the previous one begins a burst (machdep.sm8750_gpu_busy; Android's 80 ms KGSL idle timer). */
     uint32_t burstGapMs=80;
-    uint32_t touchBoostKhz=734000,touchHoldMs=300;
     uint32_t statusMs=1000;             /* status rows, fault poll, memory row */
     uint32_t residencyMs=10000;         /* residency window of the DCVS row */
 };
@@ -83,7 +81,7 @@ public:
 
     /* Hooks (lock-free, interrupt-safe). */
     void noteSubmit();                  /* the GPU got jobs, from a submission or from what let earlier ones go */
-    void noteInput();                   /* touch, pen, key, trackpad: the boost and the slumber pre-wake */
+    void noteInput();                   /* touch, pen, key, trackpad: the slumber pre-wake */
     /* A frame the display wanted by due, or else a refresh period later; since and done as in GpuRun. From the display's thread. */
     void noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
@@ -111,12 +109,12 @@ private:
     /* Returns false when there is no earlier sample to measure from. */
     bool measure(uint64_t now,uint32_t *khz);
     void window(uint64_t now);
-    uint8_t wanted(uint64_t now) const;   /* the governor's level with the input boost, under the ceilings */
+    uint8_t wanted() const;   /* the governor's level, under the ceilings */
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
     uint8_t fixedLevel() const;
-    void updateWakeTargets();
+    void updateWakeTarget();
     void sampleThermal();   /* the GPU sensors for the status rows */
-    void sampleInput(uint64_t now);
+    void sampleInput();
     void periodic(uint64_t now);
     uint64_t readBusy();
     void account(uint64_t now);
@@ -146,8 +144,6 @@ private:
     bool haveSample_=false;
     uint32_t lastBusyPermille_=0;
     bool idle_=false;
-    /* the input boost */
-    uint64_t touchUntil_=0;
     /* hooks */
     uint32_t submits_=0,seenSubmits_=0,inputEvents_=0,inputSeen_=0,parked_=0;
     uint64_t lastSubmitNs_=0;
@@ -171,7 +167,7 @@ struct A830DcvsBusy {
     struct {uint32_t mhz;uint64_t ns;} level[Adreno830LevelMax + 1];
 };
 bool adreno830_dcvs_busy(struct A830DcvsBusy *out);
-/* Input kexts (ErhaiTouch/ErhaiKeyboard): event-driven boost and slumber pre-wake, lock-free. */
+/* Input kexts (ErhaiTouch/ErhaiKeyboard): event-driven slumber pre-wake, lock-free. */
 void sm8750_gpu_input_boost(void);
 /* BootProgress RamoopsLog, some seconds before a timed reset (pagani-reset-after): the GPU drops to its lowest level and bus
  * so the SoC and the DRAM stacked on it cool down before the reset (a hot DRAM loses more of the log across it). Interrupt
@@ -179,13 +175,13 @@ void sm8750_gpu_input_boost(void);
 void adreno830_dcvs_park(void);
 /* UniXNU-piano (docs/drivers/thermal.md §10.5): a reversible ceiling, kHz (the highest level at or below it, the lowest level when
  * none is), 0 clears it; the GPU's only temperature limit (Sm8750Thermal through Sm8750Gpu's "sm8750-gpu-ceiling" platform function)
- * and the power profile's slots. It applies below the knob ceiling and to every boost, in fixed mode too, from the next service tick (which it
+ * and the power profile's slots. It applies below the knob ceiling, in fixed mode too, from the next service tick (which it
  * wakes); one set before S10 applies when the DCVS starts. Lock-free, any thread. */
 void adreno830_dcvs_set_ceiling(uint32_t khz);
 void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
 /* The display's power (bit 0: off; the count of changes above it), written by the board for the screen rule of A830PowerState
- * (pagani-screenoff bit 1, A830PowerConfig::screenSlumber) and nothing else. While the rule is on and the display off, input neither
- * boosts the GPU nor pre-wakes it. */
+ * (pagani-screenoff bit 1, A830PowerConfig::screenSlumber) and nothing else. While the rule is on and the display off, input does
+ * not pre-wake the GPU. */
 extern volatile uint32_t pagani_screen_state;
 }
 

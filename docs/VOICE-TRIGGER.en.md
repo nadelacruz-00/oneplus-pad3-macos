@@ -12,6 +12,7 @@ System Settings has the switch for "Hey Siri" under Apple Intelligence & Siri, a
 A Mac waits for the phrase on a processor of its own, which this tablet does not have. Here a CoreAudio plug-in takes its place, on the CPU: it reads the two microphones through the audio driver and runs macOS's own wake word model. When the model finds the phrase, the plug-in hands the sound from just before it to macOS, which checks it once more, against your voice as well, and opens Siri. The settings and the voice training are macOS's own.
 
 - Nothing listens until you turn the switch on. Turning it off closes the microphones and clears the plug-in's buffer.
+- What it hears does not change with the input volume. With the microphone muted, it hears nothing either.
 - The buffer holds the last six seconds, in memory. The plug-in writes no sound to storage and sends none over the network.
 - Only programs of macOS itself can give the plug-in a model or turn listening on; it refuses all others.
 - The model runs through a private interface of macOS. If an update changes that interface, "Hey Siri" stops working; recording and playback do not depend on it.

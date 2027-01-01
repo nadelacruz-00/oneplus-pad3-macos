@@ -38,9 +38,19 @@ static_assert(surface.maxY > 0 && surface.maxY / 2 <= 4095 && surface.maxY - sur
 static_assert(surface.left() >= -32768 && surface.bottom() >= -32768 &&
               surface.right() <= 32767 && surface.top() <= 32767, "D9 bounds exceed int16_t");
 
-// VoodooInputTransducer.h defines thumb=1 through little=5. The cover only has
-// slots; assign index first and keep the assigned identity for the whole path.
+constexpr int thumbApart = 25 * erhaiboard::touchpad_counts_per_mm;
+
+// VoodooInputTransducer.h defines thumb=1 through little=5. The cover only has slots: index first, and the thumb, once it is
+// told apart, trades places with the last.
 constexpr uint8_t fingerIdentity[erhaiwire::Contacts::slotCount] = {2, 3, 4, 5, 1};
+constexpr uint8_t identityOf(unsigned slot, uint8_t thumb) {
+    constexpr unsigned last = erhaiwire::Contacts::slotCount - 1;
+    if (!thumb) return fingerIdentity[slot];
+    return fingerIdentity[slot + 1 == thumb ? last : slot == last ? thumb - 1 : slot];
+}
+// Apple HSTouchHIDService MTParserPath_::isPalmContact() recognises finger
+// identity 6 as a firmware-classified palm (Frame 31 record[3] bits 2..4 = 6).
+constexpr uint8_t palmIdentity = 6;
 
 struct InputReport {
     uint8_t bytes[12 + 9 * erhaiwire::Contacts::slotCount];
@@ -66,11 +76,13 @@ struct InputReport {
             unsigned x = Surface::centered(s.x, surface.maxX) & 0x1fff;
             unsigned y = -Surface::centered(s.y, surface.maxY) & 0x1fff;
             unsigned phase = down ? (wasDown ? 4 : 3) : 7;
+            const auto &held = down ? now : last;
+            unsigned identity = held.slots[i].palm() ? palmIdentity : identityOf(i, held.thumb);
             uint8_t *record = bytes + length;
             record[0] = uint8_t(x);
             record[1] = uint8_t((x >> 8) | (y << 5));
             record[2] = uint8_t(y >> 3);
-            record[3] = uint8_t((y >> 11) | (fingerIdentity[i] << 2) | (phase << 5));
+            record[3] = uint8_t((y >> 11) | (identity << 2) | (phase << 5));
             // VoodooInputSimulatorDevice::constructReportGated's no-pressure sample
             // supplies major/minor, size and pressure when UART only reports XY.
             record[4] = record[5] = down ? 20 : 0;
@@ -86,30 +98,46 @@ struct InputReport {
 // Contacts::update can split one packet into two frames.
 struct FrameClock {
     bool started = false;
+    bool hasScan = false;
+    uint16_t lastScan = 0;
     uint64_t lastMs = 0, readMs = 0;
     int64_t ahead = 0;   // of the time of reading, in 100 us
 
     void reset() { *this = {}; }
+    void clearScan() { hasScan = false; }
 
     // Bluetooth hands over several frames at once, each with the pad's own scan time, in 100 us.
     // `passed` is that time since the touch's last frame, 0 for its first. Linux
     // hid-multitouch.c mt_compute_timestamp adds it up the same way, and starts anew after 1 s.
     void sampled(uint64_t nowMs, uint16_t passed) {
-        const uint64_t gap = nowMs - readMs;
-        if (passed && gap < 1000) ahead += passed - int64_t(10 * gap);
+        const uint64_t gap = nowMs >= readMs ? nowMs - readMs : 1000;
+        if (passed && passed < 10000 && gap < 1000) ahead += passed - int64_t(10 * gap);
         else ahead = lastMs > nowMs ? int64_t(10 * (lastMs - nowMs)) : 0;
         readMs = nowMs;
     }
 
-    // The pogo link gives no scan time. The pad scans every 7 to 9 ms, so frames read together, after a pause, are 7 ms apart
-    // or more. The shortest interval lets the clock fall back to the time of reading.
+    // Wired cmd=3 carries the same 16-bit 100 us scan time as BLE when length == 5*N+4.
+    // Do not pull lastScan backward on a replayed older report (delta >= 1 s within < 1 s).
+    void sampledScan(uint64_t nowMs, bool continuing, uint16_t scan) {
+        const uint64_t gap = nowMs >= readMs ? nowMs - readMs : 1000;
+        const uint16_t passed = (continuing && hasScan) ? uint16_t(scan - lastScan) : 0;
+        if (!continuing || !hasScan || gap >= 1000 || passed < 10000) {
+            lastScan = scan;
+            hasScan = true;
+        }
+        sampled(nowMs, passed);
+    }
+
+    // Fallback for payloads without a hardware scan time (5*N+2). The pad scans every 7 to 9 ms,
+    // so frames read together, after a pause, are 7 ms apart or more.
     void paced(uint64_t nowMs) {
         const uint64_t earliest = lastMs + 7;
         ahead = started && earliest > nowMs ? int64_t(10 * (earliest - nowMs)) : 0;
+        readMs = nowMs;
     }
 
-    uint64_t next(uint64_t nowMs) {
-        const uint64_t ms = uint64_t(int64_t(10 * nowMs) + ahead) / 10;
+    uint64_t next() {
+        const uint64_t ms = uint64_t(int64_t(10 * readMs) + ahead) / 10;
         lastMs = started && ms <= lastMs ? lastMs + 1 : ms;
         started = true;
         return lastMs;

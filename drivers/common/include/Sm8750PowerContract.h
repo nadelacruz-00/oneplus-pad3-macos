@@ -34,10 +34,12 @@
 extern "C" {
 // osfmk/arm64/sm8750_pm.c. The KC builder resolves these by name in the kernel.
 
-// While held, no CPU idle state slower than MAX_EXIT_US to leave is entered. ErhaiTouch's DMA (GPI) SPI reads: hold 2000 for
-// the transfer (Linux holds the same around each GPI message: the CPU subsystem state's 4400 us exit stalls the DMA and
-// washes out a frame). Returns a handle, -1 when all 8 slots are taken (then go on without one). Any context.
+// While held, no CPU idle state slower than MAX_EXIT_US to leave (a cluster's: to enter and leave) is entered. ErhaiTouch's DMA (GPI)
+// SPI reads: hold 2000 for the transfer (Linux holds the same around each GPI message: the CPU subsystem state's 4400 us exit stalls
+// the DMA and washes out a frame). Returns a handle, -1 when all 8 slots are taken (then go on without one). Any context.
 int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
+// On CPUS (a mask) and their clusters only. An SPI's handler runs on CPU 0 (Sm8750Irq.h).
+int sm8750_cpuidle_latency_hold_on(uint32_t cpus, uint32_t max_exit_us);
 void sm8750_cpuidle_latency_release(int handle);
 
 // sm8750-sleep=1: system sleep is suspend-to-idle (false: the ADT's sleep-disabled holds and macOS never sleeps).

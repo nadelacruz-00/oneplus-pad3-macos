@@ -142,11 +142,15 @@ std::vector<uint8_t> wideMonitor()
 }
 constexpr std::array<uint8_t, 16> kDsc12{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};   // two or four slices of 340 MHz
 
-// A display that takes compressed modes is driven as one that takes none until such a mode is chosen, and again after it.
+// A display that takes compressed modes is driven as one that takes none until such a mode is chosen, and again after it. On two lanes one
+// whose own size at 60 Hz needs compression starts with that.
 void testUncompressedStays()
 {
-  for (const auto &edid : {uhdMonitor(), wideMonitor(), makeEdid(kUhd60, {kCta, displayId()}), makeEdid(kHd60, {kCta, Block{2, 3, 4}, displayId()})}) {
+  const struct { std::vector<uint8_t> edid; uint32_t ownCompressed; } displays[] = {
+    {uhdMonitor(), 0}, {wideMonitor(), 5120}, {makeEdid(kUhd60, {kCta, displayId()}), 3840}, {makeEdid(kHd60, {kCta, Block{2, 3, 4}, displayId()}), 0}};
+  for (const auto &[edid, ownCompressed] : displays) {
     for (const uint8_t pin : {uint8_t(3), uint8_t(4)}) {
+      const uint32_t own = pin == 4 ? ownCompressed : 0;
       Rig plain, able;
       able.m.dsc = kDsc12;
       for (Rig *r : {&plain, &able}) {
@@ -155,12 +159,14 @@ void testUncompressedStays()
         r->run();
       }
       const Sm8750DpDisplay &a = plain.m.shown, &b = able.m.shown;
-      CHECK(able.m.writes == plain.m.writes && b.count >= a.count && b.current == a.current);
-      CHECK(std::equal(a.modes, a.modes + a.count, b.modes));
+      if (own) CHECK(able.m.scannedDsc.slices && able.m.scanned.width == own && !b.current && (b.modes[0].refresh + 0x8000) >> 16 == 60);
+      else CHECK(able.m.writes == plain.m.writes && b.current == a.current);
+      CHECK(b.count >= a.count + !!own && std::equal(a.modes, a.modes + a.count, b.modes + !!own));
       if (b.count == a.count) continue;
-      able.d.mode = b.modes[a.count].timing;
+      const auto compressed = b.modes[own ? 0 : a.count].timing;
+      able.d.mode = compressed;
       able.run();
-      CHECK(able.m.scannedDsc.slices && able.m.scanned == b.modes[a.count].timing);
+      CHECK(able.m.scannedDsc.slices && able.m.scanned == compressed);
       able.d.mode = plain.d.mode = a.modes[a.current].timing;
       able.run();
       plain.m.linkLost = true;   // trained once more, too
@@ -203,16 +209,39 @@ void testCta4k120()
   }
 }
 
+// A display that reports 4K at 120 Hz with a long blanking only, 1360.8 MHz, gets the picture with CTA-861's.
+void testLongBlanking()
+{
+  Block block{0x70, 0x12, 23, 3, 0, 3, 1, 20, 0x8f, 0x13, 2, 0, 0xff, 0x0e, 0x93, 2, 0x2f, 0, 0x1f, 0, 0x6f, 8, 0x67, 1, 2, 0, 4, 0};
+  checksum(block, 1, 28);
+  for (const bool dsc : {false, true}) {
+    Rig r;
+    r.m.edid = makeEdid(kUhd60Rb, {kCta, block});
+    if (dsc) r.m.dsc = kDsc12;
+    r.port(true, false, 3);
+    CHECK(r.run() == kUp && r.m.scanned.width == 3840 && (r.m.shown.modes[0].refresh + 0x8000) >> 16 == 60 && !r.m.scannedDsc.slices);
+    auto *const end = r.m.shown.modes + r.m.shown.count;
+    auto *const fast = std::find_if(r.m.shown.modes, end, [](const auto &m) { return m.refresh == 120u << 16; });
+    CHECK((fast != end) == dsc);
+    if (!dsc) continue;
+    r.d.mode = fast->timing;
+    r.run();
+    CHECK(r.m.scanned.pixelKhz == 1188000 && r.m.scannedDsc.slices == 4 && r.m.fecReady && r.m.dscOn);
+  }
+}
+
 void testCompressed()
 {
   Rig r;
   r.m.edid = wideMonitor();
   r.m.dsc = kDsc12;
   r.port(true);
-  CHECK(r.run() == kUp && r.m.scanned.width == 3840 && !r.m.scannedDsc.slices);
-  const unsigned plain = r.m.shown.count - 2;   // 594 MHz and 5K follow
-  const auto uhd = r.m.scanned, wide = r.m.shown.modes[plain].timing;
-  CHECK(wide.width == 5120 && r.m.shown.modes[plain + 1].timing.pixelKhz == 594000);
+  CHECK((r.run() == Log{"hold", "power", "start 5120", "plugged"}) && r.m.scannedDsc.slices);
+  const unsigned plain = r.m.shown.count - 2;   // all but 5K and 594 MHz
+  const auto wide = r.m.scanned, uhd = r.m.shown.modes[1].timing;
+  CHECK(uhd.width == 3840 && r.m.shown.modes[plain + 1].timing.pixelKhz == 594000);
+  r.d.mode = uhd;
+  CHECK((r.run() == Log{"stop", "start 3840", "plugged"}) && !r.m.scannedDsc.slices);
   r.d.mode = wide;
   CHECK((r.run() == Log{"stop", "start 5120", "plugged"}) && r.run().empty());
   CHECK(r.m.scanned == wide && r.m.scannedDsc.slices == 4 && r.m.scannedDsc.sliceHeight == 16 && r.m.fecReady && r.m.dscOn);
@@ -230,12 +259,17 @@ void testCompressed()
   r.m.off();
 
   // Without the sink's error correction, or on a cable that carries less, the display runs as it did, and offers what it did.
-  for (const bool cable : {false, true}) {
+  for (const auto &[cable, chosen] : {std::pair{false, false}, {false, true}, {true, false}, {true, true}}) {
     r.m.corrects = true;
     r.m.goodRate = kDpHbr3Khz;
     r.port(true);
-    CHECK(r.run() == kUp && r.m.scanned == uhd);
-    r.d.mode = wide;
+    if (chosen) {
+      r.run();
+      r.d.mode = uhd;
+      r.run();
+      CHECK(r.m.scanned == uhd);
+      r.d.mode = wide;
+    }
     r.m.corrects = cable;
     r.m.goodRate = cable ? kDpHbrKhz : kDpHbr3Khz;
     r.run();
@@ -932,6 +966,7 @@ int main()
   testWide();
   testUncompressedStays();
   testCta4k120();
+  testLongBlanking();
   testCompressed();
   testSidesAndLanes();
   testModes();

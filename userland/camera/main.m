@@ -21,7 +21,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
             char *end = NULL; errno = 0; unsigned long n = strtoul(argv[++i], &end, 10);
             if (errno || !end || *end || n>1023) return 2;
             lens = (unsigned)n;
-        } else { fprintf(stderr, "Usage: erhai-camera --probe | --rear PNG | --front PNG [--frames N] [--lens 0-1023]\n"); return 2; }
+        } else { fprintf(stderr, "Usage: sudo erhai-camera --probe | --rear PNG | --front PNG [--frames N] [--lens 0-1023]\n"); return 2; }
     }
     if (!probe && !sensor) return 2;
     CameraClient *client = [CameraClient new];

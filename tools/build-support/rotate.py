@@ -63,7 +63,7 @@ def _container_compile():
                         *includes, '-c', source, '-o', obj], check=True)
         objects.append(obj)
     binary = work / NAME
-    subprocess.run(['/opt/apple-toolchain/bin/aarch64-apple-darwin-ld', '-arch', 'arm64e', '-platform_version',
+    subprocess.run(['/opt/apple-toolchain/bin/aarch64-apple-macos-ld', '-arch', 'arm64e', '-platform_version',
                     'macos', '14.0', '26.1', '-syslibroot', sdk, '-o', binary, *objects,
                     '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'CoreGraphics',
                     '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)

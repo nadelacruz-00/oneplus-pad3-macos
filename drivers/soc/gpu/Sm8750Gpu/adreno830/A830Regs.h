@@ -1650,10 +1650,12 @@ A830_STATIC_ASSERT(PKX110_PANEL_FRAME_BYTES == 0xC3F000u && PKX110_SCANOUT_BUF(2
 #define A8XX_FMT6_16_16_16_16_UNORM     0x60u
 #define A8XX_FMT6_16_16_16_16_FLOAT     0x62u
 #define A8XX_R2D_FLOAT16                3u
+#define A8XX_R2D_UNORM8                 0u
 #define A8XX_OUTPUT_IFMT_2D_FLOAT       0u
 #define A8XX_A2D_BUFFER_UBWC            (3u << 8 | 1u << 12)   /* TILE_MODE TILE6_3, FLAGS */
 #define A8XX_A2D_BUFFER_BGRA            (1u << 10)     /* COLOR_SWAP WXYZ: blue lowest, red above green */
-#define A8XX_A2D_SRC_LINEAR             (1u << 16 | 1u << 20 | 1u << 22)   /* FILTER; the other two Turnip always sets (r2d_src) */
+#define A8XX_A2D_SRC_NEAREST            (1u << 20 | 1u << 22)              /* Turnip always sets these two (r2d_src) */
+#define A8XX_A2D_SRC_LINEAR             (1u << 16 | A8XX_A2D_SRC_NEAREST)  /* FILTER */
 #define A8XX_A2D_BLT_CNTL_SOLID         (1u << 7)
 #define A8XX_R2D_INT32                  7u
 #define A8XX_OUTPUT_IFMT_2D_UINT        2u

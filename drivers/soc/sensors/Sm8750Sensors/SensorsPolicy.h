@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
 /* Piano's sensor facts and the macOS-side policies over the hub's samples (docs/drivers/sensors.md sections 2 and 5): which data types
- * and DSP resources, the accelerometer's axes in the panel's frame, and the display rotation with the keyboard cover's lock.
+ * and DSP resources, the accelerometer's axes in the panel's frame, and the display rotation.
  * Portable C, integer only (kernel code builds with -mgeneral-regs-only), no C library; host-tested (tests/erhai_board.c).
  * The kext and the rotation agent use the same functions. */
 #ifndef SENSORS_POLICY_H
@@ -24,20 +24,8 @@ extern "C" {
 #define PS_TYPE_PROXIMITY "proximity"
 #define PS_TYPE_REGISTRY "registry"
 
-/* The disabled CDSP carveout is shared with audio. */
-#include <Sm8750DspMemory.h>
-#if PS_CDSP_BASE != SM8750_DSP_MEMORY_BASE || PS_CDSP_BYTES != SM8750_DSP_MEMORY_BYTES
-#error "DSP slice layout must match the board carveout"
-#endif
-#define PS_ARENA_DEFAULT SM8750_DSP_MEMORY_SENSORS
-typedef struct {
-    uint64_t base, bytes;
-    const char *owner;
-} PsRange;
-extern const PsRange ps_reserved[];
-extern const unsigned ps_reserved_count;
-/* 0 when [pa, pa + bytes) may be the arena; else -1 and *why. */
-int ps_arena_check(uint64_t pa, uint64_t bytes, const char **why);
+/* Where the DSP sees the FastRPC arena (SSR_ARENA_BYTES): its addresses have 32 bits, the kernel's memory lies above them. */
+#define PS_ARENA_IOVA 0x40000000ull
 
 /* ---- accelerometer -> panel edge -> display rotation ---- */
 enum {PS_EDGE_NONE = -1, PS_EDGE_TOP = 0, PS_EDGE_LEFT = 1, PS_EDGE_BOTTOM = 2, PS_EDGE_RIGHT = 3};
@@ -61,9 +49,9 @@ typedef struct {
     uint64_t edge_since, changed_ms;
 } PsRotation;
 void ps_rotation_init(PsRotation *r);
-/* The rotation to apply now (0/90/180/270), or -1 to keep the current one. attached: the keyboard cover is attached (then always 0,
- * Ubuntu's rule: docked is the normal landscape); locked: the user's rotation lock (keep whatever is shown). */
-int ps_rotation_step(PsRotation *r, const PsRotationConfig *c, int edge, int attached, int locked, uint64_t now_ms);
+/* The rotation to apply now (0/90/180/270), or -1 to keep the current one. locked: the user's rotation lock (keep whatever
+ * is shown). */
+int ps_rotation_step(PsRotation *r, const PsRotationConfig *c, int edge, int locked, uint64_t now_ms);
 
 #ifdef __cplusplus
 }

@@ -15,6 +15,7 @@ Licences
   Code from Linux and VoodooInput  GPL-2.0-only
   Adreno 830 driver                MIT
   Boot picker bitmap font subset   OFL-1.1
+  Boot picker Android robot        CC-BY-3.0
   Bundled stock firmware           LicenseRef-OnePlus-C34-Stock and
                                    LicenseRef-LICENSE.qcom
   docs/images (photographs)        CC-BY-4.0
@@ -24,6 +25,11 @@ records provenance only and grants no rights.
 The macOS user interface and wallpaper shown on screen in the photographs
 and screenshots remain copyright Apple Inc. CC-BY-4.0 applies only to the
 photographs themselves.
+
+Boot picker
+  The Android robot is modified from work created and shared by Google
+  under the Creative Commons Attribution 3.0 License (LICENSES/CC-BY-3.0.txt).
+  The picker draws the robot with its own geometry and colours.
 
 Source only; build outputs must not be distributed
   This repository distributes source code and model-wide stock firmware.
@@ -147,7 +153,7 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   The DEVELOPMENT sanitizer/debug-tracking strip and 4 KiB macOS free-page
   reserve scaling follow UniXNU/UniXNU 4e9ef649 and 4a4dbb03 (APSL-2.0).
   local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c,
-  arm64-hotpath-cache-idle, arm64-ccidx-cache-info, arm64-user-ssbs-default,
+  arm64-hotpath-cache-idle, arm64-ccidx-cache-info, arm64-let-loads-pass-stores-whose-address-is-not-known-yet,
   arm64-commpage-crypto-from-isar0 and arm64-inner-shareable-normal-memory adapt
   patches/xnu-x1e/0024, 0025 and 0031 through 0034 of sqlsec/Snapdragon-Hackintosh
   7ad4c767de76f00c24f1a2bb7c5a42847626f017 (APSL-2.0, as changes to XNU); each carries an

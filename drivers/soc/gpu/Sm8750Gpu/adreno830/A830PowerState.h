@@ -227,9 +227,9 @@ public:
     IOReturn enterSlumber(uint8_t mode);    /* takes the mutex; S1..S10 (Full) or S1..S9 (CxKeep) */
     void setIfpc(bool enable);              /* applied by the next idle power cycle (the GMU must restart) */
 
-    /* DCVS: the level of the next GMU start (HFI M9), and the start level after a submission/touch wake (boosts). */
+    /* DCVS: the level of the next GMU start (HFI M9), and of one that a submission waits for. */
     void setTarget(uint8_t level,uint8_t bus);
-    void setWakeTargets(uint8_t submitLevel,uint8_t submitBus,uint8_t touchLevel,uint8_t touchBus);
+    void setWakeTarget(uint8_t level,uint8_t bus);
     void noteVoted(uint8_t level,uint8_t bus);   /* a GX_BW_PERF_VOTE was acknowledged */
     /* Recovery (A830Recovery, mutex held by the caller): Recovering drains the holders (config.drainUs); endRecovery
      * returns to Active (ok) or Lost; markLost is final. */
@@ -313,7 +313,7 @@ private:
     bool serviceWoken_=false;   /* since the service thread's last wait; also its wait channel */
     uint64_t lastActivity_=0,upSince_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
     uint32_t seenSubmitted_=0;
-    uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0,touchLevel_=0,touchBus_=0;
+    uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0;
     uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;
     bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,ifpcWanted_=false,touchPending_=false;
     bool initialized_=false;

@@ -1,11 +1,13 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # AirPods HD Mic
 
-This repository adds a microphone input for AirPods, "AirPods HD Mic". Upstream does not have it. Back to the [README](../README.md).
+This repository adds a microphone input for AirPods, "AirPods HD Mic". Upstream does not have this input. Back to the [README](../README.md).
 
 ## The problem
 
-For the AirPods microphone, macOS asks for a voice link with AAC-ELD audio, and it permits only 2-EV5 packets. The WCN7860 Bluetooth chip does not have packets of three slots. It refuses the link with HCI status 0x11. Thus the usual AirPods input records silence.
+For the AirPods microphone, macOS asks for a voice link with AAC-ELD audio, and it permits only 2-EV5 packets. The WCN7860 Bluetooth chip does not have packets of three slots. It refuses the link with HCI status 0x11. Thus the usual AirPods input recorded silence before upstream 1.3.0.
+
+Upstream 1.3.0 corrects the usual input: the driver reports a different chip (BCM4377), and macOS then asks for a link that the WCN7860 supports. Sound changes to call quality during a recording. The AirPods HD Mic does not use a voice link, and the music continues. Nobody recorded a test of the two inputs together.
 
 ## How it operates
 
@@ -39,8 +41,8 @@ sudo /usr/local/bin/erhai-airpods-mic status     # "channel closed": connect the
 
 | Test | Result |
 |---|---|
-| Record in an app | Operates on 0.16.0, 1.1.0 and 1.2.0 (user report) |
+| Record in an app | Operates on 0.16.0, 1.1.0 and 1.2.0 (user report). On 1.3.0 it is installed, and the result is not recorded yet |
 | Start from sniff mode, with no sound before | One good run on a test build of 2026-12-26 |
-| Quick stop and start with music, 10 minutes with music, connect again, a call, sleep and wake | **Not tested on 1.2.0** |
+| Quick stop and start with music, 10 minutes with music, connect again, a call, sleep and wake | **Not tested on 1.2.0 or 1.3.0** |
 
 The driver still contains lab code: other forms of the voice link command, and a service call that sends a raw message.

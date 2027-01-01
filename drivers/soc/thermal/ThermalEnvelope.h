@@ -15,6 +15,31 @@ namespace sm8750thermal::envelope {
 enum class Stage : uint8_t { Nominal = 0, Fair = 1, Serious = 2, Critical = 3 };
 
 enum Cdev : uint8_t { kCpu0, kCpu1, kGpu, kCdevs };
+
+// Outside the signed 12-bit TSENS range; a missing sample is not a temperature.
+constexpr int kNoTemperature = -2049;
+struct TemperatureReadings {
+    int domain[kCdevs] = {kNoTemperature, kNoTemperature, kNoTemperature};
+
+    int cpuPeak() const
+    {
+        if (domain[kCpu0] == kNoTemperature || domain[kCpu1] == kNoTemperature) return kNoTemperature;
+        return domain[kCpu0] > domain[kCpu1] ? domain[kCpu0] : domain[kCpu1];
+    }
+
+    template <typename Sink> static void publish(Sink &sink, const char *key, int value)
+    {
+        if (value == kNoTemperature) sink.removeProperty(key);
+        else sink.setProperty(key, uint64_t(uint32_t(value)), 32);
+    }
+
+    template <typename Sink> void publishDomains(Sink &sink) const
+    {
+        publish(sink, "cpu0-temp-deci-c", domain[kCpu0]);
+        publish(sink, "cpu1-temp-deci-c", domain[kCpu1]);
+        publish(sink, "gpu-temp-deci-c", domain[kGpu]);
+    }
+};
 constexpr int kNoTarget = -1;   // THERMAL_NO_TARGET
 enum class Trend : uint8_t { stable, raising, dropping };
 

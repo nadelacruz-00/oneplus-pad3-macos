@@ -39,7 +39,7 @@
 #include "TouchRotation.h"
 #include "TouchScreen.h"
 #include "TouchInject.h"
-#include "TouchSpi.h"
+#include "SpiEngine.h"
 #include "Nt36536Protocol.h"
 #include "PenEvents.h"
 
@@ -51,6 +51,7 @@ using namespace sm8750touch;
 extern "C" void sm8750_cpu_input_boost(void);
 extern "C" void sm8750_gpu_input_boost(void);
 extern "C" void sm8750_display_input(void);   // the panel leaves the 30 Hz of a still picture (Sm8750Dpu)
+extern "C" void sm8750_display_pen(bool touches);   // no pointer under the tip (NativeGopDisplay)
 
 static_assert(erhai::height == sm8750touchboard::panel_width && erhai::width == sm8750touchboard::panel_height,
               "NT36536 sensor axes must match board.toml panel active size");
@@ -190,9 +191,8 @@ void ErhaiPenService::post(const erhaitouch::stylus::PenEvent &pen) {
         point.buttons = (axes.flags & kTip ? NX_TABLET_BUTTON_PENTIPMASK : 0) |
                         (axes.flags & kBarrel ? NX_TABLET_BUTTON_PENLOWERSIDEMASK : 0);
         point.pressure = UInt16(axes.pressure * 65535 / kPressureMax);
-        // The full range is the pen's; y grows away from the user, unlike the panel's.
-        point.tilt.x = SInt16(axes.tiltX * 32767 / kTiltMax);
-        point.tilt.y = SInt16(-axes.tiltY * 32767 / kTiltMax);
+        point.tilt.x = tabletTilt(axes.tiltX);
+        point.tilt.y = tabletTilt(-axes.tiltY);
         point.deviceID = device;
         out.payload.location.x = SInt32(unitFloat(uint32_t(pen.sample.point.x), kXMax));
         out.payload.location.y = SInt32(unitFloat(uint32_t(pen.sample.point.y), kYMax));
@@ -215,13 +215,14 @@ void ErhaiPenService::post(const erhaitouch::stylus::PenEvent &pen) {
     IOHIDEvent *event = IOHIDEvent::vendorDefinedEvent(now, kPageAppleVendor, kUsageNXEvent, 0,
                                                        reinterpret_cast<UInt8 *>(&out), sizeof(out));
     if (!event) return;
+    sm8750_display_pen(axes.flags & kTip);
     dispatchEvent(event);
     event->release();
 }
 
 class ErhaiTouchHID : public IOService {
     OSDeclareDefaultStructors(ErhaiTouchHID)
-    SpiBus spi{};
+    erhaitouch::EngineBus spi{};
     Pin interrupt{};
     sm8750tlmm::Pin irqPin{};
     IOBufferMemoryDescriptor *firmware = nullptr;
@@ -265,13 +266,14 @@ class ErhaiTouchHID : public IOService {
     uint32_t penAngle=0;
     uint64_t spiReadCount = 0, spiReadTotalUs = 0;
     uint32_t spiReadMaxUs = 0;
+    uint64_t reportFrame = ~0ull;   // the bus's last frame when the last good report had been read
     uint64_t penFrames = 0;
     uint32_t penReleases = 0, penIdFrames = 0, penBadChecksums = 0;
 
     // Native multi-touch screen and dev-only injection
-    // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
+    // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311).
     bool injectEnabled = false;
-    static constexpr uint32_t injectPeriodMs = 8;
+    static constexpr uint32_t injectPeriodMs = 2;   // the panel reports a finger 500 to 542 times a second (#1190)
     TouchScreen screen{"ErhaiTouch", "NT36536 Touch Screen", "ErhaiTouchScreen"};
 
     // Dev-only touch frame injection (allocated dynamically when erhai-touch-inject=1).
@@ -482,7 +484,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              "downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u "
              "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
              "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
-             "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u pengap=%u penlost=%u",
+             "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u pengap=%u penlost=%u "
+             "spidma=%u spierr=%u",
              published ? 1u : 0u, screen.eventDriver, screen.displayIntegrated, screen.builtIn, screen.collection,
              screen.usagePage, screen.usage, uuid[0] ? uuid : "none", screen.uuidOnService,
              screen.router.reports,
@@ -500,7 +503,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              (unsigned long long)__atomic_load_n(&penFrames, __ATOMIC_RELAXED),
              __atomic_load_n(&penReleases, __ATOMIC_RELAXED),
              __atomic_load_n(&penIdFrames, __ATOMIC_RELAXED),
-             __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED), penRange.longestGapMs, penRange.lost);
+             __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED), penRange.longestGapMs, penRange.lost,
+             spi.running ? 1u : 0u, spi.errors);
 }
 
 void ErhaiTouchHID::injectStatusLine(char *out, size_t size) {
@@ -706,7 +710,8 @@ bool ErhaiTouchHID::report() {
     const bool penActive = __atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0;
     const unsigned frameBytes = penActive ? sizeof(frame) : NT36536_TOUCH_BYTES;
     const uint64_t t0 = mach_absolute_time();
-    nt36536_read(&spi, NT36536_REPORT, frame, frameBytes);
+    if (spi.frames != reportFrame || !touch_spi_engine(&spi, NT36536_REPORT & 0x7f, nullptr, frame, frameBytes))
+        nt36536_read(&spi, NT36536_REPORT, frame, frameBytes);
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     const uint32_t readUs = uint32_t(ns / 1000);
@@ -731,6 +736,7 @@ bool ErhaiTouchHID::report() {
         ++badChecksums;
         return true;
     }
+    reportFrame = spi.frames;
     if(penActive){
         const uint8_t penId = frame[65];
         erhaitouch::stylus::PenSample sample;
@@ -827,6 +833,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
             if (self->irqPin.ok) self->irqPin.mask();
             self->releasePen();
             self->cancelAllTouches();
+            self->spi.stop();
             self->ackPendingSleep();
         }
         void syncPen() {
@@ -969,6 +976,7 @@ void ErhaiTouchHID::releaseBus() {
     if (configured) {
         // INTR_CFG stays masked: an enabled pin without a slot would hold the line that the other drivers share.
         interrupt.regs[0]=interrupt.control;
+        spi.stop();
         for (auto &pin : spi.pin) pin.restore();
         configured=false;
     }
@@ -979,6 +987,7 @@ void ErhaiTouchHID::releaseBus() {
 bool ErhaiTouchHID::start(IOService *provider) {
     injectEnabled = bootArg("erhai-touch-inject", 0) != 0;
     spi.setRate(spiMaxHz);
+    spi.owner = this;
 
     char why[160]{};
     bool irqOk=false;
@@ -988,15 +997,15 @@ bool ErhaiTouchHID::start(IOService *provider) {
         configured=true;
         // Claim the GPIO mux as inputs, preload CS inactive first, then enable outputs.
         for (unsigned i=0; i<4; ++i) {
-            spi.pin[i].configure(i%2?1:2,false);
+            spi.pin[i].configure(spi.drive(i),false);
             // GPIO48..51 carry SPI, never an interrupt in this driver.
             spi.pin[i].regs[2] = spi.pin[i].intr & ~0x81u;
         }
         __builtin_arm_dsb(0xf);
         spi.pin[TOUCH_SPI_CS].set(true); spi.pin[TOUCH_SPI_CLK].set(false); spi.pin[TOUCH_SPI_MOSI].set(false);
-        spi.pin[TOUCH_SPI_CS].configure(1,true);
-        spi.pin[TOUCH_SPI_CLK].configure(2,true);
-        spi.pin[TOUCH_SPI_MOSI].configure(1,true);
+        spi.pin[TOUCH_SPI_CS].configure(spi.drive(TOUCH_SPI_CS),true);
+        spi.pin[TOUCH_SPI_CLK].configure(spi.drive(TOUCH_SPI_CLK),true);
+        spi.pin[TOUCH_SPI_MOSI].configure(spi.drive(TOUCH_SPI_MOSI),true);
         interrupt.configure(3,false);
         __builtin_arm_dsb(0xf);
         // This publishes the interrupt table that the keyboard, the charge pump and the pen charger match on. They must not go

@@ -2,6 +2,7 @@
 #include "OutputVolume.h"
 #include "Sm8750Audio/AudioCapture.h"
 #include "Sm8750Audio/AudioLevelDictionary.h"
+#include "ErhaiMicBoard.h"
 
 #include <cmath>
 #include <cstdio>
@@ -180,12 +181,24 @@ int main()
         for (int raw = 0; raw <= 100; ++raw) {
             const double db = first + raw * step;
             const int32_t gain = sm8750_audio_input_q15(raw);
-            CHECK(erhai_output_scale_sample(32767, gain) == (raw ? std::lround(32767 * std::pow(10.0, db / 20.0)) : 0));
+            CHECK(sm8750_audio_recorded_sample(32767, gain, 4096) == (raw ? std::lround(32767 * std::pow(10.0, db / 20.0)) : 0));
         }
         delete range;
         delete map;
         dict->release();
     }
+
+    /* Recordings are as loud at full input volume whatever the decimator's gain is, and a lower input volume keeps loud sound whole. */
+    using namespace erhai;
+    const double makeup = micboard::recording_makeup_q12 / 4096.0;
+    CHECK(std::fabs(20 * std::log10(makeup) + double(micboard::decimator_gain_db) - double(micboard::recording_gain_db)) < 0.01);
+    for (int sample = INT16_MIN; sample <= INT16_MAX; ++sample)
+        CHECK(sm8750_audio_recorded_sample(int16_t(sample), sm8750_audio_input_q15(100), 4096) == sample);
+    CHECK(sm8750_audio_recorded_sample(-1000, sm8750_audio_input_q15(100), 40960) == -10000);
+    CHECK(sm8750_audio_recorded_sample(4000, sm8750_audio_input_q15(100), 40960) == INT16_MAX);
+    CHECK(sm8750_audio_recorded_sample(-4000, sm8750_audio_input_q15(100), 40960) == INT16_MIN);
+    CHECK(sm8750_audio_recorded_sample(INT16_MAX, sm8750_audio_input_q15(40), 40960) == 27250);
+    CHECK(sm8750_audio_recorded_sample(INT16_MIN, sm8750_audio_input_q15(0), 40960) == 0);
 
     std::printf("audio output volume host: %u checks (floor -60 dB, 101-entry table, HAL/DSP match)\n", gChecks);
     return 0;

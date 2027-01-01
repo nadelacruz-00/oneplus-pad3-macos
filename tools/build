@@ -3,6 +3,7 @@
 """Build native macOS components in an external output directory on x86_64 Linux."""
 import argparse
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 PIN = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
 
 
+@functools.cache
 def product_cache_tools():
     return runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
 
@@ -327,6 +329,7 @@ def adsp_version():
     return driver_key('adsp', board()['adsp'], REPO / 'drivers/soc/adsp', REPO / 'drivers/soc/power/Sm8750Power')
 
 
+@functools.cache
 def audio_tools():
     return runpy.run_path(str(REPO / 'tools/build-support/audio.py'))
 
@@ -1074,7 +1077,7 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
         # its built-in software command dispatcher instead of waiting for AppleSEPManager, so LocalAuthentication can
         # create the credential contexts that every password sheet and authorization prompt goes through.
         args += ' acm_fastsim=1'
-        args += ' sm8750-wifi=8 sm8750-wifi-l8status=0 sm8750-wifi-iova=1 sm8750-wifi-apple80211=1 sm8750-wifi-native-boot=1 sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b'
+        args += ' sm8750-wifi=8 sm8750-wifi-l8status=0 sm8750-wifi-apple80211=1 sm8750-wifi-native-boot=1 sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b'
         args += f' sm8750-wifi-country={wifi_country(output)}'
         # The system disk lives in its store on the macos partition, read and written there.
         # stdio-log: launchd's mount phases (apfs_boot_util) print what they find and why they stop, and how they ended.

@@ -165,14 +165,24 @@ public:
   void *getBytesNoCopy() { return addr; }
 };
 using mach_port_t = unsigned;
+// An entry is its size and its bytes. The queue does not wrap round: it is as long as a test needs.
+struct IODataQueueMemory {
+  uint32_t queueSize, head, tail;
+  uint8_t queue[];
+};
 class IOSharedDataQueue : public OSObject {
   std::vector<uint8_t> bytes;
+protected:
+  IODataQueueMemory *dataQueue = nullptr;
+  virtual void sendDataAvailableNotification() { ++notifications; }
 public:
-  static IOSharedDataQueue *withCapacity(uint32_t size)
+  static inline unsigned notifications = 0;
+  bool initWithCapacity(uint32_t size)
   {
-    auto *q = new IOSharedDataQueue();
-    q->bytes.assign(size, 0);
-    return q;
+    bytes.assign(sizeof(IODataQueueMemory) + size, 0);
+    dataQueue = reinterpret_cast<IODataQueueMemory *>(bytes.data());
+    dataQueue->queueSize = size;
+    return true;
   }
   IOMemoryDescriptor *getMemoryDescriptor()
   {
@@ -181,7 +191,18 @@ public:
     d->len = bytes.size();
     return d;
   }
-  bool enqueue(void *, uint32_t size) { return size <= bytes.size(); }
+  bool enqueue(void *data, uint32_t size)
+  {
+    IODataQueueMemory &q = *dataQueue;
+    if (size > q.queueSize - q.tail || sizeof size > q.queueSize - q.tail - size) return false;
+    std::memcpy(q.queue + q.tail, &size, sizeof size);
+    std::memcpy(q.queue + q.tail + sizeof size, data, size);
+    const bool empty = q.head == q.tail;
+    q.tail += sizeof size + size;
+    if (empty) sendDataAvailableNotification();   // IOSharedDataQueue.cpp: no notification while anything is left
+    return true;
+  }
+  const void *peek() const { return dataQueue->head == dataQueue->tail ? nullptr : dataQueue->queue + dataQueue->head; }
   void setNotificationPort(mach_port_t) {}
 };
 using UInt32 = uint32_t;

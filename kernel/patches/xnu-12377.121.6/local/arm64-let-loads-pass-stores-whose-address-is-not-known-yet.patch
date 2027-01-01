@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 01:38:32 +0800
+Subject: [PATCH] arm64: let loads pass stores whose address is not known yet
+
+Oryon implements FEAT_SSBS2 (Linux on SM8750 lists ssbs in /proc/cpuinfo),
+but the BCM2837 board config did not say so. User threads and the kernel
+started with PSTATE.SSBS clear, which makes every load wait for the
+addresses of the stores before it.
+
+Define HAS_ARM_FEAT_SSBS2 for the board, as Apple's own ones do: threads
+and the kernel start with SSBS set, and a context switch keeps the bit.
+proc_reg.h ties SCTLR_EL1.DSSBS, the value on exception entry, to
+Armv8.5; tie it to the feature for this core.
+
+Kernel paths on the tablet, median of ABBA rounds: page fault -11.5 %,
+running a program -11 %, open+stat+close -8 %, pipe -6 %.
+
+The user default comes from sqlsec/Snapdragon-Hackintosh (X1E).
+
+Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0032-x1e-user-ssbs-default.patch
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 2572bc2..788df49 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -741,8 +741,13 @@
+ #define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++/* SSBS comes with Armv8.5 on Apple's cores; Oryon has it alone. */
++#if HAS_ARM_FEAT_SSBS2
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#else
+ #define SCTLR_DSSBS_DEFAULT       (0)
+ #endif
++#endif
+ 
+ #if ERET_IS_NOT_CONTEXT_SYNCHRONIZING
+ #define SCTLR_EOS_DEFAULT         (0)
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 75ed477..cdf1362 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -35,6 +35,7 @@
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ #define __ARM_RANGE_TLBI__        1
++#define HAS_ARM_FEAT_SSBS2        1
+ /* User pmaps have a geometry of their own, pmap_pt_attr_4k_u47 (osfmk/arm/pmap/pmap.c). */
+ #define ARM_PARAMETERIZED_PMAP    1
+ 

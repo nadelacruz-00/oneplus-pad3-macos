@@ -150,44 +150,42 @@ def parse(text):
     last = int(field(r'last usable sector is (\d+)'))
     need(sector == SECTOR, f'Expected {SECTOR}-byte logical sectors; the disk has {geometry(sectors, sector, last)}')
     guid = field(r'Disk identifier \(GUID\): ([A-Fa-f0-9-]+)').upper()
-    rows = re.findall(r'^\s*(\d+)\s+(\d+)\s+(\d+)\s+.*?\s+[0-9A-Fa-f]{4}\s+(\S+)\s*$', text, re.M)
-    infos = {}
-    for match in re.finditer(r'Partition GUID code: ([\s\S]*?)(?=Partition GUID code:|\Z)', text):
-        info = 'Partition GUID code: ' + match[1]
-        name = field(r"Partition name: '([^']+)'", info)
-        infos[name] = (field(r'Partition GUID code: ([A-Fa-f0-9-]+)', info).upper(),
-                       field(r'Partition unique GUID: ([A-Fa-f0-9-]+)', info).upper(),
-                       field(r'Attribute flags: ([A-Fa-f0-9]+)', info))
+    rows = [tuple(map(int, row)) for row in re.findall(r'^ *(\d+) +(\d+) +(\d+) +[\d.]+ \w+ +[0-9A-F]{4}\b', text, re.M)]
+    # A record does not say its number, and a row shortens the name: the first sector is in both.
+    numbers = {first: n for n, first, _ in rows}
     # Recorded lsblk output can supply identities for the protected prefix.
-    for line in text.splitlines():
-        m = re.search(r'\b(sda\d+)\s+\d+\s+4096\s+(\S+)\s+([a-fA-F0-9-]{36})\s+([a-fA-F0-9-]{36})', line)
-        if m and m[2] not in infos:
-            infos[m[2]] = (m[3].upper(), m[4].upper(), '0000000000000000')
-    parts = []
-    for n, start, end, name in rows:
-        need(name in infos, f'Missing partition identity for {name}')
-        parts.append(Partition(int(n), int(start), int(end), name, *infos[name]))
-    return Table(sectors, last, guid, parts)
+    infos = {int(m[1]): (m[2], m[3].upper(), m[4].upper(), '0000000000000000') for m in re.finditer(
+        r'\bsda(\d+)\s+\d+\s+4096\s+(\S+)\s+([a-fA-F0-9-]{36})\s+([a-fA-F0-9-]{36})', text)}
+    for info in re.split(r'^(?=Partition GUID code: )', text, flags=re.M)[1:]:
+        first = int(field(r'^First sector: (\d+)', info))
+        need(first in numbers, f'sgdisk lists no partition that starts at sector {first}')
+        infos[numbers[first]] = (field(r"^Partition name: '(.*)'\s*$", info),
+                                 field(r'^Partition GUID code: ([A-Fa-f0-9-]+)', info).upper(),
+                                 field(r'^Partition unique GUID: ([A-Fa-f0-9-]+)', info).upper(),
+                                 field(r'^Attribute flags: ([A-Fa-f0-9]+)', info))
+    for n, _, _ in rows:
+        need(n in infos, f'Missing identity of partition {n}')
+    return Table(sectors, last, guid, [Partition(*row, *infos[row[0]]) for row in rows])
 
 
 def validate(table):
     """The kind of layout TABLE has. Its partitions may have been resized since plan() made them: whole GiB, alignment
-    and adjacency are plan()'s, not asked here."""
+    and adjacency are plan()'s, not asked here. Nor are the partitions others() finds: only what writes a table refuses them."""
     need(table.sectors >= MIN_DISK_SECTORS and table.last == table.sectors - 6,
          'Only supported UFS disk geometries (>= 256 GB) are accepted; the disk has '
          + geometry(table.sectors, SECTOR, table.last))
-    need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
-    need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
+    # Those of the user's own may repeat each other's names, not one that is looked up by name (table.part, by-partlabel).
+    taken = {p.name for p in others(table)} & {*(p.name for p in table.parts[:15]), *TRIPLET, *BOOTLOADER}
+    need(not taken, f'Duplicate partition names: {", ".join(sorted(taken))}')
     model = identify(table)
     data = table.part('userdata')
     need(data.number == 15 and data.first == model['super_last_lba'] + 1 and data.kind == ANDROID,
          'userdata identity or start differs')
-    for a, b in zip(table.parts, table.parts[1:]):
-        need(a.first <= a.last < b.first, 'Overlapping or out-of-order partitions')
-    last = table.parts[-1]
-    need(last.first <= last.last, 'Overlapping or out-of-order partitions')
-    need(last.last <= table.last, 'Partition exceeds the disk')
-    tail = table.parts[15:]
+    tail = [p for p in table.parts[15:] if p not in others(table)]
+    for parts in (table.parts[:15] + tail, sorted(table.parts, key=lambda p: p.first)):
+        need(all(p.first <= p.last for p in parts) and all(a.last < b.first for a, b in zip(parts, parts[1:])),
+             'Overlapping or out-of-order partitions')
+        need(parts[-1].last <= table.last, 'Partition exceeds the disk')
     linux, macos = ['linux_rootfs', 'linux_data'], [ESP_NAME, NVRAM_NAME, MACOS_NAME]
     kinds = {(): 'stock', tuple(linux): 'linux', tuple(macos): 'macos', (*linux, *macos): 'linux-macos'}
     kind = kinds.get(tuple(p.name for p in tail))
@@ -201,9 +199,24 @@ def validate(table):
     return kind
 
 
+def others(table):
+    """The partitions after userdata that are no installation's."""
+    return [p for p in table.parts[15:] if p.name not in TYPES]
+
+
+def validate_own(table):
+    """validate(), for what writes the partition table: it knows no place for a partition that is not an installation's."""
+    kind = validate(table)
+    found = others(table)
+    need(not found, 'This changes the partition table, which holds partitions the installer does not know: '
+         f'{", ".join(f"{p.name} (number {p.number})" for p in found)}. Delete them first; nothing was written')
+    need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
+    return kind
+
+
 def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     """DISK_BYTES: the system disk the macos partition stores (0 to size the partition only)."""
-    validate(table)
+    validate_own(table)
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
     nvram_bytes = CFG['macos_nvram_mib'] * MIB
     need(nvram_bytes > 0 and nvram_bytes % (ALIGN * SECTOR) == 0, 'Invalid NVRAM size')
@@ -242,6 +255,32 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     return Table(table.sectors, table.last, table.guid, parts)
 
 
+def give_to_macos(table, *, android_gib=None, linux_gib=None):
+    """TABLE with the macOS partitions moved up behind a shorter Linux, LINUX_GIB in all, or without a Linux behind an Android of
+    ANDROID_GIB, and macos to the end of the disk. The others begin where they did and all keep their identity."""
+    need(validate_own(table).endswith('macos'), 'macOS is not installed here')
+    parts, linux = table.parts[:15], [p for p in table.parts if p.name in PARTITIONS['linux']]
+
+    def shorter(part, last):
+        need(part.first + GIB // SECTOR - 1 <= last <= part.last, f'{part.name} can only become smaller, and not below 1 GiB')
+        return replace(part, last=last)
+    if linux:
+        need(android_gib is None, 'Android can only give space where no Linux follows it')
+        root, data = linux
+        parts += [root, shorter(data, root.first + linux_gib * GIB // SECTOR - 1)]
+    else:
+        need(android_gib >= CFG['android_gib'], f'android-gib must be at least {CFG["android_gib"]} GiB')
+        parts[14] = shorter(parts[14], parts[14].first + android_gib * GIB // SECTOR - 1)
+    first = align(parts[-1].last + 1)
+    need(first < table.part(ESP_NAME).first, 'There is no space before macOS to give it')
+    for name in (ESP_NAME, NVRAM_NAME, MACOS_NAME):
+        part = table.part(name)
+        last = table.last if name == MACOS_NAME else first + part.last - part.first
+        parts.append(replace(part, number=len(parts) + 1, first=first, last=last))
+        first = last + 1
+    return replace(table, parts=parts)
+
+
 def shares(table, layout):
     """The whole GiB each system of LAYOUT has in TABLE, in the order of their partitions."""
     return {system: sum(table.part(name).size for name in names) // GIB
@@ -269,21 +308,21 @@ def keep_partitions(old, new):
 
 
 def commands(old, new):
-    """Use the distribution GPT writer; rewrite the entries from the first one after the protected fourteen that
-    changes, with the identity and flags NEW gives them. None when the table stays as it is."""
+    """The command that writes NEW, with sgdisk's options: it rewrites the entries from the first one after the protected fourteen
+    that changes, with the identity and flags NEW gives them. None when the table stays as it is."""
     same = 14
     while same < min(len(old.parts), len(new.parts)) and old.parts[same] == new.parts[same]:
         same += 1
     if same == len(old.parts) == len(new.parts):
         return None
-    cmd = ['sgdisk', '--set-alignment=1']
+    cmd = ['installer-device', 'write-table', '--set-alignment=1']
     cmd += [f'--delete={p.number}' for p in old.parts[same:]]
     for p in new.parts[same:]:
         cmd += [f'--new={p.number}:{p.first}:{p.last}', f'--typecode={p.number}:{p.kind}',
                 f'--change-name={p.number}:{p.name}', f'--attributes={p.number}:=:0x{p.flags}']
         if p.guid:
             cmd += [f'--partition-guid={p.number}:{p.guid}']
-    return cmd + [CFG['disk']]
+    return cmd
 
 
 def show(table):

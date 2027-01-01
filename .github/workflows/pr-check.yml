@@ -3,6 +3,8 @@
 # GitHub's merge commit), with its description. The checker is the base branch's copy, so a pull request cannot change
 # the checks it is held to and how the test inputs are obtained; each commit's tests/host-tests.toml still lists its
 # tests, and its pins/ the inputs' commits. The git stores tools/pr-check fetches them into are cached under those.
+# The token reads and there are no secrets, so a stranger's code may run here. The name of the
+# job, pr-check, is the check dev requires.
 name: pr-check
 on:
   pull_request:
@@ -10,6 +12,9 @@ on:
     types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   pr-check:
     runs-on: ubuntu-26.04
@@ -22,7 +27,7 @@ jobs:
       - name: Install the host tools of tests/host-tests.toml
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mtools libssl-dev libfdt-dev gcc-aarch64-linux-gnu g++-aarch64-linux-gnu llvm qemu-user
+          sudo apt-get install -y --no-install-recommends gdisk mtools libssl-dev libfdt-dev gcc-aarch64-linux-gnu g++-aarch64-linux-gnu llvm qemu-user
       - name: Fetch the base branch and its checker
         env:
           BASE: ${{ github.base_ref }}

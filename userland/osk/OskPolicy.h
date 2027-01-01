@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -76,14 +77,19 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
 
 enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
 
-// What raises ErhaiTouchKeyboard. On a desktop its menu bar icon alone, while nothing is known yet (AWAY) and beside a real keyboard
-// (MANUAL), or a finger in a text too (AUTO). At the login window and on the lock screen, which have neither the icon nor a focus to
-// follow, any finger (FINGER), or nothing has to (ALWAYS).
-enum ErhaiOskMode { ERHAI_OSK_AWAY, ERHAI_OSK_MANUAL, ERHAI_OSK_AUTO, ERHAI_OSK_FINGER, ERHAI_OSK_ALWAYS };
+// What raises ErhaiTouchKeyboard. On a desktop its menu bar icon, alone while nothing is known yet (AWAY), and a tap in a text if one
+// types on the glass (ErhaiOskRise): the cover is on (COVERED), an external keyboard is connected (BESIDE), or there is no real one
+// (AUTO). At the login window and on the lock screen, which have neither the icon nor a focus to follow, any finger (FINGER), or
+// nothing has to (ALWAYS).
+enum ErhaiOskMode { ERHAI_OSK_AWAY, ERHAI_OSK_COVERED, ERHAI_OSK_BESIDE, ERHAI_OSK_AUTO, ERHAI_OSK_FINGER, ERHAI_OSK_ALWAYS };
 enum { ERHAI_OSK_MODE_BITS = 7 };
 
 static inline bool erhai_osk_locked_mode(enum ErhaiOskMode mode) {
     return mode >= ERHAI_OSK_FINGER;
+}
+
+static inline bool erhai_osk_desktop_mode(enum ErhaiOskMode mode) {
+    return mode != ERHAI_OSK_AWAY && !erhai_osk_locked_mode(mode);
 }
 
 // The two notifications between erhai-osk and ErhaiTouchKeyboard, of one login session. The state of the first is the mode in the
@@ -107,6 +113,7 @@ static inline bool erhai_osk_is_locked(bool word, bool session) {
 
 typedef struct {
     bool switchControl;  // it draws a keyboard of its own
+    bool cover;          // it is on
     bool keyboard;       // the cover's or an external one, which may be out of reach: only its connection is known
     bool coverUnknown;   // ErhaiKeyboard has not said yet whether the cover is there
     bool loginOrLocked;
@@ -147,66 +154,81 @@ static inline ErhaiOskTarget erhai_osk_target(ErhaiOskFacts now) {
         works = works && now.touchSeen;
     } else {
         if (now.coverUnknown && !now.keyboard) return target;
-        target.touch = now.keyboard ? ERHAI_OSK_MANUAL : ERHAI_OSK_AUTO;
+        target.touch = now.cover ? ERHAI_OSK_COVERED : now.keyboard ? ERHAI_OSK_BESIDE : ERHAI_OSK_AUTO;
         works = works || now.keyboard;
     }
     target.system = works || now.waiting ? ERHAI_OSK_OFF : ERHAI_OSK_ON;
     return target;
 }
 
-// When ErhaiTouchKeyboard is up: a tap in a text raises it, the focus only says where the text goes.
+// When ErhaiTouchKeyboard is up. On a desktop a tap in a text raises it, and it goes with the text; but not for who types on a real
+// keyboard. That one is connected does not tell: it may be the next room's, or a mouse's receiver. That its cover was put on does, or
+// that a key of it was typed, until ours is raised by its icon.
 typedef struct {
     enum ErhaiOskMode mode;
     bool up;
-    bool text;        // the focus is where text can go
+    bool text;        // for a text. By its icon it also comes where nothing takes one, and stays: a game, a remote desktop
+    bool real;        // one types on a real keyboard
     unsigned finger;  // the number of the last one; the pen counts as one
-    bool watched;     // what an application does now may still be its doing
-    bool entered;     // as the focus coming to this text was
+    bool watched;     // it may have tapped in a text
 } ErhaiOskRise;
 
 static inline void erhai_osk_set_mode(ErhaiOskRise *k, enum ErhaiOskMode mode) {
     if (mode == k->mode) return;
-    k->up = mode == ERHAI_OSK_ALWAYS;
+    if (mode == ERHAI_OSK_COVERED || mode == ERHAI_OSK_AUTO) k->real = mode == ERHAI_OSK_COVERED;
+    k->up = mode == ERHAI_OSK_ALWAYS || (k->up && !k->real && erhai_osk_desktop_mode(k->mode) && erhai_osk_desktop_mode(mode));
     k->mode = mode;
     k->watched = false;
     ++k->finger;
 }
 
-// By its hide key or its icon, which overrule the last finger.
-static inline void erhai_osk_put(ErhaiOskRise *k, bool up) {
+// By its hide key or its icon, which overrule the last finger; the icon for a TEXT or without one.
+static inline void erhai_osk_put(ErhaiOskRise *k, bool up, bool text) {
     k->up = up;
+    k->text = text;
     k->watched = false;
     ++k->finger;
 }
 
-// A finger came down outside of the keyboard, ALONE or beside others.
-static inline void erhai_osk_touched(ErhaiOskRise *k, bool alone) {
+// Beside a real keyboard the icon also switches between the two.
+static inline void erhai_osk_toggle(ErhaiOskRise *k, bool text) {
+    erhai_osk_put(k, !k->up, text);
+    k->real = !k->up && k->mode != ERHAI_OSK_AUTO;
+}
+
+// A key came from a real keyboard. In AUTO that is a program's.
+static inline void erhai_osk_typed(ErhaiOskRise *k) {
+    if (k->real || !erhai_osk_desktop_mode(k->mode) || k->mode == ERHAI_OSK_AUTO) return;
+    erhai_osk_put(k, false, false);
+    k->real = true;
+}
+
+static inline bool erhai_osk_by_tap(const ErhaiOskRise *k) {
+    return erhai_osk_desktop_mode(k->mode) && !k->real;
+}
+
+// A finger came down outside of the keyboard, one that is to RAISE it when it taps in a text.
+static inline void erhai_osk_touched(ErhaiOskRise *k, bool raise) {
     ++k->finger;
-    k->watched = k->mode == ERHAI_OSK_AUTO && alone;
-    k->entered = false;
+    k->watched = erhai_osk_by_tap(k) && raise;
     if (erhai_osk_locked_mode(k->mode)) k->up = true;
 }
 
-// The application has had its time.
+// What comes to the focus from now on was not tapped.
 static inline void erhai_osk_unwatch(ErhaiOskRise *k, unsigned finger) {
     if (finger == k->finger) k->watched = false;
 }
 
-// Whether a client that enters has the focus from then on. One that takes no TEXT can come beside ANOTHER that has it and does not
-// leave: the panel that offers a password does, just after the tap in the password's field.
-static inline bool erhai_osk_takes_focus(bool text, bool another) {
-    return text || !another;
+// FINGER tapped in a text, which may be known only when the next one is there.
+static inline void erhai_osk_tapped(ErhaiOskRise *k, unsigned finger) {
+    if (finger != k->finger || !erhai_osk_by_tap(k)) return;
+    k->up = k->text = true;
+    k->watched = false;
 }
 
-// The focus came to a TEXT, or left one.
-static inline void erhai_osk_focus(ErhaiOskRise *k, bool text) {
-    k->text = text;
-    k->entered = text && k->watched;
-}
-
-// The focus has been out of every text for longer than it takes from one field to the next.
+// Nothing has taken text for longer than it takes from one field to the next.
 static inline void erhai_osk_left(ErhaiOskRise *k) {
-    if (k->mode == ERHAI_OSK_AUTO && !k->text) k->up = false;
+    if (!erhai_osk_locked_mode(k->mode) && k->text) k->up = false;
 }
 
 // ErhaiTouchKeyboard's answer to the mode ASKED for on a locked screen, 0 for none: how it is there, up only if its window SHOWS.
@@ -232,42 +254,72 @@ typedef struct {
 
 // Points a finger may move and still have tapped, AppKit's own (NSPressGestureRecognizer, _defaultTouchAllowableMovement).
 #define ERHAI_OSK_TAP 10.0
-// Points a finger may be beside what it is meant for: half the size that Apple's Human Interface Guidelines give a target, 44.
-#define ERHAI_OSK_AIM 22.0
+// The least a finger is given to aim at, in points: Apple's Human Interface Guidelines.
+#define ERHAI_OSK_TARGET 44.0
+// Seconds after which a finger that is still down does more than tap: past the press gesture's, NSEvent.doubleClickInterval. By then
+// a web page that has the focus has also told that nothing in it takes text.
+#define ERHAI_OSK_HOLD 0.6
+// Seconds until an application that tells nothing of its focus has the caret where the finger put it (0.1 is too early).
+#define ERHAI_OSK_CARET 0.25
 
-// What there is to see of the last finger while a text has the focus.
+// What has the focus, as its application tells an assistive tool.
+enum ErhaiOskFocus { ERHAI_OSK_UNTOLD, ERHAI_OSK_PAGE, ERHAI_OSK_FIELD };
+
+// What there is to see of the last finger, some time after it came down.
 typedef struct {
-    unsigned finger;
+    unsigned fingers;    // on the glass, or the one that was there last
     double x, y;         // where it came down
-    bool stays;          // it has not moved from there, nor has another window come there
-    bool lifted;
-    bool inside;         // that window is of the application that has the focus
-    bool selection;      // made to be copied, unless the focus has just come: some applications then select all
+    double moved;        // points from there
+    double after;        // seconds since
+    bool down;           // still
+    bool text;           // what is typed now goes into a text
+    bool same;           // and did into this one when the finger came
     ErhaiOskRect caret;  // narrow and as high as its line; empty when the client has none to tell
+    ErhaiOskRect before; // where it was when the finger came
+    bool beam;           // the pointer is the one over a text
+    // Of the focus:
+    enum ErhaiOskFocus focus;
+    ErhaiOskRect box;    // what is seen of the field
+    bool here;           // the finger came down on a window of its application
+    bool covered;        // on something else to press: a button or a menu over it
 } ErhaiOskLook;
 
-// What the application says of that place, as it would to an assistive tool.
-enum ErhaiOskPlace { ERHAI_OSK_UNASKED, ERHAI_OSK_IN_TEXT, ERHAI_OSK_BESIDE_TEXT, ERHAI_OSK_UNTOLD };
+enum ErhaiOskTap { ERHAI_OSK_NO_TAP, ERHAI_OSK_NOT_YET, ERHAI_OSK_TAPS };
+
+// Whether the finger taps while something takes text. The application is asked for the rest only then.
+static inline enum ErhaiOskTap erhai_osk_tap(const ErhaiOskLook *now) {
+    if (now->fingers != 1 || now->moved > ERHAI_OSK_TAP || (now->down && now->after >= ERHAI_OSK_HOLD)) return ERHAI_OSK_NO_TAP;
+    return now->down || !now->text ? ERHAI_OSK_NOT_YET : ERHAI_OSK_TAPS;
+}
+
+// Whether a point is in a box, or no further from it than ASIDE and ABOVE.
+static inline bool erhai_osk_in(ErhaiOskRect r, double x, double y, double aside, double above) {
+    return r.height > 0 && x >= r.x - aside && x <= r.x + r.width + aside && y >= r.y - above && y <= r.y + r.height + above;
+}
+
+// How much more a finger has than a box of this size.
+static inline double erhai_osk_room(double size) {
+    return size < ERHAI_OSK_TARGET ? (ERHAI_OSK_TARGET - size) / 2 : 0;
+}
 
 // Whether the box of the focus can be that of the text one sees. An editor that draws its text itself has the focus in a small or
 // hidden one of its own.
-static inline bool erhai_osk_holds(double width, double height, ErhaiOskRect caret) {
-    return width > 0 && height > 0 && width >= caret.height && height >= caret.height;
+static inline bool erhai_osk_holds(ErhaiOskRect box, ErhaiOskRect caret) {
+    return box.width > 0 && box.height > 0 && box.width >= caret.height && box.height >= caret.height;
 }
 
-// Whether the finger tapped in the text, which raises the keyboard. False if only the application can tell. The caret comes first,
-// because a web page that was asked keeps a tree of all its content from then on. An application without an answer is judged by the
-// line that the caret is on; when the tap brought the focus, by all below it too: the caret is at the top of an empty text.
-static inline bool erhai_osk_looked(ErhaiOskRise *k, ErhaiOskLook now, enum ErhaiOskPlace place) {
-    const bool taps = now.stays && (k->entered || (now.lifted && !now.selection));
-    if (now.finger != k->finger || k->up || !k->text || !taps || !(k->watched || place)) return true;
-    const ErhaiOskRect c = now.caret;
-    const bool atCaret = c.height > 0 && now.x >= c.x - ERHAI_OSK_TAP && now.x <= c.x + c.width + ERHAI_OSK_TAP &&
-                         now.y >= c.y - ERHAI_OSK_TAP && now.y <= c.y + c.height + ERHAI_OSK_TAP;
-    if (!place && !atCaret) return false;
-    const bool onLine = c.height > 0 && now.y >= c.y - ERHAI_OSK_AIM && (k->entered || now.y <= c.y + c.height + ERHAI_OSK_AIM);
-    k->up = !place || place == ERHAI_OSK_IN_TEXT || (place == ERHAI_OSK_UNTOLD && now.inside && onLine);
-    return true;
+// Whether the tap was in the text. Where the field is told, it was if the finger is in it. Where it is not (Electron), by what the
+// tap did: the caret is at the finger, or came to the finger's line. Below the end of a text it stays, or is at that end when the
+// text has just got the focus: there the pointer tells.
+static inline bool erhai_osk_in_text(const ErhaiOskLook *now) {
+    const ErhaiOskRect box = now->box, caret = now->caret, before = now->before;
+    if (now->focus == ERHAI_OSK_FIELD && erhai_osk_holds(box, caret))
+        return now->here && !now->covered &&
+               erhai_osk_in(box, now->x, now->y, erhai_osk_room(box.width), erhai_osk_room(box.height));
+    if (now->after < (now->focus == ERHAI_OSK_PAGE ? ERHAI_OSK_HOLD : ERHAI_OSK_CARET)) return false;
+    if (erhai_osk_in(caret, now->x, now->y, ERHAI_OSK_TAP, ERHAI_OSK_TAP)) return true;
+    if (now->same && caret.x == before.x && caret.y == before.y) return now->beam;
+    return (!now->same && now->beam) || erhai_osk_in(caret, now->x, now->y, INFINITY, ERHAI_OSK_TARGET / 2);
 }
 
 // Whether the system's keyboard has to be switched. ENABLED is the setting, RUNNING its process: one can be there without the

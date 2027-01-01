@@ -26,6 +26,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -50,6 +51,7 @@ static Runtime runtime;
 // keeps the SMC pair in one snapshot.
 static uint64_t chargeState;
 static InputHold inputHold;
+static bool chargeHold;             // erhai-charge-hold, until the source is gone
 static bool pdStop;
 static bool refreshNow;
 static IOPMDriverAssertionID awake; // keepAwake()
@@ -627,6 +629,7 @@ static Facts facts(uint64_t now) {
     if (!f.usb.online) s.offerUA = 0;
     f.usb.offerUA = s.offerUA;
     f.limit = chargeLimitNow();
+    f.chargeHold = __atomic_load_n(&chargeHold, __ATOMIC_RELAXED);
     f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
     if (f.battery.known) inputHold.battery(f.battery.capacity / 100);
     f.inputSuspend = inputHold.held(continuousMs());
@@ -711,6 +714,15 @@ static void telemetry(uint64_t clock) {
     d->release();
 }
 
+static void publishChargeHold() {
+    static bool published;
+    const bool on = session.model.holdLevel;
+    if (on == published) return;
+    published = on;
+    number("ChargeHold", on);
+    runtime.service->messageClients(kIOMessageServicePropertyChange, const_cast<char *>("ChargeHold"));
+}
+
 /* Hold the system awake (ChargeModel::needsAwake). A CPU assertion makes
  * IOPMrootDomain cancel any sleep transition (checkSystemCanSleep:
  * kPMCPUAssertion), lid sleep included, and stay in dark wake instead. */
@@ -786,6 +798,8 @@ static void charge(uint64_t now) {
     // Asleep, nothing gives the firmware the temperature: its fast charge is off first.
     keepAwake(adspPump.status.end == PumpStatus::Running || m.needsAwake(f));
     if (wasOnline && !m.online) publishLastCharge(m.lastCharge);
+    if (!m.online) __atomic_store_n(&chargeHold, false, __ATOMIC_RELAXED);
+    publishChargeHold();
     telemetry(now);
 }
 
@@ -1138,6 +1152,7 @@ static bool start(IOService *service) {
     session.model.pumpSourceUA = ERHAI_PUMP_SOURCE_5V_UA;
     otg.boostMa = ERHAI_OTG_BOOST_MA;
     flag("ChargerServiceReady", false); flag("TelemetryValid", false); flag("PMICChannelUp", false);
+    number("ChargeHold", 0);
     thread_t th;
     if (kernel_thread_start(worker, nullptr, &th) != KERN_SUCCESS) {
         IOLockFree(runtime.lock); bzero(&runtime, sizeof(runtime)); return false;
@@ -1181,10 +1196,13 @@ public:
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         if (!dict) return kIOReturnBadArgument;
         OSObject *limitObj = dict->getObject("erhai-charge-limit");
+        OSObject *holdObj = dict->getObject("erhai-charge-hold");
         OSObject *suspendObj = dict->getObject("erhai-input-suspend");
-        OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
+        OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *hold = OSDynamicCast(OSNumber, holdObj);
+        OSNumber *suspend = OSDynamicCast(OSNumber, suspendObj);
         erhaipower::ControlRequest r;
         r.limit = limitObj; r.limitNumber = limit; r.limitValue = limit ? limit->unsigned64BitValue() : 0;
+        r.hold = holdObj; r.holdNumber = hold; r.holdValue = hold ? hold->unsigned64BitValue() : 0;
         r.suspend = suspendObj; r.suspendNumber = suspend; r.suspendValue = suspend ? suspend->unsigned64BitValue() : 0;
         switch (erhaipower::judgeControls(r, callerPrivilege(current_task()))) {
         case erhaipower::ControlAnswer::NotPrivileged: return kIOReturnNotPrivileged;
@@ -1193,6 +1211,7 @@ public:
         }
         if (r.suspend) erhaipower::inputHold.set(r.suspendValue, erhaipower::continuousMs());
         if (r.limit) erhaipower::storeChargeLimit(unsigned(r.limitValue));
+        if (r.hold) __atomic_store_n(&erhaipower::chargeHold, r.holdValue == 1, __ATOMIC_RELAXED);
         erhaipower::wakeWorker();
         return kIOReturnSuccess;
     }

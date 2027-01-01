@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-// Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name; the last two are not
+// Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name; the last three are not
 // on that page.
 enum {
     kTouchSpace = 0x2c,
@@ -19,6 +19,7 @@ enum {
     kTouchModifiers = 0xe0,
     kTouchGlobe = 0xf0,
     kTouchHide = 0xf1,
+    kTouchPad = 0xf2,
 };
 
 typedef struct {
@@ -26,7 +27,7 @@ typedef struct {
     uint8_t mac;       // kVK_ code (HIToolbox Events.h) of a key whose legend the keyboard layout decides, or kTouchNoCode
     uint8_t row;
     uint8_t quarters;  // width in quarters of a letter key
-    const char *name;  // legend of the others; for the arrows and the last two the name of a system symbol
+    const char *name;  // legend of the others; for the arrows and the last three the name of a system symbol
 } TouchKey;
 enum { kTouchNoCode = 0xff, kTouchRows = 5, kTouchRowQuarters = 64 };
 
@@ -46,7 +47,8 @@ static const TouchKey kTouchKeys[] = {
     {0x19, 0x09, 3, 4, NULL}, {0x05, 0x0b, 3, 4, NULL}, {0x11, 0x2d, 3, 4, NULL}, {0x10, 0x2e, 3, 4, NULL}, {0x36, 0x2b, 3, 4, NULL},
     {0x37, 0x2f, 3, 4, NULL}, {0x38, 0x2c, 3, 4, NULL}, {0xe5, kTouchNoCode, 3, 11, "shift"},
     {kTouchGlobe, kTouchNoCode, 4, 4, "globe"}, {0xe0, kTouchNoCode, 4, 5, "control"}, {0xe2, kTouchNoCode, 4, 5, "option"},
-    {0xe3, kTouchNoCode, 4, 6, "command"}, {kTouchSpace, kTouchNoCode, 4, 19, "space"}, {0xe7, kTouchNoCode, 4, 5, "command"},
+    {0xe3, kTouchNoCode, 4, 6, "command"}, {kTouchPad, kTouchNoCode, 4, 4, "cursorarrow"}, {kTouchSpace, kTouchNoCode, 4, 15, "space"},
+    {0xe7, kTouchNoCode, 4, 5, "command"},
     {0x50, kTouchNoCode, 4, 4, "arrow.left"}, {kTouchUp, kTouchNoCode, 4, 4, "arrow.up"}, {0x51, kTouchNoCode, 4, 4, "arrow.down"},
     {kTouchRight, kTouchNoCode, 4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 4, "keyboard.chevron.compact.down"},
 };
@@ -214,6 +216,13 @@ static inline void touch_shortcut(uint8_t modifiers, uint8_t usage, TouchReport 
     memset(out, 0, 4 * sizeof(out[0]));
     out[0].modifiers = out[1].modifiers = out[2].modifiers = modifiers;
     out[1].keys[usage / 8] = (uint8_t)(1u << usage % 8);
+}
+
+// Whether a key is down that repeats: not a modifier.
+static inline bool touch_holds(const TouchState *s) {
+    for (unsigned i = 0; i < sizeof(s->now.keys); ++i)
+        if (s->now.keys[i]) return true;
+    return false;
 }
 
 // Every key up, whatever still touches them.

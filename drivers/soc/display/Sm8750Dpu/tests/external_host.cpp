@@ -492,6 +492,12 @@ static void testVsync()
   p.ext.next = p.hw.now + p.ext.period;   // a frame has just started: one wait lasts to the next one
   const Latch l = p.out.flushTo(Target{});
   CHECK(l.ok && l.slices == 1 && l.irqs == 1 && p.ext.misses == 0);
+  // The CPUs are to expect a vsync for as long as either output's interrupt is on: here the panel's goes off after its flip.
+  FakeSurface a(0x8d0000000ull, 2400ull * 13568);
+  Sm8750DpuFlipRequest q = req(&a);
+  activity();
+  CHECK(p.panel.request(q) == kSm8750DpuFlipShown && !p.panel.vblank.enabled && p.hw.vsyncExpected);
+  CHECK(p.out.stop() && !p.ext.vsyncExpected);
 }
 
 // The panel takes the same stores in the same order whether the output is on, off or on its way.

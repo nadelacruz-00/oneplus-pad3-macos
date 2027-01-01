@@ -10,7 +10,7 @@
 //   inert     no consumer, no service, no sensor: nothing is sent (battery)
 //   light     the first sample at once, smoothing, the hysteresis, lux rate limited, darkness; 20 display off/on cycles resume at the
 //             room's level (Ubuntu v1.1.1), the first event before the answer, re-arm, a streaming light sensor at its lowest rate
-//   accel     10 Hz while the cover is detached and the display on; the four edges, flat; cover, display and sleep teardown
+//   accel     10 Hz while the display is on; the four edges, flat; display and sleep teardown
 //   guard     no token no request, refusals, missing answers and error events told to the guard
 //   sleep     disables before the sleep; a hub that does not answer: the port closed, a fresh client after the wake
 //   service   a new generation and a new default sensor start over; the sensor list feeding the streams end to end
@@ -355,22 +355,20 @@ static void run(uint64_t ms)
 
 static SsConditions cond;
 
-static void conditions(int light, int accel, int display, int lid, int attached)
+static void conditions(int light, int accel, int display, int lid)
 {
-    cond = (SsConditions){light, accel, display, lid, attached, 0};
+    cond = (SsConditions){light, accel, display, lid, 0};
     ss_conditions(&eng, &cond);
 }
 
 static void test_accel_gate_contract(void)
 {
-    SsConditions c = {1, 1, 1, 1, 0, 0};
+    SsConditions c = {1, 1, 1, 1, 0};
     CHECK(ss_accel_wanted(&c));
-    c.attached = 1; CHECK(!ss_accel_wanted(&c));
-    CHECK(!strcmp(ss_accel_blocker(&c), "cover attached"));
     c.display = 0; CHECK(!ss_accel_wanted(&c) && !strcmp(ss_accel_blocker(&c), "display off"));
     c.accel_consumer = 0; CHECK(!ss_accel_wanted(&c) && !strcmp(ss_accel_blocker(&c), "no consumer"));
     c.accel_always = 1; CHECK(ss_accel_wanted(&c) && !ss_accel_blocker(&c));
-    c.accel_always = 0; c.accel_consumer = 1; c.attached = 0; CHECK(!ss_accel_wanted(&c));
+    c.accel_always = 0; c.accel_consumer = 1; CHECK(!ss_accel_wanted(&c));
     c.display = 1; c.accel_consumer = 0; CHECK(!ss_accel_wanted(&c));
     CHECK(!ss_accel_wanted(NULL));
 }
@@ -418,7 +416,7 @@ static void test_bytes(void)
     ss_defaults(&cfg);
     fresh(&cfg);
     bring_up(0);
-    conditions(1, 1, 1, 1, 0);
+    conditions(1, 1, 1, 1);
     ss_tick(&eng);
     // sns_client_request_msg as libssc builds it: suid 1 {low 1, high 2 fixed64}, msg_id 2 fixed32, susp_config 3 {client processor 1 =
     // APSS (1), delivery 2 = wakeup (0)}, request 4 {...}; in QMI 0x20's TLV 0x01 with its u16 length, no TLV 0x10
@@ -453,7 +451,7 @@ static void test_bytes(void)
     CHECK(same_bytes(last_req[SS_ACCEL], last_req_length[SS_ACCEL], want, w));
     // the disable: 10, request {}; the next transaction
     run(100);
-    conditions(1, 1, 0, 1, 0);
+    conditions(1, 1, 0, 1);
     ss_tick(&eng);
     w = 0;
     want[w++] = 0; want[w++] = 2; want[w++] = 0; want[w++] = 0x20; want[w++] = 0; want[w++] = 0; want[w++] = 0;
@@ -471,7 +469,7 @@ static void test_bytes(void)
     // the accelerometer: request {payload 2 {sample_rate 10 Hz}}, no batching
     fresh(&cfg);
     bring_up(0);
-    conditions(0, 1, 1, 1, 0);
+    conditions(0, 1, 1, 1);
     ss_tick(&eng);
     static const uint8_t request[] = {0x22, 7, 0x12, 5, 0x0d, 0x00, 0x00, 0x20, 0x41};
     CHECK(last_req_length[SS_ACCEL] == 12 + 31 + sizeof request);   // QMI 7 + TLV 3 + u16 2; suid 20, msg_id 5, susp_config 6
@@ -482,7 +480,7 @@ static void test_bytes(void)
     cfg.light_rgb = 0;
     fresh(&cfg);
     bring_up(0);
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     ss_tick(&eng);
     CHECK(hub[SS_LIGHT].pending);
     hub[SS_LIGHT].pending = 0;
@@ -512,7 +510,7 @@ static void test_inert(void)
     SsConfig cfg;
     ss_defaults(&cfg);
     fresh(&cfg);
-    conditions(1, 1, 1, 1, 0);                   // consumers, but no port, no service, no sensor
+    conditions(1, 1, 1, 1);                   // consumers, but no port, no service, no sensor
     run(5000);
     CHECK(hub[0].requests == 0 && hub[1].requests == 0 && tokens_taken == 0 && ss_deadline(&eng) == 0);
     ss_port_opened(&eng, SS_LIGHT);
@@ -522,20 +520,20 @@ static void test_inert(void)
     run(5000);                                   // a service but no sensor yet: nothing, and no timer
     CHECK(hub[0].requests == 0 && hub[1].requests == 0 && tokens_taken == 0 && ss_deadline(&eng) == 0);
     bring_up(0);
-    conditions(0, 0, 1, 1, 0);                   // the sensors, but nobody reads them: nothing (battery)
+    conditions(0, 0, 1, 1);                   // the sensors, but nobody reads them: nothing (battery)
     run(10000);
     CHECK(hub[0].requests == 0 && hub[1].requests == 0 && tokens_taken == 0 && ss_deadline(&eng) == 0 && ss_idle(&eng));
-    conditions(1, 1, 0, 1, 0);                   // the display off
+    conditions(1, 1, 0, 1);                   // the display off
     run(5000);
-    conditions(1, 1, 1, 0, 1);                   // the lid closed (the light), the cover attached (the accelerometer)
+    conditions(1, 0, 1, 0);                   // the lid closed (the light), no agent (the accelerometer)
     run(5000);
     CHECK(hub[0].requests == 0 && hub[1].requests == 0 && out.seq == 0);
     char line[300];
     ss_status(&eng, SS_LIGHT, line, sizeof line);
     CHECK(strstr(line, "off (lid closed)") && strstr(line, "on change"));
     ss_status(&eng, SS_ACCEL, line, sizeof line);
-    CHECK(strstr(line, "off (cover attached)") && strstr(line, "10.000 Hz asked"));
-    printf("PASS inert: no consumer, no service, no sensor, display off, lid closed, cover attached: nothing sent, no timer\n");
+    CHECK(strstr(line, "off (no consumer)") && strstr(line, "10.000 Hz asked"));
+    printf("PASS inert: no consumer, no service, no sensor, display off, lid closed: nothing sent, no timer\n");
 }
 
 // ---------------------------------------------------------------- light
@@ -545,7 +543,7 @@ static void test_light(void)
     ss_defaults(&cfg);
     fresh(&cfg);
     bring_up(0);
-    conditions(1, 0, 1, -1, 0);                  // a consumer, the display on, the lid unknown (open)
+    conditions(1, 0, 1, -1);                  // a consumer, the display on, the lid unknown (open)
     run(100);
     CHECK(hub[SS_LIGHT].enables == 1 && hub[SS_ACCEL].requests == 0);
     CHECK(out.lux == 300 && out.seq == 1 && out.light_valid && results_ok == 1);
@@ -570,15 +568,15 @@ static void test_light_cycles(void)
     ss_defaults(&cfg);
     fresh(&cfg);
     bring_up(0);
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     run(200);
     CHECK(out.lux == 300 && out.light_valid);
     // 20 display sleep/wake cycles (Ubuntu v1.1.1's "light stops after off/on"): the room's level at once after each wake, never a
     // fade from the level before the sleep; samples while the display sleeps are not used
     static const float rooms[] = {0.0f, 5.0f, 20.0f, 100.0f, 400.0f, 1500.0f, 10000.0f, 50.0f, 200.0f, 3000.0f};
     for (unsigned cycle = 0; cycle < 20; ++cycle) {
-        conditions(1, 0, 0, 1, 0);
-        if (cycle % 3 == 1) conditions(1, 0, 1, 1, 0), conditions(1, 0, 0, 1, 0);   // a flicker while the disable goes out
+        conditions(1, 0, 0, 1);
+        if (cycle % 3 == 1) conditions(1, 0, 1, 1), conditions(1, 0, 0, 1);   // a flicker while the disable goes out
         run(10);
         hub_sample(SS_LIGHT);                    // a late sample of the old session: dropped
         run(200);
@@ -586,15 +584,15 @@ static void test_light_cycles(void)
         hub_lux = rooms[cycle % 10];
         run(5000);                               // asleep: nothing
         const uint64_t seq = out.seq;
-        conditions(1, 0, 1, 1, 0);
+        conditions(1, 0, 1, 1);
         run(100);
         const uint32_t lux = (uint32_t)rooms[cycle % 10];
         CHECK(out.seq > seq && out.lux == lux && out.light_valid);
         if (cycle % 4 == 3) {                    // the lid as well
-            conditions(1, 0, 1, 0, 0);
+            conditions(1, 0, 1, 0);
             run(200);
             CHECK(!hub[SS_LIGHT].enabled && !out.light_valid);
-            conditions(1, 0, 1, 1, 0);
+            conditions(1, 0, 1, 1);
             run(200);
             CHECK(hub[SS_LIGHT].enabled && out.lux == lux && out.light_valid);
         }
@@ -605,14 +603,14 @@ static void test_light_cycles(void)
     fresh(&cfg);
     hub[SS_LIGHT].first_before = 1;
     bring_up(0);
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     run(5000);
     CHECK(out.lux == 300 && out.light_valid && eng.light.stream.rearmed == 0 && hub[SS_LIGHT].enables == 1);
     // no first event at all: re-armed twice (disable, enable), then quiet until a sample comes
     fresh(&cfg);
     hub[SS_LIGHT].silent = 1;
     bring_up(0);
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     run(12000);
     CHECK(eng.light.stream.rearmed == 2 && hub[SS_LIGHT].enables == 3 && hub[SS_LIGHT].disables == 2 && out.seq == 0);
     hub[SS_LIGHT].silent = 0;
@@ -621,7 +619,7 @@ static void test_light_cycles(void)
     // a light sensor whose attributes say "streaming": 513 at its lowest advertised rate (1 Hz), samples used the same way
     fresh(&cfg);
     bring_up(1);
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     run(100);
     CHECK(hub[SS_LIGHT].enables == 1 && hub[SS_LIGHT].rate_bits == fb(1.0f) && out.lux == 300 && out.light_valid);
     printf("PASS light cycles: 20 display/lid off-on cycles resume at the room's level, late samples dropped, the first event before "
@@ -641,7 +639,7 @@ static void test_accel(void)
     ss_defaults(&cfg);
     fresh(&cfg);
     bring_up(0);
-    conditions(0, 1, 1, 1, 0);                   // the agent reads the edge, the display is on, the cover detached
+    conditions(0, 1, 1, 1);                   // the agent reads the edge, the display is on
     run(100);
     CHECK(hub[SS_ACCEL].enables == 1 && hub[SS_ACCEL].rate_bits == fb(10.0f) && hub[SS_ACCEL].batch_us == -1 && hub[SS_LIGHT].requests == 0);
     CHECK(eng.ch[SS_ACCEL].hub_rate_milli == 12500);
@@ -660,28 +658,22 @@ static void test_accel(void)
     CHECK(out.edge == PS_EDGE_TOP);
     static const int order[] = {PS_EDGE_TOP, PS_EDGE_LEFT, PS_EDGE_BOTTOM, PS_EDGE_RIGHT, PS_EDGE_NONE, PS_EDGE_TOP};
     CHECK(edge_count == 6 && !memcmp(edges, order, sizeof order));
-    // the cover attached: disabled, the edge none; detached: a fresh session, the edge again after SensorsOrient's hold
-    conditions(0, 1, 1, 1, 1);
+    // the display off: disabled, the edge none; on again: a fresh session, the edge again after SensorsOrient's hold
+    conditions(0, 1, 0, 1);
     run(200);
     CHECK(!hub[SS_ACCEL].enabled && out.edge == PS_EDGE_NONE && eng.accel.state == PAS_OFF);
     const uint32_t samples = hub[SS_ACCEL].samples;
     run(5000);
-    CHECK(hub[SS_ACCEL].samples == samples);     // nothing streams while attached
-    conditions(0, 1, 1, 1, 0);
+    CHECK(hub[SS_ACCEL].samples == samples);     // nothing streams with the display off
+    conditions(0, 1, 1, 1);
     hold_pose(0, 9.81f, 0, 600);
     CHECK(hub[SS_ACCEL].enables == 2 && out.edge == PS_EDGE_LEFT);
-    // the display off, then the agent gone (sm8750-rotate=0): off each time
-    conditions(0, 1, 0, 1, 0);
-    run(200);
-    CHECK(!hub[SS_ACCEL].enabled && out.edge == PS_EDGE_NONE);
-    conditions(0, 1, 1, 1, 0);
-    run(600);
-    CHECK(hub[SS_ACCEL].enabled && out.edge == PS_EDGE_LEFT);
-    conditions(0, 0, 1, 1, 0);
+    // the agent gone (sm8750-rotate=0)
+    conditions(0, 0, 1, 1);
     run(200);
     CHECK(!hub[SS_ACCEL].enabled && out.edge == PS_EDGE_NONE && hub[SS_ACCEL].enables == hub[SS_ACCEL].disables);
     CHECK(clean() == 0 && results_bad == 0 && hub[SS_LIGHT].requests == 0);
-    printf("PASS accel: 513 at 10 Hz (the hub's 12.5 Hz logged), the four edges, flat, tilted; off with the cover, the display, the agent\n");
+    printf("PASS accel: 513 at 10 Hz (the hub's 12.5 Hz logged), the four edges, flat, tilted; off with the display, the agent\n");
 }
 
 // ---------------------------------------------------------------- the guard
@@ -691,9 +683,9 @@ static void test_accel_always(void)
     ss_defaults(&cfg);
     fresh(&cfg);
     bring_up(0);
-    conditions(0, 1, 1, 1, 1);
+    conditions(0, 1, 0, 1);
     run(600);
-    CHECK(hub[SS_ACCEL].requests == 0);         // production cover gate remains the default
+    CHECK(hub[SS_ACCEL].requests == 0);         // the display is off
     cond.accel_always = 1;                      // a camera streams
     ss_conditions(&eng, &cond);
     allow = 0;
@@ -701,7 +693,7 @@ static void test_accel_always(void)
     CHECK(hub[SS_ACCEL].requests == 0);         // it still requires a guard token
     allow = 1;
     hold_pose(0, 9.81f, 0, 600);
-    CHECK(cond.attached == 1 && eng.cond.attached == 1 && eng.ch[SS_ACCEL].samples > 0);
+    CHECK(eng.ch[SS_ACCEL].samples > 0);
     CHECK(hub[SS_ACCEL].enables == 1 && hub[SS_ACCEL].rate_bits == fb(10.0f) && out.edge == PS_EDGE_LEFT);
     ss_sleep(&eng, 1);
     run(200);
@@ -713,7 +705,7 @@ static void test_accel_always(void)
     ss_conditions(&eng, &cond);
     hold_pose(9.81f, 0, 0, 1500);
     CHECK(hub[SS_ACCEL].enabled && out.edge != PS_EDGE_LEFT && out.edge != PS_EDGE_NONE);   // turned with the display off
-    cond.display = 1; cond.accel_consumer = 1; cond.accel_always = 0;
+    cond.accel_always = 0;
     ss_conditions(&eng, &cond);
     run(200);
     CHECK(!hub[SS_ACCEL].enabled && out.edge == PS_EDGE_NONE);
@@ -721,7 +713,7 @@ static void test_accel_always(void)
     ss_conditions(&eng, &cond);
     run(600);
     CHECK(clean() == 0 && results_bad == 0 && hub[SS_LIGHT].requests == 0);
-    printf("PASS a consumer that always needs the edge: cover and display do not stop it, the guard and sleep do\n");
+    printf("PASS a consumer that always needs the edge: the display does not stop it, the guard and sleep do\n");
 }
 
 static void test_guard(void)
@@ -731,14 +723,14 @@ static void test_guard(void)
     fresh(&cfg);
     bring_up(0);
     allow = 0;                                   // the guard says wait (settling, quiet, backoff): nothing goes
-    conditions(1, 1, 1, 1, 0);
+    conditions(1, 1, 1, 1);
     run(5000);
     CHECK(hub[0].requests == 0 && hub[1].requests == 0 && ss_deadline(&eng) == clock_ms + 250);
     allow = 1;
     run(100);
     CHECK(hub[0].enables == 1 && hub[1].enables == 1 && tokens_taken == 2 && results_ok == 2);
     // the port refuses a request (Sm8750Power's queue full): a failure for the guard, asked again later
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     port_refuse[SS_ACCEL] = 1;
     ss_tick(&eng);
     CHECK(results_bad == 1 && eng.ch[SS_ACCEL].refused_port == 1 && eng.accel.state == PAS_ON);
@@ -747,14 +739,14 @@ static void test_guard(void)
     CHECK(!hub[SS_ACCEL].enabled && results_bad == 1);
     // the hub refuses the enable: told to the guard, the stream backs off and tries again
     hub[SS_ACCEL].refuse = 1;
-    conditions(1, 1, 1, 1, 0);
+    conditions(1, 1, 1, 1);
     run(100);
     CHECK(results_bad == 2 && eng.accel.state == PAS_OFF && eng.accel.retry_at > clock_ms);
     hub[SS_ACCEL].refuse = 0;
     run(1500);
     CHECK(hub[SS_ACCEL].enabled && eng.accel.state == PAS_ON);
     // no answer: after 2 s a failure, the hub's state unknown: a disable first, then an enable
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     hub[SS_ACCEL].mute = 1;
     run(2100);
     CHECK(results_bad == 3 && eng.ch[SS_ACCEL].timeouts == 1 && eng.accel.dirty);
@@ -763,9 +755,9 @@ static void test_guard(void)
     CHECK(!eng.accel.dirty && eng.accel.state == PAS_OFF && !hub[SS_ACCEL].enabled);
     // an error event after the enable's answer: a failure, a disable first (after the backoff), then a fresh enable that streams
     hub[SS_LIGHT].error_after = 1;
-    conditions(0, 0, 1, 1, 0);
+    conditions(0, 0, 1, 1);
     run(200);
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     const uint32_t bad = results_bad, enables = hub[SS_LIGHT].enables;
     run(100);
     CHECK(results_bad == bad + 1 && eng.ch[SS_LIGHT].errors == 1 && eng.light.stream.dirty);
@@ -801,7 +793,7 @@ static void test_sleep(void)
     ss_defaults(&cfg);
     fresh(&cfg);
     bring_up(0);
-    conditions(1, 1, 1, 1, 0);
+    conditions(1, 1, 1, 1);
     hold_pose(9.81f, 0, 0, 600);
     CHECK(hub[0].enabled && hub[1].enabled && !ss_idle(&eng));
     // the system goes to sleep: both disabled, idle before the glue's wait ends; nothing closed
@@ -810,7 +802,7 @@ static void test_sleep(void)
     CHECK(ss_idle(&eng) && !hub[0].enabled && !hub[1].enabled && out.edge == PS_EDGE_NONE);
     ss_force_off(&eng);
     CHECK(closes[0] == 0 && closes[1] == 0);
-    conditions(1, 1, 1, 1, 0);                   // the conditions as before, still asleep: nothing
+    conditions(1, 1, 1, 1);                   // the conditions as before, still asleep: nothing
     run(1000);
     CHECK(!hub[0].enabled && !hub[1].enabled);
     ss_sleep(&eng, 0);                           // the wake: fresh sessions, the room's level at once
@@ -947,7 +939,7 @@ static void test_service(void)
     ss_port_opened(&eng, SS_ACCEL);
     ss_service(&eng, SS_LIGHT, 1, 1);
     ss_service(&eng, SS_ACCEL, 1, 1);
-    conditions(1, 1, 1, 1, 0);
+    conditions(1, 1, 1, 1);
     ss_from_list(&eng, &list);
     run(1000);
     CHECK(hub[0].requests == 0 && hub[1].requests == 0);
@@ -1014,20 +1006,20 @@ static void test_log(void)
     ss_defaults(&cfg);
     fresh(&cfg);
     bring_up(0);
-    conditions(1, 0, 1, 1, 0);
+    conditions(1, 0, 1, 1);
     run(100);
     trace_lines = 0;
     for (unsigned k = 0; k < 40; ++k) {          // 40 quick display off/on cycles: 160 transitions and first samples in 40 s
-        conditions(1, 0, 0, 1, 0);
+        conditions(1, 0, 0, 1);
         run(500);
-        conditions(1, 0, 1, 1, 0);
+        conditions(1, 0, 1, 1);
         run(500);
     }
     CHECK(trace_lines >= 1 && trace_lines <= SS_LOG_BURST + 40000 / SS_LOG_REFILL_MS + 1);
     CHECK(strstr(last_trace, "lines left out") || strstr(last_trace, "line left out"));
     run(SS_LOG_BURST * SS_LOG_REFILL_MS);        // the budget refills
     trace_lines = 0;
-    conditions(1, 0, 0, 1, 0);
+    conditions(1, 0, 0, 1);
     run(500);
     CHECK(trace_lines >= 1 && strstr(last_trace, "light: off (display off)"));
     char line[300];

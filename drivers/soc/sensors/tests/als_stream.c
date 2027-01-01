@@ -183,7 +183,7 @@ static void test_lux_conversion(void)
 static void test_light_gate(void)
 {
     assert(!ss_light_wanted(NULL) && strcmp(ss_light_blocker(NULL), "no consumer") == 0);
-    SsConditions c = {.light_consumer = 0, .display = 1, .lid = -1, .attached = 0};
+    SsConditions c = {.light_consumer = 0, .display = 1, .lid = -1};
     assert(!ss_light_wanted(&c) && strcmp(ss_light_blocker(&c), "no consumer") == 0);
     c.light_consumer = 1;
     assert(ss_light_wanted(&c) && ss_light_blocker(&c) == NULL);
@@ -217,7 +217,7 @@ static void test_stream_state_machine(int rgb)
     ss_tick(&eng);
     assert(gSentCount == 0 && ss_idle(&eng));
 
-    SsConditions cond = {.light_consumer = 1, .display = 1, .lid = -1, .attached = 0};
+    SsConditions cond = {.light_consumer = 1, .display = 1, .lid = -1};
     ss_conditions(&eng, &cond);
     ss_tick(&eng);
     assert(gSentCount == 1 && gLastMsgId == SSC_MSG_ON_CHANGE_CONFIG);

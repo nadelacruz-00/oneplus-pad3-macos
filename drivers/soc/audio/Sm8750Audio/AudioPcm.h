@@ -24,8 +24,9 @@ typedef struct Sm8750PcmTransport {
     void (*running)(void *context, int output, int input);
     /* Takes up to frames stereo frames; returns how many it took. */
     uint32_t (*play)(void *context, const int16_t *stereo, uint32_t frames);
-    /* Gives up to frames mono frames; returns how many it gave (the engine fills the rest with silence). */
-    uint32_t (*capture)(void *context, int16_t *mono, uint32_t frames);
+    /* Gives up to frames stereo frames, as the microphones hear them and at the input volume; returns how many it gave (the
+     * engine fills the rest with silence). Mute silences both. */
+    uint32_t (*capture)(void *context, int16_t *plain, int16_t *recorded, uint32_t frames);
     /* The kernel's master volume (0..100 percent, -1: unchanged) and mute (0, 1; -1: unchanged); may be null (no such control). */
     void (*control)(void *context, int volume_percent, int mute);
     /* Independent digital input level/mute, applied after FIFO read and before

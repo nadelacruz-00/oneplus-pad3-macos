@@ -26,6 +26,7 @@ int main() {
 
     // The stock table; its longer 4D45 prefixes win, any other version takes its default, and what is no version takes nothing.
     assert(penTypeForFirmware("4857.01.02.03") == 1 && penTypeForFirmware("4D45.03.00.12") == 3 && penTypeForFirmware("5357.01.00.01") == 4);
+    assert(penTypeForFirmware("4D45.05.00.1C 1") == 5 && penTypeForFirmware("4D45.05.00.1B") == 6);
     assert(penTypeForFirmware("4D45.04.00.01") == 5 && penTypeForFirmware("4d45.05.00.01") == 6 && penTypeForFirmware("4D45.02.00.01") == 2);
     assert(penTypeForFirmware("5357.02.00.01") == 1);
     assert(!penTypeForFirmware(nullptr) && !penTypeForFirmware("") && !penTypeForFirmware("1.0.3") && !penTypeForFirmware("unknown"));

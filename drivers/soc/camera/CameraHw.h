@@ -157,12 +157,16 @@ constexpr unsigned pinFunction(uint32_t cfg) { return (cfg & kTlmmFuncMask) >> k
 struct Rail {
   const char *name;   // in cmd-db
   uint8_t sid, ldo;
-  uint16_t mv;
-  bool phy;
+  uint16_t mv, maxMv = 0;   // maxMv 0: a CSIPHY's
 };
 constexpr Rail kRails[] = {ERHAI_CAMERA_RAILS};
 constexpr unsigned kRailCount = sizeof kRails / sizeof kRails[0];
-constexpr bool sharedRail(unsigned i) { return kRails[i].phy; }
+constexpr bool sharedRail(unsigned i) { return !kRails[i].maxMv; }
+constexpr unsigned kRailStepMv = 8;   // a PMIC LDO's step
+constexpr bool railAccepts(unsigned i, unsigned mv)
+{
+  return mv + kRailStepMv >= kRails[i].mv && (sharedRail(i) || mv <= kRails[i].maxMv + kRailStepMv);
+}
 
 constexpr uint16_t kNoPin = 0xffff;
 struct Lens {

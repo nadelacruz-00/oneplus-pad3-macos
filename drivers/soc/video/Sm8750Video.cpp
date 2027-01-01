@@ -606,16 +606,12 @@ void irisPrimaryIrq(void *)
     __atomic_sub_fetch(&q.inFlight, 1u, __ATOMIC_SEQ_CST);
     return;
   }
-  wr32(q.clearVa, kClearXtensa2HostIntr);
-  dsb();
   // A message raised again right after the clear asserts the line anew: handled, not spurious.
-  const bool handled = status & kWrapperIntrA2hCpu;
-  if (handled) {
-    __atomic_fetch_add(&q.count, 1u, __ATOMIC_RELAXED);
-    irisWake();
-  } else {
-    __atomic_fetch_add(&q.spurious, 1u, __ATOMIC_RELAXED);
-  }
+  const bool handled = video_irq::acknowledge(status, kWrapperIntrA2hCpu, [] {
+    wr32(q.clearVa, kClearXtensa2HostIntr);
+    dsb();
+  }, irisWake);
+  __atomic_fetch_add(handled ? &q.count : &q.spurious, 1u, __ATOMIC_RELAXED);
   if (q.storm.note(handled, mach_absolute_time(), q.ticks100ms)) {
     q.stormStatus = status;
     __atomic_store_n(&q.stormed, 1u, __ATOMIC_RELEASE);

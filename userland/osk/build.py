@@ -62,7 +62,7 @@ def build(work):
         strings = app / f'Contents/Resources/{language}.lproj/InfoPlist.strings'
         strings.parent.mkdir(parents=True)
         strings.write_bytes(plistlib.dumps({'CFBundleDisplayName': title, 'CFBundleName': title}))
-    # Accessibility tells it where the text with the focus is.
+    # Accessibility tells it where the text with the focus is, and includes posting the events its trackpad scrolls by.
     sign(app, {'com.apple.developer.hid.virtual.device': True, 'com.apple.private.SkyLight.accessibility.ui': True,
                'com.apple.private.tcc.allow': ['kTCCServiceAccessibility']})
 

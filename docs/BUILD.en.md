@@ -168,7 +168,7 @@ The system disk's size follows from the layout and the target tablet's partition
 - `--android-gib`: the size of Android's `userdata`, at least 16, default 16;
 - `--linux-gib`: the total size of the two Linux partitions, more than 60, of which `linux_rootfs` takes a fixed 60; at least 68 is recommended for a fresh installation. To upgrade an installed system, pass the actual total of the tablet's two Linux partitions (65 for the 64 + 1 GiB of older versions); by default the space after `userdata` is split evenly between Linux and macOS (within 8 MiB).
 
-The installer reads the actual capacity from the tablet and accepts neither `--disk-gib` nor `--disk-sectors`; `--android-gib` and `--linux-gib`, when used, must be passed to it with the same values. The partition sizes of each layout are listed in [Building the bundle](#building-the-bundle).
+The installer reads the actual capacity from the tablet and accepts neither `--disk-gib` nor `--disk-sectors`; `--android-gib` and `--linux-gib`, when used, must be passed to it with the same values. The partition sizes of each layout are listed in [Building the bundle](#building-the-bundle). To enlarge macOS after the installation, use the installer on the tablet, which keeps the data of macOS; see [More space for macOS](INSTALL.en.md#more-space-for-macos). For a bundle built after that, pass the present sizes as `--android-gib` and `--linux-gib`.
 
 The `macos` partition holds the system disk's store: a header block, a bitmap with one bit per page, then the pages (format in [Architecture](ARCHITECTURE.en.md#system-disk)). For a system disk of `N = ceil(disk bytes / 4096)` pages, the `macos` partition needs at least `4096 × (1 + ceil(N / 32768) + N)` bytes; the build takes the largest system disk the partition holds, rounded down to a whole MiB. On 512 GB the system disk is 453578 MiB for `macos` and `android-macos`, and 226273 MiB for `linux-macos` and `android-linux-macos`. To query it without the tablet:
 
@@ -247,7 +247,7 @@ The prebuilt archives are seven files, all attached to the Release:
 | `erhai-prebuilt-userland.tar.zst` | The graphics driver, command-line tools, Wi‑Fi services, automatic rotation, the virtual machine tool and other userland components (no stock firmware) |
 | `erhai-prebuilt-kernel.tar.zst` | The self-built XNU kernel and the unlinked object files of this project's drivers |
 | `erhai-prebuilt-host-tools.tar.zst` | Statically linked APFS tools and the APFS kernel module for the helper virtual machine that assembles the system disk |
-| `prebuilt-manifest.json` | The version, the build container and each component's version identifier |
+| `prebuilt-manifest.json` | The version, the build container and each component's version identifier, and for the upgrade on the desktop the macOS version and where to download the kernel collection |
 | `installer.img` | The installation environment, an asset of its own: installing on the tablet starts it with `fastboot boot`, and the computer route starts the tablet with it too. It embeds the SHA-256 list of the four archives and the manifest above |
 | `PREBUILT-SHA256SUMS` | The SHA-256 of the six files above |
 
@@ -416,6 +416,8 @@ None of this writes `boot_a`.
 
 ## Upgrading from a computer
 
+A tablet installed from a release does not need this chapter: from 1.3.0 on it upgrades on the macOS desktop, see [Updating on the tablet](INSTALL.en.md#updating-on-the-tablet). This chapter is about upgrading with a bundle of your own.
+
 Every upgrade starts with these three steps:
 
 1. Keep the old bundle. A build in the same output directory replaces the `bundle-<layout>` of the same name, while going back and resuming need the old one:
@@ -457,7 +459,7 @@ python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle
 | Content | During an upgrade |
 | --- | --- |
 | System and Preboot volumes | Replaced when the system changes: the new system is written to free space first, its metadata and the store's bitmap are read back and compared, and it takes over in one step at the end; stopped before that step, the old system is still there and starts |
-| `BOOT.BIN`, `UniXNU.efi` on the ESP | The old ones are renamed to `BOOT.PREV.BIN` and `UniXNU.prev.efi`, then the new ones take their names; when the system is replaced, `BOOT.PREV.BIN` is removed instead (it is for the old system) |
+| `BOOT.BIN`, `UniXNU.efi` on the ESP | The old ones are renamed to `BOOT.PREV.BIN` and `UniXNU.prev.efi`, then the new ones take their names; when the system is replaced, `BOOT.PREV.BIN` is removed instead (it is for the old system); a `BOOT.BIN` whose last start did not reach the desktop is not kept when there is a `BOOT.PREV.BIN`, which then stays |
 | `VERSION`, `Ext4Dxe.efi`, `EFI/DARWIN/scan/` (the scan of the system) on the ESP | Replaced |
 | `boot_a` | Left alone when it matches the new bundle; otherwise the new boot image is trial-booted first and written only once the system starts, then read back in full; on failure the old `boot_a` and ESP files are restored. Either way it is [marked as started successfully](INSTALL.en.md#partitions-written) |
 | Menu configuration `EFI/UniXNU/unixnu.toml`, the tablet's identity, the sensor calibration pack | Kept; a missing sensor calibration pack is added |
@@ -469,9 +471,9 @@ The ESP files it replaces are first saved to `--work/update-backup/<time>/`, so 
 
 The project's own components (graphics driver, Wi‑Fi and Bluetooth services, camera app, command-line tools, peripheral firmware) are all inside `BOOT.BIN`, so `update` replaces them too; see [Architecture](ARCHITECTURE.en.md#project-image).
 
-**Layouts with Linux**: from 0.14.0 the boot guard counts live in the `macos_nvram` partition, and `boot-switch` in Ubuntu has to follow, or Ubuntu stops at the boot menu after starting twice. After the upgrade, get the same version's source in the tablet's Ubuntu, run `sudo apt install gcc python3`, then `sudo tools/boot-switch/linux/install` in the source directory.
+**Layouts with Linux**: after an upgrade from 1.2.0 or earlier, update `boot-switch` in Ubuntu once more, even if you did so before. The old one clears the count of macOS's failed starts whenever Ubuntu starts, so a new version that does not start is not replaced by the previous one when Ubuntu is used in between. One from before 0.14.0 does not know the counts in the `macos_nvram` partition either, and Ubuntu stops at the boot menu after starting twice. Get the same version's source in the tablet's Ubuntu, run `sudo apt install gcc python3`, then `sudo tools/boot-switch/linux/install` in the source directory.
 
-**Going back**: when a new version fails to start twice in a row, the boot firmware switches to `BOOT.PREV.BIN`, the previous version, by itself, unless the update replaced the system. To go back to an earlier version, run `update` with its installation bundle and the `tools/install` of the same version: it keeps the Data volume, and puts the earlier macOS back when that version has another. What applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one.
+**Going back**: when a new version fails to start twice in a row, the boot firmware switches to `BOOT.PREV.BIN`, the previous version, by itself, tries the new version once more at the next start, and if that fails too stays with the previous one until the next update. After the first upgrade from 1.2.0 or earlier it does not stay: that older version clears the count of failed starts, so every start tries the new one twice first; later upgrades behave as described. There is no previous version after an update that replaced the system. To go back to an earlier version, run `update` with its installation bundle and the `tools/install` of the same version: it keeps the Data volume, and puts the earlier macOS back when that version has another. What applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one.
 
 ### Reinstalling macOS only
 
@@ -501,7 +503,7 @@ python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-androi
 
 Conditions:
 
-- macOS is installed, and every partition the bundle implies matches the tablet exactly. If the installation used `--android-gib` or `--linux-gib`, pass the same values to both the build and the installer;
+- macOS is installed, and every partition the bundle implies matches the tablet exactly. If the installation used `--android-gib` or `--linux-gib`, pass the same values to both the build and the installer; where macOS was given more space since, pass the present sizes;
 - `--layout` has Android exactly when the installed layout has it; this command does not add or remove systems;
 - add `--android-backup`; see [Preview first](#preview-first);
 - `--work` is a new directory.
@@ -655,12 +657,13 @@ When the installer fails after starting the RAM installer environment (a preview
 | `Project ID … is not one of the …'s` | The model the partition table shows and the project ID do not agree | Nothing was written. Open an issue with the full output |
 | `This bundle is for the …; build one for this tablet with --model …` | The bundle was built for another model | Rebuild with the `--model` given |
 | `The boot firmware cannot build a memory map from this tablet's device tree` | The boot firmware cannot handle this tablet's device tree | Nothing was written. Open an issue |
+| `This changes the partition table, which holds partitions the installer does not know: …` | You made partitions of your own. Updates and reinstalling macOS only do not change the partition table: they work and leave those partitions alone. A fresh installation, a change of the sizes and restoring Android write the table anew | Back up and delete the partitions listed, then try again |
 | `Only supported UFS disk geometries …`, `Protected partition N differs …`, `Unrecognized partition layout`, `Overlapping or out-of-order partitions` and the other partition table checks | Another tool changed the partition table into one the installer does not know | Stop, do not edit the partition table yourself, and open an issue with the full output |
 | `Bundle was built for a different layout` | `--layout` differs from the build | Use the layout of the build |
 | `This bundle is for a N-byte macos partition; the plan gives M` | The bundle was built for another capacity or other partition sizes | Build again for this tablet: add the `--disk-sectors` the message names, and pass the same `--android-gib` and `--linux-gib` as the installation |
 | `android-gib must be at least 16 GiB`, `linux-gib must be more than the 60 GiB of linux_rootfs`, `The macos partition needs at least 64 GiB`, `No room for …`, `The system disk store needs …` | Partition sizes out of range | Adjust `--android-gib` and `--linux-gib`, and build again with the same values |
 | `boot_a holds the Android kernel, and layout … would drop it`, `boot_a has no Android kernel, and layout … would add it` | When reinstalling macOS only, the layout differs from the installed one | Use the installed layout; to add or remove Android, install afresh |
-| `The ESP has no EFI/DARWIN/IDENTITY.BIN`, `The ESP holds an unreadable …` | An earlier macOS-only reinstallation stopped before it wrote the identity back | Run `resume … --execute` with that bundle and `--work` |
+| `The ESP has no EFI/DARWIN/IDENTITY.BIN`, `The ESP holds an unreadable …` | An earlier installation stopped before it wrote the identity | Run `resume` with that bundle and `--work`; for an installation on the tablet, start `installer.img` and go on there |
 | `Keeping Android and Linux needs partition N …` | With this bundle, reinstalling macOS only would move a partition | Pass the `--android-gib` and `--linux-gib` of the installation and build with the same values; switch to a fresh installation only if erasing all data is acceptable |
 
 ### While writing
@@ -695,7 +698,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | `the installed system disk has no System and Preboot volume in slots …: install anew`, `the installed system disk has … pages …: install anew` | The installed system disk is laid out otherwise than this version replaces | [Reinstall macOS only](#reinstalling-macos-only) or install afresh |
 | `The installed system is not this bundle's and an update bundle carries none` | The new version brings another system, and `update-<layout>` has no system disk | Use the installation bundle `bundle-<layout>` |
 | `not enough free space in the container` | The Data volume leaves less free space than the new system takes | Free space in macOS, or reinstall macOS only |
-| `macos partition size differs from bundle` | The bundle's size options differ from the installation's | Build again with the `--disk-gib`, `--android-gib` and `--linux-gib` of the installation |
+| `macos partition size differs from bundle` | The bundle's size options differ from the installation's | Build again with the `--disk-gib`, `--android-gib` and `--linux-gib` of the installation; where macOS was given more space since, pass the present sizes for the last two |
 | `Linux presence differs from bundle layout` | The layout differs from the installed one | Build again with the installed layout |
 | `Missing typed macOS partitions` | No recognisable installation of this project on the tablet | Install afresh |
 | `boot_a does not carry the unified Stage 0 boot image; reinstall with a full bundle` | A very early version is installed | Install afresh |
@@ -866,7 +869,7 @@ tools/build graphics --turnipmetal /path/to/TurnipMetal --inputs /path/to/inputs
 python3 tools/xnu-tree sync /path/to/xnu
 ```
 
-The kernel lock file fixes Apple's commit; patches are named by topic and their order is only that of `series`. With an existing XNU checkout, add `--reference /path/to/xnu-git` to reuse it. After changing and committing in the generated tree, run `python3 tools/xnu-tree export /path/to/xnu` to export patches and update `series`. Use the same checkout: `sync` records patch names in `refs/notes/xnu-tree`, which Git copies on `git commit --amend` and `git rebase`. Export keeps those names and leaves patches with unchanged diffs untouched. Only new local commits without a note are named by subject. When only implementation changes were appended, run `tools/build kernel-update` to recompile incrementally, then `boot` or `desktop` to relink the kernel collection.
+The kernel lock file fixes Apple's commit; patches are named by topic and their order is only that of `series`. With an existing XNU checkout, add `--reference /path/to/xnu-git` to reuse it. After changing and committing in the generated tree, run `python3 tools/xnu-tree export /path/to/xnu` to export patches and update `series`. Use the same checkout: `sync` records patch names in `refs/notes/xnu-tree`, which Git copies on `git commit --amend` and `git rebase`. Export keeps those names and leaves patches with unchanged diffs untouched. Only new local commits without a note are named by subject. Export stops when the series has changed since the tree was made; sync a new directory then and move your commits there. When only implementation changes were appended, run `tools/build kernel-update` to recompile incrementally, then `boot` or `desktop` to relink the kernel collection.
 
 ### Packing step by step
 
@@ -967,7 +970,7 @@ The `copyright` field of each driver's JSON description is mandatory and gives t
 
 ## Checks
 
-`tools/pr-check` is the one gate for a change: contributors, CI and the release run the same command (see [Contributing](../CONTRIBUTING.en.md#self-review-before-opening-a-pull-request)). The host tests it runs need the tools named at the top of `tests/host-tests.toml` (`sudo apt install mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user`); the inputs pinned in `pins/` it fetches itself.
+`tools/pr-check` is the one gate for a change: contributors, CI and the release run the same command (see [Contributing](../CONTRIBUTING.en.md#submitting-and-review)). The host tests it runs need the tools named at the top of `tests/host-tests.toml` (`sudo apt install gdisk mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user`); the inputs pinned in `pins/` it fetches itself.
 
 The `gpu-*` and `display` tests use the pinned TurnipMetal commit. Its own tests run in its repository (`tools/test`), see its [Testing](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.en.md). `TURNIPMETAL_DIR=/path/to/TurnipMetal` makes the tests here use a local checkout.
 

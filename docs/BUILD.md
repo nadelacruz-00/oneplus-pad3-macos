@@ -168,7 +168,7 @@ Preview the installation (read-only), then add --erase-android to install:
 - `--android-gib`：Android `userdata` 的大小，至少 16，默认 16；
 - `--linux-gib`：Linux 两个分区的总大小，大于 60，其中 `linux_rootfs` 固定 60，全新安装建议至少 68；升级已装的系统时传平板上两个 Linux 分区的实际总大小（例如旧版本的 64 + 1 GiB 传 65）；默认把 `userdata` 之后的空间在 Linux 和 macOS 之间对半分（相差不超过 8 MiB）。
 
-安装器从平板读取实际容量，不接受 `--disk-gib` 和 `--disk-sectors`；用了 `--android-gib`、`--linux-gib` 的，安装时要传同样的值。各布局的分区大小见[构建安装包](#构建安装包)。
+安装器从平板读取实际容量，不接受 `--disk-gib` 和 `--disk-sectors`；用了 `--android-gib`、`--linux-gib` 的，安装时要传同样的值。各布局的分区大小见[构建安装包](#构建安装包)。装好以后要扩大 macOS，用平板上的安装器，macOS 的数据保留，见[给 macOS 更多空间](INSTALL.md#给-macos-更多空间)；扩大以后再构建安装包，`--android-gib`、`--linux-gib` 传现在的大小。
 
 `macos` 分区里放的是系统盘的“存储”：一个头块、一张每页一位的位图，再是各页（格式见[架构](ARCHITECTURE.md#系统盘)）。设系统盘 `N = ceil(系统盘字节数 / 4096)` 页，`macos` 分区至少要 `4096 × (1 + ceil(N / 32768) + N)` 字节；构建按分区大小取能放下的最大系统盘，向下取整到 MiB。512 GB 时，`macos` 和 `android-macos` 的系统盘是 453578 MiB，`linux-macos` 和 `android-linux-macos` 是 226273 MiB。不连平板也可以查：
 
@@ -247,7 +247,7 @@ recipe 和构建输出里有密码等账户数据，留在自己的电脑上。
 | `erhai-prebuilt-userland.tar.zst` | 图形驱动、命令行工具、Wi‑Fi 服务、自动旋转和虚拟机工具等用户态组件（不含原厂固件） |
 | `erhai-prebuilt-kernel.tar.zst` | 自编的 XNU 内核和本项目各驱动未链接的目标文件 |
 | `erhai-prebuilt-host-tools.tar.zst` | 静态链接的 APFS 工具和 APFS 内核模块，供组装系统盘的辅助虚拟机使用 |
-| `prebuilt-manifest.json` | 版本、构建容器和每个组件的版本标识 |
+| `prebuilt-manifest.json` | 版本、构建容器和每个组件的版本标识，以及桌面升级要用的 macOS 版本和内核集合的下载位置 |
 | `installer.img` | 安装环境，单独的附件：平板上安装时用 `fastboot boot` 启动它，电脑路线也用它启动平板。它内嵌上面四个归档和清单的 SHA-256 清单 |
 | `PREBUILT-SHA256SUMS` | 上面六个文件的 SHA-256 |
 
@@ -416,6 +416,8 @@ python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos 
 
 ## 从电脑升级
 
+用发布版安装的平板不需要这一节：从 1.3.0 起可以直接在 macOS 桌面上升级，见[在平板上更新](INSTALL.md#在平板上更新)。这里讲用自己构建的安装包升级。
+
 每次升级都先做这三步：
 
 1. 保留旧的安装包。在同一个输出目录里构建会替换同名的 `bundle-<布局>`，而回退和续跑都要用旧的：
@@ -457,7 +459,7 @@ python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle
 | 内容 | 升级时 |
 | --- | --- |
 | System 卷和 Preboot 卷 | 系统变了时换掉：新系统先写进空闲空间，它的元数据和存储位图读回核对，最后一步才切换过去；在这一步之前中断，旧系统还在，照常启动 |
-| ESP 上的 `BOOT.BIN`、`UniXNU.efi` | 旧的先改名为 `BOOT.PREV.BIN`、`UniXNU.prev.efi`，新的再换上来；换了系统时改为删掉 `BOOT.PREV.BIN`（它配的是旧系统） |
+| ESP 上的 `BOOT.BIN`、`UniXNU.efi` | 旧的先改名为 `BOOT.PREV.BIN`、`UniXNU.prev.efi`，新的再换上来；换了系统时改为删掉 `BOOT.PREV.BIN`（它配的是旧系统）；旧的 `BOOT.BIN` 上次启动没到桌面、又有 `BOOT.PREV.BIN` 时，它不留，`BOOT.PREV.BIN` 不动 |
 | ESP 上的 `VERSION`、`Ext4Dxe.efi`、`EFI/DARWIN/scan/`（系统扫描结果） | 换成新的 |
 | `boot_a` | 与新安装包相同时不动；不同时先试启动新的启动镜像，确认能进系统后再写入并整分区读回核对，失败时恢复原来的 `boot_a` 和 ESP 文件。两种情况都[标记为“启动成功”](INSTALL.md#会写哪些分区) |
 | 菜单配置 `EFI/UniXNU/unixnu.toml`、本机身份、传感器校准包 | 保留；没有传感器校准包时补上 |
@@ -469,9 +471,9 @@ python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle
 
 项目自己的组件（图形驱动、Wi‑Fi 和蓝牙服务、相机应用、命令行工具、外设固件）都在 `BOOT.BIN` 里，所以 `update` 会一起更新它们，见[架构](ARCHITECTURE.md#项目映像)。
 
-**含 Linux 的布局**：启动守卫的计数从 0.14.0 起存在 `macos_nvram` 分区，Ubuntu 里的 `boot-switch` 要跟着更新，否则 Ubuntu 连续开两次后会停在启动菜单。升级后在平板的 Ubuntu 里取得同一版本的源码，执行 `sudo apt install gcc python3`，再在源码目录执行 `sudo tools/boot-switch/linux/install`。
+**含 Linux 的布局**：从 1.2.0 或更早的版本升级后，Ubuntu 里的 `boot-switch` 要再更新一次，以前更新过的也一样：旧的每次进 Ubuntu 都会清掉 macOS 的失败计数，新版本起不来、中间又进过 Ubuntu 时，就不会自动改用上一版。0.14.0 之前的不认识存在 `macos_nvram` 分区的计数，Ubuntu 连续开两次后还会停在启动菜单。在平板的 Ubuntu 里取得同一版本的源码，执行 `sudo apt install gcc python3`，再在源码目录执行 `sudo tools/boot-switch/linux/install`。
 
-**回退**：新版本连续启动失败时，启动固件自动改用上一个版本 `BOOT.PREV.BIN`（这次升级换了系统时没有它）。要回到旧版本，用它的安装包和同版本的 `tools/install` 再运行一次 `update`：保留 Data 卷，旧版本的 macOS 不同时连 macOS 一起换回去。新 macOS 的应用升级过的数据（如照片、邮件的资料库）在旧版本里可能打不开。
+**回退**：新版本连续两次启动失败时，启动固件自动改用上一个版本 `BOOT.PREV.BIN`，下次开机再试一次新版本，还是起不来就一直用上一个版本，直到再次更新。从 1.2.0 或更早的版本第一次升级后不会一直用它：那个旧版本会清掉失败计数，每次开机都先试两次新版本；以后的升级就如上所说。这次升级换了系统时没有上一个版本。要回到旧版本，用它的安装包和同版本的 `tools/install` 再运行一次 `update`：保留 Data 卷，旧版本的 macOS 不同时连 macOS 一起换回去。新 macOS 的应用升级过的数据（如照片、邮件的资料库）在旧版本里可能打不开。
 
 ### 只重装 macOS
 
@@ -501,7 +503,7 @@ python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-androi
 
 条件：
 
-- 平板已装 macOS，并且按安装包算出的各分区和平板上的完全一致。当初用过 `--android-gib` 或 `--linux-gib` 的，构建和安装都传同样的值；
+- 平板已装 macOS，并且按安装包算出的各分区和平板上的完全一致。当初用过 `--android-gib` 或 `--linux-gib` 的，构建和安装都传同样的值；后来给 macOS 扩过空间的，传现在的大小；
 - `--layout` 里有没有 Android 要和已装的一致，这条命令不增删系统；
 - 加 `--android-backup`，见[先预览](#先预览)；
 - `--work` 用一个新目录。
@@ -655,12 +657,13 @@ python3 tools/install restore-android --serial SERIAL \
 | `Project ID … is not one of the …'s` | 分区表认出的型号和项目号对不上 | 什么都没写。带完整输出提 Issue |
 | `This bundle is for the …; build one for this tablet with --model …` | 安装包是为别的型号构建的 | 按提示加 `--model` 重新构建 |
 | `The boot firmware cannot build a memory map from this tablet's device tree` | 启动固件无法处理这台平板的设备树 | 什么都没写。提 Issue |
+| `This changes the partition table, which holds partitions the installer does not know: …` | 你自己建过分区。更新和只重装 macOS 不改分区表，照常可用，那些分区不动；全新安装、改分区大小、恢复 Android 要重写分区表 | 先备份并删掉列出的分区，再重试 |
 | `Only supported UFS disk geometries …`、`Protected partition N differs …`、`Unrecognized partition layout`、`Overlapping or out-of-order partitions` 等分区表检查 | 分区表被别的工具改过，安装器不认识 | 停止操作，不要自己改分区表，带完整输出提 Issue |
 | `Bundle was built for a different layout` | `--layout` 和构建时不同 | 用构建时的布局 |
 | `This bundle is for a N-byte macos partition; the plan gives M` | 安装包是按别的容量或分区大小构建的 | 按这台平板重新构建：加提示里的 `--disk-sectors`，用过 `--android-gib`、`--linux-gib` 的传同样的值 |
 | `android-gib must be at least 16 GiB`、`linux-gib must be more than the 60 GiB of linux_rootfs`、`The macos partition needs at least 64 GiB`、`No room for …`、`The system disk store needs …` | 分区大小不合规 | 调整 `--android-gib`、`--linux-gib`，并用同样的值重新构建 |
 | `boot_a holds the Android kernel, and layout … would drop it`、`boot_a has no Android kernel, and layout … would add it` | 只重装 macOS 时布局和已装的不一致 | 用已装的布局；要增删 Android 就全新安装 |
-| `The ESP has no EFI/DARWIN/IDENTITY.BIN`、`The ESP holds an unreadable …` | 上一次只重装 macOS 在写回身份前停下了 | 用那次的安装包和 `--work` 运行 `resume … --execute` |
+| `The ESP has no EFI/DARWIN/IDENTITY.BIN`、`The ESP holds an unreadable …` | 上一次安装在写入身份前停下了 | 用那次的安装包和 `--work` 运行 `resume`；在平板上装的，启动 `installer.img` 接着装 |
 | `Keeping Android and Linux needs partition N …` | 按这个安装包，只重装 macOS 会移动分区 | 传当初安装的 `--android-gib`、`--linux-gib`，并用同样的值重新构建；不要改成全新安装，除非你接受清空全部数据 |
 
 ### 写盘过程中
@@ -695,7 +698,7 @@ python3 tools/install restore-android --serial SERIAL \
 | `the installed system disk has no System and Preboot volume in slots …: install anew`、`the installed system disk has … pages …: install anew` | 已装系统盘的布局与这一版能更换的不同 | [只重装 macOS](#只重装-macos)或全新安装 |
 | `The installed system is not this bundle's and an update bundle carries none` | 新版本带来另一个系统，而 `update-<布局>` 不含系统盘 | 改用安装包 `bundle-<布局>` |
 | `not enough free space in the container` | Data 卷剩下的空闲空间不够放新系统 | 在 macOS 里腾出空间，或只重装 macOS |
-| `macos partition size differs from bundle` | 安装包的容量参数与已装的不同 | 用安装时的 `--disk-gib`、`--android-gib`、`--linux-gib` 重新构建 |
+| `macos partition size differs from bundle` | 安装包的容量参数与已装的不同 | 用安装时的 `--disk-gib`、`--android-gib`、`--linux-gib` 重新构建；给 macOS 扩过空间的，后两个传现在的大小 |
 | `Linux presence differs from bundle layout` | 布局与已装的不同 | 用已装的布局重新构建 |
 | `Missing typed macOS partitions` | 平板上没有可识别的本项目安装 | 全新安装 |
 | `boot_a does not carry the unified Stage 0 boot image; reinstall with a full bundle` | 已装的是很早的版本 | 全新安装 |
@@ -866,7 +869,7 @@ tools/build graphics --turnipmetal /path/to/TurnipMetal --inputs /path/to/inputs
 python3 tools/xnu-tree sync /path/to/xnu
 ```
 
-内核锁文件确定 Apple 的提交，补丁按主题命名，顺序只看 `series`。已有 XNU 检出时加 `--reference /path/to/xnu-git` 复用。在生成的树里修改并提交后，运行 `python3 tools/xnu-tree export /path/to/xnu`，导出补丁并更新 `series`。请在同一检出中操作：`sync` 把补丁名记入 `refs/notes/xnu-tree`，Git 在 `git commit --amend` 和 `git rebase` 时会复制这些备注。导出时沿用原名，不重写差异未变的补丁。只有没有备注的新增本地提交才按标题命名。只追加实现改动时，运行 `tools/build kernel-update` 增量编译，再运行 `boot` 或 `desktop` 重新链接内核集合。
+内核锁文件确定 Apple 的提交，补丁按主题命名，顺序只看 `series`。已有 XNU 检出时加 `--reference /path/to/xnu-git` 复用。在生成的树里修改并提交后，运行 `python3 tools/xnu-tree export /path/to/xnu`，导出补丁并更新 `series`。请在同一检出中操作：`sync` 把补丁名记入 `refs/notes/xnu-tree`，Git 在 `git commit --amend` 和 `git rebase` 时会复制这些备注。导出时沿用原名，不重写差异未变的补丁。只有没有备注的新增本地提交才按标题命名。补丁序列在建树之后变过时，`export` 会停下；这时另建一棵树，把自己的提交移过去。只追加实现改动时，运行 `tools/build kernel-update` 增量编译，再运行 `boot` 或 `desktop` 重新链接内核集合。
 
 ### 分步打包
 
@@ -967,7 +970,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 检查
 
-`tools/pr-check` 是改动的唯一门槛：贡献者、CI 和发版运行同一条命令（见[贡献指南](../CONTRIBUTING.md#提交前自审)）。它运行的主机测试另需 `tests/host-tests.toml` 开头列出的工具（`sudo apt install mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user`）；`pins/` 中锁定的输入由它自行取得。
+`tools/pr-check` 是改动的唯一门槛：贡献者、CI 和发版运行同一条命令（见[贡献指南](../CONTRIBUTING.md#提交与审查)）。它运行的主机测试另需 `tests/host-tests.toml` 开头列出的工具（`sudo apt install gdisk mtools llvm libssl-dev libfdt-dev gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user`）；`pins/` 中锁定的输入由它自行取得。
 
 `gpu-*` 和 `display` 测试要用固定的 TurnipMetal 提交。它自己的测试在它的仓库里运行（`tools/test`），见它的[测试文档](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.md)。`TURNIPMETAL_DIR=/path/to/TurnipMetal` 让这里的测试改用本地检出。
 

@@ -22,7 +22,8 @@ sdam_nvmem() {
 
 # The number of the partition named $1 now: the by-partlabel links are of the table this session started with.
 number() {
-    n=$(sgdisk --print "$DISK" | awk -v name="$1" '$NF == name {print $1}')
+    n=$(sgdisk --print "$DISK" |
+        awk -v name="$1" '{n = $1} sub(/^ *[0-9]+ +[0-9]+ +[0-9]+ +[0-9.]+ [A-Za-z]+ +[0-9A-F]+  /, "") && $0 == name {print n}')
     [ -n "$n" ] && echo "$n"
 }
 
@@ -60,6 +61,18 @@ inspect)
     done
     echo MOUNTS
     cat /proc/mounts
+    ;;
+shrink-ext4)
+    e2fsck -f -p "$2" || [ $? -eq 1 ]
+    # It can take longer than init lets a session go without a mark.
+    resize2fs "$2" "$3" &
+    while kill -0 $! 2>/dev/null; do installer-mark; sleep 1; done
+    wait $!
+    ;;
+write-table)
+    shift
+    blockdev --setrw "$DISK"
+    python3 /opt/erhai/src/tools/installer/gpt_write.py "$DISK" "$@"
     ;;
 boot-info)
     # The table of some model may lack one of the bootloader's.
@@ -132,13 +145,17 @@ clear-boot-state)
 clear-guard)
     write_guard ''
     ;;
+fail-guard)
+    # A guard record (sequence 1) with boot_bin at 2: BOOT.PREV.BIN starts next (boot/guard/boot_guard.h).
+    write_guard '\102\107\122\104\001\000\000\000\001\000\000\000\000\002\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\265\275\370\326'
+    ;;
 set-next-boot)
     # One-shot request [target, ~target] at SDAM_OFFSET+0..+1 (boot/stage0/handoff.h).
     case "${2:-}" in
         android) val='\001'; inv='\376'; want='Af4=' ;;
         macos)   val='\002'; inv='\375'; want='Av0=' ;;
         linux)   val='\003'; inv='\374'; want='A/w=' ;;
-        menu)    val='\004'; inv='\373'; want='BPs=' ;;
+        update)  val='\006'; inv='\371'; want='Bvk=' ;;
         *) echo "Unknown next-boot target: ${2:-}" >&2; exit 1 ;;
     esac
     nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }

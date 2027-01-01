@@ -241,6 +241,7 @@ public:
                 resetTransientHboost();
                 scanDip_ = ScanDip::Due;
                 scanAtMs_ = nowMs + kScanDipDelayMs;
+                pulseAtMs_ = nowMs + kPulseEveryMs;
                 st_.phase = Phase::Running;
                 return irqPending ? stepRunning(nowMs, hb, true) : 0u;
             }
@@ -301,6 +302,7 @@ private:
         hw_.setOffState(hw_.ctx, false);
         scanReady_ = st_.scan = false;
         scanDip_ = ScanDip::None;
+        pulse_ = false;
     }
 
     void driveScan()
@@ -324,6 +326,66 @@ private:
         return scanDip_ == ScanDip::None ? kIdle : remainingMs(nowMs, scanAtMs_);
     }
 
+    void endPulse(uint64_t nowMs)
+    {
+        if (!pulse_) return;
+        pulse_ = false;
+        hw_.setSleep(hw_.ctx, false);
+        pulseAtMs_ = nowMs + kPulseEveryMs;
+    }
+
+    // With sleep low the chip neither notices a first-generation pen nor answers on I2C, and the interrupt for a lifted pen can get
+    // lost. So while the screen is on it is woken for a moment at a time, and asked whether the pen is still there.
+    uint32_t stepPulse(uint64_t nowMs)
+    {
+        if (!lit_ || scanDip_ != ScanDip::None) {
+            endPulse(nowMs);
+            return kIdle;
+        }
+        if (nowMs >= pulseAtMs_) {
+            if (pulse_) {
+                if (st_.attached) checkAttached();
+                endPulse(nowMs);
+            } else {
+                pulse_ = true;
+                hw_.setSleep(hw_.ctx, true);
+                pulseAtMs_ = nowMs + kPulseMs;
+            }
+        }
+        return remainingMs(nowMs, pulseAtMs_);
+    }
+
+    void checkAttached()
+    {
+        uint16_t status = 0, voltage = 0, current = 0;
+        if (read16(kRegIrqStatus, &status)) return;
+        if (status & kIrqRxDetach) {
+            handleIrq();
+            return;
+        }
+        // Where the power is off for a reason of its own, its absence says nothing about the pen.
+        if (!st_.charging || st_.full || hboostReqSeq_ != 0) {
+            noPower_ = 0;
+            return;
+        }
+        if (read16(kRegTxVoltage, &voltage) || read16(kRegTxCurrent, &current)) return;
+        st_.txVoltageMv = voltage;
+        st_.txCurrentMa = current;
+        noPower_ = voltage < kNoPowerMv && current == 0 ? noPower_ + 1 : 0;
+        if (noPower_ == 2) detach();
+    }
+
+    void detach()
+    {
+        hw_.setOffState(hw_.ctx, false);
+        clearDockState();
+        wantHboostCode_ = cfg_.hboostDefaultCode;
+        hboostRound_ = 0;
+        hboostRetryAtMs_ = 0;
+        // If a higher-voltage request is in flight and later times out, still force the 7 V drop.
+        hboostForceRetry_ = (hboostReqSeq_ != 0 && hboostReqCode_ != cfg_.hboostDefaultCode);
+    }
+
     void clearDockState()
     {
         st_.attached = false;
@@ -342,6 +404,7 @@ private:
         frameCheck_ = 0;
         frameAddr_ = 0;
         lvpRetried_ = false;
+        noPower_ = 0;
     }
 
     void quiesceChip()
@@ -625,13 +688,7 @@ private:
                     (void)hw_.write8(hw_.ctx, kRegCtrl, next);
                 }
             }
-            hw_.setOffState(hw_.ctx, false);
-            clearDockState();
-            wantHboostCode_ = cfg_.hboostDefaultCode;
-            hboostRound_ = 0;
-            hboostRetryAtMs_ = 0;
-            // If a higher-voltage request is in flight and later times out, still force the 7 V drop.
-            hboostForceRetry_ = (hboostReqSeq_ != 0 && hboostReqCode_ != cfg_.hboostDefaultCode);
+            detach();
         }
         if (status & kIrqMislocated) {
             if (!(status & kIrqRxDetach)) st_.mislocated = true;
@@ -645,7 +702,14 @@ private:
 
     uint32_t stepRunning(uint64_t nowMs, const erhaipower::PenHboostState &hb, bool irqPending)
     {
-        if (irqPending) handleIrq();
+        if (irqPending) {
+            const bool attached = st_.attached;
+            handleIrq();
+            if (st_.attached != attached) endPulse(nowMs);
+        }
+        uint32_t next = stepScan(nowMs);
+        const uint32_t pulse = stepPulse(nowMs);
+        if (pulse < next) next = pulse;
 
         // Complete or time out any in-flight hboost transition.
         if (hboostReqSeq_ != 0) {
@@ -700,7 +764,6 @@ private:
             }
         }
 
-        uint32_t next = stepScan(nowMs);
         auto soonest = [&](uint64_t atMs) {
             const uint32_t d = remainingMs(nowMs, atMs);
             if (d < next) next = d;
@@ -718,6 +781,9 @@ private:
     uint32_t activePd_ = 0;
     enum class ScanDip : uint8_t { None, Due, Low } scanDip_ = ScanDip::None;
     uint64_t scanAtMs_ = 0;
+    bool pulse_ = false;
+    uint64_t pulseAtMs_ = 0;
+    unsigned noPower_ = 0;
     bool lit_ = true;
     bool scanReady_ = false;
     bool hboostActive_ = false;

@@ -54,14 +54,14 @@ struct Session {
     IOService *owner;
     erhaiwire::Parser parser;
     erhaiwire::KeyState keys;
-    bool hallClosed, touchRxErr;
+    bool hallClosed;
     uint64_t touchEpoch, lastTouchRx;
     erhaimt::FrameClock touchClock;
     unsigned featureGets, featureSets, featureFailures;
     Pending pending;
     bool synced,heartbeat,restarted,online,capsSeen,inUse;
     unsigned frames,syncs,heartbeats,keyPackets,touchPackets,reports,echoes,replies,attachments;
-    unsigned rxBytes,failedReports,ledEchoes,ledFailures,powerCycles;
+    unsigned rxBytes,seenRxDrops,failedReports,ledEchoes,ledFailures,powerCycles;
     unsigned touchOffline,touchRejected,touchDelivered,touchFailures;
     unsigned touchPauses,touchPausesBusy,earlyKeys;
     uint64_t waited;   // how long the worker last slept, in ms
@@ -79,6 +79,7 @@ struct Session {
     int touchpadState,touchpadAtSync;
     unsigned touchpadChanges,touchpadReports,heartbeatLength;
     bool touchpadOnSent;
+    bool touchpadKeyBypassSent;
     erhaiwire::CoverBattery battery;
     erhaiwire::AttachState attach;
     erhaiwire::KeyGate keyGate;
@@ -564,7 +565,7 @@ bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &no
     if (!h) return false;
     if (now.occupied()) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); sm8750_display_input(); }
     erhaimt::InputReport r;
-    r.encode(last, now, surface, session.touchClock.next(erhaiuart::milliseconds() - session.touchEpoch));
+    r.encode(last, now, surface, session.touchClock.next());
     h->input->setLength(r.length);
     if (h->input->writeBytes(0, r.bytes, r.length) != r.length ||
         h->handleReport(h->input) != kIOReturnSuccess) {
@@ -579,8 +580,11 @@ bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &no
 
 void releaseTouch() {
     bleDecoder={};
-    session.touchRxErr = false;
-    if (devices[1]) devices[1]->pad.release(deliverTouch);
+    session.touchClock.clearScan();
+    if (devices[1]) {
+        session.touchClock.sampled(erhaiuart::milliseconds() - session.touchEpoch, 0);
+        devices[1]->pad.release(deliverTouch);
+    }
 }
 
 void syncTouchMode() {
@@ -671,7 +675,6 @@ bool publishHid(unsigned i, IOHIDDevice *peer, uint64_t generation) {
         session.touchEpoch = erhaiuart::milliseconds();
         session.touchClock.reset();
         session.lastTouchRx = 0;
-        session.touchRxErr = false;
     }
     // The removable trackpad follows 613's TrackpadEmbedded=false and
     // DefaultMultitouchProperties["MT Built-In"]=false.
@@ -822,7 +825,7 @@ void frame(const uint8_t *f) {
                     session.changed=r;session.awaitChange=false;
                 }
             }
-            if (devices[1] && devices[1]->pad.shouldReleaseOnHeartbeat(session.touchRxErr, session.lastTouchRx, session.lastRx))
+            if (devices[1] && devices[1]->pad.shouldReleaseOnHeartbeat(session.lastTouchRx, session.lastRx))
                 releaseTouch();
         }
         return;
@@ -842,23 +845,36 @@ void frame(const uint8_t *f) {
         sendKeys();
     } else if(cmd==3) {
         if (!touchEnabled()) {++session.touchOffline; return;}
-        auto publish = [](const erhaiwire::Contacts &next) {
+        const uint64_t nowMs = session.lastRx >= session.touchEpoch ? session.lastRx - session.touchEpoch : 0;
+        uint16_t scan = 0;
+        const bool hasScan = erhaiwire::touchScanTime(d, n, scan);
+        const bool continuing = devices[1]->pad.occupied();
+        bool timed = false;
+        auto publish = [&](const erhaiwire::Contacts &next) {
+            if (!timed) {
+                timed = true;
+                if (hasScan) session.touchClock.sampledScan(nowMs, continuing, scan);
+                else {
+                    session.touchClock.clearScan();
+                    session.touchClock.paced(nowMs);
+                }
+            }
             devices[1]->pad.publish(next, deliverTouch);
         };
         // A pause within a touch is either quiet on the line or a worker that was away from it.
-        if (const uint64_t gap = session.lastRx - session.lastTouchRx; gap >= 40 && devices[1]->pad.occupied()) {
+        if (const uint64_t gap = session.lastRx - session.lastTouchRx; gap >= 40 && continuing) {
             ++session.touchPauses;
             session.touchPausesBusy += 2 * session.waited < gap;
         }
-        session.touchClock.paced(session.lastRx - session.touchEpoch);
         if (devices[1]->pad.raw.update(d, n, publish)) {
             ++session.touchPackets;
             session.lastTouchRx = session.lastRx;
-            session.touchRxErr = false;
+            devices[1]->pad.onTouchPacket();
         }
         else {
             ++session.touchRejected;session.rejectedTouchLength=n;
             memcpy(session.rejectedTouch,d,n);
+            devices[1]->pad.onRxError();
         }
     }
 }
@@ -867,12 +883,18 @@ void drain() {
     while((n=erhaiuart::read(scratch,sizeof(scratch)))!=0){
         session.rxBytes+=n;
         for(unsigned i=0;i<n;++i) {
-            const unsigned errBefore = session.parser.crcErrors + session.parser.badTail;
+            const unsigned errBefore = session.parser.crcErrors + session.parser.badTail + session.parser.junk;
             if(session.parser.push(scratch[i]))frame(session.parser.frame);
-            else if(session.parser.crcErrors + session.parser.badTail != errBefore &&
-                    devices[1] && devices[1]->pad.occupied())
-                session.touchRxErr = true;
+            else if(session.parser.crcErrors + session.parser.badTail + session.parser.junk != errBefore &&
+                    devices[1])
+                devices[1]->pad.onRxError();
         }
+    }
+    // read() returns nothing for a dropped block, which ends the loop.
+    if(const unsigned drops=erhaiuart::rxDrops(); drops!=session.seenRxDrops){
+        session.seenRxDrops=drops;
+        session.parser.reset();
+        if(devices[1])devices[1]->pad.onRxError();
     }
 }
 enum class Result { okay, tx, echo, reply, unavailable };
@@ -975,9 +997,29 @@ void switchTouchpadOn() {
              session.parser.junk,session.parser.touchHeaders);
     session.owner->setProperty("CoverTouchpadOn",line);
 }
+// Undocumented cover command 0x32 (sub-command 0x0c: f1 02 0c 00) reads the
+// 6-byte touchpad info block and sets the volatile MCU flag that bypasses the
+// cover firmware's 600 ms post-keystroke touchpad lockout. macOS's
+// touchEnabled() still independently enforces hallClosed and touchpadState == 1.
+void disableTouchpadKeyLockout() {
+    const Result r=transfer(0x32,erhaiwire::touchpadKeyBypass,sizeof(erhaiwire::touchpadKeyBypass),true);
+    if(r==Result::unavailable)return;
+    session.touchpadKeyBypassSent=true;
+    const auto &p=session.pending;
+    char hex[33]={};
+    if(r==Result::okay) {
+        const unsigned shown=p.length<16u?p.length:16u;
+        for(unsigned i=0;i<shown;++i)
+            snprintf(hex+i*2,sizeof(hex)-i*2,"%02x",unsigned(p.payload[i]));
+    }
+    char line[128];
+    snprintf(line,sizeof(line),"rc=%u len=%u reply=%s uptime=%llu",unsigned(r),
+             r==Result::okay?p.length:0u,hex[0]?hex:"none",(unsigned long long)erhaiuart::milliseconds());
+    session.owner->setProperty("CoverTouchpadKeyBypass",line);
+}
 void clearControls(const char *state) {
     session.knownVersion=session.knownAwake=session.businessEcho=false;
-    session.awaitHeartbeat=session.awaitChange=false;session.touchpadOnSent=false;
+    session.awaitHeartbeat=session.awaitChange=false;session.touchpadOnSent=false;session.touchpadKeyBypassSent=false;
     session.sent={};session.echoed={};session.fresh={};session.changed={};
     session.owner->setProperty("CoverControlReady",kOSBooleanFalse);
     session.owner->setProperty("CoverAwakeConfirmed",kOSBooleanFalse);
@@ -989,6 +1031,7 @@ void clearControls(const char *state) {
     session.owner->removeProperty("InitialVersionConfirmed");
     session.owner->removeProperty("InitialAwakeConfirmed");
     session.owner->removeProperty("CoverTouchpadOn");
+    session.owner->removeProperty("CoverTouchpadKeyBypass");
     session.owner->setProperty("CoverControlPhase",state);
 }
 void queryControls(bool afterBusinessEcho=false) {
@@ -1067,7 +1110,7 @@ void worker(void *,wait_result_t) {
     auto receiving=[&](){
         session.parser.reset();session.restarted=false;
         session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
-        session.lastTouchRx=0;session.touchRxErr=false;
+        session.lastTouchRx=0;session.seenRxDrops=erhaiuart::rxDrops();session.touchClock.clearScan();
         handshakeAttempted=false;powered=true;
     };
     phase("waiting for unpowered attach sense");
@@ -1209,6 +1252,9 @@ void worker(void *,wait_result_t) {
             // A confirmed awake exchange proves the line carries host frames; respect an explicit user disable.
             if(session.touchpadPolicy.shouldAutoEnable(session.knownAwake,session.touchpadOnSent)){
                 switchTouchpadOn();counts();
+            }
+            if(session.knownAwake && !session.touchpadKeyBypassSent){
+                disableTouchpadKeyLockout();counts();
             }
         }
         now=erhaiuart::milliseconds();
