@@ -208,6 +208,17 @@ name = "airpods-mic-timeline"
 paths = ["userland/airpods-mic/"]
 run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/airpods-mic/tests/timeline.c -o $OUT/t -lm && $OUT/t"
 
+# macOS only: it uses Apple's AAC-ELD codec and Voice Isolation, and the system's speech as the sound. Elsewhere it does nothing.
+[[test]]
+name = "airpods-mic-plugin"
+paths = ["userland/airpods-mic/"]
+run = '''
+if [ "$(uname -s)" != Darwin ]; then echo "needs macOS"; exit 0; fi
+say -o "$OUT/speech.wav" --file-format=WAVE --data-format=LEI16@48000 "The quick brown fox jumps over the lazy dog, and then it runs back over the hill to the river and the old stone bridge."
+cc -std=c11 -g -O1 -Wall -Wextra -Werror -Wno-four-char-constants -fsanitize=address,undefined -fno-sanitize-recover=all userland/airpods-mic/tests/plugin.c -o "$OUT/t" -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework IOKit
+"$OUT/t" "$OUT/speech.wav"
+'''
+
 [[test]]
 name = "bluetooth-hci-shim"
 paths = ["drivers/soc/bluetooth/"]

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// erhai-airpods-mic: the AirPods microphone's agent, and the microphone without the sound plug-in. All but the agent need root.
+// erhai-airpods-mic: the AirPods microphone's agent, and the microphone without the sound plug-in. All but the agent and isolation
+// need root.
 //   restore           the agent (Restore.h): sound back in both ears after a recording
+//   isolation [on|off]  Voice Isolation of the input "AirPods HD Mic": its state, or a new one
 //   status            the driver's state
 //   record S FILE     S seconds (1..60) to a new WAV file that only its owner can read
 //   try HEX           LAB: one microphone message, its body from the opcode on (58 00 ...)
@@ -19,7 +21,11 @@ static void frame(void *context, const uint8_t *data, uint32_t bytes, uint32_t c
   Take *t = context;
   if (t->frames++ && counter - t->last != 180) ++t->gaps;
   t->last = counter;
-  if (t->have + kMicFrameSamples <= t->room) t->have += MicDecode(&t->decoder, data, bytes, t->samples + t->have);
+  if (t->have + kMicFrameSamples <= t->room) {
+    const size_t n = MicDecode(&t->decoder, data, bytes, t->samples + t->have);
+    for (size_t i = t->have; i < t->have + n; ++i) t->samples[i] = MicLevel(t->samples[i]);
+    t->have += n;
+  }
 }
 
 static void print(io_connect_t c)
@@ -48,14 +54,53 @@ static int save(int fd, const float *s, size_t n)
   return fclose(f) != 0;
 }
 
+// The setting is the plug-in's: it is there without a headset too.
+static int isolation(const char *to)
+{
+  const CFStringRef bundle = CFSTR(kMicBundleID);
+  AudioObjectPropertyAddress a = {kAudioHardwarePropertyTranslateBundleIDToPlugIn, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  AudioObjectID plugIn = kAudioObjectUnknown;
+  UInt32 size = sizeof plugIn;
+  OSStatus rc = AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof bundle, &bundle, &size, &plugIn);
+  if (rc || plugIn == kAudioObjectUnknown) {
+    fprintf(stderr, "the sound plug-in is not loaded\n");
+    return 1;
+  }
+  a.mSelector = kMicIsolation;
+  if (to) {
+    const CFBooleanRef on = !strcmp(to, "on") ? kCFBooleanTrue : kCFBooleanFalse;
+    if ((rc = AudioObjectSetPropertyData(plugIn, &a, 0, NULL, sizeof on, &on))) {
+      fprintf(stderr, "cannot set it: %d\n", (int)rc);
+      return 1;
+    }
+    sleep(3);   // the plug-in looks once a second, and the first time it loads the effect
+  }
+  CFTypeRef on = NULL, delay = NULL;
+  size = sizeof on;
+  if ((rc = AudioObjectGetPropertyData(plugIn, &a, 0, NULL, &size, &on)) || !on) {
+    fprintf(stderr, "this plug-in has no Voice Isolation: %d\n", (int)rc);
+    return 1;
+  }
+  a.mSelector = kMicIsolationDelay;
+  size = sizeof delay;
+  int samples = 0;
+  if (!AudioObjectGetPropertyData(plugIn, &a, 0, NULL, &size, &delay) && delay) CFNumberGetValue(delay, kCFNumberIntType, &samples);
+  if (!CFEqual(on, kCFBooleanTrue)) printf("Voice Isolation: off\n");
+  else if (samples) printf("Voice Isolation: on, %.0f ms of delay\n", samples * 1000.0 / kMicRate);
+  else printf("Voice Isolation: on, but not in use (see the log: airpods-mic)\n");
+  return CFEqual(on, kCFBooleanTrue) && !samples;
+}
+
 int main(int argc, char **argv)
 {
   const char *what = argc > 1 ? argv[1] : "";
   const int seconds = argc == 4 ? atoi(argv[2]) : 0;
   if (argc == 2 && !strcmp(what, "restore")) return restoreAgent();
+  if (!strcmp(what, "isolation") && (argc == 2 || (argc == 3 && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off")))))
+    return isolation(argc == 3 ? argv[2] : NULL);
   const bool record = !strcmp(what, "record") && seconds >= 1 && seconds <= 60;
   if (!record && !(argc == 2 && !strcmp(what, "status")) && !(argc == 3 && !strcmp(what, "try"))) {
-    fprintf(stderr, "usage: erhai-airpods-mic restore | status | record SECONDS FILE.wav | try HEX\n");
+    fprintf(stderr, "usage: erhai-airpods-mic restore | isolation [on|off] | status | record SECONDS FILE.wav | try HEX\n");
     return 2;
   }
   kern_return_t rc;

@@ -2,6 +2,7 @@
 // The sound device "AirPods HD Mic": an input of one channel at 48 kHz, there while an AirPods headset is connected. coreaudiod's
 // plug-in host loads it (CoreAudio/AudioServerPlugIn.h). The headset's microphone runs while a program records, and two seconds
 // longer: calls close and open their input again.
+// Voice Isolation (Isolation.h) works on the sound before programs get it; erhai-airpods-mic isolation on|off is its switch.
 // After the microphone stops, the headset often plays in one ear only: the agent (Restore.h) sees to that.
 //
 // MIC_LOAD_TEST builds a plug-in for a tablet without the driver's service: the device is always there and gives a quiet tone.
@@ -10,9 +11,8 @@
 #include <os/log.h>
 #include <pthread.h>
 #include <unistd.h>
+#include "Isolation.h"
 #include "MicSource.h"
-
-#pragma clang diagnostic ignored "-Wfour-char-constants"
 
 enum { kDevice = 2, kStream = 3, kPeriod = 16384 };
 #define kLinger (2ull * NSEC_PER_SEC)
@@ -30,6 +30,10 @@ static _Atomic uint64_t gAnchor;                            // the host time of 
 static pthread_cond_t gStarted = PTHREAD_COND_INITIALIZER;
 static MicTimeline gTimeline;
 
+static _Atomic bool gIsolationWanted = true;                // the setting, kept in the host's storage
+static _Atomic bool gIsolationBroken;                       // it does not work in this process
+static _Atomic uint32_t gIsolationDelay;                    // samples; 0: not in use. Changes only while nothing records
+
 #define LOG(...) os_log(OS_LOG_DEFAULT, "airpods-mic: " __VA_ARGS__)
 
 static uint64_t samplesNow(void)
@@ -38,11 +42,21 @@ static uint64_t samplesNow(void)
 }
 
 // ---------------------------------------------------------------------------------------------------------------- the audio
-typedef struct { MicDecoder decoder; float samples[4 * kMicFrameSamples]; size_t have; unsigned frames; } Batch;
+typedef struct { MicDecoder decoder; float samples[4 * kMicFrameSamples]; size_t have; unsigned frames; Isolation isolation; } Batch;
+_Static_assert(sizeof((Batch *)0)->samples / sizeof(float) == kIsolationMost, "the effect takes a whole batch");
 
 // Without a program that records the audio is dropped.
 static void flush(Batch *b)
 {
+  if (b->isolation.unit) {
+    const OSStatus rc = IsolationRun(&b->isolation, b->samples, b->have);
+    if (rc) {   // the microphone goes on without it
+      LOG("Voice Isolation stopped: %d", (int)rc);
+      IsolationClose(&b->isolation);
+      atomic_store(&gIsolationBroken, true);
+    }
+  }
+  for (size_t i = 0; i < b->have; ++i) b->samples[i] = MicLevel(b->samples[i]);
   pthread_mutex_lock(&gLock);
   if (b->have && gUsers) MicTimelineWrite(&gTimeline, b->samples, b->have, samplesNow());
   pthread_mutex_unlock(&gLock);
@@ -66,6 +80,17 @@ static bool used(void)
   return yes;
 }
 
+// The effect as the delay in use says.
+static void isolate(Batch *b)
+{
+  const bool want = atomic_load(&gIsolationDelay) && !atomic_load(&gIsolationBroken);
+  if (want == (b->isolation.unit != NULL)) return;
+  if (!want) return IsolationClose(&b->isolation);
+  const OSStatus rc = IsolationOpen(&b->isolation);
+  if (rc) atomic_store(&gIsolationBroken, true);
+  LOG("Voice Isolation: %d", (int)rc);
+}
+
 // One recording, from a program's start to two seconds after the last one's stop.
 static void record(Batch *batch)
 {
@@ -80,12 +105,13 @@ static void record(Batch *batch)
 #endif
   for (;;) {
     usleep(10000);
+    isolate(batch);
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (used()) last = now;
     else if (now - last >= kLinger) break;
 #ifdef MIC_LOAD_TEST
     if (atomic_load(&gTimeline.end) < samplesNow() + kMicLead) {
-      for (size_t i = 0; i < 1440; ++i, angle += 440 * 2 * M_PI / kMicRate) batch->samples[i] = 0.05f * (float)sin(angle);
+      for (size_t i = 0; i < 1440; ++i, angle += 440 * 2 * M_PI / kMicRate) batch->samples[i] = 0.005f * (float)sin(angle);
       batch->have = 1440;
     }
 #else
@@ -103,6 +129,7 @@ static void record(Batch *batch)
   if (!started) MicRecord(gConnection, false);
   LOG("stopped: %u frames, %u bad messages, %u refused by the decoder, %u restarts", batch->frames, bad, batch->decoder.refused,
       gTimeline.restarts);
+  IsolationClose(&batch->isolation);
   MicDecoderClose(&batch->decoder);
   (void)frame;
 }
@@ -122,12 +149,30 @@ static void *work(void *unused)
   return NULL;
 }
 
+// Puts the setting into use. Its delay is part of the device's latency, which only the host may let change: it stops the programs
+// that record, calls PerformChange, and starts them again.
+static void isolationSetting(void)
+{
+  static UInt32 delay;
+  if (atomic_load(&gIsolationWanted) && !delay && !atomic_load(&gIsolationBroken)) {
+    OSStatus rc;
+    delay = IsolationProbe(&rc);
+    atomic_store(&gIsolationBroken, !delay);
+    LOG("Voice Isolation: %d, delay %u samples", (int)rc, (unsigned)delay);
+  }
+  const UInt32 want = atomic_load(&gIsolationWanted) && !atomic_load(&gIsolationBroken) ? delay : 0;
+  if (want == atomic_load(&gIsolationDelay)) return;
+  if (atomic_load(&gPresent)) gHost->RequestDeviceConfigurationChange(gHost, kDevice, want, NULL);
+  else atomic_store(&gIsolationDelay, want);
+}
+
 // The device comes and goes with the headset's channel.
 static void *watch(void *unused)
 {
   (void)unused;
   pthread_setname_np("airpods-mic-watch");
   for (unsigned missed = 0;; sleep(1)) {
+    isolationSetting();
 #ifdef MIC_LOAD_TEST
     const bool there = true;
 #else
@@ -201,6 +246,22 @@ static OSStatus plugInProperty(const AudioObjectPropertyAddress *p, UInt32 quali
     return number(a, devices && uid && CFEqual(uid, CFSTR(kMicDeviceUID)) ? kDevice : kAudioObjectUnknown);
   }
   case kAudioPlugInPropertyResourceBundle: return text(a, CFSTR(""));
+  case kAudioObjectPropertyCustomPropertyInfoList: {
+    static const AudioServerPlugInCustomPropertyInfo own[2] = {
+      {kMicIsolation, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone},
+      {kMicIsolationDelay, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone}};
+    return list(a, own, 2, sizeof own[0]);
+  }
+  case kMicIsolation: {
+    const CFBooleanRef on = atomic_load(&gIsolationWanted) ? kCFBooleanTrue : kCFBooleanFalse;
+    return put(a, &on, sizeof on);   // a constant: nothing to retain
+  }
+  case kMicIsolationDelay: {
+    CFNumberRef n = NULL;   // the caller releases it
+    const int samples = (int)atomic_load(&gIsolationDelay);
+    if (a->write && a->room >= sizeof n) n = CFNumberCreate(NULL, kCFNumberIntType, &samples);
+    return put(a, &n, sizeof n);
+  }
   default: return kAudioHardwareUnknownPropertyError;
   }
 }
@@ -224,7 +285,7 @@ static OSStatus deviceProperty(const AudioObjectPropertyAddress *p, Answer *a)
   case kAudioDevicePropertyDeviceIsRunning: return number(a, atomic_load(&gRunning));
   case kAudioDevicePropertyDeviceCanBeDefaultDevice: return number(a, in);
   case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: return number(a, 0);
-  case kAudioDevicePropertyLatency: return number(a, in ? kMicLead : 0);
+  case kAudioDevicePropertyLatency: return number(a, in ? kMicLead + atomic_load(&gIsolationDelay) : 0);
   case kAudioDevicePropertySafetyOffset: return number(a, 0);
   case kAudioDevicePropertyIsHidden: return number(a, 0);
   case kAudioDevicePropertyZeroTimeStampPeriod: return number(a, kPeriod);
@@ -296,7 +357,7 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID object, p
 static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID object, pid_t pid, const AudioObjectPropertyAddress *p, Boolean *out)
 {
   if (!out) return kAudioHardwareIllegalOperationError;
-  *out = false;
+  *out = object == kAudioObjectPlugInObject && p && p->mSelector == kMicIsolation;
   return HasProperty(d, object, pid, p) ? noErr : kAudioHardwareUnknownPropertyError;
 }
 
@@ -324,7 +385,16 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
 static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID object, pid_t pid, const AudioObjectPropertyAddress *p,
                                 UInt32 qualifierBytes, const void *qualifier, UInt32 bytes, const void *data)
 {
-  (void)qualifierBytes; (void)qualifier; (void)bytes; (void)data;
+  (void)qualifierBytes; (void)qualifier;
+  if (object == kAudioObjectPlugInObject && p && p->mSelector == kMicIsolation) {
+    const CFTypeRef on = bytes == sizeof on && data ? *(const CFTypeRef *)data : NULL;
+    if (!on || CFGetTypeID(on) != CFBooleanGetTypeID()) return kAudioHardwareIllegalOperationError;
+    atomic_store(&gIsolationWanted, CFBooleanGetValue(on));   // the watch thread puts it into use
+    gHost->WriteToStorage(gHost, CFSTR("isolation"), on);
+    const AudioObjectPropertyAddress changed = {kMicIsolation, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    gHost->PropertiesChanged(gHost, kAudioObjectPlugInObject, 1, &changed);
+    return noErr;
+  }
   return HasProperty(d, object, pid, p) ? kAudioHardwareUnsupportedOperationError : kAudioHardwareUnknownPropertyError;
 }
 
@@ -406,6 +476,11 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
   kern_return_t rc;
   gConnection = MicOpen(&rc);
   LOG("loaded: driver %#x, user %u", rc, getuid());
+  CFPropertyListRef kept = NULL;
+  if (!gHost->CopyFromStorage(gHost, CFSTR("isolation"), &kept) && kept) {
+    if (CFGetTypeID(kept) == CFBooleanGetTypeID()) atomic_store(&gIsolationWanted, CFBooleanGetValue(kept));
+    CFRelease(kept);
+  }
 #ifdef MIC_LOAD_TEST
   MicDecoder decoder;
   LOG("load test: decoder %d", (int)MicDecoderOpen(&decoder));
@@ -437,7 +512,14 @@ static OSStatus DeviceClient(AudioServerPlugInDriverRef d, AudioObjectID device,
   (void)d; (void)client;
   return ours(device) ? noErr : kAudioHardwareBadObjectError;
 }
-static OSStatus ConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID device, UInt64 action, void *info)
+static OSStatus PerformChange(AudioServerPlugInDriverRef d, AudioObjectID device, UInt64 action, void *info)
+{
+  (void)d; (void)info;
+  if (!ours(device)) return kAudioHardwareBadObjectError;
+  atomic_store(&gIsolationDelay, (uint32_t)action);
+  return noErr;
+}
+static OSStatus AbortChange(AudioServerPlugInDriverRef d, AudioObjectID device, UInt64 action, void *info)
 {
   (void)d; (void)action; (void)info;
   return ours(device) ? noErr : kAudioHardwareBadObjectError;
@@ -448,8 +530,8 @@ static ULONG AddRef(void *d) { (void)d; return atomic_fetch_add(&gReferences, 1)
 static ULONG Release(void *d) { (void)d; return atomic_fetch_sub(&gReferences, 1) - 1; }
 
 static AudioServerPlugInDriverInterface gInterface = {
-  NULL, QueryInterface, AddRef, Release, Initialize, CreateDevice, DestroyDevice, DeviceClient, DeviceClient, ConfigurationChange,
-  ConfigurationChange, HasProperty, IsPropertySettable, GetPropertyDataSize, GetPropertyData, SetPropertyData, StartIO, StopIO,
+  NULL, QueryInterface, AddRef, Release, Initialize, CreateDevice, DestroyDevice, DeviceClient, DeviceClient, PerformChange,
+  AbortChange, HasProperty, IsPropertySettable, GetPropertyDataSize, GetPropertyData, SetPropertyData, StartIO, StopIO,
   GetZeroTimeStamp, WillDoIOOperation, BeginIOOperation, DoIOOperation, BeginIOOperation};
 static AudioServerPlugInDriverInterface *gInterfacePointer = &gInterface;
 

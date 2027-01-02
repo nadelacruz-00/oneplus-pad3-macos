@@ -6,9 +6,13 @@
 #include "MicTimeline.h"
 
 #define kMicDeviceUID "org.erhai.airpods-mic"
+#define kMicBundleID "org.erhai.airpods-mic"
+// The plug-in's own properties. Voice Isolation: a CFBoolean that any program may set; its delay: a CFNumber of samples, 0 while off.
+enum { kMicIsolation = 'viso', kMicIsolationDelay = 'visd' };
 
 enum { kMicChannel, kMicState, kMicStarts, kMicMessages, kMicDropped, kMicLongestGapUs, kMicTrouble, kMicLastAnswer, kMicStatusCount };
 
+#ifndef MIC_TEST_SOURCE   // the test has its own
 static inline io_connect_t MicOpen(kern_return_t *result)
 {
   io_connect_t connection = IO_OBJECT_NULL;
@@ -36,6 +40,7 @@ static inline size_t MicRead(io_connect_t c, uint8_t *out, size_t room)
   return IOConnectCallStructMethod(c, 2, NULL, 0, out, &n) == kIOReturnSuccess ? n : 0;
 }
 
+#endif
 typedef struct {
   AudioConverterRef converter;
   const uint8_t *data;
@@ -79,7 +84,7 @@ static inline OSStatus MicDecoderInput(AudioConverterRef c, UInt32 *packets, Aud
   return noErr;
 }
 
-// One frame to at most kMicFrameSamples samples, at the level for programs. The converter's delay stays inside it.
+// One frame to at most kMicFrameSamples samples, as quiet as the headset sends them (MicLevel). The converter's delay stays inside it.
 static inline size_t MicDecode(MicDecoder *d, const uint8_t *data, uint32_t bytes, float out[kMicFrameSamples])
 {
   d->data = data;
@@ -92,6 +97,5 @@ static inline size_t MicDecode(MicDecoder *d, const uint8_t *data, uint32_t byte
     AudioConverterReset(d->converter);
     return 0;
   }
-  for (UInt32 i = 0; i < n; ++i) out[i] = MicLevel(out[i]);
   return n;
 }

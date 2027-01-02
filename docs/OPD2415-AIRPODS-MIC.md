@@ -15,7 +15,7 @@ The AirPods can also send the microphone audio on their accessory channel, next 
 
 1. The Bluetooth driver finds the accessory channel in the traffic of macOS. When a program records, the driver sends a start message.
 2. The driver gives the AAC-ELD audio to one program at a time, through the `ErhaiAapMic` service. Only root and `_coreaudiod` can open it.
-3. The plug-in `AirPodsMic.driver` decodes the audio. macOS shows a 48 kHz mono input.
+3. The plug-in `AirPodsMic.driver` decodes the audio and removes the background noise ([Voice Isolation](#voice-isolation)). macOS shows a 48 kHz mono input.
 4. The agent `erhai-airpods-mic` returns the music to both ears after a recording. It also selects this input when the AirPods connect.
 
 | Path | Contents |
@@ -24,6 +24,16 @@ The AirPods can also send the microphone audio on their accessory channel, next 
 | `drivers/soc/bluetooth/AapMicService.{h,cpp}` | The IOKit service |
 | `drivers/soc/bluetooth/ErhaiBtHciShim.h`, `Sm8750Bluetooth.cpp` | The connection to the Bluetooth driver |
 | `userland/airpods-mic/` | The plug-in, the agent and the recording tool |
+
+## Voice Isolation
+
+The plug-in puts the Voice Isolation effect of macOS (`AUSoundIsolation`) on the audio before a program gets it. The effect keeps voices and removes other sounds. It is on by default and adds 56 ms of delay. If it fails, the microphone continues without it.
+
+```sh
+erhai-airpods-mic isolation        # Show the state
+erhai-airpods-mic isolation off    # Set it to off, for example to record music. macOS keeps the setting
+erhai-airpods-mic isolation on
+```
 
 ## Install
 
@@ -42,6 +52,8 @@ sudo /usr/local/bin/erhai-airpods-mic status     # "channel closed": connect the
 | Test | Result |
 |---|---|
 | Record in an app | Operates on 0.16.0, 1.1.0 and 1.2.0 (user report). On 1.3.0 it is installed, and the result is not recorded yet |
+| Voice Isolation, host test with synthetic speech and noise | The noise goes from -42 dB to -94 dB. The speech level changes by less than 1 dB |
+| Voice Isolation on the tablet, 1.3.0 | macOS loads it in its audio process (56 ms of delay). **No recording with real AirPods and background noise is on record** |
 | Start from sniff mode, with no sound before | One good run on a test build of 2026-12-26 |
 | Quick stop and start with music, 10 minutes with music, connect again, a call, sleep and wake | **Not tested on 1.2.0 or 1.3.0** |
 

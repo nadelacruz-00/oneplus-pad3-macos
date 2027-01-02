@@ -34,8 +34,8 @@ def build(work, load_test=False):
     binary('AirPodsMic', 'AirPodsMicPlugIn.c', ['-bundle'], driver / 'Contents/MacOS/AirPodsMic', ['-DMIC_LOAD_TEST'] if load_test else [])
     info = {
         'CFBundleIdentifier': 'org.erhai.airpods-mic', 'CFBundleExecutable': 'AirPodsMic', 'CFBundleName': 'AirPodsMic',
-        'CFBundlePackageType': 'BNDL', 'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleShortVersionString': '0.1',
-        'CFBundleVersion': '1', 'LSMinimumSystemVersion': '14.0',
+        'CFBundlePackageType': 'BNDL', 'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleShortVersionString': '0.2',
+        'CFBundleVersion': '2', 'LSMinimumSystemVersion': '14.0',
         'CFPlugInFactories': {FACTORY: 'AirPodsMicCreate'}, 'CFPlugInTypes': {PLUGIN_TYPE: [FACTORY]},
         'AudioServerPlugIn_IOKitUserClients': ['ErhaiAapMicUserClient'],
     }
