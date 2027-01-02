@@ -3,8 +3,8 @@
 // starts it anew: it moves the sound to the built-in speaker for a moment and back, which suspends the stream. It runs in the
 // user's session. (macOS does not take a virtual, hidden device as the output, though setting it gives no error.)
 //
-// macOS also makes the headset's own input the default each time it connects. That one goes over a voice link, which ends the music
-// and does not work on every tablet; the agent puts this microphone in its place, unless the user chooses the other one later.
+// The agent also makes this microphone the default input each time it appears, whatever the input was: macOS keeps the built-in one or
+// takes the headset's own, which goes over a voice link and ends the music. What the user chooses later stays until the next time.
 #pragma once
 #include <CoreAudio/CoreAudio.h>
 #include <dispatch/dispatch.h>
@@ -104,10 +104,10 @@ static void recordingChanged(void)
 
 static void inputChanged(void)
 {
-  if (!sMic || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - sAppeared > kChosenBySystemMs * NSEC_PER_MSEC || !overBluetooth(input())) return;
+  if (!sMic || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - sAppeared > kChosenBySystemMs * NSEC_PER_MSEC || input() == sMic) return;
   const AudioObjectPropertyAddress at = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
   const OSStatus rc = AudioObjectSetPropertyData(kAudioObjectSystemObject, &at, 0, NULL, sizeof sMic, &sMic);
-  AGENT("this microphone in place of the headset's own input: %d, %{public}s", (int)rc, input() == sMic ? "done" : "not yet");
+  AGENT("this microphone is the default input: %d, %{public}s", (int)rc, input() == sMic ? "done" : "not yet");
 }
 
 static void devicesChanged(void)

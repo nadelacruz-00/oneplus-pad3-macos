@@ -16,7 +16,7 @@ The AirPods can also send the microphone audio on their accessory channel, next 
 1. The Bluetooth driver finds the accessory channel in the traffic of macOS. When a program records, the driver sends a start message.
 2. The driver gives the AAC-ELD audio to one program at a time, through the `ErhaiAapMic` service. Only root and `_coreaudiod` can open it.
 3. The plug-in `AirPodsMic.driver` decodes the audio and removes the background noise ([Voice Isolation](#voice-isolation)). macOS shows a 48 kHz mono input.
-4. The agent `erhai-airpods-mic` returns the music to both ears after a recording. It also selects this input when the AirPods connect.
+4. The agent `erhai-airpods-mic` returns the music to both ears after a recording. It also makes this input the default each time it appears, and replaces the input that was selected before. If you select a different input more than 10 seconds later, your selection stays until the next time.
 
 | Path | Contents |
 |---|---|
